@@ -74,6 +74,60 @@ def test_assign_decode_group_stamps_the_group_and_clears_the_record():
 #  mirror_decode_state                                                         #
 # --------------------------------------------------------------------------- #
 
+@pytest.mark.parametrize("slot", [-1, 1.5, "2", None])
+def test_assign_buffer_slot_refuses_invalid_slots_without_losing_the_binding(slot):
+    seq = _entry()
+    seq.assign_buffer_slot(3)
+    with pytest.raises(ValueError, match="buffer slot must be a non-negative int"):
+        seq.assign_buffer_slot(slot)
+    assert seq._buffer_slot == 3
+
+
+def test_release_buffer_slot_accepts_an_unbound_or_bound_entry():
+    seq = _entry()
+    seq.release_buffer_slot()
+    assert seq._buffer_slot == -1
+    seq.assign_buffer_slot(0)
+    seq.release_buffer_slot()
+    assert seq._buffer_slot == -1
+
+
+def test_admission_prompt_stamp_precedes_the_full_length_identity_bind():
+    seq = _entry()
+    seq.bind_admission_prompt_length(120)
+    assert seq.prompt_length == 120
+    assert (seq.original_prompt_length, seq.current_context_length) == (100, 100)
+    seq.bind_admitted_prompt(120)
+    assert (seq.original_prompt_length, seq.current_context_length) == (120, 120)
+
+
+def test_migration_restores_the_effective_prompt_before_rebasing_decode():
+    observed = []
+
+    class ObservedSequence(SequenceEntry):
+        def rebase_decoded_length(self, decoded_length):
+            observed.append(self.prompt_length)
+            super().rebase_decoded_length(decoded_length)
+
+    seq = ObservedSequence("u", global_idx=7, prompt_length=100, max_decode_length=50)
+    seq.restore_migrated_lengths(120, 25)
+    assert observed == [120]
+    assert (seq.original_prompt_length, seq.decoded_length, seq.current_context_length) == (
+        100, 25, 125,
+    )
+
+
+def test_mirror_prompt_length_keeps_the_received_decode_context_until_repair():
+    seq = _entry()
+    seq.mirror_decode_state(7, 999, 3)
+    seq.mirror_prompt_length(120)
+    assert seq.prompt_length == 120
+    assert (seq.original_prompt_length, seq.decoded_length, seq.current_context_length) == (
+        100, 7, 999,
+    )
+    assert seq.gpu_pages_allocated == 3
+
+
 def test_mirror_decode_state_adopts_the_triple_without_validation():
     # Deliberately inconsistent: ccl != original_prompt_length + dl.  A
     # mirror must not validate or assert -- other local fields are stale at

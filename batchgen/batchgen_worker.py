@@ -2064,7 +2064,7 @@ class BatchGenWorker:
 		for i, seq in enumerate(sequences):
 			if seq.uuid in rejected_uuids:
 				continue
-			seq.prompt_length = lengths[i]
+			seq.bind_admission_prompt_length(lengths[i])
 			valid_uuids.append(seq.uuid)
 
 		# Reserve the complete fixed model-context page chain and
@@ -2085,7 +2085,7 @@ class BatchGenWorker:
 			for (seq, token_ids), slot in zip(valid, reserved_slots):
 				actual_prompt_len = int(token_ids.numel())
 				self._traj.trajectory_book.write_prompt(slot, token_ids)
-				seq._buffer_slot = slot
+				seq.assign_buffer_slot(slot)
 				# Token storage is now accessed through QueryBook; these fields are
 				# intentionally empty so no stale dense view can escape the book.
 				seq.input_ids = None
@@ -5023,7 +5023,7 @@ class BatchGenWorker:
 							# the reconstructed re-entry length; non-owners must
 							# pick that up or prefill selection under-counts.
 							if 'prompt_length' in state:
-								seq.prompt_length = state['prompt_length']
+								seq.mirror_prompt_length(state['prompt_length'])
 							if 'reentry_decoded_baseline' in state:
 								seq.reentry_decoded_baseline = state['reentry_decoded_baseline']
 							if 'max_decode_length' in state:
@@ -5805,7 +5805,7 @@ class BatchGenWorker:
 				and self._traj.trajectory_book.has_sequence(uuid)
 			):
 				self._traj.trajectory_book.release(self._traj.trajectory_book.slot_for(uuid))
-				seq._buffer_slot = -1
+				seq.release_buffer_slot()
 			release_query_book_slot(
 				uuid,
 				query_book=self.query_book,

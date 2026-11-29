@@ -4,8 +4,9 @@
 resource scalars this guard protects: the page/capacity counters
 (``gpu_pages_allocated``, ``host_pages_allocated``, ``host_owned_pages``,
 ``host_token_capacity``), the length fields (``current_context_length``,
-``decoded_length``) and the DP-group pair (``decode_dp_group``,
-``evicted_from_dp_group``).  The acceptance target is one owner per scalar,
+``decoded_length``, ``prompt_length``), the trajectory slot (``_buffer_slot``)
+and the DP-group pair (``decode_dp_group``, ``evicted_from_dp_group``).
+The acceptance target is one owner per scalar,
 and it is reached: every outside write goes through the owner's methods, so
 the offender list is empty.  This test pins that end state: it fails when a
 NEW module/kind of write appears, and it fails when a listed offender no
@@ -14,12 +15,13 @@ longer exists (stale entry), so every change is deliberate.
 Covered patterns: plain attribute assignment, augmented assignment
 (``seq.decoded_length += 1`` — the target has Store context) and ``del``, on
 ANY receiver expression for field names that are unique to the sequence
-entry (``gpu_pages_allocated``, ``host_owned_pages``,
+entry (``gpu_pages_allocated``, ``host_owned_pages``, ``_buffer_slot``,
 ``evicted_from_dp_group``).  A guarded name that some other definition in
 the package also uses (``decoded_length`` is also a field of the lifespan
 event record; ``current_context_length``, ``host_token_capacity`` and
 ``host_pages_allocated`` are also fields of the boundary metadata records;
-``decode_dp_group`` is also a module/parameter spelling) cannot be
+``decode_dp_group`` belongs to the decode candidate; ``prompt_length``
+belongs to QueryBook, tokenization and prefill records too) cannot be
 attributed to the sequence by spelling alone; such ambiguous names are
 checked only when the receiver is recognisably a sequence (a bare name or an
 attribute chain ending in ``seq``/``sequence``, the spellings the code base
@@ -47,6 +49,8 @@ GUARDED_FIELDS = {
     "decoded_length",
     "decode_dp_group",
     "evicted_from_dp_group",
+    "_buffer_slot",
+    "prompt_length",
 }
 
 
@@ -171,18 +175,20 @@ def test_guarded_fields_exist_on_the_owner():
             break
     else:
         raise AssertionError("SequenceEntry not found in batchgen/sequence.py")
-    # The lifespan event record assigns ``decoded_length`` on ``self`` and
+    # The lifespan event and QueryBook records use ``decoded_length`` and
     # the boundary metadata records declare ``current_context_length``,
-    # ``host_token_capacity``, ``host_pages_allocated`` and
-    # ``decode_dp_group`` spellings of their own, so those five names are
-    # receiver-restricted; the other three are unique in the package and
-    # stay checked on every receiver.
+    # ``host_token_capacity`` and ``host_pages_allocated``. The decode
+    # candidate declares ``decode_dp_group``; QueryBook, tokenization and
+    # prefill records declare ``prompt_length``. Those six names are
+    # receiver-restricted; the other four (including ``_buffer_slot``) are
+    # unique in the package and stay checked on every receiver.
     assert _ambiguous_names() == {
         "current_context_length",
         "decode_dp_group",
         "decoded_length",
         "host_pages_allocated",
         "host_token_capacity",
+        "prompt_length",
     }
 
 

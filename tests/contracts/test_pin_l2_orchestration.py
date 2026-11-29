@@ -608,8 +608,10 @@ PINS = {
                 # writes behind the owning entry; see
                 # tests/worker/test_sequence_resource_scalars_single_writer.py.
                 "advance_one_token",
+                "assign_buffer_slot",
                 "assign_decode_group",
                 "begin_eviction",
+                "bind_admission_prompt_length",
                 "bind_admitted_prompt",
                 "check_completion",
                 "clamp_decode_to_context",
@@ -633,14 +635,17 @@ PINS = {
                 "mark_initial_gpu_reservation_done",
                 "mirror_decode_state",
                 "mirror_host_counters",
+                "mirror_prompt_length",
                 "needs_gpu_page_extension",
                 "needs_host_kv_growth",
                 "rebase_decoded_length",
                 "release_all_kv",
+                "release_buffer_slot",
                 "release_gpu_pages",
                 "remaining_decode_tokens",
                 "repair_context_identity",
                 "reset_gpu_allocation",
+                "restore_migrated_lengths",
                 "share_owned_pages",
                 "should_check_completion",
                 "status_transition",
@@ -744,6 +749,26 @@ PINS = {
                 "check_completion": {
                     "params": ["self", "eos_token_id"],
                     "returns": "bool",
+                },
+                "assign_buffer_slot": {
+                    "params": ["self", "slot"],
+                    "returns": "None",
+                },
+                "bind_admission_prompt_length": {
+                    "params": ["self", "prompt_length"],
+                    "returns": "None",
+                },
+                "mirror_prompt_length": {
+                    "params": ["self", "prompt_length"],
+                    "returns": "None",
+                },
+                "release_buffer_slot": {
+                    "params": ["self"],
+                    "returns": "None",
+                },
+                "restore_migrated_lengths": {
+                    "params": ["self", "prompt_length", "decoded_length"],
+                    "returns": "None",
                 },
             },
         },

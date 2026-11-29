@@ -435,12 +435,14 @@ class FakeBatch:
 
 
 def _seq(uuid, idx, prompt, status=SequenceStatus.QUEUEING):
-    return SimpleNamespace(
+    seq = SimpleNamespace(
         uuid=uuid, global_idx=idx, status=status, assigned_rank=0,
         decode_dp_group=None, total_decoded_before_eviction=0,
         prompt_length=prompt, kv_token_budget=1 << 20, PAGE_SIZE=PAGE_TOKENS,
         prefill_order=None,
     )
+    seq.release_buffer_slot = types.MethodType(sequence_module.SequenceEntry.release_buffer_slot, seq)
+    return seq
 
 
 class FakeWorker:

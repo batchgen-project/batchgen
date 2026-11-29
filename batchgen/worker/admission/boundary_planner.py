@@ -39,6 +39,7 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().max_decode_length",
         "ctx.sched.pool.get_sequence().mirror_decode_state",
         "ctx.sched.pool.get_sequence().mirror_host_counters",
+        "ctx.sched.pool.get_sequence().mirror_prompt_length",
         "ctx.sched.pool.get_sequence().needs_host_kv_growth",
         "ctx.sched.pool.get_sequence().original_max_decode_length",
         "ctx.sched.pool.get_sequence().original_prompt_length",
@@ -65,7 +66,6 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().kda_record_pages",
         "ctx.sched.pool.get_sequence().max_decode_length",
         "ctx.sched.pool.get_sequence().original_max_decode_length",
-        "ctx.sched.pool.get_sequence().prompt_length",
         "ctx.sched.pool.get_sequence().reentry_decoded_baseline",
         "ctx.sched.pool.get_sequence().total_decoded_before_eviction",
     ),
@@ -423,7 +423,7 @@ class BoundaryPlanner:
                     # all ranks, and the next _prepare_prefill_batch selection
                     # priority sort is consistent.
                     if 'prompt_length' in state:
-                        seq.prompt_length = state['prompt_length']
+                        seq.mirror_prompt_length(state['prompt_length'])
                     if 'reentry_decoded_baseline' in state:
                         seq.reentry_decoded_baseline = state['reentry_decoded_baseline']
                     if 'max_decode_length' in state:

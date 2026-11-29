@@ -89,6 +89,9 @@ class FakeSeq:
         self.mirror_host_counters = types.MethodType(
             SequenceEntry.mirror_host_counters, self
         )
+        self.mirror_prompt_length = types.MethodType(
+            SequenceEntry.mirror_prompt_length, self
+        )
         self.repair_context_identity = types.MethodType(
             SequenceEntry.repair_context_identity, self
         )
