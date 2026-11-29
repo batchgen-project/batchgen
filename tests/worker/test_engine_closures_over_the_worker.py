@@ -42,17 +42,9 @@ WORKER_FILE = PACKAGE / "batchgen_worker.py"
 
 # (file, enclosing operation, closure, destination) -- exact, only shrinks.
 ALLOWED = {
-    ("decode_engine.py", "run", "<lambda>", "local"),
-    ("prefill_engine.py", "_new_pool_epilogue_tracer", "<lambda>", "run_probe"),
-    ("prefill_engine.py", "_new_pool_kernel_dump_recorder", "<lambda>", "run_probe"),
-    ("prefill_engine.py", "_new_pool_offload_check_recorder", "<lambda>", "run_probe"),
-    ("prefill_engine.py", "_prepare_prefill_batch", "<lambda>", "evicted_uuids.sort"),
-    ("prefill_engine.py", "_prepare_prefill_batch", "<lambda>", "queueing_uuids.sort"),
-    ("prefill_engine.py", "_record_unsharded_epilogue_gather", "<lambda>", "run_probe"),
-    ("prefill_engine.py", "prefill_prepacked", "<lambda>", "run_probe"),
-    ("prefill_engine.py", "prefill_prepacked", "_memprof_probe", "_engine._prefill_model_pass"),
-    ("replica_transport_engine.py", "_install_replica_transport", "_decline", "local"),
-    ("replica_transport_engine.py", "_install_replica_transport", "_mark", "local"),
+    ('decode_engine.py', 'run', '<lambda>', 'local'),
+    ('prefill_engine.py', '_prepare_prefill_batch', '<lambda>', 'evicted_uuids.sort'),
+    ('prefill_engine.py', '_prepare_prefill_batch', '<lambda>', 'queueing_uuids.sort'),
 }
 
 
