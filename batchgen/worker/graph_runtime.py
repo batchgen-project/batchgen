@@ -29,6 +29,74 @@ Imports: stdlib + ``torch``-level ``batchgen.cuda_graph`` (function-local).
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "reads": (
+        "ctx._graph",
+        "ctx._graph.cuda_graph_manager.has_bucket_for_all_segments",
+        "ctx.args",
+        "ctx.core_engine",
+        "ctx.disable_decode_host_kv_staging",
+        "ctx.model",
+        "ctx.model.model._shared_rotary_emb.dim",
+        "ctx.model.model.layers[].enable_cuda_graph",
+        "ctx.model.model.layers[].mlp",
+        "ctx.model.model.layers[].mlp.comm",
+        "ctx.model.model.layers[].mlp.gate_weight_ref",
+        "ctx.model.model.layers[].mlp.hidden_size",
+        "ctx.model.model.layers[].mlp.num_experts_per_tok",
+        "ctx.model.model.layers[].mlp.persistent_expert_indices",
+        "ctx.model.model.layers[].mlp.total_experts",
+        "ctx.model.model.layers[].self_attn",
+        "ctx.model.model.layers[].self_attn._fp8_absorb_weights",
+        "ctx.model.model.layers[].self_attn._fused_wqb_weights",
+        "ctx.model.model.layers[].self_attn._indexer_cuda_module",
+        "ctx.model.model.layers[].self_attn.head_dim",
+        "ctx.model.model.layers[].self_attn.initialize_decode_absorb",
+        "ctx.model.model.layers[].self_attn.initialize_fused_kernels",
+        "ctx.model.model.layers[].self_attn.module",
+        "ctx.model.model.layers[].self_attn.module.indexer.index_topk",
+        "ctx.model.model.layers[].self_attn.module.indexer.rope_head_dim",
+        "ctx.model.model.layers[].self_attn.module.indexer.rotary_emb",
+        "ctx.model.model.layers[].self_attn.num_kv_heads",
+        "ctx.model.model.layers[].self_attn.persistent",
+        "ctx.model.model.layers[].self_attn.sinks",
+        "ctx.model_config",
+        "ctx.model_name",
+        "ctx.rank",
+        "ctx.torch_device",
+        "ctx.world_size",
+        "gpu_manager.config",
+    ),
+    "writes": (
+        "ctx._graph.cuda_graph_manager",
+        "ctx._graph.glm5_whole_model_all_short",
+        "ctx._graph.glm5_whole_model_capture_input_ids",
+        "ctx._graph.glm5_whole_model_graph",
+        "ctx._graph.glm5_whole_model_graph_capture_attempted_for_batch",
+        "ctx._graph.glm5_whole_model_graph_signature",
+        "ctx._graph.glm5_whole_model_graph_unavailable_reason",
+        "ctx._graph.glm5_whole_model_index_topk",
+        "ctx._graph.k25_whole_model_graph",
+        "ctx._graph.whole_model_bucketing",
+        "ctx._graph.whole_model_graph",
+        "ctx._graph.whole_model_segment",
+        "ctx._graph.whole_model_segment_name",
+    ),
+    "writes_via_local": (
+        "ctx.model.model.layers[]._graph_capture_mode",
+        "ctx.model.model.layers[]._moe_bucketing",
+        "ctx.model.model.layers[]._moe_segment",
+        "ctx.model.model.layers[].self_attn.sinks",
+    ),
+    "mutates": (
+        "ctx._graph.glm5_whole_model_graph_failed_buckets.add()",
+    ),
+    "orderings": (
+        "KV cache, page tables and capture inputs have fixed addresses before capture; ranks synchronize before collective graph warmup.",
+        "successful capture precedes publication of the captured manager; model and KV mutations made by explicit helpers remain live on failure.",
+    ),
+}
+
 from dataclasses import dataclass
 from typing import Any, Callable
 

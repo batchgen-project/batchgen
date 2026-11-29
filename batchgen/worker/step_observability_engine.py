@@ -28,6 +28,33 @@ duplicate that declaration.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "reads": (
+        "ctx.core_engine",
+        "ctx.facts",
+        "ctx.gpu_kv",
+        "ctx.parallel_manager",
+        "ctx.prefix_coordinator",
+        "ctx.sched",
+        "ctx.sched.pool[].decoded_length",
+        "ctx.sched.pool[].prompt_length",
+        "decode_model.named_buffers",
+        "decode_model.named_parameters",
+        "graph_state.decode_graph_span_warn_monotonic",
+        "residency.drain_bad_rows",
+    ),
+    "writes": (
+        "graph_state.decode_graph_span_warn_monotonic",
+    ),
+    "writes_via_local": (),
+    "mutates": (),
+    "orderings": (
+        "sampling has caught up before the bad-row counter is drained; the span-warning clock is updated before emitting the warning.",
+        "profiler begin precedes forward and profiler end follows it; device synchronization and rank barriers precede stopping the capture.",
+        "the prior phase compute-end timestamp precedes the next phase-start measurement, excluding time paused for admissions.",
+    ),
+}
+
 import logging
 import os
 import time

@@ -12,6 +12,40 @@ by the caller return in frozen outcomes. Process exit stays with the caller.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "reads": (
+        "context.global_batch",
+        "context.local_rank",
+        "context.parallel_manager",
+        "context.pending_kv_append_tasks",
+        "context.pynccl_port_base",
+        "context.pynccl_port_span",
+        "context.rank",
+        "context.torch_device",
+        "context.uuid_to_local",
+        "context.world_size",
+        "ctx.facts",
+        "ctx.parallel_manager",
+        "decode_all_rank_counts.detach",
+        "decode_all_rank_counts.max",
+        "decode_all_rank_counts.shape",
+        "decode_all_rank_counts.tolist",
+        "decode_local_count_tensor.fill_",
+        "pending_async_task.done",
+        "pending_async_task.wait",
+        "pending_tasks[].done",
+    ),
+    "writes": (),
+    "writes_via_local": (),
+    "mutates": (
+        "decode_local_count_tensor.fill_()",
+    ),
+    "orderings": (
+        "every rank issues the same collective in the same order; communicator cleanup and its barrier precede collective recreation.",
+        "quiesce polls task completion and the device event before ordered teardown; a missed deadline returns a self-exit outcome to the caller.",
+    ),
+}
+
 import gc
 import logging
 import os
