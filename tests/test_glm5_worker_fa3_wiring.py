@@ -146,11 +146,15 @@ def test_both_segment_constructors_receive_all_short(ctor):
 
 def test_all_short_flag_is_reset_with_the_whole_model_segment():
     tree = _tree(_WORKER_SRC)
-    # S9: the release-state helper runs in WorkerLifecycleEngine; scan the
-    # delegated engine bodies (worker shape) alongside the worker.
+    # The delegated engine bodies (worker shape) are scanned alongside the
+    # worker; D5 made the release-state helper a plain engine function over
+    # the handed graph-state object, so its own spelling (`graph.`) is
+    # scanned too.
     functions = list(ast.walk(tree)) + [
         worker_shaped_method_node(name) for name in sorted(delegated_method_names())
-    ]
+    ] + list(ast.walk(_tree(
+        _REPO_ROOT / "batchgen/worker/worker_lifecycle_engine.py"
+    )))
     resets = 0
     for fn in functions:
         if not isinstance(fn, ast.FunctionDef):
@@ -162,12 +166,16 @@ def test_all_short_flag_is_reset_with_the_whole_model_segment():
             if isinstance(getattr(node, field, None), list)
         ):
             for idx, stmt in enumerate(body):
-                if ast.unparse(stmt) != "self._graph.whole_model_segment = None":
+                if ast.unparse(stmt) not in (
+                    "self._graph.whole_model_segment = None",
+                    "graph.whole_model_segment = None",
+                ):
                     continue
                 following = [ast.unparse(s) for s in body[idx + 1 : idx + 2]]
-                assert following == [
-                    "self._graph.glm5_whole_model_all_short = False"
-                ], (
+                assert following in (
+                    ["self._graph.glm5_whole_model_all_short = False"],
+                    ["graph.glm5_whole_model_all_short = False"],
+                ), (
                     fn.name,
                     following,
                 )

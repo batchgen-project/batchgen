@@ -56,19 +56,12 @@ ALLOWED = {
         "_prefill_admission_totals",
         "_prefill_reservation_outcome",
     ),
-    "batchgen/worker/worker_lifecycle_engine.py": (
-        "_core_initialized",
-        "_criticality_probe",
-        "_decode_watchdog",
-        "_phase_mem_switch_index",
-        "_startup_phase_reporter",
-        "_watchdog",
-        "max_decoding_length",
-        "max_input_length",
-        "model",
-        "model_batch_book",
-        "rank_ctx",
-    ),
+    # D5 removed batchgen/worker/worker_lifecycle_engine.py from this list
+    # entirely: buckets A/B converted to engine-owned state and plain
+    # functions over declared inputs, and the composition roots (Init,
+    # _update_batch_config, prepare_deployment, deep_free_model_memory)
+    # moved back onto the worker, so the engine file writes no worker
+    # attribute at all.
 }
 
 

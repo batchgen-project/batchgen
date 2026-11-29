@@ -34,7 +34,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
@@ -250,7 +249,6 @@ def test_decode_step_watchdog_counts_only_inside_decode_loops(caplog):
 
     wd = _load_watchdog_module()
     engine = WorkerLifecycleEngine()
-    worker = SimpleNamespace(_decode_watchdog=None)
     # Soft mode: the semantics under test are WHEN it counts, and a hard
     # watchdog would SIGQUIT the pytest process's parent.
     watchdog = wd.Watchdog.create(
@@ -260,21 +258,24 @@ def test_decode_step_watchdog_counts_only_inside_decode_loops(caplog):
         with caplog.at_level(logging.ERROR):
             # The production seam: set_decode_watchdog starts it DISABLED, so
             # the whole startup/restart window (and idle serving) is silent
-            # for it without a single feed.
-            engine.set_decode_watchdog(worker, watchdog)
+            # for it without a single feed. D5: the engine owns the handle.
+            engine.set_decode_watchdog(watchdog=watchdog)
             time.sleep(3 * TIMEOUT)
             assert "decode-0 watchdog timeout" not in caplog.text
 
             # Inside a decode loop it counts: enabled and then starved, it
-            # fires.
-            engine.enable_decode_watchdog(worker)
+            # fires. Enable/disable are worker-side ops that flip the
+            # engine-owned handle's own flag (the worker-source ops are
+            # covered by tests/worker/test_worker_lifecycle_engine.py).
+            watchdog._active = True
+            watchdog.feed()
             deadline = time.monotonic() + 3 * TIMEOUT + 30
             while "decode-0 watchdog timeout" not in caplog.text:
                 assert time.monotonic() < deadline, caplog.text
                 time.sleep(0.05)
     finally:
         # Quiesce the daemon thread's trigger for the rest of the session.
-        engine.disable_decode_watchdog(worker)
+        watchdog._active = False
 
 
 # --------------------------------------------------------------------------- #
