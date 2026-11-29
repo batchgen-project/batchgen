@@ -59,6 +59,9 @@ class _Sequence:
         self.bind_admitted_prompt = types.MethodType(
             SequenceEntry.bind_admitted_prompt, self
         )
+        self.bind_admission_prompt_length = types.MethodType(
+            SequenceEntry.bind_admission_prompt_length, self
+        )
 
     def clamp_decode_to_context(self, prompt_len, context_len):
         max_decode = max(0, min(self.original_max_decode_length, context_len - prompt_len))
