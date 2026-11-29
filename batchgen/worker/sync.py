@@ -32,24 +32,23 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "reads": (
         "ctx.global_batch",
+        "ctx.global_batch.get_sequence().eos_reached",
+        "ctx.global_batch.get_sequence().global_idx",
+        "ctx.global_batch.get_sequence().status",
+        "ctx.global_batch[].global_idx",
+        "ctx.global_batch[].uuid",
         "ctx.rank",
         "ctx.torch_device",
         "ctx.uuid_to_local",
     ),
     "writes": (),
     "writes_via_local": (
-        "seq.eos_reached",
+        "ctx.global_batch.get_sequence().eos_reached",
     ),
     "mutates": (),
     "orderings": (
-        "every rank issues the same collective, in the same order, with the"
-        " same shapes: the handler takes a backend rather than calling the"
-        " collective library itself, so the order is the caller's and is the"
-        " same on every rank.",
-        "the local end-of-sequence flag is set only after the collective has"
-        " returned, so it reflects the agreed result and not this rank's guess;"
-        " the write is idempotent, which is what makes a compare-mode run end"
-        " in the same state.",
+        "every rank issues the same collective, in the same order, with the same shapes: the handler takes a backend rather than calling the collective library itself, so the order is the caller's and is the same on every rank.",
+        "the local end-of-sequence flag is set only after the collective has returned, so it reflects the agreed result and not this rank's guess; the write is idempotent, which is what makes a compare-mode run end in the same state.",
     ),
 }
 

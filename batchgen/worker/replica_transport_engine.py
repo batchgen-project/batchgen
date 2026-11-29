@@ -18,6 +18,34 @@ pipeline's lifecycle.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "reads": (
+        "ctx.core_engine",
+        "ctx.cross_node_broadcast_plan",
+        "ctx.daemon_weight_source",
+        "ctx.local_rank",
+        "ctx.local_world_size",
+        "ctx.num_prefill_module_buffer",
+        "ctx.parallel_manager",
+        "ctx.rank",
+        "ctx.replica_block_cache",
+        "ctx.shm_prefix",
+        "ctx.weight_copy_fingerprint",
+        "ctx.weight_copy_task",
+        "ctx.weight_copy_task.values",
+        "ctx.world_size",
+    ),
+    "writes": (
+        "ctx.replica_block_cache[]",
+    ),
+    "writes_via_local": (),
+    "mutates": (),
+    "orderings": (
+        "topology and the installed weight-copy task determine the group and frame plan before transport installation.",
+        "the control block is initialized and all ranks pass the barrier before peer ring segments are exchanged and the core plan is installed.",
+    ),
+}
+
 import logging
 import os
 import socket
