@@ -769,6 +769,33 @@ class SequenceEntry:
             where=where,
         )
 
+    def assign_buffer_slot(self, slot: int) -> None:
+        """Record the trajectory slot bound at admission or migration receive.
+
+        The QueryBook owns the reservation; this entry records its node-local
+        index immediately after the prompt or migrated trajectory is stored.
+        """
+        if not isinstance(slot, int) or slot < 0:
+            raise ValueError(f"buffer slot must be a non-negative int, got {slot!r}")
+        self._buffer_slot = slot
+
+    def release_buffer_slot(self) -> None:
+        """Clear the trajectory slot after rejection or completed-slot cleanup.
+
+        Completion can reach cleanup without a trajectory reservation, so
+        clearing an already-unbound entry is valid.
+        """
+        self._buffer_slot = -1
+
+    def bind_admission_prompt_length(self, prompt_length: int) -> None:
+        """Record a tokenized admission's effective length before reservation.
+
+        The full length identity is bound by ``bind_admitted_prompt`` only
+        after the token store is written. Keep this earlier stamp even when
+        reservation or writing raises, without changing the other lengths.
+        """
+        self.prompt_length = prompt_length
+
     def bind_admitted_prompt(self, actual_prompt_len: int) -> None:
         """Bind the admitted prompt's tokenized length as the length identity.
 
@@ -830,6 +857,25 @@ class SequenceEntry:
         """
         self.decoded_length = decoded_length
         self.current_context_length = self.original_prompt_length + decoded_length
+
+    def restore_migrated_lengths(self, prompt_length: int,
+                                 decoded_length: int) -> None:
+        """Restore the migrated effective prompt, then rebase its decode pair.
+
+        The original prompt identity stays unchanged; the effective prompt
+        may include tokens carried forward by an eviction re-entry.
+        """
+        self.prompt_length = prompt_length
+        self.rebase_decoded_length(decoded_length)
+
+    def mirror_prompt_length(self, prompt_length: int) -> None:
+        """Adopt the owning rank's effective prompt on a non-owning rank.
+
+        Mirror this field at its place in the state sync, without rebasing
+        decode lengths or validating a row whose other fields may be stale.
+        The caller repairs and validates after the remaining fields arrive.
+        """
+        self.prompt_length = prompt_length
 
     def mirror_decode_state(self, decoded_length: int,
                             current_context_length: int,

@@ -4,13 +4,13 @@ import ast
 from dataclasses import FrozenInstanceError, fields, replace
 import inspect
 import sys
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 
 import pytest
 import torch
 
 from batchgen.config.max_model_len import MaxModelLenCapacityError
-from batchgen.sequence import SequenceStatus
+from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
     RankFacts,
@@ -1320,10 +1320,12 @@ def migration_context(*, rank=0, local_rank=0, world_size=4,
 
 
 def candidate(uuid, *, rank, idx, budget=512, pages=4):
-    return SimpleNamespace(
+    seq = SimpleNamespace(
         uuid=uuid, assigned_rank=rank, global_idx=idx, kv_token_budget=budget,
         host_pages_allocated=pages, prompt_length=2, decoded_length=1,
     )
+    seq.assign_buffer_slot = MethodType(SequenceEntry.assign_buffer_slot, seq)
+    return seq
 
 
 def test_migration_plan_request_enumerates_both_statuses_of_every_rank():
@@ -1658,16 +1660,20 @@ def test_single_migration_refuses_an_unallocated_sequence(pages, message):
 
 def rebalance_sequence(uuid, *, rank):
     commits = []
-    return SimpleNamespace(
+    seq = SimpleNamespace(
         uuid=uuid, assigned_rank=rank, global_idx=0, kv_token_budget=512,
         host_pages_allocated=1, commits=commits, prompt_length=1,
+        original_prompt_length=1,
         input_ids=None, decoded_tokens=None,
         log_event=lambda *args, **kwargs: None,
         commit_host_reservation=(
             lambda pages, tokens, owned: commits.append((pages, tokens, owned))
         ),
-        rebase_decoded_length=lambda value: None,
     )
+    seq.assign_buffer_slot = MethodType(SequenceEntry.assign_buffer_slot, seq)
+    seq.restore_migrated_lengths = MethodType(SequenceEntry.restore_migrated_lengths, seq)
+    seq.rebase_decoded_length = MethodType(SequenceEntry.rebase_decoded_length, seq)
+    return seq
 
 
 def test_rebalance_without_preemption_plans_nothing():

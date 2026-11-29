@@ -358,19 +358,19 @@ def test_each_module_has_only_its_named_write_surface():
         },
         "kv_capacity_engine.py": {
             "writes": {
-                "seq._buffer_slot", "async_load_tensors_ref[]",
+                "async_load_tensors_ref[]",
                 "ctx.core_engine.gpu_paged_kv_manager",
                 "ctx.core_engine.gpu_paged_kv_manager_aux",
             },
-            "writes_via_local": {
-                "ctx.sched.pool.get_sequence()._buffer_slot",
-                "ctx.sched.pool.get_sequence().prompt_length",
-            },
+            "writes_via_local": set(),
             "mutates": {
+                "deferred_errors.clear()",
+                "deferred_errors.extend()",
+                "pending_migrated_query_book.pop()",
+                "pending_tasks.append()",
+                "pending_tasks.clear()",
                 "pending_tensors.append()",
-                "deferred_errors.clear()", "deferred_errors.extend()",
-                "pending_migrated_query_book.pop()", "pending_tasks.append()",
-                "pending_tasks.clear()", "pending_tensors.clear()",
+                "pending_tensors.clear()",
             },
         },
         "rank_sync_engine.py": {

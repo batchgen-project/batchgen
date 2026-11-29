@@ -231,6 +231,10 @@ def _admit(workers, prompts, owners):
             seq.rebase_decoded_length = MethodType(
                 SequenceEntry.rebase_decoded_length, seq
             )
+            seq.assign_buffer_slot = MethodType(SequenceEntry.assign_buffer_slot, seq)
+            seq.restore_migrated_lengths = MethodType(
+                SequenceEntry.restore_migrated_lengths, seq
+            )
             worker.global_batch.add(seq)
         slots = worker._trajectory_book.bind_batch(uuids, [CONTEXT] * len(uuids))
         for uuid, slot in zip(uuids, slots):

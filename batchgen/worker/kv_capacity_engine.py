@@ -155,6 +155,7 @@ MODULE_CONTRACT = {
         "ctx.rank",
         "ctx.sched",
         "ctx.sched.pool.get_sequence().PAGE_SIZE",
+        "ctx.sched.pool.get_sequence().assign_buffer_slot",
         "ctx.sched.pool.get_sequence().assigned_rank",
         "ctx.sched.pool.get_sequence().commit_host_reservation",
         "ctx.sched.pool.get_sequence().current_context_length",
@@ -171,8 +172,8 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().kv_token_budget",
         "ctx.sched.pool.get_sequence().log_event",
         "ctx.sched.pool.get_sequence().prompt_length",
-        "ctx.sched.pool.get_sequence().rebase_decoded_length",
         "ctx.sched.pool.get_sequence().release_gpu_pages",
+        "ctx.sched.pool.get_sequence().restore_migrated_lengths",
         "ctx.sched.pool.get_sequence().status",
         "ctx.sched.pool.get_sequence().validate_metadata",
         "ctx.torch_device",
@@ -214,6 +215,7 @@ MODULE_CONTRACT = {
         "pool_manager.config",
         "pool_manager.is_shared_page_key_mapped",
         "seq.assigned_rank",
+        "seq.release_buffer_slot",
         "seq.status",
         "tensor.shape",
         "worker_view.build_page_table",
@@ -223,12 +225,8 @@ MODULE_CONTRACT = {
         "async_load_tensors_ref[]",
         "ctx.core_engine.gpu_paged_kv_manager",
         "ctx.core_engine.gpu_paged_kv_manager_aux",
-        "seq._buffer_slot",
     ),
-    "writes_via_local": (
-        "ctx.sched.pool.get_sequence()._buffer_slot",
-        "ctx.sched.pool.get_sequence().prompt_length",
-    ),
+    "writes_via_local": (),
     "mutates": (
         "deferred_errors.clear()",
         "deferred_errors.extend()",
@@ -2813,7 +2811,7 @@ class KVCapacityEngine:
 
     def _release_completed_slot_index(self, ctx, seq, uuid: str, query_book) -> None:
         """Free a completed sequence's buffer slot and local index."""
-        seq._buffer_slot = -1
+        seq.release_buffer_slot()
 
         # Free local index mapping.
         # DIAGNOSTIC: log the pop on the owning rank so we can correlate
@@ -4240,7 +4238,7 @@ class KVCapacityEngine:
                 decoded_length=decoded_length,
                 turns=turns,
             )
-            seq._buffer_slot = destination_slot
+            seq.assign_buffer_slot(destination_slot)
 
             _migrated_sequences = uuid
             _pending_migrated_query_book = {
@@ -4443,9 +4441,10 @@ class KVCapacityEngine:
                             decoded_length=pending['decoded_length'],
                             turns=pending.get('turns'),
                         )
-                    seq._buffer_slot = destination_slot
-                    seq.prompt_length = pending['prompt_length']
-                    seq.rebase_decoded_length(pending['decoded_length'])
+                    seq.assign_buffer_slot(destination_slot)
+                    seq.restore_migrated_lengths(
+                        pending['prompt_length'], pending['decoded_length'],
+                    )
                     refresh_query_book_entry(
                         uuid, seq,
                         query_book=query_book,
