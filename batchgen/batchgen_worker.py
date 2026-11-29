@@ -7348,18 +7348,35 @@ class BatchGenWorker:
 					self._finish_prefill_completed_sequences(prefill_uuids)
 
 				# After prefill completes, poll for newly arrived sequences.
-				# If more QUEUEING sequences exist and host KV has capacity,
-				# loop back to prefill instead of entering decode.
+				# If more QUEUEING sequences exist, loop back to the prefill
+				# phase instead of entering decode.
+				#
+				# Deliberately NO _prepare_prefill_batch here: the loop-top
+				# poll -> metadata sync -> rebalance -> prepare sequence is the
+				# single wave-formation path, so the back-to-back wave is
+				# planned exactly once, from post-sync metadata. The old probe
+				# prepared the wave a second time here -- on pre-sync non-owner
+				# prompt_length, before the loop-top admission poll -- and
+				# discarded it, so every back-to-back wave paid a full extra
+				# planning pass (four collectives) and doubled its per-wave
+				# admission records. Capacity is decided by the one loop-top
+				# prepare: when it admits nothing, its empty prefill_uuids
+				# falls through to the decode phase on that iteration.
+				#
+				# The prefill_uuids guard keeps an iteration that ran no wave
+				# from looping back: without it, a QUEUEING backlog with no
+				# Host KV capacity would spin on empty prepares instead of
+				# entering decode to free pages.
 				if self._admission_queue is not None:
 					self._poll_admissions()
-				if self.global_batch.has_queueing():
-					next_prefill = self._prepare_prefill_batch()
-					if next_prefill:
-						if self.rank == 0:
-							logging.info(
-								f"[PREFILL] Back-to-back prefill: {len(next_prefill)} new sequences ready"
-							)
-						continue  # loop back to prefill phase
+				if prefill_uuids and self.global_batch.has_queueing():
+					if self.rank == 0:
+						logging.info(
+							f"[PREFILL] Back-to-back prefill: "
+							f"{self.global_batch.count_by_status(SequenceStatus.QUEUEING)}"
+							f" sequences queueing"
+						)
+					continue  # loop back to prefill phase
 
 			# =================================================================
 			# 2. DECODE PHASE: Continuous Batching (Host -> GPU Streaming)
