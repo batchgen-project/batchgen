@@ -220,7 +220,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         _persistent_phase_enabled=lambda: False,
         # Startup resolves the empty wave's debug flags before the key.
         _begin_prefill_wave=lambda uuids: None,
-        _desired_phase_key=lambda phase: PhaseKey(phase, "streamed", ()),
+        _desired_phase_key=lambda phase, wave_uuids=(): PhaseKey(phase, "streamed", ()),
         _load_decode_model=load_decode_model,
         _init_gpu_kv_with_actual_size=lambda: events.append("pool_sized"),
         _transition_phase=transition,

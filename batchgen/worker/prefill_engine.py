@@ -4272,7 +4272,11 @@ class PrefillEngine:
             )
         # Pool sizes for the stall report. Gathered, so a multi-node stall can
         # name "can never fit" too, where the old rank-local read could not.
-        self._prefill_admission_totals = tuple(per_node_host_total)
+        # The stall raises below hand this local to the describing method
+        # directly; the attribute write is the published snapshot the
+        # scheduler loop's no-progress guard describes a LATER iteration from.
+        admission_totals = tuple(per_node_host_total)
+        self._prefill_admission_totals = admission_totals
 
         gathered_scopes = {int(item[2].item()) for item in gathered}
         if len(gathered_scopes) != 1:
@@ -4506,10 +4510,11 @@ class PrefillEngine:
                 # a pool it did fit once: an engine invariant violation, not a bad
                 # request. Raised before this branch's first collective, on a
                 # verdict every rank computed from the same gathered totals.
-                self._prefill_admission_selection = selection
                 raise PrefillAdmissionStalled(
                     "no prefix-cache request fits the total Host KV pool: "
-                    + self._describe_prefill_admission_blockers()
+                    + self._describe_prefill_admission_blockers(
+                        selection, admission_totals
+                    )
                 )
             # No candidate fits even after a non-mutating prefix estimate.
             # Reclaim against the original full-page requirement so a later lookup
@@ -4638,11 +4643,12 @@ class PrefillEngine:
             if not prefill_batch and not self._prefill_admission_live:
                 # Nothing is live on ANY rank, so nothing will decode, complete, or
                 # free a page or a slot: an empty wave here would repeat forever.
-                self._prefill_admission_selection = selection
                 raise PrefillAdmissionStalled(
                     "prefix cache prefill admission made no progress after "
                     "eviction with no live sequence: "
-                    + self._describe_prefill_admission_blockers()
+                    + self._describe_prefill_admission_blockers(
+                        selection, admission_totals
+                    )
                 )
 
         # Rank-uniform admission state for the scheduler loop's no-progress guard
@@ -4702,8 +4708,9 @@ class PrefillEngine:
         # preserves those spellings; this engine instance remains stateless.
         self = worker
         start_time = time.perf_counter()
-        self._phase_request_uuids = tuple(prefill_uuids)
-        desired_key = self._desired_phase_key("prefill")
+        desired_key = self._desired_phase_key(
+            "prefill", wave_uuids=tuple(prefill_uuids)
+        )
         prefill_sequences = [
             self.global_batch.get_sequence(uuid)
             for uuid in prefill_uuids

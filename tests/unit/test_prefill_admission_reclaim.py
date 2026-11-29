@@ -109,6 +109,7 @@ METHODS = (
     "_prefill_sequence_limits",
     "_trajectory_frontier_eviction_hook",
     "_describe_prefill_admission_blockers",
+    "_describe_last_prefill_admission",
     "_get_host_kv_total_pages",
     "_prefill_candidate_digest",
     "_prefill_prefix_pressure",
@@ -1442,7 +1443,7 @@ def _observe(worker, guard, batch):
         admitted=len(batch),
         live=worker._prefill_admission_live,
         state=worker._prefill_admission_guard_state(),
-        describe=worker._describe_prefill_admission_blockers,
+        describe=worker._describe_last_prefill_admission,
     )
 
 

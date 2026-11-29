@@ -7,7 +7,7 @@ import logging
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import pytest
 
@@ -71,6 +71,7 @@ def _isolated_worker_class():
         "AttnWrapperBase": SimpleNamespace(batchgen_debug=None),
         "List": List,
         "Optional": Optional,
+        "Tuple": Tuple,
         "logging": logging,
         "ExitMode": ExitMode,
         "PHASES": PHASES,
@@ -203,7 +204,6 @@ def _server_worker(*, resident_cap=RESIDENT_CAP, manager=None):
     worker.rank = 0
     worker._server_prefill_moe_mode_resolved = None
     worker._prefill_wave_uuids = None
-    worker._phase_request_uuids = ()
     worker._sequences = {}
     worker.global_batch = SimpleNamespace(
         get_sequence=lambda uuid: worker._sequences.get(uuid)
@@ -239,8 +239,7 @@ def _run_prefill_wave(worker, debug=None):
     worker._sequences = _sequences()
     uuids = list(worker._sequences)
     worker._begin_prefill_wave(uuids)
-    worker._phase_request_uuids = tuple(uuids)
-    key = worker._desired_phase_key("prefill")
+    key = worker._desired_phase_key("prefill", wave_uuids=tuple(uuids))
     worker._transition_phase(key)
     return key, worker._server_prefill_token_cap()
 
@@ -531,9 +530,8 @@ def test_pool_plan_cap_is_the_server_cap_for_every_group_subset():
 def test_phase_key_refuses_a_wave_that_was_not_resolved():
     worker, _ = _server_worker()
     worker._sequences = _sequences()
-    worker._phase_request_uuids = ("u0",)
     with pytest.raises(RuntimeError, match="did not resolve"):
-        worker._desired_phase_key("prefill")
+        worker._desired_phase_key("prefill", wave_uuids=("u0",))
 
 
 def test_a_resident_ep_server_without_a_planned_resident_cap_uses_the_streamed_cap():

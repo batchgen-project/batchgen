@@ -256,10 +256,11 @@ class WorkerLifecycleEngine:
             else:
                 # The worker's delegator resolved the empty startup wave's
                 # debug flags (_begin_prefill_wave) before delegating, so the
-                # prefill key is derived the same way as every later wave's.
+                # prefill key is derived the same way as every later wave's --
+                # requested for that same empty wave, by direct value handoff.
                 # The key's mode is the server constant; nothing needs
                 # priming for the decode-first build below.
-                prefill_key = self._desired_phase_key("prefill")
+                prefill_key = self._desired_phase_key("prefill", wave_uuids=())
                 self._load_decode_model(comm=self.comm)
                 self._init_gpu_kv_with_actual_size()
                 self._probe_startup_transient(

@@ -308,7 +308,8 @@ def test_pre_readiness_sizing_freezes_the_pool_in_every_mode(persistent):
         _persistent_phase_enabled=lambda: persistent,
         # Startup resolves the empty wave's debug flags before the key.
         _begin_prefill_wave=lambda uuids: None,
-        _desired_phase_key=lambda phase: SimpleNamespace(prefill_moe_mode="streamed"),
+        _desired_phase_key=lambda phase, wave_uuids=(): SimpleNamespace(
+            prefill_moe_mode="streamed"),
         _max_decode_rank_bsz=lambda: 8,
         _load_decode_model=lambda *args, **kwargs: events.append("decode"),
         _transition_phase=lambda key: events.append("prefill"),
