@@ -412,8 +412,19 @@ def _find_all(text, needle):
 
 def test_release_drops_the_installed_probe():
     # The probe's spin nodes live in the decode graphs, so it goes with them.
-    for name in ("_release_glm5_whole_model_graph_state", "_release_decode_graph_state"):
-        assert "self._criticality_probe = None" in ast.unparse(_method_ast(name)), name
+    assert "self._criticality_probe = None" in ast.unparse(
+        _method_ast("_release_glm5_whole_model_graph_state")
+    )
+    # D5: the decode release is a plain engine function; it returns the probe
+    # as None in its outcome and the worker binds it at the call site.
+    import inspect as _inspect
+
+    from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
+
+    wrapper = ast.unparse(_method_ast("_release_decode_graph_state"))
+    assert "release_decode_graph_state(graph=self._graph)" in wrapper
+    assert "self._criticality_probe = outcome.criticality_probe" in wrapper
+    assert "criticality_probe=None" in _inspect.getsource(release_decode_graph_state)
     assert "self._release_decode_graph_state()" in ast.unparse(
         _method_ast("deep_free_model_memory")
     )

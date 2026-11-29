@@ -13,6 +13,7 @@ import pytest
 
 from batchgen.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
 from batchgen.phase_lifecycle import verify_phase_contract
+from batchgen.worker.worker_lifecycle_engine import verify_manager_phase_contract
 from tests.kimi_layout_fixture import planned_kimi_layout
 from tests.worker_method_source import (
     delegated_method_names,
@@ -78,6 +79,8 @@ def _isolated_worker_class():
         "PhaseEnterContext": PhaseEnterContext,
         "PhaseKey": PhaseKey,
         "verify_phase_contract": verify_phase_contract,
+        # D5: the worker's check is a thin call over the declared input.
+        "verify_manager_phase_contract": verify_manager_phase_contract,
         # S10 (#770): one module writes the wrappers' per-phase state.
         "phase_state": SimpleNamespace(
             bind_debug=lambda base, batchgen_debug=None: setattr(

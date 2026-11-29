@@ -230,6 +230,7 @@ EXTRA_MODULES = tuple(
         "rank_sync_engine.py",
         "replica_transport_engine.py",
         "step_observability_engine.py",
+        "worker_lifecycle_engine.py",
     )
 )
 
@@ -383,6 +384,30 @@ def test_each_module_has_only_its_named_write_surface():
         },
         "step_observability_engine.py": {
             "writes": {"graph_state.decode_graph_span_warn_monotonic"},
+            "writes_via_local": set(), "mutates": set(),
+        },
+        "worker_lifecycle_engine.py": {
+            # The decode-graph release resets the graph-state object it is
+            # handed; installing a decode watchdog starts it disabled.
+            "writes": {
+                "graph.cuda_graph_manager",
+                "graph.decode_graph_captures",
+                "graph.glm5_whole_model_all_short",
+                "graph.glm5_whole_model_capture_input_ids",
+                "graph.glm5_whole_model_graph",
+                "graph.glm5_whole_model_graph_capture_attempted_for_batch",
+                "graph.glm5_whole_model_graph_failed_buckets",
+                "graph.glm5_whole_model_graph_signature",
+                "graph.glm5_whole_model_graph_state_change_after_capture_logged",
+                "graph.glm5_whole_model_graph_unavailable_reason",
+                "graph.glm5_whole_model_index_topk",
+                "graph.k25_whole_model_graph",
+                "graph.whole_model_bucketing",
+                "graph.whole_model_graph",
+                "graph.whole_model_segment",
+                "graph.whole_model_segment_name",
+                "watchdog._active",
+            },
             "writes_via_local": set(), "mutates": set(),
         },
     }

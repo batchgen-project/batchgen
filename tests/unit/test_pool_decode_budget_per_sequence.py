@@ -26,6 +26,7 @@ from batchgen.continuous_batching import AdaptiveChunkSizer
 from batchgen.query_book import release_query_book_slot
 from batchgen.worker.kv_plan import effective_chunk_size
 from batchgen.worker.rank_context import RankContext
+from batchgen.worker.worker_lifecycle_engine import build_rank_context
 from tests.worker.worker_fakes import attach_prefix_state, attach_trajectory_state
 from batchgen.sequence import SequenceBatch, SequenceEntry
 from batchgen.worker.prefill import compute_prefill_host_reservation
@@ -35,8 +36,8 @@ _admitted_prompt_ids = load_worker_functions(
     ["_admitted_prompt_ids"], {"np": np, "torch": torch}
 )["_admitted_prompt_ids"]
 
-# S9: Init runs in WorkerLifecycleEngine; the shaped loader compiles its body
-# in the worker's shape so this namespace reaches it as before.
+# D5: Init lives back on the worker (composition root); the shaped loader
+# resolves it there, and the namespace supplies the engine's pure build.
 _METHODS = load_worker_shaped_methods(
     [
         "Init",
@@ -53,6 +54,8 @@ _METHODS = load_worker_shaped_methods(
         "_sequence_module": _sequence_module,
         "release_query_book_slot": release_query_book_slot,
         "RankContext": RankContext,
+        # D5: Init builds the rank identity through the engine's pure build.
+        "build_rank_context": build_rank_context,
         "effective_chunk_size": effective_chunk_size,
         "_release_tokenizer_arenas": lambda **_: None,
         "logging": logging,

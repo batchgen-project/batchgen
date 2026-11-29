@@ -16,6 +16,7 @@
 
 import ast
 import copy
+import inspect
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from batchgen.phase_lifecycle import (
     PhaseEnterContext,
     PhaseKey,
 )
+from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 from tests.worker_method_source import worker_shaped_method_node
 
 
@@ -233,19 +235,23 @@ def _function(source, name):
 
 
 def test_deep_free_refuses_a_held_instance_and_releases_graph_state():
-    # S9: deep free and the release run in WorkerLifecycleEngine (the worker
-    # delegates); read the bodies that run, in the worker's shape.
+    # S9: the deep free runs in WorkerLifecycleEngine (the worker delegates);
+    # read the body that runs, in the worker's shape.
     deep_free = ast.unparse(worker_shaped_method_node("deep_free_model_memory"))
     # The ex-#649 silent preserve is gone: no hold survives the deep free.
     assert "if not self.parallel_manager.holds_instance" not in deep_free
     assert "a hold never outlives the model" in deep_free
     assert "self._release_decode_graph_state()" in deep_free
-    # S2 made GraphRuntime (self._graph) the owner of decode-graph state;
-    # the pinned spellings follow the owned fields.
-    release = ast.unparse(worker_shaped_method_node("_release_decode_graph_state"))
-    assert "self._graph.cuda_graph_manager = None" in release
-    assert "self._graph.cuda_graph_adapter.release_context()" in release
-    assert "self._graph.decode_graph_captures = 0" in release
+    # S2 made GraphRuntime (self._graph) the owner of decode-graph state; D5
+    # made the release a plain engine function over the graph-state object.
+    # The worker's method binds the handed object and the returned probe.
+    wrapper = ast.unparse(worker_shaped_method_node("_release_decode_graph_state"))
+    assert "release_decode_graph_state(graph=self._graph)" in wrapper
+    assert "self._criticality_probe = outcome.criticality_probe" in wrapper
+    release = inspect.getsource(release_decode_graph_state)
+    assert "graph.cuda_graph_manager = None" in release
+    assert "graph.cuda_graph_adapter.release_context()" in release
+    assert "graph.decode_graph_captures = 0" in release
 
 
 def test_no_per_entry_prefill_mode_record_remains():

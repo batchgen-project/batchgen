@@ -36,6 +36,7 @@ from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import (
 from typing import Optional
 
 from batchgen.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
+from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 from tests.worker.worker_fakes import attach_graph_state
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -425,6 +426,8 @@ def _isolated_worker_class():
         "PhaseKey": PhaseKey, "PHASES": PHASES, "Optional": Optional,
         "torch": torch, "sys": sys, "time": time,
         "gc": gc, "logging": logging,
+        # D5: the worker's release binds the plain engine function's outcome.
+        "release_decode_graph_state": release_decode_graph_state,
     }
     exec(compile(ast.fix_missing_locations(module), str(WORKER), "exec"), namespace)
     return namespace["Worker"]

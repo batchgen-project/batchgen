@@ -27,10 +27,13 @@ from types import SimpleNamespace
 
 import pytest
 
+import inspect
+
 from batchgen.cuda_graph.adapter import GraphMode, ModelCudaGraphAdapter
 from batchgen.cuda_graph.buckets import generate_bucket_sizes
 from batchgen.phase_lifecycle import PHASES
 from batchgen.worker.graph_runtime import GraphRuntime
+from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 from tests.worker_method_source import (
     delegated_method_names,
     delegated_method_source,
@@ -117,6 +120,29 @@ def _graph_fields_assigned_in(method: ast.FunctionDef) -> set:
     return fields
 
 
+def _release_fields() -> set:
+    """``graph.<field>`` assignment targets of the D5 release function.
+
+    D5 made the decode release a plain engine function over the handed
+    graph-state object, so the reset inventory is read off its own source.
+    """
+    method = ast.parse(inspect.getsource(release_decode_graph_state)).body[0]
+    fields = set()
+    for node in ast.walk(method):
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        for target in targets:
+            if (
+                isinstance(target, ast.Attribute)
+                and ast.unparse(target).startswith("graph.")
+            ):
+                fields.add(target.attr)
+    return fields
+
+
 # --------------------------------------------------------------------------- #
 # the state table
 # --------------------------------------------------------------------------- #
@@ -194,9 +220,12 @@ def test_the_capture_counter_increments_per_capture_episode():
 
 
 def _release_decode_graph_state():
-    return load_worker_shaped_methods(["_release_decode_graph_state"], {})[
-        "_release_decode_graph_state"
-    ]
+    # D5: the worker method binds the outcome of the plain engine function;
+    # the namespace supplies the real function, so this runs the real seam.
+    return load_worker_shaped_methods(
+        ["_release_decode_graph_state"],
+        {"release_decode_graph_state": release_decode_graph_state},
+    )["_release_decode_graph_state"]
 
 
 def test_the_capture_counter_is_reset_when_the_decode_instance_is_released():
@@ -216,7 +245,7 @@ def test_the_capture_counter_is_reset_when_the_decode_instance_is_released():
     assert "a hold never outlives the model" in deep_free_src
     assert deep_free_src.count("self._release_decode_graph_state()") == 1
 
-    reset = _graph_fields_assigned_in(_worker_method("_release_decode_graph_state"))
+    reset = _release_fields()
     assert "decode_graph_captures" in reset
     assert reset <= set(INITIAL), reset - set(INITIAL)
 
@@ -248,6 +277,9 @@ def _deep_free_worker(*, held: bool):
             "gc": gc,
             "logging": logging,
             "PHASES": PHASES,
+            # D5: the worker's release binds the plain engine function's
+            # outcome; the function itself touches no CUDA state here.
+            "release_decode_graph_state": release_decode_graph_state,
         },
     )
     graph = GraphRuntime()
@@ -314,7 +346,7 @@ def test_the_decode_release_resets_the_k25_descriptors():
     / stale name (unobservable on the replay path, which also requires the
     released manager). The release now returns both to their defaults.
     """
-    reset = _graph_fields_assigned_in(_worker_method("_release_decode_graph_state"))
+    reset = _release_fields()
     assert {"k25_whole_model_graph", "whole_model_segment_name"} <= reset
     graph = GraphRuntime()
     graph.k25_whole_model_graph = True
