@@ -19,7 +19,7 @@ import copy
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Tuple
 
 import pytest
 
@@ -89,6 +89,7 @@ def _exec_class(path, class_name, names):
         "PHASES": PHASES,
         "logging": logging,
         "Optional": Optional,
+        "Tuple": Tuple,
     }
     exec(
         compile(ast.fix_missing_locations(module), str(path), "exec"),

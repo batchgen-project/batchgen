@@ -50,7 +50,6 @@ ALLOWED = {
         "_prefill_wave_ordinal",
     ),
     "batchgen/worker/prefill_engine.py": (
-        "_phase_request_uuids",
         "_prefill_admission_live",
         "_prefill_admission_selection",
         "_prefill_admission_state",

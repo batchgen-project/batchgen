@@ -5669,17 +5669,22 @@ class BatchGenWorker:
 			self._prefill_engine = engine
 		return engine._prepare_prefill_batch(self)
 
-	def _describe_prefill_admission_blockers(self) -> str:
-		"""Name the candidates the last admission left out, and why.
+	def _describe_prefill_admission_blockers(
+	    self,
+	    selection: Optional[PrefillSelectionRequest],
+	    totals: Optional[Tuple[int, ...]],
+	) -> str:
+		"""Name the candidates an admission selection left out, and why.
 
-		Pool sizes come from the admission gather, not a rank-local stats read:
-		the report is then identical on every rank and covers every node, so a
-		multi-node stall can still say "can never fit".
+		Direct value handoff: the selection and the gathered per-node pool
+		totals arrive as parameters from the call site that produced them,
+		never through a shared worker attribute. Pool sizes come from the
+		admission gather, not a rank-local stats read: the report is then
+		identical on every rank and covers every node, so a multi-node stall
+		can still say "can never fit".
 		"""
-		selection = self._prefill_admission_selection
 		if selection is None:
 			return "no admission snapshot"
-		totals = self._prefill_admission_totals
 		if (
 			totals is None
 			or len(totals) != selection.num_nodes
@@ -5689,6 +5694,20 @@ class BatchGenWorker:
 			# totals rather than printing a bogus "can never fit".
 			totals = None
 		return describe_prefill_blockers(selection, total_pages_by_node=totals)
+
+	def _describe_last_prefill_admission(self) -> str:
+		"""The no-progress guard's lazy stall report.
+
+		The guard trips iterations after the wave that published the snapshot,
+		so this worker-owned accessor reads the published
+		``_prefill_admission_selection`` / ``_prefill_admission_totals`` pair
+		-- the one remaining purpose of those attributes -- and hands the
+		values to the describing method, which itself only takes parameters.
+		"""
+		return self._describe_prefill_admission_blockers(
+			self._prefill_admission_selection,
+			self._prefill_admission_totals,
+		)
 
 	def _get_host_kv_total_pages(self) -> int:
 		# Resolve values and live collaborators at the worker boundary.
@@ -7096,7 +7115,7 @@ class BatchGenWorker:
 					admitted=len(prefill_uuids),
 					live=self._prefill_admission_live,
 					state=self._prefill_admission_guard_state(),
-					describe=self._describe_prefill_admission_blockers,
+					describe=self._describe_last_prefill_admission,
 				)
 				
 				if prefill_uuids:
@@ -8168,11 +8187,18 @@ class BatchGenWorker:
 			return
 		raise ValueError(f"unknown phase-switch direction {direction!r}")
 
-	def _desired_phase_key(self, phase: str) -> PhaseKey:
+	def _desired_phase_key(
+	    self, phase: str, *, wave_uuids: Tuple[str, ...] = (),
+	) -> PhaseKey:
 		"""Resolve the compatibility key for the next phase entry.
 
 		Every key carries the server's prefill MoE mode; only the profile
 		overrides a wave's batch debug flags select differ between waves.
+
+		``wave_uuids`` is the prefill wave this key is requested for, handed
+		directly by the caller (direct value handoff, never a shared worker
+		attribute); it must be the wave ``_begin_prefill_wave`` resolved.
+		A decode key is wave-independent and ignores it.
 		"""
 		if phase == "decode":
 			# The decode key carries the server's prefill MoE mode, the same
@@ -8190,7 +8216,7 @@ class BatchGenWorker:
 		if phase != "prefill":
 			raise ValueError(f"unsupported phase {phase!r}")
 
-		wave_uuids = tuple(getattr(self, "_phase_request_uuids", ()))
+		wave_uuids = tuple(wave_uuids)
 		if wave_uuids != getattr(self, "_prefill_wave_uuids", None):
 			raise RuntimeError(
 				f"Rank {self.rank}: prefill phase key requested for "
