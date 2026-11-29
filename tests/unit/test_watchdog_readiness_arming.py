@@ -34,7 +34,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
