@@ -265,15 +265,18 @@ def test_decode_step_watchdog_counts_only_inside_decode_loops(caplog):
             assert "decode-0 watchdog timeout" not in caplog.text
 
             # Inside a decode loop it counts: enabled and then starved, it
-            # fires.
-            engine.enable_decode_watchdog()
+            # fires. Enable/disable are worker-side ops that flip the
+            # engine-owned handle's own flag (the worker-source ops are
+            # covered by tests/worker/test_worker_lifecycle_engine.py).
+            watchdog._active = True
+            watchdog.feed()
             deadline = time.monotonic() + 3 * TIMEOUT + 30
             while "decode-0 watchdog timeout" not in caplog.text:
                 assert time.monotonic() < deadline, caplog.text
                 time.sleep(0.05)
     finally:
         # Quiesce the daemon thread's trigger for the rest of the session.
-        engine.disable_decode_watchdog()
+        watchdog._active = False
 
 
 # --------------------------------------------------------------------------- #

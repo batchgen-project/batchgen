@@ -3850,31 +3850,27 @@ class BatchGenWorker:
 		return engine.feed_watchdog()
 
 	def feed_decode_watchdog(self) -> None:
-		# The engine owns the handle; the worker only delegates.
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine.feed_decode_watchdog()
+		# The engine owns the handle (reached through the property bridge);
+		# feeding mutates only the handle object itself.
+		watchdog = self._decode_watchdog
+		if watchdog is not None:
+			watchdog.feed()
 
 	def enable_decode_watchdog(self) -> None:
-		# The engine owns the handle; the worker only delegates.
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine.enable_decode_watchdog()
+		# The engine owns the handle; enable/disable flip the handle's own
+		# flag, so they act on the object, never on engine or worker state.
+		watchdog = self._decode_watchdog
+		if watchdog is not None and hasattr(watchdog, '_active'):
+			watchdog._active = True
+			watchdog.feed()  # Reset timer
 
 	def disable_decode_watchdog(self) -> None:
-		# The engine owns the handle; the worker only delegates.
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine.disable_decode_watchdog()
+		# Self-contained on the handle: the cohort-shutdown quiesce path runs
+		# this method on a stand-in built from the worker's own source, with
+		# no lifecycle engine behind it.
+		watchdog = self._decode_watchdog
+		if watchdog is not None and hasattr(watchdog, '_active'):
+			watchdog._active = False
 
 	@contextmanager
 	def disable_watchdog(self):

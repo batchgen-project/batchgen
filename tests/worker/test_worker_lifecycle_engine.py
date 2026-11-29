@@ -61,8 +61,12 @@ def test_engine_file_never_names_self_or_worker():
                 ), f"self rebinding at line {node.lineno}"
 
 
-def _host_class():
-    """The worker's three property bridges, compiled from its real source."""
+def _host_class(extra=()):
+    """The worker's three property bridges, compiled from its real source.
+
+    ``extra`` names further worker methods to carry over verbatim (the
+    decode-watchdog ops, which act on the handle through the bridge).
+    """
     tree = ast.parse(WORKER_SRC.read_text())
     cls = next(
         node
@@ -72,10 +76,11 @@ def _host_class():
     defs = [
         node
         for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name in BRIDGED
+        if isinstance(node, ast.FunctionDef)
+        and (node.name in BRIDGED or node.name in extra)
     ]
-    # One getter and one setter per bridged attribute.
-    assert len(defs) == 2 * len(BRIDGED), [d.name for d in defs]
+    # One getter and one setter per bridged attribute, plus the extras.
+    assert len(defs) == 2 * len(BRIDGED) + len(extra), [d.name for d in defs]
     module = ast.Module(
         body=[
             ast.ClassDef(
@@ -152,22 +157,29 @@ def test_the_engine_setter_and_the_bridge_see_one_state():
 
 
 def test_the_decode_watchdog_counts_only_between_enable_and_disable():
-    engine = WorkerLifecycleEngine()
-    # No handles installed: every operation is a no-op.
+    # The worker's own enable/disable/feed act on the engine-owned handle
+    # through the property bridge; the ops are compiled from the real source.
+    host = _host_class(extra=(
+        "feed_decode_watchdog",
+        "enable_decode_watchdog",
+        "disable_decode_watchdog",
+    ))()
+    host._worker_lifecycle_engine = engine = WorkerLifecycleEngine()
+    # No handle installed: every operation is a no-op.
     engine.feed_watchdog()
-    engine.feed_decode_watchdog()
-    engine.enable_decode_watchdog()
-    engine.disable_decode_watchdog()
+    host.feed_decode_watchdog()
+    host.enable_decode_watchdog()
+    host.disable_decode_watchdog()
 
     decode = _Watchdog()
     engine.set_decode_watchdog(watchdog=decode)
     assert decode._active is False
-    engine.enable_decode_watchdog()
+    host.enable_decode_watchdog()
     assert decode._active is True
     assert decode.fed == 1  # enabling resets the timer with one feed
-    engine.feed_decode_watchdog()
+    host.feed_decode_watchdog()
     assert decode.fed == 2
-    engine.disable_decode_watchdog()
+    host.disable_decode_watchdog()
     assert decode._active is False
 
     run = _Watchdog()

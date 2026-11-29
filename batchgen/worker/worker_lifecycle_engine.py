@@ -213,22 +213,6 @@ class WorkerLifecycleEngine:
         if self._watchdog is not None:
             self._watchdog.feed()
 
-    def feed_decode_watchdog(self) -> None:
-        """Feed the decode watchdog at the start of each decode step."""
-        if self._decode_watchdog is not None:
-            self._decode_watchdog.feed()
-
-    def enable_decode_watchdog(self) -> None:
-        """Enable decode watchdog monitoring (call before decode loop)."""
-        if self._decode_watchdog is not None and hasattr(self._decode_watchdog, '_active'):
-            self._decode_watchdog._active = True
-            self._decode_watchdog.feed()  # Reset timer
-
-    def disable_decode_watchdog(self) -> None:
-        """Disable decode watchdog monitoring (call after decode loop)."""
-        if self._decode_watchdog is not None and hasattr(self._decode_watchdog, '_active'):
-            self._decode_watchdog._active = False
-
     # ---- Startup reporting ---------------------------------------------------
 
     def set_startup_phase_reporter(self, *, reporter) -> None:
