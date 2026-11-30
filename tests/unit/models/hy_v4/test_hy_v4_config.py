@@ -317,3 +317,72 @@ def test_tiny_end_to_end_forward():
     m2 = HyV4ForCausalLM(cfg)
     with pytest.raises(NotImplementedError, match="refused by name"):
         m2(ids, attention_mask=mask)
+
+
+def test_weight_loader_round_trip():
+    import torch
+    from batchgen.models.hy.hy_v4.model import HyV4ForCausalLM
+    from batchgen.models.hy.hy_v4.weight_map import expected_tensor_names
+    from batchgen.models.hy.hy_v4.weights import load_eager_state
+
+    torch.manual_seed(4)
+    cfg = _tiny_cfg()
+    cfg.vocab_size = 97
+    cfg.num_hidden_layers = 3
+    cfg.intermediate_size = 48
+    cfg.n_routed_experts = 8
+    cfg.num_experts_per_tok = 2
+    cfg.moe_intermediate_size = 16
+    cfg.n_shared_experts = 1
+    cfg.indexer_types = ["full", "full", "shared"]
+    cfg.layer_types = ["deepseek_sparse_attention"] * 3
+    cfg.dfly_config = {}
+
+    model = HyV4ForCausalLM(cfg).float()
+    params = dict(model.named_parameters())
+
+    # Build a synthetic checkpoint under REAL names from the executable spec
+    # (vit comes along; dfly off via empty dfly_config).
+    shapes = {
+        "model.embed_tokens.weight": (cfg.vocab_size, cfg.hidden_size),
+        "model.norm.weight": (cfg.hidden_size,),
+        "lm_head.weight": (cfg.vocab_size, cfg.hidden_size),
+        "model.hc_head.hc_head_fn": (cfg.hc_mult,
+                                     cfg.hc_mult * cfg.hidden_size),
+        "model.hc_head.hc_head_base": (cfg.hc_mult,),
+        "model.hc_head.hc_head_scale": (1,),
+    }
+    ckpt = {}
+    for name in expected_tensor_names(cfg):
+        if name.startswith("vit."):
+            ckpt[name] = torch.zeros(1)  # deferred; shape irrelevant
+            continue
+        if name in shapes:
+            ckpt[name] = torch.randn(shapes[name])
+            continue
+        if ".self_attn.indexer." in name:
+            ckpt[name] = torch.zeros(1)  # deferred to the sparse slice
+            continue
+        # everything else matches a module parameter after renaming
+        from batchgen.models.hy.hy_v4.weights import _target_name
+        target = _target_name(name)
+        assert target in params, f"unmapped synthetic tensor {name}"
+        ckpt[name] = torch.randn(params[target].shape)
+
+    loaded, deferred = load_eager_state(model, ckpt)
+    assert loaded + len(deferred) == len(ckpt)
+    assert all(n.startswith("vit.") or ".indexer." in n for n in deferred)
+    # spot-check round trips incl. the renamed carriers and fused experts
+    assert torch.allclose(
+        params["model.layers.0.hc_attn_layer.hc_fn.weight"].float(),
+        ckpt["model.layers.0.hc_attn_layer.hc_pre.hc_fn"].float())
+    assert torch.allclose(
+        params["model.layers.1.mlp.experts_gate_up"].float(),
+        ckpt["model.layers.1.mlp.experts.gate_up_proj"].float())
+
+    # a missing tensor must fail the whole load
+    bad = dict(ckpt)
+    bad.pop("model.norm.weight")
+    fresh = HyV4ForCausalLM(cfg).float()
+    with pytest.raises(ValueError, match="never written"):
+        load_eager_state(fresh, bad)
