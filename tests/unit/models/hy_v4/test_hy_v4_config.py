@@ -87,8 +87,14 @@ def test_dispatch_exact_names_resolve_and_stub_refuses():
 
 
 def test_flash_never_matches_a49b_entry():
-    with pytest.raises(ValueError, match="Unsupported model name"):
-        get_initializer("tencent/hy4-flash")
+    # hy_v4_flash registered its own exact-name entries (A12B e4); the gate
+    # here is cross-line isolation: flash names must resolve to the FLASH
+    # package, never fall into this one, and unregistered variants still
+    # refuse by name.
+    from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import (
+        HyV4FlashInitializer,
+    )
+    assert get_initializer("tencent/hy4-flash") is HyV4FlashInitializer
     with pytest.raises(ValueError, match="Unsupported model name"):
         get_parallel_strategy_manager("tencent/Hy4-flash-FP8")
 
