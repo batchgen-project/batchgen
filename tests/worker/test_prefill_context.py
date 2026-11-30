@@ -389,8 +389,8 @@ def test_the_stage_converted_exactly_its_own_methods():
     assert worker_shaped, "nothing left to convert, but D7.6 is not the last stage"
     # The six stages are disjoint, and what is left is what D7.7 takes:
     # fourteen converted in D7.1, five in D7.2, nine in D7.3, seven in D7.4,
-    # four in D7.5, one here, and the two preparation/config bodies still
-    # worker-shaped -- `_prepare_prefill_batch` and `_config_prefill_for_batch`.
+    # four in D7.5, one here, and only `_prepare_prefill_batch` still
+    # worker-shaped. `_config_prefill_for_batch` takes direct parameters.
     assert D7_1_METHODS.isdisjoint(D7_2_METHODS)
     assert D7_3_METHODS.isdisjoint(D7_1_METHODS | D7_2_METHODS)
     assert D7_4_METHODS.isdisjoint(D7_1_METHODS | D7_2_METHODS | D7_3_METHODS)
@@ -402,13 +402,13 @@ def test_the_stage_converted_exactly_its_own_methods():
         | D7_5_METHODS
     )
     assert worker_shaped == {
-        "_prepare_prefill_batch", "_config_prefill_for_batch",
+        "_prepare_prefill_batch",
     }
     assert (
         len(D7_1_METHODS), len(D7_2_METHODS), len(D7_3_METHODS),
         len(D7_4_METHODS), len(D7_5_METHODS), len(D7_6_METHODS),
         len(worker_shaped),
-    ) == (14, 5, 9, 7, 4, 1, 2)
+    ) == (14, 5, 9, 7, 4, 1, 1)
 
 
 # --------------------------------------------------------------------------- #

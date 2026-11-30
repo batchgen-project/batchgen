@@ -311,9 +311,11 @@ def test_wave_selection_checks_the_map_before_it_derives_anything():
 
 
 def test_prefill_config_checks_bindings_after_it_creates_them():
-    body = ast.unparse(_method("_config_prefill_for_batch"))
-    bind = body.index("self._bind_local_sequence_to_query_book(uuid)")
-    check = body.index("self._check_local_binding_matches_group(prefill_uuids")
+    from tests.worker_method_source import prefill_engine_method_node
+
+    body = ast.unparse(prefill_engine_method_node("_config_prefill_for_batch"))
+    bind = body.index("bind_local_sequence_to_query_book(uuid)")
+    check = body.index("check_local_binding_matches_group(prefill_uuids")
     assert bind < check
 
 

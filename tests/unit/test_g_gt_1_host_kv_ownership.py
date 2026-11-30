@@ -461,7 +461,9 @@ def test_shared_host_region_calls_are_gated_on_owns_host_kv():
 
 def test_mirror_is_reached_outside_the_leader_gate():
     """The collective must not sit in a branch only the leader enters."""
-    method = _worker_method_node("_config_prefill_for_batch")
+    from tests.worker_method_source import prefill_engine_method_node
+
+    method = prefill_engine_method_node("_config_prefill_for_batch")
     names = _gate_names(method)
     parents = {}
     for node in ast.walk(method):
@@ -471,8 +473,8 @@ def test_mirror_is_reached_outside_the_leader_gate():
     calls = [
         node for node in ast.walk(method)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_mirror_group_host_kv"
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "mirror_group_host_kv"
     ]
     assert len(calls) == 1
     node = calls[0]

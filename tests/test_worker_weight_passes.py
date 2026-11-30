@@ -949,7 +949,7 @@ def test_weight_pass_end_delay_parses_only_this_rank():
 def test_prefill_config_installs_the_end_delay_before_the_forward():
     # The per-batch prefill config resolves its phase key first, and that
     # resolution reads the batch's debug flags, the end delay among them.
-    # The body that runs moved to PrefillEngine (self = worker), so the pin
+    # The body runs in PrefillEngine with explicit callables, so the pin
     # reads the engine's method, not the worker's delegator.
     config = next(
         node for node in PREFILL_ENGINE_CLASS.body
@@ -958,14 +958,14 @@ def test_prefill_config_installs_the_end_delay_before_the_forward():
     )
     resolutions = [
         statement for statement in config.body
-        if _calls_named(statement, "self._desired_phase_key")
+        if _calls_named(statement, "desired_phase_key")
     ]
     assert len(resolutions) == 1
     assert ast.unparse(resolutions[0]) == (
-        "desired_key = self._desired_phase_key('prefill', "
+        "desired_key = desired_phase_key('prefill', "
         "wave_uuids=tuple(prefill_uuids))"
     )
-    transitions = _calls_named(config, "self._transition_phase")
+    transitions = _calls_named(config, "transition_phase")
     assert transitions
     assert resolutions[0].lineno < min(t.lineno for t in transitions)
 

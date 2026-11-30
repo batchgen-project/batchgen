@@ -569,5 +569,5 @@ def test_prefill_sizes_the_temporary_manager_with_the_planned_function():
 
 def test_configure_prefill_measures_the_budget_whenever_prefix_cache_is_on():
     body = ast.unparse(_method("_config_prefill_for_batch"))
-    assert "if self.enable_prefix_cache:\n" in body
-    assert "self._measure_prefill_prefix_kv_budget()" in body
+    assert "if enable_prefix_cache:\n" in body
+    assert "measure_prefill_prefix_kv_budget()" in body

@@ -4699,90 +4699,102 @@ class PrefillEngine:
         return prefill_batch
 
     def _config_prefill_for_batch(
-        self, worker, prefill_uuids: List[str], *, token_cap: int,
+        self, prefill_uuids: List[str], *, token_cap: int,
         attn_group_size: int,
+        live_phase_key, pending_kv_append_tasks, phase_k3_prefill_profile,
+        phase_prefill_debug, prefix, traj, uuid_to_local_map,
+        enable_prefix_cache, global_batch, local_rank, parallel_manager,
+        query_book, rank, torch_device, world_size,
+        assign_decode_dp_groups, bind_local_sequence_to_query_book,
+        check_local_binding_matches_group, desired_phase_key,
+        install_prefill_weight_copy_pipeline, log_phase_memory_ledger,
+        log_prefill_entry_hbm, measure_prefill_prefix_kv_budget,
+        mirror_group_host_kv, owns_local_sequence, persistent_phase_enabled,
+        request_phase_instance_reuse, sync_prefill_moe_rank_counts,
+        trajectory_commit_requested, trajectory_slot, transition_phase,
+        wait_pending_kv_append_tasks, set_phase,
     ) -> None:
         """Configure prefill phase for a batch of sequences."""
-        # The moved body is kept VERBATIM from batchgen_worker.py: source pins
-        # depend on its original self. spellings. Rebinding self to the worker
-        # preserves those spellings; this engine instance remains stateless.
-        self = worker
+        # Worker state and bound operations arrive as explicit keyword-only inputs.
         start_time = time.perf_counter()
-        desired_key = self._desired_phase_key(
+        desired_key = desired_phase_key(
             "prefill", wave_uuids=tuple(prefill_uuids)
         )
         prefill_sequences = [
-            self.global_batch.get_sequence(uuid)
+            global_batch.get_sequence(uuid)
             for uuid in prefill_uuids
-            if self.global_batch.get_sequence(uuid) is not None
+            if global_batch.get_sequence(uuid) is not None
         ]
-        prefill_debug = self._phase_prefill_debug
-        k3_prefill_profile = self._phase_k3_prefill_profile
-        persistent = self._persistent_phase_enabled()
+        # The per-wave debug view must be read from the published state
+        # (invariant pinned by test_kimi_k3_prefill_profile_scope); this
+        # stage consumes none of its flags, so the value is discarded.
+        _prefill_debug = phase_prefill_debug()
+        k3_prefill_profile = phase_k3_prefill_profile()
+        persistent = persistent_phase_enabled()
         if not persistent:
-            self._request_phase_instance_reuse()
-        if self.rank == 0:
+            request_phase_instance_reuse()
+        if rank == 0:
             logging.info(
                 f"[PREFILL] Configuring prefill phase for {len(prefill_uuids)} sequences"
             )
 
-        in_decode = self.global_batch.get_sequences_by_status(SequenceStatus.IN_DECODE)
-        on_hold = self.global_batch.get_sequences_by_status(SequenceStatus.ON_HOLD)
-        prefilling = self.global_batch.get_sequences_by_status(SequenceStatus.PREFILLED)
+        in_decode = global_batch.get_sequences_by_status(SequenceStatus.IN_DECODE)
+        on_hold = global_batch.get_sequences_by_status(SequenceStatus.ON_HOLD)
+        prefilling = global_batch.get_sequences_by_status(SequenceStatus.PREFILLED)
         if (in_decode or on_hold) and BATCHGEN_CB_DEBUG:
             logging.debug(
-                f"Rank {self.rank}: _config_prefill_for_batch called while "
+                f"Rank {rank}: _config_prefill_for_batch called while "
                 f"{len(in_decode)} IN_DECODE, {len(on_hold)} ON_HOLD, {len(prefilling)} PREFILLED sequences exist. "
                 "This is a decode-to-prefill transition."
             )
             for uuid in (in_decode + on_hold)[:5]:
-                seq = self.global_batch.get_sequence(uuid)
+                seq = global_batch.get_sequence(uuid)
                 logging.debug(
-                    f"Rank {self.rank}: Affected seq {seq.uuid[:8]}: "
+                    f"Rank {rank}: Affected seq {seq.uuid[:8]}: "
                     f"status={seq.status.name}, decoded_len={seq.decoded_length}, "
                     f"ctx_len={seq.current_context_length}, gpu_pages={seq.gpu_pages_allocated}, "
                     f"had_initial={seq.had_initial_gpu_reservation}"
                 )
 
-        if hasattr(self, "_pending_kv_append_tasks") and self._pending_kv_append_tasks:
+        if pending_kv_append_tasks:
             logging.info(
-                f"Rank {self.rank}: Flushing {len(self._pending_kv_append_tasks)} pending KV append tasks before prefill config"
+                f"Rank {rank}: Flushing {len(pending_kv_append_tasks)} pending KV append tasks before prefill config"
             )
-            self._wait_pending_kv_append_tasks()
-            torch.cuda.synchronize(self.torch_device)
+            wait_pending_kv_append_tasks()
+            torch.cuda.synchronize(torch_device)
 
-        self._assign_decode_dp_groups(prefill_uuids)
-        if self._live_phase_key != desired_key:
-            self._log_prefill_entry_hbm("BEFORE")
-        phase_changed, resumed = self._transition_phase(desired_key)
+        assign_decode_dp_groups(prefill_uuids)
+        if live_phase_key != desired_key:
+            log_prefill_entry_hbm("BEFORE")
+        phase_changed, resumed = transition_phase(desired_key)
         if phase_changed:
-            self._log_prefill_entry_hbm("AFTER")
+            log_prefill_entry_hbm("AFTER")
         if phase_changed and not resumed:
-            self._log_phase_memory_ledger("after_configure_prefill")
+            log_phase_memory_ledger("after_configure_prefill")
         if phase_changed:
-            self.set_phase("prefill")
-            if self.enable_prefix_cache:
-                self._measure_prefill_prefix_kv_budget()
-            self._install_prefill_weight_copy_pipeline(k3_prefill_profile)
+            set_phase("prefill")
+            if enable_prefix_cache:
+                measure_prefill_prefix_kv_budget()
+            install_prefill_weight_copy_pipeline(k3_prefill_profile)
         else:
             # phase_enter readies the instance for the first wave of a phase;
             # admit prepares every later wave of the same live phase.
-            self.parallel_manager.admit(
+            parallel_manager.admit(
                 desired_key, AdmitContext(uuids=list(prefill_uuids))
             )
 
         if phase_changed and not persistent and k3_prefill_profile and torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats(self.local_rank)
+            torch.cuda.reset_peak_memory_stats(local_rank)
 
         if (
             not persistent
-            and hasattr(self.parallel_manager, "prefill_uses_resident_ep")
-            and self.parallel_manager.prefill_uses_resident_ep()
+            and hasattr(parallel_manager, "prefill_uses_resident_ep")
+            and parallel_manager.prefill_uses_resident_ep()
         ):
             local_lengths = [
                 int(seq.prompt_length)
                 for seq in prefill_sequences
-                if self._owns_local_sequence(seq)
+                if owns_local_sequence(seq)
             ]
             use_l2 = os.environ.get("BATCHGEN_L2_BALANCE", "1") == "1"
             predicted_batches, _ = build_prefill_micro_batches(
@@ -4797,12 +4809,12 @@ class PrefillEngine:
                 ),
                 default=0,
             )
-            moe_ntp = self._sync_prefill_moe_rank_counts(
+            moe_ntp = sync_prefill_moe_rank_counts(
                 local_max_tokens,
                 reason="prefill_output_preallocate",
             )
-            self.parallel_manager.prepare_resident_ep_prefill_output(
-                self.world_size * moe_ntp
+            parallel_manager.prepare_resident_ep_prefill_output(
+                world_size * moe_ntp
             )
 
         # STEP 3: Prepare evicted sequences for re-entry (before host KV allocation)
@@ -4825,7 +4837,7 @@ class PrefillEngine:
 
         # (a) All-ranks scalar metadata update for re-entering sequences.
         for uuid in prefill_uuids:
-            seq = self.global_batch.get_sequence(uuid)
+            seq = global_batch.get_sequence(uuid)
             # total_decoded_before_eviction > 0 identifies sequences that have
             # been evicted at least once and are now re-entering. This field is
             # synced across ranks, unlike evicted_token_ids which is owner-only.
@@ -4885,28 +4897,28 @@ class PrefillEngine:
         # buffer. Validate the retained trajectory and clear the legacy handoff
         # marker so old callers cannot accidentally reintroduce dense storage.
         for uuid in prefill_uuids:
-            seq = self.global_batch.get_sequence(uuid)
+            seq = global_batch.get_sequence(uuid)
             if seq.total_decoded_before_eviction == 0:
                 continue
             prev_decoded = seq.total_decoded_before_eviction
-            seq.log_event(SeqEvent.REENTRY_START, self.rank,
+            seq.log_event(SeqEvent.REENTRY_START, rank,
                 f"new_prompt_len={seq.prompt_length}, prev_decoded={prev_decoded}")
-            if self._traj.trajectory_book is None or not self._traj.trajectory_book.has_sequence(uuid):
+            if traj.trajectory_book is None or not traj.trajectory_book.has_sequence(uuid):
                 raise QueryBookPoolCapacityError(
-                    f"Rank {self.rank}: re-entry of {uuid[:8]} has no trajectory slot"
+                    f"Rank {rank}: re-entry of {uuid[:8]} has no trajectory slot"
                 )
-            trajectory_slot = self._trajectory_slot(seq)
-            trajectory_length = self._traj.trajectory_book.metadata(trajectory_slot).token_length
+            seq_trajectory_slot = trajectory_slot(seq)
+            trajectory_length = traj.trajectory_book.metadata(seq_trajectory_slot).token_length
             if trajectory_length < seq.prompt_length:
                 raise RuntimeError(
-                    f"Rank {self.rank}: trajectory for {uuid[:8]} is shorter than "
+                    f"Rank {rank}: trajectory for {uuid[:8]} is shorter than "
                     f"re-entry prompt ({trajectory_length} < {seq.prompt_length})"
                 )
             # Record the replayed prompt boundary and make the local QueryBook
             # metadata agree with the scalar effective prompt length. No token bytes
             # are copied: the trajectory already contains this prefix.
-            self._traj.trajectory_book.begin_reentry_turn(
-                trajectory_slot, prompt_length=seq.prompt_length
+            traj.trajectory_book.begin_reentry_turn(
+                seq_trajectory_slot, prompt_length=seq.prompt_length
             )
             # Clear the legacy owner-only tensor marker. No token copy occurs.
             seq.evicted_token_ids = None
@@ -4917,15 +4929,15 @@ class PrefillEngine:
             # the entry — not just assigned_rank. The group id an evicted re-entry
             # lost is already restored by the _assign_decode_dp_groups call at the
             # top of this method. G==1: the same single rank as before.
-            if self._owns_local_sequence(seq) and uuid in self._uuid_to_local_map:
+            if owns_local_sequence(seq) and uuid in uuid_to_local_map:
                 refresh_query_book_entry(
                     uuid, seq,
-                    query_book=self.query_book,
-                    local_of=self._uuid_to_local_map.get,
+                    query_book=query_book,
+                    local_of=uuid_to_local_map.get,
                 )
 
             logging.info(
-                f"Rank {self.rank}: Prepared EVICTED seq {uuid[:8]} for re-entry: "
+                f"Rank {rank}: Prepared EVICTED seq {uuid[:8]} for re-entry: "
                 f"new_prompt={seq.prompt_length}, prev_decoded={prev_decoded}, "
                 f"remaining_decode={seq.max_decode_length}, kv_budget={seq.kv_token_budget}"
             )
@@ -4934,24 +4946,24 @@ class PrefillEngine:
         # Idempotent for fresh admits (already grouped at admission); RE-groups
         # evicted re-entries (whose decode_dp_group was cleared on eviction) so
         # the group predicate below binds them on all G ranks. No-op for G==1.
-        self._assign_decode_dp_groups(prefill_uuids)
+        assign_decode_dp_groups(prefill_uuids)
 
         # STEP 4: Bind local rows for sequences this rank serves.  Host-KV pages
         # were reserved and committed before IN_PREFILL was published, so this
         # phase must not perform another allocator mutation.
         my_prefill_uuids = []
         for uuid in prefill_uuids:
-            seq = self.global_batch.get_sequence(uuid)
-            if self._owns_local_sequence(seq):
+            seq = global_batch.get_sequence(uuid)
+            if owns_local_sequence(seq):
                 my_prefill_uuids.append(uuid)
                 # Add to local maps if not already present (for new sequences)
-                if uuid not in self._uuid_to_local_map:
-                    new_local_idx = self._bind_local_sequence_to_query_book(uuid)
+                if uuid not in uuid_to_local_map:
+                    new_local_idx = bind_local_sequence_to_query_book(uuid)
                     logging.debug(
-                        f"Rank {self.rank}: Added new sequence {uuid[:8]}... to local maps "
+                        f"Rank {rank}: Added new sequence {uuid[:8]}... to local maps "
                         f"(local_idx={new_local_idx})"
                     )
-        if self.rank == 0:
+        if rank == 0:
             logging.debug(
                 "[PREFILL] Host KV reservation already committed before phase config"
             )
@@ -4960,7 +4972,7 @@ class PrefillEngine:
         # a binding that disagrees with the group map here, before the forward,
         # so the error names the seam instead of the decode step that misses
         # the state item.
-        self._check_local_binding_matches_group(prefill_uuids, "prefill config")
+        check_local_binding_matches_group(prefill_uuids, "prefill config")
 
         # Reached by EVERY rank — including ranks that serve no sequence this
         # wave — so the gather inside stays aligned. No-op for G==1; for G>1 it
@@ -4973,23 +4985,23 @@ class PrefillEngine:
         # is introduced. The predicate is broadcast-identical (the flag is on
         # the batch's own sequences and the batch is replicated), so every rank
         # reaches the gather with the same expectation.
-        self._traj.trajectory_arena_payload = {}
-        self._traj.trajectory_mirrored_restores = {}
+        traj.trajectory_arena_payload = {}
+        traj.trajectory_mirrored_restores = {}
         mirror_trajectory = (
             attn_group_size > 1
-            and self.enable_prefix_cache
-            and self._trajectory_commit_requested(
+            and enable_prefix_cache
+            and trajectory_commit_requested(
                 [
-                    self.global_batch.get_sequence(uuid)
+                    global_batch.get_sequence(uuid)
                     for uuid in prefill_uuids
                 ]
             )
         )
-        self._mirror_group_host_kv(
+        mirror_group_host_kv(
             my_prefill_uuids,
-            self._prefix.prefix_sequence_states,
+            prefix.prefix_sequence_states,
             trajectory=mirror_trajectory,
         )
 
-        if self.rank == 0:
+        if rank == 0:
             logging.info(f"[PREFILL] Config completed: {(time.perf_counter() - start_time)*1000:.1f}ms")
