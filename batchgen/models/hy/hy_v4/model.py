@@ -511,3 +511,68 @@ class HyV4ForCausalLM(nn.Module):
         if self.config.enable_lm_head_fp32:
             return torch.mm(hidden.float(), self.lm_head.weight.t().float())
         return self.lm_head(hidden)
+
+
+class HyV4IndexerProjections(nn.Module):
+    """DSA indexer input preparation (full layers only; eager reference).
+
+    Pinned facts (ledger E3-input / A2 / B1): Q comes from the NORMALIZED
+    query latent through wq_b; K comes from the hidden state through wk,
+    then LayerNorm WITH BIAS (k_norm.bias exists on HY4 — GLM-5's is
+    bias-free) and RoPE applied to the TAIL dims of the index head vector
+    (GLM-5 rotates the FRONT dims — reusing that layout silently selects
+    wrong tokens, risk B1). weights_proj produces per-head scale weights;
+    the reference folds q_scale × head_dim^-0.5 × n_head^-0.5 into them.
+
+    The final scoring / top-k selection math is compiled-kernel territory
+    and still UNVERIFIED (pass-2 E3): `indexer_scores` below refuses by
+    name until e13 pins it against the reference engine — a guessed ReLU
+    or tie rule here would poison the parity oracle.
+    """
+
+    def __init__(self, config: HyV4Config):
+        super().__init__()
+        self.index_n_heads = config.index_n_heads
+        self.index_head_dim = config.index_head_dim
+        self.rope_dim = config.qk_rope_head_dim
+        self.wq_b = nn.Linear(config.q_lora_rank,
+                              config.index_n_heads * config.index_head_dim,
+                              bias=False)
+        self.wk = nn.Linear(config.hidden_size, config.index_head_dim,
+                            bias=False)
+        self.k_norm = nn.LayerNorm(config.index_head_dim,
+                                   eps=config.rms_norm_eps)  # HAS bias
+        self.weights_proj = nn.Linear(config.hidden_size,
+                                      config.index_n_heads, bias=False)
+
+    def forward(self, q_latent_normed: torch.Tensor,
+                hidden_states: torch.Tensor,
+                cos: torch.Tensor, sin: torch.Tensor
+                ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (q_index [t, h, d], k_index [t, d], head_weights [t, h]);
+        RoPE rotates ONLY the tail rope_dim dims of q and k."""
+        tokens = hidden_states.shape[0]
+        q = self.wq_b(q_latent_normed).view(
+            tokens, self.index_n_heads, self.index_head_dim)
+        k = self.k_norm(self.wk(hidden_states))
+
+        d = self.index_head_dim
+        r = self.rope_dim
+        q_tail = apply_rope_interleaved(
+            q[..., d - r:], cos.unsqueeze(1), sin.unsqueeze(1))
+        q = torch.cat([q[..., :d - r], q_tail], dim=-1)
+        k_tail = apply_rope_interleaved(
+            k[:, d - r:].unsqueeze(0), cos, sin).squeeze(0)
+        k = torch.cat([k[:, :d - r], k_tail], dim=-1)
+
+        scale = (self.index_head_dim ** -0.5) * (self.index_n_heads ** -0.5)
+        head_weights = self.weights_proj(hidden_states) * scale
+        return q, k, head_weights
+
+
+def indexer_scores(*args, **kwargs):
+    raise NotImplementedError(
+        "hy_v4 indexer scoring/top-k is compiled-kernel-bounded in the "
+        "reference (pass-2 E3: ReLU placement, masks and tie-breaking "
+        "UNVERIFIED). Refusing by name until e13 pins the math against the "
+        "reference engine; a guessed formula here would corrupt parity.")

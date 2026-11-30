@@ -386,3 +386,39 @@ def test_weight_loader_round_trip():
     fresh = HyV4ForCausalLM(cfg).float()
     with pytest.raises(ValueError, match="never written"):
         load_eager_state(fresh, bad)
+
+
+def test_indexer_projections_tail_rope():
+    import torch
+    from batchgen.models.hy.hy_v4.model import (
+        HyV4IndexerProjections, HyV4RotaryEmbedding, indexer_scores)
+
+    torch.manual_seed(5)
+    cfg = _tiny_cfg()
+    cfg.index_n_heads = 3
+    cfg.index_head_dim = 8  # rope_dim 4 -> front 4 static, tail 4 rotated
+    idx = HyV4IndexerProjections(cfg).float()
+    rot = HyV4RotaryEmbedding(cfg.qk_rope_head_dim, 128, base=1e7)
+    tokens = 5
+    q_latent = torch.randn(tokens, cfg.q_lora_rank)
+    hidden = torch.randn(tokens, cfg.hidden_size)
+    cos, sin = rot(torch.arange(tokens))
+
+    q, k, w = idx(q_latent, hidden, cos, sin)
+    assert tuple(q.shape) == (tokens, 3, 8)
+    assert tuple(k.shape) == (tokens, 8)
+    assert tuple(w.shape) == (tokens, 3)
+
+    # TAIL-dim rope: position change must alter ONLY the tail dims
+    cos2, sin2 = rot(torch.arange(tokens) + 7)
+    q2, k2, _ = idx(q_latent, hidden, cos2, sin2)
+    front = cfg.index_head_dim - cfg.qk_rope_head_dim
+    assert torch.allclose(k[:, :front], k2[:, :front])
+    assert not torch.allclose(k[:, front:], k2[:, front:])
+    assert torch.allclose(q[..., :front], q2[..., :front])
+
+    # k_norm has a bias parameter (HY4 fact; GLM-5's норм is bias-free)
+    assert idx.k_norm.bias is not None
+
+    with pytest.raises(NotImplementedError, match="refusing by name|Refusing by name"):
+        indexer_scores()
