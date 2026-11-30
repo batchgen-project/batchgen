@@ -3,7 +3,8 @@
 Planned wrappers (names final once e8 kernel plan is approved):
   HyV4AttnWrapper  — MLA+DSA with tail-dim indexer RoPE, sinks on every
                      branch, elementwise gate before o_proj.
-  HyV4ExpertWrapper — 256-expert norm_topk router, clamped SwiGLU (routed
+  HyV4ExpertWrapper — 256-expert sigmoid router (selection-only bias,
+                     renorm, routed scaling), clamped SwiGLU (routed
                      only), shared expert unclamped.
   iHC pre/post/head segments own the [tokens, 4, hidden] residual carry.
 """

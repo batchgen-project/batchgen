@@ -1,8 +1,6 @@
 """HY4 A49B (Tencent HY4, HF tencent/Hy4) rich config.
 
-Source of truth: the checkpoint's config.json (archived copy:
-knowledge/projects/batchgen/sub-projects/hy4-a49b-model-support/
-hf-config-tencent-hy4.json). The HF file is a VL wrapper: the top level
+Source of truth: the checkpoint's config.json. The HF file is a VL wrapper: the top level
 carries model_type "hy_v4_vl" + vision_config, and nests the full text
 config under "text_config" (text model_type "hy_v4"). BatchGen serves the
 TEXT path first (vision tower is a follow-up sub-project), so from_hf
