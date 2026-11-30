@@ -8341,6 +8341,12 @@ class BatchGenWorker:
 			return
 		raise ValueError(f"unknown phase-switch direction {direction!r}")
 
+	def _read_phase_k3_prefill_profile(self):
+		return self._phase_k3_prefill_profile
+
+	def _read_phase_prefill_debug(self):
+		return self._phase_prefill_debug
+
 	def _desired_phase_key(
 	    self, phase: str, *, wave_uuids: Tuple[str, ...] = (),
 	) -> PhaseKey:
@@ -8681,7 +8687,7 @@ class BatchGenWorker:
 		)
 
 	def _config_prefill_for_batch(self, prefill_uuids: List[str]) -> None:
-		# The engine receives this worker as its sole state collaborator.
+		# Resolve explicit state values, live readers, and bound operations.
 		engine = getattr(self, "_prefill_engine", None)
 		if engine is None:
 			from batchgen.worker.prefill_engine import PrefillEngine
@@ -8690,10 +8696,42 @@ class BatchGenWorker:
 		# The engine never reaches into the worker for the cap: the delegator
 		# resolves the server mode's one cap and hands it over explicitly.
 		return engine._config_prefill_for_batch(
-			self,
 			prefill_uuids,
 			token_cap=self._server_prefill_token_cap(),
 			attn_group_size=self._prefill_attn_tp_size(),
+			live_phase_key=self._live_phase_key,
+			pending_kv_append_tasks=getattr(self, "_pending_kv_append_tasks", ()),
+			phase_k3_prefill_profile=self._read_phase_k3_prefill_profile,
+			phase_prefill_debug=self._read_phase_prefill_debug,
+			prefix=self._prefix,
+			traj=self._traj,
+			uuid_to_local_map=self._uuid_to_local_map,
+			enable_prefix_cache=self.enable_prefix_cache,
+			global_batch=self.global_batch,
+			local_rank=self.local_rank,
+			parallel_manager=self.parallel_manager,
+			query_book=self.query_book,
+			rank=self.rank,
+			torch_device=self.torch_device,
+			world_size=self.world_size,
+			assign_decode_dp_groups=self._assign_decode_dp_groups,
+			bind_local_sequence_to_query_book=self._bind_local_sequence_to_query_book,
+			check_local_binding_matches_group=self._check_local_binding_matches_group,
+			desired_phase_key=self._desired_phase_key,
+			install_prefill_weight_copy_pipeline=self._install_prefill_weight_copy_pipeline,
+			log_phase_memory_ledger=self._log_phase_memory_ledger,
+			log_prefill_entry_hbm=self._log_prefill_entry_hbm,
+			measure_prefill_prefix_kv_budget=self._measure_prefill_prefix_kv_budget,
+			mirror_group_host_kv=self._mirror_group_host_kv,
+			owns_local_sequence=self._owns_local_sequence,
+			persistent_phase_enabled=self._persistent_phase_enabled,
+			request_phase_instance_reuse=self._request_phase_instance_reuse,
+			sync_prefill_moe_rank_counts=self._sync_prefill_moe_rank_counts,
+			trajectory_commit_requested=self._trajectory_commit_requested,
+			trajectory_slot=self._trajectory_slot,
+			transition_phase=self._transition_phase,
+			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+			set_phase=self.set_phase,
 		)
 
 	def _load_decode_model(self, comm=None) -> None:

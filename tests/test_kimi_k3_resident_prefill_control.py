@@ -3419,7 +3419,10 @@ def test_streamed_sp8_profile_counts_grouped_assignments():
 
 def test_streamed_sp8_profile_is_emitted_separately_from_legacy_expert_profile():
     path = ROOT / "batchgen" / "batchgen_worker.py"
-    function = _function(path, "BatchGenWorker", "_config_prefill_for_batch")
+    function = _function(
+        path.parent / "worker" / "prefill_engine.py",
+        "PrefillEngine", "_config_prefill_for_batch",
+    )
     assert function is not None
     source = path.read_text()
 
@@ -3436,11 +3439,11 @@ def test_streamed_sp8_profile_is_emitted_separately_from_legacy_expert_profile()
     assert '"expert_consumer": (' in source
     # R2: _config_prefill_for_batch's body now lives on PrefillEngine; read the
     # delegated engine segment for the statement that moved with it.
-    from tests.worker_method_source import delegated_method_source
+    from tests.worker_method_source import prefill_engine_method_node
 
     assert (
-        "torch.cuda.reset_peak_memory_stats(self.local_rank)"
-        in delegated_method_source("_config_prefill_for_batch")
+        "torch.cuda.reset_peak_memory_stats(local_rank)"
+        in ast.unparse(prefill_engine_method_node("_config_prefill_for_batch"))
     )
     for field in (
         "current_allocated_bytes",
@@ -4071,22 +4074,23 @@ def test_streamed_prefill_keeps_ffn_and_norm_on_even_tile():
 def test_worker_preallocates_resident_output_before_configure_prefill():
     worker_path = ROOT / "batchgen" / "batchgen_worker.py"
     function = _function(
-        worker_path, "BatchGenWorker", "_config_prefill_for_batch"
+        worker_path.parent / "worker" / "prefill_engine.py",
+        "PrefillEngine", "_config_prefill_for_batch",
     )
     calls = [
         (
             node.lineno,
-            node.func.attr,
+            node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id,
         )
         for node in ast.walk(function)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func, (ast.Attribute, ast.Name))
     ]
     destroy = min(
         line for line, name in calls if name == "_destroy_gpu_paged_kv_cache"
     )
     sync = min(
-        line for line, name in calls if name == "_sync_prefill_moe_rank_counts"
+        line for line, name in calls if name == "sync_prefill_moe_rank_counts"
     )
     prepare = min(
         line

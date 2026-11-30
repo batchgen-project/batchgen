@@ -21,7 +21,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 
 from tests.worker.worker_fakes import attach_trajectory_state
-from tests.worker_method_source import worker_shaped_method_node
+from tests.worker_method_source import prefill_engine_method_node, worker_shaped_method_node
 
 
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
@@ -55,13 +55,17 @@ def _method(name):
 
 
 def _ledger_labels(method_name):
-    body = _method(method_name)
+    if method_name == "_config_prefill_for_batch":
+        body = prefill_engine_method_node(method_name)
+        ledger_call = "log_phase_memory_ledger"
+    else:
+        body = _method(method_name)
+        ledger_call = "self._log_phase_memory_ledger"
     return [
         node.args[0].value
         for node in ast.walk(body)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_log_phase_memory_ledger"
+        and ast.unparse(node.func) == ledger_call
         and node.args and isinstance(node.args[0], ast.Constant)
     ]
 

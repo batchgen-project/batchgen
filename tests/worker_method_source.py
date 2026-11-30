@@ -1230,10 +1230,8 @@ def load_worker_functions(
 # (`_check_pool_plan_identical`) and D7.4 a fifth
 # (`_plan_prefill_micro_batches`); those are lifted to the worker's shape
 # instead, which inlines the same resolution, so adapting their call no longer
-# applies to them. `_config_prefill_for_batch` is D7.7's.
-PREFILL_ATTENTION_WIDTH_METHODS = (
-    "_config_prefill_for_batch",
-)
+# applies to them. `_config_prefill_for_batch` now takes direct parameters.
+PREFILL_ATTENTION_WIDTH_METHODS = ()
 
 # D7.1 left this map to the worker-shaped methods only: the two launch-value
 # predicates it used to adapt are converted, and their value now travels
@@ -1242,6 +1240,19 @@ PREFILL_ENGINE_DELEGATOR_KWARGS = {
     name: (lambda worker: {"attn_group_size": worker._prefill_attn_tp_size()})
     for name in PREFILL_ATTENTION_WIDTH_METHODS
 }
+
+
+def prefill_engine_method_node(name: str) -> ast.FunctionDef:
+    """Read a prefill method directly, preserving its explicit parameters."""
+    tree = ast.parse(PREFILL_ENGINE_SOURCE.read_text())
+    owner = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == PREFILL_ENGINE_CLASS
+    )
+    return next(
+        node for node in owner.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
 
 
 def load_prefill_engine_methods(
