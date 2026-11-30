@@ -82,7 +82,7 @@ def test_dispatch_exact_names_resolve_and_stub_refuses():
         with pytest.raises(NotImplementedError, match="Refusing by name"):
             cls(None)
         psm = get_parallel_strategy_manager(name)
-        with pytest.raises(NotImplementedError, match="No declared layout"):
+        with pytest.raises(NotImplementedError, match="BUILD is not implemented"):
             psm()
 
 
@@ -428,3 +428,25 @@ def test_indexer_projections_tail_rope():
 
     with pytest.raises(NotImplementedError, match="refusing by name|Refusing by name"):
         indexer_scores()
+
+
+def test_e9_layout_declaration_readable():
+    """K5: HY4 declares its implemented layouts; the planner's reader must
+    accept the table, both phases must be present, and construction must
+    still refuse by name (build not landed)."""
+    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import (
+        HyV4ParallelStrategyManager,
+    )
+    from batchgen.parallel_declaration import (
+        PHASE_DECODE,
+        PHASE_PREFILL,
+        read_supported_layouts,
+    )
+    table = read_supported_layouts(HyV4ParallelStrategyManager)
+    assert table is not None
+    assert PHASE_PREFILL in table and PHASE_DECODE in table
+    assert len(table[PHASE_PREFILL]) >= 1 and len(table[PHASE_DECODE]) >= 1
+    assert HyV4ParallelStrategyManager.FIRST_K_DENSE == 1  # not GLM-5's 3
+    assert HyV4ParallelStrategyManager.NUM_TOTAL_EXPERTS == 256
+    with pytest.raises(NotImplementedError, match="BUILD"):
+        HyV4ParallelStrategyManager()
