@@ -163,7 +163,66 @@ def test_eager_mla_sink_and_gate_semantics():
     assert torch.allclose(gi2 * gate1, gi1 * gate2, atol=1e-5)
 
 
-def test_layer_body_refuses_until_ihc_lands():
-    from batchgen.models.hy.hy_v4.model import hy4_layer_body
-    with pytest.raises(NotImplementedError, match="iHC"):
-        hy4_layer_body()
+
+def test_ihc_layer_body_semantics():
+    import torch
+    from batchgen.models.hy.hy_v4.model import (
+        HyV4HCHead, HyV4HCPre, HyV4RMSNorm, hc_prepare_input, hy4_hc_post,
+        hy4_layer_body)
+
+    torch.manual_seed(1)
+    cfg = _tiny_cfg()
+    hc, d = cfg.hc_mult, cfg.hidden_size
+
+    # prepare_input: 2D broadcast duplicates channels; bad width refused
+    x2d = torch.randn(3, d)
+    x3d = hc_prepare_input(x2d, hc, d)
+    assert tuple(x3d.shape) == (3, hc, d)
+    assert torch.equal(x3d[:, 0], x3d[:, 1])
+    with pytest.raises(RuntimeError, match="iHC expects last dim"):
+        hc_prepare_input(torch.randn(3, d + 1), hc, d)
+
+    # post formula: exact scatter math
+    x = torch.randn(3, d)
+    residual = torch.randn(3, hc, d)
+    gates = torch.rand(3, hc)
+    out = hy4_hc_post(x, residual, gates)
+    manual = gates.unsqueeze(-1) * x.unsqueeze(-2) + residual
+    assert torch.allclose(out, manual, atol=1e-6)
+
+    # pre with zeroed hc_fn: gates collapse to sigmoid(base)+eps, so the
+    # reduction is a constant-weighted channel sum — verifiable by hand.
+    pre_mod = HyV4HCPre(cfg)
+    with torch.no_grad():
+        pre_mod.hc_fn.weight.zero_()
+        pre_mod.hc_base[:hc] = torch.tensor([0.0, 1.0, -1.0, 0.5][:hc])
+    carrier = torch.randn(3, hc, d)
+    reduced, post_gates = pre_mod(carrier)
+    w = torch.sigmoid(pre_mod.hc_base[:hc]) + pre_mod.hc_eps
+    manual = torch.sum(w.view(1, hc, 1) * carrier.float(), dim=1)
+    assert torch.allclose(reduced.float(), manual, atol=1e-5)
+    assert tuple(post_gates.shape) == (3, hc)
+    # post gates bounded by (eps, magnitude + eps)
+    assert post_gates.min().item() > 0
+    assert post_gates.max().item() <= pre_mod.magnitude + pre_mod.hc_eps
+
+    # layer body: carrier in == [tokens, hc, d] out; identity sub-blocks keep
+    # shape and the math stays finite
+    body_out = hy4_layer_body(
+        hidden_states=x2d,
+        hc_attn_pre=HyV4HCPre(cfg),
+        hc_mlp_pre=HyV4HCPre(cfg),
+        input_layernorm=HyV4RMSNorm(d),
+        post_attention_layernorm=HyV4RMSNorm(d),
+        attn_fn=lambda h: h,
+        mlp_fn=lambda h: h,
+        hc_mult=hc,
+        hidden_size=d,
+    )
+    assert tuple(body_out.shape) == (3, hc, d)
+    assert torch.isfinite(body_out).all()
+
+    # head merges back to [tokens, d]
+    head = HyV4HCHead(cfg)
+    merged = head(body_out)
+    assert tuple(merged.shape) == (3, d)

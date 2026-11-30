@@ -180,9 +180,125 @@ class HyV4MLA(nn.Module):
         return self.o_proj(attn_output)
 
 
-def hy4_layer_body(*args, **kwargs):
-    raise NotImplementedError(
-        "hy4_layer_body (iHC carrier flow) is not implemented yet: the "
-        "pre/post/head gate math must be transcribed from the reference "
-        "(vllm hy_v4/nvidia/hc.py) before any layer can run — refusing "
-        "rather than substituting a plain residual chain (ledger risk B3).")
+class HyV4HCPre(nn.Module):
+    """iHC pre: reduce the [tokens, hc, d] carrier and emit post gates.
+
+    Transcribed from the reference eager path (vllm hy_v4/nvidia/hc.py,
+    HYV4HCPreLayer.forward @ origin/main 6d779a4ff): RMS over the FLATTENED
+    carrier scales a single fp32 linear producing 2*hc mixes; pre gates are
+    sigmoid(mix*scale0+base[:hc])+eps, post gates are
+    magnitude*sigmoid(mix*scale1+base[hc:])+eps; the reduction is the
+    pre-gated channel sum. Checkpoint keys per carrier: hc_fn (the linear
+    weight, stored WITHOUT a .weight suffix), hc_scale [2], hc_base [2*hc].
+    """
+
+    def __init__(self, config: HyV4Config):
+        super().__init__()
+        hc, d = config.hc_mult, config.hidden_size
+        self.hc_mult = hc
+        self.magnitude = float(config.hc_magnitude)
+        self.hc_eps = float(config.hc_eps)
+        self.layernorm_epsilon = float(config.rms_norm_eps)
+        self.hc_fn = nn.Linear(hc * d, 2 * hc, bias=False, dtype=torch.float32)
+        self.hc_scale = nn.Parameter(torch.full((2,), 0.01, dtype=torch.float32))
+        self.hc_base = nn.Parameter(torch.zeros(2 * hc, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        shape = x.size()  # [tokens, hc, d]
+        hc = self.hc_mult
+        x_flat = x.flatten(1).float()
+        rsqrt = torch.rsqrt(
+            x_flat.square().mean(-1, keepdim=True) + self.layernorm_epsilon)
+        mixes = self.hc_fn(x_flat) * rsqrt  # [tokens, 2*hc]
+        pre = torch.sigmoid(
+            mixes[..., :hc] * self.hc_scale[0] + self.hc_base[:hc]) + self.hc_eps
+        post = self.magnitude * torch.sigmoid(
+            mixes[..., hc:] * self.hc_scale[1] + self.hc_base[hc:]) + self.hc_eps
+        y = torch.sum(pre.unsqueeze(-1) * x.reshape(shape).float(), dim=1)
+        return y.to(x.dtype), post
+
+
+def hy4_hc_post(x: torch.Tensor, residual: torch.Tensor,
+                post: torch.Tensor) -> torch.Tensor:
+    """iHC post: y[n,i,d] = post[n,i] * x[n,d] + residual[n,i,d] (fp32)."""
+    dtype = x.dtype
+    y = post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + residual.float()
+    return y.to(dtype)
+
+
+class HyV4HCHead(nn.Module):
+    """iHC head: merge the carrier back to one hidden state (pre-style gate).
+
+    Checkpoint keys: hc_head_fn (linear weight), hc_head_scale [1],
+    hc_head_base [hc]."""
+
+    def __init__(self, config: HyV4Config):
+        super().__init__()
+        hc, d = config.hc_mult, config.hidden_size
+        self.hc_mult = hc
+        self.hc_eps = float(config.hc_eps)
+        self.rms_norm_eps = float(config.rms_norm_eps)
+        self.hc_head_fn = nn.Linear(hc * d, hc, bias=False, dtype=torch.float32)
+        self.hc_head_scale = nn.Parameter(torch.full((1,), 0.01,
+                                                     dtype=torch.float32))
+        self.hc_head_base = nn.Parameter(torch.zeros(hc, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        shape, dtype = x.size(), x.dtype
+        x_flat = x.flatten(1).float()
+        rsqrt = torch.rsqrt(
+            x_flat.square().mean(-1, keepdim=True) + self.rms_norm_eps)
+        mixes = self.hc_head_fn(x_flat) * rsqrt
+        pre = torch.sigmoid(
+            mixes * self.hc_head_scale + self.hc_head_base) + self.hc_eps
+        y = torch.sum(pre.unsqueeze(-1) * x.reshape(shape).float(), dim=1)
+        return y.to(dtype)
+
+
+def hc_prepare_input(hidden_states: torch.Tensor, hc_mult: int,
+                     hidden_size: int) -> torch.Tensor:
+    """[tokens, d] broadcasts over the channels; [tokens, hc*d] reshapes;
+    3D passes through. Anything else is refused (reference semantics)."""
+    if hidden_states.dim() == 3:
+        return hidden_states
+    if hidden_states.dim() != 2:
+        raise RuntimeError(
+            f"iHC expects a 2D/3D tensor, got {tuple(hidden_states.shape)}")
+    tokens, d1 = hidden_states.shape
+    if d1 == hidden_size:
+        return hidden_states.unsqueeze(1).repeat(1, hc_mult, 1)
+    if d1 == hc_mult * hidden_size:
+        return hidden_states.reshape(tokens, hc_mult, hidden_size)
+    raise RuntimeError(
+        f"iHC expects last dim {hidden_size} or {hc_mult * hidden_size}, "
+        f"got {d1}")
+
+
+def hy4_layer_body(
+    *,
+    hidden_states: torch.Tensor,
+    hc_attn_pre: HyV4HCPre,
+    hc_mlp_pre: HyV4HCPre,
+    input_layernorm: nn.Module,
+    post_attention_layernorm: nn.Module,
+    attn_fn,
+    mlp_fn,
+    hc_mult: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    """One HY4 decoder layer under iHC (eager reference).
+
+    The carrier [tokens, hc, d] IS the residual stream: each sub-block
+    reduces it (pre), runs norm + sub-block on the reduced 2D state, and
+    scatters the output back onto the channels (post). Transcribed from the
+    reference _forward_ihc; a plain residual chain is NOT equivalent
+    (ledger risk B3).
+    """
+    x = hc_prepare_input(hidden_states, hc_mult, hidden_size)
+    reduced, post_gates = hc_attn_pre(x)
+    attn_out = attn_fn(input_layernorm(reduced))
+    x = hy4_hc_post(attn_out, x, post_gates)
+
+    reduced, post_gates = hc_mlp_pre(x)
+    mlp_out = mlp_fn(post_attention_layernorm(reduced))
+    return hy4_hc_post(mlp_out, x, post_gates)
