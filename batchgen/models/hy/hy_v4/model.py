@@ -302,3 +302,95 @@ def hy4_layer_body(
     reduced, post_gates = hc_mlp_pre(x)
     mlp_out = mlp_fn(post_attention_layernorm(reduced))
     return hy4_hc_post(mlp_out, x, post_gates)
+
+
+def clamped_swiglu(gate: torch.Tensor, up: torch.Tensor,
+                   limit: float) -> torch.Tensor:
+    """HY4 routed-expert activation (ledger A5 / E4-clamp-route):
+    gate is clamped to an UPPER bound only, up is clamped both ways,
+    then silu(gate) * up. Dense FFN and the shared expert never clamp."""
+    gate = torch.clamp(gate, max=limit)
+    up = torch.clamp(up, min=-limit, max=limit)
+    return F.silu(gate) * up
+
+
+class HyV4MoEGate(nn.Module):
+    """Sigmoid router with selection-only correction bias (noaux_tc family).
+
+    Same semantics as the pinned reference (ledger addendum 2026-11-30) and
+    as BatchGen's GLM-5 gate: fp32 router GEMM, sigmoid scores, the learned
+    e_score_correction_bias biases SELECTION only, the returned weights are
+    the RAW sigmoid scores at the selected experts, renormalized with the
+    +1e-20 guard and scaled by routed_scaling_factor (2.827 on A49B).
+    Own class per module-ownership (K15); the math is deliberately identical.
+    """
+
+    def __init__(self, config: HyV4Config):
+        super().__init__()
+        self.num_experts_per_tok = config.num_experts_per_tok
+        self.norm_topk_prob = config.norm_topk_prob
+        self.routed_scaling_factor = config.routed_scaling_factor
+        self.weight = nn.Parameter(
+            torch.empty(config.n_routed_experts, config.hidden_size))
+        self.e_score_correction_bias = nn.Parameter(
+            torch.zeros(config.n_routed_experts))
+
+    def forward(self, hidden_states: torch.Tensor
+                ) -> Tuple[torch.Tensor, torch.Tensor]:
+        logits = F.linear(hidden_states.float(), self.weight.float())
+        scores = torch.sigmoid(logits)
+        biased = scores + self.e_score_correction_bias.float().unsqueeze(0)
+        _, topk_indices = torch.topk(
+            biased, k=self.num_experts_per_tok, dim=-1)
+        topk_weights = scores.gather(-1, topk_indices)
+        if self.norm_topk_prob:
+            topk_weights = topk_weights / (
+                topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+        return topk_weights * self.routed_scaling_factor, topk_indices
+
+
+class HyV4MoE(nn.Module):
+    """Eager reference MoE: per-expert loop (C3: reference path only).
+
+    Routed experts run clamped SwiGLU (swiglu_limit); the shared expert is a
+    plain SwiGLU on the full hidden state and is ADDED to the routed output.
+    Serving replaces this with the grouped-GEMM path; the fused checkpoint
+    tensors (experts.gate_up_proj / experts.down_proj) are split into the
+    per-expert parameters at load time (layout oracle: e7).
+    """
+
+    def __init__(self, config: HyV4Config):
+        super().__init__()
+        self.config = config
+        self.gate = HyV4MoEGate(config)
+        self.swiglu_limit = float(config.swiglu_limit)
+        e, h, m = (config.n_routed_experts, config.hidden_size,
+                   config.moe_intermediate_size)
+        self.experts_gate_up = nn.Parameter(torch.empty(e, 2 * m, h))
+        self.experts_down = nn.Parameter(torch.empty(e, h, m))
+        shared_m = m * config.n_shared_experts
+        self.shared_gate_proj = nn.Linear(h, shared_m, bias=False)
+        self.shared_up_proj = nn.Linear(h, shared_m, bias=False)
+        self.shared_down_proj = nn.Linear(shared_m, h, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        x = hidden_states.reshape(-1, orig_shape[-1])
+        topk_weights, topk_indices = self.gate(x)
+
+        out = torch.zeros_like(x, dtype=torch.float32)
+        m = self.config.moe_intermediate_size
+        for k in range(topk_indices.shape[-1]):
+            idx = topk_indices[:, k]
+            w = topk_weights[:, k].unsqueeze(-1)
+            gu = torch.einsum("td,tmd->tm", x, self.experts_gate_up[idx])
+            gate, up = gu[:, :m], gu[:, m:]
+            act = clamped_swiglu(gate, up, self.swiglu_limit)
+            expert_out = torch.einsum("tm,thm->th", act,
+                                      self.experts_down[idx])
+            out += w * expert_out.float()
+
+        shared = self.shared_down_proj(
+            F.silu(self.shared_gate_proj(x)) * self.shared_up_proj(x))
+        out = out.to(x.dtype) + shared
+        return out.reshape(orig_shape)

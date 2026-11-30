@@ -226,3 +226,49 @@ def test_ihc_layer_body_semantics():
     head = HyV4HCHead(cfg)
     merged = head(body_out)
     assert tuple(merged.shape) == (3, d)
+
+
+def test_moe_gate_and_clamp_semantics():
+    import torch
+    from batchgen.models.hy.hy_v4.model import (
+        HyV4MoE, HyV4MoEGate, clamped_swiglu)
+
+    torch.manual_seed(2)
+    cfg = _tiny_cfg()
+    cfg.n_routed_experts = 8
+    cfg.num_experts_per_tok = 2
+    cfg.moe_intermediate_size = 16
+    cfg.n_shared_experts = 1
+
+    # clamp: gate upper-only, up both ways
+    g = torch.tensor([-50.0, 0.0, 50.0])
+    u = torch.tensor([-50.0, 0.0, 50.0])
+    lim = 10.0
+    ref = torch.nn.functional.silu(
+        torch.tensor([-50.0, 0.0, 10.0])) * torch.tensor([-10.0, 0.0, 10.0])
+    assert torch.allclose(clamped_swiglu(g, u, lim), ref)
+
+    gate = HyV4MoEGate(cfg)
+    with torch.no_grad():
+        gate.weight.normal_()
+    x = torch.randn(5, cfg.hidden_size)
+
+    # bias is selection-only: a huge bias on expert 0 forces selection of
+    # expert 0, but the returned weights stay raw-sigmoid-based (bounded by
+    # scaling since renormalized weights sum to routed_scaling_factor)
+    with torch.no_grad():
+        gate.e_score_correction_bias.zero_()
+        gate.e_score_correction_bias[0] = 1e6
+    w, idx = gate(x)
+    assert (idx[:, 0] == 0).all()
+    sums = w.sum(dim=-1)
+    assert torch.allclose(
+        sums, torch.full_like(sums, cfg.routed_scaling_factor), atol=1e-4)
+
+    moe = HyV4MoE(cfg)
+    with torch.no_grad():
+        for p in moe.parameters():
+            p.normal_(std=0.02)
+    out = moe(torch.randn(2, 3, cfg.hidden_size))
+    assert tuple(out.shape) == (2, 3, cfg.hidden_size)
+    assert torch.isfinite(out).all()
