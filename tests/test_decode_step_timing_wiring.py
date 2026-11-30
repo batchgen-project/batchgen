@@ -146,10 +146,15 @@ def test_decode_loop_never_captures_a_cuda_graph():
 
 def test_heartbeat_lines_use_the_new_split_labels():
     source, fn = _decoding_continuous()
+    tree = ast.parse(source)
+    heartbeat = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "record_decode_step_heartbeat"
+    )
     # The old labels changed meaning; no log line in the worker may keep
     # emitting them (string literals, including f-string parts).
     literals = [
-        node.value for node in ast.walk(ast.parse(source))
+        node.value for node in ast.walk(tree)
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     ]
     for old in ("forward+sample", "kv_flush", "token_readback"):
@@ -157,10 +162,14 @@ def test_heartbeat_lines_use_the_new_split_labels():
     # The split accumulator is round-local, never a worker attribute that a
     # hot reload could carry across a slot-layout change.
     assert not [
-        node for node in ast.walk(fn)
+        node for operation in (fn, heartbeat) for node in ast.walk(operation)
         if isinstance(node, ast.Attribute) and node.attr == "_decode_step_split"
     ]
-    calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
     # The 30 s heartbeat and the interval-end line.
-    assert calls.count("format_decode_step_split") == 2
-    assert calls.count("_fwd_ring.take_summary") == 2
+    for operation, ring in ((heartbeat, "forward_event_ring"), (fn, "_fwd_ring")):
+        calls = [
+            ast.unparse(node.func) for node in ast.walk(operation)
+            if isinstance(node, ast.Call)
+        ]
+        assert calls.count("format_decode_step_split") == 1
+        assert calls.count(f"{ring}.take_summary") == 1

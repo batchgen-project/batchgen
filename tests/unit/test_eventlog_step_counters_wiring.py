@@ -36,6 +36,10 @@ LOOP = next(
     node for node in FN.body
     if isinstance(node, ast.While) and ast.unparse(node.test) == "decode_uuids"
 )
+HEARTBEAT = next(
+    node for node in ENGINE_TREE.body
+    if isinstance(node, ast.FunctionDef) and node.name == "record_decode_step_heartbeat"
+)
 
 
 def _call_src(stmt: ast.stmt) -> str | None:
@@ -44,7 +48,7 @@ def _call_src(stmt: ast.stmt) -> str | None:
     return None
 
 
-def _counter_calls(nodes) -> list[str]:
+def _counter_calls(nodes, receiver=COUNTERS) -> list[str]:
     return [
         ast.unparse(node)
         for root in nodes
@@ -52,7 +56,7 @@ def _counter_calls(nodes) -> list[str]:
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == COUNTERS
+        and node.func.value.id == receiver
     ]
 
 
@@ -92,15 +96,30 @@ def test_one_instance_per_worker_started_once_per_round_before_the_loop():
 
 
 def test_each_step_bumps_then_maybe_emits_at_the_top_level_of_the_loop():
-    body = LOOP.body
+    # Unconditional and exactly once per step, with the round's counters.
+    heartbeat_calls = [
+        node for node in ast.walk(LOOP)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == HEARTBEAT.name
+    ]
+    assert len(heartbeat_calls) == 1
+    heartbeat_call = heartbeat_calls[0]
+    assert any(
+        isinstance(stmt, ast.Assign) and stmt.value is heartbeat_call
+        for stmt in LOOP.body
+    )
+    assert {kw.arg: ast.unparse(kw.value) for kw in heartbeat_call.keywords}[
+        "step_counters"
+    ] == COUNTERS
+    assert _counter_calls(LOOP.body) == []
+
+    body = HEARTBEAT.body
     calls = [_call_src(stmt) for stmt in body]
-    add = calls.index("_step_counters.add_step(_step_now_s, _step_rows)")
+    add = calls.index("step_counters.add_step(_step_now_s, _step_rows)")
     emit = calls.index(
-        "_step_counters.maybe_emit(_step_now_s, STEP_COUNTERS_INTERVAL_S)")
+        "step_counters.maybe_emit(_step_now_s, STEP_COUNTERS_INTERVAL_S)")
     assert add + 1 == emit
-    # Unconditional and exactly once per step: direct children of the loop
-    # body, and no other counter call anywhere in the loop.
-    assert _counter_calls(body) == [calls[add], calls[emit]]
+    assert _counter_calls(body, "step_counters") == [calls[add], calls[emit]]
     # The step clock is read once, before the bump, and the heartbeat
     # reuses it instead of reading the clock again.
     now_assigns = [
@@ -111,10 +130,12 @@ def test_each_step_bumps_then_maybe_emits_at_the_top_level_of_the_loop():
     assert len(now_assigns) == 1 and now_assigns[0] < add
     heartbeat = next(
         stmt for stmt in body
-        if isinstance(stmt, ast.If) and "_hb_last_time >= 30.0" in ast.unparse(stmt.test)
+        if isinstance(stmt, ast.If)
+        and "heartbeat_last_time >= 30.0" in ast.unparse(stmt.test)
     )
     assert ast.unparse(heartbeat.test) == (
-        "self.rank == 0 and _step_now_s - _hb_last_time >= 30.0")
+        "rank == 0 and _step_now_s - heartbeat_last_time >= 30.0")
+    assert emit < body.index(heartbeat)
 
 
 def test_the_round_is_closed_after_the_loop():
@@ -133,7 +154,9 @@ def test_no_eventlog_log_event_in_the_decode_loop():
     (``batchgen.lifespan``), a different API that predates the event log.
     """
     names = {
-        ast.unparse(node.func) for node in ast.walk(LOOP)
+        ast.unparse(node.func)
+        for operation in (LOOP, HEARTBEAT)
+        for node in ast.walk(operation)
         if isinstance(node, ast.Call)
     }
     offenders = [
@@ -146,9 +169,9 @@ def test_no_eventlog_log_event_in_the_decode_loop():
 
 def test_the_counter_statements_carry_no_sync_or_item():
     stmts = [
-        stmt for stmt in ast.walk(FN)
+        stmt for operation in (FN, HEARTBEAT) for stmt in ast.walk(operation)
         if isinstance(stmt, (ast.Expr, ast.Assign))
-        and (COUNTERS in ast.unparse(stmt) or "_step_now_s" in ast.unparse(stmt)
+        and ("step_counters" in ast.unparse(stmt) or "_step_now_s" in ast.unparse(stmt)
              or "_step_rows" in ast.unparse(stmt))
     ]
     assert stmts

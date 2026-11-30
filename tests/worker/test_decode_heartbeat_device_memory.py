@@ -37,7 +37,7 @@ def test_heartbeat_appends_the_fields_after_every_existing_one():
     rendered = [ast.unparse(part) for part in heartbeats[0].values]
     # The new fields go last, so every byte of the line before them — the
     # original fields and the earlier optional suffixes — is unchanged.
-    assert rendered[-1] == "{format_device_memory_fields(_dev_mem_query)}"
+    assert rendered[-1] == "{format_device_memory_fields(device_memory_query)}"
     # One driver query per throttled heartbeat: the query callable is built
     # once per decode round, outside the step loop, and only with a device.
     assert "torch.cuda.is_available()" in source

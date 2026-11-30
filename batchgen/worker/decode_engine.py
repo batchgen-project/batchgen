@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any, Protocol
+from dataclasses import dataclass
+from typing import Any, List, Protocol
 
 import torch
 
@@ -63,6 +64,77 @@ def format_device_memory_fields(mem_get_info) -> str:
     return (
         f" dev_mem_used_gib={(total_bytes - free_bytes) / gib:.2f}"
         f" dev_mem_total_gib={total_bytes / gib:.2f}"
+    )
+
+
+@dataclass(frozen=True)
+class DecodeStepHeartbeatOutcome:
+    heartbeat_last_time: float
+    heartbeat_tokens: int
+    step_split: List[float]
+    bad_rows_drain_due: bool
+
+
+def record_decode_step_heartbeat(
+    *,
+    rank,
+    cumulative_decode_iterations,
+    decode_uuids,
+    global_batch,
+    step_counters,
+    heartbeat_last_time,
+    heartbeat_tokens,
+    step_split,
+    forward_event_ring,
+    pending_step,
+    bad_rows_drain_due,
+    sampling_residency,
+    profile_log_suffix,
+    device_memory_query,
+    warn_sampling_bad_rows,
+) -> DecodeStepHeartbeatOutcome:
+    _step_now_s = time.perf_counter()
+    _step_rows = len(decode_uuids)
+    step_counters.add_step(_step_now_s, _step_rows)
+    step_counters.maybe_emit(_step_now_s, STEP_COUNTERS_INTERVAL_S)
+
+    # Rate-limited decode heartbeat (rank 0, ~every 30 s) so the log
+    # monitor sees liveness during long decode phases
+    heartbeat_tokens += _step_rows
+    if rank == 0 and _step_now_s - heartbeat_last_time >= 30.0:
+        _hb_elapsed = time.perf_counter() - heartbeat_last_time
+        _hb_finished = len(global_batch.get_sequences_by_status(SequenceStatus.COMPLETED))
+        _split_txt = ""
+        if step_split[0] > 0:
+            _split_txt = " " + format_decode_step_split(step_split)
+            step_split = new_decode_step_split()
+        _split_txt += forward_event_ring.take_summary()
+        logging.info(
+            f"[DECODE] step={cumulative_decode_iterations} "
+            f"active={len(decode_uuids)} finished={_hb_finished} "
+            f"tok/s={heartbeat_tokens / _hb_elapsed:.2f}{_split_txt}"
+            f"{profile_log_suffix()}"
+            f"{format_device_memory_fields(device_memory_query)}"
+        )
+        # The sampling fallback count is now accumulated on device so
+        # the step path never reads it back. Drain it here, where the
+        # sampled-token readback has already caught the device up, so an
+        # invalid-probability row still surfaces instead of going silent.
+        # With a deferred step in flight the device has NOT caught up
+        # (that read would stall a whole forward), so the drain moves to
+        # the next pipeline drain at the page boundary.
+        if pending_step is not None:
+            bad_rows_drain_due = True
+        else:
+            warn_sampling_bad_rows(sampling_residency)
+        heartbeat_last_time = time.perf_counter()
+        heartbeat_tokens = 0
+
+    return DecodeStepHeartbeatOutcome(
+        heartbeat_last_time=heartbeat_last_time,
+        heartbeat_tokens=heartbeat_tokens,
+        step_split=step_split,
+        bad_rows_drain_due=bad_rows_drain_due,
     )
 
 
@@ -301,42 +373,27 @@ class DecoupledGpuDecode:
 
             # Step counters: field bumps and one time compare per step; the
             # event payload is built only when its interval has elapsed.
-            _step_now_s = time.perf_counter()
-            _step_rows = len(decode_uuids)
-            _step_counters.add_step(_step_now_s, _step_rows)
-            _step_counters.maybe_emit(_step_now_s, STEP_COUNTERS_INTERVAL_S)
-
-            # Rate-limited decode heartbeat (rank 0, ~every 30 s) so the log
-            # monitor sees liveness during long decode phases
-            _hb_tokens += _step_rows
-            if self.rank == 0 and _step_now_s - _hb_last_time >= 30.0:
-                _hb_elapsed = time.perf_counter() - _hb_last_time
-                _hb_finished = len(self.global_batch.get_sequences_by_status(SequenceStatus.COMPLETED))
-                _split_txt = ""
-                if _step_split[0] > 0:
-                    _split_txt = " " + format_decode_step_split(_step_split)
-                    _step_split = new_decode_step_split()
-                _split_txt += _fwd_ring.take_summary()
-                logging.info(
-                    f"[DECODE] step={self._cumulative_decode_iterations} "
-                    f"active={len(decode_uuids)} finished={_hb_finished} "
-                    f"tok/s={_hb_tokens / _hb_elapsed:.2f}{_split_txt}"
-                    f"{profile_capture.log_suffix()}"
-                    f"{format_device_memory_fields(_dev_mem_query)}"
-                )
-                # The sampling fallback count is now accumulated on device so
-                # the step path never reads it back. Drain it here, where the
-                # sampled-token readback has already caught the device up, so an
-                # invalid-probability row still surfaces instead of going silent.
-                # With a deferred step in flight the device has NOT caught up
-                # (that read would stall a whole forward), so the drain moves to
-                # the next pipeline drain at the page boundary.
-                if _pending_step is not None:
-                    _bad_rows_drain_due = True
-                else:
-                    self._warn_sampling_bad_rows(_sampling_residency)
-                _hb_last_time = time.perf_counter()
-                _hb_tokens = 0
+            _hb_out = record_decode_step_heartbeat(
+                rank=self.rank,
+                cumulative_decode_iterations=self._cumulative_decode_iterations,
+                decode_uuids=decode_uuids,
+                global_batch=self.global_batch,
+                step_counters=_step_counters,
+                heartbeat_last_time=_hb_last_time,
+                heartbeat_tokens=_hb_tokens,
+                step_split=_step_split,
+                forward_event_ring=_fwd_ring,
+                pending_step=_pending_step,
+                bad_rows_drain_due=_bad_rows_drain_due,
+                sampling_residency=_sampling_residency,
+                profile_log_suffix=profile_capture.log_suffix,
+                device_memory_query=_dev_mem_query,
+                warn_sampling_bad_rows=self._warn_sampling_bad_rows,
+            )
+            _hb_last_time = _hb_out.heartbeat_last_time
+            _hb_tokens = _hb_out.heartbeat_tokens
+            _step_split = _hb_out.step_split
+            _bad_rows_drain_due = _hb_out.bad_rows_drain_due
 
             # Host KV is shared per node, so local rank 0 of every node reports
             # its own regions; the audit walks the region under its locks, which
