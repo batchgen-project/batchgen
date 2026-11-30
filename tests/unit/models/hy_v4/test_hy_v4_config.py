@@ -91,3 +91,16 @@ def test_flash_never_matches_a49b_entry():
         get_initializer("tencent/hy4-flash")
     with pytest.raises(ValueError, match="Unsupported model name"):
         get_parallel_strategy_manager("tencent/Hy4-flash-FP8")
+
+
+def test_weight_map_full_partition():
+    from batchgen.models.hy.hy_v4.weight_map import (
+        audit, classify, expected_tensor_names)
+    cfg = HyV4Config.from_hf(_fresh())
+    names = expected_tensor_names(cfg)
+    assert len(names) == 2710  # release checkpoint tensor count
+    assert audit(names, cfg) == []
+    deferred = {n for n in names if classify(n)[1]}
+    assert all(n.startswith(("vit.", "model.dfly_layers.")) for n in deferred)
+    with pytest.raises(ValueError, match="unknown checkpoint tensor"):
+        classify("model.layers.0.self_attn.mystery.weight")
