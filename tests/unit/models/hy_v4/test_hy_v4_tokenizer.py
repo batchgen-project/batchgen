@@ -40,6 +40,62 @@ SAMPLE_CHATS = [
     ],
 ]
 
+SAMPLE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Look up current weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "unit": {"type": "string", "enum": ["C", "F"]},
+                },
+                "required": ["city"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_sql",
+            "description": "Run a read-only SQL query.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+SAMPLE_TOOL_CHATS = [
+    # tools offered, none called yet
+    [{"role": "user", "content": "What's the weather in Paris?"}],
+    # full round trip: call -> tool result -> final answer
+    [
+        {"role": "user", "content": "Weather in Paris in C?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_0001",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "Paris", "unit": "C"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "content": '{"temp": 7, "unit": "C"}'},
+        {"role": "assistant", "content": "7 degrees C in Paris."},
+        {"role": "user", "content": "And in F?"},
+    ],
+]
+
 
 @pytest.fixture(scope="module")
 def tok():
@@ -191,6 +247,58 @@ class TestHFOracle:
                 )
                 compared += 1
         assert compared == 2 * len(SAMPLE_CHATS) > 0
+
+    def test_tool_template_matches(self, tok, oracle):
+        """Tool branch of the template: offered tools, a tool_calls turn,
+        and a tool-result turn all render identically to HF.
+
+        Ours receives the OpenAI wire form (arguments as JSON string) and
+        must normalize it; the oracle receives the already-parsed mapping
+        form, because the template grammar itself requires mappings (HF
+        raises on the wire form the same way plain jinja2 does)."""
+        from batchgen.models.hy.hy_v4.tokenizer import (
+            _normalize_tool_call_arguments,
+        )
+        compared = 0
+        for msgs in SAMPLE_TOOL_CHATS:
+            for agp in (False, True):
+                mine = tok.apply_chat_template(
+                    msgs, tokenize=False, add_generation_prompt=agp,
+                    tools=SAMPLE_TOOLS,
+                )
+                ref = oracle.apply_chat_template(
+                    _normalize_tool_call_arguments(msgs),
+                    tokenize=False, add_generation_prompt=agp,
+                    tools=SAMPLE_TOOLS,
+                )
+                assert mine == ref
+                assert tok.apply_chat_template(
+                    msgs, tokenize=True, add_generation_prompt=agp,
+                    tools=SAMPLE_TOOLS,
+                ) == oracle.apply_chat_template(
+                    _normalize_tool_call_arguments(msgs),
+                    tokenize=True, add_generation_prompt=agp,
+                    tools=SAMPLE_TOOLS,
+                )
+                assert "<tools>" in mine
+                compared += 1
+        assert compared == 2 * len(SAMPLE_TOOL_CHATS) > 0
+
+    def test_non_object_tool_arguments_refused(self, tok):
+        msgs = [
+            {"role": "user", "content": "x"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "f", "arguments": '["not", "obj"]'},
+                }],
+            },
+        ]
+        with pytest.raises(ValueError, match="JSON object"):
+            tok.apply_chat_template(msgs, tokenize=False, tools=SAMPLE_TOOLS)
 
 
 class TestRegistryInertness:

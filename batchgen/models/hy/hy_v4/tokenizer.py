@@ -193,6 +193,37 @@ def _verify_eos_agreement(assets_dir: Path, vocab: Dict[str, int]) -> None:
             )
 
 
+def _normalize_tool_call_arguments(messages: List[Dict]) -> List[Dict]:
+    """Parse OpenAI wire-form tool-call arguments (JSON strings) to mappings.
+
+    The checkpoint's template iterates ``arguments.items()``, so a string is
+    a render error (the same gap broke GLM-5.x tools, bug_log 2026-10-30).
+    The wire form is normalized here; a non-object argument payload is
+    refused by name instead of being rendered as something else.
+    """
+    out = []
+    for msg in messages:
+        calls = msg.get("tool_calls") if isinstance(msg, dict) else None
+        if not calls:
+            out.append(msg)
+            continue
+        new_calls = []
+        for call in calls:
+            fn = call.get("function", {})
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                parsed = json.loads(args)
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        f"HY4 tool call {fn.get('name')!r}: arguments must "
+                        f"be a JSON object, got {type(parsed).__name__}."
+                    )
+                call = {**call, "function": {**fn, "arguments": parsed}}
+            new_calls.append(call)
+        out.append({**msg, "tool_calls": new_calls})
+    return out
+
+
 @register_tokenizer("hy_v4")
 class HyV4Tokenizer(FastTokenizer):
     """HY4 A49B tokenizer.
@@ -247,12 +278,24 @@ class HyV4Tokenizer(FastTokenizer):
         self.bos_token = id_to_token[self.bos_token_id]
 
         # Compile the Jinja template once (parse cost ~10 ms; render ~30 us).
+        # The checkpoint's template calls tojson(ensure_ascii=False), an
+        # HF-chat-template extension plain jinja2 lacks (bug_log 2026-10-30:
+        # the same gap broke every GLM-5.x tools render). Register an
+        # HF-compatible tojson so the vendored grammar runs unmodified.
         from jinja2 import Environment
-        self._jinja_template = Environment(
+
+        def _hf_tojson(value, ensure_ascii=False, indent=None,
+                       separators=None, sort_keys=False):
+            return json.dumps(value, ensure_ascii=ensure_ascii, indent=indent,
+                              separators=separators, sort_keys=sort_keys)
+
+        env = Environment(
             extensions=["jinja2.ext.loopcontrols"],
             trim_blocks=True,
             lstrip_blocks=True,
-        ).from_string(self.chat_template)
+        )
+        env.filters["tojson"] = _hf_tojson
+        self._jinja_template = env.from_string(self.chat_template)
 
         logger.info(
             "HY4 tokenizer initialized: vocab_size=%d, eos=%d, pad=%d",
@@ -274,7 +317,7 @@ class HyV4Tokenizer(FastTokenizer):
         tokens of its own; verified in the oracle test).
         """
         rendered = self._jinja_template.render(
-            messages=messages,
+            messages=_normalize_tool_call_arguments(messages),
             bos_token=self.bos_token,
             eos_token=self.eos_token,
             add_generation_prompt=add_generation_prompt,
