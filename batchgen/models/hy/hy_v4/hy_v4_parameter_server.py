@@ -1,0 +1,195 @@
+"""Host-authoritative HY4 A49B text weights and wrapper leases (C6)."""
+
+import json
+import logging
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+
+from .config import HyV4Config
+from .model import HyV4ForCausalLM, HyV4IndexerProjections
+from .weight_map import (
+    GROUP_DFLY,
+    GROUP_INDEXER,
+    GROUP_VIT,
+    classify,
+    expected_tensor_names,
+)
+from .weights import _target_name
+
+logger = logging.getLogger(__name__)
+
+_ATTN_NORMS = {"q_a_layernorm.weight", "kv_a_layernorm.weight"}
+_EXPERT_PROJECTIONS = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
+
+
+def _build_skeleton(config):
+    with torch.device("meta"):
+        model = HyV4ForCausalLM(config)
+        for layer, indexer_type in zip(model.model.layers, config.indexer_types, strict=True):
+            if indexer_type == "full":
+                layer.self_attn.indexer = HyV4IndexerProjections(config)
+    return model.eval()
+
+
+def _unique_index_members(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"HY4 checkpoint index has duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _read_index(checkpoint_dir, config):
+    index_path = checkpoint_dir / "model.safetensors.index.json"
+    with index_path.open(encoding="utf-8") as stream:
+        index = json.load(stream, object_pairs_hook=_unique_index_members)
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"HY4 checkpoint index {index_path} requires a nonempty weight_map")
+
+    expected = expected_tensor_names(config)
+    shared_layers = {
+        f"model.layers.{layer}" for layer, indexer_type in enumerate(config.indexer_types)
+        if indexer_type == "shared"
+    }
+    by_shard = defaultdict(set)
+    for name, filename in weight_map.items():
+        if not isinstance(filename, str) or not filename:
+            raise ValueError(f"HY4 checkpoint tensor {name!r} has invalid shard {filename!r}")
+        shard = Path(filename)
+        if shard.is_absolute() or ".." in shard.parts:
+            raise ValueError(f"HY4 checkpoint tensor {name!r} has invalid shard {filename!r}")
+        if name not in expected:
+            kind = "unexpected"
+            # Indexer names are strictly schedule-dependent, including within a shard.
+            layer_prefix, separator, _ = name.partition(".self_attn.indexer.")
+            if separator and layer_prefix in shared_layers:
+                kind = "unexpected non-full-layer indexer"
+            raise ValueError(f"HY4 {kind} tensor {name!r} in shard {filename!r}")
+        by_shard[checkpoint_dir / shard].add(name)
+
+    classified = {name: classify(name) for name in expected}
+    missing = sorted(name for name in expected - weight_map.keys() if not classified[name][1])
+    if missing:
+        raise ValueError(
+            f"HY4 checkpoint index {index_path} missing {len(missing)} required "
+            f"text tensors (first: {missing[:5]})"
+        )
+    return by_shard, classified
+
+
+def _load_text_weights(by_shard, classified, skeleton):
+    params = dict(skeleton.named_parameters())
+    state_dict = {}
+    loaded = Counter()
+    deferred = Counter({GROUP_DFLY: 0, GROUP_VIT: 0})
+    for shard, indexed in by_shard.items():
+        if not shard.is_file():
+            raise FileNotFoundError(f"HY4 checkpoint shard does not exist: {shard}")
+        with safe_open(str(shard), framework="pt", device="cpu") as reader:
+            actual = set(reader.keys())
+            unexpected = sorted(actual - indexed)
+            if unexpected:
+                raise ValueError(
+                    f"HY4 unindexed or misassigned tensor {unexpected[0]!r} in shard {shard}"
+                )
+            missing = sorted(indexed - actual)
+            if missing:
+                raise ValueError(f"HY4 indexed tensor {missing[0]!r} missing from shard {shard}")
+            for name in sorted(indexed):
+                group, is_deferred = classified[name]
+                if is_deferred:
+                    deferred[group] += 1
+                    continue
+                target = _target_name(name)
+                if target not in params:
+                    raise KeyError(f"HY4 tensor {name!r} in shard {shard} maps to unknown {target!r}")
+                if target in state_dict:
+                    raise ValueError(f"HY4 tensor {name!r} in shard {shard} repeats target {target!r}")
+                tensor = reader.get_tensor(name)
+                if tensor.shape != params[target].shape:
+                    raise ValueError(
+                        f"HY4 shape mismatch for {name!r} in shard {shard}: "
+                        f"expected {tuple(params[target].shape)}, got {tuple(tensor.shape)}"
+                    )
+                state_dict[target] = tensor
+                loaded[group] += 1
+
+    missing = sorted(params.keys() - state_dict.keys())
+    if missing:
+        raise ValueError(f"HY4 checkpoint misses skeleton parameters (first: {missing[:5]})")
+    return state_dict, {"loaded": dict(loaded), "deferred": dict(deferred)}
+
+
+def _partition_weights(skeleton, state_dict):
+    resident = state_dict.copy()
+    modules = {}
+    for i, layer in enumerate(skeleton.model.layers):
+        attn_path = f"model.layers.{i}.self_attn."
+        attn = {}
+        indexer = {}
+        for name, _ in layer.self_attn.named_parameters():
+            if name.startswith("indexer."):
+                indexer[name.removeprefix("indexer.")] = resident[attn_path + name]
+            elif name not in _ATTN_NORMS:
+                attn[name] = resident.pop(attn_path + name)
+        modules[f"attn_{i}"] = attn
+        if indexer:
+            modules[f"indexer_{i}"] = indexer
+
+        if i < skeleton.config.first_k_dense_replace:
+            continue
+        mlp_path = f"model.layers.{i}.mlp."
+        gate_up = resident.pop(mlp_path + "experts_gate_up")
+        down = resident.pop(mlp_path + "experts_down")
+        for j in range(skeleton.config.n_routed_experts):
+            gate, up = gate_up[j].chunk(2, dim=0)
+            weights = dict(zip(_EXPERT_PROJECTIONS, (gate, up, down[j]), strict=True))
+            modules[f"expert_{i}_{j}"] = weights
+            modules[f"routed_expert_{i}_{j}"] = weights
+        shared = {
+            name: resident.pop(mlp_path + "shared_" + name) for name in _EXPERT_PROJECTIONS
+        }
+        modules[f"expert_{i}_-1"] = shared
+        modules[f"shared_expert_{i}"] = shared
+    return resident, modules
+
+
+class HyV4ParameterServer:
+    """Load indexed CPU tensors using safetensors' file-backed mappings.
+
+    Treat the returned tensors as read-only. `state_dict` uses eager model
+    parameter names and retains the fused sources. `skeleton_state_dict`
+    holds embedding, head, iHC, norms, dense MLP, router and full-layer indexer
+    weights for the resident part of a streamed model. The meta graph itself
+    stays unmaterialized. Deferred DFly and vision entries are checked against
+    shard headers and counted without fetching their tensors.
+    """
+
+    def __init__(self, checkpoint_dir: str | Path, config: HyV4Config):
+        config.validate()
+        if config.quantization != "bf16":
+            raise NotImplementedError(
+                f"HyV4ParameterServer: checkpoint quantization={config.quantization!r} "
+                "is not implemented"
+            )
+        by_shard, classified = _read_index(Path(checkpoint_dir), config)
+        self.skeleton = _build_skeleton(config)
+        self.state_dict, self.load_summary = _load_text_weights(by_shard, classified, self.skeleton)
+        self.skeleton_state_dict, self._module_weights = _partition_weights(
+            self.skeleton, self.state_dict
+        )
+        logger.info("HY4 checkpoint tensor counts: %s", self.load_summary)
+
+    def get_weights(self, key: str) -> dict[str, torch.Tensor]:
+        """Lease module-local names. Expert aliases share the same tensor views."""
+        if key not in self._module_weights:
+            raise KeyError(f"HY4 parameter server has no module key {key!r}")
+        return self._module_weights[key].copy()
+
+    def free_weights_buffer_async(self, key: str) -> None:
+        """Host lease release is a no-op. The authoritative CPU weights stay owned here."""
