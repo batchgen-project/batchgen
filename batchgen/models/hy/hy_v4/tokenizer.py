@@ -234,27 +234,33 @@ class HyV4Tokenizer(FastTokenizer):
     """
 
     CHAT_TEMPLATE_FILENAME = "chat_template.jinja"
+    # Subclasses (hy_v4_flash shares the vocab and template byte-for-byte,
+    # verified by md5 2026-11-30) override this to their OWN vendored assets
+    # directory; every gate below then runs against that copy. Never a
+    # cross-package path: each model vendors its own files.
+    ASSETS_DIR = TOKENIZER_DIR
 
     def __init__(self):
-        _verify_assets(TOKENIZER_DIR)
-        with open(TOKENIZER_DIR / "tokenizer.json", "r") as f:
+        assets_dir = type(self).ASSETS_DIR
+        _verify_assets(assets_dir)
+        with open(assets_dir / "tokenizer.json", "r") as f:
             _verify_added_tokens(json.load(f))
 
-        super().__init__(str(TOKENIZER_DIR))
+        super().__init__(str(assets_dir))
 
         if self.vocab_size != HY4_VOCAB_SIZE:
             raise ValueError(
                 f"HY4 vocab size {self.vocab_size} != pinned "
                 f"{HY4_VOCAB_SIZE}."
             )
-        _verify_eos_agreement(TOKENIZER_DIR, self.tokenizer.get_vocab())
+        _verify_eos_agreement(assets_dir, self.tokenizer.get_vocab())
 
         # Template case A: the standalone Jinja file is the only renderer.
         # FastTokenizer already read tokenizer_config.json, which has no
         # chat_template key, so self.chat_template is None here unless we
         # load the file — and a missing file is a hard error, not a
         # fall-through.
-        template_file = TOKENIZER_DIR / self.CHAT_TEMPLATE_FILENAME
+        template_file = assets_dir / self.CHAT_TEMPLATE_FILENAME
         if not template_file.exists():
             raise FileNotFoundError(
                 f"HY4 chat template not found at {template_file}."

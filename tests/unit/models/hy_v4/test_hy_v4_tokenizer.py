@@ -107,7 +107,7 @@ def tampered_assets(tmp_path, monkeypatch):
     """Copy assets to tmp and point the module at them; yield the dir."""
     d = tmp_path / "assets"
     shutil.copytree(ASSETS, d)
-    monkeypatch.setattr(hy_tok_mod, "TOKENIZER_DIR", d)
+    monkeypatch.setattr(HyV4Tokenizer, "ASSETS_DIR", d)
     return d
 
 
