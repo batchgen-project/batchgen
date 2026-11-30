@@ -1,12 +1,26 @@
-"""HY4 A49B initializer for the local text checkpoint and meta graph."""
+"""HY4-A49B host initializer and phase layout planning."""
 
 import json
 from pathlib import Path
 
-from batchgen.config.config import ModelConfig
+import torch
+
+from batchgen.config.config import EngineConfig, ModelConfig
+from batchgen.parallel_declaration import (
+    PHASE_DECODE,
+    PHASE_PREFILL,
+    UnsupportedLayoutError,
+    check_planned_server_layout,
+    check_requested_group_sizes,
+    replicated_prefill_world_ep_decode_layout,
+)
 
 from .config import HyV4Config
 from .hy_v4_parameter_server import HyV4ParameterServer
+from .Parallel_Strategy_Manager import (
+    HyV4ParallelStrategyManager,
+    resolve_decode_expert_split,
+)
 
 
 def _load_config(checkpoint_path: Path) -> HyV4Config:
@@ -25,8 +39,96 @@ def _load_config(checkpoint_path: Path) -> HyV4Config:
     return HyV4Config.from_hf(hf_config)
 
 
+class _HyV4HostPlanner:
+    """Project a layout and its tensor geometry without budgeting device memory."""
+
+    def __init__(self, args, rich, parameter_server):
+        self.config = EngineConfig()
+        basic = self.config.Basic_Config
+        mode = getattr(args, "prefill_moe_mode", None)
+        if mode == "resident_ep":
+            raise UnsupportedLayoutError(
+                "HyV4Initializer.planner: --prefill-moe-mode resident_ep (full-resident "
+                "prefill) is unavailable for single-node HY4-A49B BF16 routed experts"
+            )
+        if mode not in (None, "streamed"):
+            raise UnsupportedLayoutError(
+                f"HyV4Initializer.planner: --prefill-moe-mode {mode!r} is not implemented"
+            )
+        kv_dtype = getattr(args, "kv_dtype", "bfloat16")
+        if kv_dtype not in ("bf16", "bfloat16"):
+            raise NotImplementedError(
+                f"HyV4Initializer.planner: kv_dtype={kv_dtype!r} is not implemented"
+            )
+
+        basic.device = "cpu"
+        basic.device_torch = torch.device("cpu")
+        basic.weight_dtype = basic.kv_dtype = basic.activation_dtype = basic.attention_dtype = "bfloat16"
+        basic.weight_dtype_torch = basic.kv_dtype_torch = basic.activation_dtype_torch = torch.bfloat16
+        basic.world_size = getattr(args, "world_size", 1)
+        basic.rank = getattr(args, "rank", getattr(args, "global_rank", 0))
+        basic.prefill_moe_mode = "streamed"
+        basic.prefill_moe_ep = getattr(args, "prefill_moe_ep", None)
+        basic.set_max_prompt_length(getattr(args, "max_prompt_length", None))
+        basic.max_decoding_length = getattr(args, "max_decoding_length", None)
+        basic.num_queries = getattr(args, "num_queries", None)
+
+        ep = self.config.EP_Config
+        ep.enable = True  # The decode layout uses world-EP, including a world of one.
+        ep.enable_offloading = getattr(args, "enable_ep_with_offloading", False)
+        ep.offloading_ratio = getattr(args, "ep_offloading_ratio", 0.0)
+        shard_size, resident = resolve_decode_expert_split(rich, ep, basic.world_size)
+        ep.num_local_expert_per_layer = resident
+
+        layout = replicated_prefill_world_ep_decode_layout(
+            basic.world_size, decode_moe_fully_resident=resident == shard_size,
+        )
+        check_planned_server_layout(HyV4ParallelStrategyManager, layout, basic.world_size)
+        check_requested_group_sizes(
+            HyV4ParallelStrategyManager.__name__,
+            layout,
+            {
+                (PHASE_PREFILL, "attention"): getattr(args, "prefill_attention_tp", None),
+                (PHASE_PREFILL, "moe"): basic.prefill_moe_ep,
+                (PHASE_DECODE, "attention"): getattr(args, "decode_attention_tp", None),
+                (PHASE_DECODE, "moe"): getattr(args, "decode_moe_ep", None),
+            },
+        )
+        basic.server_layout = layout
+        self._project_tensor_geometry(rich, parameter_server)
+
+    def _project_tensor_geometry(self, rich, parameter_server):
+        # The parameter server checks every parameter against the HY4 meta
+        # graph. Read the module shapes from its existing lease representation.
+        first_moe = rich.first_k_dense_replace
+        module_keys = {
+            "attn": "attn_0",
+            "routed_expert": f"routed_expert_{first_moe}_0",
+            "shared_expert": f"shared_expert_{first_moe}",
+        }
+        self.config.Basic_Config.module_types = list(module_keys)
+        buffers = self.config.GPU_Buffer_Config
+        buffers.module_shapes = {
+            module: {
+                name: list(tensor.shape)
+                for name, tensor in parameter_server.get_weights(key).items()
+            }
+            for module, key in module_keys.items()
+        }
+        buffers.weight_dtypes = dict.fromkeys(module_keys, torch.bfloat16)
+        buffers.tensor_dtypes = {"attn": {"learnable_sink_param": torch.float32}}
+
+        # MLA stores one compressed key record per token per layer.
+        # Page counts, storage and auxiliary KV allocation belong to device setup.
+        for kv in (self.config.Host_Paged_KV_Config, self.config.Device_Paged_KV_Config):
+            kv.num_layers = rich.num_hidden_layers
+            kv.num_k_heads = 1
+            kv.k_head_dim = rich.compressed_kv_dim
+            kv.kv_dtype = self.config.Basic_Config.kv_dtype
+
+
 class HyV4Initializer:
-    """Resolve the checkpoint and expose the draft's host-side engine inputs."""
+    """Load the checkpoint and plan the host-side engine inputs."""
 
     def __init__(self, input_arguments):
         checkpoint_dir = getattr(input_arguments, "cache_dir", None)
@@ -50,6 +152,9 @@ class HyV4Initializer:
         self.skeleton = self.parameter_server.skeleton
         self.skeleton_state_dict = self.parameter_server.skeleton_state_dict
         self.model_config = self._parse_model_config()
+        self.planner = _HyV4HostPlanner(
+            input_arguments, self.loaded_model_config, self.parameter_server,
+        )
 
     def _parse_model_config(self):
         rich = self.loaded_model_config
@@ -63,24 +168,20 @@ class HyV4Initializer:
         model_config.intermediate_size = rich.intermediate_size
         model_config.head_dim = rich.qk_head_dim
         model_config.compressed_kv_dim = rich.compressed_kv_dim
+        model_config.index_head_dim = rich.index_head_dim
+        model_config.index_topk = rich.index_topk
         model_config.first_k_dense_replace = rich.first_k_dense_replace
         return model_config
 
-    @property
-    def planner(self):
-        raise NotImplementedError("HyV4Initializer.planner: phase planning is not implemented")
-
     def get_server_layout(self):
-        raise NotImplementedError("HyV4Initializer.get_server_layout: phase layout is not implemented")
+        return self.engine_config.Basic_Config.server_layout
 
     @property
     def engine_config(self):
         return self._default_engine_config()
 
     def _default_engine_config(self):
-        raise NotImplementedError(
-            "HyV4Initializer._default_engine_config: engine_config projection is not implemented"
-        )
+        return self.planner.config
 
     def get_cuda_graph_adapter(self):
         raise NotImplementedError(
@@ -88,7 +189,15 @@ class HyV4Initializer:
         )
 
     def Init(self, weights_storage):
-        raise NotImplementedError(
-            "HyV4Initializer.Init: device weight leases, host KV lifecycle, sparse attention, "
-            "iHC serving and grouped expert execution are not implemented"
+        """Return the construction tuple for a host caller passing no native storage."""
+        if weights_storage is not None:
+            raise NotImplementedError(
+                "HyV4Initializer.Init: native/device initialization, device weight leases "
+                "and host KV lifecycle are unavailable in host construction"
+            )
+        return (
+            None,
+            self.engine_config,
+            self.model_config,
+            self.loaded_model_config,
         )

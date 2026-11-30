@@ -331,17 +331,18 @@ def test_initializer_refuses_missing_or_invalid_checkpoint(tmp_path):
 def test_initializer_refuses_unimplemented_engine_seams(checkpoint):
     directory, _, _ = checkpoint
     initializer = HyV4Initializer(_initializer_args(directory))
+    assert initializer.Init(None) == (
+        None, initializer.engine_config, initializer.model_config, initializer.loaded_model_config,
+    )
+    assert initializer.get_server_layout() is initializer.engine_config.Basic_Config.server_layout
+    assert initializer._default_engine_config() is initializer.engine_config
+    assert initializer.planner.config is initializer.engine_config
+    assert initializer.engine_config.Basic_Config.server_layout is not None
     for method, args in (
-        ("Init", (None,)),
-        ("get_server_layout", ()),
         ("get_cuda_graph_adapter", ()),
-        ("_default_engine_config", ()),
     ):
         with pytest.raises(NotImplementedError, match=method):
             getattr(initializer, method)(*args)
-    for prop in ("planner", "engine_config"):
-        with pytest.raises(NotImplementedError, match=prop):
-            getattr(initializer, prop)
 
 
 def test_parameter_server_refuses_unimplemented_checkpoint_quantization(checkpoint):

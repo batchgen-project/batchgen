@@ -77,13 +77,26 @@ def test_foreign_layer_type_refused_by_name():
 
 
 def test_dispatch_exact_names_resolve_and_stub_refuses():
+    from batchgen.config.config import EngineConfig, ModelConfig
+    from batchgen.parallel_declaration import (
+        replicated_prefill_world_ep_decode_layout, resolve_server_layout,
+    )
+
+    rich = HyV4Config.from_hf(_fresh())
+    engine = EngineConfig()
+    engine.Basic_Config.world_size = 1
+    engine.Basic_Config.rank = 0
+    planned = replicated_prefill_world_ep_decode_layout(1, decode_moe_fully_resident=True)
+    engine.Basic_Config.server_layout = planned
+    engine.EP_Config.num_local_expert_per_layer = rich.n_routed_experts
     for name in ("tencent/Hy4", "tencent/Hy4-FP8", "hy4-a49b"):
         cls = get_initializer(name)
         with pytest.raises(NotImplementedError, match="Refusing by name"):
             cls(None)
         psm = get_parallel_strategy_manager(name)
-        with pytest.raises(NotImplementedError, match="BUILD is not implemented"):
-            psm()
+        manager = psm(rich, engine, ModelConfig(), None, {}, 0, 0, 1)
+        built, _ = resolve_server_layout(manager, 1)
+        assert built == planned
 
 
 def test_flash_never_matches_a49b_entry():
@@ -432,15 +445,18 @@ def test_indexer_projections_tail_rope():
 
 def test_e9_layout_declaration_readable():
     """K5: HY4 declares its implemented layouts; the planner's reader must
-    accept the table, both phases must be present, and construction must
-    still refuse by name (build not landed)."""
+    accept the table and construction must refuse an undeclared layout by name."""
+    from batchgen.config.config import EngineConfig, ModelConfig
     from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import (
         HyV4ParallelStrategyManager,
     )
     from batchgen.parallel_declaration import (
         PHASE_DECODE,
         PHASE_PREFILL,
+        RESIDENCY_RESIDENT,
+        UnsupportedLayoutError,
         read_supported_layouts,
+        replicated_prefill_world_ep_decode_layout,
     )
     table = read_supported_layouts(HyV4ParallelStrategyManager)
     assert table is not None
@@ -448,5 +464,9 @@ def test_e9_layout_declaration_readable():
     assert len(table[PHASE_PREFILL]) >= 1 and len(table[PHASE_DECODE]) >= 1
     assert HyV4ParallelStrategyManager.FIRST_K_DENSE == 1  # not GLM-5's 3
     assert HyV4ParallelStrategyManager.NUM_TOTAL_EXPERTS == 256
-    with pytest.raises(NotImplementedError, match="BUILD"):
-        HyV4ParallelStrategyManager()
+    engine = EngineConfig()
+    engine.Basic_Config.server_layout = replicated_prefill_world_ep_decode_layout(
+        1, decode_moe_fully_resident=True, prefill_moe_residency=RESIDENCY_RESIDENT,
+    )
+    with pytest.raises(UnsupportedLayoutError, match="layout prefill .*moe=dp:resident.*HyV4ParallelStrategyManager"):
+        HyV4ParallelStrategyManager(HyV4Config(), engine, ModelConfig(), None, {}, 0, 0, 1)
