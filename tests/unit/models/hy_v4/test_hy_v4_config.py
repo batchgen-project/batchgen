@@ -104,3 +104,66 @@ def test_weight_map_full_partition():
     assert all(n.startswith(("vit.", "model.dfly_layers.")) for n in deferred)
     with pytest.raises(ValueError, match="unknown checkpoint tensor"):
         classify("model.layers.0.self_attn.mystery.weight")
+
+
+def _tiny_cfg():
+    cfg = HyV4Config.from_hf(_fresh())
+    cfg.hidden_size = 64
+    cfg.q_lora_rank = 32
+    cfg.kv_lora_rank = 16
+    cfg.qk_nope_head_dim = 12
+    cfg.qk_rope_head_dim = 4
+    cfg.v_head_dim = 16
+    cfg.num_attention_heads = 2
+    return cfg
+
+
+def test_eager_mla_sink_and_gate_semantics():
+    import torch
+    from batchgen.models.hy.hy_v4.model import HyV4MLA, HyV4RotaryEmbedding
+
+    torch.manual_seed(0)
+    cfg = _tiny_cfg()
+    m = HyV4MLA(cfg, 0).float()
+    m.rotary_emb = HyV4RotaryEmbedding(cfg.qk_rope_head_dim, 1024, base=1e7)
+    x = torch.randn(1, 5, cfg.hidden_size)
+    mask = torch.triu(torch.full((5, 5), float("-inf")), diagonal=1)
+
+    out_sink0 = m(x, attention_mask=mask)
+    assert tuple(out_sink0.shape) == (1, 5, cfg.hidden_size)
+
+    # sink -> -inf removes the sink mass: output must CHANGE vs sink=0
+    with torch.no_grad():
+        m.learnable_sink_param.fill_(-1e30)
+    out_nosink = m(x, attention_mask=mask)
+    assert (out_nosink - out_sink0).abs().max().item() > 1e-6
+
+    # gate multiplies BEFORE o_proj: capture o_proj's input under two
+    # different gate weights; the attention part cancels in the elementwise
+    # ratio, which must equal the ratio of the recomputed gates.
+    with torch.no_grad():
+        m.learnable_sink_param.fill_(0.0)
+    captured = {}
+
+    def grab(_mod, inputs, _out):
+        captured["gi"] = inputs[0].detach().clone()
+
+    handle = m.o_proj.register_forward_hook(grab)
+    try:
+        m(x, attention_mask=mask)
+        gi1 = captured["gi"]
+        gate1 = torch.sigmoid(m.linear_gate(x)).detach()
+        with torch.no_grad():
+            m.linear_gate.weight.mul_(-0.5)
+        m(x, attention_mask=mask)
+        gi2 = captured["gi"]
+        gate2 = torch.sigmoid(m.linear_gate(x)).detach()
+    finally:
+        handle.remove()
+    assert torch.allclose(gi2 * gate1, gi1 * gate2, atol=1e-5)
+
+
+def test_layer_body_refuses_until_ihc_lands():
+    from batchgen.models.hy.hy_v4.model import hy4_layer_body
+    with pytest.raises(NotImplementedError, match="iHC"):
+        hy4_layer_body()
