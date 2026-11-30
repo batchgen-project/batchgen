@@ -394,3 +394,120 @@ class HyV4MoE(nn.Module):
             F.silu(self.shared_gate_proj(x)) * self.shared_up_proj(x))
         out = out.to(x.dtype) + shared
         return out.reshape(orig_shape)
+
+
+class HyV4MLP(nn.Module):
+    """Dense FFN (layer 0 only on A49B; plain SwiGLU, never clamped)."""
+
+    def __init__(self, config: HyV4Config):
+        super().__init__()
+        self.gate_proj = nn.Linear(config.hidden_size,
+                                   config.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(config.hidden_size,
+                                 config.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(config.intermediate_size,
+                                   config.hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class HyV4DecoderLayer(nn.Module):
+    """One HY4 decoder layer: iHC carrier body around MLA attn + MLP/MoE."""
+
+    def __init__(self, config: HyV4Config, layer_idx: int):
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.input_layernorm = HyV4RMSNorm(config.hidden_size,
+                                           eps=config.rms_norm_eps)
+        self.post_attention_layernorm = HyV4RMSNorm(config.hidden_size,
+                                                    eps=config.rms_norm_eps)
+        self.self_attn = HyV4MLA(config, layer_idx)
+        self.hc_attn_layer = HyV4HCPre(config)
+        self.hc_mlp_layer = HyV4HCPre(config)
+        if layer_idx < config.first_k_dense_replace:
+            self.mlp = HyV4MLP(config)
+        else:
+            self.mlp = HyV4MoE(config)
+
+    def forward(self, hidden_states: torch.Tensor,
+                attention_mask: Optional[torch.Tensor] = None,
+                position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if not self.config.enable_ihc:
+            raise NotImplementedError(
+                "hy_v4 without iHC is not a released configuration; the "
+                "single-residual path is refused by name (K9: no second "
+                "coexisting path for the same operation).")
+
+        def attn_fn(h2d: torch.Tensor) -> torch.Tensor:
+            # The eager MLA works on [batch, seq, d]; the carrier flow is
+            # [tokens, d]. Single-batch view keeps the reference simple.
+            out = self.self_attn(h2d.unsqueeze(0),
+                                 attention_mask=attention_mask,
+                                 position_ids=position_ids)
+            return out.squeeze(0)
+
+        return hy4_layer_body(
+            hidden_states=hidden_states,
+            hc_attn_pre=self.hc_attn_layer,
+            hc_mlp_pre=self.hc_mlp_layer,
+            input_layernorm=self.input_layernorm,
+            post_attention_layernorm=self.post_attention_layernorm,
+            attn_fn=attn_fn,
+            mlp_fn=self.mlp,
+            hc_mult=self.config.hc_mult,
+            hidden_size=self.config.hidden_size,
+        )
+
+
+class HyV4Model(nn.Module):
+    """Eager HY4 text backbone: embed -> iHC layers -> hc_head -> norm."""
+
+    def __init__(self, config: HyV4Config):
+        super().__init__()
+        self.config = config
+        self.embed_tokens = nn.Embedding(config.vocab_size,
+                                         config.hidden_size)
+        self.layers = nn.ModuleList(
+            HyV4DecoderLayer(config, i)
+            for i in range(config.num_hidden_layers))
+        self.hc_head = HyV4HCHead(config)
+        self.norm = HyV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        rotary = HyV4RotaryEmbedding(config.qk_rope_head_dim,
+                                     config.max_position_embeddings,
+                                     base=config.rope_theta)
+        for layer in self.layers:
+            layer.self_attn.rotary_emb = rotary
+
+    def forward(self, input_ids: torch.Tensor,
+                attention_mask: Optional[torch.Tensor] = None,
+                position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        hidden_states = self.embed_tokens(input_ids.reshape(-1))
+        for layer in self.layers:
+            hidden_states = layer(hidden_states,
+                                  attention_mask=attention_mask,
+                                  position_ids=position_ids)
+        hidden_states = self.hc_head(hidden_states)
+        return self.norm(hidden_states)
+
+
+class HyV4ForCausalLM(nn.Module):
+    """Eager reference LM: fp32-OUTPUT head GEMM (accumulator dtype is an
+    open parity question — ledger E4-vLLM-head; do not claim more here)."""
+
+    def __init__(self, config: HyV4Config):
+        super().__init__()
+        self.config = config
+        self.model = HyV4Model(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size,
+                                 bias=False)
+
+    def forward(self, input_ids: torch.Tensor,
+                attention_mask: Optional[torch.Tensor] = None,
+                position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        hidden = self.model(input_ids, attention_mask=attention_mask,
+                            position_ids=position_ids)
+        if self.config.enable_lm_head_fp32:
+            return torch.mm(hidden.float(), self.lm_head.weight.t().float())
+        return self.lm_head(hidden)

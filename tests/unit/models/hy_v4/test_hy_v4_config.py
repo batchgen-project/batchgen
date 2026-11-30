@@ -113,6 +113,7 @@ def _tiny_cfg():
     cfg.kv_lora_rank = 16
     cfg.qk_nope_head_dim = 12
     cfg.qk_rope_head_dim = 4
+    cfg.compressed_kv_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim
     cfg.v_head_dim = 16
     cfg.num_attention_heads = 2
     return cfg
@@ -272,3 +273,47 @@ def test_moe_gate_and_clamp_semantics():
     out = moe(torch.randn(2, 3, cfg.hidden_size))
     assert tuple(out.shape) == (2, 3, cfg.hidden_size)
     assert torch.isfinite(out).all()
+
+
+def test_tiny_end_to_end_forward():
+    import torch
+    from batchgen.models.hy.hy_v4.model import HyV4ForCausalLM
+
+    torch.manual_seed(3)
+    cfg = _tiny_cfg()
+    cfg.vocab_size = 97
+    cfg.num_hidden_layers = 3
+    cfg.intermediate_size = 48
+    cfg.n_routed_experts = 8
+    cfg.num_experts_per_tok = 2
+    cfg.moe_intermediate_size = 16
+    cfg.n_shared_experts = 1
+    cfg.indexer_types = ["full", "full", "shared"]
+    cfg.layer_types = ["deepseek_sparse_attention"] * 3
+    cfg.validate()
+
+    m = HyV4ForCausalLM(cfg).float()
+    with torch.no_grad():
+        for p in m.parameters():
+            if p.dim() > 1:
+                p.normal_(std=0.02)
+    seq = 6
+    ids = torch.randint(0, cfg.vocab_size, (seq,))
+    mask = torch.triu(torch.full((seq, seq), float("-inf")), diagonal=1)
+    logits = m(ids, attention_mask=mask)
+    assert tuple(logits.shape) == (seq, cfg.vocab_size)
+    assert logits.dtype == torch.float32  # fp32-output head
+    assert torch.isfinite(logits).all()
+
+    # causality: changing a LATER token must not change EARLIER logits
+    ids2 = ids.clone()
+    ids2[-1] = (ids2[-1] + 1) % cfg.vocab_size
+    logits2 = m(ids2, attention_mask=mask)
+    assert torch.allclose(logits[:-1], logits2[:-1], atol=1e-5)
+    assert not torch.allclose(logits[-1], logits2[-1])
+
+    # iHC-disabled configs are refused by name
+    cfg.enable_ihc = False
+    m2 = HyV4ForCausalLM(cfg)
+    with pytest.raises(NotImplementedError, match="refused by name"):
+        m2(ids, attention_mask=mask)
