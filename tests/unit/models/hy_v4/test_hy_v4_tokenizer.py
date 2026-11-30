@@ -197,6 +197,16 @@ class TestTamperRefusals:
             HyV4Tokenizer()
 
 
+def _oracle_ids(result):
+    """Normalize oracle apply_chat_template(tokenize=True) output across
+    transformers versions: 4.x returns a bare id list, 5.x a BatchEncoding
+    mapping with input_ids."""
+    if isinstance(result, list):
+        return result
+    ids = result["input_ids"]
+    return ids[0] if ids and isinstance(ids[0], list) else ids
+
+
 class TestHFOracle:
     """Independent re-derivation: PreTrainedTokenizerFast over the same
     vendored tokenizer.json shares no code with HyV4Tokenizer."""
@@ -242,9 +252,9 @@ class TestHFOracle:
                 assert mine == ref
                 assert tok.apply_chat_template(
                     msgs, tokenize=True, add_generation_prompt=agp
-                ) == oracle.apply_chat_template(
+                ) == _oracle_ids(oracle.apply_chat_template(
                     msgs, tokenize=True, add_generation_prompt=agp
-                )
+                ))
                 compared += 1
         assert compared == 2 * len(SAMPLE_CHATS) > 0
 
@@ -275,11 +285,11 @@ class TestHFOracle:
                 assert tok.apply_chat_template(
                     msgs, tokenize=True, add_generation_prompt=agp,
                     tools=SAMPLE_TOOLS,
-                ) == oracle.apply_chat_template(
+                ) == _oracle_ids(oracle.apply_chat_template(
                     _normalize_tool_call_arguments(msgs),
                     tokenize=True, add_generation_prompt=agp,
                     tools=SAMPLE_TOOLS,
-                )
+                ))
                 assert "<tools>" in mine
                 compared += 1
         assert compared == 2 * len(SAMPLE_TOOL_CHATS) > 0
