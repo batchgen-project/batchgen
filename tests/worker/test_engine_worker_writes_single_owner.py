@@ -46,16 +46,6 @@ ALLOWED = {
         "_pending_kv_append_tensors",
         "_step_counters",
     ),
-    "batchgen/worker/prefill.py": (
-        "_prefill_wave_ordinal",
-    ),
-    "batchgen/worker/prefill_engine.py": (
-        "_prefill_admission_live",
-        "_prefill_admission_selection",
-        "_prefill_admission_state",
-        "_prefill_admission_totals",
-        "_prefill_reservation_outcome",
-    ),
     # D5 removed batchgen/worker/worker_lifecycle_engine.py from this list
     # entirely: buckets A/B converted to engine-owned state and plain
     # functions over declared inputs, and the composition roots (Init,

@@ -47,6 +47,7 @@ from batchgen.prefix_reuse.trajectory_frontier import KDASnapshotProfile
 import batchgen.sequence as sequence_module
 from batchgen.worker.rank_context import node_of_rank
 from batchgen.sequence import SequenceStatus
+from tests.prefill_source import load_prepare_prefill
 from tests.worker_method_source import (
     delegated_method_names,
     load_prefill_engine_methods,
@@ -149,6 +150,7 @@ def _worker_methods(dist):
         "Dict": Dict, "Tuple": Tuple, "hashlib": hashlib, "math": math,
         "logging": logging, "replace": dataclasses.replace, "torch": torch,
         "dist": dist, "core_engine": FakeCoreEngineModule,
+        "native_core_engine": FakeCoreEngineModule,
         "PrefillScheduler": PrefillScheduler,
         "PrefillCandidate": PrefillCandidate,
         "PrefillSelectionRequest": PrefillSelectionRequest,
@@ -170,6 +172,12 @@ def _worker_methods(dist):
         "node_of_rank": node_of_rank,
         "verdict_node_capacity": verdict_node_capacity,
     }
+    prepare_namespace = load_prepare_prefill(namespace)
+    namespace["_UNSET"] = prepare_namespace["_UNSET"]
+    engine = SimpleNamespace()
+    engine._prepare_prefill_batch = types.MethodType(
+        prepare_namespace["_prepare_prefill_batch"], engine
+    )
     exec(compile(module, str(WORKER), "exec"), namespace)
     methods = {name: namespace[name] for name in METHODS}
     # S5a pin migration: the pool-segment reader's real source now lives on
@@ -177,7 +185,7 @@ def _worker_methods(dist):
     methods.update(
         load_prefill_engine_methods(["_prefill_pool_segment_host_pages"], namespace)
     )
-    return methods
+    return methods, engine
 
 
 class FakeDist:
@@ -503,8 +511,18 @@ class FakeWorker:
             prefill_sequence_limits=lambda: limits
         )
         self.dist = dist or FakeDist(rank=rank, world_size=world_size)
-        for name, function in _worker_methods(self.dist).items():
+        methods, self._prefill_engine = _worker_methods(self.dist)
+        for name, function in methods.items():
             setattr(self, name, types.MethodType(function, self))
+
+    def _trajectory_tokens(self, seq, *, length):
+        raise AssertionError("this fixture does not estimate cached trajectory pages")
+
+    def _emit_prefix_cache_metric(self, *args, **kwargs):
+        raise AssertionError("this fixture disables prefix-cache debug metrics")
+
+    def _prefix_host_resource_fields(self):
+        raise AssertionError("this fixture disables prefix-cache debug metrics")
 
     def _get_num_nodes(self):
         return max(1, self.world_size // self.local_world_size)

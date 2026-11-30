@@ -43,8 +43,6 @@ WORKER_FILE = PACKAGE / "batchgen_worker.py"
 # (file, enclosing operation, closure, destination) -- exact, only shrinks.
 ALLOWED = {
     ('decode_engine.py', 'run', '<lambda>', 'local'),
-    ('prefill_engine.py', '_prepare_prefill_batch', '<lambda>', 'evicted_uuids.sort'),
-    ('prefill_engine.py', '_prepare_prefill_batch', '<lambda>', 'queueing_uuids.sort'),
 }
 
 

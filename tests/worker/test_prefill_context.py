@@ -370,11 +370,8 @@ def test_the_probe_pair_shares_one_context_because_their_reads_coincide():
 
 
 def test_the_stage_converted_exactly_its_own_methods():
-    """The file still holds worker-shaped operations: this is stage six of seven.
-
-    D7.7 converts the rest, so the guard that the whole FILE names no worker
-    belongs to that stage, not here.
-    """
+    """The final stage leaves no worker-shaped operation in the engine file."""
+    direct_parameter_methods = {"_config_prefill_for_batch", "_prepare_prefill_batch"}
     converted, worker_shaped = set(), set()
     for node in engine_class_node().body:
         if not isinstance(node, ast.FunctionDef):
@@ -382,15 +379,16 @@ def test_the_stage_converted_exactly_its_own_methods():
         args = [arg.arg for arg in node.args.args]
         if len(args) >= 2 and args[1] == "worker":
             worker_shaped.add(node.name)
-        elif len(args) >= 2 and args[1] == "ctx" or node.name in STATELESS_METHODS:
+        elif (
+            len(args) >= 2 and args[1] == "ctx"
+            or node.name in STATELESS_METHODS | direct_parameter_methods
+        ):
             converted.add(node.name)
-    assert converted == METHODS
-    assert not worker_shaped & METHODS
-    assert worker_shaped, "nothing left to convert, but D7.6 is not the last stage"
-    # The six stages are disjoint, and what is left is what D7.7 takes:
-    # fourteen converted in D7.1, five in D7.2, nine in D7.3, seven in D7.4,
-    # four in D7.5, one here, and only `_prepare_prefill_batch` still
-    # worker-shaped. `_config_prefill_for_batch` takes direct parameters.
+    assert converted == METHODS | direct_parameter_methods
+    assert not worker_shaped & (METHODS | direct_parameter_methods)
+    assert worker_shaped == set(), "the final stage must convert every worker-shaped method"
+    # The six context stages are disjoint. Configuration and D7.7's
+    # preparation take direct parameters, completing the conversion.
     assert D7_1_METHODS.isdisjoint(D7_2_METHODS)
     assert D7_3_METHODS.isdisjoint(D7_1_METHODS | D7_2_METHODS)
     assert D7_4_METHODS.isdisjoint(D7_1_METHODS | D7_2_METHODS | D7_3_METHODS)
@@ -401,14 +399,13 @@ def test_the_stage_converted_exactly_its_own_methods():
         D7_1_METHODS | D7_2_METHODS | D7_3_METHODS | D7_4_METHODS
         | D7_5_METHODS
     )
-    assert worker_shaped == {
-        "_prepare_prefill_batch",
-    }
+    assert direct_parameter_methods.isdisjoint(METHODS)
+    assert len(direct_parameter_methods & {"_prepare_prefill_batch"}) == 1
     assert (
         len(D7_1_METHODS), len(D7_2_METHODS), len(D7_3_METHODS),
         len(D7_4_METHODS), len(D7_5_METHODS), len(D7_6_METHODS),
         len(worker_shaped),
-    ) == (14, 5, 9, 7, 4, 1, 1)
+    ) == (14, 5, 9, 7, 4, 1, 0)
 
 
 # --------------------------------------------------------------------------- #
