@@ -1,9 +1,7 @@
 """Prefill wave planning and lifecycle behind a worker seam.
 
-The engine is intentionally stateless.  An operation that has not been
-converted yet receives the live worker as its collaborator, then rebinds
-``self`` to that worker so the moved statements keep their original state
-access and call spellings.
+The engine is intentionally stateless. Every operation receives declared
+values and bound collaborators; the worker applies returned attribute bindings.
 
 D7.1 converted the small pure readers and predicates: each takes a frozen
 plain-value context and explicit keyword-only collaborator callables, and none
@@ -116,7 +114,7 @@ import math
 import os
 import time
 from dataclasses import dataclass, replace
-from typing import Callable, Dict, List, Optional, Protocol, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Protocol, Tuple
 
 import torch
 import torch.distributed as dist
@@ -133,7 +131,7 @@ from batchgen.prefill.prepack import (
     prepack_sequences,
 )
 from batchgen.lifespan import SeqEvent
-from batchgen.native_loader import core_engine
+from batchgen.native_loader import core_engine as native_core_engine
 from batchgen.phase_lifecycle import AdmitContext
 from batchgen.query_book import (
     QueryBookPoolCapacityError,
@@ -842,6 +840,20 @@ class PrefillModelStateBinder(Protocol):
     def _reset_prefill_prepack_metadata(self) -> None: ...
     def _verify_prefill_pool_offload_bytes(self) -> None: ...
     def _materialized_pool_layers(self): ...
+
+
+_UNSET = object()
+
+
+class PrepareOutcome(NamedTuple):
+    """Worker attribute bindings to apply only after successful preparation."""
+
+    admission_state: object = _UNSET
+    admission_selection: object = _UNSET
+    admission_totals: object = _UNSET
+    admission_live: object = _UNSET
+    reservation_outcome: object = _UNSET
+    wave_ordinal: object = _UNSET
 
 
 class PrefillEngine:
@@ -4053,7 +4065,41 @@ class PrefillEngine:
 
         return new_tokens
 
-    def _prepare_prefill_batch(self, worker) -> List[str]:
+    def _prepare_prefill_batch(
+        self, *,
+        core_engine,
+        enable_host_kv_eviction,
+        enable_prefix_cache,
+        global_batch,
+        local_rank,
+        prefix_cache_coordinator,
+        prefix_cache_debug_stats,
+        prefix_cache_runtime_config,
+        rank,
+        rank_ctx,
+        torch_device,
+        world_size,
+        prefill_wave_ordinal: int,
+        prefill_binding_cap_counts: Dict[str, int],
+        assign_decode_dp_groups,
+        check_decode_dp_group_plan_identical,
+        describe_prefill_admission_blockers,
+        emit_prefix_cache_metric,
+        get_effective_chunk_size,
+        get_host_kv_free_pages,
+        get_host_kv_total_pages,
+        get_num_nodes,
+        host_views_by_group,
+        make_prefill_selection_request,
+        prefill_candidate_digest,
+        prefill_prefix_pool_enabled,
+        prefill_prefix_pressure,
+        prefill_sequence_limits,
+        prefix_host_resource_fields,
+        reject_unsatisfiable_prefill_requests,
+        trajectory_frontier_eviction_hook,
+        trajectory_tokens,
+    ) -> Tuple[List[str], PrepareOutcome]:
         """
         Select sequences for prefill based on HOST KV cache capacity.
 
@@ -4069,51 +4115,58 @@ class PrefillEngine:
         EVICTED sequences get weighted priority (more decoded = higher priority)
         and re-enter through the prefill path.
         """
-        # The moved body is kept VERBATIM from batchgen_worker.py: source pins
-        # depend on its original self. spellings. Rebinding self to the worker
-        # preserves those spellings; this engine instance remains stateless.
-        self = worker
+        # State values and bound operations arrive as explicit inputs.
+        wave_ordinal = prefill_wave_ordinal
         # Collect candidates: evicted sequences first (weighted priority), then new
         evicted_uuids = []
-        if self.enable_host_kv_eviction:
-            evicted_uuids = self.global_batch.get_sequences_by_status(SequenceStatus.EVICTED)
+        if enable_host_kv_eviction:
+            evicted_uuids = global_batch.get_sequences_by_status(SequenceStatus.EVICTED)
             # Weighted priority: more decoded tokens = higher priority (less wasted work)
             evicted_uuids.sort(key=lambda u: (
-                -self.global_batch.get_sequence(u).total_decoded_before_eviction,
-                self.global_batch.get_sequence(u).global_idx
+                -global_batch.get_sequence(u).total_decoded_before_eviction,
+                global_batch.get_sequence(u).global_idx
             ))
 
-        queueing_uuids = self.global_batch.get_sequences_by_status(SequenceStatus.QUEUEING)
-        queueing_uuids.sort(key=lambda uuid: self.global_batch.get_sequence(uuid).global_idx)
+        queueing_uuids = global_batch.get_sequences_by_status(SequenceStatus.QUEUEING)
+        queueing_uuids.sort(key=lambda uuid: global_batch.get_sequence(uuid).global_idx)
 
         all_candidates = evicted_uuids + queueing_uuids
-        self._prefill_admission_state = None
-        self._prefill_admission_selection = None
-        self._prefill_admission_totals = None
-        self._prefill_admission_live = False
+        admission_state = None
+        admission_selection = None
+        prepared_admission_totals = None
+        admission_live = False
         # Reset here, not at the reservation: _prepare_prefill_batch always runs
         # before _reserve_prefill_host_kv in the scheduler loop, so an iteration
         # that selects nothing reports "not attempted" rather than carrying the
         # previous iteration's verdict into the guard.
-        self._prefill_reservation_outcome = None
+        reservation_outcome = None
         if not all_candidates:
             # Clause C7: nothing offered -- the scheduling pool gave this wave
             # no QUEUEING or EVICTED candidate. Recorded so an idle formation
             # is distinguishable from a capacity-bound one in the summary.
-            record_prefill_binding_cap(
-                self,
-                PrefillWaveCapRecord(
+            wave_ordinal = record_prefill_binding_cap(
+                wave_ordinal=wave_ordinal,
+                binding_cap_counts=prefill_binding_cap_counts,
+                rank=rank,
+                record=PrefillWaveCapRecord(
                     cap=PREFILL_CAP_SCHEDULING_POOL_EMPTY,
                     candidates_offered=0,
                     candidates_admitted=0,
                     admitted_prompt_tokens=0,
                 ),
             )
-            return []
+            return [], PrepareOutcome(
+                admission_state=admission_state,
+                admission_selection=admission_selection,
+                admission_totals=prepared_admission_totals,
+                admission_live=admission_live,
+                reservation_outcome=reservation_outcome,
+                wave_ordinal=wave_ordinal,
+            )
 
-        num_nodes = self._get_num_nodes()
-        chunk_size = self._get_effective_chunk_size()
-        sequence_limits = self._prefill_sequence_limits()
+        num_nodes = get_num_nodes()
+        chunk_size = get_effective_chunk_size()
+        sequence_limits = prefill_sequence_limits()
         node_sequence_free = sequence_limits.get("max_sequences_per_node")
         rank_sequence_free = sequence_limits.get("max_sequences_per_rank")
         if node_sequence_free is not None and rank_sequence_free is not None:
@@ -4131,7 +4184,7 @@ class PrefillEngine:
             local_sequence_free = -1
 
         # Step 1: Get this node's host KV free pages
-        local_host_free = self._get_host_kv_free_pages()
+        local_host_free = get_host_kv_free_pages()
 
         # This iteration's live set, reported into the gather below so the
         # reclaim branch and the scheduler loop's no-progress guard both decide
@@ -4141,16 +4194,16 @@ class PrefillEngine:
         # lets ranks raise on different iterations, i.e. diverge on the very
         # failure path the guard exists to make clean.
         local_live = (
-            self.global_batch.has_prefilled()
-            or self.global_batch.has_in_decode()
-            or self.global_batch.has_on_hold()
+            global_batch.has_prefilled()
+            or global_batch.has_in_decode()
+            or global_batch.has_on_hold()
         )
         # Admission reclaim and the guard both branch on the candidate snapshot
         # each rank builds from its own global_batch. Carry a digest of the
         # fields that snapshot is derived from, so a divergence is named here
         # instead of sending one rank into a reclaim collective the others
         # never enter (same pattern as _check_pool_plan_identical).
-        candidate_digest = self._prefill_candidate_digest(all_candidates)
+        candidate_digest = prefill_candidate_digest(all_candidates)
         # Prefix-cache pressure moves while a prefix load or an attachment
         # release is in flight -- an attachment release in particular makes
         # pages reclaimable WITHOUT changing the free count -- which is what
@@ -4162,8 +4215,8 @@ class PrefillEngine:
         # the node uses the leader's gathered value, so gating on the leader's
         # own live set keeps the component rank-uniform.
         prefix_pressure = (
-            self._prefill_prefix_pressure()
-            if self.local_rank == 0 and not local_live
+            prefill_prefix_pressure()
+            if local_rank == 0 and not local_live
             else (-1, -1, -1)
         )
         # Retained prefix pages this node can reclaim right now (resident, no
@@ -4176,11 +4229,11 @@ class PrefillEngine:
         # coordinator lock, same order as the pressure scan above, and unlike it
         # taken on every iteration -- which is why it mutates nothing.
         report_releasable = (
-            self.prefix_cache_coordinator.count_releasable_pages(0)
+            prefix_cache_coordinator.count_releasable_pages(0)
             if (
-                self.local_rank == 0
-                and self.enable_prefix_cache
-                and self.prefix_cache_coordinator is not None
+                local_rank == 0
+                and enable_prefix_cache
+                and prefix_cache_coordinator is not None
             )
             else -1
         )
@@ -4192,10 +4245,10 @@ class PrefillEngine:
         # state is per GPU; every rank reports its free count and the scheduler
         # uses the node minimum. This keeps every rank's selection identical
         # even if a prior lifecycle bug left one TP group asymmetric.
-        report_node = self.rank_ctx.node_of(self.rank)
-        report_host_free = local_host_free if self.local_rank == 0 else -1
+        report_node = rank_ctx.node_of(rank)
+        report_host_free = local_host_free if local_rank == 0 else -1
         report_host_total = (
-            self._get_host_kv_total_pages() if self.local_rank == 0 else -1
+            get_host_kv_total_pages() if local_rank == 0 else -1
         )
         # One row per rank; -1 marks "not reported by this rank":
         #   [0] node id of this rank
@@ -4221,22 +4274,22 @@ class PrefillEngine:
                 report_releasable,
             ],
             dtype=torch.int64,
-            device=self.torch_device,
+            device=torch_device,
         )
-        gathered = [torch.zeros_like(free_tensor) for _ in range(self.world_size)]
+        gathered = [torch.zeros_like(free_tensor) for _ in range(world_size)]
         dist.all_gather(gathered, free_tensor)
 
         gathered_digests = {int(item[6].item()) for item in gathered}
         if len(gathered_digests) != 1:
             raise PrefillAdmissionStateDivergence(
                 f"prefill admission candidates diverged across ranks: rank "
-                f"{self.rank} digest {candidate_digest} over "
+                f"{rank} digest {candidate_digest} over "
                 f"{len(all_candidates)} candidates; gathered "
                 f"{sorted(gathered_digests)}"
             )
         # Rank-uniform liveness. OR, not AND: a false "live" only postpones the
         # guard, a false "not live" fails a worker that still had work to do.
-        self._prefill_admission_live = any(
+        admission_live = any(
             int(item[5].item()) != 0 for item in gathered
         )
 
@@ -4276,7 +4329,7 @@ class PrefillEngine:
         # directly; the attribute write is the published snapshot the
         # scheduler loop's no-progress guard describes a LATER iteration from.
         admission_totals = tuple(per_node_host_total)
-        self._prefill_admission_totals = admission_totals
+        prepared_admission_totals = admission_totals
 
         gathered_scopes = {int(item[2].item()) for item in gathered}
         if len(gathered_scopes) != 1:
@@ -4307,7 +4360,7 @@ class PrefillEngine:
                 f"unknown prefill sequence-capacity scope {gathered_scope}"
             )
 
-        if self.rank == 0:
+        if rank == 0:
             logging.info(f"Per-node host KV free pages: {per_node_host_free} (chunk_size={chunk_size})")
             if per_node_sequence_free is not None:
                 logging.info(
@@ -4323,12 +4376,12 @@ class PrefillEngine:
         # _assign_decode_dp_groups is documented to run at admission/prefill
         # config, is idempotent (re-entrant sequences keep the group their
         # head-sharded KDA state lives on), and is deterministic across ranks.
-        self._assign_decode_dp_groups(all_candidates)
+        assign_decode_dp_groups(all_candidates)
         # The map decides this wave's node mapping (below), its bindings and
         # its KDA state, so verify agreement BEFORE any of them is derived:
         # _prepare_prefill_batch is already collective, and this is the first
         # all-ranks point after the stamp.
-        self._check_decode_dp_group_plan_identical(all_candidates)
+        check_decode_dp_group_plan_identical(all_candidates)
 
         # Step 3: Select sequences considering per-node host KV capacity.
         # The NCCL gather above and the logging below stay here; the greedy
@@ -4336,7 +4389,7 @@ class PrefillEngine:
         # additionally supplies a persistent KDA-state limit: unlike the token
         # cap used later by prepack, a KDA slot remains occupied until the
         # sequence completes or is evicted.
-        selection = self._make_prefill_selection_request(
+        selection = make_prefill_selection_request(
             all_candidates,
             per_node_host_free,
             num_nodes,
@@ -4363,7 +4416,7 @@ class PrefillEngine:
         # prompt. Rank-uniform: per_node_host_total is gathered and the
         # candidate snapshot was digest-checked above, so every rank rejects the
         # same uuids with no further collective.
-        rejected_uuids = self._reject_unsatisfiable_prefill_requests(
+        rejected_uuids = reject_unsatisfiable_prefill_requests(
             selection, per_node_host_total, required_pages
         )
         if rejected_uuids:
@@ -4371,8 +4424,8 @@ class PrefillEngine:
             # next iteration instead of selecting against removed sequences; the
             # cleared state also resets the no-progress streak, which is correct
             # -- this iteration did make progress.
-            self._prefill_admission_state = None
-            self._prefill_admission_selection = None
+            admission_state = None
+            admission_selection = None
             # Clause C7: this wave selected nothing because oversized QUEUEING
             # requests were failed on the per-request channel, not because a
             # capacity refused the next candidate. Recorded under its own name
@@ -4384,9 +4437,11 @@ class PrefillEngine:
                 for candidate in selection.candidates
                 if candidate.uuid == rejected_uuids[0]
             )
-            record_prefill_binding_cap(
-                self,
-                PrefillWaveCapRecord(
+            wave_ordinal = record_prefill_binding_cap(
+                wave_ordinal=wave_ordinal,
+                binding_cap_counts=prefill_binding_cap_counts,
+                rank=rank,
+                record=PrefillWaveCapRecord(
                     cap=PREFILL_CAP_OVERSIZED_REQUESTS_REJECTED,
                     candidates_offered=len(selection.candidates),
                     candidates_admitted=0,
@@ -4399,7 +4454,14 @@ class PrefillEngine:
                     ),
                 ),
             )
-            return []
+            return [], PrepareOutcome(
+                admission_state=admission_state,
+                admission_selection=admission_selection,
+                admission_totals=prepared_admission_totals,
+                admission_live=admission_live,
+                reservation_outcome=reservation_outcome,
+                wave_ordinal=wave_ordinal,
+            )
         wave_selection = PrefillScheduler.select_prefill_wave(selection)
         prefill_batch = list(wave_selection.admitted_uuids)
         # The in-wave prefix pool releases every cross-wave lookup hit and
@@ -4407,9 +4469,9 @@ class PrefillEngine:
         # there: discounting it over-admits, and the allocation fails once the
         # retained prefixes are all pinned by live sequences. Those retained
         # pages are reclaimable instead.
-        pool_mode = self._prefill_prefix_pool_enabled()
+        pool_mode = prefill_prefix_pool_enabled()
         if (
-            self.enable_prefix_cache and selection.candidates and not pool_mode
+            enable_prefix_cache and selection.candidates and not pool_mode
             and per_rank_sequence_free is None
             and per_node_sequence_free is None
         ):
@@ -4424,22 +4486,22 @@ class PrefillEngine:
                 estimate_prefix_cached_pages_for_prefill,
             )
             estimated_values = [0] * (len(selection.candidates) + 1)
-            if self.local_rank == 0:
+            if local_rank == 0:
                 try:
                     for index, candidate in enumerate(selection.candidates):
                         if candidate.node_id != report_node or candidate.is_evicted:
                             continue
-                        seq = self.global_batch.get_sequence(candidate.uuid)
+                        seq = global_batch.get_sequence(candidate.uuid)
                         estimated_values[index] = estimate_prefix_cached_pages_for_prefill(
-                            coordinator=self.prefix_cache_coordinator,
+                            coordinator=prefix_cache_coordinator,
                             namespace_digest=(
-                                self.prefix_cache_runtime_config.namespace_digest
+                                prefix_cache_runtime_config.namespace_digest
                             ),
-                            prompt_token_ids=self._trajectory_tokens(
+                            prompt_token_ids=trajectory_tokens(
                                 seq, length=seq.prompt_length
                             ).tolist(),
                             page_size_tokens=(
-                                self.prefix_cache_runtime_config.group_specs[0]
+                                prefix_cache_runtime_config.group_specs[0]
                                 .raw_page_tokens
                             ),
                         )
@@ -4448,7 +4510,7 @@ class PrefillEngine:
                     estimated_values[-1] = 1
             estimated = torch.tensor(
                 estimated_values, dtype=torch.int64,
-                device=self.torch_device,
+                device=torch_device,
             )
             dist.all_reduce(estimated, op=dist.ReduceOp.MAX)
             if int(estimated[-1].item()):
@@ -4496,7 +4558,7 @@ class PrefillEngine:
         any_node_can_fit = any(_fits(c) for c in slot_admissible)
         reclaim_outcome = (0, 0)
         if (
-            self.enable_prefix_cache
+            enable_prefix_cache
             and slot_admissible
             and (
                 len(prefill_batch) < len(slot_admissible) if pool_mode
@@ -4512,7 +4574,7 @@ class PrefillEngine:
                 # verdict every rank computed from the same gathered totals.
                 raise PrefillAdmissionStalled(
                     "no prefix-cache request fits the total Host KV pool: "
-                    + self._describe_prefill_admission_blockers(
+                    + describe_prefill_admission_blockers(
                         selection, admission_totals
                     )
                 )
@@ -4533,11 +4595,11 @@ class PrefillEngine:
             # A reclaim moves pages from reclaimable to free. Re-report BOTH, or
             # the refreshed budget below counts the released pages twice.
             updated_local_releasable = -1
-            local_frontier_hook = self._trajectory_frontier_eviction_hook()
+            local_frontier_hook = trajectory_frontier_eviction_hook()
             reclaimed_pages = EvictedPageRecorder(local_frontier_hook)
-            if self.local_rank == 0:
+            if local_rank == 0:
                 try:
-                    worker_view = self.core_engine.host_paged_kv_worker_view
+                    worker_view = core_engine.host_paged_kv_worker_view
                     stats = worker_view.get_stats()
                     updated_local_free = int(stats.num_free_pages)
                     required, page_target = prefill_reclaim_target_pages(
@@ -4546,38 +4608,38 @@ class PrefillEngine:
                     )
                     if required:
                         released = reclaim_prefix_pages_for_host_admission(
-                            core_engine_module=core_engine,
-                            coordinator=self.prefix_cache_coordinator,
-                            worker_views_by_group=self._host_views_by_group(),
+                            core_engine_module=native_core_engine,
+                            coordinator=prefix_cache_coordinator,
+                            worker_views_by_group=host_views_by_group(),
                             group_id=0,
                             page_target=page_target,
-                            max_scan_nodes=self.prefix_cache_runtime_config.max_nodes,
+                            max_scan_nodes=prefix_cache_runtime_config.max_nodes,
                             frontier_hook=reclaimed_pages,
                         )
-                        updated_local_free = self._get_host_kv_free_pages()
+                        updated_local_free = get_host_kv_free_pages()
                         updated_local_releasable = (
-                            self.prefix_cache_coordinator.count_releasable_pages(0)
+                            prefix_cache_coordinator.count_releasable_pages(0)
                         )
                         logging.info(
                             "[PREFIX_CACHE] admission reclaimed %s Host pages on node %s "
                             "(free=%s, target=%s)",
                             released, report_node, updated_local_free, required,
                         )
-                        if self.prefix_cache_debug_stats:
-                            self._emit_prefix_cache_metric(
+                        if prefix_cache_debug_stats:
+                            emit_prefix_cache_metric(
                                 "prefix_reclaim",
                                 reason="host_admission",
                                 node=int(report_node),
                                 page_target=int(page_target),
                                 released_pages=int(released),
-                                **self._prefix_host_resource_fields(),
+                                **prefix_host_resource_fields(),
                             )
                 except Exception:
                     logging.exception("[PREFIX_CACHE] admission eviction failed")
                     failure = 1
             failed = torch.tensor(
                 [failure, reclaimed_pages.page_count],
-                dtype=torch.int64, device=self.torch_device,
+                dtype=torch.int64, device=torch_device,
             )
             dist.all_reduce(failed, op=dist.ReduceOp.MAX)
             if int(failed[0].item()) != 0:
@@ -4590,16 +4652,16 @@ class PrefillEngine:
             # every rank runs its own hook on its node's reclaimed map.
             frontier_failure = 0
             if reclaimed_page_count != 0:
-                gathered_reclaims = [None] * self.world_size
+                gathered_reclaims = [None] * world_size
                 dist.all_gather_object(
                     gathered_reclaims,
                     (
                         report_node,
                         reclaimed_pages.pages_by_group
-                        if self.local_rank == 0 else None,
+                        if local_rank == 0 else None,
                     ),
                 )
-                if self.local_rank != 0:
+                if local_rank != 0:
                     try:
                         retire_node_frontiers(
                             gathered=gathered_reclaims,
@@ -4617,9 +4679,9 @@ class PrefillEngine:
                     report_node, updated_local_free, frontier_failure,
                     updated_local_releasable,
                 ],
-                dtype=torch.int64, device=self.torch_device,
+                dtype=torch.int64, device=torch_device,
             )
-            gathered = [torch.zeros_like(updated) for _ in range(self.world_size)]
+            gathered = [torch.zeros_like(updated) for _ in range(world_size)]
             dist.all_gather(gathered, updated)
             if any(int(item[2].item()) != 0 for item in gathered):
                 raise RuntimeError(
@@ -4640,13 +4702,13 @@ class PrefillEngine:
             )
             wave_selection = PrefillScheduler.select_prefill_wave(selection)
             prefill_batch = list(wave_selection.admitted_uuids)
-            if not prefill_batch and not self._prefill_admission_live:
+            if not prefill_batch and not admission_live:
                 # Nothing is live on ANY rank, so nothing will decode, complete, or
                 # free a page or a slot: an empty wave here would repeat forever.
                 raise PrefillAdmissionStalled(
                     "prefix cache prefill admission made no progress after "
                     "eviction with no live sequence: "
-                    + self._describe_prefill_admission_blockers(
+                    + describe_prefill_admission_blockers(
                         selection, admission_totals
                     )
                 )
@@ -4661,7 +4723,7 @@ class PrefillEngine:
         # release is in flight, this wave's reclaim outcome, and the reduced live
         # bit. The scheduler loop folds the Host reservation outcome in on top
         # (_prefill_admission_guard_state).
-        self._prefill_admission_state = (
+        admission_state = (
             tuple(per_node_host_free),
             tuple(per_node_host_total),
             None if per_rank_sequence_free is None else tuple(per_rank_sequence_free),
@@ -4677,14 +4739,14 @@ class PrefillEngine:
             ),
             tuple(per_node_prefix_pressure),
             reclaim_outcome,
-            self._prefill_admission_live,
+            admission_live,
         )
-        self._prefill_admission_selection = selection
+        admission_selection = selection
 
-        if self.rank == 0:
+        if rank == 0:
             n_evicted = sum(
                 1 for u in prefill_batch
-                if self.global_batch.get_sequence(u).status == SequenceStatus.EVICTED
+                if global_batch.get_sequence(u).status == SequenceStatus.EVICTED
             )
             logging.info(
                 f"[PREFILL] Selected {len(prefill_batch)} sequences "
@@ -4694,9 +4756,21 @@ class PrefillEngine:
         # Clause C7: record THIS wave's binding cap -- the record of the final
         # selection the wave actually uses (initial, prefix-estimate, or
         # post-reclaim), produced by that selection's own exit path.
-        record_prefill_binding_cap(self, wave_selection.cap_record)
+        wave_ordinal = record_prefill_binding_cap(
+            wave_ordinal=wave_ordinal,
+            binding_cap_counts=prefill_binding_cap_counts,
+            rank=rank,
+            record=wave_selection.cap_record,
+        )
 
-        return prefill_batch
+        return prefill_batch, PrepareOutcome(
+            admission_state=admission_state,
+            admission_selection=admission_selection,
+            admission_totals=prepared_admission_totals,
+            admission_live=admission_live,
+            reservation_outcome=reservation_outcome,
+            wave_ordinal=wave_ordinal,
+        )
 
     def _config_prefill_for_batch(
         self, prefill_uuids: List[str], *, token_cap: int,

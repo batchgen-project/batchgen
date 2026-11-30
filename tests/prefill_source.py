@@ -257,3 +257,25 @@ def load_prefill(namespace=None):
     nodes = nodes[:1] + _probe_key_assigns(tree) + nodes[1:]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
     return namespace
+
+
+def load_prepare_prefill(namespace=None):
+    """Load the direct-input preparation method and its outcome without CUDA."""
+    from tests.worker_method_source import prefill_engine_method_node
+
+    tree = ast.parse(SOURCE.read_text())
+    nodes = [
+        node for node in tree.body
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module in {"__future__", "typing"}
+        ) or (
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "_UNSET"
+                    for target in node.targets)
+        ) or isinstance(node, ast.ClassDef) and node.name == "PrepareOutcome"
+    ]
+    nodes.append(prefill_engine_method_node("_prepare_prefill_batch"))
+    scope = dict(namespace or {})
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), scope)
+    return scope

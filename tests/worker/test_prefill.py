@@ -643,7 +643,7 @@ def test_wave_record_describe_names_cap_and_counts():
 
 
 class _RecorderWorker:
-    """The three attributes ``record_prefill_binding_cap`` touches."""
+    """Explicit recorder inputs held by its caller."""
 
     def __init__(self, rank=0):
         self.rank = rank
@@ -670,9 +670,15 @@ def test_binding_cap_recorder_counts_and_logs_one_line(caplog):
     from batchgen.worker.prefill import record_prefill_binding_cap
 
     worker = _RecorderWorker(rank=0)
+    wave_ordinal = worker._prefill_wave_ordinal
     with caplog.at_level(logging.INFO):
-        record_prefill_binding_cap(worker, _host_record())
-    assert worker._prefill_wave_ordinal == 1
+        wave_ordinal = record_prefill_binding_cap(
+            wave_ordinal=wave_ordinal,
+            binding_cap_counts=worker.prefill_binding_cap_counts,
+            rank=worker.rank,
+            record=_host_record(),
+        )
+    assert wave_ordinal == 1
     assert worker.prefill_binding_cap_counts == {PREFILL_CAP_HOST_KV_PAGES: 1}
     lines = [
         r.getMessage() for r in caplog.records if "binding cap" in r.getMessage()
@@ -691,6 +697,7 @@ def test_binding_cap_recorder_accumulates_per_cap_name(caplog):
     from batchgen.worker.prefill import record_prefill_binding_cap
 
     worker = _RecorderWorker(rank=0)
+    wave_ordinal = worker._prefill_wave_ordinal
     empty = PrefillWaveCapRecord(
         cap=PREFILL_CAP_SCHEDULING_POOL_EMPTY,
         candidates_offered=0,
@@ -698,10 +705,25 @@ def test_binding_cap_recorder_accumulates_per_cap_name(caplog):
         admitted_prompt_tokens=0,
     )
     with caplog.at_level(logging.INFO):
-        record_prefill_binding_cap(worker, _host_record())
-        record_prefill_binding_cap(worker, _host_record())
-        record_prefill_binding_cap(worker, empty)
-    assert worker._prefill_wave_ordinal == 3
+        wave_ordinal = record_prefill_binding_cap(
+            wave_ordinal=wave_ordinal,
+            binding_cap_counts=worker.prefill_binding_cap_counts,
+            rank=worker.rank,
+            record=_host_record(),
+        )
+        wave_ordinal = record_prefill_binding_cap(
+            wave_ordinal=wave_ordinal,
+            binding_cap_counts=worker.prefill_binding_cap_counts,
+            rank=worker.rank,
+            record=_host_record(),
+        )
+        wave_ordinal = record_prefill_binding_cap(
+            wave_ordinal=wave_ordinal,
+            binding_cap_counts=worker.prefill_binding_cap_counts,
+            rank=worker.rank,
+            record=empty,
+        )
+    assert wave_ordinal == 3
     assert worker.prefill_binding_cap_counts == {
         PREFILL_CAP_HOST_KV_PAGES: 2,
         PREFILL_CAP_SCHEDULING_POOL_EMPTY: 1,
@@ -716,9 +738,15 @@ def test_binding_cap_recorder_counts_on_every_rank_logs_on_rank0_only(caplog):
     from batchgen.worker.prefill import record_prefill_binding_cap
 
     worker = _RecorderWorker(rank=3)
+    wave_ordinal = worker._prefill_wave_ordinal
     with caplog.at_level(logging.INFO):
-        record_prefill_binding_cap(worker, _host_record())
-    assert worker._prefill_wave_ordinal == 1
+        wave_ordinal = record_prefill_binding_cap(
+            wave_ordinal=wave_ordinal,
+            binding_cap_counts=worker.prefill_binding_cap_counts,
+            rank=worker.rank,
+            record=_host_record(),
+        )
+    assert wave_ordinal == 1
     assert worker.prefill_binding_cap_counts == {PREFILL_CAP_HOST_KV_PAGES: 1}
     assert not [
         r for r in caplog.records if "binding cap" in r.getMessage()

@@ -498,15 +498,15 @@ def test_prefill_selection_groups_candidates_before_requiring_a_group():
     the group their head-sharded KDA state already lives on.
     """
     # R2: _prepare_prefill_batch's body lives on PrefillEngine.
-    from tests.worker_method_source import worker_shaped_method_node
+    from tests.worker_method_source import prefill_engine_method_node
 
-    method = worker_shaped_method_node("_prepare_prefill_batch")
+    method = prefill_engine_method_node("_prepare_prefill_batch")
     assign_line = selection_line = None
     for node in ast.walk(method):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "_assign_decode_dp_groups" and assign_line is None:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "assign_decode_dp_groups" and assign_line is None:
                 assign_line = node.lineno
-            if node.func.attr == "_make_prefill_selection_request" and selection_line is None:
+            if node.func.id == "make_prefill_selection_request" and selection_line is None:
                 selection_line = node.lineno
     assert assign_line is not None, (
         "_prepare_prefill_batch must assign decode_dp_groups to its candidates"

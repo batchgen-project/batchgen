@@ -203,7 +203,7 @@ from batchgen.worker.decode_engine import (
 	_DECODE_WAIT_COMPLETED,
 	DecoupledGpuDecode,
 )
-from batchgen.worker.prefill_engine import PrefillEngine
+from batchgen.worker.prefill_engine import PrefillEngine, _UNSET
 from batchgen.worker.worker_lifecycle_engine import (
 	WorkerLifecycleEngine,
 	build_rank_context,
@@ -5765,13 +5765,59 @@ class BatchGenWorker:
 		)
 
 	def _prepare_prefill_batch(self) -> List[str]:
-		# The engine receives this worker as its sole state collaborator.
+		# Resolve explicit state values and bound operations.
 		engine = getattr(self, "_prefill_engine", None)
 		if engine is None:
 			from batchgen.worker.prefill_engine import PrefillEngine
 			engine = PrefillEngine()
 			self._prefill_engine = engine
-		return engine._prepare_prefill_batch(self)
+		prefill_uuids, outcome = engine._prepare_prefill_batch(
+			core_engine=self.core_engine,
+			enable_host_kv_eviction=self.enable_host_kv_eviction,
+			enable_prefix_cache=self.enable_prefix_cache,
+			global_batch=self.global_batch,
+			local_rank=self.local_rank,
+			prefix_cache_coordinator=self.prefix_cache_coordinator,
+			prefix_cache_debug_stats=self.prefix_cache_debug_stats,
+			prefix_cache_runtime_config=self.prefix_cache_runtime_config,
+			rank=self.rank,
+			rank_ctx=self.rank_ctx,
+			torch_device=self.torch_device,
+			world_size=self.world_size,
+			prefill_wave_ordinal=self._prefill_wave_ordinal,
+			prefill_binding_cap_counts=self.prefill_binding_cap_counts,
+			assign_decode_dp_groups=self._assign_decode_dp_groups,
+			check_decode_dp_group_plan_identical=self._check_decode_dp_group_plan_identical,
+			describe_prefill_admission_blockers=self._describe_prefill_admission_blockers,
+			emit_prefix_cache_metric=self._emit_prefix_cache_metric,
+			get_effective_chunk_size=self._get_effective_chunk_size,
+			get_host_kv_free_pages=self._get_host_kv_free_pages,
+			get_host_kv_total_pages=self._get_host_kv_total_pages,
+			get_num_nodes=self._get_num_nodes,
+			host_views_by_group=self._host_views_by_group,
+			make_prefill_selection_request=self._make_prefill_selection_request,
+			prefill_candidate_digest=self._prefill_candidate_digest,
+			prefill_prefix_pool_enabled=self._prefill_prefix_pool_enabled,
+			prefill_prefix_pressure=self._prefill_prefix_pressure,
+			prefill_sequence_limits=self._prefill_sequence_limits,
+			prefix_host_resource_fields=self._prefix_host_resource_fields,
+			reject_unsatisfiable_prefill_requests=self._reject_unsatisfiable_prefill_requests,
+			trajectory_frontier_eviction_hook=self._trajectory_frontier_eviction_hook,
+			trajectory_tokens=self._trajectory_tokens,
+		)
+		if outcome.admission_state is not _UNSET:
+			self._prefill_admission_state = outcome.admission_state
+		if outcome.admission_selection is not _UNSET:
+			self._prefill_admission_selection = outcome.admission_selection
+		if outcome.admission_totals is not _UNSET:
+			self._prefill_admission_totals = outcome.admission_totals
+		if outcome.admission_live is not _UNSET:
+			self._prefill_admission_live = outcome.admission_live
+		if outcome.reservation_outcome is not _UNSET:
+			self._prefill_reservation_outcome = outcome.reservation_outcome
+		if outcome.wave_ordinal is not _UNSET:
+			self._prefill_wave_ordinal = outcome.wave_ordinal
+		return prefill_uuids
 
 	def _describe_prefill_admission_blockers(
 	    self,

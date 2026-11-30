@@ -303,10 +303,12 @@ def _calls(node):
 
 
 def test_wave_selection_checks_the_map_before_it_derives_anything():
-    body = ast.unparse(_method("_prepare_prefill_batch"))
-    stamp = body.index("self._assign_decode_dp_groups(all_candidates)")
-    check = body.index("self._check_decode_dp_group_plan_identical(all_candidates)")
-    request = body.index("self._make_prefill_selection_request(")
+    from tests.worker_method_source import prefill_engine_method_node
+
+    body = ast.unparse(prefill_engine_method_node("_prepare_prefill_batch"))
+    stamp = body.index("assign_decode_dp_groups(all_candidates)")
+    check = body.index("check_decode_dp_group_plan_identical(all_candidates)")
+    request = body.index("make_prefill_selection_request(")
     assert stamp < check < request
 
 

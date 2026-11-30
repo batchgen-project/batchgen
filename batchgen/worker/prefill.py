@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from typing import List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from batchgen.worker.shared_prefix_charge import (
     SharedPrefixLedger,
@@ -237,32 +237,35 @@ class PrefillWaveSelection:
     cap_record: PrefillWaveCapRecord
 
 
-def record_prefill_binding_cap(worker, record: PrefillWaveCapRecord) -> None:
-	"""Record one wave's binding cap: a cumulative counter and ONE log line.
+def record_prefill_binding_cap(
+    *, wave_ordinal: int, binding_cap_counts: Dict[str, int], rank: int,
+    record: PrefillWaveCapRecord,
+) -> int:
+    """Record one wave's binding cap: a cumulative counter and ONE log line.
 
-	Design-contract clause C7 (gate ``c7-binding-cap-recorded``): every
-	prefill wave records the quantity that stopped it from taking the next
-	candidate. The record is produced by the selection's own exit path at
-	wave formation (``PrefillScheduler._admit`` / the engine's
-	``_prepare_prefill_batch`` early exits), never re-derived from logs.
-	Observability only: nothing reads the counter or the ordinal back into
-	admission.
+    Design-contract clause C7 (gate ``c7-binding-cap-recorded``): every
+    prefill wave records the quantity that stopped it from taking the next
+    candidate. The record is produced by the selection's own exit path at
+    wave formation (``PrefillScheduler._admit`` / the engine's
+    ``_prepare_prefill_batch`` early exits), never re-derived from logs.
+    Observability only: nothing reads the counter or the ordinal back into
+    admission.
 
-	``worker._prefill_wave_ordinal`` numbers every wave formation of this
-	worker process; ``worker.prefill_binding_cap_counts`` accumulates waves
-	per cap name (both initialised in the worker ``__init__``). The counter
-	moves on every rank; the line is logged once, on rank 0, like the other
-	per-wave admission lines.
-	"""
-	worker._prefill_wave_ordinal += 1
-	counts = worker.prefill_binding_cap_counts
-	counts[record.cap] = counts.get(record.cap, 0) + 1
-	if worker.rank == 0:
-		logging.info(
-			"[PREFILL] Wave %d binding cap: %s",
-			worker._prefill_wave_ordinal,
-			record.describe(),
-		)
+    ``wave_ordinal`` numbers wave formations; ``binding_cap_counts`` counts
+    waves per cap name in place on every rank. The caller returns the updated
+    ordinal in its outcome and the worker applies it, remaining the only
+    writer of its attributes. The line is logged once, on rank 0, like the
+    other per-wave admission lines.
+    """
+    wave_ordinal += 1
+    binding_cap_counts[record.cap] = binding_cap_counts.get(record.cap, 0) + 1
+    if rank == 0:
+        logging.info(
+            "[PREFILL] Wave %d binding cap: %s",
+            wave_ordinal,
+            record.describe(),
+        )
+    return wave_ordinal
 
 
 class PrefillScheduler:
