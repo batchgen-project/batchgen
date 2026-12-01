@@ -1,7 +1,9 @@
 """HY4-A49B host construction through the worker's planning seams."""
 
+import sys
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -194,15 +196,55 @@ def test_device_paths_refuse_by_name(checkpoint, monkeypatch):
             else:
                 assert manager.phase_exit(key, mode) is None
         assert manager.holds_instance(phase) is False
-    with pytest.raises(NotImplementedError, match=r"HyV4Initializer.Init: native/device.*device weight leases"):
+    with pytest.raises(NotImplementedError, match=r"HyV4Initializer.Init: CUDA is unavailable"):
         initializer.Init(object())
-    with pytest.raises(NotImplementedError, match=r"get_cuda_graph_adapter: CUDA graph capture and replay"):
-        initializer.get_cuda_graph_adapter()
+    assert initializer.get_cuda_graph_adapter() is None
     with pytest.raises(NotImplementedError, match=r"parallel_declaration: decode CUDA graph"):
         manager.parallel_declaration(DecodeGraphDeclaration(mode="graph", buckets=(1,)))
     assert manager.configure_prefill().layout is manager.server_layout.prefill
     assert manager.configure_decoding(1, decode_ctx.comm).layout is manager.server_layout.decode
     with pytest.raises(NotImplementedError, match=r"share_skeleton_on_device: CUDA is unavailable"):
         manager.share_skeleton_on_device()
-    with pytest.raises(NotImplementedError, match=r"prewarm_decode_graphs: device prewarm"):
-        manager.prewarm_decode_graphs(None)
+    assert manager.decode_prewarm_compiles_kernels is False
+    monkeypatch.setattr(torch, "compile", lambda *a, **kw: pytest.fail("HY4 decode prewarm compiled"))
+    assert manager.prewarm_decode_graphs(object()) is None
+    with pytest.raises(NotImplementedError, match=r"prewarm_decode_graphs: decode CUDA graph buckets"):
+        manager.prewarm_decode_graphs(None, decode_buckets=(1,))
+    assert manager.default_prefill_moe_mode() == "streamed"
+    assert manager.set_prefill_moe_mode("streamed") is None
+    with pytest.raises(UnsupportedLayoutError, match=r"set_prefill_moe_mode: prefill_moe_mode 'resident_ep'"):
+        manager.set_prefill_moe_mode("resident_ep")
+
+
+def test_native_init_passes_the_worker_storage_to_core_before_initializing(checkpoint, monkeypatch):
+    initializer = get_initializer("tencent/Hy4")(_args(
+        checkpoint, device=1, local_rank=1, rank=1, world_size=3,
+    ))
+    calls = []
+    storage = object()
+    core = SimpleNamespace(Init=lambda: calls.append("Init"))
+
+    def construct(engine, model, weights_storage):
+        calls.append("construct")
+        assert weights_storage is storage
+        assert engine is initializer.engine_config and model is initializer.model_config
+        assert engine.Basic_Config.device == 1
+        assert engine.Basic_Config.device_torch == torch.device("cuda:1")
+        assert engine.GPU_Buffer_Config.num_prefill_module_buffer == {
+            "attn": 1, "routed_expert": 1, "shared_expert": 1,
+        }
+        assert engine.GPU_Buffer_Config.num_decoding_module_buffer == {"routed_expert": 0}
+        assert engine.GPU_Buffer_Config.tensor_dtypes == {
+            "attn": {"learnable_sink_param": torch.float32},
+        }
+        return core
+
+    monkeypatch.setitem(sys.modules, "batchgen.native_loader", SimpleNamespace(
+        core_engine=SimpleNamespace(batchgen=construct),
+    ))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: calls.append(("set_device", device)))
+    assert initializer.Init(storage) == (
+        core, initializer.engine_config, initializer.model_config, initializer.loaded_model_config,
+    )
+    assert calls == [("set_device", 1), "construct", "Init"]

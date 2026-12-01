@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -46,10 +47,11 @@ class _PhaseConfig:
 
 
 class _PhaseWeights:
-    """Own one phase's C6 host leases and its resident expert cache."""
+    """Own phase host leases and route wrapper reads to resident or streamed weights."""
 
-    def __init__(self, parameter_server):
+    def __init__(self, parameter_server, core_engine):
         self.parameter_server = parameter_server
+        self.core_engine = core_engine
         self.host = {}
         self.resident_experts = {}
         self._releases = ExitStack()
@@ -59,17 +61,24 @@ class _PhaseWeights:
         self._releases.callback(self.parameter_server.free_weights_buffer_async, key)
         return self.host[key]
 
+    def _device_queue(self, key):
+        if self.core_engine is None:
+            raise NotImplementedError(
+                f"HyV4 streamed device weight lease: {key} requires a device copy queue"
+            )
+        return self.core_engine
+
     def get_weights(self, key):
         if key in self.resident_experts:
             return self.resident_experts[key]
-        raise NotImplementedError(
-            f"HyV4 streamed device weight lease: {key} requires a device copy queue"
-        )
+        # The worker installs the phase task and opens the native weight pass.
+        return self._device_queue(key).get_weights(key)
 
     def free_weights_buffer_async(self, key):
-        # Wrapper reads of the resident cache borrow the phase's lease.
-        # Only phase retirement returns that lease to the host authority.
-        pass
+        # Resident reads borrow the phase lease. For streamed reads, the core
+        # records its release event on the wrapper's current consumer stream.
+        if key not in self.resident_experts:
+            self._device_queue(key).free_weights_buffer_async(key)
 
     def close(self):
         try:
@@ -89,7 +98,39 @@ class _PhaseMoE(nn.Module):
         self.experts = nn.ModuleDict(experts)
 
     def forward(self, hidden_states):
-        raise NotImplementedError("HyV4 serving grouped MoE forward is not implemented")
+        if hidden_states.device.type != "cpu":
+            raise NotImplementedError("HyV4 serving grouped MoE forward is not implemented")
+        if len(self.experts) != self.gate.weight.size(0):
+            raise NotImplementedError("HyV4 eager reference MoE requires the full routed expert set")
+
+        topk_weights, topk_indices = self.gate(hidden_states)
+        routed = torch.zeros_like(hidden_states, dtype=torch.float32)
+        # The CPU reference walks the schedule once, even for idle experts.
+        for expert_id, expert in self.experts.items():
+            rows, slots = (topk_indices == int(expert_id)).nonzero(as_tuple=True)
+            weights = topk_weights[rows, slots].unsqueeze(-1)
+            routed.index_add_(0, rows, expert(hidden_states[rows]).float() * weights)
+        return routed.to(hidden_states.dtype) + self.shared_expert(hidden_states)
+
+
+class _PhaseModel(HyV4ForCausalLM):
+    """Expose the worker's padded, single-sequence eager forward."""
+
+    def forward(self, input_ids, attention_mask=None, position_ids=None, *, use_cache=False):
+        self.model.layers[0].self_attn.require_eager_layout()
+        if use_cache:
+            raise NotImplementedError("HyV4 eager forward does not support use_cache=True")
+        if input_ids.ndim != 2 or input_ids.size(0) != 1 or input_ids.size(1) == 0:
+            raise ValueError("HyV4 eager forward requires input_ids shaped [1, tokens]")
+        if attention_mask is not None and not attention_mask.is_floating_point():
+            if attention_mask.shape != input_ids.shape:
+                raise ValueError("HyV4 eager padding attention_mask must match input_ids")
+            tokens = input_ids.size(1)
+            mask = self.model.embed_tokens.weight.new_full((tokens, tokens), float("-inf"))
+            mask.triu_(1)
+            attention_mask = mask.masked_fill(~attention_mask.bool(), float("-inf"))
+        logits = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids)
+        return SimpleNamespace(logits=logits.unsqueeze(0))
 
 
 @dataclass
@@ -242,7 +283,7 @@ class HyV4ParallelStrategyManager:
         return self.server_layout.declaration(decode_graph_state)
 
     def phase_enter(self, key, ctx):
-        prefill_mode = self.server_layout.prefill.moe.residency
+        prefill_mode = self.default_prefill_moe_mode()
         if key.prefill_moe_mode not in (None, prefill_mode):
             raise UnsupportedLayoutError(
                 "HyV4ParallelStrategyManager.phase_enter: prefill_moe_mode "
@@ -269,13 +310,13 @@ class HyV4ParallelStrategyManager:
             and config.comm is instance.config.comm
         ):
             return instance.model, instance.weight_copy_task
-        if any(self.holds_instance(phase) for phase in LAYOUT_PHASES):
+        if self.prefill_instance is not None or self.decode_instance is not None:
             raise RuntimeError(
                 "HyV4ParallelStrategyManager.phase_enter: retire the live phase "
                 f"before building {key!r}"
             )
 
-        weights = _PhaseWeights(self.parameter_server)
+        weights = _PhaseWeights(self.parameter_server, self.core_engine)
         try:
             instance = self._assemble_phase(key, config, weights)
             self._materialize_phase(instance)
@@ -332,7 +373,18 @@ class HyV4ParallelStrategyManager:
     def holds_instance(self, phase: str) -> bool:
         if phase not in LAYOUT_PHASES:
             raise ValueError(f"HyV4ParallelStrategyManager.holds_instance: unsupported phase {phase!r}")
-        return getattr(self, f"{phase}_instance") is not None
+        # The worker uses a hold as evidence that it can suspend and resume.
+        return False
+
+    def default_prefill_moe_mode(self):
+        return self.server_layout.prefill.moe.residency
+
+    def set_prefill_moe_mode(self, mode):
+        if mode != self.default_prefill_moe_mode():
+            raise UnsupportedLayoutError(
+                f"HyV4ParallelStrategyManager.set_prefill_moe_mode: prefill_moe_mode {mode!r} "
+                "is unsupported"
+            )
 
     def configure_prefill(self):
         rich = self.loaded_model_config
@@ -372,7 +424,7 @@ class HyV4ParallelStrategyManager:
 
     def _assemble_phase(self, key, config, weights):
         rich = replace(self.loaded_model_config, phase=config.layout.phase)
-        model = _build_skeleton(rich)
+        model = _build_skeleton(rich, _PhaseModel)
         task = {"attn": [], "routed_expert": [], "shared_expert": []}
         attn_resident = config.layout.attention.residency == RESIDENCY_RESIDENT
         shared_resident = config.layout.phase == PHASE_DECODE
@@ -460,9 +512,13 @@ class HyV4ParallelStrategyManager:
         }
 
     def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
-        raise NotImplementedError(
-            "HyV4ParallelStrategyManager.prewarm_decode_graphs: device prewarm "
-            "is unavailable in host construction"
+        if decode_buckets is not None:
+            raise NotImplementedError(
+                "HyV4ParallelStrategyManager.prewarm_decode_graphs: decode CUDA graph buckets "
+                "are not implemented"
+            )
+        assert self.decode_prewarm_compiles_kernels is False, (
+            "HY4 decode prewarm must not compile kernels"
         )
 
 

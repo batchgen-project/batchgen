@@ -1,11 +1,13 @@
 """Exercise the HY4 phase assembly and lease lifecycle on the host."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from batchgen.get_initializer import get_initializer
+from batchgen.models.hy.hy_v4.model import HyV4ForCausalLM
 from batchgen.models.hy.hy_v4.wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
 from batchgen.phase_lifecycle import AdmitContext, ExitMode, PhaseEnterContext, PhaseKey
 
@@ -78,7 +80,7 @@ def test_phase_build_uses_plan_and_retires_leases(
     instance = getattr(manager, f"{phase}_instance")
     assert instance.config == config
     assert manager.model is model and manager.weight_copy_task is task
-    assert manager.holds_instance(phase) is True
+    assert manager.holds_instance(phase) is False
     assert manager.holds_instance("prefill" if phase == "decode" else "decode") is False
     assert model.config.phase == phase and manager.loaded_model_config.phase is None
     assert all(not parameter.is_meta for parameter in model.parameters())
@@ -124,7 +126,7 @@ def test_phase_build_uses_plan_and_retires_leases(
             with pytest.raises(NotImplementedError, match="streamed device weight lease"):
                 expert.load_weights(expert.module_key)
         with pytest.raises(NotImplementedError, match="serving grouped MoE forward"):
-            layer.mlp(None)
+            layer.mlp(torch.empty(1, model.config.hidden_size, device="meta"))
 
     # Decode indices are rank-local slot IDs, so their values may exceed the
     # per-wave padding width. The rank may own only a subset of the UUIDs.
@@ -212,9 +214,82 @@ def test_admission_and_transition_require_compatible_live_instance(make_manager,
         manager.admit(key, AdmitContext(["a", "b"], [5, 6]))
     with pytest.raises(NotImplementedError, match="phase_exit: decode suspend requires"):
         manager.phase_exit(key, ExitMode.SUSPEND)
-    assert outstanding and manager.holds_instance("decode")
+    assert outstanding and manager.decode_instance is not None
+    assert not manager.holds_instance("decode")
     manager.phase_exit(key, ExitMode.RETIRE)
     assert not outstanding
+    rebuilt, _ = manager.phase_enter(other, PhaseEnterContext())
+    assert rebuilt is manager.model and manager.decode_instance is None
+    manager.phase_exit(other, ExitMode.RETIRE)
+
+
+def test_assembled_eager_prefill_obeys_worker_surface_and_streamed_lease_order(
+    make_manager, monkeypatch,
+):
+    manager, _, _, outstanding = make_manager()
+    monkeypatch.setattr(manager, "_cuda_device", lambda operation: torch.device("cpu"))
+    server = manager.parameter_server
+    # Synthetic fixture tensors have large values. Scale them before building
+    # either model so a numerical comparison exercises all three layers.
+    with torch.no_grad():
+        for tensor in server.state_dict.values():
+            tensor.mul_(0.001)
+    loads = []
+    releases = []
+    installed = set()
+
+    def get_weights(key):
+        assert key in installed and loads == releases
+        loads.append(key)
+        return {
+            name: tensor.to(torch.float32 if name == "learnable_sink_param" else torch.bfloat16)
+            for name, tensor in server._module_weights[key].items()
+        }
+
+    def release(key):
+        assert loads == [*releases, key]
+        releases.append(key)
+
+    manager.core_engine = SimpleNamespace(get_weights=get_weights, free_weights_buffer_async=release)
+    key = PhaseKey("prefill", "streamed")
+    model, task = manager.phase_enter(key, PhaseEnterContext())
+    installed.update(name for keys in task.values() for name in keys)
+    ids = torch.tensor([[1, 2, 3]])
+    padding_mask = torch.tensor([[1, 1, 0]])
+    position_ids = torch.arange(ids.size(1)).unsqueeze(0)
+    outputs = model(ids, attention_mask=padding_mask, position_ids=position_ids, use_cache=False)
+    assert outputs.logits.shape == (1, ids.size(1), model.config.vocab_size)
+    assert torch.isfinite(outputs.logits[:, -1, :]).all()
+    assert loads == releases == [
+        "attn_0", "attn_1", *task["routed_expert"][:3], "shared_expert_1",
+        "attn_2", *task["routed_expert"][3:], "shared_expert_2",
+    ]
+    assert model.model.layers[0].self_attn.module.q_a_proj.weight.numel() == 0
+    assert "attn_0" in outstanding
+
+    reference = HyV4ForCausalLM(model.config).eval()
+    for name, tensor in server.state_dict.items():
+        if ".indexer." in name:
+            continue
+        fp32 = "learnable_sink_param" in name or ".hc_" in name
+        reference.get_parameter(name).data = tensor.to(torch.float32 if fp32 else torch.bfloat16)
+    causal = torch.full((3, 3), float("-inf"), dtype=torch.bfloat16).triu_(1)
+    expected = reference(ids, attention_mask=causal.masked_fill(~padding_mask.bool(), float("-inf")))
+    torch.testing.assert_close(outputs.logits[0], expected)
+
+    layer = model.model.layers[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(layer.self_attn, "prepack_mode", True)
+        with pytest.raises(NotImplementedError, match="packed prefill"):
+            layer(model.model.embed_tokens(ids), past_key_value=None, output_attentions=False, use_cache=False)
+    manager.phase_exit(key, ExitMode.RETIRE)
+
+    decode_key = PhaseKey("decode", "streamed")
+    decode, _ = manager.phase_enter(decode_key, PhaseEnterContext(object(), 2))
+    monkeypatch.setattr(decode.model.layers[0].self_attn, "gpu_paged_kv_manager", object())
+    with pytest.raises(NotImplementedError, match="paged KV decode"):
+        decode(ids[:, :1].expand(2, -1), position_ids=position_ids[:, :1], use_cache=False)
+    manager.phase_exit(decode_key, ExitMode.RETIRE)
 
 
 def test_phase_entry_refuses_unplanned_prefill_mode(make_manager):

@@ -25,9 +25,9 @@ _ATTN_NORMS = {"q_a_layernorm.weight", "kv_a_layernorm.weight"}
 _EXPERT_PROJECTIONS = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
 
 
-def _build_skeleton(config):
+def _build_skeleton(config, model_cls=HyV4ForCausalLM):
     with torch.device("meta"):
-        model = HyV4ForCausalLM(config)
+        model = model_cls(config)
         for layer, indexer_type in zip(model.model.layers, config.indexer_types, strict=True):
             if indexer_type == "full":
                 layer.self_attn.indexer = HyV4IndexerProjections(config)

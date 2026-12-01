@@ -433,7 +433,16 @@ class HyV4DecoderLayer(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor,
                 attention_mask: Optional[torch.Tensor] = None,
-                position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+                position_ids: Optional[torch.Tensor] = None, *,
+                past_key_value=None, output_attentions=False, use_cache=False) -> torch.Tensor:
+        # Packed prefill calls decoder layers directly, before the LM entry point.
+        require_eager_layout = getattr(self.self_attn, "require_eager_layout", None)
+        if require_eager_layout is not None:
+            require_eager_layout()
+        if past_key_value is not None or output_attentions or use_cache:
+            raise NotImplementedError(
+                "HyV4 decoder layer does not support past_key_value, output_attentions or use_cache=True"
+            )
         if not self.config.enable_ihc:
             raise NotImplementedError(
                 "hy_v4 without iHC is not a released configuration; the "

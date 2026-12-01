@@ -174,16 +174,21 @@ class HyV4AttnWrapper(AttnWrapperBase):
         context = torch.cat([past_hidden_states, hidden_states], dim=1)
         return self._forward_eager(context, attention_mask, position_ids, decode=True)
 
+    def require_eager_layout(self):
+        if self.prepack_mode:
+            raise NotImplementedError("HyV4 packed prefill is not implemented")
+        if self.phase == "decode" and self.gpu_paged_kv_manager is not None:
+            raise NotImplementedError("HyV4 paged KV decode is not implemented")
+
     @torch.no_grad()
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> Tuple[torch.Tensor, None, None]:
+        self.require_eager_layout()
         if self.phase == "prefill":
             phase_forward = self._forward_prefill
         elif self.phase == "decode":
             phase_forward = self._forward_decode
         else:
             raise ValueError(f"HyV4 attention: unsupported phase={self.phase!r}")
-        if self.prepack_mode or self.gpu_paged_kv_manager is not None:
-            raise NotImplementedError("HyV4 packed prefill and paged KV decode are not implemented")
         if hidden_states.ndim != 3 or hidden_states.size(0) != 1 or hidden_states.size(1) == 0:
             raise ValueError("HyV4 eager attention requires hidden_states shaped [1, tokens, hidden]")
         if self.persistent:
@@ -202,6 +207,8 @@ class HyV4AttnWrapper(AttnWrapperBase):
             for name, tensor in original.items():
                 self.module.get_parameter(name).data = tensor
             self._applied_param_keys = None
+            # The eager ops above enqueue their last reads on the current
+            # stream, which the core uses to record its release event.
             self.core_engine.free_weights_buffer_async(self.module_key)
 
     @torch.no_grad()
@@ -300,4 +307,5 @@ class HyV4ExpertWrapper(ExpertWrapperBase):
         try:
             return self._forward_impl(hidden_states, *(weights[name] for name in _EXPERT_WEIGHT_NAMES))
         finally:
+            # All three projections consume the lease on the current stream.
             self.core_engine.free_weights_buffer_async(self.module_key)
