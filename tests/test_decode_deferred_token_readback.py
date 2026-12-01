@@ -844,10 +844,23 @@ def test_every_deferred_teardown_exit_is_the_ordered_three_statement_exit():
 
 
 def test_loop_exit_with_a_step_still_deferred_raises():
+    # The guard moved verbatim into finish_decode_round; the loop's tail must
+    # hand it the live _pending_step so every exit still trips the raise.
     fn, loop = _loop()
     tail = [n for n in fn.body if n.lineno > loop.end_lineno]
-    guard = tail[0]
-    assert isinstance(guard, ast.If) and ast.unparse(guard.test) == "_pending_step is not None"
+    (finish_call,) = [
+        n.value for n in tail
+        if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
+        and ast.unparse(n.value.func) == "finish_decode_round"
+    ]
+    wired = {kw.arg: ast.unparse(kw.value) for kw in finish_call.keywords}
+    assert wired["pending_step"] == "_pending_step"
+    finish = next(
+        n for n in ast.walk(ENGINE_TREE)
+        if isinstance(n, ast.FunctionDef) and n.name == "finish_decode_round"
+    )
+    guard = finish.body[0]
+    assert isinstance(guard, ast.If) and ast.unparse(guard.test) == "pending_step is not None"
     assert isinstance(guard.body[-1], ast.Raise)
     assert "DeferredTokenReadbackError" in ast.unparse(guard.body[-1])
 
