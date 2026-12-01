@@ -10,7 +10,7 @@ Two kinds of evidence, both CPU-only:
 * Part A drives the real rank-0 decision (`BoundaryHandler.compute_decisions`)
   and shows, from its page arithmetic, which acquisitions are paid for by
   which releases. Those are the orderings no refactor can remove.
-* Part B reads the real source of `_page_boundary_fast` and pins the facts
+* Part B reads the real source of `dispatch_page_boundary` and pins the facts
   that are only incidental: where status is written, who reads status between
   those writes, and where the worker-only calls sit.
 
@@ -181,6 +181,13 @@ def _worker_function(name: str) -> ast.FunctionDef:
     )
 
 
+def _dispatch_function() -> ast.FunctionDef:
+    return next(
+        node for file_name, node in _INDEX["dispatch_page_boundary"]
+        if file_name == "decode_engine.py"
+    )
+
+
 _EXECUTOR = _ROOT / "batchgen" / "worker" / "admission" / "boundary_executor.py"
 
 
@@ -216,8 +223,8 @@ def _statement_calling(body, name: str) -> int:
         index for index, statement in enumerate(body)
         if any(
             isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == name
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
             for node in ast.walk(statement)
         )
     ]
@@ -237,20 +244,20 @@ def _shift(statements, offset: int) -> None:
 def _boundary_with_carry_out_inlined() -> ast.FunctionDef:
     """The page boundary as one function again, in execution order.
 
-    The worker's boundary keeps the wait for pending work and the closing
+    The dispatch keeps the wait for pending work and the closing
     page-table rebuild and checks. In between it calls two steps once each:
-    ``_plan_boundary`` (``BoundaryPlanner.plan``: gather, rank-0 decision,
-    broadcast) and ``_apply_boundary_decisions`` (``BoundaryExecutor.apply``:
+    ``plan_boundary`` (``BoundaryPlanner.plan``: gather, rank-0 decision,
+    broadcast) and ``apply_boundary_decisions`` (``BoundaryExecutor.apply``:
     the carry-out). The facts below are about the order of statements across
     the whole boundary, so both steps' statements are put back where their
     calls are, with line numbers shifted so that source order equals
     execution order: before the plan, the plan, the carry-out, the rest.
     """
-    boundary = copy.deepcopy(_worker_function("_page_boundary_fast"))
+    boundary = copy.deepcopy(_dispatch_function())
     plan = copy.deepcopy(_planner_plan())
     carry_out = copy.deepcopy(_executor_apply())
-    plan_at = _statement_calling(boundary.body, "_plan_boundary")
-    apply_at = _statement_calling(boundary.body, "_apply_boundary_decisions")
+    plan_at = _statement_calling(boundary.body, "plan_boundary")
+    apply_at = _statement_calling(boundary.body, "apply_boundary_decisions")
     assert plan_at < apply_at
     between = boundary.body[plan_at + 1:apply_at]
     # The statement after the carry-out call returns early when no decode row
@@ -418,7 +425,7 @@ def test_no_step_between_the_status_writes_acts_on_a_status():
         if isinstance(n, (ast.Attribute, ast.Call)):
             direct |= _status_reads(n)
     if direct:
-        readers["_page_boundary_fast"] = direct
+        readers[_BOUNDARY.name] = direct
 
     seen: Set[str] = set()
 
@@ -450,7 +457,7 @@ def test_no_step_between_the_status_writes_acts_on_a_status():
     # `KVCapacityEngine._release_completed_slot_index`; `_report_completion`
     # itself no longer reads a status. Same read, new location.
     assert readers == {
-        "_page_boundary_fast": {("COMPLETED", "logic")},
+        _BOUNDARY.name: {("COMPLETED", "logic")},
         "_release_completed_slot_index": {("seq.status", "log")},
     }
 
@@ -471,8 +478,8 @@ def test_only_the_group_mirror_sits_inside_the_carry_out_step():
         return [start < c.lineno < end for c in _calls(_BOUNDARY, name)]
 
     assert inside("_mirror_group_host_page_tables") == [True]
-    assert inside("_rebuild_page_table_for_batch") == [False, False, False]
-    assert inside("_check_host_kv_watermark_trigger") == [False]
+    assert inside("rebuild_page_table_for_batch") == [False, False, False]
+    assert inside("check_host_kv_watermark_trigger") == [False]
 
 
 def test_the_boundary_mirror_copies_page_tables_and_nothing_else():
@@ -660,7 +667,7 @@ def test_whole_package_closure_reads_status_only_in_pinned_places():
 
     while queue:
         name = queue.pop()
-        if name == "_page_boundary_fast":   # the carry-out is the root
+        if name == _BOUNDARY.name:   # the carry-out is the root
             continue
         for _, node in _package_defs(index, name):
             for called in _called_names(node):
@@ -694,6 +701,26 @@ def test_whole_package_closure_reads_status_only_in_pinned_places():
         # name-collision artifact: LaunchReadinessReport's own field
         "to_json": {"status"},
     }
+
+
+def _assert_wrapper_binds_boundary_step(name: str) -> None:
+    wrapper = _worker_function("_page_boundary_fast")
+    method = f"self._{name}"
+    direct_calls = [
+        call for call in _calls(wrapper, f"_{name}") if ast.unparse(call.func) == method
+    ]
+    assert len(direct_calls) == 0, f"_page_boundary_fast must not call {method} directly"
+
+    (dispatch,) = _calls(wrapper, "dispatch_page_boundary")
+    bound_values = [kw.value for kw in dispatch.keywords if kw.arg == name]
+    assert [ast.unparse(value) for value in bound_values] == [method]
+    references = [
+        node for node in ast.walk(wrapper)
+        if isinstance(node, ast.Attribute) and ast.unparse(node) == method
+    ]
+    assert references == bound_values, (
+        f"_page_boundary_fast must reference {method} only in the {name} dispatch keyword"
+    )
 
 
 def test_the_carry_out_is_one_method_with_a_declared_result():
@@ -740,8 +767,10 @@ def test_the_carry_out_is_one_method_with_a_declared_result():
     }
     assert "self._async_load_tensors = async_load_tensors" in ast.unparse(wiring)
 
-    boundary = _worker_function("_page_boundary_fast")
-    assert len(_calls(boundary, "_apply_boundary_decisions")) == 1
+    assert [ast.unparse(call.func) for call in _calls(
+        _dispatch_function(), "apply_boundary_decisions"
+    )] == ["apply_boundary_decisions"]
+    _assert_wrapper_binds_boundary_step("apply_boundary_decisions")
 
 
 def test_the_plan_step_takes_the_context_and_returns_what_the_carry_out_reads():
@@ -782,6 +811,8 @@ def test_the_plan_step_takes_the_context_and_returns_what_the_carry_out_reads():
         "self._is_sequence_completed",
         "getattr(self, '_decode_padding_bsz', 0) or 0",
     ]
-    boundary = _worker_function("_page_boundary_fast")
-    assert len(_calls(boundary, "_plan_boundary")) == 1
+    assert [ast.unparse(call.func) for call in _calls(
+        _dispatch_function(), "plan_boundary"
+    )] == ["plan_boundary"]
+    _assert_wrapper_binds_boundary_step("plan_boundary")
 

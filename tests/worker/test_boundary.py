@@ -25,7 +25,7 @@ from batchgen.worker.boundary import (
     BoundarySeqMeta,
 )
 from batchgen.worker.decode import reduce_decode_capacity_snapshot
-from tests.worker_method_source import worker_shaped_method_node
+from tests.worker_method_source import WORKER_CLASS, WORKER_SOURCE, worker_shaped_method_node
 
 _GPN = 8
 
@@ -286,8 +286,12 @@ def test_tp_new_load_rejects_one_rank_group_shortfall():
 
 def test_boundary_capacity_validation_precedes_rank0_broadcast():
     package = Path(__file__).parents[2] / "batchgen"
-    source = (package / "batchgen_worker.py").read_text()
-    boundary_source = source[source.index("def _page_boundary_fast"):]
+    source = (package / "worker" / "decode_engine.py").read_text()
+    (dispatch,) = [
+        node for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == "dispatch_page_boundary"
+    ]
+    boundary_source = ast.get_source_segment(source, dispatch)
     uuid_guard = boundary_source.index("all_gather_object(all_decode_sets")
     empty_return = boundary_source.index("if not decode_uuids:")
     # The gather and the rank-0 decision live in BoundaryPlanner.plan.
@@ -301,6 +305,39 @@ def test_boundary_capacity_validation_precedes_rank0_broadcast():
     )
     assert uuid_guard < empty_return
     assert snapshot_check < rank0_planner
+
+
+def test_page_boundary_fast_dispatches_before_any_other_statement():
+    tree = ast.parse(WORKER_SOURCE.read_text(), filename=str(WORKER_SOURCE))
+    (wrapper,) = [
+        method
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == WORKER_CLASS
+        for method in node.body
+        if isinstance(method, ast.FunctionDef) and method.name == "_page_boundary_fast"
+    ]
+    body = wrapper.body[1:] if ast.get_docstring(wrapper) is not None else wrapper.body
+    assert (
+        body
+        and isinstance(body[0], (ast.Assign, ast.AnnAssign, ast.Return))
+        and isinstance(body[0].value, ast.Call)
+        and ast.unparse(body[0].value.func) == "dispatch_page_boundary"
+    ), "_page_boundary_fast must assign or return the dispatch call in its first executable statement"
+
+    guard = "self._require_decode_tokens_read"
+    assert not [
+        node for node in ast.walk(wrapper)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == guard
+    ], f"_page_boundary_fast must not call {guard} directly"
+
+    dispatch = body[0].value
+    bound_values = [kw.value for kw in dispatch.keywords if kw.arg == "require_decode_tokens_read"]
+    assert [ast.unparse(value) for value in bound_values] == [guard]
+    references = [
+        node for node in ast.walk(wrapper)
+        if isinstance(node, ast.Attribute) and ast.unparse(node) == guard
+    ]
+    assert references == bound_values, f"_page_boundary_fast must bind {guard} only in the dispatch keyword"
 
 
 def test_boundary_new_load_respects_existing_decode_row_cap():
