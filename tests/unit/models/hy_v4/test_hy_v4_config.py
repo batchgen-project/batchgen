@@ -149,13 +149,13 @@ def test_eager_mla_sink_and_gate_semantics():
     x = torch.randn(1, 5, cfg.hidden_size)
     mask = torch.triu(torch.full((5, 5), float("-inf")), diagonal=1)
 
-    out_sink0 = m(x, attention_mask=mask)
+    out_sink0, _, _ = m(x, attention_mask=mask)
     assert tuple(out_sink0.shape) == (1, 5, cfg.hidden_size)
 
     # sink -> -inf removes the sink mass: output must CHANGE vs sink=0
     with torch.no_grad():
         m.learnable_sink_param.fill_(-1e30)
-    out_nosink = m(x, attention_mask=mask)
+    out_nosink, _, _ = m(x, attention_mask=mask)
     assert (out_nosink - out_sink0).abs().max().item() > 1e-6
 
     # gate multiplies BEFORE o_proj: capture o_proj's input under two

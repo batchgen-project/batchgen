@@ -138,7 +138,8 @@ def test_ihc_wraps_attention_and_mlp():
     mask = torch.full((3, 3), float("-inf")).triu(1)
 
     reduced, post = hc_attn_pre(carrier)
-    attn_out = mla(input_norm(reduced).unsqueeze(0), attention_mask=mask).squeeze(0)
+    attn_out, _, _ = mla(input_norm(reduced).unsqueeze(0), attention_mask=mask)
+    attn_out = attn_out.squeeze(0)
     after_attn = hy4_hc_post(attn_out, carrier, post)
     reduced, post = hc_mlp_pre(after_attn)
     expected = hy4_hc_post(mlp(post_attn_norm(reduced)), after_attn, post)

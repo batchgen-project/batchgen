@@ -124,7 +124,7 @@ class HyV4MLA(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, None, None]:
         bsz, q_len, _ = hidden_states.size()
 
         q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
@@ -177,7 +177,7 @@ class HyV4MLA(nn.Module):
         # Elementwise gate BEFORE o_proj (ledger A3).
         gate = torch.sigmoid(self.linear_gate(hidden_states))
         attn_output = attn_output * gate
-        return self.o_proj(attn_output)
+        return self.o_proj(attn_output), None, None
 
 
 class HyV4HCPre(nn.Module):
@@ -441,12 +441,29 @@ class HyV4DecoderLayer(nn.Module):
                 "coexisting path for the same operation).")
 
         def attn_fn(h2d: torch.Tensor) -> torch.Tensor:
-            # The eager MLA works on [batch, seq, d]; the carrier flow is
-            # [tokens, d]. Single-batch view keeps the reference simple.
-            out = self.self_attn(h2d.unsqueeze(0),
-                                 attention_mask=attention_mask,
-                                 position_ids=position_ids)
-            return out.squeeze(0)
+            # Both attention implementations use a single-batch view.
+            attn_input = h2d.unsqueeze(0)
+            result = self.self_attn(
+                attn_input, attention_mask=attention_mask, position_ids=position_ids,
+            )
+            if not issubclass(type(result), tuple):
+                raise TypeError(
+                    "HyV4 self_attn must return a tuple "
+                    f"(attn_output, attn_weights, present), got {type(result).__name__}"
+                )
+            if len(result) != 3:
+                raise ValueError(
+                    f"HyV4 self_attn must return 3 items, got {len(result)}"
+                )
+            attn_output, attn_weights, present = result
+            if not torch.is_tensor(attn_output):
+                raise TypeError("HyV4 self_attn attn_output must be a tensor")
+            if attn_output.shape != attn_input.shape:
+                raise ValueError(
+                    f"HyV4 self_attn attn_output shape must be {tuple(attn_input.shape)}, "
+                    f"got {tuple(attn_output.shape)}"
+                )
+            return attn_output.squeeze(0)
 
         return hy4_layer_body(
             hidden_states=hidden_states,

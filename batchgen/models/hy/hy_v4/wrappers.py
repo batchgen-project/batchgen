@@ -153,8 +153,8 @@ class HyV4AttnWrapper(AttnWrapperBase):
         if attention_mask is None:
             attention_mask = hidden_states.new_full((tokens, tokens), float("-inf")).triu(1)
         # Eager MLA appends the sink before softmax and gates the heads before o_proj.
-        output = self.module(hidden_states, attention_mask=attention_mask,
-                             position_ids=position_ids)
+        output, _, _ = self.module(hidden_states, attention_mask=attention_mask,
+                                   position_ids=position_ids)
         return (output[:, -1:] if decode else output), None, None
 
     def _forward_prefill(
