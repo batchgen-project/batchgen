@@ -283,7 +283,21 @@ def test_the_driver_owns_exactly_one_step_dispatch():
     assert len(_calls_of(run, "replay_whole_model_step")) == 1
     assert len(_calls_of(run, "end_decode_step")) == 1
     assert len(_calls_of(run, "_glm5_decode_model_forward")) == 1
-    assert len(_calls_of(run, "_read_decode_step_graph")) == 1
+    initialize = next(
+        node for node in ast.parse(ENGINE_SOURCE).body
+        if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
+    )
+    calls = [
+        node for node in ast.walk(initialize)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "read_decode_step_graph"
+    ]
+    assert len(calls) == 1
+    args = [
+        kw.value for node in ast.walk(run)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == initialize.name
+        for kw in node.keywords if kw.arg == "read_decode_step_graph"
+    ]
+    assert [ast.unparse(arg) for arg in args] == ["binder._read_decode_step_graph"]
 
 
 def test_the_dispatch_order_matches_the_retired_hook():

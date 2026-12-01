@@ -782,7 +782,10 @@ def _call_index(body, func_src):
 
 def test_switch_is_a_module_constant_read_once_per_round():
     assert _module_constant("DECODE_DEFERRED_TOKEN_READBACK") is True
-    fn, _ = _loop()
+    fn = next(
+        node for node in ENGINE_TREE.body
+        if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
+    )
     reads = [n for n in ast.walk(fn)
              if isinstance(n, ast.Name) and n.id == "DECODE_DEFERRED_TOKEN_READBACK"]
     assert len(reads) == 1

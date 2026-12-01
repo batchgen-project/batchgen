@@ -99,12 +99,17 @@ def test_log_due_once_at_entry_and_on_unit_change_only():
 # ---- every sync call site is classified; entry is once per phase -----------
 
 
+def _is_rank_count_sync(node):
+    return isinstance(node, ast.Call) and (
+        (isinstance(node.func, ast.Attribute) and node.func.attr == SYNC_METHOD)
+        or (isinstance(node.func, ast.Name) and node.func.id == SYNC_METHOD[1:])
+    )
+
+
 def _sync_reasons(path):
     reasons = []
     for node in ast.walk(ast.parse(path.read_text())):
-        if not (isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == SYNC_METHOD):
+        if not _is_rank_count_sync(node):
             continue
         reason = next(kw.value for kw in node.keywords if kw.arg == "reason")
         if isinstance(reason, ast.Name) and reason.id == "reason":
@@ -130,20 +135,30 @@ def test_phase_entry_sync_runs_once_per_decode_phase():
     tree = ast.parse(DECODE_ENGINE.read_text())
     run = next(node for node in ast.walk(tree)
                if isinstance(node, ast.FunctionDef) and node.name == "run")
-    entry_calls = [
+    initialize = next(node for node in tree.body
+                      if isinstance(node, ast.FunctionDef)
+                      and node.name == "initialize_decode_round_observability")
+    init_calls = [
         node for node in ast.walk(run)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == SYNC_METHOD
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == initialize.name
+    ]
+    assert len(init_calls) == 1
+    first_loop = next(i for i, stmt in enumerate(run.body) if isinstance(stmt, ast.While))
+    assert any(isinstance(stmt, ast.Assign) and stmt.value is init_calls[0]
+               for stmt in run.body[:first_loop])
+    assert {kw.arg: ast.unparse(kw.value) for kw in init_calls[0].keywords}[
+        SYNC_METHOD[1:]
+    ] == f"self.{SYNC_METHOD}"
+    entry_calls = [
+        node for node in ast.walk(initialize)
+        if _is_rank_count_sync(node)
         and any(kw.arg == "reason" and getattr(kw.value, "value", None)
                 == DECODE_PHASE_ENTRY_SYNC for kw in node.keywords)
     ]
     assert len(entry_calls) == 1
     # Straight-line in the phase body, before the step loop: not in any loop.
-    loops = [node for node in ast.walk(run)
-             if isinstance(node, (ast.For, ast.While))]
-    for loop in loops:
-        assert entry_calls[0] not in list(ast.walk(loop))
+    assert any(isinstance(stmt, ast.Assign) and stmt.value is entry_calls[0]
+               for stmt in initialize.body)
     # And nowhere else in the package.
     for path in (ROOT / "batchgen").rglob("*.py"):
         if path == DECODE_ENGINE or SYNC_METHOD not in path.read_text():
