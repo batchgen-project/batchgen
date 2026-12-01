@@ -159,6 +159,26 @@ def record_host_kv_health(
     return HostKVHealthLogOutcome(hkv_last_time=hkv_last_time)
 
 
+@dataclass(frozen=True)
+class DecodeStepCountOutcome:
+    local_iteration: int
+    cumulative_decode_iterations: int
+
+
+def advance_decode_step_counts(
+    *,
+    local_iteration,
+    cumulative_decode_iterations,
+) -> DecodeStepCountOutcome:
+    local_iteration += 1
+    cumulative_decode_iterations += 1
+
+    return DecodeStepCountOutcome(
+        local_iteration=local_iteration,
+        cumulative_decode_iterations=cumulative_decode_iterations,
+    )
+
+
 class DecodeModelStateBinder(Protocol):
     def _bind_decode_entry_model_state(
         self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch
@@ -385,8 +405,12 @@ class DecoupledGpuDecode:
                 self._quiesce_decode_for_cohort_shutdown(pending_async_task)
                 return decode_uuids, batch
 
-            local_iteration += 1
-            self._cumulative_decode_iterations += 1
+            _sc_out = advance_decode_step_counts(
+                local_iteration=local_iteration,
+                cumulative_decode_iterations=self._cumulative_decode_iterations,
+            )
+            local_iteration = _sc_out.local_iteration
+            self._cumulative_decode_iterations = _sc_out.cumulative_decode_iterations
 
             # Feed watchdogs to prevent timeout during long decoding
             self.feed_watchdog()
