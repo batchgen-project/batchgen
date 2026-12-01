@@ -32,6 +32,10 @@ def _decoding_continuous() -> ast.FunctionDef:
 
 
 FN = _decoding_continuous()
+INITIALIZE = next(
+    node for node in ENGINE_TREE.body
+    if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
+)
 LOOP = next(
     node for node in FN.body
     if isinstance(node, ast.While) and ast.unparse(node.test) == "decode_uuids"
@@ -78,8 +82,13 @@ def test_the_counters_import_is_module_level():
 def test_one_instance_per_worker_started_once_per_round_before_the_loop():
     loop_index = FN.body.index(LOOP)
     before = FN.body[:loop_index]
+    assert sum(
+        isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)
+        and ast.unparse(stmt.value.func) == INITIALIZE.name
+        for stmt in before
+    ) == 1
     ctor = [
-        node for root in before for node in ast.walk(root)
+        node for node in ast.walk(INITIALIZE)
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "StepCounters"
     ]
     assert len(ctor) == 1
@@ -90,7 +99,7 @@ def test_one_instance_per_worker_started_once_per_round_before_the_loop():
         and isinstance(node.ctx, ast.Store)
     ]
     assert len(stores) == 1
-    assert _counter_calls(before) == ["_step_counters.begin_round(_hb_last_time)"]
+    assert _counter_calls([*before, INITIALIZE]) == ["_step_counters.begin_round(_hb_last_time)"]
     # Nowhere else in the worker constructs one.
     all_ctor = [
         node for node in ast.walk(ENGINE_TREE)
@@ -183,7 +192,7 @@ def test_no_eventlog_log_event_in_the_decode_loop():
 
 def test_the_counter_statements_carry_no_sync_or_item():
     stmts = [
-        stmt for operation in (FN, HEARTBEAT, FINISH) for stmt in ast.walk(operation)
+        stmt for operation in (FN, INITIALIZE, HEARTBEAT, FINISH) for stmt in ast.walk(operation)
         if isinstance(stmt, (ast.Expr, ast.Assign))
         and ("step_counters" in ast.unparse(stmt) or "_step_now_s" in ast.unparse(stmt)
              or "_step_rows" in ast.unparse(stmt))

@@ -106,9 +106,13 @@ def test_forward_event_pair_brackets_forward_and_sample():
 
 
 def test_forward_events_are_timing_events_harvested_after_the_split():
-    _, fn = _decoding_continuous()
+    source, fn = _decoding_continuous()
+    initialize = next(
+        node for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
+    )
     ring_ctor = [
-        node for node in ast.walk(fn)
+        node for node in ast.walk(initialize)
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "ForwardEventRing"
     ]
     assert len(ring_ctor) == 1

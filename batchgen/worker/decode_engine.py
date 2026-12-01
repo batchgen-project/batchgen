@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, List, Protocol
+from typing import Any, Callable, List, Protocol
 
 import torch
 
@@ -18,6 +18,7 @@ from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.decode_profile import DecodeProfileCapture
 from batchgen.worker.deferred_readback import (
     DeferredTokenReadbackError,
+    PendingDecodeStep,
     TokenReadbackRing,
     deferred_decode_step_marks,
 )
@@ -253,6 +254,204 @@ def advance_decode_step_counts(
     )
 
 
+@dataclass(frozen=True)
+class DecodeRoundObservabilityOutcome:
+    local_iteration: int
+    last_boundary: int
+    global_batch_size: int
+    force_host_boundary: bool
+    max_batch_size: int
+    cumulative_decode_iterations: int
+    cumulative_decode_boundaries: int
+    cumulative_boundary_ms: float
+    cumulative_forward_ms: float
+    page_table_verified_this_batch: bool
+    new_tokens_pinned: torch.Tensor
+    new_tokens_ready: torch.cuda.Event
+    deferred_readback: bool
+    readback_ring: TokenReadbackRing | None
+    pending_step: PendingDecodeStep | None
+    bad_rows_drain_due: bool
+    sampling_residency: DecodeSamplingResidency
+    heartbeat_last_time: float
+    heartbeat_tokens: int
+    device_memory_query: Callable[[], tuple[int, int]] | None
+    step_counters: StepCounters
+    hkv_last_time: float
+    step_split: List[float]
+    forward_event_ring: ForwardEventRing
+    probe: Any
+    probe_adapter: Any
+    probe_round_request: Any
+    probe_mismatch_logged: bool
+    decode_step_graph: Any
+
+
+def initialize_decode_round_observability(
+    *,
+    rank,
+    batch,
+    global_batch,
+    cumulative_decode_iterations,
+    cumulative_decode_boundaries,
+    cumulative_boundary_ms,
+    cumulative_forward_ms,
+    host_capacity_due_all_ranks,
+    sync_decode_moe_rank_counts,
+    model_parameters,
+    torch_device,
+    device_memory_query,
+    step_counters,
+    probe,
+    probe_adapter,
+    probe_round_request,
+    read_decode_step_graph,
+) -> DecodeRoundObservabilityOutcome:
+    # Local iteration counter (for boundary interval tracking within this decode round)
+    local_iteration = 0
+    last_boundary = 0
+    global_batch_size = len(global_batch)
+    # Re-entry can be admitted with exactly enough host capacity for the
+    # current context.  Force one planner pass before the first forward so
+    # the next token never relies on an emergency append allocation.
+    force_host_boundary = host_capacity_due_all_ranks(batch)
+
+    # ========== INITIAL MOE BUFFER SYNC ==========
+    # Sync buffer size BEFORE first forward pass to prevent overflow.
+    # The boundary sync (in _page_boundary_fast) only happens after DECISION_INTERVAL
+    # iterations, but the first forward pass runs immediately. Without this sync,
+    # if one rank has more tokens than the initial estimate (ceil(total/world_size)),
+    # we get buffer overflow.
+    max_batch_size = sync_decode_moe_rank_counts(batch, reason="decode_entry")
+
+    # OPTIMIZATION: Track if page table was verified since last batch change
+    # Avoids redundant page table checks between boundaries
+    _page_table_verified_this_batch = True  # Start True after entry check
+
+    # P0: Pre-allocate pinned memory and one reusable completion event for the
+    # only mandatory steady-state GPU→CPU dependency: the sampled token IDs.
+    _new_tokens_pinned = torch.empty(max(max_batch_size, 1), 1, dtype=torch.long, pin_memory=True)
+    _new_tokens_ready = torch.cuda.Event()
+    # Deferred readback (DECODE_DEFERRED_TOKEN_READBACK): two alternating
+    # pinned slots so the in-flight step's copy never targets the buffer
+    # the host is about to read, plus the one launched-but-unread step.
+    # Read once per round so the loop never mixes the two step shapes.
+    _deferred_readback = DECODE_DEFERRED_TOKEN_READBACK
+    _readback_ring = None
+    if _deferred_readback:
+        _readback_ring = TokenReadbackRing(
+            max(max_batch_size, 1),
+            lambda n: torch.empty(n, 1, dtype=torch.long, pin_memory=True),
+            torch.cuda.Event,
+        )
+    _pending_step = None
+    _bad_rows_drain_due = False
+
+    # Device-resident per-request sampling parameters. Rebuilding them each
+    # step meant three `torch.tensor(..., device=cuda)` calls, i.e. three
+    # pageable-source H2D copies that block the host until the whole-model
+    # graph replay already queued on this stream retires. Resident, the step
+    # path does one integer compare and three slices instead.
+    #
+    # Local to this decode round for the same reason as the accumulators
+    # above: a hot reload rebinds methods on the live worker, so a device
+    # buffer kept on `worker` could outlive a slot-layout change. A new round
+    # starts a new residency.
+    _model_device = next(model_parameters()).device
+    if _model_device != torch_device:
+        raise RuntimeError(
+            f"Rank {rank}: decode device mismatch — model parameters are "
+            f"on {_model_device} but worker torch_device is {torch_device}; "
+            "the resident sampling tensors would be allocated on the wrong device"
+        )
+    _sampling_residency = DecodeSamplingResidency(
+        max(max_batch_size, 1), torch_device
+    )
+
+    # Heartbeat state for the rate-limited [DECODE] progress line below
+    _hb_last_time = time.perf_counter()
+    _hb_tokens = 0
+    # Per-worker step counters behind the rate-limited ``step.counters``
+    # event. Plain ints/floats that persist across decode rounds, so a
+    # window spanning several short rounds still reports.
+    _step_counters = step_counters
+    if _step_counters is None:
+        _step_counters = StepCounters(logging.getLogger(__name__), _hb_last_time)
+    _step_counters.begin_round(_hb_last_time)
+    # Host-KV health line: same cadence, one per node (see _log_host_kv_health)
+    _hkv_last_time = time.perf_counter()
+
+    # Per-step CPU wall split, averaged into the rank-0 heartbeat. Local to
+    # this decode round: a hot reload rebinds methods on the live worker,
+    # so an accumulator kept on ``worker`` could outlive a slot-layout change.
+    _step_split = new_decode_step_split()
+    # Device-side time of the forward+sample segment from reusable timing
+    # events, so the heartbeat reports real GPU forward time next to the
+    # CPU split. The ring never makes the host wait (see
+    # batchgen.worker.step_timing). Its record points sit in this loop
+    # body, outside any graph capture: every capture site is a scoped
+    # ``torch.cuda.graph`` context that ends before its callee returns
+    # here, and this loop only replays graphs (a missing whole-model
+    # bucket falls back to eager below instead of capturing).
+    _fwd_ring = ForwardEventRing(
+        FORWARD_EVENT_RING_SLOTS,
+        lambda: torch.cuda.Event(enable_timing=True),
+    )
+    # Criticality probe of the resident graph, if this round's configure
+    # installed one. Each replayed step's ring pair is tagged with the
+    # probe's level, so the harvested device times feed it with no wait of
+    # their own. A job admitted mid-round with a different request is
+    # reported once and ignored: the graph is fixed until the next
+    # configure.
+    _probe = probe
+    _probe_adapter = probe_adapter
+    _probe_round_request = probe_round_request
+    _probe_mismatch_logged = False
+    if _probe is not None:
+        _probe.begin_round()
+
+    # Model-owned decode-graph step policy (None for a model without
+    # one). The strategy manager rebuilds it only at a decode configure,
+    # never mid-round, so one read per round is the live handle. The
+    # driver owns the per-step dispatch below: arm the step, replay the
+    # whole-model graph when the policy says so, otherwise run the same
+    # eager forward (the policy's per-layer hooks may then replay layer
+    # spans while the step stays armed).
+    _decode_step_graph = read_decode_step_graph()
+
+    return DecodeRoundObservabilityOutcome(
+        local_iteration=local_iteration,
+        last_boundary=last_boundary,
+        global_batch_size=global_batch_size,
+        force_host_boundary=force_host_boundary,
+        max_batch_size=max_batch_size,
+        cumulative_decode_iterations=cumulative_decode_iterations,
+        cumulative_decode_boundaries=cumulative_decode_boundaries,
+        cumulative_boundary_ms=cumulative_boundary_ms,
+        cumulative_forward_ms=cumulative_forward_ms,
+        page_table_verified_this_batch=_page_table_verified_this_batch,
+        new_tokens_pinned=_new_tokens_pinned,
+        new_tokens_ready=_new_tokens_ready,
+        deferred_readback=_deferred_readback,
+        readback_ring=_readback_ring,
+        pending_step=_pending_step,
+        bad_rows_drain_due=_bad_rows_drain_due,
+        sampling_residency=_sampling_residency,
+        heartbeat_last_time=_hb_last_time,
+        heartbeat_tokens=_hb_tokens,
+        device_memory_query=device_memory_query,
+        step_counters=_step_counters,
+        hkv_last_time=_hkv_last_time,
+        step_split=_step_split,
+        forward_event_ring=_fwd_ring,
+        probe=_probe,
+        probe_adapter=_probe_adapter,
+        probe_round_request=_probe_round_request,
+        probe_mismatch_logged=_probe_mismatch_logged,
+        decode_step_graph=_decode_step_graph,
+    )
+
+
 class DecodeModelStateBinder(Protocol):
     def _bind_decode_entry_model_state(
         self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch
@@ -342,71 +541,6 @@ class DecoupledGpuDecode:
         if not hasattr(worker, '_cumulative_forward_ms'):
             self._cumulative_forward_ms = 0.0
 
-        # Local iteration counter (for boundary interval tracking within this decode round)
-        local_iteration = 0
-        last_boundary = 0
-        global_batch_size = len(self.global_batch)
-        # Re-entry can be admitted with exactly enough host capacity for the
-        # current context.  Force one planner pass before the first forward so
-        # the next token never relies on an emergency append allocation.
-        force_host_boundary = self._host_capacity_due_all_ranks(batch)
-
-        # ========== INITIAL MOE BUFFER SYNC ==========
-        # Sync buffer size BEFORE first forward pass to prevent overflow.
-        # The boundary sync (in _page_boundary_fast) only happens after DECISION_INTERVAL
-        # iterations, but the first forward pass runs immediately. Without this sync,
-        # if one rank has more tokens than the initial estimate (ceil(total/world_size)),
-        # we get buffer overflow.
-        max_batch_size = self._sync_decode_moe_rank_counts(batch, reason="decode_entry")
-
-        # OPTIMIZATION: Track if page table was verified since last batch change
-        # Avoids redundant page table checks between boundaries
-        _page_table_verified_this_batch = True  # Start True after entry check
-
-        # P0: Pre-allocate pinned memory and one reusable completion event for the
-        # only mandatory steady-state GPU→CPU dependency: the sampled token IDs.
-        _new_tokens_pinned = torch.empty(max(max_batch_size, 1), 1, dtype=torch.long, pin_memory=True)
-        _new_tokens_ready = torch.cuda.Event()
-        # Deferred readback (DECODE_DEFERRED_TOKEN_READBACK): two alternating
-        # pinned slots so the in-flight step's copy never targets the buffer
-        # the host is about to read, plus the one launched-but-unread step.
-        # Read once per round so the loop never mixes the two step shapes.
-        _deferred_readback = DECODE_DEFERRED_TOKEN_READBACK
-        _readback_ring = None
-        if _deferred_readback:
-            _readback_ring = TokenReadbackRing(
-                max(max_batch_size, 1),
-                lambda n: torch.empty(n, 1, dtype=torch.long, pin_memory=True),
-                torch.cuda.Event,
-            )
-        _pending_step = None
-        _bad_rows_drain_due = False
-        self._decode_tokens_unread = False
-
-        # Device-resident per-request sampling parameters. Rebuilding them each
-        # step meant three `torch.tensor(..., device=cuda)` calls, i.e. three
-        # pageable-source H2D copies that block the host until the whole-model
-        # graph replay already queued on this stream retires. Resident, the step
-        # path does one integer compare and three slices instead.
-        #
-        # Local to this decode round for the same reason as the accumulators
-        # above: a hot reload rebinds methods on the live worker, so a device
-        # buffer kept on `worker` could outlive a slot-layout change. A new round
-        # starts a new residency.
-        _model_device = next(self.model.parameters()).device
-        if _model_device != self.torch_device:
-            raise RuntimeError(
-                f"Rank {self.rank}: decode device mismatch — model parameters are "
-                f"on {_model_device} but worker torch_device is {self.torch_device}; "
-                "the resident sampling tensors would be allocated on the wrong device"
-            )
-        _sampling_residency = DecodeSamplingResidency(
-            max(max_batch_size, 1), self.torch_device
-        )
-
-        # Heartbeat state for the rate-limited [DECODE] progress line below
-        _hb_last_time = time.perf_counter()
-        _hb_tokens = 0
         # Device-memory query for the heartbeat's dev_mem fields: one
         # cudaMemGetInfo per throttled line, never per step, and no query at
         # all without a device (the fields then say so).
@@ -415,54 +549,52 @@ class DecoupledGpuDecode:
             if torch.cuda.is_available()
             else None
         )
-        # Per-worker step counters behind the rate-limited ``step.counters``
-        # event. Plain ints/floats that persist across decode rounds, so a
-        # window spanning several short rounds still reports.
-        _step_counters = getattr(worker, "_step_counters", None)
-        if _step_counters is None:
-            _step_counters = StepCounters(logging.getLogger(__name__), _hb_last_time)
-            self._step_counters = _step_counters
-        _step_counters.begin_round(_hb_last_time)
-        # Host-KV health line: same cadence, one per node (see _log_host_kv_health)
-        _hkv_last_time = time.perf_counter()
 
-        # Per-step CPU wall split, averaged into the rank-0 heartbeat. Local to
-        # this decode round: a hot reload rebinds methods on the live worker,
-        # so an accumulator kept on ``worker`` could outlive a slot-layout change.
-        _step_split = new_decode_step_split()
-        # Device-side time of the forward+sample segment from reusable timing
-        # events, so the heartbeat reports real GPU forward time next to the
-        # CPU split. The ring never makes the host wait (see
-        # batchgen.worker.step_timing). Its record points sit in this loop
-        # body, outside any graph capture: every capture site is a scoped
-        # ``torch.cuda.graph`` context that ends before its callee returns
-        # here, and this loop only replays graphs (a missing whole-model
-        # bucket falls back to eager below instead of capturing).
-        _fwd_ring = ForwardEventRing(
-            FORWARD_EVENT_RING_SLOTS,
-            lambda: torch.cuda.Event(enable_timing=True),
+        _obs_out = initialize_decode_round_observability(
+            rank=self.rank,
+            batch=batch,
+            global_batch=self.global_batch,
+            cumulative_decode_iterations=self._cumulative_decode_iterations,
+            cumulative_decode_boundaries=self._cumulative_decode_boundaries,
+            cumulative_boundary_ms=self._cumulative_boundary_ms,
+            cumulative_forward_ms=self._cumulative_forward_ms,
+            host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
+            sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
+            model_parameters=self.model.parameters,
+            torch_device=self.torch_device,
+            device_memory_query=_dev_mem_query,
+            step_counters=getattr(worker, "_step_counters", None),
+            probe=getattr(worker, "_criticality_probe", None),
+            probe_adapter=self._graph.cuda_graph_adapter,
+            probe_round_request=getattr(worker, "_criticality_probe_request", None),
+            read_decode_step_graph=binder._read_decode_step_graph,
         )
-        # Criticality probe of the resident graph, if this round's configure
-        # installed one. Each replayed step's ring pair is tagged with the
-        # probe's level, so the harvested device times feed it with no wait of
-        # their own. A job admitted mid-round with a different request is
-        # reported once and ignored: the graph is fixed until the next
-        # configure.
-        _probe = getattr(worker, "_criticality_probe", None)
-        _probe_adapter = self._graph.cuda_graph_adapter
-        _probe_round_request = getattr(worker, "_criticality_probe_request", None)
-        _probe_mismatch_logged = False
-        if _probe is not None:
-            _probe.begin_round()
-
-        # Model-owned decode-graph step policy (None for a model without
-        # one). The strategy manager rebuilds it only at a decode configure,
-        # never mid-round, so one read per round is the live handle. The
-        # driver owns the per-step dispatch below: arm the step, replay the
-        # whole-model graph when the policy says so, otherwise run the same
-        # eager forward (the policy's per-layer hooks may then replay layer
-        # spans while the step stays armed).
-        _decode_step_graph = binder._read_decode_step_graph()
+        self._decode_tokens_unread = False
+        self._step_counters = _obs_out.step_counters
+        local_iteration = _obs_out.local_iteration
+        last_boundary = _obs_out.last_boundary
+        global_batch_size = _obs_out.global_batch_size
+        force_host_boundary = _obs_out.force_host_boundary
+        _page_table_verified_this_batch = _obs_out.page_table_verified_this_batch
+        _new_tokens_pinned = _obs_out.new_tokens_pinned
+        _new_tokens_ready = _obs_out.new_tokens_ready
+        _deferred_readback = _obs_out.deferred_readback
+        _readback_ring = _obs_out.readback_ring
+        _pending_step = _obs_out.pending_step
+        _bad_rows_drain_due = _obs_out.bad_rows_drain_due
+        _sampling_residency = _obs_out.sampling_residency
+        _hb_last_time = _obs_out.heartbeat_last_time
+        _hb_tokens = _obs_out.heartbeat_tokens
+        _dev_mem_query = _obs_out.device_memory_query
+        _step_counters = _obs_out.step_counters
+        _hkv_last_time = _obs_out.hkv_last_time
+        _step_split = _obs_out.step_split
+        _fwd_ring = _obs_out.forward_event_ring
+        _probe = _obs_out.probe
+        _probe_adapter = _obs_out.probe_adapter
+        _probe_round_request = _obs_out.probe_round_request
+        _probe_mismatch_logged = _obs_out.probe_mismatch_logged
+        _decode_step_graph = _obs_out.decode_step_graph
 
         # Main decode loop — enable decode watchdog for monitoring
         self.enable_decode_watchdog()
