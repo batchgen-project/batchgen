@@ -40,6 +40,10 @@ HEARTBEAT = next(
     node for node in ENGINE_TREE.body
     if isinstance(node, ast.FunctionDef) and node.name == "record_decode_step_heartbeat"
 )
+FINISH = next(
+    node for node in ENGINE_TREE.body
+    if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"
+)
 
 
 def _call_src(stmt: ast.stmt) -> str | None:
@@ -141,9 +145,19 @@ def test_each_step_bumps_then_maybe_emits_at_the_top_level_of_the_loop():
 def test_the_round_is_closed_after_the_loop():
     loop_index = FN.body.index(LOOP)
     after = FN.body[loop_index + 1:]
-    assert _counter_calls(after) == [
-        "_step_counters.end_round(_step_now_s)",
-        "_step_counters.maybe_emit(_step_now_s, STEP_COUNTERS_INTERVAL_S)",
+    finish_call, = [
+        stmt.value for stmt in after
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and ast.unparse(stmt.value.func) == FINISH.name
+    ]
+    inputs = {kw.arg: ast.unparse(kw.value) for kw in finish_call.keywords}
+    assert inputs["step_counters"] == COUNTERS
+    assert inputs["step_counters_interval_s"] == "STEP_COUNTERS_INTERVAL_S"
+    assert _counter_calls(after) == []
+    assert _counter_calls(FINISH.body, "step_counters") == [
+        "step_counters.end_round(_step_now_s)",
+        "step_counters.maybe_emit(_step_now_s, step_counters_interval_s)",
     ]
 
 
@@ -169,7 +183,7 @@ def test_no_eventlog_log_event_in_the_decode_loop():
 
 def test_the_counter_statements_carry_no_sync_or_item():
     stmts = [
-        stmt for operation in (FN, HEARTBEAT) for stmt in ast.walk(operation)
+        stmt for operation in (FN, HEARTBEAT, FINISH) for stmt in ast.walk(operation)
         if isinstance(stmt, (ast.Expr, ast.Assign))
         and ("step_counters" in ast.unparse(stmt) or "_step_now_s" in ast.unparse(stmt)
              or "_step_rows" in ast.unparse(stmt))

@@ -2493,10 +2493,23 @@ def test_the_post_loop_drain_a_break_would_hit_is_really_a_collective():
     fn = _worker_method("decoding_continuous")
     loop = _decode_loop()
     tail = [node for node in fn.body if node.lineno > loop.end_lineno]
+    # The drain moved verbatim into finish_decode_round; the loop's tail must
+    # wire the bound worker method in, so the call below is still this drain.
+    (finish_call,) = [
+        node.value for node in tail
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "finish_decode_round"
+    ]
+    wired = {kw.arg: ast.unparse(kw.value) for kw in finish_call.keywords}
+    assert wired["wait_pending_kv_append_tasks"] == "self._wait_pending_kv_append_tasks"
+    finish = next(
+        node for node in ast.walk(_decode_engine_tree_cache["run"])
+        if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"
+    )
     drains = [
-        node for node in ast.walk(ast.Module(body=tail, type_ignores=[]))
+        node for node in ast.walk(finish)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "self._wait_pending_kv_append_tasks"
+        and ast.unparse(node.func) == "wait_pending_kv_append_tasks"
         and any(
             keyword.arg == "sync_distributed_errors"
             and keyword.value.value is True

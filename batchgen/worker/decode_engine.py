@@ -159,6 +159,80 @@ def record_host_kv_health(
     return HostKVHealthLogOutcome(hkv_last_time=hkv_last_time)
 
 
+def finish_decode_round(
+    *,
+    rank,
+    pending_step,
+    wait_pending_kv_append_tasks,
+    pending_async_task,
+    torch_device,
+    step_counters,
+    step_counters_interval_s,
+    step_split,
+    fwd_ring,
+    profile_capture,
+    probe,
+    teardown_decode_model_state,
+    cumulative_decode_boundaries,
+    cumulative_decode_iterations,
+    cumulative_forward_ms,
+    cumulative_boundary_ms,
+    cb_debug,
+    decision_interval,
+    disable_decode_watchdog,
+) -> None:
+    # Cleanup
+    if pending_step is not None:
+        # Every loop exit leaves through the page boundary, which drains
+        # the deferred step; a step still pending here means an exit path
+        # skipped that drain and its tokens would be lost.
+        raise DeferredTokenReadbackError(
+            f"Rank {rank}: decode loop exited with the sampled tokens of "
+            f"local step {pending_step.local_iteration} still unread"
+        )
+    wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    if pending_async_task is not None:
+        pending_async_task.wait()
+        torch.cuda.synchronize(torch_device)
+    _step_now_s = time.perf_counter()
+    step_counters.end_round(_step_now_s)
+    step_counters.maybe_emit(_step_now_s, step_counters_interval_s)
+    # Decode intervals shorter than the 30 s heartbeat (128-token probes,
+    # small admission waves) would otherwise never report their step split.
+    if rank == 0 and step_split[0] > 0:
+        logging.info(
+            f"[DECODE] interval end: steps={int(step_split[0])} "
+            f"{format_decode_step_split(step_split)}{fwd_ring.take_summary()}"
+            f"{profile_capture.log_suffix()}"
+        )
+    if probe is not None:
+        # The loop exits after the last step's readback, so its pair has
+        # completed; this harvest still never waits.
+        for _tag, _elapsed_ms in fwd_ring.harvest():
+            probe.record(_tag, _elapsed_ms)
+        if rank == 0:
+            logging.info(probe.report())
+
+    teardown_decode_model_state()
+    # Summary (uses cumulative counters for accurate cross-round totals)
+    # Only show when BATCHGEN_CB_LOG=DEBUG
+    if rank == 0 and cumulative_decode_boundaries > 0 and cb_debug:
+        avg_forward = cumulative_forward_ms / cumulative_decode_iterations if cumulative_decode_iterations > 0 else 0
+        avg_round = cumulative_boundary_ms / cumulative_decode_boundaries
+        logging.debug(
+            f"\n{'='*50}\n"
+            f"DECODE SUMMARY (Rank 0)\n"
+            f"{'='*50}\n"
+            f"Total Iterations: {cumulative_decode_iterations}, Total Rounds: {cumulative_decode_boundaries}\n"
+            f"Avg forward: {avg_forward:.2f}ms\n"
+            f"Avg round overhead: {avg_round:.2f}ms\n"
+            f"Round overhead/token: {avg_round / decision_interval:.3f}ms\n"
+            f"{'='*50}"
+        )
+
+    disable_decode_watchdog()
+
+
 @dataclass(frozen=True)
 class DecodeStepCountOutcome:
     local_iteration: int
@@ -1464,55 +1538,26 @@ class DecoupledGpuDecode:
                 _dt.log_summary()
                 _dt.reset()
 
-        # Cleanup
-        if _pending_step is not None:
-            # Every loop exit leaves through the page boundary, which drains
-            # the deferred step; a step still pending here means an exit path
-            # skipped that drain and its tokens would be lost.
-            raise DeferredTokenReadbackError(
-                f"Rank {self.rank}: decode loop exited with the sampled tokens of "
-                f"local step {_pending_step.local_iteration} still unread"
-            )
-        self._wait_pending_kv_append_tasks(sync_distributed_errors=True)
-        if pending_async_task is not None:
-            pending_async_task.wait()
-            torch.cuda.synchronize(self.torch_device)
-        _step_now_s = time.perf_counter()
-        _step_counters.end_round(_step_now_s)
-        _step_counters.maybe_emit(_step_now_s, STEP_COUNTERS_INTERVAL_S)
-        # Decode intervals shorter than the 30 s heartbeat (128-token probes,
-        # small admission waves) would otherwise never report their step split.
-        if self.rank == 0 and _step_split[0] > 0:
-            logging.info(
-                f"[DECODE] interval end: steps={int(_step_split[0])} "
-                f"{format_decode_step_split(_step_split)}{_fwd_ring.take_summary()}"
-                f"{profile_capture.log_suffix()}"
-            )
-        if _probe is not None:
-            # The loop exits after the last step's readback, so its pair has
-            # completed; this harvest still never waits.
-            for _tag, _elapsed_ms in _fwd_ring.harvest():
-                _probe.record(_tag, _elapsed_ms)
-            if self.rank == 0:
-                logging.info(_probe.report())
-
-        binder._teardown_decode_model_state()
-        # Summary (uses cumulative counters for accurate cross-round totals)
-        # Only show when BATCHGEN_CB_LOG=DEBUG
-        if self.rank == 0 and self._cumulative_decode_boundaries > 0 and BATCHGEN_CB_DEBUG:
-            avg_forward = self._cumulative_forward_ms / self._cumulative_decode_iterations if self._cumulative_decode_iterations > 0 else 0
-            avg_round = self._cumulative_boundary_ms / self._cumulative_decode_boundaries
-            logging.debug(
-                f"\n{'='*50}\n"
-                f"DECODE SUMMARY (Rank 0)\n"
-                f"{'='*50}\n"
-                f"Total Iterations: {self._cumulative_decode_iterations}, Total Rounds: {self._cumulative_decode_boundaries}\n"
-                f"Avg forward: {avg_forward:.2f}ms\n"
-                f"Avg round overhead: {avg_round:.2f}ms\n"
-                f"Round overhead/token: {avg_round / self.DECISION_INTERVAL:.3f}ms\n"
-                f"{'='*50}"
-            )
-
-        self.disable_decode_watchdog()
+        finish_decode_round(
+            rank=self.rank,
+            pending_step=_pending_step,
+            wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+            pending_async_task=pending_async_task,
+            torch_device=self.torch_device,
+            step_counters=_step_counters,
+            step_counters_interval_s=STEP_COUNTERS_INTERVAL_S,
+            step_split=_step_split,
+            fwd_ring=_fwd_ring,
+            profile_capture=profile_capture,
+            probe=_probe,
+            teardown_decode_model_state=binder._teardown_decode_model_state,
+            cumulative_decode_boundaries=self._cumulative_decode_boundaries,
+            cumulative_decode_iterations=self._cumulative_decode_iterations,
+            cumulative_forward_ms=self._cumulative_forward_ms,
+            cumulative_boundary_ms=self._cumulative_boundary_ms,
+            cb_debug=BATCHGEN_CB_DEBUG,
+            decision_interval=self.DECISION_INTERVAL,
+            disable_decode_watchdog=self.disable_decode_watchdog,
+        )
         return decode_uuids, batch
 
