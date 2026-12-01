@@ -138,6 +138,27 @@ def record_decode_step_heartbeat(
     )
 
 
+@dataclass(frozen=True)
+class HostKVHealthLogOutcome:
+    hkv_last_time: float
+
+
+def record_host_kv_health(
+    *,
+    local_rank,
+    hkv_last_time,
+    log_host_kv_health,
+) -> HostKVHealthLogOutcome:
+    # Host KV is shared per node, so local rank 0 of every node reports
+    # its own regions; the audit walks the region under its locks, which
+    # is why it rides this ~30 s cadence and never runs per step.
+    if local_rank == 0 and time.perf_counter() - hkv_last_time >= 30.0:
+        log_host_kv_health()
+        hkv_last_time = time.perf_counter()
+
+    return HostKVHealthLogOutcome(hkv_last_time=hkv_last_time)
+
+
 class DecodeModelStateBinder(Protocol):
     def _bind_decode_entry_model_state(
         self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch
@@ -395,12 +416,12 @@ class DecoupledGpuDecode:
             _step_split = _hb_out.step_split
             _bad_rows_drain_due = _hb_out.bad_rows_drain_due
 
-            # Host KV is shared per node, so local rank 0 of every node reports
-            # its own regions; the audit walks the region under its locks, which
-            # is why it rides this ~30 s cadence and never runs per step.
-            if self.local_rank == 0 and time.perf_counter() - _hkv_last_time >= 30.0:
-                self._log_host_kv_health()
-                _hkv_last_time = time.perf_counter()
+            _hkv_out = record_host_kv_health(
+                local_rank=self.local_rank,
+                hkv_last_time=_hkv_last_time,
+                log_host_kv_health=self._log_host_kv_health,
+            )
+            _hkv_last_time = _hkv_out.hkv_last_time
 
             # Page boundary check - use DECISION_INTERVAL (configurable via BATCHGEN_DECISION_FREQUENCY_PAGES)
             if force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL:
