@@ -866,11 +866,22 @@ def test_loop_exit_with_a_step_still_deferred_raises():
 
 
 def test_planner_and_input_rebuild_guard_on_unread_tokens():
-    for name in ("_page_boundary_fast", "_rebuild_input_tokens"):
-        fn = _method_node(name)
-        stmts = [s for s in fn.body if not (isinstance(s, ast.Expr)
-                                            and isinstance(s.value, ast.Constant))]
-        assert ast.unparse(stmts[0]) == f"self._require_decode_tokens_read({name!r})"
+    (dispatch,) = [
+        n for n in ENGINE_TREE.body
+        if isinstance(n, ast.FunctionDef) and n.name == "dispatch_page_boundary"
+    ]
+    assert ast.unparse(dispatch.body[0]) == "require_decode_tokens_read('_page_boundary_fast')"
+    (dispatch_call,) = [
+        n for n in ast.walk(_method_node("_page_boundary_fast"))
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "dispatch_page_boundary"
+    ]
+    assert [ast.unparse(kw.value) for kw in dispatch_call.keywords
+            if kw.arg == "require_decode_tokens_read"] == ["self._require_decode_tokens_read"]
+
+    fn = _method_node("_rebuild_input_tokens")
+    stmts = [s for s in fn.body if not (isinstance(s, ast.Expr)
+                                        and isinstance(s.value, ast.Constant))]
+    assert ast.unparse(stmts[0]) == "self._require_decode_tokens_read('_rebuild_input_tokens')"
 
 
 def test_both_step_shapes_share_one_stop_implementation():

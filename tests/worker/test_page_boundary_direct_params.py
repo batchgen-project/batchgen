@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import ast
+import logging
+import sys
+from inspect import Parameter, signature
+from itertools import count
+from types import SimpleNamespace
+from typing import List, Optional, Tuple
+from unittest.mock import Mock, call
+
+import pytest
+
+from batchgen.lifespan import SeqEvent
+from batchgen.sequence import SequenceStatus
+from batchgen.continuous_batching import FastBoundaryTimingStats
+from batchgen.worker import decode_engine
+from batchgen.worker.admission.plan import StatusEdge
+from batchgen.worker.decode_engine import (
+    PageBoundaryOutcome,
+    dispatch_page_boundary,
+)
+from batchgen.worker.deferred_readback import DeferredTokenReadbackError
+from tests.kv_capacity_source import SOURCE as KV_CAPACITY_SOURCE, method_node
+from tests.worker_method_source import load_worker_methods
+
+
+@pytest.fixture
+def actions(monkeypatch):
+    actions = Mock()
+    actions.wait_pending_kv_append_tasks.return_value = 2
+
+    def gather(outputs, value):
+        outputs[:] = [value] * len(outputs)
+
+    actions.all_gather_object.side_effect = gather
+    actions.global_batch.get_sequences_by_status.return_value = []
+    actions.get_local_indices_for_uuids.return_value = [1]
+    actions.check_host_kv_watermark_trigger.return_value = True
+    monkeypatch.setattr(
+        decode_engine, "dist",
+        SimpleNamespace(all_gather_object=actions.all_gather_object, barrier=actions.barrier),
+    )
+    monkeypatch.setattr(decode_engine.torch.cuda, "synchronize", actions.synchronize)
+    monkeypatch.setattr(
+        decode_engine, "time", SimpleNamespace(perf_counter=count(1.0, 0.001).__next__)
+    )
+    return actions
+
+
+@pytest.fixture
+def inputs(actions):
+    return dict(
+        decode_uuids=["live"],
+        batch=[1],
+        gpu_manager=None,
+        pending_async_load_task=None,
+        pending_load_uuids=[],
+        pending_load_local_indices=[],
+        pending_load_global_ids=[],
+        rank=0,
+        world_size=2,
+        torch_device="cpu",
+        core_engine=object(),
+        global_batch=actions.global_batch,
+        local_to_uuid_map={1: "live"},
+        cb_debug=False,
+        require_decode_tokens_read=actions.require_decode_tokens_read,
+        wait_pending_kv_append_tasks=actions.wait_pending_kv_append_tasks,
+        finalize_async_load_minimal=actions.finalize_async_load_minimal,
+        rebuild_page_table_for_batch=actions.rebuild_page_table_for_batch,
+        local_indices_to_global_seq_ids=actions.local_indices_to_global_seq_ids,
+        plan_boundary=actions.plan_boundary,
+        apply_boundary_decisions=actions.apply_boundary_decisions,
+        sync_decode_moe_rank_counts=actions.sync_decode_moe_rank_counts,
+        get_local_indices_for_uuids=actions.get_local_indices_for_uuids,
+        advance_boundary_count=actions.advance_boundary_count,
+        get_effective_chunk_size=actions.get_effective_chunk_size,
+        check_host_kv_watermark_trigger=actions.check_host_kv_watermark_trigger,
+        timing=FastBoundaryTimingStats(),
+    )
+
+
+@pytest.fixture(scope="module")
+def worker_methods():
+    return load_worker_methods(
+        [
+            "_page_boundary_fast", "_advance_boundary_count", "_apply_boundary_decisions",
+            "_finalize_async_load_minimal", "_require_decode_tokens_read",
+        ],
+        {
+            "List": List, "Optional": Optional, "Tuple": Tuple,
+            "GPUPagedKVCacheManager": object,
+            "FastBoundaryTimingStats": FastBoundaryTimingStats,
+            "BATCHGEN_CB_DEBUG": False,
+            "dispatch_page_boundary": dispatch_page_boundary,
+            "DeferredTokenReadbackError": DeferredTokenReadbackError,
+        },
+    )
+
+
+def test_all_dispatch_parameters_are_required_and_keyword_only(inputs):
+    parameters = signature(dispatch_page_boundary).parameters
+    assert tuple(parameters) == tuple(inputs)
+    assert all(
+        parameter.kind is Parameter.KEYWORD_ONLY and parameter.default is Parameter.empty
+        for parameter in parameters.values()
+    )
+    assert PageBoundaryOutcome.__dataclass_params__.frozen
+
+
+def test_unread_tokens_raise_before_timing_or_any_other_effect(
+    inputs, actions, worker_methods, monkeypatch,
+):
+    worker = SimpleNamespace(rank=0, _decode_tokens_unread=True)
+    guard = worker_methods["_require_decode_tokens_read"].__get__(worker)
+    actions.require_decode_tokens_read.side_effect = guard
+    monkeypatch.setattr(
+        decode_engine, "time", SimpleNamespace(perf_counter=actions.perf_counter)
+    )
+
+    with pytest.raises(DeferredTokenReadbackError, match="_page_boundary_fast.*host tokens"):
+        dispatch_page_boundary(**inputs)
+
+    assert actions.mock_calls == [call.require_decode_tokens_read("_page_boundary_fast")]
+
+
+def _assert_empty_outcome(outcome, decode_uuids, batch):
+    assert isinstance(outcome, PageBoundaryOutcome)
+    assert outcome.decode_uuids is decode_uuids
+    assert outcome.batch is batch
+    assert outcome.new_async_task is None
+    empty_lists = outcome.new_load_uuids, outcome.new_load_local, outcome.new_load_global
+    assert all(type(items) is list and not items for items in empty_lists)
+    assert len({id(items) for items in empty_lists}) == 3
+    assert outcome.watermark_triggered is False
+
+
+def test_empty_entry_gathers_uuid_agreement_and_returns_before_planning(inputs, actions):
+    inputs.update(decode_uuids=[], batch=[])
+
+    outcome = dispatch_page_boundary(**inputs)
+
+    _assert_empty_outcome(outcome, inputs["decode_uuids"], inputs["batch"])
+    assert isinstance(outcome.timing, FastBoundaryTimingStats)
+    assert outcome.timing.total_ms > 0
+    assert outcome.timing.num_kv_append_tasks == 2
+    assert actions.mock_calls == [
+        call.require_decode_tokens_read("_page_boundary_fast"),
+        call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.all_gather_object([(), ()], ()),
+    ]
+    repeated = dispatch_page_boundary(**inputs)
+    assert outcome.new_load_uuids is not repeated.new_load_uuids
+    assert outcome.new_load_local is not repeated.new_load_local
+    assert outcome.new_load_global is not repeated.new_load_global
+
+
+@pytest.mark.parametrize("has_task", [True, False])
+def test_pending_load_waits_and_finalizes_before_entry_empty_check(inputs, actions, has_task):
+    task = actions.task if has_task else None
+    inputs.update(
+        pending_async_load_task=task,
+        pending_load_uuids=["pending"],
+        pending_load_local_indices=[3],
+        pending_load_global_ids=[17],
+    )
+    empty_uuids, empty_batch = [], []
+    actions.finalize_async_load_minimal.return_value = empty_uuids, empty_batch
+
+    outcome = dispatch_page_boundary(**inputs)
+
+    _assert_empty_outcome(outcome, empty_uuids, empty_batch)
+    wait_calls = [call.task.wait(), call.synchronize("cpu")] if has_task else []
+    assert actions.mock_calls == [
+        call.require_decode_tokens_read("_page_boundary_fast"),
+        call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.all_gather_object([("live",), ("live",)], ("live",)),
+        *wait_calls,
+        call.barrier(),
+        call.finalize_async_load_minimal(task, ["pending"], [3], [17], ["live"], [1], None),
+    ]
+
+
+def test_executor_empty_returns_its_rows_and_timing_without_final_steps(inputs, actions):
+    actions.plan_boundary.return_value = "decisions", "seq-state", "view", 64, 3.0
+    empty_uuids, empty_batch = [], []
+
+    def apply(decisions, decode_uuids, batch, manager, view, seq_state, chunk, timing, start, t0):
+        timing.total_ms = 123.0
+        return empty_uuids, empty_batch, object(), ["unused"], [2], [4], True
+
+    actions.apply_boundary_decisions.side_effect = apply
+    outcome = dispatch_page_boundary(**inputs)
+
+    _assert_empty_outcome(outcome, empty_uuids, empty_batch)
+    assert outcome.timing is actions.plan_boundary.call_args.args[2]
+    assert outcome.timing.total_ms == 123.0
+    assert actions.mock_calls == [
+        call.require_decode_tokens_read("_page_boundary_fast"),
+        call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.all_gather_object([("live",), ("live",)], ("live",)),
+        call.plan_boundary(["live"], None, outcome.timing, 1.001),
+        call.apply_boundary_decisions(
+            "decisions", ["live"], [1], None, "view", "seq-state", 64, outcome.timing, 1.0, 3.0,
+        ),
+    ]
+
+
+def test_count_is_published_before_debug_summary_and_raising_watermark(
+    inputs, actions, worker_methods, caplog,
+):
+    worker = SimpleNamespace(_boundary_count=9)
+    advance_count = worker_methods["_advance_boundary_count"].__get__(worker)
+    actions.advance_boundary_count.side_effect = advance_count
+    actions.plan_boundary.return_value = "decisions", None, None, 64, 3.0
+    actions.apply_boundary_decisions.return_value = ["live"], [1], None, [], [], [], False
+    actions.local_indices_to_global_seq_ids.return_value = [11]
+    actions.global_batch.get_sequence.return_value = SimpleNamespace(host_pages_allocated=4)
+    actions.get_effective_chunk_size.return_value = 64
+
+    def get_stats():
+        assert worker._boundary_count == 10
+        return SimpleNamespace(num_total_pages=10, num_free_pages=6)
+
+    def watermark():
+        assert worker._boundary_count == 10
+        assert any("[HOST_KV_SUMMARY][Iter 10]" in message for message in caplog.messages)
+        raise RuntimeError("watermark check failed")
+
+    actions.get_stats.side_effect = get_stats
+    actions.check_host_kv_watermark_trigger.side_effect = watermark
+    inputs.update(
+        cb_debug=True, core_engine=SimpleNamespace(
+            host_paged_kv_worker_view=SimpleNamespace(get_stats=actions.get_stats)
+        ),
+    )
+
+    with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="watermark check failed"):
+        dispatch_page_boundary(**inputs)
+
+    timing = actions.plan_boundary.call_args.args[2]
+    assert timing.total_ms > 0
+    assert worker._boundary_count == 10
+    assert actions.mock_calls == [
+        call.require_decode_tokens_read("_page_boundary_fast"),
+        call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.all_gather_object([("live",), ("live",)], ("live",)),
+        call.plan_boundary(["live"], None, timing, 1.001),
+        call.apply_boundary_decisions("decisions", ["live"], [1], None, None, None, 64, timing, 1.0, 3.0),
+        call.local_indices_to_global_seq_ids([1]),
+        call.rebuild_page_table_for_batch([1], None),
+        call.sync_decode_moe_rank_counts([1], reason="page_boundary"),
+        call.barrier(),
+        call.global_batch.get_sequences_by_status(SequenceStatus.PREFILLED),
+        call.global_batch.get_sequences_by_status(SequenceStatus.COMPLETED),
+        call.get_local_indices_for_uuids(["live"]),
+        call.advance_boundary_count(),
+        call.get_stats(),
+        *(call.global_batch.get_sequences_by_status(status) for status in SequenceStatus),
+        call.global_batch.get_sequence("live"),
+        call.get_effective_chunk_size(),
+        call.check_host_kv_watermark_trigger(),
+    ]
+
+
+def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
+    inputs, actions, worker_methods, monkeypatch,
+):
+    worker = SimpleNamespace(
+        rank=0, world_size=1, torch_device="cpu", core_engine=inputs["core_engine"],
+        global_batch=inputs["global_batch"], _local_to_uuid_map={1: "live", 3: "pending"},
+        _boundary_count=0,
+        query_book={}, _decode_phase_context=actions.decode_phase_context,
+        _gather_completed_tokens=actions.gather_completed_tokens,
+        _report_completion=actions.report_completion, _bump_decode_row_epoch=actions.bump_epoch,
+    )
+    for name, method in worker_methods.items():
+        setattr(worker, name, method.__get__(worker))
+    for name in (
+        "wait_pending_kv_append_tasks", "rebuild_page_table_for_batch",
+        "local_indices_to_global_seq_ids", "plan_boundary", "sync_decode_moe_rank_counts",
+        "get_local_indices_for_uuids", "get_effective_chunk_size",
+        "check_host_kv_watermark_trigger",
+    ):
+        setattr(worker, "_" + name, inputs[name])
+
+    decode_uuids, batch, task = ["live"], [1], actions.task
+    pending_uuids, pending_local, pending_global = ["pending"], [3], [17]
+    pointer_bundle = object()
+    pending_seq = Mock(assigned_rank=0, global_idx=17)
+    context = SimpleNamespace(
+        facts=SimpleNamespace(rank=0, attn_tp_size=1),
+        sched=SimpleNamespace(
+            seq_table=SimpleNamespace(local_to_uuid=worker._local_to_uuid_map),
+            pool=SimpleNamespace(get_sequence={"live": SimpleNamespace(global_idx=11),
+                                               "pending": pending_seq}.get),
+        ),
+        gpu_resident=actions.gpu_resident,
+    )
+    actions.decode_phase_context.return_value = context
+    actions.plan_boundary.return_value = "decisions", None, None, 64, 3.0
+    actions.apply.return_value = (
+        decode_uuids, batch, task, pending_uuids, pending_local,
+        pending_global, False, pointer_bundle,
+    )
+    monkeypatch.setitem(
+        sys.modules, "batchgen.worker.admission.boundary_executor",
+        SimpleNamespace(
+            BoundaryExecutor=Mock(return_value=SimpleNamespace(apply=actions.apply)),
+            CompletionIO=SimpleNamespace,
+        ),
+    )
+
+    def watermark():
+        assert worker._async_load_tensors is pointer_bundle
+        return True
+
+    actions.check_host_kv_watermark_trigger.side_effect = watermark
+    outcome = worker._page_boundary_fast(decode_uuids, batch, None, None, [], [], [])
+
+    assert type(outcome) is tuple and len(outcome) == 8
+    timing = actions.plan_boundary.call_args.args[2]
+    expected = decode_uuids, batch, task, pending_uuids, pending_local, pending_global, timing, True
+    assert all(actual is expected_item for actual, expected_item in zip(outcome, expected))
+    assert worker._async_load_tensors is pointer_bundle
+
+    def apply_status(*args):
+        assert worker._async_load_tensors is pointer_bundle
+
+    # Run the real finalizer without importing the engine's native dependencies.
+    namespace = {
+        "DualKVCacheCoordinator": type("DualKVCacheCoordinator", (), {}),
+        "SeqEvent": SeqEvent,
+        "SequenceStatus": SequenceStatus,
+        "StatusEdge": StatusEdge,
+        "logging": logging,
+        "update_batch_status": apply_status,
+    }
+    finalize = method_node("_finalize_async_load_minimal")
+    module = ast.Module(body=[finalize], type_ignores=[])
+    exec(compile(module, str(KV_CAPACITY_SOURCE), "exec"), namespace)
+    engine = SimpleNamespace()
+    engine._finalize_async_load_minimal = namespace[finalize.name].__get__(engine)
+    worker._kv_capacity_engine = engine
+    updated = worker._finalize_async_load_minimal(*outcome[2:6], *outcome[:2], None)
+
+    assert updated == (["live", "pending"], [1, 3])
+    assert worker._async_load_tensors is None
+    actions.bump_epoch.assert_called_once_with()

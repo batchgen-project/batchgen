@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from typing import Any, List, Protocol
 
 import torch
+import torch.distributed as dist
 
 from batchgen import lifespan
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
 from batchgen.lifespan import SeqEvent
+from batchgen.prefill.batch_order import local_indices_to_uuid_order
 from batchgen.sampling import greedy_decode
 from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.decode_profile import DecodeProfileCapture
@@ -250,6 +252,250 @@ def advance_decode_step_counts(
     return DecodeStepCountOutcome(
         local_iteration=local_iteration,
         cumulative_decode_iterations=cumulative_decode_iterations,
+    )
+
+
+@dataclass(frozen=True)
+class PageBoundaryOutcome:
+    decode_uuids: list[str]
+    batch: list[int]
+    new_async_task: object | None
+    new_load_uuids: list[str]
+    new_load_local: list[int]
+    new_load_global: list[int]
+    # The caller constructs the timing-stats object (its class lives above
+    # this layer); the dispatch only fills and returns it.
+    timing: Any
+    watermark_triggered: bool
+
+
+def dispatch_page_boundary(
+    *,
+    decode_uuids,
+    batch,
+    gpu_manager,
+    pending_async_load_task,
+    pending_load_uuids,
+    pending_load_local_indices,
+    pending_load_global_ids,
+    rank,
+    world_size,
+    torch_device,
+    core_engine,
+    global_batch,
+    local_to_uuid_map,
+    cb_debug,
+    require_decode_tokens_read,
+    wait_pending_kv_append_tasks,
+    finalize_async_load_minimal,
+    rebuild_page_table_for_batch,
+    local_indices_to_global_seq_ids,
+    plan_boundary,
+    apply_boundary_decisions,
+    sync_decode_moe_rank_counts,
+    get_local_indices_for_uuids,
+    advance_boundary_count,
+    get_effective_chunk_size,
+    check_host_kv_watermark_trigger,
+    timing,
+) -> PageBoundaryOutcome:
+    # Completion, eviction and load decisions read every row's stop state;
+    # a deferred step's tokens must already be consumed on this rank.
+    require_decode_tokens_read("_page_boundary_fast")
+    boundary_start = time.perf_counter()
+
+    # ========== PHASE 0: Wait for pending async operations ==========
+    t0 = time.perf_counter()
+    timing.num_kv_append_tasks = wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    timing.wait_kv_append_ms = (time.perf_counter() - t0) * 1000
+
+    # Validate the entry UUID set before any conditional pending-load/empty
+    # return.  Otherwise one rank can return while another enters the Phase 1
+    # all-gather, deadlocking the process group.  This is deliberately a
+    # cheap object gather at the boundary; the normal non-empty path performs
+    # the full payload gather below as its next collective.
+    t_sync = time.perf_counter()
+    if world_size > 1:
+        local_decode_set = tuple(sorted(set(decode_uuids)))
+        all_decode_sets = [None] * world_size
+        dist.all_gather_object(all_decode_sets, local_decode_set)
+        all_sets_equal = all(s == local_decode_set for s in all_decode_sets if s is not None)
+        if not all_sets_equal:
+            logging.error(
+                f"Rank {rank}: decode_uuids DESYNC detected at boundary start: "
+                f"rank_sets={all_decode_sets}"
+            )
+            raise RuntimeError(
+                "[SCHED_INVARIANT] decode UUID set diverged before boundary "
+                "pending-load/empty handling"
+            )
+    timing.sync_decode_uuids_ms = (time.perf_counter() - t_sync) * 1000
+
+    # Integrate previous async load if any
+    if pending_load_uuids:  # ALL ranks have identical pending_load_uuids
+        t0 = time.perf_counter()
+
+        if cb_debug:
+            logging.debug(
+                f"Rank {rank}: Integrating {len(pending_load_uuids)} async-loaded sequences"
+            )
+
+        if pending_async_load_task is not None:
+            pending_async_load_task.wait()
+            torch.cuda.synchronize(torch_device)
+
+        timing.wait_async_load_ms = (time.perf_counter() - t0) * 1000
+
+        # barrier ensures all ranks finish async load before continuing
+        dist.barrier()
+
+        t0 = time.perf_counter()
+        decode_uuids, batch = finalize_async_load_minimal(
+            pending_async_load_task,
+            pending_load_uuids,
+            pending_load_local_indices,
+            pending_load_global_ids,
+            decode_uuids,
+            batch,
+            gpu_manager
+        )
+        timing.finalize_load_ms = (time.perf_counter() - t0) * 1000
+
+        # Rebuild page table to include newly loaded sequences
+        if batch and gpu_manager is not None and gpu_manager.is_initialized:
+            rebuild_page_table_for_batch(batch, gpu_manager)
+            # Verify page table matches batch, fix if needed
+            if gpu_manager._gpu_page_table_manager:
+                post_finalize_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+                post_finalize_batch_global_ids = local_indices_to_global_seq_ids(batch)
+                if post_finalize_slot_order != post_finalize_batch_global_ids:
+                    gpu_manager.rebuild_page_table(post_finalize_batch_global_ids)
+
+    if not decode_uuids:
+        timing.total_ms = (time.perf_counter() - boundary_start) * 1000
+        return PageBoundaryOutcome(decode_uuids, batch, None, [], [], [], timing, False)
+
+    decisions, global_seq_state, worker_view, chunk_size, t0 = plan_boundary(
+        decode_uuids, gpu_manager, timing, t0,
+    )
+
+    (
+        decode_uuids, batch, new_async_task, new_load_uuids,
+        new_load_local, new_load_global, no_decode_rows_left,
+    ) = apply_boundary_decisions(
+        decisions, decode_uuids, batch, gpu_manager, worker_view,
+        global_seq_state, chunk_size, timing, boundary_start, t0,
+    )
+    if no_decode_rows_left:
+        return PageBoundaryOutcome(decode_uuids, batch, None, [], [], [], timing, False)
+
+    # ========== FINAL PAGE TABLE REBUILD ==========
+    t0 = time.perf_counter()
+    if cb_debug:
+        global_ids_for_rebuild = local_indices_to_global_seq_ids(batch) if batch else []
+        logging.debug(
+            f"Rank {rank}: FINAL REBUILD: batch_size={len(batch)}, "
+            f"global_ids_count={len(global_ids_for_rebuild)}"
+        )
+    rebuild_page_table_for_batch(batch, gpu_manager)
+    if cb_debug and gpu_manager and gpu_manager.is_initialized:
+        mgr = gpu_manager._gpu_page_table_manager
+        if mgr and mgr.gpu_table is not None:
+            logging.debug(
+                f"Rank {rank}: After rebuild: gpu_table.shape={mgr.gpu_table.shape}, "
+                f"slot_to_seq_id_len={len(mgr.slot_to_seq_id)}"
+            )
+    timing.rebuild_ms = (time.perf_counter() - t0) * 1000
+
+    # ========== UPDATE MOE BUFFER SIZE ==========
+    # Find max batch size across all ranks to minimize all-gather/all-reduce communication
+    t0 = time.perf_counter()
+    sync_decode_moe_rank_counts(batch, reason="page_boundary")
+    timing.moe_buffer_update_ms = (time.perf_counter() - t0) * 1000
+
+    # ========== SINGLE FINAL BARRIER ==========
+    t0 = time.perf_counter()
+    dist.barrier()
+    timing.barrier_ms = (time.perf_counter() - t0) * 1000
+
+    # ========== COLLECT STATUS COUNTS ==========
+    timing.total_active = len(decode_uuids)
+    timing.total_prefilled = len(global_batch.get_sequences_by_status(SequenceStatus.PREFILLED))
+    timing.total_completed_cumulative = len(global_batch.get_sequences_by_status(SequenceStatus.COMPLETED))
+
+    # ========== VERIFY BATCH CONSISTENCY ==========
+    # Compare the LOCAL batch against the LOCAL subset of decode_uuids.
+    # (Earlier versions passed the full cross-rank decode_uuids to
+    # batch_matches_expected_uuid_order, which returns False whenever
+    # len(batch) != len(decode_uuids) — i.e., always on world_size > 1.
+    # The self-assignment `batch = expected_local` that followed was a
+    # no-op; the error line was spurious noise.)
+    expected_local = get_local_indices_for_uuids(decode_uuids)
+    if list(batch) != expected_local:
+        actual_uuids = local_indices_to_uuid_order(batch, local_to_uuid_map)
+        expected_uuids_local = [
+            local_to_uuid_map.get(idx) for idx in expected_local
+        ]
+        logging.error(
+            f"Rank {rank}: BATCH MISMATCH after boundary! "
+            f"batch={batch} expected_local={expected_local} "
+            f"actual_uuids={actual_uuids} expected_uuids={expected_uuids_local}"
+        )
+        batch = expected_local
+        rebuild_page_table_for_batch(batch, gpu_manager)
+        logging.info(f"Rank {rank}: Page table rebuilt after batch correction")
+
+    # FINAL VERIFICATION: Ensure page table matches batch before returning
+    if batch and gpu_manager and gpu_manager.is_initialized:
+        mgr = gpu_manager._gpu_page_table_manager
+        if mgr and mgr.gpu_table is not None:
+            if len(mgr.slot_to_seq_id) != len(batch):
+                logging.error(
+                    f"Rank {rank}: CRITICAL - Page table STILL mismatched at function return! "
+                    f"active_slots={len(mgr.slot_to_seq_id)}, batch_size={len(batch)}, "
+                    f"gpu_table.shape={tuple(mgr.gpu_table.shape)}"
+                )
+
+    timing.total_ms = (time.perf_counter() - boundary_start) * 1000
+
+    # Periodic host KV diagnostic summary
+    boundary_count = advance_boundary_count()
+    if rank == 0 and cb_debug and boundary_count % 10 == 0:
+        worker_view = getattr(core_engine, "host_paged_kv_worker_view", None)
+        if worker_view is not None:
+            hs = worker_view.get_stats()
+            used = hs.num_total_pages - hs.num_free_pages
+            pct = (used / hs.num_total_pages * 100) if hs.num_total_pages > 0 else 0
+            # Gather status counts
+            status_counts = {}
+            for s in SequenceStatus:
+                cnt = len(global_batch.get_sequences_by_status(s))
+                if cnt > 0:
+                    status_counts[s.name] = cnt
+            # Per-sequence host page stats
+            host_pages_list = []
+            for uuid in decode_uuids:
+                seq = global_batch.get_sequence(uuid)
+                if seq is not None:
+                    host_pages_list.append(seq.host_pages_allocated)
+            chunk_val = get_effective_chunk_size()
+            hp_min = min(host_pages_list) if host_pages_list else 0
+            hp_max = max(host_pages_list) if host_pages_list else 0
+            hp_avg = sum(host_pages_list) / len(host_pages_list) if host_pages_list else 0
+            logging.info(
+                f"[HOST_KV_SUMMARY][Iter {boundary_count}] "
+                f"host_pages: total={hs.num_total_pages} free={hs.num_free_pages} "
+                f"used={used} ({pct:.1f}%) "
+                f"chunk_size={chunk_val} | {status_counts} | "
+                f"per_seq_host_pages: min={hp_min} max={hp_max} avg={hp_avg:.0f}"
+            )
+
+    # Check watermark trigger for dynamic prefill switching
+    watermark_triggered = check_host_kv_watermark_trigger()
+
+    return PageBoundaryOutcome(
+        decode_uuids, batch, new_async_task, new_load_uuids, new_load_local,
+        new_load_global, timing, watermark_triggered,
     )
 
 
