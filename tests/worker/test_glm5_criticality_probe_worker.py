@@ -460,7 +460,15 @@ def test_decode_loop_updates_the_table_before_each_glm5_replay_and_tags_the_pair
         node for node in ast.walk(loop)
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "_probe.record"
     ]
-    assert len(harvests) == 3 and len(records) == 3
+    assert len(harvests) == 2 and len(records) == 2
+    finish = next(
+        node for node in ENGINE_TREE.body
+        if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"
+    )
+    finish_calls = [
+        ast.unparse(node.func) for node in ast.walk(finish) if isinstance(node, ast.Call)
+    ]
+    assert finish_calls.count("fwd_ring.harvest") == finish_calls.count("probe.record") == 1
 
 
 def test_worker_never_names_the_model_or_imports_the_probe_module():

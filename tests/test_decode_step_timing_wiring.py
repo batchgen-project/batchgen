@@ -151,6 +151,10 @@ def test_heartbeat_lines_use_the_new_split_labels():
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "record_decode_step_heartbeat"
     )
+    finish = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"
+    )
     # The old labels changed meaning; no log line in the worker may keep
     # emitting them (string literals, including f-string parts).
     literals = [
@@ -162,11 +166,11 @@ def test_heartbeat_lines_use_the_new_split_labels():
     # The split accumulator is round-local, never a worker attribute that a
     # hot reload could carry across a slot-layout change.
     assert not [
-        node for operation in (fn, heartbeat) for node in ast.walk(operation)
+        node for operation in (fn, heartbeat, finish) for node in ast.walk(operation)
         if isinstance(node, ast.Attribute) and node.attr == "_decode_step_split"
     ]
     # The 30 s heartbeat and the interval-end line.
-    for operation, ring in ((heartbeat, "forward_event_ring"), (fn, "_fwd_ring")):
+    for operation, ring in ((heartbeat, "forward_event_ring"), (finish, "fwd_ring")):
         calls = [
             ast.unparse(node.func) for node in ast.walk(operation)
             if isinstance(node, ast.Call)
