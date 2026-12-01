@@ -184,6 +184,25 @@ def classify(name: str) -> Tuple[str, bool]:
         f"load a checkpoint with unmapped tensors (e2/e6 gate).")
 
 
+def refuse_deferred_key(key: str) -> None:
+    if key in ("vit", GROUP_VIT) or key.startswith("vit."):
+        group = "vit"
+    elif key in ("dfly", GROUP_DFLY, "model.dfly_layers") or key.startswith(
+        ("dfly.", "model.dfly_layers.")
+    ):
+        group = "dfly"
+    else:
+        return
+    raise NotImplementedError(f"HY4 deferred weight group {group!r} requested by key {key!r}")
+
+
+def refuse_deferred_requests(keys: str | Iterable[str] | None) -> None:
+    if isinstance(keys, str):
+        keys = (keys,)
+    for key in keys or ():
+        refuse_deferred_key(key)
+
+
 def audit(names: Iterable[str], cfg) -> List[str]:
     """Full-partition accounting: every expected name present, no extras,
     every name classified. Returns the sorted list of problems (empty = ok)."""

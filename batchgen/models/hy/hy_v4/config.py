@@ -11,12 +11,16 @@ Defaults below describe the A49B release checkpoint; _REQUIRED_HF_KEYS
 still fail loud so a truncated config.json is never silently backfilled.
 """
 
+import json
 import logging
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from batchgen.config.model_config import BaseModelConfig
 from batchgen.config.model_registry import register_config
+
+from .weight_map import refuse_deferred_requests
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +47,7 @@ _REQUIRED_HF_KEYS = (
 # Top-level VL-wrapper keys that are legitimately absent from text_config and
 # intentionally not modelled by the text path (vision follow-up owns them).
 _VL_WRAPPER_IGNORE = {
-    "text_config", "vision_config",
+    "text_config", "vision_config", "requested_weight_keys",
     "image_token_id", "image_start_token_id", "image_end_token_id",
     "image_newline_token_id", "video_token_id", "video_start_token_id",
     "video_end_token_id",
@@ -392,3 +396,55 @@ class HyV4Config(BaseModelConfig):
             if getattr(self, name) <= 0:
                 raise ValueError(
                     f"{type(self).__name__}.validate: {name} must be > 0.")
+
+
+_FULL_LAYER_COUNT = 78
+
+
+def refuse_debug_num_layers(value):
+    if value is not None:
+        raise NotImplementedError(
+            f"HY4 debug_num_layers={value!r}: only full A49B (78 layers) "
+            "is supported in the first dispatch"
+        )
+
+
+def check_publication_layers(checkpoint_layers, requested_layers=None):
+    if requested_layers is not None and (
+        type(requested_layers) is not int or requested_layers != checkpoint_layers
+    ):
+        raise ValueError(
+            f"HY4 requested num_hidden_layers={requested_layers!r} differs from checkpoint "
+            f"num_hidden_layers={checkpoint_layers!r}. Only full A49B (78 layers) "
+            "is supported in the first dispatch"
+        )
+    if type(checkpoint_layers) is not int or checkpoint_layers != _FULL_LAYER_COUNT:
+        raise ValueError(
+            f"HY4 checkpoint num_hidden_layers={checkpoint_layers!r}: only full A49B "
+            "(78 layers) is supported in the first dispatch"
+        )
+
+
+def load_checkpoint_config(checkpoint_path: Path, *, publication=False, requested_layers=None):
+    config_path = checkpoint_path / "config.json"
+    with config_path.open(encoding="utf-8") as stream:
+        hf_config = json.load(stream)
+    if not isinstance(hf_config, dict):
+        raise ValueError(f"HyV4Initializer: expected a JSON object in {config_path}")
+    model_type = hf_config.get("model_type")
+    if model_type not in ("hy_v4_vl", "hy_v4"):
+        raise ValueError(f"HyV4Initializer: unsupported model_type={model_type!r} in {config_path}")
+    text_config = hf_config.get("text_config", hf_config)
+    if "text_config" in hf_config and (
+        not isinstance(text_config, dict) or text_config.get("model_type") != "hy_v4"
+    ):
+        raise ValueError(f"HyV4Initializer: expected text_config.model_type='hy_v4' in {config_path}")
+
+    refuse_debug_num_layers(hf_config.get("debug_num_layers"))
+    refuse_deferred_requests(hf_config.get("requested_weight_keys"))
+    if text_config is not hf_config:
+        refuse_debug_num_layers(text_config.get("debug_num_layers"))
+        refuse_deferred_requests(text_config.get("requested_weight_keys"))
+    if publication or requested_layers is not None:
+        check_publication_layers(text_config.get("num_hidden_layers"), requested_layers)
+    return HyV4Config.from_hf(hf_config)

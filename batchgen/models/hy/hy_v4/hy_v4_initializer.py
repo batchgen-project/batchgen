@@ -1,6 +1,5 @@
 """HY4-A49B host initializer and phase layout planning."""
 
-import json
 from pathlib import Path
 
 import torch
@@ -16,28 +15,14 @@ from batchgen.parallel_declaration import (
     replicated_prefill_world_ep_decode_layout,
 )
 
-from .config import HyV4Config
+from .config import load_checkpoint_config, refuse_debug_num_layers
+from .hy_v4_native import PublishedWeights, initialize_engine
 from .hy_v4_parameter_server import HyV4ParameterServer
 from .Parallel_Strategy_Manager import (
     HyV4ParallelStrategyManager,
     resolve_decode_expert_split,
 )
-
-
-def _load_config(checkpoint_path: Path) -> HyV4Config:
-    config_path = checkpoint_path / "config.json"
-    with config_path.open(encoding="utf-8") as stream:
-        hf_config = json.load(stream)
-    if not isinstance(hf_config, dict):
-        raise ValueError(f"HyV4Initializer: expected a JSON object in {config_path}")
-    model_type = hf_config.get("model_type")
-    if model_type not in ("hy_v4_vl", "hy_v4"):
-        raise ValueError(f"HyV4Initializer: unsupported model_type={model_type!r} in {config_path}")
-    if "text_config" in hf_config:
-        text_config = hf_config["text_config"]
-        if not isinstance(text_config, dict) or text_config.get("model_type") != "hy_v4":
-            raise ValueError(f"HyV4Initializer: expected text_config.model_type='hy_v4' in {config_path}")
-    return HyV4Config.from_hf(hf_config)
+from .weight_map import refuse_deferred_requests
 
 
 class _HyV4HostPlanner:
@@ -134,6 +119,8 @@ class HyV4Initializer:
     """Load the checkpoint and plan the host-side engine inputs."""
 
     def __init__(self, input_arguments):
+        refuse_debug_num_layers(getattr(input_arguments, "debug_num_layers", None))
+        refuse_deferred_requests(getattr(input_arguments, "requested_weight_keys", None))
         checkpoint_dir = getattr(input_arguments, "cache_dir", None)
         if not checkpoint_dir:
             raise NotImplementedError(
@@ -143,23 +130,33 @@ class HyV4Initializer:
         self.checkpoint_path = Path(checkpoint_dir)
         if not self.checkpoint_path.is_dir():
             raise FileNotFoundError(f"HY4 checkpoint directory does not exist: {self.checkpoint_path}")
-        if getattr(input_arguments, "debug_num_layers", None) is not None:
-            raise NotImplementedError("HyV4Initializer.__init__: debug_num_layers is not implemented")
 
+        self.skeleton_state_dict = getattr(input_arguments, "skeleton_state_dict", None)
+        self._uses_publication = (
+            self.skeleton_state_dict is not None
+            or getattr(input_arguments, "shm_name", None) is not None
+        )
+        if self._uses_publication and not self.skeleton_state_dict:
+            raise ValueError("HyV4Initializer: native publication requires skeleton_state_dict")
         self.model_name = input_arguments.huggingface_ckpt_name
-        self.loaded_model_config = _load_config(self.checkpoint_path)
+        self.loaded_model_config = load_checkpoint_config(
+            self.checkpoint_path, publication=self._uses_publication,
+            requested_layers=getattr(input_arguments, "num_hidden_layers", None),
+        )
         self.loaded_model_config._name_or_path = self.model_name
-        # The host server validates the config and constructs the meta graph
-        # before resolving checkpoint names and shapes against it.
-        self.parameter_server = HyV4ParameterServer(self.checkpoint_path, self.loaded_model_config)
-        self.loaded_model_config.parameter_server = self.parameter_server
-        self.skeleton = self.parameter_server.skeleton
-        self.skeleton_state_dict = self.parameter_server.skeleton_state_dict
         self.model_config = self._parse_model_config()
         self.device = getattr(input_arguments, "device", getattr(input_arguments, "local_rank", 0))
-        self.planner = _HyV4HostPlanner(
-            input_arguments, self.loaded_model_config, self.parameter_server,
-        )
+        self._input_arguments = input_arguments
+        if not self._uses_publication:
+            server = HyV4ParameterServer(self.checkpoint_path, self.loaded_model_config)
+            self.skeleton = server.skeleton
+            self.skeleton_state_dict = server.skeleton_state_dict
+            self._plan_host(server)
+
+    def _plan_host(self, weights):
+        self.planner = _HyV4HostPlanner(self._input_arguments, self.loaded_model_config, weights)
+        self.parameter_server = weights
+        self.loaded_model_config.parameter_server = weights
 
     def _parse_model_config(self):
         rich = self.loaded_model_config
@@ -194,13 +191,18 @@ class HyV4Initializer:
     def Init(self, weights_storage):
         """Build the native engine around the worker-owned, initialized storage."""
         core_engine = None
+        if self._uses_publication and weights_storage is None:
+            raise ValueError("HyV4Initializer.Init: native publication requires weights_storage")
         if weights_storage is not None:
             if not torch.cuda.is_available():
                 raise NotImplementedError(
                     "HyV4Initializer.Init: CUDA is unavailable for native initialization"
                 )
-            from batchgen.native_loader import core_engine as native
-
+            if not self._uses_publication:
+                raise ValueError(
+                    "HyV4Initializer.Init: weights_storage requires published skeleton_state_dict"
+                )
+            self._plan_host(PublishedWeights(weights_storage, self.skeleton_state_dict))
             torch.cuda.set_device(self.device)
             config = self.engine_config
             basic = config.Basic_Config
@@ -214,8 +216,7 @@ class HyV4Initializer:
             buffers.num_decoding_module_buffer = {
                 "routed_expert": int(decode.moe.residency == RESIDENCY_PARTIAL),
             }
-            core_engine = native.batchgen(config, self.model_config, weights_storage)
-            core_engine.Init()
+            core_engine = initialize_engine(config, self.model_config, weights_storage)
         return (
             core_engine,
             self.engine_config,

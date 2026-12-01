@@ -26,6 +26,7 @@ from batchgen.parallel_declaration import (
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
 
 from .config import HyV4Config
+from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
 from .model import HyV4ForCausalLM, HyV4RotaryEmbedding
 from .wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
@@ -246,10 +247,10 @@ class HyV4ParallelStrategyManager:
                 f"({resident}/{shard_size} resident experts per rank, {residency})"
             )
         parameter_server = getattr(loaded_model_config, "parameter_server", None)
-        if not isinstance(parameter_server, HyV4ParameterServer):
+        if not isinstance(parameter_server, (HyV4ParameterServer, PublishedWeights)):
             raise ValueError(
                 "HyV4ParallelStrategyManager.__init__: loaded_model_config.parameter_server "
-                "must be the initializer's HyV4ParameterServer"
+                "must provide the initializer's HY4 host weights"
             )
 
         self.server_layout = layout

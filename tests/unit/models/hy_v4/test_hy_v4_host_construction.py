@@ -10,6 +10,8 @@ import torch
 
 from batchgen.get_initializer import get_initializer
 from batchgen.get_parallel_strategy_manager import get_parallel_strategy_manager
+from batchgen.models.hy.hy_v4 import hy_v4_initializer
+from batchgen.models.hy.hy_v4.hy_v4_parameter_server import HyV4ParameterServer
 from batchgen.parallel_declaration import (
     SCHEME_TP,
     DecodeGraphDeclaration,
@@ -27,6 +29,7 @@ from batchgen.phase_lifecycle import (
     verify_phase_contract,
 )
 
+from .test_hy_v4_native_publication import full_publication
 from .test_hy_v4_parameter_server import _initializer_args, checkpoint
 
 
@@ -216,12 +219,19 @@ def test_device_paths_refuse_by_name(checkpoint, monkeypatch):
         manager.set_prefill_moe_mode("resident_ep")
 
 
-def test_native_init_passes_the_worker_storage_to_core_before_initializing(checkpoint, monkeypatch):
+def test_native_init_passes_the_worker_storage_to_core_before_initializing(full_publication, monkeypatch):
+    directory, config, _ = full_publication
+    published = HyV4ParameterServer(directory, config)
+    storage = SimpleNamespace(get_tensor=published.get_weights)
+    monkeypatch.setattr(
+        hy_v4_initializer, "HyV4ParameterServer",
+        lambda *args: pytest.fail("native initializer reread the checkpoint"),
+    )
     initializer = get_initializer("tencent/Hy4")(_args(
-        checkpoint, device=1, local_rank=1, rank=1, world_size=3,
+        full_publication, device=1, local_rank=1, rank=1, world_size=3,
+        skeleton_state_dict=published.skeleton_state_dict,
     ))
     calls = []
-    storage = object()
     core = SimpleNamespace(Init=lambda: calls.append("Init"))
 
     def construct(engine, model, weights_storage):

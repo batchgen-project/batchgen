@@ -12,10 +12,10 @@ from .config import HyV4Config
 from .model import HyV4ForCausalLM, HyV4IndexerProjections
 from .weight_map import (
     GROUP_DFLY,
-    GROUP_INDEXER,
     GROUP_VIT,
     classify,
     expected_tensor_names,
+    refuse_deferred_key,
 )
 from .weights import _target_name
 
@@ -34,11 +34,11 @@ def _build_skeleton(config, model_cls=HyV4ForCausalLM):
     return model.eval()
 
 
-def _unique_index_members(pairs):
+def _unique_json_members(pairs, *, source="HY4 checkpoint index"):
     obj = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"HY4 checkpoint index has duplicate JSON key {key!r}")
+            raise ValueError(f"{source} has duplicate JSON key {key!r}")
         obj[key] = value
     return obj
 
@@ -46,7 +46,7 @@ def _unique_index_members(pairs):
 def _read_index(checkpoint_dir, config):
     index_path = checkpoint_dir / "model.safetensors.index.json"
     with index_path.open(encoding="utf-8") as stream:
-        index = json.load(stream, object_pairs_hook=_unique_index_members)
+        index = json.load(stream, object_pairs_hook=_unique_json_members)
     weight_map = index.get("weight_map") if isinstance(index, dict) else None
     if not isinstance(weight_map, dict) or not weight_map:
         raise ValueError(f"HY4 checkpoint index {index_path} requires a nonempty weight_map")
@@ -82,12 +82,8 @@ def _read_index(checkpoint_dir, config):
     return by_shard, classified
 
 
-def _load_text_weights(by_shard, classified, skeleton):
-    params = dict(skeleton.named_parameters())
-    state_dict = {}
-    loaded = Counter()
-    deferred = Counter({GROUP_DFLY: 0, GROUP_VIT: 0})
-    for shard, indexed in by_shard.items():
+def _checkpoint_entries(by_shard):
+    for shard, indexed in sorted(by_shard.items()):
         if not shard.is_file():
             raise FileNotFoundError(f"HY4 checkpoint shard does not exist: {shard}")
         with safe_open(str(shard), framework="pt", device="cpu") as reader:
@@ -101,27 +97,49 @@ def _load_text_weights(by_shard, classified, skeleton):
             if missing:
                 raise ValueError(f"HY4 indexed tensor {missing[0]!r} missing from shard {shard}")
             for name in sorted(indexed):
-                group, is_deferred = classified[name]
-                if is_deferred:
-                    deferred[group] += 1
-                    continue
-                target = _target_name(name)
-                if target not in params:
-                    raise KeyError(f"HY4 tensor {name!r} in shard {shard} maps to unknown {target!r}")
-                if target in state_dict:
-                    raise ValueError(f"HY4 tensor {name!r} in shard {shard} repeats target {target!r}")
-                tensor = reader.get_tensor(name)
-                if tensor.shape != params[target].shape:
-                    raise ValueError(
-                        f"HY4 shape mismatch for {name!r} in shard {shard}: "
-                        f"expected {tuple(params[target].shape)}, got {tuple(tensor.shape)}"
-                    )
-                state_dict[target] = tensor
-                loaded[group] += 1
+                yield shard, name, reader
 
-    missing = sorted(params.keys() - state_dict.keys())
+
+def _checked_target(name, shard, params, seen):
+    target = _target_name(name)
+    if target not in params:
+        raise KeyError(f"HY4 tensor {name!r} in shard {shard} maps to unknown {target!r}")
+    if target in seen:
+        raise ValueError(f"HY4 tensor {name!r} in shard {shard} repeats target {target!r}")
+    return target
+
+
+def _check_shape(name, shard, expected, actual):
+    if expected != actual:
+        raise ValueError(
+            f"HY4 shape mismatch for {name!r} in shard {shard}: "
+            f"expected {tuple(expected)}, got {tuple(actual)}"
+        )
+
+
+def _check_coverage(params, seen):
+    missing = sorted(params.keys() - seen.keys())
     if missing:
         raise ValueError(f"HY4 checkpoint misses skeleton parameters (first: {missing[:5]})")
+
+
+def _load_text_weights(by_shard, classified, skeleton):
+    params = dict(skeleton.named_parameters())
+    state_dict = {}
+    loaded = Counter()
+    deferred = Counter({GROUP_DFLY: 0, GROUP_VIT: 0})
+    for shard, name, reader in _checkpoint_entries(by_shard):
+        group, is_deferred = classified[name]
+        if is_deferred:
+            deferred[group] += 1
+            continue
+        target = _checked_target(name, shard, params, state_dict)
+        tensor = reader.get_tensor(name)
+        _check_shape(name, shard, params[target].shape, tensor.shape)
+        state_dict[target] = tensor
+        loaded[group] += 1
+
+    _check_coverage(params, state_dict)
     return state_dict, {"loaded": dict(loaded), "deferred": dict(deferred)}
 
 
@@ -159,6 +177,15 @@ def _partition_weights(skeleton, state_dict):
     return resident, modules
 
 
+def _require_bf16(config):
+    config.validate()
+    if config.quantization != "bf16":
+        raise NotImplementedError(
+            f"HyV4ParameterServer: checkpoint quantization={config.quantization!r} "
+            "is not implemented"
+        )
+
+
 class HyV4ParameterServer:
     """Load indexed CPU tensors using safetensors' file-backed mappings.
 
@@ -171,12 +198,7 @@ class HyV4ParameterServer:
     """
 
     def __init__(self, checkpoint_dir: str | Path, config: HyV4Config):
-        config.validate()
-        if config.quantization != "bf16":
-            raise NotImplementedError(
-                f"HyV4ParameterServer: checkpoint quantization={config.quantization!r} "
-                "is not implemented"
-            )
+        _require_bf16(config)
         by_shard, classified = _read_index(Path(checkpoint_dir), config)
         self.skeleton = _build_skeleton(config)
         self.state_dict, self.load_summary = _load_text_weights(by_shard, classified, self.skeleton)
@@ -187,6 +209,7 @@ class HyV4ParameterServer:
 
     def get_weights(self, key: str) -> dict[str, torch.Tensor]:
         """Lease module-local names. Expert aliases share the same tensor views."""
+        refuse_deferred_key(key)
         if key not in self._module_weights:
             raise KeyError(f"HY4 parameter server has no module key {key!r}")
         return self._module_weights[key].copy()
