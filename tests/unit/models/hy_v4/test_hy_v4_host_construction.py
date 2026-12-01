@@ -176,18 +176,23 @@ def test_manager_rejects_mismatched_decode_residency(checkpoint):
         _build_manager(initializer)
 
 
-def test_device_paths_refuse_by_name(checkpoint):
+def test_device_paths_refuse_by_name(checkpoint, monkeypatch):
     initializer = get_initializer("tencent/Hy4")(_args(checkpoint))
     manager = _build_manager(initializer)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    decode_ctx = PhaseEnterContext(comm=object(), max_num_seq=1)
     for phase in ("prefill", "decode"):
         key = PhaseKey(phase, "streamed")
-        with pytest.raises(NotImplementedError, match=rf"phase_enter: {phase} device build"):
-            manager.phase_enter(key, PhaseEnterContext())
-        with pytest.raises(NotImplementedError, match=rf"admit: {phase} device admission"):
+        with pytest.raises(NotImplementedError, match=r"phase_enter: CUDA is unavailable"):
+            manager.phase_enter(key, decode_ctx if phase == "decode" else PhaseEnterContext())
+        with pytest.raises(RuntimeError, match=rf"admit: no live {phase} instance"):
             manager.admit(key, AdmitContext([]))
         for mode in ExitMode:
-            with pytest.raises(NotImplementedError, match=rf"phase_exit: {phase} {mode.value}"):
-                manager.phase_exit(key, mode)
+            if mode is ExitMode.SUSPEND:
+                with pytest.raises(NotImplementedError, match=rf"phase_exit: {phase} suspend requires"):
+                    manager.phase_exit(key, mode)
+            else:
+                assert manager.phase_exit(key, mode) is None
         assert manager.holds_instance(phase) is False
     with pytest.raises(NotImplementedError, match=r"HyV4Initializer.Init: native/device.*device weight leases"):
         initializer.Init(object())
@@ -195,11 +200,9 @@ def test_device_paths_refuse_by_name(checkpoint):
         initializer.get_cuda_graph_adapter()
     with pytest.raises(NotImplementedError, match=r"parallel_declaration: decode CUDA graph"):
         manager.parallel_declaration(DecodeGraphDeclaration(mode="graph", buckets=(1,)))
-    with pytest.raises(NotImplementedError, match=r"configure_prefill:.*packed/paged attention and grouped MoE"):
-        manager.configure_prefill()
-    with pytest.raises(NotImplementedError, match=r"configure_decoding:.*paged attention and grouped MoE"):
-        manager.configure_decoding(1, object())
-    with pytest.raises(NotImplementedError, match=r"share_skeleton_on_device: device weights"):
+    assert manager.configure_prefill().layout is manager.server_layout.prefill
+    assert manager.configure_decoding(1, decode_ctx.comm).layout is manager.server_layout.decode
+    with pytest.raises(NotImplementedError, match=r"share_skeleton_on_device: CUDA is unavailable"):
         manager.share_skeleton_on_device()
     with pytest.raises(NotImplementedError, match=r"prewarm_decode_graphs: device prewarm"):
         manager.prewarm_decode_graphs(None)

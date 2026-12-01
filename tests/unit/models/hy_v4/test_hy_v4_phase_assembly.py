@@ -1,0 +1,256 @@
+"""Exercise the HY4 phase assembly and lease lifecycle on the host."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from batchgen.get_initializer import get_initializer
+from batchgen.models.hy.hy_v4.wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
+from batchgen.phase_lifecycle import AdmitContext, ExitMode, PhaseEnterContext, PhaseKey
+
+from .test_hy_v4_host_construction import _args, _build_manager
+from .test_hy_v4_parameter_server import checkpoint
+
+
+@pytest.fixture
+def make_manager(checkpoint, monkeypatch):
+    def build(**options):
+        initializer = get_initializer("tencent/Hy4")(_args(checkpoint, **options))
+        manager = _build_manager(initializer, options.get("world_size", 1), options.get("rank", 0))
+        server = initializer.parameter_server
+        acquired, released, outstanding = [], [], set()
+        get_weights = server.get_weights
+
+        def acquire(key):
+            assert key not in outstanding
+            tensors = get_weights(key)
+            acquired.append(key)
+            outstanding.add(key)
+            return tensors
+
+        def release(key):
+            outstanding.remove(key)
+            released.append(key)
+
+        monkeypatch.setattr(server, "get_weights", acquire)
+        monkeypatch.setattr(server, "free_weights_buffer_async", release)
+        assert manager.parameter_server is initializer.loaded_model_config.parameter_server is server
+        return manager, acquired, released, outstanding
+
+    return build
+
+
+@pytest.mark.parametrize(
+    "phase, world, rank, offload, resident, streamed",
+    [
+        ("prefill", 1, 0, 0.5, (), (0, 1, 2)),
+        ("decode", 1, 0, 0.5, (0,), (1, 2)),
+        ("decode", 3, 2, 0.0, (2,), ()),
+    ],
+)
+def test_phase_build_uses_plan_and_retires_leases(
+    make_manager, monkeypatch, phase, world, rank, offload, resident, streamed,
+):
+    manager, acquired, released, outstanding = make_manager(
+        world_size=world, rank=rank, enable_ep_with_offloading=bool(offload),
+        ep_offloading_ratio=offload,
+    )
+    monkeypatch.setattr(manager, "_cuda_device", lambda operation: torch.device("cpu"))
+    ctx = PhaseEnterContext(comm=object(), max_num_seq=2)
+    key = PhaseKey(phase, "streamed")
+    config = (
+        manager.configure_prefill() if phase == "prefill"
+        else manager.configure_decoding(ctx.max_num_seq, ctx.comm)
+    )
+    assert config.layout is getattr(manager.server_layout, phase)
+    assert config.weight_mode == config.layout.moe.residency
+    assert config.indexer_types == ("full", "shared", "full")
+    assert config.first_k_dense_replace == 1
+    assert tuple(config.resident_experts) == resident
+    assert tuple(config.streamed_experts) == streamed
+    if phase == "decode":
+        assert config.comm is ctx.comm and config.padding_bsz == ctx.max_num_seq
+    else:
+        assert config.comm is config.padding_bsz is None
+
+    model, task = manager.phase_enter(key, ctx)
+    instance = getattr(manager, f"{phase}_instance")
+    assert instance.config == config
+    assert manager.model is model and manager.weight_copy_task is task
+    assert manager.holds_instance(phase) is True
+    assert manager.holds_instance("prefill" if phase == "decode" else "decode") is False
+    assert model.config.phase == phase and manager.loaded_model_config.phase is None
+    assert all(not parameter.is_meta for parameter in model.parameters())
+    assert model.model.embed_tokens.weight.dtype == torch.bfloat16
+    assert model.model.hc_head.hc_head_fn.weight.dtype == torch.float32
+    assert task == {
+        "attn": ["attn_0", "attn_1", "attn_2"] if phase == "prefill" else [],
+        "routed_expert": [f"routed_expert_{i}_{j}" for i in (1, 2) for j in streamed],
+        "shared_expert": ["shared_expert_1", "shared_expert_2"] if phase == "prefill" else [],
+    }
+
+    expected_keys = ["attn_0", "indexer_0", "attn_1"]
+    expected_keys.extend(f"expert_1_{j}" for j in (*resident, *streamed, -1))
+    expected_keys.extend(("attn_2", "indexer_2"))
+    expected_keys.extend(f"expert_2_{j}" for j in (*resident, *streamed, -1))
+    assert acquired == expected_keys
+    assert outstanding == set(expected_keys) and not released
+
+    for i, layer in enumerate(model.model.layers):
+        attn = layer.self_attn
+        assert isinstance(attn, HyV4AttnWrapper)
+        assert attn.core_engine is instance.weights
+        assert attn.persistent is (phase == "decode")
+        assert attn.module.learnable_sink_param.dtype == torch.float32
+        assert attn.module.q_a_proj.weight.dtype == torch.bfloat16
+        assert (attn.module.q_a_proj.weight.numel() > 0) is (phase == "decode")
+        assert attn.module.rotary_emb.inv_freq.device.type == "cpu"
+        assert hasattr(attn.module, "indexer") is (i in (0, 2))
+        if i == 0:
+            continue
+        assert tuple(layer.mlp.experts) == tuple(map(str, (*resident, *streamed)))
+        shared = layer.mlp.shared_expert
+        assert isinstance(shared, HyV4ExpertWrapper) and shared.expert_idx == -1
+        for j in resident:
+            expert = layer.mlp.experts[str(j)]
+            assert isinstance(expert, HyV4ExpertWrapper) and expert.expert_idx == j
+            cache = expert.load_weights(expert.module_key)
+            source = manager.parameter_server.state_dict[f"model.layers.{i}.mlp.experts_gate_up"]
+            torch.testing.assert_close(cache["gate_proj.weight"], source[j].chunk(2)[0].bfloat16())
+        for j in streamed:
+            expert = layer.mlp.experts[str(j)]
+            assert isinstance(expert, HyV4ExpertWrapper) and expert.expert_idx == j
+            with pytest.raises(NotImplementedError, match="streamed device weight lease"):
+                expert.load_weights(expert.module_key)
+        with pytest.raises(NotImplementedError, match="serving grouped MoE forward"):
+            layer.mlp(None)
+
+    # Decode indices are rank-local slot IDs, so their values may exceed the
+    # per-wave padding width. The rank may own only a subset of the UUIDs.
+    assert manager.admit(
+        key, AdmitContext(["a", "b", "c"], [17, 29] if phase == "decode" else None),
+    ) is None
+    reentered_model, reentered_task = manager.phase_enter(key, ctx)
+    assert reentered_model is model and reentered_task is task
+    assert acquired == expected_keys
+
+    manager.phase_exit(key, ExitMode.RETIRE)
+    assert released == expected_keys[::-1] and not outstanding
+    assert manager.holds_instance(phase) is False
+    assert manager.model is None and manager.weight_copy_task == {}
+    assert instance.weights.host == instance.weights.resident_experts == {}
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_cuda_refusal_releases_all_phase_leases(make_manager, monkeypatch, phase):
+    manager, acquired, released, outstanding = make_manager()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(NotImplementedError, match="phase_enter: CUDA is unavailable"):
+        manager.phase_enter(PhaseKey(phase, "streamed"), PhaseEnterContext(object(), 1))
+    assert acquired[:3] == ["attn_0", "indexer_0", "attn_1"]
+    assert acquired[-1] == "expert_2_-1"
+    assert released == acquired[::-1] and not outstanding
+    assert not any(manager.holds_instance(phase) for phase in ("prefill", "decode"))
+    assert manager.model is None and manager.weight_copy_task == {}
+
+
+def test_failed_acquisition_releases_earlier_leases_and_allows_retry(make_manager, monkeypatch):
+    manager, acquired, released, outstanding = make_manager()
+    monkeypatch.setattr(manager, "_cuda_device", lambda operation: torch.device("cpu"))
+    get_weights = manager.parameter_server.get_weights
+
+    def fail_at_first_expert(key):
+        if key == "expert_1_0":
+            raise KeyError(key)
+        return get_weights(key)
+
+    key = PhaseKey("prefill", "streamed")
+    ctx = PhaseEnterContext()
+    with monkeypatch.context() as patch:
+        patch.setattr(manager.parameter_server, "get_weights", fail_at_first_expert)
+        with pytest.raises(KeyError, match="expert_1_0"):
+            manager.phase_enter(key, ctx)
+    assert acquired == ["attn_0", "indexer_0", "attn_1"]
+    assert released == acquired[::-1] and not outstanding
+    assert not manager.holds_instance("prefill")
+    manager.phase_enter(key, ctx)
+    manager.phase_exit(key, ExitMode.RETIRE)
+    assert not outstanding
+
+
+@pytest.mark.parametrize(
+    "ctx, missing",
+    [
+        (PhaseEnterContext(), "comm"),
+        (PhaseEnterContext(max_num_seq=1), "comm"),
+        (PhaseEnterContext(comm=object()), "max_num_seq"),
+        (PhaseEnterContext(comm=object(), max_num_seq=0), "max_num_seq"),
+    ],
+)
+def test_decode_rejects_incomplete_context_before_acquiring_leases(make_manager, ctx, missing):
+    manager, acquired, _, outstanding = make_manager()
+    with pytest.raises(ValueError, match=rf"phase_enter: decode requires .*PhaseEnterContext\.{missing}"):
+        manager.phase_enter(PhaseKey("decode", "streamed"), ctx)
+    assert not acquired and not outstanding and not manager.holds_instance("decode")
+
+
+def test_admission_and_transition_require_compatible_live_instance(make_manager, monkeypatch):
+    manager, _, _, outstanding = make_manager()
+    monkeypatch.setattr(manager, "_cuda_device", lambda operation: torch.device("cpu"))
+    key = PhaseKey("decode", "streamed")
+    ctx = PhaseEnterContext(comm=object(), max_num_seq=1)
+    manager.phase_enter(key, ctx)
+    other = PhaseKey("prefill", "streamed")
+    with pytest.raises(RuntimeError, match="phase_enter: retire the live phase"):
+        manager.phase_enter(other, PhaseEnterContext())
+    with pytest.raises(RuntimeError, match="admit: no live prefill instance"):
+        manager.admit(other, AdmitContext([]))
+    with pytest.raises(ValueError, match="admit: decode requires local_indices"):
+        manager.admit(key, AdmitContext(["a"]))
+    with pytest.raises(ValueError, match="admit: decode local_indices exceed"):
+        manager.admit(key, AdmitContext(["a", "b"], [5, 6]))
+    with pytest.raises(NotImplementedError, match="phase_exit: decode suspend requires"):
+        manager.phase_exit(key, ExitMode.SUSPEND)
+    assert outstanding and manager.holds_instance("decode")
+    manager.phase_exit(key, ExitMode.RETIRE)
+    assert not outstanding
+
+
+def test_phase_entry_refuses_unplanned_prefill_mode(make_manager):
+    manager, acquired, _, _ = make_manager()
+    with pytest.raises(ValueError, match="phase_enter: prefill_moe_mode 'resident_ep'"):
+        manager.phase_enter(PhaseKey("prefill", "resident_ep"), PhaseEnterContext())
+    assert not acquired and not manager.holds_instance("prefill")
+
+
+def test_shared_skeleton_is_bound_in_both_phases(make_manager, monkeypatch):
+    manager, _, _, outstanding = make_manager()
+    materializations = []
+
+    def cpu_device(operation):
+        materializations.append(operation)
+        return torch.device("cpu")
+
+    monkeypatch.setattr(manager, "_cuda_device", cpu_device)
+    manager.share_skeleton_on_device()
+    manager.share_skeleton_on_device()
+    ctx = PhaseEnterContext(comm=object(), max_num_seq=1)
+    pointers = []
+    for phase in ("prefill", "decode"):
+        key = PhaseKey(phase, "streamed")
+        model, _ = manager.phase_enter(key, ctx)
+        pointers.append(model.model.embed_tokens.weight.data_ptr())
+        assert pointers[-1] == manager._device_skeleton["model.embed_tokens.weight"].data_ptr()
+        manager.phase_exit(key, ExitMode.RETIRE)
+        assert not outstanding
+    assert materializations == ["share_skeleton_on_device", "phase_enter", "phase_enter"]
+    assert pointers[0] == pointers[1]
+    assert all(tensor.device.type == "cpu" for tensor in manager.parameter_server.skeleton_state_dict.values())
+
+
+def test_manager_refuses_missing_initializer_parameter_server(checkpoint):
+    initializer = get_initializer("tencent/Hy4")(_args(checkpoint))
+    initializer.loaded_model_config = replace(initializer.loaded_model_config)
+    with pytest.raises(ValueError, match=r"__init__: loaded_model_config\.parameter_server"):
+        _build_manager(initializer)

@@ -149,6 +149,7 @@ class HyV4Initializer:
         # The host server validates the config and constructs the meta graph
         # before resolving checkpoint names and shapes against it.
         self.parameter_server = HyV4ParameterServer(self.checkpoint_path, self.loaded_model_config)
+        self.loaded_model_config.parameter_server = self.parameter_server
         self.skeleton = self.parameter_server.skeleton
         self.skeleton_state_dict = self.parameter_server.skeleton_state_dict
         self.model_config = self._parse_model_config()

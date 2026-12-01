@@ -77,12 +77,18 @@ def test_foreign_layer_type_refused_by_name():
 
 
 def test_dispatch_exact_names_resolve_and_stub_refuses():
+    from unittest.mock import Mock
+
     from batchgen.config.config import EngineConfig, ModelConfig
+    from batchgen.models.hy.hy_v4.hy_v4_parameter_server import HyV4ParameterServer
     from batchgen.parallel_declaration import (
         replicated_prefill_world_ep_decode_layout, resolve_server_layout,
     )
 
     rich = HyV4Config.from_hf(_fresh())
+    # Dispatch and layout reporting require the constructor dependency, but
+    # this test does not enter a phase or acquire weights.
+    rich.parameter_server = Mock(spec_set=HyV4ParameterServer)
     engine = EngineConfig()
     engine.Basic_Config.world_size = 1
     engine.Basic_Config.rank = 0

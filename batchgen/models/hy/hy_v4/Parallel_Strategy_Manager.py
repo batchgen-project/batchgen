@@ -1,20 +1,125 @@
-"""HY4-A49B host construction for the planner's phase layouts (C1, K5)."""
+"""HY4-A49B phase assembly for the planner's layouts (C1, K5)."""
+
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+
+import torch
+from torch import nn
 
 from batchgen.parallel_declaration import (
     GRAPH_MODE_OFF,
     LAYOUT_PHASES,
+    PHASE_DECODE,
+    PHASE_PREFILL,
     RESIDENCY_PARTIAL,
     RESIDENCY_RESIDENT,
     DecodeGraphDeclaration,
     ParallelDeclarationError,
+    PhaseLayout,
     UnsupportedLayoutError,
     check_planned_server_layout,
     planned_resident_experts,
     read_supported_layouts,
     replicated_prefill_world_ep_decode,
 )
+from batchgen.phase_lifecycle import ExitMode, PhaseKey
 
 from .config import HyV4Config
+from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
+from .model import HyV4ForCausalLM, HyV4RotaryEmbedding
+from .wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
+
+
+@dataclass(frozen=True)
+class _PhaseConfig:
+    layout: PhaseLayout
+    indexer_types: tuple[str, ...]
+    first_k_dense_replace: int
+    resident_experts: range
+    streamed_experts: range
+    padding_bsz: int | None = None
+    comm: object | None = None
+
+    @property
+    def weight_mode(self):
+        return self.layout.moe.residency
+
+
+class _PhaseWeights:
+    """Own one phase's C6 host leases and its resident expert cache."""
+
+    def __init__(self, parameter_server):
+        self.parameter_server = parameter_server
+        self.host = {}
+        self.resident_experts = {}
+        self._releases = ExitStack()
+
+    def acquire(self, key):
+        self.host[key] = self.parameter_server.get_weights(key)
+        self._releases.callback(self.parameter_server.free_weights_buffer_async, key)
+        return self.host[key]
+
+    def get_weights(self, key):
+        if key in self.resident_experts:
+            return self.resident_experts[key]
+        raise NotImplementedError(
+            f"HyV4 streamed device weight lease: {key} requires a device copy queue"
+        )
+
+    def free_weights_buffer_async(self, key):
+        # Wrapper reads of the resident cache borrow the phase's lease.
+        # Only phase retirement returns that lease to the host authority.
+        pass
+
+    def close(self):
+        try:
+            self._releases.close()
+        finally:
+            self.resident_experts.clear()
+            self.host.clear()
+
+
+class _PhaseMoE(nn.Module):
+    """Install the router and per-key wrappers for the phase's planned shard."""
+
+    def __init__(self, gate, shared_expert, experts):
+        super().__init__()
+        self.gate = gate
+        self.shared_expert = shared_expert
+        self.experts = nn.ModuleDict(experts)
+
+    def forward(self, hidden_states):
+        raise NotImplementedError("HyV4 serving grouped MoE forward is not implemented")
+
+
+@dataclass
+class _PhaseInstance:
+    key: PhaseKey
+    config: _PhaseConfig
+    model: HyV4ForCausalLM
+    weight_copy_task: dict[str, list[str]]
+    weights: _PhaseWeights
+
+
+def _weight_dtype(name):
+    if name == "learnable_sink_param" or any(
+        component in ("hc_attn_layer", "hc_mlp_layer", "hc_head")
+        for component in name.split(".")
+    ):
+        return torch.float32
+    return torch.bfloat16
+
+
+def _copy_weights(weights, device):
+    return {
+        name: tensor.to(device=device, dtype=_weight_dtype(name))
+        for name, tensor in weights.items()
+    }
+
+
+def _bind_parameter(model, name, tensor):
+    parent, leaf = name.rsplit(".", 1)
+    model.get_submodule(parent).register_parameter(leaf, nn.Parameter(tensor, requires_grad=False))
 
 
 def resolve_decode_expert_split(config, ep_config, world_size):
@@ -96,8 +201,18 @@ class HyV4ParallelStrategyManager:
                 f"{layout.decode.render()} conflicts with the EP split "
                 f"({resident}/{shard_size} resident experts per rank, {residency})"
             )
+        parameter_server = getattr(loaded_model_config, "parameter_server", None)
+        if not isinstance(parameter_server, HyV4ParameterServer):
+            raise ValueError(
+                "HyV4ParallelStrategyManager.__init__: loaded_model_config.parameter_server "
+                "must be the initializer's HyV4ParameterServer"
+            )
 
         self.server_layout = layout
+        self.parameter_server = parameter_server
+        self._decode_shard_size = shard_size
+        self._decode_resident_count = resident
+        self._device_skeleton = None
         self.loaded_model_config = loaded_model_config
         self.engine_config = engine_config
         self.model_config = model_config
@@ -127,22 +242,92 @@ class HyV4ParallelStrategyManager:
         return self.server_layout.declaration(decode_graph_state)
 
     def phase_enter(self, key, ctx):
-        raise NotImplementedError(
-            f"HyV4ParallelStrategyManager.phase_enter: {key.phase} device build "
-            "and forward are unavailable in host construction"
-        )
+        prefill_mode = self.server_layout.prefill.moe.residency
+        if key.prefill_moe_mode not in (None, prefill_mode):
+            raise UnsupportedLayoutError(
+                "HyV4ParallelStrategyManager.phase_enter: prefill_moe_mode "
+                f"{key.prefill_moe_mode!r} conflicts with planned {prefill_mode!r}"
+            )
+        if key.phase == PHASE_PREFILL:
+            config = self.configure_prefill()
+        else:
+            if ctx.comm is None:
+                raise ValueError(
+                    "HyV4ParallelStrategyManager.phase_enter: decode requires PhaseEnterContext.comm"
+                )
+            if type(ctx.max_num_seq) is not int or ctx.max_num_seq <= 0:
+                raise ValueError(
+                    "HyV4ParallelStrategyManager.phase_enter: decode requires positive "
+                    "PhaseEnterContext.max_num_seq"
+                )
+            config = self.configure_decoding(ctx.max_num_seq, ctx.comm)
+
+        instance = getattr(self, f"{key.phase}_instance")
+        if instance is not None and (
+            instance.key == key
+            and config.padding_bsz == instance.config.padding_bsz
+            and config.comm is instance.config.comm
+        ):
+            return instance.model, instance.weight_copy_task
+        if any(self.holds_instance(phase) for phase in LAYOUT_PHASES):
+            raise RuntimeError(
+                "HyV4ParallelStrategyManager.phase_enter: retire the live phase "
+                f"before building {key!r}"
+            )
+
+        weights = _PhaseWeights(self.parameter_server)
+        try:
+            instance = self._assemble_phase(key, config, weights)
+            self._materialize_phase(instance)
+        except BaseException:
+            weights.close()
+            raise
+        setattr(self, f"{key.phase}_instance", instance)
+        self.model = instance.model
+        self.weight_copy_task = instance.weight_copy_task
+        return self.model, self.weight_copy_task
 
     def admit(self, key, ctx):
-        raise NotImplementedError(
-            f"HyV4ParallelStrategyManager.admit: {key.phase} device admission "
-            "is unavailable in host construction"
-        )
+        instance = getattr(self, f"{key.phase}_instance")
+        if instance is None or instance.key != key:
+            raise RuntimeError(
+                f"HyV4ParallelStrategyManager.admit: no live {key.phase} instance for {key!r}"
+            )
+        if len(set(ctx.uuids)) != len(ctx.uuids):
+            raise ValueError("HyV4ParallelStrategyManager.admit: duplicate UUIDs in admission wave")
+        if key.phase == PHASE_DECODE:
+            rows = ctx.local_indices
+            if rows is None:
+                raise ValueError("HyV4ParallelStrategyManager.admit: decode requires local_indices")
+            if any(type(row) is not int or row < 0 for row in rows) or len(set(rows)) != len(rows):
+                raise ValueError(
+                    "HyV4ParallelStrategyManager.admit: decode requires distinct nonnegative local_indices"
+                )
+            if len(rows) > min(len(ctx.uuids), instance.config.padding_bsz):
+                raise ValueError(
+                    "HyV4ParallelStrategyManager.admit: decode local_indices exceed "
+                    "the admitted UUIDs or configured padding width"
+                )
 
     def phase_exit(self, key, mode):
-        raise NotImplementedError(
-            f"HyV4ParallelStrategyManager.phase_exit: {key.phase} {mode.value} "
-            "is unavailable in host construction"
-        )
+        if mode is ExitMode.SUSPEND:
+            raise NotImplementedError(
+                f"HyV4ParallelStrategyManager.phase_exit: {key.phase} suspend requires "
+                "a resumable instance"
+            )
+        if mode is not ExitMode.RETIRE:
+            raise ValueError(f"HyV4ParallelStrategyManager.phase_exit: unsupported mode {mode!r}")
+        instance = getattr(self, f"{key.phase}_instance")
+        if instance is None:
+            return
+        if instance.key != key:
+            raise ValueError(
+                f"HyV4ParallelStrategyManager.phase_exit: {key!r} differs from live {instance.key!r}"
+            )
+        setattr(self, f"{key.phase}_instance", None)
+        self.model = None
+        self.weight_copy_task = {}
+        instance.weights.close()
 
     def holds_instance(self, phase: str) -> bool:
         if phase not in LAYOUT_PHASES:
@@ -150,22 +335,129 @@ class HyV4ParallelStrategyManager:
         return getattr(self, f"{phase}_instance") is not None
 
     def configure_prefill(self):
-        raise NotImplementedError(
-            "HyV4ParallelStrategyManager.configure_prefill: device build, "
-            "packed/paged attention and grouped MoE are unavailable in host construction"
+        rich = self.loaded_model_config
+        return _PhaseConfig(
+            self.server_layout.prefill, tuple(rich.indexer_types), rich.first_k_dense_replace,
+            range(0), range(rich.n_routed_experts),
         )
 
     def configure_decoding(self, padding_bsz, comm):
-        raise NotImplementedError(
-            "HyV4ParallelStrategyManager.configure_decoding: device build, "
-            "paged attention and grouped MoE are unavailable in host construction"
+        rich = self.loaded_model_config
+        layout = self.server_layout.decode
+        start = self.global_rank * self._decode_shard_size
+        split = start + self._decode_resident_count
+        return _PhaseConfig(
+            layout, tuple(rich.indexer_types), rich.first_k_dense_replace,
+            range(start, split), range(split, start + self._decode_shard_size),
+            padding_bsz, comm,
         )
 
     def share_skeleton_on_device(self):
-        raise NotImplementedError(
-            "HyV4ParallelStrategyManager.share_skeleton_on_device: device weights "
-            "are unavailable in host construction"
+        if self._device_skeleton is not None:
+            return
+        if self.model is not None:
+            raise RuntimeError(
+                "HyV4ParallelStrategyManager.share_skeleton_on_device: share before phase_enter"
+            )
+        device = self._cuda_device("share_skeleton_on_device")
+        self._device_skeleton = _copy_weights(self.parameter_server.skeleton_state_dict, device)
+
+    def _cuda_device(self, operation):
+        if not torch.cuda.is_available():
+            raise NotImplementedError(
+                f"HyV4ParallelStrategyManager.{operation}: CUDA is unavailable "
+                "(device materialization)"
+            )
+        return torch.device("cuda", self.local_rank)
+
+    def _assemble_phase(self, key, config, weights):
+        rich = replace(self.loaded_model_config, phase=config.layout.phase)
+        model = _build_skeleton(rich)
+        task = {"attn": [], "routed_expert": [], "shared_expert": []}
+        attn_resident = config.layout.attention.residency == RESIDENCY_RESIDENT
+        shared_resident = config.layout.phase == PHASE_DECODE
+        for i, (layer, indexer_type) in enumerate(
+            zip(model.model.layers, config.indexer_types, strict=True)
+        ):
+            attn = HyV4AttnWrapper(
+                layer.self_attn, i, weights, self.engine_config, rich, persistent=attn_resident,
+            )
+            attn.phase = config.layout.phase
+            layer.self_attn = attn
+            weights.acquire(attn.module_key)
+            if not attn_resident:
+                task["attn"].append(attn.module_key)
+            if indexer_type == "full":
+                weights.acquire(f"indexer_{i}")
+            if i < config.first_k_dense_replace:
+                continue
+            experts = {}
+            for expert_range, resident in (
+                (config.resident_experts, True), (config.streamed_experts, False),
+            ):
+                for j in expert_range:
+                    expert = self._assemble_expert(i, j, weights, rich, resident)
+                    experts[str(j)] = expert
+                    if not resident:
+                        task["routed_expert"].append(expert.module_key)
+            shared = self._assemble_expert(i, -1, weights, rich, shared_resident)
+            if not shared_resident:
+                task["shared_expert"].append(shared.module_key)
+            layer.mlp = _PhaseMoE(layer.mlp.gate, shared, experts)
+        return _PhaseInstance(key, config, model.eval(), task, weights)
+
+    def _assemble_expert(self, layer_idx, expert_idx, weights, rich, resident):
+        # The skeleton's fused expert parameters have no individual submodules.
+        # Both placements use the landed wrapper's per-key weight interface.
+        expert = HyV4ExpertWrapper(
+            None, layer_idx, expert_idx, weights, self.engine_config, rich,
         )
+        expert.phase = rich.phase
+        key = f"expert_{layer_idx}_{expert_idx}"
+        host_weights = weights.acquire(key)
+        if resident:
+            weights.resident_experts[expert.module_key] = host_weights
+        return expert
+
+    def _materialize_phase(self, instance):
+        device = self._cuda_device("phase_enter")
+        model, weights = instance.model, instance.weights
+        skeleton = self._device_skeleton
+        if skeleton is None:
+            host = self.parameter_server.skeleton_state_dict.copy()
+            for i, indexer_type in enumerate(instance.config.indexer_types):
+                if indexer_type == "full":
+                    host.update({
+                        f"model.layers.{i}.self_attn.indexer.{name}": tensor
+                        for name, tensor in weights.host[f"indexer_{i}"].items()
+                    })
+            skeleton = _copy_weights(host, device)
+        for name, tensor in skeleton.items():
+            _bind_parameter(model, name.replace(".self_attn.", ".self_attn.module."), tensor)
+
+        rich = model.config
+        with torch.device(device):
+            rotary = HyV4RotaryEmbedding(
+                rich.qk_rope_head_dim, rich.max_position_embeddings, base=rich.rope_theta,
+            )
+        for i, layer in enumerate(model.model.layers):
+            attn = layer.self_attn
+            attn.module.rotary_emb = rotary
+            host_weights = weights.host[attn.module_key]
+            if attn.persistent:
+                parameters = _copy_weights(host_weights, device)
+            else:
+                # The wrapper swaps .data with the device lease at use time.
+                parameters = {
+                    name: torch.empty(0, device=device, dtype=_weight_dtype(name))
+                    for name in host_weights
+                }
+            for name, tensor in parameters.items():
+                _bind_parameter(model, f"model.layers.{i}.self_attn.module.{name}", tensor)
+        weights.resident_experts = {
+            key: _copy_weights(module_weights, device)
+            for key, module_weights in weights.resident_experts.items()
+        }
 
     def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
         raise NotImplementedError(
