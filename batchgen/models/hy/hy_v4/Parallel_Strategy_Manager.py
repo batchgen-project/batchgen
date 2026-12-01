@@ -153,7 +153,10 @@ def _weight_dtype(name):
 
 def _copy_weights(weights, device):
     return {
-        name: tensor.to(device=device, dtype=_weight_dtype(name))
+        name: tensor.to(
+            device=device,
+            dtype=tensor.dtype if ".indexer.k_norm." in name else _weight_dtype(name),
+        )
         for name, tensor in weights.items()
     }
 

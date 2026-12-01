@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from batchgen.models.hy.hy_v4.model import (
     HyV4HCPre,
     HyV4IndexerProjections,
+    HyV4IndexerSelection,
     HyV4MLA,
     HyV4MLP,
     HyV4MoE,
@@ -123,6 +124,116 @@ def test_indexer_rope_preserves_query_and_key_prefix_bits():
     for before, after in ((q1, q2), (k1, k2)):
         assert torch.equal(before[..., :front].view(torch.int32), after[..., :front].view(torch.int32))
         assert not torch.equal(before[..., front:], after[..., front:])
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_indexer_rows_change_wrapper_output_and_are_shared(phase, monkeypatch):
+    torch.manual_seed(24)
+    cfg = _tiny_cfg()
+    cfg.index_topk = 1
+    cfg.indexer_types[:4] = ["full", "shared", "full", "shared"]
+    mla = _attention_module(cfg)
+    mla.bfloat16()
+    mla.rotary_emb.float()
+    full = HyV4AttnWrapper(mla, 0, None, None, cfg)
+    shared_mla = HyV4MLA(cfg, 1).bfloat16()
+    shared_mla.rotary_emb = mla.rotary_emb
+    shared = HyV4AttnWrapper(shared_mla, 1, None, None, cfg)
+    full.phase = shared.phase = phase
+    inputs = torch.randn(1, 3, cfg.hidden_size, dtype=torch.bfloat16)
+    options = {"attention_mask": torch.tensor([[True, True, False]])}
+    if phase == "decode":
+        options["past_hidden_states"] = inputs[:, :-1]
+    query = inputs[:, -1:] if phase == "decode" else inputs
+    selection = HyV4IndexerSelection()
+
+    def project(hidden, positions):
+        assert hidden.shape[0] == len(positions) == 3
+        q = torch.ones(3, 1, 1, dtype=hidden.dtype)
+        k = torch.tensor(scores, dtype=hidden.dtype).view(3, 1)
+        return q, k, torch.ones(3, 1)
+
+    monkeypatch.setattr(full, "project_indexer", project)
+
+    def run_both():
+        full_out = full(query, indexer_selection=selection, **options)[0]
+        shared_out = shared(query, indexer_selection=selection, **options)[0]
+        return full_out, shared_out
+
+    with pytest.raises(ValueError, match="preceding full layer"):
+        shared(query, **options)
+
+    scores = [3, 1, 10]
+    first = run_both()
+    assert selection.indices[-1].tolist() == [0]
+    same = run_both()
+    scores = [1, 3, 10]
+    second = run_both()
+    assert selection.indices[-1].tolist() == [1]
+
+    for module, before, repeated, after in zip((mla, shared_mla), first, same, second, strict=True):
+        torch.testing.assert_close(before, repeated, rtol=0, atol=0)
+        assert not torch.equal(before[:, -1], after[:, -1])
+        for key, actual in enumerate((before, after)):
+            mask = inputs.new_full((3, 3), -torch.inf)
+            mask[:, key] = 0
+            expected = module(inputs, attention_mask=mask)[0]
+            torch.testing.assert_close(actual[:, -1], expected[:, -1], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_indexer_padding_and_masked_key_contribute_zero(phase):
+    cfg = _tiny_cfg()
+    cfg.index_topk = 2
+    mla = _attention_module(cfg)
+    wrapper = HyV4AttnWrapper(mla, 0, None, None, cfg)
+    wrapper.phase = phase
+
+    # Only V depends on hidden lane 0. Q, K, the gate logits and the sink are zero.
+    with torch.no_grad():
+        for param in mla.parameters():
+            param.zero_()
+        mla.kv_a_proj_with_mqa.weight[0, 0] = 1
+        mla.kv_a_layernorm.weight.fill_(1)
+        mla.kv_b_proj.weight[cfg.qk_nope_head_dim, 0] = 1
+        mla.o_proj.weight[0, 0] = 1
+
+    inputs = torch.zeros(1, 2, cfg.hidden_size)
+    inputs[0, :, 0] = torch.tensor([-1.0, 1.0])
+    positions = torch.tensor([8, 9])
+    mask = torch.tensor([[False, True]])
+    selection = HyV4IndexerSelection()
+
+    def run(context, position_ids, attention_mask):
+        if phase == "decode":
+            output = wrapper(
+                hidden_states=context[:, -1:], past_hidden_states=context[:, :-1],
+                position_ids=position_ids, attention_mask=attention_mask,
+                indexer_selection=selection,
+            )[0]
+        else:
+            output = wrapper(
+                hidden_states=context, position_ids=position_ids,
+                attention_mask=attention_mask, indexer_selection=selection,
+            )[0]
+        return output[:, -1:]
+
+    padded = run(inputs, positions, mask)
+    assert selection.indices[-1].tolist() == [1, -1]
+
+    changed = inputs.clone()
+    changed[0, 0, 0] = 1
+    changed_masked = run(changed, positions, mask)
+    assert selection.indices[-1].tolist() == [1, -1]
+    torch.testing.assert_close(padded, changed_masked, rtol=0, atol=0)
+
+    unmasked = torch.ones_like(mask)
+    assert not torch.equal(run(inputs, positions, unmasked), run(changed, positions, unmasked))
+
+    cfg.index_topk = 1
+    removed = run(inputs[:, 1:], positions[1:], mask[:, 1:])
+    assert selection.indices[-1].tolist() == [0]
+    torch.testing.assert_close(padded, removed, rtol=0, atol=0)
 
 
 def test_ihc_wraps_attention_and_mlp():

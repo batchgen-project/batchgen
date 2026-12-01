@@ -19,6 +19,7 @@ HY4 deltas vs the GLM-5 reference modules:
     pending the hc.py read — NOT implemented here yet, fail-loud below).
 """
 
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import torch
@@ -74,11 +75,8 @@ def apply_rope_interleaved(x: torch.Tensor, cos: torch.Tensor,
 class HyV4MLA(nn.Module):
     """MLA + per-head sink + elementwise output gate (eager reference).
 
-    Same latent geometry as GLM-5 (q_lora 2048, kv_lora 512, nope 192 /
-    rope 64 / v 256); the DSA indexer is a separate module and is NOT part
-    of the eager parity path (eager attends densely — the indexer selects
-    a subset, so sparse serving output must match this dense reference only
-    within the top-k coverage; e13 defines the comparison).
+    The attention mask defines the visible rows. The phase wrapper supplies
+    the indexer selection through that mask.
     """
 
     def __init__(self, config: HyV4Config, layer_idx: int):
@@ -412,6 +410,13 @@ class HyV4MLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+@dataclass
+class HyV4IndexerSelection:
+    """Most recent full layer's selection within one eager forward."""
+
+    indices: Optional[torch.Tensor] = None
+
+
 class HyV4DecoderLayer(nn.Module):
     """One HY4 decoder layer: iHC carrier body around MLA attn + MLP/MoE."""
 
@@ -434,7 +439,8 @@ class HyV4DecoderLayer(nn.Module):
     def forward(self, hidden_states: torch.Tensor,
                 attention_mask: Optional[torch.Tensor] = None,
                 position_ids: Optional[torch.Tensor] = None, *,
-                past_key_value=None, output_attentions=False, use_cache=False) -> torch.Tensor:
+                past_key_value=None, output_attentions=False, use_cache=False,
+                indexer_selection: Optional[HyV4IndexerSelection] = None) -> torch.Tensor:
         # Packed prefill calls decoder layers directly, before the LM entry point.
         require_eager_layout = getattr(self.self_attn, "require_eager_layout", None)
         if require_eager_layout is not None:
@@ -452,8 +458,12 @@ class HyV4DecoderLayer(nn.Module):
         def attn_fn(h2d: torch.Tensor) -> torch.Tensor:
             # Both attention implementations use a single-batch view.
             attn_input = h2d.unsqueeze(0)
+            attention_kwargs = {}
+            if require_eager_layout is not None and indexer_selection is not None:
+                attention_kwargs["indexer_selection"] = indexer_selection
             result = self.self_attn(
                 attn_input, attention_mask=attention_mask, position_ids=position_ids,
+                **attention_kwargs,
             )
             if not issubclass(type(result), tuple):
                 raise TypeError(
@@ -510,10 +520,12 @@ class HyV4Model(nn.Module):
                 attention_mask: Optional[torch.Tensor] = None,
                 position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids.reshape(-1))
+        indexer_selection = HyV4IndexerSelection()
         for layer in self.layers:
             hidden_states = layer(hidden_states,
                                   attention_mask=attention_mask,
-                                  position_ids=position_ids)
+                                  position_ids=position_ids,
+                                  indexer_selection=indexer_selection)
         hidden_states = self.hc_head(hidden_states)
         return self.norm(hidden_states)
 
@@ -550,10 +562,8 @@ class HyV4IndexerProjections(nn.Module):
     wrong tokens, risk B1). weights_proj produces per-head scale weights;
     the reference folds q_scale × head_dim^-0.5 × n_head^-0.5 into them.
 
-    The final scoring / top-k selection math is compiled-kernel territory
-    and still UNVERIFIED (pass-2 E3): `indexer_scores` below refuses by
-    name until e13 pins it against the reference engine — a guessed ReLU
-    or tie rule here would poison the parity oracle.
+    Provisional BF16 eager adaptation of the vLLM 0.34.0 HY4 indexer.
+    There is no quantization scale when scoring unquantized Q and K.
     """
 
     def __init__(self, config: HyV4Config):
@@ -566,8 +576,7 @@ class HyV4IndexerProjections(nn.Module):
                               bias=False)
         self.wk = nn.Linear(config.hidden_size, config.index_head_dim,
                             bias=False)
-        self.k_norm = nn.LayerNorm(config.index_head_dim,
-                                   eps=config.rms_norm_eps)  # HAS bias
+        self.k_norm = nn.LayerNorm(config.index_head_dim, eps=1e-6, dtype=torch.float32)
         self.weights_proj = nn.Linear(config.hidden_size,
                                       config.index_n_heads, bias=False)
 
@@ -580,7 +589,13 @@ class HyV4IndexerProjections(nn.Module):
         tokens = hidden_states.shape[0]
         q = self.wq_b(q_latent_normed).view(
             tokens, self.index_n_heads, self.index_head_dim)
-        k = self.k_norm(self.wk(hidden_states))
+        k = self.wk(hidden_states)
+        # The reference LayerNorm widens its input and affine arithmetic, then
+        # rounds the normalized key to the activation dtype before RoPE.
+        k = F.layer_norm(
+            k.float(), self.k_norm.normalized_shape,
+            self.k_norm.weight.float(), self.k_norm.bias.float(), self.k_norm.eps,
+        ).to(k.dtype)
 
         d = self.index_head_dim
         r = self.rope_dim
@@ -592,13 +607,36 @@ class HyV4IndexerProjections(nn.Module):
         k = torch.cat([k[:, :d - r], k_tail], dim=-1)
 
         scale = (self.index_head_dim ** -0.5) * (self.index_n_heads ** -0.5)
-        head_weights = self.weights_proj(hidden_states) * scale
+        # vLLM promotes the projection at the FP32 query-scale multiplication.
+        head_weights = self.weights_proj(hidden_states).float() * scale
         return q, k, head_weights
 
 
-def indexer_scores(*args, **kwargs):
-    raise NotImplementedError(
-        "hy_v4 indexer scoring/top-k is compiled-kernel-bounded in the "
-        "reference (pass-2 E3: ReLU placement, masks and tie-breaking "
-        "UNVERIFIED). Refusing by name until e13 pins the math against the "
-        "reference engine; a guessed formula here would corrupt parity.")
+def indexer_scores(
+    q: torch.Tensor, k: torch.Tensor, head_weights: torch.Tensor, *,
+    valid_keys: torch.Tensor, topk: int,
+) -> torch.Tensor:
+    """Select context-relative int32 rows, padding the result with -1.
+
+    Weighted per-head ReLU follows vLLM 0.34.0's FP32 logit reference.
+    Stable descending score order with smaller indices first on ties is the
+    eager convention. The vLLM selectors do not promise a tie order.
+    """
+    if (q.ndim != 3 or k.ndim != 2 or q.size(-1) != k.size(-1)
+            or head_weights.shape != q.shape[:2]):
+        raise ValueError("HyV4 indexer requires Q [queries, heads, dim], K [keys, dim] "
+                         "and head_weights [queries, heads]")
+    if any(tensor.dtype not in (torch.bfloat16, torch.float32)
+           for tensor in (q, k, head_weights)):
+        raise ValueError("HyV4 indexer requires BF16 or FP32 scoring inputs")
+    if valid_keys.dtype != torch.bool or valid_keys.shape != (q.size(0), k.size(0)):
+        raise ValueError("HyV4 indexer requires a bool valid_keys mask [queries, keys]")
+    if topk <= 0:
+        raise ValueError("HyV4 indexer requires topk > 0")
+
+    dots = torch.einsum("qhd,kd->qhk", q.float(), k.float())
+    scores = (dots.relu_() * head_weights.float().unsqueeze(-1)).sum(dim=1)
+    scores.masked_fill_(~valid_keys, -torch.inf)
+    indices = scores.argsort(dim=-1, descending=True, stable=True)[:, :topk]
+    indices = indices.masked_fill(~valid_keys.gather(1, indices), -1).to(torch.int32)
+    return F.pad(indices, (0, topk - indices.size(1)), value=-1)

@@ -4,8 +4,8 @@ The worker phase and weight keys follow the shared wrapper bases (C1, K15).
 For resident weights, load the eager model with ``weights.load_eager_state``
 first. On full indexer layers, bind its deferred indexer tensors to a
 ``HyV4IndexerProjections`` and attach it to the loaded attention module.
-Streamed weights use the core engine's module-key leases. Sparse selection,
-paged KV and grouped expert execution still need serving implementations.
+Streamed weights use the core engine's module-key leases. Paged KV and
+grouped expert execution still need serving implementations.
 """
 
 from typing import Callable, Dict, Optional, Tuple
@@ -18,10 +18,12 @@ from batchgen.models.hy.hy_v4.config import HyV4Config
 from batchgen.models.hy.hy_v4.model import (
     HyV4HCPre,
     HyV4IndexerProjections,
+    HyV4IndexerSelection,
     HyV4MLA,
     HyV4MoE,
     clamped_swiglu,
     hy4_layer_body,
+    indexer_scores,
 )
 from batchgen.models.wrappers import AttnWrapperBase, ExpertWrapperBase
 
@@ -139,6 +141,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
         position_ids: Optional[torch.Tensor],
         *,
         decode: bool,
+        indexer_selection: Optional[HyV4IndexerSelection],
     ) -> Tuple[torch.Tensor, None, None]:
         tokens = hidden_states.size(1)
         if position_ids is None:
@@ -147,24 +150,60 @@ class HyV4AttnWrapper(AttnWrapperBase):
             position_ids = position_ids.reshape(-1)
             if position_ids.numel() != tokens:
                 raise ValueError("HyV4 eager position_ids must cover the complete context")
-        if getattr(self.module, "indexer", None) is not None:
-            start = -1 if decode else 0
-            self.project_indexer(hidden_states[0, start:], position_ids[start:])
+        causal = torch.ones((tokens, tokens), device=hidden_states.device,
+                            dtype=torch.bool).tril_()
         if attention_mask is None:
-            attention_mask = hidden_states.new_full((tokens, tokens), float("-inf")).triu(1)
+            attention_mask = hidden_states.new_zeros(())
+        if attention_mask.ndim > 4 or any(size != 1 for size in attention_mask.shape[:-2]):
+            raise ValueError("HyV4 eager attention requires a mask shared by all heads")
+        attention_mask = attention_mask.reshape(attention_mask.shape[-2:])
+        if not attention_mask.is_floating_point():
+            causal = causal & attention_mask.bool()
+            attention_mask = hidden_states.new_zeros(())
+        attention_mask = attention_mask.broadcast_to(causal.shape).masked_fill(~causal, -torch.inf)
+
+        start = tokens - 1 if decode else 0
+        full = self.model_config.indexer_types[self.layer_idx] == "full"
+        if full:
+            q, k, head_weights = self.project_indexer(hidden_states[0], position_ids)
+            indices = indexer_scores(
+                q[start:], k, head_weights[start:],
+                valid_keys=~attention_mask[start:].isneginf(),
+                topk=self.model_config.index_topk,
+            )
+        else:
+            if indexer_selection is None or indexer_selection.indices is None:
+                raise ValueError("HyV4 shared indexer requires the preceding full layer's selection")
+            indices = indexer_selection.indices
+            if indices.shape != (tokens - start, self.model_config.index_topk):
+                raise ValueError("HyV4 shared indexer selection does not match the query rows")
+
+        # Scatter into a spare column for -1 so padding never re-enables key 0.
+        selected = torch.zeros((tokens - start, tokens + 1), device=hidden_states.device,
+                               dtype=torch.bool)
+        columns = indices.masked_fill(indices == -1, tokens).long()
+        selected.scatter_(1, columns, True)
+        attention_mask[start:].masked_fill_(~selected[:, :tokens], -torch.inf)
         # Eager MLA appends the sink before softmax and gates the heads before o_proj.
         output, _, _ = self.module(hidden_states, attention_mask=attention_mask,
                                    position_ids=position_ids)
+        if full and indexer_selection is not None:
+            indexer_selection.indices = indices
         return (output[:, -1:] if decode else output), None, None
 
     def _forward_prefill(
         self, hidden_states: torch.Tensor, *, attention_mask=None, position_ids=None,
+        indexer_selection=None,
     ) -> Tuple[torch.Tensor, None, None]:
-        return self._forward_eager(hidden_states, attention_mask, position_ids, decode=False)
+        return self._forward_eager(
+            hidden_states, attention_mask, position_ids, decode=False,
+            indexer_selection=indexer_selection,
+        )
 
     def _forward_decode(
         self, hidden_states: torch.Tensor, *, past_hidden_states=None,
         attention_mask=None, position_ids=None,
+        indexer_selection=None,
     ) -> Tuple[torch.Tensor, None, None]:
         # The replay takes the previous normalized per-layer attention inputs.
         if hidden_states.size(1) != 1 or past_hidden_states is None:
@@ -172,7 +211,10 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 "HyV4 eager decode requires one new token and explicit past_hidden_states"
             )
         context = torch.cat([past_hidden_states, hidden_states], dim=1)
-        return self._forward_eager(context, attention_mask, position_ids, decode=True)
+        return self._forward_eager(
+            context, attention_mask, position_ids, decode=True,
+            indexer_selection=indexer_selection,
+        )
 
     def require_eager_layout(self):
         if self.prepack_mode:

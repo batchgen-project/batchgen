@@ -416,7 +416,7 @@ def test_weight_loader_round_trip():
 def test_indexer_projections_tail_rope():
     import torch
     from batchgen.models.hy.hy_v4.model import (
-        HyV4IndexerProjections, HyV4RotaryEmbedding, indexer_scores)
+        HyV4IndexerProjections, HyV4RotaryEmbedding)
 
     torch.manual_seed(5)
     cfg = _tiny_cfg()
@@ -444,9 +444,6 @@ def test_indexer_projections_tail_rope():
 
     # k_norm has a bias parameter (HY4 fact; GLM-5's норм is bias-free)
     assert idx.k_norm.bias is not None
-
-    with pytest.raises(NotImplementedError, match="refusing by name|Refusing by name"):
-        indexer_scores()
 
 
 def test_e9_layout_declaration_readable():

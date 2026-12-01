@@ -109,6 +109,10 @@ def test_phase_build_uses_plan_and_retires_leases(
         assert (attn.module.q_a_proj.weight.numel() > 0) is (phase == "decode")
         assert attn.module.rotary_emb.inv_freq.device.type == "cpu"
         assert hasattr(attn.module, "indexer") is (i in (0, 2))
+        if hasattr(attn.module, "indexer"):
+            assert attn.module.indexer.wq_b.weight.dtype == torch.bfloat16
+            assert attn.module.indexer.k_norm.weight.dtype == torch.float32
+            assert attn.module.indexer.k_norm.bias.dtype == torch.float32
         if i == 0:
             continue
         assert tuple(layer.mlp.experts) == tuple(map(str, (*resident, *streamed)))
