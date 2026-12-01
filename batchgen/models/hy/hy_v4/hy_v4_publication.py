@@ -6,13 +6,9 @@ from dataclasses import dataclass
 from functools import partial
 from math import prod
 from pathlib import Path
-from threading import Lock
-from uuid import uuid4
 
 import torch
 
-from .config import load_checkpoint_config, refuse_debug_num_layers
-from .hy_v4_native import NativeParameterServer
 from .hy_v4_parameter_server import (
     _build_skeleton,
     _check_coverage,
@@ -24,7 +20,7 @@ from .hy_v4_parameter_server import (
     _require_bf16,
     _unique_json_members,
 )
-from .weight_map import GROUP_DFLY, GROUP_IHC, GROUP_VIT, refuse_deferred_key, refuse_deferred_requests
+from .weight_map import GROUP_DFLY, GROUP_IHC, GROUP_VIT, refuse_deferred_key
 
 _SHARD_ALIGNMENT = 4096
 _RESERVATION_ALIGNMENT = 2 * 1024 * 1024
@@ -254,44 +250,3 @@ def build_publication_manifest(checkpoint_dir, config):
             shard.records[name] = Record(extent, _view_range(extent, view, name), module_key, tensor_key)
 
     return PublicationManifest(tuple(shards), dict(deferred))
-
-
-class HyV4NativeParameterServer:
-    """Family adapter for the manager's local native publication protocol."""
-
-    def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir,
-                 enable_hugetlbfs, enable_thp, debug_num_layers=None, *,
-                 requested_weight_keys=(), num_hidden_layers=None):
-        refuse_debug_num_layers(debug_num_layers)
-        refuse_deferred_requests(requested_weight_keys)
-        self.huggingface_ckpt_name = huggingface_ckpt_name
-        self.cache_dir = Path(cache_dir)
-        self.converted_ckpt_dir = str(
-            Path(converted_ckpt_dir) if converted_ckpt_dir is not None
-            else self.cache_dir / "converted_ckpt"
-        )
-        self.enable_hugetlbfs = enable_hugetlbfs
-        self.enable_thp = enable_thp
-        self._requested_layers = num_hidden_layers
-        self.parameter_server = None
-        self._labels = None
-        self._init_lock = Lock()
-
-    def Init(self):
-        with self._init_lock:
-            if self.parameter_server is not None:
-                return self._labels
-            config = load_checkpoint_config(
-                self.cache_dir, publication=True, requested_layers=self._requested_layers,
-            )
-            manifest = build_publication_manifest(self.cache_dir, config)
-            manifest.validate_converted(Path(self.converted_ckpt_dir))
-            labels = (f"/shm_{uuid4()}", f"/shm_{uuid4()}")
-            owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp)
-            owner.Init(
-                *labels, manifest.reservation_bytes, self.converted_ckpt_dir,
-                manifest.name_map, [shard.json_name for shard in manifest.shards], [],
-            )
-            self._labels = labels
-            self.parameter_server = owner
-            return labels

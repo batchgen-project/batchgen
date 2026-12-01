@@ -13,9 +13,9 @@ from batchgen.models.hy.hy_v4 import hy_v4_parameter_server as legacy
 from batchgen.models.hy.hy_v4.config import load_checkpoint_config
 from batchgen.models.hy.hy_v4.hy_v4_initializer import HyV4Initializer
 from batchgen.models.hy.hy_v4.hy_v4_native import PublishedWeights, initialize_engine
+from batchgen.models.hy.hy_v4.hy_v4_parameter_server import HyV4NativeParameterServer
 from batchgen.models.hy.hy_v4.hy_v4_publication import (
     Extent,
-    HyV4NativeParameterServer,
     TensorRange,
     _view_range,
     build_publication_manifest,

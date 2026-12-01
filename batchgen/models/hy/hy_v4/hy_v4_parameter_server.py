@@ -2,13 +2,15 @@
 
 import json
 import logging
+from threading import Lock
+from uuid import uuid4
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
-from .config import HyV4Config
+from .config import HyV4Config, load_checkpoint_config, refuse_debug_num_layers
 from .model import HyV4ForCausalLM, HyV4IndexerProjections
 from .weight_map import (
     GROUP_DFLY,
@@ -16,7 +18,9 @@ from .weight_map import (
     classify,
     expected_tensor_names,
     refuse_deferred_key,
+    refuse_deferred_requests,
 )
+from .hy_v4_native import NativeParameterServer
 from .weights import _target_name
 
 logger = logging.getLogger(__name__)
@@ -216,3 +220,46 @@ class HyV4ParameterServer:
 
     def free_weights_buffer_async(self, key: str) -> None:
         """Host lease release is a no-op. The authoritative CPU weights stay owned here."""
+
+
+class HyV4NativeParameterServer:
+    """Family adapter for the manager's local native publication protocol."""
+
+    def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir,
+                 enable_hugetlbfs, enable_thp, debug_num_layers=None, *,
+                 requested_weight_keys=(), num_hidden_layers=None):
+        refuse_debug_num_layers(debug_num_layers)
+        refuse_deferred_requests(requested_weight_keys)
+        self.huggingface_ckpt_name = huggingface_ckpt_name
+        self.cache_dir = Path(cache_dir)
+        self.converted_ckpt_dir = str(
+            Path(converted_ckpt_dir) if converted_ckpt_dir is not None
+            else self.cache_dir / "converted_ckpt"
+        )
+        self.enable_hugetlbfs = enable_hugetlbfs
+        self.enable_thp = enable_thp
+        self._requested_layers = num_hidden_layers
+        self.parameter_server = None
+        self._labels = None
+        self._init_lock = Lock()
+
+    def Init(self):
+        with self._init_lock:
+            if self.parameter_server is not None:
+                return self._labels
+            config = load_checkpoint_config(
+                self.cache_dir, publication=True, requested_layers=self._requested_layers,
+            )
+            # Imported here: hy_v4_publication imports loader helpers from this module.
+            from .hy_v4_publication import build_publication_manifest
+            manifest = build_publication_manifest(self.cache_dir, config)
+            manifest.validate_converted(Path(self.converted_ckpt_dir))
+            labels = (f"/shm_{uuid4()}", f"/shm_{uuid4()}")
+            owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp)
+            owner.Init(
+                *labels, manifest.reservation_bytes, self.converted_ckpt_dir,
+                manifest.name_map, [shard.json_name for shard in manifest.shards], [],
+            )
+            self._labels = labels
+            self.parameter_server = owner
+            return labels
