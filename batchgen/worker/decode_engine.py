@@ -757,6 +757,273 @@ def verify_boundary_page_table(
     return BoundaryFollowUpOutcome(page_table_verified_this_batch=_page_table_verified_this_batch)
 
 
+_BOUNDARY_BREAK = "break"
+_BOUNDARY_CONTINUE = "continue"
+_BOUNDARY_FALL_THROUGH = "fall_through"
+
+
+@dataclass(frozen=True)
+class BoundaryDecisionOutcome:
+    control: str
+    decode_uuids: list[str]
+    batch: list[int]
+    pending_async_task: object | None
+    pending_load_uuids: list[str]
+    pending_load_local: list[int]
+    pending_load_global: list[int]
+    force_host_boundary: bool
+    new_tokens: torch.Tensor
+
+
+def decide_after_page_boundary(
+    *,
+    watermark_triggered: bool,
+    timing: Any,
+    decode_uuids: list[str],
+    batch: list[int],
+    pending_async_task: object | None,
+    pending_load_uuids: list[str],
+    pending_load_local: list[int],
+    pending_load_global: list[int],
+    gpu_manager: Any,
+    force_host_boundary: bool,
+    new_tokens: torch.Tensor,
+    rank: int,
+    global_batch_size: int,
+    admission_queue: Any,
+    global_batch: Any,
+    host_kv_page_stats: Mapping[str, Any] | None,
+    cumulative_decode_iterations: int,
+    cumulative_decode_boundaries: int,
+    wait_pending_kv_append_tasks: Callable[..., int],
+    integrate_pending_async_load: Callable[..., tuple[list[str], list[int]]],
+    put_sequences_on_hold: Callable[[list[str]], None],
+    poll_admissions: Callable[[], bool],
+    rebuild_page_table_for_batch: Callable[[list[int], Any], None],
+    sync_decode_moe_rank_counts: Callable[..., int],
+    rebuild_input_tokens: Callable[[list[int]], torch.Tensor],
+    host_capacity_due_all_ranks: Callable[[list[int]], bool],
+) -> BoundaryDecisionOutcome:
+    """Apply post-boundary decisions and return the updated loop state."""
+    # Check if watermark triggered - interrupt decode for prefill
+    if watermark_triggered:
+        # CRITICAL FIX: Wait for pending KV append tasks BEFORE going ON_HOLD!
+        # Without this, KV data may not be fully written to host when sequences
+        # are later resumed, causing KV corruption and gibberish output.
+        num_waited = wait_pending_kv_append_tasks(sync_distributed_errors=True)
+        if num_waited > 0:
+            logging.info(
+                f"[WATERMARK-KV-SYNC] Rank {rank}: Waited for {num_waited} pending KV append tasks "
+                f"before putting sequences ON_HOLD"
+            )
+
+        # An in-flight boundary load must be integrated before the
+        # hold: its rows are not in decode_uuids yet, but they
+        # already hold GPU pages with registered shared-page keys.
+        # Dropping them here strands those pages and the row's
+        # next load trips the writable-page sharing guard
+        # (cohort-fatal SCHED_INVARIANT).
+        if pending_load_uuids:
+            decode_uuids, batch = integrate_pending_async_load(
+                pending_async_task, pending_load_uuids,
+                pending_load_local, pending_load_global,
+                decode_uuids, batch, gpu_manager,
+            )
+            pending_async_task = None
+            pending_load_uuids = []
+            pending_load_local = []
+            pending_load_global = []
+
+        logging.info(
+            f"[WATERMARK] Rank {rank}: Decode interrupted - putting {len(decode_uuids)} "
+            f"sequences ON_HOLD, will trigger prefill"
+        )
+        # Put all remaining sequences ON_HOLD
+        put_sequences_on_hold(decode_uuids)
+        # Exit decode loop - will return to generate() which will trigger prefill
+        return BoundaryDecisionOutcome(
+            control=_BOUNDARY_BREAK,
+            decode_uuids=decode_uuids,
+            batch=batch,
+            pending_async_task=pending_async_task,
+            pending_load_uuids=pending_load_uuids,
+            pending_load_local=pending_load_local,
+            pending_load_global=pending_load_global,
+            force_host_boundary=force_host_boundary,
+            new_tokens=new_tokens,
+        )
+
+    # Poll for new admissions at each page boundary.
+    # New batches may have been submitted during decode — drain them
+    # and break for prefill if QUEUEING sequences arrive.
+    if admission_queue is not None:
+        admitted = poll_admissions()
+        if admitted and rank == 0:
+            logging.info(
+                f"[DECODE] Mid-decode admission at iter {cumulative_decode_iterations}, "
+                f"total in batch: {len(global_batch)}"
+            )
+        has_q = global_batch.has_queueing()
+        if BATCHGEN_MULTI_BATCH_DIAG and rank == 0 and has_q:
+            num_q = len(global_batch.get_sequences_by_status(SequenceStatus.QUEUEING))
+            logging.info(
+                f"[MULTI_DIAG] has_queueing={has_q} num_q={num_q} "
+                f"watermark={watermark_triggered} admitted={admitted}"
+            )
+        if has_q and watermark_triggered:
+            if rank == 0:
+                logging.info(f"[DECODE] Breaking for new batch prefill (watermark triggered)")
+            return BoundaryDecisionOutcome(
+                control=_BOUNDARY_BREAK,
+                decode_uuids=decode_uuids,
+                batch=batch,
+                pending_async_task=pending_async_task,
+                pending_load_uuids=pending_load_uuids,
+                pending_load_local=pending_load_local,
+                pending_load_global=pending_load_global,
+                force_host_boundary=force_host_boundary,
+                new_tokens=new_tokens,
+            )
+
+    # Detailed logging at every boundary (only rank 0)
+    if rank == 0:
+        # Get status counts
+        # - in_decode: sequences currently in decode batch (IN_DECODE status)
+        # - onhold: sequences paused with host KV (ON_HOLD status)
+        # - prefilled: sequences prefilled but not yet decoding (PREFILLED status)
+        # - host_kv_total: total sequences with host KV = prefilled + onhold + in_decode
+        num_in_decode = timing.total_active
+        num_onhold = len(global_batch.get_sequences_by_status(SequenceStatus.ON_HOLD))
+        num_prefilled = timing.total_prefilled
+        num_completed_total = timing.total_completed_cumulative
+        num_host_kv_total = num_prefilled + num_onhold + num_in_decode
+
+        # Get page stats if available
+        page_info = ""
+        if host_kv_page_stats:
+            ps = host_kv_page_stats
+            page_info = f" | Host KV: {ps['used']}/{ps['total']} pages ({ps['free_percent']}% free)"
+
+        if BATCHGEN_CB_DEBUG:
+            # Detailed timing log when debug is enabled
+            logging.info(
+                f"[Decode Interval {cumulative_decode_boundaries}] "
+                f"iter={cumulative_decode_iterations}, "
+                f"total={timing.total_ms:.1f}ms | "
+                f"wait_kv={timing.wait_kv_append_ms:.1f}({timing.num_kv_append_tasks}), "
+                f"wait_async={timing.wait_async_load_ms:.1f}, "
+                f"finalize={timing.finalize_load_ms:.1f}, "
+                f"sync_uuids={timing.sync_decode_uuids_ms:.1f}, "
+                f"gather={timing.gather_ms:.1f}, "
+                f"proc={timing.process_ms:.1f}, "
+                f"ext={timing.extension_ms:.1f}, "
+                f"load_sel={timing.load_select_ms:.1f}, "
+                f"load_alloc={timing.load_alloc_ms:.1f}, "
+                f"load_launch={timing.load_launch_ms:.1f}, "
+                f"rebuild={timing.rebuild_ms:.1f}, "
+                f"moe_buf={timing.moe_buffer_update_ms:.1f}, "
+                f"barrier={timing.barrier_ms:.1f}ms | "
+                f"STATUS: in_decode={num_in_decode}, onhold={num_onhold}, prefilled={num_prefilled}, "
+                f"host_kv_total={num_host_kv_total}, completed={num_completed_total}/{global_batch_size}, "
+                f"Δ completed={timing.num_completed}, loaded={timing.num_loaded}, onhold={timing.num_onhold}"
+                f"{page_info}"
+            )
+        else:
+            # Minimal log without timing details
+            logging.info(
+                f"[Decode {cumulative_decode_boundaries}] iter={cumulative_decode_iterations} | "
+                f"STATUS: in_decode={num_in_decode}, onhold={num_onhold}, prefilled={num_prefilled}, "
+                f"host_kv_total={num_host_kv_total}, completed={num_completed_total}/{global_batch_size}, "
+                f"Δ completed={timing.num_completed}, loaded={timing.num_loaded}, onhold={timing.num_onhold}"
+                f"{page_info}"
+            )
+
+    if not decode_uuids:
+        # Check for pending loads
+        if pending_load_uuids:
+            decode_uuids, batch = integrate_pending_async_load(
+                pending_async_task, pending_load_uuids,
+                pending_load_local, pending_load_global,
+                decode_uuids, batch, gpu_manager,
+            )
+            rebuild_page_table_for_batch(batch, gpu_manager)
+            sync_decode_moe_rank_counts(
+                batch,
+                reason="post_pending_load_finalize",
+            )
+
+            if batch:
+                new_tokens = rebuild_input_tokens(batch)
+
+            pending_async_task = None
+            pending_load_uuids = []
+            pending_load_local = []
+            pending_load_global = []
+
+            if decode_uuids:
+                force_host_boundary = host_capacity_due_all_ranks(batch)
+                return BoundaryDecisionOutcome(
+                    control=_BOUNDARY_CONTINUE,
+                    decode_uuids=decode_uuids,
+                    batch=batch,
+                    pending_async_task=pending_async_task,
+                    pending_load_uuids=pending_load_uuids,
+                    pending_load_local=pending_load_local,
+                    pending_load_global=pending_load_global,
+                    force_host_boundary=force_host_boundary,
+                    new_tokens=new_tokens,
+                )
+        return BoundaryDecisionOutcome(
+            control=_BOUNDARY_BREAK,
+            decode_uuids=decode_uuids,
+            batch=batch,
+            pending_async_task=pending_async_task,
+            pending_load_uuids=pending_load_uuids,
+            pending_load_local=pending_load_local,
+            pending_load_global=pending_load_global,
+            force_host_boundary=force_host_boundary,
+            new_tokens=new_tokens,
+        )
+
+    # Newly loaded ON_HOLD/PREFILLED rows may have a reservation that
+    # ends exactly at their current context.  Run the planner once more
+    # before forward; the check is collective but boundary-rate, not
+    # token-rate.
+    force_host_boundary = host_capacity_due_all_ranks(batch)
+    if force_host_boundary:
+        return BoundaryDecisionOutcome(
+            control=_BOUNDARY_CONTINUE,
+            decode_uuids=decode_uuids,
+            batch=batch,
+            pending_async_task=pending_async_task,
+            pending_load_uuids=pending_load_uuids,
+            pending_load_local=pending_load_local,
+            pending_load_global=pending_load_global,
+            force_host_boundary=force_host_boundary,
+            new_tokens=new_tokens,
+        )
+
+    new_tokens = rebuild_input_tokens(batch)
+    # DEBUG: Log tokens rebuild after boundary
+    if new_tokens.shape[0] != len(batch):
+        logging.error(
+            f"Rank {rank}: POST-BOUNDARY new_tokens mismatch! "
+            f"batch_size={len(batch)}, new_tokens.shape={new_tokens.shape}"
+        )
+
+    return BoundaryDecisionOutcome(
+        control=_BOUNDARY_FALL_THROUGH,
+        decode_uuids=decode_uuids,
+        batch=batch,
+        pending_async_task=pending_async_task,
+        pending_load_uuids=pending_load_uuids,
+        pending_load_local=pending_load_local,
+        pending_load_global=pending_load_global,
+        force_host_boundary=force_host_boundary,
+        new_tokens=new_tokens,
+    )
+
+
 class DecodeModelStateBinder(Protocol):
     def _bind_decode_entry_model_state(
         self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch
@@ -1005,162 +1272,49 @@ class DecoupledGpuDecode:
                 )
                 _page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
 
-                # Check if watermark triggered - interrupt decode for prefill
-                if watermark_triggered:
-                    # CRITICAL FIX: Wait for pending KV append tasks BEFORE going ON_HOLD!
-                    # Without this, KV data may not be fully written to host when sequences
-                    # are later resumed, causing KV corruption and gibberish output.
-                    num_waited = self._wait_pending_kv_append_tasks(sync_distributed_errors=True)
-                    if num_waited > 0:
-                        logging.info(
-                            f"[WATERMARK-KV-SYNC] Rank {self.rank}: Waited for {num_waited} pending KV append tasks "
-                            f"before putting sequences ON_HOLD"
-                        )
-
-                    # An in-flight boundary load must be integrated before the
-                    # hold: its rows are not in decode_uuids yet, but they
-                    # already hold GPU pages with registered shared-page keys.
-                    # Dropping them here strands those pages and the row's
-                    # next load trips the writable-page sharing guard
-                    # (cohort-fatal SCHED_INVARIANT).
-                    if pending_load_uuids:
-                        decode_uuids, batch = self._integrate_pending_async_load(
-                            pending_async_task, pending_load_uuids,
-                            pending_load_local, pending_load_global,
-                            decode_uuids, batch, gpu_manager,
-                        )
-                        pending_async_task = None
-                        pending_load_uuids = []
-                        pending_load_local = []
-                        pending_load_global = []
-
-                    logging.info(
-                        f"[WATERMARK] Rank {self.rank}: Decode interrupted - putting {len(decode_uuids)} "
-                        f"sequences ON_HOLD, will trigger prefill"
-                    )
-                    # Put all remaining sequences ON_HOLD
-                    self._put_sequences_on_hold(decode_uuids)
-                    # Exit decode loop - will return to generate() which will trigger prefill
+                _decision = decide_after_page_boundary(
+                    watermark_triggered=watermark_triggered,
+                    timing=timing,
+                    decode_uuids=decode_uuids,
+                    batch=batch,
+                    pending_async_task=pending_async_task,
+                    pending_load_uuids=pending_load_uuids,
+                    pending_load_local=pending_load_local,
+                    pending_load_global=pending_load_global,
+                    gpu_manager=gpu_manager,
+                    force_host_boundary=force_host_boundary,
+                    new_tokens=new_tokens,
+                    rank=self.rank,
+                    global_batch_size=global_batch_size,
+                    admission_queue=self._admission_queue,
+                    global_batch=self.global_batch,
+                    host_kv_page_stats=getattr(self, "_host_kv_page_stats", None),
+                    cumulative_decode_iterations=self._cumulative_decode_iterations,
+                    cumulative_decode_boundaries=self._cumulative_decode_boundaries,
+                    wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+                    integrate_pending_async_load=self._integrate_pending_async_load,
+                    put_sequences_on_hold=self._put_sequences_on_hold,
+                    poll_admissions=self._poll_admissions,
+                    rebuild_page_table_for_batch=self._rebuild_page_table_for_batch,
+                    sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
+                    rebuild_input_tokens=self._rebuild_input_tokens,
+                    host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
+                )
+                decode_uuids = _decision.decode_uuids
+                batch = _decision.batch
+                pending_async_task = _decision.pending_async_task
+                pending_load_uuids = _decision.pending_load_uuids
+                pending_load_local = _decision.pending_load_local
+                pending_load_global = _decision.pending_load_global
+                force_host_boundary = _decision.force_host_boundary
+                new_tokens = _decision.new_tokens
+                _control = _decision.control
+                del _decision
+                if _control == _BOUNDARY_BREAK:
                     break
-
-                # Poll for new admissions at each page boundary.
-                # New batches may have been submitted during decode — drain them
-                # and break for prefill if QUEUEING sequences arrive.
-                if self._admission_queue is not None:
-                    admitted = self._poll_admissions()
-                    if admitted and self.rank == 0:
-                        logging.info(
-                            f"[DECODE] Mid-decode admission at iter {self._cumulative_decode_iterations}, "
-                            f"total in batch: {len(self.global_batch)}"
-                        )
-                    has_q = self.global_batch.has_queueing()
-                    if BATCHGEN_MULTI_BATCH_DIAG and self.rank == 0 and has_q:
-                        num_q = len(self.global_batch.get_sequences_by_status(SequenceStatus.QUEUEING))
-                        logging.info(
-                            f"[MULTI_DIAG] has_queueing={has_q} num_q={num_q} "
-                            f"watermark={watermark_triggered} admitted={admitted}"
-                        )
-                    if has_q and watermark_triggered:
-                        if self.rank == 0:
-                            logging.info(f"[DECODE] Breaking for new batch prefill (watermark triggered)")
-                        break
-
-                # Detailed logging at every boundary (only rank 0)
-                if self.rank == 0:
-                    # Get status counts
-                    # - in_decode: sequences currently in decode batch (IN_DECODE status)
-                    # - onhold: sequences paused with host KV (ON_HOLD status)  
-                    # - prefilled: sequences prefilled but not yet decoding (PREFILLED status)
-                    # - host_kv_total: total sequences with host KV = prefilled + onhold + in_decode
-                    num_in_decode = timing.total_active
-                    num_onhold = len(self.global_batch.get_sequences_by_status(SequenceStatus.ON_HOLD))
-                    num_prefilled = timing.total_prefilled
-                    num_completed_total = timing.total_completed_cumulative
-                    num_host_kv_total = num_prefilled + num_onhold + num_in_decode
-                    
-                    # Get page stats if available
-                    page_info = ""
-                    if hasattr(self, '_host_kv_page_stats') and self._host_kv_page_stats:
-                        ps = self._host_kv_page_stats
-                        page_info = f" | Host KV: {ps['used']}/{ps['total']} pages ({ps['free_percent']}% free)"
-
-                    if BATCHGEN_CB_DEBUG:
-                        # Detailed timing log when debug is enabled
-                        logging.info(
-                            f"[Decode Interval {self._cumulative_decode_boundaries}] "
-                            f"iter={self._cumulative_decode_iterations}, "
-                            f"total={timing.total_ms:.1f}ms | "
-                            f"wait_kv={timing.wait_kv_append_ms:.1f}({timing.num_kv_append_tasks}), "
-                            f"wait_async={timing.wait_async_load_ms:.1f}, "
-                            f"finalize={timing.finalize_load_ms:.1f}, "
-                            f"sync_uuids={timing.sync_decode_uuids_ms:.1f}, "
-                            f"gather={timing.gather_ms:.1f}, "
-                            f"proc={timing.process_ms:.1f}, "
-                            f"ext={timing.extension_ms:.1f}, "
-                            f"load_sel={timing.load_select_ms:.1f}, "
-                            f"load_alloc={timing.load_alloc_ms:.1f}, "
-                            f"load_launch={timing.load_launch_ms:.1f}, "
-                            f"rebuild={timing.rebuild_ms:.1f}, "
-                            f"moe_buf={timing.moe_buffer_update_ms:.1f}, "
-                            f"barrier={timing.barrier_ms:.1f}ms | "
-                            f"STATUS: in_decode={num_in_decode}, onhold={num_onhold}, prefilled={num_prefilled}, "
-                            f"host_kv_total={num_host_kv_total}, completed={num_completed_total}/{global_batch_size}, "
-                            f"Δ completed={timing.num_completed}, loaded={timing.num_loaded}, onhold={timing.num_onhold}"
-                            f"{page_info}"
-                        )
-                    else:
-                        # Minimal log without timing details
-                        logging.info(
-                            f"[Decode {self._cumulative_decode_boundaries}] iter={self._cumulative_decode_iterations} | "
-                            f"STATUS: in_decode={num_in_decode}, onhold={num_onhold}, prefilled={num_prefilled}, "
-                            f"host_kv_total={num_host_kv_total}, completed={num_completed_total}/{global_batch_size}, "
-                            f"Δ completed={timing.num_completed}, loaded={timing.num_loaded}, onhold={timing.num_onhold}"
-                            f"{page_info}"
-                        )
-                
-                if not decode_uuids:
-                    # Check for pending loads
-                    if pending_load_uuids:
-                        decode_uuids, batch = self._integrate_pending_async_load(
-                            pending_async_task, pending_load_uuids,
-                            pending_load_local, pending_load_global,
-                            decode_uuids, batch, gpu_manager,
-                        )
-                        self._rebuild_page_table_for_batch(batch, gpu_manager)
-                        self._sync_decode_moe_rank_counts(
-                            batch,
-                            reason="post_pending_load_finalize",
-                        )
-                        
-                        if batch:
-                            new_tokens = self._rebuild_input_tokens(batch)
-                        
-                        pending_async_task = None
-                        pending_load_uuids = []
-                        pending_load_local = []
-                        pending_load_global = []
-                        
-                        if decode_uuids:
-                            force_host_boundary = self._host_capacity_due_all_ranks(batch)
-                            continue
-                    break
-
-                # Newly loaded ON_HOLD/PREFILLED rows may have a reservation that
-                # ends exactly at their current context.  Run the planner once more
-                # before forward; the check is collective but boundary-rate, not
-                # token-rate.
-                force_host_boundary = self._host_capacity_due_all_ranks(batch)
-                if force_host_boundary:
+                if _control == _BOUNDARY_CONTINUE:
                     continue
-                
-                new_tokens = self._rebuild_input_tokens(batch)
-                # DEBUG: Log tokens rebuild after boundary
-                if new_tokens.shape[0] != len(batch):
-                    logging.error(
-                        f"Rank {self.rank}: POST-BOUNDARY new_tokens mismatch! "
-                        f"batch_size={len(batch)}, new_tokens.shape={new_tokens.shape}"
-                    )
-            
+
             # Forward pass
             forward_start = time.perf_counter()
 

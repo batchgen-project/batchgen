@@ -132,61 +132,53 @@ def test_integrate_pending_async_load_none_task_still_barriers_and_finalizes():
     assert batch == [3]
 
 
-def _watermark_branch_bodies():
-    """Every ``if watermark_triggered:`` body inside decoding_continuous."""
-    # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
-    tree = ast.parse(ENGINE.read_text())
-    worker = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode"
-    )
-    loop = next(
-        node
-        for node in worker.body
-        if isinstance(node, ast.FunctionDef) and node.name == "run"
-    )
-    bodies = []
-    for node in ast.walk(loop):
-        if (
-            isinstance(node, ast.If)
-            and isinstance(node.test, ast.Name)
-            and node.test.id == "watermark_triggered"
-        ):
-            bodies.append(node.body)
-    return bodies
-
-
-def _method_call_order(body):
-    order = []
-    for node in body:
-        for sub in ast.walk(node):
-            if (
-                isinstance(sub, ast.Call)
-                and isinstance(sub.func, ast.Attribute)
-                and isinstance(sub.func.value, ast.Name)
-                and sub.func.value.id == "self"
-            ):
-                order.append(sub.func.attr)
-    return order
-
-
 def test_watermark_exit_integrates_pending_load_before_hold():
-    bodies = _watermark_branch_bodies()
-    # Non-vacuity: the watermark hold branch must exist.
-    hold_bodies = [
-        body
-        for body in bodies
-        if "_put_sequences_on_hold" in _method_call_order(body)
-    ]
-    assert hold_bodies, "watermark ON_HOLD branch not found in decoding_continuous"
-    for body in hold_bodies:
-        order = _method_call_order(body)
-        assert "_integrate_pending_async_load" in order, (
-            "watermark exit must dispose the in-flight async load; dropping it "
-            "strands GPU pages whose shared-page keys later fail the "
-            "writable-page guard"
-        )
-        assert order.index("_integrate_pending_async_load") < order.index(
-            "_put_sequences_on_hold"
-        ), "pending rows must join decode_uuids before the hold frees pages"
+    tree = ast.parse(ENGINE.read_text())
+    (helper,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name == "decide_after_page_boundary"]
+    (watermark,) = [node for node in helper.body if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == "watermark_triggered"]
+    (pending,) = [node for node in watermark.body if isinstance(node, ast.If)
+                  and ast.unparse(node.test) == "pending_load_uuids"]
+
+    def sites(name):
+        return [(body_index, call) for body_index, statement in enumerate(watermark.body)
+                for call in ast.walk(statement) if isinstance(call, ast.Call)
+                and ast.unparse(call.func) == name]
+
+    (integrate_index, integrate), = sites("integrate_pending_async_load")
+    (hold_index, hold), = sites("put_sequences_on_hold")
+    assert watermark.body[integrate_index] is pending
+    assert pending.body[0].value is integrate
+    assert watermark.body[hold_index].value is hold
+    assert integrate_index < hold_index, (
+        "pending rows must join decode_uuids before the hold frees pages"
+    )
+    assert isinstance(watermark.body[-1], ast.Return)
+    assert ast.unparse(watermark.body[-1].value.func) == "BoundaryDecisionOutcome"
+    assert {kw.arg: ast.unparse(kw.value) for kw in watermark.body[-1].value.keywords}[
+        "control"
+    ] == "_BOUNDARY_BREAK"
+
+    (engine,) = [node for node in tree.body if isinstance(node, ast.ClassDef)
+                 and node.name == "DecoupledGpuDecode"]
+    (run,) = [node for node in engine.body if isinstance(node, ast.FunctionDef)
+              and node.name == "run"]
+    (loop,) = [node for node in run.body if isinstance(node, ast.While)
+               and ast.unparse(node.test) == "decode_uuids"]
+    (boundary,) = [node for node in loop.body if isinstance(node, ast.If)
+                   and ast.unparse(node.test) == (
+                       "force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL"
+                   )]
+    (caller,) = [node for node in ast.walk(run) if isinstance(node, ast.Call)
+                 and ast.unparse(node.func) == helper.name]
+    assert any(isinstance(node, ast.Assign) and node.value is caller
+               and ast.unparse(node.targets[0]) == "_decision" for node in boundary.body)
+    bound = {kw.arg: ast.unparse(kw.value) for kw in caller.keywords}
+    assert bound["watermark_triggered"] == "watermark_triggered"
+    assert bound["integrate_pending_async_load"] == "self._integrate_pending_async_load"
+    assert bound["put_sequences_on_hold"] == "self._put_sequences_on_hold"
+    control = [ast.unparse(node) for node in boundary.body]
+    assert control.index("_control = _decision.control") < control.index(
+        "if _control == _BOUNDARY_BREAK:\n    break"
+    )
