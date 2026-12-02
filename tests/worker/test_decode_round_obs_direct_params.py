@@ -200,11 +200,19 @@ def test_model_device_mismatch_raises_before_sampling_and_heartbeat(obs_inputs, 
 def test_caller_binds_worker_state_at_round_entry(
     monkeypatch, actions, existing_counters, expected_counters,
 ):
+    class UnexpectedResidencyAccess:
+        def __contains__(self, uuid):
+            raise AssertionError(f"Unexpected residency check for {uuid!r}")
+
+        def mark_resident(self, uuid):
+            raise AssertionError(f"Unexpected residency mark for {uuid!r}")
+
     batch = [1]
     worker = SimpleNamespace(
         gpu_paged_kv_cache_manager=object(),
         core_engine=SimpleNamespace(),
         _local_to_uuid_map={},
+        _sequences_with_gpu_kv=UnexpectedResidencyAccess(),
         _graph=SimpleNamespace(cuda_graph_adapter=None),
         _decode_tokens_unread=True,
         rank=1,
