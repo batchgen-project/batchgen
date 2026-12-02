@@ -732,6 +732,31 @@ def dispatch_page_boundary(
     )
 
 
+@dataclass(frozen=True)
+class BoundaryFollowUpOutcome:
+    page_table_verified_this_batch: bool
+
+
+def verify_boundary_page_table(
+    *,
+    batch: list[int],
+    gpu_manager: Any,
+    local_indices_to_global_seq_ids: Callable[[list[int]], list[int]],
+) -> BoundaryFollowUpOutcome:
+    # Post-boundary: verify page table matches batch and fix if needed
+    if batch and gpu_manager and gpu_manager.is_initialized and gpu_manager._gpu_page_table_manager:
+        post_boundary_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+        post_boundary_batch_global_ids = local_indices_to_global_seq_ids(batch)
+
+        if post_boundary_slot_order != post_boundary_batch_global_ids:
+            # Fix: Rebuild page table to match batch
+            gpu_manager.rebuild_page_table(post_boundary_batch_global_ids)
+
+    # Page table is now verified for this batch
+    _page_table_verified_this_batch = True
+    return BoundaryFollowUpOutcome(page_table_verified_this_batch=_page_table_verified_this_batch)
+
+
 class DecodeModelStateBinder(Protocol):
     def _bind_decode_entry_model_state(
         self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch
@@ -973,17 +998,12 @@ class DecoupledGpuDecode:
                 # Batch may have changed - need to verify page table
                 _page_table_verified_this_batch = False
 
-                # Post-boundary: verify page table matches batch and fix if needed
-                if batch and gpu_manager and gpu_manager.is_initialized and gpu_manager._gpu_page_table_manager:
-                    post_boundary_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
-                    post_boundary_batch_global_ids = self._local_indices_to_global_seq_ids(batch)
-
-                    if post_boundary_slot_order != post_boundary_batch_global_ids:
-                        # Fix: Rebuild page table to match batch
-                        gpu_manager.rebuild_page_table(post_boundary_batch_global_ids)
-
-                # Page table is now verified for this batch
-                _page_table_verified_this_batch = True
+                _follow_up_out = verify_boundary_page_table(
+                    batch=batch,
+                    gpu_manager=gpu_manager,
+                    local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
+                )
+                _page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
 
                 # Check if watermark triggered - interrupt decode for prefill
                 if watermark_triggered:
