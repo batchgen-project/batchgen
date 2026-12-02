@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, List, Protocol
+from typing import Any, Callable, List, Mapping, Protocol
 
 import torch
 import torch.distributed as dist
@@ -24,6 +24,7 @@ from batchgen.worker.deferred_readback import (
     TokenReadbackRing,
     deferred_decode_step_marks,
 )
+from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.worker.sampling_residency import DecodeSamplingResidency
 from batchgen.worker.step_timing import (
     FORWARD_EVENT_RING_SLOTS,
@@ -253,6 +254,39 @@ def advance_decode_step_counts(
     return DecodeStepCountOutcome(
         local_iteration=local_iteration,
         cumulative_decode_iterations=cumulative_decode_iterations,
+    )
+
+
+@dataclass(frozen=True)
+class DecodeRoundPrepOutcome:
+    pending_async_task: object | None
+    pending_load_uuids: list[str]
+    pending_load_local: list[int]
+    pending_load_global: list[int]
+
+
+def prepare_decode_round(
+    *,
+    batch: list[int],
+    local_to_uuid_map: Mapping[int, str],
+    sequences_with_gpu_kv: GpuResidencySet,
+) -> DecodeRoundPrepOutcome:
+    pending_async_task = None
+    pending_load_uuids = []
+    pending_load_local = []
+    pending_load_global = []
+
+    # Validation
+    for local_idx in batch:
+        uuid = local_to_uuid_map.get(local_idx)
+        if uuid and uuid not in sequences_with_gpu_kv:
+            sequences_with_gpu_kv.mark_resident(uuid)
+
+    return DecodeRoundPrepOutcome(
+        pending_async_task=pending_async_task,
+        pending_load_uuids=pending_load_uuids,
+        pending_load_local=pending_load_local,
+        pending_load_global=pending_load_global,
     )
 
 
@@ -764,18 +798,16 @@ class DecoupledGpuDecode:
         # Async state
         self._pending_kv_append_tasks = []
         self._pending_kv_append_tensors = []
-        
-        pending_async_task = None
-        pending_load_uuids = []
-        pending_load_local = []
-        pending_load_global = []
-        
-        # Validation
-        for local_idx in batch:
-            uuid = self._local_to_uuid_map.get(local_idx)
-            if uuid and uuid not in self._sequences_with_gpu_kv:
-                self._sequences_with_gpu_kv.mark_resident(uuid)
-        
+        _prep_out = prepare_decode_round(
+            batch=batch,
+            local_to_uuid_map=self._local_to_uuid_map,
+            sequences_with_gpu_kv=self._sequences_with_gpu_kv,
+        )
+        pending_async_task = _prep_out.pending_async_task
+        pending_load_uuids = _prep_out.pending_load_uuids
+        pending_load_local = _prep_out.pending_load_local
+        pending_load_global = _prep_out.pending_load_global
+
         # Use cumulative counters that persist across prefill/decode switches
         # Initialize instance vars if not present (shouldn't happen, but safety)
         if not hasattr(worker, '_cumulative_decode_iterations'):
