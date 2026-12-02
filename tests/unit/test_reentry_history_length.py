@@ -10,7 +10,8 @@ validation killed every rank.
 import ast
 from pathlib import Path
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = (Path(__file__).resolve().parents[2]
+          / "batchgen" / "worker" / "prefill_engine.py")
 
 
 def _load_helper():
