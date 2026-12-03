@@ -1272,7 +1272,7 @@ class KimiK25DecoderLayer(nn.Module):
             try:
                 gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
                 _, _, page_table = gpu_kv_manager.get_layer_kv_with_page_table(self.layer_idx)
-                slot_indices = gpu_kv_manager._gpu_page_table_manager._slot_index_tensor
+                slot_indices = gpu_kv_manager.page_table_slot_index_tensor
                 cache_seqlens = AttnWrapperBase.cache_seqlens
 
                 pt = page_table[:batch_size]
