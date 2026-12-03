@@ -280,7 +280,7 @@ def prefill_dense_varlen_mla(
     max_seqlen: int,
 ) -> torch.Tensor:
     """Packed dense causal prefill (``max_seqlen <= index_topk``) via FA3 varlen."""
-    from flash_attn_interface import flash_attn_varlen_func
+    from flash_attn_interface import _flash_attn_forward
 
     t = hidden_2d.shape[0]
     h_local = module.num_heads
@@ -296,14 +296,30 @@ def prefill_dense_varlen_mla(
         dim=-1,
     ).contiguous()
     v = v.contiguous()
-    out, lse = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens,
-        cu_seqlens,
-        int(max_seqlen),
-        int(max_seqlen),
+    out, lse, *_ = _flash_attn_forward(
+        q=q,
+        k=k,
+        v=v,
+        k_new=None,
+        v_new=None,
+        qv=None,
+        out=None,
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_k=cu_seqlens,
+        cu_seqlens_k_new=None,
+        seqused_q=None,
+        seqused_k=None,
+        max_seqlen_q=int(max_seqlen),
+        max_seqlen_k=int(max_seqlen),
+        page_table=None,
+        kv_batch_idx=None,
+        leftpad_k=None,
+        rotary_cos=None,
+        rotary_sin=None,
+        seqlens_rotary=None,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
         softmax_scale=float(module.softmax_scale),
         causal=True,
     )
