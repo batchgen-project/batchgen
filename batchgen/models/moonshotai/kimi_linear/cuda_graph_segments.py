@@ -161,7 +161,7 @@ _VALID_MODES = ("eager", "graph", "compare")
 
 
 def _debug_dict() -> dict:
-    debug = getattr(AttnWrapperBase, "batchgen_debug", None) or {}
+    debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
     return debug if isinstance(debug, dict) else {}
 
 
@@ -231,7 +231,7 @@ def _mla_decode_graph_safe(
         # pointer. The graph brings its own static page table, so only the
         # cache tensor is read here; an empty rank captures before it ever
         # builds an active table.
-        blocked_k, _ = AttnWrapperBase.gpu_paged_kv_manager.get_layer_kv_cache(
+        blocked_k, _ = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager.get_layer_kv_cache(
             layer_idx
         )
         run_paged_kv_token_update_fused(
@@ -521,11 +521,11 @@ class KimiLinearSpanSegment:
             # tables come from the graph's static buffer, so only the cache
             # tensors are read; an empty rank captures before it ever builds
             # an active table.
-            blocked_k, _ = AttnWrapperBase.gpu_paged_kv_manager.get_layer_kv_cache(
+            blocked_k, _ = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager.get_layer_kv_cache(
                 self.layer_idx
             )
             aux_blocked_k, _ = (
-                AttnWrapperBase.gpu_paged_kv_manager_aux.get_layer_kv_cache(
+                AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux.get_layer_kv_cache(
                     self.layer_idx
                 )
             )
@@ -1258,10 +1258,10 @@ class KimiLinearDecodeGraph:
         mode = self.capture_mode()
         if mode == "eager":
             return False
-        if AttnWrapperBase.phase != "decode":
+        if AttnWrapperBase.current_phase_state().phase != "decode":
             self._fallback("decode graph prewarm requested outside decode")
             return False
-        kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+        kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
         if kv_manager is None:
             self._fallback("decode graph prewarm has no gpu_paged_kv_manager")
             return False
@@ -1363,7 +1363,7 @@ class KimiLinearDecodeGraph:
         self._step_active = False
         self._moe_step_active = False
         self._whole_step_active = False
-        if AttnWrapperBase.phase != "decode":
+        if AttnWrapperBase.current_phase_state().phase != "decode":
             return
         mode = self.capture_mode()
         if mode == "eager":
@@ -1374,7 +1374,7 @@ class KimiLinearDecodeGraph:
             )
             return
 
-        seq_ids = list(AttnWrapperBase.cur_batch or [])
+        seq_ids = list(AttnWrapperBase.current_phase_state().cur_batch or [])
         bsz = len(seq_ids)
         if bsz == 0:
             # Empty DP rank.  In graph mode it replays the peers' whole-model
@@ -1392,7 +1392,7 @@ class KimiLinearDecodeGraph:
                            f"{self.bucketing.bucket_sizes[-1]}")
             return
 
-        kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+        kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
         if kv_manager is None:
             self._fallback("no gpu_paged_kv_manager bound")
             return
@@ -1568,7 +1568,7 @@ class KimiLinearDecodeGraph:
         # only real local rows; the graph is globally bucketed so all ranks
         # execute identical collective shapes.
         hidden_states = graph_out["hidden_states"][: self._bsz]
-        callback = AttnWrapperBase.kv_append_callback
+        callback = AttnWrapperBase.current_phase_state().kv_append_callback
         kv_buffer = self.whole_segment._kv_key_buffer
         if callback is not None and kv_buffer is not None and self._bsz > 0:
             # One device clone for the compact MLA stack, then one lightweight
@@ -1605,10 +1605,10 @@ class KimiLinearDecodeGraph:
             self._record_compare(segment, outputs, eager_ref)
 
         k_tensor = outputs.get("k_tensor")
-        if k_tensor is not None and AttnWrapperBase.kv_append_callback is not None:
+        if k_tensor is not None and AttnWrapperBase.current_phase_state().kv_append_callback is not None:
             # Cloned: the worker defers the D2H offload, the static output
             # buffer is overwritten by this segment's next replay.
-            AttnWrapperBase.kv_append_callback(layer_idx, k_tensor.clone(), None)
+            AttnWrapperBase.current_phase_state().kv_append_callback(layer_idx, k_tensor.clone(), None)
         if segment.is_dsa:
             self._append_index_keys(
                 layer_idx, outputs["index_k"], outputs["index_scales"]
@@ -1946,7 +1946,7 @@ class KimiLinearDecodeGraph:
     # ------------------------------------------------------------------ #
 
     def _require_aux_manager(self):
-        aux_manager = AttnWrapperBase.gpu_paged_kv_manager_aux
+        aux_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux
         if aux_manager is None:
             raise RuntimeError(
                 "Kimi-K3.1 decode graph: the model has DSA indexer layers but no "
@@ -1976,9 +1976,9 @@ class KimiLinearDecodeGraph:
         callback while the latent one is bound, the Host would keep a latent
         token with no index key for decode to score — refused.
         """
-        callback = AttnWrapperBase.kv_append_callback_aux
+        callback = AttnWrapperBase.current_phase_state().kv_append_callback_aux
         if callback is None:
-            if AttnWrapperBase.kv_append_callback is not None:
+            if AttnWrapperBase.current_phase_state().kv_append_callback is not None:
                 raise RuntimeError(
                     f"Kimi-K3.1 DSA layer {layer_idx}: a latent Host append "
                     "callback is bound but no auxiliary one is"
@@ -2041,7 +2041,7 @@ class KimiLinearDecodeGraph:
         the bucket, or ``None`` when the whole-model path is off for this
         step (the peers' synced decision then keeps them off it as well).
         """
-        kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+        kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
         if kv_manager is None or not self._whole_built:
             return None
         self._require_capture_signature(self._signature(kv_manager))
@@ -2070,9 +2070,9 @@ class KimiLinearDecodeGraph:
             empty = torch.zeros((0,), dtype=torch.int32, device=self.device)
             statics.refresh(0, empty, empty, statics.page_table[:0])
             return
-        cache_seqlens = AttnWrapperBase.cache_seqlens[:bsz].to(torch.int32)
+        cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens[:bsz].to(torch.int32)
         token_indices = (
-            AttnWrapperBase.position_ids[:bsz].reshape(-1).to(torch.int32)
+            AttnWrapperBase.current_phase_state().position_ids[:bsz].reshape(-1).to(torch.int32)
         )
         # kimi_k25 refresh pattern: batch-ordered rows of the KV manager's
         # graph-stable table copied into the fixed [bucket, max_pages] buffer
@@ -2135,23 +2135,23 @@ class KimiLinearDecodeGraph:
                 result = dsa_decode_forward(
                     segment.attn,
                     normed,
-                    AttnWrapperBase.position_ids,
-                    AttnWrapperBase.cache_seqlens,
-                    AttnWrapperBase.max_seqlen,
-                    AttnWrapperBase.gpu_paged_kv_manager,
-                    AttnWrapperBase.gpu_paged_kv_manager_aux,
+                    AttnWrapperBase.current_phase_state().position_ids,
+                    AttnWrapperBase.current_phase_state().cache_seqlens,
+                    AttnWrapperBase.current_phase_state().max_seqlen,
+                    AttnWrapperBase.current_phase_state().gpu_paged_kv_manager,
+                    AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux,
                     segment.layer_idx,
-                    list(AttnWrapperBase.cur_batch or []),
+                    list(AttnWrapperBase.current_phase_state().cur_batch or []),
                 )
                 return result.attn_output, {}
             attn_out, k_tensor = mla_decoding_nope_with_pagekv(
                 segment.attn,
                 normed,
-                AttnWrapperBase.position_ids,
-                AttnWrapperBase.cache_seqlens,
-                AttnWrapperBase.max_seqlen,
+                AttnWrapperBase.current_phase_state().position_ids,
+                AttnWrapperBase.current_phase_state().cache_seqlens,
+                AttnWrapperBase.current_phase_state().max_seqlen,
                 None,
-                AttnWrapperBase.gpu_paged_kv_manager,
+                AttnWrapperBase.current_phase_state().gpu_paged_kv_manager,
                 segment.layer_idx,
                 None,
             )

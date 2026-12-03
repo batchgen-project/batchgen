@@ -196,7 +196,7 @@ def test_eager_and_graph_bindings_are_bitwise_identical(
     # --- captured binding: fused static-table write, padded bucket ---------
     graph_cache = history.clone()
     monkeypatch.setattr(
-        cgs.AttnWrapperBase, "gpu_paged_kv_manager",
+        cgs.AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager",
         SimpleNamespace(get_layer_kv_cache=lambda layer_idx: (graph_cache, None)),
         raising=False,
     )
