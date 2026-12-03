@@ -326,17 +326,17 @@ class HyV4AttnWrapper(AttnWrapperBase):
                         "must use page-split FP8 profile"
                     )
                 k_fp8_3d = k_fp8.unsqueeze(1).contiguous()
-                k_scales_2d = k_scales.unsqueeze(1).contiguous()
+                k_scales_1d = k_scales.reshape(-1).contiguous()
                 task = aux_view.async_offload_packed_layer_kv_to_host(
                     layer_idx=self.layer_idx,
                     sequence_ids=list(self.cur_batch or []),
                     k_tensor=k_fp8_3d,
                     v_tensor=None,
                     sequence_lengths=seq_lengths,
-                    scale_tensor=k_scales_2d,
+                    scale_tensor=k_scales_1d,
                 )
                 AttnWrapperBase.pin_prefill_offload_tensor(k_fp8_3d, self.layer_idx)
-                AttnWrapperBase.pin_prefill_offload_tensor(k_scales_2d, self.layer_idx)
+                AttnWrapperBase.pin_prefill_offload_tensor(k_scales_1d, self.layer_idx)
                 AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
             if indexer_selection is not None:
                 indexer_selection.indices = topk
@@ -668,7 +668,10 @@ class HyV4AttnWrapper(AttnWrapperBase):
             AttnWrapperBase.kv_append_callback(self.layer_idx, k_tensor, None)
         if full and AttnWrapperBase.kv_append_callback_aux is not None:
             AttnWrapperBase.kv_append_callback_aux(
-                self.layer_idx, index_k_fp8, None, index_scales
+                self.layer_idx,
+                index_k_fp8.view(hidden_2d.shape[0], 1, 1, -1).contiguous(),
+                None,
+                index_scales.reshape(-1).contiguous(),
             )
         return output_2d.unsqueeze(1), None, None
 
