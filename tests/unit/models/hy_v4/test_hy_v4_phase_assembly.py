@@ -1,5 +1,6 @@
 """Exercise the HY4 phase assembly and lease lifecycle on the host."""
 
+from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -9,9 +10,17 @@ import torch
 from batchgen.get_initializer import get_initializer
 from batchgen.models.hy.hy_v4.model import HyV4ForCausalLM
 from batchgen.models.hy.hy_v4.wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
-from batchgen.phase_lifecycle import AdmitContext, ExitMode, PhaseEnterContext, PhaseKey
+from batchgen.models.wrappers import AttnWrapperBase
+from batchgen.phase_lifecycle import (
+    AdmitContext,
+    ExitMode,
+    PhaseEnterContext,
+    PhaseKey,
+)
+from tests.test_worker_weight_passes import FakeEngine, WeightPasses
 
 from .test_hy_v4_host_construction import _args, _build_manager
+from .test_hy_v4_paged_kv import _bind_step, _HostView, _Pages
 from .test_hy_v4_parameter_server import checkpoint
 
 
@@ -296,6 +305,133 @@ def test_assembled_eager_prefill_obeys_worker_surface_and_streamed_lease_order(
     with pytest.raises(NotImplementedError, match="paged decode requires bound per-step KV metadata"):
         decode(ids[:, :1].expand(2, -1), position_ids=position_ids[:, :1], use_cache=False)
     manager.phase_exit(decode_key, ExitMode.RETIRE)
+
+
+class _OneSlotWeightEngine(FakeEngine):
+    """Check each type's producer order with independent queues per open pass."""
+
+    def __init__(self, parameter_server):
+        super().__init__(installed=False)
+        self.parameter_server = parameter_server
+        self.remaining = {}
+        self.leased = {}
+
+    def set_weight_copy_queue(self, task):
+        assert not self.open and not self.remaining and not self.leased
+        self.task = {kind: tuple(names) for kind, names in task.items() if names}
+        self.kind_by_key = {key: kind for kind, names in self.task.items() for key in names}
+        self.installed = bool(self.task)
+        self._next = 1
+
+    def begin_weight_pass(self, produce_only=False):
+        assert not produce_only
+        pass_id = super().begin_weight_pass(produce_only)
+        if pass_id:
+            self.remaining[pass_id] = {kind: deque(names) for kind, names in self.task.items()}
+        return pass_id
+
+    def get_weights(self, key):
+        pass_id = self.open[0]
+        kind = self.kind_by_key[key]
+        queue = self.remaining[pass_id][kind]
+        assert kind not in self.leased
+        head = queue[0] if queue else None
+        assert key == head, f"pass {pass_id} requested {key}, slot holds {head}"
+        self.leased[kind] = key
+        return {
+            name: tensor.to(torch.float32 if name == "learnable_sink_param" else torch.bfloat16)
+            for name, tensor in self.parameter_server._module_weights[key].items()
+        }
+
+    def free_weights_buffer_async(self, key):
+        kind = self.kind_by_key[key]
+        assert self.leased.pop(kind) == key
+        self.remaining[self.open[0]][kind].popleft()
+
+    def end_weight_pass(self, pass_id):
+        assert not self.leased and not any(self.remaining[pass_id].values())
+        report = super().end_weight_pass(pass_id)
+        del self.remaining[pass_id]
+        return dict(
+            report, copied={kind: len(names) for kind, names in self.task.items()},
+            skipped={}, carried=0,
+        )
+
+
+@torch.no_grad()
+def test_assembled_weight_passes_span_two_micro_batches_and_prefill_reentry(
+    make_manager, monkeypatch,
+):
+    manager, _, _, outstanding = make_manager(
+        enable_ep_with_offloading=True, ep_offloading_ratio=0.5,
+    )
+    monkeypatch.setattr(manager, "_cuda_device", lambda operation: torch.device("cpu"))
+    server = manager.parameter_server
+    for tensor in server.state_dict.values():
+        tensor.mul_(0.001)
+    engine = _OneSlotWeightEngine(server)
+    manager.core_engine = engine
+    passes = WeightPasses(engine, rank=0)
+
+    host, host_aux = _HostView(), _HostView()
+    monkeypatch.setattr(AttnWrapperBase, "host_paged_kv_worker_view", host)
+    monkeypatch.setattr(AttnWrapperBase, "host_paged_kv_worker_view_aux", host_aux)
+    monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tensors", [])
+    monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tasks", [])
+    monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_layer_idx", None)
+    prefill_key = PhaseKey("prefill", "streamed")
+
+    def prefill_wave(prompts, expected_open):
+        model, task = manager.phase_enter(prefill_key, PhaseEnterContext())
+        engine.set_weight_copy_queue(task)
+        with passes.scope("prefill"):
+            for i, (seq_id, tokens) in enumerate(prompts):
+                passes.begin(carry=i + 1 < len(prompts))
+                assert tuple(engine.open) == expected_open[i]
+                ids = torch.tensor([tokens])
+                mask = torch.ones_like(ids)
+                monkeypatch.setattr(AttnWrapperBase, "cur_batch", [seq_id])
+                monkeypatch.setattr(AttnWrapperBase, "attention_mask", mask)
+                assert model(ids, attention_mask=mask).logits.isfinite().all()
+                passes.end()
+        assert passes.totals["passes"] == len(prompts)
+        assert not engine.open and not engine.remaining
+        AttnWrapperBase.retire_pending_prefill_offloads()
+        manager.phase_exit(prefill_key, ExitMode.RETIRE)
+        assert not outstanding
+        return model
+
+    first = prefill_wave([(11, [1, 2]), (12, [3, 4])], [(1, 2), (2,)])
+
+    decode_key = PhaseKey("decode", "streamed")
+    decode, task = manager.phase_enter(decode_key, PhaseEnterContext(max_num_seq=2))
+    engine.set_weight_copy_queue(task)
+    assert task["routed_expert"] and not task["attn"] and not task["shared_expert"]
+    cfg = decode.config
+    allocation = {11: [0, 1], 12: [2, 3]}
+    primary = _Pages(range(3), cfg.compressed_kv_dim, allocation, dtype=torch.bfloat16)
+    auxiliary = _Pages((0, 2), cfg.index_head_dim, allocation, dtype=torch.bfloat16)
+    host.stage(primary)
+    host_aux.stage(auxiliary)
+    with monkeypatch.context() as patch:
+        patch.setattr(AttnWrapperBase, "gpu_paged_kv_manager", primary)
+        patch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", auxiliary)
+        _bind_step(patch, [11, 12], [3, 3])
+        with passes.scope("decode"):
+            passes.begin()
+            assert engine.open == [1]
+            assert decode(torch.tensor([[5], [6]])).logits.isfinite().all()
+            passes.end()
+    manager.phase_exit(decode_key, ExitMode.RETIRE)
+    assert not outstanding
+
+    second = prefill_wave([(13, [7, 8])], [(1,)])
+    assert second is not first
+    assert engine.calls == [
+        ("begin", 1), ("begin", 2), ("end", 1), ("end", 2),
+        ("begin", 1), ("end", 1),  # Decode has its own installed schedule.
+        ("begin", 1), ("end", 1),  # Re-entry starts at the head of the prefill schedule.
+    ]
 
 
 def test_phase_entry_refuses_unplanned_prefill_mode(make_manager):
