@@ -143,23 +143,34 @@ def finish_absorbed_with_sink(
     return _reduce_tp(module, out)
 
 
-def _normalize_lse_nh(lse: torch.Tensor, n: int, h_local: int) -> torch.Tensor:
-    """Normalize FlashMLA / FA3 natural-log LSE to FP32 ``[N, H_local]``."""
+def _normalize_lse_nh(
+    lse: torch.Tensor, n: int, h_local: int, *, layout: str = "nh"
+) -> torch.Tensor:
+    """Normalize FlashMLA / FA3 natural-log LSE to FP32 ``[N, H_local]``.
+
+    ``layout`` disambiguates 2-D ``[N, H_local]`` vs ``[H_local, N]`` when
+    ``n == h_local`` (e.g. ``B = H_local = 8`` under TP=8): FA3 varlen returns
+    ``[H_local, total_q]`` (``layout="hn"``), whereas FlashMLA / FA3 kvcache
+    return 3-D ``[B, H_local, 1]`` (or ``[B, 1, H_local]``).
+    """
     t = lse.float()
     if t.ndim == 3:
-        # FlashMLA returns [B, H, 1]; FA3 with q_len=1 returns [B, H, 1].
         if t.shape == (n, h_local, 1):
             return t.squeeze(-1)
         if t.shape == (n, 1, h_local):
             return t.squeeze(1)
     if t.ndim == 2:
-        if t.shape == (n, h_local):
-            return t
-        if t.shape == (h_local, n):
-            return t.transpose(0, 1)
+        if layout == "hn":
+            if t.shape == (h_local, n):
+                return t.transpose(0, 1)
+        elif layout == "nh":
+            if t.shape == (n, h_local):
+                return t
+        else:
+            raise ValueError(f"HY4 serving attention: unknown LSE layout {layout!r}")
     raise ValueError(
         f"HY4 serving attention: unexpected LSE shape {tuple(lse.shape)} "
-        f"for N={n}, H_local={h_local}"
+        f"for N={n}, H_local={h_local}, layout={layout!r}"
     )
 
 
@@ -168,11 +179,13 @@ def finish_dense_with_sink(
     o_v: torch.Tensor,
     lse: torch.Tensor,
     hidden_2d: torch.Tensor,
+    *,
+    lse_layout: str = "hn",
 ) -> torch.Tensor:
     """Apply FP32 learnable sink + pre-``o_proj`` sigmoid gate on uncompressed ``o_v [N, H_local, 256]``."""
     n = hidden_2d.shape[0]
     h_local = module.num_heads
-    lse_nh = _normalize_lse_nh(lse, n, h_local)
+    lse_nh = _normalize_lse_nh(lse, n, h_local, layout=lse_layout)
     sink = module.learnable_sink_param.float().view(1, h_local, 1)
     sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
     gate = torch.sigmoid(
