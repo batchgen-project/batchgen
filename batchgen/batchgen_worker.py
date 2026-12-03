@@ -191,7 +191,11 @@ from batchgen.query_book import (
 from batchgen.config.decode_strategy import DecodeStrategy, strategy_for
 from batchgen.config.legacy_kv_accounting import legacy_past_kv_byte_size
 from batchgen.worker.graph_runtime import GraphRuntime
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.trajectory_store import (
+    TrajectoryStore,
+    make_host_views_provider,
+    make_kda_record_shared_map_factory,
+)
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker import decode_engine as _decode_engine
 from batchgen.worker.decode_engine import (
@@ -240,7 +244,11 @@ from batchgen.config.cuda_graph_flag_policy import (
 from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
 from batchgen.native_loader import core_engine
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
-from batchgen.worker.completion import CompletionContext, CompletionHandler
+from batchgen.worker.completion import (
+    CompletionContext,
+    CompletionHandler,
+    CompletionOutlet,
+)
 from batchgen.worker.sync import (
 	SyncContext,
 	SyncCoordinator,
@@ -1147,7 +1155,9 @@ class BatchGenWorker:
 		self.local_world_size = args.local_world_size
 		# S3.5 state owners.  They are created eagerly so flag-off paths are
 		# plain field reads and the pool pseudo-sid seed is unconditional.
-		self._traj = TrajectoryStore(recurrent_state_owner=self._recurrent_state_owner)
+		# The model's parallel manager is bound via ``bind_parallel_manager``
+		# once built, so ``TrajectoryStore`` never holds a worker method.
+		self._traj = TrajectoryStore()
 		self._prefix = PrefixReuseState(rank=self.rank, world_size=self.world_size)
 		self.pynccl_port_base = args.pynccl_port_base
 		self.pynccl_port_span = args.pynccl_port_span
@@ -1345,29 +1355,8 @@ class BatchGenWorker:
 		# outcome, folded into the guard state so a rejected transaction is
 		# not mistaken for a wave that selected nothing.
 		self._prefill_reservation_outcome = None
-		# M3 trajectory frontier: built on first flag-on commit, None otherwise.
-		self._traj.trajectory_frontier_committer = None
-		# M3 Slice 2: built on the first flag-on lookup that finds a committer,
-		# None otherwise. global_idx -> the live TrajectoryAttachment a hit
-		# took; empty whenever the flag is off, so the restore seam is free.
-		self._traj.trajectory_restorer = None
-		self._traj.trajectory_attachments = {}
-		# M3 Slice 1c, G>1 only. Both are per-PASS and both are published by
-		# the serve-group leader on the host-KV mirror that already runs in
-		# prefill config, so no new collective exists:
-		#   _trajectory_arena_payload: global_id -> the leader's G-wide arena,
-		#     so every rank can address its own shard window at the commit
-		#     boundary;
-		#   _trajectory_mirrored_restores: global_id -> the leader's frontier
-		#     HIT for this pass, so the group restores on one decision instead
-		#     of G independent ones.
-		self._traj.trajectory_arena_payload = {}
-		self._traj.trajectory_mirrored_restores = {}
-		# M3 Slice 3a: the WORLD's session -> owning-group map, folded from
-		# every leader's summary on that same mirror. Built on the first fold,
-		# None whenever the trajectory flag never turned on, so the group
-		# assignment of a flag-off run reads one attribute and moves on.
-		self._traj.trajectory_session_groups = None
+		# M3 trajectory frontier / restore / mirror / session-group state is
+		# eagerly initialized on ``self._traj`` in ``TrajectoryStore.__init__``.
 		if self.enable_prefix_cache:
 			from batchgen.prefix_reuse.config import (
 				require_prefix_cache_model_support,
@@ -1584,10 +1573,9 @@ class BatchGenWorker:
 		self._input_ids_pool_size_gb = float(args.input_ids_pool_size_gb)
 
 		# Legacy pool fields remain only for checkpoint/object compatibility; the
-		# production path uses the fixed trajectory book initialized with the model.
+		# production path uses the fixed trajectory book initialized on
+		# ``self._traj`` (eagerly defaulted to None in TrajectoryStore.__init__).
 		self._buffer_pool: Optional[QueryBookBufferPool] = None
-		self._traj.trajectory_book = None
-		self._traj.trajectory_memfd: Optional[NodeSharedMemfd] = None
 		self._prompt_tensors: Dict[str, torch.Tensor] = {}
 		self._buffer_pool_generation = 0
 		self._query_book_shm_prefix = args.query_book_shm_prefix
@@ -2591,11 +2579,9 @@ class BatchGenWorker:
 			# prefill in lockstep -- G independent lookups could disagree, and
 			# a rank that declined while its peers restored would run the same
 			# suffix against a zeroed head shard.
-			self._traj.trajectory_arena_payload = dict(
-				entry.get("frontier_arenas") or {}
-			)
-			self._traj.trajectory_mirrored_restores = dict(
-				entry.get("frontier_restores") or {}
+			self._traj.set_pass_mirror(
+				arena_payload=entry.get("frontier_arenas") or {},
+				mirrored_restores=entry.get("frontier_restores") or {},
 			)
 			self._adopt_mirrored_trajectory_arenas(
 				self._traj.trajectory_arena_payload
@@ -4255,6 +4241,7 @@ class BatchGenWorker:
 			self.global_rank,
 			self.world_size
 		)
+		self._traj.bind_parallel_manager(self.parallel_manager)
 		self._resolve_server_layout()
 		self._verify_manager_phase_contract()
 
@@ -4293,11 +4280,13 @@ class BatchGenWorker:
 			exchange=self._exchange_node_memfd_identity,
 			barrier=dist.barrier,
 		)
-		self._traj.trajectory_memfd = memfd
-		self._traj.trajectory_book = QueryBook(
-			capacity_bytes=page_count * page_bytes,
-			page_tokens=page_tokens,
-			storage=storage,
+		self._traj.install_book(
+			memfd=memfd,
+			book=QueryBook(
+				capacity_bytes=page_count * page_bytes,
+				page_tokens=page_tokens,
+				storage=storage,
+			),
 		)
 		logging.info(
 			"Rank %s: unified trajectory pool ready: budget=%.3f GiB "
@@ -4321,9 +4310,8 @@ class BatchGenWorker:
 			self._traj.trajectory_book.active_count,
 			self._traj.trajectory_book.largest_free_extent_pages,
 		)
-		if self._traj.trajectory_pool_capacity_signature == signature:
+		if not self._traj.record_capacity_signature(signature):
 			return
-		self._traj.trajectory_pool_capacity_signature = signature
 		self._response_queue.put({
 			"type": "trajectory_pool_capacity",
 			# Reject pre-protocol snapshots: the legacy ``capacity`` field
@@ -6398,7 +6386,7 @@ class BatchGenWorker:
 			capture = DecodeProfileCapture(
 				self.rank,
 				open_torch_decode_profiler,
-				lambda: torch.cuda.synchronize(self.torch_device),
+				functools.partial(torch.cuda.synchronize, self.torch_device),
 			)
 			self._decode_profile_capture = capture
 		return capture
@@ -10674,6 +10662,14 @@ class BatchGenWorker:
 			decode_attn_tp_size=self._decode_attn_tp_size(), rank=self.rank
 		)
 
+	def _host_views_provider(self):
+		"""Worker-free provider resolving ``{group_id: host_view}``."""
+		return make_host_views_provider(
+			host_view=getattr(self, "host_paged_kv_worker_view", None),
+			core_engine=getattr(self, "core_engine", None),
+			prefix_runtime=getattr(self, "prefix_cache_runtime_config", None),
+		)
+
 	def _get_trajectory_frontier_committer(self):
 		"""One trajectory-frontier committer per rank, built on first use.
 
@@ -10689,8 +10685,8 @@ class BatchGenWorker:
 			runtime=runtime,
 			group_geometry=self._trajectory_group_geometry(),
 			unit_count=self._trajectory_record_unit_count(),
-			host_views_provider=self._host_views_by_group,
-			next_pseudo_sid=self._next_pool_segment_sid,
+			host_views_provider=self._host_views_provider(),
+			next_pseudo_sid=self._prefix.next_pool_segment_sid,
 		)
 
 	def _trajectory_record_unit_count(self) -> int:
@@ -10732,15 +10728,24 @@ class BatchGenWorker:
 		shares the negative pseudo-sid namespace and the Host-page machinery
 		with the frontier committer, never its records.
 		"""
+		host_views_provider = self._host_views_provider()
+		unit_count = self._trajectory_record_unit_count()
 		return self._traj.build_kda_record_store(
 			rank=self.rank,
 			group_geometry=self._trajectory_group_geometry(),
-			unit_count=self._trajectory_record_unit_count(),
-			host_views_provider=self._host_views_by_group,
-			next_pseudo_sid=self._next_pool_segment_sid,
+			unit_count=unit_count,
+			host_views_provider=host_views_provider,
+			next_pseudo_sid=self._prefix.next_pool_segment_sid,
 			page_tokens=self._host_kv_page_tokens,
 			host_page_bytes_all_layers=self._host_kv_page_bytes_all_layers,
-			shared_map_factory=self._kda_record_shared_map,
+			shared_map_factory=make_kda_record_shared_map_factory(
+				traj=self._traj,
+				model_context_length=self.model_context_length,
+				memfd_identity=self._kda_record_map_memfd_identity,
+				host_views_provider=host_views_provider,
+				unit_count=unit_count,
+				host_page_bytes_all_layers=self._host_kv_page_bytes_all_layers,
+			),
 		)
 
 	def _kda_record_shared_map(self, record_pages: int):
@@ -10850,7 +10855,7 @@ class BatchGenWorker:
 				host_page_bytes_all_layers=(
 					self._host_kv_page_bytes_all_layers
 				),
-				next_pseudo_sid=self._next_pool_segment_sid,
+				next_pseudo_sid=self._prefix.next_pool_segment_sid,
 			)
 			kda_lifecycle.release_restart_orphans(
 				shared_map, allocator, (), rank=self.rank
@@ -11005,8 +11010,8 @@ class BatchGenWorker:
 		"""
 		return self._traj.build_restorer(
 			rank=self.rank,
-			host_views_provider=self._host_views_by_group,
-			next_pseudo_sid=self._next_pool_segment_sid,
+			host_views_provider=self._host_views_provider(),
+			next_pseudo_sid=self._prefix.next_pool_segment_sid,
 		)
 
 	def _trajectory_commit_tokens(self, seq) -> int:
@@ -11240,7 +11245,7 @@ class BatchGenWorker:
 				sequence_id=global_id,
 			)
 			if attachment is not None:
-				self._traj.trajectory_attachments[global_id] = attachment
+				self._traj.record_attachment(global_id, attachment)
 
 	def _restore_trajectory_frontiers(self, local_indices) -> None:
 		"""Restore every pinned snapshot into its KDA slot before prefill.
@@ -11324,9 +11329,7 @@ class BatchGenWorker:
 			)
 			if seq is None:
 				continue
-			attachment = self._traj.trajectory_attachments.pop(
-				int(seq.global_idx), None
-			)
+			attachment = self._traj.pop_attachment(int(seq.global_idx))
 			if attachment is None:
 				continue
 			state = self._prefix.prefix_sequence_states.get(int(seq.global_idx))
@@ -11521,7 +11524,7 @@ class BatchGenWorker:
 				self.rank,
 			)
 			return
-		self._traj.trajectory_arena_payload = {}
+		self._traj.clear_arena_payload()
 		if outcome.installed or outcome.rolled_back_sequence_ids or outcome.failed_sequence_ids:
 			logging.info(
 				"[TRAJECTORY_FRONTIER] Rank %s finalize: installed=%s "
@@ -12198,6 +12201,30 @@ class BatchGenWorker:
 			)
 		)
 
+	def _completion_outlet(self, decode_ctx=None) -> CompletionOutlet:
+		"""Build a worker-free completion outlet for boundary carry-out."""
+		kv_engine = getattr(self, "_kv_capacity_engine", None)
+		if kv_engine is None:
+			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+			kv_engine = KVCapacityEngine()
+			self._kv_capacity_engine = kv_engine
+		obs_engine = getattr(self, "_step_observability_engine", None)
+		if obs_engine is None:
+			from batchgen.worker.step_observability_engine import StepObservabilityEngine
+			obs_engine = StepObservabilityEngine()
+			self._step_observability_engine = obs_engine
+		return CompletionOutlet(
+			decode_ctx=decode_ctx if decode_ctx is not None else self._decode_phase_context(),
+			completion_ctx=self._make_completion_context(),
+			query_book=self.query_book,
+			tokenizer=self.tokenizer,
+			pad_token_id=self.pad_token_id,
+			detokenization_include_special_tokens=self.detokenization_include_special_tokens,
+			response_queue=self._response_queue,
+			kv_capacity_engine=kv_engine,
+			step_observability_engine=obs_engine,
+		)
+
 	def _apply_boundary_decisions(
 		self,
 		decisions,
@@ -12218,11 +12245,13 @@ class BatchGenWorker:
 		the pointer bundle of a load the carry-out launched.
 		"""
 		from batchgen.worker.admission.boundary_executor import BoundaryExecutor, CompletionIO
+		decode_ctx = self._decode_phase_context()
+		outlet = self._completion_outlet(decode_ctx)
 		*outcome, async_load_tensors = BoundaryExecutor().apply(
-			self._decode_phase_context(),
+			decode_ctx,
 			CompletionIO(
-				gather_completed_tokens=self._gather_completed_tokens,
-				report_completion=self._report_completion,
+				gather_completed_tokens=outlet.gather_completed_tokens,
+				report_completion=outlet.report_completion,
 			),
 			decisions, decode_uuids, batch, gpu_manager, worker_view,
 			global_seq_state, chunk_size, timing, boundary_start, t0,
@@ -13150,7 +13179,7 @@ class BatchGenWorker:
 			ensure_graph_table = getattr(manager, "ensure_cuda_graph_page_table", None)
 			if ensure_graph_table is not None:
 				ensure_graph_table(active_sequence_ids)
-			slot_indices = manager._gpu_page_table_manager._slot_index_tensor
+			slot_indices = manager.page_table_slot_index_tensor
 			if slot_indices is None:
 				slot_indices = torch.arange(
 					local_bsz,
@@ -13360,8 +13389,8 @@ class BatchGenWorker:
 
 		# CRITICAL FIX: Ensure page table matches cur_batch at entry
 		# This fixes order mismatch that can occur during decode→prefill→decode transitions
-		if gpu_manager and gpu_manager._gpu_page_table_manager:
-			entry_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+		entry_slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
+		if entry_slot_order is not None:
 			entry_cur_batch = list(Attn_Wrapper.cur_batch) if Attn_Wrapper.cur_batch else []
 			if entry_slot_order != entry_cur_batch:
 				logging.error(
@@ -13501,8 +13530,8 @@ class BatchGenWorker:
 				# CRITICAL FIX: Ensure page table order matches batch order BEFORE forward pass
 				# This is the root cause of KV corruption after resume - if they don't match,
 				# cache_seqlens[i] will correspond to wrong page_table[i], causing gibberish output
-				if gpu_manager and gpu_manager._gpu_page_table_manager:
-					slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+				slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
+				if slot_order is not None:
 					batch_global_order = Attn_Wrapper.cur_batch
 					if slot_order != batch_global_order:
 						# Fix: Rebuild page table to match batch order
@@ -13537,6 +13566,10 @@ class BatchGenWorker:
 			self._deferred_kv_worker_view = _kv_worker_view
 			self._deferred_kv_worker_view_aux = getattr(self, "host_paged_kv_worker_view_aux", None)
 
+		torch_device = self.torch_device
+		deferred_entries = self._deferred_kv_entries
+		deferred_entries_aux = self._deferred_kv_entries_aux
+
 		if BATCHGEN_SYNC_KV and _kv_worker_view is not None:
 			# SYNC MODE: Immediately write each layer's KV to host (no deferral)
 			_sync_kv_seq_ids = _kv_seq_ids
@@ -13547,7 +13580,7 @@ class BatchGenWorker:
 					k_tensor = k_tensor.unsqueeze(2)
 				if v_tensor is not None and v_tensor.dim() == 3:
 					v_tensor = v_tensor.unsqueeze(2)
-				torch.cuda.synchronize(self.torch_device)
+				torch.cuda.synchronize(torch_device)
 				task = _sync_kv_worker_view.async_append_decode_kv_to_host(
 					layer_idx=layer_idx,
 					sequence_ids=_sync_kv_seq_ids,
@@ -13559,7 +13592,7 @@ class BatchGenWorker:
 					task.wait()
 		else:
 			def kv_append_callback(layer_idx: int, k_tensor: torch.Tensor, v_tensor: torch.Tensor = None):
-				self._deferred_kv_entries.append((layer_idx, k_tensor, v_tensor))
+				deferred_entries.append((layer_idx, k_tensor, v_tensor))
 
 		phase_state.bind_kv_append(Attn_Wrapper, kv_append_callback=kv_append_callback)
 		# Also bind to AttnWrapperBase for models using new wrapper system (e.g., GPT-OSS)
@@ -13572,16 +13605,46 @@ class BatchGenWorker:
 		# [KV_APPEND_DRAIN] after the token readback completes both.
 		aux_view = getattr(self, "host_paged_kv_worker_view_aux", None)
 		if aux_view is not None:
+			valid_layers = self._aux_layers_with_slots()
 			if BATCHGEN_SYNC_KV:
+				kv_engine = getattr(self, "_kv_capacity_engine", None)
+				if kv_engine is None:
+					from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+					kv_engine = KVCapacityEngine()
+					self._kv_capacity_engine = kv_engine
+				decode_ctx = self._decode_phase_context()
+				pending_tasks = getattr(self, "_pending_kv_append_tasks", None)
+				pending_tensors = self._pending_kv_append_tensor_list()
+				deferred_errors = getattr(self, "_deferred_kv_append_wait_errors", None)
+
+				def _aux_layers_value():
+					return valid_layers
+
+				def _wait_aux_pending() -> int:
+					return kv_engine._wait_pending_kv_append_tasks(
+						decode_ctx,
+						pending_tasks=pending_tasks,
+						pending_tensors=pending_tensors,
+						deferred_errors=deferred_errors,
+					).num_tasks
+
 				def kv_append_callback_aux(
 					layer_idx: int,
 					k_tensor: torch.Tensor,
 					v_tensor: torch.Tensor = None,
 					scale_tensor: torch.Tensor = None,
 				):
-					self._append_decode_kv_to_host_aux_async(
-						layer_idx, current_batch, k_tensor, v_tensor,
+					kv_engine._append_decode_kv_to_host_aux_async(
+						decode_ctx,
+						pending_tasks,
+						pending_tensors,
+						layer_idx,
+						current_batch,
+						k_tensor,
+						v_tensor,
 						scale_tensor,
+						_aux_layers_with_slots=_aux_layers_value,
+						_wait_pending_kv_append_tasks=_wait_aux_pending,
 					)
 			else:
 				def kv_append_callback_aux(
@@ -13590,10 +13653,9 @@ class BatchGenWorker:
 					v_tensor: torch.Tensor = None,
 					scale_tensor: torch.Tensor = None,
 				):
-					valid_layers = self._aux_layers_with_slots()
 					if valid_layers is not None and layer_idx not in valid_layers:
 						return
-					self._deferred_kv_entries_aux.append(
+					deferred_entries_aux.append(
 						(layer_idx, k_tensor, v_tensor, scale_tensor)
 					)
 			phase_state.bind_kv_append(

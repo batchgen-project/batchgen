@@ -33,6 +33,7 @@ class TrajectoryStore:
 
     def __init__(self, recurrent_state_owner: Optional[Callable[[], Any]] = None) -> None:
         self._recurrent_state_owner = recurrent_state_owner
+        self._parallel_manager = None
         # The spelling mirrors the old worker fields, minus the leading
         # underscore.  ``None`` is the eager sentinel required by S1.
         self.trajectory_book = None
@@ -58,6 +59,40 @@ class TrajectoryStore:
         self.FRONTIER_PREFIX = PREFIX
 
     # ------------------------------ token-book accessors -----------------
+
+    def install_book(self, *, book, memfd) -> None:
+        """Bind the node-shared trajectory book and its backing memfd."""
+        self.trajectory_memfd = memfd
+        self.trajectory_book = book
+
+    def record_capacity_signature(self, signature) -> bool:
+        """Store a new capacity signature; return False when unchanged."""
+        if self.trajectory_pool_capacity_signature == signature:
+            return False
+        self.trajectory_pool_capacity_signature = signature
+        return True
+
+    def record_attachment(self, global_id: int, attachment) -> None:
+        """Attach a live frontier restore handle to a sequence."""
+        self.trajectory_attachments[int(global_id)] = attachment
+
+    def pop_attachment(self, global_id: int, default=None):
+        """Remove and return a sequence's live frontier attachment."""
+        return self.trajectory_attachments.pop(int(global_id), default)
+
+    def reset_pass_mirror(self) -> None:
+        """Clear per-pass mirrored frontier arenas and restore decisions."""
+        self.trajectory_arena_payload = {}
+        self.trajectory_mirrored_restores = {}
+
+    def set_pass_mirror(self, *, arena_payload: dict, mirrored_restores: dict) -> None:
+        """Adopt the serve-group leader's per-pass mirrored frontier payloads."""
+        self.trajectory_arena_payload = dict(arena_payload)
+        self.trajectory_mirrored_restores = dict(mirrored_restores)
+
+    def clear_arena_payload(self) -> None:
+        """Clear per-pass arena payloads after frontier finalization."""
+        self.trajectory_arena_payload = {}
 
     def slot_for(self, uuid: str) -> int:
         if self.trajectory_book is None:
@@ -113,13 +148,49 @@ class TrajectoryStore:
             return None
         return committer.on_prefix_pages_released
 
+    def bind_parallel_manager(self, parallel_manager) -> None:
+        """Bind the model's parallel strategy manager for recurrent-state lookup.
+
+        Replaces passing a bound worker method into ``TrajectoryStore.__init__``
+        so the store never holds a reference back to ``BatchGenWorker``.
+        """
+        self._parallel_manager = parallel_manager
+
+    def publish_pool_capacity(
+        self, *, response_queue, rank: int, model_context_length: int
+    ) -> None:
+        """Publish derived scheduling capacity once rank zero has a response queue."""
+        if rank != 0 or response_queue is None or self.trajectory_book is None:
+            return
+        signature = (
+            self.trajectory_book.reservation_total_capacity(model_context_length),
+            self.trajectory_book.reservation_free_count(model_context_length),
+            self.trajectory_book.free_page_count,
+            self.trajectory_book.active_count,
+            self.trajectory_book.largest_free_extent_pages,
+        )
+        if self.trajectory_pool_capacity_signature == signature:
+            return
+        self.trajectory_pool_capacity_signature = signature
+        response_queue.put({
+            "type": "trajectory_pool_capacity",
+            "capacity_semantics_version": 1,
+            "total_capacity": signature[0],
+            "capacity": signature[0],
+            "free_reservations": signature[1],
+            "free_pages": signature[2],
+            "active_count": signature[3],
+            "largest_free_extent_pages": signature[4],
+        })
+
     # ------------------------------- optional KDA state -------------------
 
     def _state_owner(self):
         """The model's recurrent-state owner, or ``None`` when it keeps none."""
-        if self._recurrent_state_owner is None:
-            return None
-        return self._recurrent_state_owner()
+        if self._recurrent_state_owner is not None:
+            return self._recurrent_state_owner()
+        declares = getattr(self._parallel_manager, "recurrent_state_owner", None)
+        return None if declares is None else declares()
 
     def _owner_state_manager(self):
         """The owner's state manager as it is now, pools built or not."""
@@ -519,3 +590,68 @@ class TrajectoryStore:
                 sequence_id=int(global_id),
                 arena=self.arena_from_payload(entry),
             )
+
+
+def make_host_views_provider(*, host_view, core_engine, prefix_runtime) -> Callable[[], dict]:
+    """Return a worker-free callable resolving ``{group_id: host_view}``."""
+    def _views_by_group() -> dict:
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
+        if isinstance(host_view, DualHostKVCoordinator):
+            views = host_view.views_by_group()
+        else:
+            view = host_view
+            if view is None and core_engine is not None:
+                view = core_engine.host_paged_kv_worker_view
+            views = {0: view}
+        if prefix_runtime is not None and len(prefix_runtime.group_specs) != len(views):
+            raise RuntimeError(
+                "prefix cache groups do not match the Host KV regions: "
+                f"groups={len(prefix_runtime.group_specs)}, views={len(views)}"
+            )
+        return views
+
+    return _views_by_group
+
+
+def make_kda_record_shared_map_factory(
+    *,
+    traj: TrajectoryStore,
+    model_context_length: int,
+    memfd_identity: tuple,
+    host_views_provider: Callable[[], dict],
+    unit_count: int,
+    host_page_bytes_all_layers: int,
+) -> Callable[[int], Any]:
+    """Return a worker-free factory attaching the durable KDA record shared map."""
+    def _open_shared_map(record_pages: int):
+        from batchgen.prefix_reuse.kda_record_map import (
+            KDARecordMapGeometry,
+            KDARecordSharedMap,
+            attach_kda_record_map_region,
+        )
+
+        creator_pid, memfd_fd = memfd_identity
+        if traj.trajectory_book is None:
+            raise RuntimeError(
+                "the KDA record map is sized from the trajectory book's "
+                "sequence capacity, which must exist before the first "
+                "record store build"
+            )
+        geometry = KDARecordMapGeometry(
+            capacity=int(
+                traj.trajectory_book.reservation_total_capacity(model_context_length)
+            ),
+            group_ids=tuple(sorted(int(g) for g in host_views_provider())),
+            pages_per_group=int(record_pages),
+            unit_count=int(unit_count),
+            host_page_bytes_all_layers=int(host_page_bytes_all_layers),
+        )
+        region = attach_kda_record_map_region(
+            creator_pid=creator_pid,
+            memfd_fd=memfd_fd,
+            required_bytes=KDARecordSharedMap.required_bytes(geometry),
+        )
+        return KDARecordSharedMap(region.buffer, geometry=geometry, lock=region)
+
+    return _open_shared_map
