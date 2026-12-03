@@ -642,18 +642,46 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 raise ValueError("HyV4 shared indexer requires the preceding full layer's selection")
 
         if use_sparse:
-            output_2d = decode_sparse_mla(
-                attn,
-                hidden_2d,
-                q_nope,
-                q_rope,
-                blocked_k,
-                block_table,
-                seqlens_i32,
-                indices,
-                page_size=int(self.gpu_paged_kv_manager.config.page_size_tokens),
-            )
+            cached_phys = None if (full or indexer_selection is None) else indexer_selection.physical_indices
+            cached_lens = None if (full or indexer_selection is None) else indexer_selection.valid_lengths
+            if full:
+                output_2d, phys_idx, valid_lens = decode_sparse_mla(
+                    attn,
+                    hidden_2d,
+                    q_nope,
+                    q_rope,
+                    blocked_k,
+                    block_table,
+                    seqlens_i32,
+                    indices,
+                    page_size=int(self.gpu_paged_kv_manager.config.page_size_tokens),
+                    return_physical=True,
+                )
+                if indexer_selection is not None:
+                    indexer_selection.physical_indices = phys_idx
+                    indexer_selection.valid_lengths = valid_lens
+            else:
+                output_2d = decode_sparse_mla(
+                    attn,
+                    hidden_2d,
+                    q_nope,
+                    q_rope,
+                    blocked_k,
+                    block_table,
+                    seqlens_i32,
+                    indices,
+                    page_size=int(self.gpu_paged_kv_manager.config.page_size_tokens),
+                    physical_indices=cached_phys,
+                    valid_lengths=cached_lens,
+                )
         else:
+            from batchgen.attention.mla.paged_decode import decode_schedule
+
+            schedule = None if indexer_selection is None else indexer_selection.dense_schedule
+            if schedule is None:
+                schedule = decode_schedule(seqlens_i32, attn.num_heads)
+                if indexer_selection is not None:
+                    indexer_selection.dense_schedule = schedule
             output_2d = decode_dense_mla(
                 attn,
                 hidden_2d,
@@ -662,6 +690,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 blocked_k,
                 block_table,
                 seqlens_i32,
+                schedule=schedule,
             )
 
         if AttnWrapperBase.kv_append_callback is not None:

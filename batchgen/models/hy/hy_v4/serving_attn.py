@@ -234,40 +234,49 @@ def decode_sparse_mla(
     blocked_k: torch.Tensor,
     block_table: torch.Tensor,
     cache_seqlens: torch.Tensor,
-    top_k: torch.Tensor,
+    top_k: Optional[torch.Tensor],
     page_size: int,
     *,
     num_valid_tokens: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    physical_indices: Optional[torch.Tensor] = None,
+    valid_lengths: Optional[torch.Tensor] = None,
+    return_physical: bool = False,
+):
     """Sparse paged absorbed MLA decode via FA3 + exact FP32 learnable sink."""
-    from batchgen_kernels.attention.dsa.selected_page_table import (
-        transform_selected_positions_out,
-    )
+    if physical_indices is None or valid_lengths is None:
+        from batchgen_kernels.attention.dsa.selected_page_table import (
+            transform_selected_positions_out,
+        )
 
-    bsz, width = top_k.shape
-    device = block_table.device
-    physical = torch.empty(bsz, width, dtype=torch.int32, device=device)
-    lengths = torch.empty(bsz, dtype=torch.int32, device=device)
-    transform_selected_positions_out(
-        block_table,
-        cache_seqlens.to(device=device, dtype=torch.int32),
-        top_k.to(device),
-        physical,
-        lengths,
-        page_size=int(page_size),
-        num_valid_tokens=num_valid_tokens,
-    )
+        if top_k is None:
+            raise ValueError("decode_sparse_mla requires top_k or precomputed physical_indices")
+        bsz, width = top_k.shape
+        device = block_table.device
+        physical_indices = torch.empty(bsz, width, dtype=torch.int32, device=device)
+        valid_lengths = torch.empty(bsz, dtype=torch.int32, device=device)
+        transform_selected_positions_out(
+            block_table,
+            cache_seqlens.to(device=device, dtype=torch.int32),
+            top_k.to(device),
+            physical_indices,
+            valid_lengths,
+            page_size=int(page_size),
+            num_valid_tokens=num_valid_tokens,
+        )
     q_abs = absorb_q(module, q_nope)
     o_latent, lse = sparse_mla_decode(
         q_rope.unsqueeze(1).to(blocked_k.dtype).contiguous(),
         q_abs.unsqueeze(1).to(blocked_k.dtype).contiguous(),
         blocked_k,
-        physical,
-        lengths,
+        physical_indices,
+        valid_lengths,
         float(module.softmax_scale),
         return_lse=True,
     )
-    return finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)
+    out = finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)
+    if return_physical:
+        return out, physical_indices, valid_lengths
+    return out
 
 
 def prefill_dense_varlen_mla(

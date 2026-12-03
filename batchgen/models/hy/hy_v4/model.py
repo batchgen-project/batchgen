@@ -450,6 +450,9 @@ class HyV4IndexerSelection:
 
     indices: Optional[torch.Tensor] = None
     causal_lengths: Optional[torch.Tensor] = None
+    physical_indices: Optional[torch.Tensor] = None
+    valid_lengths: Optional[torch.Tensor] = None
+    dense_schedule: Optional[object] = None
 
 
 class HyV4DecoderLayer(nn.Module):

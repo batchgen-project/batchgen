@@ -32,6 +32,7 @@ from batchgen.parallel_declaration import (
     planned_resident_experts,
     read_supported_layouts,
 )
+from batchgen.models.wrappers import AttnWrapperBase, phase_state
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
 
 from .config import HyV4Config
@@ -521,9 +522,36 @@ class HyV4ParallelStrategyManager:
         self._attn_tp_groups = {}
         self._resident_ep_shards = {}
         self._resident_ep_built = False
+        self._shared_attn_gpu = {}
+        self._shared_expert_gpu = {}
+        self._shared_dense_mlp_gpu = {}
+        self._shared_indexer_gpu = None
+        self._active_phase = None
+        self._decode_graph = None
         self._comm = None
         self._last_decode_comm = None
         self.attn_tp_size = int(layout.decode.attention.group_size)
+
+    def _can_persist_phase_instances(self) -> bool:
+        return bool(
+            self.server_layout.prefill.attention.residency == RESIDENCY_RESIDENT
+            and self.server_layout.decode.attention.residency == RESIDENCY_RESIDENT
+            and self.server_layout.prefill.moe.residency == RESIDENCY_RESIDENT
+            and self.server_layout.decode.moe.residency == RESIDENCY_RESIDENT
+        )
+
+    @property
+    def decode_experts_resident(self) -> bool:
+        return bool(self._resident_ep_built and self._active_phase == PHASE_DECODE)
+
+    @property
+    def decode_graphs_persist_across_suspend(self) -> bool:
+        return bool(
+            self._decode_graph is not None and self.holds_instance(PHASE_DECODE)
+        )
+
+    def decode_step_graph(self):
+        return self._decode_graph
 
     def set_comm(self, comm) -> None:
         self._comm = comm
@@ -564,13 +592,43 @@ class HyV4ParallelStrategyManager:
             config = self.configure_decoding(ctx.max_num_seq, ctx.comm)
 
         instance = getattr(self, f"{key.phase}_instance")
-        if instance is not None and (
-            instance.key == key
-            and config.padding_bsz == instance.config.padding_bsz
-            and config.comm is instance.config.comm
+        can_persist = self._can_persist_phase_instances()
+        if instance is not None:
+            same_key = instance.key == key
+            same_comm = (
+                config.comm is instance.config.comm
+                or (key.phase == PHASE_PREFILL and config.comm is None)
+            )
+            if can_persist and same_key and same_comm:
+                if (
+                    key.phase == PHASE_DECODE
+                    and config.padding_bsz is not None
+                    and instance.config.padding_bsz is not None
+                    and config.padding_bsz > instance.config.padding_bsz
+                ):
+                    instance = _PhaseInstance(
+                        instance.key,
+                        replace(instance.config, padding_bsz=config.padding_bsz),
+                        instance.model,
+                        instance.weight_copy_task,
+                        instance.weights,
+                    )
+                    setattr(self, f"{key.phase}_instance", instance)
+                self.model = instance.model
+                self.weight_copy_task = instance.weight_copy_task
+                self._active_phase = key.phase
+                return instance.model, instance.weight_copy_task
+            if (
+                same_key
+                and config.padding_bsz == instance.config.padding_bsz
+                and config.comm is instance.config.comm
+            ):
+                self._active_phase = key.phase
+                return instance.model, instance.weight_copy_task
+        if self._active_phase is not None or (
+            not can_persist
+            and (self.prefill_instance is not None or self.decode_instance is not None)
         ):
-            return instance.model, instance.weight_copy_task
-        if self.prefill_instance is not None or self.decode_instance is not None:
             raise RuntimeError(
                 "HyV4ParallelStrategyManager.phase_enter: retire the live phase "
                 f"before building {key!r}"
@@ -586,6 +644,45 @@ class HyV4ParallelStrategyManager:
         setattr(self, f"{key.phase}_instance", instance)
         self.model = instance.model
         self.weight_copy_task = instance.weight_copy_task
+        self._active_phase = key.phase
+        if (
+            key.phase == PHASE_DECODE
+            and can_persist
+            and self._resident_ep_built
+            and self._decode_graph is None
+        ):
+            from .decode_cuda_graph import HyV4DecodeStepGraph
+
+            tp_size = int(config.layout.attention.group_size)
+            tp_rank = self.global_rank % tp_size
+            tp_group = self._ensure_attn_tp_group(tp_size) if tp_size > 1 else None
+            shared_w = {}
+            for i in range(config.first_k_dense_replace, len(instance.model.model.layers)):
+                sw = instance.weights.resident_experts[f"shared_expert_{i}"]
+                shared_w[i] = (
+                    sw["gate_proj.weight"],
+                    sw["up_proj.weight"],
+                    sw["down_proj.weight"],
+                )
+            max_ctx = int(
+                getattr(
+                    self.engine_config.GPU_Buffer_Config,
+                    "max_context_length",
+                    self.loaded_model_config.max_position_embeddings,
+                )
+            )
+            self._decode_graph = HyV4DecodeStepGraph(
+                instance.model,
+                self.loaded_model_config,
+                device=self._cuda_device("decode_step_graph"),
+                rank=self.global_rank,
+                world_size=self.world_size,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                tp_group=tp_group,
+                max_context_length=max_ctx,
+                shared_expert_weights=shared_w,
+            )
         return self.model, self.weight_copy_task
 
     def admit(self, key, ctx):
@@ -612,10 +709,18 @@ class HyV4ParallelStrategyManager:
 
     def phase_exit(self, key, mode):
         if mode is ExitMode.SUSPEND:
-            raise NotImplementedError(
-                f"HyV4ParallelStrategyManager.phase_exit: {key.phase} suspend requires "
-                "a resumable instance"
-            )
+            if not self._can_persist_phase_instances():
+                raise NotImplementedError(
+                    f"HyV4ParallelStrategyManager.phase_exit: {key.phase} suspend requires "
+                    "a resumable instance"
+                )
+            instance = getattr(self, f"{key.phase}_instance")
+            if instance is None or instance.key != key:
+                raise ValueError(
+                    f"HyV4ParallelStrategyManager.phase_exit: {key!r} has no matching live instance"
+                )
+            self._active_phase = None
+            return
         if mode is not ExitMode.RETIRE:
             raise ValueError(f"HyV4ParallelStrategyManager.phase_exit: unsupported mode {mode!r}")
         instance = getattr(self, f"{key.phase}_instance")
@@ -625,16 +730,23 @@ class HyV4ParallelStrategyManager:
             raise ValueError(
                 f"HyV4ParallelStrategyManager.phase_exit: {key!r} differs from live {instance.key!r}"
             )
+        if key.phase == PHASE_DECODE and self._decode_graph is not None:
+            self._decode_graph.release()
+            self._decode_graph = None
         setattr(self, f"{key.phase}_instance", None)
         self.model = None
         self.weight_copy_task = {}
+        if self._active_phase == key.phase:
+            self._active_phase = None
         instance.weights.close()
 
     def holds_instance(self, phase: str) -> bool:
         if phase not in LAYOUT_PHASES:
             raise ValueError(f"HyV4ParallelStrategyManager.holds_instance: unsupported phase {phase!r}")
-        # The worker uses a hold as evidence that it can suspend and resume.
-        return False
+        instance = getattr(self, f"{phase}_instance")
+        if instance is None:
+            return False
+        return self._can_persist_phase_instances()
 
     def default_prefill_moe_mode(self):
         if self.server_layout.prefill.moe.residency == RESIDENCY_RESIDENT:
@@ -830,30 +942,46 @@ class HyV4ParallelStrategyManager:
             skeleton = _copy_weights(self.parameter_server.skeleton_state_dict, device)
         else:
             skeleton = dict(skeleton)
-        for i, indexer_type in enumerate(config.indexer_types):
-            if indexer_type == "full":
-                for idx_name, idx_tensor in weights.host[f"indexer_{i}"].items():
-                    key = f"model.layers.{i}.self_attn.indexer.{idx_name}"
-                    if key not in skeleton:
-                        skeleton[key] = idx_tensor.to(device=device, non_blocking=True)
+        if use_serving_fast_path and self._shared_indexer_gpu is not None:
+            skeleton.update(self._shared_indexer_gpu)
+        else:
+            indexer_gpu = {}
+            for i, indexer_type in enumerate(config.indexer_types):
+                if indexer_type == "full":
+                    for idx_name, idx_tensor in weights.host[f"indexer_{i}"].items():
+                        key = f"model.layers.{i}.self_attn.indexer.{idx_name}"
+                        t_gpu = skeleton.get(key)
+                        if t_gpu is None:
+                            t_gpu = idx_tensor.to(device=device, non_blocking=True)
+                        if use_serving_fast_path:
+                            t_gpu = permute_indexer_tail_rope_to_front(
+                                t_gpu,
+                                idx_name,
+                                index_head_dim=model.config.index_head_dim,
+                                rope_dim=model.config.qk_rope_head_dim,
+                            )
+                        indexer_gpu[key] = t_gpu
+                        skeleton[key] = t_gpu
+            if use_serving_fast_path:
+                self._shared_indexer_gpu = indexer_gpu
 
+        tp_key = (tp_size, tp_rank)
+        dense_mlp_cache = self._shared_dense_mlp_gpu.get(tp_key)
+        if tp_size > 1 and dense_mlp_cache is None:
+            dense_mlp_cache = {}
         rich = model.config
         for name, tensor in skeleton.items():
             # TP-shard layer-0 dense MLP on device when attn_tp_size > 1.
             if tp_size > 1 and name.startswith("model.layers.0.mlp."):
-                leaf = name.removeprefix("model.layers.0.mlp.")
-                tensor = shard_hy4_mlp_tensor(tensor, leaf, tp_size, tp_rank)
-            # Permute full-layer indexer weights once so leading 64 dims match
-            # fused_indexer_k_norm_rope_write_fp8 (leading interleaved RoPE).
-            if use_serving_fast_path and ".self_attn.indexer." in name:
-                idx_leaf = name.split(".self_attn.indexer.", 1)[1]
-                tensor = permute_indexer_tail_rope_to_front(
-                    tensor,
-                    idx_leaf,
-                    index_head_dim=rich.index_head_dim,
-                    rope_dim=rich.qk_rope_head_dim,
-                )
+                if name in dense_mlp_cache:
+                    tensor = dense_mlp_cache[name]
+                else:
+                    leaf = name.removeprefix("model.layers.0.mlp.")
+                    tensor = shard_hy4_mlp_tensor(tensor, leaf, tp_size, tp_rank)
+                    dense_mlp_cache[name] = tensor
             _bind_parameter(model, name.replace(".self_attn.", ".self_attn.module."), tensor)
+        if tp_size > 1 and dense_mlp_cache is not None:
+            self._shared_dense_mlp_gpu[tp_key] = dense_mlp_cache
 
         if tp_size > 1 and config.first_k_dense_replace > 0:
             for dense_idx in range(config.first_k_dense_replace):
@@ -865,6 +993,12 @@ class HyV4ParallelStrategyManager:
             rotary = HyV4RotaryEmbedding(
                 rich.qk_rope_head_dim, rich.max_position_embeddings, base=rich.rope_theta,
             )
+        cached_attn = self._shared_attn_gpu.get(tp_key)
+        build_attn_cache = cached_attn is None and all(
+            layer.self_attn.persistent for layer in model.model.layers
+        )
+        if build_attn_cache:
+            cached_attn = []
         for i, layer in enumerate(model.model.layers):
             attn = layer.self_attn
             attn.module.rotary_emb = rotary
@@ -877,14 +1011,19 @@ class HyV4ParallelStrategyManager:
 
             host_weights = weights.host[attn.module_key]
             if attn.persistent:
-                if tp_size > 1:
-                    sharded = {
-                        name: shard_hy4_attn_tensor(t, name, tp_size, tp_rank)
-                        for name, t in host_weights.items()
-                    }
-                    parameters = _copy_weights(sharded, device)
+                if cached_attn is not None and not build_attn_cache:
+                    parameters = cached_attn[i]
                 else:
-                    parameters = _copy_weights(host_weights, device)
+                    if tp_size > 1:
+                        sharded = {
+                            name: shard_hy4_attn_tensor(t, name, tp_size, tp_rank)
+                            for name, t in host_weights.items()
+                        }
+                        parameters = _copy_weights(sharded, device)
+                    else:
+                        parameters = _copy_weights(host_weights, device)
+                    if build_attn_cache:
+                        cached_attn.append(parameters)
             else:
                 # The wrapper swaps .data with the device lease at use time.
                 parameters = {
@@ -895,6 +1034,8 @@ class HyV4ParallelStrategyManager:
                 _bind_parameter(model, f"model.layers.{i}.self_attn.module.{name}", tensor)
             if attn.persistent and use_serving_fast_path:
                 bind_absorbed_kv_weights(attn.module)
+        if build_attn_cache:
+            self._shared_attn_gpu[tp_key] = cached_attn
 
         if use_resident_ep:
             from batchgen.moe.fused_moe_bf16_resident import (
@@ -948,17 +1089,22 @@ class HyV4ParallelStrategyManager:
 
             # Only materialize shared_expert_{i} in weights.resident_experts (TP-sharded);
             # routed experts live solely in the stacked _resident_ep_shards tensors.
-            shared_only = {}
-            for key, module_weights in weights.resident_experts.items():
-                if not key.startswith("shared_expert_"):
-                    continue
-                if tp_size > 1:
-                    module_weights = {
-                        name: shard_hy4_mlp_tensor(t, name, tp_size, tp_rank)
-                        for name, t in module_weights.items()
-                    }
-                shared_only[key] = _copy_weights(module_weights, device)
-            weights.resident_experts = shared_only
+            cached_shared = self._shared_expert_gpu.get(tp_key)
+            if cached_shared is not None:
+                weights.resident_experts = dict(cached_shared)
+            else:
+                shared_only = {}
+                for key, module_weights in weights.resident_experts.items():
+                    if not key.startswith("shared_expert_"):
+                        continue
+                    if tp_size > 1:
+                        module_weights = {
+                            name: shard_hy4_mlp_tensor(t, name, tp_size, tp_rank)
+                            for name, t in module_weights.items()
+                        }
+                    shared_only[key] = _copy_weights(module_weights, device)
+                self._shared_expert_gpu[tp_key] = shared_only
+                weights.resident_experts = dict(shared_only)
         else:
             copied = {}
             for key, module_weights in weights.resident_experts.items():
@@ -986,6 +1132,25 @@ class HyV4ParallelStrategyManager:
         assert self.decode_prewarm_compiles_kernels is False, (
             "HY4 decode prewarm must not compile kernels"
         )
+        if self._decode_graph is None:
+            return None
+        if gpu_manager is not None:
+            manager = getattr(gpu_manager, "primary", gpu_manager)
+            phase_state.bind_decode_entry(
+                AttnWrapperBase,
+                gpu_paged_kv_manager=manager,
+                gpu_paged_kv_manager_aux=getattr(gpu_manager, "auxiliary", None),
+            )
+        captured = self._decode_graph.prewarm_decode_graphs()
+        if (
+            self.decode_graphs_persist_across_suspend
+            and not self._decode_graph.ladder_captured
+        ):
+            raise RuntimeError(
+                f"HyV4 rank {self.global_rank}: decode graph prewarm captured no ladder "
+                "for a kept decode instance whose graphs persist across SUSPEND"
+            )
+        return captured
 
 
 read_supported_layouts(HyV4ParallelStrategyManager)
