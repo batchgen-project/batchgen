@@ -487,7 +487,10 @@ def test_decode_step_only_raises_for_a_non_eager_servable_reason():
         for scope in (_worker_class(), engine_tree)
         for node in ast.walk(scope)
         if isinstance(node, ast.If)
-        and "_WHOLE_GRAPH_EAGER_SERVABLE_REASONS" in ast.unparse(node.test)
+        and (
+            "_WHOLE_GRAPH_EAGER_SERVABLE_REASONS" in ast.unparse(node.test)
+            or "whole_graph_eager_servable_reasons" in ast.unparse(node.test)
+        )
     ]
     assert len(guards) == 1
     # The raise is in the `else`, i.e. it is reached only for reasons eager
