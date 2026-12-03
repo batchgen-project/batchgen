@@ -25,12 +25,7 @@ PHASE_STATE_PATH = MODELS_DIR / "wrappers" / "phase_state.py"
 # Shrinks to {} as M2 migrates each family (gpt_oss -> glm5 -> kimi_linear ->
 # kimi_k25 -> deepseekv3 -> deepseekv4_flash -> minimax).
 KNOWN_FAMILY_READ_COUNTS = {
-    "deepseek/deepseekv3": 9,
-    "glm/glm5": 34,
     "minimax/minimax_m25": 4,
-    "moonshotai/kimi_k25": 15,
-    "moonshotai/kimi_linear": 85,
-    "openai/gpt_oss_120b": 30,
 }
 
 
