@@ -53,6 +53,7 @@ MODULE_CONTRACT = {
         "ctx.traj",
         "ctx.traj.trajectory_book",
         "ctx.traj.trajectory_book._records",
+        "dist_module.all_gather",
         "ctx.traj.trajectory_book.bind_batch",
         "ctx.traj.trajectory_book.release",
         "ctx.traj.trajectory_book.write_prompt",
@@ -416,9 +417,12 @@ class IntakePolicy:
         fixed: Sequence[Tuple[int, float]],
         *,
         trajectory_tokens: Callable[..., torch.Tensor],
+        dist_module: Any = None,
     ) -> None:
         """Single-point cross-rank determinism check for prefix rank packing."""
-        import torch.distributed as dist
+        if dist_module is None:
+            import torch.distributed as dist_module
+        dist = dist_module
 
         mod = (1 << 61) - 1
         digest = 0
@@ -488,6 +492,7 @@ class IntakePolicy:
         chunk_tokens: int,
         trajectory_tokens: Callable[..., torch.Tensor],
         release_slot: Optional[Callable] = None,
+        dist_module: Any = None,
     ) -> None:
         """Keep prompts sharing a prefix on one DP rank."""
         from batchgen.prefix_reuse.wave_plan import assign_ranks_for_sharing
@@ -565,7 +570,13 @@ class IntakePolicy:
             )
             ranks = packing.ranks
             IntakePolicy.verify_rank_assignment_determinism(
-                ctx, seqs, ranks, prompts, fixed, trajectory_tokens=trajectory_tokens
+                ctx,
+                seqs,
+                ranks,
+                prompts,
+                fixed,
+                trajectory_tokens=trajectory_tokens,
+                dist_module=dist_module,
             )
         else:
             loads = [0] * world_size

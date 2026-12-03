@@ -2040,9 +2040,9 @@ class BatchGenWorker:
 			uuids,
 			prompt_ids,
 			response_queue=self._response_queue,
-			publish_capacity=self._publish_trajectory_pool_capacity,
-			prefill_prefix_pool_enabled=self._prefill_prefix_pool_enabled,
-			stamp_prefix_prefill_order=self._stamp_prefix_prefill_order,
+			publish_capacity=getattr(self, "_publish_trajectory_pool_capacity", lambda: None),
+			prefill_prefix_pool_enabled=getattr(self, "_prefill_prefix_pool_enabled", lambda: False),
+			stamp_prefix_prefill_order=getattr(self, "_stamp_prefix_prefill_order", lambda *a, **k: None),
 			assign_ranks=getattr(self, "_assign_admitted_sequences_to_ranks", None),
 			assign_decode_dp_groups=getattr(self, "_assign_decode_dp_groups", None),
 		)
@@ -9861,6 +9861,7 @@ class BatchGenWorker:
 			page_tokens=page_tokens,
 			chunk_tokens=chunk_tokens,
 			trajectory_tokens=self._trajectory_tokens,
+			dist_module=dist,
 		)
 
 	def _materialized_prefix_hits(self, seqs, *, page_tokens: int, group):
