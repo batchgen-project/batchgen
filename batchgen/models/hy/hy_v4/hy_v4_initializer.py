@@ -35,7 +35,7 @@ class _HyV4HostPlanner:
         if mode == "resident_ep":
             raise UnsupportedLayoutError(
                 "HyV4Initializer.planner: --prefill-moe-mode resident_ep (full-resident "
-                "prefill) is unavailable for single-node HY4-A49B BF16 routed experts"
+                "prefill) is unavailable for HY4-A49B BF16 routed experts"
             )
         if mode not in (None, "streamed"):
             raise UnsupportedLayoutError(

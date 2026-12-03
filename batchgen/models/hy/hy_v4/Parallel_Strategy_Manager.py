@@ -174,10 +174,17 @@ def _bind_parameter(model, name, tensor):
 
 
 def resolve_decode_expert_split(config, ep_config, world_size):
-    """Resolve the shard size and resident count for a single-node host plan."""
-    if type(world_size) is not int or not 1 <= world_size <= 8:
+    """Resolve the shard size and resident count for the host plan.
+
+    One node runs 1..8 ranks; a multi-node world is whole nodes of 8 ranks
+    (the H20/H200 node form this layout is declared for).
+    """
+    if type(world_size) is not int or world_size < 1 or (
+        world_size > 8 and world_size % 8
+    ):
         raise UnsupportedLayoutError(
-            f"HY4-A49B single-node layout requires world_size in [1, 8], got {world_size!r}"
+            "HY4-A49B layout requires world_size in [1, 8] or a multiple of 8 "
+            f"(whole 8-GPU nodes), got {world_size!r}"
         )
     shard_size, remainder = divmod(config.n_routed_experts, world_size)
     if shard_size < 1 or remainder:
@@ -233,10 +240,12 @@ class HyV4ParallelStrategyManager:
                 "HyV4ParallelStrategyManager.__init__: planned world/rank "
                 f"{basic.world_size}/{basic.rank} differs from worker {world_size}/{global_rank}"
             )
-        if local_rank != global_rank or not 0 <= global_rank < world_size:
+        # One node runs ranks 0..7 locally; on a multi-node world each node
+        # hosts 8 ranks, so the local rank is the global rank within its node.
+        if local_rank != global_rank % 8 or not 0 <= global_rank < world_size:
             raise ParallelDeclarationError(
-                "HyV4ParallelStrategyManager.__init__: invalid single-node layout "
-                f"ranks local={local_rank}, global={global_rank}, world={world_size}"
+                "HyV4ParallelStrategyManager.__init__: invalid layout ranks "
+                f"local={local_rank}, global={global_rank}, world={world_size}"
             )
         if basic.enable_cuda_graphs:
             raise NotImplementedError(

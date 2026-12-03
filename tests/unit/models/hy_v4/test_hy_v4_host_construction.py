@@ -151,7 +151,8 @@ def test_engine_projects_checkpoint_geometry_and_precision(checkpoint):
         ({"prefill_moe_mode": "resident_ep"}, r"resident_ep .*full-resident prefill.*BF16"),
         ({"world_size": 3, "prefill_attention_tp": 3}, r"--prefill-attention-tp 3 .*prefill attention=dp:streamed"),
         ({"world_size": 2}, r"decode world-EP layout over 2 ranks cannot evenly partition 3"),
-        ({"world_size": 9}, r"single-node layout requires world_size.*9"),
+        ({"world_size": 9}, r"requires world_size in \[1, 8\] or a multiple of 8.*9"),
+        ({"world_size": 16}, r"decode world-EP layout over 16 ranks cannot evenly partition 3"),
         ({"enable_ep_with_offloading": True, "ep_offloading_ratio": 1.0}, r"decode ep1 layout refuses 0 resident"),
     ],
 )
@@ -258,3 +259,19 @@ def test_native_init_passes_the_worker_storage_to_core_before_initializing(full_
         core, initializer.engine_config, initializer.model_config, initializer.loaded_model_config,
     )
     assert calls == [("set_device", 1), "construct", "Init"]
+
+
+def test_expert_split_accepts_whole_node_multiples():
+    """4x8 H20 (world=32): 256 routed experts split 8 per rank (the e12 form)."""
+    from types import SimpleNamespace
+
+    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import (
+        resolve_decode_expert_split,
+    )
+
+    config = SimpleNamespace(n_routed_experts=256)
+    ep = SimpleNamespace(enable_offloading=False, offloading_ratio=0.0)
+    assert resolve_decode_expert_split(config, ep, 32) == (8, 8)
+    assert resolve_decode_expert_split(config, ep, 8) == (32, 32)
+    with pytest.raises(UnsupportedLayoutError, match=r"multiple of 8.*12"):
+        resolve_decode_expert_split(config, ep, 12)
