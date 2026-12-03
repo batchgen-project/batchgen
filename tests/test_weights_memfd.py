@@ -268,7 +268,24 @@ def test_worker_manager_forwards_the_metadata_fd_to_workers():
     assert "tensor_meta_memfd_fd=self._get_tensor_meta_memfd_fd()," in source
     # --fast-init now means THP only, for every parameter server.
     assert "enable_memfd" not in source
-    assert source.count("enable_thp=self.args.fast_init,") == 9
+    tree = ast.parse(source)
+    local_dispatch = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_load_model_locally"
+    )
+    constructors = [
+        node.value for node in ast.walk(local_dispatch)
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+        and any(isinstance(target, ast.Name) and target.id == "parameter_server" for target in node.targets)
+    ]
+    host_kv_allocations = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute) and node.func.attr == "allocate_host_kv_cache"
+    ]
+    assert constructors and host_kv_allocations
+    for call in constructors + host_kv_allocations:
+        thp = next((keyword.value for keyword in call.keywords if keyword.arg == "enable_thp"), None)
+        assert thp is not None and ast.unparse(thp) == "self.args.fast_init", ast.unparse(call.func)
 
 
 def test_model_parameter_servers_exist():

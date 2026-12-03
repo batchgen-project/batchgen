@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -46,7 +47,89 @@ def completion_prompt_to_text(prompt: str | List[str]) -> str:
     return prompt
 
 
+def _completion_text_offsets(tokenizer, entries, tokens, text):
+    """Character positions in the returned text, including split UTF-8 tokens."""
+    offsets = []
+    ids = [entry[0] for entry in entries]
+    offset = stable_offset = 0
+    context = stable = 0
+    for i, token in enumerate(tokens):
+        offsets.append(offset)
+        if offset == len(text):
+            continue
+        if stable == i and token and text.startswith(token, offset):
+            offset += len(token)
+        else:
+            # Some decoders need preceding IDs for a space or a complete
+            # code point. Keep the last settled span as decoding context.
+            prefix = tokenizer.decode(ids[context:stable], skip_special_tokens=True) if stable else ""
+            window = tokenizer.decode(ids[context:i + 1], skip_special_tokens=True)
+            if window.startswith(prefix):
+                delta = window[len(prefix):]
+                start = stable_offset
+            else:
+                delta = tokenizer.decode(ids[:i + 1], skip_special_tokens=True)
+                start = 0
+            matched = 0
+            while matched < len(delta) and start + matched < len(text):
+                if delta[matched] != text[start + matched]:
+                    break
+                matched += 1
+            offset = max(offset, start + matched)
+            if not delta or matched < len(delta):
+                continue
+        context, stable, stable_offset = stable, i + 1, offset
+    return offsets
+
+
+def _render_batch_logprobs(tokenizer, entries, decoded_length, k, *, chat, text):
+    """Render one host-side sampling record for every generated token."""
+    if not isinstance(entries, (list, tuple)) or len(entries) != decoded_length:
+        raise ValueError(f"expected logprobs for all {decoded_length} generated tokens")
+    output = {"content": []} if chat else {
+        "tokens": [], "token_logprobs": [], "top_logprobs": [],
+    }
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, (tuple, list)) or len(entry) != 4:
+            raise ValueError(f"missing logprobs at generated token {position}")
+        token_id, chosen, ids, values = entry
+        if (not isinstance(ids, (tuple, list)) or not isinstance(values, (tuple, list))
+                or len(ids) != k or len(values) != k):
+            raise ValueError(f"expected {k} top_logprobs at generated token {position}")
+        if not math.isfinite(chosen) or not all(map(math.isfinite, values)):
+            raise ValueError(f"non-finite logprobs at generated token {position}")
+        token = tokenizer.decode([token_id], skip_special_tokens=False)
+        alternatives = [
+            (tokenizer.decode([candidate], skip_special_tokens=False), value)
+            for candidate, value in zip(ids, values)
+        ]
+        if chat:
+            output["content"].append({
+                "token": token,
+                "logprob": chosen,
+                "top_logprobs": [
+                    {"token": text, "logprob": value} for text, value in alternatives
+                ],
+            })
+        else:
+            output["tokens"].append(token)
+            output["token_logprobs"].append(chosen)
+            # The completion API keys by decoded text. Keep the highest-ranked
+            # candidate when multiple vocabulary entries decode identically.
+            top = {}
+            for candidate_text, value in alternatives:
+                top.setdefault(candidate_text, value)
+            output["top_logprobs"].append(top)
+    if not chat:
+        output["text_offset"] = _completion_text_offsets(tokenizer, entries, output["tokens"], text)
+    return output
+
+
 _INT32_MAX = np.iinfo(np.int32).max
+
+# Build capability: only a worker that publishes every sampled token's
+# logprobs through its completion outlet can advertise this at intake.
+_WORKER_RETURNS_BATCH_LOGPROBS = True
 
 # Threads that build a batch's prompt ids off the event loop. Native encode
 # releases the GIL; template rendering does not, so more threads than cores
@@ -140,6 +223,11 @@ def parse_batch_file(
         try:
             payload = json.loads(line)
             request = BatchRequestItem(**payload)
+            if request.body.logprobs:
+                if request.body.echo:
+                    raise ValueError("echo with logprobs is unsupported for batch requests")
+                if not _WORKER_RETURNS_BATCH_LOGPROBS:
+                    raise ValueError("batch logprobs are unavailable in this worker build")
         except Exception as exc:
             return False, f"Line {idx}: {exc}", []
 
@@ -879,6 +967,11 @@ class BatchScheduler:
                 'top_p': effective_top_p,
                 'top_k': effective_top_k,
             })
+            if batch is not None and getattr(body, "logprobs", None):
+                sampling_params[-1]["logprobs_k"] = (
+                    (body.top_logprobs or 0) if isinstance(body, ChatCompletionRequest)
+                    else body.logprobs
+                )
 
         return prompts, per_request_max_tokens, sampling_params, rejections
 
@@ -1489,6 +1582,10 @@ class BatchScheduler:
                 "url": req.url.value,
                 "model": req.body.model,
             }
+            if sampling_params and "logprobs_k" in sampling_params[idx]:
+                self._pool_request_meta[batch_id][request_ids[idx]]["logprobs_k"] = (
+                    sampling_params[idx]["logprobs_k"]
+                )
 
         # Ensure the batch output items directory exists
         from pathlib import Path
@@ -2019,6 +2116,22 @@ class BatchScheduler:
 
         Returns whether this was the last request of the batch.
         """
+        batch_meta = self._pool_request_meta.get(batch_id)
+        meta = batch_meta and batch_meta.get(request_id)
+        if meta and "logprobs_k" in meta and not result.get("error"):
+            try:
+                rendered = _render_batch_logprobs(
+                    self._get_tokenizer(meta["model"]), result.get("token_logprobs"),
+                    result["decoded_length"], meta["logprobs_k"],
+                    chat=meta["url"] == BatchEndpoint.CHAT_COMPLETIONS,
+                    text=result.get("text", ""),
+                )
+                result = {**result, "logprobs": rendered}
+            except (KeyError, ValueError, TypeError, RuntimeError) as exc:
+                result = {"error": {
+                    "code": "invalid_worker_logprobs", "status_code": 500,
+                    "message": f"Cannot build requested logprobs: {exc}",
+                }}
         recorded = self._scheduling_pool.record_request_result(
             request_id, batch_id, failed=bool(result.get("error"))
         )
@@ -2091,10 +2204,11 @@ class BatchScheduler:
         custom_id = meta["custom_id"]
         url = meta["url"]
         created_at = int(time.time())
+        logprobs = result["logprobs"] if "logprobs_k" in meta else None
 
         # Build response body based on endpoint type
         if url == "/v1/chat/completions":
-            body = self._chat_completion_body(model, result, created_at)
+            body = self._chat_completion_body(model, result, created_at, logprobs=logprobs)
         else:
             body = {
                 "id": f"cmpl-{uuid.uuid4().hex}",
@@ -2104,7 +2218,7 @@ class BatchScheduler:
                 "choices": [{
                     "index": 0,
                     "text": decoded_text,
-                    "logprobs": None,
+                    "logprobs": logprobs,
                     "finish_reason": finish_reason,
                 }],
                 "usage": {
@@ -2126,7 +2240,7 @@ class BatchScheduler:
         })
 
     def _chat_completion_body(
-        self, model: str, result: dict, created_at: int
+        self, model: str, result: dict, created_at: int, *, logprobs=None
     ) -> dict:
         """The chat.completion body for one worker completion item.
 
@@ -2165,7 +2279,7 @@ class BatchScheduler:
             "choices": [{
                 "index": 0,
                 "message": message,
-                "logprobs": None,
+                "logprobs": logprobs,
                 "finish_reason": finish_reason,
             }],
             "usage": {

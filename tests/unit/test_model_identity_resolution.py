@@ -31,7 +31,7 @@ def hk(monkeypatch):
     gpu_config = types.ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
     gpu_config.GPUPagedKVConfig = type("GPUPagedKVConfig", (SimpleNamespace,), {})
     native_loader = types.ModuleType("batchgen.native_loader")
-    native_loader.core_engine = SimpleNamespace()
+    native_loader.core_engine = SimpleNamespace(HostPagedKVConfig=SimpleNamespace)
     monkeypatch.setitem(sys.modules, gpu_config.__name__, gpu_config)
     monkeypatch.setitem(sys.modules, native_loader.__name__, native_loader)
     name = "_identity_host_kv_config_for_test"
@@ -68,12 +68,32 @@ def test_a_model_value_resolves_to_the_registered_profiles(hk, model, primary, i
     assert hk.is_dsa_model(model) is (indexer is not None)
 
 
+@pytest.mark.parametrize("model", ["tencent/Hy4", "hy4-a49b"])
+def test_hy4_builds_a_bf16_mla_host_profile(hk, model):
+    page_bytes = 64 * (512 + 64) * 2
+    config = hk.build_host_kv_config(model, 78 * page_bytes)
+
+    assert config.num_layers == 78
+    assert config.num_pages == 1
+    assert config.page_size_tokens == 64
+    assert (config.num_k_heads, config.k_head_dim, config.k_element_size_bytes) == (1, 576, 2)
+    assert (config.num_v_heads, config.v_head_dim, config.v_element_size_bytes) == (0, 0, 0)
+    assert hk._resolve_profile(model).kv_dtype == "bfloat16"
+    with pytest.raises(ValueError, match="too small to allocate even one page per layer"):
+        hk.build_host_kv_config(model, 78 * page_bytes - 1)
+
+
 @pytest.mark.parametrize(
     "model",
     [
         "moonshotai/Kimi-K3.2-Pro",       # unlisted release: never its neighbour
         "/data/models/Kimi-K3.2-Pro",
         "/dockerdata/converted",          # a directory that names no release
+        "tencent/hy4-unknown",
+        "tencent/hy4-flash",
+        "tencent/hy4-fp8",
+        "tencent/hy4-instruct",
+        "other-org/hy4",
         "",
     ],
 )

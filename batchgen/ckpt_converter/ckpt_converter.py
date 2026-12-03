@@ -8,11 +8,23 @@ import logging
 import ctypes
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from math import prod
 
 #: Output .bin files are written through a buffer of this size, so the many
 #: small per-tensor writes reach a network filesystem as large sequential
 #: ones instead of thousands of tiny requests per shard.
 WRITE_BUFFER_BYTES = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class LogicalRecord:
+	"""A named contiguous view with a byte offset relative to its source tensor."""
+
+	name: str
+	source_name: str
+	byte_offset: int
+	shape: tuple[int, ...]
 
 
 class ckpt_converter:
@@ -188,7 +200,84 @@ class ckpt_converter:
 			logging.info(f"[ckpt_converter] Marlin GPU repack: {count} projections replaced in-place")
 		return ckpt
 
-	def convert(self, ckpt_path, output_dir, marlin=False, repack_device=None):
+	@staticmethod
+	def _require_served_tensor_names(missing_names):
+		if missing_names:
+			raise ValueError(f"Checkpoint is missing allowlisted tensor names: {sorted(missing_names)}")
+
+	def _get_shard_allowlists(self, file_list, served_tensor_names):
+		shard_allowlists = {}
+		missing_names = set(served_tensor_names)
+		for ckpt_path in file_list:
+			if ckpt_path.endswith(".safetensors"):
+				with safetensors.safe_open(ckpt_path, framework="pt") as ckpt:
+					shard_names = served_tensor_names.intersection(ckpt.keys())
+			else:
+				ckpt = torch.load(ckpt_path, map_location="meta", weights_only=True)
+				shard_names = {
+					name for name in served_tensor_names
+					if isinstance(ckpt.get(name), torch.Tensor)
+				}
+			shard_allowlists[ckpt_path] = shard_names
+			missing_names.difference_update(shard_names)
+		self._require_served_tensor_names(missing_names)
+		return shard_allowlists
+
+	def _plan_logical_records(self, ckpt, served_tensor_names, logical_records):
+		# Pack larger elements first so each source starts on an element boundary.
+		tensors = {
+			name: tensor for name, tensor in ckpt.items()
+			if isinstance(tensor, torch.Tensor)
+			and (served_tensor_names is None or name in served_tensor_names)
+		}
+		tensors = dict(sorted(tensors.items(), key=lambda item: (-item[1].element_size(), item[0])))
+		extents = {}
+		offset = 0
+		for name, tensor in tensors.items():
+			extents[name] = offset
+			offset += tensor.numel() * tensor.element_size()
+
+		state_dict = {}
+		for record in logical_records:
+			name, source_name = record.name, record.source_name
+			if name in state_dict:
+				raise ValueError(f"Duplicate logical record {name!r}")
+			if source_name not in extents:
+				raise ValueError(f"Logical record {name!r} refers to unknown source extent {source_name!r}")
+			tensor = tensors[source_name]
+			itemsize = tensor.element_size()
+			shape = tuple(record.shape)
+			if any(type(dim) is not int or dim < 0 for dim in shape):
+				raise ValueError(f"Logical record {name!r} has invalid shape {shape!r}")
+			byte_size = prod(shape) * itemsize
+			start = record.byte_offset
+			if (
+				type(start) is not int or start < 0 or start % itemsize
+				or start + byte_size > tensor.numel() * itemsize
+			):
+				raise ValueError(f"Logical record {name!r} is outside or unaligned within extent {source_name!r}")
+			state_dict[name] = {
+				"dtype": self._dtype_to_str(tensor.dtype),
+				"shape": shape,
+				"offset": extents[source_name] + start,
+				"byte_size": byte_size,
+			}
+		return tensors, state_dict
+
+	def convert(
+		self, ckpt_path, output_dir, marlin=False, repack_device=None, *,
+		served_tensor_names=None, logical_records=None,
+	):
+		"""Convert one shard, optionally requiring and writing only the requested names.
+
+		When supplied, logical_records is an iterable of LogicalRecord values that
+		replaces the source names in the metadata. Each selected source is written
+		once, ordered by descending element size and then by name. View offsets are
+		relative to the source's contiguous bytes and views inherit its dtype.
+		"""
+		if logical_records is not None and marlin:
+			raise ValueError("Logical records require byte-preserving conversion without Marlin repack")
+
 		# Check if the file dir exists
 		if not os.path.exists(ckpt_path):
 			raise FileNotFoundError(f"Checkpoint file path {ckpt_path} does not exist.")
@@ -198,7 +287,7 @@ class ckpt_converter:
 			raise ValueError(f"Checkpoint file {ckpt_path} is not in .safetensors or .pt format.")
 		
 		# Create output directory if not exists
-		if not os.path.exists(output_dir):
+		if served_tensor_names is None and not os.path.exists(output_dir):
 			logging.info(f"Output directory {output_dir} does not exist. Creating it.")
 			os.makedirs(output_dir, exist_ok=True)
 		
@@ -208,6 +297,18 @@ class ckpt_converter:
 			ckpt = load_file(ckpt_path)
 		else:
 			ckpt = torch.load(ckpt_path, weights_only=True)
+
+		if served_tensor_names is not None:
+			served_tensor_names = frozenset(served_tensor_names)
+			self._require_served_tensor_names({
+				name for name in served_tensor_names if not isinstance(ckpt.get(name), torch.Tensor)
+			})
+			os.makedirs(output_dir, exist_ok=True)
+
+		if logical_records is not None:
+			ckpt, logical_state_dict = self._plan_logical_records(
+				ckpt, served_tensor_names, logical_records,
+			)
 
 		# Optional: repack INT4 expert weights to Marlin tile layout, on this
 		# shard's device, serialized only against other shards on the SAME
@@ -226,30 +327,28 @@ class ckpt_converter:
 	
 		metadata = {}
 		metadata["file_name"] = os.path.basename(out_file_name)
-		metadata["state_dict"] = {}
+		metadata["state_dict"] = {} if logical_records is None else logical_state_dict
 		total_byte_size = 0
 		
 
 		with open(out_file_name, "wb", buffering=WRITE_BUFFER_BYTES) as out_file:
 			for tensor_name, tensor in ckpt.items():
+				if served_tensor_names is not None and tensor_name not in served_tensor_names:
+					continue
 				if not isinstance(tensor, torch.Tensor):
 					logging.warning(f"Skipping non-tensor {tensor_name} in checkpoint.")
 					continue
 				# Ensure tensor is contiguous
 				tensor = tensor.contiguous()
-				# Get tensor metadata
-				dtype_str = self._dtype_to_str(tensor.dtype)
-				shape = tuple(tensor.shape)
-				offset = total_byte_size
 				tensor_byte_size = tensor.element_size() * tensor.numel()
+				if logical_records is None:
+					metadata["state_dict"][tensor_name] = {
+						"dtype": self._dtype_to_str(tensor.dtype),
+						"shape": tuple(tensor.shape),
+						"offset": total_byte_size,
+						"byte_size": tensor_byte_size,
+					}
 				total_byte_size += tensor_byte_size
-				
-				metadata["state_dict"][tensor_name] = {
-					"dtype": dtype_str,
-					"shape": shape,
-					"offset": offset,
-					"byte_size": tensor_byte_size
-				}
 
 		# Write tensor to file
 				data_ptr = tensor.data_ptr()
@@ -278,13 +377,41 @@ class ckpt_converter:
 				file_list.append(os.path.join(input_dir, file_name))
 		return sorted(file_list)
 
-	def validate_converted_directory(self, input_dir, output_dir):
+	@staticmethod
+	def _converted_extent_error(metadata, bin_file):
+		file_size = os.path.getsize(bin_file)
+		if metadata.get("file_name") != os.path.basename(bin_file):
+			return f"Metadata file_name does not match {bin_file}."
+		if type(metadata.get("total_byte_size")) is not int or metadata["total_byte_size"] != file_size:
+			return f"Metadata total_byte_size does not match the size of {bin_file}."
+
+		extents = []
+		for name, entry in metadata["state_dict"].items():
+			if not isinstance(entry, dict):
+				return f"Invalid tensor extent for {name!r} in {bin_file}."
+			offset, byte_size = entry.get("offset"), entry.get("byte_size")
+			if type(offset) is not int or type(byte_size) is not int or byte_size < 0:
+				return f"Invalid tensor extent for {name!r} in {bin_file}."
+			extents.append((offset, byte_size, name))
+
+		end = 0
+		for offset, byte_size, name in sorted(extents):
+			if offset != end or offset + byte_size > file_size:
+				return f"Invalid tensor extent for {name!r} in {bin_file}."
+			end += byte_size
+		if end != file_size:
+			return f"Tensor extents do not cover {bin_file}."
+		return None
+
+	def validate_converted_directory(self, input_dir, output_dir, *, served_tensor_names=None):
 		"""
 		Validate that converted checkpoint files are consistent with source files.
 
 		Args:
 			input_dir: Directory containing source .safetensors or .pt files
 			output_dir: Directory containing converted .bin and .json files
+			served_tensor_names: Exact names expected across all converted shards.
+			                     When provided, also validate the payload extents.
 
 		Returns:
 			Tuple of (is_valid: bool, error_message: str or None)
@@ -316,6 +443,8 @@ class ckpt_converter:
 				f"Please clean {output_dir} and reconvert."
 			)
 
+		cached_names = set()
+		extent_error = None
 		# Check each source file has corresponding converted files
 		for src_file in file_list:
 			file_name = os.path.basename(src_file)
@@ -339,9 +468,37 @@ class ckpt_converter:
 					f"Please clean {output_dir} and reconvert."
 				)
 
+			if served_tensor_names is not None:
+				with open(metadata_file) as f:
+					try:
+						metadata = json.load(f)
+					except ValueError as exc:
+						return False, f"Invalid JSON in {metadata_file}: {exc}"
+				if not isinstance(metadata, dict) or not isinstance(metadata.get("state_dict"), dict):
+					return False, f"Invalid state_dict in {metadata_file}."
+				cached_names.update(metadata["state_dict"])
+				extent_error = extent_error or self._converted_extent_error(metadata, bin_file)
+
+		if served_tensor_names is not None:
+			served_tensor_names = frozenset(served_tensor_names)
+			extra_names = cached_names - served_tensor_names
+			missing_names = served_tensor_names - cached_names
+			name_errors = []
+			if extra_names:
+				name_errors.append(f"Converted checkpoint contains tensor names outside the allowlist: {sorted(extra_names)}")
+			if missing_names:
+				name_errors.append(f"Converted checkpoint is missing allowlisted tensor names: {sorted(missing_names)}")
+			if name_errors:
+				return False, "\n".join(name_errors)
+			if extent_error:
+				return False, extent_error
+
 		return True, None
 
-	def convert_model_directory(self, input_dir, output_dir=None, force=False, marlin=False, max_workers=None, partition_index=0, partition_count=1):
+	def convert_model_directory(
+		self, input_dir, output_dir=None, force=False, marlin=False, max_workers=None,
+		partition_index=0, partition_count=1, *, served_tensor_names=None,
+	):
 		"""
 		Convert all checkpoint files in a directory to BatchGen format.
 
@@ -364,13 +521,15 @@ class ckpt_converter:
 			       validation are skipped (other partitions may still be
 			       running); run --validate once after every partition
 			       finished.
+			served_tensor_names: Exact names to publish from the selected shards.
+			                     In partition mode, pass the names for this partition.
 
 		Returns:
 			Path to the directory containing converted checkpoint files
 
 		Raises:
 			FileNotFoundError: If input_dir does not exist
-			ValueError: If no checkpoint files found in input_dir
+			ValueError: If no checkpoint files are found or a requested name is missing
 			RuntimeError: If validation fails and force=False
 		"""
 		# Validate input directory
@@ -402,15 +561,15 @@ class ckpt_converter:
 				f"Partition {partition_index}/{partition_count}: converting "
 				f"{len(file_list)} of the checkpoint files"
 			)
-			if not file_list:
-				return output_dir
 		else:
 			logging.info(f"Found {len(file_list)} checkpoint files to convert")
 
 		# Check if already converted (whole-directory shortcut: only
 		# meaningful when this call owns the whole conversion)
 		if partition_count == 1 and os.path.exists(output_dir) and not force:
-			is_valid, error_msg = self.validate_converted_directory(input_dir, output_dir)
+			is_valid, error_msg = self.validate_converted_directory(
+				input_dir, output_dir, served_tensor_names=served_tensor_names,
+			)
 			if is_valid:
 				logging.info(f"Converted checkpoint files already exist and are valid in {output_dir}")
 				return output_dir
@@ -419,6 +578,24 @@ class ckpt_converter:
 					f"Converted directory exists but validation failed: {error_msg}\n"
 					f"Use force=True to reconvert, or manually clean {output_dir}"
 				)
+
+		# Validate the union of requested names before creating or modifying output.
+		shard_allowlists = {}
+		if served_tensor_names is not None:
+			shard_allowlists = self._get_shard_allowlists(file_list, frozenset(served_tensor_names))
+			if force and partition_count == 1 and os.path.isdir(output_dir):
+				# Force overwrites current shard pairs, so orphaned pairs would survive it.
+				expected_files = {
+					os.path.basename(path).replace(".safetensors", suffix).replace(".pt", suffix)
+					for path in file_list for suffix in (".bin", ".json")
+				}
+				unexpected_files = {
+					name for name in os.listdir(output_dir) if name.endswith((".bin", ".json"))
+				} - expected_files
+				if unexpected_files:
+					raise RuntimeError(f"Converted directory contains unexpected shard files: {sorted(unexpected_files)}")
+		if not file_list:
+			return output_dir
 
 		# Create output directory
 		os.makedirs(output_dir, exist_ok=True)
@@ -448,12 +625,15 @@ class ckpt_converter:
 		logging.info(f"Converting {len(file_list)} shards with {workers} worker thread(s)")
 		if workers == 1:
 			for file_path in file_list:
-				self.convert(file_path, output_dir, marlin=marlin)
+				self.convert(file_path, output_dir, marlin=marlin, served_tensor_names=shard_allowlists.get(file_path))
 				if progress is not None:
 					progress.update(1)
 		else:
 			with ThreadPoolExecutor(max_workers=workers) as pool:
-				futures = {pool.submit(self.convert, fp, output_dir, marlin): fp for fp in file_list}
+				futures = [
+					pool.submit(self.convert, fp, output_dir, marlin, served_tensor_names=shard_allowlists.get(fp))
+					for fp in file_list
+				]
 				for fut in as_completed(futures):
 					fut.result()  # re-raise any shard error (fail-fast)
 					if progress is not None:

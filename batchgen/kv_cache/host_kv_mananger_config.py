@@ -73,6 +73,7 @@ class _HostKVModelProfile:
 	alignment_bytes: int = 64
 	logical_to_physical_layer: tuple[int, ...] | None = None
 	page_format: str = PAGE_FORMAT_CONTIGUOUS_AOS
+	require_exact_model_name: bool = False
 
 	def __post_init__(self) -> None:
 		if self.page_format == PAGE_FORMAT_CONTIGUOUS_AOS:
@@ -194,6 +195,43 @@ _GLM5_MLA_PROFILE = _HostKVModelProfile(
 	kv_dtype="bfloat16",
 )
 
+# HY4-A49B MLA stores one compressed BF16 record: kv_lora_rank + qk_rope_head_dim.
+_HY4_MLA_PROFILE = _HostKVModelProfile(
+	num_layers=78,
+	num_k_heads=1,
+	k_head_dim=512 + 64,
+	num_v_heads=0,
+	v_head_dim=0,
+	kv_dtype="bfloat16",
+	require_exact_model_name=True,
+)
+
+# HY4-A49B DSA: the checkpoint's indexer_types marks 21 of 78 layers "full"
+# ((0, 1) + range(5, 78, 4), read from config.json on 2026-12-03); the 57
+# "shared" layers reuse the step's latest full-layer selection and never read
+# the aux K cache. Store only the 21 indexer layers densely (BF16 AoS, MQA
+# single-head K, head_dim=128 = index_head_dim); the logical map keeps
+# engine-layer indexing at every caller (-1 = no slot).
+_HY4_INDEXER_LOGICAL_LAYERS = (0, 1) + tuple(range(5, 78, 4))
+_HY4_INDEXER_PHYSICAL_BY_LOGICAL = {
+	logical_layer: physical_layer
+	for physical_layer, logical_layer in enumerate(_HY4_INDEXER_LOGICAL_LAYERS)
+}
+_HY4_INDEXER_LAYER_MAP = tuple(
+	_HY4_INDEXER_PHYSICAL_BY_LOGICAL.get(layer_idx, -1)
+	for layer_idx in range(78)
+)
+_HY4_INDEXER_PROFILE = _HostKVModelProfile(
+	num_layers=len(_HY4_INDEXER_LOGICAL_LAYERS),
+	num_k_heads=1,
+	k_head_dim=128,
+	num_v_heads=0,
+	v_head_dim=0,
+	kv_dtype="bfloat16",
+	logical_to_physical_layer=_HY4_INDEXER_LAYER_MAP,
+	require_exact_model_name=True,
+)
+
 # GLM-5/5.1 DSA: indexer cache (78 layers, MQA single-head K, head_dim=128).
 # Those checkpoints ship no positive index_topk_freq, so every layer computes
 # top-k and owns an indexer K slot.
@@ -303,6 +341,8 @@ _PROFILE_REGISTRY: Dict[str, _HostKVModelProfile] = {
 	"glm5_mla": _GLM5_MLA_PROFILE,
 	"glm5_indexer": _GLM5_INDEXER_PROFILE,
 	"glm5_2_indexer": _GLM5_2_INDEXER_PROFILE,
+	"hy4_mla": _HY4_MLA_PROFILE,
+	"hy4_indexer": _HY4_INDEXER_PROFILE,
 	"kimi_linear_mla": _KIMI_LINEAR_MLA_PROFILE,
 	"kimi_k3_mla": _KIMI_K3_MLA_PROFILE,
 	"kimi_k31_indexer": _KIMI_K31_INDEXER_PROFILE,
@@ -348,6 +388,10 @@ for canonical, aliases in {
 		"minimaxai/minimax-m2.5",
 		"minimax-m2.5",
 		"minimax",
+	),
+	"hy4_mla": (
+		"tencent/hy4",
+		"hy4-a49b",
 	),
 	"kimi_linear_mla": (
 		"moonshotai/kimi-linear-48b-a3b-instruct",
@@ -402,6 +446,10 @@ for canonical, aliases in {
 	# config.json (index_topk_freq=4 / index_skip_topk_offset=3, verified
 	# 2026-11-03): the same 21-layer set as GLM-5.2, so both share the
 	# page-split FP8 profile.
+	"hy4_indexer": (
+		"tencent/hy4",
+		"hy4-a49b",
+	),
 	"glm5_2_indexer": (
 		"zai-org/glm-5.2-fp8",
 		"zai-org/glm-5.2",
@@ -484,13 +532,18 @@ def _resolve_profile(model_name: str) -> _HostKVModelProfile:
 	"""Maps a user supplied model name to a cached profile."""
 
 	canonical = model_identity.lookup(_PROFILE_INDEX, model_name)
-	if canonical is None:
-		raise ValueError(
-			f"Unsupported model '{model_name}' for host KV cache: it names no "
-			"registered model id (a local path must be a directory named after "
-			"the released id, e.g. .../<org>/<released-name>)"
-		)
-	return _PROFILE_REGISTRY[canonical]
+	if canonical is not None:
+		profile = _PROFILE_REGISTRY[canonical]
+		if (
+			not profile.require_exact_model_name
+			or _PROFILE_ALIASES.get(model_name.lower()) == canonical
+		):
+			return profile
+	raise ValueError(
+		f"Unsupported model '{model_name}' for host KV cache: it names no "
+		"registered model id (a local path must be a directory named after "
+		"the released id, e.g. .../<org>/<released-name>)"
+	)
 
 
 def build_host_kv_config(
