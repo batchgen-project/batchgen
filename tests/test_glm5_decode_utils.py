@@ -1798,13 +1798,14 @@ def test_glm5_whole_model_segment_composes_decoder_layer_segments():
 
 
 def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "prepack_mode", True)
+    monkeypatch.setattr(ps, "position_ids", torch.tensor([[0, 1, 2]], dtype=torch.int64))
+    monkeypatch.setattr(ps, "prepack_cu_seqlens", torch.tensor([0, 3], dtype=torch.int32))
+    monkeypatch.setattr(ps, "prepack_max_seqlen", 4096)
+    monkeypatch.setattr(ps, "prepack_num_sequences", 1)
     wrapper = object.__new__(GLM5AttnWrapper)
     wrapper.layer_idx = 0
-    wrapper.prepack_mode = True
-    wrapper.position_ids = torch.tensor([[0, 1, 2]], dtype=torch.int64)
-    wrapper.prepack_cu_seqlens = torch.tensor([0, 3], dtype=torch.int32)
-    wrapper.prepack_max_seqlen = 4096
-    wrapper.prepack_num_sequences = 1
     wrapper.weight_dequant_scale = None
 
     seen = {}
@@ -1856,14 +1857,15 @@ def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
     assert seen["apply_hadamard"] is True
 
 
-def test_glm5_prefill_requires_indexer_and_prepack_mode():
+def test_glm5_prefill_requires_indexer_and_prepack_mode(monkeypatch):
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "prepack_mode", True)
+    monkeypatch.setattr(ps, "position_ids", torch.tensor([[0, 1]], dtype=torch.int64))
+    monkeypatch.setattr(ps, "prepack_cu_seqlens", torch.tensor([0, 2], dtype=torch.int32))
+    monkeypatch.setattr(ps, "prepack_max_seqlen", 2)
+    monkeypatch.setattr(ps, "prepack_num_sequences", 1)
     wrapper = object.__new__(GLM5AttnWrapper)
     wrapper.layer_idx = 0
-    wrapper.prepack_mode = True
-    wrapper.position_ids = torch.tensor([[0, 1]], dtype=torch.int64)
-    wrapper.prepack_cu_seqlens = torch.tensor([0, 2], dtype=torch.int32)
-    wrapper.prepack_max_seqlen = 2
-    wrapper.prepack_num_sequences = 1
     wrapper.weight_dequant_scale = None
 
     class NoIndexerModule:
@@ -1883,7 +1885,7 @@ def test_glm5_prefill_requires_indexer_and_prepack_mode():
     with pytest.raises(RuntimeError, match="requires indexer KV"):
         wrapper._forward_prefill(torch.ones(1, 2, 4))
 
-    wrapper.prepack_mode = False
+    monkeypatch.setattr(ps, "prepack_mode", False)
     with pytest.raises(RuntimeError, match="requires prepack_mode"):
         wrapper._forward_prefill(torch.ones(1, 2, 4))
 
@@ -1910,22 +1912,17 @@ def test_glm5_prefill_offloads_packed_primary_and_indexer_once(monkeypatch):
 
     primary_view = DummyView()
     auxiliary_view = DummyView()
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "prepack_seq_lengths", [2, 1, 3])
+    monkeypatch.setattr(ps, "prepack_num_sequences", 3)
+    monkeypatch.setattr(ps, "cur_batch", [101, 202, 303])
+    monkeypatch.setattr(ps, "host_paged_kv_worker_view_aux", auxiliary_view)
     wrapper = object.__new__(GLM5AttnWrapper)
     wrapper.layer_idx = 7
-    wrapper.prepack_seq_lengths = [2, 1, 3]
-    wrapper.prepack_num_sequences = 3
-    wrapper.cur_batch = [101, 202, 303]
     wrapper.core_engine = types.SimpleNamespace(
         host_paged_kv_worker_view=primary_view
     )
 
-    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view_aux", auxiliary_view
-    )
-    monkeypatch.setattr(
-        AttnWrapperBase.current_phase_state(),
-        "host_paged_kv_worker_view_aux",
-        auxiliary_view,
-    )
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tasks", [])
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tensors", [])
     monkeypatch.setattr(
@@ -1955,10 +1952,11 @@ def test_glm5_prefill_offloads_packed_primary_and_indexer_once(monkeypatch):
 
 
 def test_glm5_prefill_packed_offload_rejects_metadata_mismatch(monkeypatch):
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "prepack_seq_lengths", [2, 1])
+    monkeypatch.setattr(ps, "cur_batch", [101, 202])
     wrapper = object.__new__(GLM5AttnWrapper)
     wrapper.layer_idx = 7
-    wrapper.prepack_seq_lengths = [2, 1]
-    wrapper.cur_batch = [101, 202]
     wrapper.core_engine = types.SimpleNamespace(
         host_paged_kv_worker_view=object()
     )
