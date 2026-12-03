@@ -310,7 +310,6 @@ def _install_replica_transport(
         names = weight_copy_task[module_type]
         if not names:
             continue
-        ring_slots = int(ctx.num_prefill_module_buffer[module_type])
         # Ring capacity was verified before the stagger was published;
         # only records that peers read need the two-frame rendezvous
         # (under the seam that is the routed experts alone).
