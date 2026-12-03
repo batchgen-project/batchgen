@@ -37,7 +37,7 @@ from batchgen.phase_lifecycle import ExitMode, PhaseKey
 from .config import HyV4Config
 from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
-from .model import HyV4ForCausalLM, HyV4RotaryEmbedding
+from .model import HyV4ForCausalLM, HyV4IndexerSelection, HyV4RotaryEmbedding
 from .moe_tp_reshard import all_gather_rows, scatter_rows
 from .serving_attn import bind_absorbed_kv_weights
 from .tp_weight_sharding import (
@@ -316,6 +316,27 @@ class _PhaseModel(HyV4ForCausalLM):
             # The worker samples the last row. Drop logits for right padding.
             logits = logits[:attn.serving_prefill_length(input_ids.size(1))]
         return SimpleNamespace(logits=logits.unsqueeze(0))
+
+    def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None):
+        """Model-owned packed prefill pass preserving iHC carrier, shared DSA selection, and fp32 lm_head."""
+        hidden_states = self.model.embed_tokens(input_ids.reshape(-1))
+        indexer_selection = HyV4IndexerSelection()
+        for layer_idx, layer in enumerate(self.model.layers):
+            hidden_states = layer(
+                hidden_states,
+                attention_mask=None,
+                position_ids=None,
+                indexer_selection=indexer_selection,
+            )
+            if layer_probe is not None:
+                layer_probe(layer_idx, layer, None)
+        if tail_rows is None:
+            return None
+        tail_carrier = hidden_states.index_select(0, tail_rows)
+        last_hidden = self.model.norm(self.model.hc_head(tail_carrier))
+        if self.config.enable_lm_head_fp32:
+            return torch.mm(last_hidden.float(), self.lm_head.weight.t().float())
+        return self.lm_head(last_hidden).float()
 
 
 @dataclass
