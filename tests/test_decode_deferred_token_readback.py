@@ -754,11 +754,9 @@ def test_undeferred_mode_never_touches_a_staging_event():
 # ------------------------------------------- (d) shipping-loop structure
 
 def _loop():
-    # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
-    fn = next(
-        n for n in ast.walk(ENGINE_TREE)
-        if isinstance(n, ast.FunctionDef) and n.name == "run"
-    )
+    # Slot 19 moved the decode composition root to BatchGenWorker._run_decoupled_gpu_decode;
+    # same statements, same order.
+    fn = _method_node("_run_decoupled_gpu_decode")
     return fn, next(
         n for n in fn.body if isinstance(n, ast.While) and ast.unparse(n.test) == "decode_uuids"
     )
