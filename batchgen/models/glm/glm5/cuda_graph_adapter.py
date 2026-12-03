@@ -480,7 +480,7 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             ensure_graph_table = getattr(manager, "ensure_cuda_graph_page_table", None)
             if ensure_graph_table is not None:
                 ensure_graph_table(active_sequence_ids)
-            slot_indices = manager._gpu_page_table_manager._slot_index_tensor
+            slot_indices = manager.page_table_slot_index_tensor
             if slot_indices is None:
                 slot_indices = torch.arange(
                     local_bsz, dtype=torch.int32, device=device,
