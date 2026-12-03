@@ -1994,14 +1994,28 @@ class BatchGenWorker:
 		Delegates validation, entry creation, prompt binding, max_input_length
 		update, and local QueryBook build to ``IntakePolicy``.
 		"""
-		from batchgen.worker.admission.intake import IntakePolicy
+		from batchgen.worker.admission.intake import IntakeContext, IntakePolicy
 
+		ctx = IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
+		)
 		IntakePolicy.admit_sequences_from_message(
-			self._intake_context(),
+			ctx,
 			msg,
 			bind_prompts=self._bind_admitted_prompts,
-			update_group_uuids=self._update_group_uuids,
-			update_max_input_length=self._update_max_input_length_after_admit,
+			update_group_uuids=self._group_uuids.update,
+			update_max_input_length=getattr(
+				self,
+				"_update_max_input_length_after_admit",
+				lambda _max_prompt: None,
+			),
 			build_local_query_book=self._build_local_query_book_for_admitted,
 		)
 
@@ -2009,10 +2023,20 @@ class BatchGenWorker:
 		self, uuids: List[str], prompt_ids: List[torch.Tensor]
 	) -> None:
 		"""Delegate rank-local prompt binding to ``IntakePolicy``."""
-		from batchgen.worker.admission.intake import IntakePolicy
+		from batchgen.worker.admission.intake import IntakeContext, IntakePolicy
 
+		ctx = IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
+		)
 		IntakePolicy.bind_admitted_prompts(
-			self._intake_context(),
+			ctx,
 			uuids,
 			prompt_ids,
 			response_queue=self._response_queue,
@@ -2589,15 +2613,25 @@ class BatchGenWorker:
 
 	def _pack_decode_dp_groups_for_sharing(self, seqs, num_dp: int, residency=None) -> List[int]:
 		"""Delegate prefix-sharing decode DP group packing to ``IntakePolicy``."""
-		from batchgen.worker.admission.intake import IntakePolicy
+		from batchgen.worker.admission.intake import IntakeContext, IntakePolicy
 
 		profile = self._cached_prefix_rank_cost_profile(
 			self._prefix_rank_cost_profile_disabled(seqs)
 		)
 		page_tokens = int(self.prefix_cache_runtime_config.group_specs[0].raw_page_tokens)
 		chunk_tokens = self._server_prefill_token_cap()
+		ctx = IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
+		)
 		return IntakePolicy.pack_decode_dp_groups_for_sharing(
-			self._intake_context(),
+			ctx,
 			seqs,
 			num_dp,
 			residency,
@@ -9797,7 +9831,7 @@ class BatchGenWorker:
 		self, uuids: List[str], *, current_wave: bool = False
 	) -> None:
 		"""Delegate prefix-sharing DP rank assignment to ``IntakePolicy``."""
-		from batchgen.worker.admission.intake import IntakePolicy
+		from batchgen.worker.admission.intake import IntakeContext, IntakePolicy
 
 		page_tokens = int(self.prefix_cache_runtime_config.group_specs[0].raw_page_tokens)
 		chunk_tokens = (
@@ -9805,13 +9839,25 @@ class BatchGenWorker:
 			if hasattr(self, "_server_prefill_token_cap")
 			else 0
 		)
+		ctx = IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
+		)
 		IntakePolicy.assign_ranks_for_prefix_sharing(
-			self._intake_context(),
+			ctx,
 			uuids,
 			current_wave=current_wave,
 			query_book=self.query_book,
 			packing_mode_enabled=self._prefix_rank_packing_mode,
-			get_cost_profile=self._resolve_prefix_rank_cost_profile,
+			get_cost_profile=lambda seqs: self._cached_prefix_rank_cost_profile(
+				self._prefix_rank_cost_profile_disabled(seqs)
+			),
 			page_tokens=page_tokens,
 			chunk_tokens=chunk_tokens,
 			trajectory_tokens=self._trajectory_tokens,
