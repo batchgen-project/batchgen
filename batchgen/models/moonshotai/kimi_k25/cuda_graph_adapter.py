@@ -389,7 +389,7 @@ class KimiK25CudaGraphAdapter(ModelCudaGraphAdapter):
         bsz = int(batch_state.local_bsz)
         if bsz <= 0:
             return
-        primary_cb = AttnWrapperBase.kv_append_callback
+        primary_cb = AttnWrapperBase.current_phase_state().kv_append_callback
         primary_buf = getattr(seg, "_kv_key_buffer", None)
         if primary_cb is not None and primary_buf is not None:
             primary_stage = primary_buf[:, :bsz].clone()
