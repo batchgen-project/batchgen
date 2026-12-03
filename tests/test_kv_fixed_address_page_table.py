@@ -443,6 +443,10 @@ class _StubPool:
         # already have diverged (page-key dedup). Empty = never keyed.
         self._shared_page_key_to_gpu_page = {}
 
+    @property
+    def has_shared_page_keys(self) -> bool:
+        return bool(self._shared_page_key_to_gpu_page)
+
     def assert_pool_mapped(self, context):
         if not self.pool_is_mapped:
             raise RuntimeError(f"{context}: GPU KV pool is not mapped")
