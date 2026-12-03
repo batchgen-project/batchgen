@@ -22,12 +22,12 @@ MODEL_FAMILY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Exact per-file model-branch span line budgets after Phase E2-a.
-# Every non-listed file under batchgen/worker/ must remain at 0.
+# Exact per-file model-branch span line budgets after Phase E2-b.
+# Every non-listed file under batchgen/worker/ (including graph_runtime.py)
+# must remain at 0.
 KNOWN_MODEL_BRANCH_SPANS = {
-    "batchgen/batchgen_worker.py": 106,
+    "batchgen/batchgen_worker.py": 95,
     "batchgen/worker/decode_engine.py": 339,
-    "batchgen/worker/graph_runtime.py": 745,
 }
 
 

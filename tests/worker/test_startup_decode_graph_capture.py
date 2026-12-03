@@ -196,6 +196,26 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         worker._current_decode_local_batch_size = len(batch)
         worker._current_decode_max_rank_batch_size = 0
 
+    graph_state = make_graph_state()
+    if "glm" in model_name.lower():
+        from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
+        adapter = Glm5CudaGraphAdapter(
+            model_config=SimpleNamespace(),
+            engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
+            world_size=1,
+            rank=0,
+        )
+        adapter._table_signature = lambda _ctx: ("page-tables", None)
+        graph_state.cuda_graph_adapter = adapter
+    elif "gpt-oss" in model_name.lower():
+        from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import GptOssCudaGraphAdapter
+        graph_state.cuda_graph_adapter = GptOssCudaGraphAdapter(
+            model_config=SimpleNamespace(),
+            engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
+            world_size=1,
+            rank=0,
+        )
+
     worker.__dict__.update(
         rank=0, local_rank=0, world_size=1, comm=object(), model_name=model_name,
         args=SimpleNamespace(
@@ -211,7 +231,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         _decode_graph_ladder_logged=True,
         # S2: the decode-graph state is GraphRuntime's (its defaults are the
         # former None/False/0/set() fixtures).
-        _graph=make_graph_state(),
+        _graph=graph_state,
         _criticality_probe_recapture=False,
         _current_decode_local_batch_size=0, _current_decode_max_rank_batch_size=0,
         setup_calls=0, events=events,

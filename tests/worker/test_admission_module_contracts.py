@@ -336,26 +336,13 @@ def test_each_module_has_only_its_named_write_surface():
         "graph_runtime.py": {
             "writes": {
                 "ctx._graph.cuda_graph_manager",
-                "ctx._graph.glm5_whole_model_all_short",
-                "ctx._graph.glm5_whole_model_capture_input_ids",
-                "ctx._graph.glm5_whole_model_graph",
-                "ctx._graph.glm5_whole_model_graph_capture_attempted_for_batch",
-                "ctx._graph.glm5_whole_model_graph_signature",
-                "ctx._graph.glm5_whole_model_graph_unavailable_reason",
-                "ctx._graph.glm5_whole_model_index_topk",
-                "ctx._graph.k25_whole_model_graph",
                 "ctx._graph.whole_model_bucketing",
                 "ctx._graph.whole_model_graph",
                 "ctx._graph.whole_model_segment",
                 "ctx._graph.whole_model_segment_name",
             },
-            "writes_via_local": {
-                "ctx.model.model.layers[]._moe_bucketing",
-                "ctx.model.model.layers[]._moe_segment",
-                "ctx.model.model.layers[]._graph_capture_mode",
-                "ctx.model.model.layers[].self_attn.sinks",
-            },
-            "mutates": {"ctx._graph.glm5_whole_model_graph_failed_buckets.add()"},
+            "writes_via_local": set(),
+            "mutates": set(),
         },
         "kv_capacity_engine.py": {
             "writes": {

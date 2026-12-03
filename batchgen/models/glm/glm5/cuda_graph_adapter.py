@@ -19,12 +19,16 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, Hashable, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple
 
 import torch
 
+from batchgen.config.graph_span_policy import graph_context_span_cap_tokens
 from batchgen.cuda_graph.adapter import (
     BatchState,
+    CapturePlan,
+    CaptureReuseDecision,
+    CaptureSetupContext,
     DebugOpts,
     GraphDecision,
     GraphMode,
@@ -123,47 +127,6 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
 
     def advertised_modes(self) -> List[GraphMode]:
         return [GraphMode.WHOLE_MODEL]
-
-    def attach_existing_segment(
-        self,
-        *,
-        model: torch.nn.Module,
-        whole_model_segment: CapturableSegment,
-        bucketing: BatchSizeBucketing,
-        gpu_kv_manager: Any,
-        device: torch.device,
-        max_seqlen_cap: int,
-    ) -> None:
-        """Adopt a `Glm5WholeModelSegment` already built and captured by the
-        worker. Populates `_ctx` so `eligibility()` / `prepare_replay_inputs()`
-        / `stage_post_graph_kv()` can run.
-
-        Used by `_setup_cuda_graphs` in `batchgen_worker.py` instead of
-        `build_segments(...)` so the adapter shares the captured segment with
-        the legacy code path during the Phase B dual-mode period. When Phase
-        C deletes the legacy capture code, `build_segments` becomes the only
-        entry point and this method is removed.
-        """
-        attn0 = model.model.layers[0].self_attn.module
-        indexer0 = getattr(attn0, "indexer", None)
-        if indexer0 is None:
-            raise RuntimeError(
-                "Glm5CudaGraphAdapter.attach_existing_segment: DSA indexer missing"
-            )
-        bundle = SegmentBundle(whole_model=whole_model_segment)
-        self._ctx = _Glm5AdapterContext(
-            model=model,
-            bucketing=bucketing,
-            gpu_kv_manager=gpu_kv_manager,
-            world_size=self.world_size,
-            rank=self.rank,
-            device=device,
-            max_seqlen_cap=int(max_seqlen_cap),
-            whole_model_segment=whole_model_segment,
-            bundle=bundle,
-            num_heads=int(attn0.num_heads),
-            index_topk=int(indexer0.index_topk),
-        )
 
     def build_segments(
         self,
@@ -305,6 +268,611 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         probe = CriticalityProbe(spec, device)
         whole_model_segment.set_criticality_probe(probe)
         return probe
+
+    # ---- Capture lifecycle (GraphRuntime._setup_cuda_graphs seam) -------
+
+    @staticmethod
+    def _debug_flag_enabled(value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return False
+
+    @staticmethod
+    def _score_capacity_tokens(
+        primary_page_table,
+        primary_page_size: int,
+        aux_page_table,
+        aux_page_size: int,
+        *,
+        deployment_context_tokens: int,
+        span_cap_tokens: Optional[int] = None,
+    ) -> int:
+        if int(deployment_context_tokens) <= 0:
+            raise RuntimeError(
+                "the DSA CUDA graph span requires a positive deployment context "
+                f"bound, got {deployment_context_tokens}; model_context_length is "
+                "set during core initialization and must be available before capture"
+            )
+        primary_capacity = int(primary_page_table.shape[1]) * int(primary_page_size)
+        aux_capacity = int(aux_page_table.shape[1]) * int(aux_page_size)
+        capacities = [
+            primary_capacity,
+            aux_capacity,
+            int(deployment_context_tokens),
+        ]
+        if span_cap_tokens is not None and int(span_cap_tokens) > 0:
+            capacities.append(int(span_cap_tokens))
+        capacity = min(capacities)
+        if capacity <= 0:
+            raise RuntimeError(
+                "GLM-5 DSA CUDA graph requires positive primary/aux page-table capacity"
+            )
+        return capacity
+
+    @staticmethod
+    def _parse_probe_layers(debug_values: Optional[Dict[str, Any]], num_layers: int) -> Tuple[int, ...]:
+        if not isinstance(debug_values, dict):
+            return ()
+        value = debug_values.get("glm5_whole_model_graph_probe_layers")
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            if value.strip().lower() == "all":
+                return tuple(range(num_layers))
+            return tuple(int(part.strip()) for part in value.split(",") if part.strip())
+        if isinstance(value, (list, tuple)) and all(
+            isinstance(item, int) and not isinstance(item, bool) for item in value
+        ):
+            return tuple(value)
+        raise ValueError(
+            "debug_state.glm5_whole_model_graph_probe_layers must be \"all\", a "
+            f"comma-separated index string or a list of ints, got {value!r}"
+        )
+
+    @classmethod
+    def _timing_requested(cls, debug_values: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(debug_values, dict):
+            return False
+        if cls._debug_flag_enabled(debug_values.get("glm5_whole_model_graph_timing")):
+            return True
+        return cls._debug_flag_enabled(debug_values.get("glm5_whole_model_graph_compare"))
+
+    @staticmethod
+    def _table_signature(setup_ctx: CaptureSetupContext) -> Optional[Tuple[Any, Any, Any]]:
+        gpu_manager = setup_ctx.gpu_kv_manager
+        if gpu_manager is None:
+            return None
+        primary_manager = getattr(gpu_manager, "primary", gpu_manager)
+        aux_manager = getattr(
+            gpu_manager,
+            "auxiliary",
+            getattr(setup_ctx.core_engine, "gpu_paged_kv_manager_aux", None),
+        )
+        if aux_manager is None:
+            return None
+
+        def _sig(manager):
+            get_storage = getattr(manager, "get_cuda_graph_page_table_storage", None)
+            get_graph_table = getattr(manager, "get_cuda_graph_page_table", None)
+            try:
+                if get_storage is not None:
+                    table = get_storage()
+                else:
+                    table = get_graph_table() if get_graph_table is not None else None
+            except RuntimeError:
+                return None
+            if table is None:
+                return None
+            return (
+                int(table.data_ptr()),
+                tuple(int(dim) for dim in table.shape),
+                str(table.dtype),
+                str(table.device),
+            )
+
+        return (
+            _sig(primary_manager),
+            _sig(aux_manager),
+            setup_ctx.criticality_probe_request,
+        )
+
+    def check_capture_reuse(
+        self,
+        existing_manager: Optional[CUDAGraphManager],
+        setup_ctx: CaptureSetupContext,
+    ) -> CaptureReuseDecision:
+        if setup_ctx.max_bsz <= 0:
+            logger.info(
+                "Rank %s: no global GLM-5 decode rows; skipping whole-model graph capture",
+                setup_ctx.rank,
+            )
+            return CaptureReuseDecision(action="defer", reason="no_global_decode_rows")
+
+        failed = set(self._failed_buckets) | set(setup_ctx.failed_buckets)
+        capture_buckets = tuple(
+            int(b) for b in setup_ctx.bucketing.bucket_sizes if int(b) not in failed
+        )
+        if not capture_buckets:
+            self._capture_attempted = True
+            raise RuntimeError(
+                "GLM-5 whole-model CUDA graph required but all configured buckets failed"
+            )
+
+        if len(setup_ctx.cur_batch) != setup_ctx.local_bsz:
+            logger.info(
+                "Rank %s: GLM-5 whole-model graph capture deferred until "
+                "decode wrapper state is bound",
+                setup_ctx.rank,
+            )
+            return CaptureReuseDecision(action="defer", reason="wrapper_state_unbound")
+
+        current_sig = self._table_signature(setup_ctx)
+        if existing_manager is not None and setup_ctx.existing_signature is not None:
+            missing_configured = any(
+                not existing_manager.has_bucket_for_all_segments(bucket)
+                for bucket in capture_buckets
+            )
+            if not missing_configured and current_sig == setup_ctx.existing_signature:
+                self._capture_attempted = True
+                return CaptureReuseDecision(
+                    action="reuse",
+                    capture_buckets=capture_buckets,
+                    reason="signature_match",
+                    mark_capture_attempted=True,
+                    runtime_flags=(
+                        ("glm5_whole_model_graph_capture_attempted_for_batch", True),
+                    ),
+                )
+            if setup_ctx.capture_attempted and not setup_ctx.criticality_probe_recapture:
+                logger.info(
+                    "Rank %s: GLM-5 whole-model CUDA graph state changed after "
+                    "configure-time capture; using eager decode instead of recapturing",
+                    setup_ctx.rank,
+                )
+                return CaptureReuseDecision(
+                    action="skip_eager",
+                    reason="state_changed_after_capture",
+                )
+
+        return CaptureReuseDecision(
+            action="capture",
+            capture_buckets=capture_buckets,
+            reason="fresh_capture",
+        )
+
+    def prepare_capture(
+        self,
+        setup_ctx: CaptureSetupContext,
+        capture_buckets: Sequence[int],
+    ) -> CapturePlan:
+        from batchgen.models.glm.glm5.cuda_graph_segments import Glm5FullDsaAttnSegment
+        from batchgen.models.glm.glm5.layer_cuda_graph_segments import (
+            Glm5DecoderLayerGraphSegment,
+        )
+        from batchgen.models.glm.glm5.model import Glm5MoE, resolve_glm5_3d_mtp
+        from batchgen.models.glm.glm5.moe_cuda_graph_segments import (
+            Glm5MoEGraphBufferPool,
+            Glm5MoEGraphSegment,
+        )
+        from batchgen.models.glm.glm5.whole_model_cuda_graph_segments import (
+            Glm5WholeModelSegment,
+            make_glm5_whole_model_graph_segment_name,
+        )
+
+        gpu_manager = setup_ctx.gpu_kv_manager
+        primary_manager = getattr(gpu_manager, "primary", gpu_manager)
+        aux_manager = getattr(
+            gpu_manager,
+            "auxiliary",
+            getattr(setup_ctx.core_engine, "gpu_paged_kv_manager_aux", None),
+        )
+        if aux_manager is None:
+            raise RuntimeError(
+                "GLM-5 whole-model CUDA graph requested but auxiliary GPU KV manager is missing"
+            )
+
+        active_sequence_ids = list(setup_ctx.cur_batch)
+        primary_manager.ensure_cuda_graph_page_table(active_sequence_ids)
+        aux_manager.ensure_cuda_graph_page_table(active_sequence_ids)
+        primary_page_table = primary_manager.get_cuda_graph_page_table_storage()
+        aux_page_table = aux_manager.get_cuda_graph_page_table_storage()
+        if primary_page_table is None or aux_page_table is None:
+            raise RuntimeError(
+                "GLM-5 whole-model CUDA graph requested but GPU page-table storage is not initialized"
+            )
+
+        primary_page_size = int(primary_manager.config.page_size_tokens)
+        aux_page_size = int(aux_manager.config.page_size_tokens)
+        aux_is_page_split = int(aux_manager.config.kv_dtype.itemsize) == 1
+        dep_ctx_tokens = (
+            int(setup_ctx.deployment_context_tokens_fn())
+            if setup_ctx.deployment_context_tokens <= 0
+            and setup_ctx.deployment_context_tokens_fn is not None
+            else int(setup_ctx.deployment_context_tokens)
+        )
+        graph_max_seqlen = int(
+            self._score_capacity_tokens(
+                primary_page_table,
+                primary_page_size,
+                aux_page_table,
+                aux_page_size,
+                deployment_context_tokens=dep_ctx_tokens,
+                span_cap_tokens=graph_context_span_cap_tokens(
+                    bucket_sizes=setup_ctx.bucketing.bucket_sizes,
+                    aux_is_page_split=aux_is_page_split,
+                ),
+            )
+        )
+        if setup_ctx.current_max_seqlen > graph_max_seqlen and setup_ctx.warn_span_exceeded is not None:
+            setup_ctx.warn_span_exceeded(setup_ctx.current_max_seqlen, graph_max_seqlen)
+
+        required_seqlen = (
+            setup_ctx.required_tokens_fn(active_sequence_ids, primary_page_size)
+            if setup_ctx.required_tokens_fn is not None
+            else graph_max_seqlen
+        )
+        layers = setup_ctx.model.model.layers
+        first_indexer = next(
+            (
+                getattr(layer.self_attn.module, "indexer", None)
+                for layer in layers
+                if getattr(layer.self_attn.module, "indexer", None) is not None
+            ),
+            None,
+        )
+        index_topk_cfg = int(getattr(first_indexer, "index_topk", 0) or 0)
+        all_short = False
+        if setup_ctx.rank == 0:
+            logger.info(
+                "Rank %s: GLM-5 whole-model graph attention span "
+                "required_seqlen=%s index_topk=%s all_short=%s "
+                "(general lifetime pinned)",
+                setup_ctx.rank,
+                required_seqlen,
+                index_topk_cfg,
+                all_short,
+            )
+
+        if setup_ctx.bind_capture_kv_managers is not None:
+            setup_ctx.bind_capture_kv_managers(primary_manager, aux_manager)
+        primary_k_cache, _ = primary_manager.get_kv_tensors()
+        aux_k_cache, _ = aux_manager.get_kv_tensors()
+        rank_counts = setup_ctx.rank_token_counts
+        if rank_counts is None:
+            rank_counts = torch.full(
+                (setup_ctx.world_size,),
+                setup_ctx.local_bsz,
+                dtype=torch.int64,
+                device=setup_ctx.device,
+            )
+
+        for layer_idx, decoder_layer in enumerate(layers):
+            wrapper = decoder_layer.self_attn
+            indexer = getattr(wrapper.module, "indexer", None)
+            if indexer is None and layer_idx == 0:
+                raise RuntimeError(
+                    "Layer 0: GLM-5 whole-model graph requires a DSA indexer on the first layer"
+                )
+            if getattr(wrapper, "_fp8_absorb_weights", None) is None:
+                wrapper.initialize_decode_absorb()
+            if indexer is not None and (
+                getattr(wrapper, "_fused_wqb_weights", None) is None
+                or getattr(wrapper, "_indexer_cuda_module", None) is None
+            ):
+                wrapper.initialize_fused_kernels()
+            if getattr(wrapper, "_fp8_absorb_weights", None) is None:
+                raise RuntimeError(
+                    f"Layer {layer_idx}: GLM-5 whole-model graph requires FP8 absorb weights"
+                )
+            if (
+                getattr(wrapper, "_fp8_qkv_a_proj", None) is None
+                or getattr(wrapper, "_fp8_qkv_a_scale", None) is None
+            ):
+                raise RuntimeError(
+                    f"Layer {layer_idx}: GLM-5 whole-model graph requires fused Q-A/KV-A weights"
+                )
+            if indexer is not None:
+                if getattr(wrapper, "_fused_wqb_weights", None) is None:
+                    raise RuntimeError(
+                        f"Layer {layer_idx}: GLM-5 whole-model graph requires fused WQB weights"
+                    )
+                if getattr(wrapper, "_indexer_cuda_module", None) is None:
+                    raise RuntimeError(
+                        f"Layer {layer_idx}: GLM-5 whole-model graph requires fused indexer CUDA module"
+                    )
+
+        moe_not_ready = [
+            layer_idx
+            for layer_idx, decoder_layer in enumerate(layers)
+            if hasattr(getattr(decoder_layer, "mlp", None), "experts_per_rank")
+            and not getattr(getattr(decoder_layer, "mlp", None), "_fp8_blockwise_ready", False)
+        ]
+        if moe_not_ready:
+            reason = (
+                "GLM-5 whole-model CUDA graph requires all local MoE experts "
+                "to be persistent and stacked for the 3D FP8 path; unavailable "
+                f"for layers {moe_not_ready[:5]}{'...' if len(moe_not_ready) > 5 else ''}. "
+                "Single-node partial-persistent expert configs can run eager/mixed "
+                "decode, but cannot validate the real whole-model graph."
+            )
+            raise RuntimeError(reason)
+
+        if setup_ctx.release_stale_graph_state is not None:
+            setup_ctx.release_stale_graph_state(empty_cuda_cache=True)
+
+        bucket_sizes = list(setup_ctx.bucketing.bucket_sizes)
+        moe_layers = [
+            layer.mlp for layer in layers
+            if isinstance(getattr(layer, "mlp", None), Glm5MoE)
+        ]
+        moe_pool = None
+        if moe_layers:
+            first_moe = moe_layers[0]
+            moe_pool = Glm5MoEGraphBufferPool(
+                world_size=setup_ctx.world_size,
+                hidden_size=first_moe.hidden_size,
+                num_experts_per_tok=first_moe.num_experts_per_tok,
+                num_local_experts=first_moe.experts_per_rank,
+                intermediate_size=first_moe.config.moe_intermediate_size,
+                device=setup_ctx.device,
+                bucket_sizes=bucket_sizes,
+                base_mtp=resolve_glm5_3d_mtp(setup_ctx.world_size * max(bucket_sizes)),
+            )
+
+        shared_dsa_buffers: Dict[Any, Any] = {}
+        shared_reuse_buffers: Dict[Any, Any] = {}
+        last_full_segment = None
+        last_cos_table = None
+        last_sin_table = None
+        last_index_topk = None
+        layer_segments = []
+        for layer_idx, decoder_layer in enumerate(layers):
+            wrapper = decoder_layer.self_attn
+            indexer = wrapper.module.indexer
+            primary_blocked_k = primary_k_cache[layer_idx]
+            if indexer is None:
+                if last_full_segment is None:
+                    raise RuntimeError(
+                        "GLM-5 whole-model graph: first layer has no DSA "
+                        "indexer; layer 0 must be a full indexer layer"
+                    )
+                from batchgen.models.glm.glm5.reuse_topk_segment import (
+                    Glm5ReuseTopkAttnSegment,
+                )
+                dsa_segment = Glm5ReuseTopkAttnSegment(
+                    wrapper=wrapper,
+                    primary_blocked_k=primary_blocked_k,
+                    primary_page_table=primary_page_table,
+                    absorb_weights=wrapper._fp8_absorb_weights,
+                    cos_table=last_cos_table,
+                    sin_table=last_sin_table,
+                    max_seqlen=graph_max_seqlen,
+                    index_topk=last_index_topk,
+                    page_size=primary_page_size,
+                    topk_source=last_full_segment,
+                    all_short=all_short,
+                    shared_buffers=shared_reuse_buffers,
+                )
+            else:
+                aux_blocked_k = aux_k_cache[aux_manager.resolve_physical_layer(layer_idx)]
+                dummy = torch.empty(
+                    1,
+                    1,
+                    indexer.rope_head_dim,
+                    device=primary_blocked_k.device,
+                    dtype=torch.bfloat16,
+                )
+                cos_table, sin_table = indexer.rotary_emb(dummy, seq_len=graph_max_seqlen)
+                dsa_segment = Glm5FullDsaAttnSegment(
+                    wrapper=wrapper,
+                    primary_blocked_k=primary_blocked_k,
+                    aux_blocked_k=aux_blocked_k,
+                    primary_page_table=primary_page_table,
+                    aux_page_table=aux_page_table,
+                    wq_b_weights=wrapper._fused_wqb_weights,
+                    absorb_weights=wrapper._fp8_absorb_weights,
+                    cuda_module=wrapper._indexer_cuda_module,
+                    cos_table=cos_table,
+                    sin_table=sin_table,
+                    max_seqlen=graph_max_seqlen,
+                    index_topk=indexer.index_topk,
+                    page_size=primary_page_size,
+                    aux_page_size=aux_page_size,
+                    all_short=all_short,
+                    shared_buffers=shared_dsa_buffers,
+                )
+                last_full_segment = dsa_segment
+                last_cos_table = cos_table
+                last_sin_table = sin_table
+                last_index_topk = indexer.index_topk
+            moe_segment = None
+            moe = getattr(decoder_layer, "mlp", None)
+            if isinstance(moe, Glm5MoE):
+                moe_segment = Glm5MoEGraphSegment(
+                    moe,
+                    moe_pool,
+                    moe.comm,
+                    world_size=setup_ctx.world_size,
+                    rank=setup_ctx.rank,
+                    device=setup_ctx.device,
+                )
+            layer_segments.append(
+                Glm5DecoderLayerGraphSegment(
+                    layer=decoder_layer,
+                    dsa_segment=dsa_segment,
+                    moe_segment=moe_segment,
+                    device=setup_ctx.device,
+                    world_size=setup_ctx.world_size,
+                    capture_local_bsz=setup_ctx.local_bsz,
+                    capture_rank_token_counts=rank_counts,
+                )
+            )
+
+        vocab_size = getattr(setup_ctx.model, "vocab_size", None) or setup_ctx.model.config.vocab_size
+        hidden_size = setup_ctx.model.config.hidden_size
+        compare_probe_layers = self._parse_probe_layers(setup_ctx.debug_values, len(layers))
+        whole_seg = Glm5WholeModelSegment(
+            model=setup_ctx.model,
+            device=setup_ctx.device,
+            world_size=setup_ctx.world_size,
+            max_pages_per_seq=primary_page_table.shape[1],
+            max_aux_pages_per_seq=aux_page_table.shape[1],
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            max_bucket_size=setup_ctx.bucketing._max_bucket,
+            max_seqlen=graph_max_seqlen,
+            include_embedding=True,
+            include_lm_head=True,
+            compare_probe_layers=compare_probe_layers,
+            layer_segments=layer_segments,
+            aux_kv_staging_dtype=aux_manager.config.kv_dtype,
+            stage_kv_for_offload=not setup_ctx.disable_decode_host_kv_staging,
+        )
+        segment_name = make_glm5_whole_model_graph_segment_name()
+        first_wrapper = layers[0].self_attn.module
+        num_heads = int(getattr(first_wrapper, "num_heads", 64))
+        bundle = SegmentBundle(whole_model=whole_seg)
+        self._ctx = _Glm5AdapterContext(
+            model=setup_ctx.model,
+            bucketing=setup_ctx.bucketing,
+            gpu_kv_manager=gpu_manager,
+            world_size=setup_ctx.world_size,
+            rank=setup_ctx.rank,
+            device=setup_ctx.device,
+            max_seqlen_cap=graph_max_seqlen,
+            whole_model_segment=whole_seg,
+            bundle=bundle,
+            num_heads=num_heads,
+            index_topk=index_topk_cfg,
+        )
+
+        probe = None
+        if setup_ctx.criticality_probe_request is not None:
+            probe = self.install_criticality_probe(
+                setup_ctx.criticality_probe_request,
+                whole_model_segment=whole_seg,
+                device=setup_ctx.device,
+            )
+
+        ordered_buckets = tuple(sorted((int(b) for b in capture_buckets), reverse=True))
+        logger.info(
+            "Rank %s: capturing GLM-5 whole-model CUDA graph "
+            "segment=%s buckets=%s, context_capacity=%s",
+            setup_ctx.rank,
+            segment_name,
+            list(capture_buckets),
+            graph_max_seqlen,
+        )
+        return CapturePlan(
+            segments=((segment_name, whole_seg),),
+            whole_model_segment=whole_seg,
+            whole_model_segment_name=segment_name,
+            whole_model_graph=True,
+            capture_buckets=ordered_buckets,
+            per_bucket_capture=True,
+            requires_collective_barrier=True,
+            max_seqlen_cap=graph_max_seqlen,
+            criticality_probe=probe,
+            update_criticality_probe=True,
+            release_stale_before_capture=False,
+            runtime_flags=(
+                ("glm5_whole_model_graph", True),
+                ("glm5_whole_model_all_short", all_short),
+                ("glm5_whole_model_index_topk", index_topk_cfg),
+                ("glm5_whole_model_graph_capture_attempted_for_batch", True),
+            ),
+            oom_reset_flags=(
+                ("glm5_whole_model_graph", False),
+                ("glm5_whole_model_all_short", False),
+                ("glm5_whole_model_index_topk", 0),
+                ("glm5_whole_model_capture_input_ids", None),
+            ),
+            oom_failed_bucket_attr="glm5_whole_model_graph_failed_buckets",
+            metadata={
+                "moe_layers": moe_layers,
+                "num_heads": num_heads,
+                "capture_buckets_display": list(capture_buckets),
+            },
+        )
+
+    def bind_capture_inputs(
+        self,
+        segment: Optional[CapturableSegment],
+        bucket: int,
+        setup_ctx: CaptureSetupContext,
+    ) -> None:
+        if segment is None:
+            return
+        segment.set_capture_inputs(
+            input_ids=torch.empty((0, 1), dtype=torch.int64, device=setup_ctx.device),
+            cache_seqlens=torch.empty((0,), dtype=torch.int32, device=setup_ctx.device),
+            position_ids=torch.empty((0, 1), dtype=torch.int64, device=setup_ctx.device),
+            primary_slot_indices=torch.empty((0,), dtype=torch.int32, device=setup_ctx.device),
+            aux_slot_indices=torch.empty((0,), dtype=torch.int32, device=setup_ctx.device),
+            rank_token_counts=torch.zeros((setup_ctx.world_size,), dtype=torch.int64, device=setup_ctx.device),
+            num_valid_tokens=torch.zeros((1,), dtype=torch.int32, device=setup_ctx.device),
+        )
+
+    def on_capture_oom(
+        self,
+        bucket: Optional[int],
+        manager: CUDAGraphManager,
+        exc: BaseException,
+        setup_ctx: CaptureSetupContext,
+    ) -> bool:
+        if bucket is not None:
+            self.record_capture_failure(bucket=int(bucket))
+        return False
+
+    def post_capture_finalize(
+        self,
+        manager: CUDAGraphManager,
+        plan: CapturePlan,
+        setup_ctx: CaptureSetupContext,
+    ) -> Dict[str, Any]:
+        for bucket in plan.capture_buckets:
+            sig = self.capture_signature(
+                bucket=int(bucket),
+                gpu_kv_manager=setup_ctx.gpu_kv_manager,
+                max_seqlen=int(plan.max_seqlen_cap),
+            )
+            self.record_capture(
+                segment_name=plan.whole_model_segment_name or SEGMENT_NAME_WHOLE_MODEL,
+                bucket=int(bucket),
+                signature=sig,
+            )
+        moe_layers = plan.metadata.get("moe_layers") or ()
+        for mlp in moe_layers[:1]:
+            eager_moe_freed = mlp.release_eager_decode_buffers()
+            if eager_moe_freed and setup_ctx.rank == 0:
+                logger.info(
+                    "Rank %s: released the eager MoE decode buffers "
+                    "(%.3f GiB) after graph capture",
+                    setup_ctx.rank,
+                    eager_moe_freed / (1024 ** 3),
+                )
+        stats = manager.get_capture_stats()
+        display_buckets = plan.metadata.get("capture_buckets_display", list(plan.capture_buckets))
+        logger.info(
+            "Rank %s: GLM-5 whole-model CUDA graph ready in %.0fms for buckets %s",
+            setup_ctx.rank,
+            stats["total_capture_time_ms"],
+            display_buckets,
+        )
+        if self._timing_requested(setup_ctx.debug_values):
+            logger.info(
+                "[GLM5_WHOLE_GRAPH_TIMING] rank=%s buckets=%s capture_ms=%.3f",
+                setup_ctx.rank,
+                display_buckets,
+                stats["total_capture_time_ms"],
+            )
+        return {
+            "glm5_whole_model_graph_signature": self._table_signature(setup_ctx),
+        }
 
     # ---- Capture-time ---------------------------------------------------
 

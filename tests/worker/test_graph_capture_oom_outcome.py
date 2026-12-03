@@ -1,20 +1,30 @@
-"""CPU-only execution of the capture OOM block and the real worker delegator.
+"""CPU-only execution of GraphRuntime._setup_cuda_graphs OOM & K5 fail-loud contracts.
 
-At the main baseline the enabled whole-model path also requires the graph,
-so its OOM normally re-raises. Exercise the retained non-fatal handler by
-supplying whole_graph_required=False to the extracted, unmodified block.
-No GLM model source or CUDA capture implementation is imported here.
+With Phase E2-b's `ModelCudaGraphAdapter` capture-strategy seam, both non-fatal
+and fatal OOM handling run directly through the real `GraphRuntime._setup_cuda_graphs`
+orchestrator and real `BatchGenWorker._setup_cuda_graphs` delegator with a minimal
+mock adapter (zero AST slicing).
 """
 
-import ast
-import inspect
-import logging
-import textwrap
+from __future__ import annotations
+
 from types import SimpleNamespace
+from typing import Any, Dict, Hashable, List, Optional, Sequence
 
 import pytest
 import torch
 
+from batchgen.cuda_graph.adapter import (
+    BatchState,
+    CapturePlan,
+    CaptureReuseDecision,
+    CaptureSetupContext,
+    DebugOpts,
+    GraphDecision,
+    GraphMode,
+    ModelCudaGraphAdapter,
+    SegmentBundle,
+)
 from batchgen.worker.graph_runtime import (
     GRAPH_SETUP_UNCHANGED,
     GraphRuntime,
@@ -23,29 +33,88 @@ from batchgen.worker.graph_runtime import (
 from tests.worker_method_source import load_worker_methods
 
 
-def _capture_oom_block(scope):
-    """Compile probe installation through the actual try/except, unchanged."""
-    setup = ast.parse(textwrap.dedent(inspect.getsource(GraphRuntime._setup_cuda_graphs))).body[0]
-    glm_path = next(
-        node for node in setup.body
-        if isinstance(node, ast.If) and ast.unparse(node.test) == "glm5_whole_graph_enabled"
-    )
-    start = next(
-        i for i, node in enumerate(glm_path.body)
-        if isinstance(node, ast.Assign)
-        and ast.unparse(node.targets[0]) == "setup_criticality_probe"
-        and isinstance(node.value, ast.Constant) and node.value.value is None
-    )
-    end = next(
-        i for i, node in enumerate(glm_path.body)
-        if isinstance(node, ast.Try)
-        and any(ast.unparse(h.type) == "torch.OutOfMemoryError" for h in node.handlers)
-    )
-    setup.body = glm_path.body[start:end + 1]
-    setup.decorator_list = []
-    module = ast.fix_missing_locations(ast.Module(body=[setup], type_ignores=[]))
-    exec(compile(module, inspect.getfile(GraphRuntime), "exec"), scope)
-    return scope["_setup_cuda_graphs"]
+class _MockCaptureAdapter(ModelCudaGraphAdapter):
+    """Minimal ModelCudaGraphAdapter exercising per-bucket OOM & probe lifecycle."""
+
+    def __init__(
+        self,
+        *,
+        events: list,
+        installed_probe: Any,
+        probe_requested: bool,
+        failure_site: str,
+        suppress_oom: bool,
+    ):
+        self._events = events
+        self._installed_probe = installed_probe
+        self._probe_requested = probe_requested
+        self._failure_site = failure_site
+        self._suppress_oom = suppress_oom
+
+    def is_supported(self, engine_config: Any) -> bool:
+        return True
+
+    def select_buckets(self, engine_config: Any) -> List[int]:
+        return [1, 4]
+
+    def advertised_modes(self) -> List[GraphMode]:
+        return [GraphMode.WHOLE_MODEL]
+
+    def build_segments(self, **kwargs) -> SegmentBundle:
+        return SegmentBundle()
+
+    def capture_signature(self, *, bucket: int, gpu_kv_manager: Any, max_seqlen: int) -> Hashable:
+        return (bucket, max_seqlen)
+
+    def capture_inputs_for(self, **kwargs) -> Dict[str, torch.Tensor]:
+        return {}
+
+    def eligibility(self, batch_state: BatchState) -> GraphDecision:
+        return GraphDecision(mode=GraphMode.EAGER, bucket=None)
+
+    def prepare_replay_inputs(self, **kwargs) -> Dict[str, torch.Tensor]:
+        return {}
+
+    def stage_post_graph_kv(self, **kwargs) -> None:
+        return None
+
+    def run_eager_reference(self, **kwargs) -> Dict[str, torch.Tensor]:
+        return {}
+
+    def debug_options(self, batch_state: BatchState) -> DebugOpts:
+        return DebugOpts()
+
+    def check_capture_reuse(self, existing_manager, setup_ctx: CaptureSetupContext) -> CaptureReuseDecision:
+        return CaptureReuseDecision(action="capture", capture_buckets=(1, 4))
+
+    def prepare_capture(self, setup_ctx: CaptureSetupContext, capture_buckets: Sequence[int]) -> CapturePlan:
+        probe = None
+        if setup_ctx.criticality_probe_request is not None:
+            self._events.append("install")
+            probe = self._installed_probe
+        seg = SimpleNamespace(set_capture_inputs=lambda **kw: None)
+        return CapturePlan(
+            segments=(("mock_whole", seg),),
+            whole_model_segment=seg,
+            whole_model_segment_name="mock_whole",
+            whole_model_graph=True,
+            capture_buckets=(4, 1),
+            per_bucket_capture=True,
+            requires_collective_barrier=True,
+            max_seqlen_cap=256,
+            criticality_probe=probe,
+            update_criticality_probe=True,
+            oom_reset_flags=(("glm5_whole_model_graph", False),),
+            oom_failed_bucket_attr="glm5_whole_model_graph_failed_buckets",
+        )
+
+    def bind_capture_inputs(self, segment, bucket: int, setup_ctx: CaptureSetupContext) -> None:
+        self._events.append("inputs")
+        if self._failure_site == "capture_inputs":
+            raise torch.OutOfMemoryError("input allocation failed")
+
+    def on_capture_oom(self, bucket, manager, exc, setup_ctx: CaptureSetupContext) -> bool:
+        return self._suppress_oom
 
 
 @pytest.mark.parametrize("probe_requested", [False, True])
@@ -54,74 +123,77 @@ def _capture_oom_block(scope):
 def test_nonfatal_capture_oom_matches_original_worker_terminal_state(
     monkeypatch, probe_requested, recapture_armed, failure_site,
 ):
-    # Expected values come from origin/main's GraphRuntime._setup_cuda_graphs,
-    # lines 675-676: self._criticality_probe = None;
-    # self._criticality_probe_recapture = False, before the optional re-raise.
-    # Neither assignment is conditional on the request or incoming arm flag.
     expected_probe, expected_recapture = None, False
     installed_probe, prior_probe = object(), object()
     request = object() if probe_requested else None
     events = []
 
-    def install(actual_request, **kwargs):
-        assert actual_request is request
-        events.append("install")
-        return installed_probe
+    class FakeManager:
+        def __init__(self, bucketing, device):
+            self.bucketing = bucketing
 
-    def capture_inputs(**kwargs):
-        events.append("inputs")
-        if failure_site == "capture_inputs":
-            raise torch.OutOfMemoryError("input allocation failed")
-        return {}
+        def register_segment(self, name, seg):
+            pass
 
-    def capture(buckets):
-        assert buckets == [4]
-        events.append("capture")
-        raise torch.OutOfMemoryError("capture failed")
+        def warmup_and_capture_buckets(self, buckets):
+            assert buckets == [4]
+            events.append("capture")
+            raise torch.OutOfMemoryError("capture failed")
 
-    manager = SimpleNamespace(
-        warmup_and_capture_buckets=capture,
-        drop_bucket=lambda bucket: events.append(("drop", bucket)),
-    )
-    graph = GraphRuntime()
-    graph.cuda_graph_adapter = SimpleNamespace(install_criticality_probe=install)
-    block = _capture_oom_block({
-        "Any": object, "Callable": object, "GraphSetupContext": object,
-        "GraphSetupOutcome": GraphSetupOutcome, "torch": torch,
-        "dist": SimpleNamespace(barrier=lambda: None), "logging": logging,
-        "manager": manager, "whole_seg": SimpleNamespace(set_capture_inputs=lambda **kw: None),
-        "bucketing": object(), "capture_buckets": [1, 4], "num_heads": 1,
-        "whole_graph_required": False,
-        "setup_decode_graph_ladder_logged": GRAPH_SETUP_UNCHANGED,
-        "setup_criticality_probe_recapture": GRAPH_SETUP_UNCHANGED,
-    })
+        def drop_bucket(self, bucket):
+            events.append(("drop", bucket))
+
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
-    outcomes = []
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
 
-    def setup(ctx, gpu_manager, **helpers):
-        result = block(ctx, gpu_manager, **helpers)
+    graph = GraphRuntime()
+    graph.new_manager = FakeManager
+    graph.cuda_graph_adapter = _MockCaptureAdapter(
+        events=events,
+        installed_probe=installed_probe,
+        probe_requested=probe_requested,
+        failure_site=failure_site,
+        suppress_oom=True,
+    )
+
+    outcomes = []
+    real_setup = graph._setup_cuda_graphs
+
+    def observe(ctx, gpu_manager, **helpers):
+        result = real_setup(ctx, gpu_manager, **helpers)
         outcomes.append(result)
         return result
 
-    graph._setup_cuda_graphs = setup
+    graph._setup_cuda_graphs = observe
+
     worker = SimpleNamespace(
-        _graph=graph, model_name="glm5", args=None, torch_device="cpu",
-        model_config=None, model=None, core_engine=None, rank=0, world_size=1,
+        _graph=graph,
+        model_name="mock-model",
+        args=SimpleNamespace(cuda_graph_max_bucket_size=4, cuda_graph_num_buckets=2),
+        torch_device="cpu",
+        model_config=SimpleNamespace(max_position_embeddings=256),
+        model=None,
+        core_engine=None,
+        rank=0,
+        world_size=1,
         glm5_disable_decode_host_kv_staging=False,
-        _criticality_probe_request=request, _criticality_probe=prior_probe,
+        _decode_graph_ladder_logged=True,
+        _criticality_probe_request=request,
+        _criticality_probe=prior_probe,
         _criticality_probe_recapture=recapture_armed,
+        _decode_graph_bucket_sizes=lambda: [1, 4],
+        _max_decode_rank_bsz=lambda: 4,
+        _assert_decode_graph_capture_allowed=lambda: None,
+        _bind_graph_capture_kv_manager=lambda *_: None,
+        _bind_graph_capture_kv_managers=lambda *_: None,
+        _record_decode_graph_capture=lambda: events.append("record"),
+        _warn_decode_graph_span_exceeded=lambda *_: None,
+        _deployment_context_bound_tokens=lambda: 256,
+        _release_glm5_whole_model_graph_state=lambda **_: None,
     )
-
-    def unexpected_helper(*args, **kwargs):
-        raise AssertionError("the OOM block called an unrelated helper")
-
-    for name, parameter in inspect.signature(GraphRuntime._setup_cuda_graphs).parameters.items():
-        if parameter.kind is inspect.Parameter.KEYWORD_ONLY:
-            setattr(worker, name, unexpected_helper)
-    worker._make_glm5_whole_model_capture_inputs = capture_inputs
     delegator = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
-    assert delegator(worker, manager) is None
+    assert delegator(worker, SimpleNamespace()) is None
 
     assert len(outcomes) == 1
     assert outcomes[0]._criticality_probe is expected_probe
@@ -134,3 +206,35 @@ def test_nonfatal_capture_oom_matches_original_worker_terminal_state(
     assert graph.glm5_whole_model_graph_failed_buckets == {4}
     assert graph.cuda_graph_manager is None
     assert graph.whole_model_segment is None
+    assert "record" not in events
+
+
+def test_setup_cuda_graphs_without_adapter_fails_loud_k5():
+    """K5 fail-loud: invoking _setup_cuda_graphs without an adapter raises RuntimeError."""
+    graph = GraphRuntime()
+    assert graph.cuda_graph_adapter is None
+    worker = SimpleNamespace(
+        _graph=graph,
+        model_name="unknown/model-without-adapter",
+        args=SimpleNamespace(cuda_graph_max_bucket_size=4, cuda_graph_num_buckets=2),
+        torch_device="cpu",
+        model_config=SimpleNamespace(),
+        model=None,
+        core_engine=None,
+        rank=0,
+        world_size=1,
+        glm5_disable_decode_host_kv_staging=False,
+        _decode_graph_ladder_logged=True,
+        _decode_graph_bucket_sizes=lambda: [1, 4],
+        _max_decode_rank_bsz=lambda: 4,
+        _assert_decode_graph_capture_allowed=lambda: None,
+        _bind_graph_capture_kv_manager=lambda *_: None,
+        _bind_graph_capture_kv_managers=lambda *_: None,
+        _record_decode_graph_capture=lambda: None,
+        _warn_decode_graph_span_exceeded=lambda *_: None,
+        _deployment_context_bound_tokens=lambda: 256,
+        _release_glm5_whole_model_graph_state=lambda **_: None,
+    )
+    delegator = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
+    with pytest.raises(RuntimeError, match="without a ModelCudaGraphAdapter"):
+        delegator(worker, SimpleNamespace())
