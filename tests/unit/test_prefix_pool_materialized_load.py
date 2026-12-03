@@ -197,15 +197,16 @@ def _worker(pool, *, views=None, layer_map=LAYER_MAP, geometry=None):
         _host_views_by_group=lambda: host_views,
     )
     worker = _bind(worker, methods)
-    AttnWrapperBase.prefill_pool_layer_map = layer_map
+    AttnWrapperBase.current_phase_state().prefill_pool_layer_map = layer_map
     return worker, host_views
 
 
 @pytest.fixture(autouse=True)
 def _clear_class_state():
     yield
-    AttnWrapperBase.prefill_pool_layer_map = None
-    AttnWrapperBase.prefill_pool_materialized_segments = ()
+    ps = AttnWrapperBase.current_phase_state()
+    ps.prefill_pool_layer_map = None
+    ps.prefill_pool_materialized_segments = ()
 
 
 def _stub_geometry(monkeypatch, aux=None):
@@ -556,7 +557,7 @@ def _dsa_worker(pool):
         _host_views_by_group=lambda: host_views,
     )
     worker = _bind(worker, methods)
-    AttnWrapperBase.prefill_pool_layer_map = LAYER_MAP
+    AttnWrapperBase.current_phase_state().prefill_pool_layer_map = LAYER_MAP
     return worker, host_views
 
 
