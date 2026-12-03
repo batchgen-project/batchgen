@@ -248,7 +248,6 @@ from batchgen.worker.completion import (
     CompletionContext,
     CompletionHandler,
     CompletionOutlet,
-    decode_tokens_to_string,
 )
 from batchgen.worker.sync import (
 	SyncContext,
