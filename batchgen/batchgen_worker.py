@@ -1814,7 +1814,7 @@ class BatchGenWorker:
 		)
 
 	def _configure_glm5_dispatch_trace(self, batch_sequences) -> None:
-		debug = getattr(AttnWrapperBase, "batchgen_debug", None) or {}
+		debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
 		if not isinstance(debug, dict):
 			debug = {}
 		enabled = self._glm5_dispatch_trace_enabled(debug)
@@ -10546,7 +10546,7 @@ class BatchGenWorker:
 		"""
 		from batchgen.models.wrappers.attention import AttnWrapperBase
 
-		layer_map = AttnWrapperBase.prefill_pool_layer_map
+		layer_map = AttnWrapperBase.current_phase_state().prefill_pool_layer_map
 		if not layer_map:
 			raise RuntimeError(
 				"a materialized segment needs the pool's engine-layer map"
@@ -10824,7 +10824,7 @@ class BatchGenWorker:
 
 		from batchgen.prefix_reuse.probe_guard import run_probe
 
-		recorder = AttnWrapperBase.prefill_pool_offload_recorder
+		recorder = AttnWrapperBase.current_phase_state().prefill_pool_offload_recorder
 		if recorder is None:
 			return
 		# Cleared before the comparison, not after: the recorder is this wave's
@@ -12296,7 +12296,7 @@ class BatchGenWorker:
 		phase_state.bind_step(
 			AttnWrapperBase,
 			position_ids=batch_position_ids_flat,
-			cur_batch=Attn_Wrapper.cur_batch,
+			cur_batch=AttnWrapperBase.current_phase_state().cur_batch,
 		)
 
 	def _retire_prefill_pending_offloads(self, device, reason):
@@ -13078,7 +13078,7 @@ class BatchGenWorker:
 		# The per-layer graph modes this used to switch off are retired, so
 		# nothing is forced any more: the eager re-run only gets its own copy
 		# of the bound debug values, restored afterwards.
-		old_debug = getattr(AttnWrapperBase, "batchgen_debug", None)
+		old_debug = AttnWrapperBase.current_phase_state().batchgen_debug
 		debug = dict(old_debug) if isinstance(old_debug, dict) else {}
 		phase_state.bind_debug(AttnWrapperBase, batchgen_debug=debug)
 		try:
@@ -13090,8 +13090,8 @@ class BatchGenWorker:
 		def _forward():
 			return self.model(
 				new_tokens,
-				attention_mask=Attn_Wrapper.attention_mask,
-				position_ids=Attn_Wrapper.position_ids,
+				attention_mask=AttnWrapperBase.current_phase_state().attention_mask,
+				position_ids=AttnWrapperBase.current_phase_state().position_ids,
 				use_cache=False,
 			)
 
@@ -13242,7 +13242,7 @@ class BatchGenWorker:
 			if capture_attempted:
 				return False
 			return True
-		current_max_seqlen = int(getattr(AttnWrapperBase, "max_seqlen", 0) or 0)
+		current_max_seqlen = int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
 		captured_max_seqlen = int(getattr(self._graph.whole_model_segment, "max_seqlen", 0) or 0)
 		if (
 			current_max_seqlen > 0
@@ -13361,7 +13361,7 @@ class BatchGenWorker:
 			return "eager", bucket, "failed_bucket"
 		if not manager.has_bucket_for_all_segments(max_rank_bsz):
 			return "eager", bucket, "bucket_not_captured"
-		current_max_seqlen = int(getattr(AttnWrapperBase, "max_seqlen", 0) or 0)
+		current_max_seqlen = int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
 		captured_max_seqlen = int(getattr(self._graph.whole_model_segment, "max_seqlen", 0) or 0)
 		if (
 			current_max_seqlen > 0
@@ -13401,7 +13401,7 @@ class BatchGenWorker:
 		if aux_manager is None:
 			raise RuntimeError("GLM-5 layer graph replay requires auxiliary GPU KV manager")
 
-		active_sequence_ids = list(getattr(AttnWrapperBase, "cur_batch", None) or [])
+		active_sequence_ids = list(AttnWrapperBase.current_phase_state().cur_batch or [])
 
 		def _graph_slots(manager):
 			ensure_graph_table = getattr(manager, "ensure_cuda_graph_page_table", None)
@@ -13416,8 +13416,8 @@ class BatchGenWorker:
 				)
 			return slot_indices[:local_bsz].to(dtype=torch.int32, device=self.torch_device)
 
-		cache_seqlens = getattr(AttnWrapperBase, "cache_seqlens", None)
-		position_ids = getattr(AttnWrapperBase, "position_ids", None)
+		cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
+		position_ids = AttnWrapperBase.current_phase_state().position_ids
 		if cache_seqlens is None or position_ids is None:
 			raise RuntimeError("GLM-5 layer graph replay requires decode metadata")
 		if local_bsz > 0:
@@ -13613,13 +13613,17 @@ class BatchGenWorker:
 			host_paged_kv_worker_view=worker_view,
 			host_paged_kv_worker_view_aux=getattr(self, "host_paged_kv_worker_view_aux", None),
 		)
-		phase_state.bind_step(AttnWrapperBase, cur_batch=Attn_Wrapper.cur_batch)
+		phase_state.bind_step(
+			AttnWrapperBase,
+			cur_batch=AttnWrapperBase.current_phase_state().cur_batch,
+		)
 
 		# CRITICAL FIX: Ensure page table matches cur_batch at entry
 		# This fixes order mismatch that can occur during decode→prefill→decode transitions
 		if gpu_manager and gpu_manager._gpu_page_table_manager:
 			entry_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
-			entry_cur_batch = list(Attn_Wrapper.cur_batch) if Attn_Wrapper.cur_batch else []
+			_entry_cur_batch = AttnWrapperBase.current_phase_state().cur_batch
+			entry_cur_batch = list(_entry_cur_batch) if _entry_cur_batch else []
 			if entry_slot_order != entry_cur_batch:
 				logging.error(
 					f"Rank {self.rank}: ORDER MISMATCH at decoding_continuous entry: "
@@ -13649,14 +13653,15 @@ class BatchGenWorker:
 			AttnWrapperBase,
 			batchgen_debug=self._debug_values(),
 		)
+		bound_debug = AttnWrapperBase.current_phase_state().batchgen_debug
 		if (
-			AttnWrapperBase.batchgen_debug is not None
+			bound_debug is not None
 			and probe_adapter is not None
 			and not probe_mismatch_logged
 		):
 			try:
 				_step_probe_request = probe_adapter.criticality_probe_request(
-					AttnWrapperBase.batchgen_debug, graph_enabled=True
+					bound_debug, graph_enabled=True
 				)
 			except ValueError as _probe_exc:
 				_step_probe_request = _probe_exc
@@ -13669,7 +13674,7 @@ class BatchGenWorker:
 					self.rank,
 					_step_probe_request,
 				)
-		self._decode_profile_step(AttnWrapperBase.batchgen_debug, len(batch))
+		self._decode_profile_step(bound_debug, len(batch))
 		self._configure_glm5_dispatch_trace(global_decode_sequences)
 		return probe_mismatch_logged
 
@@ -13700,11 +13705,12 @@ class BatchGenWorker:
 			)
 
 			# CRITICAL: Also bind to AttnWrapperBase for models using new wrapper system (GPT-OSS)
+			_bound_state = AttnWrapperBase.current_phase_state()
 			phase_state.bind_step(
 				AttnWrapperBase,
 				attention_mask=None,  # Removed: no longer used in decode
-				cache_seqlens=Attn_Wrapper.cache_seqlens,
-				position_ids=Attn_Wrapper.position_ids,
+				cache_seqlens=_bound_state.cache_seqlens,
+				position_ids=_bound_state.position_ids,
 				max_seqlen=max_ctx,
 			)
 
@@ -13715,7 +13721,7 @@ class BatchGenWorker:
 			# per decode step on DSA models (GLM-5).
 			_reset_glm5_dsa_step_state(
 				GLM5AttnWrapper,
-				Attn_Wrapper.cache_seqlens,
+				_bound_state.cache_seqlens,
 				getattr(self.model_config, "index_topk", None),
 			)
 
@@ -13732,11 +13738,12 @@ class BatchGenWorker:
 			)
 			new_tokens = torch.zeros((0, 1), dtype=torch.int64, device=self.torch_device)
 			# Also bind empty state to AttnWrapperBase for GPT-OSS
+			_bound_state = AttnWrapperBase.current_phase_state()
 			phase_state.bind_step(
 				AttnWrapperBase,
 				attention_mask=None,
-				position_ids=Attn_Wrapper.position_ids,
-				cache_seqlens=Attn_Wrapper.cache_seqlens,
+				position_ids=_bound_state.position_ids,
+				cache_seqlens=_bound_state.cache_seqlens,
 				max_seqlen=0,
 				cur_batch=[],
 			)
@@ -13750,7 +13757,10 @@ class BatchGenWorker:
 				Attn_Wrapper,
 				cur_batch=self._local_indices_to_global_seq_ids(batch),
 			)
-			phase_state.bind_step(AttnWrapperBase, cur_batch=Attn_Wrapper.cur_batch)
+			phase_state.bind_step(
+				AttnWrapperBase,
+				cur_batch=AttnWrapperBase.current_phase_state().cur_batch,
+			)
 
 			# OPTIMIZATION: Only check page table if not already verified this batch
 			# Between boundaries, batch doesn't change so page table stays valid
@@ -13760,7 +13770,7 @@ class BatchGenWorker:
 				# cache_seqlens[i] will correspond to wrong page_table[i], causing gibberish output
 				if gpu_manager and gpu_manager._gpu_page_table_manager:
 					slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
-					batch_global_order = Attn_Wrapper.cur_batch
+					batch_global_order = AttnWrapperBase.current_phase_state().cur_batch
 					if slot_order != batch_global_order:
 						# Fix: Rebuild page table to match batch order
 						gpu_manager.rebuild_page_table(batch_global_order)
@@ -13863,24 +13873,25 @@ class BatchGenWorker:
 	# one reader per call site; the bodies were identical, and ``Attn_Wrapper``
 	# is ``AttnWrapperBase``).
 	def _read_decode_max_seqlen(self):
-		return int(getattr(AttnWrapperBase, "max_seqlen", 0) or 0)
+		return int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
 
 	def _read_decode_cur_batch(self):
-		return tuple(getattr(AttnWrapperBase, "cur_batch", None) or ())
+		return tuple(AttnWrapperBase.current_phase_state().cur_batch or ())
 
 	def _read_decode_cache_seqlens(self):
-		return AttnWrapperBase.cache_seqlens
+		return AttnWrapperBase.current_phase_state().cache_seqlens
 
 	def _read_decode_position_ids(self):
-		return AttnWrapperBase.position_ids
+		return AttnWrapperBase.current_phase_state().position_ids
 
 	def _read_decode_attention_mask(self):
-		return AttnWrapperBase.attention_mask
+		return AttnWrapperBase.current_phase_state().attention_mask
 
 	def _read_decode_kv_append_callbacks(self):
+		state = AttnWrapperBase.current_phase_state()
 		return (
-			getattr(AttnWrapperBase, 'kv_append_callback', None),
-			getattr(AttnWrapperBase, 'kv_append_callback_aux', None),
+			state.kv_append_callback,
+			state.kv_append_callback_aux,
 		)
 
 	def _read_decode_step_graph(self):
