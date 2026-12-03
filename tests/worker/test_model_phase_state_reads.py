@@ -1,0 +1,70 @@
+"""Source guard: track direct ``AttnWrapperBase.<phase_state_field>`` reads in models.
+
+Phase E1 M2 migrates each model family from reading global class attributes on
+``AttnWrapperBase`` (e.g. ``AttnWrapperBase.cache_seqlens``) to reading the
+structured ``ModelPhaseState`` object (``self.phase_state.<field>`` or
+``AttnWrapperBase.current_phase_state().<field>``).
+
+This ratchet pins exact per-family read counts. Counts may only shrink as each
+family migrates; adding a new direct class-attribute read fails immediately.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import pathlib
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+MODELS_DIR = REPO / "batchgen" / "models"
+PHASE_STATE_PATH = MODELS_DIR / "wrappers" / "phase_state.py"
+
+# Exact per-family counts of direct AttnWrapperBase.<PHASE_STATE_FIELD> reads.
+# Shrinks to {} as M2 migrates each family (gpt_oss -> glm5 -> kimi_linear ->
+# kimi_k25 -> deepseekv3 -> deepseekv4_flash -> minimax).
+KNOWN_FAMILY_READ_COUNTS = {
+    "deepseek/deepseekv3": 9,
+    "deepseek/deepseekv4_flash": 7,
+    "glm/glm5": 28,
+    "minimax/minimax_m25": 3,
+    "moonshotai/kimi_k25": 13,
+    "moonshotai/kimi_linear": 75,
+    "openai/gpt_oss_120b": 26,
+}
+
+
+def _phase_state_fields() -> frozenset:
+    spec = importlib.util.spec_from_file_location(
+        "_model_phase_state_reads_probe", PHASE_STATE_PATH
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.PHASE_STATE_FIELDS
+
+
+def _count_direct_reads() -> dict:
+    fields = _phase_state_fields()
+    counts: dict[str, int] = {}
+    for path in sorted(MODELS_DIR.rglob("*.py")):
+        if path.name in ("phase_state.py", "attention.py"):
+            continue
+        tree = ast.parse(path.read_text(), filename=str(path))
+        hits = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in ("AttnWrapperBase", "Attn_Wrapper")
+            and node.attr in fields
+        ]
+        if hits:
+            rel = path.relative_to(MODELS_DIR)
+            family = "/".join(rel.parts[:2])
+            counts[family] = counts.get(family, 0) + len(hits)
+    return counts
+
+
+def test_model_direct_phase_state_class_reads_only_shrink():
+    assert _count_direct_reads() == KNOWN_FAMILY_READ_COUNTS

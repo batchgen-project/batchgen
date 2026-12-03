@@ -49,6 +49,7 @@ __all__ = [
     "DebugState",
     "DecodeEntryBinding",
     "KVAppendBinding",
+    "ModelPhaseState",
     "PhaseFlag",
     "PrefillPoolBinding",
     "PrepackMetadata",
@@ -62,6 +63,7 @@ __all__ = [
     "bind_prepack",
     "bind_step",
     "claim_process_phase_state",
+    "get_phase_state",
     "release_process_phase_state",
     "restore_saved_state",
 ]
@@ -198,6 +200,41 @@ PHASE_STATE_FIELDS = frozenset().union(
     _PREFILL_POOL_FIELDS,
 )
 
+_PHASE_STATE_DEFAULTS: dict[str, Any] = {
+    "phase": "prefill",
+    "prepack_mode": False,
+    "prefill_pool_materialized_segments": (),
+}
+
+
+class ModelPhaseState:
+    """Structured per-target phase state kept in lockstep by ``bind_*``.
+
+    Uses ``__slots__`` so hot-path decode reads (``self.phase_state.cache_seqlens``)
+    incur zero dictionary lookup or allocation overhead while replacing direct
+    class-attribute reads on ``AttnWrapperBase``.
+    """
+
+    __slots__ = tuple(sorted(PHASE_STATE_FIELDS))
+
+    def __init__(self) -> None:
+        for field_name in self.__slots__:
+            setattr(self, field_name, _PHASE_STATE_DEFAULTS.get(field_name, None))
+
+
+_target_states: "weakref.WeakKeyDictionary[type, ModelPhaseState]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def get_phase_state(target: type) -> ModelPhaseState:
+    """Return the structured ``ModelPhaseState`` for wrapper base class ``target``."""
+    state = _target_states.get(target)
+    if state is None:
+        state = ModelPhaseState()
+        _target_states[target] = state
+    return state
+
 
 def _bind(target: type, fields: dict, allowed: frozenset, binder: str) -> None:
     """Assign ``fields`` on the class object ``target`` in caller order.
@@ -214,7 +251,9 @@ def _bind(target: type, fields: dict, allowed: frozenset, binder: str) -> None:
             raise TypeError(
                 f"{binder}() got an unexpected phase-state field {name!r}"
             )
+    state = get_phase_state(target)
     for name, value in fields.items():
+        setattr(state, name, value)
         setattr(target, name, value)
 
 
@@ -266,5 +305,7 @@ def restore_saved_state(target: type, saved: Mapping[str, Any]) -> None:
                 f"restore_saved_state() got an unexpected phase-state field "
                 f"{name!r}"
             )
+    state = get_phase_state(target)
     for name, value in saved.items():
+        setattr(state, name, value)
         setattr(target, name, value)
