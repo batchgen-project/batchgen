@@ -872,7 +872,7 @@ def decide_after_page_boundary(
             )
         if has_q and watermark_triggered:
             if rank == 0:
-                logging.info(f"[DECODE] Breaking for new batch prefill (watermark triggered)")
+                logging.info("[DECODE] Breaking for new batch prefill (watermark triggered)")
             return BoundaryDecisionOutcome(
                 control=_BOUNDARY_BREAK,
                 decode_uuids=decode_uuids,
