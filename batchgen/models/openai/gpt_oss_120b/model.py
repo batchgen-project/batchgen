@@ -1338,7 +1338,7 @@ class GptOssDecoderLayer(nn.Module):
             if batch_size > 0:
                 try:
                     from batchgen.models.wrappers.attention import AttnWrapperBase
-                    gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+                    gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
                     _, _, page_table = gpu_kv_manager.get_layer_kv_with_page_table(
                         self.layer_idx
                     )
@@ -1350,7 +1350,7 @@ class GptOssDecoderLayer(nn.Module):
                     out = self.cuda_graph_manager.replay(
                         self._full_attn_segment_name, batch_size,
                         hidden_states=hidden_states,
-                        cache_seqlens=AttnWrapperBase.cache_seqlens[:batch_size],
+                        cache_seqlens=AttnWrapperBase.current_phase_state().cache_seqlens[:batch_size],
                         page_table=page_table[:batch_size],
                         slot_indices=slot_indices[:batch_size],
                         num_valid_tokens=self._nvt_tensor,
