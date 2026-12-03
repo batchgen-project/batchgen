@@ -161,7 +161,7 @@ _VALID_MODES = ("eager", "graph", "compare")
 
 
 def _debug_dict() -> dict:
-    debug = getattr(AttnWrapperBase, "batchgen_debug", None) or {}
+    debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
     return debug if isinstance(debug, dict) else {}
 
 

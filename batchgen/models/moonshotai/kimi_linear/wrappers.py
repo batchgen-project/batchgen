@@ -40,7 +40,7 @@ _SKIP_KV_CALLBACK_WARNED = False
 def _skip_kv_callback_active() -> bool:
     """Whether ``debug_state.k3_skip_kv_callback`` skips the dense decode
     host-KV append callback (one WARNING per process while active)."""
-    debug = getattr(AttnWrapperBase, "batchgen_debug", None)
+    debug = AttnWrapperBase.current_phase_state().batchgen_debug
     if not isinstance(debug, dict) or not debug.get("k3_skip_kv_callback"):
         return False
     global _SKIP_KV_CALLBACK_WARNED
@@ -306,7 +306,8 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
         wave ends, so it resolves whether the parent ran in this chunk or in an
         earlier one.
         """
-        batch = getattr(AttnWrapperBase, "prefill_pool_batch", None)
+        ps = AttnWrapperBase.current_phase_state()
+        batch = ps.prefill_pool_batch
         if batch is None:
             cls._pool_levels = None
             return None
@@ -314,9 +315,7 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
             return cls._pool_levels[1]
         from batchgen.prefix_reuse.levels import state_levels
 
-        segment_sids = getattr(
-            AttnWrapperBase, "prefill_pool_segment_sids", None
-        )
+        segment_sids = ps.prefill_pool_segment_sids
         if segment_sids is None:
             raise RuntimeError(
                 "a prefill prefix pool chunk reached a KDA layer without the "
@@ -331,9 +330,7 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
             slot_of=cls.slot_manager.lookup,
             # A loaded segment left no state to fork; its reader resumes from
             # the slot the restore bound, which state_levels verifies.
-            materialized=getattr(
-                AttnWrapperBase, "prefill_pool_materialized_segments", ()
-            ) or (),
+            materialized=ps.prefill_pool_materialized_segments or (),
         )
         cls._pool_levels = (batch, levels)
         return levels
@@ -344,7 +341,7 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
     def _forward_prefill(self, hidden_states, **kwargs):
         # Prepack (varlen) prefill: hidden_states is [1, total_tokens, H],
         # sequences densely packed with prepack_cu_seqlens.
-        if not getattr(AttnWrapperBase, "prepack_mode", False):
+        if not AttnWrapperBase.current_phase_state().prepack_mode:
             raise RuntimeError(
                 "Kimi-Linear serving requires prepack prefill (default). "
                 "Standard padded prefill is not supported."
@@ -423,7 +420,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
             device=hidden_states.device,
         )
         # Prepack (varlen) prefill: hidden_states is [1, total_tokens, H].
-        if not getattr(AttnWrapperBase, "prepack_mode", False):
+        if not AttnWrapperBase.current_phase_state().prepack_mode:
             raise RuntimeError(
                 "Kimi-Linear serving requires prepack prefill (default). "
                 "Standard padded prefill is not supported."
@@ -863,7 +860,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         )
         if result.k_tensor.shape[0] > 0:
             if AttnWrapperBase.current_phase_state().kv_append_callback is not None:
-                aux_callback = getattr(AttnWrapperBase, "kv_append_callback_aux", None)
+                aux_callback = AttnWrapperBase.current_phase_state().kv_append_callback_aux
                 if aux_callback is None:
                     # Appending the latent but not the index key would leave
                     # the Host aux region without this token; a later evict +
