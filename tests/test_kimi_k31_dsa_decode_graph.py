@@ -390,8 +390,9 @@ def test_the_span_segment_runs_the_dsa_step_not_the_dense_inline(refs, monkeypat
     _, primary, aux, seq_ids, hidden = _setup(lengths, bucket=4)
     g_primary, g_aux = _clone_caches(primary, aux)
     statics = _statics(g_primary, g_aux, seq_ids, lengths, bucket=4)
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager", g_primary, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", g_aux, raising=False)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "gpu_paged_kv_manager", g_primary, raising=False)
+    monkeypatch.setattr(ps, "gpu_paged_kv_manager_aux", g_aux, raising=False)
 
     def dense_inline(*a, **k):
         raise AssertionError("a DSA layer must not capture the dense NoPE-MLA inline")
@@ -431,9 +432,10 @@ def _driver(bsz):
 
 def test_the_driver_appends_index_keys_to_the_aux_region(monkeypatch):
     calls = []
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback",
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "kv_append_callback",
                         lambda *a: None, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback_aux",
+    monkeypatch.setattr(ps, "kv_append_callback_aux",
                         lambda *a: calls.append(a), raising=False)
     index_k = torch.zeros(4, 1, 1, D_IDX, dtype=torch.float8_e4m3fn)
     scales = torch.arange(4, dtype=torch.float32)
@@ -446,23 +448,26 @@ def test_the_driver_appends_index_keys_to_the_aux_region(monkeypatch):
 
 
 def test_the_driver_refuses_to_append_the_latent_alone(monkeypatch):
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback",
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "kv_append_callback",
                         lambda *a: None, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback_aux", None, raising=False)
+    monkeypatch.setattr(ps, "kv_append_callback_aux", None, raising=False)
     with pytest.raises(RuntimeError, match="no auxiliary one"):
         _driver(1)._append_index_keys(
             3, torch.zeros(1, 1, 1, D_IDX, dtype=torch.float8_e4m3fn), torch.zeros(1))
 
 
 def test_without_host_callbacks_nothing_is_appended(monkeypatch):
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback", None, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback_aux", None, raising=False)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "kv_append_callback", None, raising=False)
+    monkeypatch.setattr(ps, "kv_append_callback_aux", None, raising=False)
     _driver(1)._append_index_keys(
         3, torch.zeros(1, 1, 1, D_IDX, dtype=torch.float8_e4m3fn), torch.zeros(1))
 
 
 def test_a_dsa_graph_needs_a_bound_aux_manager(monkeypatch):
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", None, raising=False)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "gpu_paged_kv_manager_aux", None, raising=False)
     with pytest.raises(RuntimeError, match="no auxiliary"):
         _driver(1)._aux_graph_page_table([1])
     no_dsa = _driver(1)
@@ -486,14 +491,15 @@ class _SigManager:
 def test_the_kv_signature_moves_with_the_aux_cache(monkeypatch):
     monkeypatch.setattr(cgs.KimiLinearKDAWrapper, "state_manager", None, raising=False)
     primary = _SigManager(4)
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", _SigManager(4),
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "gpu_paged_kv_manager_aux", _SigManager(4),
                         raising=False)
     driver = _driver(1)
     first = driver._signature(primary)
     assert first == driver._signature(primary)
     moved = _SigManager(6)
-    moved.table = AttnWrapperBase.gpu_paged_kv_manager_aux.table   # only the cache moved
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", moved, raising=False)
+    moved.table = ps.gpu_paged_kv_manager_aux.table   # only the cache moved
+    monkeypatch.setattr(ps, "gpu_paged_kv_manager_aux", moved, raising=False)
     assert driver._signature(primary) != first
     driver._has_dsa = False
     assert driver._signature(primary)[-1] == ()
@@ -529,8 +535,9 @@ def test_the_whole_model_graph_stages_and_appends_each_dsa_layers_index_keys(mon
         whole._copy_index_keys(2, k3, torch.zeros(4))
 
     calls = []
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback", lambda *a: None, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback_aux",
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "kv_append_callback", lambda *a: None, raising=False)
+    monkeypatch.setattr(ps, "kv_append_callback_aux",
                         lambda *a: calls.append(a), raising=False)
     driver = _driver(2)
     driver.whole_segment = whole
