@@ -1821,6 +1821,249 @@ def complete_decode_step_readback(
     )
 
 
+def prepare_decode_wave_model_and_kv(
+    *,
+    rank: int,
+    local_rank: int,
+    comm: Any,
+    max_decode_rank_bsz: Callable[[], int],
+    load_decode_model: Callable[[Any], None],
+    init_gpu_kv_with_actual_size: Callable[[], None],
+) -> None:
+    """Slot 13: load decode model, log HBM footprint, and initialize GPU KV pool."""
+    logging.info(
+        f"[DECODE] Rank {rank}: entering decode configure "
+        f"(decode_width={max_decode_rank_bsz()})"
+    )
+    load_decode_model(comm)
+
+    if torch.cuda.is_available():
+        free_mem, _total_mem = torch.cuda.mem_get_info(local_rank)
+        allocated = torch.cuda.memory_allocated(local_rank) / 1e9
+        logging.info(
+            f"[HBM] Rank {rank} AFTER decode model: "
+            f"free={free_mem/1e9:.2f}GB alloc={allocated:.2f}GB"
+        )
+
+    init_gpu_kv_with_actual_size()
+
+
+def select_and_sync_decode_wave_batch(
+    *,
+    rank: int,
+    global_batch: Any,
+    uuid_to_local_map: Mapping[str, int],
+    sequences_with_gpu_kv: GpuResidencySet,
+    prepare_decode_batch: Callable[[], List[str]],
+    sync_decode_uuids_tensor: Callable[[List[str]], List[str]],
+    sync_completion_status_tensor: Callable[[List[str]], tuple[set[str], List[str]]],
+    sync_sequence_metadata: Callable[[List[str]], None],
+    gather_completed_tokens: Callable[[List[str]], Mapping[str, Any]],
+    get_local_indices_for_uuids: Callable[[List[str]], List[int]],
+    release_gpu_kv_pages: Callable[[List[int]], None],
+    release_host_kv_pages_for_batch: Callable[..., None],
+    report_completion: Callable[..., None],
+) -> List[str]:
+    """Slot 14: select decode candidates, sync completions, release KV, and deliver."""
+    decode_uuids = prepare_decode_batch()
+
+    current_decoding = global_batch.get_sequences_by_status(SequenceStatus.IN_DECODE)
+    seen = set(decode_uuids)
+    for uuid in current_decoding:
+        if uuid not in seen:
+            decode_uuids.append(uuid)
+            seen.add(uuid)
+
+    decode_uuids.sort(key=lambda u: global_batch.get_sequence(u).global_idx)
+    decode_uuids = sync_decode_uuids_tensor(decode_uuids)
+    global_completed, decode_uuids = sync_completion_status_tensor(decode_uuids)
+
+    if global_completed:
+        sync_sequence_metadata(list(global_completed))
+        gathered_texts = gather_completed_tokens(list(global_completed))
+        completed_list = list(global_completed)
+        my_completed = [u for u in completed_list if u in uuid_to_local_map]
+        if my_completed:
+            gpu_allocated = [u for u in my_completed if u in sequences_with_gpu_kv]
+            if gpu_allocated:
+                release_gpu_kv_pages(get_local_indices_for_uuids(gpu_allocated))
+            release_host_kv_pages_for_batch(
+                my_completed,
+                remaining_decode_uuids=[
+                    u for u in current_decoding
+                    if u not in global_completed
+                ],
+            )
+        for uuid in completed_list:
+            seq = global_batch.get_sequence(uuid)
+            if seq is not None:
+                seq.finish_and_release()
+                sequences_with_gpu_kv.drop(uuid)
+        for uuid in completed_list:
+            seq = global_batch.get_sequence(uuid)
+            if seq is not None and seq.status == SequenceStatus.COMPLETED:
+                report_completion(uuid, gathered_text=gathered_texts.get(uuid))
+            elif seq is not None:
+                logging.warning(
+                    f"Rank {rank}: Skipping _report_completion for {uuid[:8]} "
+                    f"(status={seq.status.name}, expected COMPLETED). "
+                    "Likely stale eos_reached from pre-eviction cycle."
+                )
+
+    if not decode_uuids:
+        return []
+
+    for uuid in decode_uuids:
+        seq = global_batch.get_sequence(uuid)
+        prev_status = "ON_HOLD" if seq.had_initial_gpu_reservation else "PREFILLED"
+        seq.log_event(SeqEvent.DECODE_START, rank, f"from={prev_status}")
+
+    return decode_uuids
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeWaveConfigOutcome:
+    local_decode_indices: List[int]
+    config_elapsed_s: float
+
+
+def configure_decode_wave_local_rows_and_graphs(
+    *,
+    rank: int,
+    decode_uuids: List[str],
+    global_batch: Any,
+    decode_entry_edge: Any,
+    attn_wrapper_base: Any,
+    bind_phase_debug: Callable[..., None],
+    sync_sequence_metadata: Callable[[List[str]], None],
+    assign_decode_dp_groups: Callable[[List[str]], None],
+    check_local_binding_matches_group: Callable[[List[str], str], None],
+    restore_kda_states_for_decode: Callable[[List[str]], None],
+    get_local_indices_for_uuids: Callable[[List[str]], List[int]],
+    debug_sequences_for_decode_uuids: Callable[[List[str]], list],
+    adopt_debug_state: Callable[[str], None],
+    debug_values: Callable[[], Any],
+    configure_dispatch_trace: Callable[[list], None],
+    config_decoding_for_batch: Callable[[List[str], List[int]], None],
+    sync_decode_moe_rank_counts: Callable[..., Any],
+    bind_decode_attention_metadata_for_graph_config: Callable[[List[int]], None],
+    update_batch_status: Callable[[List[str], Any, Any], None],
+    prewarm_decode_jit: Callable[[], None],
+    configure_criticality_probe: Callable[[Any], None],
+    decode_graph_capture_needed_at_configure: Callable[[bool], bool],
+    warmup_cuda_graphs: Callable[[], None],
+) -> DecodeWaveConfigOutcome:
+    """Slot 15: bind local decode rows, configure decode metadata, and warm graphs."""
+    if decode_uuids:
+        sync_sequence_metadata(decode_uuids)
+
+    assign_decode_dp_groups(decode_uuids)
+    check_local_binding_matches_group(decode_uuids, "decode entry")
+    restore_kda_states_for_decode(decode_uuids)
+    local_decode_indices = get_local_indices_for_uuids(decode_uuids)
+    global_decode_sequences = debug_sequences_for_decode_uuids(decode_uuids)
+    adopt_debug_state("decode")
+    bind_phase_debug(
+        attn_wrapper_base,
+        batchgen_debug=debug_values(),
+    )
+    configure_dispatch_trace(global_decode_sequences)
+
+    config_start = time.perf_counter()
+    config_decoding_for_batch(decode_uuids, local_decode_indices)
+    sync_decode_moe_rank_counts(
+        local_decode_indices,
+        reason="pre_decode_warmup",
+    )
+    bind_decode_attention_metadata_for_graph_config(local_decode_indices)
+    config_elapsed_s = time.perf_counter() - config_start
+    update_batch_status(decode_uuids, SequenceStatus.IN_DECODE, decode_entry_edge)
+    sync_sequence_metadata(decode_uuids)
+
+    prewarm_decode_jit()
+    configure_criticality_probe(debug_values())
+
+    has_queueing = global_batch.has_queueing()
+    if decode_graph_capture_needed_at_configure(has_queueing):
+        if has_queueing:
+            logging.info(
+                f"Rank {rank}: warming decode CUDA graph with queued "
+                "prefill work still pending when the requested graph path supports it"
+            )
+        warmup_cuda_graphs()
+
+    return DecodeWaveConfigOutcome(
+        local_decode_indices=local_decode_indices,
+        config_elapsed_s=config_elapsed_s,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeWaveExitOutcome:
+    break_for_prefill: bool
+
+
+def finalize_decode_wave_interval(
+    *,
+    rank: int,
+    decode_uuids: List[str],
+    decode_group_idx: int,
+    global_batch: Any,
+    admission_queue: Any,
+    enable_host_kv_eviction: bool,
+    multi_batch_diag: bool,
+    finish_decode_interval: Callable[[], None],
+    poll_admissions: Callable[[], Any],
+    check_host_kv_watermark_trigger: Callable[[], bool],
+    put_sequences_on_hold: Callable[[List[str]], None],
+) -> DecodeWaveExitOutcome:
+    """Slot 16: finish decode interval, poll admissions, and break for prefill if triggered."""
+    finish_decode_interval()
+    dist.barrier()
+
+    if admission_queue is not None:
+        admitted = poll_admissions()
+        if admitted and rank == 0:
+            logging.info(f"[DECODE] Mid-cycle admission, total in batch: {len(global_batch)}")
+
+    has_pending = global_batch.has_queueing() or (
+        enable_host_kv_eviction and global_batch.has_evicted()
+    )
+    needs_prefill = has_pending and check_host_kv_watermark_trigger()
+    if needs_prefill:
+        if rank == 0:
+            num_queued = len(global_batch.get_sequences_by_status(SequenceStatus.QUEUEING))
+            num_evicted = (
+                len(global_batch.get_sequences_by_status(SequenceStatus.EVICTED))
+                if enable_host_kv_eviction
+                else 0
+            )
+            logging.info(
+                f"[DECODE] Breaking for prefill (watermark) - {num_queued} queued, {num_evicted} evicted"
+            )
+        in_decode_uuids = [
+            u for u in decode_uuids
+            if global_batch.get_sequence(u).status == SequenceStatus.IN_DECODE
+        ]
+        if multi_batch_diag and rank == 0 and in_decode_uuids:
+            sample = in_decode_uuids[:5]
+            for u in sample:
+                s = global_batch.get_sequence(u)
+                logging.info(
+                    f"[MULTI_DIAG] ON_HOLD transition: {u[:8]} gid={s.global_idx} "
+                    f"decoded={s.decoded_length} ctx={s.current_context_length} "
+                    f"prompt={s.prompt_length} gpu_pages={s.gpu_pages_allocated}"
+                )
+            logging.info(
+                f"[MULTI_DIAG] Putting {len(in_decode_uuids)} seqs ON_HOLD (decode_group={decode_group_idx})"
+            )
+        if in_decode_uuids:
+            put_sequences_on_hold(in_decode_uuids)
+        return DecodeWaveExitOutcome(break_for_prefill=True)
+
+    return DecodeWaveExitOutcome(break_for_prefill=False)
+
+
 class DecodeModelStateBinder(Protocol):
     def _bind_decode_entry_model_state(
         self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch

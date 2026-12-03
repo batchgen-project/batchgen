@@ -2589,14 +2589,26 @@ def test_generate_carries_the_decode_exit_out_before_the_next_collective():
     check = latch_checks[0]
     assert [type(node) for node in check.body] == [ast.Break]
 
-    barriers = [
-        lineno for lineno, name in _collective_calls(decode_phase)
-        if name == "dist.barrier"
+    finalize_calls = [
+        node.lineno for node in ast.walk(decode_phase)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "finalize_decode_wave_interval"
     ]
-    assert barriers, "the decode phase no longer issues the cleanup barrier"
-    assert check.lineno < min(barriers), (
+    assert finalize_calls, "the decode phase no longer invokes finalize_decode_wave_interval"
+    assert check.lineno < min(finalize_calls), (
         "the teardown break must precede the decode cleanup barrier"
     )
+    if "run" not in _decode_engine_tree_cache:
+        _decode_engine_tree_cache["run"] = ast.parse(DECODE_ENGINE_PATH.read_text())
+    fin_fn = next(
+        n for n in _decode_engine_tree_cache["run"].body
+        if isinstance(n, ast.FunctionDef) and n.name == "finalize_decode_wave_interval"
+    )
+    barriers = [
+        lineno for lineno, name in _collective_calls(fin_fn)
+        if name == "dist.barrier"
+    ]
+    assert barriers, "finalize_decode_wave_interval no longer issues the cleanup barrier"
 
 
 def test_generate_outer_boundary_tests_the_latch_and_never_the_probe():
@@ -3529,11 +3541,24 @@ def test_the_decode_wait_and_quiesce_are_tunable_only_by_module_constant():
 # ---- the call site: the abandoned step's outputs are never read ----------
 
 def test_the_abandoned_exit_latches_returns_and_issues_nothing():
-    """Same contract as the two flag checks: latch so the supervisor can name
-    the path, RETURN (a break would run the post-loop cross-rank drain on the
-    aborted communicator), raise nothing, and issue no GPU or collective work
-    on the way out."""
-    check = _decode_abandoned_exit(_decode_loop())
+    """Same contract as the two flag checks: complete_decode_step_readback
+    returns _READBACK_SHUTDOWN with no collective/GPU work, and the decode
+    loop's _rb_control == _READBACK_SHUTDOWN handler latches, quiesces, and
+    returns (decode_uuids, batch) without issuing any GPU or collective work."""
+    rb = _decode_readback_helper()
+    rb_check = _decode_abandoned_exit(rb)
+    rb_kinds = [type(node) for node in ast.walk(rb_check)]
+    assert ast.Return in rb_kinds
+    assert ast.Break not in rb_kinds
+    assert ast.Raise not in rb_kinds
+    assert _collective_calls(rb_check) == []
+    assert "_READBACK_SHUTDOWN" in ast.unparse(rb_check)
+
+    shutdown_checks = _decode_shutdown_checks()
+    (check,) = [
+        node for node in shutdown_checks
+        if ast.unparse(node.test) == "_rb_control == _READBACK_SHUTDOWN"
+    ]
     kinds = [type(node) for node in ast.walk(check)]
     assert ast.Return in kinds
     assert ast.Break not in kinds
@@ -3563,36 +3588,48 @@ def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
     sequence's output.  Everything that touches the step's results must
     therefore sit after this exit.
     """
-    loop = _decode_loop()
-    exit_index = loop.body.index(_decode_abandoned_exit(loop))
-    outputs = ("_new_tokens_pinned", "new_token_ids", "new_tokens_out")
+    rb = _decode_readback_helper()
+    exit_index = rb.body.index(_decode_abandoned_exit(rb))
+    outputs = ("new_tokens_pinned[", "new_token_ids", "new_tokens_out")
 
     for name in outputs:
-        assert name not in ast.unparse(loop.body[exit_index]), (
+        assert name not in ast.unparse(rb.body[exit_index]), (
             f"the abandoned exit reads {name}"
         )
 
     # And every statement that does read them is downstream of the exit.
-    for index, node in enumerate(loop.body):
+    for index, node in enumerate(rb.body):
         source = ast.unparse(node)
-        for name in ("_new_tokens_pinned[", "new_token_ids"):
-            if name in source and "_new_tokens_pinned[:bs].copy_" not in source:
+        for name in ("new_tokens_pinned[", "new_token_ids"):
+            if name in source and "new_tokens_pinned[:bs].copy_" not in source:
                 assert index > exit_index, (
-                    f"{name} is read at loop statement {index}, before the "
+                    f"{name} is read at readback statement {index}, before the "
                     f"abandoned exit at {exit_index}"
                 )
 
 
 def test_every_decode_teardown_exit_takes_the_same_ordered_route():
-    """There are now three exits out of the decode loop at teardown -- top of
-    step, abandoned wait, and post-drain flag -- and all three must be the same
-    ordered exit, or marker accounting and the D3 clean-restart behavior would
-    depend on which one fired."""
-    loop = _decode_loop()
-    exits = _decode_shutdown_checks() + [_decode_abandoned_exit(loop)]
-    assert len(exits) == 3
+    """All three teardown triggers (top of step, abandoned wait, and
+    post-drain flag) converge onto the decode loop's two identical ordered
+    exits (top-of-step flag and _rb_control == _READBACK_SHUTDOWN), so marker
+    accounting and D3 clean-restart behavior cannot diverge."""
+    rb = _decode_readback_helper()
+    rb_exits = [
+        node for node in rb.body
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) in (
+            "decode_wait == _DECODE_WAIT_ABANDONED",
+            "cohort_shutdown_requested()",
+        )
+    ]
+    assert len(rb_exits) == 2
+    for rb_exit in rb_exits:
+        assert "_READBACK_SHUTDOWN" in ast.unparse(rb_exit)
+
+    exits = _decode_shutdown_checks()
+    assert len(exits) == 2
     for check in exits:
-        # The body only -- the `if` test itself differs between the three.
+        # The body only -- the `if` test itself differs between the two.
         body = ast.Module(body=check.body, type_ignores=[])
         assert [ast.unparse(stmt) for stmt in check.body] == [
             "self._cohort_shutdown_observed = True",

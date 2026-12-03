@@ -348,12 +348,32 @@ def _self_call_lines(method, called):
 
 @pytest.mark.parametrize("name", _ORDERED_METHODS)
 def test_kv_release_precedes_report_completion_at_every_ordering_fix_site(name):
-    method = _worker_method(name)
-    report = _self_call_lines(method, "_report_completion")
-    releases = (
-        _self_call_lines(method, "_release_gpu_kv_pages")
-        + _self_call_lines(method, "_release_host_kv_pages_for_batch")
-    )
+    if name == "generate":
+        engine_tree = ast.parse(
+            (WORKER.parent / "worker" / "decode_engine.py").read_text()
+        )
+        method = next(
+            n for n in engine_tree.body
+            if isinstance(n, ast.FunctionDef)
+            and n.name == "select_and_sync_decode_wave_batch"
+        )
+        report = [
+            node.lineno for node in ast.walk(method)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "report_completion"
+        ]
+        releases = [
+            node.lineno for node in ast.walk(method)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in ("release_gpu_kv_pages", "release_host_kv_pages_for_batch")
+        ]
+    else:
+        method = _worker_method(name)
+        report = _self_call_lines(method, "_report_completion")
+        releases = (
+            _self_call_lines(method, "_release_gpu_kv_pages")
+            + _self_call_lines(method, "_release_host_kv_pages_for_batch")
+        )
     assert report, f"{name} no longer reports completions"
     assert releases, f"{name} no longer releases KV before reporting"
     assert min(releases) < max(report), (

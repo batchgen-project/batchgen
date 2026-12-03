@@ -322,15 +322,18 @@ def test_prefill_config_checks_bindings_after_it_creates_them():
 
 
 def test_decode_entry_checks_bindings_before_resolving_local_rows():
-    # Unparsed (indentation-free): the decode wave's statements live inside
-    # the decode-phase context try block (AS3.3), so a raw-text pin on their
-    # tab depth would re-break on any structural change around them.
-    body = ast.unparse(_method("generate"))
+    engine_tree = ast.parse((WORKER.parent / "worker" / "decode_engine.py").read_text())
+    cfg_fn = next(
+        n for n in engine_tree.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name == "configure_decode_wave_local_rows_and_graphs"
+    )
+    body = ast.unparse(cfg_fn)
     check = body.index(
-        "self._check_local_binding_matches_group(decode_uuids, 'decode entry')"
+        "check_local_binding_matches_group(decode_uuids, 'decode entry')"
     )
     resolve = body.index(
-        "local_decode_indices = self._get_local_indices_for_uuids(decode_uuids)"
+        "local_decode_indices = get_local_indices_for_uuids(decode_uuids)"
     )
     assert check < resolve
 
