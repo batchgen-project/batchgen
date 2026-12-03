@@ -355,13 +355,13 @@ class DeepSeekAttnWrapper(AttnWrapperBase):
             Tuple of (attn_output, past_key_states, scale) for KV cache update.
         """
         # Get class-level decode state
-        past_key_states = AttnWrapperBase.past_key_states
-        attention_mask = AttnWrapperBase.attention_mask
-        position_ids = AttnWrapperBase.position_ids  # q_position_ids for decode
-        scale = AttnWrapperBase.scale
-        cache_seqlens = AttnWrapperBase.cache_seqlens
-        max_seqlen = AttnWrapperBase.max_seqlen
-        gpu_paged_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+        past_key_states = AttnWrapperBase.current_phase_state().past_key_states
+        attention_mask = AttnWrapperBase.current_phase_state().attention_mask
+        position_ids = AttnWrapperBase.current_phase_state().position_ids  # q_position_ids for decode
+        scale = AttnWrapperBase.current_phase_state().scale
+        cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
+        max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
+        gpu_paged_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
 
         # Check if using paged KV (GPUPagedKVCacheManager)
         if gpu_paged_kv_manager is not None:
@@ -378,8 +378,8 @@ class DeepSeekAttnWrapper(AttnWrapperBase):
             )
 
             # Offload k_tensor via KV append callback if available
-            if AttnWrapperBase.kv_append_callback is not None:
-                AttnWrapperBase.kv_append_callback(self.layer_idx, k_tensor, None)
+            if AttnWrapperBase.current_phase_state().kv_append_callback is not None:
+                AttnWrapperBase.current_phase_state().kv_append_callback(self.layer_idx, k_tensor, None)
 
             # Return tuple (attn_output is all that's needed - KV managed externally)
             return (attn_output, None, None)
