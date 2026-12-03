@@ -1,6 +1,8 @@
 import ast
+import functools
 from dataclasses import FrozenInstanceError, fields
 from inspect import Parameter, getsource, signature
+from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace
 from typing import Mapping, get_type_hints
@@ -11,6 +13,36 @@ import pytest
 from batchgen.worker import decode_engine
 from batchgen.worker.decode_engine import DecodeRoundPrepOutcome, prepare_decode_round
 from batchgen.worker.gpu_residency import GpuResidencySet
+
+_WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+
+
+def _run_decoupled_gpu_decode_ast():
+    tree = ast.parse(_WORKER_SOURCE.read_text(), filename=str(_WORKER_SOURCE))
+    worker_cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    return next(
+        node for node in worker_cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+    )
+
+
+def _compile_run_decoupled_gpu_decode(**overrides):
+    fn_ast = _run_decoupled_gpu_decode_ast()
+    mod = ast.Module(body=[fn_ast], type_ignores=[])
+    ast.fix_missing_locations(mod)
+    ns = {
+        "functools": functools,
+        "torch": decode_engine.torch,
+        "DecodeProfileCapture": object,
+        "prepare_decode_round": decode_engine.prepare_decode_round,
+        "initialize_decode_round_observability": decode_engine.initialize_decode_round_observability,
+    }
+    ns.update(overrides)
+    exec(compile(mod, str(_WORKER_SOURCE), "exec"), ns)
+    return ns["_run_decoupled_gpu_decode"]
 
 
 class RecordingMap(dict):
@@ -194,17 +226,19 @@ def round_entry(monkeypatch):
         worker.global_batch = batch
         worker._local_to_uuid_map = mapping
         worker._sequences_with_gpu_kv = owner
-        binder = SimpleNamespace(_bind_decode_entry_model_state=bind, _read_decode_step_graph=Mock())
-        decode_engine.DecoupledGpuDecode().run(
-            worker, binder, ["unrelated-decode-uuid"], batch, object(), profile_capture=object(),
+        worker._bind_decode_entry_model_state = bind
+        worker._read_decode_step_graph = Mock()
+        run_fn = _compile_run_decoupled_gpu_decode(
+            prepare_decode_round=prepare,
+            initialize_decode_round_observability=observe,
+            torch=SimpleNamespace(
+                cuda=SimpleNamespace(is_available=is_available, mem_get_info=mem_get_info)
+            ),
+        )
+        run_fn(
+            worker, ["unrelated-decode-uuid"], batch, object(), profile_capture=object(),
         )
 
-    monkeypatch.setattr(decode_engine, "prepare_decode_round", prepare)
-    monkeypatch.setattr(decode_engine, "initialize_decode_round_observability", observe)
-    monkeypatch.setattr(
-        decode_engine, "torch",
-        SimpleNamespace(cuda=SimpleNamespace(is_available=is_available, mem_get_info=mem_get_info)),
-    )
     entry.run = run
     return entry
 
@@ -254,11 +288,10 @@ def test_empty_batch_defers_device_memory_query(round_entry, cuda_available):
     ]
 
     query = round_entry.obs_inputs["device_memory_query"]
-    round_entry.worker.torch_device = "cuda:1"
     if cuda_available:
         event_count = len(round_entry.trace)
         assert query() == (12, 16)
-        assert round_entry.trace[event_count:] == [("mem_get_info", "cuda:1")]
+        assert round_entry.trace[event_count:] == [("mem_get_info", "cuda:0")]
     else:
         assert query is None
 
@@ -366,7 +399,7 @@ def test_prepare_decode_round_matches_moved_statements():
 
 
 def test_caller_has_one_straight_line_preparation_at_round_entry():
-    run, = ast.parse(dedent(getsource(decode_engine.DecoupledGpuDecode.run))).body
+    run = _run_decoupled_gpu_decode_ast()
     prep_call, = (
         node for node in ast.walk(run)
         if isinstance(node, ast.Call)
@@ -382,7 +415,7 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         if gpu_manager is None:
             gpu_manager = getattr(self.core_engine, "gpu_paged_kv_manager", None)
         worker_view = getattr(self.core_engine, "host_paged_kv_worker_view", None)
-        binder._bind_decode_entry_model_state(
+        self._bind_decode_entry_model_state(
             gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
         )
         self._pending_kv_append_tasks = []
@@ -396,16 +429,16 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         pending_load_uuids = _prep_out.pending_load_uuids
         pending_load_local = _prep_out.pending_load_local
         pending_load_global = _prep_out.pending_load_global
-        if not hasattr(worker, '_cumulative_decode_iterations'):
+        if not hasattr(self, '_cumulative_decode_iterations'):
             self._cumulative_decode_iterations = 0
-        if not hasattr(worker, '_cumulative_decode_boundaries'):
+        if not hasattr(self, '_cumulative_decode_boundaries'):
             self._cumulative_decode_boundaries = 0
-        if not hasattr(worker, '_cumulative_boundary_ms'):
+        if not hasattr(self, '_cumulative_boundary_ms'):
             self._cumulative_boundary_ms = 0.0
-        if not hasattr(worker, '_cumulative_forward_ms'):
+        if not hasattr(self, '_cumulative_forward_ms'):
             self._cumulative_forward_ms = 0.0
         _dev_mem_query = (
-            (lambda: torch.cuda.mem_get_info(self.torch_device))
+            functools.partial(torch.cuda.mem_get_info, self.torch_device)
             if torch.cuda.is_available()
             else None
         )
@@ -422,11 +455,11 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
             model_parameters=self.model.parameters,
             torch_device=self.torch_device,
             device_memory_query=_dev_mem_query,
-            step_counters=getattr(worker, "_step_counters", None),
-            probe=getattr(worker, "_criticality_probe", None),
+            step_counters=getattr(self, "_step_counters", None),
+            probe=getattr(self, "_criticality_probe", None),
             probe_adapter=self._graph.cuda_graph_adapter,
-            probe_round_request=getattr(worker, "_criticality_probe_request", None),
-            read_decode_step_graph=binder._read_decode_step_graph,
+            probe_round_request=getattr(self, "_criticality_probe_request", None),
+            read_decode_step_graph=self._read_decode_step_graph,
         )
         self._decode_tokens_unread = False
         self._step_counters = _obs_out.step_counters
