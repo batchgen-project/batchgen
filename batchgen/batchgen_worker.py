@@ -198,10 +198,25 @@ from batchgen.worker.decode_engine import (
 	BATCHGEN_CB_DEBUG,
 	BATCHGEN_DECODE_ASSERT,
 	BATCHGEN_MULTI_BATCH_DIAG,
+	_BOUNDARY_BREAK,
+	_BOUNDARY_CONTINUE,
 	_DECODE_WAIT_ABANDONED,
 	_DECODE_WAIT_COMPLETED,
-	DecoupledGpuDecode,
+	_READBACK_SHUTDOWN,
+	advance_decode_step_counts,
+	complete_decode_step_readback,
+	decide_after_page_boundary,
 	dispatch_page_boundary,
+	execute_decode_step_forward_and_sample,
+	finish_decode_round,
+	initialize_decode_round_observability,
+	prepare_decode_round,
+	prepare_decode_step_forward_metadata,
+	prepare_decode_step_kv_and_profiling,
+	prepare_decode_step_replay_metadata,
+	record_decode_step_heartbeat,
+	record_host_kv_health,
+	verify_boundary_page_table,
 )
 from batchgen.worker.prefill_engine import PrefillEngine, _UNSET
 from batchgen.worker.worker_lifecycle_engine import (
@@ -13827,9 +13842,7 @@ class BatchGenWorker:
 			self._decoding_legacy_modes(new_tokens, decode_uuids, batch, 1, strategy)
 			return decode_uuids, batch
 
-		return DecoupledGpuDecode().run(
-			self,
-			self,
+		return self._run_decoupled_gpu_decode(
 			decode_uuids,
 			batch,
 			new_tokens,
@@ -13838,6 +13851,444 @@ class BatchGenWorker:
 			scale_dict,
 			profile_capture=self._decode_profile_capture_state(),
 		)
+
+	def _run_decoupled_gpu_decode(
+		self,
+		decode_uuids,
+		batch,
+		new_tokens,
+		past_key_states=None,
+		past_value_states=None,
+		scale_dict=None,
+		*,
+		profile_capture: DecodeProfileCapture,
+	):
+		# Setup
+		gpu_manager = self.gpu_paged_kv_cache_manager
+		if gpu_manager is None:
+			gpu_manager = getattr(self.core_engine, "gpu_paged_kv_manager", None)
+
+		worker_view = getattr(self.core_engine, "host_paged_kv_worker_view", None)
+
+		self._bind_decode_entry_model_state(
+			gpu_manager,
+			worker_view,
+			scale_dict,
+			past_key_states,
+			past_value_states,
+			batch,
+		)
+
+		# Async state
+		self._pending_kv_append_tasks = []
+		self._pending_kv_append_tensors = []
+		_prep_out = prepare_decode_round(
+			batch=batch,
+			local_to_uuid_map=self._local_to_uuid_map,
+			sequences_with_gpu_kv=self._sequences_with_gpu_kv,
+		)
+		pending_async_task = _prep_out.pending_async_task
+		pending_load_uuids = _prep_out.pending_load_uuids
+		pending_load_local = _prep_out.pending_load_local
+		pending_load_global = _prep_out.pending_load_global
+
+		# Use cumulative counters that persist across prefill/decode switches
+		if not hasattr(self, '_cumulative_decode_iterations'):
+			self._cumulative_decode_iterations = 0
+		if not hasattr(self, '_cumulative_decode_boundaries'):
+			self._cumulative_decode_boundaries = 0
+		if not hasattr(self, '_cumulative_boundary_ms'):
+			self._cumulative_boundary_ms = 0.0
+		if not hasattr(self, '_cumulative_forward_ms'):
+			self._cumulative_forward_ms = 0.0
+
+		# Device-memory query for the heartbeat's dev_mem fields: one
+		# cudaMemGetInfo per throttled line, never per step, and no query at
+		# all without a device (the fields then say so).
+		_dev_mem_query = (
+			functools.partial(torch.cuda.mem_get_info, self.torch_device)
+			if torch.cuda.is_available()
+			else None
+		)
+
+		_obs_out = initialize_decode_round_observability(
+			rank=self.rank,
+			batch=batch,
+			global_batch=self.global_batch,
+			cumulative_decode_iterations=self._cumulative_decode_iterations,
+			cumulative_decode_boundaries=self._cumulative_decode_boundaries,
+			cumulative_boundary_ms=self._cumulative_boundary_ms,
+			cumulative_forward_ms=self._cumulative_forward_ms,
+			host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
+			sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
+			model_parameters=self.model.parameters,
+			torch_device=self.torch_device,
+			device_memory_query=_dev_mem_query,
+			step_counters=getattr(self, "_step_counters", None),
+			probe=getattr(self, "_criticality_probe", None),
+			probe_adapter=self._graph.cuda_graph_adapter,
+			probe_round_request=getattr(self, "_criticality_probe_request", None),
+			read_decode_step_graph=self._read_decode_step_graph,
+		)
+		self._decode_tokens_unread = False
+		self._step_counters = _obs_out.step_counters
+		local_iteration = _obs_out.local_iteration
+		last_boundary = _obs_out.last_boundary
+		global_batch_size = _obs_out.global_batch_size
+		force_host_boundary = _obs_out.force_host_boundary
+		_page_table_verified_this_batch = _obs_out.page_table_verified_this_batch
+		_new_tokens_pinned = _obs_out.new_tokens_pinned
+		_new_tokens_ready = _obs_out.new_tokens_ready
+		_deferred_readback = _obs_out.deferred_readback
+		_readback_ring = _obs_out.readback_ring
+		_pending_step = _obs_out.pending_step
+		_bad_rows_drain_due = _obs_out.bad_rows_drain_due
+		_sampling_residency = _obs_out.sampling_residency
+		_hb_last_time = _obs_out.heartbeat_last_time
+		_hb_tokens = _obs_out.heartbeat_tokens
+		_dev_mem_query = _obs_out.device_memory_query
+		_step_counters = _obs_out.step_counters
+		_hkv_last_time = _obs_out.hkv_last_time
+		_step_split = _obs_out.step_split
+		_fwd_ring = _obs_out.forward_event_ring
+		_probe = _obs_out.probe
+		_probe_adapter = _obs_out.probe_adapter
+		_probe_round_request = _obs_out.probe_round_request
+		_probe_mismatch_logged = _obs_out.probe_mismatch_logged
+		_decode_step_graph = _obs_out.decode_step_graph
+
+		# Main decode loop — enable decode watchdog for monitoring
+		self.enable_decode_watchdog()
+		while decode_uuids:
+			# --- Decode-step teardown boundary (top of step) ---
+			if self._cohort_shutdown_requested():
+				self._cohort_shutdown_observed = True
+				self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+				return decode_uuids, batch
+
+			_sc_out = advance_decode_step_counts(
+				local_iteration=local_iteration,
+				cumulative_decode_iterations=self._cumulative_decode_iterations,
+			)
+			local_iteration = _sc_out.local_iteration
+			self._cumulative_decode_iterations = _sc_out.cumulative_decode_iterations
+
+			# Feed watchdogs to prevent timeout during long decoding
+			self.feed_watchdog()
+			self.feed_decode_watchdog()
+
+			# Step counters: field bumps and one time compare per step; the
+			# event payload is built only when its interval has elapsed.
+			_hb_out = record_decode_step_heartbeat(
+				rank=self.rank,
+				cumulative_decode_iterations=self._cumulative_decode_iterations,
+				decode_uuids=decode_uuids,
+				global_batch=self.global_batch,
+				step_counters=_step_counters,
+				heartbeat_last_time=_hb_last_time,
+				heartbeat_tokens=_hb_tokens,
+				step_split=_step_split,
+				forward_event_ring=_fwd_ring,
+				pending_step=_pending_step,
+				bad_rows_drain_due=_bad_rows_drain_due,
+				sampling_residency=_sampling_residency,
+				profile_log_suffix=profile_capture.log_suffix,
+				device_memory_query=_dev_mem_query,
+				warn_sampling_bad_rows=self._warn_sampling_bad_rows,
+			)
+			_hb_last_time = _hb_out.heartbeat_last_time
+			_hb_tokens = _hb_out.heartbeat_tokens
+			_step_split = _hb_out.step_split
+			_bad_rows_drain_due = _hb_out.bad_rows_drain_due
+
+			_hkv_out = record_host_kv_health(
+				local_rank=self.local_rank,
+				hkv_last_time=_hkv_last_time,
+				log_host_kv_health=self._log_host_kv_health,
+			)
+			_hkv_last_time = _hkv_out.hkv_last_time
+
+			# Page boundary check - use DECISION_INTERVAL (configurable via BATCHGEN_DECISION_FREQUENCY_PAGES)
+			if force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL:
+				# [DEFERRED_READBACK_BOUNDARY_DRAIN]
+				if _pending_step is not None:
+					_finish = self._finish_deferred_decode_step(
+						_pending_step, _readback_ring, overlapped=False
+					)
+					_pending_step = None
+					if _finish != _DECODE_WAIT_COMPLETED:
+						self._cohort_shutdown_observed = True
+						self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+						return decode_uuids, batch
+					if _bad_rows_drain_due:
+						_bad_rows_drain_due = False
+						self._warn_sampling_bad_rows(_sampling_residency)
+				last_boundary = local_iteration
+				force_host_boundary = False
+
+				(decode_uuids, batch,
+				 pending_async_task, pending_load_uuids,
+				 pending_load_local, pending_load_global,
+				 timing, watermark_triggered) = self._page_boundary_fast(
+					decode_uuids, batch, gpu_manager,
+					pending_async_task, pending_load_uuids,
+					pending_load_local, pending_load_global
+				)
+				self._bump_decode_row_epoch()
+
+				self._cumulative_boundary_ms += timing.total_ms
+				self._cumulative_decode_boundaries += 1
+
+				# Batch may have changed - need to verify page table
+				_page_table_verified_this_batch = False
+
+				_follow_up_out = verify_boundary_page_table(
+					batch=batch,
+					gpu_manager=gpu_manager,
+					local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
+				)
+				_page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
+
+				_decision = decide_after_page_boundary(
+					watermark_triggered=watermark_triggered,
+					timing=timing,
+					decode_uuids=decode_uuids,
+					batch=batch,
+					pending_async_task=pending_async_task,
+					pending_load_uuids=pending_load_uuids,
+					pending_load_local=pending_load_local,
+					pending_load_global=pending_load_global,
+					gpu_manager=gpu_manager,
+					force_host_boundary=force_host_boundary,
+					new_tokens=new_tokens,
+					rank=self.rank,
+					global_batch_size=global_batch_size,
+					admission_queue=self._admission_queue,
+					global_batch=self.global_batch,
+					host_kv_page_stats=getattr(self, "_host_kv_page_stats", None),
+					cumulative_decode_iterations=self._cumulative_decode_iterations,
+					cumulative_decode_boundaries=self._cumulative_decode_boundaries,
+					wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+					integrate_pending_async_load=self._integrate_pending_async_load,
+					put_sequences_on_hold=self._put_sequences_on_hold,
+					poll_admissions=self._poll_admissions,
+					rebuild_page_table_for_batch=self._rebuild_page_table_for_batch,
+					sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
+					rebuild_input_tokens=self._rebuild_input_tokens,
+					host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
+				)
+				decode_uuids = _decision.decode_uuids
+				batch = _decision.batch
+				pending_async_task = _decision.pending_async_task
+				pending_load_uuids = _decision.pending_load_uuids
+				pending_load_local = _decision.pending_load_local
+				pending_load_global = _decision.pending_load_global
+				force_host_boundary = _decision.force_host_boundary
+				new_tokens = _decision.new_tokens
+				_control = _decision.control
+				del _decision
+				if _control == _BOUNDARY_BREAK:
+					break
+				if _control == _BOUNDARY_CONTINUE:
+					continue
+
+			# Forward pass
+			forward_start = time.perf_counter()
+
+			_step_prep = prepare_decode_step_forward_metadata(
+				rank=self.rank,
+				batch=batch,
+				decode_uuids=decode_uuids,
+				global_batch=self.global_batch if batch else None,
+				local_to_uuid_map=self._local_to_uuid_map if batch else None,
+				debug_sequences_for_decode_uuids=self._debug_sequences_for_decode_uuids,
+				read_decode_step_model_metadata=self._read_decode_step_model_metadata,
+				probe_adapter=_probe_adapter,
+				probe_round_request=_probe_round_request,
+				probe_mismatch_logged=_probe_mismatch_logged,
+				decode_assert_enabled=BATCHGEN_DECODE_ASSERT,
+			)
+			batch_sequences = _step_prep.batch_sequences
+			_probe_mismatch_logged = _step_prep.probe_mismatch_logged
+			del _step_prep
+
+			_split_t0 = time.perf_counter()
+			_fwd_slot = _fwd_ring.begin(torch.cuda.current_stream(self.torch_device))
+			_probe_tag = None
+			with torch.inference_mode():
+				_replay_prep = prepare_decode_step_replay_metadata(
+					rank=self.rank,
+					decode_group_idx=self._decode_group_idx,
+					local_iteration=local_iteration,
+					batch=batch,
+					batch_sequences=batch_sequences,
+					new_tokens=new_tokens,
+					page_table_verified_this_batch=_page_table_verified_this_batch,
+					gpu_manager=gpu_manager,
+					multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG,
+					rebind_decode_replay_model_metadata=self._rebind_decode_replay_model_metadata,
+				)
+				new_tokens = _replay_prep.new_tokens
+				_page_table_verified_this_batch = _replay_prep.page_table_verified_this_batch
+				del _replay_prep
+
+				if (
+					self._graph.whole_model_graph
+					or self._glm5_whole_model_graph_requested_for_current_batch()
+				):
+					_all_rank_counts = getattr(self, "_current_decode_rank_token_counts", None)
+					_cached_local_bsz = int(getattr(self, "_current_decode_local_batch_size", -1))
+					_max_bs = int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0)
+					if _all_rank_counts is None or _max_bs <= 0 or _cached_local_bsz != len(batch):
+						_max_bs = self._sync_decode_moe_rank_counts(
+							batch,
+							reason="decode_step_batch_change",
+						)
+						_all_rank_counts = getattr(self, "_current_decode_rank_token_counts", None)
+					_max_bs = max(int(_max_bs), 1)
+				else:
+					_max_bs = max(len(batch), 1)
+					_all_rank_counts = None
+
+				_post_prep = prepare_decode_step_kv_and_profiling(
+					rank=self.rank,
+					local_iteration=local_iteration,
+					cumulative_decode_iterations=self._cumulative_decode_iterations,
+					batch=batch,
+					batch_sequences=batch_sequences,
+					gpu_manager=gpu_manager,
+					graph_state=self._graph,
+					live_max_rank_bsz=int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0),
+					live_rank_counts=getattr(self, "_current_decode_rank_token_counts", None),
+					install_decode_kv_append_callbacks=self._install_decode_kv_append_callbacks,
+					glm5_whole_model_graph_current_bucket_missing=(
+						self._glm5_whole_model_graph_current_bucket_missing
+					),
+					log_glm5_graph_path_for_forward=self._log_glm5_graph_path_for_forward,
+					nsys_decode_profile_begin_forward=self._nsys_decode_profile_begin_forward,
+				)
+				_nsys_forward_idx = _post_prep.nsys_forward_idx
+				del _post_prep
+
+				_fwd_out = execute_decode_step_forward_and_sample(
+					rank=self.rank,
+					batch=batch,
+					batch_sequences=batch_sequences,
+					new_tokens=new_tokens,
+					max_bs=_max_bs,
+					all_rank_counts=_all_rank_counts,
+					local_iteration=local_iteration,
+					nsys_forward_idx=_nsys_forward_idx,
+					torch_device=self.torch_device,
+					gpu_manager=gpu_manager,
+					graph_state=self._graph,
+					core_engine=self.core_engine,
+					model=self.model,
+					weight_passes=self._weight_passes,
+					decode_step_graph=_decode_step_graph,
+					sampling_residency=_sampling_residency,
+					probe=_probe,
+					whole_graph_eager_servable_reasons=self._WHOLE_GRAPH_EAGER_SERVABLE_REASONS,
+					assert_decode_step_within_graph_buckets=self._assert_decode_step_within_graph_buckets,
+					read_decode_max_seqlen=self._read_decode_max_seqlen,
+					read_decode_cache_seqlens=self._read_decode_cache_seqlens,
+					read_decode_position_ids=self._read_decode_position_ids,
+					read_decode_cur_batch=self._read_decode_cur_batch,
+					read_decode_attention_mask=self._read_decode_attention_mask,
+					read_decode_kv_append_callbacks=self._read_decode_kv_append_callbacks,
+					whole_graph_capture_signature=self._glm5_whole_model_graph_capture_signature,
+					whole_graph_requested_for_current_batch=(
+						self._glm5_whole_model_graph_requested_for_current_batch
+					),
+					whole_graph_path_state=self._glm5_whole_graph_path_state,
+					warn_decode_graph_span_exceeded=self._warn_decode_graph_span_exceeded,
+					whole_graph_compare_requested_for_current_batch=(
+						self._glm5_whole_model_graph_compare_requested_for_current_batch
+					),
+					whole_graph_timing_requested_for_current_batch=(
+						self._glm5_whole_model_graph_timing_requested_for_current_batch
+					),
+					decode_whole_model_segment_name=self._decode_whole_model_segment_name,
+					prepare_layer_graph_inputs=self._prepare_glm5_layer_graph_inputs,
+					whole_model_replay_page_inputs=self._whole_model_replay_page_inputs,
+					force_segmented_graph_eager=self._glm5_force_segmented_graph_eager,
+					compare_whole_model_graph_logits=self._compare_glm5_whole_model_graph_logits,
+					whole_graph_compare_fail_on_mismatch=(
+						self._glm5_whole_model_graph_compare_fail_on_mismatch
+					),
+					select_tokens=self._select_tokens,
+					decode_model_forward=self._glm5_decode_model_forward,
+					nsys_decode_profile_end_forward=self._nsys_decode_profile_end_forward,
+				)
+				new_tokens_out = _fwd_out.new_tokens
+				_probe_tag = _fwd_out.probe_tag
+				del _fwd_out
+
+			new_tokens = new_tokens_out
+			_split_t1 = time.perf_counter()
+			_fwd_ring.end(_fwd_slot, torch.cuda.current_stream(self.torch_device), tag=_probe_tag)
+
+			_rb_out = complete_decode_step_readback(
+				deferred_readback=_deferred_readback,
+				new_tokens=new_tokens,
+				batch=batch,
+				batch_sequences=batch_sequences,
+				local_iteration=local_iteration,
+				forward_start=forward_start,
+				split_t0=_split_t0,
+				split_t1=_split_t1,
+				torch_device=self.torch_device,
+				readback_ring=_readback_ring,
+				pending_step=_pending_step,
+				new_tokens_pinned=_new_tokens_pinned,
+				new_tokens_ready=_new_tokens_ready,
+				pending_kv_append_tasks=self._pending_kv_append_tasks,
+				step_split=_step_split,
+				fwd_ring=_fwd_ring,
+				probe=_probe,
+				finish_deferred_decode_step=self._finish_deferred_decode_step,
+				begin_deferred_decode_step=self._begin_deferred_decode_step,
+				flush_deferred_kv_to_host=self._flush_deferred_kv_to_host,
+				wait_decode_tokens=self._wait_decode_tokens,
+				wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+				cohort_shutdown_requested=self._cohort_shutdown_requested,
+				is_sequence_completed=self._is_sequence_completed,
+				append_trajectory_tokens=self._append_trajectory_tokens,
+				apply_decode_row_token=self._apply_decode_row_token,
+			)
+			_pending_step = _rb_out.pending_step
+			_new_tokens_pinned = _rb_out.new_tokens_pinned
+			_rb_control = _rb_out.control
+			_rb_ms_delta = _rb_out.forward_ms_delta
+			del _rb_out
+			if _rb_control == _READBACK_SHUTDOWN:
+				self._cohort_shutdown_observed = True
+				self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+				return decode_uuids, batch
+			self._cumulative_forward_ms += _rb_ms_delta
+
+		finish_decode_round(
+			rank=self.rank,
+			pending_step=_pending_step,
+			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+			pending_async_task=pending_async_task,
+			torch_device=self.torch_device,
+			step_counters=_step_counters,
+			step_counters_interval_s=STEP_COUNTERS_INTERVAL_S,
+			step_split=_step_split,
+			fwd_ring=_fwd_ring,
+			profile_capture=profile_capture,
+			probe=_probe,
+			teardown_decode_model_state=self._teardown_decode_model_state,
+			cumulative_decode_boundaries=self._cumulative_decode_boundaries,
+			cumulative_decode_iterations=self._cumulative_decode_iterations,
+			cumulative_forward_ms=self._cumulative_forward_ms,
+			cumulative_boundary_ms=self._cumulative_boundary_ms,
+			cb_debug=BATCHGEN_CB_DEBUG,
+			decision_interval=self.DECISION_INTERVAL,
+			disable_decode_watchdog=self.disable_decode_watchdog,
+		)
+		return decode_uuids, batch
 
 	def _wait_pending_kv_append_tasks(
 		self,

@@ -2159,15 +2159,11 @@ def _worker_class() -> ast.ClassDef:
 
 
 def _decode_engine_run() -> ast.FunctionDef:
-    if "run" not in _decode_engine_tree_cache:
-        _decode_engine_tree_cache["run"] = ast.parse(DECODE_ENGINE_PATH.read_text())
-    # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
-    tree = _decode_engine_tree_cache["run"]
-    cls = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode"
+    cls = _worker_class()
+    return next(
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
     )
-    return next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "run")
 
 
 def _worker_method(name: str) -> ast.FunctionDef:

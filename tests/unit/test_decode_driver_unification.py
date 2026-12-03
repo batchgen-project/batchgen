@@ -265,7 +265,11 @@ def test_end_decode_step_is_the_retired_finally():
 
 
 def _decode_run():
-    return _class_method(ENGINE_SOURCE, "DecoupledGpuDecode", "run")
+    return _class_method(
+        (ROOT / "batchgen" / "batchgen_worker.py").read_text(),
+        "BatchGenWorker",
+        "_run_decoupled_gpu_decode",
+    )
 
 
 def _decode_forward_helper():
@@ -310,7 +314,7 @@ def test_the_driver_owns_exactly_one_step_dispatch():
         if isinstance(node, ast.Call) and ast.unparse(node.func) == initialize.name
         for kw in node.keywords if kw.arg == "read_decode_step_graph"
     ]
-    assert [ast.unparse(arg) for arg in args] == ["binder._read_decode_step_graph"]
+    assert [ast.unparse(arg) for arg in args] == ["self._read_decode_step_graph"]
 
 
 def test_the_dispatch_order_matches_the_retired_hook():

@@ -27,12 +27,12 @@ ENGINE = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "decode_e
 
 
 def _method(name):
-    # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
-    source = ENGINE.read_text() if name == "decoding_continuous" else WORKER.read_text()
+    source = WORKER.read_text()
     tree = ast.parse(source)
+    target = "_run_decoupled_gpu_decode" if name == "decoding_continuous" else name
     return next(n for n in ast.walk(tree)
                 if isinstance(n, ast.FunctionDef)
-                and n.name == ("run" if name == "decoding_continuous" else name))
+                and n.name == target)
 
 
 def _is_wait_call(node):

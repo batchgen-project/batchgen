@@ -23,16 +23,18 @@ def _stored(nodes) -> set[str]:
 
 def _target_functions() -> list[ast.FunctionDef]:
     tree = ast.parse(SOURCE.read_text())
+    worker_tree = ast.parse((SOURCE.parents[1] / "batchgen_worker.py").read_text())
     found = []
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "prepare_decode_step_replay_metadata":
             found.append(node)
-        elif isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode":
+    for node in worker_tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker":
             for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "run":
+                if isinstance(item, ast.FunctionDef) and item.name == "_run_decoupled_gpu_decode":
                     found.append(item)
     if len(found) != 2:
-        raise AssertionError("DecoupledGpuDecode.run or prepare_decode_step_replay_metadata not found")
+        raise AssertionError("_run_decoupled_gpu_decode or prepare_decode_step_replay_metadata not found")
     return found
 
 

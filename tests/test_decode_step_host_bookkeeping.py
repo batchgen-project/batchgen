@@ -33,10 +33,8 @@ TREE = ast.parse(SOURCE)
 
 def _method(name):
     if name == "decoding_continuous":
-        # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
-        tree = ast.parse(ENGINE.read_text())
-        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DecoupledGpuDecode")
-        return next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "run")
+        cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker")
+        return next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
     # S10c: a delegated method resolves to its engine body (worker shape).
     if name in delegated_method_names():
         return worker_shaped_method_node(name)

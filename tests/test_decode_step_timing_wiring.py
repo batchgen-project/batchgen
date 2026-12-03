@@ -13,16 +13,15 @@ ENGINE = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "decode_e
 
 
 def _decoding_continuous():
-    # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
-    source = ENGINE.read_text()
+    source = WORKER.read_text()
     tree = ast.parse(source)
     worker = next(
         node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode"
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
     )
     fn = next(
         node for node in worker.body
-        if isinstance(node, ast.FunctionDef) and node.name == "run"
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
     )
     return source, fn
 
@@ -119,9 +118,9 @@ def test_forward_event_pair_brackets_forward_and_sample():
 
 
 def test_forward_events_are_timing_events_harvested_after_the_split():
-    source, _ = _decoding_continuous()
+    engine_tree = ast.parse(ENGINE.read_text())
     initialize = next(
-        node for node in ast.parse(source).body
+        node for node in engine_tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
     )
     ring_ctor = [
@@ -162,8 +161,8 @@ def test_decode_loop_never_captures_a_cuda_graph():
 
 
 def test_heartbeat_lines_use_the_new_split_labels():
-    source, fn = _decoding_continuous()
-    tree = ast.parse(source)
+    _, fn = _decoding_continuous()
+    tree = ast.parse(ENGINE.read_text())
     heartbeat = next(
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "record_decode_step_heartbeat"
