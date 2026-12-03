@@ -105,20 +105,27 @@ def test_required_tokens_helper_signature():
     assert [a.arg for a in fn.args.kwonlyargs] == ["page_size"]
 
 
+def _glm5_adapter_prepare_capture() -> ast.FunctionDef:
+    adapter_path = _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
+    return _method(_class(_tree(adapter_path), "Glm5CudaGraphAdapter"), "prepare_capture")
+
+
 def test_build_block_derives_all_short_from_required_tokens():
-    build = _function_containing_call("self._glm5_dsa_graph_score_capacity_tokens")
+    build = _glm5_adapter_prepare_capture()
     src = ast.unparse(build)
 
-    (required_call,) = _calls_to(build, "self._glm5_dsa_graph_required_tokens")
-    assert [ast.unparse(a) for a in required_call.args] == ["active_sequence_ids"]
-    assert _kwargs(required_call) == {"page_size": "primary_page_size"}
+    (required_call,) = _calls_to(build, "setup_ctx.required_tokens_fn")
+    assert [ast.unparse(a) for a in required_call.args] == [
+        "active_sequence_ids",
+        "primary_page_size",
+    ]
 
-    assert "required_seqlen = self._glm5_dsa_graph_required_tokens(" in src
+    assert "required_seqlen =" in src
     # index_topk must come from the live indexer module (the value the
     # scoring kernels use), never from model_config: a local-checkpoint
     # config may not carry the field.
-    assert "index_topk_cfg = int(getattr(_first_indexer, 'index_topk', 0) or 0)" in src
-    assert "self._graph.glm5_whole_model_index_topk = index_topk_cfg" in src
+    assert "index_topk_cfg = int(getattr(first_indexer, 'index_topk', 0) or 0)" in src
+    assert "('glm5_whole_model_index_topk', index_topk_cfg)" in src
     assert "model_config, 'index_topk'" not in src
     # ONE general graph lifetime (POIS 2026-10-13): the lifetime is no longer
     # derived per batch from required_seqlen vs index_topk. That derivation
@@ -131,14 +138,14 @@ def test_build_block_derives_all_short_from_required_tokens():
         "all_short = bool(index_topk_cfg) and required_seqlen <= index_topk_cfg"
         not in src
     )
-    assert "self._graph.glm5_whole_model_all_short = all_short" in src
+    assert "('glm5_whole_model_all_short', all_short)" in src
     # graph_max_seqlen keeps the capacity-based sizing.
-    assert "graph_max_seqlen = int(capacity_seqlen)" in src
+    assert "graph_max_seqlen = int(self._score_capacity_tokens(" in src
 
 
 @pytest.mark.parametrize("ctor", ["Glm5FullDsaAttnSegment", "Glm5ReuseTopkAttnSegment"])
 def test_both_segment_constructors_receive_all_short(ctor):
-    build = _function_containing_call("self._glm5_dsa_graph_score_capacity_tokens")
+    build = _glm5_adapter_prepare_capture()
     calls = _calls_to(build, ctor)
     assert len(calls) == 1, ctor
     assert _kwargs(calls[0]).get("all_short") == "all_short"
@@ -148,8 +155,8 @@ def test_all_short_flag_is_reset_with_the_whole_model_segment():
     tree = _tree(_WORKER_SRC)
     # The delegated engine bodies (worker shape) are scanned alongside the
     # worker; D5 made the release-state helper a plain engine function over
-    # the handed graph-state object, so its own spelling (`graph.`) is
-    # scanned too.
+    # the handed graph-state object, and Phase E2-b moved capture-OOM rollback
+    # into Glm5CudaGraphAdapter.prepare_capture / on_capture_oom.
     functions = list(ast.walk(tree)) + [
         worker_shaped_method_node(name) for name in sorted(delegated_method_names())
     ] + list(ast.walk(_tree(
@@ -180,6 +187,11 @@ def test_all_short_flag_is_reset_with_the_whole_model_segment():
                     following,
                 )
                 resets += 1
+    adapter_src = (
+        _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
+    ).read_text()
+    if "('glm5_whole_model_all_short', False)" in adapter_src or '(\"glm5_whole_model_all_short\", False)' in adapter_src:
+        resets += 1
     # Release-state helper, capture-OOM rollback, and model unload.
     assert resets >= 3
 
@@ -375,9 +387,16 @@ def test_admission_refuses_over_budget_rows_in_an_all_short_lifetime():
 
 
 def test_guards_read_the_stored_index_topk():
-    # Repatriation: the capture loop's consumers live in GraphRuntime now;
-    # the count spans the worker plus that delegated body.
-    source = _WORKER_SRC.read_text() + delegated_method_source("_setup_cuda_graphs")
+    # Repatriation: the capture loop's consumers live in GraphRuntime and
+    # Glm5CudaGraphAdapter now; the count spans worker + delegated + adapter.
+    adapter_source = (
+        _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
+    ).read_text()
+    source = (
+        _WORKER_SRC.read_text()
+        + delegated_method_source("_setup_cuda_graphs")
+        + adapter_source
+    )
     assert source.count("glm5_whole_model_index_topk", 0) >= 5
     # No guard reads index_topk off model_config any more (the step-state
     # hint helper at module level is a separate, pre-existing consumer).
