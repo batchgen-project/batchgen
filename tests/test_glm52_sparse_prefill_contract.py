@@ -504,11 +504,17 @@ def test_glm52_prefill_reuses_one_topk_buffer_across_shared_layers(monkeypatch):
     # index-K cache with a rotation decode does not read back. The worker
     # binds this in production (batchgen_worker.py), so the fixture must too;
     # ``is_page_split=True`` is GLM-5.2's FP8 indexer, i.e. rotation OFF.
+    aux_view = types.SimpleNamespace(is_page_split=True)
     monkeypatch.setattr(
         AttnWrapperBase,
         "host_paged_kv_worker_view_aux",
-        types.SimpleNamespace(is_page_split=True),
+        aux_view,
         raising=False,
+    )
+    monkeypatch.setattr(
+        AttnWrapperBase.current_phase_state(),
+        "host_paged_kv_worker_view_aux",
+        aux_view,
     )
     monkeypatch.setattr(
         GLM5AttnWrapper,

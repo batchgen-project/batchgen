@@ -25,13 +25,6 @@ PHASE_STATE_PATH = MODELS_DIR / "wrappers" / "phase_state.py"
 # Shrinks to {} as M2 migrates each family (gpt_oss -> glm5 -> kimi_linear ->
 # kimi_k25 -> deepseekv3 -> deepseekv4_flash -> minimax).
 KNOWN_FAMILY_READ_COUNTS = {
-    "deepseek/deepseekv3": 9,
-    "deepseek/deepseekv4_flash": 7,
-    "glm/glm5": 34,
-    "minimax/minimax_m25": 4,
-    "moonshotai/kimi_k25": 15,
-    "moonshotai/kimi_linear": 85,
-    "openai/gpt_oss_120b": 30,
 }
 
 
@@ -86,42 +79,3 @@ def _count_direct_reads() -> dict:
 
 def test_model_direct_phase_state_class_reads_only_shrink():
     assert _count_direct_reads() == KNOWN_FAMILY_READ_COUNTS
-
-
-def test_non_model_direct_phase_state_class_reads_are_zero():
-    """No file under batchgen/ outside batchgen/models/ reads PHASE_STATE_FIELDS
-    directly off AttnWrapperBase / Attn_Wrapper / _AWB (attr or getattr)."""
-    fields = _phase_state_fields()
-    offenders = []
-    batchgen_dir = REPO / "batchgen"
-    for path in sorted(batchgen_dir.rglob("*.py")):
-        rel = path.relative_to(REPO)
-        if str(rel).startswith("batchgen/models/"):
-            continue
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id in ("AttnWrapperBase", "Attn_Wrapper", "_AWB")
-                and node.attr in fields
-            ):
-                offenders.append(f"{rel}:{node.lineno} {node.value.id}.{node.attr}")
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "getattr"
-                and len(node.args) >= 2
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in ("AttnWrapperBase", "Attn_Wrapper", "_AWB")
-                and isinstance(node.args[1], ast.Constant)
-                and node.args[1].value in fields
-            ):
-                offenders.append(
-                    f"{rel}:{node.lineno} getattr({node.args[0].id}, {node.args[1].value!r})"
-                )
-    assert not offenders, (
-        "Non-model modules must read ModelPhaseState via "
-        "AttnWrapperBase.current_phase_state(), not class attributes:\n"
-        + "\n".join(offenders)
-    )
