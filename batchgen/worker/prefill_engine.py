@@ -2123,7 +2123,7 @@ class PrefillEngine:
                     f"Rank {ctx.rank}: sequence {global_id} holds a live "
                     "trajectory attachment but this rank has no restorer"
                 )
-            del ctx.traj.trajectory_attachments[global_id]
+            ctx.traj.pop_attachment(global_id)
             restorer.decline(
                 attachment,
                 reason=DECLINE_NOT_PLANNED,
@@ -5059,8 +5059,7 @@ class PrefillEngine:
         # is introduced. The predicate is broadcast-identical (the flag is on
         # the batch's own sequences and the batch is replicated), so every rank
         # reaches the gather with the same expectation.
-        traj.trajectory_arena_payload = {}
-        traj.trajectory_mirrored_restores = {}
+        traj.reset_pass_mirror()
         mirror_trajectory = (
             attn_group_size > 1
             and enable_prefix_cache

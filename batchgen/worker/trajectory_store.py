@@ -59,6 +59,40 @@ class TrajectoryStore:
 
     # ------------------------------ token-book accessors -----------------
 
+    def install_book(self, *, book, memfd) -> None:
+        """Bind the node-shared trajectory book and its backing memfd."""
+        self.trajectory_memfd = memfd
+        self.trajectory_book = book
+
+    def record_capacity_signature(self, signature) -> bool:
+        """Store a new capacity signature; return False when unchanged."""
+        if self.trajectory_pool_capacity_signature == signature:
+            return False
+        self.trajectory_pool_capacity_signature = signature
+        return True
+
+    def record_attachment(self, global_id: int, attachment) -> None:
+        """Attach a live frontier restore handle to a sequence."""
+        self.trajectory_attachments[int(global_id)] = attachment
+
+    def pop_attachment(self, global_id: int, default=None):
+        """Remove and return a sequence's live frontier attachment."""
+        return self.trajectory_attachments.pop(int(global_id), default)
+
+    def reset_pass_mirror(self) -> None:
+        """Clear per-pass mirrored frontier arenas and restore decisions."""
+        self.trajectory_arena_payload = {}
+        self.trajectory_mirrored_restores = {}
+
+    def set_pass_mirror(self, *, arena_payload: dict, mirrored_restores: dict) -> None:
+        """Adopt the serve-group leader's per-pass mirrored frontier payloads."""
+        self.trajectory_arena_payload = dict(arena_payload)
+        self.trajectory_mirrored_restores = dict(mirrored_restores)
+
+    def clear_arena_payload(self) -> None:
+        """Clear per-pass arena payloads after frontier finalization."""
+        self.trajectory_arena_payload = {}
+
     def slot_for(self, uuid: str) -> int:
         if self.trajectory_book is None:
             raise RuntimeError("unified trajectory pool is not initialized")

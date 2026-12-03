@@ -552,3 +552,40 @@ def test_fold_is_deterministic_across_simulated_ranks():
 	entries = [store.trajectory_session_groups.entries for store in stores]
 	assert all(value == entries[0] for value in entries)
 
+
+def test_owner_mutation_methods_manage_store_fields():
+	store = TrajectoryStore()
+	book = object()
+	memfd = object()
+	store.install_book(book=book, memfd=memfd)
+	assert store.trajectory_book is book
+	assert store.trajectory_memfd is memfd
+
+	sig = (10, 8, 64, 2, 32)
+	assert store.record_capacity_signature(sig) is True
+	assert store.trajectory_pool_capacity_signature == sig
+	assert store.record_capacity_signature(sig) is False
+
+	att = object()
+	store.record_attachment(7, att)
+	assert store.trajectory_attachments == {7: att}
+	assert store.pop_attachment(7) is att
+	assert store.pop_attachment(7) is None
+
+	arenas = {7: {"pseudo_sid": -1}}
+	restores = {7: {"boundary_tokens": 64}}
+	store.set_pass_mirror(arena_payload=arenas, mirrored_restores=restores)
+	assert store.trajectory_arena_payload == arenas
+	assert store.trajectory_mirrored_restores == restores
+	assert store.trajectory_arena_payload is not arenas
+	assert store.trajectory_mirrored_restores is not restores
+
+	store.clear_arena_payload()
+	assert store.trajectory_arena_payload == {}
+	assert store.trajectory_mirrored_restores == restores
+
+	store.set_pass_mirror(arena_payload=arenas, mirrored_restores=restores)
+	store.reset_pass_mirror()
+	assert store.trajectory_arena_payload == {}
+	assert store.trajectory_mirrored_restores == {}
+
