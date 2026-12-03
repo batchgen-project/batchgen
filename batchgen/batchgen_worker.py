@@ -9,7 +9,6 @@ import math
 import os
 import socket
 import threading
-import sys
 import time
 from typing import (
 	AbstractSet,
