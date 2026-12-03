@@ -381,10 +381,7 @@ def test_each_module_has_only_its_named_write_surface():
             # handed by the worker.
             "writes": {
                 "ctx.model.model._use_flash_attention_2",
-                "ctx.traj.trajectory_attachments[]",
                 "prefix_states[]",
-                "traj.trajectory_arena_payload",
-                "traj.trajectory_mirrored_restores",
                 "wave.executor",
                 "wave.pool",
                 "wave.probe_debug",

@@ -226,6 +226,7 @@ MODULE_CONTRACT = {
         "seq.prompt_length",
         "seqs[].global_idx",
         "seqs[].prompt_length",
+        "traj.reset_pass_mirror",
         "traj.trajectory_book",
         "uuid_to_local_map.get",
         "wave.global_ids",
@@ -243,10 +244,7 @@ MODULE_CONTRACT = {
     ),
     "writes": (
         "ctx.model.model._use_flash_attention_2",
-        "ctx.traj.trajectory_attachments[]",
         "prefix_states[]",
-        "traj.trajectory_arena_payload",
-        "traj.trajectory_mirrored_restores",
         "wave.executor",
         "wave.pool",
         "wave.probe_debug",
@@ -2289,7 +2287,7 @@ class PrefillEngine:
                     f"Rank {ctx.rank}: sequence {global_id} holds a live "
                     "trajectory attachment but this rank has no restorer"
                 )
-            del ctx.traj.trajectory_attachments[global_id]
+            ctx.traj.pop_attachment(global_id)
             restorer.decline(
                 attachment,
                 reason=DECLINE_NOT_PLANNED,
@@ -5225,8 +5223,7 @@ class PrefillEngine:
         # is introduced. The predicate is broadcast-identical (the flag is on
         # the batch's own sequences and the batch is replicated), so every rank
         # reaches the gather with the same expectation.
-        traj.trajectory_arena_payload = {}
-        traj.trajectory_mirrored_restores = {}
+        traj.reset_pass_mirror()
         mirror_trajectory = (
             attn_group_size > 1
             and enable_prefix_cache
