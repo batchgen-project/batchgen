@@ -242,7 +242,7 @@ _step_prep = prepare_decode_step_forward_metadata(
     global_batch=self.global_batch if batch else None,
     local_to_uuid_map=self._local_to_uuid_map if batch else None,
     debug_sequences_for_decode_uuids=self._debug_sequences_for_decode_uuids,
-    read_decode_step_model_metadata=binder._read_decode_step_model_metadata,
+    read_decode_step_model_metadata=self._read_decode_step_model_metadata,
     probe_adapter=_probe_adapter,
     probe_round_request=_probe_round_request,
     probe_mismatch_logged=_probe_mismatch_logged,
@@ -266,7 +266,7 @@ finish_decode_round(
     fwd_ring=_fwd_ring,
     profile_capture=profile_capture,
     probe=_probe,
-    teardown_decode_model_state=binder._teardown_decode_model_state,
+    teardown_decode_model_state=self._teardown_decode_model_state,
     cumulative_decode_boundaries=self._cumulative_decode_boundaries,
     cumulative_decode_iterations=self._cumulative_decode_iterations,
     cumulative_forward_ms=self._cumulative_forward_ms,
@@ -333,7 +333,7 @@ def _calls(node, name):
 
 
 def _boundary(tree):
-    run = _method(tree, "DecoupledGpuDecode", "run")
+    run = _method(tree, "BatchGenWorker", "_run_decoupled_gpu_decode")
     (loop,) = [node for node in run.body
                if isinstance(node, ast.While) and ast.unparse(node.test) == "decode_uuids"]
     (guard,) = [node for node in loop.body if isinstance(node, ast.If) and ast.unparse(node.test) ==
@@ -441,7 +441,7 @@ def _assert_body(tree):
 
 
 def test_boundary_decision_caller_order_and_wiring():
-    _assert_caller(_tree(_ENGINE_SOURCE))
+    _assert_caller(_tree(_WORKER_SOURCE))
 
 
 def test_boundary_decision_body_equivalence_and_signature():
@@ -467,7 +467,7 @@ def test_boundary_decision_body_equivalence_and_signature():
 
 def _run_boundary(worker, *, helper=decode_engine.decide_after_page_boundary):
     """Execute the real guarded caller statements and stop at the first loop action."""
-    _, _, guard = _boundary(_tree(_ENGINE_SOURCE))
+    _, _, guard = _boundary(_tree(_WORKER_SOURCE))
     driver = ast.parse("""
 def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
     _pending_step = _readback_ring = _sampling_residency = None
@@ -1191,13 +1191,14 @@ def _remove_statement(node, spelling):
 
 
 def test_boundary_decision_mutations_are_rejected(monkeypatch):
+    worker_tree = _tree(_WORKER_SOURCE)
     engine = _tree(_ENGINE_SOURCE)
-    _assert_caller(engine)
+    _assert_caller(worker_tree)
     _assert_body(engine)
     prefix_length = len(ast.parse(_CALLER_PREFIX).body)
     for mutation in ("swap cumulative publications", "helper before flag rebind",
                      "break before local rebinding"):
-        mutant = deepcopy(engine)
+        mutant = deepcopy(worker_tree)
         _, _, guard = _boundary(mutant)
         body = guard.body
         if mutation == "swap cumulative publications":

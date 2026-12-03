@@ -132,9 +132,16 @@ def test_every_sync_reason_is_classified_exactly_once():
 
 
 def test_phase_entry_sync_runs_once_per_decode_phase():
+    worker_tree = ast.parse((ROOT / "batchgen" / "batchgen_worker.py").read_text())
+    worker_cls = next(
+        node for node in worker_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    run = next(
+        node for node in worker_cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+    )
     tree = ast.parse(DECODE_ENGINE.read_text())
-    run = next(node for node in ast.walk(tree)
-               if isinstance(node, ast.FunctionDef) and node.name == "run")
     initialize = next(node for node in tree.body
                       if isinstance(node, ast.FunctionDef)
                       and node.name == "initialize_decode_round_observability")

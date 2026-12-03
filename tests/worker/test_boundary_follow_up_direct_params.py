@@ -62,11 +62,16 @@ return BoundaryFollowUpOutcome(page_table_verified_this_batch=_page_table_verifi
 """
 
 
+def _worker_tree():
+    path = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    return ast.parse(path.read_text(), filename=str(path))
+
+
 def _boundary(tree):
-    engine = next(node for node in tree.body
-                  if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode")
-    run = next(node for node in engine.body
-               if isinstance(node, ast.FunctionDef) and node.name == "run")
+    worker_cls = next(node for node in tree.body
+                      if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker")
+    run = next(node for node in worker_cls.body
+               if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode")
     loop = next(node for node in run.body
                 if isinstance(node, ast.While) and ast.unparse(node.test) == "decode_uuids")
     (boundary,) = [
@@ -143,7 +148,7 @@ def _assert_caller_order(tree):
         "rebuild_input_tokens": "self._rebuild_input_tokens",
         "host_capacity_due_all_ranks": "self._host_capacity_due_all_ranks",
     }
-    (helper,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+    (helper,) = [node for node in _engine_tree().body if isinstance(node, ast.FunctionDef)
                  and node.name == "decide_after_page_boundary"]
     watermark = helper.body[1]
     assert isinstance(watermark, ast.If)
@@ -362,7 +367,7 @@ class _BoundaryWorker:
 
 
 def _execute_boundary(worker):
-    _, boundary = _boundary(_engine_tree())
+    _, boundary = _boundary(_worker_tree())
     entry = ast.parse("""
 def execute(self, gpu_manager):
     decode_uuids, batch = self.initial_uuids, self.initial_batch
@@ -451,7 +456,7 @@ def test_recovery_rebuilds_once_from_the_pre_mapper_snapshot(slots, mutate_durin
 
 
 def test_boundary_wiring_preserves_dispatch_and_shutdown_order():
-    _assert_caller_order(_engine_tree())
+    _assert_caller_order(_worker_tree())
 
     def unexpected(*args, **kwargs):
         raise AssertionError("unexpected post-boundary collaborator")

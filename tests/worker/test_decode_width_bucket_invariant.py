@@ -275,23 +275,40 @@ def test_every_decode_configure_width_derives_from_the_width_helper():
 
 def test_every_decode_model_load_lets_the_loader_size_the_width():
     # S9 moved one call site (the lifecycle rebuild) into
-    # WorkerLifecycleEngine; the invariant spans both classes.
-    engine_tree = ast.parse(
+    # WorkerLifecycleEngine, and D8 moved the wave-dispatch call site into
+    # decode_engine.run_decode_wave_iteration (bound to self._load_decode_model).
+    lifecycle_tree = ast.parse(
         (WORKER_SOURCE.parent / "worker" / "worker_lifecycle_engine.py").read_text()
     )
-    calls = [
+    decode_tree = ast.parse(
+        (WORKER_SOURCE.parent / "worker" / "decode_engine.py").read_text()
+    )
+    worker_cls = _worker_class(_worker_tree())
+    direct_calls = [
         node
-        for tree in (_worker_class(_worker_tree()), engine_tree)
+        for tree in (worker_cls, lifecycle_tree)
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "_load_decode_model"
     ]
-    assert len(calls) == 3
-    for call in calls:
+    engine_calls = [
+        node
+        for node in ast.walk(decode_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "load_decode_model"
+    ]
+    assert len(direct_calls) + len(engine_calls) == 3
+    for call in direct_calls:
         assert len(call.args) + len(call.keywords) == 1
         assert ast.unparse(call.args[0] if call.args else call.keywords[0].value) == (
             "self.comm"
+        )
+    for call in engine_calls:
+        assert len(call.args) + len(call.keywords) == 1
+        assert ast.unparse(call.args[0] if call.args else call.keywords[0].value) == (
+            "comm"
         )
 
 
@@ -418,13 +435,13 @@ def test_decode_step_without_a_live_graph_checks_the_derived_ladder():
 
 
 def test_decode_loop_has_no_over_bucket_eager_exemption():
-    # S4b: the decode loop body runs in DecoupledGpuDecode (decode_engine.py);
+    # The decode forward-and-sample helper runs in decode_engine.py;
     # the worker keeps no copy of the over-bucket exemption either.
     assert "_glm5_whole_graph_over_bucket" not in WORKER_SOURCE.read_text()
     source = (WORKER_SOURCE.parent / "worker" / "decode_engine.py").read_text()
     assert "_glm5_whole_graph_over_bucket" not in source
-    assert "self._assert_decode_step_within_graph_buckets(_max_bs)" in source
+    assert "assert_decode_step_within_graph_buckets(max_bs)" in source
     # The check precedes the graph/eager dispatch decision.
     assert source.index(
-        "self._assert_decode_step_within_graph_buckets(_max_bs)"
-    ) < source.index("_use_graph = (")
+        "assert_decode_step_within_graph_buckets(max_bs)"
+    ) < source.index("use_graph = (")

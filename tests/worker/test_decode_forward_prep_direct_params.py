@@ -16,8 +16,8 @@ from batchgen.worker.decode_engine import (
     prepare_decode_step_replay_metadata,
 )
 
-_ENGINE_PATH = (
-    Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "decode_engine.py"
+_WORKER_PATH = (
+    Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 )
 
 
@@ -213,12 +213,12 @@ def test_prepare_decode_step_kv_and_profiling_order_and_missing_bucket_flag():
 
 
 def test_slot10_helpers_called_inside_inference_mode_in_decode_engine():
-    tree = ast.parse(_ENGINE_PATH.read_text())
+    tree = ast.parse(_WORKER_PATH.read_text())
     run_fn = None
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode":
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker":
             for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "run":
+                if isinstance(item, ast.FunctionDef) and item.name == "_run_decoupled_gpu_decode":
                     run_fn = item
                     break
     assert run_fn is not None
