@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextlib import contextmanager
 from threading import Lock
 from uuid import uuid4
 from collections import Counter, defaultdict
@@ -29,8 +30,36 @@ _ATTN_NORMS = {"q_a_layernorm.weight", "kv_a_layernorm.weight"}
 _EXPERT_PROJECTIONS = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
 
 
+@contextmanager
+def _true_module_shapes():
+    """Suspend the server's torch module-initializer patch while building.
+
+    Inside the server process, ``batchgen.utils.config_torch_module_initializer``
+    wraps every ``torch.nn`` module ``__init__`` to replace each parameter with
+    a ``zeros(1)`` placeholder (host weights come from the parameter server,
+    never from nn init). The HY4 skeleton exists only to derive true names and
+    shapes for the publication manifest, so it must be built with the original
+    initializers; the wrapper keeps them reachable via ``functools.wraps``
+    (``__wrapped__``). The patch is restored on exit, whatever happens.
+    """
+    saved = {}
+    for name, module in torch.nn.modules.__dict__.items():
+        if (
+            isinstance(module, type)
+            and issubclass(module, torch.nn.Module)
+            and hasattr(module.__init__, "__wrapped__")
+        ):
+            saved[module] = module.__init__
+            module.__init__ = module.__init__.__wrapped__
+    try:
+        yield
+    finally:
+        for module, patched in saved.items():
+            module.__init__ = patched
+
+
 def _build_skeleton(config, model_cls=HyV4ForCausalLM):
-    with torch.device("meta"):
+    with _true_module_shapes(), torch.device("meta"):
         model = model_cls(config)
         for layer, indexer_type in zip(model.model.layers, config.indexer_types, strict=True):
             if indexer_type == "full":
