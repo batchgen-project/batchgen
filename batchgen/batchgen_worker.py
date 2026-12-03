@@ -9553,11 +9553,6 @@ class BatchGenWorker:
 				f"[PREFIX_ORDER] Stamped prefill_order on {len(ordered)} sequences"
 			)
 
-	def _resolve_prefix_rank_cost_profile(self, seqs):
-		return self._cached_prefix_rank_cost_profile(
-			self._prefix_rank_cost_profile_disabled(seqs)
-		)
-
 	def _assign_ranks_for_prefix_sharing(
 		self, uuids: List[str], *, current_wave: bool = False
 	) -> None:
@@ -9580,14 +9575,14 @@ class BatchGenWorker:
 			prefix=getattr(self, "_prefix", None),
 			model_context_length=getattr(self, "model_context_length", None),
 		)
-		seqs_for_packing = [
+		seqs = [
 			seq for seq in (self.global_batch.get_sequence(u) for u in uuids)
 			if seq is not None
 		]
-		packing_enabled = self._prefix_rank_packing_mode(seqs_for_packing)
+		packing_enabled = self._prefix_rank_packing_mode(seqs)
 		cost_profile = (
 			self._cached_prefix_rank_cost_profile(
-				self._prefix_rank_cost_profile_disabled(seqs_for_packing)
+				self._prefix_rank_cost_profile_disabled(seqs)
 			)
 			if packing_enabled
 			else None
