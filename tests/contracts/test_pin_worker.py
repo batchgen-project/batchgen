@@ -155,7 +155,7 @@ PINS = {
                 },
                 "update_new_token": {
                     "params": ["self", "new_tokens", "query_idx", "new_token_idx"],
-                    "returns": None,
+                    "returns": "List[int]",
                 },
                 "init_nvshmem": {
                     "params": ["self"],
