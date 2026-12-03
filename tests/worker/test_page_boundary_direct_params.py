@@ -273,7 +273,12 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
         _boundary_count=0,
         query_book={}, _decode_phase_context=actions.decode_phase_context,
         _gather_completed_tokens=actions.gather_completed_tokens,
-        _report_completion=actions.report_completion, _bump_decode_row_epoch=actions.bump_epoch,
+        _report_completion=actions.report_completion,
+        _completion_outlet=lambda decode_ctx=None: SimpleNamespace(
+            gather_completed_tokens=actions.gather_completed_tokens,
+            report_completion=actions.report_completion,
+        ),
+        _bump_decode_row_epoch=actions.bump_epoch,
     )
     for name, method in worker_methods.items():
         setattr(worker, name, method.__get__(worker))

@@ -1342,7 +1342,7 @@ class GptOssDecoderLayer(nn.Module):
                     _, _, page_table = gpu_kv_manager.get_layer_kv_with_page_table(
                         self.layer_idx
                     )
-                    slot_indices = gpu_kv_manager._gpu_page_table_manager._slot_index_tensor
+                    slot_indices = gpu_kv_manager.page_table_slot_index_tensor
                     # num_valid_tokens: 1-element int32 tensor so custom kernels skip padding
                     if not hasattr(self, '_nvt_tensor'):
                         self._nvt_tensor = torch.empty(1, dtype=torch.int32, device=hidden_states.device)
