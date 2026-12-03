@@ -1364,7 +1364,7 @@ class GptOssDecoderLayer(nn.Module):
                     # KV host offload: graph bypasses the wrapper, so fire callback here.
                     # Must clone key/value: they are views into graph static output buffers
                     # which get overwritten on next layer's graph replay (shared memory pool).
-                    kv_cb = getattr(AttnWrapperBase, 'kv_append_callback', None)
+                    kv_cb = AttnWrapperBase.current_phase_state().kv_append_callback
                     if kv_cb is not None:
                         kv_cb(self.layer_idx, out["key"][:batch_size].clone(), out["value"][:batch_size].clone())
 

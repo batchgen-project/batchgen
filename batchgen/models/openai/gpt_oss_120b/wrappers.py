@@ -1461,7 +1461,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # Append KV to host for continuous batching (async operation)
         # This ensures host KV is updated when sequences go ON_HOLD
         # CRITICAL: GPT-OSS uses GQA with separate K and V caches, so we MUST pass both!
-        kv_append_callback = getattr(AttnWrapperBase, 'kv_append_callback', None)
+        kv_append_callback = AttnWrapperBase.current_phase_state().kv_append_callback
         if kv_append_callback is not None:
             # Host KV manager expects [B, T, H, D] shape (4D tensor)
             # key/value are already [batch, 1, num_kv_heads, head_dim] - pass directly
@@ -1562,7 +1562,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         attn_output = self.module.o_proj(attn_output)
 
         # === KV append callback ===
-        kv_append_callback = getattr(AttnWrapperBase, 'kv_append_callback', None)
+        kv_append_callback = AttnWrapperBase.current_phase_state().kv_append_callback
         if kv_append_callback is not None:
             kv_append_callback(self.layer_idx, key, value)
 
