@@ -1295,7 +1295,7 @@ class KimiK25DecoderLayer(nn.Module):
                 hidden_states = out["normed"]
                 residual = out["residual"]
 
-                kv_cb = getattr(AttnWrapperBase, 'kv_append_callback', None)
+                kv_cb = AttnWrapperBase.current_phase_state().kv_append_callback
                 if kv_cb is not None:
                     kv_cb(self.layer_idx, out["k_tensor"][:batch_size].clone(), None)
 
