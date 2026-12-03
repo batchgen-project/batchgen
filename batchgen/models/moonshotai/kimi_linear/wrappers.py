@@ -359,9 +359,9 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
             profiler.begin_profile_span() if profiler is not None else None
         )
         state = KimiLinearKDAWrapper.layer_pools[self.layer_idx]
-        seq_ids = list(AttnWrapperBase.cur_batch or [])
+        seq_ids = list(AttnWrapperBase.current_phase_state().cur_batch or [])
         device = hidden_states.device
-        cu_seqlens = AttnWrapperBase.prepack_cu_seqlens.to(device)
+        cu_seqlens = AttnWrapperBase.current_phase_state().prepack_cu_seqlens.to(device)
         hidden_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
 
         slot_ids = state.prepare_prefill(seq_ids)
@@ -394,7 +394,7 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
         if hidden_states.shape[0] == 0:
             return hidden_states
         state = KimiLinearKDAWrapper.layer_pools[self.layer_idx]
-        state.set_decode_batch(list(AttnWrapperBase.cur_batch or []))
+        state.set_decode_batch(list(AttnWrapperBase.current_phase_state().cur_batch or []))
         return self.module.kda_decode_serving(hidden_states, state)
 
 
@@ -437,7 +437,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
             pool_ctx, latent_pool, indexer_pool = self._pool_sparse_rows()
         device = hidden_states.device
         hidden_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
-        cu_seqlens = AttnWrapperBase.prepack_cu_seqlens.to(device)
+        cu_seqlens = AttnWrapperBase.current_phase_state().prepack_cu_seqlens.to(device)
 
         profiler = getattr(self.module, "_streamed_sp8_profiler", None)
         if (
@@ -463,7 +463,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
                 hidden_2d,
                 index_keys,
                 cu_seqlens,
-                AttnWrapperBase.prepack_max_seqlen,
+                AttnWrapperBase.current_phase_state().prepack_max_seqlen,
                 pool=pool_ctx,
                 latent_pool=latent_pool,
                 indexer_pool=indexer_pool,
@@ -471,10 +471,10 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         else:
             attn_output, offload_kv = self.module.mla_prefill_nope_prepacked(
                 hidden_2d,
-                AttnWrapperBase.position_ids,
+                AttnWrapperBase.current_phase_state().position_ids,
                 cu_seqlens,
-                AttnWrapperBase.prepack_max_seqlen,
-                AttnWrapperBase.prepack_num_sequences,
+                AttnWrapperBase.current_phase_state().prepack_max_seqlen,
+                AttnWrapperBase.current_phase_state().prepack_num_sequences,
                 **self._pool_prefill_kwargs(),
             )
         if profiler is not None:
@@ -482,7 +482,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         offload_span = (
             profiler.begin_profile_span() if profiler is not None else None
         )
-        if AttnWrapperBase.prefill_pool_batch is not None:
+        if AttnWrapperBase.current_phase_state().prefill_pool_batch is not None:
             # One pass over the rows writing BOTH regions: the latent and, on
             # a DSA layer, the index keys of the same tokens at the same Host
             # positions. Two passes would leave a window in which a region
@@ -509,9 +509,9 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         and the pool is only readable through the sparse path (which the
         selection being the identity makes exact for a short context too).
         """
-        if AttnWrapperBase.prefill_pool_batch is not None:
+        if AttnWrapperBase.current_phase_state().prefill_pool_batch is not None:
             return True
-        return int(AttnWrapperBase.prepack_max_seqlen) > int(indexer.index_topk)
+        return int(AttnWrapperBase.current_phase_state().prepack_max_seqlen) > int(indexer.index_topk)
 
     def _pool_sparse_rows(self):
         """``(pool chunk, latent pool row, indexer pool row)``, or three Nones.
@@ -522,7 +522,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         table -- so it is built once per chunk and cached on the class, the
         same way the KDA levels are.
         """
-        pool_batch = AttnWrapperBase.prefill_pool_batch
+        pool_batch = AttnWrapperBase.current_phase_state().prefill_pool_batch
         if pool_batch is None:
             KimiLinearAttnWrapper._pool_sparse_ctx = None
             return None, None, None
@@ -531,7 +531,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         # Resolved BEFORE any index math, so a pool this layer cannot score
         # against is refused by name and not by an attribute error halfway
         # through building a chunk's addressing.
-        pool = AttnWrapperBase.prefill_pool
+        pool = AttnWrapperBase.current_phase_state().prefill_pool
         indexer_row = (
             (pool.indexer_row or {}).get(self.layer_idx)
             if pool is not None and pool.indexer is not None
@@ -552,7 +552,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
                 page_table=pool_batch.page_table,
                 cache_seqlens=pool_batch.cache_seqlens,
                 cu_seqlens_q=pool_batch.cu_seqlens_q,
-                position_ids=AttnWrapperBase.position_ids,
+                position_ids=AttnWrapperBase.current_phase_state().position_ids,
                 slots=pool_batch.slots,
                 page_tokens=pool.page_tokens,
                 max_cache_seqlen=pool_batch.max_cache_seqlen,
@@ -571,8 +571,8 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         row at the same slots.
         """
 
-        pool = AttnWrapperBase.prefill_pool
-        if pool is None or AttnWrapperBase.prefill_pool_batch is None:
+        pool = AttnWrapperBase.current_phase_state().prefill_pool
+        if pool is None or AttnWrapperBase.current_phase_state().prefill_pool_batch is None:
             raise RuntimeError(
                 f"Kimi-K3.1 DSA layer {self.layer_idx} was asked to "
                 "materialize index keys outside a prefix-pool wave"
@@ -598,16 +598,16 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         """
         from .dsa_prefill import offload_packed_index_keys, quantize_index_keys
 
-        seq_lengths = AttnWrapperBase.prepack_seq_lengths
-        if seq_lengths is None or len(seq_lengths) != AttnWrapperBase.prepack_num_sequences:
+        seq_lengths = AttnWrapperBase.current_phase_state().prepack_seq_lengths
+        if seq_lengths is None or len(seq_lengths) != AttnWrapperBase.current_phase_state().prepack_num_sequences:
             seq_lengths = cu_seqlens.diff().tolist()
         keys_fp8, scales = quantize_index_keys(index_keys)
         offload_packed_index_keys(
-            aux_view=AttnWrapperBase.host_paged_kv_worker_view_aux,
+            aux_view=AttnWrapperBase.current_phase_state().host_paged_kv_worker_view_aux,
             layer_idx=self.layer_idx,
             keys_fp8=keys_fp8,
             scales=scales,
-            sequence_ids=list(AttnWrapperBase.cur_batch or []),
+            sequence_ids=list(AttnWrapperBase.current_phase_state().cur_batch or []),
             sequence_lengths=seq_lengths,
             pin=AttnWrapperBase.pin_prefill_offload_tensor,
             track=AttnWrapperBase.track_prefill_offload_task,
@@ -622,10 +622,10 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         48B profile keeps all 27 layers and resolves to itself, which indexes
         past a 7-row pool, while K3's 93->24 map happens to coincide.
         """
-        pool_batch = AttnWrapperBase.prefill_pool_batch
+        pool_batch = AttnWrapperBase.current_phase_state().prefill_pool_batch
         if pool_batch is None:
             return {}
-        layer_map = AttnWrapperBase.prefill_pool_layer_map
+        layer_map = AttnWrapperBase.current_phase_state().prefill_pool_layer_map
         row = int(layer_map[self.layer_idx]) if layer_map else -1
         if row < 0:
             raise RuntimeError(
@@ -633,7 +633,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
                 f"layout covers {len(layer_map) if layer_map else 0} engine layers"
             )
         return {
-            "pool": AttnWrapperBase.prefill_pool,
+            "pool": AttnWrapperBase.current_phase_state().prefill_pool,
             "pool_batch": pool_batch,
             "pool_layer": row,
         }
@@ -663,16 +663,16 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
 
     def _offload_prepacked_kv(self, offload_kv, cu_seqlens):
         """Offload compressed MLA KV per-sequence to host paged KV."""
-        if AttnWrapperBase.prefill_pool_batch is not None:
+        if AttnWrapperBase.current_phase_state().prefill_pool_batch is not None:
             self._offload_prefill_pool_rows(offload_kv)
             return
-        global_sequence_ids = list(AttnWrapperBase.cur_batch or [])
-        num_sequences = AttnWrapperBase.prepack_num_sequences
+        global_sequence_ids = list(AttnWrapperBase.current_phase_state().cur_batch or [])
+        num_sequences = AttnWrapperBase.current_phase_state().prepack_num_sequences
         view = self.core_engine.host_paged_kv_worker_view
         # The worker publishes the same lengths as a host list next to the
         # device cu_seqlens; reading them here avoids two device syncs per
         # sequence per MLA layer (16 per layer at exact 64K).
-        seq_lengths = AttnWrapperBase.prepack_seq_lengths
+        seq_lengths = AttnWrapperBase.current_phase_state().prepack_seq_lengths
         if seq_lengths is None or len(seq_lengths) != num_sequences:
             seq_lengths = cu_seqlens.diff().tolist()
         start_idx = 0
@@ -735,7 +735,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         if index_keys is not None:
             from .dsa_prefill import quantize_index_keys
 
-            aux_view = AttnWrapperBase.host_paged_kv_worker_view_aux
+            aux_view = AttnWrapperBase.current_phase_state().host_paged_kv_worker_view_aux
             if aux_view is None:
                 raise RuntimeError(
                     f"Kimi-K3.1 DSA layer {self.layer_idx}: no auxiliary Host "
@@ -757,17 +757,17 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
                     f"{offload_kv.shape[0]} latent token(s) in this pooled "
                     "chunk"
                 )
-        bounds = AttnWrapperBase.prefill_pool_batch.row_bounds
-        starts = AttnWrapperBase.prefill_pool_row_starts
-        sequence_ids = list(AttnWrapperBase.cur_batch or [])
+        bounds = AttnWrapperBase.current_phase_state().prefill_pool_batch.row_bounds
+        starts = AttnWrapperBase.current_phase_state().prefill_pool_row_starts
+        sequence_ids = list(AttnWrapperBase.current_phase_state().cur_batch or [])
         if len(bounds) - 1 != len(sequence_ids) or len(starts) != len(sequence_ids):
             raise RuntimeError("Kimi-K3 prefix-pool row metadata size mismatch")
         # Server-level debug_state.prefix_pool_offload_check. None unless the
         # worker installed a recorder, and the check precedes every copy and
         # hash below, so the flag being off costs one attribute read per layer
         # per chunk and nothing else.
-        recorder = AttnWrapperBase.prefill_pool_offload_recorder
-        items = AttnWrapperBase.prefill_pool_batch.items if recorder is not None else ()
+        recorder = AttnWrapperBase.current_phase_state().prefill_pool_offload_recorder
+        items = AttnWrapperBase.current_phase_state().prefill_pool_batch.items if recorder is not None else ()
         for row, (start, end) in enumerate(zip(bounds, bounds[1:])):
             row_kv = offload_kv[start:end].unsqueeze(0).unsqueeze(2)
             if recorder is not None:
@@ -816,10 +816,10 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
     def _forward_decode(self, hidden_states, **kwargs):
         if getattr(self.module, "indexer", None) is not None:
             return self._forward_decode_dsa(hidden_states)
-        position_ids = AttnWrapperBase.position_ids
-        cache_seqlens = AttnWrapperBase.cache_seqlens
-        max_seqlen = AttnWrapperBase.max_seqlen
-        gpu_paged_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+        position_ids = AttnWrapperBase.current_phase_state().position_ids
+        cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
+        max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
+        gpu_paged_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
 
         attn_output, k_tensor = self.module.mla_decoding_nope_with_pagekv(
             hidden_states,
@@ -833,9 +833,9 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         )
 
         if (not _skip_kv_callback_active()
-                and AttnWrapperBase.kv_append_callback is not None
+                and AttnWrapperBase.current_phase_state().kv_append_callback is not None
                 and k_tensor.shape[0] > 0):
-            AttnWrapperBase.kv_append_callback(self.layer_idx, k_tensor, None)
+            AttnWrapperBase.current_phase_state().kv_append_callback(self.layer_idx, k_tensor, None)
         return attn_output
 
     def _forward_decode_dsa(self, hidden_states):
@@ -853,16 +853,16 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         result = dsa_decode_forward(
             self.module,
             hidden_states,
-            AttnWrapperBase.position_ids,
-            AttnWrapperBase.cache_seqlens,
-            AttnWrapperBase.max_seqlen,
-            AttnWrapperBase.gpu_paged_kv_manager,
-            AttnWrapperBase.gpu_paged_kv_manager_aux,
+            AttnWrapperBase.current_phase_state().position_ids,
+            AttnWrapperBase.current_phase_state().cache_seqlens,
+            AttnWrapperBase.current_phase_state().max_seqlen,
+            AttnWrapperBase.current_phase_state().gpu_paged_kv_manager,
+            AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux,
             self.layer_idx,
-            list(AttnWrapperBase.cur_batch or []),
+            list(AttnWrapperBase.current_phase_state().cur_batch or []),
         )
         if result.k_tensor.shape[0] > 0:
-            if AttnWrapperBase.kv_append_callback is not None:
+            if AttnWrapperBase.current_phase_state().kv_append_callback is not None:
                 aux_callback = getattr(AttnWrapperBase, "kv_append_callback_aux", None)
                 if aux_callback is None:
                     # Appending the latent but not the index key would leave
@@ -872,7 +872,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
                         f"Kimi-K3.1 DSA layer {self.layer_idx}: a latent Host "
                         "append callback is bound but no auxiliary one is"
                     )
-                AttnWrapperBase.kv_append_callback(
+                AttnWrapperBase.current_phase_state().kv_append_callback(
                     self.layer_idx, result.k_tensor, None)
                 aux_callback(
                     self.layer_idx, result.index_k_fp8, None, result.index_scales)

@@ -162,6 +162,10 @@ class FakeAttnWrapperBase:
     tracked = []
 
     @classmethod
+    def current_phase_state(cls):
+        return cls
+
+    @classmethod
     def pin_prefill_offload_tensor(cls, tensor, layer_idx):
         cls.pinned.append((layer_idx, tensor))
 

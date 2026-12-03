@@ -1470,7 +1470,7 @@ class KimiLinearParallelStrategyManager:
         from .dsa_prewarm import KimiDsaDeployment
 
         basic = self.engine_config.Basic_Config
-        manager_config = getattr(AttnWrapperBase.gpu_paged_kv_manager,
+        manager_config = getattr(AttnWrapperBase.current_phase_state().gpu_paged_kv_manager,
                                  "config", None)
         page_size = int(
             getattr(manager_config, "page_size_tokens", 0)

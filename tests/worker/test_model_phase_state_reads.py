@@ -29,7 +29,6 @@ KNOWN_FAMILY_READ_COUNTS = {
     "glm/glm5": 28,
     "minimax/minimax_m25": 3,
     "moonshotai/kimi_k25": 13,
-    "moonshotai/kimi_linear": 75,
     "openai/gpt_oss_120b": 26,
 }
 
