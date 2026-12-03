@@ -65,7 +65,7 @@ def test_build_clamped_dense_token_indices_caps_each_row():
 
 
 def test_glm5_moe_router_mode_defaults_to_cublas(monkeypatch):
-    monkeypatch.setattr(AttnWrapperBase, "batchgen_debug", {}, raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "batchgen_debug", {})
     monkeypatch.delenv("BATCHGEN_GLM5_MOE_ROUTER_MODE", raising=False)
 
     assert _glm5_moe_router_mode() == "cublas"
@@ -73,10 +73,9 @@ def test_glm5_moe_router_mode_defaults_to_cublas(monkeypatch):
 
 def test_glm5_moe_router_mode_batch_debug_overrides_env(monkeypatch):
     monkeypatch.setattr(
-        AttnWrapperBase,
+        AttnWrapperBase.current_phase_state(),
         "batchgen_debug",
         {"glm5_moe_router_mode": "cublas"},
-        raising=False,
     )
     monkeypatch.setenv("BATCHGEN_GLM5_MOE_ROUTER_MODE", "custom")
 
@@ -85,10 +84,9 @@ def test_glm5_moe_router_mode_batch_debug_overrides_env(monkeypatch):
 
 def test_glm5_moe_router_mode_rejects_unknown_values(monkeypatch):
     monkeypatch.setattr(
-        AttnWrapperBase,
+        AttnWrapperBase.current_phase_state(),
         "batchgen_debug",
         {"glm5_moe_router_mode": "not-a-router"},
-        raising=False,
     )
     monkeypatch.setenv("BATCHGEN_GLM5_MOE_ROUTER_MODE", "custom")
 
@@ -1832,10 +1830,16 @@ def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
     wrapper.module = FakeModule()
     # Prefill resolves the indexer Hadamard off the aux host view's page
     # format; a bf16 AoS indexer profile keeps the rotation.
+    aux_view = types.SimpleNamespace(is_page_split=False)
     monkeypatch.setattr(
         AttnWrapperBase,
         "host_paged_kv_worker_view_aux",
-        types.SimpleNamespace(is_page_split=False),
+        aux_view,
+    )
+    monkeypatch.setattr(
+        AttnWrapperBase.current_phase_state(),
+        "host_paged_kv_worker_view_aux",
+        aux_view,
     )
     monkeypatch.setattr(GLM5AttnWrapper, "_offload_prepacked_indexer_kv", lambda self, kv: None)
     monkeypatch.setattr(GLM5AttnWrapper, "_offload_prepacked_kv", lambda self, kv: None)
@@ -1911,6 +1915,11 @@ def test_glm5_prefill_offloads_packed_primary_and_indexer_once(monkeypatch):
 
     monkeypatch.setattr(
         AttnWrapperBase, "host_paged_kv_worker_view_aux", auxiliary_view
+    )
+    monkeypatch.setattr(
+        AttnWrapperBase.current_phase_state(),
+        "host_paged_kv_worker_view_aux",
+        auxiliary_view,
     )
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tasks", [])
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tensors", [])
