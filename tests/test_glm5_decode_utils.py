@@ -1832,10 +1832,16 @@ def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
     wrapper.module = FakeModule()
     # Prefill resolves the indexer Hadamard off the aux host view's page
     # format; a bf16 AoS indexer profile keeps the rotation.
+    aux_view = types.SimpleNamespace(is_page_split=False)
     monkeypatch.setattr(
         AttnWrapperBase,
         "host_paged_kv_worker_view_aux",
-        types.SimpleNamespace(is_page_split=False),
+        aux_view,
+    )
+    monkeypatch.setattr(
+        AttnWrapperBase.current_phase_state(),
+        "host_paged_kv_worker_view_aux",
+        aux_view,
     )
     monkeypatch.setattr(GLM5AttnWrapper, "_offload_prepacked_indexer_kv", lambda self, kv: None)
     monkeypatch.setattr(GLM5AttnWrapper, "_offload_prepacked_kv", lambda self, kv: None)
@@ -1911,6 +1917,11 @@ def test_glm5_prefill_offloads_packed_primary_and_indexer_once(monkeypatch):
 
     monkeypatch.setattr(
         AttnWrapperBase, "host_paged_kv_worker_view_aux", auxiliary_view
+    )
+    monkeypatch.setattr(
+        AttnWrapperBase.current_phase_state(),
+        "host_paged_kv_worker_view_aux",
+        auxiliary_view,
     )
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tasks", [])
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tensors", [])
