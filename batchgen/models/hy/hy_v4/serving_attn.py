@@ -306,7 +306,6 @@ def prefill_dense_varlen_mla(
         int(max_seqlen),
         softmax_scale=float(module.softmax_scale),
         causal=True,
-        return_softmax_lse=True,
     )
     return finish_dense_with_sink(module, out, lse, hidden_2d)
 
