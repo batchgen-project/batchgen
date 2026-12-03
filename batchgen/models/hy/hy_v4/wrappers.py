@@ -4,8 +4,8 @@ The worker phase and weight keys follow the shared wrapper bases (C1, K15).
 For resident weights, load the eager model with ``weights.load_eager_state``
 first. On full indexer layers, bind its deferred indexer tensors to a
 ``HyV4IndexerProjections`` and attach it to the loaded attention module.
-Streamed weights use the core engine's module-key leases. Paged KV and
-grouped expert execution still need serving implementations.
+Streamed weights use the core engine's module-key leases. Serving attention
+offloads prompt KV to host and extends the worker's paged cache in decode.
 """
 
 from typing import Callable, Dict, Optional, Tuple
@@ -30,6 +30,16 @@ from batchgen.models.wrappers import AttnWrapperBase, ExpertWrapperBase
 HY4_IHC_TRITON_TODO = "triton iHC kernels are pending the HY4 kernel plan"
 
 _EXPERT_WEIGHT_NAMES = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
+
+
+def _mask_unselected(attention_mask, indices):
+    # Scatter into a spare column for -1 so padding never re-enables key 0.
+    keys = attention_mask.size(1)
+    selected = torch.zeros(
+        (attention_mask.size(0), keys + 1), device=indices.device, dtype=torch.bool,
+    )
+    selected.scatter_(1, indices.masked_fill(indices == -1, keys).long(), True)
+    attention_mask.masked_fill_(~selected[:, :keys], -torch.inf)
 
 
 def _validate_reference_config(config: HyV4Config) -> None:
@@ -59,7 +69,7 @@ def _validate_weight_source(core_engine, persistent: bool) -> None:
 
 
 class HyV4AttnWrapper(AttnWrapperBase):
-    """Worker-shaped attention entry points for single-sequence eager parity."""
+    """Eager attention over either replay inputs or engine-owned KV pages."""
 
     def __init__(
         self,
@@ -142,6 +152,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
         *,
         decode: bool,
         indexer_selection: Optional[HyV4IndexerSelection],
+        prefill_length: Optional[int] = None,
     ) -> Tuple[torch.Tensor, None, None]:
         tokens = hidden_states.size(1)
         if position_ids is None:
@@ -171,6 +182,9 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 valid_keys=~attention_mask[start:].isneginf(),
                 topk=self.model_config.index_topk,
             )
+            if prefill_length is not None:
+                self._offload_prefill_kv(self.host_paged_kv_worker_view_aux,
+                                         k[None, :, None, :], prefill_length)
         else:
             if indexer_selection is None or indexer_selection.indices is None:
                 raise ValueError("HyV4 shared indexer requires the preceding full layer's selection")
@@ -178,15 +192,21 @@ class HyV4AttnWrapper(AttnWrapperBase):
             if indices.shape != (tokens - start, self.model_config.index_topk):
                 raise ValueError("HyV4 shared indexer selection does not match the query rows")
 
-        # Scatter into a spare column for -1 so padding never re-enables key 0.
-        selected = torch.zeros((tokens - start, tokens + 1), device=hidden_states.device,
-                               dtype=torch.bool)
-        columns = indices.masked_fill(indices == -1, tokens).long()
-        selected.scatter_(1, columns, True)
-        attention_mask[start:].masked_fill_(~selected[:, :tokens], -torch.inf)
+        _mask_unselected(attention_mask[start:], indices)
+
+        mla_kwargs = {}
+        if prefill_length is not None:
+            def store_kv(latent, rope):
+                self._offload_prefill_kv(
+                    self.host_paged_kv_worker_view,
+                    torch.cat((latent, rope), dim=-1).unsqueeze(2), prefill_length,
+                )
+
+            mla_kwargs["store_kv"] = store_kv
+
         # Eager MLA appends the sink before softmax and gates the heads before o_proj.
         output, _, _ = self.module(hidden_states, attention_mask=attention_mask,
-                                   position_ids=position_ids)
+                                   position_ids=position_ids, **mla_kwargs)
         if full and indexer_selection is not None:
             indexer_selection.indices = indices
         return (output[:, -1:] if decode else output), None, None
@@ -195,10 +215,42 @@ class HyV4AttnWrapper(AttnWrapperBase):
         self, hidden_states: torch.Tensor, *, attention_mask=None, position_ids=None,
         indexer_selection=None,
     ) -> Tuple[torch.Tensor, None, None]:
+        prefill_length = None
+        if self.host_paged_kv_worker_view is not None:
+            prefill_length = self.serving_prefill_length(hidden_states.size(1))
+            if self.model_config.indexer_types[self.layer_idx] == "full":
+                aux = self.host_paged_kv_worker_view_aux
+                if aux is None or getattr(aux, "is_page_split", False):
+                    raise NotImplementedError(
+                        "HyV4 paged prefill requires a plain auxiliary host KV view for indexer keys"
+                    )
+            AttnWrapperBase.retire_pending_prefill_offloads_before_layer(self.layer_idx)
         return self._forward_eager(
             hidden_states, attention_mask, position_ids, decode=False,
-            indexer_selection=indexer_selection,
+            indexer_selection=indexer_selection, prefill_length=prefill_length,
         )
+
+    def serving_prefill_length(self, tokens):
+        if self.cur_batch is None or len(self.cur_batch) != 1:
+            raise NotImplementedError("HyV4 paged prefill requires one bound sequence ID")
+        mask = self.attention_mask
+        if mask is None or mask.device.type != "cpu" or mask.shape != (1, tokens):
+            raise NotImplementedError("HyV4 paged prefill requires the worker's CPU padding mask")
+        length = int(mask.count_nonzero())
+        if length == 0 or not mask[0, :length].all():
+            raise NotImplementedError("HyV4 paged prefill requires a nonempty right-padded prompt")
+        return length
+
+    def _offload_prefill_kv(self, view, keys, length):
+        # Host pages are authoritative (C6). Decode admission stages them
+        # into the GPU manager before any layer reads them.
+        keys = keys[:, :length].contiguous()
+        task = view.async_offload_layer_kv_to_host(
+            layer_idx=self.layer_idx, sequence_ids=self.cur_batch,
+            k_tensor=keys, v_tensor=None, sequence_lengths=[length],
+        )
+        AttnWrapperBase.pin_prefill_offload_tensor(keys, self.layer_idx)
+        AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
 
     def _forward_decode(
         self, hidden_states: torch.Tensor, *, past_hidden_states=None,
@@ -216,22 +268,143 @@ class HyV4AttnWrapper(AttnWrapperBase):
             indexer_selection=indexer_selection,
         )
 
+    @property
+    def uses_paged_decode(self):
+        return self.phase == "decode" and self.gpu_paged_kv_manager is not None
+
+    def _paged_kv_view(self, manager, new_keys, max_seqlen):
+        """Expose cache rows in current batch order, independent of physical pages."""
+        if manager is None:
+            raise NotImplementedError("HyV4 paged decode requires an auxiliary GPU KV manager")
+        pages, values, table = manager.get_layer_kv_with_page_table(self.layer_idx)
+        page_size = manager.config.page_size_tokens
+        if (values is not None or pages.ndim != 4
+                or pages.shape[1:] != (page_size, 1, new_keys.size(-1))
+                or pages.dtype != new_keys.dtype or pages.device != new_keys.device
+                or not pages.is_contiguous()):
+            raise NotImplementedError(
+                "HyV4 paged decode requires contiguous matching-dtype K-only pages "
+                f"of shape [pages, {page_size}, 1, {new_keys.size(-1)}], got "
+                f"{tuple(pages.shape)} with dtype={pages.dtype}"
+            )
+        if (table is None or table.ndim != 2 or table.device != pages.device
+                or table.dtype not in (torch.int32, torch.int64)):
+            raise NotImplementedError("HyV4 paged decode requires a page table on the cache device")
+        if table.size(1) * page_size < max_seqlen:
+            raise ValueError("HyV4 paged decode page table does not cover max_seqlen")
+        # The worker normally rebuilds both tables in cur_batch order. Use
+        # the manager's slot map if rows are stored in a different order.
+        page_table_manager = manager._gpu_page_table_manager
+        if list(self.cur_batch) != page_table_manager.slot_to_seq_id:
+            slot_map = page_table_manager.seq_id_to_slot
+            slots = torch.tensor(
+                [slot_map[seq_id] for seq_id in self.cur_batch], device="cpu", dtype=torch.long,
+            )
+            table = table.index_select(0, slots.to(table.device, non_blocking=True))
+        return pages.view(-1, new_keys.size(-1)), table, page_size
+
+    @staticmethod
+    def _append_and_gather(kv_view, new_keys, cache_seqlens, valid_keys, token_indices):
+        cache, table, page_size = kv_view
+        write_positions = cache_seqlens.long() - 1
+        write_pages = table.gather(1, (write_positions // page_size).unsqueeze(1))
+        write_slots = write_pages.squeeze(1).long() * page_size + write_positions % page_size
+        cache.index_copy_(0, write_slots, new_keys[:, 0, 0])
+
+        pages = table.index_select(1, token_indices // page_size).long()
+        slots = pages * page_size + token_indices % page_size
+        # Padded columns can reference -1 or a page reserved for a future
+        # token. Redirect them and zero their contents before attention.
+        slots = slots.masked_fill(~valid_keys, 0)
+        keys = cache.index_select(0, slots.flatten()).view(*slots.shape, cache.size(1))
+        return keys.masked_fill_(~valid_keys.unsqueeze(-1), 0)
+
+    def _forward_paged_decode(
+        self, hidden_states, *, attention_mask=None, position_ids=None,
+        indexer_selection=None, past_hidden_states=None,
+    ) -> Tuple[torch.Tensor, None, None]:
+        if past_hidden_states is not None or attention_mask is not None:
+            raise NotImplementedError(
+                "HyV4 paged decode does not accept past_hidden_states or attention_mask"
+            )
+        batch_size = hidden_states.size(0)
+        if batch_size == 0:
+            return hidden_states, None, None
+
+        lengths = self.cache_seqlens
+        max_seqlen = self.max_seqlen
+        positions = self.position_ids if position_ids is None else position_ids
+        if (lengths is None or lengths.shape != (batch_size,)
+                or lengths.device != hidden_states.device
+                or positions is None or positions.shape != (batch_size, 1)
+                or positions.device != hidden_states.device
+                or not isinstance(max_seqlen, int) or max_seqlen < 1
+                or self.cur_batch is None or len(self.cur_batch) != batch_size):
+            raise NotImplementedError("HyV4 paged decode requires bound per-step KV metadata")
+
+        attn = self.module
+        hidden_rows = hidden_states[:, 0]
+        cos, sin = attn.rotary_emb(positions[:, 0])
+        q = attn.project_query(hidden_states, cos[:, None, None], sin[:, None, None])
+        new_kv = torch.cat(
+            attn.project_kv(hidden_states, cos[:, None, None], sin[:, None, None]), dim=-1,
+        ).unsqueeze(2)
+        primary = self._paged_kv_view(self.gpu_paged_kv_manager, new_kv, max_seqlen)
+        token_indices = torch.arange(max_seqlen, device=hidden_states.device)
+        valid_keys = token_indices < lengths[:, None]
+        full = self.model_config.indexer_types[self.layer_idx] == "full"
+        if full:
+            q_index, k_index, weights = self.project_indexer(hidden_rows, positions[:, 0])
+            new_index = k_index[:, None, None, :]
+            auxiliary = self._paged_kv_view(self.gpu_paged_kv_manager_aux, new_index, max_seqlen)
+            index_keys = self._append_and_gather(
+                auxiliary, new_index, lengths, valid_keys, token_indices,
+            )
+            indices = torch.cat([
+                indexer_scores(
+                    q_row.unsqueeze(0), keys, weight_row.unsqueeze(0),
+                    valid_keys=valid.unsqueeze(0), topk=self.model_config.index_topk,
+                )
+                for q_row, keys, weight_row, valid in zip(q_index, index_keys, weights, valid_keys)
+            ])
+        else:
+            indices = None if indexer_selection is None else indexer_selection.indices
+            if indices is None or indices.shape != (batch_size, self.model_config.index_topk):
+                raise ValueError("HyV4 shared indexer requires the preceding full layer's selection")
+
+        kv = self._append_and_gather(primary, new_kv, lengths, valid_keys, token_indices)
+        latent, rope = kv.split((self.model_config.kv_lora_rank, attn.qk_rope_head_dim), dim=-1)
+        mask = hidden_states.new_zeros(valid_keys.shape).masked_fill_(~valid_keys, -torch.inf)
+        _mask_unselected(mask, indices)
+        output = attn.attend(hidden_states, q, latent, rope, mask[:, None, None, :])
+        if AttnWrapperBase.kv_append_callback is not None:
+            AttnWrapperBase.kv_append_callback(self.layer_idx, new_kv, None)
+        if full:
+            if AttnWrapperBase.kv_append_callback_aux is not None:
+                AttnWrapperBase.kv_append_callback_aux(self.layer_idx, new_index, None)
+            if indexer_selection is not None:
+                indexer_selection.indices = indices
+        return output, None, None
+
     def require_eager_layout(self):
         if self.prepack_mode:
             raise NotImplementedError("HyV4 packed prefill is not implemented")
-        if self.phase == "decode" and self.gpu_paged_kv_manager is not None:
-            raise NotImplementedError("HyV4 paged KV decode is not implemented")
 
     @torch.no_grad()
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> Tuple[torch.Tensor, None, None]:
         self.require_eager_layout()
         if self.phase == "prefill":
             phase_forward = self._forward_prefill
+        elif self.uses_paged_decode:
+            phase_forward = self._forward_paged_decode
         elif self.phase == "decode":
             phase_forward = self._forward_decode
         else:
             raise ValueError(f"HyV4 attention: unsupported phase={self.phase!r}")
-        if hidden_states.ndim != 3 or hidden_states.size(0) != 1 or hidden_states.size(1) == 0:
+        if self.uses_paged_decode:
+            if hidden_states.ndim != 3 or hidden_states.size(1) != 1:
+                raise NotImplementedError("HyV4 paged decode requires one token per batch row")
+        elif hidden_states.ndim != 3 or hidden_states.size(0) != 1 or hidden_states.size(1) == 0:
             raise ValueError("HyV4 eager attention requires hidden_states shaped [1, tokens, hidden]")
         if self.persistent:
             return phase_forward(hidden_states, **kwargs)
@@ -271,8 +444,9 @@ class HyV4AttnWrapper(AttnWrapperBase):
             raise ValueError("HyV4 iHC residual must be shaped [tokens, hc_mult, hidden_size]")
 
         def attn_fn(reduced: torch.Tensor) -> torch.Tensor:
-            output, _, _ = self(hidden_states=reduced.unsqueeze(0), **attention_kwargs)
-            return output.squeeze(0)
+            token_axis = 1 if self.uses_paged_decode else 0
+            output, _, _ = self(hidden_states=reduced.unsqueeze(token_axis), **attention_kwargs)
+            return output.squeeze(token_axis)
 
         return hy4_layer_body(
             hidden_states=hidden_states,

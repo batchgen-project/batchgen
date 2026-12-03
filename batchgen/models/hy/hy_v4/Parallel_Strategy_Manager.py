@@ -220,12 +220,18 @@ class _PhaseMoE(nn.Module):
 
 
 class _PhaseModel(HyV4ForCausalLM):
-    """Expose the worker's padded, single-sequence eager forward."""
+    """Expose padded prefill and one-token-per-sequence paged decode."""
 
     def forward(self, input_ids, attention_mask=None, position_ids=None, *, use_cache=False):
-        self.model.layers[0].self_attn.require_eager_layout()
+        attn = self.model.layers[0].self_attn
+        attn.require_eager_layout()
         if use_cache:
             raise NotImplementedError("HyV4 eager forward does not support use_cache=True")
+        if attn.uses_paged_decode:
+            if input_ids.ndim != 2 or input_ids.size(1) != 1:
+                raise NotImplementedError("HyV4 paged decode requires input_ids shaped [batch, 1]")
+            logits = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids)
+            return SimpleNamespace(logits=logits.unsqueeze(1))
         if input_ids.ndim != 2 or input_ids.size(0) != 1 or input_ids.size(1) == 0:
             raise ValueError("HyV4 eager forward requires input_ids shaped [1, tokens]")
         if attention_mask is not None and not attention_mask.is_floating_point():
@@ -236,6 +242,9 @@ class _PhaseModel(HyV4ForCausalLM):
             mask.triu_(1)
             attention_mask = mask.masked_fill(~attention_mask.bool(), float("-inf"))
         logits = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids)
+        if attn.phase == PHASE_PREFILL and attn.host_paged_kv_worker_view is not None:
+            # The worker samples the last row. Drop logits for right padding.
+            logits = logits[:attn.serving_prefill_length(input_ids.size(1))]
         return SimpleNamespace(logits=logits.unsqueeze(0))
 
 

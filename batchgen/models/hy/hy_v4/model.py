@@ -122,36 +122,43 @@ class HyV4MLA(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
+        *,
+        store_kv=None,
     ) -> Tuple[torch.Tensor, None, None]:
-        bsz, q_len, _ = hidden_states.size()
-
-        q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
-        q = q.view(bsz, q_len, self.num_heads, self.q_head_dim).transpose(1, 2)
-
-        kv_a_with_rope = self.kv_a_proj_with_mqa(hidden_states)
-        kv_a, k_rope = torch.split(
-            kv_a_with_rope,
-            [self.config.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        kv_b = self.kv_b_proj(self.kv_a_layernorm(kv_a))
-        kv_b = kv_b.view(bsz, q_len, self.num_heads,
-                         self.qk_nope_head_dim + self.v_head_dim).transpose(1, 2)
-        k_nope, v = torch.split(
-            kv_b, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-
-        q_nope, q_rope = torch.split(
-            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        k_rope = k_rope.unsqueeze(1)  # [b, 1, s, rope] (MQA-style shared key)
-
+        q_len = hidden_states.size(1)
         if position_ids is None:
             position_ids = torch.arange(q_len, device=hidden_states.device)
         cos, sin = self.rotary_emb(position_ids.reshape(-1))
-        cos = cos.view(q_len, -1)
-        sin = sin.view(q_len, -1)
-        q_rope = apply_rope_interleaved(q_rope, cos, sin)
-        k_rope = apply_rope_interleaved(k_rope, cos, sin)
-        k_rope = k_rope.expand(-1, self.num_heads, -1, -1)
+        cos, sin = cos.view(q_len, -1), sin.view(q_len, -1)
+        q = self.project_query(hidden_states, cos, sin)
+        kv_latent, k_rope = self.project_kv(hidden_states, cos, sin)
+        if store_kv is not None:
+            store_kv(kv_latent, k_rope)
+        return self.attend(hidden_states, q, kv_latent, k_rope, attention_mask), None, None
 
-        q = torch.cat([q_nope, q_rope], dim=-1)
+    def project_query(self, hidden_states, cos, sin):
+        bsz, q_len, _ = hidden_states.size()
+        q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
+        q = q.view(bsz, q_len, self.num_heads, self.q_head_dim).transpose(1, 2)
+        q_nope, q_rope = torch.split(
+            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        return torch.cat([q_nope, apply_rope_interleaved(q_rope, cos, sin)], dim=-1)
+
+    def project_kv(self, hidden_states, cos, sin):
+        kv_a, k_rope = torch.split(
+            self.kv_a_proj_with_mqa(hidden_states),
+            [self.config.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        return self.kv_a_layernorm(kv_a), apply_rope_interleaved(
+            k_rope.unsqueeze(1), cos, sin).squeeze(1)
+
+    def attend(self, hidden_states, q, kv_latent, k_rope, attention_mask):
+        bsz, q_len, _ = hidden_states.size()
+        kv_b = self.kv_b_proj(kv_latent)
+        kv_b = kv_b.view(bsz, kv_latent.size(1), self.num_heads,
+                         self.qk_nope_head_dim + self.v_head_dim).transpose(1, 2)
+        k_nope, v = torch.split(
+            kv_b, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+        k_rope = k_rope.unsqueeze(1).expand(-1, self.num_heads, -1, -1)
         k = torch.cat([k_nope, k_rope], dim=-1)
 
         scores = torch.matmul(q, k.transpose(2, 3)) * self.softmax_scale
@@ -175,7 +182,7 @@ class HyV4MLA(nn.Module):
         # Elementwise gate BEFORE o_proj (ledger A3).
         gate = torch.sigmoid(self.linear_gate(hidden_states))
         attn_output = attn_output * gate
-        return self.o_proj(attn_output), None, None
+        return self.o_proj(attn_output)
 
 
 class HyV4HCPre(nn.Module):
@@ -456,8 +463,10 @@ class HyV4DecoderLayer(nn.Module):
                 "coexisting path for the same operation).")
 
         def attn_fn(h2d: torch.Tensor) -> torch.Tensor:
-            # Both attention implementations use a single-batch view.
-            attn_input = h2d.unsqueeze(0)
+            # The iHC carrier is flat across tokens. Decode has one token per
+            # row, while the reference and prefill have one sequence per call.
+            token_axis = 1 if getattr(self.self_attn, "uses_paged_decode", False) else 0
+            attn_input = h2d.unsqueeze(token_axis)
             attention_kwargs = {}
             if require_eager_layout is not None and indexer_selection is not None:
                 attention_kwargs["indexer_selection"] = indexer_selection
@@ -482,7 +491,7 @@ class HyV4DecoderLayer(nn.Module):
                     f"HyV4 self_attn attn_output shape must be {tuple(attn_input.shape)}, "
                     f"got {tuple(attn_output.shape)}"
                 )
-            return attn_output.squeeze(0)
+            return attn_output.squeeze(token_axis)
 
         return hy4_layer_body(
             hidden_states=hidden_states,

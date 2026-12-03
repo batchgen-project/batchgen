@@ -293,7 +293,7 @@ def test_assembled_eager_prefill_obeys_worker_surface_and_streamed_lease_order(
     decode_key = PhaseKey("decode", "streamed")
     decode, _ = manager.phase_enter(decode_key, PhaseEnterContext(object(), 2))
     monkeypatch.setattr(decode.model.layers[0].self_attn, "gpu_paged_kv_manager", object())
-    with pytest.raises(NotImplementedError, match="paged KV decode"):
+    with pytest.raises(NotImplementedError, match="paged decode requires bound per-step KV metadata"):
         decode(ids[:, :1].expand(2, -1), position_ids=position_ids[:, :1], use_cache=False)
     manager.phase_exit(decode_key, ExitMode.RETIRE)
 
