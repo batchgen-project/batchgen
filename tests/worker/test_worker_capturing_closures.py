@@ -54,7 +54,6 @@ WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 # (defining method, closure name, destination) -- exact, only shrinks.
 ALLOWED = {
     ("_admission_shared_prefix_segments", "<lambda>", "self._prefix.admission_shared_prefix_segments"),
-    ("_assign_ranks_for_prefix_sharing", "prompt_tokens", "local"),
     ("_decode_profile_capture_state", "<lambda>", "DecodeProfileCapture"),
     ("_glm5_decode_model_forward", "_forward", "local"),
     ("_install_decode_kv_append_callbacks", "kv_append_callback", "phase_state.bind_kv_append"),
