@@ -31,6 +31,7 @@ import torch
 import torch.nn as nn
 
 from .base import BaseModuleWrapper
+from .phase_state import ModelPhaseState, get_phase_state
 
 
 class AttnWrapperBase(BaseModuleWrapper):
@@ -279,6 +280,16 @@ class AttnWrapperBase(BaseModuleWrapper):
 
     # Execution phase
     phase: ClassVar[str] = "prefill"
+
+    @property
+    def phase_state(self) -> ModelPhaseState:
+        """Structured phase state for this attention wrapper instance."""
+        return get_phase_state(AttnWrapperBase)
+
+    @classmethod
+    def current_phase_state(cls) -> ModelPhaseState:
+        """Structured phase state bound on ``AttnWrapperBase``."""
+        return get_phase_state(AttnWrapperBase)
 
     def __init__(
         self,
