@@ -47,7 +47,8 @@ def _render(layout):
     [
         (_ep(), 8, (False, 32)),
         (_ep(offloading=True, ratio=0.5), 8, (True, 16)),
-        (_ep(offloading=True, ratio=0.5), 16, (False, 16)),  # multi-node: resident
+        (_ep(offloading=True, ratio=0.5), 16, (True, 8)),  # multi-node offloading honored
+        (_ep(), 16, (False, 16)),  # multi-node without offloading: resident
         (_ep(local=20), 8, (False, 20)),
         (_ep(local=0), 4, (False, 64)),
     ],

@@ -722,11 +722,15 @@ def planned_resident_experts(ep_config, world_size: int, num_routed_experts: int
     manager all read this one answer.
     """
     experts_per_rank = int(num_routed_experts) // int(world_size)
-    if world_size > 8:
-        # Multi-node: every rank's shard is resident.
-        return False, experts_per_rank
     if ep_config.enable_offloading:
+        # Requested offloading is honored on every world size: silently
+        # returning a fully resident shard on a multi-node world would be a
+        # capability fallback, and a model whose replicated decode stack plus
+        # full shard exceeds one GPU has no other declared way to fit.
         return True, int(experts_per_rank * (1 - ep_config.offloading_ratio))
+    if world_size > 8:
+        # Multi-node without offloading: every rank's shard is resident.
+        return False, experts_per_rank
     configured = ep_config.num_local_expert_per_layer
     if configured is None or configured == 0:
         return False, experts_per_rank

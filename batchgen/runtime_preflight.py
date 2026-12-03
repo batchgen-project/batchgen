@@ -48,6 +48,12 @@ _KNOWN_IDENTIFIER_PATTERNS = (
     ("Kimi-Linear", "kimi_linear"),
     ("Kimi-K3.1", "kimi_k31"),
     ("Kimi-K3", "kimi_k3"),
+    # Exact HY4 identifiers only: a bare "Hy4" substring would also match
+    # hy4-flash, a different architecture with its own package.  A local
+    # checkpoint directory resolves through its config.json model_type,
+    # which is the same "hy_v4_vl" key.
+    ("tencent/Hy4", "hy_v4_vl"),
+    ("hy4-a49b", "hy_v4_vl"),
 )
 
 
@@ -303,6 +309,15 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             "moe._C_single_expert_int4_wgmma",
             "attention._C_fused_q_split",
         ),
+    ),
+    # HY4 A49B (text model of the hy_v4_vl checkpoint).  The current model
+    # package is the reference/eager path and imports no model-specific
+    # native kernels or flash modules; the contract therefore demands only
+    # the generic worker set.  The HY4 kernel slice (indexer scoring/top-k,
+    # sinks, pre-o_proj gate, vendored iHC) extends this entry when it lands.
+    "hy_v4_vl": RuntimeContract(
+        modules=("libucx",),
+        extensions=_COMMON_EXTENSIONS,
     ),
 }
 

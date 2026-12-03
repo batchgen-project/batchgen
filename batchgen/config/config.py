@@ -144,6 +144,10 @@ class ModuleBatchingConfig:
     # group (DECODE_CONCURRENCY_PLAN.md). Set by the planner.
     k3_shard_latent_projections: bool = False
     k3_shard_vocab_parallel: bool = False  # vocab-parallel embed_tokens / lm_head across the attention TP group
+    # A model planner that only implements the padded eager prefill layout
+    # declares False; the worker then serves prefill through the micro-batch
+    # path instead of prepacked chunks (K5: layouts are declared, never probed).
+    prefill_prepack_supported: bool = True
     # Kimi-K3 slice 3: DeepEP low-latency EP exchange in the decode graph (needs the
     # K3 DeepEP build + NVSHMEM env; planner-set, see batchgen/moe/deepep_ll.py).
     k3_deepep_ll: bool = False

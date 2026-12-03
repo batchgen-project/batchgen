@@ -108,6 +108,17 @@ MODEL_NAME_PATTERNS: Dict[str, str] = {
     "Kimi-K3.1-Pro": "kimi_k31",
     "Kimi-K3.1": "kimi_k31",
     "Kimi-K3": "kimi_k3",
+    # HY4: the Flash variant is a different architecture with its own config
+    # identity, and "tencent/Hy4" is a substring of "tencent/Hy4-Flash", so
+    # the Flash patterns must come first. "tencent-Hy4" is the staged local
+    # checkpoint directory naming; a local dir with config.json resolves by
+    # its model_type ("hy_v4_vl") instead.
+    "tencent/Hy4-Flash": "hy_v4_flash",
+    "tencent-Hy4-Flash": "hy_v4_flash",
+    "hy4-flash": "hy_v4_flash",
+    "tencent/Hy4": "hy_v4_vl",
+    "tencent-Hy4": "hy_v4_vl",
+    "hy4-a49b": "hy_v4_vl",
 }
 
 for model_id in KIMI_K25_BACKEND_MODEL_IDS:
@@ -349,6 +360,16 @@ def _import_model_configs():
         from batchgen.models.glm.glm5 import config as _  # noqa: F401
     except ImportError as exc:
         logger.error("Model config module for glm_moe_dsa unavailable: %s", exc)
+
+    try:
+        from batchgen.models.hy.hy_v4 import config as _  # noqa: F401
+    except ImportError as exc:
+        logger.error("Model config module for hy_v4_vl unavailable: %s", exc)
+
+    try:
+        from batchgen.models.hy.hy_v4_flash import config as _  # noqa: F401
+    except ImportError as exc:
+        logger.error("Model config module for hy_v4_flash unavailable: %s", exc)
 
 
 # Auto-import on module load
