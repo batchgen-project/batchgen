@@ -295,6 +295,7 @@ def _worker(
     # Bound-method references build_restorer takes (never called when the
     # store already holds a restorer, as these fakes always do).
     worker._host_views_by_group = lambda: {}
+    worker._host_views_provider = lambda: (lambda: {})
     worker._next_pool_segment_sid = lambda: -1
     # ``_owns_host_kv`` is the group-leader predicate; a follower answers no.
     worker._owns_host_kv = lambda seq: bool(owns_host_kv)

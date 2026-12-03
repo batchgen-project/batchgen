@@ -1746,6 +1746,7 @@ def _worker_seam(harness, restorer, *, compute_cached, planned):
         global_batch=SimpleNamespace(get_sequence={"u9": seq}.get),
         _local_to_uuid_map={0: "u9"},
         _host_views_by_group=lambda: {},
+        _host_views_provider=lambda: (lambda: {}),
         _next_pool_segment_sid=lambda: -1,
     )
     attach_trajectory_state(

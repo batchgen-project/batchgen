@@ -225,7 +225,7 @@ def test_prefill_config_reads_rebound_flags_and_keeps_slot_callable(previous, cu
         phase_k3_prefill_profile=read_profile,
         phase_prefill_debug=read_debug,
         prefix=SimpleNamespace(prefix_sequence_states=states),
-        traj=SimpleNamespace(trajectory_book=book), uuid_to_local_map={},
+        traj=SimpleNamespace(trajectory_book=book, reset_pass_mirror=Mock()), uuid_to_local_map={},
         enable_prefix_cache=False, global_batch=batch, local_rank=0,
         parallel_manager=SimpleNamespace(), query_book={}, rank=0,
         torch_device="cuda:0", world_size=1,
