@@ -123,3 +123,46 @@ def test_resident_gate_adapter_swaps_order_and_flattens():
     idx, w = adapter(torch.zeros(4, 1, 8))
     assert idx.shape == (4, 2) and (idx[:, 0] == 1).all()
     assert w.shape == (4, 2) and (w == 0.5).all()
+
+
+def test_run_prefill_model_pass_matches_forward_tail_rows():
+    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import _PhaseModel
+    from batchgen.models.hy.hy_v4.config import HyV4Config
+
+    torch.manual_seed(7)
+    cfg = HyV4Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        moe_intermediate_size=12,
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        kv_lora_rank=8,
+        q_lora_rank=8,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=4,
+        v_head_dim=8,
+        index_n_heads=2,
+        index_head_dim=8,
+        index_topk=4,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+        indexer_types=["full", "shared"],
+        layer_types=["deepseek_sparse_attention", "deepseek_sparse_attention"],
+        enable_lm_head_fp32=True,
+    )
+    model = _PhaseModel(cfg).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0.0, 0.02)
+    input_ids = torch.tensor([[1, 5, 9, 3, 7, 2]], dtype=torch.long)
+    full_logits = super(_PhaseModel, model).forward(input_ids)
+    tail_rows = torch.tensor([2, 5], dtype=torch.long)
+    tail_logits = model.run_prefill_model_pass(input_ids.reshape(-1), tail_rows)
+    assert tail_logits.shape == (2, 32)
+    assert tail_logits.dtype == torch.float32
+    assert torch.allclose(tail_logits, full_logits[tail_rows], atol=1e-5, rtol=1e-5)
+    assert model.run_prefill_model_pass(input_ids.reshape(-1), None) is None
