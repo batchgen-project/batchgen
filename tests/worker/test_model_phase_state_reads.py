@@ -28,7 +28,6 @@ KNOWN_FAMILY_READ_COUNTS = {
     "deepseek/deepseekv3": 9,
     "deepseek/deepseekv4_flash": 7,
     "minimax/minimax_m25": 4,
-    "moonshotai/kimi_k25": 15,
 }
 
 
