@@ -22,12 +22,12 @@ from batchgen.models.hy.hy_v4.hy_v4_publication import build_publication_manifes
 from .test_hy_v4_native_publication import (  # noqa: E402
     _emit_fixture,
     checkpoint,
-    tiny_publication,
+    full_publication,
 )
 
 
-def test_convert_checkpoint_driver_matches_manifest(tiny_publication, tmp_path):
-    directory, config, _ = tiny_publication
+def test_convert_checkpoint_driver_matches_manifest(full_publication, tmp_path):
+    directory, config, _ = full_publication
     out = tmp_path / "driver_converted"
     manifest = convert_module.convert_checkpoint(directory, out, workers=2)
 
