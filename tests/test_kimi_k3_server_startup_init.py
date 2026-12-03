@@ -755,11 +755,22 @@ def test_kimi_decode_graph_is_prewarmed_before_continuous_decode():
     """The first measured decode forward must not capture graphs lazily."""
     generate = _function(WORKER, "generate", "BatchGenWorker")
     calls = _calls(generate)
-    # The worker-owned prewarm seam resolves the model's hook off the
-    # parallel manager (dense models without one skip it inside the seam).
-    assert len(calls["_prewarm_decode_jit"]) == 1
+    # Slot 15 moved decode wave configuration (including prewarm_decode_jit)
+    # into decode_engine.configure_decode_wave_local_rows_and_graphs, called by
+    # generate() before decoding_continuous().
+    assert len(calls["configure_decode_wave_local_rows_and_graphs"]) == 1
     assert len(calls["decoding_continuous"]) == 1
-    assert calls["_prewarm_decode_jit"][0] < calls["decoding_continuous"][0]
+    assert (
+        calls["configure_decode_wave_local_rows_and_graphs"][0]
+        < calls["decoding_continuous"][0]
+    )
+    gen_source = _body_source(generate)
+    assert "prewarm_decode_jit=self._prewarm_decode_jit" in gen_source
+
+    decode_engine_path = WORKER.parent / "worker" / "decode_engine.py"
+    cfg_fn = _function(decode_engine_path, "configure_decode_wave_local_rows_and_graphs")
+    cfg_calls = _calls(cfg_fn)
+    assert len(cfg_calls["prewarm_decode_jit"]) == 1
 
     seam = _function(WORKER, "_prewarm_decode_jit", "BatchGenWorker")
     source = _body_source(seam)

@@ -191,6 +191,12 @@ def test_adoption_happens_at_exactly_the_two_phase_entries():
     sites = [ast.unparse(node.args[0]) for node in ast.walk(tree)
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
              and node.func.attr == "_adopt_debug_state"]
+    decode_engine_tree = ast.parse(
+        (WORKER_SOURCE.parent / "worker" / "decode_engine.py").read_text()
+    )
+    sites += [ast.unparse(node.args[0]) for node in ast.walk(decode_engine_tree)
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+              and node.func.id == "adopt_debug_state"]
     assert sorted(sites) == ["'decode'", "'prefill'"]
     assert _calls(_worker_method("_begin_prefill_wave"), "_adopt_debug_state")
 
