@@ -227,6 +227,7 @@ EXTRA_MODULES = tuple(
         "sync.py",
         "graph_runtime.py",
         "kv_capacity_engine.py",
+        "prefill_engine.py",
         "rank_sync_engine.py",
         "replica_transport_engine.py",
         "step_observability_engine.py",
@@ -373,6 +374,35 @@ def test_each_module_has_only_its_named_write_surface():
                 "pending_tensors.append()",
                 "pending_tensors.clear()",
             },
+        },
+        "prefill_engine.py": {
+            # Prefill engine is stateless on self; its writes land on the wave,
+            # model wrapper, prefix/trajectory state, and sequence entries it is
+            # handed by the worker.
+            "writes": {
+                "ctx.model.model._use_flash_attention_2",
+                "ctx.traj.trajectory_attachments[]",
+                "prefix_states[]",
+                "traj.trajectory_arena_payload",
+                "traj.trajectory_mirrored_restores",
+                "wave.executor",
+                "wave.pool",
+                "wave.probe_debug",
+                "wave.probe_debug_read",
+            },
+            "writes_via_local": {
+                "ctx._prefill_pool_wave.pool.indexer",
+                "ctx._prefill_pool_wave.pool.k",
+                "ctx._prefill_pool_wave.pool.kernel_dump",
+                "ctx._prefill_pool_wave.pool.v",
+                "ctx.pool.get_sequence().eos_reached",
+                "global_batch.get_sequence()._rep_detected",
+                "global_batch.get_sequence().eos_reached",
+                "global_batch.get_sequence().evicted_token_ids",
+                "global_batch.get_sequence().max_decode_length",
+                "global_batch.get_sequence().reentry_decoded_baseline",
+            },
+            "mutates": set(),
         },
         "rank_sync_engine.py": {
             "writes": set(), "writes_via_local": set(),
