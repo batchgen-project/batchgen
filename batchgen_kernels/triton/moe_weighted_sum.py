@@ -59,7 +59,7 @@ def moe_weighted_sum_kernel(
 
         # Create 2D indices: [BLOCK_SIZE_TOKENS, BLOCK_SIZE_HIDDEN]
         load_indices = token_base_indices[:, None] + hidden_offsets[None, :]
-        load_mask = token_mask[:, None] & hidden_mask[None, :]
+        load_mask = token_mask[:, None] & hidden_mask[None, :] & (weights[:, None] != 0.0)
 
         # Load values for all tokens and hidden dims in this block
         values = tl.load(
@@ -133,8 +133,8 @@ def moe_weighted_sum_kernel_optimized(
         token_base_ptrs = (token_offsets[:, None] * topk + expert_idx) * hidden_size
         result_ptrs = token_base_ptrs + hidden_offsets[None, :]
 
-        # Load values with proper masking
-        mask_2d = token_mask[:, None] & hidden_mask[None, :]
+        # Load values with proper masking (skip zero-weight non-local slots)
+        mask_2d = token_mask[:, None] & hidden_mask[None, :] & (weights != 0.0)
         values = tl.load(
             global_results_ptr + result_ptrs,
             mask=mask_2d,

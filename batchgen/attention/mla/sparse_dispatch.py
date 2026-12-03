@@ -117,7 +117,9 @@ def _fa3_num_splits() -> int:
     return GLM5_SPARSE_FA3_NUM_SPLITS
 
 
-def _fa3_sparse(q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale):
+def _fa3_sparse(
+    q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale, *, return_lse: bool = False
+):
     lora = q_latent.shape[-1]
     return _fa3_with_kvcache()(
         q=q_pe,
@@ -129,7 +131,7 @@ def _fa3_sparse(q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale):
         softmax_scale=float(softmax_scale),
         causal=True,
         num_splits=_fa3_num_splits(),
-        return_softmax_lse=False,
+        return_softmax_lse=return_lse,
     )
 
 
@@ -220,12 +222,22 @@ def sparse_mla_decode(
     token_rows: torch.Tensor,
     lengths: torch.Tensor,
     softmax_scale: float,
-) -> torch.Tensor:
+    *,
+    return_lse: bool = False,
+):
     """Decode: one query token per row over the paged latent cache."""
     _announce("decode", q_latent, token_rows)
     if _backend() == "fa3":
         flat_kv = blocked_k.view(-1, 1, 1, blocked_k.shape[-1])
-        return _fa3_sparse(q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale)
+        return _fa3_sparse(
+            q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale,
+            return_lse=return_lse,
+        )
+    if return_lse:
+        raise NotImplementedError(
+            "sparse_mla_decode(return_lse=True) is not implemented for backend "
+            f"{_backend()!r}"
+        )
     return _trtllm_sparse_decode(q_pe, q_latent, blocked_k, token_rows, lengths, softmax_scale)
 
 
@@ -236,10 +248,20 @@ def sparse_mla_prefill(
     token_rows: torch.Tensor,
     lengths: torch.Tensor,
     softmax_scale: float,
-) -> torch.Tensor:
+    *,
+    return_lse: bool = False,
+):
     """Prefill: every query token its own row over flat latent rows."""
     _announce("prefill", q_latent, token_rows)
     if _backend() == "fa3":
         flat_kv = kv_rows.view(-1, 1, 1, kv_rows.shape[-1])
-        return _fa3_sparse(q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale)
+        return _fa3_sparse(
+            q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale,
+            return_lse=return_lse,
+        )
+    if return_lse:
+        raise NotImplementedError(
+            "sparse_mla_prefill(return_lse=True) is not implemented for backend "
+            f"{_backend()!r}"
+        )
     return _flashmla_sparse_prefill(q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale)

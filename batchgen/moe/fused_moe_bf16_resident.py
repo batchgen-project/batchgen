@@ -72,23 +72,26 @@ def layer_shard_nbytes(num_local, hidden_size, intermediate_size,
     )
 
 
-def fill_layer_shard(w13, w2, get_tensor, layer_idx, expert_start):
+def fill_layer_shard(w13, w2, get_tensor, layer_idx, expert_start,
+                     weight_keys=("w1.weight", "w3.weight", "w2.weight")):
     """Copy one layer's local experts host->GPU into the stacked rows in place.
 
     The build and every refill of a kept shard write the same host tensors
     (``core_engine.get_tensor``, address-stable) to the same rows.
     """
+    gate_key, up_key, down_key = weight_keys
     I = w2.shape[2]
     for i in range(w13.shape[0]):
         tensors = get_tensor(f"routed_expert_{layer_idx}_{expert_start + i}")
-        w13[i, :I].copy_(tensors["w1.weight"])
-        w13[i, I:].copy_(tensors["w3.weight"])
-        w2[i].copy_(tensors["w2.weight"])
+        w13[i, :I].copy_(tensors[gate_key])
+        w13[i, I:].copy_(tensors[up_key])
+        w2[i].copy_(tensors[down_key])
 
 
 def build_layer_shard(get_tensor, layer_idx, expert_start, num_local,
                       hidden_size, intermediate_size, device,
-                      dtype=torch.bfloat16, arena=None):
+                      dtype=torch.bfloat16, arena=None,
+                      weight_keys=("w1.weight", "w3.weight", "w2.weight")):
     """Materialize one MoE layer's local expert shard as stacked GPU tensors.
 
     Copies each local expert's BF16 weights host->GPU exactly once, straight
@@ -125,7 +128,8 @@ def build_layer_shard(get_tensor, layer_idx, expert_start, num_local,
     else:
         w13 = torch.empty(w13_shape, dtype=dtype, device=device)
         w2 = torch.empty(w2_shape, dtype=dtype, device=device)
-    fill_layer_shard(w13, w2, get_tensor, layer_idx, expert_start)
+    fill_layer_shard(w13, w2, get_tensor, layer_idx, expert_start,
+                     weight_keys=weight_keys)
     return w13, w2
 
 
@@ -144,7 +148,7 @@ class ResidentEPMoELayer:
     num_tokens_per_rank = None
 
     def __init__(self, layer_idx, w13, w2, comm, world_size, rank,
-                 expert_start, arena=None):
+                 expert_start, arena=None, swiglu_limit=None):
         self.layer_idx = layer_idx
         self.w13 = w13
         self.w2 = w2
@@ -155,6 +159,7 @@ class ResidentEPMoELayer:
         self.num_local_experts = w13.shape[0]
         # The fixed-address arena the stacks are carved from, or None.
         self.arena = arena
+        self.swiglu_limit = swiglu_limit
 
     @classmethod
     def set_num_tokens_per_rank(cls, num_tokens_per_rank):
@@ -213,18 +218,22 @@ class ResidentEPMoELayer:
         gate_out = gate(all_tokens.view(num_global, 1, H))
         topk_idx, topk_weight = gate_out[0], gate_out[1]
 
-        # Mask routing to the local shard: non-local slots keep weight 0 and
-        # are pointed at local expert 0 — they contribute exactly 0 through
-        # the weighted top-k reduction, and the extra rows cost no additional
-        # weight traffic in the BW-bound decode regime (same experts read).
+        # Mask routing to the local shard: non-local slots carry sentinel -1
+        # and weight 0 so fused_moe_bf16 skips them completely (zero wasted
+        # GEMM tiles on expert 0 under high EP such as EP-32).
         local_ids = topk_idx - self.expert_start
         local_mask = (local_ids >= 0) & (local_ids < self.num_local_experts)
         local_ids = torch.where(local_mask, local_ids,
-                                torch.zeros_like(local_ids))
+                                torch.full_like(local_ids, -1))
         masked_weight = topk_weight * local_mask.to(topk_weight.dtype)
 
-        partial = fused_moe_bf16(all_tokens, self.w13, self.w2,
-                                 masked_weight, local_ids)
+        if self.swiglu_limit is not None:
+            partial = fused_moe_bf16(all_tokens, self.w13, self.w2,
+                                     masked_weight, local_ids,
+                                     swiglu_limit=self.swiglu_limit)
+        else:
+            partial = fused_moe_bf16(all_tokens, self.w13, self.w2,
+                                     masked_weight, local_ids)
 
         # Combine expert shards: SUM over ranks in the global layout (BF16
         # over NCCL, K2.5-class numerics; per-rank top-k accumulation above

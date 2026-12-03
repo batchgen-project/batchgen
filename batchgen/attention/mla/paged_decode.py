@@ -149,7 +149,9 @@ def mla_paged_decode(
     head_dim_v: int,
     softmax_scale: float,
     schedule: Optional[DecodeSchedule] = None,
-) -> torch.Tensor:
+    *,
+    return_lse: bool = False,
+):
     batch, q_len, num_heads, head_dim = query.shape
     assert q_len == 1, "dense paged MLA decode takes one query token per sequence"
     if schedule is None:
@@ -158,13 +160,18 @@ def mla_paged_decode(
     if _backend() == "flashmla":
         from flash_mla import flash_mla_with_kvcache
 
-        out, _ = flash_mla_with_kvcache(
+        out, lse = flash_mla_with_kvcache(
             query, blocked_k, block_table, cache_seqlens, head_dim_v,
             schedule.tile_scheduler_metadata, schedule.num_splits, softmax_scale,
             True, **flashmla_dense_kwargs(),
         )
-        return out
+        return (out, lse) if return_lse else out
 
+    if return_lse:
+        raise NotImplementedError(
+            "mla_paged_decode(return_lse=True) is not implemented for backend "
+            f"{_backend()!r}"
+        )
     return _trtllm_gen_dense(
         query, blocked_k, block_table, cache_seqlens, head_dim_v, softmax_scale
     )
