@@ -131,7 +131,7 @@ if self._admission_queue is not None:
         )
     if has_q and watermark_triggered:
         if self.rank == 0:
-            logging.info(f"[DECODE] Breaking for new batch prefill (watermark triggered)")
+            logging.info("[DECODE] Breaking for new batch prefill (watermark triggered)")
         break
 
 # Detailed logging at every boundary (only rank 0)
