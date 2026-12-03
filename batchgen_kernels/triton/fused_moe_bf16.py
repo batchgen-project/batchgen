@@ -121,29 +121,48 @@ def _fused_moe_gemm(
 def _silu_and_mul_kernel(
     x_ptr,
     y_ptr,
+    sorted_token_ids_ptr,
+    num_tokens_post_padded_ptr,
     N,
+    num_valid_tokens,
     stride_xm,
     stride_ym,
     BLOCK_N: tl.constexpr,
+    CLAMP_SWIGLU: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
 ):
-    """y = silu(x[:, :N]) * x[:, N:] (fp32 internally), row-wise over (M, 2N)."""
+    """y[slot] = silu(x[slot, :N]) * x[slot, N:] (fp32 internally) over active sorted slots."""
     pid_m = tl.program_id(0)
+    num_post = tl.load(num_tokens_post_padded_ptr)
+    if pid_m >= num_post:
+        return
+    tok_slot = tl.load(sorted_token_ids_ptr + pid_m).to(tl.int64)
+    if tok_slot >= num_valid_tokens:
+        return
     pid_n = tl.program_id(1)
     offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = offs < N
-    g = tl.load(x_ptr + pid_m * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
-    u = tl.load(x_ptr + pid_m * stride_xm + N + offs, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(x_ptr + tok_slot * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(x_ptr + tok_slot * stride_xm + N + offs, mask=mask, other=0.0).to(tl.float32)
+    if CLAMP_SWIGLU:
+        g = tl.minimum(g, SWIGLU_LIMIT)
+        u = tl.maximum(tl.minimum(u, SWIGLU_LIMIT), -SWIGLU_LIMIT)
     y = g / (1.0 + tl.exp(-g)) * u
-    tl.store(y_ptr + pid_m * stride_ym + offs, y.to(y_ptr.dtype.element_ty), mask=mask)
+    tl.store(y_ptr + tok_slot * stride_ym + offs, y.to(y_ptr.dtype.element_ty), mask=mask)
 
 
 def moe_align_block_size(
     topk_ids: torch.Tensor, block_size: int, num_experts: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sort token-slots by expert and pad segments to block_size (GPU-only).
+    """Sort active token-slots by expert and pad segments to block_size (GPU-only).
+
+    Slots whose expert id is outside ``[0, num_experts)`` (e.g. ``-1`` for
+    non-local experts under resident EP) are skipped so they consume zero
+    grouped-GEMM blocks.
 
     Args:
-        topk_ids: (M, top_k) expert indices per token.
+        topk_ids: (M, top_k) expert indices per token (``-1`` or out-of-range
+            entries are ignored).
         block_size: GEMM M-tile the segments are padded to.
         num_experts: total routed experts E.
 
@@ -154,24 +173,38 @@ def moe_align_block_size(
         num_tokens_post_padded: (1,) int32 total padded slots.
     """
     device = topk_ids.device
-    top_k = topk_ids.shape[1]
     flat = topk_ids.flatten().to(torch.int64)
     numel = flat.numel()
 
-    counts = torch.bincount(flat, minlength=num_experts)
+    valid = (flat >= 0) & (flat < num_experts)
+    bucket = torch.where(valid, flat, torch.full_like(flat, num_experts))
+    counts_all = torch.bincount(bucket, minlength=num_experts + 1)
+    counts = counts_all[:num_experts]
     padded = (counts + (block_size - 1)).div(block_size, rounding_mode="floor") * block_size
     padded_ends = torch.cumsum(padded, 0)
     padded_offsets = padded_ends - padded
-    counts_ends = torch.cumsum(counts, 0)
-    counts_offsets = counts_ends - counts
+    counts_ends = torch.cumsum(counts_all, 0)
+    counts_offsets = counts_ends - counts_all
 
-    order = torch.argsort(flat, stable=True)
-    sorted_experts = flat[order]
-    rank = torch.arange(numel, device=device) - counts_offsets[sorted_experts]
+    order = torch.argsort(bucket, stable=True)
+    sorted_buckets = bucket[order]
+    rank = torch.arange(numel, device=device) - counts_offsets[sorted_buckets]
 
     max_padded = numel + (num_experts + 1) * (block_size - 1)
-    sorted_ids = torch.full((max_padded,), numel, dtype=torch.int32, device=device)
-    sorted_ids[padded_offsets[sorted_experts] + rank] = order.to(torch.int32)
+    # Extra trailing sink slot absorbs invalid (bucket == num_experts) entries
+    # without host sync or dynamic slicing.
+    sorted_buf = torch.full((max_padded + 1,), numel, dtype=torch.int32, device=device)
+    is_valid_sorted = sorted_buckets < num_experts
+    clamped_experts = torch.where(
+        is_valid_sorted, sorted_buckets, torch.zeros_like(sorted_buckets)
+    )
+    dest = torch.where(
+        is_valid_sorted,
+        padded_offsets[clamped_experts] + rank,
+        torch.full_like(rank, max_padded),
+    )
+    sorted_buf[dest] = order.to(torch.int32)
+    sorted_ids = sorted_buf[:max_padded]
 
     max_blocks = triton.cdiv(max_padded, block_size)
     block_starts = torch.arange(max_blocks, device=device) * block_size
@@ -224,6 +257,8 @@ def fused_moe_bf16(
     w2: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    *,
+    swiglu_limit: float | None = None,
 ) -> torch.Tensor:
     """Fused BF16 MoE forward.
 
@@ -232,8 +267,11 @@ def fused_moe_bf16(
         w13: (E, 2N, K) packed [gate; up] expert weights (gate first).
         w2: (E, H, N) down-projection expert weights.
         topk_weights: (M, top_k) fp32 routing weights (already renormalized
-            and scaled, as produced by KimiMoEGate).
-        topk_ids: (M, top_k) expert indices.
+            and scaled, as produced by KimiMoEGate / HyV4MoEGate).
+        topk_ids: (M, top_k) expert indices; entries outside ``[0, E)`` (e.g.
+            ``-1``) are skipped and their ``topk_weights`` must be 0.
+        swiglu_limit: optional HY4 clamped-SwiGLU bound (gate clamped to
+            ``<= limit``, up clamped to ``[-limit, limit]`` in fp32).
 
     Returns:
         (M, H) tensor in x.dtype: sum_k topk_weights[m, k] * expert(x[m]).
@@ -245,6 +283,8 @@ def fused_moe_bf16(
     H = w2.shape[1]
     top_k = topk_ids.shape[1]
     assert w13.shape[2] == K and w2.shape[2] == N and w2.shape[0] == E
+    if swiglu_limit is not None and swiglu_limit <= 0:
+        raise ValueError(f"swiglu_limit must be positive, got {swiglu_limit!r}")
 
     config = _pick_config(M * top_k)
     block_m = config[0]
@@ -254,9 +294,20 @@ def fused_moe_bf16(
     _stage_gemm(x, w13, c1, sorted_ids, expert_ids, num_post, top_k, M * top_k, config)
 
     c2 = torch.empty((M * top_k, N), device=x.device, dtype=x.dtype)
-    grid_act = (M * top_k, triton.cdiv(N, 1024))
+    grid_act = (sorted_ids.numel(), triton.cdiv(N, 1024))
     _silu_and_mul_kernel[grid_act](
-        c1, c2, N, c1.stride(0), c2.stride(0), BLOCK_N=1024, num_warps=4
+        c1,
+        c2,
+        sorted_ids,
+        num_post,
+        N,
+        M * top_k,
+        c1.stride(0),
+        c2.stride(0),
+        BLOCK_N=1024,
+        CLAMP_SWIGLU=(swiglu_limit is not None),
+        SWIGLU_LIMIT=(float(swiglu_limit) if swiglu_limit is not None else 0.0),
+        num_warps=4,
     )
 
     c3 = torch.empty((M * top_k, H), device=x.device, dtype=x.dtype)
