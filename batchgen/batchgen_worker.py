@@ -13407,7 +13407,7 @@ class BatchGenWorker:
 			ensure_graph_table = getattr(manager, "ensure_cuda_graph_page_table", None)
 			if ensure_graph_table is not None:
 				ensure_graph_table(active_sequence_ids)
-			slot_indices = manager._gpu_page_table_manager._slot_index_tensor
+			slot_indices = manager.page_table_slot_index_tensor
 			if slot_indices is None:
 				slot_indices = torch.arange(
 					local_bsz,
@@ -13617,8 +13617,8 @@ class BatchGenWorker:
 
 		# CRITICAL FIX: Ensure page table matches cur_batch at entry
 		# This fixes order mismatch that can occur during decode→prefill→decode transitions
-		if gpu_manager and gpu_manager._gpu_page_table_manager:
-			entry_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+		entry_slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
+		if entry_slot_order is not None:
 			entry_cur_batch = list(Attn_Wrapper.cur_batch) if Attn_Wrapper.cur_batch else []
 			if entry_slot_order != entry_cur_batch:
 				logging.error(
@@ -13758,8 +13758,8 @@ class BatchGenWorker:
 				# CRITICAL FIX: Ensure page table order matches batch order BEFORE forward pass
 				# This is the root cause of KV corruption after resume - if they don't match,
 				# cache_seqlens[i] will correspond to wrong page_table[i], causing gibberish output
-				if gpu_manager and gpu_manager._gpu_page_table_manager:
-					slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+				slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
+				if slot_order is not None:
 					batch_global_order = Attn_Wrapper.cur_batch
 					if slot_order != batch_global_order:
 						# Fix: Rebuild page table to match batch order
