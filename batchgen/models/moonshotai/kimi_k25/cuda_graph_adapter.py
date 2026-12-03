@@ -347,7 +347,7 @@ class KimiK25CudaGraphAdapter(ModelCudaGraphAdapter):
             )
         elif page_table.shape[1] > wm_max_pages:
             page_table = page_table[:, :wm_max_pages]
-        slot_indices = primary_manager._gpu_page_table_manager._slot_index_tensor
+        slot_indices = primary_manager.page_table_slot_index_tensor
         if slot_indices is None:
             slot_indices = torch.arange(local_bsz, dtype=torch.int32, device=device)
 

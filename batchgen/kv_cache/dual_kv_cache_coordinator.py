@@ -103,8 +103,8 @@ class DualKVCacheCoordinator:
 		# from the pools rather than hardcoded so wrapping managers that
 		# already hold keyed pages starts out relaxed, not crashing.
 		self._keyed_pages_assigned = bool(
-			primary._shared_page_key_to_gpu_page
-			or auxiliary._shared_page_key_to_gpu_page
+			primary.has_shared_page_keys
+			or auxiliary.has_shared_page_keys
 		)
 
 	# -- Lifecycle --
@@ -342,10 +342,10 @@ class DualKVCacheCoordinator:
 			demand = int(
 				manager.count_new_shared_pages(sequence_ids, num_tokens, rows)
 			)
-			if demand > manager._free_pages.size:
+			if demand > manager.free_page_count:
 				raise RuntimeError(
 					f"{op_name}: insufficient {name} free pages: "
-					f"need {demand}, free {manager._free_pages.size}"
+					f"need {demand}, free {manager.free_page_count}"
 				)
 		allocations = self.primary.allocate_pages_for_sequences_with_page_keys(
 			sequence_ids, num_tokens, page_keys_by_sequence.primary
@@ -442,6 +442,14 @@ class DualKVCacheCoordinator:
 		return self.primary._gpu_page_table_manager
 
 	@property
+	def page_table_slot_index_tensor(self):
+		return self.primary.page_table_slot_index_tensor
+
+	@property
+	def page_table_slot_order(self):
+		return self.primary.page_table_slot_order
+
+	@property
 	def _sequences(self):
 		# Both managers track identical sequences — primary is authoritative.
 		return self.primary._sequences
@@ -497,10 +505,10 @@ class DualKVCacheCoordinator:
 				state = manager._sequences.get(seq_id)
 				current = int(state.pages.numel()) if state else 0
 				missing_total += max(0, required_int - current)
-			if missing_total > manager._free_pages.size:
+			if missing_total > manager.free_page_count:
 				raise RuntimeError(
 					f"{op_name}: insufficient {manager_name} free pages: "
-					f"need {missing_total}, free {manager._free_pages.size}"
+					f"need {missing_total}, free {manager.free_page_count}"
 				)
 
 	def _preflight_grow(
@@ -521,10 +529,10 @@ class DualKVCacheCoordinator:
 						f"{op_name}: num_pages must be positive for seq {seq_id}, got {count}"
 					)
 				needed += int(count)
-			if needed > manager._free_pages.size:
+			if needed > manager.free_page_count:
 				raise RuntimeError(
 					f"{op_name}: insufficient {manager_name} free pages: "
-					f"need {needed}, free {manager._free_pages.size}"
+					f"need {needed}, free {manager.free_page_count}"
 				)
 
 	def _assert_sequences_present(
@@ -593,8 +601,8 @@ class DualKVCacheCoordinator:
 		"""
 
 		return bool(
-			self.primary._shared_page_key_to_gpu_page
-			or self.auxiliary._shared_page_key_to_gpu_page
+			self.primary.has_shared_page_keys
+			or self.auxiliary.has_shared_page_keys
 		)
 
 	def _page_ids_must_mirror(self) -> bool:
