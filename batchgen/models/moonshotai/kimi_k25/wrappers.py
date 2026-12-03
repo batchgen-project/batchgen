@@ -428,16 +428,16 @@ class KimiK25AttnWrapper(AttnWrapperBase):
         Returns:
             Tuple of (attn_output, attn_weights, kv_cache)
         """
-        if self.prepack_mode:
+        if self.phase_state.prepack_mode:
             # Prepacked mode: varlen flash attention
             hidden_states_2d = hidden_states.squeeze(0)
 
             attn_output, offload_kv = self.module.prefill_attn_bf16_prepacked(
                 hidden_states_2d,
-                self.position_ids.to(hidden_states_2d.device),
-                self.prepack_cu_seqlens.to(hidden_states_2d.device),
-                self.prepack_max_seqlen,
-                self.prepack_num_sequences,
+                self.phase_state.position_ids.to(hidden_states_2d.device),
+                self.phase_state.prepack_cu_seqlens.to(hidden_states_2d.device),
+                self.phase_state.prepack_max_seqlen,
+                self.phase_state.prepack_num_sequences,
             )
 
             # Offload KV cache per-sequence to host
@@ -465,9 +465,9 @@ class KimiK25AttnWrapper(AttnWrapperBase):
         Args:
             offload_kv: [total_tokens, kv_lora_rank + qk_rope_head_dim]
         """
-        cu_seqlens = self.prepack_cu_seqlens
-        num_sequences = self.prepack_num_sequences
-        global_sequence_ids = self.cur_batch
+        cu_seqlens = self.phase_state.prepack_cu_seqlens
+        num_sequences = self.phase_state.prepack_num_sequences
+        global_sequence_ids = self.phase_state.cur_batch
 
         for seq_idx in range(num_sequences):
             start_idx = cu_seqlens[seq_idx].item()

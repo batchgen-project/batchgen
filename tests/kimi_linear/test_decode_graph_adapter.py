@@ -276,19 +276,19 @@ def decode_step(model, kv, seq_ids, tokens, contexts, adapter=None):
     model forward (during which the adapter's per-layer hooks may replay
     layer spans), and always disarms the step.
     """
-    AttnWrapperBase.phase = "decode"
-    AttnWrapperBase.attention_mask = None
-    AttnWrapperBase.cur_batch = list(seq_ids)
-    AttnWrapperBase.gpu_paged_kv_manager = kv
+    AttnWrapperBase.current_phase_state().phase = "decode"
+    AttnWrapperBase.current_phase_state().attention_mask = None
+    AttnWrapperBase.current_phase_state().cur_batch = list(seq_ids)
+    AttnWrapperBase.current_phase_state().gpu_paged_kv_manager = kv
     cache_seqlens = torch.tensor(
         [contexts[s] + 1 for s in seq_ids], dtype=torch.int32, device=DEVICE
     )
     position_ids = torch.tensor(
         [[contexts[s]] for s in seq_ids], dtype=torch.int64, device=DEVICE
     )
-    AttnWrapperBase.cache_seqlens = cache_seqlens
-    AttnWrapperBase.position_ids = position_ids
-    AttnWrapperBase.max_seqlen = int(cache_seqlens.max().item())
+    AttnWrapperBase.current_phase_state().cache_seqlens = cache_seqlens
+    AttnWrapperBase.current_phase_state().position_ids = position_ids
+    AttnWrapperBase.current_phase_state().max_seqlen = int(cache_seqlens.max().item())
     armed = adapter is not None and adapter.begin_decode_step(tokens)
     try:
         if armed:
@@ -305,7 +305,7 @@ def decode_step(model, kv, seq_ids, tokens, contexts, adapter=None):
 
 def run_schedule(model, kv, mode, live, token_plan, base_contexts, adapter=None):
     """Run BSZ_SCHEDULE decode steps in `mode`; return per-step logits."""
-    AttnWrapperBase.batchgen_debug = {"kimi_decode_graph_mode": mode}
+    AttnWrapperBase.current_phase_state().batchgen_debug = {"kimi_decode_graph_mode": mode}
     contexts = dict(base_contexts)
     outs = []
     for step, bsz in enumerate(BSZ_SCHEDULE):
@@ -316,7 +316,7 @@ def run_schedule(model, kv, mode, live, token_plan, base_contexts, adapter=None)
         )
         outs.append(logits.float().clone())
     torch.cuda.synchronize()
-    AttnWrapperBase.batchgen_debug = None
+    AttnWrapperBase.current_phase_state().batchgen_debug = None
     return outs
 
 
@@ -364,10 +364,10 @@ def main():
 
     kv = FakePagedKV(NUM_LAYERS, cfg.compressed_kv_dim, DEVICE, DTYPE)
     kv_appends = []
-    AttnWrapperBase.kv_append_callback = (
+    AttnWrapperBase.current_phase_state().kv_append_callback = (
         lambda layer_idx, k, v: kv_appends.append((layer_idx, k))
     )
-    AttnWrapperBase.kv_append_callback_aux = None
+    AttnWrapperBase.current_phase_state().kv_append_callback_aux = None
 
     # ---- simulate a completed prefill: slots, pages, random state ---------
     live = list(range(1, NUM_SEQS + 1))
@@ -513,14 +513,14 @@ def main():
     adapter.set_mode("compare")
     adapter.step = 0
     contexts = dict(base_contexts)
-    AttnWrapperBase.batchgen_debug = {"kimi_decode_graph_mode": "compare"}
+    AttnWrapperBase.current_phase_state().batchgen_debug = {"kimi_decode_graph_mode": "compare"}
     for step, bsz in enumerate(BSZ_SCHEDULE[:8]):
         seq_ids = live[:bsz]
         kv.set_batch_order(seq_ids)
         decode_step(model, kv, seq_ids, token_plan[step][:bsz], contexts,
                     adapter=adapter)
     torch.cuda.synchronize()
-    AttnWrapperBase.batchgen_debug = None
+    AttnWrapperBase.current_phase_state().batchgen_debug = None
 
     report("compare mode replayed the already-captured buckets (no recapture)",
            sorted(adapter.get_capture_stats()["kimi_capture"].keys()) == captured)

@@ -252,9 +252,11 @@ def _bind(target: type, fields: dict, allowed: frozenset, binder: str) -> None:
                 f"{binder}() got an unexpected phase-state field {name!r}"
             )
     state = get_phase_state(target)
+    mirror_class_attrs = not hasattr(target, "current_phase_state")
     for name, value in fields.items():
         setattr(state, name, value)
-        setattr(target, name, value)
+        if mirror_class_attrs:
+            setattr(target, name, value)
 
 
 def bind_phase(target: type, **fields: Any) -> None:
@@ -306,6 +308,8 @@ def restore_saved_state(target: type, saved: Mapping[str, Any]) -> None:
                 f"{name!r}"
             )
     state = get_phase_state(target)
+    mirror_class_attrs = not hasattr(target, "current_phase_state")
     for name, value in saved.items():
         setattr(state, name, value)
-        setattr(target, name, value)
+        if mirror_class_attrs:
+            setattr(target, name, value)

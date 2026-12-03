@@ -770,7 +770,7 @@ def test_server_disable_cuda_graphs_sets_no_glm_env(tmp_path, monkeypatch):
 def test_worker_enable_cuda_graph_requests_glm5_whole_model_path(monkeypatch):
     from batchgen.batchgen_worker import BatchGenWorker
 
-    monkeypatch.setattr(AttnWrapperBase, "batchgen_debug", {}, raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "batchgen_debug", {}, raising=False)
 
     worker = object.__new__(BatchGenWorker)
     worker.model_name = "zai-org/GLM-5-FP8"
@@ -1183,7 +1183,7 @@ def test_glm5_whole_graph_missing_bucket_after_capture_uses_eager(monkeypatch):
         "_glm5_whole_model_graph_capture_signature",
         lambda *args: ("same",),
     )
-    monkeypatch.setattr(AttnWrapperBase, "max_seqlen", 100, raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "max_seqlen", 100, raising=False)
 
     assert not worker._glm5_whole_model_graph_current_bucket_missing()
     assert worker._glm5_whole_graph_path_state(3) == (
@@ -1354,8 +1354,8 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     worker._glm5_whole_model_graph_compare_requested_for_current_batch = lambda: False
     worker._glm5_whole_model_graph_timing_requested_for_current_batch = lambda: False
     worker._glm5_whole_model_graph_capture_signature = lambda: ("sig",)
-    monkeypatch.setattr(AttnWrapperBase, "cur_batch", [10, 11], raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "max_seqlen", 128, raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "cur_batch", [10, 11], raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "max_seqlen", 128, raising=False)
 
     def fake_capture_inputs(*, bucket, num_heads):
         bucket_inputs.append((bucket, num_heads))
@@ -1385,7 +1385,7 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     assert bucket_inputs == [(bucket, 64) for bucket in expected_buckets]
     assert len(reuse_segment_kwargs) == 1
     assert reuse_segment_kwargs[0]["wrapper"].module.indexer is None
-    # No budgets -> the AttnWrapperBase.max_seqlen fallback (128) exceeds
+    # No budgets -> the AttnWrapperBase.current_phase_state().max_seqlen fallback (128) exceeds
     # index_topk (8), so neither segment family is specialized all_short.
     assert len(full_segment_kwargs) == 1
     assert full_segment_kwargs[0]["all_short"] is False
@@ -1839,9 +1839,7 @@ def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
     # Prefill resolves the indexer Hadamard off the aux host view's page
     # format; a bf16 AoS indexer profile keeps the rotation.
     aux_view = types.SimpleNamespace(is_page_split=False)
-    monkeypatch.setattr(
-        AttnWrapperBase,
-        "host_paged_kv_worker_view_aux",
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view_aux",
         aux_view,
     )
     monkeypatch.setattr(
@@ -1892,7 +1890,7 @@ def test_glm5_prefill_requires_indexer_and_prepack_mode():
 
 def test_glm5_prefill_indexer_offload_requires_aux_host_view(monkeypatch):
     wrapper = object.__new__(GLM5AttnWrapper)
-    monkeypatch.setattr(AttnWrapperBase, "host_paged_kv_worker_view_aux", None)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view_aux", None)
 
     with pytest.raises(RuntimeError, match="auxiliary host KV worker view is required"):
         wrapper._offload_prepacked_indexer_kv(torch.zeros(2, 1, 128))
@@ -1921,8 +1919,7 @@ def test_glm5_prefill_offloads_packed_primary_and_indexer_once(monkeypatch):
         host_paged_kv_worker_view=primary_view
     )
 
-    monkeypatch.setattr(
-        AttnWrapperBase, "host_paged_kv_worker_view_aux", auxiliary_view
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view_aux", auxiliary_view
     )
     monkeypatch.setattr(
         AttnWrapperBase.current_phase_state(),
