@@ -226,6 +226,7 @@ MODULE_CONTRACT = {
         "seq.prompt_length",
         "seqs[].global_idx",
         "seqs[].prompt_length",
+        "traj.reset_pass_mirror",
         "traj.trajectory_book",
         "uuid_to_local_map.get",
         "wave.global_ids",
@@ -243,10 +244,7 @@ MODULE_CONTRACT = {
     ),
     "writes": (
         "ctx.model.model._use_flash_attention_2",
-        "ctx.traj.trajectory_attachments[]",
         "prefix_states[]",
-        "traj.trajectory_arena_payload",
-        "traj.trajectory_mirrored_restores",
         "wave.executor",
         "wave.pool",
         "wave.probe_debug",
