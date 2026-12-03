@@ -57,6 +57,10 @@ class _HyV4HostPlanner:
         basic.prefill_moe_ep = getattr(args, "prefill_moe_ep", None)
         # The padded eager caller splits a wave into single-sequence forwards.
         self.config.Module_Batching_Config.MoE_prefill_micro_batch_size = 1
+        # The eager reference layout is padded, never prepacked; the worker
+        # reads this declaration and serves prefill through the micro-batch
+        # path (the wrapper's require_eager_layout stays as the backstop).
+        self.config.Module_Batching_Config.prefill_prepack_supported = False
         basic.set_max_prompt_length(getattr(args, "max_prompt_length", None))
         basic.max_decoding_length = getattr(args, "max_decoding_length", None)
         basic.num_queries = getattr(args, "num_queries", None)
