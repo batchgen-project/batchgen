@@ -1355,29 +1355,8 @@ class BatchGenWorker:
 		# outcome, folded into the guard state so a rejected transaction is
 		# not mistaken for a wave that selected nothing.
 		self._prefill_reservation_outcome = None
-		# M3 trajectory frontier: built on first flag-on commit, None otherwise.
-		self._traj.trajectory_frontier_committer = None
-		# M3 Slice 2: built on the first flag-on lookup that finds a committer,
-		# None otherwise. global_idx -> the live TrajectoryAttachment a hit
-		# took; empty whenever the flag is off, so the restore seam is free.
-		self._traj.trajectory_restorer = None
-		self._traj.trajectory_attachments = {}
-		# M3 Slice 1c, G>1 only. Both are per-PASS and both are published by
-		# the serve-group leader on the host-KV mirror that already runs in
-		# prefill config, so no new collective exists:
-		#   _trajectory_arena_payload: global_id -> the leader's G-wide arena,
-		#     so every rank can address its own shard window at the commit
-		#     boundary;
-		#   _trajectory_mirrored_restores: global_id -> the leader's frontier
-		#     HIT for this pass, so the group restores on one decision instead
-		#     of G independent ones.
-		self._traj.trajectory_arena_payload = {}
-		self._traj.trajectory_mirrored_restores = {}
-		# M3 Slice 3a: the WORLD's session -> owning-group map, folded from
-		# every leader's summary on that same mirror. Built on the first fold,
-		# None whenever the trajectory flag never turned on, so the group
-		# assignment of a flag-off run reads one attribute and moves on.
-		self._traj.trajectory_session_groups = None
+		# M3 trajectory frontier / restore / mirror / session-group state is
+		# eagerly initialized on ``self._traj`` in ``TrajectoryStore.__init__``.
 		if self.enable_prefix_cache:
 			from batchgen.prefix_reuse.config import (
 				require_prefix_cache_model_support,
@@ -1594,10 +1573,9 @@ class BatchGenWorker:
 		self._input_ids_pool_size_gb = float(args.input_ids_pool_size_gb)
 
 		# Legacy pool fields remain only for checkpoint/object compatibility; the
-		# production path uses the fixed trajectory book initialized with the model.
+		# production path uses the fixed trajectory book initialized on
+		# ``self._traj`` (eagerly defaulted to None in TrajectoryStore.__init__).
 		self._buffer_pool: Optional[QueryBookBufferPool] = None
-		self._traj.trajectory_book = None
-		self._traj.trajectory_memfd: Optional[NodeSharedMemfd] = None
 		self._prompt_tensors: Dict[str, torch.Tensor] = {}
 		self._buffer_pool_generation = 0
 		self._query_book_shm_prefix = args.query_book_shm_prefix
@@ -2601,11 +2579,9 @@ class BatchGenWorker:
 			# prefill in lockstep -- G independent lookups could disagree, and
 			# a rank that declined while its peers restored would run the same
 			# suffix against a zeroed head shard.
-			self._traj.trajectory_arena_payload = dict(
-				entry.get("frontier_arenas") or {}
-			)
-			self._traj.trajectory_mirrored_restores = dict(
-				entry.get("frontier_restores") or {}
+			self._traj.set_pass_mirror(
+				arena_payload=entry.get("frontier_arenas") or {},
+				mirrored_restores=entry.get("frontier_restores") or {},
 			)
 			self._adopt_mirrored_trajectory_arenas(
 				self._traj.trajectory_arena_payload
@@ -4304,11 +4280,13 @@ class BatchGenWorker:
 			exchange=self._exchange_node_memfd_identity,
 			barrier=dist.barrier,
 		)
-		self._traj.trajectory_memfd = memfd
-		self._traj.trajectory_book = QueryBook(
-			capacity_bytes=page_count * page_bytes,
-			page_tokens=page_tokens,
-			storage=storage,
+		self._traj.install_book(
+			memfd=memfd,
+			book=QueryBook(
+				capacity_bytes=page_count * page_bytes,
+				page_tokens=page_tokens,
+				storage=storage,
+			),
 		)
 		logging.info(
 			"Rank %s: unified trajectory pool ready: budget=%.3f GiB "
@@ -4332,9 +4310,8 @@ class BatchGenWorker:
 			self._traj.trajectory_book.active_count,
 			self._traj.trajectory_book.largest_free_extent_pages,
 		)
-		if self._traj.trajectory_pool_capacity_signature == signature:
+		if not self._traj.record_capacity_signature(signature):
 			return
-		self._traj.trajectory_pool_capacity_signature = signature
 		self._response_queue.put({
 			"type": "trajectory_pool_capacity",
 			# Reject pre-protocol snapshots: the legacy ``capacity`` field
@@ -11525,7 +11502,7 @@ class BatchGenWorker:
 				sequence_id=global_id,
 			)
 			if attachment is not None:
-				self._traj.trajectory_attachments[global_id] = attachment
+				self._traj.record_attachment(global_id, attachment)
 
 	def _restore_trajectory_frontiers(self, local_indices) -> None:
 		"""Restore every pinned snapshot into its KDA slot before prefill.
@@ -11609,9 +11586,7 @@ class BatchGenWorker:
 			)
 			if seq is None:
 				continue
-			attachment = self._traj.trajectory_attachments.pop(
-				int(seq.global_idx), None
-			)
+			attachment = self._traj.pop_attachment(int(seq.global_idx))
 			if attachment is None:
 				continue
 			state = self._prefix.prefix_sequence_states.get(int(seq.global_idx))
@@ -11806,7 +11781,7 @@ class BatchGenWorker:
 				self.rank,
 			)
 			return
-		self._traj.trajectory_arena_payload = {}
+		self._traj.clear_arena_payload()
 		if outcome.installed or outcome.rolled_back_sequence_ids or outcome.failed_sequence_ids:
 			logging.info(
 				"[TRAJECTORY_FRONTIER] Rank %s finalize: installed=%s "
@@ -13461,7 +13436,7 @@ class BatchGenWorker:
 			ensure_graph_table = getattr(manager, "ensure_cuda_graph_page_table", None)
 			if ensure_graph_table is not None:
 				ensure_graph_table(active_sequence_ids)
-			slot_indices = manager._gpu_page_table_manager._slot_index_tensor
+			slot_indices = manager.page_table_slot_index_tensor
 			if slot_indices is None:
 				slot_indices = torch.arange(
 					local_bsz,
@@ -13671,8 +13646,8 @@ class BatchGenWorker:
 
 		# CRITICAL FIX: Ensure page table matches cur_batch at entry
 		# This fixes order mismatch that can occur during decode→prefill→decode transitions
-		if gpu_manager and gpu_manager._gpu_page_table_manager:
-			entry_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+		entry_slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
+		if entry_slot_order is not None:
 			entry_cur_batch = list(Attn_Wrapper.cur_batch) if Attn_Wrapper.cur_batch else []
 			if entry_slot_order != entry_cur_batch:
 				logging.error(
@@ -13812,8 +13787,8 @@ class BatchGenWorker:
 				# CRITICAL FIX: Ensure page table order matches batch order BEFORE forward pass
 				# This is the root cause of KV corruption after resume - if they don't match,
 				# cache_seqlens[i] will correspond to wrong page_table[i], causing gibberish output
-				if gpu_manager and gpu_manager._gpu_page_table_manager:
-					slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+				slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
+				if slot_order is not None:
 					batch_global_order = Attn_Wrapper.cur_batch
 					if slot_order != batch_global_order:
 						# Fix: Rebuild page table to match batch order
