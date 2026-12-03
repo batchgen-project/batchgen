@@ -205,7 +205,7 @@ def _build_probe_manager(monkeypatch, *, num_slots=8, cap=4, indexer=None,
                          resident=True):
     """A manager + environment that lets the probe run end to end on CPU."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(AttnWrapperBase, "phase", "decode", raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "decode")
     monkeypatch.setattr(
         KimiLinearExpertWrapper, "phase", "decode", raising=False
     )
@@ -299,7 +299,7 @@ def test_probe_refuses_width_above_cap(monkeypatch):
 
 def test_probe_refuses_wrong_phase(monkeypatch):
     manager, _, _, _ = _build_probe_manager(monkeypatch)
-    monkeypatch.setattr(AttnWrapperBase, "phase", "prefill", raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "prefill")
 
     with pytest.raises(StartupDecodeProbeError, match="decode phase"):
         manager.startup_decode_probe_step(4)

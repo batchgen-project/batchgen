@@ -60,12 +60,12 @@ def test_pool_started_under_eager_state_expects_no_ladder(monkeypatch):
 
 
 def test_state_key_is_read_from_the_adopted_debug_values(monkeypatch):
+    ps = cgs.AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(
-        cgs.AttnWrapperBase, "batchgen_debug",
-        {"kimi_decode_graph_mode": "eager"}, raising=False,
+        ps, "batchgen_debug", {"kimi_decode_graph_mode": "eager"},
     )
     assert _graph("graph").capture_mode() == "eager"
-    monkeypatch.setattr(cgs.AttnWrapperBase, "batchgen_debug", {}, raising=False)
+    monkeypatch.setattr(ps, "batchgen_debug", {})
     assert _graph("graph").capture_mode() == "graph"
 
 
