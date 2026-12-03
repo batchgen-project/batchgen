@@ -1122,7 +1122,7 @@ class GLM5ParallelStrategyManager:
             raise StartupDecodeProbeError(
                 "startup decode probe requires a configured decode model"
             )
-        if getattr(AttnWrapperBase, "phase", None) != "decode":
+        if AttnWrapperBase.current_phase_state().phase != "decode":
             raise StartupDecodeProbeError(
                 "startup decode probe requires the decode phase to be live"
             )
@@ -1251,7 +1251,7 @@ class GLM5ParallelStrategyManager:
         # equal primary/aux page sizes (DualKVCacheCoordinator), so one value
         # serves both synthetic regions.
         source_config = getattr(
-            AttnWrapperBase.gpu_paged_kv_manager, "config", None
+            AttnWrapperBase.current_phase_state().gpu_paged_kv_manager, "config", None
         )
         page_size = int(
             getattr(source_config, "page_size_tokens", 0)
@@ -1413,8 +1413,9 @@ class GLM5ParallelStrategyManager:
             def get_layer_kv_with_page_table(self, layer_idx):
                 return self.k_cache[layer_idx], None, self.page_table
 
+        ps = AttnWrapperBase.current_phase_state()
         saved_attention_state = {
-            name: getattr(AttnWrapperBase, name)
+            name: getattr(ps, name)
             for name in (
                 "gpu_paged_kv_manager",
                 "gpu_paged_kv_manager_aux",

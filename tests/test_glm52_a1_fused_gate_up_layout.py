@@ -411,17 +411,14 @@ def test_the_diagnostic_is_off_unless_the_batch_flag_sets_it(monkeypatch):
     on would add a launch per routed layer to the measured path."""
     from batchgen.models.wrappers import attention as attn
 
-    monkeypatch.setattr(attn.AttnWrapperBase, "batchgen_debug", None,
-                        raising=False)
+    ps = attn.AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "batchgen_debug", None)
     assert recv_count_histogram_enabled() is False
-    monkeypatch.setattr(attn.AttnWrapperBase, "batchgen_debug", {},
-                        raising=False)
+    monkeypatch.setattr(ps, "batchgen_debug", {})
     assert recv_count_histogram_enabled() is False
-    monkeypatch.setattr(attn.AttnWrapperBase, "batchgen_debug",
-                        "not-a-dict", raising=False)
+    monkeypatch.setattr(ps, "batchgen_debug", "not-a-dict")
     assert recv_count_histogram_enabled() is False
-    monkeypatch.setattr(attn.AttnWrapperBase, "batchgen_debug",
-                        {"glm52_recv_count_hist": True}, raising=False)
+    monkeypatch.setattr(ps, "batchgen_debug", {"glm52_recv_count_hist": True})
     assert recv_count_histogram_enabled() is True
 
 

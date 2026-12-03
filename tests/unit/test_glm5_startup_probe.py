@@ -196,7 +196,7 @@ def _build_probe_manager(monkeypatch, *, cap=4, model_type="glm_moe_dsa_5_2",
     ``layer1_indexer`` passes one).
     """
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(AttnWrapperBase, "phase", "decode", raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "decode")
     monkeypatch.setattr(GLM5ExpertWrapper, "phase", "decode", raising=False)
 
     moe0 = FakeMoE(world_size=world_size, resident=resident,
@@ -285,7 +285,7 @@ def test_probe_refuses_width_above_cap(monkeypatch):
 
 def test_probe_refuses_wrong_phase(monkeypatch):
     manager, _, _ = _build_probe_manager(monkeypatch)
-    monkeypatch.setattr(AttnWrapperBase, "phase", "prefill", raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "prefill")
 
     with pytest.raises(StartupDecodeProbeError, match="decode phase"):
         manager.startup_decode_probe_step(4)
