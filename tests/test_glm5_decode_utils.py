@@ -65,7 +65,7 @@ def test_build_clamped_dense_token_indices_caps_each_row():
 
 
 def test_glm5_moe_router_mode_defaults_to_cublas(monkeypatch):
-    monkeypatch.setattr(AttnWrapperBase, "batchgen_debug", {}, raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "batchgen_debug", {})
     monkeypatch.delenv("BATCHGEN_GLM5_MOE_ROUTER_MODE", raising=False)
 
     assert _glm5_moe_router_mode() == "cublas"
@@ -73,10 +73,9 @@ def test_glm5_moe_router_mode_defaults_to_cublas(monkeypatch):
 
 def test_glm5_moe_router_mode_batch_debug_overrides_env(monkeypatch):
     monkeypatch.setattr(
-        AttnWrapperBase,
+        AttnWrapperBase.current_phase_state(),
         "batchgen_debug",
         {"glm5_moe_router_mode": "cublas"},
-        raising=False,
     )
     monkeypatch.setenv("BATCHGEN_GLM5_MOE_ROUTER_MODE", "custom")
 
@@ -85,10 +84,9 @@ def test_glm5_moe_router_mode_batch_debug_overrides_env(monkeypatch):
 
 def test_glm5_moe_router_mode_rejects_unknown_values(monkeypatch):
     monkeypatch.setattr(
-        AttnWrapperBase,
+        AttnWrapperBase.current_phase_state(),
         "batchgen_debug",
         {"glm5_moe_router_mode": "not-a-router"},
-        raising=False,
     )
     monkeypatch.setenv("BATCHGEN_GLM5_MOE_ROUTER_MODE", "custom")
 
