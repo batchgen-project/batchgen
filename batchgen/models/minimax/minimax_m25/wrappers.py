@@ -558,8 +558,8 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
         if batch == 0 or hidden_states.numel() == 0:
             return (hidden_states, None, None)
 
-        gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
-        cache_seqlens = AttnWrapperBase.cache_seqlens
+        gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
+        cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 
         # Micro-batch slicing
         micro_cache_seqlens = cache_seqlens
@@ -602,7 +602,7 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
         value = value.view(batch, seq_len, num_kv_heads, head_dim)
 
         # Partial RoPE — CUDA kernel or PyTorch fallback
-        max_seqlen = AttnWrapperBase.max_seqlen
+        max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
         cos, sin = self.module.rotary_emb(value, seq_len=max_seqlen)
 
         if _HAS_CUDA_ROPE:
