@@ -54,7 +54,11 @@ def _write_checkpoint(directory, hf, *, full_depth):
                 shards[i % len(shards)][name] = torch.full((37,), -1)
             continue
         param = params[_target_name(name)]
-        fp32 = group == GROUP_IHC or name.endswith(".learnable_sink_param")
+        fp32 = (
+            group == GROUP_IHC
+            or name.endswith(".learnable_sink_param")
+            or name.endswith(".mlp.gate.e_score_correction_bias")
+        )
         dtype = torch.float32 if fp32 else torch.bfloat16
         tensor = torch.arange(param.numel(), dtype=dtype).reshape(param.shape)
         shards[i % len(shards)][name] = tensor + (i % 13)

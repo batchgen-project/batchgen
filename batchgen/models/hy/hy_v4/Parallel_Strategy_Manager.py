@@ -144,10 +144,16 @@ class _PhaseInstance:
 
 
 def _weight_dtype(name):
-    if name == "learnable_sink_param" or any(
-        component in ("hc_attn_layer", "hc_mlp_layer", "hc_head")
-        for component in name.split(".")
+    if (
+        name == "learnable_sink_param"
+        or name.endswith("e_score_correction_bias")
+        or any(
+            component in ("hc_attn_layer", "hc_mlp_layer", "hc_head")
+            for component in name.split(".")
+        )
     ):
+        # Released-FP32 tensors keep FP32 (K7): sinks, iHC carriers, and the
+        # router's selection-bias vector.
         return torch.float32
     return torch.bfloat16
 

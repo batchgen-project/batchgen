@@ -160,7 +160,12 @@ class PublicationManifest:
 
 
 def _expected_header_dtype(name, group):
-    if group == GROUP_IHC or name.endswith(".learnable_sink_param"):
+    if group == GROUP_IHC or name.endswith(".learnable_sink_param") or name.endswith(
+        ".mlp.gate.e_score_correction_bias"
+    ):
+        # Released-FP32 tensors stay FP32 (K7): the iHC carriers, the softmax
+        # sinks, and the router's selection-bias vector (77 sparse layers in
+        # the real checkpoint; the dense layer 0 has no gate).
         return ("F32",)
     if ".self_attn.indexer.k_norm." in name:
         # The indexer binds normalization weights at their checkpoint dtype.
