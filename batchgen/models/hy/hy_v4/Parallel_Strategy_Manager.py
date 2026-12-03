@@ -500,8 +500,12 @@ class HyV4ParallelStrategyManager:
         self._attn_tp_groups = {}
         self._resident_ep_shards = {}
         self._resident_ep_built = False
+        self._comm = None
         self._last_decode_comm = None
         self.attn_tp_size = int(layout.decode.attention.group_size)
+
+    def set_comm(self, comm) -> None:
+        self._comm = comm
 
     def parallel_declaration(self, decode_graph_state=None):
         if decode_graph_state is None:
@@ -676,13 +680,18 @@ class HyV4ParallelStrategyManager:
         if layout.moe.residency == RESIDENCY_RESIDENT:
             start = self.global_rank * self._decode_shard_size
             stop = start + self._decode_shard_size
+            resolved_comm = (
+                comm
+                if comm is not None
+                else (self._comm if self._comm is not None else self._last_decode_comm)
+            )
             return _PhaseConfig(
                 layout,
                 tuple(rich.indexer_types),
                 rich.first_k_dense_replace,
                 range(start, stop),
                 range(stop, stop),
-                comm=(comm if comm is not None else self._last_decode_comm),
+                comm=resolved_comm,
             )
         return _PhaseConfig(
             layout, tuple(rich.indexer_types), rich.first_k_dense_replace,
@@ -797,14 +806,15 @@ class HyV4ParallelStrategyManager:
 
         skeleton = self._device_skeleton
         if skeleton is None:
-            host = self.parameter_server.skeleton_state_dict.copy()
-            for i, indexer_type in enumerate(config.indexer_types):
-                if indexer_type == "full":
-                    host.update({
-                        f"model.layers.{i}.self_attn.indexer.{name}": tensor
-                        for name, tensor in weights.host[f"indexer_{i}"].items()
-                    })
-            skeleton = _copy_weights(host, device)
+            skeleton = _copy_weights(self.parameter_server.skeleton_state_dict, device)
+        else:
+            skeleton = dict(skeleton)
+        for i, indexer_type in enumerate(config.indexer_types):
+            if indexer_type == "full":
+                for idx_name, idx_tensor in weights.host[f"indexer_{i}"].items():
+                    key = f"model.layers.{i}.self_attn.indexer.{idx_name}"
+                    if key not in skeleton:
+                        skeleton[key] = idx_tensor.to(device=device, non_blocking=True)
 
         rich = model.config
         for name, tensor in skeleton.items():
