@@ -121,7 +121,7 @@ def _fa3_sparse(
     q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale, *, return_lse: bool = False
 ):
     lora = q_latent.shape[-1]
-    return _fa3_with_kvcache()(
+    res = _fa3_with_kvcache()(
         q=q_pe,
         k_cache=flat_kv[..., lora:],
         v_cache=flat_kv[..., :lora],
@@ -133,6 +133,10 @@ def _fa3_sparse(
         num_splits=_fa3_num_splits(),
         return_softmax_lse=return_lse,
     )
+    if return_lse:
+        # Upstream FA3 flash_attn_with_kvcache returns (out, softmax_lse, *rest).
+        return res[0], res[1]
+    return res
 
 
 # --------------------------------------------------------------------------- #
