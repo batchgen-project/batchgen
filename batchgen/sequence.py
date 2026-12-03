@@ -810,7 +810,9 @@ class SequenceEntry:
         """
         self.prompt_length = prompt_length
 
-    def bind_admitted_prompt(self, actual_prompt_len: int) -> None:
+    def bind_admitted_prompt(
+        self, actual_prompt_len: int, *, clear_dense_views: bool = False
+    ) -> None:
         """Bind the admitted prompt's tokenized length as the length identity.
 
         Admission stamps the effective prompt, the original prompt and the
@@ -828,6 +830,9 @@ class SequenceEntry:
                 "prompt of a sequence that already decoded would erase its "
                 "context identity"
             )
+        if clear_dense_views:
+            self.input_ids = None
+            self.decoded_tokens = None
         self.prompt_length = actual_prompt_len
         self.original_prompt_length = actual_prompt_len
         self.current_context_length = actual_prompt_len

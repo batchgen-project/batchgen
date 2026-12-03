@@ -1951,211 +1951,89 @@ class BatchGenWorker:
 		self._admit_sequences_from_message(msg)
 		return True
 
-	def _admit_sequences_from_message(self, msg: dict) -> None:
-		"""Admit new sequences from an admission message into the live global_batch.
+	def _intake_context(self):
+		"""Build the worker-free ``IntakeContext`` for ``IntakePolicy`` calls."""
+		from batchgen.worker.admission.intake import IntakeContext
 
-		Adds sequences to an already-running generate() loop without resetting
-		state: create entries, bind their prompt ids, assign ranks, build the
-		query book.
-
-		Args:
-			msg: Dict with keys:
-				- "entries": List of dicts, each with "request_id", "input_ids"
-				  (the prompt token ids, a 1-D int32 numpy array), "max_tokens",
-				  "batch_id", "priority", and optionally "sampling_params"
-		"""
-		entries = msg.get("entries", [])
-		if not entries:
-			return
-		# Each entry's own budget is the only decode cap. The worker-wide
-		# max_decoding_length is the first pool batch's budget, so defaulting
-		# to it would silently truncate a later request. Checked before any
-		# entry is created so a malformed message admits nothing.
-		missing_budget = [
-			entry.get("request_id") for entry in entries
-			if entry.get("max_tokens") is None
-		]
-		if missing_budget:
-			raise ValueError(
-				f"admission entries {missing_budget!r} carry no max_tokens; every "
-				"admitted sequence must carry its own decode budget"
-			)
-		# New live work: the next drain is a new edge for the prefix_drain row.
-		self._prefix.rearm_drain_metric()
-
-		# Determine starting global_idx (continue from existing batch)
-		existing_max_idx = max(
-			(seq.global_idx for seq in self.global_batch), default=-1
+		return IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
 		)
-		start_idx = existing_max_idx + 1
 
-		# Step 1: Create SequenceEntry objects
-		admitted_at = time.time()
-		new_uuids = []
-		prompt_ids = []
-		for i, entry in enumerate(entries):
-			global_idx = start_idx + i
-			max_dec = int(entry["max_tokens"])
-			prompt_ids.append(_admitted_prompt_ids(entry))
-			seq = SequenceEntry(
-				uuid=entry["request_id"],
-				global_idx=global_idx,
-				prompt_length=0,  # Set when the prompt is bound
-				max_decode_length=max_dec,
-			)
-			seq.batch_id = entry.get("batch_id")
-			seq.priority = entry.get("priority", 0)
-			seq.sampling_params = entry.get("sampling_params")
-			# Per-request ignore_eos: _should_stop_at_eos(token, seq) never marks
-			# this sequence done on an EOS or stop token.
-			seq.ignore_eos = bool(entry.get("ignore_eos", False))
-			seq.traj_id = entry.get("traj_id")
-			seq.session_id = entry.get("session_id")
-			seq.parent_session_id = entry.get("parent_session_id")
-			seq.admitted_at = admitted_at
-			self.global_batch.add_sequence(seq)
-			new_uuids.append(seq.uuid)
+	def _update_group_uuids(self, new_uuids: List[str]) -> None:
 		self._group_uuids.update(new_uuids)
 
-		# Step 2: Bind the prompt ids (identical on every rank) into the book
-		self._bind_admitted_prompts(new_uuids, prompt_ids)
-
-		# Step 2.5: Update max_input_length from admitted sequences
-		# This is critical — engine config uses max_input_length for attention mask shape
-		max_prompt = max(
-			(self.global_batch.get_sequence(u).prompt_length
-			 for u in new_uuids if self.global_batch.get_sequence(u) is not None),
-			default=0,
-		)
+	def _update_max_input_length_after_admit(self, max_prompt: int) -> None:
 		if max_prompt > self.max_input_length:
 			self.max_input_length = max_prompt
 			if self.rank == 0:
 				logging.info(f"[ADMIT] Updated max_input_length to {self.max_input_length}")
 			self._update_config_after_tokenization()
 
-		# Step 3: Build local query book entries for new sequences. Ownership and
-		# decode groups were assigned during tokenization, before arena views were
-		# materialized.
-		self._build_local_query_book_for_admitted(new_uuids)
+	def _admit_sequences_from_message(self, msg: dict) -> None:
+		"""Admit new sequences from an admission message into the live global_batch.
 
-		for uuid in new_uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is not None and seq.session_id is not None and seq.assigned_rank == self.rank:
-				logging.info(
-					"[SESSION] admit request=%s traj=%s session=%s parent=%s "
-					"prompt_tokens=%d rank=%d",
-					seq.uuid, seq.traj_id, seq.session_id, seq.parent_session_id,
-					seq.prompt_length, self.rank,
-				)
+		Delegates validation, entry creation, prompt binding, max_input_length
+		update, and local QueryBook build to ``IntakePolicy``.
+		"""
+		from batchgen.worker.admission.intake import IntakeContext, IntakePolicy
 
-		if self.rank == 0:
-			logging.info(
-				f"[ADMIT] Admitted {len(entries)} sequences "
-				f"(global_idx {start_idx}-{start_idx + len(entries) - 1}), "
-				f"global_batch now has {len(self.global_batch)} sequences"
-			)
+		ctx = IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
+		)
+		IntakePolicy.admit_sequences_from_message(
+			ctx,
+			msg,
+			bind_prompts=self._bind_admitted_prompts,
+			update_group_uuids=self._group_uuids.update,
+			update_max_input_length=getattr(
+				self,
+				"_update_max_input_length_after_admit",
+				lambda _max_prompt: None,
+			),
+			build_local_query_book=self._build_local_query_book_for_admitted,
+		)
 
 	def _bind_admitted_prompts(
 		self, uuids: List[str], prompt_ids: List[torch.Tensor]
 	) -> None:
-		"""Bind newly admitted prompts into trajectory reservations.
+		"""Delegate rank-local prompt binding to ``IntakePolicy``."""
+		from batchgen.worker.admission.intake import IntakeContext, IntakePolicy
 
-		``prompt_ids[i]`` is the prompt of ``uuids[i]`` exactly as the server
-		built it: every rank receives the same ids in the admission message, so
-		every rank runs this deterministically without a collective. Prompts
-		that do not fit the model context are rejected; the rest are written
-		into the fixed unified token pool. Only the new sequences are
-		processed; the pool reservation is never resized or copied during a
-		later admission.
-		"""
-		sequences = [self.global_batch.get_sequence(u) for u in uuids]
-		lengths = [int(token_ids.numel()) for token_ids in prompt_ids]
-
-		# Reject sequences exceeding context length
-		rejected_uuids = []
-		for seq, length in zip(sequences, lengths):
-			if length < self.model_context_length:
-				continue
-			rejected_uuids.append(seq.uuid)
-			if self.rank == 0:
-				logging.warning(
-					f"[ADMIT] Rejecting {seq.uuid}: prompt length {length} >= "
-					f"model context {self.model_context_length}"
-				)
-			if self._response_queue is not None and self.rank == 0:
-				self._response_queue.put({
-					"type": "completion",
-					"request_id": seq.uuid,
-					"batch_id": getattr(seq, 'batch_id', None),
-					"error": {
-						"code": "context_length_exceeded",
-						"message": (
-							f"Prompt length {length} exceeds "
-							f"model context {self.model_context_length}"
-						),
-					},
-					"text": "",
-				})
-			self.global_batch.remove_sequence(seq.uuid)
-
-		# Token lengths are now known. Ownership is assigned AFTER the
-		# trajectory-book write below: sharing-aware assignment reads prompts
-		# through the book, which is the only token store after admission.
-		valid_uuids = []
-		for i, seq in enumerate(sequences):
-			if seq.uuid in rejected_uuids:
-				continue
-			seq.bind_admission_prompt_length(lengths[i])
-			valid_uuids.append(seq.uuid)
-
-		# Reserve the complete fixed model-context page chain and
-		# copy the prompt into the same store that will receive decode tokens.
-		# Every rank executes this deterministically so local metadata and the
-		# node-shared storage have identical slot assignments.
-		if self._traj.trajectory_book is None:
-			raise RuntimeError("unified trajectory pool is not initialized")
-		valid = [
-			(seq, prompt_ids[i])
-			for i, seq in enumerate(sequences)
-			if seq.uuid not in rejected_uuids
-		]
-		sequence_ids = [seq.uuid for seq, _ in valid]
-		reserved_tokens = [self.model_context_length] * len(valid)
-		reserved_slots = self._traj.trajectory_book.bind_batch(sequence_ids, reserved_tokens)
-		try:
-			for (seq, token_ids), slot in zip(valid, reserved_slots):
-				actual_prompt_len = int(token_ids.numel())
-				self._traj.trajectory_book.write_prompt(slot, token_ids)
-				seq.assign_buffer_slot(slot)
-				# Token storage is now accessed through QueryBook; these fields are
-				# intentionally empty so no stale dense view can escape the book.
-				seq.input_ids = None
-				seq.decoded_tokens = None
-				seq.bind_admitted_prompt(actual_prompt_len)
-				# Keep the API generation limit and all SequenceEntry invariants in
-				# sync when prompt + requested completion exceeds model context. The
-				# physical QueryBook reservation remains a full model-context chain.
-				seq.clamp_decode_to_context(actual_prompt_len, self.model_context_length)
-		except Exception:
-			for slot in reserved_slots:
-				if slot in self._traj.trajectory_book._records:
-					self._traj.trajectory_book.release(slot)
-			raise
-		self._publish_trajectory_pool_capacity()
-
-		# Order the admission by prompt prefix before ownership, so a prefix
-		# family is not split across two prefill waves. Skipped on a wave
-		# that opted out with prefix_rank_assignment_mode 'global_idx'.
-		if self._prefill_prefix_pool_enabled():
-			self._stamp_prefix_prefill_order(valid_uuids)
-
-		# Ownership assignment runs identically on every rank; the book write
-		# above already materialized each prompt node-shared, so the
-		# sharing-aware assignment can read tokens through the book.
-		if hasattr(self, "_assign_admitted_sequences_to_ranks"):
-			self._assign_admitted_sequences_to_ranks(valid_uuids)
-		if hasattr(self, "_assign_decode_dp_groups"):
-			self._assign_decode_dp_groups(valid_uuids)
+		ctx = IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
+		)
+		IntakePolicy.bind_admitted_prompts(
+			ctx,
+			uuids,
+			prompt_ids,
+			response_queue=self._response_queue,
+			publish_capacity=getattr(self, "_publish_trajectory_pool_capacity", lambda: None),
+			prefill_prefix_pool_enabled=getattr(self, "_prefill_prefix_pool_enabled", lambda: False),
+			stamp_prefix_prefill_order=getattr(self, "_stamp_prefix_prefill_order", lambda *a, **k: None),
+			assign_ranks=getattr(self, "_assign_admitted_sequences_to_ranks", None),
+			assign_decode_dp_groups=getattr(self, "_assign_decode_dp_groups", None),
+		)
 
 	def _assign_admitted_sequences_to_ranks(self, uuids: List[str]) -> None:
 		"""Assign newly admitted sequences to ranks.
@@ -2720,91 +2598,34 @@ class BatchGenWorker:
 			)
 
 	def _pack_decode_dp_groups_for_sharing(self, seqs, num_dp: int, residency=None) -> List[int]:
-		"""Place ungrouped sequences on serve groups by predicted prefill seconds.
-
-		A group prefills its members through its own in-wave prefix pool, so a
-		prefix family split across groups recomputes the shared prefix once per
-		group. ``pack_groups_for_sharing`` keeps a family on one group unless
-		splitting it lowers the busiest group's predicted seconds.
-
-		Load already committed to a group is pinned there: every grouped
-		sequence that still owes a prefill, scored by its length alone (see
-		``prompt_score_from_length``). Sequences already decoding owe no prefill
-		seconds and are not counted, unlike the L^2 prior, which charges a group
-		for its whole standing decode batch.
-
-		Prompts are read from the node-shared trajectory book, which admission
-		writes on every rank before grouping, and every input here is replicated,
-		so every rank computes the same map. A re-entry is not packed and its
-		prompt is never read: its decoded suffix lives only in the trajectory
-		book of the node it decoded on, so it returns to the group recorded at
-		eviction (``evicted_from_dp_group``) and pins its length-only score
-		there. A re-entry without that record cannot be placed and is refused.
-		"""
-		from batchgen.prefix_reuse.rank_packing import (
-			pack_groups_for_sharing,
-			prompt_score_from_length,
-		)
+		"""Delegate prefix-sharing decode DP group packing to ``IntakePolicy``."""
+		from batchgen.worker.admission.intake import IntakeContext, IntakePolicy
 
 		profile = self._cached_prefix_rank_cost_profile(
 			self._prefix_rank_cost_profile_disabled(seqs)
 		)
 		page_tokens = int(self.prefix_cache_runtime_config.group_specs[0].raw_page_tokens)
 		chunk_tokens = self._server_prefill_token_cap()
-
-		def pinned_load(seq):
-			# Length-only: a re-entry's tokens are readable on one node only.
-			return prompt_score_from_length(
-				int(seq.prompt_length),
-				block_tokens=page_tokens,
-				chunk_tokens=chunk_tokens,
-				profile=profile,
-			)
-
-		groups = []
-		queued = []
-		fixed = []
-		for seq in seqs:
-			group = seq.evicted_from_dp_group
-			if group is None and (
-				seq.status == SequenceStatus.EVICTED
-				or getattr(seq, "evicted_token_ids", None) is not None
-			):
-				raise RuntimeError(
-					f"re-entering sequence {seq.uuid} has no recorded serve group "
-					"to return to; its decoded tokens live only on the node it "
-					"decoded on, so it cannot be placed identically on every rank"
-				)
-			if group is not None:
-				fixed.append((int(group), pinned_load(seq)))
-			else:
-				queued.append(seq)
-			groups.append(group)
-		owes_prefill = (
-			SequenceStatus.QUEUEING, SequenceStatus.IN_PREFILL, SequenceStatus.EVICTED
+		ctx = IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
 		)
-		for seq in self.global_batch:
-			if seq.decode_dp_group is None or seq.status not in owes_prefill:
-				continue
-			fixed.append((int(seq.decode_dp_group), pinned_load(seq)))
-		prompts = [
-			self._trajectory_tokens(seq, length=seq.prompt_length).tolist()
-			for seq in queued
-		]
-		packed = iter(pack_groups_for_sharing(
-			prompts,
-			num_groups=num_dp,
-			block_tokens=page_tokens,
-			chunk_tokens=chunk_tokens,
+		return IntakePolicy.pack_decode_dp_groups_for_sharing(
+			ctx,
+			seqs,
+			num_dp,
+			residency,
 			profile=profile,
-			fixed=fixed,
-			resident=[
-				{residency[seq.uuid][0]: residency[seq.uuid][1]}
-				if seq.uuid in residency else {}
-				for seq in queued
-			] if residency else (),
-		))
-		return [next(packed) if group is None else group for group in groups]
+			page_tokens=page_tokens,
+			chunk_tokens=chunk_tokens,
+			trajectory_tokens=self._trajectory_tokens,
+		)
 
 	def _check_decode_dp_group_plan_identical(self, uuids: List[str]) -> None:
 		"""All ranks must have stamped the SAME serve-group map. Collective.
@@ -9735,188 +9556,49 @@ class BatchGenWorker:
 	def _assign_ranks_for_prefix_sharing(
 		self, uuids: List[str], *, current_wave: bool = False
 	) -> None:
-		"""Keep prompts sharing a prefix on one DP rank: each rank has its own pool.
+		"""Delegate prefix-sharing DP rank assignment to ``IntakePolicy``."""
+		from batchgen.worker.admission.intake import IntakeContext, IntakePolicy
 
-		``packing_v2`` batches balance predicted executor seconds instead of
-		computed tokens, and leave a re-entering sequence on the rank that still
-		holds its Host KV: that sequence only pins load onto its rank.
-		"""
-		from batchgen.prefix_reuse.wave_plan import assign_ranks_for_sharing
-
-		pending = set(uuids)
-		seqs = [self.global_batch.get_sequence(uuid) for uuid in uuids]
-		seqs = [seq for seq in seqs if seq is not None]
-
-		def prompt_tokens(seq):
-			# Prompts live in the node-shared trajectory book after admission
-			# (a re-entry's reconstructed prompt included), so every rank reads
-			# the same tokens.
-			return self._trajectory_tokens(seq, length=seq.prompt_length)
-
-		packing = None
-		if self._prefix_rank_packing_mode(seqs):
-			from batchgen.prefix_reuse.rank_packing import (
-				pack_wave_ranks,
-				prompt_score_from_length,
-			)
-
-			profile = self._cached_prefix_rank_cost_profile(
+		page_tokens = int(self.prefix_cache_runtime_config.group_specs[0].raw_page_tokens)
+		chunk_tokens = (
+			self._server_prefill_token_cap()
+			if hasattr(self, "_server_prefill_token_cap")
+			else 0
+		)
+		ctx = IntakeContext(
+			rank=self.rank,
+			world_size=getattr(self, "world_size", 1),
+			device=getattr(self, "torch_device", None),
+			pool=self.global_batch,
+			seq_table=getattr(self, "seq_table", None),
+			traj=getattr(self, "_traj", None),
+			prefix=getattr(self, "_prefix", None),
+			model_context_length=getattr(self, "model_context_length", None),
+		)
+		seqs = [
+			seq for seq in (self.global_batch.get_sequence(u) for u in uuids)
+			if seq is not None
+		]
+		packing_enabled = self._prefix_rank_packing_mode(seqs)
+		cost_profile = (
+			self._cached_prefix_rank_cost_profile(
 				self._prefix_rank_cost_profile_disabled(seqs)
 			)
-			page_tokens = int(self.prefix_cache_runtime_config.group_specs[0].raw_page_tokens)
-			chunk_tokens = self._server_prefill_token_cap()
-
-			def pinned_load(seq):
-				# Length-only on purpose: a pinned sequence's token storage may
-				# live on another node (its Host KV migrated away), and the
-				# score of a lone prompt depends only on its length anyway.
-				return prompt_score_from_length(
-					int(seq.prompt_length),
-					block_tokens=page_tokens,
-					chunk_tokens=chunk_tokens,
-					profile=profile,
-				)
-
-			# Only sequences that still owe a prefill load a rank. Completed or
-			# already-prefilled ones from earlier batches do not, and counting
-			# them skews the packing (one rank received a whole admission).
-			owes_prefill = (
-				SequenceStatus.QUEUEING, SequenceStatus.IN_PREFILL, SequenceStatus.EVICTED
-			)
-			fixed = []
-			if not current_wave:
-				for seq in self.global_batch:
-					if (
-						seq.uuid in pending or seq.assigned_rank is None
-						or seq.status not in owes_prefill
-					):
-						continue
-					fixed.append((seq.assigned_rank, pinned_load(seq)))
-			queued = []
-			for seq in seqs:
-				reentry = (
-					seq.status == SequenceStatus.EVICTED
-					or getattr(seq, "evicted_token_ids", None) is not None
-				)
-				if reentry:
-					# A re-entry stays on the rank that holds its Host KV; an
-					# ownerless re-entry cannot be packed identically anywhere.
-					if seq.assigned_rank is None:
-						raise RuntimeError(
-							f"re-entering sequence {seq.uuid} has no Host-KV owner rank"
-						)
-					fixed.append((seq.assigned_rank, pinned_load(seq)))
-				else:
-					queued.append(seq)
-			seqs = queued
-			prompts = [prompt_tokens(seq).tolist() for seq in seqs]
-			packing = pack_wave_ranks(
-				prompts,
-				world_size=self.world_size,
-				block_tokens=page_tokens,
-				chunk_tokens=chunk_tokens,
-				profile=profile,
-				fixed=fixed,
-			)
-			ranks = packing.ranks
-			# Every rank packs the same wave from synced metadata. A divergence
-			# would hand two ranks different owners for one sequence, so compare
-			# a digest rather than discover it as a missing local slot later.
-			# The input fingerprint tells an input divergence (unsynced prompts or
-			# pinned loads) apart from a non-deterministic packer.
-			mod = (1 << 61) - 1
-			digest = 0
-			for index, rank in enumerate(ranks):
-				digest = (digest * 1_000_003 + (index + 1) * 131 + rank + 1) % mod
-			hasher = hashlib.blake2b(digest_size=7)
-			for seq in seqs:
-				hasher.update(prompt_tokens(seq).numpy().tobytes())
-				hasher.update(int(seq.prompt_length).to_bytes(8, "little"))
-			for rank, load in fixed:
-				hasher.update(f"{rank}:{load:.9e};".encode())
-			inputs = int.from_bytes(hasher.digest(), "little")
-			check = torch.tensor(
-				[inputs, digest], dtype=torch.int64, device=self.torch_device
-			)
-			gathered = [torch.zeros_like(check) for _ in range(self.world_size)]
-			dist.all_gather(gathered, check)
-			if len({int(item[1].item()) for item in gathered}) != 1:
-				same_inputs = len({int(item[0].item()) for item in gathered}) == 1
-				if not same_inputs:
-					# Every rank saw the digests differ, so this extra collective is
-					# reached everywhere. Name the first prompt whose tokens differ,
-					# with its trajectory slot on each rank.
-					per_prompt = torch.tensor(
-						[
-							int.from_bytes(hashlib.blake2b(
-								prompt_tokens(seq).numpy().tobytes(),
-								digest_size=7,
-							).digest(), "little")
-							for seq in seqs
-						] + [getattr(seq, "_buffer_slot", -1) for seq in seqs],
-						dtype=torch.int64, device=self.torch_device,
-					)
-					views = [torch.zeros_like(per_prompt) for _ in range(self.world_size)]
-					dist.all_gather(views, per_prompt)
-					n = len(seqs)
-					for index in range(n):
-						hashes = {int(view[index].item()) for view in views}
-						if len(hashes) > 1:
-							logging.error(
-								"[PREFIX_POOL] rank %d: first diverging prompt #%d uuid=%s "
-								"prompt_length=%d slots_by_rank=%s differing_ranks_by_hash=%d",
-								self.rank, index, seqs[index].uuid, seqs[index].prompt_length,
-								[int(view[n + index].item()) for view in views], len(hashes),
-							)
-							break
-				raise RuntimeError(
-					"packing_v2 prefix rank assignment diverged across ranks "
-					f"({'identical inputs: packer non-determinism' if same_inputs else 'inputs differ across ranks'}): "
-					f"rank {self.rank} digest {digest} inputs {inputs} "
-					f"prompts {len(prompts)} tokens {sum(map(len, prompts))} fixed {len(fixed)}"
-				)
-		else:
-			loads = [0] * self.world_size
-			if not current_wave:
-				for seq in self.global_batch:
-					if seq.uuid in pending or seq.assigned_rank is None:
-						continue
-					loads[seq.assigned_rank] += int(getattr(seq, "prompt_length", 0) or 0)
-			ranks = assign_ranks_for_sharing(
-				[prompt_tokens(seq).tolist() for seq in seqs],
-				world_size=self.world_size,
-				block_tokens=int(self.prefix_cache_runtime_config.group_specs[0].raw_page_tokens),
-				initial_loads=loads,
-			)
-		for seq, rank in zip(seqs, ranks):
-			if current_wave and seq.assigned_rank == self.rank and rank != self.rank:
-				local_idx = release_query_book_slot(
-					seq.uuid,
-					query_book=self.query_book,
-					table=self.seq_table,
-				)
-				if local_idx is None:
-					raise RuntimeError(
-						f"Rank {self.rank}: missing local slot for reassigned {seq.uuid}"
-					)
-			self.global_batch.assign_rank(seq.uuid, rank)
-		if self.rank == 0:
-			counts = [0] * self.world_size
-			for rank in ranks:
-				counts[rank] += 1
-			if packing is not None:
-				logging.info(
-					"[PREFIX_POOL] packing_v2 rank assignment: %d sequences, per-rank %s, "
-					"predicted seconds %s, round %d",
-					len(seqs), counts,
-					[round(value, 4) for value in packing.predicted],
-					packing.round_used,
-				)
-			else:
-				logging.info(
-					"[PREFIX_POOL] %s rank assignment: %d sequences, per-rank %s",
-					"wave" if current_wave else "sharing-aware", len(seqs), counts,
-				)
+			if packing_enabled
+			else None
+		)
+		IntakePolicy.assign_ranks_for_prefix_sharing(
+			ctx,
+			uuids,
+			current_wave=current_wave,
+			query_book=self.query_book,
+			packing_mode_enabled=lambda _seqs, _flag=packing_enabled: _flag,
+			get_cost_profile=lambda _seqs, _profile=cost_profile: _profile,
+			page_tokens=page_tokens,
+			chunk_tokens=chunk_tokens,
+			trajectory_tokens=self._trajectory_tokens,
+			dist_module=dist,
+		)
 
 	def _materialized_prefix_hits(self, seqs, *, page_tokens: int, group):
 		# Resolve values and live collaborators at the worker boundary.

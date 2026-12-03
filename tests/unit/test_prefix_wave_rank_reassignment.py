@@ -14,17 +14,12 @@ import pytest
 import torch
 
 from batchgen.query_book import bind_query_book_slot, release_query_book_slot
+from batchgen.sequence import SequenceStatus
 from tests.worker.worker_fakes import attach_identity
 from tests.worker_method_source import load_prefill_engine_methods
 
 
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
-
-# The worker methods are exec'd on their own, so every global they touch is
-# supplied here: a fake collective (the digest check), a fake status enum, and
-# the real slot release.
-SequenceStatus = SimpleNamespace(QUEUEING="QUEUEING", IN_PREFILL="IN_PREFILL",
-                                 COMPLETED="COMPLETED", EVICTED="EVICTED")
 
 
 @functools.lru_cache(maxsize=1)

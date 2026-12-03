@@ -54,7 +54,6 @@ WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 # (defining method, closure name, destination) -- exact, only shrinks.
 ALLOWED = {
     ("_admission_shared_prefix_segments", "<lambda>", "self._prefix.admission_shared_prefix_segments"),
-    ("_assign_ranks_for_prefix_sharing", "prompt_tokens", "local"),
     ("_glm5_decode_model_forward", "_forward", "local"),
     ("_prefix_page_digests", "<lambda>", "self._prefix.prefix_page_digests"),
     ("_prepare_glm5_layer_graph_inputs", "_graph_slots", "local"),
