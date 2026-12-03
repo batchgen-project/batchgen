@@ -416,7 +416,7 @@ class GraphRuntime:
                     _criticality_probe=setup_criticality_probe,
                     _criticality_probe_recapture=setup_criticality_probe_recapture,
                 )
-            cur_batch = getattr(AttnWrapperBase, "cur_batch", None) or []
+            cur_batch = AttnWrapperBase.current_phase_state().cur_batch or []
             if len(cur_batch) != local_bsz:
                 logging.info(
                     f"Rank {ctx.rank}: GLM-5 whole-model graph capture deferred until "
@@ -513,7 +513,7 @@ class GraphRuntime:
             # A batch already past the span is not a capture error: capturing
             # at the span still serves every shorter step, and this step takes
             # the eager path (see the decode-step fallback).
-            current_capture_max_seqlen = int(getattr(AttnWrapperBase, "max_seqlen", 0) or 0)
+            current_capture_max_seqlen = int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
             if current_capture_max_seqlen > graph_max_seqlen:
                 _warn_decode_graph_span_exceeded(
                     current_capture_max_seqlen, graph_max_seqlen

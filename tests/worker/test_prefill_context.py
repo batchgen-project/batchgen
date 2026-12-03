@@ -1776,11 +1776,13 @@ class Restorer:
 def settle_context(
     ns, *, attachments=None, restorer=None, states=None, rank=6, prefix=None,
 ):
+    att_map = dict(attachments or {})
     return ns["TrajectoryRestoreSettleContext"](
         rank=rank,
         traj=SimpleNamespace(
-            trajectory_attachments=dict(attachments or {}),
+            trajectory_attachments=att_map,
             trajectory_restorer=restorer,
+            pop_attachment=lambda seq_id, default=None: att_map.pop(seq_id, default),
         ),
         prefix=prefix if prefix is not None else SimpleNamespace(
             prefix_sequence_states=dict(states or {}),

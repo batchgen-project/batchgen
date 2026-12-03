@@ -39,7 +39,7 @@ def _tilem_avg_override():
         from batchgen.models.wrappers.attention import AttnWrapperBase
     except ImportError:
         return None
-    debug = getattr(AttnWrapperBase, "batchgen_debug", None) or {}
+    debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
     if not isinstance(debug, dict):
         return None
     try:
@@ -78,7 +78,7 @@ def recv_count_histogram_enabled() -> bool:
         from batchgen.models.wrappers.attention import AttnWrapperBase
     except ImportError:
         return False
-    debug = getattr(AttnWrapperBase, "batchgen_debug", None) or {}
+    debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
     if not isinstance(debug, dict):
         return False
     return bool(debug.get("glm52_recv_count_hist", False))

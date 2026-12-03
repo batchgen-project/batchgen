@@ -120,9 +120,11 @@ def _make_graph(*, whole_available: bool, all_nonempty: bool):
 
 @pytest.fixture(autouse=True)
 def _decode_phase(monkeypatch):
+    ps = cgs.AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(cgs, "_debug_mode", lambda: None)
-    monkeypatch.setattr(cgs.AttnWrapperBase, "phase", "decode", raising=False)
-    monkeypatch.setattr(cgs.AttnWrapperBase, "gpu_paged_kv_manager", _KV(), raising=False)
+    monkeypatch.setattr(ps, "phase", "decode")
+    monkeypatch.setattr(ps, "gpu_paged_kv_manager", _KV())
+    monkeypatch.setattr(ps, "cur_batch", None)
     monkeypatch.setattr(
         cgs.KimiLinearKDAWrapper,
         "state_manager",
@@ -132,7 +134,7 @@ def _decode_phase(monkeypatch):
 
 
 def _calls(run, rows: List[int], **scenario) -> List[tuple]:
-    cgs.AttnWrapperBase.cur_batch = rows
+    cgs.AttnWrapperBase.current_phase_state().cur_batch = rows
     g = _make_graph(**scenario)
     if run == "prewarm":
         g.prewarm_decode_graphs()

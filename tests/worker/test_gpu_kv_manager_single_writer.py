@@ -24,13 +24,9 @@ receiver.  Not caught: aliasing through a local variable whose name is not a
 holder spelling (e.g. the ``primary``/``auxiliary`` halves inside the dual
 GPU coordinator), and mutation via ``getattr``/``setattr`` strings.
 
-The tree currently contains known outside accesses of the private storage
-(no mutator/rebind/item writes of public fields): subclasses and the KV
-coordinators reach ``_sequences``/``_free_pages``/``_geometry``/``_k_cache``/
-``_v_cache``/``_shared_page_key_to_gpu_page``, and the worker, engines and
-model adapters reach ``_gpu_page_table_manager``/``_slot_index_tensor``.
-They are pinned in ``KNOWN_OFFENDERS`` (one entry per file and kind of
-access, no line numbers so the list does not churn); the test asserts exact
+All non-decode outside accesses of the private storage have moved behind
+explicit manager accessors; only the two ``decode_engine.py`` entries remain in
+``KNOWN_OFFENDERS`` pending decode-engine convergence.  The test asserts exact
 equality, so the list can shrink deliberately but never grow silently.
 """
 import ast
@@ -184,24 +180,9 @@ def _offences(tree: ast.Module, private: set, public: set, ambiguous: set):
     return found
 
 
-# The exact outside accesses that exist today.  Entries may only be removed
-# (by moving the access behind an owner method or property), never added.
+# Only the two decode_engine.py entries remain pending decode-engine
+# convergence.  Entries may only be removed, never added.
 KNOWN_OFFENDERS = [
-    "batchgen/batchgen_worker.py: private storage ._gpu_page_table_manager",
-    "batchgen/batchgen_worker.py: private storage ._slot_index_tensor",
-    "batchgen/kv_cache/compressed_ratio_gpu_paged_kv_manager.py: private storage ._k_cache",
-    "batchgen/kv_cache/compressed_ratio_gpu_paged_kv_manager.py: private storage ._v_cache",
-    "batchgen/kv_cache/dual_kv_cache_coordinator.py: private storage ._free_pages",
-    "batchgen/kv_cache/dual_kv_cache_coordinator.py: private storage ._geometry",
-    "batchgen/kv_cache/dual_kv_cache_coordinator.py: private storage ._shared_page_key_to_gpu_page",
-    "batchgen/kv_cache/kimi_linear_kv_coordinator.py: private storage ._sequences",
-    "batchgen/kv_cache/position_mapped_gpu_paged_kv_manager.py: private storage ._slot_index_tensor",
-    "batchgen/models/glm/glm5/cuda_graph_adapter.py: private storage ._slot_index_tensor",
-    "batchgen/models/moonshotai/kimi_k25/cuda_graph_adapter.py: private storage ._slot_index_tensor",
-    "batchgen/models/moonshotai/kimi_k25/model.py: private storage ._gpu_page_table_manager",
-    "batchgen/models/moonshotai/kimi_k25/model.py: private storage ._slot_index_tensor",
-    "batchgen/models/openai/gpt_oss_120b/model.py: private storage ._gpu_page_table_manager",
-    "batchgen/models/openai/gpt_oss_120b/model.py: private storage ._slot_index_tensor",
     "batchgen/worker/decode_engine.py: private storage ._gpu_page_table_manager",
     "batchgen/worker/decode_engine.py: private storage ._slot_index_tensor",
 ]
