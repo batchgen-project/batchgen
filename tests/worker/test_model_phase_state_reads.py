@@ -25,7 +25,6 @@ PHASE_STATE_PATH = MODELS_DIR / "wrappers" / "phase_state.py"
 # kimi_k25 -> deepseekv3 -> deepseekv4_flash -> minimax).
 KNOWN_FAMILY_READ_COUNTS = {
     "deepseek/deepseekv3": 9,
-    "deepseek/deepseekv4_flash": 7,
     "glm/glm5": 28,
     "minimax/minimax_m25": 3,
     "moonshotai/kimi_k25": 13,
