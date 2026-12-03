@@ -178,7 +178,9 @@ def moe_align_block_size(
 
     valid = (flat >= 0) & (flat < num_experts)
     bucket = torch.where(valid, flat, torch.full_like(flat, num_experts))
-    counts_all = torch.bincount(bucket, minlength=num_experts + 1)
+    # scatter_add_ avoids torch.bincount's GPU->CPU sync and is CUDA-graph-capturable.
+    counts_all = torch.zeros(num_experts + 1, dtype=torch.int64, device=device)
+    counts_all.scatter_add_(0, bucket, torch.ones_like(bucket))
     counts = counts_all[:num_experts]
     padded = (counts + (block_size - 1)).div(block_size, rounding_mode="floor") * block_size
     padded_ends = torch.cumsum(padded, 0)
@@ -251,6 +253,60 @@ def _stage_gemm(a, b, c, sorted_ids, expert_ids, num_post, top_k, num_valid, con
     )
 
 
+_MAX_CHUNK_TOKENS = 16384
+
+
+def _fused_moe_bf16_chunk(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    swiglu_limit: float | None,
+) -> torch.Tensor:
+    M = x.shape[0]
+    E, N2, _ = w13.shape
+    N = N2 // 2
+    H = w2.shape[1]
+    top_k = topk_ids.shape[1]
+
+    config = _pick_config(M * top_k)
+    block_m = config[0]
+    sorted_ids, expert_ids, num_post = moe_align_block_size(topk_ids, block_m, E)
+
+    c1 = torch.empty((M * top_k, 2 * N), device=x.device, dtype=x.dtype)
+    _stage_gemm(x, w13, c1, sorted_ids, expert_ids, num_post, top_k, M * top_k, config)
+
+    c2 = torch.empty((M * top_k, N), device=x.device, dtype=x.dtype)
+    grid_act = (sorted_ids.numel(), triton.cdiv(N, 1024))
+    _silu_and_mul_kernel[grid_act](
+        c1,
+        c2,
+        sorted_ids,
+        num_post,
+        N,
+        M * top_k,
+        c1.stride(0),
+        c2.stride(0),
+        BLOCK_N=1024,
+        CLAMP_SWIGLU=(swiglu_limit is not None),
+        SWIGLU_LIMIT=(float(swiglu_limit) if swiglu_limit is not None else 0.0),
+        num_warps=4,
+    )
+    del c1
+
+    c3 = torch.empty((M * top_k, H), device=x.device, dtype=x.dtype)
+    _stage_gemm(c2, w2, c3, sorted_ids, expert_ids, num_post, 1, M * top_k, config)
+    del c2
+
+    out = moe_weighted_sum_triton(
+        c3.view(M, top_k, H), topk_weights.to(torch.float32)
+    )
+    del c3
+    return out.to(x.dtype)
+
+
 def fused_moe_bf16(
     x: torch.Tensor,
     w13: torch.Tensor,
@@ -281,39 +337,24 @@ def fused_moe_bf16(
     E, N2, _ = w13.shape
     N = N2 // 2
     H = w2.shape[1]
-    top_k = topk_ids.shape[1]
     assert w13.shape[2] == K and w2.shape[2] == N and w2.shape[0] == E
     if swiglu_limit is not None and swiglu_limit <= 0:
         raise ValueError(f"swiglu_limit must be positive, got {swiglu_limit!r}")
-
-    config = _pick_config(M * top_k)
-    block_m = config[0]
-    sorted_ids, expert_ids, num_post = moe_align_block_size(topk_ids, block_m, E)
-
-    c1 = torch.empty((M * top_k, 2 * N), device=x.device, dtype=x.dtype)
-    _stage_gemm(x, w13, c1, sorted_ids, expert_ids, num_post, top_k, M * top_k, config)
-
-    c2 = torch.empty((M * top_k, N), device=x.device, dtype=x.dtype)
-    grid_act = (sorted_ids.numel(), triton.cdiv(N, 1024))
-    _silu_and_mul_kernel[grid_act](
-        c1,
-        c2,
-        sorted_ids,
-        num_post,
-        N,
-        M * top_k,
-        c1.stride(0),
-        c2.stride(0),
-        BLOCK_N=1024,
-        CLAMP_SWIGLU=(swiglu_limit is not None),
-        SWIGLU_LIMIT=(float(swiglu_limit) if swiglu_limit is not None else 0.0),
-        num_warps=4,
-    )
-
-    c3 = torch.empty((M * top_k, H), device=x.device, dtype=x.dtype)
-    _stage_gemm(c2, w2, c3, sorted_ids, expert_ids, num_post, 1, M * top_k, config)
-
-    out = moe_weighted_sum_triton(
-        c3.view(M, top_k, H), topk_weights.to(torch.float32)
-    )
-    return out.to(x.dtype)
+    if M <= _MAX_CHUNK_TOKENS:
+        return _fused_moe_bf16_chunk(
+            x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit
+        )
+    out = torch.empty((M, H), device=x.device, dtype=x.dtype)
+    for start in range(0, M, _MAX_CHUNK_TOKENS):
+        end = min(start + _MAX_CHUNK_TOKENS, M)
+        out[start:end].copy_(
+            _fused_moe_bf16_chunk(
+                x[start:end],
+                w13,
+                w2,
+                topk_weights[start:end],
+                topk_ids[start:end],
+                swiglu_limit=swiglu_limit,
+            )
+        )
+    return out
