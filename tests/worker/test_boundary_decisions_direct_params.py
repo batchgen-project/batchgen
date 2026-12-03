@@ -131,7 +131,7 @@ if self._admission_queue is not None:
         )
     if has_q and watermark_triggered:
         if self.rank == 0:
-            logging.info(f"[DECODE] Breaking for new batch prefill (watermark triggered)")
+            logging.info("[DECODE] Breaking for new batch prefill (watermark triggered)")
         break
 
 # Detailed logging at every boundary (only rank 0)
@@ -235,16 +235,22 @@ _FORWARD_PREFIX = """
 # Forward pass
 forward_start = time.perf_counter()
 
-# Pre-compute batch_sequences for use in both forward setup and update loop
-batch_sequences = [self.global_batch.get_sequence(self._local_to_uuid_map[idx]) for idx in batch] if batch else []
-global_decode_sequences = self._debug_sequences_for_decode_uuids(decode_uuids)
-_probe_mismatch_logged = binder._read_decode_step_model_metadata(
-    global_decode_sequences,
-    batch,
-    _probe_adapter,
-    _probe_round_request,
-    _probe_mismatch_logged,
+_step_prep = prepare_decode_step_forward_metadata(
+    rank=self.rank,
+    batch=batch,
+    decode_uuids=decode_uuids,
+    global_batch=self.global_batch if batch else None,
+    local_to_uuid_map=self._local_to_uuid_map if batch else None,
+    debug_sequences_for_decode_uuids=self._debug_sequences_for_decode_uuids,
+    read_decode_step_model_metadata=binder._read_decode_step_model_metadata,
+    probe_adapter=_probe_adapter,
+    probe_round_request=_probe_round_request,
+    probe_mismatch_logged=_probe_mismatch_logged,
+    decode_assert_enabled=BATCHGEN_DECODE_ASSERT,
 )
+batch_sequences = _step_prep.batch_sequences
+_probe_mismatch_logged = _step_prep.probe_mismatch_logged
+del _step_prep
 """
 
 _ROUND_FINISH = """
