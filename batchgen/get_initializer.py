@@ -42,5 +42,14 @@ def get_initializer(model_name:str):
 	elif "glm-5" in model_lower:
 		from batchgen.models.glm.glm5.glm5_initializer import GLM5Initializer
 		return GLM5Initializer
+	elif model_lower in [
+		"tencent/hy4",
+		"tencent/hy4-fp8",
+		"hy4-a49b",
+	]:
+		# Exact names only: a bare "hy4" substring would also match
+		# hy4-flash, which is a different architecture (own package).
+		from batchgen.models.hy.hy_v4.hy_v4_initializer import HyV4Initializer
+		return HyV4Initializer
 	else:
 		raise ValueError(f"Unsupported model name: {model_name}")

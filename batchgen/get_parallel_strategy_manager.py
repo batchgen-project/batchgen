@@ -43,5 +43,14 @@ def get_parallel_strategy_manager(model_name:str):
 	elif "glm-5" in model_lower:
 		from batchgen.models.glm.glm5.Parallel_Strategy_Manager import GLM5ParallelStrategyManager
 		return GLM5ParallelStrategyManager
+	elif model_lower in [
+		"tencent/hy4",
+		"tencent/hy4-fp8",
+		"hy4-a49b",
+	]:
+		# Exact names only: a bare "hy4" substring would also match
+		# hy4-flash, which is a different architecture (own package).
+		from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import HyV4ParallelStrategyManager
+		return HyV4ParallelStrategyManager
 	else:
 		raise ValueError(f"Unsupported model name: {model_name}")
