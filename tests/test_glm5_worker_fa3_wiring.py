@@ -179,6 +179,11 @@ def test_all_short_flag_is_reset_with_the_whole_model_segment():
                 ):
                     continue
                 following = [ast.unparse(s) for s in body[idx + 1 : idx + 2]]
+                if fn.name == "_setup_cuda_graphs":
+                    tail = "\n".join(ast.unparse(s) for s in body[idx + 1 : idx + 6])
+                    assert "apply_adapter_flags(plan.oom_reset_flags)" in tail, (fn.name, tail)
+                    resets += 1
+                    continue
                 assert following in (
                     ["self._graph.glm5_whole_model_all_short = False"],
                     ["graph.glm5_whole_model_all_short = False"],
@@ -190,8 +195,10 @@ def test_all_short_flag_is_reset_with_the_whole_model_segment():
     adapter_src = (
         _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
     ).read_text()
-    if "('glm5_whole_model_all_short', False)" in adapter_src or '(\"glm5_whole_model_all_short\", False)' in adapter_src:
-        resets += 1
+    assert (
+        "('glm5_whole_model_all_short', False)" in adapter_src
+        or '("glm5_whole_model_all_short", False)' in adapter_src
+    )
     # Release-state helper, capture-OOM rollback, and model unload.
     assert resets >= 3
 
