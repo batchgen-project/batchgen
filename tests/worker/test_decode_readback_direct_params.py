@@ -3,7 +3,6 @@
 import inspect
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 from batchgen.worker import decode_engine
