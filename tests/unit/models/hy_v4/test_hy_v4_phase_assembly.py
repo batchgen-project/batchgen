@@ -59,7 +59,7 @@ def test_phase_build_uses_plan_and_retires_leases(
         ep_offloading_ratio=offload,
     )
     monkeypatch.setattr(manager, "_cuda_device", lambda operation: torch.device("cpu"))
-    ctx = PhaseEnterContext(comm=object(), max_num_seq=2)
+    ctx = PhaseEnterContext(comm=object() if world > 1 else None, max_num_seq=2)
     key = PhaseKey(phase, "streamed")
     config = (
         manager.configure_prefill() if phase == "prefill"
@@ -116,6 +116,8 @@ def test_phase_build_uses_plan_and_retires_leases(
         if i == 0:
             continue
         assert tuple(layer.mlp.experts) == tuple(map(str, (*resident, *streamed)))
+        assert tuple(layer.mlp.expert_range) == (*resident, *streamed)
+        assert layer.mlp.phase == phase and layer.mlp.comm is config.comm
         shared = layer.mlp.shared_expert
         assert isinstance(shared, HyV4ExpertWrapper) and shared.expert_idx == -1
         for j in resident:
@@ -129,7 +131,7 @@ def test_phase_build_uses_plan_and_retires_leases(
             assert isinstance(expert, HyV4ExpertWrapper) and expert.expert_idx == j
             with pytest.raises(NotImplementedError, match="streamed device weight lease"):
                 expert.load_weights(expert.module_key)
-        with pytest.raises(NotImplementedError, match="serving grouped MoE forward"):
+        with pytest.raises(NotImplementedError, match="unsupported device.type='meta'"):
             layer.mlp(torch.empty(1, model.config.hidden_size, device="meta"))
 
     # Decode indices are rank-local slot IDs, so their values may exceed the
@@ -195,7 +197,7 @@ def test_failed_acquisition_releases_earlier_leases_and_allows_retry(make_manage
     ],
 )
 def test_decode_rejects_incomplete_context_before_acquiring_leases(make_manager, ctx, missing):
-    manager, acquired, _, outstanding = make_manager()
+    manager, acquired, _, outstanding = make_manager(world_size=3)
     with pytest.raises(ValueError, match=rf"phase_enter: decode requires .*PhaseEnterContext\.{missing}"):
         manager.phase_enter(PhaseKey("decode", "streamed"), ctx)
     assert not acquired and not outstanding and not manager.holds_instance("decode")

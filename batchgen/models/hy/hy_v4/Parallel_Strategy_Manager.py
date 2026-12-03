@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import torch
 from torch import nn
+from torch.distributed import ProcessGroup
 
+from batchgen.distributed.utils import StatelessProcessGroup
 from batchgen.parallel_declaration import (
     GRAPH_MODE_OFF,
     LAYOUT_PHASES,
@@ -92,18 +94,43 @@ class _PhaseWeights:
 class _PhaseMoE(nn.Module):
     """Install the router and per-key wrappers for the phase's planned shard."""
 
-    def __init__(self, gate, shared_expert, experts):
+    def __init__(self, gate, shared_expert, experts, *, phase, expert_range, comm):
         super().__init__()
+        num_experts = gate.weight.size(0)
+        if phase not in LAYOUT_PHASES:
+            raise ValueError(f"HyV4 MoE unsupported phase={phase!r}")
+        if phase == PHASE_PREFILL and expert_range != range(num_experts):
+            raise ValueError("HyV4 prefill MoE expert_range must cover all routed experts")
+        if (
+            not 0 <= expert_range.start < expert_range.stop <= num_experts
+            or expert_range.step != 1
+            or num_experts % len(expert_range)
+            or expert_range.start % len(expert_range)
+            or tuple(experts) != tuple(map(str, expert_range))
+        ):
+            raise ValueError(f"HyV4 MoE unsupported expert_range={expert_range!r} or expert order")
         self.gate = gate
         self.shared_expert = shared_expert
         self.experts = nn.ModuleDict(experts)
+        self.phase = phase
+        self.expert_range = expert_range
+        self.comm = comm
 
     def forward(self, hidden_states):
+        assert isinstance(hidden_states, torch.Tensor) and hidden_states.ndim == 2, (
+            "HyV4 MoE hidden_states must be shaped [tokens, hidden]"
+        )
+        if hidden_states.device.type == "cuda":
+            return self._forward_serving(hidden_states)
         if hidden_states.device.type != "cpu":
-            raise NotImplementedError("HyV4 serving grouped MoE forward is not implemented")
+            raise NotImplementedError(
+                f"HyV4 MoE unsupported device.type={hidden_states.device.type!r}"
+            )
         if len(self.experts) != self.gate.weight.size(0):
             raise NotImplementedError("HyV4 eager reference MoE requires the full routed expert set")
+        return self._forward_replicated(hidden_states)
 
+    def _forward_replicated(self, hidden_states):
         topk_weights, topk_indices = self.gate(hidden_states)
         routed = torch.zeros_like(hidden_states, dtype=torch.float32)
         # The CPU reference walks the schedule once, even for idle experts.
@@ -111,6 +138,84 @@ class _PhaseMoE(nn.Module):
             rows, slots = (topk_indices == int(expert_id)).nonzero(as_tuple=True)
             weights = topk_weights[rows, slots].unsqueeze(-1)
             routed.index_add_(0, rows, expert(hidden_states[rows]).float() * weights)
+        return routed.to(hidden_states.dtype) + self.shared_expert(hidden_states)
+
+    def _forward_serving(self, hidden_states):
+        num_experts, hidden_size = self.gate.weight.shape
+        if hidden_states.size(1) != hidden_size:
+            raise ValueError(f"HyV4 MoE hidden_states must have hidden size {hidden_size}")
+        if hidden_states.dtype != torch.bfloat16:
+            raise TypeError(f"HyV4 MoE unsupported hidden_states.dtype={hidden_states.dtype}")
+        if self.phase == PHASE_PREFILL or len(self.expert_range) == num_experts:
+            return self._forward_replicated(hidden_states)
+        return self._forward_decode(hidden_states)
+
+    def _decode_group(self, world_size):
+        rank = self.expert_range.start // len(self.expert_range)
+        group = getattr(self.comm, "group", None)
+        if isinstance(group, StatelessProcessGroup):
+            # The worker's stateless group holds rendezvous metadata. Its
+            # world-EP ranks must agree with the worker's torch NCCL group.
+            if (group.rank, group.world_size) != (rank, world_size):
+                raise ValueError("HyV4 decode MoE comm.group differs from the planned expert shard")
+            group = torch.distributed.group.WORLD
+            if group is None or torch.distributed.get_backend(group) != "nccl":
+                raise ValueError("HyV4 decode MoE stateless comm.group requires an NCCL world group")
+        if not isinstance(group, ProcessGroup):
+            raise ValueError("HyV4 decode MoE requires comm.group to provide a torch process group")
+        if (group.rank(), group.size()) != (rank, world_size):
+            raise ValueError("HyV4 decode MoE comm.group differs from the planned expert shard")
+        return group
+
+    def _forward_decode(self, hidden_states):
+        num_experts = self.gate.weight.size(0)
+        shard_size = len(self.expert_range)
+        world_size = num_experts // shard_size
+        group = self._decode_group(world_size)
+        all_to_all = torch.distributed.all_to_all_single
+
+        topk_weights, topk_indices = self.gate(hidden_states)
+        flat_experts = topk_indices.flatten()
+        send_order = flat_experts.argsort(stable=True)
+        send_counts = flat_experts.new_zeros(num_experts)
+        send_counts.scatter_add_(0, flat_experts, torch.ones_like(flat_experts))
+        send_counts = send_counts.view(world_size, shard_size)
+        recv_counts = torch.empty_like(send_counts)
+        all_to_all(recv_counts, send_counts, group=group)
+
+        # Variable all-to-all splits and expert batch sizes use host integers.
+        send_counts_host, recv_counts_host = torch.stack((send_counts, recv_counts)).cpu().tolist()
+        send_splits = [sum(counts) for counts in send_counts_host]
+        recv_splits = [sum(counts) for counts in recv_counts_host]
+        send_rows = send_order // topk_indices.size(1)
+        dispatched = hidden_states.index_select(0, send_rows)
+        received = hidden_states.new_empty((sum(recv_splits), hidden_states.size(1)))
+        all_to_all(received, dispatched, recv_splits, send_splits, group=group)
+
+        # Each source sends expert-ordered rows. Stable sorting preserves
+        # source-rank order within each local expert.
+        recv_experts = torch.arange(shard_size, device=hidden_states.device).repeat(world_size)
+        recv_experts = recv_experts.repeat_interleave(
+            recv_counts.flatten(), output_size=received.size(0),
+        )
+        recv_order = recv_experts.argsort(stable=True)
+        expert_sizes = [sum(counts) for counts in zip(*recv_counts_host)]
+        expert_inputs = received.index_select(0, recv_order).split(expert_sizes)
+        grouped_outputs = torch.cat([
+            expert(rows) for expert, rows in zip(self.experts.values(), expert_inputs, strict=True)
+        ])
+        expert_outputs = torch.empty_like(received).index_copy_(0, recv_order, grouped_outputs)
+        returned = torch.empty_like(dispatched)
+        all_to_all(returned, expert_outputs, send_splits, recv_splits, group=group)
+
+        # Match the reference's FP32 addition order for each original token.
+        slot_outputs = torch.empty_like(returned).index_copy_(0, send_order, returned)
+        weighted = slot_outputs.view(*topk_indices.shape, hidden_states.size(1)).float()
+        weighted = weighted * topk_weights.unsqueeze(-1)
+        expert_order = topk_indices.argsort(dim=1).unsqueeze(-1).expand_as(weighted)
+        routed = torch.zeros_like(hidden_states, dtype=torch.float32)
+        for contribution in weighted.gather(1, expert_order).unbind(dim=1):
+            routed.add_(contribution)
         return routed.to(hidden_states.dtype) + self.shared_expert(hidden_states)
 
 
@@ -311,7 +416,7 @@ class HyV4ParallelStrategyManager:
         if key.phase == PHASE_PREFILL:
             config = self.configure_prefill()
         else:
-            if ctx.comm is None:
+            if self.world_size > 1 and ctx.comm is None:
                 raise ValueError(
                     "HyV4ParallelStrategyManager.phase_enter: decode requires PhaseEnterContext.comm"
                 )
@@ -447,6 +552,7 @@ class HyV4ParallelStrategyManager:
         task = {"attn": [], "routed_expert": [], "shared_expert": []}
         attn_resident = config.layout.attention.residency == RESIDENCY_RESIDENT
         shared_resident = config.layout.phase == PHASE_DECODE
+        phase_experts = range(config.resident_experts.start, config.streamed_experts.stop)
         for i, (layer, indexer_type) in enumerate(
             zip(model.model.layers, config.indexer_types, strict=True)
         ):
@@ -474,7 +580,10 @@ class HyV4ParallelStrategyManager:
             shared = self._assemble_expert(i, -1, weights, rich, shared_resident)
             if not shared_resident:
                 task["shared_expert"].append(shared.module_key)
-            layer.mlp = _PhaseMoE(layer.mlp.gate, shared, experts)
+            layer.mlp = _PhaseMoE(
+                layer.mlp.gate, shared, experts, phase=config.layout.phase,
+                expert_range=phase_experts, comm=config.comm,
+            )
         return _PhaseInstance(key, config, model.eval(), task, weights)
 
     def _assemble_expert(self, layer_idx, expert_idx, weights, rich, resident):
