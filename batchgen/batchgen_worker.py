@@ -227,7 +227,6 @@ from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.utils import config_torch_module_initializer
 from batchgen.config.model_name_utils import (
-	is_kimi_k25_backend_model,
 	# Re-exported for the worker main loop: which served ids take the
 	# pre-readiness startup is a model-name fact (exact ids, not a family).
 	runs_startup_before_readiness,

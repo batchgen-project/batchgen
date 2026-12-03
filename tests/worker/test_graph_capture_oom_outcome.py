@@ -9,7 +9,7 @@ mock adapter (zero AST slicing).
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, Dict, Hashable, List, Optional, Sequence
+from typing import Any, Dict, Hashable, List, Sequence
 
 import pytest
 import torch
@@ -25,11 +25,7 @@ from batchgen.cuda_graph.adapter import (
     ModelCudaGraphAdapter,
     SegmentBundle,
 )
-from batchgen.worker.graph_runtime import (
-    GRAPH_SETUP_UNCHANGED,
-    GraphRuntime,
-    GraphSetupOutcome,
-)
+from batchgen.worker.graph_runtime import GraphRuntime
 from tests.worker_method_source import load_worker_methods
 
 

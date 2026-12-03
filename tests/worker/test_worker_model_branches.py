@@ -45,23 +45,27 @@ def _measure_model_branch_spans() -> dict:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 covered: set[int] = set()
 
-                def _visit(n: ast.AST) -> None:
+                def _visit(
+                    n: ast.AST,
+                    _lines: list[str] = lines,
+                    _covered: set[int] = covered,
+                ) -> None:
                     if isinstance(n, ast.If):
                         t = n.test
                         test_src = "\n".join(
-                            lines[t.lineno - 1 : getattr(t, "end_lineno", t.lineno)]
+                            _lines[t.lineno - 1 : getattr(t, "end_lineno", t.lineno)]
                         )
                         if MODEL_FAMILY_RE.search(test_src):
                             for ln in range(
                                 n.lineno, getattr(n, "end_lineno", n.lineno) + 1
                             ):
-                                covered.add(ln)
+                                _covered.add(ln)
                             return
                     for child in ast.iter_child_nodes(n):
                         if not isinstance(
                             child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
                         ):
-                            _visit(child)
+                            _visit(child, _lines, _covered)
 
                 for stmt in node.body:
                     _visit(stmt)
