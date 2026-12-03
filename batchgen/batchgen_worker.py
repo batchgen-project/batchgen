@@ -5507,85 +5507,20 @@ class BatchGenWorker:
 				"frontier",
 			)
 
+	def _get_prefill_pool_wave(self):
+		return self._prefill_pool_wave
+
 	def _reserve_prefill_host_kv(self, prefill_uuids: List[str]) -> bool:
 		"""Atomically reserve host pages before IN_PREFILL is published.
 
-		Selection is only a snapshot.  This second, immediate snapshot catches a
-		capacity change before status, trajectory metadata, or local QueryBook
-		bindings are mutated.  Allocator exceptions are converted into a
-		collective failure and successful peers release their tentative pages.
+		Delegates the collective snapshot, single bounded reclaim retry,
+		owner-gated allocation, all-reduce consensus, rollback, and scalar
+		commit to ``PrefillPolicy.reserve_host_kv`` and applies the returned
+		worker-bound state.
 		"""
-		self._prefill_pool_wave = None
-		wave_global_ids = [
-			seq.global_idx
-			for seq in (
-				self.global_batch.get_sequence(uuid) for uuid in prefill_uuids
-			)
-			if seq is not None
-		]
-		reservations: Dict[str, Tuple[int, int]] = {}
-		owner_requests: List[Tuple[str, int]] = []
-		plan_error = False
-		try:
-			if self.enable_prefix_cache and self.prefix_cache_coordinator is not None:
-				self._attach_prefix_cache_for_prefill(prefill_uuids)
-			reservations, owner_requests = self._prefill_host_reservation_plan(
-				prefill_uuids
-			)
-		except Exception:
-			# Every rank must still reach the capacity collective below, or the
-			# peers wait in all_gather forever while this rank raises.
-			plan_error = True
-			logging.exception(
-				"Rank %s: prefix lookup or reservation plan failed before the "
-				"host-KV capacity collective",
-				self.rank,
-			)
-		capacity_ok, capacity_rows = self._collective_prefill_host_capacity_ok(
-			owner_requests, local_error=plan_error
-		)
-		if plan_error:
-			# A planned wave never allocated: dropping it frees its GPU pool.
-			self._prefill_pool_wave = None
-			self._release_prefix_cache_attachments(wave_global_ids)
-			raise RuntimeError(
-				f"Rank {self.rank}: host-KV prefill plan failed; the wave was "
-				"rejected collectively before any allocator mutation"
-			)
-		if (
-			not capacity_ok and capacity_rows is not None
-			and self.enable_prefix_cache
-		):
-			# Selection sized this wave against free PLUS reclaimable pages, so
-			# a shortfall here is the part of the budget that is still retained
-			# rather than free. Release it once and re-decide, instead of
-			# rejecting a wave the budget was right about (and re-selecting the
-			# same wave on the next iteration). Entered on the rank-uniform
-			# (verdict, rows) pair, so every rank reaches the retry's
-			# collectives and the second capacity collective.
-			capacity_ok = self._retry_prefill_host_capacity_after_reclaim(
-				owner_requests, capacity_rows
-			)
-		if not capacity_ok:
-			# Record the KIND of outcome (never a counter) for the no-progress
-			# guard: a rejected transaction is a different stall cause from a
-			# wave that selected nothing, so it must not share their streak --
-			# but a rejection that repeats with everything else unchanged is
-			# deterministic, not contention, and must still reach the limit.
-			self._prefill_reservation_outcome = "rejected_by_capacity_snapshot"
-			self._suspend_shared_prefix_credit("rejected_by_capacity_snapshot")
-			if self.rank == 0:
-				logging.warning(
-					"[PREFILL] Host KV admission rejected by fresh capacity snapshot; "
-					"leaving candidates queueing/evicted"
-				)
-			# The rejected wave stays QUEUEING/EVICTED; its lookup attachments
-			# must not pin prefix pages past this decision, and the planned
-			# wave (GPU pool included) must not outlive the rejection.
-			self._prefill_pool_wave = None
-			self._release_prefix_cache_attachments(wave_global_ids)
-			return False
+		from batchgen.worker.admission.prefill_selection import PrefillPolicy
 
+		self._prefill_pool_wave = None
 		host_view = getattr(self, "host_paged_kv_worker_view", None)
 		if host_view is None:
 			host_view = getattr(
@@ -5593,159 +5528,32 @@ class BatchGenWorker:
 				"host_paged_kv_worker_view",
 				None,
 			)
-		global_ids = [
-			self.global_batch.get_sequence(uuid).global_idx
-			for uuid, _ in owner_requests
-		]
-		allocation_requests = [
-			(self.global_batch.get_sequence(uuid).global_idx, tokens)
-			for uuid, tokens in owner_requests
-			if int(tokens) > 0
-		]
-		local_success = True
-		registered = bool(owner_requests)
 		try:
-			if owner_requests:
-				host_view.register_sequences(global_ids)
-				if self._prefill_pool_wave is not None:
-					# One Host copy per pooled segment and per KV group;
-					# members reference the segment chains. Segment
-					# pseudo-sids join this rollback.
-					self._allocate_prefill_pool_host_pages(
-						self._host_views_by_group(),
-						{
-							self.global_batch.get_sequence(uuid).global_idx:
-							self._prefix.prefix_sequence_states[
-								self.global_batch.get_sequence(uuid).global_idx
-							]
-							for uuid, _ in owner_requests
-							if self.global_batch.get_sequence(uuid).global_idx
-							in self._prefix.prefix_sequence_states
-						},
-					)
-				if self.enable_prefix_cache:
-					# Shared prefix pages join the sequence's page table before
-					# private allocation so release_sequence_pages covers both.
-					# A group's shared pages live in that group's own region.
-					host_views = self._host_views_by_group()
-					for uuid, _ in owner_requests:
-						seq = self.global_batch.get_sequence(uuid)
-						state = self._prefix.prefix_sequence_states.get(seq.global_idx)
-						if state is None:
-							continue
-						for group_id, view in sorted(host_views.items()):
-							shared = state.shared_page_ids_for_group(group_id)
-							if shared:
-								view.attach_shared_prefix_pages(
-									seq.global_idx, list(shared)
-								)
-				if allocation_requests:
-					host_view.allocate_pages_for_sequences(allocation_requests)
-				# 方案甲: each owned sequence's KDA record pages leave the
-				# free pool here, in the SAME transaction as its KV pages.
-				# The selection and the preflight charged them exactly, so a
-				# named refusal below fails the transaction collectively and
-				# the wave stays queueing.
-				self._reserve_kda_records([uuid for uuid, _ in owner_requests])
+			outcome = PrefillPolicy.reserve_host_kv(
+				self._prefill_phase_context(),
+				prefill_uuids,
+				host_view=host_view,
+				pool_wave_getter=self._get_prefill_pool_wave,
+				prefix_cache_coordinator=self.prefix_cache_coordinator,
+				attach_prefix_cache=self._attach_prefix_cache_for_prefill,
+				build_reservation_plan=self._prefill_host_reservation_plan,
+				collective_capacity_ok=self._collective_prefill_host_capacity_ok,
+				retry_capacity_after_reclaim=self._retry_prefill_host_capacity_after_reclaim,
+				suspend_shared_prefix_credit=self._suspend_shared_prefix_credit,
+				release_prefix_attachments=self._release_prefix_cache_attachments,
+				host_views_by_group=self._host_views_by_group,
+				allocate_pool_host_pages=self._allocate_prefill_pool_host_pages,
+				reserve_kda_records=self._reserve_kda_records,
+				rollback_kda_record_reservations=self._rollback_kda_record_reservations,
+				kda_record_pages_per_sequence=self._kda_record_pages_per_sequence,
+			)
 		except Exception:
-			local_success = False
-			logging.exception(
-				"Rank %s: host-KV prefill allocation failed after collective preflight",
-				self.rank,
-			)
-
-		if self.world_size > 1:
-			allocation = torch.tensor(
-				[1 if local_success else 0],
-				dtype=torch.int32,
-				device=self.torch_device,
-			)
-			dist.all_reduce(allocation, op=dist.ReduceOp.MIN)
-			all_success = bool(int(allocation.item()))
-		else:
-			all_success = local_success
-
-		if not all_success:
-			if registered:
-				try:
-					host_view.release_sequence_pages(global_ids)
-				except Exception:
-					logging.exception(
-						"Rank %s: failed to rollback host-KV prefill pages",
-						self.rank,
-					)
-				try:
-					host_view.unregister_sequences(global_ids)
-				except Exception:
-					logging.exception(
-						"Rank %s: failed to rollback host-KV prefill registrations",
-						self.rank,
-					)
-				try:
-					self._rollback_kda_record_reservations(global_ids)
-				except Exception:
-					logging.exception(
-						"Rank %s: failed to rollback KDA record reservations",
-						self.rank,
-					)
-			if self._prefill_pool_wave is not None:
-				wave = self._prefill_pool_wave
-				# Members release first (their rows merely reference segment
-				# pages), then each pseudo-sid frees and unregisters. The owner
-				# drops only THIS wave's entries: earlier waves' members still
-				# hold refs.
-				for sid in self._prefix.drop_wave_refs(
-					wave.global_ids, wave.segment_sids.values()
-				):
-					try:
-						host_view.release_sequence_pages([sid])
-					except Exception:
-						pass
-					try:
-						host_view.unregister_sequences([sid])
-					except Exception:
-						pass
-				self._prefill_pool_wave = None
-			self._release_prefix_cache_attachments(wave_global_ids)
-			self._prefill_reservation_outcome = "rolled_back_after_allocator_failure"
-			self._suspend_shared_prefix_credit(
-				"rolled_back_after_allocator_failure"
-			)
-			return False
-
-		# Commit scalar reservation metadata only after every allocator agrees.
-		kda_record_pages = self._kda_record_pages_per_sequence()
-		for uuid, (pages, tokens) in reservations.items():
-			seq = self.global_batch.get_sequence(uuid)
-			seq.commit_host_reservation(pages, tokens, pages)
-			# 表B producer: the record's pages were reserved above, in this
-			# same transaction, so the eviction formula sees the real count
-			# from this point on. The count is a model constant at fixed U,
-			# replicated on every rank like the other reservation scalars;
-			# a model without recurrent state keeps 0.
-			seq.kda_record_pages = kda_record_pages
-			# Attached prefix pages never enter the sequence's own chain, so
-			# sharing deducts them and releasing the row returns only the
-			# private remainder. Only the host-KV owner holds the prefix state
-			# here; every other rank (G>1 followers included) shares 0 pages
-			# and takes the owner's value at the post-prefill
-			# _sync_sequence_metadata.
-			state = (
-				self._prefix.prefix_sequence_states.get(seq.global_idx)
-				if self.enable_prefix_cache
-				else None
-			)
-			attached_pages = (
-				state.attached_tokens // seq.PAGE_SIZE if state is not None else 0
-			)
-			seq.share_owned_pages(
-				attached_pages, where="prefill reservation commit"
-			)
-		self._prefill_reservation_outcome = "committed"
-		# A committed wave proves the credit (if any) matched what the
-		# allocator consumed, so the next round may credit again.
-		self._prefix.resume_shared_prefix_credit()
-		return True
+			self._prefill_pool_wave = None
+			raise
+		if outcome.clear_pool_wave:
+			self._prefill_pool_wave = None
+		self._prefill_reservation_outcome = outcome.reservation_outcome
+		return outcome.committed
 
 	def _collective_host_kv_growth_capacity_ok(
 		self,
@@ -5906,17 +5714,13 @@ class BatchGenWorker:
 			return (-1, -1, -1)
 
 	def _prefill_admission_guard_state(self):
-		"""The guard's state: the admission snapshot plus the wave's outcome.
+		"""Delegate to ``PrefillPolicy.guard_state``."""
+		from batchgen.worker.admission.prefill_selection import PrefillPolicy
 
-		``_prefill_admission_state`` is built before the Host reservation, so a
-		wave the fresh capacity transaction rejected would otherwise be
-		indistinguishable from a wave that selected nothing — two different
-		causes sharing one streak. ``None`` (no candidates) stays ``None``, which
-		resets the guard.
-		"""
-		if self._prefill_admission_state is None:
-			return None
-		return self._prefill_admission_state + (self._prefill_reservation_outcome,)
+		return PrefillPolicy.guard_state(
+			self._prefill_admission_state,
+			self._prefill_reservation_outcome,
+		)
 
 	def _reject_unsatisfiable_prefill_requests(
 		self,
@@ -5924,79 +5728,18 @@ class BatchGenWorker:
 		per_node_host_total: List[int],
 		required_pages: Dict[str, int],
 	) -> List[str]:
-		"""Fail every QUEUEING request larger than its node's whole Host pool.
+		"""Delegate unsatisfiable-prefill rejection to ``PrefillPolicy``."""
+		from batchgen.worker.admission.prefill_selection import PrefillPolicy
 
-		Such a request can never be admitted, by this wave or any later one, so
-		leaving it queued blocks the queue until the no-progress guard kills the
-		worker over one oversized prompt. It is reported on the same per-request
-		error channel admission uses for ``context_length_exceeded``
-		(``SequenceStatus`` has no failure state) and dropped from
-		``global_batch``. Admission already bound the request a full
-		model-context reservation in the unified trajectory pool (its token
-		store), so that reservation is released here exactly as completion
-		releases it, together with any local QueryBook slot; otherwise every
-		rejected request would shrink the pool for the process lifetime.
-
-		EVICTED candidates are deliberately NOT rejected here: a sequence that
-		fitted the pool once and no longer does is an engine invariant
-		violation, not a bad request, and must keep failing by name.
-
-		Pure decision, no collective: ``per_node_host_total`` is gathered and
-		the candidate snapshot was digest-checked, so every rank rejects exactly
-		the same uuids. Returns the rejected uuids in candidate order.
-		"""
-		impossible: List[Tuple[str, int, int]] = []
-		for candidate in selection.candidates:
-			if candidate.is_evicted:
-				continue
-			total = int(per_node_host_total[candidate.node_id])
-			if total < 0:
-				continue
-			needed = int(required_pages[candidate.uuid])
-			if needed > total:
-				impossible.append((candidate.uuid, needed, total))
-		if not impossible:
-			return []
-		rejected: List[str] = []
-		for uuid, needed, total in impossible:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None:
-				continue
-			rejected.append(uuid)
-			if self.rank == 0:
-				logging.error(
-					"[PREFILL] Rejecting %s: initial Host KV reservation %s pages "
-					"exceeds the whole node pool (total=%s)",
-					uuid[:8], needed, total,
-				)
-			if (
-				self._traj.trajectory_book is not None
-				and self._traj.trajectory_book.has_sequence(uuid)
-			):
-				self._traj.trajectory_book.release(self._traj.trajectory_book.slot_for(uuid))
-				seq.release_buffer_slot()
-			release_query_book_slot(
-				uuid,
-				query_book=self.query_book,
-				table=self.seq_table,
-			)
-			if self.rank == 0 and self._response_queue is not None:
-				self._response_queue.put({
-					"type": "completion",
-					"request_id": uuid,
-					"batch_id": getattr(seq, "batch_id", None),
-					"error": {
-						"code": "host_kv_capacity_exceeded",
-						"message": (
-							f"Prompt needs {needed} Host KV pages, more than the "
-							f"whole node pool ({total} pages)"
-						),
-					},
-					"text": "",
-				})
-			self.global_batch.remove_sequence(uuid)
-		self._publish_trajectory_pool_capacity()
-		return rejected
+		return PrefillPolicy.reject_unsatisfiable_requests(
+			self._prefill_phase_context(),
+			selection,
+			per_node_host_total,
+			required_pages,
+			query_book=self.query_book,
+			response_queue=self._response_queue,
+			publish_capacity=self._publish_trajectory_pool_capacity,
+		)
 
 	def _prefill_sequence_limits(self) -> dict:
 		"""Return persistent model-state limits for prefill admission.
