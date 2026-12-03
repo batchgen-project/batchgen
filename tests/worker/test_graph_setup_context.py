@@ -107,6 +107,7 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         )},
     )
     attention = SimpleNamespace(cur_batch=[7], max_seqlen=128)
+    attention.current_phase_state = lambda: attention
     module("batchgen.models.wrappers.attention", AttnWrapperBase=attention)
     module(
         "batchgen.models.glm.glm5.whole_model_cuda_graph_segments",

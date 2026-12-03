@@ -235,7 +235,8 @@ def build_glm5_dsa_graph_segment_inputs(
         aux_device,
     )
     if primary_slot_indices is None or aux_slot_indices is None:
-        current_batch = list(AttnWrapperBase.cur_batch) if AttnWrapperBase.cur_batch else []
+        cur_batch = AttnWrapperBase.current_phase_state().cur_batch
+        current_batch = list(cur_batch) if cur_batch else []
         if primary_slot_indices is None:
             primary_slot_indices = build_batch_slot_indices(
                 current_batch,
@@ -452,7 +453,8 @@ def build_glm5_dsa_flashmla_inputs(
     )
     slot_override_active = primary_slot_indices is not None
     if primary_slot_indices is None or aux_slot_indices is None:
-        current_batch = list(AttnWrapperBase.cur_batch) if AttnWrapperBase.cur_batch else []
+        cur_batch = AttnWrapperBase.current_phase_state().cur_batch
+        current_batch = list(cur_batch) if cur_batch else []
         if primary_slot_indices is None:
             primary_slot_indices = build_batch_slot_indices(
                 current_batch,
@@ -493,8 +495,9 @@ def build_glm5_dsa_flashmla_inputs(
             layer_idx=li,
             slot_indices=primary_slot_indices,
         )
-        if AttnWrapperBase.kv_append_callback is not None:
-            AttnWrapperBase.kv_append_callback(li, k_tensor, None)
+        kv_append_callback = AttnWrapperBase.current_phase_state().kv_append_callback
+        if kv_append_callback is not None:
+            kv_append_callback(li, k_tensor, None)
 
     indexer_k_tensor = None
     # What the host append received: the bf16 keys for an AoS aux cache, the
@@ -552,8 +555,9 @@ def build_glm5_dsa_flashmla_inputs(
                 token_indices=seq_lengths_i32_aux,
                 page_size_tokens=gpu_paged_kv_manager_aux.config.page_size_tokens,
             )
-            if AttnWrapperBase.kv_append_callback_aux is not None:
-                AttnWrapperBase.kv_append_callback_aux(
+            kv_append_callback_aux = AttnWrapperBase.current_phase_state().kv_append_callback_aux
+            if kv_append_callback_aux is not None:
+                kv_append_callback_aux(
                     li, indexer_k_host, None, host_scales,
                 )
 

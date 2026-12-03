@@ -1627,7 +1627,7 @@ class GptOssParallelStrategyManager:
             )
 
         from batchgen.models.wrappers.attention import AttnWrapperBase
-        if getattr(AttnWrapperBase, "phase", "decode") != "decode":
+        if AttnWrapperBase.current_phase_state().phase != "decode":
             raise StartupDecodeProbeError(
                 "startup decode probe requires the decode phase to be live"
             )
@@ -1670,8 +1670,9 @@ class GptOssParallelStrategyManager:
             raise StartupDecodeProbeError(
                 "startup decode probe requires positive KV head geometry"
             )
+        ps = AttnWrapperBase.current_phase_state()
         saved_attention_state = {
-            name: getattr(AttnWrapperBase, name)
+            name: getattr(ps, name)
             for name in (
                 "gpu_paged_kv_manager",
                 "cache_seqlens",

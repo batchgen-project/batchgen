@@ -288,8 +288,9 @@ def _decode_interval(worker, *, max_rank_batch):
 
 @pytest.fixture(autouse=True)
 def _attention_statics(monkeypatch):
-    monkeypatch.setattr(AttnWrapperBase, "max_seqlen", 512, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "cur_batch", [], raising=False)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "max_seqlen", 512, raising=False)
+    monkeypatch.setattr(ps, "cur_batch", [], raising=False)
     monkeypatch.setattr(cuda_graph_module, "CUDAGraphManager", FakeGraphManager)
 
 

@@ -291,8 +291,8 @@ def mla_decoding_flashmla_(
 ):
 	from batchgen.models.wrappers.attention import AttnWrapperBase
 	# Use cache_seqlens directly instead of attention_mask.sum()
-	if AttnWrapperBase.cache_seqlens is not None:
-		cache_seqlens = AttnWrapperBase.cache_seqlens
+	if AttnWrapperBase.current_phase_state().cache_seqlens is not None:
+		cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 	else:
 		cache_seqlens = attention_mask.sum(dim=1).to(torch.int32)
 
@@ -2282,8 +2282,8 @@ def mla_decoding_flashmla_attn_mode_3_dequant_fusion(
 	from batchgen.models.wrappers.attention import AttnWrapperBase
 	# Use cache_seqlens directly instead of attention_mask.sum()
 	block_size = 64
-	if AttnWrapperBase.cache_seqlens is not None:
-		cache_seqlens = AttnWrapperBase.cache_seqlens
+	if AttnWrapperBase.current_phase_state().cache_seqlens is not None:
+		cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 	else:
 		cache_seqlens = attention_mask.sum(dim=1).to(torch.int32)
 
@@ -2417,8 +2417,8 @@ def mla_decoding_flashmla(
 	# Use cache_seqlens directly instead of attention_mask.sum()
 	if cache_seqlens_override is not None:
 		cache_seqlens = cache_seqlens_override
-	elif AttnWrapperBase.cache_seqlens is not None:
-		cache_seqlens = AttnWrapperBase.cache_seqlens
+	elif AttnWrapperBase.current_phase_state().cache_seqlens is not None:
+		cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 	else:
 		cache_seqlens = attention_mask.sum(dim=1).to(torch.int32)
 
@@ -2761,8 +2761,8 @@ def mla_decoding_flashmla_v2(
 	from batchgen.models.wrappers.attention import AttnWrapperBase
 	# Use cache_seqlens directly instead of attention_mask.sum()
 	block_size = 64
-	if AttnWrapperBase.cache_seqlens is not None:
-		cache_seqlens = AttnWrapperBase.cache_seqlens
+	if AttnWrapperBase.current_phase_state().cache_seqlens is not None:
+		cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 	else:
 		cache_seqlens = attention_mask.sum(dim=1).to(torch.int32)
 

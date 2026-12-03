@@ -110,7 +110,7 @@ def _glm5_moe_debug_dict() -> dict:
         from batchgen.models.wrappers.attention import AttnWrapperBase
     except ImportError:
         return {}
-    debug = getattr(AttnWrapperBase, "batchgen_debug", None) or {}
+    debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
     return debug if isinstance(debug, dict) else {}
 
 

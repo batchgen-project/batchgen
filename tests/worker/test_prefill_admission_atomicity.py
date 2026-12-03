@@ -13,10 +13,21 @@ from tests.worker_method_source import delegated_method_source
 
 
 _WORKER = Path(__file__).parents[2] / "batchgen" / "batchgen_worker.py"
+_PREFILL_POLICY = (
+    Path(__file__).parents[2]
+    / "batchgen"
+    / "worker"
+    / "admission"
+    / "prefill_selection.py"
+)
 
 
 def _source() -> str:
     return _WORKER.read_text()
+
+
+def _policy_source() -> str:
+    return _PREFILL_POLICY.read_text()
 
 
 def test_prefill_reservation_precedes_status_and_phase_config():
@@ -42,10 +53,9 @@ def test_config_prefill_cannot_allocate_host_pages_after_status_transition():
 
 
 def test_prefill_transaction_has_collective_snapshot_and_allocator_consensus():
-    source = _source()
-    transaction = source[source.index("def _reserve_prefill_host_kv") :]
-    transaction = transaction[: transaction.index("def _prepare_prefill_batch")]
-    assert "_collective_prefill_host_capacity_ok" in transaction
+    transaction = _policy_source()
+    transaction = transaction[transaction.index("def reserve_host_kv") :]
+    assert "collective_capacity_ok(" in transaction
     assert "dist.all_reduce(allocation, op=dist.ReduceOp.MIN)" in transaction
     assert "release_sequence_pages" in transaction
     assert "unregister_sequences" in transaction
@@ -59,17 +69,16 @@ def test_reserve_time_reclaim_runs_once_and_falls_back_to_the_rejection():
     would spin on a wave the pool really cannot hold, so the single attempt is
     the contract, and a second shortfall must reach the unchanged rejection.
     """
-    source = _source()
-    transaction = source[source.index("def _reserve_prefill_host_kv") :]
-    transaction = transaction[: transaction.index("def _prepare_prefill_batch")]
-    assert transaction.count("_retry_prefill_host_capacity_after_reclaim(") == 1
+    transaction = _policy_source()
+    transaction = transaction[transaction.index("def reserve_host_kv") :]
+    assert transaction.count("retry_capacity_after_reclaim(") == 1
     # A broken snapshot (a failed stats call, a node that reported no capacity)
     # is not a page shortfall, so no reclaim is attempted on it. With the
     # prefix cache off there is nothing retained to reclaim at all, and the
     # gate is rank-uniform so the retry stays collective.
     assert "capacity_rows is not None" in transaction
-    assert "self.enable_prefix_cache" in transaction
-    retry = transaction.index("_retry_prefill_host_capacity_after_reclaim(")
+    assert "enable_prefix_cache" in transaction
+    retry = transaction.index("retry_capacity_after_reclaim(")
     rejection = transaction.index('"rejected_by_capacity_snapshot"')
     assert retry < rejection
 

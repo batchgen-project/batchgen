@@ -450,10 +450,11 @@ def test_offload_of_no_tokens_issues_nothing():
 
 def _bind_wrapper_statics(monkeypatch, view, *, ids, lengths, num_sequences):
     pinned, tracked = [], []
-    monkeypatch.setattr(AttnWrapperBase, "host_paged_kv_worker_view_aux", view, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "cur_batch", ids, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "prepack_seq_lengths", lengths, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "prepack_num_sequences", num_sequences, raising=False)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "host_paged_kv_worker_view_aux", view, raising=False)
+    monkeypatch.setattr(ps, "cur_batch", ids, raising=False)
+    monkeypatch.setattr(ps, "prepack_seq_lengths", lengths, raising=False)
+    monkeypatch.setattr(ps, "prepack_num_sequences", num_sequences, raising=False)
     monkeypatch.setattr(AttnWrapperBase, "pin_prefill_offload_tensor",
                         staticmethod(lambda t, l: pinned.append(l)), raising=False)
     monkeypatch.setattr(AttnWrapperBase, "track_prefill_offload_task",
@@ -503,9 +504,10 @@ def test_wrapper_refuses_a_pool_wave_without_an_indexer_row(monkeypatch, pool, m
     it is refused before any index math runs."""
     from batchgen.models.moonshotai.kimi_linear.wrappers import KimiLinearAttnWrapper
 
-    monkeypatch.setattr(AttnWrapperBase, "prefill_pool_batch", object(), raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "prefill_pool", pool, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "prepack_mode", True, raising=False)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "prefill_pool_batch", object(), raising=False)
+    monkeypatch.setattr(ps, "prefill_pool", pool, raising=False)
+    monkeypatch.setattr(ps, "prepack_mode", True, raising=False)
     monkeypatch.setattr(AttnWrapperBase, "retire_pending_prefill_offloads_before_layer",
                         staticmethod(lambda *a, **k: None), raising=False)
     touched = []
