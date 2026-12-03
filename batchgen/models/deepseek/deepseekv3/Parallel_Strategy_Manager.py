@@ -1243,3 +1243,30 @@ class DeepseekV3ParallelStrategyManager:
 			raise ValueError(f"holds_instance: unsupported phase {phase!r}")
 		return False
 
+	def configure_decode_dispatch_trace(self, debug, batch_sequences, rank) -> None:
+		return None
+
+	def flush_decode_dispatch_trace(self, reason, rank) -> None:
+		return None
+
+	def release_class_level_buffers(self) -> None:
+		return None
+
+	def prepare_model_attention_for_phase(self, model, phase) -> None:
+		model.model._use_flash_attention_2 = phase == "decode"
+
+	def legacy_decode_uses_mask_position_ids(self) -> bool:
+		return True
+
+	def prefill_profile_debug_key(self):
+		return None
+
+	def prefill_lmhead_fp32_debug_key(self):
+		return None
+
+	def reset_prefill_profile(self, enabled) -> None:
+		return None
+
+	def emit_prefill_profile_log(self, profile_topk, rank, local_rank, core_engine, weight_passes) -> None:
+		return None
+

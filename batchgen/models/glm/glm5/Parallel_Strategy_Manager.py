@@ -2398,3 +2398,121 @@ class GLM5ParallelStrategyManager:
         for key, param in self.skeleton_state_dict.items():
             if "weight_scale_inv" in key:
                 self.dequant_scale[key] = param
+
+    @staticmethod
+    def _dispatch_trace_flag_enabled(value) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return False
+
+    def flush_decode_dispatch_trace(self, reason, rank) -> None:
+        from batchgen.models.glm.glm5.wrappers import GLM5AttnWrapper
+
+        if not getattr(GLM5AttnWrapper, "glm5_dispatch_trace_enabled", False):
+            return
+        counts = dict(getattr(GLM5AttnWrapper, "glm5_dispatch_counts", {}) or {})
+        if not counts:
+            return
+        context = getattr(GLM5AttnWrapper, "glm5_dispatch_trace_context", None) or {}
+        counts_text = ",".join(f"{key}={counts[key]}" for key in sorted(counts))
+        logging.warning(
+            "[GLM5_DISPATCH_TRACE] rank=%s summary reason=%s trace=%s "
+            "batch_ids=%s global_ids=%s bsz=%s counts=%s",
+            context.get("rank", rank),
+            reason,
+            getattr(GLM5AttnWrapper, "glm5_dispatch_trace_id", None) or "unknown",
+            context.get("batch_ids", "-"),
+            context.get("global_ids", "-"),
+            context.get("bsz", "-"),
+            counts_text,
+        )
+
+    def configure_decode_dispatch_trace(self, debug, batch_sequences, rank) -> None:
+        from batchgen.models.glm.glm5.wrappers import GLM5AttnWrapper
+
+        debug_map = debug if isinstance(debug, dict) else {}
+        enabled = self._dispatch_trace_flag_enabled(debug_map.get("glm5_dispatch_trace"))
+        if not enabled:
+            if getattr(GLM5AttnWrapper, "glm5_dispatch_trace_enabled", False):
+                self.flush_decode_dispatch_trace("disabled", rank)
+            GLM5AttnWrapper.glm5_dispatch_trace_enabled = False
+            GLM5AttnWrapper.glm5_dispatch_trace_id = None
+            GLM5AttnWrapper.glm5_dispatch_trace_context = None
+            GLM5AttnWrapper.glm5_dispatch_counts = {}
+            GLM5AttnWrapper.glm5_dispatch_seen = set()
+            return
+
+        seqs = list(batch_sequences or [])
+        batch_ids = sorted({
+            str(getattr(seq, "batch_id", None) or "-") for seq in seqs
+        })
+        global_ids = [
+            str(getattr(seq, "global_idx", "-"))
+            for seq in sorted(seqs, key=lambda seq: getattr(seq, "global_idx", -1))
+        ]
+        context = {
+            "rank": rank,
+            "batch_ids": ",".join(batch_ids) if batch_ids else "-",
+            "global_ids": ",".join(global_ids) if global_ids else "-",
+            "bsz": len(seqs),
+            "glm5_moe_router_mode": debug_map.get("glm5_moe_router_mode", "-"),
+        }
+        trace_id = (
+            f"batches={context['batch_ids']}|global_ids={context['global_ids']}|"
+            f"router={context['glm5_moe_router_mode']}"
+        )
+        if (
+            not getattr(GLM5AttnWrapper, "glm5_dispatch_trace_enabled", False)
+            or getattr(GLM5AttnWrapper, "glm5_dispatch_trace_id", None) != trace_id
+        ):
+            self.flush_decode_dispatch_trace("switch", rank)
+            GLM5AttnWrapper.glm5_dispatch_trace_enabled = True
+            GLM5AttnWrapper.glm5_dispatch_trace_id = trace_id
+            GLM5AttnWrapper.glm5_dispatch_trace_context = context
+            GLM5AttnWrapper.glm5_dispatch_counts = {}
+            GLM5AttnWrapper.glm5_dispatch_seen = set()
+            logging.warning(
+                "[GLM5_DISPATCH_TRACE] rank=%s begin trace=%s batch_ids=%s "
+                "global_ids=%s bsz=%s debug_moe_router=%s",
+                rank,
+                trace_id,
+                context["batch_ids"],
+                context["global_ids"],
+                context["bsz"],
+                context["glm5_moe_router_mode"],
+            )
+        else:
+            GLM5AttnWrapper.glm5_dispatch_trace_context = context
+
+    def release_class_level_buffers(self) -> None:
+        import sys
+
+        glm5_model_module = sys.modules.get("batchgen.models.glm.glm5.model")
+        if glm5_model_module is not None:
+            glm5_moe = getattr(glm5_model_module, "Glm5MoE", None)
+            if glm5_moe is not None and getattr(glm5_moe, "_wgmma_shared_bufs", None) is not None:
+                glm5_moe._wgmma_shared_bufs.free_buffers()
+                glm5_moe._wgmma_shared_bufs = None
+                glm5_moe._wgmma_next_layer_id = 0
+
+    def prepare_model_attention_for_phase(self, model, phase) -> None:
+        return None
+
+    def legacy_decode_uses_mask_position_ids(self) -> bool:
+        return False
+
+    def prefill_profile_debug_key(self):
+        return None
+
+    def prefill_lmhead_fp32_debug_key(self):
+        return "glm5_lmhead_fp32"
+
+    def reset_prefill_profile(self, enabled) -> None:
+        return None
+
+    def emit_prefill_profile_log(self, profile_topk, rank, local_rank, core_engine, weight_passes) -> None:
+        return None
