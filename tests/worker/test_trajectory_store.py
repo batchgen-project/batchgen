@@ -196,7 +196,8 @@ def test_worker_resolves_the_owner_through_the_psm_declaration():
 def test_scaffolding_never_imports_the_model_state_wrapper():
     root = Path(__file__).parents[2] / "batchgen"
     worker = (root / "batchgen_worker.py").read_text()
-    assert "TrajectoryStore(recurrent_state_owner=self._recurrent_state_owner)" in worker
+    assert "self._traj = TrajectoryStore()" in worker
+    assert "self._traj.bind_parallel_manager(self.parallel_manager)" in worker
     for path in [root / "batchgen_worker.py", *sorted((root / "worker").glob("*.py"))]:
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.ImportFrom):
@@ -484,6 +485,8 @@ def test_follower_trajectory_state_unavailable_raises(monkeypatch):
 	worker._trajectory_group_geometry = lambda: (2, 1, False)
 	worker._trajectory_record_unit_count = lambda: 2
 	worker._host_views_by_group = lambda: {}
+	worker._host_views_provider = lambda: (lambda: {})
+	worker._prefix = SimpleNamespace(next_pool_segment_sid=lambda: -1)
 	worker._next_pool_segment_sid = lambda: -1
 	worker._get_trajectory_frontier_committer = MethodType(
 		_worker_method_from_source("_get_trajectory_frontier_committer"), worker
