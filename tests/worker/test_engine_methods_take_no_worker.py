@@ -1,32 +1,50 @@
-"""Keep the converted prefill engine on declared inputs.
+"""Keep all converted worker engines on declared inputs.
 
-This Phase D guard covers only ``batchgen/worker/prefill_engine.py``. Other
-engine files gain coverage as their phases convert. It checks parameter names
-throughout the file, including module functions and nested callables, and
-direct assignments of ``worker`` or ``_worker`` to ``self``. Workers passed
-under other names or hidden inside contexts or closures are outside the scope
-of this syntax check.
+Covers all nine worker engine modules under ``batchgen/worker/``:
+``decode_engine.py``, ``graph_runtime.py``, ``kv_capacity_engine.py``,
+``prefill_engine.py``, ``rank_sync_engine.py``, ``replica_transport_engine.py``,
+``step_observability_engine.py``, ``sync.py``, and
+``worker_lifecycle_engine.py``. It checks parameter names throughout each file,
+including module functions and nested callables, and direct assignments of
+``worker`` or ``_worker`` to ``self``. Workers passed under other names or
+hidden inside contexts or closures are covered by the companion closure and
+context guards.
 """
 
 import ast
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[2]
-ENGINE_SOURCE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
+WORKER_DIR = ROOT / "batchgen" / "worker"
+ENGINE_MODULES = (
+    "decode_engine.py",
+    "graph_runtime.py",
+    "kv_capacity_engine.py",
+    "prefill_engine.py",
+    "rank_sync_engine.py",
+    "replica_transport_engine.py",
+    "step_observability_engine.py",
+    "sync.py",
+    "worker_lifecycle_engine.py",
+)
 WORKER_NAMES = {"worker", "_worker"}
 
 
-def test_prefill_engine_takes_no_worker():
+@pytest.mark.parametrize("module_name", ENGINE_MODULES)
+def test_engine_takes_no_worker(module_name):
+    engine_source = WORKER_DIR / module_name
     tree = ast.parse(
-        ENGINE_SOURCE.read_text(encoding="utf-8"), filename=str(ENGINE_SOURCE)
+        engine_source.read_text(encoding="utf-8"), filename=str(engine_source)
     )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.arg):
             assert node.arg not in WORKER_NAMES, (
-                f"{ENGINE_SOURCE}:{node.lineno}: parameter {node.arg!r} "
-                "hands the worker to the prefill engine. Pass the required "
+                f"{engine_source}:{node.lineno}: parameter {node.arg!r} "
+                f"hands the worker to {module_name}. Pass the required "
                 "values or operations explicitly."
             )
 
@@ -42,7 +60,7 @@ def test_prefill_engine_takes_no_worker():
                 isinstance(target, ast.Name) and target.id == "self"
                 for target in targets
             ), (
-                f"{ENGINE_SOURCE}:{node.lineno}: cannot rebind self to "
+                f"{engine_source}:{node.lineno}: cannot rebind self to "
                 f"{node.value.id!r}. Keep self as the engine instance and "
                 "pass the required values or operations explicitly."
             )

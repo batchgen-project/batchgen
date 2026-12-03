@@ -2058,6 +2058,13 @@ class GPUPagedKVCacheManager:
 		return self._gpu_page_table_manager.get_cuda_graph_state()
 
 	@property
+	def page_table_gpu_table(self) -> Optional[torch.Tensor]:
+		"""Return the active page-table GPU tensor, or None when absent."""
+		if self._gpu_page_table_manager is None:
+			return None
+		return self._gpu_page_table_manager.gpu_table
+
+	@property
 	def page_table_slot_index_tensor(self) -> Optional[torch.Tensor]:
 		"""Return the active page-table slot-index tensor, or None when absent."""
 		if self._gpu_page_table_manager is None:

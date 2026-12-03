@@ -225,6 +225,7 @@ EXTRA_MODULES = tuple(
     ROOT / "batchgen" / "worker" / name
     for name in (
         "sync.py",
+        "decode_engine.py",
         "graph_runtime.py",
         "kv_capacity_engine.py",
         "prefill_engine.py",
@@ -333,6 +334,33 @@ def test_each_module_has_only_its_named_write_surface():
             "writes": set(),
             "writes_via_local": {"ctx.global_batch.get_sequence().eos_reached"},
             "mutates": set(),
+        },
+        "decode_engine.py": {
+            # Stateless decode helpers write only caller-owned boundary timing,
+            # graph capture-attempted flag, sequence EOS/repetition guards, and
+            # the pinned token readback slot buffer.
+            "writes": {
+                "graph_state.glm5_whole_model_graph_capture_attempted_for_batch",
+                "timing.barrier_ms",
+                "timing.finalize_load_ms",
+                "timing.moe_buffer_update_ms",
+                "timing.num_kv_append_tasks",
+                "timing.rebuild_ms",
+                "timing.sync_decode_uuids_ms",
+                "timing.total_active",
+                "timing.total_completed_cumulative",
+                "timing.total_ms",
+                "timing.total_prefilled",
+                "timing.wait_async_load_ms",
+                "timing.wait_kv_append_ms",
+            },
+            "writes_via_local": {
+                "global_batch.get_sequence()._rep_count",
+                "global_batch.get_sequence()._rep_detected",
+                "global_batch.get_sequence()._rep_last_token",
+                "global_batch.get_sequence().eos_reached",
+            },
+            "mutates": {"new_tokens_pinned[].copy_()"},
         },
         "graph_runtime.py": {
             "writes": {

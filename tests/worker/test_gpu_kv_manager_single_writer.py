@@ -180,12 +180,8 @@ def _offences(tree: ast.Module, private: set, public: set, ambiguous: set):
     return found
 
 
-# Only the two decode_engine.py entries remain pending decode-engine
-# convergence.  Entries may only be removed, never added.
-KNOWN_OFFENDERS = [
-    "batchgen/worker/decode_engine.py: private storage ._gpu_page_table_manager",
-    "batchgen/worker/decode_engine.py: private storage ._slot_index_tensor",
-]
+# Zero outside accesses remain across the batchgen package.
+KNOWN_OFFENDERS = []
 
 
 def test_only_the_gpu_kv_manager_writes_its_state():
