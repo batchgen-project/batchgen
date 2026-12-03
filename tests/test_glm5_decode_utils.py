@@ -561,8 +561,9 @@ def test_glm5_dsa_graph_segment_inputs_expose_rotated_q_rope(monkeypatch):
     position_ids = torch.tensor([[7], [8]], dtype=torch.int64)
     cache_seqlens = torch.tensor([8, 9], dtype=torch.int32)
 
-    old_batch = AttnWrapperBase.cur_batch
-    AttnWrapperBase.cur_batch = [101, 102]
+    ps = AttnWrapperBase.current_phase_state()
+    old_batch = ps.cur_batch
+    ps.cur_batch = [101, 102]
     try:
         graph_inputs = selector.build_glm5_dsa_graph_segment_inputs(
             wrapper,
@@ -575,7 +576,7 @@ def test_glm5_dsa_graph_segment_inputs_expose_rotated_q_rope(monkeypatch):
             write_kv=False,
         )
     finally:
-        AttnWrapperBase.cur_batch = old_batch
+        ps.cur_batch = old_batch
 
     raw_q = fake_w8a8(
         torch.empty(batch_size, q_rank),
@@ -791,8 +792,9 @@ def test_worker_enable_cuda_graph_requests_glm5_whole_model_path(monkeypatch):
 def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
     from batchgen.batchgen_worker import BatchGenWorker
 
+    ps = AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(
-        AttnWrapperBase,
+        ps,
         "batchgen_debug",
         {
             "glm5_dispatch_trace": True,
@@ -849,7 +851,7 @@ def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
         "moe_graph": 1,
     }
 
-    monkeypatch.setattr(AttnWrapperBase, "batchgen_debug", {}, raising=False)
+    monkeypatch.setattr(ps, "batchgen_debug", {}, raising=False)
     worker._configure_glm5_dispatch_trace(seqs)
     assert not GLM5AttnWrapper.glm5_dispatch_trace_enabled
     assert GLM5AttnWrapper.glm5_dispatch_counts == {}
@@ -991,8 +993,9 @@ def test_glm5_layer_graph_compare_eager_reference_runs_on_a_copy_of_the_debug_va
         "glm5_layer_graph_compare": True,
         "glm5_moe_router_mode": "custom",
     }
+    ps = AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(
-        AttnWrapperBase,
+        ps,
         "batchgen_debug",
         original_debug,
         raising=False,
@@ -1000,13 +1003,13 @@ def test_glm5_layer_graph_compare_eager_reference_runs_on_a_copy_of_the_debug_va
 
     worker = object.__new__(BatchGenWorker)
     with worker._glm5_force_segmented_graph_eager():
-        active_debug = AttnWrapperBase.batchgen_debug
+        active_debug = ps.batchgen_debug
         assert active_debug is not original_debug
         # The per-layer graph modes are retired: nothing is forced, the eager
         # re-run only gets its own copy.
         assert active_debug == original_debug
 
-    assert AttnWrapperBase.batchgen_debug is original_debug
+    assert ps.batchgen_debug is original_debug
 
 
 def test_glm5_composite_fallback_forward_runs_on_a_copy_of_the_debug_values(monkeypatch):
@@ -1016,25 +1019,26 @@ def test_glm5_composite_fallback_forward_runs_on_a_copy_of_the_debug_values(monk
         "glm5_moe_router_mode": "custom",
     }
     seen_debug = {}
+    ps = AttnWrapperBase.current_phase_state()
 
     class FakeModel:
         def __call__(self, input_ids, **kwargs):
-            seen_debug.update(AttnWrapperBase.batchgen_debug)
-            assert kwargs["position_ids"] is AttnWrapperBase.position_ids
-            assert kwargs["attention_mask"] is AttnWrapperBase.attention_mask
+            seen_debug.update(ps.batchgen_debug)
+            assert kwargs["position_ids"] is ps.position_ids
+            assert kwargs["attention_mask"] is ps.attention_mask
             assert kwargs["use_cache"] is False
             return types.SimpleNamespace(
                 logits=torch.zeros(input_ids.shape[0], 1, 4)
             )
 
     monkeypatch.setattr(
-        AttnWrapperBase,
+        ps,
         "batchgen_debug",
         original_debug,
         raising=False,
     )
-    monkeypatch.setattr(AttnWrapperBase, "position_ids", object(), raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "attention_mask", object(), raising=False)
+    monkeypatch.setattr(ps, "position_ids", object(), raising=False)
+    monkeypatch.setattr(ps, "attention_mask", object(), raising=False)
 
     worker = object.__new__(BatchGenWorker)
     worker.model_name = "zai-org/GLM-5-FP8"
@@ -1045,7 +1049,7 @@ def test_glm5_composite_fallback_forward_runs_on_a_copy_of_the_debug_values(monk
 
     assert out.logits.shape == (2, 1, 4)
     assert seen_debug == {"glm5_moe_router_mode": "custom"}
-    assert AttnWrapperBase.batchgen_debug is original_debug
+    assert ps.batchgen_debug is original_debug
 
 
 def test_glm5_whole_graph_uses_eager_when_decode_exceeds_captured_seqlen(
@@ -1088,7 +1092,9 @@ def test_glm5_whole_graph_uses_eager_when_decode_exceeds_captured_seqlen(
         "_glm5_whole_model_graph_capture_signature",
         lambda *args: ("same",),
     )
-    monkeypatch.setattr(AttnWrapperBase, "max_seqlen", 9000, raising=False)
+    monkeypatch.setattr(
+        AttnWrapperBase.current_phase_state(), "max_seqlen", 9000, raising=False
+    )
 
     assert not worker._glm5_whole_model_graph_current_bucket_missing()
     assert worker._graph.cuda_graph_manager is manager
@@ -1134,7 +1140,9 @@ def test_glm5_whole_graph_keeps_replaying_beyond_8192_context(monkeypatch):
         "_glm5_whole_model_graph_capture_signature",
         lambda *args: ("same",),
     )
-    monkeypatch.setattr(AttnWrapperBase, "max_seqlen", 9000, raising=False)
+    monkeypatch.setattr(
+        AttnWrapperBase.current_phase_state(), "max_seqlen", 9000, raising=False
+    )
 
     assert worker._glm5_whole_graph_path_state(1) == (
         "graph",
