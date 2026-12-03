@@ -55,10 +55,7 @@ WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 ALLOWED = {
     ("_admission_shared_prefix_segments", "<lambda>", "self._prefix.admission_shared_prefix_segments"),
     ("_assign_ranks_for_prefix_sharing", "prompt_tokens", "local"),
-    ("_decode_profile_capture_state", "<lambda>", "DecodeProfileCapture"),
     ("_glm5_decode_model_forward", "_forward", "local"),
-    ("_install_decode_kv_append_callbacks", "kv_append_callback", "phase_state.bind_kv_append"),
-    ("_install_decode_kv_append_callbacks", "kv_append_callback_aux", "phase_state.bind_kv_append"),
     ("_prefix_page_digests", "<lambda>", "self._prefix.prefix_page_digests"),
     ("_prepare_glm5_layer_graph_inputs", "_graph_slots", "local"),
     ("_stamp_prefix_prefill_order", "<lambda>", "sorted"),
@@ -166,20 +163,20 @@ def test_the_list_is_not_padded_with_closures_that_are_already_gone():
     )
 
 
-def test_only_three_captures_outlive_the_call_that_receives_them():
+def test_no_capture_outlives_the_call_that_receives_them():
     """The claim worth protecting, separate from the inventory.
 
     A transient capture costs nothing: the callee uses it and drops it.  A
     capture that is stored keeps the whole worker reachable from wherever it
-    was stored, which is what criterion P3 is about.  Three do that today, and
-    a fourth would be a real change in the dependency direction.
+    was stored, which is what criterion P3 is about.  Zero worker-capturing
+    closures outlive their call now; any new one fails immediately.
     """
     kept = sorted(
         entry for entry in _closures() if entry[2] in KEPT_BEYOND_THE_CALL
     )
-    assert len(kept) == 3, "\n  ".join(
+    assert len(kept) == 0, "\n  ".join(
         [
-            f"expected 3 captures kept beyond their call, found {len(kept)}:"
+            f"expected 0 captures kept beyond their call, found {len(kept)}:"
         ]
         + [f"{method}: {name} -> {dest}" for method, name, dest in kept]
     )

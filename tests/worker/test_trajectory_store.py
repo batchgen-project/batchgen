@@ -196,7 +196,8 @@ def test_worker_resolves_the_owner_through_the_psm_declaration():
 def test_scaffolding_never_imports_the_model_state_wrapper():
     root = Path(__file__).parents[2] / "batchgen"
     worker = (root / "batchgen_worker.py").read_text()
-    assert "TrajectoryStore(recurrent_state_owner=self._recurrent_state_owner)" in worker
+    assert "self._traj = TrajectoryStore()" in worker
+    assert "self._traj.bind_parallel_manager(self.parallel_manager)" in worker
     for path in [root / "batchgen_worker.py", *sorted((root / "worker").glob("*.py"))]:
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.ImportFrom):
