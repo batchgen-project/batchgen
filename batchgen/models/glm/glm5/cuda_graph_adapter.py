@@ -417,7 +417,7 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
 
         # max_seqlen check: AttnWrapperBase.max_seqlen reflects current decode
         # max_seqlen; segment.max_seqlen is what was captured.
-        current_max_seqlen = int(getattr(AttnWrapperBase, "max_seqlen", 0) or 0)
+        current_max_seqlen = int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
         captured_max_seqlen = int(self._ctx.max_seqlen_cap)
         if (
             current_max_seqlen > 0
