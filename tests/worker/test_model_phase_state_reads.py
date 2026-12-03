@@ -20,16 +20,17 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 MODELS_DIR = REPO / "batchgen" / "models"
 PHASE_STATE_PATH = MODELS_DIR / "wrappers" / "phase_state.py"
 
-# Exact per-family counts of direct AttnWrapperBase.<PHASE_STATE_FIELD> reads.
+# Exact per-family counts of direct AttnWrapperBase.<PHASE_STATE_FIELD> and
+# getattr(AttnWrapperBase, "<PHASE_STATE_FIELD>", ...) reads.
 # Shrinks to {} as M2 migrates each family (gpt_oss -> glm5 -> kimi_linear ->
 # kimi_k25 -> deepseekv3 -> deepseekv4_flash -> minimax).
 KNOWN_FAMILY_READ_COUNTS = {
     "deepseek/deepseekv3": 9,
     "deepseek/deepseekv4_flash": 7,
-    "glm/glm5": 28,
-    "moonshotai/kimi_k25": 13,
-    "moonshotai/kimi_linear": 75,
-    "openai/gpt_oss_120b": 26,
+    "glm/glm5": 34,
+    "moonshotai/kimi_k25": 15,
+    "moonshotai/kimi_linear": 85,
+    "openai/gpt_oss_120b": 30,
 }
 
 
@@ -43,6 +44,20 @@ def _phase_state_fields() -> frozenset:
     return module.PHASE_STATE_FIELDS
 
 
+def _is_getattr_phase_read(node: ast.AST, fields: frozenset) -> bool:
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id in ("AttnWrapperBase", "Attn_Wrapper")
+    ):
+        return False
+    arg1 = node.args[1]
+    return isinstance(arg1, ast.Constant) and isinstance(arg1.value, str) and arg1.value in fields
+
+
 def _count_direct_reads() -> dict:
     fields = _phase_state_fields()
     counts: dict[str, int] = {}
@@ -53,10 +68,13 @@ def _count_direct_reads() -> dict:
         hits = [
             node
             for node in ast.walk(tree)
-            if isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in ("AttnWrapperBase", "Attn_Wrapper")
-            and node.attr in fields
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in ("AttnWrapperBase", "Attn_Wrapper")
+                and node.attr in fields
+            )
+            or _is_getattr_phase_read(node, fields)
         ]
         if hits:
             rel = path.relative_to(MODELS_DIR)
