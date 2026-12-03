@@ -11,11 +11,19 @@ from torch.distributed import ProcessGroup
 from batchgen.distributed.utils import StatelessProcessGroup
 from batchgen.parallel_declaration import (
     GRAPH_MODE_OFF,
+    GROUP_DIVISOR,
+    GROUP_WORLD,
     LAYOUT_PHASES,
+    LayoutSupport,
+    ModuleSupport,
     PHASE_DECODE,
     PHASE_PREFILL,
     RESIDENCY_PARTIAL,
     RESIDENCY_RESIDENT,
+    RESIDENCY_STREAMED,
+    SCHEME_DP,
+    SCHEME_EP,
+    SCHEME_TP,
     DecodeGraphDeclaration,
     ParallelDeclarationError,
     PhaseLayout,
@@ -23,7 +31,6 @@ from batchgen.parallel_declaration import (
     check_planned_server_layout,
     planned_resident_experts,
     read_supported_layouts,
-    replicated_prefill_world_ep_decode,
 )
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
 
@@ -31,6 +38,13 @@ from .config import HyV4Config
 from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
 from .model import HyV4ForCausalLM, HyV4RotaryEmbedding
+from .moe_tp_reshard import all_gather_rows, scatter_rows
+from .serving_attn import bind_absorbed_kv_weights
+from .tp_weight_sharding import (
+    permute_indexer_tail_rope_to_front,
+    shard_hy4_attn_tensor,
+    shard_hy4_mlp_tensor,
+)
 from .wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
 
 
@@ -91,6 +105,32 @@ class _PhaseWeights:
             self.host.clear()
 
 
+class _ResidentGateAdapter:
+    """Adapt HyV4MoEGate ``(weights, indices)`` to ResidentEPMoELayer ``(indices, weights)``."""
+
+    def __init__(self, gate):
+        self._gate = gate
+
+    def __call__(self, hidden_states):
+        x = hidden_states.reshape(-1, hidden_states.shape[-1])
+        topk_weights, topk_indices = self._gate(x)
+        return topk_indices, topk_weights
+
+
+class _TPDenseMLPWrapper(nn.Module):
+    """Wrap TP-sharded layer-0 dense HyV4MLP with intra-group all-reduce."""
+
+    def __init__(self, mlp, tp_group):
+        super().__init__()
+        self.module = mlp
+        self.tp_group = tp_group
+
+    def forward(self, hidden_states):
+        out = self.module(hidden_states)
+        torch.distributed.all_reduce(out, group=self.tp_group)
+        return out
+
+
 class _PhaseMoE(nn.Module):
     """Install the router and per-key wrappers for the phase's planned shard."""
 
@@ -99,8 +139,6 @@ class _PhaseMoE(nn.Module):
         num_experts = gate.weight.size(0)
         if phase not in LAYOUT_PHASES:
             raise ValueError(f"HyV4 MoE unsupported phase={phase!r}")
-        if phase == PHASE_PREFILL and expert_range != range(num_experts):
-            raise ValueError("HyV4 prefill MoE expert_range must cover all routed experts")
         if (
             not 0 <= expert_range.start < expert_range.stop <= num_experts
             or expert_range.step != 1
@@ -115,6 +153,11 @@ class _PhaseMoE(nn.Module):
         self.phase = phase
         self.expert_range = expert_range
         self.comm = comm
+        self._resident_ep_moe = None
+        self.attn_tp_size = 1
+        self.attn_tp_rank = 0
+        self.attn_tp_group = None
+        self._shared_tp_sharded = False
 
     def forward(self, hidden_states):
         assert isinstance(hidden_states, torch.Tensor) and hidden_states.ndim == 2, (
@@ -140,12 +183,35 @@ class _PhaseMoE(nn.Module):
             routed.index_add_(0, rows, expert(hidden_states[rows]).float() * weights)
         return routed.to(hidden_states.dtype) + self.shared_expert(hidden_states)
 
+    def _forward_resident_ep(self, hidden_states):
+        resident = self._resident_ep_moe
+        gate_adapter = _ResidentGateAdapter(self.gate)
+        tp_size = self.attn_tp_size
+        if tp_size > 1:
+            x_local = scatter_rows(hidden_states, tp_size, self.attn_tp_rank)
+            routed_local = resident.forward(x_local, gate_adapter)
+            routed = all_gather_rows(
+                routed_local,
+                hidden_states.size(0),
+                tp_size,
+                self.attn_tp_rank,
+                self.attn_tp_group,
+            )
+        else:
+            routed = resident.forward(hidden_states, gate_adapter)
+        shared = self.shared_expert(hidden_states)
+        if self._shared_tp_sharded:
+            torch.distributed.all_reduce(shared, group=self.attn_tp_group)
+        return routed + shared
+
     def _forward_serving(self, hidden_states):
         num_experts, hidden_size = self.gate.weight.shape
         if hidden_states.size(1) != hidden_size:
             raise ValueError(f"HyV4 MoE hidden_states must have hidden size {hidden_size}")
         if hidden_states.dtype != torch.bfloat16:
             raise TypeError(f"HyV4 MoE unsupported hidden_states.dtype={hidden_states.dtype}")
+        if self._resident_ep_moe is not None:
+            return self._forward_resident_ep(hidden_states)
         if self.phase == PHASE_PREFILL or len(self.expert_range) == num_experts:
             return self._forward_replicated(hidden_states)
         return self._forward_decode(hidden_states)
@@ -220,18 +286,22 @@ class _PhaseMoE(nn.Module):
 
 
 class _PhaseModel(HyV4ForCausalLM):
-    """Expose padded prefill and one-token-per-sequence paged decode."""
+    """Expose padded/packed prefill and one-token-per-sequence paged decode."""
 
     def forward(self, input_ids, attention_mask=None, position_ids=None, *, use_cache=False):
         attn = self.model.layers[0].self_attn
-        attn.require_eager_layout()
         if use_cache:
-            raise NotImplementedError("HyV4 eager forward does not support use_cache=True")
+            raise NotImplementedError("HyV4 forward does not support use_cache=True")
         if attn.uses_paged_decode:
             if input_ids.ndim != 2 or input_ids.size(1) != 1:
                 raise NotImplementedError("HyV4 paged decode requires input_ids shaped [batch, 1]")
             logits = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids)
             return SimpleNamespace(logits=logits.unsqueeze(1))
+        if attn.prepack_mode and getattr(attn, "serving_fast_path", False):
+            # Packed variable-length serving prefill: input_ids is [1, T] or [T].
+            logits = super().forward(input_ids, attention_mask=None, position_ids=position_ids)
+            return SimpleNamespace(logits=logits.unsqueeze(0))
+        attn.require_eager_layout()
         if input_ids.ndim != 2 or input_ids.size(0) != 1 or input_ids.size(1) == 0:
             raise ValueError("HyV4 eager forward requires input_ids shaped [1, tokens]")
         if attention_mask is not None and not attention_mask.is_floating_point():
@@ -326,9 +396,35 @@ def resolve_decode_expert_split(config, ep_config, world_size):
 
 class HyV4ParallelStrategyManager:
 
-    # Prefill streams both DP modules (C2/K4). Decode uses DP attention and
-    # world-EP MoE, with the residency selected by the plan.
-    SUPPORTED_LAYOUTS = replicated_prefill_world_ep_decode()
+    # Prefill supports DP-streamed (default) as well as intra-node TP attention
+    # with streamed DP or world-EP resident MoE. Decode supports DP or TP
+    # attention with world-EP MoE (resident or partial).
+    SUPPORTED_LAYOUTS = {
+        PHASE_PREFILL: (
+            LayoutSupport(
+                ModuleSupport(SCHEME_DP, (RESIDENCY_STREAMED,)),
+                ModuleSupport(SCHEME_DP, (RESIDENCY_STREAMED,)),
+            ),
+            LayoutSupport(
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_DIVISOR),
+                ModuleSupport(SCHEME_DP, (RESIDENCY_STREAMED,)),
+            ),
+            LayoutSupport(
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_DIVISOR),
+                ModuleSupport(SCHEME_EP, (RESIDENCY_RESIDENT,), GROUP_WORLD),
+            ),
+        ),
+        PHASE_DECODE: (
+            LayoutSupport(
+                ModuleSupport(SCHEME_DP, (RESIDENCY_RESIDENT,)),
+                ModuleSupport(SCHEME_EP, (RESIDENCY_RESIDENT, RESIDENCY_PARTIAL), GROUP_WORLD),
+            ),
+            LayoutSupport(
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_DIVISOR),
+                ModuleSupport(SCHEME_EP, (RESIDENCY_RESIDENT, RESIDENCY_PARTIAL), GROUP_WORLD),
+            ),
+        ),
+    }
     decode_prewarm_compiles_kernels = False
     NUM_TOTAL_EXPERTS = HyV4Config.n_routed_experts
     NUM_LAYERS = HyV4Config.num_hidden_layers
@@ -401,6 +497,11 @@ class HyV4ParallelStrategyManager:
         self.prefill_instance = None
         self.decode_instance = None
         self.persistent_phase_instances = False
+        self._attn_tp_groups = {}
+        self._resident_ep_shards = {}
+        self._resident_ep_built = False
+        self._last_decode_comm = None
+        self.attn_tp_size = int(layout.decode.attention.group_size)
 
     def parallel_declaration(self, decode_graph_state=None):
         if decode_graph_state is None:
@@ -423,7 +524,7 @@ class HyV4ParallelStrategyManager:
                 f"{key.prefill_moe_mode!r} conflicts with planned {prefill_mode!r}"
             )
         if key.phase == PHASE_PREFILL:
-            config = self.configure_prefill()
+            config = self.configure_prefill(ctx.comm)
         else:
             if self.world_size > 1 and ctx.comm is None:
                 raise ValueError(
@@ -434,6 +535,7 @@ class HyV4ParallelStrategyManager:
                     "HyV4ParallelStrategyManager.phase_enter: decode requires positive "
                     "PhaseEnterContext.max_num_seq"
                 )
+            self._last_decode_comm = ctx.comm
             config = self.configure_decoding(ctx.max_num_seq, ctx.comm)
 
         instance = getattr(self, f"{key.phase}_instance")
@@ -510,6 +612,8 @@ class HyV4ParallelStrategyManager:
         return False
 
     def default_prefill_moe_mode(self):
+        if self.server_layout.prefill.moe.residency == RESIDENCY_RESIDENT:
+            return "resident_ep"
         return self.server_layout.prefill.moe.residency
 
     def set_prefill_moe_mode(self, mode):
@@ -519,10 +623,69 @@ class HyV4ParallelStrategyManager:
                 "is unsupported"
             )
 
-    def configure_prefill(self):
+    def prefill_uses_resident_ep(self) -> bool:
+        return self.default_prefill_moe_mode() == "resident_ep"
+
+    def set_num_tokens_per_rank(self, num_tokens_per_rank: int) -> None:
+        from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+
+        ResidentEPMoELayer.set_num_tokens_per_rank(num_tokens_per_rank)
+
+    def prepare_resident_ep_prefill_output(self, num_global: int) -> None:
+        # BF16 ResidentEPMoELayer allocates per-step buffers directly; hook exists
+        # for worker prefill_engine.py resident_ep contract symmetry.
+        del num_global
+
+    def run_resident_ep_collective_only_prefill(self) -> None:
+        if not self._resident_ep_built or self.model is None:
+            raise RuntimeError(
+                "HY4 resident-EP collective-only prefill requires resident shards"
+            )
+        device = self._cuda_device("run_resident_ep_collective_only_prefill")
+        empty = torch.empty(
+            (0, int(self.loaded_model_config.hidden_size)),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        for layer in self.model.model.layers:
+            moe = getattr(layer, "mlp", None)
+            resident = getattr(moe, "_resident_ep_moe", None)
+            if resident is None:
+                continue
+            resident.forward(empty, _ResidentGateAdapter(moe.gate))
+
+    def _ensure_attn_tp_group(self, tp_size: int):
+        if tp_size <= 1:
+            return None
+        if tp_size in self._attn_tp_groups:
+            return self._attn_tp_groups[tp_size]
+        import torch.distributed as dist
+
+        my_group = None
+        for start in range(0, self.world_size, tp_size):
+            ranks = list(range(start, start + tp_size))
+            grp = dist.new_group(ranks=ranks)
+            if self.global_rank in ranks:
+                my_group = grp
+        self._attn_tp_groups[tp_size] = my_group
+        return my_group
+
+    def configure_prefill(self, comm=None):
         rich = self.loaded_model_config
+        layout = self.server_layout.prefill
+        if layout.moe.residency == RESIDENCY_RESIDENT:
+            start = self.global_rank * self._decode_shard_size
+            stop = start + self._decode_shard_size
+            return _PhaseConfig(
+                layout,
+                tuple(rich.indexer_types),
+                rich.first_k_dense_replace,
+                range(start, stop),
+                range(stop, stop),
+                comm=(comm if comm is not None else self._last_decode_comm),
+            )
         return _PhaseConfig(
-            self.server_layout.prefill, tuple(rich.indexer_types), rich.first_k_dense_replace,
+            layout, tuple(rich.indexer_types), rich.first_k_dense_replace,
             range(0), range(rich.n_routed_experts),
         )
 
@@ -560,7 +723,10 @@ class HyV4ParallelStrategyManager:
         model = _build_skeleton(rich, _PhaseModel)
         task = {"attn": [], "routed_expert": [], "shared_expert": []}
         attn_resident = config.layout.attention.residency == RESIDENCY_RESIDENT
-        shared_resident = config.layout.phase == PHASE_DECODE
+        shared_resident = (
+            config.layout.phase == PHASE_DECODE
+            or config.layout.moe.residency == RESIDENCY_RESIDENT
+        )
         phase_experts = range(config.resident_experts.start, config.streamed_experts.stop)
         for i, (layer, indexer_type) in enumerate(
             zip(model.model.layers, config.indexer_types, strict=True)
@@ -611,20 +777,59 @@ class HyV4ParallelStrategyManager:
     def _materialize_phase(self, instance):
         device = self._cuda_device("phase_enter")
         model, weights = instance.model, instance.weights
+        config = instance.config
+        tp_size = int(config.layout.attention.group_size)
+        tp_rank = self.global_rank % tp_size
+        tp_group = self._ensure_attn_tp_group(tp_size) if tp_size > 1 else None
+        self.attn_tp_size = tp_size
+
+        use_resident_ep = (
+            device.type == "cuda"
+            and config.layout.moe.scheme == SCHEME_EP
+            and config.layout.moe.residency == RESIDENCY_RESIDENT
+            and len(config.streamed_experts) == 0
+            and config.comm is not None
+        )
+        use_serving_fast_path = (
+            device.type == "cuda"
+            and (tp_size > 1 or use_resident_ep or config.layout.phase == PHASE_DECODE)
+        )
+
         skeleton = self._device_skeleton
         if skeleton is None:
             host = self.parameter_server.skeleton_state_dict.copy()
-            for i, indexer_type in enumerate(instance.config.indexer_types):
+            for i, indexer_type in enumerate(config.indexer_types):
                 if indexer_type == "full":
                     host.update({
                         f"model.layers.{i}.self_attn.indexer.{name}": tensor
                         for name, tensor in weights.host[f"indexer_{i}"].items()
                     })
             skeleton = _copy_weights(host, device)
-        for name, tensor in skeleton.items():
-            _bind_parameter(model, name.replace(".self_attn.", ".self_attn.module."), tensor)
 
         rich = model.config
+        for name, tensor in skeleton.items():
+            # TP-shard layer-0 dense MLP on device when attn_tp_size > 1.
+            if tp_size > 1 and name.startswith("model.layers.0.mlp."):
+                leaf = name.removeprefix("model.layers.0.mlp.")
+                tensor = shard_hy4_mlp_tensor(tensor, leaf, tp_size, tp_rank)
+            # Permute full-layer indexer weights once so leading 64 dims match
+            # fused_indexer_k_norm_rope_write_fp8 (leading interleaved RoPE).
+            if use_serving_fast_path and ".self_attn.indexer." in name:
+                idx_leaf = name.split(".self_attn.indexer.", 1)[1]
+                tensor = permute_indexer_tail_rope_to_front(
+                    tensor,
+                    idx_leaf,
+                    index_head_dim=rich.index_head_dim,
+                    rope_dim=rich.qk_rope_head_dim,
+                )
+            _bind_parameter(model, name.replace(".self_attn.", ".self_attn.module."), tensor)
+
+        if tp_size > 1 and config.first_k_dense_replace > 0:
+            for dense_idx in range(config.first_k_dense_replace):
+                model.model.layers[dense_idx].mlp = _TPDenseMLPWrapper(
+                    model.model.layers[dense_idx].mlp, tp_group
+                )
+
         with torch.device(device):
             rotary = HyV4RotaryEmbedding(
                 rich.qk_rope_head_dim, rich.max_position_embeddings, base=rich.rope_theta,
@@ -632,9 +837,23 @@ class HyV4ParallelStrategyManager:
         for i, layer in enumerate(model.model.layers):
             attn = layer.self_attn
             attn.module.rotary_emb = rotary
+            attn.module.num_heads = rich.num_attention_heads // tp_size
+            attn.module.attn_tp_size = tp_size
+            attn.module.attn_tp_rank = tp_rank
+            attn.module.attn_tp_group = tp_group
+            attn.serving_fast_path = use_serving_fast_path
+            attn.indexer_rope_permuted = use_serving_fast_path
+
             host_weights = weights.host[attn.module_key]
             if attn.persistent:
-                parameters = _copy_weights(host_weights, device)
+                if tp_size > 1:
+                    sharded = {
+                        name: shard_hy4_attn_tensor(t, name, tp_size, tp_rank)
+                        for name, t in host_weights.items()
+                    }
+                    parameters = _copy_weights(sharded, device)
+                else:
+                    parameters = _copy_weights(host_weights, device)
             else:
                 # The wrapper swaps .data with the device lease at use time.
                 parameters = {
@@ -643,10 +862,89 @@ class HyV4ParallelStrategyManager:
                 }
             for name, tensor in parameters.items():
                 _bind_parameter(model, f"model.layers.{i}.self_attn.module.{name}", tensor)
-        weights.resident_experts = {
-            key: _copy_weights(module_weights, device)
-            for key, module_weights in weights.resident_experts.items()
-        }
+            if attn.persistent and use_serving_fast_path:
+                bind_absorbed_kv_weights(attn.module)
+
+        if use_resident_ep:
+            from batchgen.moe.fused_moe_bf16_resident import (
+                ResidentEPMoELayer,
+                build_layer_shard,
+            )
+
+            expert_start = config.resident_experts.start
+            num_local = len(config.resident_experts)
+            weight_keys = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
+
+            def _get_host_expert(key):
+                # Host weights live under expert_{i}_{j} in weights.host (aliased to routed_expert_{i}_{j}).
+                if key in weights.host:
+                    return weights.host[key]
+                alt = key.replace("routed_expert_", "expert_", 1)
+                return weights.host[alt]
+
+            for i in range(config.first_k_dense_replace, len(model.model.layers)):
+                if i in self._resident_ep_shards:
+                    w13, w2 = self._resident_ep_shards[i]
+                else:
+                    w13, w2 = build_layer_shard(
+                        _get_host_expert,
+                        i,
+                        expert_start,
+                        num_local,
+                        rich.hidden_size,
+                        rich.moe_intermediate_size,
+                        device,
+                        dtype=torch.bfloat16,
+                        weight_keys=weight_keys,
+                    )
+                    self._resident_ep_shards[i] = (w13, w2)
+                moe = model.model.layers[i].mlp
+                moe._resident_ep_moe = ResidentEPMoELayer(
+                    layer_idx=i,
+                    w13=w13,
+                    w2=w2,
+                    comm=config.comm,
+                    world_size=self.world_size,
+                    rank=self.global_rank,
+                    expert_start=expert_start,
+                    swiglu_limit=float(rich.swiglu_limit),
+                )
+                moe.attn_tp_size = tp_size
+                moe.attn_tp_rank = tp_rank
+                moe.attn_tp_group = tp_group
+                moe._shared_tp_sharded = tp_size > 1
+            self._resident_ep_built = True
+
+            # Only materialize shared_expert_{i} in weights.resident_experts (TP-sharded);
+            # routed experts live solely in the stacked _resident_ep_shards tensors.
+            shared_only = {}
+            for key, module_weights in weights.resident_experts.items():
+                if not key.startswith("shared_expert_"):
+                    continue
+                if tp_size > 1:
+                    module_weights = {
+                        name: shard_hy4_mlp_tensor(t, name, tp_size, tp_rank)
+                        for name, t in module_weights.items()
+                    }
+                shared_only[key] = _copy_weights(module_weights, device)
+            weights.resident_experts = shared_only
+        else:
+            copied = {}
+            for key, module_weights in weights.resident_experts.items():
+                if tp_size > 1 and key.startswith("shared_expert_"):
+                    module_weights = {
+                        name: shard_hy4_mlp_tensor(t, name, tp_size, tp_rank)
+                        for name, t in module_weights.items()
+                    }
+                copied[key] = _copy_weights(module_weights, device)
+            weights.resident_experts = copied
+            if tp_size > 1:
+                for i in range(config.first_k_dense_replace, len(model.model.layers)):
+                    moe = model.model.layers[i].mlp
+                    moe.attn_tp_size = tp_size
+                    moe.attn_tp_rank = tp_rank
+                    moe.attn_tp_group = tp_group
+                    moe._shared_tp_sharded = True
 
     def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
         if decode_buckets is not None:

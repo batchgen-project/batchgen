@@ -209,8 +209,9 @@ _HY4_MLA_PROFILE = _HostKVModelProfile(
 # HY4-A49B DSA: the checkpoint's indexer_types marks 21 of 78 layers "full"
 # ((0, 1) + range(5, 78, 4), read from config.json on 2026-12-03); the 57
 # "shared" layers reuse the step's latest full-layer selection and never read
-# the aux K cache. Store only the 21 indexer layers densely (BF16 AoS, MQA
-# single-head K, head_dim=128 = index_head_dim); the logical map keeps
+# the aux K cache. Store only the 21 indexer layers densely in DeepGEMM's
+# page-split FP8 layout (128 e4m3 K + 4 B fp32 scale = 132 B/token, identical
+# to GLM-5.2 and vLLM 0.35 DEEPSEEK_V32_INDEXER); the logical map keeps
 # engine-layer indexing at every caller (-1 = no slot).
 _HY4_INDEXER_LOGICAL_LAYERS = (0, 1) + tuple(range(5, 78, 4))
 _HY4_INDEXER_PHYSICAL_BY_LOGICAL = {
@@ -224,11 +225,12 @@ _HY4_INDEXER_LAYER_MAP = tuple(
 _HY4_INDEXER_PROFILE = _HostKVModelProfile(
 	num_layers=len(_HY4_INDEXER_LOGICAL_LAYERS),
 	num_k_heads=1,
-	k_head_dim=128,
+	k_head_dim=128 + PAGE_SPLIT_SCALE_BYTES_PER_TOKEN,
 	num_v_heads=0,
 	v_head_dim=0,
-	kv_dtype="bfloat16",
+	kv_dtype="float8_e4m3fn",
 	logical_to_physical_layer=_HY4_INDEXER_LAYER_MAP,
+	page_format=PAGE_FORMAT_FP8_PAGE_SPLIT,
 	require_exact_model_name=True,
 )
 

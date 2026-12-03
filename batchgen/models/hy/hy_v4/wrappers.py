@@ -132,6 +132,8 @@ class HyV4AttnWrapper(AttnWrapperBase):
             if not name.startswith("indexer.")
             and name not in ("q_a_layernorm.weight", "kv_a_layernorm.weight")
         )
+        self.serving_fast_path = False
+        self.indexer_rope_permuted = False
 
     def project_indexer(
         self, hidden_states: torch.Tensor, position_ids: torch.Tensor,
@@ -215,6 +217,10 @@ class HyV4AttnWrapper(AttnWrapperBase):
         self, hidden_states: torch.Tensor, *, attention_mask=None, position_ids=None,
         indexer_selection=None,
     ) -> Tuple[torch.Tensor, None, None]:
+        if self.prepack_mode and self.serving_fast_path:
+            return self._forward_prefill_prepacked(
+                hidden_states, position_ids=position_ids, indexer_selection=indexer_selection,
+            )
         prefill_length = None
         if self.host_paged_kv_worker_view is not None:
             prefill_length = self.serving_prefill_length(hidden_states.size(1))
@@ -229,6 +235,137 @@ class HyV4AttnWrapper(AttnWrapperBase):
             hidden_states, attention_mask, position_ids, decode=False,
             indexer_selection=indexer_selection, prefill_length=prefill_length,
         )
+
+    def _forward_prefill_prepacked(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        position_ids: Optional[torch.Tensor] = None,
+        indexer_selection: Optional[HyV4IndexerSelection] = None,
+    ) -> Tuple[torch.Tensor, None, None]:
+        from batchgen.models.hy.hy_v4.serving_attn import (
+            prefill_dense_varlen_mla,
+            prefill_sparse_mla,
+            project_mla_2d,
+        )
+        from batchgen.models.hy.hy_v4.serving_indexer import (
+            build_packed_causal_bounds,
+            ensure_rotary_tables,
+            prefill_index_keys_and_topk,
+        )
+
+        hidden_2d = hidden_states.reshape(-1, hidden_states.size(-1))
+        total_tokens = hidden_2d.shape[0]
+        if total_tokens == 0:
+            return hidden_states, None, None
+
+        cu_seqlens = self.prepack_cu_seqlens.to(
+            device=hidden_2d.device, dtype=torch.int32
+        ).contiguous()
+        max_seqlen = int(self.prepack_max_seqlen)
+        seq_lengths = self.prepack_seq_lengths
+        if seq_lengths is None or len(seq_lengths) != int(self.prepack_num_sequences):
+            seq_lengths = cu_seqlens.diff().tolist()
+        seq_lengths = [int(x) for x in seq_lengths]
+
+        if position_ids is None:
+            position_ids = self.position_ids
+        positions = position_ids.reshape(-1).to(device=hidden_2d.device)
+
+        attn = self.module
+        cos_cache, sin_cache = ensure_rotary_tables(
+            attn.rotary_emb, max(max_seqlen + 16, 65536), hidden_2d.device
+        )
+        cos = cos_cache.index_select(0, positions.long())
+        sin = sin_cache.index_select(0, positions.long())
+        q_a_norm, q_nope, q_rope, new_kv = project_mla_2d(attn, hidden_2d, cos, sin)
+
+        if self.host_paged_kv_worker_view is not None:
+            AttnWrapperBase.retire_pending_prefill_offloads_before_layer(self.layer_idx)
+            seq_ids = list(self.cur_batch or [])
+            start_idx = 0
+            for seq_id, seq_len in zip(seq_ids, seq_lengths, strict=True):
+                end_idx = start_idx + seq_len
+                if seq_len > 0:
+                    seq_kv = new_kv[start_idx:end_idx].unsqueeze(0).unsqueeze(2).contiguous()
+                    task = self.host_paged_kv_worker_view.async_offload_layer_kv_to_host(
+                        layer_idx=self.layer_idx,
+                        sequence_ids=[seq_id],
+                        k_tensor=seq_kv,
+                        v_tensor=None,
+                        sequence_lengths=[seq_len],
+                    )
+                    AttnWrapperBase.pin_prefill_offload_tensor(seq_kv, self.layer_idx)
+                    AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
+                start_idx = end_idx
+
+        full = self.model_config.indexer_types[self.layer_idx] == "full"
+        use_sparse = max_seqlen > self.model_config.index_topk
+        if full:
+            causal_starts, causal_ends, causal_lengths = build_packed_causal_bounds(
+                cu_seqlens, positions
+            )
+            k_fp8, k_scales, topk = prefill_index_keys_and_topk(
+                attn.indexer,
+                q_a_norm,
+                hidden_2d,
+                cos,
+                sin,
+                causal_starts=causal_starts,
+                causal_ends=causal_ends,
+                causal_lengths=causal_lengths,
+                max_seqlen=max_seqlen,
+                index_topk=self.model_config.index_topk,
+                compute_topk=use_sparse,
+            )
+            aux_view = self.host_paged_kv_worker_view_aux
+            if aux_view is not None:
+                if not getattr(aux_view, "is_page_split", False):
+                    raise RuntimeError(
+                        f"HyV4 packed prefill layer {self.layer_idx}: auxiliary host KV "
+                        "must use page-split FP8 profile"
+                    )
+                k_fp8_3d = k_fp8.unsqueeze(1).contiguous()
+                k_scales_2d = k_scales.unsqueeze(1).contiguous()
+                task = aux_view.async_offload_packed_layer_kv_to_host(
+                    layer_idx=self.layer_idx,
+                    sequence_ids=list(self.cur_batch or []),
+                    k_tensor=k_fp8_3d,
+                    v_tensor=None,
+                    sequence_lengths=seq_lengths,
+                    scale_tensor=k_scales_2d,
+                )
+                AttnWrapperBase.pin_prefill_offload_tensor(k_fp8_3d, self.layer_idx)
+                AttnWrapperBase.pin_prefill_offload_tensor(k_scales_2d, self.layer_idx)
+                AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
+            if indexer_selection is not None:
+                indexer_selection.indices = topk
+                indexer_selection.causal_lengths = causal_lengths
+        else:
+            if use_sparse:
+                if (
+                    indexer_selection is None
+                    or indexer_selection.indices is None
+                    or indexer_selection.causal_lengths is None
+                ):
+                    raise ValueError(
+                        "HyV4 shared indexer packed prefill requires preceding full layer selection"
+                    )
+                topk = indexer_selection.indices
+                causal_lengths = indexer_selection.causal_lengths
+            else:
+                topk = None
+                causal_lengths = None
+
+        if use_sparse:
+            out = prefill_sparse_mla(
+                attn, hidden_2d, q_nope, q_rope, new_kv, topk, causal_lengths
+            )
+        else:
+            out = prefill_dense_varlen_mla(
+                attn, hidden_2d, q_nope, q_rope, new_kv, cu_seqlens, max_seqlen
+            )
+        return out.view_as(hidden_states), None, None
 
     def serving_prefill_length(self, tokens):
         if self.cur_batch is None or len(self.cur_batch) != 1:
@@ -342,6 +479,15 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 or self.cur_batch is None or len(self.cur_batch) != batch_size):
             raise NotImplementedError("HyV4 paged decode requires bound per-step KV metadata")
 
+        if self.serving_fast_path:
+            return self._forward_paged_decode_fast(
+                hidden_states,
+                lengths=lengths,
+                max_seqlen=max_seqlen,
+                positions=positions,
+                indexer_selection=indexer_selection,
+            )
+
         attn = self.module
         hidden_rows = hidden_states[:, 0]
         cos, sin = attn.rotary_emb(positions[:, 0])
@@ -386,8 +532,148 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 indexer_selection.indices = indices
         return output, None, None
 
+    def _align_page_table(self, manager, table: torch.Tensor) -> torch.Tensor:
+        page_table_manager = manager._gpu_page_table_manager
+        if list(self.cur_batch) != page_table_manager.slot_to_seq_id:
+            slot_map = page_table_manager.seq_id_to_slot
+            slots = torch.tensor(
+                [slot_map[seq_id] for seq_id in self.cur_batch],
+                device="cpu",
+                dtype=torch.long,
+            )
+            table = table.index_select(0, slots.to(table.device, non_blocking=True))
+        return table.to(torch.int32).contiguous()
+
+    def _forward_paged_decode_fast(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        lengths: torch.Tensor,
+        max_seqlen: int,
+        positions: torch.Tensor,
+        indexer_selection: Optional[HyV4IndexerSelection],
+    ) -> Tuple[torch.Tensor, None, None]:
+        from batchgen_kernels.attention.dsa.indexer_k_quant import cache_is_page_split
+        from batchgen.models.hy.hy_v4.serving_attn import (
+            decode_dense_mla,
+            decode_sparse_mla,
+            project_mla_2d,
+        )
+        from batchgen.models.hy.hy_v4.serving_indexer import (
+            batch_aux_slot_indices,
+            ensure_rotary_tables,
+            score_decode_long_rows,
+            write_decode_index_keys_fp8,
+        )
+
+        attn = self.module
+        hidden_2d = hidden_states[:, 0]
+        pos_1d = positions[:, 0]
+        cos_cache, sin_cache = ensure_rotary_tables(
+            attn.rotary_emb, max(int(max_seqlen) + 16, 65536), hidden_2d.device
+        )
+        cos = cos_cache.index_select(0, pos_1d.long())
+        sin = sin_cache.index_select(0, pos_1d.long())
+
+        q_a_norm, q_nope, q_rope, new_kv = project_mla_2d(attn, hidden_2d, cos, sin)
+        k_tensor = new_kv.unsqueeze(1).unsqueeze(2)
+        self.gpu_paged_kv_manager.update_layer_decode_new_token(
+            k_tensor=k_tensor,
+            v_tensor=None,
+            sequence_lengths=pos_1d.to(dtype=torch.int32, device=k_tensor.device),
+            layer_idx=self.layer_idx,
+            batch_slice=None,
+        )
+        blocked_k, _, raw_table = self.gpu_paged_kv_manager.get_layer_kv_with_page_table(
+            self.layer_idx
+        )
+        block_table = self._align_page_table(self.gpu_paged_kv_manager, raw_table)
+        seqlens_i32 = lengths.to(dtype=torch.int32, device=hidden_2d.device).contiguous()
+
+        full = self.model_config.indexer_types[self.layer_idx] == "full"
+        use_sparse = int(max_seqlen) > self.model_config.index_topk
+        index_k_fp8 = None
+        index_scales = None
+        indices = None
+        if full:
+            aux_mgr = self.gpu_paged_kv_manager_aux
+            if aux_mgr is None:
+                raise NotImplementedError("HyV4 paged decode requires an auxiliary GPU KV manager")
+            aux_blocked_k, _, aux_page_table = aux_mgr.get_layer_kv_with_page_table(
+                self.layer_idx
+            )
+            if not cache_is_page_split(aux_blocked_k, self.model_config.index_head_dim):
+                raise RuntimeError(
+                    f"HyV4 fast decode layer {self.layer_idx}: auxiliary GPU KV must use "
+                    "page-split FP8 format"
+                )
+            aux_slots = batch_aux_slot_indices(self.cur_batch, aux_mgr, aux_page_table.device)
+            index_k_fp8, index_scales = write_decode_index_keys_fp8(
+                attn.indexer,
+                hidden_2d,
+                cos_cache=cos_cache,
+                sin_cache=sin_cache,
+                positions=pos_1d,
+                aux_blocked_k=aux_blocked_k,
+                aux_page_table=aux_page_table,
+                slot_indices=aux_slots,
+                page_size=int(aux_mgr.config.page_size_tokens),
+            )
+            if use_sparse:
+                indices = score_decode_long_rows(
+                    attn.indexer,
+                    hidden_2d,
+                    q_a_norm,
+                    cos,
+                    sin,
+                    cache_seqlens=seqlens_i32,
+                    max_seqlen=int(max_seqlen),
+                    aux_blocked_k=aux_blocked_k,
+                    aux_page_table=aux_page_table,
+                    aux_slots=aux_slots,
+                    page_size=int(aux_mgr.config.page_size_tokens),
+                    index_topk=self.model_config.index_topk,
+                )
+                if indexer_selection is not None:
+                    indexer_selection.indices = indices
+        elif use_sparse:
+            indices = None if indexer_selection is None else indexer_selection.indices
+            if indices is None or indices.shape != (hidden_2d.shape[0], self.model_config.index_topk):
+                raise ValueError("HyV4 shared indexer requires the preceding full layer's selection")
+
+        if use_sparse:
+            output_2d = decode_sparse_mla(
+                attn,
+                hidden_2d,
+                q_nope,
+                q_rope,
+                blocked_k,
+                block_table,
+                seqlens_i32,
+                indices,
+                page_size=int(self.gpu_paged_kv_manager.config.page_size_tokens),
+            )
+        else:
+            output_2d = decode_dense_mla(
+                attn,
+                hidden_2d,
+                q_nope,
+                q_rope,
+                blocked_k,
+                block_table,
+                seqlens_i32,
+            )
+
+        if AttnWrapperBase.kv_append_callback is not None:
+            AttnWrapperBase.kv_append_callback(self.layer_idx, k_tensor, None)
+        if full and AttnWrapperBase.kv_append_callback_aux is not None:
+            AttnWrapperBase.kv_append_callback_aux(
+                self.layer_idx, index_k_fp8, None, index_scales
+            )
+        return output_2d.unsqueeze(1), None, None
+
     def require_eager_layout(self):
-        if self.prepack_mode:
+        if self.prepack_mode and not self.serving_fast_path:
             raise NotImplementedError("HyV4 packed prefill is not implemented")
 
     @torch.no_grad()

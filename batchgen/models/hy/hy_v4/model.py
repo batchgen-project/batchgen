@@ -208,6 +208,20 @@ class HyV4HCPre(nn.Module):
         self.hc_base = nn.Parameter(torch.zeros(2 * hc, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            from batchgen.models.hy.hy_v4.vendor.vllm_0_35.nvidia.triton_ihc import (
+                triton_ihc_pre,
+            )
+
+            return triton_ihc_pre(
+                x,
+                self.hc_fn.weight,
+                self.hc_scale,
+                self.hc_base,
+                self.magnitude,
+                self.hc_eps,
+                self.layernorm_epsilon,
+            )
         shape = x.size()  # [tokens, hc, d]
         hc = self.hc_mult
         x_flat = x.flatten(1).float()
@@ -225,6 +239,12 @@ class HyV4HCPre(nn.Module):
 def hy4_hc_post(x: torch.Tensor, residual: torch.Tensor,
                 post: torch.Tensor) -> torch.Tensor:
     """iHC post: y[n,i,d] = post[n,i] * x[n,d] + residual[n,i,d] (fp32)."""
+    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+        from batchgen.models.hy.hy_v4.vendor.vllm_0_35.nvidia.triton_ihc import (
+            triton_ihc_post,
+        )
+
+        return triton_ihc_post(x, residual, post)
     dtype = x.dtype
     y = post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + residual.float()
     return y.to(dtype)
@@ -426,9 +446,10 @@ class HyV4MLP(nn.Module):
 
 @dataclass
 class HyV4IndexerSelection:
-    """Most recent full layer's selection within one eager forward."""
+    """Most recent full layer's selection within one forward pass."""
 
     indices: Optional[torch.Tensor] = None
+    causal_lengths: Optional[torch.Tensor] = None
 
 
 class HyV4DecoderLayer(nn.Module):
