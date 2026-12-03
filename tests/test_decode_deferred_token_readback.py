@@ -764,10 +764,18 @@ def _loop():
     )
 
 
-def _deferred_block(loop):
+def _readback_helper():
+    return next(
+        n for n in ENGINE_TREE.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name == "complete_decode_step_readback"
+    )
+
+
+def _deferred_block(rb_fn):
     (block,) = [
-        n for n in loop.body
-        if isinstance(n, ast.If) and ast.unparse(n.test) == "_deferred_readback"
+        n for n in rb_fn.body
+        if isinstance(n, ast.If) and ast.unparse(n.test) == "deferred_readback"
     ]
     return block
 
@@ -801,22 +809,24 @@ def test_switch_is_a_module_constant_read_once_per_round():
 
 def test_deferred_tail_enqueues_the_forward_before_waiting_the_previous_step():
     _, loop = _loop()
-    block = _deferred_block(loop)
+    rb = _readback_helper()
+    block = _deferred_block(rb)
     forward = next(i for i, s in enumerate(loop.body)
                    if isinstance(s, ast.With)
                    and ast.unparse(s.items[0].context_expr) == "torch.inference_mode()")
     end = next(i for i, s in enumerate(loop.body)
                if "_fwd_ring.end" in ast.unparse(s) and isinstance(s, ast.Expr))
-    assert forward < end < loop.body.index(block)
+    rb_call = _call_index(loop.body, "complete_decode_step_readback")
+    assert forward < end < rb_call
     body = block.body
-    launch = _call_index(body, "_readback_ring.launch")
-    finish = _call_index(body, "self._finish_deferred_decode_step")
-    flush = _call_index(body, "self._flush_deferred_kv_to_host")
-    begin = _call_index(body, "self._begin_deferred_decode_step")
+    launch = _call_index(body, "readback_ring.launch")
+    finish = _call_index(body, "finish_deferred_decode_step")
+    flush = _call_index(body, "flush_deferred_kv_to_host")
+    begin = _call_index(body, "begin_deferred_decode_step")
     assert launch < finish < flush < begin
-    assert isinstance(body[-1], ast.Continue)
+    assert isinstance(body[-1], ast.Return)
     call = next(c for c in ast.walk(body[finish]) if isinstance(c, ast.Call)
-                and ast.unparse(c.func) == "self._finish_deferred_decode_step")
+                and ast.unparse(c.func) == "finish_deferred_decode_step")
     assert [(k.arg, ast.unparse(k.value)) for k in call.keywords][0] == ("overlapped", "True")
 
 
@@ -835,8 +845,13 @@ def test_boundary_drains_the_deferred_step_before_the_planner():
 
 def test_every_deferred_teardown_exit_is_the_ordered_three_statement_exit():
     _, loop = _loop()
-    exits = [n for n in ast.walk(loop) if isinstance(n, ast.If)
-             and ast.unparse(n.test) == "_finish != _DECODE_WAIT_COMPLETED"]
+    exits = [
+        n for n in ast.walk(loop) if isinstance(n, ast.If)
+        and ast.unparse(n.test) in (
+            "_finish != _DECODE_WAIT_COMPLETED",
+            "_rb_control == _READBACK_SHUTDOWN",
+        )
+    ]
     assert len(exits) == 2
     for check in exits:
         assert [ast.unparse(s) for s in check.body] == [
@@ -888,15 +903,17 @@ def test_planner_and_input_rebuild_guard_on_unread_tokens():
 
 
 def test_both_step_shapes_share_one_stop_implementation():
-    fn, loop = _loop()
-    off_loop = next(n for n in loop.body if isinstance(n, ast.For)
+    fn, _ = _loop()
+    rb = _readback_helper()
+    off_loop = next(n for n in rb.body if isinstance(n, ast.For)
                     and ast.unparse(n.iter) == "enumerate(zip(batch, batch_sequences))")
-    assert "self._apply_decode_row_token(seq, token_id, i, local_iteration)" in ast.unparse(off_loop)
+    assert "apply_decode_row_token(seq, token_id, i, local_iteration)" in ast.unparse(off_loop)
     consume = ast.unparse(_method_node("_consume_deferred_decode_tokens"))
     assert "self._apply_decode_row_token(" in consume
     # the stop checks live only in the shared helper now
-    assert not [c for c in ast.walk(fn) if isinstance(c, ast.Call)
-                and ast.unparse(c.func) == "self._should_stop_at_eos"]
+    for scope in (fn, rb):
+        assert not [c for c in ast.walk(scope) if isinstance(c, ast.Call)
+                    and ast.unparse(c.func) == "self._should_stop_at_eos"]
 
 
 def test_overlapped_drain_is_the_only_caller_without_device_sync():

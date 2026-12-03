@@ -92,17 +92,26 @@ def test_decode_step_resolves_host_kv_metadata_from_batch_sequences():
 
 # -------------------------------------------------- batched trajectory append
 
+def _readback_helper():
+    tree = ast.parse(ENGINE.read_text())
+    return next(
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name == "complete_decode_step_readback"
+    )
+
+
 def test_decode_step_reads_the_sampled_tokens_once_per_step():
-    fn = _method("decoding_continuous")
-    assert len(_calls(fn, "_new_tokens_pinned[:bs].reshape(-1).tolist")) == 1
+    fn = _readback_helper()
+    assert len(_calls(fn, "new_tokens_pinned[:bs].reshape(-1).tolist")) == 1
     # No per-row readback of the sampled tokens survives in the step loop.
     assert not _calls(fn, "new_tokens_cpu[i].item")
     assert not _names(fn, "new_tokens_cpu")
 
 
 def test_decode_step_appends_trajectory_tokens_in_one_batched_call():
-    fn = _method("decoding_continuous")
-    batched = _calls(fn, "self._append_trajectory_tokens")
+    fn = _readback_helper()
+    batched = _calls(fn, "append_trajectory_tokens")
     assert len(batched) == 1, "the decode step must append once per step"
     assert not _calls(fn, "self._append_trajectory_token"), (
         "a per-row trajectory append is back in the decode step"
@@ -110,27 +119,27 @@ def test_decode_step_appends_trajectory_tokens_in_one_batched_call():
 
 
 def test_decode_step_decides_each_row_once_and_keeps_the_completed_row_skip():
-    fn = _method("decoding_continuous")
-    completed = _calls(fn, "self._is_sequence_completed")
+    fn = _readback_helper()
+    completed = _calls(fn, "is_sequence_completed")
     assert len(completed) == 1, (
         "the completion predicate must be evaluated once per row, in the "
         "row-active mask"
     )
 
-    mask = _assign_to(fn, "_row_active")
+    mask = _assign_to(fn, "row_active")
     assert len(mask) == 1
     value = mask[0].value
     assert isinstance(value, ast.ListComp)
     assert isinstance(value.elt, ast.UnaryOp)
     assert isinstance(value.elt.op, ast.Not)
-    assert ast.unparse(value.elt.operand) == "self._is_sequence_completed(seq)"
+    assert ast.unparse(value.elt.operand) == "is_sequence_completed(seq)"
     assert ast.unparse(value.generators[0].iter) == "batch_sequences"
 
 
 def test_the_batched_append_receives_only_the_live_rows():
-    fn = _method("decoding_continuous")
-    call = _calls(fn, "self._append_trajectory_tokens")[0]
-    mask = _assign_to(fn, "_row_active")[0]
+    fn = _readback_helper()
+    call = _calls(fn, "append_trajectory_tokens")[0]
+    mask = _assign_to(fn, "row_active")[0]
     assert mask.lineno < call.lineno, (
         "rows must be classified before any token is appended"
     )
@@ -142,11 +151,11 @@ def test_the_batched_append_receives_only_the_live_rows():
         )
         condition = argument.generators[0].ifs
         assert [ast.unparse(test) for test in condition] == ["live"]
-        assert "_row_active" in ast.unparse(argument.generators[0].iter)
+        assert "row_active" in ast.unparse(argument.generators[0].iter)
 
 
 def test_the_per_row_update_loop_still_skips_retired_rows():
-    fn = _method("decoding_continuous")
+    fn = _readback_helper()
     loop = next(
         n for n in ast.walk(fn)
         if isinstance(n, ast.For)
@@ -154,7 +163,7 @@ def test_the_per_row_update_loop_still_skips_retired_rows():
     )
     guard = loop.body[0]
     assert isinstance(guard, ast.If)
-    assert ast.unparse(guard.test) == "not _row_active[i]"
+    assert ast.unparse(guard.test) == "not row_active[i]"
     assert isinstance(guard.body[0], ast.Continue)
 
 

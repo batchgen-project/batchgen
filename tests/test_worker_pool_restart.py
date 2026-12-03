@@ -2192,11 +2192,25 @@ def _decode_loop() -> ast.While:
     )
 
 
+def _decode_readback_helper() -> ast.FunctionDef:
+    if "run" not in _decode_engine_tree_cache:
+        _decode_engine_tree_cache["run"] = ast.parse(DECODE_ENGINE_PATH.read_text())
+    tree = _decode_engine_tree_cache["run"]
+    return next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "complete_decode_step_readback"
+    )
+
+
 def _decode_shutdown_checks() -> List[ast.If]:
     return [
         node for node in _decode_loop().body
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "self._cohort_shutdown_requested()"
+        and ast.unparse(node.test) in (
+            "self._cohort_shutdown_requested()",
+            "_rb_control == _READBACK_SHUTDOWN",
+        )
     ]
 
 
@@ -2286,21 +2300,13 @@ def test_decode_loop_tests_the_cohort_flag_at_the_top_of_every_step():
     assert ast.unparse(first.test) == "self._cohort_shutdown_requested()"
 
 
-def _decode_token_wait_index(loop: ast.While) -> int:
-    """Index of the per-step token wait -- the measured production wedge point.
-
-    It used to be a bare ``_new_tokens_ready.synchronize()``.  Attempts 1-3
-    proved a rank that blocks there is unreachable: it runs no Python, so no
-    flag check retires it, and a per-group communicator abort freed 0 of 15
-    production ranks (every survivor timed out at exactly +20.000 s).  The wait
-    is now ``self._wait_decode_tokens(...)``, which performs that same
-    ``synchronize()`` when no probe is armed and otherwise polls the event.
-    """
+def _decode_token_wait_index(rb: ast.FunctionDef) -> int:
+    """Index of the per-step token wait -- the measured production wedge point."""
     return _single_index(
-        loop.body,
+        rb.body,
         lambda node: isinstance(node, ast.Assign)
         and isinstance(node.value, ast.Call)
-        and ast.unparse(node.value.func) == "self._wait_decode_tokens",
+        and ast.unparse(node.value.func) == "wait_decode_tokens",
         "per-step token wait",
     )
 
@@ -2311,32 +2317,25 @@ def _single_index(body, predicate, what: str) -> int:
     return hits[0]
 
 
-def _decode_abandoned_exit(loop: ast.While) -> ast.If:
+def _decode_abandoned_exit(rb: ast.FunctionDef) -> ast.If:
     """The exit taken when the token wait gave up on the event."""
-    return loop.body[
+    return rb.body[
         _single_index(
-            loop.body,
+            rb.body,
             lambda node: isinstance(node, ast.If)
-            and ast.unparse(node.test) == "_decode_wait == _DECODE_WAIT_ABANDONED",
+            and ast.unparse(node.test) == "decode_wait == _DECODE_WAIT_ABANDONED",
             "abandoned-wait teardown exit",
         )
     ]
 
 
 def test_the_abandoned_wait_exit_is_the_first_thing_after_the_token_wait():
-    """The ABANDONED exit must not be made to wait for anything.
-
-    The wait returned ABANDONED because the event may never fire.  Everything
-    the step would do next is therefore either invalid (its outputs are not in
-    the pinned buffer) or unbounded (its host-KV append drain ends in a device
-    sync behind the same dead collective).  So only the host-side timing read
-    may sit between the wait and the exit.
-    """
-    loop = _decode_loop()
-    wait_index = _decode_token_wait_index(loop)
-    exit_index = loop.body.index(_decode_abandoned_exit(loop))
+    """The ABANDONED exit must not be made to wait for anything."""
+    rb = _decode_readback_helper()
+    wait_index = _decode_token_wait_index(rb)
+    exit_index = rb.body.index(_decode_abandoned_exit(rb))
     assert exit_index > wait_index
-    for node in loop.body[wait_index + 1:exit_index]:
+    for node in rb.body[wait_index + 1:exit_index]:
         for call in ast.walk(node):
             if isinstance(call, ast.Call):
                 assert ast.unparse(call.func) == "time.perf_counter", (
@@ -2346,36 +2345,25 @@ def test_the_abandoned_wait_exit_is_the_first_thing_after_the_token_wait():
 
 
 def test_decode_loop_tests_the_cohort_flag_right_after_the_token_sync():
-    """B3/B4.  The post-wait flag test retires a rank whose wait COMPLETED
-    while teardown was already requested -- the case where the event did fire,
-    so the step's outputs are valid and its own invariants still apply.
-
-    That exit stays exactly one statement further than the wait: the step's
-    host-KV append drain MUST run first (see
-    test_the_decode_exit_never_strands_in_flight_local_work).  Nothing else may
-    come between, and in particular nothing that issues new GPU or collective
-    work, which a rank that is already supposed to be stopping must not do.
-    """
-    loop = _decode_loop()
-    sync_index = _decode_token_wait_index(loop)
+    """B3/B4. The post-wait flag test retires a rank whose wait COMPLETED
+    while teardown was already requested."""
+    rb = _decode_readback_helper()
+    sync_index = _decode_token_wait_index(rb)
     checks = [
-        index for index, node in enumerate(loop.body)
+        index for index, node in enumerate(rb.body)
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "self._cohort_shutdown_requested()"
+        and ast.unparse(node.test) == "cohort_shutdown_requested()"
     ]
     after_sync = [index for index in checks if index > sync_index]
     assert after_sync, "no cohort-flag test follows the per-step token sync"
     check_index = min(after_sync)
 
-    # Between the wait and the test: host-side timing, the abandoned-wait exit
-    # (which leaves before any of this), and the append drain whose completion
-    # the teardown depends on.  Nothing else.
     allowed = {
         "time.perf_counter",
-        "self._wait_pending_kv_append_tasks",
-        "self._quiesce_decode_for_cohort_shutdown",
+        "wait_pending_kv_append_tasks",
+        "DecodeStepReadbackOutcome",
     }
-    between = loop.body[sync_index + 1:check_index]
+    between = rb.body[sync_index + 1:check_index]
     for node in between:
         for call in ast.walk(node):
             if isinstance(call, ast.Call):

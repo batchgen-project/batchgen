@@ -205,7 +205,14 @@ def test_cpp_packed_prefill_offload_orders_copy_after_producer():
 
 
 def test_decode_waits_only_for_token_event_after_host_kv_launch():
-    source = _worker_method("decoding_continuous")
+    engine_src = ENGINE.read_text()
+    engine_tree = ast.parse(engine_src)
+    rb_fn = next(
+        node for node in engine_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "complete_decode_step_readback"
+    )
+    source = ast.get_source_segment(engine_src, rb_fn)
     tree = ast.parse(source)
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
 
@@ -214,34 +221,30 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
         for node in calls
         if isinstance(node.func, ast.Attribute)
         and node.func.attr == "copy_"
-        and ast.unparse(node.func.value).startswith("_new_tokens_pinned[")
+        and ast.unparse(node.func.value).startswith("new_tokens_pinned[")
     )
     token_record = next(
         node
         for node in calls
-        if ast.unparse(node.func) == "_new_tokens_ready.record"
+        if ast.unparse(node.func) == "new_tokens_ready.record"
     )
     kv_launch = next(
         node
         for node in calls
-        if ast.unparse(node.func) == "self._flush_deferred_kv_to_host"
+        if ast.unparse(node.func) == "flush_deferred_kv_to_host"
+        and node.lineno > token_record.lineno
     )
-    # The wait on the token event is now delegated to `_wait_decode_tokens`,
-    # which performs the same `synchronize()` when no cohort-teardown probe is
-    # armed and otherwise polls the same event with `query()`. The step still
-    # waits for that one event and nothing wider; the assertions below check
-    # both halves, here and inside the helper.
     token_wait = next(
         node
         for node in calls
-        if ast.unparse(node.func) == "self._wait_decode_tokens"
+        if ast.unparse(node.func) == "wait_decode_tokens"
     )
-    assert [ast.unparse(arg) for arg in token_wait.args] == ["_new_tokens_ready"]
+    assert [ast.unparse(arg) for arg in token_wait.args] == ["new_tokens_ready"]
 
     assert token_copy.lineno < token_record.lineno < kv_launch.lineno < token_wait.lineno
     hot_path = "\n".join(source.splitlines()[token_copy.lineno - 1 : token_wait.end_lineno])
     assert "torch.cuda.synchronize" not in hot_path
-    assert "current_stream(self.torch_device).synchronize" not in hot_path
+    assert "current_stream(torch_device).synchronize" not in hot_path
 
     # The helper waits for the event it was handed and for nothing else: no
     # device-wide sync, no stream sync, no other event.
