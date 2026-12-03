@@ -708,7 +708,7 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
             DecodeTimingStats._sync_record("attn_output_proj", _t0)
 
         # Append KV to host
-        kv_append_callback = getattr(AttnWrapperBase, 'kv_append_callback', None)
+        kv_append_callback = AttnWrapperBase.current_phase_state().kv_append_callback
         if kv_append_callback is not None:
             kv_append_callback(self.layer_idx, key, value)
 
