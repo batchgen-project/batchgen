@@ -28,7 +28,7 @@ def test_k3_prefill_profile_locals_are_defined_in_prepacked_scope():
         for node in [child]
     )
 
-    for name in ("_k3_profile_enabled", "_k3_profile_logits"):
+    for name in ("_prefill_profile_enabled", "_prefill_profile_logits"):
         stores = [
             node.lineno
             for node in ast.walk(function)
