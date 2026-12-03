@@ -9580,15 +9580,25 @@ class BatchGenWorker:
 			prefix=getattr(self, "_prefix", None),
 			model_context_length=getattr(self, "model_context_length", None),
 		)
+		seqs_for_packing = [
+			seq for seq in (self.global_batch.get_sequence(u) for u in uuids)
+			if seq is not None
+		]
+		packing_enabled = self._prefix_rank_packing_mode(seqs_for_packing)
+		cost_profile = (
+			self._cached_prefix_rank_cost_profile(
+				self._prefix_rank_cost_profile_disabled(seqs_for_packing)
+			)
+			if packing_enabled
+			else None
+		)
 		IntakePolicy.assign_ranks_for_prefix_sharing(
 			ctx,
 			uuids,
 			current_wave=current_wave,
 			query_book=self.query_book,
-			packing_mode_enabled=self._prefix_rank_packing_mode,
-			get_cost_profile=lambda seqs: self._cached_prefix_rank_cost_profile(
-				self._prefix_rank_cost_profile_disabled(seqs)
-			),
+			packing_mode_enabled=lambda _seqs, _flag=packing_enabled: _flag,
+			get_cost_profile=lambda _seqs, _profile=cost_profile: _profile,
 			page_tokens=page_tokens,
 			chunk_tokens=chunk_tokens,
 			trajectory_tokens=self._trajectory_tokens,
