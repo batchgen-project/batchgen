@@ -54,20 +54,13 @@ def test_unsupported_model_message_is_exact():
 
 
 def test_worker_mode_one_delegates_byte_accounting_to_owner():
-    source = Path("batchgen/batchgen_worker.py").read_text()
+    source = Path("batchgen/worker/decode_engine.py").read_text()
     tree = ast.parse(source)
-    method = next(
+    branch = next(
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef)
-        and node.name == "_decoding_legacy_modes"
-    )
-    branch = next(
-        node
-        for node in ast.walk(method)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Compare)
-        and ast.unparse(node.test) == "strategy is DecodeStrategy.LEGACY_MICROBATCH_GPU"
+        and node.name == "run_legacy_microbatch_gpu_decode_step"
     )
     producers = [
         node
