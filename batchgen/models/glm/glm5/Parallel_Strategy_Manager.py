@@ -1251,7 +1251,7 @@ class GLM5ParallelStrategyManager:
         # equal primary/aux page sizes (DualKVCacheCoordinator), so one value
         # serves both synthetic regions.
         source_config = getattr(
-            AttnWrapperBase.gpu_paged_kv_manager, "config", None
+            AttnWrapperBase.current_phase_state().gpu_paged_kv_manager, "config", None
         )
         page_size = int(
             getattr(source_config, "page_size_tokens", 0)

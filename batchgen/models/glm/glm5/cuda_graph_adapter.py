@@ -546,8 +546,8 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         if bsz <= 0:
             return
 
-        primary_cb = AttnWrapperBase.kv_append_callback
-        aux_cb = AttnWrapperBase.kv_append_callback_aux
+        primary_cb = AttnWrapperBase.current_phase_state().kv_append_callback
+        aux_cb = AttnWrapperBase.current_phase_state().kv_append_callback_aux
 
         primary_buf = getattr(seg, "_kv_key_buffer", None)
         if primary_cb is not None and primary_buf is not None:
