@@ -427,7 +427,18 @@ def test_shared_host_region_calls_are_gated_on_owns_host_kv():
         for node in ast.walk(plan)
     ), "_prefill_host_reservation_plan must select owners with _owns_host_kv"
 
-    method = _worker_method_node("_reserve_prefill_host_kv")
+    policy_src = (
+        Path(__file__).parents[2]
+        / "batchgen"
+        / "worker"
+        / "admission"
+        / "prefill_selection.py"
+    )
+    policy_tree = ast.parse(policy_src.read_text(), filename=str(policy_src))
+    method = next(
+        n for n in ast.walk(policy_tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "reserve_host_kv"
+    )
     names = {"owner_requests", "registered"}
     parents = {}
     for node in ast.walk(method):
