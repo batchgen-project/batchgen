@@ -672,6 +672,11 @@ class _GPUPageTableManager:
 			rebuild_version=self.rebuild_version,
 		)
 
+	@property
+	def slot_index_tensor(self) -> Optional[torch.Tensor]:
+		"""Returns the cached 1-D slot-index tensor, or None before rebuild()."""
+		return self._slot_index_tensor
+
 	def get_slot_index_tensor(self) -> torch.Tensor:
 		"""Returns a cached 1-D tensor mapping logical batch order to slots."""
 		if self._slot_index_tensor is None:
@@ -2051,6 +2056,39 @@ class GPUPagedKVCacheManager:
 		"""Return graph-stable page table plus active-slot metadata."""
 		self._ensure_initialized()
 		return self._gpu_page_table_manager.get_cuda_graph_state()
+
+	@property
+	def page_table_slot_index_tensor(self) -> Optional[torch.Tensor]:
+		"""Return the active page-table slot-index tensor, or None when absent."""
+		if self._gpu_page_table_manager is None:
+			return None
+		return self._gpu_page_table_manager.slot_index_tensor
+
+	@property
+	def page_table_slot_order(self) -> Optional[List[int]]:
+		"""Return the active page table's slot-to-sequence order, or None if uninitialized."""
+		if self._gpu_page_table_manager is None:
+			return None
+		slot_order = self._gpu_page_table_manager.slot_to_seq_id
+		return list(slot_order) if slot_order else []
+
+	@property
+	def free_page_count(self) -> int:
+		"""Return the current number of unallocated GPU KV pages."""
+		return int(self._free_pages.size)
+
+	@property
+	def has_shared_page_keys(self) -> bool:
+		"""Return whether any GPU pages are currently deduplicated by host page key."""
+		return bool(self._shared_page_key_to_gpu_page)
+
+	def has_sequence(self, sequence_id: int) -> bool:
+		"""Return whether ``sequence_id`` currently holds GPU KV pages."""
+		return sequence_id in self._sequences
+
+	def allocated_sequence_ids(self) -> set[int]:
+		"""Return a snapshot set of sequence ids currently holding GPU KV pages."""
+		return set(self._sequences.keys())
 
 	def get_kv_tensors(self) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
 		"""Exposes the raw K/V cache tensors."""

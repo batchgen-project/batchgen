@@ -191,7 +191,11 @@ from batchgen.query_book import (
 from batchgen.config.decode_strategy import DecodeStrategy, strategy_for
 from batchgen.config.legacy_kv_accounting import legacy_past_kv_byte_size
 from batchgen.worker.graph_runtime import GraphRuntime
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.trajectory_store import (
+    TrajectoryStore,
+    make_host_views_provider,
+    make_kda_record_shared_map_factory,
+)
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker import decode_engine as _decode_engine
 from batchgen.worker.decode_engine import (
@@ -240,7 +244,11 @@ from batchgen.config.cuda_graph_flag_policy import (
 from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
 from batchgen.native_loader import core_engine
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
-from batchgen.worker.completion import CompletionContext, CompletionHandler
+from batchgen.worker.completion import (
+    CompletionContext,
+    CompletionHandler,
+    CompletionOutlet,
+)
 from batchgen.worker.sync import (
 	SyncContext,
 	SyncCoordinator,
@@ -1147,7 +1155,9 @@ class BatchGenWorker:
 		self.local_world_size = args.local_world_size
 		# S3.5 state owners.  They are created eagerly so flag-off paths are
 		# plain field reads and the pool pseudo-sid seed is unconditional.
-		self._traj = TrajectoryStore(recurrent_state_owner=self._recurrent_state_owner)
+		# The model's parallel manager is bound via ``bind_parallel_manager``
+		# once built, so ``TrajectoryStore`` never holds a worker method.
+		self._traj = TrajectoryStore()
 		self._prefix = PrefixReuseState(rank=self.rank, world_size=self.world_size)
 		self.pynccl_port_base = args.pynccl_port_base
 		self.pynccl_port_span = args.pynccl_port_span
@@ -1345,29 +1355,8 @@ class BatchGenWorker:
 		# outcome, folded into the guard state so a rejected transaction is
 		# not mistaken for a wave that selected nothing.
 		self._prefill_reservation_outcome = None
-		# M3 trajectory frontier: built on first flag-on commit, None otherwise.
-		self._traj.trajectory_frontier_committer = None
-		# M3 Slice 2: built on the first flag-on lookup that finds a committer,
-		# None otherwise. global_idx -> the live TrajectoryAttachment a hit
-		# took; empty whenever the flag is off, so the restore seam is free.
-		self._traj.trajectory_restorer = None
-		self._traj.trajectory_attachments = {}
-		# M3 Slice 1c, G>1 only. Both are per-PASS and both are published by
-		# the serve-group leader on the host-KV mirror that already runs in
-		# prefill config, so no new collective exists:
-		#   _trajectory_arena_payload: global_id -> the leader's G-wide arena,
-		#     so every rank can address its own shard window at the commit
-		#     boundary;
-		#   _trajectory_mirrored_restores: global_id -> the leader's frontier
-		#     HIT for this pass, so the group restores on one decision instead
-		#     of G independent ones.
-		self._traj.trajectory_arena_payload = {}
-		self._traj.trajectory_mirrored_restores = {}
-		# M3 Slice 3a: the WORLD's session -> owning-group map, folded from
-		# every leader's summary on that same mirror. Built on the first fold,
-		# None whenever the trajectory flag never turned on, so the group
-		# assignment of a flag-off run reads one attribute and moves on.
-		self._traj.trajectory_session_groups = None
+		# M3 trajectory frontier / restore / mirror / session-group state is
+		# eagerly initialized on ``self._traj`` in ``TrajectoryStore.__init__``.
 		if self.enable_prefix_cache:
 			from batchgen.prefix_reuse.config import (
 				require_prefix_cache_model_support,
@@ -1584,10 +1573,9 @@ class BatchGenWorker:
 		self._input_ids_pool_size_gb = float(args.input_ids_pool_size_gb)
 
 		# Legacy pool fields remain only for checkpoint/object compatibility; the
-		# production path uses the fixed trajectory book initialized with the model.
+		# production path uses the fixed trajectory book initialized on
+		# ``self._traj`` (eagerly defaulted to None in TrajectoryStore.__init__).
 		self._buffer_pool: Optional[QueryBookBufferPool] = None
-		self._traj.trajectory_book = None
-		self._traj.trajectory_memfd: Optional[NodeSharedMemfd] = None
 		self._prompt_tensors: Dict[str, torch.Tensor] = {}
 		self._buffer_pool_generation = 0
 		self._query_book_shm_prefix = args.query_book_shm_prefix
@@ -2469,11 +2457,9 @@ class BatchGenWorker:
 			# prefill in lockstep -- G independent lookups could disagree, and
 			# a rank that declined while its peers restored would run the same
 			# suffix against a zeroed head shard.
-			self._traj.trajectory_arena_payload = dict(
-				entry.get("frontier_arenas") or {}
-			)
-			self._traj.trajectory_mirrored_restores = dict(
-				entry.get("frontier_restores") or {}
+			self._traj.set_pass_mirror(
+				arena_payload=entry.get("frontier_arenas") or {},
+				mirrored_restores=entry.get("frontier_restores") or {},
 			)
 			self._adopt_mirrored_trajectory_arenas(
 				self._traj.trajectory_arena_payload
@@ -4076,6 +4062,7 @@ class BatchGenWorker:
 			self.global_rank,
 			self.world_size
 		)
+		self._traj.bind_parallel_manager(self.parallel_manager)
 		self._resolve_server_layout()
 		self._verify_manager_phase_contract()
 
@@ -4114,11 +4101,13 @@ class BatchGenWorker:
 			exchange=self._exchange_node_memfd_identity,
 			barrier=dist.barrier,
 		)
-		self._traj.trajectory_memfd = memfd
-		self._traj.trajectory_book = QueryBook(
-			capacity_bytes=page_count * page_bytes,
-			page_tokens=page_tokens,
-			storage=storage,
+		self._traj.install_book(
+			memfd=memfd,
+			book=QueryBook(
+				capacity_bytes=page_count * page_bytes,
+				page_tokens=page_tokens,
+				storage=storage,
+			),
 		)
 		logging.info(
 			"Rank %s: unified trajectory pool ready: budget=%.3f GiB "
@@ -4142,9 +4131,8 @@ class BatchGenWorker:
 			self._traj.trajectory_book.active_count,
 			self._traj.trajectory_book.largest_free_extent_pages,
 		)
-		if self._traj.trajectory_pool_capacity_signature == signature:
+		if not self._traj.record_capacity_signature(signature):
 			return
-		self._traj.trajectory_pool_capacity_signature = signature
 		self._response_queue.put({
 			"type": "trajectory_pool_capacity",
 			# Reject pre-protocol snapshots: the legacy ``capacity`` field
@@ -5328,85 +5316,20 @@ class BatchGenWorker:
 				"frontier",
 			)
 
+	def _get_prefill_pool_wave(self):
+		return self._prefill_pool_wave
+
 	def _reserve_prefill_host_kv(self, prefill_uuids: List[str]) -> bool:
 		"""Atomically reserve host pages before IN_PREFILL is published.
 
-		Selection is only a snapshot.  This second, immediate snapshot catches a
-		capacity change before status, trajectory metadata, or local QueryBook
-		bindings are mutated.  Allocator exceptions are converted into a
-		collective failure and successful peers release their tentative pages.
+		Delegates the collective snapshot, single bounded reclaim retry,
+		owner-gated allocation, all-reduce consensus, rollback, and scalar
+		commit to ``PrefillPolicy.reserve_host_kv`` and applies the returned
+		worker-bound state.
 		"""
-		self._prefill_pool_wave = None
-		wave_global_ids = [
-			seq.global_idx
-			for seq in (
-				self.global_batch.get_sequence(uuid) for uuid in prefill_uuids
-			)
-			if seq is not None
-		]
-		reservations: Dict[str, Tuple[int, int]] = {}
-		owner_requests: List[Tuple[str, int]] = []
-		plan_error = False
-		try:
-			if self.enable_prefix_cache and self.prefix_cache_coordinator is not None:
-				self._attach_prefix_cache_for_prefill(prefill_uuids)
-			reservations, owner_requests = self._prefill_host_reservation_plan(
-				prefill_uuids
-			)
-		except Exception:
-			# Every rank must still reach the capacity collective below, or the
-			# peers wait in all_gather forever while this rank raises.
-			plan_error = True
-			logging.exception(
-				"Rank %s: prefix lookup or reservation plan failed before the "
-				"host-KV capacity collective",
-				self.rank,
-			)
-		capacity_ok, capacity_rows = self._collective_prefill_host_capacity_ok(
-			owner_requests, local_error=plan_error
-		)
-		if plan_error:
-			# A planned wave never allocated: dropping it frees its GPU pool.
-			self._prefill_pool_wave = None
-			self._release_prefix_cache_attachments(wave_global_ids)
-			raise RuntimeError(
-				f"Rank {self.rank}: host-KV prefill plan failed; the wave was "
-				"rejected collectively before any allocator mutation"
-			)
-		if (
-			not capacity_ok and capacity_rows is not None
-			and self.enable_prefix_cache
-		):
-			# Selection sized this wave against free PLUS reclaimable pages, so
-			# a shortfall here is the part of the budget that is still retained
-			# rather than free. Release it once and re-decide, instead of
-			# rejecting a wave the budget was right about (and re-selecting the
-			# same wave on the next iteration). Entered on the rank-uniform
-			# (verdict, rows) pair, so every rank reaches the retry's
-			# collectives and the second capacity collective.
-			capacity_ok = self._retry_prefill_host_capacity_after_reclaim(
-				owner_requests, capacity_rows
-			)
-		if not capacity_ok:
-			# Record the KIND of outcome (never a counter) for the no-progress
-			# guard: a rejected transaction is a different stall cause from a
-			# wave that selected nothing, so it must not share their streak --
-			# but a rejection that repeats with everything else unchanged is
-			# deterministic, not contention, and must still reach the limit.
-			self._prefill_reservation_outcome = "rejected_by_capacity_snapshot"
-			self._suspend_shared_prefix_credit("rejected_by_capacity_snapshot")
-			if self.rank == 0:
-				logging.warning(
-					"[PREFILL] Host KV admission rejected by fresh capacity snapshot; "
-					"leaving candidates queueing/evicted"
-				)
-			# The rejected wave stays QUEUEING/EVICTED; its lookup attachments
-			# must not pin prefix pages past this decision, and the planned
-			# wave (GPU pool included) must not outlive the rejection.
-			self._prefill_pool_wave = None
-			self._release_prefix_cache_attachments(wave_global_ids)
-			return False
+		from batchgen.worker.admission.prefill_selection import PrefillPolicy
 
+		self._prefill_pool_wave = None
 		host_view = getattr(self, "host_paged_kv_worker_view", None)
 		if host_view is None:
 			host_view = getattr(
@@ -5414,159 +5337,32 @@ class BatchGenWorker:
 				"host_paged_kv_worker_view",
 				None,
 			)
-		global_ids = [
-			self.global_batch.get_sequence(uuid).global_idx
-			for uuid, _ in owner_requests
-		]
-		allocation_requests = [
-			(self.global_batch.get_sequence(uuid).global_idx, tokens)
-			for uuid, tokens in owner_requests
-			if int(tokens) > 0
-		]
-		local_success = True
-		registered = bool(owner_requests)
 		try:
-			if owner_requests:
-				host_view.register_sequences(global_ids)
-				if self._prefill_pool_wave is not None:
-					# One Host copy per pooled segment and per KV group;
-					# members reference the segment chains. Segment
-					# pseudo-sids join this rollback.
-					self._allocate_prefill_pool_host_pages(
-						self._host_views_by_group(),
-						{
-							self.global_batch.get_sequence(uuid).global_idx:
-							self._prefix.prefix_sequence_states[
-								self.global_batch.get_sequence(uuid).global_idx
-							]
-							for uuid, _ in owner_requests
-							if self.global_batch.get_sequence(uuid).global_idx
-							in self._prefix.prefix_sequence_states
-						},
-					)
-				if self.enable_prefix_cache:
-					# Shared prefix pages join the sequence's page table before
-					# private allocation so release_sequence_pages covers both.
-					# A group's shared pages live in that group's own region.
-					host_views = self._host_views_by_group()
-					for uuid, _ in owner_requests:
-						seq = self.global_batch.get_sequence(uuid)
-						state = self._prefix.prefix_sequence_states.get(seq.global_idx)
-						if state is None:
-							continue
-						for group_id, view in sorted(host_views.items()):
-							shared = state.shared_page_ids_for_group(group_id)
-							if shared:
-								view.attach_shared_prefix_pages(
-									seq.global_idx, list(shared)
-								)
-				if allocation_requests:
-					host_view.allocate_pages_for_sequences(allocation_requests)
-				# 方案甲: each owned sequence's KDA record pages leave the
-				# free pool here, in the SAME transaction as its KV pages.
-				# The selection and the preflight charged them exactly, so a
-				# named refusal below fails the transaction collectively and
-				# the wave stays queueing.
-				self._reserve_kda_records([uuid for uuid, _ in owner_requests])
+			outcome = PrefillPolicy.reserve_host_kv(
+				self._prefill_phase_context(),
+				prefill_uuids,
+				host_view=host_view,
+				pool_wave_getter=self._get_prefill_pool_wave,
+				prefix_cache_coordinator=self.prefix_cache_coordinator,
+				attach_prefix_cache=self._attach_prefix_cache_for_prefill,
+				build_reservation_plan=self._prefill_host_reservation_plan,
+				collective_capacity_ok=self._collective_prefill_host_capacity_ok,
+				retry_capacity_after_reclaim=self._retry_prefill_host_capacity_after_reclaim,
+				suspend_shared_prefix_credit=self._suspend_shared_prefix_credit,
+				release_prefix_attachments=self._release_prefix_cache_attachments,
+				host_views_by_group=self._host_views_by_group,
+				allocate_pool_host_pages=self._allocate_prefill_pool_host_pages,
+				reserve_kda_records=self._reserve_kda_records,
+				rollback_kda_record_reservations=self._rollback_kda_record_reservations,
+				kda_record_pages_per_sequence=self._kda_record_pages_per_sequence,
+			)
 		except Exception:
-			local_success = False
-			logging.exception(
-				"Rank %s: host-KV prefill allocation failed after collective preflight",
-				self.rank,
-			)
-
-		if self.world_size > 1:
-			allocation = torch.tensor(
-				[1 if local_success else 0],
-				dtype=torch.int32,
-				device=self.torch_device,
-			)
-			dist.all_reduce(allocation, op=dist.ReduceOp.MIN)
-			all_success = bool(int(allocation.item()))
-		else:
-			all_success = local_success
-
-		if not all_success:
-			if registered:
-				try:
-					host_view.release_sequence_pages(global_ids)
-				except Exception:
-					logging.exception(
-						"Rank %s: failed to rollback host-KV prefill pages",
-						self.rank,
-					)
-				try:
-					host_view.unregister_sequences(global_ids)
-				except Exception:
-					logging.exception(
-						"Rank %s: failed to rollback host-KV prefill registrations",
-						self.rank,
-					)
-				try:
-					self._rollback_kda_record_reservations(global_ids)
-				except Exception:
-					logging.exception(
-						"Rank %s: failed to rollback KDA record reservations",
-						self.rank,
-					)
-			if self._prefill_pool_wave is not None:
-				wave = self._prefill_pool_wave
-				# Members release first (their rows merely reference segment
-				# pages), then each pseudo-sid frees and unregisters. The owner
-				# drops only THIS wave's entries: earlier waves' members still
-				# hold refs.
-				for sid in self._prefix.drop_wave_refs(
-					wave.global_ids, wave.segment_sids.values()
-				):
-					try:
-						host_view.release_sequence_pages([sid])
-					except Exception:
-						pass
-					try:
-						host_view.unregister_sequences([sid])
-					except Exception:
-						pass
-				self._prefill_pool_wave = None
-			self._release_prefix_cache_attachments(wave_global_ids)
-			self._prefill_reservation_outcome = "rolled_back_after_allocator_failure"
-			self._suspend_shared_prefix_credit(
-				"rolled_back_after_allocator_failure"
-			)
-			return False
-
-		# Commit scalar reservation metadata only after every allocator agrees.
-		kda_record_pages = self._kda_record_pages_per_sequence()
-		for uuid, (pages, tokens) in reservations.items():
-			seq = self.global_batch.get_sequence(uuid)
-			seq.commit_host_reservation(pages, tokens, pages)
-			# 表B producer: the record's pages were reserved above, in this
-			# same transaction, so the eviction formula sees the real count
-			# from this point on. The count is a model constant at fixed U,
-			# replicated on every rank like the other reservation scalars;
-			# a model without recurrent state keeps 0.
-			seq.kda_record_pages = kda_record_pages
-			# Attached prefix pages never enter the sequence's own chain, so
-			# sharing deducts them and releasing the row returns only the
-			# private remainder. Only the host-KV owner holds the prefix state
-			# here; every other rank (G>1 followers included) shares 0 pages
-			# and takes the owner's value at the post-prefill
-			# _sync_sequence_metadata.
-			state = (
-				self._prefix.prefix_sequence_states.get(seq.global_idx)
-				if self.enable_prefix_cache
-				else None
-			)
-			attached_pages = (
-				state.attached_tokens // seq.PAGE_SIZE if state is not None else 0
-			)
-			seq.share_owned_pages(
-				attached_pages, where="prefill reservation commit"
-			)
-		self._prefill_reservation_outcome = "committed"
-		# A committed wave proves the credit (if any) matched what the
-		# allocator consumed, so the next round may credit again.
-		self._prefix.resume_shared_prefix_credit()
-		return True
+			self._prefill_pool_wave = None
+			raise
+		if outcome.clear_pool_wave:
+			self._prefill_pool_wave = None
+		self._prefill_reservation_outcome = outcome.reservation_outcome
+		return outcome.committed
 
 	def _collective_host_kv_growth_capacity_ok(
 		self,
@@ -5727,17 +5523,13 @@ class BatchGenWorker:
 			return (-1, -1, -1)
 
 	def _prefill_admission_guard_state(self):
-		"""The guard's state: the admission snapshot plus the wave's outcome.
+		"""Delegate to ``PrefillPolicy.guard_state``."""
+		from batchgen.worker.admission.prefill_selection import PrefillPolicy
 
-		``_prefill_admission_state`` is built before the Host reservation, so a
-		wave the fresh capacity transaction rejected would otherwise be
-		indistinguishable from a wave that selected nothing — two different
-		causes sharing one streak. ``None`` (no candidates) stays ``None``, which
-		resets the guard.
-		"""
-		if self._prefill_admission_state is None:
-			return None
-		return self._prefill_admission_state + (self._prefill_reservation_outcome,)
+		return PrefillPolicy.guard_state(
+			self._prefill_admission_state,
+			self._prefill_reservation_outcome,
+		)
 
 	def _reject_unsatisfiable_prefill_requests(
 		self,
@@ -5745,79 +5537,18 @@ class BatchGenWorker:
 		per_node_host_total: List[int],
 		required_pages: Dict[str, int],
 	) -> List[str]:
-		"""Fail every QUEUEING request larger than its node's whole Host pool.
+		"""Delegate unsatisfiable-prefill rejection to ``PrefillPolicy``."""
+		from batchgen.worker.admission.prefill_selection import PrefillPolicy
 
-		Such a request can never be admitted, by this wave or any later one, so
-		leaving it queued blocks the queue until the no-progress guard kills the
-		worker over one oversized prompt. It is reported on the same per-request
-		error channel admission uses for ``context_length_exceeded``
-		(``SequenceStatus`` has no failure state) and dropped from
-		``global_batch``. Admission already bound the request a full
-		model-context reservation in the unified trajectory pool (its token
-		store), so that reservation is released here exactly as completion
-		releases it, together with any local QueryBook slot; otherwise every
-		rejected request would shrink the pool for the process lifetime.
-
-		EVICTED candidates are deliberately NOT rejected here: a sequence that
-		fitted the pool once and no longer does is an engine invariant
-		violation, not a bad request, and must keep failing by name.
-
-		Pure decision, no collective: ``per_node_host_total`` is gathered and
-		the candidate snapshot was digest-checked, so every rank rejects exactly
-		the same uuids. Returns the rejected uuids in candidate order.
-		"""
-		impossible: List[Tuple[str, int, int]] = []
-		for candidate in selection.candidates:
-			if candidate.is_evicted:
-				continue
-			total = int(per_node_host_total[candidate.node_id])
-			if total < 0:
-				continue
-			needed = int(required_pages[candidate.uuid])
-			if needed > total:
-				impossible.append((candidate.uuid, needed, total))
-		if not impossible:
-			return []
-		rejected: List[str] = []
-		for uuid, needed, total in impossible:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None:
-				continue
-			rejected.append(uuid)
-			if self.rank == 0:
-				logging.error(
-					"[PREFILL] Rejecting %s: initial Host KV reservation %s pages "
-					"exceeds the whole node pool (total=%s)",
-					uuid[:8], needed, total,
-				)
-			if (
-				self._traj.trajectory_book is not None
-				and self._traj.trajectory_book.has_sequence(uuid)
-			):
-				self._traj.trajectory_book.release(self._traj.trajectory_book.slot_for(uuid))
-				seq.release_buffer_slot()
-			release_query_book_slot(
-				uuid,
-				query_book=self.query_book,
-				table=self.seq_table,
-			)
-			if self.rank == 0 and self._response_queue is not None:
-				self._response_queue.put({
-					"type": "completion",
-					"request_id": uuid,
-					"batch_id": getattr(seq, "batch_id", None),
-					"error": {
-						"code": "host_kv_capacity_exceeded",
-						"message": (
-							f"Prompt needs {needed} Host KV pages, more than the "
-							f"whole node pool ({total} pages)"
-						),
-					},
-					"text": "",
-				})
-			self.global_batch.remove_sequence(uuid)
-		self._publish_trajectory_pool_capacity()
-		return rejected
+		return PrefillPolicy.reject_unsatisfiable_requests(
+			self._prefill_phase_context(),
+			selection,
+			per_node_host_total,
+			required_pages,
+			query_book=self.query_book,
+			response_queue=self._response_queue,
+			publish_capacity=self._publish_trajectory_pool_capacity,
+		)
 
 	def _prefill_sequence_limits(self) -> dict:
 		"""Return persistent model-state limits for prefill admission.
@@ -6476,7 +6207,7 @@ class BatchGenWorker:
 			capture = DecodeProfileCapture(
 				self.rank,
 				open_torch_decode_profiler,
-				lambda: torch.cuda.synchronize(self.torch_device),
+				functools.partial(torch.cuda.synchronize, self.torch_device),
 			)
 			self._decode_profile_capture = capture
 		return capture
@@ -10608,6 +10339,14 @@ class BatchGenWorker:
 			decode_attn_tp_size=self._decode_attn_tp_size(), rank=self.rank
 		)
 
+	def _host_views_provider(self):
+		"""Worker-free provider resolving ``{group_id: host_view}``."""
+		return make_host_views_provider(
+			host_view=getattr(self, "host_paged_kv_worker_view", None),
+			core_engine=getattr(self, "core_engine", None),
+			prefix_runtime=getattr(self, "prefix_cache_runtime_config", None),
+		)
+
 	def _get_trajectory_frontier_committer(self):
 		"""One trajectory-frontier committer per rank, built on first use.
 
@@ -10623,8 +10362,8 @@ class BatchGenWorker:
 			runtime=runtime,
 			group_geometry=self._trajectory_group_geometry(),
 			unit_count=self._trajectory_record_unit_count(),
-			host_views_provider=self._host_views_by_group,
-			next_pseudo_sid=self._next_pool_segment_sid,
+			host_views_provider=self._host_views_provider(),
+			next_pseudo_sid=self._prefix.next_pool_segment_sid,
 		)
 
 	def _trajectory_record_unit_count(self) -> int:
@@ -10666,15 +10405,24 @@ class BatchGenWorker:
 		shares the negative pseudo-sid namespace and the Host-page machinery
 		with the frontier committer, never its records.
 		"""
+		host_views_provider = self._host_views_provider()
+		unit_count = self._trajectory_record_unit_count()
 		return self._traj.build_kda_record_store(
 			rank=self.rank,
 			group_geometry=self._trajectory_group_geometry(),
-			unit_count=self._trajectory_record_unit_count(),
-			host_views_provider=self._host_views_by_group,
-			next_pseudo_sid=self._next_pool_segment_sid,
+			unit_count=unit_count,
+			host_views_provider=host_views_provider,
+			next_pseudo_sid=self._prefix.next_pool_segment_sid,
 			page_tokens=self._host_kv_page_tokens,
 			host_page_bytes_all_layers=self._host_kv_page_bytes_all_layers,
-			shared_map_factory=self._kda_record_shared_map,
+			shared_map_factory=make_kda_record_shared_map_factory(
+				traj=self._traj,
+				model_context_length=self.model_context_length,
+				memfd_identity=self._kda_record_map_memfd_identity,
+				host_views_provider=host_views_provider,
+				unit_count=unit_count,
+				host_page_bytes_all_layers=self._host_kv_page_bytes_all_layers,
+			),
 		)
 
 	def _kda_record_shared_map(self, record_pages: int):
@@ -10784,7 +10532,7 @@ class BatchGenWorker:
 				host_page_bytes_all_layers=(
 					self._host_kv_page_bytes_all_layers
 				),
-				next_pseudo_sid=self._next_pool_segment_sid,
+				next_pseudo_sid=self._prefix.next_pool_segment_sid,
 			)
 			kda_lifecycle.release_restart_orphans(
 				shared_map, allocator, (), rank=self.rank
@@ -10939,8 +10687,8 @@ class BatchGenWorker:
 		"""
 		return self._traj.build_restorer(
 			rank=self.rank,
-			host_views_provider=self._host_views_by_group,
-			next_pseudo_sid=self._next_pool_segment_sid,
+			host_views_provider=self._host_views_provider(),
+			next_pseudo_sid=self._prefix.next_pool_segment_sid,
 		)
 
 	def _trajectory_commit_tokens(self, seq) -> int:
@@ -11174,7 +10922,7 @@ class BatchGenWorker:
 				sequence_id=global_id,
 			)
 			if attachment is not None:
-				self._traj.trajectory_attachments[global_id] = attachment
+				self._traj.record_attachment(global_id, attachment)
 
 	def _restore_trajectory_frontiers(self, local_indices) -> None:
 		"""Restore every pinned snapshot into its KDA slot before prefill.
@@ -11258,9 +11006,7 @@ class BatchGenWorker:
 			)
 			if seq is None:
 				continue
-			attachment = self._traj.trajectory_attachments.pop(
-				int(seq.global_idx), None
-			)
+			attachment = self._traj.pop_attachment(int(seq.global_idx))
 			if attachment is None:
 				continue
 			state = self._prefix.prefix_sequence_states.get(int(seq.global_idx))
@@ -11455,7 +11201,7 @@ class BatchGenWorker:
 				self.rank,
 			)
 			return
-		self._traj.trajectory_arena_payload = {}
+		self._traj.clear_arena_payload()
 		if outcome.installed or outcome.rolled_back_sequence_ids or outcome.failed_sequence_ids:
 			logging.info(
 				"[TRAJECTORY_FRONTIER] Rank %s finalize: installed=%s "
@@ -12132,6 +11878,30 @@ class BatchGenWorker:
 			)
 		)
 
+	def _completion_outlet(self, decode_ctx=None) -> CompletionOutlet:
+		"""Build a worker-free completion outlet for boundary carry-out."""
+		kv_engine = getattr(self, "_kv_capacity_engine", None)
+		if kv_engine is None:
+			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+			kv_engine = KVCapacityEngine()
+			self._kv_capacity_engine = kv_engine
+		obs_engine = getattr(self, "_step_observability_engine", None)
+		if obs_engine is None:
+			from batchgen.worker.step_observability_engine import StepObservabilityEngine
+			obs_engine = StepObservabilityEngine()
+			self._step_observability_engine = obs_engine
+		return CompletionOutlet(
+			decode_ctx=decode_ctx if decode_ctx is not None else self._decode_phase_context(),
+			completion_ctx=self._make_completion_context(),
+			query_book=self.query_book,
+			tokenizer=self.tokenizer,
+			pad_token_id=self.pad_token_id,
+			detokenization_include_special_tokens=self.detokenization_include_special_tokens,
+			response_queue=self._response_queue,
+			kv_capacity_engine=kv_engine,
+			step_observability_engine=obs_engine,
+		)
+
 	def _apply_boundary_decisions(
 		self,
 		decisions,
@@ -12152,11 +11922,13 @@ class BatchGenWorker:
 		the pointer bundle of a load the carry-out launched.
 		"""
 		from batchgen.worker.admission.boundary_executor import BoundaryExecutor, CompletionIO
+		decode_ctx = self._decode_phase_context()
+		outlet = self._completion_outlet(decode_ctx)
 		*outcome, async_load_tensors = BoundaryExecutor().apply(
-			self._decode_phase_context(),
+			decode_ctx,
 			CompletionIO(
-				gather_completed_tokens=self._gather_completed_tokens,
-				report_completion=self._report_completion,
+				gather_completed_tokens=outlet.gather_completed_tokens,
+				report_completion=outlet.report_completion,
 			),
 			decisions, decode_uuids, batch, gpu_manager, worker_view,
 			global_seq_state, chunk_size, timing, boundary_start, t0,
@@ -13084,7 +12856,7 @@ class BatchGenWorker:
 			ensure_graph_table = getattr(manager, "ensure_cuda_graph_page_table", None)
 			if ensure_graph_table is not None:
 				ensure_graph_table(active_sequence_ids)
-			slot_indices = manager._gpu_page_table_manager._slot_index_tensor
+			slot_indices = manager.page_table_slot_index_tensor
 			if slot_indices is None:
 				slot_indices = torch.arange(
 					local_bsz,
@@ -13294,8 +13066,8 @@ class BatchGenWorker:
 
 		# CRITICAL FIX: Ensure page table matches cur_batch at entry
 		# This fixes order mismatch that can occur during decode→prefill→decode transitions
-		if gpu_manager and gpu_manager._gpu_page_table_manager:
-			entry_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+		entry_slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
+		if entry_slot_order is not None:
 			entry_cur_batch = list(Attn_Wrapper.cur_batch) if Attn_Wrapper.cur_batch else []
 			if entry_slot_order != entry_cur_batch:
 				logging.error(
@@ -13435,8 +13207,8 @@ class BatchGenWorker:
 				# CRITICAL FIX: Ensure page table order matches batch order BEFORE forward pass
 				# This is the root cause of KV corruption after resume - if they don't match,
 				# cache_seqlens[i] will correspond to wrong page_table[i], causing gibberish output
-				if gpu_manager and gpu_manager._gpu_page_table_manager:
-					slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+				slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
+				if slot_order is not None:
 					batch_global_order = Attn_Wrapper.cur_batch
 					if slot_order != batch_global_order:
 						# Fix: Rebuild page table to match batch order
@@ -13471,6 +13243,10 @@ class BatchGenWorker:
 			self._deferred_kv_worker_view = _kv_worker_view
 			self._deferred_kv_worker_view_aux = getattr(self, "host_paged_kv_worker_view_aux", None)
 
+		torch_device = self.torch_device
+		deferred_entries = self._deferred_kv_entries
+		deferred_entries_aux = self._deferred_kv_entries_aux
+
 		if BATCHGEN_SYNC_KV and _kv_worker_view is not None:
 			# SYNC MODE: Immediately write each layer's KV to host (no deferral)
 			_sync_kv_seq_ids = _kv_seq_ids
@@ -13481,7 +13257,7 @@ class BatchGenWorker:
 					k_tensor = k_tensor.unsqueeze(2)
 				if v_tensor is not None and v_tensor.dim() == 3:
 					v_tensor = v_tensor.unsqueeze(2)
-				torch.cuda.synchronize(self.torch_device)
+				torch.cuda.synchronize(torch_device)
 				task = _sync_kv_worker_view.async_append_decode_kv_to_host(
 					layer_idx=layer_idx,
 					sequence_ids=_sync_kv_seq_ids,
@@ -13493,7 +13269,7 @@ class BatchGenWorker:
 					task.wait()
 		else:
 			def kv_append_callback(layer_idx: int, k_tensor: torch.Tensor, v_tensor: torch.Tensor = None):
-				self._deferred_kv_entries.append((layer_idx, k_tensor, v_tensor))
+				deferred_entries.append((layer_idx, k_tensor, v_tensor))
 
 		phase_state.bind_kv_append(Attn_Wrapper, kv_append_callback=kv_append_callback)
 		# Also bind to AttnWrapperBase for models using new wrapper system (e.g., GPT-OSS)
@@ -13506,16 +13282,46 @@ class BatchGenWorker:
 		# [KV_APPEND_DRAIN] after the token readback completes both.
 		aux_view = getattr(self, "host_paged_kv_worker_view_aux", None)
 		if aux_view is not None:
+			valid_layers = self._aux_layers_with_slots()
 			if BATCHGEN_SYNC_KV:
+				kv_engine = getattr(self, "_kv_capacity_engine", None)
+				if kv_engine is None:
+					from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+					kv_engine = KVCapacityEngine()
+					self._kv_capacity_engine = kv_engine
+				decode_ctx = self._decode_phase_context()
+				pending_tasks = getattr(self, "_pending_kv_append_tasks", None)
+				pending_tensors = self._pending_kv_append_tensor_list()
+				deferred_errors = getattr(self, "_deferred_kv_append_wait_errors", None)
+
+				def _aux_layers_value():
+					return valid_layers
+
+				def _wait_aux_pending() -> int:
+					return kv_engine._wait_pending_kv_append_tasks(
+						decode_ctx,
+						pending_tasks=pending_tasks,
+						pending_tensors=pending_tensors,
+						deferred_errors=deferred_errors,
+					).num_tasks
+
 				def kv_append_callback_aux(
 					layer_idx: int,
 					k_tensor: torch.Tensor,
 					v_tensor: torch.Tensor = None,
 					scale_tensor: torch.Tensor = None,
 				):
-					self._append_decode_kv_to_host_aux_async(
-						layer_idx, current_batch, k_tensor, v_tensor,
+					kv_engine._append_decode_kv_to_host_aux_async(
+						decode_ctx,
+						pending_tasks,
+						pending_tensors,
+						layer_idx,
+						current_batch,
+						k_tensor,
+						v_tensor,
 						scale_tensor,
+						_aux_layers_with_slots=_aux_layers_value,
+						_wait_pending_kv_append_tasks=_wait_aux_pending,
 					)
 			else:
 				def kv_append_callback_aux(
@@ -13524,10 +13330,9 @@ class BatchGenWorker:
 					v_tensor: torch.Tensor = None,
 					scale_tensor: torch.Tensor = None,
 				):
-					valid_layers = self._aux_layers_with_slots()
 					if valid_layers is not None and layer_idx not in valid_layers:
 						return
-					self._deferred_kv_entries_aux.append(
+					deferred_entries_aux.append(
 						(layer_idx, k_tensor, v_tensor, scale_tensor)
 					)
 			phase_state.bind_kv_append(

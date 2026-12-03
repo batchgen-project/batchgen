@@ -105,15 +105,16 @@ class CompressedRatioGPUPagedKVCacheManager(
             device=page_table.device, dtype=torch.int32
         ).contiguous()
 
+        k_cache, v_cache = self.get_kv_tensors()
         k_tokens = k_tensor.view(batch_size, -1)
         v_tokens = None
         v_cache_layer = None
-        if v_tensor is not None and self._v_cache is not None:
+        if v_tensor is not None and v_cache is not None:
             v_tokens = v_tensor.view(batch_size, -1)
-            v_cache_layer = self._v_cache[layer_idx]
+            v_cache_layer = v_cache[layer_idx]
 
         run_masked_paged_kv_token_update_fused(
-            k_cache=self._k_cache[layer_idx],
+            k_cache=k_cache[layer_idx],
             k_tokens=k_tokens,
             page_table=page_table,
             slot_indices=resolved_slots,
