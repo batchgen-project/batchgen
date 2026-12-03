@@ -13,7 +13,6 @@ import torch
 import torch.distributed as dist
 
 from batchgen import lifespan
-from batchgen.config.decode_strategy import DecodeStrategy
 from batchgen.config.legacy_kv_accounting import legacy_past_kv_byte_size
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
 from batchgen.lifespan import SeqEvent
