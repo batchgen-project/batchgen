@@ -423,8 +423,9 @@ def test_two_consecutive_probe_calls_restore_all_published_state(monkeypatch):
     for moe in moes:
         moe.num_tokens_per_rank = 7  # worker-synced pre-probe width
 
+    ps = AttnWrapperBase.current_phase_state()
     saved_attention = {
-        name: getattr(AttnWrapperBase, name) for name in _SAVED_ATTENTION_NAMES
+        name: getattr(ps, name) for name in _SAVED_ATTENTION_NAMES
     }
     saved_wrapper = {
         name: getattr(GLM5AttnWrapper, name)
@@ -440,7 +441,7 @@ def test_two_consecutive_probe_calls_restore_all_published_state(monkeypatch):
             primary_slots=GLM5AttnWrapper.glm5_decode_primary_slot_indices,
             aux_slots=GLM5AttnWrapper.glm5_decode_aux_slot_indices,
             rank_counts=Glm5MoE._rank_token_counts,
-            debug=AttnWrapperBase.batchgen_debug,
+            debug=ps.batchgen_debug,
             ntp=[moe.num_tokens_per_rank for moe in moes],
         )
 
@@ -470,7 +471,7 @@ def test_two_consecutive_probe_calls_restore_all_published_state(monkeypatch):
     for name, value in saved_wrapper.items():
         assert getattr(GLM5AttnWrapper, name) is value
     for name, value in saved_attention.items():
-        assert getattr(AttnWrapperBase, name) is value
+        assert getattr(ps, name) is value
 
 
 def test_probe_restores_state_on_step_failure(monkeypatch):
@@ -478,8 +479,9 @@ def test_probe_restores_state_on_step_failure(monkeypatch):
     for moe in moes:
         moe.num_tokens_per_rank = 7
 
+    ps = AttnWrapperBase.current_phase_state()
     saved_attention = {
-        name: getattr(AttnWrapperBase, name) for name in _SAVED_ATTENTION_NAMES
+        name: getattr(ps, name) for name in _SAVED_ATTENTION_NAMES
     }
     saved_wrapper = {
         name: getattr(GLM5AttnWrapper, name)
@@ -500,7 +502,7 @@ def test_probe_restores_state_on_step_failure(monkeypatch):
     for name, value in saved_wrapper.items():
         assert getattr(GLM5AttnWrapper, name) is value
     for name, value in saved_attention.items():
-        assert getattr(AttnWrapperBase, name) is value
+        assert getattr(ps, name) is value
 
 
 # --------------------------------------------------------------------------- #
