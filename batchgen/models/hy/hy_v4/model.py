@@ -40,7 +40,7 @@ class HyV4RMSNorm(nn.Module):
         x = x.to(torch.float32)
         variance = x.pow(2).mean(-1, keepdim=True)
         x = x * torch.rsqrt(variance + self.variance_epsilon)
-        return (self.weight * x.to(dtype)).to(dtype)
+        return (self.weight.to(torch.float32) * x).to(dtype)
 
 
 class HyV4RotaryEmbedding(nn.Module):
@@ -161,27 +161,26 @@ class HyV4MLA(nn.Module):
         k_rope = k_rope.unsqueeze(1).expand(-1, self.num_heads, -1, -1)
         k = torch.cat([k_nope, k_rope], dim=-1)
 
-        scores = torch.matmul(q, k.transpose(2, 3)) * self.softmax_scale
+        scores = torch.matmul(q.float(), k.float().transpose(2, 3)) * self.softmax_scale
         if attention_mask is not None:
-            scores = scores + attention_mask
+            scores = scores + attention_mask.float()
 
-        # Sink enters the softmax denominator: append one per-head sink
-        # logit column, softmax in fp32, then drop the sink column (its
-        # probability mass is discarded — out *= exp(lse)/(exp(lse)+exp(sink))).
-        sink = self.learnable_sink_param.view(1, self.num_heads, 1, 1)
-        sink = sink.expand(bsz, -1, q_len, 1).to(scores.dtype)
-        probs = F.softmax(
-            torch.cat([scores, sink], dim=-1), dim=-1, dtype=torch.float32)
-        probs = probs[..., :-1].to(q.dtype)
+        # Sink enters the softmax denominator in fp32 (K7: learnable_sink_param
+        # stays fp32 — never downcast scores or sink to bf16 before softmax).
+        sink = self.learnable_sink_param.float().view(1, self.num_heads, 1, 1)
+        sink = sink.expand(bsz, -1, q_len, 1)
+        probs = F.softmax(torch.cat([scores, sink], dim=-1), dim=-1)
+        probs = probs[..., :-1]
 
-        attn_output = torch.matmul(probs, v)
+        attn_output = torch.matmul(probs, v.float()).to(q.dtype)
         attn_output = attn_output.transpose(1, 2).contiguous()
         attn_output = attn_output.view(
             bsz, q_len, self.num_heads * self.v_head_dim)
 
-        # Elementwise gate BEFORE o_proj (ledger A3).
-        gate = torch.sigmoid(self.linear_gate(hidden_states))
-        attn_output = attn_output * gate
+        # Elementwise gate BEFORE o_proj (ledger A3); compute sigmoid-gate
+        # product in fp32 before rounding back to activation dtype.
+        gate = torch.sigmoid(self.linear_gate(hidden_states).float())
+        attn_output = (attn_output.float() * gate).to(q.dtype)
         return self.o_proj(attn_output)
 
 
@@ -313,10 +312,12 @@ def clamped_swiglu(gate: torch.Tensor, up: torch.Tensor,
                    limit: float) -> torch.Tensor:
     """HY4 routed-expert activation (ledger A5 / E4-clamp-route):
     gate is clamped to an UPPER bound only, up is clamped both ways,
-    then silu(gate) * up. Dense FFN and the shared expert never clamp."""
-    gate = torch.clamp(gate, max=limit)
-    up = torch.clamp(up, min=-limit, max=limit)
-    return F.silu(gate) * up
+    then silu(gate) * up in fp32 before rounding to activation dtype.
+    Dense FFN and the shared expert never clamp."""
+    dtype = gate.dtype
+    gate = torch.clamp(gate.float(), max=limit)
+    up = torch.clamp(up.float(), min=-limit, max=limit)
+    return (F.silu(gate) * up).to(dtype)
 
 
 class HyV4MoEGate(nn.Module):
@@ -395,8 +396,11 @@ class HyV4MoE(nn.Module):
                                       self.experts_down[idx])
             out += w * expert_out.float()
 
-        shared = self.shared_down_proj(
-            F.silu(self.shared_gate_proj(x)) * self.shared_up_proj(x))
+        shared_act = (
+            F.silu(self.shared_gate_proj(x).float())
+            * self.shared_up_proj(x).float()
+        ).to(x.dtype)
+        shared = self.shared_down_proj(shared_act)
         out = out.to(x.dtype) + shared
         return out.reshape(orig_shape)
 
@@ -414,7 +418,10 @@ class HyV4MLP(nn.Module):
                                    config.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        act = (
+            F.silu(self.gate_proj(x).float()) * self.up_proj(x).float()
+        ).to(x.dtype)
+        return self.down_proj(act)
 
 
 @dataclass

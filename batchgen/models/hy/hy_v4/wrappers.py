@@ -507,7 +507,7 @@ class HyV4ExpertWrapper(ExpertWrapperBase):
         gate = F.linear(hidden_states, gate_weight)
         up = F.linear(hidden_states, up_weight)
         if self.expert_idx == -1:
-            activated = F.silu(gate) * up
+            activated = (F.silu(gate.float()) * up.float()).to(gate.dtype)
         else:
             activated = clamped_swiglu(gate, up, self.model_config.swiglu_limit)
         return F.linear(activated, down_weight)
