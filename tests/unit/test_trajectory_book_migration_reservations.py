@@ -48,7 +48,6 @@ WORKER_METHODS = (
     "_execute_kv_migrations_parallel",
     "_execute_single_kv_migration",
     "_group_migrations_for_parallel_execution",
-    "_get_node_for_rank",
     "_trajectory_slot",
     "_trajectory_tokens",
     "_sync_trajectory_metadata",
