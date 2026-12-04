@@ -233,13 +233,6 @@ def _run_forward_and_sample(adapter, *, graph_required=True, manager=None):
     ps.attention_mask = None
     ps.cur_batch = [101]
 
-    sampling = SimpleNamespace(
-        sample_batch_tokens=lambda logits_2d, seqs, ctx=None: (
-            events.append(("sample", tuple(logits_2d.shape))) or torch.tensor([1])
-        )
-    )
-    from contextlib import nullcontext
-
     out = execute_decode_step_forward_and_sample(
         rank=0,
         batch=[101],

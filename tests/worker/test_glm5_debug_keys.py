@@ -16,14 +16,11 @@ kernel stack.
 from __future__ import annotations
 
 import ast
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
 import pytest
-
-from tests.worker_method_source import load_worker_methods
 
 ROOT = Path(__file__).resolve().parents[2]
 

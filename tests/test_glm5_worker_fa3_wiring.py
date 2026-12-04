@@ -25,7 +25,6 @@ import pytest
 from batchgen.sequence import SequenceStatus
 from tests.worker_method_source import (
     delegated_method_names,
-    delegated_method_source,
     worker_shaped_method_node,
 )
 
