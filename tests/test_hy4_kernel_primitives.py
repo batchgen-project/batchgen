@@ -41,6 +41,10 @@ class _DummyComm:
     def all_reduce(self, tensor, op=None):
         pass
 
+    def reduce_scatter(self, out, inp, op=None):
+        self.calls.append(("reduce_scatter", tuple(out.shape), tuple(inp.shape)))
+        out.copy_(inp[: out.shape[0]])
+
 
 def _load_resident_with_stub():
     mod_path = (
@@ -188,6 +192,42 @@ def test_resident_ep_nonlocal_sentinel_and_swiglu_limit(monkeypatch):
         assert (captured["masked_weight"][:, 0] == 0.0).all()
         assert torch.allclose(captured["masked_weight"][:, 1], torch.full((4,), 0.6))
         assert captured["kwargs"] == {"swiglu_limit": 10.0}
+    finally:
+        mod.ResidentEPMoELayer.num_tokens_per_rank = None
+
+
+def test_resident_ep_chunks_large_global_batches(monkeypatch):
+    mod = _load_resident_with_stub()
+    chunk_sizes = []
+
+    def _spy_kernel(all_tokens, w13, w2, masked_weight, local_ids, **kwargs):
+        chunk_sizes.append(int(all_tokens.shape[0]))
+        return all_tokens * 2.0
+
+    monkeypatch.setattr(mod, "fused_moe_bf16", _spy_kernel)
+    monkeypatch.setattr(mod, "_MAX_GLOBAL_TOKENS", 8)
+    mod.ResidentEPMoELayer.set_num_tokens_per_rank(5)
+    try:
+        comm = _DummyComm()
+        layer = mod.ResidentEPMoELayer(
+            layer_idx=1,
+            w13=torch.zeros(4, 8, 4),
+            w2=torch.zeros(4, 4, 4),
+            comm=comm,
+            world_size=4,
+            rank=0,
+            expert_start=0,
+        )
+
+        def _gate(x):
+            n = x.shape[0]
+            return torch.zeros((n, 2), dtype=torch.int64), torch.ones((n, 2))
+
+        x = torch.arange(1, 21, dtype=torch.float32).view(5, 4)
+        out = layer.forward(x, _gate)
+        # chunk_ntp = 8 // 4 = 2 -> chunks of 2, 2, 1 local rows -> 8, 8, 4 global.
+        assert chunk_sizes == [8, 8, 4]
+        assert torch.equal(out, x * 2.0)
     finally:
         mod.ResidentEPMoELayer.num_tokens_per_rank = None
 
