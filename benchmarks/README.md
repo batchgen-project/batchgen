@@ -136,6 +136,37 @@ python decode_workload.py build \
 
 ## Published rows and the tuned baseline configurations
 
+### HY4-A49B (`tencent/Hy4`), 4×8 H20, `nqa64k-distinct-v1` / `lcb-fixed4096-v1` / `glm-dsa-diverse-v2`
+
+- **BatchGen** `main` (`#894 + #884 + #898 + #897`), 4 nodes × 8× H20, launched per
+  [`docs/deploy-hy4-h20.md`](../docs/deploy-hy4-h20.md) (`DP=4 × TP=8 × EP=32`,
+  `--max-model-len 73728`, `--host-kv-cache-size 250`, `--gpu-memory-frac 0.90`,
+  3,930 GPU KV pages/group = 1,006,080 aggregate GPU KV tokens, whole-model
+  decode CUDA graphs captured before readiness).
+- **Upstream vLLM 0.35 nightly baseline (`0.35.0rc1.dev89+gedea880d3`, tuned topology sweep, best arm reported).**
+  Swept TP32/EP32 vs DP4/TP8/EP32 on the same 4×8 H20 cluster; **DP4/TP8/EP32**
+  (`--tensor-parallel-size 8 --data-parallel-size 4 --data-parallel-size-local 1
+  --data-parallel-backend ray --enable-expert-parallel
+  --distributed-executor-backend ray --trust-remote-code --max-model-len 73728
+  --gpu-memory-utilization 0.90`, prefix caching enabled by default,
+  `589,824` aggregate GPU KV tokens = `147,456` tokens per DP group) is the
+  stronger throughput arm across high-concurrency batches and is reported here.
+- **Exact token-volume parity across all 3 profiles (0 failed requests on both engines):**
+  - `nqa64k-distinct-v1` (312 rows): identical `19,993,177` prompt tokens; EOS honoured with cap 4,096 (`temperature=1.0`), producing `896,627` completion tokens (mean `2,873.8`) on BatchGen (`6,989.75 s`) vs `985,660` (mean `3,159.2`, +9.9%) on vLLM (`11,882.42 s`) — **BatchGen 1.70× faster wall BCT** (`2,988.6` vs `1,765.5` total tok/s = `1.69×`; `128.3` vs `83.0` decode tok/s = `1.55×`).
+  - `lcb-fixed4096-v1` (512 rows): identical `291,951` prompt tokens and `2,097,152` completion tokens (`ignore_eos=True`); **BatchGen `856.41 s` vs vLLM `1,144.51 s` (`BatchGen 1.34× faster`)**.
+  - `glm-dsa-diverse-v2` (512 rows): identical `697,952` prompt tokens and `524,288` completion tokens (`ignore_eos=True`); **BatchGen `280.84 s` vs vLLM `247.03 s` (`reference 1.14× faster`)** — published openly to document the low-oversubscription (`1.37×`) crossover where continuous batching avoids BatchGen's second-wave tail.
+
+```bash
+python decode_workload.py build \
+    --profile nqa64k-distinct-v1 --rows 312 \
+    --model tencent/Hy4 \
+    --batchgen-root /path/to/batchgen \
+    --mmlu-dir /path/to/datasets/mmlu_pro \
+    --narrativeqa-dir nqa_distinct_data/ \
+    --gpu-pool-pages 3930 --world-size 4 --allow-oversubscribed \
+    --out-dir workloads/
+```
+
 ### GLM-5.3-FP8, 8×H200, `nqa64k-grouped-v1` (512 requests)
 
 - **BatchGen** v1.1.0, single node, launched per
