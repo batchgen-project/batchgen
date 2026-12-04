@@ -21,6 +21,17 @@
 
 <!-- news-rewrite-ack 2026/11: owner-directed consolidation of the two 2026/09 GLM entries into one, and of the v1.1.0 + v1.1.1 entries into one v1.1.1 entry -->
 <!-- news-rewrite-ack 2026/11: owner-directed withdrawal of the v1.2.0 release before adoption; the Kimi-K3.1-Pro entry no longer names an unpublished version and ships as v1.1.2 -->
+- **2026/12 — HY4-A49B (`tencent/Hy4`) support on 4×8 H20.** Full serving
+  support for [tencent/Hy4](https://huggingface.co/tencent/Hy4) (78-layer BF16
+  sparse MoE with MLA, 21 full / 57 shared DSA sparse indexer `index_topk=2048`,
+  and 4-channel iHC) with unified DP=4 × TP=8 × EP=32 resident execution,
+  dual-region paged KV cache (MLA latent + page-split FP8 index keys), host-KV
+  offloading, and pre-readiness whole-model decode CUDA graphs. On identical
+  public evaluation suites against tuned upstream vLLM 0.35 (DP=4 × TP=8 × EP=32),
+  BatchGen is **1.70× faster** on 64K distinct long-context QA
+  (`nqa64k-distinct-v1`: 6,989.8 s vs 11,882.4 s) and **1.34× faster** on
+  long forced code generation (`lcb-fixed4096-v1`: 856.4 s vs 1,144.5 s). See
+  the [deployment guide](docs/deploy-hy4-h20.md) and [`benchmarks/`](benchmarks/).
 - **2026/11 — Kimi-K3.1-Pro support (release pending).** Support for
   [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) — Kimi-K3 with a
   gated sparse-attention indexer on its 24 full-attention layers — served on
@@ -74,6 +85,9 @@ Full settings and reproduction scripts: [`benchmarks/`](benchmarks/).
 
 | Model and hardware | Workload | BatchGen | Best tuned reference | Faster engine |
 | --- | --- | ---: | ---: | ---: |
+| [HY4-A49B (`tencent/Hy4`)](https://huggingface.co/tencent/Hy4) (BF16), 4×8 H20 | Long-context QA, no cross-request sharing (`nqa64k-distinct-v1`): 312 distinct 64K-token documents × 1 question each (~0.1% overlap), EOS honoured (cap 4,096) | 6,989.8 s | vLLM 0.35 nightly · DP4/TP8/EP32, prefix caching on: 11,882.4 s | **BatchGen 1.70×** |
+| [HY4-A49B (`tencent/Hy4`)](https://huggingface.co/tencent/Hy4) (BF16), 4×8 H20 | Code-generation long decode (`lcb-fixed4096-v1`): 512 LiveCodeBench prompts × forced 4,096 completion tokens | 856.4 s | vLLM 0.35 nightly · DP4/TP8/EP32, prefix caching on: 1,144.5 s | **BatchGen 1.34×** |
+| [HY4-A49B (`tencent/Hy4`)](https://huggingface.co/tencent/Hy4) (BF16), 4×8 H20 | Diverse mixed eval (`glm-dsa-diverse-v2`): 384 MMLU-Pro + 128 LongBench, 512 requests × forced 1,024 completion tokens | 280.8 s | vLLM 0.35 nightly · DP4/TP8/EP32, prefix caching on: 247.0 s | **reference 1.14×** |
 | [GLM-5.3-FP8](https://huggingface.co/zai-org/GLM-5.3) (753B), 8×H200 | Long-context QA, no cross-request sharing: 312 distinct 64K-token documents × 1 question each (~0.1% cross-request prefix overlap), EOS honoured (cap 4,096) | 2,251.9 s | SGLang 0.5.21 · TP8/DP8-attention/EP8, grouped-tuned stack: 2,909.4 s | **BatchGen 1.29×** |
 | [GLM-5.3-FP8](https://huggingface.co/zai-org/GLM-5.3) (753B), 8×H200 | Document-grouped QA: 64 docs × 64K-token shared prefix × 8 questions, 512 requests, EOS honoured (cap 4,096) | 1,381.7 s | SGLang 0.5.21 · TP8/DP8-attention/EP8, 4-arm tuned sweep incl. prefix-aware external router: 1,253.7 s | **reference 1.10×** |
 | [Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3) (2.8T), 4×8 H20 | Code-generation long decode: 512 LiveCodeBench prompts × forced 4,096 completion tokens | 901.6 s | SGLang 0.5.22 · 3-arm sweep (TP32 and DP4-attention mamba-budget arms): 2,523.6 s | **BatchGen 2.80×** |
@@ -113,7 +127,7 @@ The reference column reports the recorded configuration rather than claiming a g
 
 ## Supported models and hardware
 
-The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
+The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover HY4-A49B, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
 
 ## Quick start
 
@@ -135,6 +149,7 @@ For a manual or component-by-component setup, see [INSTALL.md](docs/INSTALL.md).
 
 Choose the guide that matches your model and topology:
 
+- [HY4-A49B (`tencent/Hy4`) on H20](docs/deploy-hy4-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md)
 - [GLM-5.3-FP8 on H200](docs/deploy-glm-5.3-h200.md)
 - [DeepSeek-R1 on H20](docs/deploy-deepseek-r1-h20.md)
@@ -164,6 +179,7 @@ See the [batch API guide](docs/batch-api-guide.md) for JSONL input, polling, ret
 ## Documentation
 
 - [Support matrix](docs/support-matrix.md) — models, hardware, maturity, and evidence level
+- [HY4-A49B (`tencent/Hy4`) on H20](docs/deploy-hy4-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md) — download, conversion, one-node launch, 1M-context qualification, and memory limits
 - [GLM-5.3-FP8 on H200](docs/deploy-glm-5.3-h200.md) — local-SSD staging, one-node launch, reasoning controls, and qualification status
 - [Installation](docs/INSTALL.md) — dependency and source-install details

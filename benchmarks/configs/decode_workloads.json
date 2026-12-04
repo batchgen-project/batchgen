@@ -749,6 +749,28 @@
      "moe-matrix-exact-ctx-v1"
     ]
    }
+  },
+  {
+   "name": "hy4",
+   "match": [
+    "hy4",
+    "hy4-a49b",
+    "tencent/Hy4",
+    "tencent-Hy4",
+    "~(^|/)Hy4/?$"
+   ],
+   "moe": true,
+   "dsa_index_topk": 2048,
+   "mmlu_template": "hy4",
+   "profiles": {
+    "single_batch": [
+     "glm-dsa-diverse-v2",
+     "lcb-fixed4096-v1",
+     "nqa64k-distinct-v1",
+     "nqa64k-grouped-v1"
+    ],
+    "wave_matrix": []
+   }
   }
  ]
 }
