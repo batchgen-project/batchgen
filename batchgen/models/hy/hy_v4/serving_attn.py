@@ -219,6 +219,7 @@ def finish_dense_with_sink(
     hidden_2d: torch.Tensor,
     *,
     lse_layout: str = "hn",
+    tp_comm=None,
 ) -> torch.Tensor:
     """Apply FP32 learnable sink + pre-``o_proj`` sigmoid gate on uncompressed ``o_v [N, H_local, 256]``."""
     n = hidden_2d.shape[0]
