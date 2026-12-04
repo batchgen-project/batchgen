@@ -437,7 +437,6 @@ def test_every_phase_the_worker_reports_is_declared():
     assert reported >= {
         "model-build",
         "extension-preload",
-        "model-extension-preload",
         "communicator-init",
         "decode-shard-build",
         "prefill-configure",
@@ -461,7 +460,7 @@ def test_the_supervisor_reports_the_rendezvous_and_the_model_build():
 
 
 def test_the_startup_pass_phases_wrap_their_own_steps():
-    startup = _function(WORKER, "prepare_kimi_k3_startup", "BatchGenWorker")
+    startup = _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     wrapped = {}
     for node in ast.walk(startup):
         if not isinstance(node, ast.With):
@@ -474,12 +473,12 @@ def test_the_startup_pass_phases_wrap_their_own_steps():
         ):
             continue
         wrapped[item.args[0].value] = {
-            inner.func.attr
+            inner.func.attr if isinstance(inner.func, ast.Attribute) else inner.func.id
             for inner in ast.walk(node)
-            if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
+            if isinstance(inner, ast.Call) and isinstance(inner.func, (ast.Attribute, ast.Name))
         }
     assert "Init" in wrapped["model-build"]
-    assert "_preload_kimi_k3_runtime_extensions" in wrapped["extension-preload"]
+    assert "preload_model_extensions" in wrapped["extension-preload"]
     assert "_ensure_pynccl_communicator" in wrapped["communicator-init"]
     assert "_load_decode_model" in wrapped["decode-shard-build"]
     assert "configure_prefill" in wrapped["prefill-configure"]

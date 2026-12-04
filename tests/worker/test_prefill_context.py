@@ -5805,7 +5805,7 @@ def execution_worker(monkeypatch, ns, engine):
         "_append_trajectory_batch", "_should_stop_at_eos",
         "_append_trajectory_token", "_record_unsharded_epilogue_gather",
         "_bind_prefill_pool_segments", "_bind_prefill_pool_layer_state",
-        "_install_prefill_pool_rows", "_release_kda_state_slots",
+        "_install_prefill_pool_rows", "_release_recurrent_state_slots",
         "_drop_prefill_pool_offload_recorder", "_unbind_prefill_pool_segments",
     ):
         setattr(worker, name, lambda *a, _n=name, **k: _n)
@@ -5915,7 +5915,7 @@ def test_the_pool_driver_delegator_passes_fourteen_collaborators(monkeypatch):
         "_bind_prefill_pool_segments", "_bind_prefill_pool_layer_state",
         "_materialized_segment_loader", "feed_watchdog",
         "_install_prefill_pool_rows", "_load_materialized_segments",
-        "_prefill_model_pass", "_select_tokens", "_release_kda_state_slots",
+        "_prefill_model_pass", "_select_tokens", "_release_recurrent_state_slots",
         "_drop_prefill_pool_offload_recorder",
         "_unbind_prefill_pool_segments", "_write_prefill_tokens",
     }

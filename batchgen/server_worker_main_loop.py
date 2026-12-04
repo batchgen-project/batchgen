@@ -831,7 +831,7 @@ def _server_worker_main_impl(
 	# Kimi-Linear checkpoints share the architecture but not this lifecycle.
 	# Any failure propagates and the worker never signals ready.
 	if runs_startup_before_readiness(args.model_name):
-		worker.prepare_kimi_k3_startup()
+		worker.prepare_pre_readiness_startup()
 	worker.prepare_deployment()
 	# Every node's scheduler receives its local rank-zero worker's resolved
 	# length, including after restart. Publish before the readiness signal.

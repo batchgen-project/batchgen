@@ -283,12 +283,15 @@ def test_prefill_config_boundary_uses_pure_bound_readers_and_no_worker_parameter
     keywords = {kw.arg: ast.unparse(kw.value) for kw in engine_call.keywords}
     assert [ast.unparse(arg) for arg in engine_call.args] == ["prefill_uuids"]
     assert set(keywords) == {arg.arg for arg in engine.args.kwonlyargs}
-    for name in ("phase_prefill_debug", "phase_k3_prefill_profile"):
-        reader = methods["_read_" + name]
+    for name, reader_name in (
+        ("phase_prefill_debug", "_read_phase_prefill_debug"),
+        ("phase_k3_prefill_profile", "_read_phase_prefill_profile"),
+    ):
+        reader = methods[reader_name]
         assert [arg.arg for arg in reader.args.args] == ["self"]
         assert len(reader.body) == 1
         assert ast.unparse(reader.body[0]) == "return self._" + name
-        assert keywords[name] == "self._read_" + name
+        assert keywords[name] == "self." + reader_name
     assert keywords["pending_kv_append_tasks"] == "getattr(self, '_pending_kv_append_tasks', ())"
     assert not any(isinstance(node, ast.Lambda) for node in ast.walk(caller))
     assert not any(isinstance(node, ast.Lambda) for node in ast.walk(engine))

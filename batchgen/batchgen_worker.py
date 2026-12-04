@@ -196,6 +196,7 @@ from batchgen.worker.trajectory_store import (
 )
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker import decode_engine as _decode_engine
+from batchgen.models.wrappers.attention import reset_sparse_decode_step_state
 from batchgen.worker.decode_engine import (
 	BATCHGEN_CB_DEBUG,
 	BATCHGEN_DECODE_ASSERT,
@@ -1043,35 +1044,6 @@ class BatchGenWorkerArgs:
 	log_cohort: int = 0
 
 
-def _reset_glm5_dsa_step_state(wrapper_cls, cache_seqlens, index_topk) -> None:
-	"""Per-decode-step DSA state reset for the eager (second) decode path.
-
-	Computes the dense short-circuit hint once per step (77 of 78 D2H syncs
-	saved on DSA models), and ALWAYS clears the previous step's reused top-k
-	indices before layer 0 runs. The clear must be unconditional: when the
-	model config carries ``index_topk`` (GLM-5.2 does), a clear nested under
-	the hint's else-branch never executes and shared reuse-topk layers can
-	consume a stale top-k from the previous step. The graph-config path
-	resets it separately.
-	"""
-	# NOTE: for GLM-5.2 this branch is currently unreachable, and that is a
-	# defect being tracked elsewhere, not a property to rely on: the engine
-	# ModelConfig projection drops ``index_topk``, so the caller's
-	# ``getattr(self.model_config, "index_topk", None)`` is always None and
-	# ``_dsa_short_count`` stays None. See sub-project
-	# ``batchgen-glm52-index-topk-config-projection-loss``, which owns the
-	# fix (project the field / fail loud instead of defaulting to None). Once
-	# that lands, this ``.sum().item()`` becomes a live per-step device sync
-	# on the eager selector path and has to be gated on the non-graph path —
-	# so the line stays here rather than being deleted as dead code.
-	if index_topk is not None:
-		wrapper_cls._dsa_short_count = int(
-			(cache_seqlens <= int(index_topk)).sum().item()
-		)
-	else:
-		wrapper_cls._dsa_short_count = None
-	wrapper_cls._dsa_prev_topk_indices = None
-
 
 class BatchGenWorker:
 	"""
@@ -1224,7 +1196,7 @@ class BatchGenWorker:
 		# the schedule that install handed the distributed weight transport.
 		self._streamed_sp8_h2d_installed = False
 		self._streamed_sp8_weight_copy_fingerprint = None
-		# Kimi-K3 pre-readiness startup (prepare_kimi_k3_startup). The first
+		# Kimi-K3 pre-readiness startup (prepare_pre_readiness_startup). The first
 		# flag makes that pass idempotent; the second hands the prepared prefill
 		# phase to the first real admission so it is not torn down and rebuilt.
 		self._pre_readiness_startup_completed = False
@@ -1447,7 +1419,7 @@ class BatchGenWorker:
 		# orphan their prefix-resident Host pages until a cold restart.
 		# Right here because the host KV views above are the first thing
 		# the release needs and every capacity read must come after it.
-		self._recover_kda_record_orphans()
+		self._recover_recurrent_record_orphans()
 
 		if self.enable_prefix_cache:
 			from batchgen.prefix_reuse.config import (
@@ -1784,7 +1756,7 @@ class BatchGenWorker:
 					phase,
 				)
 
-	def _configure_glm5_dispatch_trace(self, batch_sequences) -> None:
+	def _configure_decode_dispatch_trace(self, batch_sequences) -> None:
 		debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
 		self.parallel_manager.configure_decode_dispatch_trace(
 			debug, batch_sequences, self.rank
@@ -2284,7 +2256,7 @@ class BatchGenWorker:
 				# this same gather, so each follower can address its own unit
 				# windows at the wave's prefill end. Empty for a model
 				# without recurrent state.
-				"kda_records": self._kda_record_mirror_payload(uuids),
+				"kda_records": self._recurrent_record_mirror_payload(uuids),
 				# M3 Slice 1c rides THIS gather rather than adding one: the
 				# G-wide snapshot arena's page ids (so every rank can address
 				# its own shard window at the commit boundary) and the leader's
@@ -2370,7 +2342,7 @@ class BatchGenWorker:
 		# 方案甲 follower side, ungated: adopt the leader's per-sequence
 		# record arenas so this rank's unit writes at the prefill end land
 		# in the right windows.
-		self._adopt_kda_record_mirror(entry.get("kda_records") or {})
+		self._adopt_recurrent_record_mirror(entry.get("kda_records") or {})
 		if trajectory:
 			# M3 Slice 1c, follower side. Both halves come from the leader: the
 			# arena this rank writes its own units into, and the hit it must
@@ -4389,7 +4361,7 @@ class BatchGenWorker:
 		)
 		return None if declares is None else declares()
 
-	def _release_kda_state_slots(self, global_sequence_ids: List[int]) -> None:
+	def _release_recurrent_state_slots(self, global_sequence_ids: List[int]) -> None:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -4952,7 +4924,7 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 			owner_requests,
 			local_error,
-			kda_record_pages_per_sequence=self._kda_record_pages_per_sequence(),
+			kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence(),
 			_prefill_pool_segment_host_pages=self._prefill_pool_segment_host_pages,
 		)
 
@@ -4974,7 +4946,7 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 			owner_requests,
 			capacity_rows,
-			kda_record_pages_per_sequence=self._kda_record_pages_per_sequence(),
+			kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence(),
 			_prefill_pool_segment_host_pages=self._prefill_pool_segment_host_pages,
 		)
 
@@ -5138,9 +5110,9 @@ class BatchGenWorker:
 				release_prefix_attachments=self._release_prefix_cache_attachments,
 				host_views_by_group=self._host_views_by_group,
 				allocate_pool_host_pages=self._allocate_prefill_pool_host_pages,
-				reserve_kda_records=self._reserve_kda_records,
-				rollback_kda_record_reservations=self._rollback_kda_record_reservations,
-				kda_record_pages_per_sequence=self._kda_record_pages_per_sequence,
+				reserve_kda_records=self._reserve_recurrent_records,
+				rollback_kda_record_reservations=self._rollback_recurrent_record_reservations,
+				kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence,
 			)
 		except Exception:
 			self._prefill_pool_wave = None
@@ -5542,7 +5514,7 @@ class BatchGenWorker:
 			per_rank_sequence_free=per_rank_sequence_free,
 			per_node_sequence_free=per_node_sequence_free,
 			per_node_host_reclaimable=per_node_host_reclaimable,
-			kda_record_pages=self._kda_record_pages_per_sequence(),
+			kda_record_pages=self._recurrent_record_pages_per_sequence(),
 		)
 
 	def _put_sequences_on_hold(self, uuids: List[str]) -> None:
@@ -5766,7 +5738,7 @@ class BatchGenWorker:
 			if gpu_allocated:
 				self._release_gpu_kv_pages(self._get_local_indices_for_uuids(gpu_allocated))
 			if kda_only:
-				self._release_kda_state_slots([
+				self._release_recurrent_state_slots([
 					self.global_batch.get_sequence(uuid).global_idx
 					for uuid in kda_only
 				])
@@ -6126,7 +6098,7 @@ class BatchGenWorker:
 				self._install_prefill_weight_copy_pipeline(False)
 		logging.info("Deployment max_model_len verified: %s", self.model_context_length)
 
-	def prepare_kimi_k3_startup(self) -> None:
+	def prepare_pre_readiness_startup(self) -> None:
 		"""Run Kimi-K3's workload-independent one-time work before readiness.
 
 		Everything here is fixed by the checkpoint and the topology, not by the
@@ -6157,15 +6129,12 @@ class BatchGenWorker:
 		# server's watchdog names the phase this rank has been sitting in.
 		with self._startup_phase("model-build"):
 			self.Init(None, _K3_STARTUP_MAX_DECODING_LENGTH, 0)
-		with self._startup_phase("extension-preload"):
-			self._preload_kimi_k3_runtime_extensions()
-		# Model-specific native dependencies beyond the family's (e.g. a
-		# sparse-attention indexer's kernels), owned by the model package.
+		# Model-owned native extension preload (family + model-specific kernels).
 		preload_model_extensions = getattr(
 			self.parallel_manager, "preload_runtime_extensions", None
 		)
 		if preload_model_extensions is not None:
-			with self._startup_phase("model-extension-preload"):
+			with self._startup_phase("extension-preload"):
 				preload_model_extensions()
 		with self._startup_phase("communicator-init"):
 			self._ensure_pynccl_communicator()
@@ -6208,72 +6177,6 @@ class BatchGenWorker:
 
 		self._pre_readiness_startup_completed = True
 		logging.info(f"Rank {self.rank}: [K3_STARTUP] Prefill phase ready")
-
-	def _preload_kimi_k3_runtime_extensions(self) -> None:
-		"""Load K3's first-forward CUDA extensions before HTTP readiness."""
-		from batchgen.moe.dispatch_scatter_3d import _load_dispatch_reduce_module
-		from batchgen_kernels.conv1d import _get_ext as _get_causal_conv1d_ext
-		try:
-			from batchgen_kernels.attention.kda_fused_decode import (
-				_get_ext as _get_kda_fused_decode_ext,
-			)
-		except ImportError as exc:
-			raise RuntimeError(
-				f"Rank {self.rank}: required Kimi-K3 extension "
-				f"kda_fused_decode failed to load - {exc}"
-			) from exc
-
-		required_extensions = (
-			("causal_conv1d", _get_causal_conv1d_ext),
-			("dispatch_scatter_3d", _load_dispatch_reduce_module),
-			("kda_fused_decode", _get_kda_fused_decode_ext),
-		)
-		for name, loader in required_extensions:
-			if loader() is None:
-				raise RuntimeError(
-					f"Rank {self.rank}: required Kimi-K3 extension {name} failed to load"
-				)
-			logging.info(
-				f"Rank {self.rank}: [K3_STARTUP] Loaded runtime extension {name}"
-			)
-
-		# K3's pure-BF16 NoPE decode consumes these two symbols directly.  Import,
-		# validate, and kernel-warm them here so its function-local cached import
-		# cannot trigger extension setup after the server has reported ready.
-		try:
-			import flash_mla
-		except ImportError as e:
-			raise RuntimeError(
-				f"Rank {self.rank}: required Kimi-K3 extension flash_mla failed to load - {e}"
-			)
-		for symbol in ("flash_mla_with_kvcache", "get_mla_metadata"):
-			if not callable(getattr(flash_mla, symbol, None)):
-				raise RuntimeError(
-					f"Rank {self.rank}: required Kimi-K3 extension flash_mla is "
-					f"missing callable {symbol}"
-				)
-		self._warmup_kimi_k3_flash_mla(flash_mla)
-		logging.info(
-			f"Rank {self.rank}: [K3_STARTUP] Loaded and warmed runtime extension flash_mla"
-		)
-
-	def _warmup_kimi_k3_flash_mla(self, flash_mla) -> None:
-		"""Launch the exact K3 decode kernel once before HTTP readiness."""
-		device = torch.device("cuda", torch.cuda.current_device())
-		cache_seqlens = torch.ones((1,), dtype=torch.int32, device=device)
-		query = torch.zeros(
-			(1, 1, 12, 576), dtype=torch.bfloat16, device=device
-		)
-		blocked_k = torch.zeros(
-			(1, 64, 1, 576), dtype=torch.bfloat16, device=device
-		)
-		block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
-		# Warm the same capability-selected kernel the decode forward uses
-		# (flash_mla on Hopper, flashinfer trtllm-gen on Blackwell).
-		from batchgen.attention.mla.paged_decode import mla_paged_decode
-
-		mla_paged_decode(query, blocked_k, block_table, cache_seqlens, 512, 576 ** -0.5)
-		torch.cuda.synchronize(device)
 
 	def _group_token_totals(self):
 		"""(sequences, prompt tokens, decoded tokens) of the current batch group."""
@@ -6709,7 +6612,7 @@ class BatchGenWorker:
 						# records (reserved at admission) and frees the GPU
 						# KDA slots. After the prefix-reuse commit boundary
 						# above, which still reads the live slots.
-						self._offload_kda_states_at_prefill_end(
+						self._offload_recurrent_states_at_prefill_end(
 							local_prefill_indices
 						)
 						if num_retired:
@@ -6793,7 +6696,7 @@ class BatchGenWorker:
 					# 方案甲, same ordering point: every rank of every serve
 					# group has returned from its own record unit writes, so
 					# the owner can retain each written record's pages.
-					self._retain_kda_records_at_prefill_end()
+					self._retain_recurrent_records_at_prefill_end()
 					if pool_wave_start is not None:
 						logging.info("[METRICS] %s", json.dumps({
 							"component": "prefix_pool",
@@ -6900,12 +6803,12 @@ class BatchGenWorker:
 						sync_sequence_metadata=self._sync_sequence_metadata,
 						assign_decode_dp_groups=self._assign_decode_dp_groups,
 						check_local_binding_matches_group=self._check_local_binding_matches_group,
-						restore_kda_states_for_decode=self._restore_kda_states_for_decode,
+						restore_kda_states_for_decode=self._restore_recurrent_states_for_decode,
 						get_local_indices_for_uuids=self._get_local_indices_for_uuids,
 						debug_sequences_for_decode_uuids=self._debug_sequences_for_decode_uuids,
 						adopt_debug_state=self._adopt_debug_state,
 						debug_values=self._debug_values,
-						configure_dispatch_trace=self._configure_glm5_dispatch_trace,
+						configure_dispatch_trace=self._configure_decode_dispatch_trace,
 						config_decoding_for_batch=self._config_decoding_for_batch,
 						sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
 						bind_decode_attention_metadata_for_graph_config=(
@@ -7497,7 +7400,7 @@ class BatchGenWorker:
 			return
 		raise ValueError(f"unknown phase-switch direction {direction!r}")
 
-	def _read_phase_k3_prefill_profile(self):
+	def _read_phase_prefill_profile(self):
 		return self._phase_k3_prefill_profile
 
 	def _read_phase_prefill_debug(self):
@@ -7857,7 +7760,7 @@ class BatchGenWorker:
 			attn_group_size=self._prefill_attn_tp_size(),
 			live_phase_key=self._live_phase_key,
 			pending_kv_append_tasks=getattr(self, "_pending_kv_append_tasks", ()),
-			phase_k3_prefill_profile=self._read_phase_k3_prefill_profile,
+			phase_k3_prefill_profile=self._read_phase_prefill_profile,
 			phase_prefill_debug=self._read_phase_prefill_debug,
 			prefix=self._prefix,
 			traj=self._traj,
@@ -9643,7 +9546,7 @@ class BatchGenWorker:
 			_load_materialized_segments=self._load_materialized_segments,
 			_prefill_model_pass=self._prefill_model_pass,
 			_select_tokens=self._select_tokens,
-			_release_kda_state_slots=self._release_kda_state_slots,
+			_release_recurrent_state_slots=self._release_recurrent_state_slots,
 			_drop_prefill_pool_offload_recorder=self._drop_prefill_pool_offload_recorder,
 			_unbind_prefill_pool_segments=self._unbind_prefill_pool_segments,
 			_write_prefill_tokens=self._write_prefill_tokens,
@@ -9950,7 +9853,7 @@ class BatchGenWorker:
 	# completion. The prefix-reuse frontier channel above stays a separate,
 	# debug-gated store for cross-request reuse; the two never share records.
 
-	def _get_kda_record_store(self):
+	def _get_recurrent_record_store(self):
 		"""The per-sequence KDA record store, or None for a stateless model.
 
 		Built on first use like the frontier committer, but gate-free: it
@@ -9980,7 +9883,7 @@ class BatchGenWorker:
 			),
 		)
 
-	def _recover_kda_record_orphans(self) -> None:
+	def _recover_recurrent_record_orphans(self) -> None:
 		"""Pool startup: release the records a dead cohort left behind.
 
 		The orphan this repairs: a record RETAINED before the restart has
@@ -10047,13 +9950,13 @@ class BatchGenWorker:
 		finally:
 			region.close()
 
-	def _kda_record_pages_per_sequence(self) -> int:
+	def _recurrent_record_pages_per_sequence(self) -> int:
 		"""Host pages ONE sequence's record reserves -- a model constant at
 		fixed U; exactly 0 for a model without recurrent state."""
-		store = self._get_kda_record_store()
+		store = self._get_recurrent_record_store()
 		return 0 if store is None else int(store.record_pages)
 
-	def _reserve_kda_records(self, owner_uuids) -> None:
+	def _reserve_recurrent_records(self, owner_uuids) -> None:
 		"""Admission: reserve each owned sequence's record pages, exactly.
 
 		Runs inside the host-KV reservation transaction, on the host-KV owner
@@ -10063,21 +9966,21 @@ class BatchGenWorker:
 		bug surfacing -- it fails the transaction collectively and the wave
 		stays queueing; a committed write can then never hit out-of-space.
 		"""
-		store = self._get_kda_record_store()
+		store = self._get_recurrent_record_store()
 		if store is None:
 			return
 		for uuid in owner_uuids:
 			seq = self.global_batch.get_sequence(uuid)
 			store.reserve(int(seq.global_idx))
 
-	def _rollback_kda_record_reservations(self, global_ids) -> None:
+	def _rollback_recurrent_record_reservations(self, global_ids) -> None:
 		"""Give back this wave's record reservations after a failed admission."""
 		store = self._traj.kda_record_store
 		if store is None:
 			return
 		store.rollback_reserved([int(gid) for gid in global_ids])
 
-	def _kda_record_mirror_payload(self, uuids) -> dict:
+	def _recurrent_record_mirror_payload(self, uuids) -> dict:
 		"""The owner's record arenas for the G>1 host-KV mirror."""
 		store = self._traj.kda_record_store
 		if store is None:
@@ -10087,11 +9990,11 @@ class BatchGenWorker:
 			for uuid in uuids
 		])
 
-	def _adopt_kda_record_mirror(self, payload: dict) -> None:
+	def _adopt_recurrent_record_mirror(self, payload: dict) -> None:
 		"""Follower side of the mirror: install the owner's record arenas."""
 		if not payload:
 			return
-		store = self._get_kda_record_store()
+		store = self._get_recurrent_record_store()
 		if store is None:
 			raise RuntimeError(
 				f"Rank {self.rank}: the serve-group leader mirrored "
@@ -10100,7 +10003,7 @@ class BatchGenWorker:
 			)
 		store.adopt(payload)
 
-	def _offload_kda_states_at_prefill_end(self, local_sequence_ids) -> None:
+	def _offload_recurrent_states_at_prefill_end(self, local_sequence_ids) -> None:
 		"""Write every prefilled row's state into its record; free the slots.
 
 		The sequence's REAL prefill end: after the prefix-reuse commit
@@ -10111,7 +10014,7 @@ class BatchGenWorker:
 		GPU slots -- which is what ends the slot's prefill-wave occupancy.
 		"""
 		from batchgen.worker import kda_lifecycle
-		store = self._get_kda_record_store()
+		store = self._get_recurrent_record_store()
 		if store is None or not local_sequence_ids:
 			return
 		sequences = []
@@ -10132,7 +10035,7 @@ class BatchGenWorker:
 			rank=self.rank,
 		)
 
-	def _retain_kda_records_at_prefill_end(self) -> None:
+	def _retain_recurrent_records_at_prefill_end(self) -> None:
 		"""Post-barrier: the owner makes every written record resident.
 
 		Runs right after the pass's unconditional ``dist.barrier()`` -- the
@@ -10146,7 +10049,7 @@ class BatchGenWorker:
 			return
 		store.retain_written()
 
-	def _restore_kda_states_for_decode(self, decode_uuids) -> None:
+	def _restore_recurrent_states_for_decode(self, decode_uuids) -> None:
 		"""Decode admission: restore first-entry rows from their records.
 
 		A row still holding a live slot (ON_HOLD re-entry, continuing decode)
@@ -10155,7 +10058,7 @@ class BatchGenWorker:
 		layout. A row with neither is state loss and raises by name.
 		"""
 		from batchgen.worker import kda_lifecycle
-		store = self._get_kda_record_store()
+		store = self._get_recurrent_record_store()
 		if store is None:
 			return
 		group_size, group_rank, _is_leader = self._trajectory_group_geometry()
@@ -11742,93 +11645,6 @@ class BatchGenWorker:
 		self._setup_cuda_graphs(gpu_manager)
 		self._finalize_gpu_kv_pool_after_capture(gpu_manager)
 
-	@staticmethod
-	def _glm5_dsa_graph_score_capacity_tokens(
-		primary_page_table,
-		primary_page_size: int,
-		aux_page_table,
-		aux_page_size: int,
-		*,
-		deployment_context_tokens: int,
-		span_cap_tokens: int | None = None,
-	) -> int:
-		"""Token span the whole-model decode graph is captured for.
-
-		`deployment_context_tokens` is the bound from
-		`_deployment_context_bound_tokens` and is REQUIRED: it is the only term
-		here that does not move with the batch, and dropping it (which an
-		optional argument defaulting to None used to allow whenever the model
-		config carried no `max_position_embeddings`) leaves the span at
-		whatever the page tables happened to be sized for when the FIRST
-		decode batch created them.
-
-		The page-table terms stay in the `min` as hardware limits — a span
-		wider than a table's columns is unaddressable — and `span_cap_tokens`
-		applies the context-proportional statics budget.
-		"""
-		if int(deployment_context_tokens) <= 0:
-			raise RuntimeError(
-				"the DSA CUDA graph span requires a positive deployment context "
-				f"bound, got {deployment_context_tokens}; model_context_length is "
-				"set during core initialization and must be available before capture"
-			)
-		primary_capacity = int(primary_page_table.shape[1]) * int(primary_page_size)
-		aux_capacity = int(aux_page_table.shape[1]) * int(aux_page_size)
-		capacities = [
-			primary_capacity,
-			aux_capacity,
-			int(deployment_context_tokens),
-		]
-		if span_cap_tokens is not None and int(span_cap_tokens) > 0:
-			capacities.append(int(span_cap_tokens))
-		capacity = min(capacities)
-		if capacity <= 0:
-			raise RuntimeError(
-				"GLM-5 DSA CUDA graph requires positive primary/aux page-table capacity"
-			)
-		return capacity
-
-	def _glm5_dsa_graph_required_tokens(
-		self,
-		active_sequence_ids: Sequence[int],
-		*,
-		page_size: int,
-	) -> int:
-		"""Smallest page-aligned decode length the current graph must cover.
-
-		Budget-based: ``kv_token_budget`` bounds every row's final length for
-		the whole graph lifetime, so a graph specialized on this value can never
-		be outgrown mid-lifetime. With no live row to read a budget from, the
-		graph must cover any row admission can still produce, which is the
-		deployment bound. The worker-wide ``max_input_length +
-		max_decoding_length`` describes only the first pool batch.
-		"""
-		budgets = [
-			int(seq.kv_token_budget)
-			for seq in self.global_batch
-			if seq.status != SequenceStatus.COMPLETED
-		] if self.global_batch is not None else []
-		if not budgets and active_sequence_ids:
-			by_gid = {
-				int(seq.global_idx): seq
-				for seq in self.global_batch
-			} if self.global_batch is not None else {}
-			budgets = [
-				int(by_gid[seq_id].kv_token_budget)
-				for seq_id in active_sequence_ids
-				if int(seq_id) in by_gid
-			]
-		if budgets:
-			required = max(budgets)
-		else:
-			required = self._deployment_context_bound_tokens()
-			if required <= 0:
-				raise RuntimeError(
-					"GLM-5 DSA graph span with no live row requires the deployment "
-					"max_model_len, which is unset before core init"
-				)
-		return math.ceil(required / int(page_size)) * int(page_size)
-
 	def _debug_flag_enabled(self, value) -> bool:
 		if isinstance(value, bool):
 			return value
@@ -12196,7 +12012,7 @@ class BatchGenWorker:
 					_step_probe_request,
 				)
 		self._decode_profile_step(bound_debug, len(batch))
-		self._configure_glm5_dispatch_trace(global_decode_sequences)
+		self._configure_decode_dispatch_trace(global_decode_sequences)
 		return probe_mismatch_logged
 
 	def _rebind_decode_replay_model_metadata(
@@ -12240,7 +12056,7 @@ class BatchGenWorker:
 			# indexer scoring. Computing once here instead of inside
 			# every layer's _forward_decode_dsa drops 77 of 78 D2H syncs
 			# per decode step on DSA models (GLM-5).
-			_reset_glm5_dsa_step_state(
+			reset_sparse_decode_step_state(
 				GLM5AttnWrapper,
 				_bound_state.cache_seqlens,
 				getattr(self.model_config, "index_topk", None),

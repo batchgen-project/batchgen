@@ -271,7 +271,7 @@ def test_persistent_builder_uses_the_server_mode_and_one_key_path():
 
 def test_k3_startup_reads_the_server_mode_without_priming():
     builder = ast.unparse(
-        _function(WORKER.read_text(), "prepare_kimi_k3_startup")
+        _function(WORKER.read_text(), "prepare_pre_readiness_startup")
     )
     assert "startup_prefill_mode = self._server_prefill_moe_mode()" in builder
     assert "_prefill_moe_mode_in_effect" not in builder

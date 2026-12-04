@@ -1735,24 +1735,97 @@ class KimiLinearParallelStrategyManager:
         )
         self._decode_graph.install()
 
+    def _warmup_flash_mla(self, flash_mla) -> None:
+        """Launch the exact K3 decode kernel once before HTTP readiness."""
+        device = torch.device("cuda", torch.cuda.current_device())
+        cache_seqlens = torch.ones((1,), dtype=torch.int32, device=device)
+        query = torch.zeros(
+            (1, 1, 12, 576), dtype=torch.bfloat16, device=device
+        )
+        blocked_k = torch.zeros(
+            (1, 64, 1, 576), dtype=torch.bfloat16, device=device
+        )
+        block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        # Warm the same capability-selected kernel the decode forward uses
+        # (flash_mla on Hopper, flashinfer trtllm-gen on Blackwell).
+        from batchgen.attention.mla.paged_decode import mla_paged_decode
+
+        mla_paged_decode(query, blocked_k, block_table, cache_seqlens, 512, 576 ** -0.5)
+        torch.cuda.synchronize(device)
+
+    def _preload_family_runtime_extensions(self) -> tuple:
+        """Load Kimi-K3's first-forward CUDA extensions before HTTP readiness."""
+        from batchgen.moe.dispatch_scatter_3d import _load_dispatch_reduce_module
+        from batchgen_kernels.conv1d import _get_ext as _get_causal_conv1d_ext
+        try:
+            from batchgen_kernels.attention.kda_fused_decode import (
+                _get_ext as _get_kda_fused_decode_ext,
+            )
+        except ImportError as exc:
+            raise RuntimeError(
+                f"Rank {self.rank}: required Kimi-K3 extension "
+                f"kda_fused_decode failed to load - {exc}"
+            ) from exc
+
+        required_extensions = (
+            ("causal_conv1d", _get_causal_conv1d_ext),
+            ("dispatch_scatter_3d", _load_dispatch_reduce_module),
+            ("kda_fused_decode", _get_kda_fused_decode_ext),
+        )
+        loaded = []
+        for name, loader in required_extensions:
+            try:
+                ext = loader()
+            except Exception as e:
+                raise RuntimeError(
+                    f"Rank {self.rank}: required Kimi-K3 extension {name} failed to load - {e}"
+                ) from e
+            if ext is None:
+                raise RuntimeError(
+                    f"Rank {self.rank}: required Kimi-K3 extension {name} failed to load"
+                )
+            loaded.append(name)
+            logging.info(
+                f"Rank {self.rank}: [K3_STARTUP] Loaded runtime extension {name}"
+            )
+
+        try:
+            import flash_mla
+        except ImportError as e:
+            raise RuntimeError(
+                f"Rank {self.rank}: required Kimi-K3 extension flash_mla failed to load - {e}"
+            ) from e
+        for symbol in ("flash_mla_with_kvcache", "get_mla_metadata"):
+            if not callable(getattr(flash_mla, symbol, None)):
+                raise RuntimeError(
+                    f"Rank {self.rank}: required Kimi-K3 extension flash_mla is "
+                    f"missing callable {symbol}"
+                )
+        self._warmup_flash_mla(flash_mla)
+        loaded.append("flash_mla")
+        logging.info(
+            f"Rank {self.rank}: [K3_STARTUP] Loaded and warmed runtime extension flash_mla"
+        )
+        return tuple(loaded)
+
     def preload_runtime_extensions(self) -> tuple:
         """Model-specific native dependencies, resolved before readiness.
 
-        The worker's pre-readiness startup pass calls this after its own
-        family-wide preload. Kimi-K3.1's DSA layers reach kernels no Kimi-K3
-        layer does (``dsa_runtime``); a dense model has nothing to add.
-        Returns the names resolved.
+        Loads Kimi-K3's family-wide extensions first, then any DSA-specific
+        runtime kernels (Kimi-K3.1). Returns the names resolved.
         """
+        resolved = list(self._preload_family_runtime_extensions())
         dsa = getattr(self.loaded_model_config, "dsa", None)
         if dsa is None or dsa() is None:
-            return ()
+            return tuple(resolved)
         from .dsa_runtime import preload_dsa_runtime
 
-        resolved = preload_dsa_runtime()
+        dsa_resolved = preload_dsa_runtime()
         logging.info(
-            "Rank %s: [K3_STARTUP] Loaded DSA runtime %s", self.rank, list(resolved)
+            "Rank %s: [K3_STARTUP] Loaded DSA runtime %s", self.rank, list(dsa_resolved)
         )
-        return resolved
+        resolved.extend(dsa_resolved)
+        return tuple(resolved)
 
     def prewarm_deepep_exchange(self) -> bool:
         """Build the process-lifetime DeepEP low-latency buffer at startup.

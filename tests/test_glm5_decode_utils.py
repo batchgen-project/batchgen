@@ -844,7 +844,7 @@ def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
         types.SimpleNamespace(batch_id="batch-a", global_idx=3),
     ]
 
-    worker._configure_glm5_dispatch_trace(seqs)
+    worker._configure_decode_dispatch_trace(seqs)
     assert GLM5AttnWrapper.glm5_dispatch_trace_enabled
     assert GLM5AttnWrapper.glm5_dispatch_trace_context == {
         "rank": 0,
@@ -882,7 +882,7 @@ def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
     }
 
     monkeypatch.setattr(ps, "batchgen_debug", {}, raising=False)
-    worker._configure_glm5_dispatch_trace(seqs)
+    worker._configure_decode_dispatch_trace(seqs)
     assert not GLM5AttnWrapper.glm5_dispatch_trace_enabled
     assert GLM5AttnWrapper.glm5_dispatch_counts == {}
 

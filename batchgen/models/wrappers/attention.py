@@ -394,3 +394,32 @@ class AttnWrapperBase(BaseModuleWrapper):
         Override in subclass if FP8 caching is needed.
         """
         pass
+
+
+def reset_sparse_decode_step_state(wrapper_cls, cache_seqlens, index_topk) -> None:
+    """Per-decode-step sparse-index state reset for the eager decode path.
+
+    Computes the dense short-circuit hint once per step (77 of 78 D2H syncs
+    saved on sparse-index models), and ALWAYS clears the previous step's reused
+    top-k indices before layer 0 runs. The clear must be unconditional: when
+    the model config carries ``index_topk``, a clear nested under the hint's
+    else-branch never executes and shared reuse-topk layers can consume a stale
+    top-k from the previous step. The graph-config path resets it separately.
+    """
+    # NOTE: for GLM-5.2 this branch is currently unreachable, and that is a
+    # defect being tracked elsewhere, not a property to rely on: the engine
+    # ModelConfig projection drops ``index_topk``, so the caller's
+    # ``getattr(self.model_config, "index_topk", None)`` is always None and
+    # ``_dsa_short_count`` stays None. See sub-project
+    # ``batchgen-glm52-index-topk-config-projection-loss``, which owns the
+    # fix (project the field / fail loud instead of defaulting to None). Once
+    # that lands, this ``.sum().item()`` becomes a live per-step device sync
+    # on the eager selector path and has to be gated on the non-graph path —
+    # so the line stays here rather than being deleted as dead code.
+    if index_topk is not None:
+        wrapper_cls._dsa_short_count = int(
+            (cache_seqlens <= int(index_topk)).sum().item()
+        )
+    else:
+        wrapper_cls._dsa_short_count = None
+    wrapper_cls._dsa_prev_topk_indices = None

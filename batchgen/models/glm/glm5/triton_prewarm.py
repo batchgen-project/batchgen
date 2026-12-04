@@ -417,6 +417,82 @@ class Glm5DecodeGeometry:
                 self.span_cap_tokens)
 
 
+def glm5_dsa_graph_score_capacity_tokens(
+    primary_page_table,
+    primary_page_size: int,
+    aux_page_table,
+    aux_page_size: int,
+    *,
+    deployment_context_tokens: int,
+    span_cap_tokens: int | None = None,
+) -> int:
+    """Token span the GLM-5 whole-model decode graph is captured for.
+
+    ``deployment_context_tokens`` is REQUIRED so the captured span is anchored
+    by the deployment context bound rather than whatever width the first decode
+    batch happened to allocate. The page-table terms remain hardware limits and
+    ``span_cap_tokens`` applies the context-proportional statics budget.
+    """
+    if int(deployment_context_tokens) <= 0:
+        raise RuntimeError(
+            "the DSA CUDA graph span requires a positive deployment context "
+            f"bound, got {deployment_context_tokens}; model_context_length is "
+            "set during core initialization and must be available before capture"
+        )
+    primary_capacity = int(primary_page_table.shape[1]) * int(primary_page_size)
+    aux_capacity = int(aux_page_table.shape[1]) * int(aux_page_size)
+    capacities = [
+        primary_capacity,
+        aux_capacity,
+        int(deployment_context_tokens),
+    ]
+    if span_cap_tokens is not None and int(span_cap_tokens) > 0:
+        capacities.append(int(span_cap_tokens))
+    capacity = min(capacities)
+    if capacity <= 0:
+        raise RuntimeError(
+            "GLM-5 DSA CUDA graph requires positive primary/aux page-table capacity"
+        )
+    return capacity
+
+
+def glm5_dsa_graph_required_tokens(
+    worker,
+    active_sequence_ids: Sequence[int],
+    *,
+    page_size: int,
+) -> int:
+    """Smallest page-aligned decode length the GLM-5 DSA graph must cover."""
+    import math
+    from batchgen.sequence import SequenceStatus
+
+    budgets = [
+        int(seq.kv_token_budget)
+        for seq in worker.global_batch
+        if seq.status != SequenceStatus.COMPLETED
+    ] if worker.global_batch is not None else []
+    if not budgets and active_sequence_ids:
+        by_gid = {
+            int(seq.global_idx): seq
+            for seq in worker.global_batch
+        } if worker.global_batch is not None else {}
+        budgets = [
+            int(by_gid[seq_id].kv_token_budget)
+            for seq_id in active_sequence_ids
+            if int(seq_id) in by_gid
+        ]
+    if budgets:
+        required = max(budgets)
+    else:
+        required = worker._deployment_context_bound_tokens()
+        if required <= 0:
+            raise RuntimeError(
+                "GLM-5 DSA graph span with no live row requires the deployment "
+                "max_model_len, which is unset before core init"
+            )
+    return math.ceil(required / int(page_size)) * int(page_size)
+
+
 # ============================================================================
 #  Unreachable kernels (section D): predicates logged at prewarm time
 # ============================================================================

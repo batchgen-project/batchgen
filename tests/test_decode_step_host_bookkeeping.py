@@ -198,9 +198,14 @@ def test_the_dsa_step_state_write_stays_and_names_its_tracking_record():
     # The index_topk branch is unreachable today only because the engine
     # config projection drops the field. Deleting it here would delete the
     # surface that record's fix lands on, so both the write and the pointer
-    # to the record must survive.
-    fn = _method("_reset_glm5_dsa_step_state")
-    body = ast.get_source_segment(SOURCE, fn)
+    # to the record must survive (now owned by batchgen/models/wrappers/attention.py).
+    attn_src = (Path(__file__).resolve().parents[1] / "batchgen" / "models" / "wrappers" / "attention.py").read_text()
+    attn_tree = ast.parse(attn_src)
+    fn = next(
+        n for n in ast.walk(attn_tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "reset_sparse_decode_step_state"
+    )
+    body = ast.get_source_segment(attn_src, fn)
     assert "batchgen-glm52-index-topk-config-projection-loss" in body
     guard = next(n for n in ast.walk(fn) if isinstance(n, ast.If))
     assert ast.unparse(guard.test) == "index_topk is not None"

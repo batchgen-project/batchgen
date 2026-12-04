@@ -50,7 +50,7 @@ PINS = {
                 "prefill",
                 "prefill_prepacked",
                 "prepare_deployment",
-                "prepare_kimi_k3_startup",
+                "prepare_pre_readiness_startup",
                 "set_admission_queue",
                 "set_cohort_shutdown_probe",
                 "set_decode_watchdog",
@@ -121,7 +121,7 @@ PINS = {
                     "params": ["self"],
                     "returns": None,
                 },
-                "prepare_kimi_k3_startup": {
+                "prepare_pre_readiness_startup": {
                     "params": ["self"],
                     "returns": "None",
                 },

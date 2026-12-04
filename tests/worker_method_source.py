@@ -506,7 +506,7 @@ class _ContextToWorker(ast.NodeTransformer):
                 "_load_materialized_segments": (
                     "self._load_materialized_segments"
                 ),
-                "_release_kda_state_slots": "self._release_kda_state_slots",
+                "_release_recurrent_state_slots": "self._release_recurrent_state_slots",
                 "_drop_prefill_pool_offload_recorder": (
                     "self._drop_prefill_pool_offload_recorder"
                 ),
@@ -1547,7 +1547,7 @@ def context_function_as_worker_method(node: ast.FunctionDef) -> ast.FunctionDef:
             "self._admission_shared_prefix_segments(all_candidates)"
         ).body[0])
         method.body.insert(2, ast.parse(
-            "kda_record_pages = self._kda_record_pages_per_sequence()"
+            "kda_record_pages = self._recurrent_record_pages_per_sequence()"
         ).body[0])
     ast.fix_missing_locations(method)
     return method

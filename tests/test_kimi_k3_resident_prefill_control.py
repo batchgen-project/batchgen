@@ -318,7 +318,7 @@ def test_prefill_only_completion_releases_kda_without_paged_gpu_kv():
         _gather_completed_tokens=lambda uuids: {"u": "<|sep|>"},
         _release_gpu_kv_pages=lambda local_ids: calls.gpu.append(local_ids),
         _get_local_indices_for_uuids=lambda uuids: [0],
-        _release_kda_state_slots=lambda global_ids: calls.kda.append(global_ids),
+        _release_recurrent_state_slots=lambda global_ids: calls.kda.append(global_ids),
         _release_host_kv_pages_for_batch=(
             lambda uuids, *, remaining_decode_uuids: calls.host.append(uuids)
         ),
@@ -375,7 +375,7 @@ def test_prefill_completion_does_not_double_release_kda_with_gpu_kv():
         _gather_completed_tokens=lambda uuids: {"u": "<|sep|>"},
         _release_gpu_kv_pages=lambda local_ids: calls.gpu.append(local_ids),
         _get_local_indices_for_uuids=lambda uuids: [0],
-        _release_kda_state_slots=lambda global_ids: calls.kda.append(global_ids),
+        _release_recurrent_state_slots=lambda global_ids: calls.kda.append(global_ids),
         _release_host_kv_pages_for_batch=(
             lambda uuids, *, remaining_decode_uuids: None
         ),

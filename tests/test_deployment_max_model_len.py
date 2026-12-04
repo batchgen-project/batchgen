@@ -151,8 +151,9 @@ def test_glm_graph_and_prewarm_use_the_same_non_page_aligned_length(monkeypatch)
     )
     geometry, _, _ = TP.decode_geometry(
         SimpleNamespace(primary=manager, auxiliary=manager), _shapes(), [1, 2])
-    score_capacity = load_worker_methods(["_glm5_dsa_graph_score_capacity_tokens"], {})[
-        "_glm5_dsa_graph_score_capacity_tokens"]
+    from batchgen.models.glm.glm5.triton_prewarm import (
+        glm5_dsa_graph_score_capacity_tokens as score_capacity,
+    )
     table = SimpleNamespace(shape=(2, 3))
     span = score_capacity(table, 64, table, 64, deployment_context_tokens=129)
     assert span == geometry.graph_max_seqlen == 129
