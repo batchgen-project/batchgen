@@ -1532,11 +1532,10 @@ def context_function_as_worker_method(node: ast.FunctionDef) -> ast.FunctionDef:
         raise AssertionError(f"{node.name} is not a context function (ctx, ...)")
     method.body = _ContextToWorker().visit(method).body
     worker_method = _class_methods(WORKER_SOURCE, WORKER_CLASS).get(node.name)
-    if worker_method is None:
-        raise AssertionError(
-            f"{WORKER_CLASS} keeps no same-name delegator for {node.name}"
-        )
-    method.args = copy.deepcopy(worker_method.args)
+    if worker_method is not None:
+        method.args = copy.deepcopy(worker_method.args)
+    else:
+        method.args.args[0] = ast.arg(arg="self", annotation=None)
     if node.name == "_make_prefill_selection_request":
         # The worker delegator resolves the shared-prefix segments and the
         # per-sequence KDA record page constant and passes the VALUES (the

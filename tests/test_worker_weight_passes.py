@@ -579,34 +579,9 @@ def test_every_decode_step_runs_inside_a_weight_pass():
     assert any(line < calls[0].lineno for line in begins)
     assert any(line > calls[0].lineno for line in ends)
 
-    for helper_name in (
-        "run_legacy_cpu_attn_decode_step",
-        "run_legacy_microbatch_gpu_decode_step",
-    ):
-        helper = next(
-            n for n in ENGINE_TREE.body
-            if isinstance(n, ast.FunctionDef) and n.name == helper_name
-        )
-        calls = _forward_calls(helper, lambda func: func == "model")
-        assert len(calls) == 1, helper_name
-        h_begins = [n.lineno for n in ast.walk(helper) if _is_pass_call(n, "begin")]
-        h_ends = [n.lineno for n in ast.walk(helper) if _is_pass_call(n, "end")]
-        assert any(line < calls[0].lineno for line in h_begins), helper_name
-        assert any(line > calls[0].lineno for line in h_ends), helper_name
-
     # One scope around the whole call, so every return of the decode loop
-    # closes the pass the last step carried. The legacy modes run inside the
-    # same call.
+    # closes the pass the last step carried.
     _assert_called_in_scope("generate", "decoding_continuous", "decode")
-    legacy_callers = {
-        function.name
-        for function in WORKER_CLASS.body
-        if isinstance(function, ast.FunctionDef)
-        and _forward_calls(
-            function, lambda func: func == "self._decoding_legacy_modes"
-        )
-    }
-    assert legacy_callers == {"decoding_continuous"}
 
 
 # Every way the worker drives the model: the model or its inner model (called
@@ -633,9 +608,7 @@ def test_no_other_model_forward_escapes_the_weight_passes():
     sites or a listed unstreamed one; ``_decode_model_forward`` is the
     forward itself."""
     wrapped = {
-        "prefill", "_prefill_model_pass",
-        "_decoding_legacy_modes", "_decode_model_forward",
-        "run_legacy_cpu_attn_decode_step", "run_legacy_microbatch_gpu_decode_step",
+        "prefill", "_prefill_model_pass", "_decode_model_forward",
     }
     found = set()
     engine_fns = [n for n in ENGINE_TREE.body if isinstance(n, ast.FunctionDef)]

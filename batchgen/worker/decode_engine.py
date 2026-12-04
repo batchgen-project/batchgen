@@ -15,7 +15,6 @@ MODULE_CONTRACT = {
         "batch_sequences[].prompt_length",
         "batch_sequences[].repair_context_identity",
         "batch_sequences[].uuid",
-        "core_engine.submit_to_KV_queue",
         "decode_step_graph.begin_decode_step",
         "decode_step_graph.end_decode_step",
         "decode_step_graph.replay_whole_model_step",
@@ -60,9 +59,7 @@ MODULE_CONTRACT = {
         "graph_state.make_batch_state",
         "graph_state.whole_model_graph",
         "local_to_uuid_map.get",
-        "model_config.num_hidden_layers",
         "new_tokens.shape",
-        "new_tokens.to",
         "new_tokens_pinned.shape",
         "new_tokens_ready.record",
         "pending_async_load_task.wait",
@@ -1960,71 +1957,6 @@ def finalize_decode_wave_interval(
     return DecodeWaveExitOutcome(break_for_prefill=False)
 
 
-@dataclass(frozen=True, slots=True)
-class LegacyDecodeBoundaryOutcome:
-    decode_uuids: List[str]
-    batch: List[int]
-    should_break: bool
-
-
-def run_legacy_decode_page_boundary(
-    *,
-    decode_uuids: List[str],
-    batch: List[int],
-    new_token_idx: int,
-    uuid_to_local_map: Mapping[str, int],
-    sequences_with_gpu_kv: GpuResidencySet,
-    completion_edge: Any,
-    barrier: Callable[[], None],
-    check_and_handle_completions: Callable[
-        [List[str], List[int], int], tuple[List[str], List[int], List[str]]
-    ],
-    update_batch_status: Callable[[List[str], SequenceStatus, Any], None],
-    gather_completed_tokens: Callable[[List[str]], Mapping[str, Any]],
-    get_local_indices_for_uuids: Callable[[List[str]], List[int]],
-    release_gpu_kv_pages: Callable[[List[int]], None],
-    release_host_kv_pages_for_batch: Callable[..., None],
-    report_completion: Callable[..., None],
-    try_load_new_sequences: Callable[
-        [List[str], List[int]], tuple[List[str], List[int]]
-    ],
-) -> LegacyDecodeBoundaryOutcome:
-    """Slot 17: legacy decode page-boundary completion, KV release, and reload."""
-    barrier()
-
-    decode_uuids, batch, completed_uuids = check_and_handle_completions(
-        decode_uuids, batch, new_token_idx
-    )
-
-    if completed_uuids:
-        update_batch_status(
-            completed_uuids, SequenceStatus.COMPLETED, completion_edge
-        )
-        gathered_texts = gather_completed_tokens(completed_uuids)
-        # ORDERING FIX: release GPU/host KV BEFORE report_completion pops local_map entries.
-        my_completed = [u for u in completed_uuids if u in uuid_to_local_map]
-        if my_completed:
-            gpu_allocated = [u for u in my_completed if u in sequences_with_gpu_kv]
-            if gpu_allocated:
-                release_gpu_kv_pages(get_local_indices_for_uuids(gpu_allocated))
-        release_host_kv_pages_for_batch(
-            completed_uuids,
-            remaining_decode_uuids=decode_uuids,
-        )
-        for uuid in completed_uuids:
-            report_completion(uuid, gathered_text=gathered_texts.get(uuid))
-
-    if decode_uuids:
-        decode_uuids, batch = try_load_new_sequences(decode_uuids, batch)
-
-    barrier()
-    return LegacyDecodeBoundaryOutcome(
-        decode_uuids=decode_uuids,
-        batch=batch,
-        should_break=not decode_uuids,
-    )
-
-
 def _advance_legacy_decode_sequences(
     *,
     batch: List[int],
@@ -2065,168 +1997,6 @@ def _advance_legacy_decode_sequences(
             else:
                 seq._rep_last_token = token_id
                 seq._rep_count = 1
-
-
-def run_legacy_cpu_attn_decode_step(
-    *,
-    new_tokens: torch.Tensor,
-    batch: List[int],
-    new_token_idx: int,
-    rank: int,
-    torch_device: Any,
-    use_mask_position_ids: bool,
-    model: Any,
-    global_batch: Any,
-    local_to_uuid_map: Mapping[int, str],
-    weight_passes: Any,
-    attn_wrapper_base: Any,
-    rep_detection: bool,
-    bind_step: Callable[..., None],
-    create_position_ids_from_attention_mask: Callable[[torch.Tensor], torch.Tensor],
-    select_tokens: Callable[[torch.Tensor, List[Any]], torch.Tensor],
-    update_new_token: Callable[[torch.Tensor, List[int], int], List[int]],
-    should_stop_at_eos: Callable[[int, Any], bool],
-    repetition_check_enabled: Callable[[Any], bool],
-) -> torch.Tensor:
-    """Slot 18a: execute one legacy CPU_ATTN decode step."""
-    with torch.inference_mode():
-        bind_step(attn_wrapper_base, cur_batch=[batch])
-        cache_seqlens = [
-            global_batch.get_sequence(local_to_uuid_map[query_idx]).current_context_length
-            for query_idx in batch
-        ]
-        max_len = max(cache_seqlens, default=0)
-        seqlens_tensor = torch.tensor(cache_seqlens, dtype=torch.int64)
-        positions = torch.arange(max_len)
-        attention_mask = (positions.unsqueeze(0) < seqlens_tensor.unsqueeze(1)).to(torch.int64)
-        if not use_mask_position_ids:
-            position_ids = (seqlens_tensor - 1).unsqueeze(-1)
-        else:
-            position_ids = create_position_ids_from_attention_mask(attention_mask)
-
-        bind_step(
-            attn_wrapper_base,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-        )
-        weight_passes.begin(carry=True)
-        model_out = model(
-            new_tokens.to(torch_device),
-            attention_mask=attention_mask.to(torch_device),
-            use_cache=False,
-        )
-        batch_sequences = [
-            global_batch.get_sequence(local_to_uuid_map[local_idx])
-            for local_idx in batch
-        ]
-        new_tokens = select_tokens(model_out.logits[:, -1, :], batch_sequences)
-        weight_passes.end()
-        token_ids = update_new_token(new_tokens, batch, new_token_idx)
-        _advance_legacy_decode_sequences(
-            batch=batch,
-            token_ids=token_ids,
-            rank=rank,
-            global_batch=global_batch,
-            local_to_uuid_map=local_to_uuid_map,
-            rep_detection=rep_detection,
-            should_stop_at_eos=should_stop_at_eos,
-            repetition_check_enabled=repetition_check_enabled,
-        )
-    return new_tokens
-
-
-def run_legacy_microbatch_gpu_decode_step(
-    *,
-    new_tokens: torch.Tensor,
-    batch: List[int],
-    new_token_idx: int,
-    rank: int,
-    torch_device: Any,
-    model_config: Any,
-    use_mask_position_ids: bool,
-    max_input_length: int,
-    attn_decoding_micro_batch_size: int,
-    core_engine: Any,
-    model: Any,
-    global_batch: Any,
-    local_to_uuid_map: Mapping[int, str],
-    weight_passes: Any,
-    attn_wrapper_base: Any,
-    rep_detection: bool,
-    bind_step: Callable[..., None],
-    create_position_ids_from_attention_mask: Callable[[torch.Tensor], torch.Tensor],
-    select_tokens: Callable[[torch.Tensor, List[Any]], torch.Tensor],
-    update_new_token: Callable[[torch.Tensor, List[int], int], List[int]],
-    should_stop_at_eos: Callable[[int, Any], bool],
-    repetition_check_enabled: Callable[[Any], bool],
-) -> torch.Tensor:
-    """Slot 18b: execute one legacy LEGACY_MICROBATCH_GPU decode step."""
-    micro_batch_size = attn_decoding_micro_batch_size
-    num_micro_batches = math.ceil(len(batch) / micro_batch_size)
-    micro_batches = [
-        batch[micro_batch_idx * micro_batch_size : (micro_batch_idx + 1) * micro_batch_size]
-        for micro_batch_idx in range(num_micro_batches)
-    ]
-    bind_step(attn_wrapper_base, cur_batch=micro_batches)
-    cache_seqlens = [
-        global_batch.get_sequence(local_to_uuid_map[query_idx]).current_context_length
-        for query_idx in batch
-    ]
-    max_cache_len = max(cache_seqlens, default=0)
-
-    if (new_token_idx - 1) % 32 == 0:
-        for idx in range(new_token_idx - 1, new_token_idx + 31):
-            past_kv_byte_size = legacy_past_kv_byte_size(
-                model_config,
-                max_input_length=max_input_length,
-                token_idx=idx,
-                max_cache_len=max_cache_len,
-            )
-            for layer_idx in range(model_config.num_hidden_layers):
-                for micro_batch_idx in range(num_micro_batches):
-                    cur_batch = micro_batches[micro_batch_idx]
-                    core_engine.submit_to_KV_queue(
-                        cur_batch, micro_batch_idx, layer_idx, past_kv_byte_size,
-                    )
-
-    with torch.inference_mode():
-        seqlens_tensor = torch.tensor(cache_seqlens, dtype=torch.int64, device=torch_device)
-        positions = torch.arange(max_cache_len, device=torch_device)
-        attention_mask = (positions.unsqueeze(0) < seqlens_tensor.unsqueeze(1)).to(torch.int64)
-        if use_mask_position_ids:
-            position_ids = create_position_ids_from_attention_mask(attention_mask)
-        else:
-            position_ids = (seqlens_tensor - 1).unsqueeze(-1)
-
-        bind_step(
-            attn_wrapper_base,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-        )
-        weight_passes.begin(carry=True)
-        model_out = model(
-            new_tokens.to(torch_device),
-            attention_mask=attention_mask.to(torch_device),
-            use_cache=False,
-        )
-        batch_sequences = [
-            global_batch.get_sequence(local_to_uuid_map[local_idx])
-            for local_idx in batch
-        ]
-        new_tokens = select_tokens(model_out.logits[:, -1, :], batch_sequences)
-        weight_passes.end()
-        token_ids = update_new_token(new_tokens, batch, new_token_idx)
-        _advance_legacy_decode_sequences(
-            batch=batch,
-            token_ids=token_ids,
-            rank=rank,
-            global_batch=global_batch,
-            local_to_uuid_map=local_to_uuid_map,
-            rep_detection=rep_detection,
-            should_stop_at_eos=should_stop_at_eos,
-            repetition_check_enabled=repetition_check_enabled,
-        )
-    return new_tokens
 
 
 def resolve_decode_step_rank_batch_size(

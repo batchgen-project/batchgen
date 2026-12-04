@@ -1622,10 +1622,6 @@ class BatchGenWorker:
 	def _free_local_indices(self) -> AbstractSet[int]:
 		return self.seq_table.free_local_indices
 
-	@property
-	def _next_local_idx(self) -> int:
-		return self.seq_table.next_local_idx
-
 	def Init(self, max_input_length, max_decoding_length, num_queries):
 		"""
 		Initialize/reconfigure before the persistent generate() loop starts.
@@ -1797,9 +1793,6 @@ class BatchGenWorker:
 					phase,
 				)
 
-	def _flush_glm5_dispatch_trace_summary(self, reason: str) -> None:
-		self.parallel_manager.flush_decode_dispatch_trace(reason, self.rank)
-
 	def _configure_glm5_dispatch_trace(self, batch_sequences) -> None:
 		debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
 		self.parallel_manager.configure_decode_dispatch_trace(
@@ -1898,24 +1891,6 @@ class BatchGenWorker:
 			return False
 		self._admit_sequences_from_message(msg)
 		return True
-
-	def _intake_context(self):
-		"""Build the worker-free ``IntakeContext`` for ``IntakePolicy`` calls."""
-		from batchgen.worker.admission.intake import IntakeContext
-
-		return IntakeContext(
-			rank=self.rank,
-			world_size=getattr(self, "world_size", 1),
-			device=getattr(self, "torch_device", None),
-			pool=self.global_batch,
-			seq_table=getattr(self, "seq_table", None),
-			traj=getattr(self, "_traj", None),
-			prefix=getattr(self, "_prefix", None),
-			model_context_length=getattr(self, "model_context_length", None),
-		)
-
-	def _update_group_uuids(self, new_uuids: List[str]) -> None:
-		self._group_uuids.update(new_uuids)
 
 	def _update_max_input_length_after_admit(self, max_prompt: int) -> None:
 		if max_prompt > self.max_input_length:
@@ -4103,7 +4078,7 @@ class BatchGenWorker:
 		self._traj.bind_parallel_manager(self.parallel_manager)
 		self._resolve_server_layout()
 		self._verify_manager_phase_contract()
-		self._verify_manager_model_hooks()
+		verify_manager_model_hooks(parallel_manager=self.parallel_manager)
 
 		# The token pool is fixed for the lifetime of the worker. Its byte budget
 		# is explicit, while the number of admitted trajectories is derived from
@@ -4254,71 +4229,6 @@ class BatchGenWorker:
 			manager,
 		)
 
-	def _host_identity_page_keys(
-		self,
-		manager,
-		global_sequence_ids: Sequence[int],
-		sequence_tokens: Sequence[int],
-	):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._host_identity_page_keys(
-			self._decode_phase_context(),
-			manager,
-			global_sequence_ids,
-			sequence_tokens,
-		)
-
-	def _pool_host_identity_page_keys(
-		self,
-		pool_name: str,
-		pool_manager,
-		worker_view,
-		global_sequence_ids: Sequence[int],
-		sequence_tokens: Sequence[int],
-	) -> List[List[int]]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._pool_host_identity_page_keys(
-			self._decode_phase_context(),
-			pool_name,
-			pool_manager,
-			worker_view,
-			global_sequence_ids,
-			sequence_tokens,
-		)
-
-	def _assert_private_writable_page_keys(
-		self,
-		pool_name: str,
-		pool_manager,
-		global_sequence_ids: Sequence[int],
-		page_keys: Sequence[Sequence[int]],
-		page_size: int,
-	) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._assert_private_writable_page_keys(
-			self._decode_phase_context(),
-			pool_name,
-			pool_manager,
-			global_sequence_ids,
-			page_keys,
-			page_size,
-		)
-
 	def _allocate_gpu_pages_with_host_identity(
 		self,
 		manager,
@@ -4457,23 +4367,6 @@ class BatchGenWorker:
 			pointers,
 		)
 
-	def _load_host_kv_to_gpu(
-		self,
-		manager: GPUPagedKVCacheManager,
-		global_sequence_ids: List[int],
-	) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._load_host_kv_to_gpu(
-			self._decode_phase_context(),
-			manager,
-			global_sequence_ids,
-		)
-
 		# Option 1 (unified resident TP): NO prefill->decode KDA reshard. Under
 		# G>1 the sequence's serve-group ran prefill in TP-G lockstep, so each of
 		# its G ranks already holds its own head-shard of the KDA recurrent/conv
@@ -4549,28 +4442,6 @@ class BatchGenWorker:
 	# asserts equal results. Phase 5.1c deletes the legacy bodies after
 	# parity validation.
 
-	def _make_kv_cache_manager(self) -> KVCacheManager:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._make_kv_cache_manager(
-			self._decode_phase_context(),
-		)
-
-	def _make_kv_utilization_request(self) -> KVUtilizationRequest:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._make_kv_utilization_request(
-			self._decode_phase_context(),
-		)
-
 	def _get_host_kv_free_pages(self) -> int:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
@@ -4579,17 +4450,6 @@ class BatchGenWorker:
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
 		return engine._get_host_kv_free_pages(
-			self._decode_phase_context(),
-		)
-
-	def _legacy_get_host_kv_free_pages(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._legacy_get_host_kv_free_pages(
 			self._decode_phase_context(),
 		)
 
@@ -4606,17 +4466,6 @@ class BatchGenWorker:
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
 		return engine._get_host_kv_utilization(
-			self._decode_phase_context(),
-		)
-
-	def _legacy_get_host_kv_utilization(self) -> Dict[str, int]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._legacy_get_host_kv_utilization(
 			self._decode_phase_context(),
 		)
 
@@ -4664,20 +4513,6 @@ class BatchGenWorker:
 			),
 		)
 
-	def _make_watermark_trigger_request(
-		self, node_stats: List[dict]
-	) -> WatermarkTriggerRequest:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._make_watermark_trigger_request(
-			self._host_kv_watermark_context(),
-			node_stats,
-		)
-
 	def _credit_reclaimable_prefix_pages(
 		self, stats: Dict[str, int]
 	) -> Dict[str, int]:
@@ -4713,18 +4548,6 @@ class BatchGenWorker:
 			self._watermark_check_counter = outcome._watermark_check_counter
 		return should_trigger
 
-	def _make_migration_plan_request(self, node_stats: dict) -> MigrationPlanRequest:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._make_migration_plan_request(
-			self._decode_phase_context(),
-			node_stats,
-		)
-
 	def _plan_kv_migration(self) -> List[MigrationOp]:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
@@ -4755,18 +4578,6 @@ class BatchGenWorker:
 			migrations,
 			_get_or_create_gloo_group=self._get_or_create_gloo_group,
 			_execute_single_kv_migration=self._execute_single_kv_migration,
-		)
-
-	def _group_migrations_for_parallel_execution(self, migrations: List[MigrationOp]) -> List[List[MigrationOp]]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._group_migrations_for_parallel_execution(
-			self._decode_phase_context(),
-			migrations,
 		)
 
 	def _execute_single_kv_migration(self, uuid: str, from_rank: int, to_rank: int) -> None:
@@ -4850,9 +4661,6 @@ class BatchGenWorker:
 
 	def _local_indices_to_global_seq_ids(self, local_indices: List[int]) -> List[int]:
 		return IndexManager.local_indices_to_global_seq_ids(self._make_index_lookup_req(), local_indices)
-
-	def _get_my_sequences_by_status(self, status: SequenceStatus) -> List[str]:
-		return IndexManager.get_my_sequences_by_status(self._make_index_lookup_req(), status)
 
 	def _get_local_indices_for_uuids(self, uuids: List[str]) -> List[int]:
 		return IndexManager.get_local_indices_for_uuids(self._make_index_lookup_req(), uuids)
@@ -5042,17 +4850,6 @@ class BatchGenWorker:
 	# lazily on first use so we don't touch `torch.distributed` before the
 	# process group is initialized.
 
-	def _make_sync_coordinator(self) -> SyncCoordinator:
-		return self._rank_sync_engine._make_sync_coordinator()
-
-	def _make_sync_context(self) -> SyncContext:
-		return self._rank_sync_engine._make_sync_context(
-			SyncContext(
-				rank=self.rank, uuid_to_local=self._uuid_to_local_map,
-				global_batch=self.global_batch, torch_device=self.torch_device,
-			),
-		)
-
 	def _sync_completion_status_tensor(
 		self,
 		decode_uuids: List[str],
@@ -5103,16 +4900,6 @@ class BatchGenWorker:
 
 	# ============ KV-Driven Batch Preparation ============
 
-	def _get_node_for_rank(self, rank: int) -> int:
-		"""Delegate: physical host-KV node id of a rank.
-
-		The single definition is `RankContext.node_of`. The old
-		`world_size <= local_world_size -> 0` special case is subsumed by it:
-		every valid rank is < local_world_size in that configuration, so the
-		floor division already yields 0.
-		"""
-		return self.rank_ctx.node_of(rank)
-
 	def _get_num_nodes(self) -> int:
 		"""Delegate: total number of physical host-KV nodes.
 
@@ -5129,19 +4916,6 @@ class BatchGenWorker:
 			self._kv_capacity_engine = engine
 		return engine._get_effective_chunk_size(
 			self._decode_phase_context(),
-		)
-
-	def _host_capacity_due_local(self, batch: List[int]) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._host_capacity_due_local(
-			self._decode_phase_context(),
-			batch,
-			_is_sequence_completed=self._is_sequence_completed,
 		)
 
 	def _host_capacity_due_all_ranks(self, batch: List[int]) -> bool:
@@ -5189,24 +4963,6 @@ class BatchGenWorker:
 			local_error,
 			kda_record_pages_per_sequence=self._kda_record_pages_per_sequence(),
 			_prefill_pool_segment_host_pages=self._prefill_pool_segment_host_pages,
-		)
-
-	def _reclaim_host_prefix_pages_collective(
-		self,
-		page_target: Callable[[], int],
-		*,
-		reason: str,
-	) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._reclaim_host_prefix_pages_collective(
-			self._decode_phase_context(),
-			page_target,
-			reason=reason,
 		)
 
 	def _retry_prefill_host_capacity_after_reclaim(
@@ -5846,43 +5602,6 @@ class BatchGenWorker:
 
 		return decode_batch
 
-	def _decode_shared_prefix_credit_enabled(self) -> bool:
-		"""Delegate: the moved statements live in ``admission.decode_entry``."""
-		from batchgen.worker.admission import decode_entry
-		return decode_entry._decode_shared_prefix_credit_enabled(
-			self._decode_phase_context()
-		)
-
-	def _local_decode_shared_prefix_runs(
-		self, all_candidates: List[str]
-	) -> Dict[str, Tuple[Tuple[int, int], ...]]:
-		"""Delegate: the moved statements live in ``admission.decode_entry``."""
-		from batchgen.worker.admission import decode_entry
-		return decode_entry._local_decode_shared_prefix_runs(
-			self._decode_phase_context(), all_candidates
-		)
-
-	def _gather_decode_shared_prefix_segments(
-		self, all_candidates: List[str]
-	) -> Dict[str, Tuple[Tuple[int, int], ...]]:
-		"""Delegate: the moved statements live in ``admission.decode_entry``."""
-		from batchgen.worker.admission import decode_entry
-		return decode_entry._gather_decode_shared_prefix_segments(
-			self._decode_phase_context(), all_candidates
-		)
-
-	def _make_decode_batch_request(
-		self, all_candidates: List[str], capacity: DecodeCapacitySnapshot,
-		shared_segments: Optional[Dict[str, Tuple[Tuple[int, int], ...]]] = None,
-	) -> DecodeBatchRequest:
-		"""Delegate: the moved statements live in ``admission.decode_entry``."""
-		from batchgen.worker.admission import decode_entry
-		return decode_entry._make_decode_batch_request(
-			self._decode_phase_context(), all_candidates, capacity,
-			getattr(self, "_decode_padding_bsz", 0) or 0,
-			shared_segments=shared_segments,
-		)
-
 	def _check_and_handle_completions(
 		self, 
 		decode_uuids: List[str], 
@@ -6244,12 +5963,6 @@ class BatchGenWorker:
 		per-kernel breakdown of N decode steps without a server restart."""
 		self._decode_profile_capture_state().step(batchgen_debug, batch_rows)
 
-	def _group_profiled_line(self) -> str:
-		"""Extra line of the batch group summary of a profiled generation."""
-		if not self._decode_profile_capture_state().profiled:
-			return ""
-		return "\n  Profiled: yes (decode timings of this worker generation are not admissible)"
-
 	def _nsys_decode_profile_end_forward(self, forward_idx: Optional[int]) -> None:
 		# D2: the capture counters live on the engine; the delegator passes
 		# the worker identity values.
@@ -6274,12 +5987,6 @@ class BatchGenWorker:
 			),
 		)
 		self.comm = outcome.comm
-
-	def _find_available_pynccl_port(self, host: str, start_port: int) -> int:
-		return self._rank_sync_engine._find_available_pynccl_port(
-			PortRangeContext(self.pynccl_port_base, self.pynccl_port_span),
-			host=host, start_port=start_port,
-		)
 
 	def _verify_deployment_max_model_len(self, pool_gb: float) -> None:
 		# Resolve values and live collaborators at the worker boundary.
@@ -6684,6 +6391,11 @@ class BatchGenWorker:
 					pf_tp = total_prompt / prefill_time if prefill_time > 0 else 0
 					dc_tp = total_decoded / decoding_time if decoding_time > 0 else 0
 					ov_tp = (total_prompt + total_decoded) / gen_time if gen_time > 0 else 0
+					profiled_line = (
+						"\n  Profiled: yes (decode timings of this worker generation are not admissible)"
+						if self._decode_profile_capture_state().profiled
+						else ""
+					)
 					logging.info(
 						f"Pool batch group completed:\n"
 						f"  Sequences: {num_seq}\n"
@@ -6691,7 +6403,7 @@ class BatchGenWorker:
 						f"  Decode: {decoding_time:.1f}s ({dc_tp:,.0f} tok/s)\n"
 						f"  Total: {gen_time:.1f}s ({ov_tp:,.0f} tok/s)\n"
 						f"  Prompt tokens: {total_prompt:,}, Decoded tokens: {total_decoded:,}"
-						f"{self._group_profiled_line()}"
+						f"{profiled_line}"
 						f"{self._group_decode_rows_summary()}"
 					)
 					self._timing_logged = True
@@ -7962,10 +7674,6 @@ class BatchGenWorker:
 		# D5: read-only check over a declared input (raise semantics
 		# unchanged).
 		verify_manager_phase_contract(parallel_manager=self.parallel_manager)
-
-	def _verify_manager_model_hooks(self) -> None:
-		"""Refuse service when the active manager misses a required model hook."""
-		verify_manager_model_hooks(parallel_manager=self.parallel_manager)
 
 	def _phase_exit_mode(self, live: PhaseKey, desired: PhaseKey) -> ExitMode:
 		"""SUSPEND only when the outgoing instance can be resumed as is.
@@ -10281,54 +9989,6 @@ class BatchGenWorker:
 			),
 		)
 
-	def _kda_record_shared_map(self, record_pages: int):
-		"""Attach the node's durable KDA record map, sized exactly.
-
-		The region is a server-owned memfd (it survives every pool
-		restart); the first cohort whose model keeps recurrent state sizes
-		it here to the exact figure its geometry needs, later cohorts
-		validate that the persisted header matches theirs.  Capacity is the
-		node's sequence capacity -- every sequence that can hold a record
-		at once -- so a full map is an accounting bug by name, never a
-		growth path.
-		"""
-		from batchgen.prefix_reuse.kda_record_map import (
-			KDARecordMapGeometry,
-			KDARecordSharedMap,
-			attach_kda_record_map_region,
-		)
-
-		creator_pid, memfd_fd = self._kda_record_map_memfd_identity
-		if self._traj.trajectory_book is None:
-			raise RuntimeError(
-				"the KDA record map is sized from the trajectory book's "
-				"sequence capacity, which must exist before the first "
-				"record store build"
-			)
-		geometry = KDARecordMapGeometry(
-			capacity=int(
-				self._traj.trajectory_book.reservation_total_capacity(
-					self.model_context_length
-				)
-			),
-			group_ids=tuple(
-				sorted(int(g) for g in self._host_views_by_group())
-			),
-			pages_per_group=int(record_pages),
-			unit_count=int(self._trajectory_record_unit_count()),
-			host_page_bytes_all_layers=int(
-				self._host_kv_page_bytes_all_layers
-			),
-		)
-		region = attach_kda_record_map_region(
-			creator_pid=creator_pid,
-			memfd_fd=memfd_fd,
-			required_bytes=KDARecordSharedMap.required_bytes(geometry),
-		)
-		return KDARecordSharedMap(
-			region.buffer, geometry=geometry, lock=region
-		)
-
 	def _recover_kda_record_orphans(self) -> None:
 		"""Pool startup: release the records a dead cohort left behind.
 
@@ -10547,18 +10207,6 @@ class BatchGenWorker:
 			next_pseudo_sid=self._prefix.next_pool_segment_sid,
 		)
 
-	def _trajectory_commit_tokens(self, seq) -> int:
-		"""Page-aligned boundary this sequence would commit at, or 0.
-
-		ONE owner of the figure, read by the config-time reservation and by the
-		commit boundary, so the arena is sized for exactly the boundary that is
-		later stored. Returns 0 when the prompt does not END on a publish
-		boundary: Slice 1c refuses to store a snapshot whose live slot is ahead
-		of the boundary it would claim, so such a sequence gets no arena at all
-		and no rank writes a shard for it.
-		"""
-		return self._traj.commit_tokens(self.prefix_cache_runtime_config, seq)
-
 	def _reserve_trajectory_arenas(self, uuids) -> dict:
 		"""Pre-allocate each committing sequence's U-unit snapshot arena.
 
@@ -10593,7 +10241,7 @@ class BatchGenWorker:
 			seq = self.global_batch.get_sequence(uuid)
 			if seq is None or not self._owns_host_kv(seq):
 				continue
-			commit_tokens = self._trajectory_commit_tokens(seq)
+			commit_tokens = self._traj.commit_tokens(self.prefix_cache_runtime_config, seq)
 			if commit_tokens == 0:
 				continue
 			global_id = int(seq.global_idx)
@@ -10729,10 +10377,6 @@ class BatchGenWorker:
 				)
 			residency[seq.uuid] = (int(entry.owning_group_id), int(entry.boundary_tokens))
 		return residency
-
-	def _trajectory_arena_from_payload(self, entry: dict):
-		"""Rebuild the leader's arena object from its mirrored page ids."""
-		return self._traj.arena_from_payload(entry)
 
 	def _adopt_mirrored_trajectory_arenas(self, arenas: dict) -> None:
 		"""Follower side: take the leader's arenas for this pass."""
@@ -10927,7 +10571,7 @@ class BatchGenWorker:
 			state = self._prefix.prefix_sequence_states.get(int(seq.global_idx))
 			restorer.restore_mirrored_units(
 				sequence_id=int(seq.global_idx),
-				arena=self._trajectory_arena_from_payload(entry),
+				arena=self._traj.arena_from_payload(entry),
 				layout=committer.unit_layout,
 				session_key=str(entry["session_key"]),
 				boundary_tokens=int(entry["boundary_tokens"]),
@@ -11000,7 +10644,7 @@ class BatchGenWorker:
 			global_id = int(seq.global_idx)
 			if global_id not in self._traj.trajectory_arena_payload:
 				continue
-			commit_tokens = self._trajectory_commit_tokens(seq)
+			commit_tokens = self._traj.commit_tokens(self.prefix_cache_runtime_config, seq)
 			if commit_tokens == 0:
 				continue
 			token_ids = self._trajectory_tokens(
@@ -11673,30 +11317,6 @@ class BatchGenWorker:
 			chunk_size,
 			per_node_host_stats,
 			getattr(self, "_decode_padding_bsz", 0) or 0,
-		)
-
-	def _compute_boundary_decisions(
-		self,
-		decode_uuids: List[str],
-		global_seq_state: Dict[str, Dict],
-		global_candidate_info: Dict[str, Dict],
-		per_rank_free: List[int],
-		per_rank_total: List[int],
-		chunk_size: int,
-		per_node_host_stats: Optional[List[Dict[str, int]]],
-	) -> 'BoundaryDecisions':
-		"""Compute the rank-0 page-boundary decision.
-
-		Delegates to ``BoundaryHandler``; the NCCL gather that builds the
-		input dicts and the broadcast/execution of the result stay on the
-		worker (in ``_page_boundary_fast``).
-		"""
-		# STAYS on the worker: moves with the admission-policy seam (sub-project admission-policy-seam).
-		return BoundaryHandler.compute_decisions(
-			self._make_boundary_decision_request(
-				decode_uuids, global_seq_state, global_candidate_info,
-				per_rank_free, per_rank_total, chunk_size, per_node_host_stats,
-			)
 		)
 
 	def _completion_outlet(self, decode_ctx=None) -> CompletionOutlet:
@@ -12827,16 +12447,6 @@ class BatchGenWorker:
 	def _read_decode_position_ids(self):
 		return AttnWrapperBase.current_phase_state().position_ids
 
-	def _read_decode_attention_mask(self):
-		return AttnWrapperBase.current_phase_state().attention_mask
-
-	def _read_decode_kv_append_callbacks(self):
-		state = AttnWrapperBase.current_phase_state()
-		return (
-			state.kv_append_callback,
-			state.kv_append_callback_aux,
-		)
-
 	def _read_decode_step_graph(self):
 		"""The model-owned decode-graph step policy, or None.
 
@@ -12878,7 +12488,7 @@ class BatchGenWorker:
 		)
 		# A profile window never outlives the decode round that opened it.
 		self._decode_profile_capture_state().end_round()
-		self._flush_glm5_dispatch_trace_summary("decode_end")
+		self.parallel_manager.flush_decode_dispatch_trace("decode_end", self.rank)
 		phase_state.bind_debug(AttnWrapperBase, batchgen_debug=None)
 		GLM5AttnWrapper.glm5_dispatch_trace_enabled = False
 		GLM5AttnWrapper.glm5_dispatch_trace_id = None
@@ -12925,8 +12535,10 @@ class BatchGenWorker:
 
 		strategy = strategy_for(self.engine_config.Basic_Config.attn_mode)
 		if strategy is not DecodeStrategy.DECOUPLED_GPU:
-			self._decoding_legacy_modes(new_tokens, decode_uuids, batch, 1, strategy)
-			return decode_uuids, batch
+			raise NotImplementedError(
+				f"Legacy decode mode {strategy.name} (attn_mode={int(strategy)}) "
+				"has been retired; only DecodeStrategy.DECOUPLED_GPU (attn_mode=3) is supported."
+			)
 
 		return self._run_decoupled_gpu_decode(
 			decode_uuids,
@@ -13457,120 +13069,6 @@ class BatchGenWorker:
 		return result
 
 
-
-	def _legacy_decode_step_bound(self, decode_uuids: List[str]) -> int:
-		"""Exclusive step bound of a legacy decode call, from the decode set's budgets.
-
-		Every row enters the call with its prefill token decoded, so no row
-		needs more than ``max_decode_length - 1`` further steps and the largest
-		budget in the set bounds the call. ``decode_uuids`` is the rank-synced
-		decode set and admission sets ``max_decode_length`` identically on every
-		rank, so every rank runs the same number of steps. The worker-wide
-		``max_decoding_length`` must not be used: in pool mode it is the first
-		batch's budget, so it would end every call at that budget and, at 1,
-		run no step at all for any later batch.
-		"""
-		return max(
-			(self.global_batch.get_sequence(uuid).max_decode_length for uuid in decode_uuids),
-			default=0,
-		)
-
-	def _decoding_legacy_modes(
-		self,
-		new_tokens: torch.Tensor,
-		decode_uuids: List[str],
-		batch: List[int],
-		start_token_idx: int,
-		strategy: DecodeStrategy,
-	) -> None:
-		"""Legacy decoding for modes 0, 1, 2 with continuous batching support."""
-		from batchgen.worker.decode_engine import (
-			run_legacy_cpu_attn_decode_step,
-			run_legacy_decode_page_boundary,
-			run_legacy_microbatch_gpu_decode_step,
-		)
-
-		new_token_idx = start_token_idx
-
-		while new_token_idx < self._legacy_decode_step_bound(decode_uuids) and (decode_uuids or batch):
-			if self.rank == 0:
-				logging.info(f"Decoding new token idx: {new_token_idx}")
-
-			# Page boundary check - use DECISION_INTERVAL
-			if new_token_idx > 0 and new_token_idx % self.DECISION_INTERVAL == 0:
-				boundary_out = run_legacy_decode_page_boundary(
-					decode_uuids=decode_uuids,
-					batch=batch,
-					new_token_idx=new_token_idx,
-					uuid_to_local_map=self._uuid_to_local_map,
-					sequences_with_gpu_kv=self._sequences_with_gpu_kv,
-					completion_edge=StatusEdge.COMPLETION,
-					barrier=dist.barrier,
-					check_and_handle_completions=self._check_and_handle_completions,
-					update_batch_status=self._update_batch_status,
-					gather_completed_tokens=self._gather_completed_tokens,
-					get_local_indices_for_uuids=self._get_local_indices_for_uuids,
-					release_gpu_kv_pages=self._release_gpu_kv_pages,
-					release_host_kv_pages_for_batch=self._release_host_kv_pages_for_batch,
-					report_completion=self._report_completion,
-					try_load_new_sequences=self._try_load_new_sequences,
-				)
-				decode_uuids = boundary_out.decode_uuids
-				batch = boundary_out.batch
-				if boundary_out.should_break:
-					break
-
-			if strategy is DecodeStrategy.CPU_ATTN:
-				new_tokens = run_legacy_cpu_attn_decode_step(
-					new_tokens=new_tokens,
-					batch=batch,
-					new_token_idx=new_token_idx,
-					rank=self.rank,
-					torch_device=self.torch_device,
-					use_mask_position_ids=self.parallel_manager.legacy_decode_uses_mask_position_ids(),
-					model=self.model,
-					global_batch=self.global_batch,
-					local_to_uuid_map=self._local_to_uuid_map,
-					weight_passes=self._weight_passes,
-					attn_wrapper_base=Attn_Wrapper,
-					rep_detection=REP_DETECTION,
-					bind_step=phase_state.bind_step,
-					create_position_ids_from_attention_mask=create_position_ids_from_attention_mask,
-					select_tokens=self._select_tokens,
-					update_new_token=self.update_new_token,
-					should_stop_at_eos=self._should_stop_at_eos,
-					repetition_check_enabled=_repetition_check_enabled,
-				)
-				new_token_idx += 1
-			elif strategy is DecodeStrategy.LEGACY_MICROBATCH_GPU:
-				new_tokens = run_legacy_microbatch_gpu_decode_step(
-					new_tokens=new_tokens,
-					batch=batch,
-					new_token_idx=new_token_idx,
-					rank=self.rank,
-					torch_device=self.torch_device,
-					model_config=self.model_config,
-					use_mask_position_ids=self.parallel_manager.legacy_decode_uses_mask_position_ids(),
-					max_input_length=self.max_input_length,
-					attn_decoding_micro_batch_size=self.engine_config.Module_Batching_Config.attn_decoding_micro_batch_size,
-					core_engine=self.core_engine,
-					model=self.model,
-					global_batch=self.global_batch,
-					local_to_uuid_map=self._local_to_uuid_map,
-					weight_passes=self._weight_passes,
-					attn_wrapper_base=Attn_Wrapper,
-					rep_detection=REP_DETECTION,
-					bind_step=phase_state.bind_step,
-					create_position_ids_from_attention_mask=create_position_ids_from_attention_mask,
-					select_tokens=self._select_tokens,
-					update_new_token=self.update_new_token,
-					should_stop_at_eos=self._should_stop_at_eos,
-					repetition_check_enabled=_repetition_check_enabled,
-				)
-				new_token_idx += 1
-			elif strategy is DecodeStrategy.HYBRID_CPU_GPU:
-				logging.warning("RUNTIME_ATTN_MODE 2 is deprecated")
-				new_token_idx += 1
 
 	# ============ Utility Methods ============
 
