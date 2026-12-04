@@ -133,6 +133,11 @@ def build_layer_shard(get_tensor, layer_idx, expert_start, num_local,
     return w13, w2
 
 
+# Cap the global all_gather/reduce_scatter buffer to avoid OOM on large
+# prepacked prefill micro-batches while leaving decode single-shot.
+_MAX_GLOBAL_TOKENS = 32768
+
+
 class ResidentEPMoELayer:
     """Per-layer resident-EP decode MoE forward (thin: kernel + collectives).
 
@@ -174,43 +179,14 @@ class ResidentEPMoELayer:
                 "access, so the decode activation must map and refill it first"
             )
 
-    def forward(self, x_local, gate):
-        """Resident-EP decode MoE over DP-sharded tokens.
-
-        Args:
-            x_local: (num_local_tokens, H) this rank's decode rows; may be
-                (0, H) on an empty rank — the collectives still run.
-            gate: router module; called on the gathered (num_global, 1, H)
-                tokens, returns (topk_idx, topk_weight[, ...]).
-
-        Returns:
-            (num_local_tokens, H) summed routed-expert output for the local
-            rows (all 256 experts, combined across ranks).
-        """
-        self.require_resident(
-            f"resident-EP BF16 MoE forward (layer {self.layer_idx})"
-        )
-        ntp = ResidentEPMoELayer.num_tokens_per_rank
-        num_tokens, H = x_local.shape
-        assert ntp is not None and ntp > 0, (
-            "resident-EP decode requires the worker rank-count sync "
-            "(PSM.set_num_tokens_per_rank) before the MoE forward"
-        )
-        assert num_tokens <= ntp, (
-            f"local decode rows {num_tokens} exceed synced ntp {ntp}"
-        )
-        num_global = self.world_size * ntp
-
-        # Fixed per-rank layout: zero-pad local rows to ntp, gather globally.
-        padded = x_local.new_zeros((ntp, H))
-        if num_tokens > 0:
-            padded[:num_tokens].copy_(x_local)
+    def _forward_chunk(self, padded, gate):
+        """Run one all_gather -> gate -> fused_moe_bf16 -> reduce_scatter chunk."""
+        chunk_ntp, H = padded.shape
+        num_global = self.world_size * chunk_ntp
         if self.world_size == 1:
-            # Degenerate collective schedule: the gather of one rank is the
-            # padded local rows themselves.
             all_tokens = padded
         else:
-            all_tokens = x_local.new_empty((num_global, H))
+            all_tokens = padded.new_empty((num_global, H))
             with self.comm.change_state(enable=True):
                 self.comm.all_gather(all_tokens, padded)
 
@@ -235,15 +211,60 @@ class ResidentEPMoELayer:
             partial = fused_moe_bf16(all_tokens, self.w13, self.w2,
                                      masked_weight, local_ids)
 
-        # Combine expert shards: SUM over ranks in the global layout (BF16
-        # over NCCL, K2.5-class numerics; per-rank top-k accumulation above
-        # is fp32 inside moe_weighted_sum).
         if self.world_size > 1:
+            my_slice = partial.new_empty((chunk_ntp, H))
             with self.comm.change_state(enable=True):
-                self.comm.all_reduce(partial, op=ReduceOp.SUM)
+                self.comm.reduce_scatter(my_slice, partial, op=ReduceOp.SUM)
+            return my_slice
+        return partial
 
-        start = self.rank * ntp
-        return partial[start:start + num_tokens]
+    def forward(self, x_local, gate):
+        """Resident-EP MoE over DP-sharded tokens (decode and resident-EP prefill).
+
+        Args:
+            x_local: (num_local_tokens, H) this rank's rows; may be
+                (0, H) on an empty rank — the collectives still run.
+            gate: router module; called on the gathered (num_global, 1, H)
+                tokens, returns (topk_idx, topk_weight[, ...]).
+
+        Returns:
+            (num_local_tokens, H) summed routed-expert output for the local
+            rows (all experts, combined across ranks).
+        """
+        self.require_resident(
+            f"resident-EP BF16 MoE forward (layer {self.layer_idx})"
+        )
+        ntp = ResidentEPMoELayer.num_tokens_per_rank
+        num_tokens, H = x_local.shape
+        assert ntp is not None and ntp > 0, (
+            "resident-EP decode requires the worker rank-count sync "
+            "(PSM.set_num_tokens_per_rank) before the MoE forward"
+        )
+        assert num_tokens <= ntp, (
+            f"local decode rows {num_tokens} exceed synced ntp {ntp}"
+        )
+        num_global = self.world_size * ntp
+
+        if num_global <= _MAX_GLOBAL_TOKENS:
+            padded = x_local.new_zeros((ntp, H))
+            if num_tokens > 0:
+                padded[:num_tokens].copy_(x_local)
+            out_padded = self._forward_chunk(padded, gate)
+            return out_padded[:num_tokens]
+
+        chunk_ntp = max(1, _MAX_GLOBAL_TOKENS // self.world_size)
+        out = x_local.new_empty((num_tokens, H))
+        for start in range(0, ntp, chunk_ntp):
+            end = min(start + chunk_ntp, ntp)
+            cur_ntp = end - start
+            padded = x_local.new_zeros((cur_ntp, H))
+            valid_end = min(end, num_tokens)
+            if valid_end > start:
+                padded[:valid_end - start].copy_(x_local[start:valid_end])
+            chunk_out = self._forward_chunk(padded, gate)
+            if valid_end > start:
+                out[start:valid_end].copy_(chunk_out[:valid_end - start])
+        return out
 
 
 def _resident_moe_layers(model_layers):

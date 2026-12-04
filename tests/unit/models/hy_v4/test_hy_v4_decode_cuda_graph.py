@@ -15,7 +15,7 @@ from batchgen.models.hy.hy_v4.model import project_lm_head
 
 
 def test_bucket_row_maps_roundtrip_tp8():
-    for bucket in DEFAULT_HY4_TP8_BUCKETS:
+    for bucket in (b for b in DEFAULT_HY4_TP8_BUCKETS if b >= 8):
         maps = _build_bucket_row_maps(bucket, 8, torch.device("cpu"))
         assert maps.local_bucket == bucket // 8
         for valid_rows in range(bucket + 1):
@@ -38,7 +38,8 @@ def test_bucket_row_maps_rejects_indivisible_tp():
 
 
 def test_default_buckets_match_tp_geometry():
-    assert all(b % 8 == 0 for b in DEFAULT_HY4_TP8_BUCKETS)
+    assert DEFAULT_HY4_TP8_BUCKETS[0] == 1
+    assert all(b <= 8 or b % 8 == 0 for b in DEFAULT_HY4_TP8_BUCKETS)
     assert DEFAULT_HY4_TP8_BUCKETS[-1] == 128
     assert DEFAULT_HY4_TP1_BUCKETS[0] == 1
 
@@ -66,7 +67,7 @@ def test_decode_step_graph_rejects_indivisible_buckets():
             tp_group=None,
             max_context_length=1024,
             shared_expert_weights={},
-            buckets=(4, 8),
+            buckets=(4, 10),
         )
 
 
@@ -175,3 +176,86 @@ def test_folded_shared_ep_reduce_scatter_algebra_tp8_dp4():
         group_combined = torch.cat(slices, dim=0)
         got = group_combined.index_select(0, orig_map) * orig_valid
         assert torch.allclose(got, ref_group_out[g], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("bucket", [1, 2, 4, 8, 16])
+def test_2d_hierarchical_and_dp_full_ep_algebra_tp8_dp4(bucket):
+    """Verify both dp4_full (bucket < 8) and hier2D (bucket >= 8) EP + folded shared."""
+    torch.manual_seed(13 + bucket)
+    world_size, tp_size = 32, 8
+    dp_size = world_size // tp_size
+    hidden = 12
+
+    h2d_per_group = [torch.randn(bucket, hidden) for _ in range(dp_size)]
+    # Zero out padded tail rows per DP group asymmetrically.
+    for g in range(dp_size):
+        vc = min(bucket, g)  # group 0 empty, group 1..3 partial/full
+        h2d_per_group[g][vc:] = 0
+
+    routed_w = [torch.randn(hidden, hidden) * 0.05 for _ in range(world_size)]
+    shared_w = [torch.randn(hidden, hidden) * 0.05 for _ in range(world_size)]
+
+    ref = []
+    for g in range(dp_size):
+        r_sum = sum(h2d_per_group[g] @ routed_w[r].t() for r in range(world_size))
+        s_sum = sum(
+            h2d_per_group[g] @ shared_w[g * tp_size + t].t() for t in range(tp_size)
+        )
+        ref.append(r_sum + s_sum)
+
+    if bucket < tp_size:
+        # Case 4: dp4_full -> dp4 all_gather, routed + folded shared, dp4 reduce_scatter, tp8 all_reduce.
+        all_tok_ref = torch.cat(h2d_per_group, dim=0)
+        partials = []
+        for g in range(dp_size):
+            for t in range(tp_size):
+                r = g * tp_size + t
+                p = all_tok_ref @ routed_w[r].t()
+                p[g * bucket : (g + 1) * bucket].add_(h2d_per_group[g] @ shared_w[r].t())
+                partials.append(p)
+        for g in range(dp_size):
+            dp_slices = []
+            for t in range(tp_size):
+                # dp_group(t) reduce_scatter slice g
+                s_gt = sum(
+                    partials[gp * tp_size + t][g * bucket : (g + 1) * bucket]
+                    for gp in range(dp_size)
+                )
+                dp_slices.append(s_gt)
+            got = sum(dp_slices)
+            assert torch.allclose(got, ref[g], atol=1e-5, rtol=1e-5)
+    else:
+        # Case 3: hier2D -> dp4 AG(lb) + tp8 AG -> routed + folded shared -> tp8 RS + dp4 RS + tp8 AG.
+        lb = bucket // tp_size
+        # Dispatch layout: [tp_size, dp_size, lb, H]
+        all_tok = torch.stack(
+            [
+                torch.stack(
+                    [h2d_per_group[g][t * lb : (t + 1) * lb] for g in range(dp_size)],
+                    dim=0,
+                )
+                for t in range(tp_size)
+            ],
+            dim=0,
+        ).reshape(world_size * lb, hidden)
+        partials = []
+        for g in range(dp_size):
+            for t in range(tp_size):
+                r = g * tp_size + t
+                p = (all_tok @ routed_w[r].t()).view(tp_size, dp_size, lb, hidden)
+                sh = (h2d_per_group[g] @ shared_w[r].t()).view(tp_size, lb, hidden)
+                p[:, g, :, :].add_(sh)
+                partials.append(p)
+        for g in range(dp_size):
+            # tp_group(g) reduce_scatter: rank (g, t) gets sum_{t'} partial_{g, t'}[t, :, :, :]
+            # dp_group(t) reduce_scatter: rank (g, t) gets sum_{g'} tp_reduced_{g', t}[g, :, :]
+            slices = []
+            for t in range(tp_size):
+                tp_red_per_node = [
+                    sum(partials[gp * tp_size + tp][t] for tp in range(tp_size))
+                    for gp in range(dp_size)
+                ]
+                my_slice = sum(tp_red_per_node[gp][g] for gp in range(dp_size))
+                slices.append(my_slice)
+            got = torch.cat(slices, dim=0)
+            assert torch.allclose(got, ref[g], atol=1e-5, rtol=1e-5)

@@ -68,9 +68,10 @@ from batchgen.models.wrappers import AttnWrapperBase
 
 logger = logging.getLogger(__name__)
 
-# Per-DP-group decode graph buckets. Under DP=4 x TP=8 x EP=32 every bucket is
-# a multiple of TP=8 and covers global concurrency B=1..512 (group B=1..128).
-DEFAULT_HY4_TP8_BUCKETS: Tuple[int, ...] = (8, 16, 24, 32, 48, 64, 96, 128)
+# Per-DP-group decode graph buckets. Under DP=4 x TP=8 x EP=32, buckets below
+# TP=8 use 2D DP-full EP while buckets >= TP=8 use 2D hierarchical sharded EP,
+# covering global concurrency B=1..512 (group B=1..128).
+DEFAULT_HY4_TP8_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_HY4_TP1_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
 _WARMUP_ITERS = 3
 
@@ -210,6 +211,8 @@ class HyV4DecodeStepGraph:
         tp_group,
         max_context_length: int,
         shared_expert_weights: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        dp_group=None,
+        dp_gloo_group=None,
         buckets: Optional[Sequence[int]] = None,
     ) -> None:
         self.model = model
@@ -220,6 +223,10 @@ class HyV4DecodeStepGraph:
         self.tp_size = int(tp_size)
         self.tp_rank = int(tp_rank)
         self.tp_group = tp_group
+        self.dp_size = self.world_size // max(1, self.tp_size)
+        self.dp_rank = self.rank // max(1, self.tp_size)
+        self.dp_group = dp_group
+        self.dp_gloo_group = dp_gloo_group
         self.max_context_length = int(max_context_length)
         self.shared_expert_weights = dict(shared_expert_weights)
         self._shared_expert_packed: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {
@@ -246,10 +253,11 @@ class HyV4DecodeStepGraph:
         else:
             bucket_list = sorted(int(b) for b in buckets)
         if self.tp_size > 1:
-            bad = [b for b in bucket_list if b % self.tp_size != 0]
+            bad = [b for b in bucket_list if b > self.tp_size and b % self.tp_size != 0]
             if bad:
                 raise ValueError(
-                    f"HyV4DecodeStepGraph: buckets {bad} must be divisible by tp_size={self.tp_size}"
+                    f"HyV4DecodeStepGraph: buckets {bad} above tp_size={self.tp_size} "
+                    f"must be divisible by tp_size={self.tp_size}"
                 )
         self.bucketing = BatchSizeBucketing(bucket_list)
         self.max_bucket = int(self.bucketing.bucket_sizes[-1])
@@ -402,8 +410,6 @@ class HyV4DecodeStepGraph:
             valid_lengths=torch.zeros((bucket,), dtype=torch.int32, device=self.device),
         )
         self._statics[bucket] = st
-        if self.tp_size > 1:
-            self._row_maps[bucket] = _build_bucket_row_maps(bucket, self.tp_size, self.device)
         return st
 
     # ------------------------------------------------------------------ #
@@ -417,44 +423,134 @@ class HyV4DecodeStepGraph:
         h2d: torch.Tensor,
         *,
         bucket: int,
-        padded_map: Optional[torch.Tensor],
-        padded_valid_col: Optional[torch.Tensor],
-        original_map: Optional[torch.Tensor],
-        original_valid_col: Optional[torch.Tensor],
         all_valid_mask: Optional[torch.Tensor],
     ) -> torch.Tensor:
         from batchgen.models.hy.hy_v4.fused_ops import fused_silu_mul_packed
         from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
 
         resident = moe._resident_ep_moe
-        if self.tp_size > 1:
+        guw, dw = self._shared_expert_packed[layer_idx]
+        shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
+
+        # Case 1: single rank (canary / world_size == 1).
+        if self.world_size == 1:
+            masked_weight, local_ids = moe.gate.route_local_ep(
+                h2d,
+                expert_start=resident.expert_start,
+                num_local_experts=resident.num_local_experts,
+                valid_mask=all_valid_mask,
+            )
+            partial = fused_moe_bf16(
+                h2d,
+                resident.w13,
+                resident.w2,
+                masked_weight,
+                local_ids,
+                swiglu_limit=resident.swiglu_limit,
+            )
+            partial.add_(shared_part)
+            return partial
+
+        # Case 2: single DP group with intra-node TP=EP (dp_size == 1, tp_size > 1).
+        if self.dp_size == 1:
+            masked_weight, local_ids = moe.gate.route_local_ep(
+                h2d,
+                expert_start=resident.expert_start,
+                num_local_experts=resident.num_local_experts,
+                valid_mask=all_valid_mask,
+            )
+            partial = fused_moe_bf16(
+                h2d,
+                resident.w13,
+                resident.w2,
+                masked_weight,
+                local_ids,
+                swiglu_limit=resident.swiglu_limit,
+            )
+            partial.add_(shared_part)
+            dist.all_reduce(partial, op=ReduceOp.SUM, group=self.tp_group)
+            return partial
+
+        # Case 3: 2D hierarchical sharded EP (dp_size > 1, tp_size > 1, bucket >= tp_size).
+        # Shards rows across TP ranks before the 4-rank cross-node DP collectives
+        # so inter-node RDMA volume shrinks by tp_size while keeping 4-rank latency.
+        if self.tp_size > 1 and bucket >= self.tp_size:
             local_bucket = bucket // self.tp_size
-            padded = h2d.index_select(0, padded_map) * padded_valid_col
-            x_local = padded.narrow(
+            x_local = h2d.narrow(
                 0, self.tp_rank * local_bucket, local_bucket
             ).contiguous()
-        else:
-            local_bucket = bucket
-            padded = h2d
-            x_local = h2d
-
-        num_global = resident.world_size * local_bucket
-        if resident.world_size == 1:
-            all_tokens = x_local
-        else:
-            all_tokens = torch.empty(
-                (num_global, self.hidden_size), dtype=x_local.dtype, device=self.device
+            dp_gathered = torch.empty(
+                (self.dp_size * local_bucket, self.hidden_size),
+                dtype=h2d.dtype,
+                device=self.device,
             )
-            with resident.comm.change_state(enable=True):
-                resident.comm.all_gather(all_tokens, x_local)
+            dist.all_gather_into_tensor(dp_gathered, x_local, group=self.dp_group)
+            all_tokens = torch.empty(
+                (self.world_size * local_bucket, self.hidden_size),
+                dtype=h2d.dtype,
+                device=self.device,
+            )
+            dist.all_gather_into_tensor(all_tokens, dp_gathered, group=self.tp_group)
 
+            masked_weight, local_ids = moe.gate.route_local_ep(
+                all_tokens,
+                expert_start=resident.expert_start,
+                num_local_experts=resident.num_local_experts,
+                valid_mask=all_valid_mask,
+            )
+            partial = fused_moe_bf16(
+                all_tokens,
+                resident.w13,
+                resident.w2,
+                masked_weight,
+                local_ids,
+                swiglu_limit=resident.swiglu_limit,
+            )
+            # Fold TP-sharded shared expert into this node's DP slice [:, dp_rank, :, :].
+            partial.view(
+                self.tp_size, self.dp_size, local_bucket, self.hidden_size
+            )[:, self.dp_rank, :, :].add_(
+                shared_part.view(self.tp_size, local_bucket, self.hidden_size)
+            )
+            tp_reduced = torch.empty(
+                (self.dp_size * local_bucket, self.hidden_size),
+                dtype=partial.dtype,
+                device=self.device,
+            )
+            dist.reduce_scatter_tensor(
+                tp_reduced, partial, op=ReduceOp.SUM, group=self.tp_group
+            )
+            my_slice = torch.empty(
+                (local_bucket, self.hidden_size),
+                dtype=partial.dtype,
+                device=self.device,
+            )
+            dist.reduce_scatter_tensor(
+                my_slice, tp_reduced, op=ReduceOp.SUM, group=self.dp_group
+            )
+            out = torch.empty(
+                (bucket, self.hidden_size),
+                dtype=partial.dtype,
+                device=self.device,
+            )
+            dist.all_gather_into_tensor(out, my_slice, group=self.tp_group)
+            return out
+
+        # Case 4: 2D DP-full EP (dp_size > 1, bucket < tp_size or tp_size == 1).
+        # Runs 4-rank DP all_gather / reduce_scatter directly on [bucket, H],
+        # enabling sub-TP8 buckets (1, 2, 4) with minimal inter-node payload.
+        all_tokens = torch.empty(
+            (self.dp_size * bucket, self.hidden_size),
+            dtype=h2d.dtype,
+            device=self.device,
+        )
+        dist.all_gather_into_tensor(all_tokens, h2d.contiguous(), group=self.dp_group)
         masked_weight, local_ids = moe.gate.route_local_ep(
             all_tokens,
             expert_start=resident.expert_start,
             num_local_experts=resident.num_local_experts,
             valid_mask=all_valid_mask,
         )
-
         partial = fused_moe_bf16(
             all_tokens,
             resident.w13,
@@ -463,46 +559,16 @@ class HyV4DecodeStepGraph:
             local_ids,
             swiglu_limit=resident.swiglu_limit,
         )
-
-        # Compute TP-sharded shared expert on the permuted group rows and fold
-        # directly into this TP group's slice of ``partial`` before the world EP
-        # combine: each TP rank adds its own partial sum, so the EP SUM reduces
-        # both routed and shared experts together with zero extra TP all_reduce.
-        guw, dw = self._shared_expert_packed[layer_idx]
-        act = fused_silu_mul_packed(F.linear(padded, guw))
-        shared_part = F.linear(act, dw)
+        partial.narrow(0, self.dp_rank * bucket, bucket).add_(shared_part)
+        dp_slice = torch.empty(
+            (bucket, self.hidden_size), dtype=partial.dtype, device=self.device
+        )
+        dist.reduce_scatter_tensor(
+            dp_slice, partial, op=ReduceOp.SUM, group=self.dp_group
+        )
         if self.tp_size > 1:
-            tp_group_start = (resident.rank // self.tp_size) * bucket
-            partial.narrow(0, tp_group_start, bucket).add_(shared_part)
-        else:
-            partial.narrow(0, resident.rank * local_bucket, local_bucket).add_(
-                shared_part
-            )
-
-        if resident.world_size > 1:
-            # Reduce-scatter across world EP halves inter-node combine traffic
-            # vs all_reduce; within a TP node, NVLink all_gather reconstructs
-            # the group's contiguous bucket slice.
-            my_slice = torch.empty(
-                (local_bucket, self.hidden_size),
-                dtype=partial.dtype,
-                device=self.device,
-            )
-            with resident.comm.change_state(enable=True):
-                resident.comm.reduce_scatter(my_slice, partial, op=ReduceOp.SUM)
-            if self.tp_size > 1:
-                group_combined = torch.empty(
-                    (bucket, self.hidden_size),
-                    dtype=partial.dtype,
-                    device=self.device,
-                )
-                dist.all_gather_into_tensor(
-                    group_combined, my_slice, group=self.tp_group
-                )
-                return group_combined.index_select(0, original_map) * original_valid_col
-            return my_slice
-
-        return partial
+            dist.all_reduce(dp_slice, op=ReduceOp.SUM, group=self.tp_group)
+        return dp_slice
 
     def _forward_body(
         self,
@@ -543,45 +609,39 @@ class HyV4DecodeStepGraph:
         cos = cos_cache.index_select(0, pos_long)
         sin = sin_cache.index_select(0, pos_long)
 
-        if self.tp_size > 1:
-            maps = self._row_maps[bucket]
-            selector_row = num_valid_tokens.reshape(1).to(torch.long).clamp(min=0, max=bucket)
-            padded_map = maps.padded_indices.index_select(0, selector_row).squeeze(0)
-            padded_valid_1d = maps.padded_valid.index_select(0, selector_row).squeeze(0)
-            padded_valid_col = padded_valid_1d.to(torch.bfloat16).unsqueeze(-1)
-            original_map = maps.original_indices.index_select(0, selector_row).squeeze(0)
-            original_valid_col = (
-                maps.original_valid.index_select(0, selector_row)
-                .squeeze(0)
-                .to(torch.bfloat16)
-                .unsqueeze(-1)
-            )
-            local_bucket = bucket // self.tp_size
-            local_valid_i32 = (
-                padded_valid_1d.narrow(0, self.tp_rank * local_bucket, local_bucket)
-                .to(torch.int32)
-                .contiguous()
-            )
-        else:
-            padded_map = padded_valid_col = original_map = original_valid_col = None
-            local_bucket = bucket
-            local_valid_i32 = valid_1d.to(torch.int32).contiguous()
-
+        valid_i32 = valid_1d.to(torch.int32).contiguous()
         all_valid_mask: Optional[torch.Tensor] = None
         if self.model_config.first_k_dense_replace < self.num_layers:
-            first_moe = layers[self.model_config.first_k_dense_replace].mlp
-            first_resident = getattr(first_moe, "_resident_ep_moe", None)
-            if first_resident is not None:
-                if first_resident.world_size == 1:
-                    all_valid_mask = local_valid_i32
-                else:
-                    all_valid_mask = torch.empty(
-                        (first_resident.world_size * local_bucket,),
-                        dtype=torch.int32,
-                        device=self.device,
-                    )
-                    with first_resident.comm.change_state(enable=True):
-                        first_resident.comm.all_gather(all_valid_mask, local_valid_i32)
+            if self.dp_size == 1:
+                all_valid_mask = valid_i32
+            elif self.tp_size > 1 and bucket >= self.tp_size:
+                local_bucket = bucket // self.tp_size
+                v_local = valid_i32.narrow(
+                    0, self.tp_rank * local_bucket, local_bucket
+                ).contiguous()
+                dp_v = torch.empty(
+                    (self.dp_size * local_bucket,),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                dist.all_gather_into_tensor(dp_v, v_local, group=self.dp_group)
+                all_valid_mask = torch.empty(
+                    (self.world_size * local_bucket,),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                dist.all_gather_into_tensor(
+                    all_valid_mask, dp_v, group=self.tp_group
+                )
+            else:
+                all_valid_mask = torch.empty(
+                    (self.dp_size * bucket,),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                dist.all_gather_into_tensor(
+                    all_valid_mask, valid_i32, group=self.dp_group
+                )
 
         mla_schedule = None
         mqa_schedule_meta = None
@@ -717,10 +777,6 @@ class HyV4DecodeStepGraph:
                     layer.mlp,
                     normed,
                     bucket=bucket,
-                    padded_map=padded_map,
-                    padded_valid_col=padded_valid_col,
-                    original_map=original_map,
-                    original_valid_col=original_valid_col,
                     all_valid_mask=all_valid_mask,
                 )
             mlp_out = torch.where(valid_col, mlp_out, zero_2d)
@@ -817,13 +873,18 @@ class HyV4DecodeStepGraph:
         cols = min(int(raw_table.shape[1]), max_cols)
         return raw_table[:, :cols].to(dtype=torch.int32)
 
-    def _synced_bucket(self) -> Optional[int]:
-        from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+    def _synced_bucket(self, local_bsz: int) -> Optional[int]:
+        if self.dp_gloo_group is not None:
+            max_bsz_t = torch.tensor([int(local_bsz)], dtype=torch.int64)
+            dist.all_reduce(max_bsz_t, op=ReduceOp.MAX, group=self.dp_gloo_group)
+            group_size = int(max_bsz_t.item())
+        else:
+            from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
-        ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
-        if ntp <= 0:
+            ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
+            group_size = max(int(local_bsz), self.tp_size * ntp)
+        if group_size <= 0:
             return None
-        group_size = self.tp_size * ntp
         try:
             return int(self.bucketing.get_padded_size(group_size))
         except ValueError:
@@ -841,12 +902,12 @@ class HyV4DecodeStepGraph:
         if primary_mgr is None or aux_mgr is None:
             return False
 
-        bucket = self._synced_bucket()
+        seq_ids = list(AttnWrapperBase.cur_batch or [])
+        bsz = len(seq_ids)
+        bucket = self._synced_bucket(bsz)
         if bucket is None:
             return False
 
-        seq_ids = list(AttnWrapperBase.cur_batch or [])
-        bsz = len(seq_ids)
         if bsz > bucket:
             self._warn_fallback(f"local bsz {bsz} > synced bucket {bucket}")
             return False
