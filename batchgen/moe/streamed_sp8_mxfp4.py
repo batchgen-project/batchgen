@@ -809,7 +809,7 @@ class StreamedSP8MXFP4MoELayer:
     def prefill_routed_kernel_selected(cls) -> str:
         from batchgen.models.wrappers.attention import AttnWrapperBase
 
-        debug = getattr(AttnWrapperBase, "batchgen_debug", None) or {}
+        debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
         choice = str(debug.get("k3_prefill_routed_kernel", cls.prefill_routed_kernel)).strip().lower()
         if choice not in {"dequant_once", "marlin"}:
             raise ValueError(
@@ -835,7 +835,7 @@ class StreamedSP8MXFP4MoELayer:
         """Return whether the current batch requested the finite trace."""
         from batchgen.models.wrappers.attention import AttnWrapperBase
 
-        debug = getattr(AttnWrapperBase, "batchgen_debug", None) or {}
+        debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
         enabled = debug.get("k3_prefill_finite_check", False)
         if isinstance(enabled, str):
             enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}

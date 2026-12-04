@@ -205,7 +205,7 @@ def _build_probe_manager(monkeypatch, *, num_slots=8, cap=4, indexer=None,
                          resident=True):
     """A manager + environment that lets the probe run end to end on CPU."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(AttnWrapperBase, "phase", "decode", raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "decode")
     monkeypatch.setattr(
         KimiLinearExpertWrapper, "phase", "decode", raising=False
     )
@@ -299,7 +299,7 @@ def test_probe_refuses_width_above_cap(monkeypatch):
 
 def test_probe_refuses_wrong_phase(monkeypatch):
     manager, _, _, _ = _build_probe_manager(monkeypatch)
-    monkeypatch.setattr(AttnWrapperBase, "phase", "prefill", raising=False)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "prefill")
 
     with pytest.raises(StartupDecodeProbeError, match="decode phase"):
         manager.startup_decode_probe_step(4)
@@ -370,7 +370,7 @@ def test_two_consecutive_probe_calls_leave_pool_identical(monkeypatch):
     )
     initial = state_manager.snapshot()
     saved_attention = {
-        name: getattr(AttnWrapperBase, name)
+        name: getattr(AttnWrapperBase.current_phase_state(), name)
         for name in (
             "gpu_paged_kv_manager",
             "gpu_paged_kv_manager_aux",
@@ -406,7 +406,7 @@ def test_two_consecutive_probe_calls_leave_pool_identical(monkeypatch):
     assert layer_pool.has_initial_state is None
     assert layer_pool.cur_decode_slots is None
     for name, value in saved_attention.items():
-        assert getattr(AttnWrapperBase, name) is value
+        assert getattr(AttnWrapperBase.current_phase_state(), name) is value
 
 
 def test_probe_releases_slots_and_restores_state_on_step_failure(monkeypatch):
@@ -425,8 +425,8 @@ def test_probe_releases_slots_and_restores_state_on_step_failure(monkeypatch):
 
     assert state_manager.snapshot() == initial
     assert "forward" not in gate.__dict__
-    assert AttnWrapperBase.gpu_paged_kv_manager is None
-    assert AttnWrapperBase.cur_batch is None
+    assert AttnWrapperBase.current_phase_state().gpu_paged_kv_manager is None
+    assert AttnWrapperBase.current_phase_state().cur_batch is None
 
 
 # --------------------------------------------------------------------------- #
@@ -446,8 +446,8 @@ def test_probe_dsa_arm_installs_long_rows_and_synthetic_aux(monkeypatch):
     seen = {}
 
     def record():
-        primary = AttnWrapperBase.gpu_paged_kv_manager
-        aux = AttnWrapperBase.gpu_paged_kv_manager_aux
+        primary = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
+        aux = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux
         assert aux is not None
         aux_blocked, aux_v, aux_table = aux.get_layer_kv_with_page_table(1)
         _, _, primary_table = primary.get_layer_kv_with_page_table(1)
@@ -460,13 +460,13 @@ def test_probe_dsa_arm_installs_long_rows_and_synthetic_aux(monkeypatch):
             aux_page_size=aux.config.page_size_tokens,
             primary_page_size=primary.config.page_size_tokens,
             slot_map=dict(aux._gpu_page_table_manager.seq_id_to_slot),
-            cur_batch=list(AttnWrapperBase.cur_batch),
-            cache_seqlens=AttnWrapperBase.cache_seqlens.clone(),
-            max_seqlen=AttnWrapperBase.max_seqlen,
-            position_ids=AttnWrapperBase.position_ids.clone(),
+            cur_batch=list(AttnWrapperBase.current_phase_state().cur_batch),
+            cache_seqlens=AttnWrapperBase.current_phase_state().cache_seqlens.clone(),
+            max_seqlen=AttnWrapperBase.current_phase_state().max_seqlen,
+            position_ids=AttnWrapperBase.current_phase_state().position_ids.clone(),
             callbacks=(
-                AttnWrapperBase.kv_append_callback,
-                AttnWrapperBase.kv_append_callback_aux,
+                AttnWrapperBase.current_phase_state().kv_append_callback,
+                AttnWrapperBase.current_phase_state().kv_append_callback_aux,
             ),
         )
 
@@ -508,18 +508,18 @@ def test_probe_dsa_synthetic_aux_write_read_round_trip(monkeypatch):
     manager, _, _, _ = _build_probe_manager(monkeypatch, indexer=_dsa_indexer())
 
     def record():
-        aux = AttnWrapperBase.gpu_paged_kv_manager_aux
+        aux = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux
         page_size = aux.config.page_size_tokens
         blocked, _, table = aux.get_layer_kv_with_page_table(0)
         pos = DSA_TOPK
         slot_of = aux._gpu_page_table_manager.seq_id_to_slot
         pages = []
-        for row, sid in enumerate(AttnWrapperBase.cur_batch):
+        for row, sid in enumerate(AttnWrapperBase.current_phase_state().cur_batch):
             page = int(table[slot_of[sid], pos // page_size])
             pages.append(page)
             blocked[page, pos % page_size, 0, :DSA_HEAD_DIM] = row + 1
         assert len(set(pages)) == len(pages)  # write pages never alias
-        for row, sid in enumerate(AttnWrapperBase.cur_batch):
+        for row, sid in enumerate(AttnWrapperBase.current_phase_state().cur_batch):
             page = int(table[slot_of[sid], pos // page_size])
             got = blocked[page, pos % page_size, 0, :DSA_HEAD_DIM]
             assert torch.equal(
@@ -541,7 +541,7 @@ def test_two_dsa_probe_calls_free_aux_and_leave_pool_identical(monkeypatch):
     )
     initial = state_manager.snapshot()
     saved_attention = {
-        name: getattr(AttnWrapperBase, name)
+        name: getattr(AttnWrapperBase.current_phase_state(), name)
         for name in (
             "gpu_paged_kv_manager",
             "gpu_paged_kv_manager_aux",
@@ -555,7 +555,7 @@ def test_two_dsa_probe_calls_free_aux_and_leave_pool_identical(monkeypatch):
     }
     aux_refs = []
     manager.model.probe_recorder = lambda: aux_refs.append(
-        weakref.ref(AttnWrapperBase.gpu_paged_kv_manager_aux)
+        weakref.ref(AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux)
     )
 
     manager.startup_decode_probe_step(4)
@@ -574,4 +574,4 @@ def test_two_dsa_probe_calls_free_aux_and_leave_pool_identical(monkeypatch):
     assert "forward" not in gate.__dict__
     assert layer_pool.cur_batch_ids == []
     for name, value in saved_attention.items():
-        assert getattr(AttnWrapperBase, name) is value
+        assert getattr(AttnWrapperBase.current_phase_state(), name) is value
