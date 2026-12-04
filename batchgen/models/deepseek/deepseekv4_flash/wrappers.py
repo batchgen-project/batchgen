@@ -50,7 +50,7 @@ class DeepSeekV4FlashAttnWrapper(AttnWrapperBase):
         self.module.clear_runtime_tensors()
 
     def forward(self, *args, **kwargs):
-        if self.phase == "decode":
+        if self.phase_state.phase == "decode":
             kwargs["position_ids"] = AttnWrapperBase.current_phase_state().position_ids
             kwargs["cache_seqlens"] = AttnWrapperBase.current_phase_state().cache_seqlens
             past_key_states = AttnWrapperBase.current_phase_state().past_key_states
@@ -59,7 +59,7 @@ class DeepSeekV4FlashAttnWrapper(AttnWrapperBase):
         self._load_runtime_tensors()
         try:
             result = self.module(*args, **kwargs)
-            if self.phase == "prefill":
+            if self.phase_state.phase == "prefill":
                 self._offload_prefill_kv(result[2], kwargs.get("attention_mask"))
             return result
         finally:

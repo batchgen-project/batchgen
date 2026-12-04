@@ -616,7 +616,7 @@ def test_flag_off_arms_nothing(debug):
 def test_verification_is_a_no_op_without_a_recorder(monkeypatch):
     from batchgen.models.wrappers.attention import AttnWrapperBase
 
-    monkeypatch.setattr(AttnWrapperBase, "prefill_pool_offload_recorder", None)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "prefill_pool_offload_recorder", None)
     calls = []
     monkeypatch.setattr(
         "batchgen.prefix_reuse.offload_check.verify_pool_offload_rows",
@@ -632,8 +632,7 @@ def test_verification_consumes_the_recorder_and_tags_the_wave(monkeypatch):
     records, _, _ = _two_row_wave()
     recorder = PoolOffloadCheckRecorder(rank=2, page_tokens=4)
     recorder.rows.extend(records)
-    monkeypatch.setattr(
-        AttnWrapperBase, "prefill_pool_offload_recorder", recorder, raising=False
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "prefill_pool_offload_recorder", recorder, raising=False
     )
     seen = {}
 
@@ -649,7 +648,7 @@ def test_verification_consumes_the_recorder_and_tags_the_wave(monkeypatch):
     assert seen["rows"] == records
     assert seen["wave_tag"] == "m2s1"
     # Consumed: a second wave cannot inherit this wave's rows.
-    assert AttnWrapperBase.prefill_pool_offload_recorder is None
+    assert AttnWrapperBase.current_phase_state().prefill_pool_offload_recorder is None
 
 
 # --------------------------------------------------------------------------
@@ -833,8 +832,7 @@ def test_a_verification_that_raises_still_consumes_the_recorder(monkeypatch):
     from batchgen.models.wrappers.attention import AttnWrapperBase
 
     recorder = PoolOffloadCheckRecorder(rank=2, page_tokens=4)
-    monkeypatch.setattr(
-        AttnWrapperBase, "prefill_pool_offload_recorder", recorder, raising=False
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "prefill_pool_offload_recorder", recorder, raising=False
     )
 
     def _explode(*_args, **_kwargs):
@@ -849,4 +847,4 @@ def test_a_verification_that_raises_still_consumes_the_recorder(monkeypatch):
     # Returns normally: a broken check must not end the prefill it checked.
     worker._verify_prefill_pool_offload_bytes()
 
-    assert AttnWrapperBase.prefill_pool_offload_recorder is None
+    assert AttnWrapperBase.current_phase_state().prefill_pool_offload_recorder is None

@@ -398,7 +398,7 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
         double free_weights on the same module_key, crashing the C++ buffer system.
         """
         hidden_states = kwargs.pop("hidden_states", None)
-        if self.phase == "prefill":
+        if self.phase_state.phase == "prefill":
             result = self._forward_prefill(hidden_states, **kwargs)
         else:
             result = self._forward_decode(hidden_states, **kwargs)
@@ -438,9 +438,9 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
             hidden_states_2d = hidden_states
 
         total_tokens = hidden_states_2d.shape[0]
-        cu_seqlens = self.prepack_cu_seqlens.to(hidden_states_2d.device)
-        max_seqlen = self.prepack_max_seqlen
-        position_ids = self.position_ids.to(hidden_states_2d.device)
+        cu_seqlens = self.phase_state.prepack_cu_seqlens.to(hidden_states_2d.device)
+        max_seqlen = self.phase_state.prepack_max_seqlen
+        position_ids = self.phase_state.position_ids.to(hidden_states_2d.device)
 
         # Q/K/V projection — packed FP8 GEMM (2.94× faster) or fallback
         if _HAS_PACKED_QKV and hasattr(self, 'packed_qkv_w') and self.packed_qkv_w is not None:
@@ -519,9 +519,9 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
 
     def _offload_prepacked_kv_gqa(self, k_cache, v_cache):
         """Offload GQA KV cache per-sequence to host memory."""
-        cu_seqlens = self.prepack_cu_seqlens
-        num_sequences = self.prepack_num_sequences
-        global_sequence_ids = self.cur_batch
+        cu_seqlens = self.phase_state.prepack_cu_seqlens
+        num_sequences = self.phase_state.prepack_num_sequences
+        global_sequence_ids = self.phase_state.cur_batch
 
         for seq_idx in range(num_sequences):
             start_idx = cu_seqlens[seq_idx].item()
