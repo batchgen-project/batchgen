@@ -414,11 +414,10 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
     ) -> Dict[str, torch.Tensor]:
         self._require_ctx()
         gpu_manager = batch_state.gpu_kv_manager or self._ctx.gpu_kv_manager
-        pt_mgr = gpu_manager._gpu_page_table_manager
         batch_size = int(batch_state.local_bsz)
         pt_slice, slot_slice = whole_model_replay_page_inputs(
-            active_page_table=pt_mgr.gpu_table,
-            slot_index_tensor=pt_mgr._slot_index_tensor,
+            active_page_table=gpu_manager.page_table_gpu_table,
+            slot_index_tensor=gpu_manager.page_table_slot_index_tensor,
             batch_size=batch_size,
             max_pages_per_seq=int(self._ctx.whole_model_segment.max_pages_per_seq),
             device=self._ctx.device,
