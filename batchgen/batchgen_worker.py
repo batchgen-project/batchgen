@@ -188,7 +188,6 @@ from batchgen.query_book import (
 	reset_query_book,
 )
 from batchgen.config.decode_strategy import DecodeStrategy, strategy_for
-from batchgen.config.legacy_kv_accounting import legacy_past_kv_byte_size
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.trajectory_store import (
     TrajectoryStore,
@@ -13360,223 +13359,91 @@ class BatchGenWorker:
 		strategy: DecodeStrategy,
 	) -> None:
 		"""Legacy decoding for modes 0, 1, 2 with continuous batching support."""
+		from batchgen.worker.decode_engine import (
+			run_legacy_cpu_attn_decode_step,
+			run_legacy_decode_page_boundary,
+			run_legacy_microbatch_gpu_decode_step,
+		)
+
 		new_token_idx = start_token_idx
 
 		while new_token_idx < self._legacy_decode_step_bound(decode_uuids) and (decode_uuids or batch):
 			if self.rank == 0:
 				logging.info(f"Decoding new token idx: {new_token_idx}")
-			
+
 			# Page boundary check - use DECISION_INTERVAL
 			if new_token_idx > 0 and new_token_idx % self.DECISION_INTERVAL == 0:
-				dist.barrier()
-				
-				# FIXED: Use updated _check_and_handle_completions
-				decode_uuids, batch, completed_uuids = self._check_and_handle_completions(
-					decode_uuids, batch, new_token_idx
+				boundary_out = run_legacy_decode_page_boundary(
+					decode_uuids=decode_uuids,
+					batch=batch,
+					new_token_idx=new_token_idx,
+					uuid_to_local_map=self._uuid_to_local_map,
+					sequences_with_gpu_kv=self._sequences_with_gpu_kv,
+					completion_edge=StatusEdge.COMPLETION,
+					barrier=dist.barrier,
+					check_and_handle_completions=self._check_and_handle_completions,
+					update_batch_status=self._update_batch_status,
+					gather_completed_tokens=self._gather_completed_tokens,
+					get_local_indices_for_uuids=self._get_local_indices_for_uuids,
+					release_gpu_kv_pages=self._release_gpu_kv_pages,
+					release_host_kv_pages_for_batch=self._release_host_kv_pages_for_batch,
+					report_completion=self._report_completion,
+					try_load_new_sequences=self._try_load_new_sequences,
 				)
-				
-				if completed_uuids:
-					self._update_batch_status(
-						completed_uuids, SequenceStatus.COMPLETED, StatusEdge.COMPLETION
-					)
-					# Gather decoded tokens from owning ranks before reporting
-					gathered_texts = self._gather_completed_tokens(completed_uuids)
-					# ORDERING FIX: release GPU/host KV BEFORE _report_completion
-					# pops local_map entries. Previously the filter below
-					# captured an empty list because _report_completion ran
-					# first and popped every local_map entry on the owner.
-					my_completed = [u for u in completed_uuids if u in self._uuid_to_local_map]
-					if my_completed:
-						# Intersect with source-of-truth GPU-allocated set (see
-						# note at the matching site ~line 5435).
-						gpu_allocated = [u for u in my_completed if u in self._sequences_with_gpu_kv]
-						if gpu_allocated:
-							self._release_gpu_kv_pages(self._get_local_indices_for_uuids(gpu_allocated))
-					# decode_uuids was just rebuilt as the decode set minus
-					# completed_uuids, which were moved to COMPLETED above, so
-					# it names exactly the rows remaining in decode.
-					self._release_host_kv_pages_for_batch(
-						completed_uuids,
-						remaining_decode_uuids=decode_uuids,
-					)
-					# Report completions (this pops local_map; must run LAST).
-					for uuid in completed_uuids:
-						self._report_completion(uuid, gathered_text=gathered_texts.get(uuid))
-				
-				if decode_uuids:
-					decode_uuids, batch = self._try_load_new_sequences(decode_uuids, batch)
-				
-				dist.barrier()
-				
-				if not decode_uuids:
+				decode_uuids = boundary_out.decode_uuids
+				batch = boundary_out.batch
+				if boundary_out.should_break:
 					break
-			
 
 			if strategy is DecodeStrategy.CPU_ATTN:
-				"""CPU ATTN MODE - NO ATTN MICRO BATCH"""
-				with torch.inference_mode():
-					phase_state.bind_step(Attn_Wrapper, cur_batch=[batch])
-					# Build attention mask on-the-fly from sequence metadata
-					cache_seqlens = []
-					for query_idx in batch:
-						uuid = self._local_to_uuid_map[query_idx]
-						seq = self.global_batch.get_sequence(uuid)
-						cache_seqlens.append(seq.current_context_length)
-					max_len = max(cache_seqlens, default=0)
-					seqlens_tensor = torch.tensor(cache_seqlens, dtype=torch.int64)
-					positions = torch.arange(max_len)
-					attention_mask = (positions.unsqueeze(0) < seqlens_tensor.unsqueeze(1)).to(torch.int64)
-					if not self.parallel_manager.legacy_decode_uses_mask_position_ids():
-						position_ids = (seqlens_tensor - 1).unsqueeze(-1)
-					else:
-						position_ids = create_position_ids_from_attention_mask(attention_mask)
-
-					phase_state.bind_step(
-						Attn_Wrapper,
-						attention_mask=attention_mask,
-						position_ids=position_ids,
-					)
-					self._weight_passes.begin(carry=True)
-					new_tokens = self.model(
-						new_tokens.to(self.torch_device),
-						attention_mask=attention_mask.to(self.torch_device),
-						use_cache=False,
-					)
-					batch_sequences = [
-						self.global_batch.get_sequence(self._local_to_uuid_map[local_idx])
-						for local_idx in batch
-					]
-					new_tokens = self._select_tokens(new_tokens.logits[:, -1, :], batch_sequences)
-					self._weight_passes.end()
-					self.update_new_token(new_tokens, batch, new_token_idx)
-
-					# Update sequence state
-					for i, local_idx in enumerate(batch):
-						uuid = self._local_to_uuid_map[local_idx]
-						seq = self.global_batch.get_sequence(uuid)
-						seq.advance_one_token()
-
-						# Only mark eos_reached if we should stop at EOS
-						token_id = new_tokens[i].item()
-						if self._should_stop_at_eos(token_id, seq):
-							seq.eos_reached = True
-
-						# Always check max length
-						if seq.decoded_length >= seq.max_decode_length:
-							seq.eos_reached = True
-
-						# Repetition detection (BATCHGEN_REP_DETECTION=1)
-						if REP_DETECTION and not seq._rep_detected and _repetition_check_enabled(seq):
-							if token_id == seq._rep_last_token:
-								seq._rep_count += 1
-								if seq._rep_count >= 32:
-									seq._rep_detected = True
-									seq.eos_reached = True
-									seq.log_event(SeqEvent.REPETITION, self.rank,
-										f"token={token_id}, count={seq._rep_count}")
-									lifespan.dump_lifespan(seq.uuid, seq.global_idx,
-										seq._lifespan_log, "REPETITION")
-							else:
-								seq._rep_last_token = token_id
-								seq._rep_count = 1
-
+				new_tokens = run_legacy_cpu_attn_decode_step(
+					new_tokens=new_tokens,
+					batch=batch,
+					new_token_idx=new_token_idx,
+					rank=self.rank,
+					torch_device=self.torch_device,
+					use_mask_position_ids=self.parallel_manager.legacy_decode_uses_mask_position_ids(),
+					model=self.model,
+					global_batch=self.global_batch,
+					local_to_uuid_map=self._local_to_uuid_map,
+					weight_passes=self._weight_passes,
+					attn_wrapper_base=Attn_Wrapper,
+					rep_detection=REP_DETECTION,
+					bind_step=phase_state.bind_step,
+					create_position_ids_from_attention_mask=create_position_ids_from_attention_mask,
+					select_tokens=self._select_tokens,
+					update_new_token=self.update_new_token,
+					should_stop_at_eos=self._should_stop_at_eos,
+					repetition_check_enabled=_repetition_check_enabled,
+				)
 				new_token_idx += 1
-
 			elif strategy is DecodeStrategy.LEGACY_MICROBATCH_GPU:
-				"""GPU ATTN MODE - ATTN MICRO BATCH"""
-				micro_batch_size = self.engine_config.Module_Batching_Config.attn_decoding_micro_batch_size
-				num_micro_batches = math.ceil(len(batch) / micro_batch_size)
-				micro_batches = [
-					batch[micro_batch_idx * micro_batch_size : (micro_batch_idx + 1) * micro_batch_size]
-					for micro_batch_idx in range(num_micro_batches)
-				]
-				phase_state.bind_step(Attn_Wrapper, cur_batch=micro_batches)
-				cache_seqlens = [
-					self.global_batch.get_sequence(self._local_to_uuid_map[query_idx]).current_context_length
-					for query_idx in batch
-				]
-				max_cache_len = max(cache_seqlens, default=0)
-				
-				if (new_token_idx - 1) % 32 == 0:
-					for idx in range(new_token_idx - 1, new_token_idx + 31):
-						past_kv_byte_size = legacy_past_kv_byte_size(
-							self.model_config,
-							max_input_length=self.max_input_length,
-							token_idx=idx,
-							max_cache_len=max_cache_len,
-						)
-
-						for layer_idx in range(self.model_config.num_hidden_layers):
-							for micro_batch_idx in range(num_micro_batches):
-								cur_batch = micro_batches[micro_batch_idx]
-								self.core_engine.submit_to_KV_queue(
-									cur_batch, micro_batch_idx, layer_idx, past_kv_byte_size,
-								)
-
-				with torch.inference_mode():
-					# Build attention mask on-the-fly from sequence metadata
-					max_len = max_cache_len
-					seqlens_tensor = torch.tensor(cache_seqlens, dtype=torch.int64, device=self.torch_device)
-					positions = torch.arange(max_len, device=self.torch_device)
-					attention_mask = (positions.unsqueeze(0) < seqlens_tensor.unsqueeze(1)).to(torch.int64)
-					if self.parallel_manager.legacy_decode_uses_mask_position_ids():
-						position_ids = create_position_ids_from_attention_mask(attention_mask)
-					else:
-						position_ids = (seqlens_tensor - 1).unsqueeze(-1)
-
-					phase_state.bind_step(
-						Attn_Wrapper,
-						attention_mask=attention_mask,
-						position_ids=position_ids,
-					)
-					self._weight_passes.begin(carry=True)
-					new_tokens = self.model(
-						new_tokens.to(self.torch_device),
-						attention_mask=attention_mask.to(self.torch_device),
-						use_cache=False,
-					)
-					batch_sequences = [
-						self.global_batch.get_sequence(self._local_to_uuid_map[local_idx])
-						for local_idx in batch
-					]
-					new_tokens = self._select_tokens(new_tokens.logits[:, -1, :], batch_sequences)
-					self._weight_passes.end()
-					self.update_new_token(new_tokens, batch, new_token_idx)
-
-					# Update sequence state
-					for i, local_idx in enumerate(batch):
-						uuid = self._local_to_uuid_map[local_idx]
-						seq = self.global_batch.get_sequence(uuid)
-						seq.advance_one_token()
-
-						# Only mark eos_reached if we should stop at EOS
-						token_id = new_tokens[i].item()
-						if self._should_stop_at_eos(token_id, seq):
-							seq.eos_reached = True
-
-						# Always check max length
-						if seq.decoded_length >= seq.max_decode_length:
-							seq.eos_reached = True
-
-						# Repetition detection (BATCHGEN_REP_DETECTION=1)
-						if REP_DETECTION and not seq._rep_detected and _repetition_check_enabled(seq):
-							if token_id == seq._rep_last_token:
-								seq._rep_count += 1
-								if seq._rep_count >= 32:
-									seq._rep_detected = True
-									seq.eos_reached = True
-									seq.log_event(SeqEvent.REPETITION, self.rank,
-										f"token={token_id}, count={seq._rep_count}")
-									lifespan.dump_lifespan(seq.uuid, seq.global_idx,
-										seq._lifespan_log, "REPETITION")
-							else:
-								seq._rep_last_token = token_id
-								seq._rep_count = 1
-
+				new_tokens = run_legacy_microbatch_gpu_decode_step(
+					new_tokens=new_tokens,
+					batch=batch,
+					new_token_idx=new_token_idx,
+					rank=self.rank,
+					torch_device=self.torch_device,
+					model_config=self.model_config,
+					use_mask_position_ids=self.parallel_manager.legacy_decode_uses_mask_position_ids(),
+					max_input_length=self.max_input_length,
+					attn_decoding_micro_batch_size=self.engine_config.Module_Batching_Config.attn_decoding_micro_batch_size,
+					core_engine=self.core_engine,
+					model=self.model,
+					global_batch=self.global_batch,
+					local_to_uuid_map=self._local_to_uuid_map,
+					weight_passes=self._weight_passes,
+					attn_wrapper_base=Attn_Wrapper,
+					rep_detection=REP_DETECTION,
+					bind_step=phase_state.bind_step,
+					create_position_ids_from_attention_mask=create_position_ids_from_attention_mask,
+					select_tokens=self._select_tokens,
+					update_new_token=self.update_new_token,
+					should_stop_at_eos=self._should_stop_at_eos,
+					repetition_check_enabled=_repetition_check_enabled,
+				)
 				new_token_idx += 1
-
 			elif strategy is DecodeStrategy.HYBRID_CPU_GPU:
-				"""CPU-GPU Parallel ATTN - Deprecated"""
 				logging.warning("RUNTIME_ATTN_MODE 2 is deprecated")
 				new_token_idx += 1
 
@@ -13596,12 +13463,16 @@ class BatchGenWorker:
 
 	def update_new_token(
 		self, new_tokens: torch.Tensor, query_idx: List[int], new_token_idx: int
-	):
+	) -> List[int]:
 		new_tokens = new_tokens.to("cpu")
+		token_ids: List[int] = []
 		for idx, q_idx in enumerate(query_idx):
 			uuid = self._local_to_uuid_map[q_idx]
 			seq = self.global_batch.get_sequence(uuid)
-			self._append_trajectory_token(seq, int(new_tokens[idx].item()))
+			token_id = int(new_tokens[idx].item())
+			self._append_trajectory_token(seq, token_id)
+			token_ids.append(token_id)
+		return token_ids
 
 	def init_nvshmem(self):
 		return self._rank_sync_engine.init_nvshmem(rank=self.rank)

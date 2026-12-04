@@ -267,7 +267,6 @@ def test_every_completion_site_releases_before_reporting():
     }
     assert set(callers) == {
         "_finish_prefill_completed_sequences",
-        "_decoding_legacy_modes",
     }
     for name, node in callers.items():
         releases = _calls(node, "_release_host_kv_pages_for_batch")
@@ -278,27 +277,31 @@ def test_every_completion_site_releases_before_reporting():
             )
             previous_report = report
 
-    # The decode-wave site was extracted into decode_engine.select_and_sync_decode_wave_batch.
+    # The decode-wave and legacy-boundary sites were extracted into decode_engine.
     decode_engine_tree = ast.parse(
         (WORKER.parent / "worker" / "decode_engine.py").read_text()
     )
-    select_fn = next(
-        node for node in decode_engine_tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "select_and_sync_decode_wave_batch"
-    )
-    select_releases = sorted(
-        call.lineno for call in ast.walk(select_fn)
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-        and call.func.id == "release_host_kv_pages_for_batch"
-    )
-    select_reports = sorted(
-        call.lineno for call in ast.walk(select_fn)
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-        and call.func.id == "report_completion"
-    )
-    assert select_reports and select_releases
-    assert any(line < select_reports[0] for line in select_releases)
+    for fn_name in (
+        "select_and_sync_decode_wave_batch",
+        "run_legacy_decode_page_boundary",
+    ):
+        fn = next(
+            node for node in decode_engine_tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == fn_name
+        )
+        fn_releases = sorted(
+            call.lineno for call in ast.walk(fn)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            and call.func.id == "release_host_kv_pages_for_batch"
+        )
+        fn_reports = sorted(
+            call.lineno for call in ast.walk(fn)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            and call.func.id == "report_completion"
+        )
+        assert fn_reports and fn_releases, fn_name
+        assert any(line < fn_reports[0] for line in fn_releases), fn_name
 
     # The fourth site is the page boundary. Its carry-out is
     # BoundaryExecutor.apply, which reports through the completion outlet the

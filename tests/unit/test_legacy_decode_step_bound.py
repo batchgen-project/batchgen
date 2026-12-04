@@ -43,6 +43,7 @@ def _methods(step_log, barrier_log):
         {
             "List": List,
             "DecodeStrategy": DecodeStrategy,
+            "StatusEdge": SimpleNamespace(COMPLETION="COMPLETION"),
             "torch": torch,
             "logging": step_log,
             "dist": SimpleNamespace(barrier=lambda: barrier_log.append(1)),
@@ -61,6 +62,26 @@ class _Worker:
         )
         self.global_batch = SequenceBatch()
         self._joiners = list(joiners)
+        self._uuid_to_local_map = {}
+        self._sequences_with_gpu_kv = set()
+
+    def _update_batch_status(self, *args, **kwargs):
+        pass
+
+    def _gather_completed_tokens(self, uuids):
+        return {}
+
+    def _get_local_indices_for_uuids(self, uuids):
+        return []
+
+    def _release_gpu_kv_pages(self, idxs):
+        pass
+
+    def _release_host_kv_pages_for_batch(self, *args, **kwargs):
+        pass
+
+    def _report_completion(self, *args, **kwargs):
+        pass
 
     def add(self, uuid, budget):
         seq = SequenceEntry(

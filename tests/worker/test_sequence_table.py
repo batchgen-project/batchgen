@@ -348,14 +348,18 @@ def _self_call_lines(method, called):
 
 @pytest.mark.parametrize("name", _ORDERED_METHODS)
 def test_kv_release_precedes_report_completion_at_every_ordering_fix_site(name):
-    if name == "generate":
+    helper_by_site = {
+        "generate": "select_and_sync_decode_wave_batch",
+        "_decoding_legacy_modes": "run_legacy_decode_page_boundary",
+    }
+    if name in helper_by_site:
         engine_tree = ast.parse(
             (WORKER.parent / "worker" / "decode_engine.py").read_text()
         )
         method = next(
             n for n in engine_tree.body
             if isinstance(n, ast.FunctionDef)
-            and n.name == "select_and_sync_decode_wave_batch"
+            and n.name == helper_by_site[name]
         )
         report = [
             node.lineno for node in ast.walk(method)
