@@ -47,7 +47,11 @@ from batchgen.cuda_graph.graph_manager import (
     CUDAGraphManager,
     TensorSpec,
 )
-from batchgen.models.hy.hy_v4.model import hc_prepare_input, hy4_hc_post
+from batchgen.models.hy.hy_v4.model import (
+    hc_prepare_input,
+    hy4_hc_post,
+    project_lm_head,
+)
 from batchgen.models.hy.hy_v4.moe_tp_reshard import balanced_row_split
 from batchgen.models.hy.hy_v4.serving_attn import (
     absorb_q,
@@ -729,6 +733,7 @@ class HyV4DecodeStepGraph:
 
         self._graph_manager = mgr
         self._ladder_captured = True
+        torch.cuda.empty_cache()
         if self.rank == 0:
             logger.info(
                 "[HY4_DECODE_GRAPH] rank=0 captured whole-model decode ladder "
@@ -895,10 +900,11 @@ class HyV4DecodeStepGraph:
                 )
 
         hidden = graph_out["hidden_states"][:bsz]
-        if self.model.config.enable_lm_head_fp32:
-            logits = torch.mm(hidden.float(), self.model.lm_head.weight.t().float())
-        else:
-            logits = self.model.lm_head(hidden)
+        logits = project_lm_head(
+            self.model.lm_head,
+            hidden,
+            enable_fp32=bool(self.model.config.enable_lm_head_fp32),
+        )
         return logits.unsqueeze(1)
 
     def end_decode_step(self) -> None:

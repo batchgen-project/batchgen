@@ -38,7 +38,12 @@ from batchgen.phase_lifecycle import ExitMode, PhaseKey
 from .config import HyV4Config
 from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
-from .model import HyV4ForCausalLM, HyV4IndexerSelection, HyV4RotaryEmbedding
+from .model import (
+    HyV4ForCausalLM,
+    HyV4IndexerSelection,
+    HyV4RotaryEmbedding,
+    project_lm_head,
+)
 from .moe_tp_reshard import all_gather_rows, scatter_rows
 from .serving_attn import bind_absorbed_kv_weights
 from .tp_weight_sharding import (
@@ -335,9 +340,9 @@ class _PhaseModel(HyV4ForCausalLM):
             return None
         tail_carrier = hidden_states.index_select(0, tail_rows)
         last_hidden = self.model.norm(self.model.hc_head(tail_carrier))
-        if self.config.enable_lm_head_fp32:
-            return torch.mm(last_hidden.float(), self.lm_head.weight.t().float())
-        return self.lm_head(last_hidden).float()
+        return project_lm_head(
+            self.lm_head, last_hidden, enable_fp32=bool(self.config.enable_lm_head_fp32)
+        ).float()
 
 
 @dataclass

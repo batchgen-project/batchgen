@@ -570,6 +570,27 @@ class HyV4Model(nn.Module):
         return self.norm(hidden_states)
 
 
+def project_lm_head(
+    lm_head: nn.Linear,
+    hidden: torch.Tensor,
+    *,
+    enable_fp32: bool,
+) -> torch.Tensor:
+    """Project final hidden states to logits, preserving FP32 output without a full-weight FP32 copy."""
+    if not enable_fp32:
+        return lm_head(hidden)
+    weight = lm_head.weight
+    if (
+        hidden.is_cuda
+        and hidden.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+    ):
+        # BF16 Tensor Core GEMM accumulates in FP32 and writes FP32 directly,
+        # avoiding materializing a full-vocabulary FP32 copy of lm_head.weight.
+        return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
+    return torch.mm(hidden.float(), weight.t().float())
+
+
 class HyV4ForCausalLM(nn.Module):
     """Eager reference LM: fp32-OUTPUT head GEMM (accumulator dtype is an
     open parity question — ledger E4-vLLM-head; do not claim more here)."""
@@ -586,9 +607,9 @@ class HyV4ForCausalLM(nn.Module):
                 position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         hidden = self.model(input_ids, attention_mask=attention_mask,
                             position_ids=position_ids)
-        if self.config.enable_lm_head_fp32:
-            return torch.mm(hidden.float(), self.lm_head.weight.t().float())
-        return self.lm_head(hidden)
+        return project_lm_head(
+            self.lm_head, hidden, enable_fp32=bool(self.config.enable_lm_head_fp32)
+        )
 
 
 class HyV4IndexerProjections(nn.Module):
