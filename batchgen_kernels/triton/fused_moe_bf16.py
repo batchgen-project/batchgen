@@ -27,7 +27,88 @@ from batchgen_kernels.triton.moe_weighted_sum import moe_weighted_sum_triton
 
 # (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, num_stages)
 _CONFIG_LARGE = (64, 64, 32, 8, 4, 3)
-_CONFIG_SMALL = (16, 64, 32, 8, 4, 3)
+_CONFIG_SMALL = (16, 128, 128, 8, 8, 3)
+_ALIGN_TRITON_MAX_EXPERTS = 32
+_ALIGN_TRITON_MAX_SLOTS = 8192
+
+
+@triton.jit
+def _moe_align_block_size_small_kernel(
+    topk_ids_ptr,
+    sorted_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    numel,
+    max_padded,
+    max_blocks,
+    num_experts: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Single-CTA zero-atomic moe_align_block_size for resident-EP decode."""
+    e_offs = tl.arange(0, BLOCK_E)
+    e_mask = e_offs < num_experts
+
+    # Pass 1: count valid slots per local expert in registers.
+    counts = tl.zeros((BLOCK_E,), dtype=tl.int32)
+    t_base = 0
+    while t_base < numel:
+        t_offs = t_base + tl.arange(0, BLOCK_T)
+        t_mask = t_offs < numel
+        eids = tl.load(topk_ids_ptr + t_offs, mask=t_mask, other=-1).to(tl.int32)
+        match = (
+            (eids[None, :] == e_offs[:, None])
+            & e_mask[:, None]
+            & t_mask[None, :]
+        )
+        counts += tl.sum(match.to(tl.int32), axis=1)
+        t_base += BLOCK_T
+
+    padded = ((counts + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
+    padded = tl.where(e_mask, padded, 0)
+    padded_ends = tl.cumsum(padded, axis=0)
+    padded_offsets = padded_ends - padded
+    total_padded = tl.sum(padded, axis=0)
+    tl.store(num_tokens_post_padded_ptr, total_padded)
+
+    # Fill expert_ids per BLOCK_SIZE segment (equivalent to searchsorted right=True).
+    b_base = 0
+    while b_base < max_blocks:
+        b_offs = b_base + tl.arange(0, BLOCK_T)
+        b_mask = b_offs < max_blocks
+        b_starts = b_offs * BLOCK_SIZE
+        ge = (padded_ends[:, None] <= b_starts[None, :]) & e_mask[:, None]
+        e_for_b = tl.sum(ge.to(tl.int32), axis=0)
+        tl.store(expert_ids_ptr + b_offs, e_for_b, mask=b_mask)
+        b_base += BLOCK_T
+
+    # Initialize padded sentinel slots to numel.
+    s_base = 0
+    while s_base < max_padded:
+        s_offs = s_base + tl.arange(0, BLOCK_T)
+        tl.store(sorted_ids_ptr + s_offs, numel, mask=s_offs < max_padded)
+        s_base += BLOCK_T
+
+    # Pass 2: deterministic stable scatter in slot order without atomics.
+    cur_offsets = padded_offsets
+    t_base = 0
+    while t_base < numel:
+        t_offs = t_base + tl.arange(0, BLOCK_T)
+        t_mask = t_offs < numel
+        eids = tl.load(topk_ids_ptr + t_offs, mask=t_mask, other=-1).to(tl.int32)
+        match = (
+            (eids[None, :] == e_offs[:, None])
+            & e_mask[:, None]
+            & t_mask[None, :]
+        ).to(tl.int32)
+        rank_in_chunk = tl.cumsum(match, axis=1) - 1
+        dest_2d = cur_offsets[:, None] + rank_in_chunk
+        dest_1d = tl.sum(dest_2d * match, axis=0)
+        valid_t = (eids >= 0) & (eids < num_experts) & t_mask
+        tl.store(sorted_ids_ptr + dest_1d, t_offs.to(tl.int32), mask=valid_t)
+        cur_offsets += tl.sum(match, axis=1)
+        t_base += BLOCK_T
 
 
 @triton.jit
@@ -173,8 +254,40 @@ def moe_align_block_size(
         num_tokens_post_padded: (1,) int32 total padded slots.
     """
     device = topk_ids.device
-    flat = topk_ids.flatten().to(torch.int64)
+    flat = topk_ids.reshape(-1)
     numel = flat.numel()
+    max_padded = numel + (num_experts + 1) * (block_size - 1)
+    max_blocks = triton.cdiv(max_padded, block_size)
+
+    if (
+        topk_ids.is_cuda
+        and num_experts > 0
+        and num_experts <= _ALIGN_TRITON_MAX_EXPERTS
+        and numel <= _ALIGN_TRITON_MAX_SLOTS
+    ):
+        flat_c = flat.contiguous()
+        sorted_ids = torch.empty((max_padded,), dtype=torch.int32, device=device)
+        expert_ids = torch.empty((max_blocks,), dtype=torch.int32, device=device)
+        num_tokens_post_padded = torch.empty((1,), dtype=torch.int32, device=device)
+        block_e = max(2, triton.next_power_of_2(num_experts))
+        block_t = 256
+        _moe_align_block_size_small_kernel[(1,)](
+            flat_c,
+            sorted_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            numel,
+            max_padded,
+            max_blocks,
+            num_experts=num_experts,
+            BLOCK_SIZE=block_size,
+            BLOCK_E=block_e,
+            BLOCK_T=block_t,
+            num_warps=4,
+        )
+        return sorted_ids, expert_ids, num_tokens_post_padded
+
+    flat = flat.to(torch.int64)
 
     valid = (flat >= 0) & (flat < num_experts)
     bucket = torch.where(valid, flat, torch.full_like(flat, num_experts))
@@ -192,7 +305,6 @@ def moe_align_block_size(
     sorted_buckets = bucket[order]
     rank = torch.arange(numel, device=device) - counts_offsets[sorted_buckets]
 
-    max_padded = numel + (num_experts + 1) * (block_size - 1)
     # Extra trailing sink slot absorbs invalid (bucket == num_experts) entries
     # without host sync or dynamic slicing.
     sorted_buf = torch.full((max_padded + 1,), numel, dtype=torch.int32, device=device)
@@ -208,7 +320,6 @@ def moe_align_block_size(
     sorted_buf[dest] = order.to(torch.int32)
     sorted_ids = sorted_buf[:max_padded]
 
-    max_blocks = triton.cdiv(max_padded, block_size)
     block_starts = torch.arange(max_blocks, device=device) * block_size
     expert_ids = torch.searchsorted(padded_ends, block_starts, right=True).to(torch.int32)
     num_tokens_post_padded = padded_ends[-1].to(torch.int32).reshape(1)
