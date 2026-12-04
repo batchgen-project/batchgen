@@ -133,6 +133,7 @@ def resident_weight_handoff():
             tensor_meta_shm_name="metadata", kv_dtype="bfloat16", dist_init_addr=None,
             gpu_arch=None, host_paged_kv_worker_view=None, enable_prepack=False,
             _graph=SimpleNamespace(adopt_adapter=no_op),
+            _traj=SimpleNamespace(bind_parallel_manager=no_op),
             _check_planned_server_layout=no_op, _resolve_server_layout=no_op,
             _verify_manager_phase_contract=no_op, _initialize_trajectory_book=no_op,
         )
