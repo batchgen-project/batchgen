@@ -268,21 +268,34 @@ def _decode_run():
     return _class_method(ENGINE_SOURCE, "DecoupledGpuDecode", "run")
 
 
+def _decode_forward_helper():
+    tree = ast.parse(ENGINE_SOURCE)
+    return next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "execute_decode_step_forward_and_sample"
+    )
+
+
 def _calls_of(node, attr):
     return [
         n for n in ast.walk(node)
         if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == attr
+        and (
+            (isinstance(n.func, ast.Attribute) and n.func.attr == attr)
+            or (isinstance(n.func, ast.Name) and n.func.id == attr)
+        )
     ]
 
 
 def test_the_driver_owns_exactly_one_step_dispatch():
     run = _decode_run()
-    assert len(_calls_of(run, "begin_decode_step")) == 1
-    assert len(_calls_of(run, "replay_whole_model_step")) == 1
-    assert len(_calls_of(run, "end_decode_step")) == 1
-    assert len(_calls_of(run, "_glm5_decode_model_forward")) == 1
+    fwd = _decode_forward_helper()
+    assert len(_calls_of(run, "execute_decode_step_forward_and_sample")) == 1
+    assert len(_calls_of(fwd, "begin_decode_step")) == 1
+    assert len(_calls_of(fwd, "replay_whole_model_step")) == 1
+    assert len(_calls_of(fwd, "end_decode_step")) == 1
+    assert len(_calls_of(fwd, "decode_model_forward")) == 1
     initialize = next(
         node for node in ast.parse(ENGINE_SOURCE).body
         if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
@@ -303,15 +316,15 @@ def test_the_driver_owns_exactly_one_step_dispatch():
 def test_the_dispatch_order_matches_the_retired_hook():
     """arm -> (replay | the one eager forward) -> disarm in a finally ->
     one token selection, all inside the step's weight pass."""
-    run = _decode_run()
-    begin = _calls_of(run, "begin_decode_step")[0]
-    replay = _calls_of(run, "replay_whole_model_step")[0]
-    eager = _calls_of(run, "_glm5_decode_model_forward")[0]
-    end = _calls_of(run, "end_decode_step")[0]
+    fwd = _decode_forward_helper()
+    begin = _calls_of(fwd, "begin_decode_step")[0]
+    replay = _calls_of(fwd, "replay_whole_model_step")[0]
+    eager = _calls_of(fwd, "decode_model_forward")[0]
+    end = _calls_of(fwd, "end_decode_step")[0]
 
     # The replay and the eager forward sit in one Try whose finally disarms.
     tries = [
-        n for n in ast.walk(run)
+        n for n in ast.walk(fwd)
         if isinstance(n, ast.Try)
         and any(c is end for f in n.finalbody for c in ast.walk(f))
     ]
@@ -326,7 +339,7 @@ def test_the_dispatch_order_matches_the_retired_hook():
 
     # Both arms feed the same single token selection after the dispatch.
     selects = [
-        c for c in _calls_of(run, "_select_tokens")
+        c for c in _calls_of(fwd, "select_tokens")
         if c.lineno > end.lineno
     ]
     assert selects, "the dispatch must be followed by the step's selection"
@@ -334,12 +347,12 @@ def test_the_dispatch_order_matches_the_retired_hook():
 
     # The whole dispatch runs inside the step's weight pass.
     pass_begins = [
-        c for c in _calls_of(run, "begin")
-        if ast.unparse(c.func) == "self._weight_passes.begin"
+        c for c in _calls_of(fwd, "begin")
+        if ast.unparse(c.func) == "weight_passes.begin"
     ]
     pass_ends = [
-        c for c in _calls_of(run, "end")
-        if ast.unparse(c.func) == "self._weight_passes.end"
+        c for c in _calls_of(fwd, "end")
+        if ast.unparse(c.func) == "weight_passes.end"
     ]
     assert any(c.lineno < begin.lineno for c in pass_begins)
     assert any(c.lineno > select.lineno for c in pass_ends)

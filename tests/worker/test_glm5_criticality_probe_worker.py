@@ -442,16 +442,22 @@ def test_release_drops_the_installed_probe():
 
 def test_decode_loop_updates_the_table_before_each_glm5_replay_and_tags_the_pair():
     loop = _method_ast("decoding_continuous")
+    fwd = next(
+        node for node in ENGINE_TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "execute_decode_step_forward_and_sample"
+    )
     replays = [
-        node for node in ast.walk(loop)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "self._graph.cuda_graph_manager.replay"
+        node for node in ast.walk(fwd)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "graph_state.cuda_graph_manager.replay"
     ]
     glm5_replays = [
         node for node in replays
-        if ast.unparse(node.args[0]) in ("_wm_seg_name", "'glm5_whole_model'")
+        if ast.unparse(node.args[0]) in ("wm_seg_name", "'glm5_whole_model'")
     ]
     assert len(glm5_replays) == 2
-    before = _calls(loop, "before_replay")
+    before = _calls(fwd, "before_replay")
     assert len(before) == 2
     for replay, update in zip(sorted(n.lineno for n in glm5_replays), before):
         assert update < replay
