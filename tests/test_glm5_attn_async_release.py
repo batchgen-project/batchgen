@@ -35,7 +35,7 @@ class _Core:
         )
 
 
-def _make_wrapper(phase):
+def _make_wrapper(monkeypatch, phase):
     log = []
     module = _Attention()
     wrapper = object.__new__(GLM5AttnWrapper)
@@ -44,7 +44,7 @@ def _make_wrapper(phase):
     wrapper.layer_idx = 4
     wrapper.module_key = "attn_4"
     wrapper.persistent = False
-    wrapper.phase = phase
+    monkeypatch.setattr(GLM5AttnWrapper.current_phase_state(), "phase", phase)
     wrapper.core_engine = _Core(module, log)
 
     def _prefill(self, hidden_states, **kwargs):
@@ -61,7 +61,7 @@ def _make_wrapper(phase):
 
 
 def test_nonpersistent_prefill_releases_without_host_stream_sync(monkeypatch):
-    wrapper, log = _make_wrapper("prefill")
+    wrapper, log = _make_wrapper(monkeypatch, "prefill")
 
     def _unexpected_current_stream(*args, **kwargs):
         raise AssertionError("prefill release must not query or synchronize in Python")
@@ -80,7 +80,7 @@ def test_nonpersistent_prefill_releases_without_host_stream_sync(monkeypatch):
 
 
 def test_nonpersistent_decode_keeps_synchronous_release(monkeypatch):
-    wrapper, log = _make_wrapper("decode")
+    wrapper, log = _make_wrapper(monkeypatch, "decode")
 
     class _Stream:
         def synchronize(self):

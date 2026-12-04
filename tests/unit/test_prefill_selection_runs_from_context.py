@@ -205,6 +205,13 @@ def _stub_worker(pool, *, rank=0, table=None, query_book=None,
     worker._publish_trajectory_pool_capacity = (
         lambda: worker.publishes.append(1)
     )
+    worker._prefill_phase_context = lambda: PrefillPhaseContext(
+        facts=_facts(rank=rank),
+        sched=SchedulingState(
+            pool=pool, seq_table=worker.seq_table, trajectories=traj
+        ),
+        prefix=PrefixReuseState(),
+    )
     for name, function in _WORKER_METHODS.items():
         setattr(worker, name, function.__get__(worker))
     return worker

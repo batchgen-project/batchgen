@@ -396,15 +396,10 @@ def test_gemm_tilem_avg_debug_override(monkeypatch):
     from batchgen.models.glm.glm5.moe_ragged import gemm_tilem_avg_effective
     from batchgen.models.wrappers.attention import AttnWrapperBase
 
-    monkeypatch.setattr(
-        AttnWrapperBase, "batchgen_debug", {"glm5_moe_tilem_avg": 32},
-        raising=False,
-    )
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "batchgen_debug", {"glm5_moe_tilem_avg": 32})
     assert gemm_tilem_avg_effective(256, 8, 256) == 32
-    monkeypatch.setattr(
-        AttnWrapperBase, "batchgen_debug", {"glm5_moe_tilem_avg": "junk"},
-        raising=False,
-    )
+    monkeypatch.setattr(ps, "batchgen_debug", {"glm5_moe_tilem_avg": "junk"})
     assert gemm_tilem_avg_effective(256, 8, 256) == 8
-    monkeypatch.setattr(AttnWrapperBase, "batchgen_debug", None, raising=False)
+    monkeypatch.setattr(ps, "batchgen_debug", None)
     assert gemm_tilem_avg_effective(512, 8, 256) == 16

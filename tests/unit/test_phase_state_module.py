@@ -125,3 +125,35 @@ def test_groups_are_disjoint_and_cover_the_field_set():
         seen.extend(field.name for field in dataclasses.fields(group))
     assert len(seen) == len(set(seen)), "a field appears in two groups"
     assert frozenset(seen) == phase_state.PHASE_STATE_FIELDS
+
+
+def test_structured_model_phase_state_mirrors_every_bind_and_restore():
+    target = _target()
+    state = phase_state.get_phase_state(target)
+    assert state.phase == "prefill"
+    assert state.prepack_mode is False
+    assert state.prefill_pool_materialized_segments == ()
+    assert state.cache_seqlens is None
+
+    seqlens = object()
+    kv_mgr = object()
+    phase_state.bind_phase(target, phase="decode")
+    phase_state.bind_step(target, cache_seqlens=seqlens, max_seqlen=128)
+    phase_state.bind_decode_entry(target, gpu_paged_kv_manager=kv_mgr)
+
+    assert state is phase_state.get_phase_state(target)
+    assert state.phase == "decode"
+    assert state.cache_seqlens is seqlens
+    assert state.max_seqlen == 128
+    assert state.gpu_paged_kv_manager is kv_mgr
+    # Structured mirror must not inject extra setattr calls on target.
+    assert [name for name, _ in target._log] == [
+        "phase",
+        "cache_seqlens",
+        "max_seqlen",
+        "gpu_paged_kv_manager",
+    ]
+
+    phase_state.restore_saved_state(target, {"phase": "prefill", "max_seqlen": 0})
+    assert state.phase == "prefill"
+    assert state.max_seqlen == 0
