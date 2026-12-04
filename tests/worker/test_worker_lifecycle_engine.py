@@ -13,10 +13,13 @@ no stand-in worker.
 """
 
 import ast
+import logging
+import math
 import pathlib
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.rank_context import RankContext
@@ -32,12 +35,174 @@ from batchgen.worker.worker_lifecycle_engine import (
     unregister_fp8_weights,
     verify_manager_phase_contract,
 )
+from tests.worker_method_source import load_worker_methods
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKER_SRC = ROOT / "batchgen" / "batchgen_worker.py"
 ENGINE_SRC = ROOT / "batchgen" / "worker" / "worker_lifecycle_engine.py"
 
 BRIDGED = ("_watchdog", "_decode_watchdog", "_startup_phase_reporter")
+
+
+@pytest.fixture
+def resident_weight_handoff():
+    skeleton = {
+        "resident.proj": torch.ones(2, dtype=torch.bfloat16),
+        "resident.norm": torch.ones(2, dtype=torch.float32),
+        "untouched": torch.ones(1),
+    }
+    views = {
+        "proj": torch.arange(4, dtype=torch.bfloat16)[1:3],
+        "norm": torch.arange(4, dtype=torch.float32)[1:3],
+    }
+    modules = {"layer": views}
+    reads = []
+    handoffs = []
+
+    class Storage:
+        def get_tensor(self, module_key):
+            reads.append(module_key)
+            if module_key not in modules:
+                raise RuntimeError("Module key not found in storage.")
+            return modules[module_key]
+
+    storage = Storage()
+
+    def observe(stage, entries):
+        assert entries is skeleton
+        handoffs.append((stage, {key: tensor.data_ptr() for key, tensor in entries.items()}))
+
+    class Family:
+        def __init__(self, args):
+            observe("initializer", args.skeleton_state_dict)
+
+        def Init(self, attached_storage):
+            assert attached_storage is storage
+            config = SimpleNamespace(Basic_Config=SimpleNamespace(), EP_Config=SimpleNamespace())
+            return SimpleNamespace(), config, SimpleNamespace(), SimpleNamespace()
+
+    class DeclaringFamily(Family):
+        @staticmethod
+        def resident_weight_bindings(entries):
+            assert entries is skeleton
+            return {"resident.proj": ("layer", "proj"), "resident.norm": ("layer", "norm")}
+
+    def run(family):
+        def no_op(*args, **kwargs):
+            pass
+
+        def phase_manager(_loaded, _engine, _model, _core, entries, *_ranks):
+            observe("phase manager", entries)
+
+        def make_input_arguments(**kwargs):
+            observe("initializer inputs", kwargs["skeleton_state_dict"])
+            return SimpleNamespace(**kwargs)
+
+        methods = load_worker_methods(
+            ("_initialize_core_components", "_rebind_resident_weights"),
+            {
+                "logging": logging,
+                "torch": torch,
+                "math": math,
+                "config_torch_module_initializer": no_op,
+                "load_config": lambda _: SimpleNamespace(),
+                "load_tokenizer": lambda _: SimpleNamespace(eos_token_id=1),
+                "resolve_max_model_len": lambda _, max_length: max_length,
+                "reset_query_book": no_op,
+                "InputArguments": make_input_arguments,
+                "get_initializer": lambda _: family,
+                "require_layer_truncation_applied": no_op,
+                "_WeightPasses": no_op,
+                "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
+                "require_cuda_graph_flag_supported": no_op,
+                "get_parallel_strategy_manager": lambda _: phase_manager,
+            },
+        )
+        worker = SimpleNamespace(
+            args=SimpleNamespace(
+                device=0, host_kv_cache_size=0, global_host_kv_cache_size_gb=0,
+                enable_ep_with_offloading=False, ep_offloading_ratio=0,
+                pre_dequantize_weights=False, distributed_weight_config=None,
+                prefill_attention_tp=None, prefill_moe_ep=None, decode_attention_tp=None,
+                decode_moe_ep=None, disable_cuda_graphs=True,
+            ),
+            rank=0, local_rank=0, global_rank=0, world_size=1,
+            huggingface_ckpt_name="example/model", hf_cache_dir=None, cache_dir=None,
+            converted_ckpt_dir=None, max_input_length=8, max_decoding_length=8,
+            skeleton_state_dict=skeleton, weights_storage=storage, shm_name="weights",
+            tensor_meta_shm_name="metadata", kv_dtype="bfloat16", dist_init_addr=None,
+            gpu_arch=None, host_paged_kv_worker_view=None, enable_prepack=False,
+            _graph=SimpleNamespace(adopt_adapter=no_op),
+            _traj=SimpleNamespace(bind_parallel_manager=no_op),
+            _check_planned_server_layout=no_op, _resolve_server_layout=no_op,
+            _verify_manager_phase_contract=no_op, _initialize_trajectory_book=no_op,
+        )
+        worker._rebind_resident_weights = methods["_rebind_resident_weights"].__get__(worker)
+        methods["_initialize_core_components"](worker, 1)
+
+    return SimpleNamespace(
+        run=run, family=Family, declaring_family=DeclaringFamily,
+        skeleton=skeleton, modules=modules, views=views, reads=reads, handoffs=handoffs,
+    )
+
+
+def test_declared_resident_entries_are_storage_views_at_both_handoffs(resident_weight_handoff):
+    seam = resident_weight_handoff
+    original = seam.skeleton.copy()
+
+    seam.run(seam.declaring_family)
+
+    expected = {
+        "resident.proj": seam.views["proj"].data_ptr(),
+        "resident.norm": seam.views["norm"].data_ptr(),
+        "untouched": original["untouched"].data_ptr(),
+    }
+    assert seam.handoffs == [
+        ("initializer inputs", expected), ("initializer", expected), ("phase manager", expected),
+    ]
+    assert seam.reads == ["layer"]
+    assert seam.skeleton["resident.proj"] is seam.views["proj"]
+    assert seam.skeleton["resident.norm"] is seam.views["norm"]
+    assert seam.skeleton["untouched"] is original["untouched"]
+
+
+def test_family_without_a_declaration_does_not_read_storage_or_change_the_skeleton(resident_weight_handoff):
+    seam = resident_weight_handoff
+    original = seam.skeleton.copy()
+
+    seam.run(seam.family)
+
+    assert seam.reads == []
+    assert len(seam.handoffs) == 3
+    assert all(seam.skeleton[key] is tensor for key, tensor in original.items())
+
+
+@pytest.mark.parametrize(
+    ("problem", "error", "key"),
+    [
+        ("module", RuntimeError, "resident.proj"),
+        ("tensor", RuntimeError, "resident.norm"),
+        ("shape", ValueError, "resident.norm"),
+        ("dtype", ValueError, "resident.norm"),
+    ],
+)
+def test_invalid_resident_binding_names_the_key_before_handoff(resident_weight_handoff, problem, error, key):
+    seam = resident_weight_handoff
+    original = seam.skeleton.copy()
+    if problem == "module":
+        seam.modules.clear()
+    elif problem == "tensor":
+        del seam.views["norm"]
+    elif problem == "shape":
+        seam.views["norm"] = torch.ones(1, 2, dtype=torch.float32)
+    else:
+        seam.views["norm"] = torch.ones(2, dtype=torch.bfloat16)
+
+    with pytest.raises(error, match=repr(key)):
+        seam.run(seam.declaring_family)
+
+    assert seam.handoffs == []
+    assert all(seam.skeleton[key] is tensor for key, tensor in original.items())
 
 
 def test_engine_file_never_names_self_or_worker():

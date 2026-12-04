@@ -2758,6 +2758,19 @@ class WorkerManager:
                 debug_num_layers=getattr(self.args, "debug_num_layers", None),
             )
             _diag("    glm5: GLM5_Parameter_Server constructed")
+        elif model_lower in ("tencent/hy4", "tencent/hy4-fp8", "hy4-a49b"):
+            from batchgen.models.hy.hy_v4.hy_v4_parameter_server import (
+                HyV4NativeParameterServer,
+            )
+
+            parameter_server = HyV4NativeParameterServer(
+                self.args.model,
+                self.args.cache_dir,
+                converted_ckpt_dir,
+                self.args.enable_hugetlbfs,
+                enable_thp=self.args.fast_init,
+                debug_num_layers=getattr(self.args, "debug_num_layers", None),
+            )
         else:
             raise NotImplementedError(
                 f"Model type for {self.args.model} not supported"

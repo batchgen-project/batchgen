@@ -194,3 +194,16 @@ completed and failed transitions persist the tracker's final counts. Startup
 recovery (`StorageManager.fail_orphaned_batches`) rebuilds completed/failed of
 an orphaned batch from its incremental output items. Records written before
 the field existed load with zero counts.
+
+
+# Batch token logprobs
+
+`/v1/completions` (`logprobs: int`, `0..8`) and `/v1/chat/completions`
+(`logprobs: bool`, `top_logprobs: int`, `0..8`) accept opt-in per-token
+logprob requests on the batch API (`io_struct.py`, `batch_scheduler.py`).
+When requested, `BatchGenWorker` tracks per-sequence `TokenLogprobHistory`
+(`batchgen/worker/token_logprobs.py`), staging top-k device-to-host readbacks
+alongside sampled tokens, committing only accepted trajectory steps, merging
+sparse histories across migrations on rank 0, and formatting OpenAI-compatible
+`logprobs` payloads in the batch output item. Requests without `logprobs`
+allocate no per-request logprob state.

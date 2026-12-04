@@ -116,6 +116,13 @@ def unregister_fp8_weights(*, model, loaded_model_config, model_config) -> None:
     if not hasattr(loaded_model_config, 'first_k_dense_replace'):
         return
 
+    # A checkpoint that declares a non-FP8 serving precision has no FP8
+    # weights to unregister; its MoE needs no DeepSeek-shaped `.mlp.experts`
+    # container either (HY4 keeps fused expert tensors), so probing one
+    # would raise.
+    if getattr(loaded_model_config, 'quantization', None) in ('bf16', 'bfloat16'):
+        return
+
     # Models whose MoE layers don't expose DeepSeek-style `.mlp` (e.g.
     # Kimi-Linear uses `.block_sparse_moe` with BF16 experts) have no FP8
     # weights to unregister.

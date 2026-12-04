@@ -3169,6 +3169,13 @@ class PrefillEngine:
         and makes no host-synchronising call at all -- it is the one body of
         the stage with neither.
         """
+        # Models with non-standard inter-layer state (e.g. multi-channel residual
+        # carriers or cross-layer shared sparse indexer selection) implement
+        # run_prefill_model_pass to keep tail-row slicing before lm_head.
+        model_pass = getattr(ctx.model, "run_prefill_model_pass", None)
+        if model_pass is not None:
+            return model_pass(input_ids, tail_rows, layer_probe=layer_probe)
+
         # The unsqueeze is a VIEW, so binding only ``hidden_states`` keeps
         # the embedding storage alive exactly as long as layer 0 needs it; a
         # second local pinning that storage for the whole stack cost 1.75 GiB

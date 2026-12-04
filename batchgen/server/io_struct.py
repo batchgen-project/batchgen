@@ -36,6 +36,9 @@ class ChatCompletionRequest(BaseModel):
         ..., description="Conversation messages"
     )
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
+    logprobs: Optional[bool] = None
+    top_logprobs: Optional[int] = Field(default=None, ge=0, le=8)
+    echo: Optional[bool] = False
     top_p: Optional[float] = Field(default=1.0, ge=0, le=1)
     top_k: Optional[int] = Field(default=None, ge=0, description="Top-k filtering. None or 0 = disabled.")
     n: Optional[int] = Field(default=1, ge=1, le=128)
@@ -138,7 +141,7 @@ class CompletionRequest(BaseModel):
     top_k: Optional[int] = Field(default=None, ge=0, description="Top-k filtering. None or 0 = disabled.")
     n: Optional[int] = Field(default=1, ge=1, le=128)
     stream: Optional[bool] = Field(default=False)
-    logprobs: Optional[int] = Field(default=None, ge=0, le=5)
+    logprobs: Optional[int] = Field(default=None, ge=0, le=8)
     echo: Optional[bool] = Field(default=False)
     presence_penalty: Optional[float] = Field(default=0, ge=-2, le=2)
     frequency_penalty: Optional[float] = Field(default=0, ge=-2, le=2)

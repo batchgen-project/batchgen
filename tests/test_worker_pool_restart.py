@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional
 import pytest
 
 from batchgen import eventlog
+from batchgen.config.model_name_utils import is_kimi_k25_backend_model
 from batchgen.eventlog import flight_recorder
 from batchgen.worker.code_identity import CodeIdentity
 from batchgen.worker.server_config import ServerConfig
@@ -99,6 +100,7 @@ def _load_worker_manager_class():
         "time": time,
         "logging": logging,
         "logger": logging.getLogger(__name__),
+        "is_kimi_k25_backend_model": is_kimi_k25_backend_model,
         "cleanup_shm_files": lambda prefix: None,
         # _stop_workers signals children and names its leftovers through these.
         "os": os,
@@ -125,6 +127,66 @@ def _load_worker_manager_class():
     module = ast.Module(body=constants + [node], type_ignores=[])
     exec(compile(module, str(WORKER_MANAGER_PATH), "exec"), namespace)
     return namespace["WorkerManager"]
+
+
+@pytest.mark.parametrize("name", ["tencent/hy4", "tencent/Hy4-FP8", "hy4-a49b"])
+def test_local_dispatch_constructs_the_hy4_native_parameter_server(name, tmp_path, monkeypatch):
+    module_path = "batchgen.models.hy.hy_v4.hy_v4_parameter_server"
+    model_module = type(sys)(module_path)
+    checkpoint = tmp_path / "checkpoint"
+    converted = tmp_path / "converted"
+    skeleton = {"resident": object()}
+    calls = []
+
+    class HyV4NativeParameterServer:
+        def __init__(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            self.parameter_server = SimpleNamespace(
+                byte_size=lambda: 16,
+                get_skeleton_state_dict=lambda: skeleton,
+            )
+
+        def Init(self):
+            calls.append("Init")
+            return "weights", "metadata"
+
+    manager = object.__new__(_load_worker_manager_class())
+    manager.args = SimpleNamespace(
+        model=name, cache_dir=checkpoint, enable_hugetlbfs=True,
+        fast_init=True, debug_num_layers=None,
+    )
+    manager._store_skeleton_state_dict = lambda value: calls.append(value)
+    model_module.HyV4NativeParameterServer = HyV4NativeParameterServer
+    monkeypatch.setitem(sys.modules, module_path, model_module)
+
+    manager._load_model_locally(tmp_path, converted)
+
+    assert calls == [
+        ((name, checkpoint, converted, True), {"enable_thp": True, "debug_num_layers": None}),
+        "Init",
+        skeleton,
+    ]
+    assert isinstance(manager.parameter_server_instance, HyV4NativeParameterServer)
+    assert manager.model_info == {
+        "huggingface_ckpt_name": name,
+        "shm_name": "weights",
+        "tensor_meta_shm_name": "metadata",
+        "converted_ckpt_dir": converted,
+        "parameter_server_size": 16,
+    }
+
+
+@pytest.mark.parametrize(
+    "name", ["unknown-model", "tencent/hy4-flash", "other/hy4-a49b", "tencent/hy4-fp8-extra"],
+)
+def test_local_dispatch_refuses_unknown_and_nearby_hy4_names(name, tmp_path):
+    manager = object.__new__(_load_worker_manager_class())
+    manager.args = SimpleNamespace(model=name)
+
+    with pytest.raises(NotImplementedError, match=rf"^Model type for {name} not supported$"):
+        manager._load_model_locally(tmp_path, tmp_path / "converted")
+
+    assert not hasattr(manager, "parameter_server_instance")
 
 
 class _CohortQueue:

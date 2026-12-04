@@ -253,6 +253,28 @@ def _install_replica_transport(
         owners = derive_owner_map(group, weight_copy_task, plan)
         kinds = install_record_kinds(ctx.rank, group, owners)
     member_index = group.index(ctx.rank)
+    # Ring capacity is checked BEFORE the stagger publishes a reordered
+    # queue to the core engine: a decline after set_weight_copy_queue
+    # leaves the producer walking the staggered order while the model
+    # keeps its single-member canonical consumption, and the two
+    # deadlock until the 300 s stall (HY4 e12, 2026-12-03). A declined
+    # install must leave the engine queue exactly as the phase instance
+    # built it.
+    for _module_type in sorted(weight_copy_task):
+        if not weight_copy_task[_module_type]:
+            continue
+        _ring_slots = int(ctx.num_prefill_module_buffer[_module_type])
+        if (
+            not cross_seam or _module_type == "routed_expert"
+        ) and _ring_slots < 2 * plan.frame_size[_module_type]:
+            _decline(
+                f"ring capacity for {_module_type} is {_ring_slots} "
+                f"slots, the two-frame rendezvous needs "
+                f"{2 * plan.frame_size[_module_type]}"
+            )
+            return ReplicaTransportInstallOutcome(
+                replica_plan_installed=False
+            )
     # Stagger this member's within-layer walk (own block first, then
     # the other owners round-robin) and rebuild the engine queue to
     # match; the producer has not started. Record identity stays
@@ -288,24 +310,9 @@ def _install_replica_transport(
         names = weight_copy_task[module_type]
         if not names:
             continue
-        ring_slots = int(ctx.num_prefill_module_buffer[module_type])
-        # Only records that peers read need the two-frame rendezvous;
-        # under the seam that is the routed experts alone (every other
-        # type is each rank's own host copy).
-        if (
-            not cross_seam or module_type == "routed_expert"
-        ) and ring_slots < 2 * plan.frame_size[module_type]:
-            # A ring that cannot hold the two-frame rendezvous cannot
-            # replicate; the model keeps its single-member behaviour.
-            _decline(
-                f"ring capacity for {module_type} is {ring_slots} "
-                f"slots, the two-frame rendezvous needs "
-                f"{2 * plan.frame_size[module_type]}"
-            )
-            return ReplicaTransportInstallOutcome(
-                replica_plan_installed=False,
-                staggered_weight_copy_task=staggered_task,
-            )
+        # Ring capacity was verified before the stagger was published;
+        # only records that peers read need the two-frame rendezvous
+        # (under the seam that is the routed experts alone).
         for name in names:
             layer_position, _expert = plan.position[name]
             record_index = type_offsets[module_type] + positions[name]

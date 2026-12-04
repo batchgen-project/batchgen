@@ -396,6 +396,9 @@ from batchgen.continuous_batching import (
 )
 # sample_tokens: Token sampling with temperature/top_p support
 from batchgen.sampling import sample_tokens
+from batchgen.worker.token_logprobs import TokenLogprobHistory
+
+_NO_LOGPROB_FIELDS = {}
 # Migration data structures for KV cache migration between nodes
 from batchgen.worker.kv_migration_types import MigrationOp
 
@@ -1084,6 +1087,7 @@ class BatchGenWorker:
 	Inference Runtime with Host-KV-First scheduling and Continuous Batching.
 	"""
 	PAGE_SIZE = 64  # Tokens per page (fixed)
+	_batch_logprobs = None  # Per-worker histories, allocated on the first opt-in.
 	# Decision frequency: check boundaries every N pages. Import-time default
 	# only; __init__ rebinds it after configure_page_buffers().
 	DECISION_INTERVAL = _sequence_module.DECISION_FREQUENCY_PAGES * 64  # Tokens between boundary checks
@@ -1967,7 +1971,7 @@ class BatchGenWorker:
 			prefix=getattr(self, "_prefix", None),
 			model_context_length=getattr(self, "model_context_length", None),
 		)
-		IntakePolicy.bind_admitted_prompts(
+		valid_uuids = IntakePolicy.bind_admitted_prompts(
 			ctx,
 			uuids,
 			prompt_ids,
@@ -1978,6 +1982,13 @@ class BatchGenWorker:
 			assign_ranks=getattr(self, "_assign_admitted_sequences_to_ranks", None),
 			assign_decode_dp_groups=getattr(self, "_assign_decode_dp_groups", None),
 		)
+		for uuid in valid_uuids:
+			seq = self.global_batch.get_sequence(uuid)
+			params = getattr(seq, "sampling_params", None) if seq is not None else None
+			if params and "logprobs_k" in params:
+				if self._batch_logprobs is None:
+					self._batch_logprobs = {}
+				self._batch_logprobs[uuid] = TokenLogprobHistory(params["logprobs_k"])
 
 	def _assign_admitted_sequences_to_ranks(self, uuids: List[str]) -> None:
 		"""Assign newly admitted sequences to ranks.
@@ -2733,9 +2744,20 @@ class BatchGenWorker:
 		return self._traj.generated_tokens(self._trajectory_slot(seq))
 
 	def _append_trajectory_token(self, seq: SequenceEntry, token_id: int) -> int:
+		index = self._write_trajectory_token(seq, token_id)
+		if getattr(self, "_batch_logprobs", None):
+			self._commit_trajectory_logprobs(seq, token_id, self._trajectory_slot(seq))
+		return index
+
+	def _write_trajectory_token(self, seq: SequenceEntry, token_id: int) -> int:
 		if self._traj.trajectory_book is None:
 			raise RuntimeError("unified trajectory pool is not initialized")
 		return self._traj.append_token(self._trajectory_slot(seq), int(token_id))
+
+	def _commit_trajectory_logprobs(self, seq, token_id, slot):
+		history = self._batch_logprobs.get(seq.uuid)
+		if history is not None and self._owns_host_kv(seq):
+			history.commit(self._traj.metadata(slot).decoded_length - 1, token_id)
 
 	def _append_trajectory_tokens(
 		self, sequences: Sequence[SequenceEntry], token_ids: Sequence[int]
@@ -2756,6 +2778,9 @@ class BatchGenWorker:
 			return
 		slots = [self._trajectory_slot(seq) for seq in sequences]
 		self._traj.append_tokens(slots, token_ids)
+		if getattr(self, "_batch_logprobs", None):
+			for slot, seq, token_id in zip(slots, sequences, token_ids):
+				self._commit_trajectory_logprobs(seq, token_id, slot)
 
 	def _append_trajectory_batch(
 		self, batch: Sequence[int], token_ids: torch.Tensor
@@ -2896,6 +2921,13 @@ class BatchGenWorker:
 			)
 
 		# Only rank 0 sends to response queue
+		fields = _NO_LOGPROB_FIELDS
+		if getattr(self, "_batch_logprobs", None):
+			history = self._batch_logprobs.pop(uuid, None)
+			if self.rank == 0 and history is not None:
+				fields = {"token_logprobs": [
+					history.records.get(i) for i in range(len(history.records))
+				]}
 		if self.rank != 0 or self._response_queue is None:
 			return
 
@@ -2917,6 +2949,7 @@ class BatchGenWorker:
 			"computed_tokens": computed_tokens,
 			"admitted_at": seq.admitted_at,
 			"completed_at": time.time(),
+			**fields,
 		})
 
 	def _gather_completed_tokens(self, completed_uuids: List[str]) -> dict:
@@ -2955,6 +2988,16 @@ class BatchGenWorker:
 						cached = 0 if state is None else int(state.compute_cached_tokens)
 					my_tokens[uuid] = (text, cached)
 
+		if getattr(self, "_batch_logprobs", None):
+			# Request IDs are strings. The optional None key carries sparse
+			# histories even from former owners that no longer hold the row.
+			parts = {
+				uuid: self._batch_logprobs[uuid].records for uuid in completed_uuids
+				if uuid in self._batch_logprobs and self._batch_logprobs[uuid].records
+			}
+			if parts:
+				my_tokens[None] = parts
+
 		# All ranks participate in gather
 		all_tokens = [None] * self.world_size
 		dist.all_gather_object(all_tokens, my_tokens)
@@ -2967,6 +3010,10 @@ class BatchGenWorker:
 		owner_cached = {}
 		for src_rank, rank_tokens in enumerate(all_tokens):
 			if rank_tokens:
+				parts = rank_tokens.pop(None, None)
+				if parts and self.rank == 0:
+					for uuid, records in parts.items():
+						self._batch_logprobs[uuid].merge(records)
 				for uuid, (text, cached) in rank_tokens.items():
 					merged[uuid] = text
 					if cached is None:
@@ -3088,6 +3135,15 @@ class BatchGenWorker:
 		Returns:
 			[batch_size, 1] selected token indices
 		"""
+		selected = self._sample_token_ids(logits, batch_sequences, residency, batch_rows)
+		if getattr(self, "_batch_logprobs", None) and batch_sequences:
+			for row, seq in enumerate(batch_sequences):
+				history = self._batch_logprobs.get(seq.uuid)
+				if history is not None and self._owns_host_kv(seq):
+					history.stage(seq.decoded_length, logits[row], selected[row])
+		return selected
+
+	def _sample_token_ids(self, logits, batch_sequences, residency, batch_rows):
 		from batchgen.sampling import sample_tokens
 
 		if residency is not None:
@@ -3842,6 +3898,36 @@ class BatchGenWorker:
 			_wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
 		)
 
+	def _rebind_resident_weights(self, bindings) -> None:
+		"""Replace declared skeleton entries with views from attached host storage.
+
+		An initializer class can opt in with a static resident_weight_bindings
+		method that takes the skeleton and returns {key: (module_key, tensor_key)}.
+		Without a declaration, the worker keeps the deserialized skeleton as is.
+		"""
+		skeleton = self.skeleton_state_dict
+		modules = {}
+		rebound = {}
+		for key, (module_key, tensor_key) in bindings.items():
+			if skeleton is None or key not in skeleton:
+				raise KeyError(f"Resident weight {key!r} is missing from the skeleton")
+			try:
+				if module_key not in modules:
+					modules[module_key] = self.weights_storage.get_tensor(module_key)
+				view = modules[module_key][tensor_key]
+			except (KeyError, RuntimeError) as exc:
+				raise RuntimeError(
+					f"Cannot bind resident weight {key!r} to storage {module_key!r}[{tensor_key!r}]"
+				) from exc
+			expected = skeleton[key]
+			if view.shape != expected.shape or view.dtype != expected.dtype:
+				raise ValueError(
+					f"Resident weight {key!r} requires shape {tuple(expected.shape)} "
+					f"and dtype {expected.dtype}, got shape {tuple(view.shape)} and dtype {view.dtype}"
+				)
+			rebound[key] = view
+		skeleton.update(rebound)
+
 	def _initialize_core_components(self, num_queries: int) -> None:
 		"""
 		One-time initialization of heavy components.
@@ -3924,8 +4010,13 @@ class BatchGenWorker:
 		}
 		logging.info(f"kv_dtype: {input_arguments['kv_dtype']}")
 			
-		self.input_arguments = InputArguments(**input_arguments)
 		self.initializer = get_initializer(self.huggingface_ckpt_name)
+		declare_bindings = getattr(self.initializer, "resident_weight_bindings", None)
+		if declare_bindings is not None:
+			bindings = declare_bindings(self.skeleton_state_dict)
+			if bindings:
+				self._rebind_resident_weights(bindings)
+		self.input_arguments = InputArguments(**input_arguments)
 		self.initializer = self.initializer(self.input_arguments)
 		self.core_engine, self.engine_config, self.model_config, self.loaded_model_config = (
 			self.initializer.Init(self.weights_storage)
@@ -3939,6 +4030,14 @@ class BatchGenWorker:
 			getattr(self.args, "debug_num_layers", None),
 		)
 		self.engine_config.Basic_Config.max_model_len = self.model_context_length
+		if self.enable_prepack and not getattr(
+			self.engine_config.Module_Batching_Config, "prefill_prepack_supported", True
+		):
+			logging.warning(
+				"prefill prepack disabled: the model's planner declares the "
+				"padded eager prefill layout only"
+			)
+			self.enable_prepack = False
 		self._weight_passes = _WeightPasses(self.core_engine, self.rank)
 		# Pull the cuda-graph adapter from the initializer (None if the model
 		# does not implement one). GraphRuntime owns the handle, the one
@@ -5485,7 +5584,7 @@ class BatchGenWorker:
 		"""Delegate unsatisfiable-prefill rejection to ``PrefillPolicy``."""
 		from batchgen.worker.admission.prefill_selection import PrefillPolicy
 
-		return PrefillPolicy.reject_unsatisfiable_requests(
+		rejected = PrefillPolicy.reject_unsatisfiable_requests(
 			self._prefill_phase_context(),
 			selection,
 			per_node_host_total,
@@ -5494,6 +5593,10 @@ class BatchGenWorker:
 			response_queue=self._response_queue,
 			publish_capacity=self._publish_trajectory_pool_capacity,
 		)
+		if rejected and getattr(self, "_batch_logprobs", None):
+			for uuid in rejected:
+				self._batch_logprobs.pop(uuid, None)
+		return rejected
 
 	def _prefill_sequence_limits(self) -> dict:
 		"""Return persistent model-state limits for prefill admission.

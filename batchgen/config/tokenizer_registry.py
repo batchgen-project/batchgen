@@ -100,6 +100,16 @@ TOKENIZER_NAME_PATTERNS: Dict[str, str] = {
     # ordering against "Kimi-Linear" does not matter.
     "Kimi-K3": "kimi_k3",
     "kimi-k3": "kimi_k3",
+    # HY4: the Flash variant is a different architecture with its own
+    # tokenizer type, and "tencent/Hy4" is a substring of "tencent/Hy4-Flash",
+    # so the Flash patterns must come first. "tencent-Hy4" is the staged local
+    # checkpoint directory naming (a local path carries no "/" form).
+    "tencent/Hy4-Flash": "hy_v4_flash",
+    "tencent-Hy4-Flash": "hy_v4_flash",
+    "hy4-flash": "hy_v4_flash",
+    "tencent/Hy4": "hy_v4",
+    "tencent-Hy4": "hy_v4",
+    "hy4-a49b": "hy_v4",
 }
 
 for model_id in KIMI_K25_BACKEND_MODEL_IDS:
@@ -215,6 +225,8 @@ _TOKENIZER_MODULES = {
     "glm_moe_dsa_5_2": "batchgen.models.glm.glm5.tokenizer",
     "glm_moe_dsa_5_3": "batchgen.models.glm.glm5.tokenizer",
     "minimax_m25": "batchgen.models.minimax.minimax_m25.tokenizer",
+    "hy_v4": "batchgen.models.hy.hy_v4.tokenizer",
+    "hy_v4_flash": "batchgen.models.hy.hy_v4_flash.tokenizer",
 }
 
 
