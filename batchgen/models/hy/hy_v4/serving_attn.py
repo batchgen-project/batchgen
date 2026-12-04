@@ -257,7 +257,6 @@ def decode_dense_mla(
     schedule: Optional[DecodeSchedule] = None,
 ) -> torch.Tensor:
     """Dense paged absorbed MLA decode via FlashMLA + exact FP32 learnable sink."""
-    bsz = hidden_2d.shape[0]
     q_abs = absorb_q(module, q_nope)
     query = torch.cat((q_abs, q_rope), dim=-1).unsqueeze(1).to(blocked_k.dtype).contiguous()
     o_latent, lse = mla_paged_decode(
