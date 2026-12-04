@@ -20,14 +20,16 @@ COUNTERS = "_step_counters"
 
 
 def _decoding_continuous() -> ast.FunctionDef:
-    # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
+    worker_tree = ast.parse(
+        (ENGINE.parents[1] / "batchgen_worker.py").read_text()
+    )
     worker = next(
-        node for node in ENGINE_TREE.body
-        if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode"
+        node for node in worker_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
     )
     return next(
         node for node in worker.body
-        if isinstance(node, ast.FunctionDef) and node.name == "run"
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
     )
 
 

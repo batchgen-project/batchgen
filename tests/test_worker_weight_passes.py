@@ -27,13 +27,9 @@ WORKER_CLASS = next(
     node for node in TREE.body
     if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
 )
-ENGINE_CLASS = next(
-    node for node in ENGINE_TREE.body
-    if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode"
-)
 DECODE_RUN = next(
-    node for node in ENGINE_CLASS.body
-    if isinstance(node, ast.FunctionDef) and node.name == "run"
+    node for node in WORKER_CLASS.body
+    if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
 )
 PREFILL_ENGINE = (
     Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "prefill_engine.py"
@@ -470,7 +466,7 @@ def _is_pass_call(node, name):
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == name
-        and ast.unparse(node.func.value) == "self._weight_passes"
+        and ast.unparse(node.func.value) in ("self._weight_passes", "weight_passes")
     )
 
 
@@ -571,19 +567,32 @@ def test_every_transport_only_prefill_pass_is_a_weight_pass():
 
 
 def test_every_decode_step_runs_inside_a_weight_pass():
-    continuous = _method("decoding_continuous")
-    calls = _forward_calls(
-        continuous, lambda func: func == "self._glm5_decode_model_forward"
+    decode_fwd = next(
+        n for n in ENGINE_TREE.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name == "execute_decode_step_forward_and_sample"
     )
+    calls = _forward_calls(decode_fwd, lambda func: func == "decode_model_forward")
     assert len(calls) == 1
-    # The decode loop's scope is opened by its caller.
-    assert _assert_in_a_pass(continuous, calls[0]) == []
+    begins = [n.lineno for n in ast.walk(decode_fwd) if _is_pass_call(n, "begin")]
+    ends = [n.lineno for n in ast.walk(decode_fwd) if _is_pass_call(n, "end")]
+    assert any(line < calls[0].lineno for line in begins)
+    assert any(line > calls[0].lineno for line in ends)
 
-    legacy = _method("_decoding_legacy_modes")
-    calls = _forward_calls(legacy, lambda func: func == "self.model")
-    assert len(calls) == 2
-    for call in calls:
-        assert _assert_in_a_pass(legacy, call) == []
+    for helper_name in (
+        "run_legacy_cpu_attn_decode_step",
+        "run_legacy_microbatch_gpu_decode_step",
+    ):
+        helper = next(
+            n for n in ENGINE_TREE.body
+            if isinstance(n, ast.FunctionDef) and n.name == helper_name
+        )
+        calls = _forward_calls(helper, lambda func: func == "model")
+        assert len(calls) == 1, helper_name
+        h_begins = [n.lineno for n in ast.walk(helper) if _is_pass_call(n, "begin")]
+        h_ends = [n.lineno for n in ast.walk(helper) if _is_pass_call(n, "end")]
+        assert any(line < calls[0].lineno for line in h_begins), helper_name
+        assert any(line > calls[0].lineno for line in h_ends), helper_name
 
     # One scope around the whole call, so every return of the decode loop
     # closes the pass the last step carried. The legacy modes run inside the
@@ -604,7 +613,7 @@ def test_every_decode_step_runs_inside_a_weight_pass():
 # or ``.forward``), a decoder layer, an indexed ``layers[...]`` entry, or a
 # probing re-run of the model.
 MODEL_FORWARD = re.compile(
-    r"self\.model(\.model)?(\.forward)?"
+    r"(?:self\.)?model(\.model)?(\.forward)?"
     r"|decoder_layer"
     r"|.*\.layers\[.+\](\.forward)?"
     r"|.*\brun_model_with_probes"
@@ -618,9 +627,8 @@ _GRAPH_COMPARE_RERUN = (
     "loud in get_weights, which refuses a lease outside a pass."
 )
 UNSTREAMED_FORWARDS = {
-    ("decoding_continuous", "self.model.model"): _GRAPH_COMPARE_RERUN,
-    # S2: same call, new spelling of the captured segment's owner.
-    ("decoding_continuous", "self._graph.whole_model_segment.run_model_with_probes"):
+    ("execute_decode_step_forward_and_sample", "model.model"): _GRAPH_COMPARE_RERUN,
+    ("execute_decode_step_forward_and_sample", "graph_state.whole_model_segment.run_model_with_probes"):
         _GRAPH_COMPARE_RERUN,
 }
 
@@ -633,21 +641,18 @@ def test_no_other_model_forward_escapes_the_weight_passes():
     """Every eager model forward or decoder-layer drive is one of the wrapped
     sites or a listed unstreamed one; ``_glm5_decode_model_forward`` is the
     forward itself."""
-    # Step 4: the prepacked and pooled drivers hold no model forward of
-    # their own any more; the one model pass they share is the wrapped site
-    # (its callers begin/end the pass around the call).
     wrapped = {
         "prefill", "_prefill_model_pass",
         "_decoding_legacy_modes", "_glm5_decode_model_forward",
+        "run_legacy_cpu_attn_decode_step", "run_legacy_microbatch_gpu_decode_step",
     }
     found = set()
-    # S4b covers decode_engine.py's run; S5b extends the walk to every
-    # PrefillEngine method so the moved open-coded prefill loops stay checked.
-    functions = [*WORKER_CLASS.body, DECODE_RUN, *PREFILL_ENGINE_CLASS.body]
+    engine_fns = [n for n in ENGINE_TREE.body if isinstance(n, ast.FunctionDef)]
+    functions = [*WORKER_CLASS.body, *engine_fns, *PREFILL_ENGINE_CLASS.body]
     for function in functions:
         if not isinstance(function, ast.FunctionDef):
             continue
-        owner = "decoding_continuous" if function is DECODE_RUN else function.name
+        owner = function.name
         for call in _forward_calls(function, _is_model_forward):
             site = (owner, ast.unparse(call.func))
             if site in UNSTREAMED_FORWARDS:
@@ -657,21 +662,25 @@ def test_no_other_model_forward_escapes_the_weight_passes():
     # The list holds no stale entry.
     assert found == set(UNSTREAMED_FORWARDS)
     callers = {
-        "decoding_continuous" if function is DECODE_RUN else function.name
+        function.name
         for function in functions
         if isinstance(function, ast.FunctionDef)
         and _forward_calls(
-            function, lambda func: func == "self._glm5_decode_model_forward"
+            function,
+            lambda func: func in ("self._glm5_decode_model_forward", "decode_model_forward"),
         )
     }
-    assert callers == {"decoding_continuous"}
+    assert callers == {"execute_decode_step_forward_and_sample"}
 
 
 def test_the_unstreamed_forwards_only_rerun_a_graph_replay():
     """Each listed site sits in the graph-replay branch of a decode step,
     which arms no pass, inside the compare's forced-eager block."""
     for (name, callee), reason in UNSTREAMED_FORWARDS.items():
-        function = _method(name)
+        function = next(
+            n for n in ENGINE_TREE.body
+            if isinstance(n, ast.FunctionDef) and n.name == name
+        )
         parents = _parents(function)
         calls = _forward_calls(function, lambda func: func == callee)
         assert len(calls) == 1, (name, callee)
@@ -679,15 +688,14 @@ def test_the_unstreamed_forwards_only_rerun_a_graph_replay():
         assert any(
             isinstance(node, ast.With)
             and any(
-                ast.unparse(item.context_expr)
-                == "self._glm5_force_segmented_graph_eager()"
+                ast.unparse(item.context_expr) == "force_segmented_graph_eager()"
                 for item in node.items
             )
             for node in lineage
         ), reason
         graph_branch = next(
             node for node in lineage
-            if isinstance(node, ast.If) and ast.unparse(node.test) == "_use_graph"
+            if isinstance(node, ast.If) and ast.unparse(node.test) == "use_graph"
         )
         assert any(statement in lineage for statement in graph_branch.body), reason
         branch_calls = [
@@ -695,9 +703,7 @@ def test_the_unstreamed_forwards_only_rerun_a_graph_replay():
             for node in ast.walk(statement) if isinstance(node, ast.Call)
         ]
         assert any(
-            # S2: the manager handle moved onto GraphRuntime; still the one
-            # replay call inside the `_use_graph` branch.
-            ast.unparse(node.func) == "self._graph.cuda_graph_manager.replay"
+            ast.unparse(node.func) == "graph_state.cuda_graph_manager.replay"
             for node in branch_calls
         ), reason
         assert not any(

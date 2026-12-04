@@ -1,8 +1,9 @@
 import ast
+import functools
 import logging
 from dataclasses import FrozenInstanceError
 from inspect import Parameter, getsource, signature
-from textwrap import dedent
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -13,6 +14,36 @@ from batchgen.worker.decode_engine import (
     DecodeRoundObservabilityOutcome,
     initialize_decode_round_observability,
 )
+
+_WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+
+
+def _run_decoupled_gpu_decode_ast():
+    tree = ast.parse(_WORKER_SOURCE.read_text(), filename=str(_WORKER_SOURCE))
+    worker_cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    return next(
+        node for node in worker_cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+    )
+
+
+def _compile_run_decoupled_gpu_decode(**overrides):
+    fn_ast = _run_decoupled_gpu_decode_ast()
+    mod = ast.Module(body=[fn_ast], type_ignores=[])
+    ast.fix_missing_locations(mod)
+    ns = {
+        "functools": functools,
+        "torch": decode_engine.torch,
+        "DecodeProfileCapture": object,
+        "prepare_decode_round": decode_engine.prepare_decode_round,
+        "initialize_decode_round_observability": decode_engine.initialize_decode_round_observability,
+    }
+    ns.update(overrides)
+    exec(compile(mod, str(_WORKER_SOURCE), "exec"), ns)
+    return ns["_run_decoupled_gpu_decode"]
 
 
 @pytest.fixture
@@ -90,7 +121,7 @@ def test_decode_round_observability_direct_params_contract(obs_inputs, actions):
         for node in ast.walk(initializer)
     )
 
-    run = ast.parse(dedent(getsource(decode_engine.DecoupledGpuDecode.run)))
+    run = _run_decoupled_gpu_decode_ast()
     assert [
         ast.unparse(node)
         for node in ast.walk(run)
@@ -219,14 +250,12 @@ def test_caller_binds_worker_state_at_round_entry(
         global_batch=batch,
         torch_device="cuda:0",
         model=SimpleNamespace(parameters=actions.model_parameters),
+        _bind_decode_entry_model_state=actions.bind_decode_entry_model_state,
+        _read_decode_step_graph=actions.read_decode_step_graph,
         _host_capacity_due_all_ranks=actions.host_capacity_due_all_ranks,
         _sync_decode_moe_rank_counts=actions.sync_decode_moe_rank_counts,
         enable_decode_watchdog=actions.enable_decode_watchdog,
         **existing_counters,
-    )
-    binder = SimpleNamespace(
-        _bind_decode_entry_model_state=actions.bind_decode_entry_model_state,
-        _read_decode_step_graph=actions.read_decode_step_graph,
     )
 
     def sync_counts(batch, *, reason):
@@ -257,11 +286,13 @@ def test_caller_binds_worker_state_at_round_entry(
         outcomes.append(outcome)
         return outcome
 
-    monkeypatch.setattr(decode_engine, "initialize_decode_round_observability", record_outcome)
+    run_fn = _compile_run_decoupled_gpu_decode(
+        initialize_decode_round_observability=record_outcome,
+    )
 
     with pytest.raises(StopAtWatchdog):
-        decode_engine.DecoupledGpuDecode().run(
-            worker, binder, ["active"], batch, object(), profile_capture=object(),
+        run_fn(
+            worker, ["active"], batch, object(), profile_capture=object(),
         )
 
     actions.sync_decode_moe_rank_counts.assert_called_once_with(batch, reason="decode_entry")
@@ -272,7 +303,6 @@ def test_caller_binds_worker_state_at_round_entry(
         call.new_step_counters(logging.getLogger(decode_engine.__name__), 100.0)
     )
     actions.mem_get_info.assert_not_called()
-    worker.torch_device = "cuda:1"
     outcome, = outcomes
     assert worker._decode_tokens_unread is False
     assert worker._step_counters is outcome.step_counters
@@ -283,4 +313,4 @@ def test_caller_binds_worker_state_at_round_entry(
         outcome.cumulative_forward_ms,
     ) == expected_counters
     outcome.device_memory_query()
-    actions.mem_get_info.assert_called_once_with("cuda:1")
+    actions.mem_get_info.assert_called_once_with("cuda:0")

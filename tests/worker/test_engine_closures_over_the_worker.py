@@ -41,9 +41,7 @@ PACKAGE = ROOT / "batchgen"
 WORKER_FILE = PACKAGE / "batchgen_worker.py"
 
 # (file, enclosing operation, closure, destination) -- exact, only shrinks.
-ALLOWED = {
-    ('decode_engine.py', 'run', '<lambda>', 'local'),
-}
+ALLOWED: set = set()
 
 
 def _worker_names(fn) -> set:

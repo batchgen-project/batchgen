@@ -369,10 +369,10 @@ def test_inline_replay_gate_blocks_an_exceeded_all_short_graph():
     refuse to replay an all_short capture once the longest context passes
     index_topk; under a required graph that surfaces as reason=all_short_exceeded."""
     source = _DECODE_ENGINE_SRC.read_text()
-    gate = source[source.index("_glm5_whole_graph_active = bool("):]
-    gate = gate[: gate.index("_use_graph = (")]
-    assert "_glm5_all_short_exceeded" in gate
-    assert "not _glm5_all_short_exceeded" in gate
+    gate = source[source.index("whole_graph_active = bool("):]
+    gate = gate[: gate.index("use_graph = (")]
+    assert "all_short_exceeded" in gate
+    assert "not all_short_exceeded" in gate
     assert "glm5_whole_model_all_short" in gate
 
 
@@ -408,8 +408,8 @@ def test_guards_read_the_stored_index_topk():
     # No guard reads index_topk off model_config any more (the step-state
     # hint helper at module level is a separate, pre-existing consumer).
     engine_source = _DECODE_ENGINE_SRC.read_text()
-    gate = engine_source[engine_source.index("_glm5_whole_graph_active = bool("):]
-    gate = gate[: gate.index("_use_graph = (")]
+    gate = engine_source[engine_source.index("whole_graph_active = bool("):]
+    gate = gate[: gate.index("use_graph = (")]
     assert "glm5_whole_model_index_topk" in gate
     admission = source[source.index("def _prepare_decode_batch"):][:2500]
     assert "glm5_whole_model_index_topk" in admission

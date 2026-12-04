@@ -160,10 +160,11 @@ def test_watermark_exit_integrates_pending_load_before_hold():
         "control"
     ] == "_BOUNDARY_BREAK"
 
-    (engine,) = [node for node in tree.body if isinstance(node, ast.ClassDef)
-                 and node.name == "DecoupledGpuDecode"]
+    worker_tree = ast.parse((ROOT / "batchgen" / "batchgen_worker.py").read_text())
+    (engine,) = [node for node in worker_tree.body if isinstance(node, ast.ClassDef)
+                 and node.name == "BatchGenWorker"]
     (run,) = [node for node in engine.body if isinstance(node, ast.FunctionDef)
-              and node.name == "run"]
+              and node.name == "_run_decoupled_gpu_decode"]
     (loop,) = [node for node in run.body if isinstance(node, ast.While)
                and ast.unparse(node.test) == "decode_uuids"]
     (boundary,) = [node for node in loop.body if isinstance(node, ast.If)

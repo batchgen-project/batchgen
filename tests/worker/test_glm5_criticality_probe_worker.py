@@ -65,12 +65,14 @@ def _worker_class():
 
 def _method_ast(name):
     if name == "decoding_continuous":
-        # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
         cls = next(
-            node for node in ENGINE_TREE.body
-            if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode"
+            node for node in WORKER_TREE.body
+            if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
         )
-        return next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "run")
+        return next(
+            node for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+        )
     # S8/S7/S9: a delegated method resolves to its engine body (worker shape).
     if name in delegated_method_names():
         return worker_shaped_method_node(name)
@@ -329,17 +331,27 @@ def _calls(method, attr):
 
 
 def test_configure_runs_before_the_graph_warmup_decision_and_can_trigger_it():
-    generate = _method_ast("generate")
-    configure = _calls(generate, "_configure_criticality_probe")
-    warmup = _calls(generate, "_warmup_cuda_graphs")
-    config = _calls(generate, "_bind_decode_attention_metadata_for_graph_config")
+    wave_cfg = next(
+        node for node in ENGINE_TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "configure_decode_wave_local_rows_and_graphs"
+    )
+    def _name_calls(method, name):
+        return sorted(
+            node.lineno for node in ast.walk(method)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name) and node.func.id == name
+        )
+    configure = _name_calls(wave_cfg, "configure_criticality_probe")
+    warmup = _name_calls(wave_cfg, "warmup_cuda_graphs")
+    config = _name_calls(wave_cfg, "bind_decode_attention_metadata_for_graph_config")
     assert len(configure) == 1 and warmup and config
     assert config[0] < configure[0] < warmup[0]
     trigger = next(
-        node for node in ast.walk(generate)
+        node for node in ast.walk(wave_cfg)
         if isinstance(node, ast.If)
         and any(n.lineno == warmup[0] for n in ast.walk(node) if isinstance(n, ast.Call))
-        and "_decode_graph_capture_needed_at_configure" in ast.unparse(node.test)
+        and "decode_graph_capture_needed_at_configure" in ast.unparse(node.test)
     )
     assert trigger is not None
     decision = _method_ast("_decode_graph_capture_needed_at_configure")

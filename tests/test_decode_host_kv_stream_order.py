@@ -28,21 +28,20 @@ def _worker_method(name):
     # S10c: a delegated method's text is its engine body in the worker's shape.
     if name in delegated_method_names():
         return ast.unparse(worker_shaped_method_node(name)) + "\n"
-    # S4b: body moved to decode_engine.DecoupledGpuDecode.run; same statements, same order.
-    source_path = ENGINE if name == "decoding_continuous" else WORKER
-    source = source_path.read_text()
+    source = WORKER.read_text()
     tree = ast.parse(source)
     worker = next(
         node
         for node in tree.body
         if isinstance(node, ast.ClassDef)
-        and node.name == ("DecoupledGpuDecode" if name == "decoding_continuous" else "BatchGenWorker")
+        and node.name == "BatchGenWorker"
     )
+    target_name = "_run_decoupled_gpu_decode" if name == "decoding_continuous" else name
     method = next(
         node
         for node in worker.body
         if isinstance(node, ast.FunctionDef)
-        and node.name == ("run" if name == "decoding_continuous" else name)
+        and node.name == target_name
     )
     lines = source.splitlines(keepends=True)
     return textwrap.dedent("".join(lines[method.lineno - 1 : method.end_lineno]))

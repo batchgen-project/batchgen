@@ -9,25 +9,22 @@ from tests.worker_method_source import delegated_method_source, worker_shaped_me
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen/batchgen_worker.py"
+DECODE_ENGINE = ROOT / "batchgen/worker/decode_engine.py"
 
 
 def test_prefill_to_decode_metadata_sync_brackets_status_transition():
-    source = WORKER.read_text()
-    # One tab deeper since AS3.3: the decode wave's statements sit inside the
-    # decode-phase context try block of generate().
-    block_start = source.index("\t\t\t\t\tif not decode_uuids:\n\t\t\t\t\t\tbreak")
-    block_end = source.index("\t\t\t\t\t# CUDA Graph Warmup", block_start)
+    source = DECODE_ENGINE.read_text()
+    block_start = source.index("def configure_decode_wave_local_rows_and_graphs(")
+    block_end = source.index("def finalize_decode_wave_interval(", block_start)
     block = source[block_start:block_end]
 
-    pre_config_sync = block.index("self._sync_sequence_metadata(decode_uuids)")
-    config_decode = block.index("self._config_decoding_for_batch")
+    pre_config_sync = block.index("sync_sequence_metadata(decode_uuids)")
+    config_decode = block.index("config_decoding_for_batch(decode_uuids, local_decode_indices)")
     mark_in_decode = block.index(
-        "self._update_batch_status(decode_uuids, SequenceStatus.IN_DECODE, "
-        "StatusEdge.DECODE_ENTRY)"
+        "update_batch_status(decode_uuids, SequenceStatus.IN_DECODE, decode_entry_edge)"
     )
     post_status_sync = block.index(
-        "self._sync_sequence_metadata(decode_uuids)",
+        "sync_sequence_metadata(decode_uuids)",
         mark_in_decode,
     )
 

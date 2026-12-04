@@ -35,23 +35,11 @@ ENGINES = ROOT / "batchgen" / "worker"
 
 # file -> the attribute names that file still writes on the worker. Only shrinks.
 ALLOWED = {
-    "batchgen/worker/decode_engine.py": (
-        "_cohort_shutdown_observed",
-        "_cumulative_boundary_ms",
-        "_cumulative_decode_boundaries",
-        "_cumulative_decode_iterations",
-        "_cumulative_forward_ms",
-        "_decode_tokens_unread",
-        "_pending_kv_append_tasks",
-        "_pending_kv_append_tensors",
-        "_step_counters",
-    ),
-    # D5 removed batchgen/worker/worker_lifecycle_engine.py from this list
-    # entirely: buckets A/B converted to engine-owned state and plain
-    # functions over declared inputs, and the composition roots (Init,
-    # _update_batch_config, prepare_deployment, deep_free_model_memory)
-    # moved back onto the worker, so the engine file writes no worker
-    # attribute at all.
+    # D8 Slot 19 removed batchgen/worker/decode_engine.py from this list
+    # entirely: all 18 decode stages are pure explicit-parameter functions and
+    # the thin composition root (_run_decoupled_gpu_decode) moved back onto
+    # BatchGenWorker, matching D5 worker_lifecycle_engine.py. Zero worker
+    # attributes are written by any engine file.
 }
 
 
