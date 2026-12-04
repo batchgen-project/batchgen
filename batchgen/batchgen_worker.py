@@ -3046,17 +3046,55 @@ class BatchGenWorker:
 				return False
 		return True
 
-	def _select_tokens(
+	def _select_prefill_tokens(
 		self,
 		logits: torch.Tensor,
 		batch_sequences: Optional[list] = None,
 		residency=None,
 		batch_rows: Optional[list] = None,
 	) -> torch.Tensor:
+		return self._select_tokens(
+			logits,
+			batch_sequences,
+			residency=residency,
+			batch_rows=batch_rows,
+			attn_tp_size=self._prefill_attn_tp_size(),
+		)
+
+	def _select_decode_tokens(
+		self,
+		logits: torch.Tensor,
+		batch_sequences: Optional[list] = None,
+		residency=None,
+		batch_rows: Optional[list] = None,
+	) -> torch.Tensor:
+		return self._select_tokens(
+			logits,
+			batch_sequences,
+			residency=residency,
+			batch_rows=batch_rows,
+			attn_tp_size=self._decode_attn_tp_size(),
+		)
+
+	def _select_tokens(
+		self,
+		logits: torch.Tensor,
+		batch_sequences: Optional[list] = None,
+		residency=None,
+		batch_rows: Optional[list] = None,
+		attn_tp_size: Optional[int] = None,
+	) -> torch.Tensor:
 		"""
 		Select next tokens from logits using greedy or sampling strategy.
 		Sampling parameters are per-sequence; a batch without any falls
 		through to greedy argmax.
+
+		When ``attn_tp_size > 1``, every rank in the attention-TP group serves
+		the same sequences over sharded heads. Broadcast the selected token IDs
+		from the group leader over ``parallel_manager.attn_tp_group`` so all
+		ranks in the group advance with bit-identical tokens (both stochastic
+		sampling and borderline greedy ties) before logprobs staging or KV
+		updates.
 
 		Args:
 			logits: [batch_size, vocab_size] logits from model
@@ -3071,11 +3109,31 @@ class BatchGenWorker:
 			batch_rows: the local decode-index list the rows came from, required
 				with `residency` -- it is both the row-order identity the cache
 				keys on and what the fail-loud shape/row checks name.
+			attn_tp_size: attention TP group size for the calling phase (C1).
+				When omitted, falls back to the decode layout's group size if
+				present, or 1 in isolated single-rank tests.
 
 		Returns:
 			[batch_size, 1] selected token indices
 		"""
 		selected = self._sample_token_ids(logits, batch_sequences, residency, batch_rows)
+		tp_size = attn_tp_size
+		if tp_size is None:
+			layout = getattr(self, "_server_layout", None)
+			tp_size = int(layout.decode.attention.group_size) if layout is not None else 1
+		if tp_size > 1 and selected.numel() > 0:
+			import torch.distributed as dist
+			pm = getattr(self, "parallel_manager", None)
+			tp_group = getattr(pm, "attn_tp_group", None)
+			if tp_group is None:
+				raise RuntimeError(
+					f"Rank {self.rank}: _select_tokens requires parallel_manager.attn_tp_group "
+					f"when attn_tp_size={tp_size} (>1) to keep sampled tokens synchronized across TP ranks"
+				)
+			if not selected.is_contiguous():
+				selected = selected.contiguous()
+			src_rank = (int(self.rank) // int(tp_size)) * int(tp_size)
+			dist.broadcast(selected, src=src_rank, group=tp_group)
 		if getattr(self, "_batch_logprobs", None) and batch_sequences:
 			for row, seq in enumerate(batch_sequences):
 				history = self._batch_logprobs.get(seq.uuid)
@@ -9545,7 +9603,7 @@ class BatchGenWorker:
 			_install_prefill_pool_rows=self._install_prefill_pool_rows,
 			_load_materialized_segments=self._load_materialized_segments,
 			_prefill_model_pass=self._prefill_model_pass,
-			_select_tokens=self._select_tokens,
+			_select_tokens=self._select_prefill_tokens,
 			_release_recurrent_state_slots=self._release_recurrent_state_slots,
 			_drop_prefill_pool_offload_recorder=self._drop_prefill_pool_offload_recorder,
 			_unbind_prefill_pool_segments=self._unbind_prefill_pool_segments,
@@ -10834,7 +10892,7 @@ class BatchGenWorker:
 			feed_watchdog=self.feed_watchdog,
 			_bind_prefill_step_metadata=self._bind_prefill_step_metadata,
 			_bind_prefill_step_batch=self._bind_prefill_step_batch,
-			_select_tokens=self._select_tokens,
+			_select_tokens=self._select_prefill_tokens,
 			_append_trajectory_batch=self._append_trajectory_batch,
 			_should_stop_at_eos=self._should_stop_at_eos,
 		)
@@ -10903,7 +10961,7 @@ class BatchGenWorker:
 			_new_prefill_temporary_gpu_kv_manager=self._new_prefill_temporary_gpu_kv_manager,
 			_install_prefill_prepack_metadata=self._install_prefill_prepack_metadata,
 			_prefill_model_pass=self._prefill_model_pass,
-			_select_tokens=self._select_tokens,
+			_select_tokens=self._select_prefill_tokens,
 			_retire_prefill_pending_offloads=self._retire_prefill_pending_offloads,
 			_close_prefix_materialization=self._close_prefix_materialization,
 			_clear_prefill_prefix_materialization=self._clear_prefill_prefix_materialization,
@@ -12697,7 +12755,7 @@ class BatchGenWorker:
 					read_decode_cur_batch=self._read_decode_cur_batch,
 					warn_decode_graph_span_exceeded=self._warn_decode_graph_span_exceeded,
 					decode_whole_model_segment_name=self._decode_whole_model_segment_name,
-					select_tokens=self._select_tokens,
+					select_tokens=self._select_decode_tokens,
 					decode_model_forward=self._decode_model_forward,
 					nsys_decode_profile_end_forward=self._nsys_decode_profile_end_forward,
 				)
