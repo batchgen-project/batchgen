@@ -111,7 +111,6 @@ def test_routing_sources_include_kimi_k26():
         REPO_ROOT / "batchgen" / "get_initializer.py",
         REPO_ROOT / "batchgen" / "get_parallel_strategy_manager.py",
         REPO_ROOT / "batchgen" / "server" / "worker_manager.py",
-        REPO_ROOT / "batchgen" / "batchgen_worker.py",
     ]
     for path in helper_paths:
         text = path.read_text()

@@ -59,6 +59,7 @@ MODULE_CONTRACT = {
 from dataclasses import dataclass
 from typing import Any
 
+from batchgen.model_hooks import verify_model_hooks
 from batchgen.phase_lifecycle import verify_phase_contract
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.startup_phases import NULL_STARTUP_PHASE_REPORTER
@@ -91,6 +92,17 @@ def verify_manager_phase_contract(*, parallel_manager) -> None:
     if errors:
         raise RuntimeError(
             f"phase lifecycle contract failed for "
+            f"{type(parallel_manager).__name__}: "
+            + "; ".join(errors)
+        )
+
+
+def verify_manager_model_hooks(*, parallel_manager) -> None:
+    """Refuse service when the active manager misses a required model hook."""
+    errors = verify_model_hooks(parallel_manager)
+    if errors:
+        raise RuntimeError(
+            f"model hook contract failed for "
             f"{type(parallel_manager).__name__}: "
             + "; ".join(errors)
         )

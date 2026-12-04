@@ -816,11 +816,17 @@ def _bind_install(worker, trace, monkeypatch):
 
 
 def _install_worker(trace, *, streamed_sp8=True, task=None):
+    def _reset_prefill_profile(enabled):
+        if streamed_sp8 or enabled:
+            trace.append(("expert_profile", enabled))
+            trace.append(("sp8_profile", enabled))
+
     return SimpleNamespace(
         rank=0,
         core_engine=_RecordingCoreEngine(trace),
         parallel_manager=SimpleNamespace(
             prefill_uses_streamed_sp8=lambda: streamed_sp8,
+            reset_prefill_profile=_reset_prefill_profile,
         ),
         _weight_passes=SimpleNamespace(
             close=lambda: trace.append(("close_weight_passes",))
@@ -850,7 +856,7 @@ def test_streamed_sp8_ring_is_allocated_once_and_the_queue_reinstalled(monkeypat
     worker = _install_worker(trace)
     install = _bind_install(worker, trace, monkeypatch)
 
-    install(k3_prefill_profile=False)
+    install(prefill_profile_enabled=False)
 
     # First install: close every weight pass, allocate the ring, install the
     # queue and start the copy engine.
@@ -876,7 +882,7 @@ def test_streamed_sp8_ring_is_allocated_once_and_the_queue_reinstalled(monkeypat
     # the schedule, so the queue is installed again from its head. Resident
     # decode kept the ring in its prefill layout, so it is not reallocated.
     trace.clear()
-    install(k3_prefill_profile=False)
+    install(prefill_profile_enabled=False)
     assert trace == [
         ("close_weight_passes",),
         ("stop_h2d_worker",),
@@ -899,8 +905,8 @@ def test_streamed_sp8_rank_without_host_copies_installs_but_never_starts(
     worker = _install_worker(trace, task={"routed_expert": []})
     install = _bind_install(worker, trace, monkeypatch)
 
-    install(k3_prefill_profile=False)
-    install(k3_prefill_profile=False)
+    install(prefill_profile_enabled=False)
+    install(prefill_profile_enabled=False)
 
     # A hierarchical non-source rank has an empty task: it still installs it,
     # so no stale list survives, but it never creates an H2D thread.
@@ -913,13 +919,13 @@ def test_streamed_sp8_reentry_rejects_a_changed_weight_schedule(monkeypatch):
     trace = []
     worker = _install_worker(trace)
     install = _bind_install(worker, trace, monkeypatch)
-    install(k3_prefill_profile=False)
+    install(prefill_profile_enabled=False)
 
     # Same experts, different order: the copy engine drains each list front to
     # front, so the distributed schedule would serve the wrong expert.
     worker.weight_copy_task = {"routed_expert": ["b", "a"]}
     with pytest.raises(RuntimeError, match="weight-copy schedule changed"):
-        install(k3_prefill_profile=False)
+        install(prefill_profile_enabled=False)
 
 
 def test_non_streamed_prefill_reallocates_the_ring_on_every_install(monkeypatch):
@@ -927,8 +933,8 @@ def test_non_streamed_prefill_reallocates_the_ring_on_every_install(monkeypatch)
     worker = _install_worker(trace, streamed_sp8=False)
     install = _bind_install(worker, trace, monkeypatch)
 
-    install(k3_prefill_profile=False)
-    install(k3_prefill_profile=False)
+    install(prefill_profile_enabled=False)
+    install(prefill_profile_enabled=False)
 
     # Outside streamed-SP8 decode may have resized the ring: both installs
     # reallocate it, and the fingerprint stays cleared so a later install

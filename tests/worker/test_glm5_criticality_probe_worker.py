@@ -372,11 +372,19 @@ def _guards(method, predicate):
 
 def test_capture_path_admits_only_the_armed_recapture():
     setup = _method_ast("_setup_cuda_graphs")
-    # The GLM-5 changed-state guard stays inline; the capture-once guard is
-    # shared by every decode graph path.
-    inline = _guards(setup, lambda test: test.startswith("capture_attempted"))
+    # E2-b: changed-state guard lives in Glm5CudaGraphAdapter.check_capture_reuse;
+    # the capture-once guard stays the single K1 gate in GraphRuntime._setup_cuda_graphs.
+    adapter_src = (
+        ROOT / "batchgen" / "models" / "glm" / "glm5" / "cuda_graph_adapter.py"
+    ).read_text()
+    adapter_tree = ast.parse(adapter_src)
+    check_fn = next(
+        n for n in ast.walk(adapter_tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "check_capture_reuse"
+    )
+    inline = _guards(check_fn, lambda test: "capture_attempted" in test)
     assert len(inline) == 1
-    assert "_criticality_probe_recapture" in ast.unparse(inline[0].test)
+    assert "criticality_probe_recapture" in ast.unparse(inline[0].test)
     assert not _guards(setup, lambda test: "holds_instance" in test)
     once = _guards(
         _method_ast("_assert_decode_graph_capture_allowed"),
@@ -385,7 +393,9 @@ def test_capture_path_admits_only_the_armed_recapture():
     assert len(once) == 1
     assert "_criticality_probe_recapture" in ast.unparse(once[0].test)
     src = ast.unparse(setup)
-    assert src.index("install_criticality_probe(") < src.index(
+    # prepare_capture installs the probe before warmup_and_capture_buckets runs.
+    assert "install_criticality_probe(" in adapter_src
+    assert src.index("prepare_capture(") < src.index(
         "manager.warmup_and_capture_buckets"
     )
     assert src.index("self._record_decode_graph_capture()") < src.rindex(
@@ -394,8 +404,8 @@ def test_capture_path_admits_only_the_armed_recapture():
 
 
 def test_every_decode_graph_capture_is_guarded_then_counted():
-    # Each capture call is preceded by the capture-once guard and followed by
-    # a count, so a reused instance of any model is captured once per process.
+    # Each capture call is preceded by the single K1 capture-once guard and
+    # followed by a count, so a reused instance of any model is captured once.
     src = ast.unparse(_method_ast("_setup_cuda_graphs"))
     guard = "self._assert_decode_graph_capture_allowed()"
     record = "self._record_decode_graph_capture()"
@@ -406,7 +416,7 @@ def test_every_decode_graph_capture_is_guarded_then_counted():
     ]
     guards = _find_all(src, guard)
     records = _find_all(src, record)
-    assert captures and len(guards) == 2
+    assert captures and len(guards) == 1
     for capture in captures:
         assert any(g < capture for g in guards)
         assert any(r > capture for r in records)

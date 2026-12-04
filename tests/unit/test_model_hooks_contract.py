@@ -1,0 +1,135 @@
+"""K5 contract and behavior tests for Phase E2-a model-owned hooks.
+
+Uses AST-isolated class compilation (the same pattern as
+``tests/unit/test_deepseekv3_phase_hooks.py``) so every registered
+ParallelStrategyManager's hook definitions are verified on CPU-only
+environments without requiring ``triton`` or CUDA extensions.
+"""
+
+from __future__ import annotations
+
+import ast
+import logging
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from batchgen.model_hooks import MODEL_HOOK_SIGNATURES, verify_model_hooks
+from batchgen.worker.worker_lifecycle_engine import verify_manager_model_hooks
+
+REPO = Path(__file__).resolve().parents[2]
+
+ALL_PSM_SPECS = (
+    ("batchgen/models/deepseek/deepseekv3/Parallel_Strategy_Manager.py", "DeepseekV3ParallelStrategyManager"),
+    ("batchgen/models/deepseek/deepseekv4_flash/Parallel_Strategy_Manager.py", "DeepSeekV4FlashParallelStrategyManager"),
+    ("batchgen/models/glm/glm5/Parallel_Strategy_Manager.py", "GLM5ParallelStrategyManager"),
+    ("batchgen/models/minimax/minimax_m25/Parallel_Strategy_Manager.py", "MiniMaxM25ParallelStrategyManager"),
+    ("batchgen/models/moonshotai/kimi_k25/Parallel_Strategy_Manager.py", "KimiK25ParallelStrategyManager"),
+    ("batchgen/models/moonshotai/kimi_linear/Parallel_Strategy_Manager.py", "KimiLinearParallelStrategyManager"),
+    ("batchgen/models/openai/gpt_oss_120b/Parallel_Strategy_Manager.py", "GptOssParallelStrategyManager"),
+)
+
+
+def _isolated_psm_hooks_class(rel_path: str, class_name: str, extra_methods=()):
+    path = REPO / rel_path
+    tree = ast.parse(path.read_text(), filename=str(path))
+    source_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    wanted = set(MODEL_HOOK_SIGNATURES) | set(extra_methods)
+    methods = [
+        node
+        for node in source_class.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    isolated = ast.Module(
+        body=[
+            ast.ClassDef(
+                name=class_name,
+                bases=[],
+                keywords=[],
+                body=methods,
+                decorator_list=[],
+            )
+        ],
+        type_ignores=[],
+    )
+    namespace = {"logging": logging}
+    exec(compile(ast.fix_missing_locations(isolated), str(path), "exec"), namespace)
+    return namespace[class_name]
+
+
+@pytest.mark.parametrize("rel_path,class_name", ALL_PSM_SPECS)
+def test_every_registered_psm_satisfies_model_hooks_contract(rel_path, class_name):
+    cls = _isolated_psm_hooks_class(rel_path, class_name)
+    instance = cls()
+    assert verify_model_hooks(instance) == []
+    verify_manager_model_hooks(parallel_manager=instance)
+
+
+def test_missing_or_drifted_model_hook_fails_loudly_by_name():
+    class EmptyManager:
+        pass
+
+    errors = verify_model_hooks(EmptyManager())
+    assert len(errors) == len(MODEL_HOOK_SIGNATURES)
+    for hook_name in MODEL_HOOK_SIGNATURES:
+        assert any(hook_name in err for err in errors), (hook_name, errors)
+
+    with pytest.raises(RuntimeError, match="model hook contract failed"):
+        verify_manager_model_hooks(parallel_manager=EmptyManager())
+
+
+def test_glm5_hooks_own_lmhead_key_and_wgmma_buffer_release(monkeypatch):
+    cls = _isolated_psm_hooks_class(
+        "batchgen/models/glm/glm5/Parallel_Strategy_Manager.py",
+        "GLM5ParallelStrategyManager",
+        extra_methods=("_dispatch_trace_flag_enabled",),
+    )
+    mgr = cls()
+    assert mgr.prefill_lmhead_fp32_debug_key() == "glm5_lmhead_fp32"
+    assert mgr.prefill_profile_debug_key() is None
+    assert mgr.legacy_decode_uses_mask_position_ids() is False
+
+    freed = []
+
+    class FakeBufs:
+        def free_buffers(self):
+            freed.append("freed")
+
+    fake_moe = types.SimpleNamespace(_wgmma_shared_bufs=FakeBufs(), _wgmma_next_layer_id=7)
+    fake_mod = types.SimpleNamespace(Glm5MoE=fake_moe)
+    monkeypatch.setitem(sys.modules, "batchgen.models.glm.glm5.model", fake_mod)
+    mgr.release_class_level_buffers()
+    assert freed == ["freed"]
+    assert fake_moe._wgmma_shared_bufs is None
+    assert fake_moe._wgmma_next_layer_id == 0
+
+
+def test_deepseek_hooks_toggle_flash_attention_and_legacy_position_ids():
+    for rel_path, cls_name in ALL_PSM_SPECS[:2]:
+        cls = _isolated_psm_hooks_class(rel_path, cls_name)
+        mgr = cls()
+        fake_model = types.SimpleNamespace(model=types.SimpleNamespace(_use_flash_attention_2=True))
+        mgr.prepare_model_attention_for_phase(fake_model, "prefill")
+        assert fake_model.model._use_flash_attention_2 is False
+        mgr.prepare_model_attention_for_phase(fake_model, "decode")
+        assert fake_model.model._use_flash_attention_2 is True
+        assert mgr.legacy_decode_uses_mask_position_ids() is True
+        assert mgr.prefill_profile_debug_key() is None
+        assert mgr.prefill_lmhead_fp32_debug_key() is None
+
+
+def test_kimi_linear_hooks_declare_prefill_profile_key():
+    cls = _isolated_psm_hooks_class(
+        "batchgen/models/moonshotai/kimi_linear/Parallel_Strategy_Manager.py",
+        "KimiLinearParallelStrategyManager",
+    )
+    mgr = cls()
+    assert mgr.prefill_profile_debug_key() == "k3_prefill_profile"
+    assert mgr.prefill_lmhead_fp32_debug_key() is None
+    assert mgr.legacy_decode_uses_mask_position_ids() is False
