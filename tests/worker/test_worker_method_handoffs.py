@@ -44,18 +44,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 
-# (callee as written, the method names handed to it) -- only shrinks.
-ALLOWED = {
-    ("TrajectoryStore", ("_recurrent_state_owner",)),
-    ("self._traj.build_committer", ("_host_views_by_group", "_next_pool_segment_sid")),
-    (
-        "self._traj.build_kda_record_store",
-        ("_host_views_by_group", "_kda_record_shared_map", "_next_pool_segment_sid"),
-    ),
-    ("HostKVSnapshotArenaAllocator", ("_next_pool_segment_sid",)),
-    ("self._traj.build_restorer", ("_host_views_by_group", "_next_pool_segment_sid")),
-    ("CompletionIO", ("_gather_completed_tokens", "_report_completion")),
-}
+# (callee as written, the method names handed to it) -- empty and stays empty.
+ALLOWED = set()
 
 _FACTORY_PREFIXES = ("build_", "new_", "make_", "create_")
 

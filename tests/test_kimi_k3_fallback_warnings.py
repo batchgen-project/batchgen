@@ -126,19 +126,14 @@ def test_skip_kv_callback_reads_debug_state_and_warns_once(
 
     monkeypatch.setattr(wrappers, "_SKIP_KV_CALLBACK_WARNED", False)
 
-    monkeypatch.setattr(AttnWrapperBase, "batchgen_debug", None, raising=False)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "batchgen_debug", None)
     assert wrappers._skip_kv_callback_active() is False
 
-    monkeypatch.setattr(
-        AttnWrapperBase, "batchgen_debug", {"k3_skip_kv_callback": False},
-        raising=False,
-    )
+    monkeypatch.setattr(ps, "batchgen_debug", {"k3_skip_kv_callback": False})
     assert wrappers._skip_kv_callback_active() is False
 
-    monkeypatch.setattr(
-        AttnWrapperBase, "batchgen_debug", {"k3_skip_kv_callback": True},
-        raising=False,
-    )
+    monkeypatch.setattr(ps, "batchgen_debug", {"k3_skip_kv_callback": True})
     with caplog.at_level(logging.WARNING, logger=wrappers.__name__):
         assert wrappers._skip_kv_callback_active() is True
         assert wrappers._skip_kv_callback_active() is True

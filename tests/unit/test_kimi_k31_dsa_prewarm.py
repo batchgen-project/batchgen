@@ -478,7 +478,9 @@ def test_prefill_row_bound_is_the_longest_prompt(k31_config):
     namespace = {
         "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)),
         "time": __import__("time"), "logging": __import__("logging"),
-        "AttnWrapperBase": SimpleNamespace(gpu_paged_kv_manager=None),
+        "AttnWrapperBase": SimpleNamespace(
+            current_phase_state=lambda: SimpleNamespace(gpu_paged_kv_manager=None)
+        ),
     }
     methods = _psm_methods(["_prewarm_triton_kernels",
                             "_dsa_prewarm_deployment"], namespace)
@@ -519,7 +521,9 @@ def test_prefill_row_bound_is_the_longest_prompt(k31_config):
 def test_dsa_deployment_prefers_the_live_page_size(k31_config, k3_config):
     live = SimpleNamespace(config=SimpleNamespace(page_size_tokens=32))
     methods = _psm_methods(["_dsa_prewarm_deployment"], {
-        "AttnWrapperBase": SimpleNamespace(gpu_paged_kv_manager=live)})
+        "AttnWrapperBase": SimpleNamespace(
+            current_phase_state=lambda: SimpleNamespace(gpu_paged_kv_manager=live)
+        )})
     fn = methods["_dsa_prewarm_deployment"]
     fn.__globals__["__package__"] = "batchgen.models.moonshotai.kimi_linear"
     psm = _psm(k31_config, cap=0, prompt=0, padding_bsz=None,

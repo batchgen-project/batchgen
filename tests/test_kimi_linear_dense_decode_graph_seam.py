@@ -85,8 +85,10 @@ def test_graph_span_decodes_through_the_seam_on_blackwell(monkeypatch):
     manager = SimpleNamespace(
         get_layer_kv_cache=lambda layer_idx: (blocked_k, None)
     )
-    monkeypatch.setattr(cgs.AttnWrapperBase, "gpu_paged_kv_manager", manager,
-                        raising=False)
+    monkeypatch.setattr(
+        cgs.AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager", manager,
+        raising=False,
+    )
     writes = []
     kv_cache = types.ModuleType("batchgen_kernels.triton.kv_cache")
     kv_cache.run_paged_kv_token_update_fused = lambda **kw: writes.append(kw)

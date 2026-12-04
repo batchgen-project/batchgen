@@ -352,12 +352,13 @@ def _run_wrapper(monkeypatch, module, lengths):
     from batchgen.models.moonshotai.kimi_linear.wrappers import KimiLinearAttnWrapper
 
     hidden, cu = _packed(lengths)
-    monkeypatch.setattr(AttnWrapperBase, "prefill_pool_batch", None, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "prepack_mode", True, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "prepack_cu_seqlens", cu, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "prepack_max_seqlen", max(lengths), raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "prepack_num_sequences", len(lengths), raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "position_ids", None, raising=False)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "prefill_pool_batch", None, raising=False)
+    monkeypatch.setattr(ps, "prepack_mode", True, raising=False)
+    monkeypatch.setattr(ps, "prepack_cu_seqlens", cu, raising=False)
+    monkeypatch.setattr(ps, "prepack_max_seqlen", max(lengths), raising=False)
+    monkeypatch.setattr(ps, "prepack_num_sequences", len(lengths), raising=False)
+    monkeypatch.setattr(ps, "position_ids", None, raising=False)
     monkeypatch.setattr(AttnWrapperBase, "retire_pending_prefill_offloads_before_layer",
                         staticmethod(lambda *a, **k: None), raising=False)
     trace = []

@@ -279,7 +279,7 @@ class KimiLinearGPUKVCoordinator:
         if not seq_ids:
             return {}
 
-        pre_mla = set(self.mla_manager._sequences.keys())
+        pre_mla = self.mla_manager.allocated_sequence_ids()
         kda_done: List[int] = []
         try:
             pages = self.mla_manager.allocate_pages_for_sequences(seq_ids, toks)
@@ -303,7 +303,7 @@ class KimiLinearGPUKVCoordinator:
                 logger.exception("KDA rollback failed during allocate()")
         new_mla = [
             seq_id
-            for seq_id in self.mla_manager._sequences.keys()
+            for seq_id in self.mla_manager.allocated_sequence_ids()
             if seq_id not in pre_mla
         ]
         if new_mla:
@@ -329,7 +329,7 @@ class KimiLinearGPUKVCoordinator:
         # KDA release is idempotent-friendly (silently ignores unknown ids in the
         # peer manager); the paged manager raises on unknown ids, so filter.
         self.kda_manager.release_sequence_states(seq_ids)
-        known_mla = [s for s in seq_ids if s in self.mla_manager._sequences]
+        known_mla = [s for s in seq_ids if self.mla_manager.has_sequence(s)]
         if known_mla:
             self.mla_manager.free_pages_for_sequences(known_mla)
         for seq_id in seq_ids:
