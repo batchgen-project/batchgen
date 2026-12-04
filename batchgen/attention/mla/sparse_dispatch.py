@@ -118,9 +118,18 @@ def _fa3_num_splits() -> int:
 
 
 def _fa3_sparse(
-    q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale, *, return_lse: bool = False
+    q_pe,
+    q_latent,
+    flat_kv,
+    token_rows,
+    lengths,
+    softmax_scale,
+    *,
+    return_lse: bool = False,
+    num_splits: Optional[int] = None,
 ):
     lora = q_latent.shape[-1]
+    resolved_splits = _fa3_num_splits() if num_splits is None else int(num_splits)
     res = _fa3_with_kvcache()(
         q=q_pe,
         k_cache=flat_kv[..., lora:],
@@ -130,7 +139,7 @@ def _fa3_sparse(
         cache_seqlens=lengths,
         softmax_scale=float(softmax_scale),
         causal=True,
-        num_splits=_fa3_num_splits(),
+        num_splits=resolved_splits,
         return_softmax_lse=return_lse,
     )
     if return_lse:
@@ -228,6 +237,7 @@ def sparse_mla_decode(
     softmax_scale: float,
     *,
     return_lse: bool = False,
+    num_splits: Optional[int] = None,
 ):
     """Decode: one query token per row over the paged latent cache."""
     _announce("decode", q_latent, token_rows)
@@ -236,6 +246,7 @@ def sparse_mla_decode(
         return _fa3_sparse(
             q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale,
             return_lse=return_lse,
+            num_splits=num_splits,
         )
     if return_lse:
         raise NotImplementedError(
