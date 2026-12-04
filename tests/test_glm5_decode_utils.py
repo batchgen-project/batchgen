@@ -807,8 +807,13 @@ def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
     monkeypatch.setattr(GLM5AttnWrapper, "glm5_dispatch_counts", {}, raising=False)
     monkeypatch.setattr(GLM5AttnWrapper, "glm5_dispatch_seen", set(), raising=False)
 
+    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
+        GLM5ParallelStrategyManager,
+    )
+
     worker = object.__new__(BatchGenWorker)
     worker.rank = 0
+    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
     seqs = [
         types.SimpleNamespace(batch_id="batch-a", global_idx=7),
         types.SimpleNamespace(batch_id="batch-a", global_idx=3),
@@ -1069,8 +1074,13 @@ def test_glm5_whole_graph_uses_eager_when_decode_exceeds_captured_seqlen(
         def drop_bucket(self, bucket_size):
             self.dropped.append(bucket_size)
 
+    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
+        GLM5ParallelStrategyManager,
+    )
+
     worker = object.__new__(BatchGenWorker)
     worker.rank = 0
+    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
     worker.model_name = "zai-org/GLM-5-FP8"
     worker.args = types.SimpleNamespace(enable_cuda_graph=True, disable_cuda_graphs=False)
     worker._debug_state_values = None
@@ -1161,8 +1171,13 @@ def test_glm5_whole_graph_missing_bucket_after_capture_uses_eager(monkeypatch):
             bucket = self.bucketing.get_padded_size(batch_size)
             return bucket == 1
 
+    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
+        GLM5ParallelStrategyManager,
+    )
+
     worker = object.__new__(BatchGenWorker)
     worker.rank = 0
+    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
     worker.model_name = "zai-org/GLM-5-FP8"
     worker.args = types.SimpleNamespace(enable_cuda_graph=True, disable_cuda_graphs=False)
     worker._debug_state_values = None
@@ -1314,8 +1329,13 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
 
     monkeypatch.setattr(dist, "barrier", lambda *args, **kwargs: None)
 
+    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
+        GLM5ParallelStrategyManager,
+    )
+
     worker = object.__new__(BatchGenWorker)
     worker.rank = 0
+    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
     worker.world_size = 2
     worker.model_name = "zai-org/GLM-5-FP8"
     worker.args = types.SimpleNamespace(
@@ -1474,8 +1494,13 @@ def test_glm5_deep_free_resets_segmented_graph_capture_attempts(monkeypatch):
     class FakeModel:
         pass
 
+    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
+        GLM5ParallelStrategyManager,
+    )
+
     worker = object.__new__(BatchGenWorker)
     worker.rank = 0
+    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
     worker.model = FakeModel()
     worker.torch_device = torch.device("cpu")
     worker.parallel_manager = None
@@ -1546,8 +1571,13 @@ def test_glm5_graph_path_log_default_skips_hot_path_state(monkeypatch):
         def detach(self):
             raise AssertionError("rank_counts must not be copied to CPU")
 
+    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
+        GLM5ParallelStrategyManager,
+    )
+
     worker = object.__new__(BatchGenWorker)
     worker.rank = 0
+    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
     worker.model_name = "zai-org/GLM-5-FP8"
     worker._debug_state_values = None
     monkeypatch.setattr(

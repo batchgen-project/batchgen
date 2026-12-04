@@ -50,7 +50,6 @@ RETIRED_ENV_VARS = (
 
 _METHODS = (
     "_debug_flag_enabled",
-    "_glm5_dispatch_trace_enabled",
     "_glm5_graph_path_log_requested_for_current_batch",
     "_glm5_whole_model_graph_compare_requested_for_current_batch",
     "_glm5_whole_model_graph_timing_requested_for_current_batch",
@@ -115,10 +114,30 @@ def test_timing_also_follows_the_compare_key():
 
 
 def test_dispatch_trace_follows_its_key_and_ignores_the_retired_env(all_retired_env_vars_set):
-    worker = _worker({})
-    assert worker._glm5_dispatch_trace_enabled({"glm5_dispatch_trace": True})
-    assert not worker._glm5_dispatch_trace_enabled({})
-    assert not worker._glm5_dispatch_trace_enabled(None)
+    psm_src = (ROOT / "batchgen" / "models" / "glm" / "glm5" / "Parallel_Strategy_Manager.py").read_text()
+    tree = ast.parse(psm_src)
+    cls = next(
+        n for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "GLM5ParallelStrategyManager"
+    )
+    fn_node = next(
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_dispatch_trace_flag_enabled"
+    )
+    fn_node.decorator_list = []
+    ns = {}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<glm5_psm>", "exec"), ns)
+    flag_enabled = ns["_dispatch_trace_flag_enabled"]
+    assert flag_enabled(True)
+    assert not flag_enabled(None)
+    assert not flag_enabled(False)
+    configure_node = next(
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "configure_decode_dispatch_trace"
+    )
+    configure_src = ast.unparse(configure_node)
+    assert "glm5_dispatch_trace" in configure_src
+    assert "BATCHGEN_GLM5_DISPATCH_TRACE" not in configure_src
 
 
 # ---------------------------------------------------------- probe layers

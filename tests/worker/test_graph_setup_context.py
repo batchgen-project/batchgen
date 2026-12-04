@@ -215,11 +215,29 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         assert graph.whole_model_segment is None
         assert graph.glm5_whole_model_graph is False
 
-    graph.cuda_graph_adapter = SimpleNamespace(
-        install_criticality_probe=install, release_all=release,
-        capture_signature=lambda **kwargs: (),
-        record_capture=lambda **kwargs: None,
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
+
+    adapter = Glm5CudaGraphAdapter(
+        model_config=worker.model_config,
+        engine_config=SimpleNamespace(),
+        world_size=1,
+        rank=0,
     )
+    adapter.install_criticality_probe = install
+    adapter.release_all = release
+    adapter.capture_signature = lambda **kwargs: ()
+    adapter.record_capture = lambda **kwargs: None
+
+    real_bind = adapter.bind_capture_inputs
+
+    def bind_inputs(segment, bucket, setup_ctx):
+        events.append(("make_inputs", bucket))
+        if failure == "helper":
+            raise torch.OutOfMemoryError("input helper failed")
+        return real_bind(segment, bucket, setup_ctx)
+
+    adapter.bind_capture_inputs = bind_inputs
+    graph.cuda_graph_adapter = adapter
     worker._make_glm5_whole_model_capture_inputs = capture_inputs
     worker._record_decode_graph_capture = record
     setup = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
@@ -309,6 +327,7 @@ def test_changed_state_without_armed_recapture_preserves_probe(monkeypatch):
     worker._criticality_probe_recapture = False
     worker._graph.cuda_graph_manager = SimpleNamespace(has_bucket_for_all_segments=lambda _: False)
     worker._graph.glm5_whole_model_graph = True
+    worker._graph.glm5_whole_model_graph_signature = ("prior",)
     worker._graph.glm5_whole_model_graph_capture_attempted_for_batch = True
     worker.events.clear()
     run()
@@ -317,10 +336,17 @@ def test_changed_state_without_armed_recapture_preserves_probe(monkeypatch):
 
 
 def test_gpt_oss_capture_keeps_probe_fields_untouched(monkeypatch):
+    from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import GptOssCudaGraphAdapter
+
     worker, run, probe = _worker(monkeypatch)
     worker.model_name = "openai/gpt-oss-120b"
     worker._criticality_probe = probe
-    worker._glm5_whole_model_graph_requested_for_current_batch = lambda: False
+    worker._graph.cuda_graph_adapter = GptOssCudaGraphAdapter(
+        model_config=worker.model_config,
+        engine_config=SimpleNamespace(),
+        world_size=1,
+        rank=0,
+    )
     worker.events.clear()
     run()
     assert worker.events.index("allowed") < worker.events.index(("capture_all", (1, 2, 4)))
@@ -335,6 +361,7 @@ def test_armed_recapture_releases_before_install_and_clears_after_record(monkeyp
     worker, run, probe = _worker(monkeypatch)
     worker._graph.cuda_graph_manager = SimpleNamespace(has_bucket_for_all_segments=lambda _: False)
     worker._graph.glm5_whole_model_graph = True
+    worker._graph.glm5_whole_model_graph_signature = ("prior",)
     worker._graph.glm5_whole_model_graph_capture_attempted_for_batch = True
     run()
     assert worker.events.index("release") < worker.events.index("install")
@@ -350,7 +377,7 @@ def test_context_and_outcome_are_frozen_and_context_contains_no_callbacks(monkey
         seen.append(ctx)
         assert gpu_manager.primary is not None
         for name, helper in helpers.items():
-            assert helper is getattr(worker, name)
+            assert callable(helper)
         return GraphSetupOutcome()
 
     worker._graph._setup_cuda_graphs = setup
@@ -397,7 +424,7 @@ def test_existing_graph_and_signature_return_without_touching_probe(monkeypatch)
     worker._graph.cuda_graph_manager = manager
     worker._graph.glm5_whole_model_graph = True
     worker._graph.glm5_whole_model_graph_signature = ("same",)
-    worker._glm5_whole_model_graph_capture_signature = lambda: ("same",)
+    worker._graph.cuda_graph_adapter._table_signature = lambda _ctx: ("same",)
     run()
     assert worker._graph.cuda_graph_manager is manager
     assert worker._graph.glm5_whole_model_graph_capture_attempted_for_batch is True
@@ -426,12 +453,12 @@ def test_probe_layers_use_the_worker_debug_values(monkeypatch, value, expected):
     worker, run, _ = _worker(monkeypatch)
     worker._debug_state_values = {"glm5_whole_model_graph_probe_layers": value}
     seen = []
-    real = worker._glm5_whole_model_graph_probe_layers
+    real_parse = worker._graph.cuda_graph_adapter._parse_probe_layers
 
-    def observe(num_layers):
-        seen.append(real(2))
+    def observe(debug_values, num_layers):
+        seen.append(real_parse(debug_values, 2))
         return seen[-1]
 
-    worker._glm5_whole_model_graph_probe_layers = observe
+    worker._graph.cuda_graph_adapter._parse_probe_layers = observe
     run()
     assert seen == [expected]
