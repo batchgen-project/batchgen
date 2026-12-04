@@ -289,16 +289,16 @@ class HyV4DecodeStepGraph:
                 reason,
             )
 
-    def _kv_pool_signature(self, primary_mgr, aux_mgr) -> Tuple[int, ...]:
-        sig: List[int] = [int(primary_mgr.config.page_size_tokens)]
+    def _kv_pool_signature(self, primary_mgr, aux_mgr) -> Tuple[object, ...]:
+        sig: List[object] = [int(primary_mgr.config.page_size_tokens)]
         for i in range(self.num_layers):
-            k_cache, _, _ = primary_mgr.get_layer_kv_with_page_table(i)
-            sig.append(int(k_cache.data_ptr()))
+            k_cache, _ = primary_mgr.get_layer_kv_cache(i)
+            sig.append((int(k_cache.data_ptr()), tuple(k_cache.shape)))
         if aux_mgr is not None:
             sig.append(int(aux_mgr.config.page_size_tokens))
             for i in self.full_layers:
-                aux_k, _, _ = aux_mgr.get_layer_kv_with_page_table(i)
-                sig.append(int(aux_k.data_ptr()))
+                aux_k, _ = aux_mgr.get_layer_kv_cache(i)
+                sig.append((int(aux_k.data_ptr()), tuple(aux_k.shape)))
         return tuple(sig)
 
     def _require_signature(self, primary_mgr, aux_mgr) -> None:
@@ -317,14 +317,11 @@ class HyV4DecodeStepGraph:
     def _bind_kv_caches(self, primary_mgr, aux_mgr) -> None:
         self._page_size = int(primary_mgr.config.page_size_tokens)
         self._primary_k_caches = []
-        raw_table = None
         for i in range(self.num_layers):
-            k_cache, _, tbl = primary_mgr.get_layer_kv_with_page_table(i)
+            k_cache, _ = primary_mgr.get_layer_kv_cache(i)
             self._primary_k_caches.append(k_cache)
-            if raw_table is None:
-                raw_table = tbl
         self._max_pages = max(
-            int(raw_table.shape[1]),
+            1,
             (self.max_context_length + self._page_size - 1) // self._page_size,
         )
 
@@ -332,14 +329,11 @@ class HyV4DecodeStepGraph:
             raise RuntimeError("HyV4DecodeStepGraph requires auxiliary GPU KV manager")
         self._aux_page_size = int(aux_mgr.config.page_size_tokens)
         self._aux_k_caches = {}
-        aux_raw_table = None
         for i in self.full_layers:
-            aux_k, _, aux_tbl = aux_mgr.get_layer_kv_with_page_table(i)
+            aux_k, _ = aux_mgr.get_layer_kv_cache(i)
             self._aux_k_caches[i] = aux_k
-            if aux_raw_table is None:
-                aux_raw_table = aux_tbl
         self._max_aux_pages = max(
-            int(aux_raw_table.shape[1]),
+            1,
             (self.max_context_length + self._aux_page_size - 1) // self._aux_page_size,
         )
 
