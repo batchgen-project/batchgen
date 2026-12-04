@@ -149,7 +149,6 @@ MODULE_CONTRACT = {
         "ctx.local_to_uuid",
         "ctx.model",
         "ctx.model.model.layers[].self_attn",
-        "ctx.model_config",
         "ctx.model_name",
         "ctx.parallel_manager",
         "ctx.pool",
@@ -243,7 +242,6 @@ MODULE_CONTRACT = {
         "wave.uuids",
     ),
     "writes": (
-        "ctx.model.model._use_flash_attention_2",
         "prefix_states[]",
         "wave.executor",
         "wave.pool",
@@ -837,7 +835,6 @@ class PrefillBatchForwardContext:
     rank: int
     torch_device: object
     model: object
-    model_config: object
     engine_config: object
     pool: object
     local_to_uuid: object
@@ -950,8 +947,6 @@ class PrefillPrepackedRunContext:
     rank: int
     world_size: int
     torch_device: object
-    model: object
-    model_config: object
     engine_config: object
     pool: object
     local_to_uuid: object
@@ -2969,7 +2964,7 @@ class PrefillEngine:
     def prefill(
         self, ctx: PrefillBatchForwardContext, batch: list[int], *,
         _bind_prefill_host_views: Callable[[], None],
-        _prefill_deepseek_family_name: Callable[[], str],
+        _prepare_model_attention_for_phase: Callable[[str], None],
         _trajectory_tokens: Callable[..., torch.Tensor],
         feed_watchdog: Callable[[], None],
         _bind_prefill_step_metadata: Callable[[object], None],
@@ -3004,8 +2999,7 @@ class PrefillEngine:
         # the host aux cache instead of early-returning on a None view.
         _bind_prefill_host_views()
 
-        if _prefill_deepseek_family_name() in ctx.model_config.model_type:
-            ctx.model.model._use_flash_attention_2 = False
+        _prepare_model_attention_for_phase("prefill")
 
         # Dynamic padding: find max length within THIS batch, not global max
         # This is critical for long-tailed distributions
@@ -3307,12 +3301,12 @@ class PrefillEngine:
         token_cap: int,
         _bind_prefill_host_views: Callable[[], None],
         _prefill_prepacked_pool: Callable[[list], torch.Tensor],
-        _prefill_deepseek_family_name: Callable[[], str],
+        _prepare_model_attention_for_phase: Callable[[str], None],
         _trajectory_tokens: Callable[..., torch.Tensor],
         _plan_prefill_micro_batches: Callable[..., Tuple],
         _debug_flag_enabled: Callable[[object], bool],
-        _k3_prefill_profile_flag_name: Callable[[], str],
-        _glm5_lmhead_fp32_flag_name: Callable[[], str],
+        _prefill_profile_debug_key: Callable[[], Optional[str]],
+        _prefill_lmhead_fp32_debug_key: Callable[[], Optional[str]],
         feed_watchdog: Callable[[], None],
         _sync_prefill_moe_rank_counts: Callable[..., None],
         _prefix_materialization_kv_config: Callable[[list], object],
@@ -3323,7 +3317,7 @@ class PrefillEngine:
         _retire_prefill_pending_offloads: Callable[..., int],
         _close_prefix_materialization: Callable[..., None],
         _clear_prefill_prefix_materialization: Callable[[], None],
-        _emit_k3_prefill_profile_log: Callable[[list], None],
+        _emit_prefill_profile_log: Callable[[list], None],
         _reset_prefill_prepack_metadata: Callable[[], None],
         _log_prefill_timing: Callable[[], None],
         _write_prefill_tokens: Callable[..., torch.Tensor],
@@ -3385,8 +3379,7 @@ class PrefillEngine:
             with ctx._weight_passes.scope("prefill"):
                 return _prefill_prepacked_pool(batch)
 
-        if _prefill_deepseek_family_name() in ctx.model_config.model_type:
-            ctx.model.model._use_flash_attention_2 = False
+        _prepare_model_attention_for_phase("prefill")
 
         # Collect input_ids and attention_masks as lists for prepacking
         input_ids_list = []
@@ -3545,15 +3538,20 @@ class PrefillEngine:
             for local_idx in batch
         ]
         prefill_debug = ctx._phase_prefill_debug
-        _k3_profile_enabled = _debug_flag_enabled(
-            prefill_debug.get(_k3_prefill_profile_flag_name())
+        _profile_debug_key = _prefill_profile_debug_key()
+        _prefill_profile_enabled = (
+            _debug_flag_enabled(prefill_debug.get(_profile_debug_key))
+            if _profile_debug_key
+            else False
         )
-        _k3_profile_logits = []
-        # Server-level ``debug_state.glm5_lmhead_fp32``: read once here,
-        # like ``k3_prefill_profile`` above, so the per-micro-batch lm_head
-        # epilogue below costs one local bool test.
-        _lmhead_fp32 = _debug_flag_enabled(
-            prefill_debug.get(_glm5_lmhead_fp32_flag_name())
+        _prefill_profile_logits = []
+        # Model-declared prefill FP32 lm_head debug key: read once here so the
+        # per-micro-batch lm_head epilogue below costs one local bool test.
+        _lmhead_fp32_key = _prefill_lmhead_fp32_debug_key()
+        _lmhead_fp32 = (
+            _debug_flag_enabled(prefill_debug.get(_lmhead_fp32_key))
+            if _lmhead_fp32_key
+            else False
         )
         # Batch-level ``prefix_pool_epilogue_trace`` on the UNPOOLED path: the
         # same keys as the pooled wave, so one armed batch traces whichever
@@ -3778,8 +3776,8 @@ class PrefillEngine:
                     trace=unpooled_trace,
                     layer_probe=_memprof_probe,
                 )
-                if _k3_profile_enabled:
-                    _k3_profile_logits.append(logits.detach())
+                if _prefill_profile_enabled:
+                    _prefill_profile_logits.append(logits.detach())
 
                 batch_sequences = [
                     ctx.pool.get_sequence(ctx.local_to_uuid[local_idx])
@@ -3846,19 +3844,19 @@ class PrefillEngine:
             reason="prefill metrics KV-ready boundary",
         )
         _prefill_kv_ready_s = time.perf_counter() - _prefill_forward_t0
-        if _k3_profile_enabled:
-            _k3_profile_topk = []
-            for profile_logits in _k3_profile_logits:
+        if _prefill_profile_enabled:
+            _prefill_profile_topk = []
+            for profile_logits in _prefill_profile_logits:
                 top_values, top_indices = torch.topk(
                     profile_logits,
                     k=min(8, profile_logits.shape[-1]),
                     dim=-1,
                 )
-                _k3_profile_topk.append({
+                _prefill_profile_topk.append({
                     "ids": top_indices.cpu().tolist(),
                     "values": top_values.cpu().tolist(),
                 })
-            _emit_k3_prefill_profile_log(_k3_profile_topk)
+            _emit_prefill_profile_log(_prefill_profile_topk)
 
         # Structured prefill record, one JSON line per rank that actually ran a
         # prefill (batchgen-benchmark docs/prefill_metrics_proposal.md). The
@@ -4967,7 +4965,7 @@ class PrefillEngine:
         # (invariant pinned by test_kimi_k3_prefill_profile_scope); this
         # stage consumes none of its flags, so the value is discarded.
         _prefill_debug = phase_prefill_debug()
-        k3_prefill_profile = phase_k3_prefill_profile()
+        prefill_profile_enabled = phase_k3_prefill_profile()
         persistent = persistent_phase_enabled()
         if not persistent:
             request_phase_instance_reuse()
@@ -5013,7 +5011,7 @@ class PrefillEngine:
             set_phase("prefill")
             if enable_prefix_cache:
                 measure_prefill_prefix_kv_budget()
-            install_prefill_weight_copy_pipeline(k3_prefill_profile)
+            install_prefill_weight_copy_pipeline(prefill_profile_enabled)
         else:
             # phase_enter readies the instance for the first wave of a phase;
             # admit prepares every later wave of the same live phase.
@@ -5021,7 +5019,7 @@ class PrefillEngine:
                 desired_key, AdmitContext(uuids=list(prefill_uuids))
             )
 
-        if phase_changed and not persistent and k3_prefill_profile and torch.cuda.is_available():
+        if phase_changed and not persistent and prefill_profile_enabled and torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats(local_rank)
 
         if (

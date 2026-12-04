@@ -5339,7 +5339,7 @@ def test_the_token_writeback_does_not_share_a_drivers_context():
     assert writeback < padded and writeback < pooled
     # What a share would force each delegator to resolve, and nobody reads.
     assert padded - writeback == {
-        "torch_device", "model", "model_config", "engine_config",
+        "torch_device", "model", "engine_config",
         "_weight_passes",
     }
     assert pooled - writeback == {
@@ -5395,12 +5395,9 @@ def test_the_execution_stage_declares_no_outcome_at_all():
                     if isinstance(part, ast.Attribute):
                         stores.setdefault(name, []).append(ast.unparse(part))
     assert stores == {
-        # The family branch, kept verbatim for Phase E2: the flag lives on the
-        # model the context carries. Then the EOS latch, on the sequence the
-        # pool handed back.
-        "prefill": [
-            "ctx.model.model._use_flash_attention_2", "seq.eos_reached",
-        ],
+        # Phase E2-a moved the DeepSeek attention-2 flag store onto the model
+        # hook, leaving only the EOS latch on the sequence the pool handed back.
+        "prefill": ["seq.eos_reached"],
         "_write_prefill_tokens": ["seq.eos_reached"],
         # The pooled wave's teardown, on the pool the wave object holds.
         "_prefill_prepacked_pool": [
@@ -5621,7 +5618,6 @@ def padded_forward(ns, engine, *, seqs, batch, micro=2, log=None, stops=(),
         rank=0,
         torch_device="cpu",
         model=forward,
-        model_config=SimpleNamespace(model_type=model_type),
         engine_config=SimpleNamespace(
             Module_Batching_Config=SimpleNamespace(
                 MoE_prefill_micro_batch_size=micro,
@@ -5642,11 +5638,16 @@ def padded_forward(ns, engine, *, seqs, batch, micro=2, log=None, stops=(),
         issued.append(rows)
         return rows
 
+    def prepare_attn(phase):
+        log.append(("prepare_attn", phase))
+        if family in model_type:
+            inner._use_flash_attention_2 = phase == "decode"
+
     appended = []
     out = engine.prefill(
         ctx, batch,
         _bind_prefill_host_views=lambda: log.append(("bind_host_views",)),
-        _prefill_deepseek_family_name=lambda: family,
+        _prepare_model_attention_for_phase=prepare_attn,
         _trajectory_tokens=lambda seq, *, length, dtype: torch.tensor(
             seq.tokens[:length], dtype=dtype,
         ),
@@ -5674,11 +5675,12 @@ def test_the_padded_forward_binds_then_runs_one_pass_per_micro_batch():
     )
     # The host-view binding comes FIRST, before anything reads a sequence.
     assert log[0] == ("bind_host_views",)
+    assert log[1] == ("prepare_attn", "prefill")
     # Two micro-batches (3 sequences, size 2), each watchdog-fed, begun with
     # the carry flag the position implies, bound, forwarded, selected and
     # ended -- all inside ONE weight-pass scope. The padded rows are the
     # batch's own max length (3), not a global one.
-    assert log[1:] == [
+    assert log[2:] == [
         ("scope_enter", "prefill"),
         ("watchdog",), ("begin", True),
         ("bind_metadata", (2, 3)), ("bind_batch", (0, 1)),
@@ -5797,7 +5799,7 @@ def execution_worker(monkeypatch, ns, engine):
     worker._prefill_pool_base = (1, 2, 3)
     # Collaborators the worker owns outside this engine's own delegators.
     for name in (
-        "_bind_prefill_host_views", "_prefill_deepseek_family_name",
+        "_bind_prefill_host_views", "_prepare_model_attention_for_phase",
         "_trajectory_tokens", "feed_watchdog", "_bind_prefill_step_metadata",
         "_bind_prefill_step_batch", "_select_tokens",
         "_append_trajectory_batch", "_should_stop_at_eos",
@@ -5821,14 +5823,14 @@ def test_the_padded_forward_delegator_builds_its_context(monkeypatch):
     assert isinstance(context, ns["PrefillBatchForwardContext"])
     assert (
         context.rank, context.torch_device, context.model,
-        context.model_config, context.engine_config, context.pool,
+        context.engine_config, context.pool,
         context.local_to_uuid, context._weight_passes,
-    ) == (2, "cuda:1", "model", "model_config", "engine_config", "pool",
+    ) == (2, "cuda:1", "model", "engine_config", "pool",
           {0: "u0"}, "passes")
     assert batch == [0, 1]
     assert kwargs == {
         "_bind_prefill_host_views": worker._bind_prefill_host_views,
-        "_prefill_deepseek_family_name": worker._prefill_deepseek_family_name,
+        "_prepare_model_attention_for_phase": worker._prepare_model_attention_for_phase,
         "_trajectory_tokens": worker._trajectory_tokens,
         "feed_watchdog": worker.feed_watchdog,
         "_bind_prefill_step_metadata": worker._bind_prefill_step_metadata,
@@ -5982,12 +5984,12 @@ PREPACKED_CONTEXT = "PrefillPrepackedRunContext"
 PREPACKED_COLLABORATORS = (
     "_bind_prefill_host_views",
     "_prefill_prepacked_pool",
-    "_prefill_deepseek_family_name",
+    "_prepare_model_attention_for_phase",
     "_trajectory_tokens",
     "_plan_prefill_micro_batches",
     "_debug_flag_enabled",
-    "_k3_prefill_profile_flag_name",
-    "_glm5_lmhead_fp32_flag_name",
+    "_prefill_profile_debug_key",
+    "_prefill_lmhead_fp32_debug_key",
     "feed_watchdog",
     "_sync_prefill_moe_rank_counts",
     "_prefix_materialization_kv_config",
@@ -5998,19 +6000,14 @@ PREPACKED_COLLABORATORS = (
     "_retire_prefill_pending_offloads",
     "_close_prefix_materialization",
     "_clear_prefill_prefix_materialization",
-    "_emit_k3_prefill_profile_log",
+    "_emit_prefill_profile_log",
     "_reset_prefill_prepack_metadata",
     "_log_prefill_timing",
     "_write_prefill_tokens",
 )
-# The five model-named ones. Phase E2 removes model-specific branches from the
-# worker and the engines; this stage keeps every one of them, which is why
-# these names survive the conversion instead of being resolved away.
+# Phase E2-a replaced the four model-named prefill collaborators with
+# model-owned hooks; only the generic MoE collective helper remains.
 PREPACKED_MODEL_NAMED = (
-    "_prefill_deepseek_family_name",
-    "_glm5_lmhead_fp32_flag_name",
-    "_k3_prefill_profile_flag_name",
-    "_emit_k3_prefill_profile_log",
     "_sync_prefill_moe_rank_counts",
 )
 # Every process-group entry point. NOT the stream/event names D7.5 could check
@@ -6094,7 +6091,7 @@ def test_the_prepacked_context_is_one_honest_context_not_two():
     contexts would each have to carry most of the fields anyway.
     """
     statements = _statements(method_node(PREPACKED))
-    assert len(statements) == 51
+    assert len(statements) == 53
     split = []
     for cut in range(1, len(statements)):
         before = _ctx_reads(statements[:cut])
@@ -6117,19 +6114,19 @@ def test_the_prepacked_context_is_no_earlier_contexts_read_set():
     """The only ground on which this stage could have reused one."""
     ns, _ = runtime()
     mine = frozenset(f.name for f in fields(ns[PREPACKED_CONTEXT]))
-    assert len(mine) == 18
+    assert len(mine) == 16
     earlier = {
         ast.unparse(method_node(other).args.args[1].annotation)
         for other in sorted(METHODS - STATELESS_METHODS - D7_6_METHODS)
     }
     for name in sorted(earlier):
         assert mine != frozenset(f.name for f in fields(ns[name])), name
-    # The two it is closest to, with the exact difference each way: the padded
-    # forward's set is a strict SUBSET (sharing it would mean widening it to
-    # this one, i.e. no share), and the pooled driver's is neither.
+    # After Phase E2-a drops ``model`` and ``model_config`` from
+    # PrefillPrepackedRunContext, padded still carries ``model`` (which
+    # prefill() invokes directly), so neither is a subset of the other.
     padded = frozenset(f.name for f in fields(ns["PrefillBatchForwardContext"]))
     pooled = frozenset(f.name for f in fields(ns["PrefillPoolWaveRunContext"]))
-    assert padded < mine
+    assert padded - mine == {"model"}
     assert mine - padded == {
         "world_size", "parallel_manager", "core_engine", "prefix",
         "prefix_coordinator", "prefix_runtime", "prefix_cache_debug_stats",
@@ -6144,7 +6141,7 @@ def test_no_earlier_stages_context_was_widened_for_the_prepacked_stage():
     """D7.1-D7.5's contexts keep exactly the fields they were declared with."""
     ns, _ = runtime()
     assert [f.name for f in fields(ns["PrefillBatchForwardContext"])] == [
-        "rank", "torch_device", "model", "model_config", "engine_config",
+        "rank", "torch_device", "model", "engine_config",
         "pool", "local_to_uuid", "_weight_passes",
     ]
     assert [f.name for f in fields(ns["PrefillModelPassContext"])] == [
@@ -6196,7 +6193,10 @@ def test_the_prepacked_stage_declares_no_outcome_and_makes_one_store():
             for part in parts:
                 if isinstance(part, ast.Attribute):
                     stores.append(ast.unparse(part))
-    assert stores == ["ctx.model.model._use_flash_attention_2"]
+    # Phase E2-a moved the DeepSeek attention-2 flag store onto the model hook
+    # (prepare_model_attention_for_phase), leaving prefill_prepacked with zero
+    # direct attribute stores.
+    assert stores == []
     # Through the model, never a bare ``ctx.<field> = ...`` (which the frozen
     # context refuses) and never a worker attribute binding.
     assert not [
@@ -6242,7 +6242,7 @@ def test_the_prepacked_driver_keeps_its_ordered_host_syncs():
         "for (batch_idx, (seq_start, seq_end)) in ...",
         "if unpooled_trace is not None",
     ]
-    profile_arm = ["if _k3_profile_enabled", "for profile_logits in ..."]
+    profile_arm = ["if _prefill_profile_enabled", "for profile_logits in ..."]
     expected = [
         ("tolist", "last_token_indices.tolist()", in_loop),
         ("tolist", "torch.cat([t.reshape(-1) for t in output_tokens]).tolist()",
@@ -6389,7 +6389,7 @@ def test_every_model_specific_branch_is_kept_as_a_collaborator():
                 if isinstance(sub, ast.Call)
                 and isinstance(sub.func, ast.Name)
                 and sub.func.id == name], name
-    assert len(set(PREPACKED_MODEL_NAMED)) == 5
+    assert len(set(PREPACKED_MODEL_NAMED)) == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -6437,7 +6437,6 @@ def test_the_prepacked_delegator_builds_its_context(monkeypatch):
         for field in fields(context)
     } == {
         "rank": 2, "world_size": 8, "torch_device": "cuda:1",
-        "model": "model", "model_config": "model_config",
         "engine_config": "engine_config", "pool": "pool",
         "local_to_uuid": {0: "u0"}, "parallel_manager": "psm",
         "core_engine": "core", "prefix": "prefix",
@@ -6498,13 +6497,13 @@ def test_the_prepacked_delegator_reads_the_live_phase_state(monkeypatch):
     worker.prefill_prepacked([0])
 
     assert [
-        (args[0].model, args[0].model_config, args[0].prefix_runtime,
+        (args[0].prefix_runtime,
          args[0]._weight_passes, args[0]._prefill_pool_wave,
          args[0]._phase_prefill_debug)
         for args, _ in seen
     ] == [
-        ("model", "model_config", "runtime", "passes", "wave", {"k": "v"}),
-        ("rebound", "rebound_config", "runtime2", "passes2", None, {}),
+        ("runtime", "passes", "wave", {"k": "v"}),
+        ("runtime2", "passes2", None, {}),
     ]
 
 

@@ -56,18 +56,33 @@ def test_the_flag_is_read_once_per_prefill_from_the_batch_debug_dict():
         and node.targets[0].id == LOCAL
     ]
     assert len(body_assigns) == 1, body_assigns
-    # D7.6 converted the driver: the flag reader and the key reader arrive as
-    # keyword-only collaborators, so both are bare names here. The claim -- ONE
-    # read, in the function body, of the key the worker's own helper spells --
-    # is unchanged.
-    assert ast.unparse(body_assigns[0].value) == (
-        "_debug_flag_enabled(prefill_debug.get("
-        "_glm5_lmhead_fp32_flag_name()))"
-    )
-    assert {"_debug_flag_enabled", "_glm5_lmhead_fp32_flag_name"} <= {
+    # Phase E2-a: the flag key comes from the active model's parallel manager
+    # via ``_prefill_lmhead_fp32_debug_key`` instead of a GLM-5 literal on the
+    # worker. The invariant -- ONE read, in the function body, before the
+    # micro-batch loop -- is unchanged.
+    assert "_prefill_lmhead_fp32_debug_key" in {
         arg.arg for arg in _method("prefill_prepacked").args.kwonlyargs
     }
-    helper = _method("_glm5_lmhead_fp32_flag_name")
+    assert "_debug_flag_enabled" in {
+        arg.arg for arg in _method("prefill_prepacked").args.kwonlyargs
+    }
+    assert "_debug_flag_enabled(prefill_debug.get(_lmhead_fp32_key))" in ast.unparse(
+        body_assigns[0].value
+    )
+    glm5_psm = (
+        Path(__file__).resolve().parents[2]
+        / "batchgen"
+        / "models"
+        / "glm"
+        / "glm5"
+        / "Parallel_Strategy_Manager.py"
+    )
+    glm5_tree = ast.parse(glm5_psm.read_text())
+    helper = next(
+        node for node in ast.walk(glm5_tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "prefill_lmhead_fp32_debug_key"
+    )
     assert ast.unparse(helper.body[-1]) == f"return '{FLAG}'"
 
     all_assigns = [
@@ -141,11 +156,12 @@ def test_no_lmhead_env_guard_survives_in_the_worker():
 
 
 def test_the_flag_key_is_spelled_once_and_only_in_that_read():
-    reads = [
+    # Phase E2-a: the GLM-5 debug key string lives on GLM5ParallelStrategyManager,
+    # never as a literal in batchgen_worker.py or prefill_engine.py.
+    assert not [
         node for node in ast.walk(TREE)
         if isinstance(node, ast.Constant) and node.value == FLAG
     ]
-    assert len(reads) == 1, [node.lineno for node in reads]
     assert not [
         node for node in ast.walk(ENGINE_TREE)
         if isinstance(node, ast.Constant) and node.value == FLAG
