@@ -2589,14 +2589,26 @@ def test_generate_carries_the_decode_exit_out_before_the_next_collective():
     check = latch_checks[0]
     assert [type(node) for node in check.body] == [ast.Break]
 
-    barriers = [
-        lineno for lineno, name in _collective_calls(decode_phase)
-        if name == "dist.barrier"
+    finalize_calls = [
+        node.lineno for node in ast.walk(decode_phase)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "finalize_decode_wave_interval"
     ]
-    assert barriers, "the decode phase no longer issues the cleanup barrier"
-    assert check.lineno < min(barriers), (
+    assert finalize_calls, "the decode phase no longer invokes finalize_decode_wave_interval"
+    assert check.lineno < min(finalize_calls), (
         "the teardown break must precede the decode cleanup barrier"
     )
+    if "run" not in _decode_engine_tree_cache:
+        _decode_engine_tree_cache["run"] = ast.parse(DECODE_ENGINE_PATH.read_text())
+    fin_fn = next(
+        n for n in _decode_engine_tree_cache["run"].body
+        if isinstance(n, ast.FunctionDef) and n.name == "finalize_decode_wave_interval"
+    )
+    barriers = [
+        lineno for lineno, name in _collective_calls(fin_fn)
+        if name == "dist.barrier"
+    ]
+    assert barriers, "finalize_decode_wave_interval no longer issues the cleanup barrier"
 
 
 def test_generate_outer_boundary_tests_the_latch_and_never_the_probe():

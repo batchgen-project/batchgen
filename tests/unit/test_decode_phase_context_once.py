@@ -240,7 +240,8 @@ def test_generate_brackets_the_decode_wave_with_enter_and_a_finally_exit():
     # The entry runs after the wave's pool init: the GPU KV bind is the one
     # post-setup reassignment of a context field, so it precedes the build.
     before = ast.unparse(ast.Module(body=body[:index], type_ignores=[]))
-    assert "self._init_gpu_kv_with_actual_size()" in before
+    assert "prepare_decode_wave_model_and_kv(" in before
+    assert "init_gpu_kv_with_actual_size=self._init_gpu_kv_with_actual_size" in before
     assert "self._decode_phase_context()" not in before
 
     # The entry and the try are the LAST two statements of the wave: every
@@ -257,9 +258,9 @@ def test_generate_brackets_the_decode_wave_with_enter_and_a_finally_exit():
     assert _method_calls(guarded, "decoding_continuous"), (
         "the continuous decode loop runs inside the held span"
     )
-    assert _method_calls(guarded, "_prepare_decode_batch"), (
-        "decode batch selection runs inside the held span"
-    )
+    assert "select_and_sync_decode_wave_batch(" in ast.unparse(guarded) and (
+        "prepare_decode_batch=self._prepare_decode_batch" in ast.unparse(guarded)
+    ), "decode batch selection runs inside the held span"
 
 
 def test_the_brackets_and_the_builder_have_no_other_call_site():

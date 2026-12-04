@@ -59,7 +59,6 @@ ALLOWED = {
     ("_prepare_glm5_layer_graph_inputs", "_graph_slots", "local"),
     ("_stamp_prefix_prefill_order", "<lambda>", "sorted"),
     ("_trajectory_restore_payload", "_planned_boundary", "self._traj.restore_payload"),
-    ("generate", "<lambda>", "decode_uuids.sort"),
 }
 
 # The destinations that keep the closure after the call returns.

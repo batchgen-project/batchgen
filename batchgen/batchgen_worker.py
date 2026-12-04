@@ -7050,207 +7050,78 @@ class BatchGenWorker:
 			   self.global_batch.has_in_decode() or
 			   self.global_batch.has_on_hold()):
 				# NOTE: Barrier removed - tensor sync operations below provide synchronization
-
-				# ============ STEP A: Load model FIRST (needed for accurate GPU KV size) ============
-				# The decode configure is sized at the per-rank decode width
-				# (_max_decode_rank_bsz), never at an estimate of this wave's
-				# candidates: the padded MoE buffers, the GPU KV pool measured
-				# after them and the decode admission cap (_decode_padding_bsz)
-				# all derive from that one width, so a cold configure and a
-				# reused instance build the same ledger.
-				logging.info(
-					f"[DECODE] Rank {self.rank}: entering decode configure "
-					f"(decode_width={self._max_decode_rank_bsz()})"
+				from batchgen.worker.decode_engine import (
+					configure_decode_wave_local_rows_and_graphs,
+					finalize_decode_wave_interval,
+					prepare_decode_wave_model_and_kv,
+					select_and_sync_decode_wave_batch,
 				)
-				self._load_decode_model(self.comm)
 
-				if torch.cuda.is_available():
-					free_mem, total_mem = torch.cuda.mem_get_info(self.local_rank)
-					allocated = torch.cuda.memory_allocated(self.local_rank) / 1e9
-					logging.info(
-						f"[HBM] Rank {self.rank} AFTER decode model: "
-						f"free={free_mem/1e9:.2f}GB alloc={allocated:.2f}GB"
-					)
-
-				# ============ STEP B: Init GPU KV with ACTUAL size ============
-				# Only initializes if not already done; subsequent iterations skip
-				self._init_gpu_kv_with_actual_size()
+				# ============ STEP A & B: Load model and init GPU KV ============
+				prepare_decode_wave_model_and_kv(
+					rank=self.rank,
+					local_rank=self.local_rank,
+					comm=self.comm,
+					max_decode_rank_bsz=self._max_decode_rank_bsz,
+					load_decode_model=self._load_decode_model,
+					init_gpu_kv_with_actual_size=self._init_gpu_kv_with_actual_size,
+				)
 
 				# ============ Decode-phase entry: ONE admission context per wave ============
-				# The GPU KV pool bind above (STEP B) is the only post-setup
-				# reassignment of a context field, so the phase context is
-				# built after it and held until the wave leaves, on every
-				# path (loop-back, completion break, cohort shutdown break,
-				# watermark break, exception).
 				self._enter_decode_phase_context()
 				try:
-					# ============ STEP C: Prepare decode batch (uses real GPU KV capacity) ============
-					decode_uuids = self._prepare_decode_batch()
-
-					# Include currently running sequences - PRESERVE ORDER
-					current_decoding = self.global_batch.get_sequences_by_status(SequenceStatus.IN_DECODE)
-					seen = set(decode_uuids)
-					for uuid in current_decoding:
-						if uuid not in seen:
-							decode_uuids.append(uuid)
-							seen.add(uuid)
-				
-					# Sort for deterministic cross-rank ordering
-					decode_uuids.sort(key=lambda u: self.global_batch.get_sequence(u).global_idx)
-
-					# OPTIMIZATION: Use tensor-based sync instead of expensive all_gather_object
-					# This reduces completion sync from ~5-10ms to ~0.2ms per decode iteration
-
-					# Step 1: Sync decode_uuids across ranks using tensor operations
-					# This ensures all ranks have the same decode candidates
-					decode_uuids = self._sync_decode_uuids_tensor(decode_uuids)
-
-					# Step 2: Sync completion status using tensor-based all_reduce
-					# Returns (completed_set, active_list) - active_list is already sorted by global_idx
-					global_completed, decode_uuids = self._sync_completion_status_tensor(decode_uuids)
-
-					if global_completed:
-						# Refresh rank-0's sequence replicas first: _report_completion
-						# reads prompt_length/decoded_length from the local entry,
-						# which is stale here for sequences owned by other ranks
-						# (only the completion BIT was all-reduced above).
-						self._sync_sequence_metadata(list(global_completed))
-						# Gather decoded tokens from owning ranks before reporting
-						# (each rank only writes decoded tokens for its own sequences)
-						gathered_texts = self._gather_completed_tokens(list(global_completed))
-						# ORDERING FIX: release resources BEFORE _report_completion
-						# pops local_map entries. See matching fix in _page_boundary_fast
-						# Phase 4.A and in the legacy decode path.
-						completed_list = list(global_completed)
-						my_completed = [u for u in completed_list if u in self._uuid_to_local_map]
-						if my_completed:
-							# Only release GPU pages for seqs that were actually GPU-allocated.
-							# prefill_prepacked writes KV directly to host (never registers
-							# with the GPU paged manager), so zero-tok-EOS prefill completions
-							# are in _uuid_to_local_map but never in manager._sequences.
-							# _sequences_with_gpu_kv is the source-of-truth tracking set
-							# (added at :1619/:4904/:6191, discarded on release/eviction).
-							gpu_allocated = [u for u in my_completed if u in self._sequences_with_gpu_kv]
-							if gpu_allocated:
-								self._release_gpu_kv_pages(self._get_local_indices_for_uuids(gpu_allocated))
-							# The rows remaining in decode are the ones read into
-							# current_decoding above minus the rows the completion
-							# sync just moved to COMPLETED; no other status write
-							# runs between that read and this call.
-							self._release_host_kv_pages_for_batch(
-								my_completed,
-								remaining_decode_uuids=[
-									u for u in current_decoding
-									if u not in global_completed
-								],
-							)
-						# All-ranks scalar cleanup
-						for uuid in completed_list:
-							seq = self.global_batch.get_sequence(uuid)
-							if seq is not None:
-								seq.finish_and_release()
-								self._sequences_with_gpu_kv.drop(uuid)
-						# Report completions (pops local_map; runs LAST).
-						# Guard: only report if status actually reached COMPLETED.
-						# _sync_completion_status_tensor may detect eos_reached=True
-						# for a PREFILLED sequence (stale from pre-eviction), but
-						# PREFILLED→COMPLETED is an invalid transition. Without this
-						# guard, _report_completion pops local_map for a sequence
-						# whose status never changed, creating an orphan.
-						for uuid in completed_list:
-							seq = self.global_batch.get_sequence(uuid)
-							if seq is not None and seq.status == SequenceStatus.COMPLETED:
-								self._report_completion(uuid, gathered_text=gathered_texts.get(uuid))
-							elif seq is not None:
-								logging.warning(
-									f"Rank {self.rank}: Skipping _report_completion for {uuid[:8]} "
-									f"(status={seq.status.name}, expected COMPLETED). "
-									f"Likely stale eos_reached from pre-eviction cycle."
-								)
-
+					# ============ STEP C: Prepare decode batch, sync, deliver completions ============
+					decode_uuids = select_and_sync_decode_wave_batch(
+						rank=self.rank,
+						global_batch=self.global_batch,
+						uuid_to_local_map=self._uuid_to_local_map,
+						sequences_with_gpu_kv=self._sequences_with_gpu_kv,
+						prepare_decode_batch=self._prepare_decode_batch,
+						sync_decode_uuids_tensor=self._sync_decode_uuids_tensor,
+						sync_completion_status_tensor=self._sync_completion_status_tensor,
+						sync_sequence_metadata=self._sync_sequence_metadata,
+						gather_completed_tokens=self._gather_completed_tokens,
+						get_local_indices_for_uuids=self._get_local_indices_for_uuids,
+						release_gpu_kv_pages=self._release_gpu_kv_pages,
+						release_host_kv_pages_for_batch=self._release_host_kv_pages_for_batch,
+						report_completion=self._report_completion,
+					)
 					if not decode_uuids:
 						break
-				
-					for uuid in decode_uuids:
-						seq = self.global_batch.get_sequence(uuid)
-						prev_status = "ON_HOLD" if seq.had_initial_gpu_reservation else "PREFILLED"
-						seq.log_event(SeqEvent.DECODE_START, self.rank,
-							f"from={prev_status}")
 
-					# ============ CRITICAL: Sync metadata before decode config ============
-					# After decode→prefill→decode transitions, sequence metadata
-					# (decoded_length, current_context_length, host_pages_allocated) may be
-					# stale on non-owning ranks. The last sync was at the previous decode
-					# group's final boundary. Sequences decoded additional tokens after that
-					# boundary without cross-rank sync. Without this sync,
-					# _allocate_gpu_kv_two_page_buffer may allocate too few GPU pages
-					# (capped by stale host_pages_allocated), causing KV corruption at the
-					# DECISION_INTERVAL boundary (~134-token truncation bug).
-					if decode_uuids:
-						self._sync_sequence_metadata(decode_uuids)
-
-					# M2b: stamp the decode DP-group before local-index resolution so
-					# the G ranks of a group resolve the SAME sequences (no-op, G==1).
-					self._assign_decode_dp_groups(decode_uuids)
-					# The local rows this resolves are the rows the decode forward
-					# asks KDA state for, so refuse a row that the group map does
-					# not own here instead of inside prepare_decode_step.
-					self._check_local_binding_matches_group(
-						decode_uuids, "decode entry"
+					# ============ STEP D: Bind local rows, config decode, warm graphs ============
+					_wave_cfg = configure_decode_wave_local_rows_and_graphs(
+						rank=self.rank,
+						decode_uuids=decode_uuids,
+						global_batch=self.global_batch,
+						decode_entry_edge=StatusEdge.DECODE_ENTRY,
+						attn_wrapper_base=AttnWrapperBase,
+						bind_phase_debug=phase_state.bind_debug,
+						sync_sequence_metadata=self._sync_sequence_metadata,
+						assign_decode_dp_groups=self._assign_decode_dp_groups,
+						check_local_binding_matches_group=self._check_local_binding_matches_group,
+						restore_kda_states_for_decode=self._restore_kda_states_for_decode,
+						get_local_indices_for_uuids=self._get_local_indices_for_uuids,
+						debug_sequences_for_decode_uuids=self._debug_sequences_for_decode_uuids,
+						adopt_debug_state=self._adopt_debug_state,
+						debug_values=self._debug_values,
+						configure_dispatch_trace=self._configure_glm5_dispatch_trace,
+						config_decoding_for_batch=self._config_decoding_for_batch,
+						sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
+						bind_decode_attention_metadata_for_graph_config=(
+							self._bind_decode_attention_metadata_for_graph_config
+						),
+						update_batch_status=self._update_batch_status,
+						prewarm_decode_jit=self._prewarm_decode_jit,
+						configure_criticality_probe=self._configure_criticality_probe,
+						decode_graph_capture_needed_at_configure=(
+							self._decode_graph_capture_needed_at_configure
+						),
+						warmup_cuda_graphs=self._warmup_cuda_graphs,
 					)
-					# 方案甲: decode admission acquires a slot of the decode
-					# layout for every first-entry row and restores its state
-					# from the per-sequence record; rows holding a live slot
-					# (ON_HOLD re-entry, continuing decode) are left alone.
-					self._restore_kda_states_for_decode(decode_uuids)
-					local_decode_indices = self._get_local_indices_for_uuids(decode_uuids)
-					global_decode_sequences = self._debug_sequences_for_decode_uuids(decode_uuids)
-					self._adopt_debug_state("decode")
-					phase_state.bind_debug(
-						AttnWrapperBase,
-						batchgen_debug=self._debug_values(),
-					)
-					self._configure_glm5_dispatch_trace(global_decode_sequences)
-
-					# B. Config Decode
-					config_start = time.perf_counter()
-					self._config_decoding_for_batch(decode_uuids, local_decode_indices)
-					self._sync_decode_moe_rank_counts(
-						local_decode_indices,
-						reason="pre_decode_warmup",
-					)
-					self._bind_decode_attention_metadata_for_graph_config(local_decode_indices)
-					config_decode_time += time.perf_counter() - config_start
-					self._update_batch_status(decode_uuids, SequenceStatus.IN_DECODE, StatusEdge.DECODE_ENTRY)
-					self._sync_sequence_metadata(decode_uuids)
-
-					# Model-owned decode prewarm/capture against the live GPU KV
-					# manager: Kimi-K3's segmented attention + resident-MXFP4 MoE
-					# graphs are captured here, and GLM-5's geometry-keyed JIT
-					# prewarm re-runs here only when the page-table geometry
-					# changed (a retained lifecycle already ran it before
-					# readiness, in _capture_startup_decode_graphs).
-					self._prewarm_decode_jit()
-
-					# The round's criticality probe request. A request that differs
-					# from the probe in the resident decode graph (none is a value)
-					# arms a recapture, which the warmup below then runs.
-					self._configure_criticality_probe(
-						self._debug_values()
-					)
-
-					# CUDA Graph Warmup (configure-time). A decode instance kept
-					# across phases had its graphs captured before readiness
-					# (_startup_decode_graph_capture), so this finds them and
-					# captures nothing.
-					has_queueing = self.global_batch.has_queueing()
-					if self._decode_graph_capture_needed_at_configure(has_queueing):
-						if has_queueing:
-							logging.info(
-								f"Rank {self.rank}: warming GLM-5 CUDA graph with queued "
-								"prefill work still pending when the requested graph path supports it"
-							)
-						self._warmup_cuda_graphs()
+					local_decode_indices = _wave_cfg.local_decode_indices
+					config_decode_time += _wave_cfg.config_elapsed_s
+					del _wave_cfg
 
 					# C. Execute Continuous Decode
 					decode_start = time.perf_counter()
@@ -7268,59 +7139,24 @@ class BatchGenWorker:
 					self._mark_phase_end("decode")
 					decoding_time += time.perf_counter() - decode_start
 
-					# The decode loop returned because this cohort is being torn
-					# down.  Stop here: the cleanup immediately below ends in
-					# dist.barrier(), a fresh collective on a communicator that was
-					# very likely just aborted, and the rank that reaches it either
-					# raises or re-wedges.  Leaving both loops instead carries the
-					# rank out of generate() having issued nothing further, which is
-					# what lets the supervisor run the ordered teardown.
 					if self._cohort_shutdown_observed:
 						break
 
-					# D. Cleanup
-					self._finish_decode_interval()
-					dist.barrier()
-
-					# Poll for new admissions after each decode interval.
-					# This ensures newly submitted batches are admitted to global_batch
-					# so has_queueing() can detect them and trigger prefill.
-					if self._admission_queue is not None:
-						admitted = self._poll_admissions()
-						if admitted and self.rank == 0:
-							logging.info(f"[DECODE] Mid-cycle admission, total in batch: {len(self.global_batch)}")
-
-					# Check if there are queued sequences waiting for prefill AND
-					# host KV has enough free capacity to make prefill worthwhile.
-					# Without the watermark check, decode oscillates: breaks every
-					# DECISION_INTERVAL, puts all seqs ON_HOLD during a phase transition, prefills
-					# only a handful of sequences, then resumes — destroying throughput.
-					has_pending = self.global_batch.has_queueing() or (
-						self.enable_host_kv_eviction and self.global_batch.has_evicted()
+					# D. Cleanup & watermark prefill check
+					_wave_exit = finalize_decode_wave_interval(
+						rank=self.rank,
+						decode_uuids=decode_uuids,
+						decode_group_idx=self._decode_group_idx,
+						global_batch=self.global_batch,
+						admission_queue=self._admission_queue,
+						enable_host_kv_eviction=self.enable_host_kv_eviction,
+						multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG,
+						finish_decode_interval=self._finish_decode_interval,
+						poll_admissions=self._poll_admissions,
+						check_host_kv_watermark_trigger=self._check_host_kv_watermark_trigger,
+						put_sequences_on_hold=self._put_sequences_on_hold,
 					)
-					needs_prefill = has_pending and self._check_host_kv_watermark_trigger()
-					if needs_prefill:
-						if self.rank == 0:
-							num_queued = len(self.global_batch.get_sequences_by_status(SequenceStatus.QUEUEING))
-							num_evicted = len(self.global_batch.get_sequences_by_status(SequenceStatus.EVICTED)) if self.enable_host_kv_eviction else 0
-							logging.info(f"[DECODE] Breaking for prefill (watermark) - {num_queued} queued, {num_evicted} evicted")
-						in_decode_uuids = [
-							u for u in decode_uuids
-							if self.global_batch.get_sequence(u).status == SequenceStatus.IN_DECODE
-						]
-						# DIAG: Log ON_HOLD transition details
-						if BATCHGEN_MULTI_BATCH_DIAG and self.rank == 0 and in_decode_uuids:
-							sample = in_decode_uuids[:5]
-							for u in sample:
-								s = self.global_batch.get_sequence(u)
-								logging.info(
-									f"[MULTI_DIAG] ON_HOLD transition: {u[:8]} gid={s.global_idx} "
-									f"decoded={s.decoded_length} ctx={s.current_context_length} "
-									f"prompt={s.prompt_length} gpu_pages={s.gpu_pages_allocated}"
-								)
-							logging.info(f"[MULTI_DIAG] Putting {len(in_decode_uuids)} seqs ON_HOLD (decode_group={self._decode_group_idx})")
-						if in_decode_uuids:
-							self._put_sequences_on_hold(in_decode_uuids)
+					if _wave_exit.break_for_prefill:
 						self._decode_group_idx += 1
 						break
 				finally:
