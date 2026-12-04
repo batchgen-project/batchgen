@@ -105,6 +105,10 @@ EAGER_SERVABLE_REASONS = _class_constant(
 class _StubAttnWrapperBase:
     max_seqlen = 0
 
+    @classmethod
+    def current_phase_state(cls):
+        return cls
+
 
 def _compile(name: str, extra_globals=None):
     """Compile one worker method against stub globals and return it."""

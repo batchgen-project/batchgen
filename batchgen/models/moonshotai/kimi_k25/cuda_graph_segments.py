@@ -161,7 +161,7 @@ class K25AttnSegment:
 
         B = hidden_states.shape[0]
         attn = self.attn_mod
-        gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+        gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
 
         # Position IDs: cache_seqlens = current length AFTER this token is written,
         # so position = cache_seqlens - 1 (0-indexed). When the whole-model graph

@@ -330,7 +330,8 @@ def test_every_completion_site_releases_before_reporting():
         node for node in ast.walk(TREE)
         if isinstance(node, ast.FunctionDef) and node.name == "_apply_boundary_decisions"
     )
-    assert "report_completion=self._report_completion" in ast.unparse(wiring)
+    assert "outlet = self._completion_outlet(decode_ctx)" in ast.unparse(wiring)
+    assert "report_completion=outlet.report_completion" in ast.unparse(wiring)
 
 
 def test_the_drain_row_carries_the_trajectory_attachment_counter():

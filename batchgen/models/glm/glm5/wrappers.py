@@ -970,13 +970,13 @@ class GLM5AttnWrapper(AttnWrapperBase):
         self._applied_param_keys = None
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
-        if self.persistent or self.phase != "prefill":
+        if self.persistent or self.phase_state.phase != "prefill":
             return super().forward(*args, **kwargs)
 
         rank = self.get_rank_safe()
         logging.debug(
             f"[Rank {rank} Layer {self.layer_idx}] "
-            f"Attn forward. Phase: {self.phase}"
+            f"Attn forward. Phase: {self.phase_state.phase}"
         )
 
         weights = self.load_weights(self.module_key)
@@ -992,7 +992,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
 
         logging.debug(
             f"[Rank {rank} Layer {self.layer_idx}] "
-            f"Attn forward complete. Phase: {self.phase}"
+            f"Attn forward complete. Phase: {self.phase_state.phase}"
         )
         return result
 
@@ -1088,7 +1088,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
             indexer_applies_hadamard,
         )
 
-        aux_view = AttnWrapperBase.host_paged_kv_worker_view_aux
+        aux_view = AttnWrapperBase.current_phase_state().host_paged_kv_worker_view_aux
         if aux_view is None:
             raise RuntimeError(
                 "GLM-5 DSA prefill requires the auxiliary indexer host KV "
@@ -1102,7 +1102,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         from . import sparse_prefill
 
         config = getattr(self.module, "config", None)
-        if AttnWrapperBase.prefill_pool_batch is not None:
+        if AttnWrapperBase.current_phase_state().prefill_pool_batch is not None:
             # Pool rows continue pooled prefixes: only the sparse path reads the
             # pool, and it equals dense attention for contexts <= index_topk.
             if getattr(config, "model_type", None) not in SPARSE_PREFILL_MODEL_TYPES:
@@ -1110,7 +1110,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
             return True
         return sparse_prefill.should_use_glm52_sparse_prefill(
             getattr(config, "model_type", None),
-            int(self.prepack_max_seqlen),
+            int(self.phase_state.prepack_max_seqlen),
             int(getattr(config, "index_topk", 0)),
         )
 
@@ -1125,14 +1125,14 @@ class GLM5AttnWrapper(AttnWrapperBase):
 
         config = self.module.config
         device = hidden_states_2d.device
-        position_ids = self.position_ids.to(device)
+        position_ids = self.phase_state.position_ids.to(device)
 
         if self.layer_idx == 0:
             # One micro-batch owns one carry: rebuild here so a previous
             # micro-batch (or an aborted one) can never leak its ranges/top-k.
             self._reset_glm52_prefill_carry()
             self._reset_glm52_prefill_path_counts()
-            pool_batch = AttnWrapperBase.prefill_pool_batch
+            pool_batch = AttnWrapperBase.current_phase_state().prefill_pool_batch
             if pool_batch is not None:
                 pool_ctx = sparse_prefill.build_glm52_pool_prefill(
                     page_table=pool_batch.page_table,
@@ -1140,17 +1140,17 @@ class GLM5AttnWrapper(AttnWrapperBase):
                     cu_seqlens_q=pool_batch.cu_seqlens_q,
                     position_ids=position_ids,
                     slots=pool_batch.slots,
-                    page_tokens=AttnWrapperBase.prefill_pool.page_tokens,
+                    page_tokens=AttnWrapperBase.current_phase_state().prefill_pool.page_tokens,
                     max_cache_seqlen=pool_batch.max_cache_seqlen,
                 )
                 GLM5AttnWrapper._dsa_prefill_pool = pool_ctx
                 starts, ends = pool_ctx.causal_starts, pool_ctx.causal_ends
             else:
                 starts, ends = sparse_prefill.build_packed_causal_ranges(
-                    self.prepack_cu_seqlens.to(device),
+                    self.phase_state.prepack_cu_seqlens.to(device),
                     position_ids,
                     hidden_states_2d.shape[0],
-                    sequence_lengths=list(self.prepack_seq_lengths),
+                    sequence_lengths=list(self.phase_state.prepack_seq_lengths),
                 )
             GLM5AttnWrapper._dsa_prefill_causal_starts = starts
             GLM5AttnWrapper._dsa_prefill_causal_ends = ends
@@ -1160,7 +1160,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         pool_ctx = GLM5AttnWrapper._dsa_prefill_pool
         latent_pool = indexer_pool = None
         if pool_ctx is not None:
-            prefill_pool = AttnWrapperBase.prefill_pool
+            prefill_pool = AttnWrapperBase.current_phase_state().prefill_pool
             latent_pool = prefill_pool.k[self.layer_idx]
             if indexer is not None:
                 indexer_pool = prefill_pool.indexer[
@@ -1170,7 +1170,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
             attn=self.module,
             hidden_states=hidden_states_2d,
             position_ids=position_ids,
-            max_seqlen=self.prepack_max_seqlen,
+            max_seqlen=self.phase_state.prepack_max_seqlen,
             weight_scale=self.weight_dequant_scale,
             indexer=indexer,
             indexer_applies_hadamard=self._indexer_applies_hadamard(),
@@ -1220,16 +1220,16 @@ class GLM5AttnWrapper(AttnWrapperBase):
             self.layer_idx,
             device=hidden_states.device,
         )
-        if self.prepack_mode:
+        if self.phase_state.prepack_mode:
             hidden_states_2d = hidden_states.squeeze(0)
             if self._glm52_sparse_prefill_active():
                 return self._forward_prefill_glm52_sparse(hidden_states_2d)
             attn_output, offload_kv = self.module.prefill_attn_w8a16_prepacked(
                 hidden_states_2d,
-                self.position_ids.to(hidden_states_2d.device),
-                self.prepack_cu_seqlens.to(hidden_states_2d.device),
-                self.prepack_max_seqlen,
-                self.prepack_num_sequences,
+                self.phase_state.position_ids.to(hidden_states_2d.device),
+                self.phase_state.prepack_cu_seqlens.to(hidden_states_2d.device),
+                self.phase_state.prepack_max_seqlen,
+                self.phase_state.prepack_num_sequences,
                 self.weight_dequant_scale
             )
 
@@ -1249,7 +1249,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
             if self.module.indexer is not None:
                 indexer_kv = self.module.indexer.compute_indexer_kv(
                     hidden_states_2d.unsqueeze(0),
-                    positions=self.position_ids.to(hidden_states_2d.device),
+                    positions=self.phase_state.position_ids.to(hidden_states_2d.device),
                     apply_hadamard=self._indexer_applies_hadamard(),
                 )
                 if indexer_kv is None:
@@ -1279,15 +1279,15 @@ class GLM5AttnWrapper(AttnWrapperBase):
         """
         view = self.core_engine.host_paged_kv_worker_view
         primary_view = getattr(view, "primary", view)
-        aux_view = AttnWrapperBase.host_paged_kv_worker_view_aux
+        aux_view = AttnWrapperBase.current_phase_state().host_paged_kv_worker_view_aux
         if indexer_kv is not None and aux_view is None:
             raise RuntimeError(
                 "GLM-5 DSA auxiliary host KV worker view is required for "
                 "indexer KV offload"
             )
-        bounds = AttnWrapperBase.prefill_pool_batch.row_bounds
-        starts = AttnWrapperBase.prefill_pool_row_starts
-        sequence_ids = self.cur_batch
+        bounds = AttnWrapperBase.current_phase_state().prefill_pool_batch.row_bounds
+        starts = AttnWrapperBase.current_phase_state().prefill_pool_row_starts
+        sequence_ids = self.phase_state.cur_batch
         if len(bounds) - 1 != len(sequence_ids) or len(starts) != len(sequence_ids):
             raise RuntimeError("GLM-5 prefix-pool row metadata size mismatch")
         targets = [(primary_view, primary_kv, False)]
@@ -1324,19 +1324,19 @@ class GLM5AttnWrapper(AttnWrapperBase):
 
     def _offload_prepacked_indexer_kv(self, offload_kv: torch.Tensor):
         """Offload packed indexer KV with one asynchronous task per layer."""
-        if AttnWrapperBase.host_paged_kv_worker_view_aux is None:
+        if AttnWrapperBase.current_phase_state().host_paged_kv_worker_view_aux is None:
             raise RuntimeError(
                 "GLM-5 DSA auxiliary host KV worker view is required for "
                 "indexer KV offload"
             )
-        sequence_lengths = list(self.prepack_seq_lengths)
-        global_sequence_ids = self.cur_batch
+        sequence_lengths = list(self.phase_state.prepack_seq_lengths)
+        global_sequence_ids = self.phase_state.cur_batch
         if len(sequence_lengths) != len(global_sequence_ids):
             raise RuntimeError("GLM-5 packed indexer KV metadata size mismatch")
         if sum(sequence_lengths) != offload_kv.shape[0]:
             raise RuntimeError("GLM-5 packed indexer KV token count mismatch")
 
-        aux_view = AttnWrapperBase.host_paged_kv_worker_view_aux
+        aux_view = AttnWrapperBase.current_phase_state().host_paged_kv_worker_view_aux
         packed_kv = offload_kv.contiguous()
         scale_tensor = None
         if getattr(aux_view, "is_page_split", False):
@@ -1356,8 +1356,8 @@ class GLM5AttnWrapper(AttnWrapperBase):
 
     def _offload_prepacked_kv(self, offload_kv: torch.Tensor):
         """Offload packed primary KV with one asynchronous task per layer."""
-        sequence_lengths = list(self.prepack_seq_lengths)
-        global_sequence_ids = self.cur_batch
+        sequence_lengths = list(self.phase_state.prepack_seq_lengths)
+        global_sequence_ids = self.phase_state.cur_batch
         if len(sequence_lengths) != len(global_sequence_ids):
             raise RuntimeError("GLM-5 packed primary KV metadata size mismatch")
         if sum(sequence_lengths) != offload_kv.shape[0]:
@@ -1387,12 +1387,12 @@ class GLM5AttnWrapper(AttnWrapperBase):
 
         Falls back to standard full-cache FlashMLA when DSA is not active.
         """
-        past_key_states = AttnWrapperBase.past_key_states
-        position_ids = AttnWrapperBase.position_ids
-        cache_seqlens = AttnWrapperBase.cache_seqlens
-        max_seqlen = AttnWrapperBase.max_seqlen
-        gpu_paged_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
-        gpu_paged_kv_manager_aux = AttnWrapperBase.gpu_paged_kv_manager_aux
+        past_key_states = AttnWrapperBase.current_phase_state().past_key_states
+        position_ids = AttnWrapperBase.current_phase_state().position_ids
+        cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
+        max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
+        gpu_paged_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
+        gpu_paged_kv_manager_aux = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux
 
         if gpu_paged_kv_manager is not None:
             dsa_active = (
@@ -1419,13 +1419,13 @@ class GLM5AttnWrapper(AttnWrapperBase):
                 self.layer_idx,
                 kwargs.get("batch_slice"),
             )
-            if AttnWrapperBase.kv_append_callback is not None:
-                AttnWrapperBase.kv_append_callback(self.layer_idx, k_tensor, None)
+            if AttnWrapperBase.current_phase_state().kv_append_callback is not None:
+                AttnWrapperBase.current_phase_state().kv_append_callback(self.layer_idx, k_tensor, None)
             return (attn_output, None, None)
         else:
             # FP8 KV cache with tensor references
-            attention_mask = AttnWrapperBase.attention_mask
-            scale = AttnWrapperBase.scale
+            attention_mask = AttnWrapperBase.current_phase_state().attention_mask
+            scale = AttnWrapperBase.current_phase_state().scale
             layer_past_key = past_key_states[self.layer_idx] if past_key_states else None
             layer_scale = scale[self.layer_idx] if scale else None
             attn_output, updated_past_key, updated_scale = self.module.decoding_attn_mode_3_fp8(

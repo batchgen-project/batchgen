@@ -426,15 +426,16 @@ def test_glm52_short_prefill_keeps_dense_fa3_route(monkeypatch):
             dense_calls.append(tuple(hidden_states_2d.shape))
             return torch.zeros_like(hidden_states_2d), torch.zeros(3, 576)
 
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "prepack_mode", True)
+    monkeypatch.setattr(ps, "position_ids", torch.arange(3, dtype=torch.int64))
+    monkeypatch.setattr(ps, "prepack_cu_seqlens", torch.tensor([0, 3], dtype=torch.int32))
+    monkeypatch.setattr(ps, "prepack_max_seqlen", 2048)
+    monkeypatch.setattr(ps, "prepack_num_sequences", 1)
+    monkeypatch.setattr(ps, "prepack_seq_lengths", [3])
+    monkeypatch.setattr(ps, "cur_batch", ["sequence-0"])
     wrapper = object.__new__(GLM5AttnWrapper)
     wrapper.layer_idx = 0
-    wrapper.prepack_mode = True
-    wrapper.position_ids = torch.arange(3, dtype=torch.int64)
-    wrapper.prepack_cu_seqlens = torch.tensor([0, 3], dtype=torch.int32)
-    wrapper.prepack_max_seqlen = 2048
-    wrapper.prepack_num_sequences = 1
-    wrapper.prepack_seq_lengths = [3]
-    wrapper.cur_batch = ["sequence-0"]
     wrapper.weight_dequant_scale = {}
     wrapper.module = DenseModule()
 
@@ -504,12 +505,16 @@ def test_glm52_prefill_reuses_one_topk_buffer_across_shared_layers(monkeypatch):
     # index-K cache with a rotation decode does not read back. The worker
     # binds this in production (batchgen_worker.py), so the fixture must too;
     # ``is_page_split=True`` is GLM-5.2's FP8 indexer, i.e. rotation OFF.
-    monkeypatch.setattr(
-        AttnWrapperBase,
-        "host_paged_kv_worker_view_aux",
-        types.SimpleNamespace(is_page_split=True),
-        raising=False,
-    )
+    aux_view = types.SimpleNamespace(is_page_split=True)
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "host_paged_kv_worker_view_aux", aux_view)
+    monkeypatch.setattr(ps, "prepack_mode", True)
+    monkeypatch.setattr(ps, "position_ids", torch.arange(3, dtype=torch.int64))
+    monkeypatch.setattr(ps, "prepack_cu_seqlens", torch.tensor([0, 3], dtype=torch.int32))
+    monkeypatch.setattr(ps, "prepack_max_seqlen", 2049)
+    monkeypatch.setattr(ps, "prepack_num_sequences", 1)
+    monkeypatch.setattr(ps, "prepack_seq_lengths", [3])
+    monkeypatch.setattr(ps, "cur_batch", ["sequence-0"])
     monkeypatch.setattr(
         GLM5AttnWrapper,
         "_offload_prepacked_indexer_kv",
@@ -525,13 +530,6 @@ def test_glm52_prefill_reuses_one_topk_buffer_across_shared_layers(monkeypatch):
     for layer_idx, is_full in enumerate((True, False, False, True, False)):
         wrapper = object.__new__(GLM5AttnWrapper)
         wrapper.layer_idx = layer_idx
-        wrapper.prepack_mode = True
-        wrapper.position_ids = torch.arange(3, dtype=torch.int64)
-        wrapper.prepack_cu_seqlens = torch.tensor([0, 3], dtype=torch.int32)
-        wrapper.prepack_max_seqlen = 2049
-        wrapper.prepack_num_sequences = 1
-        wrapper.prepack_seq_lengths = [3]
-        wrapper.cur_batch = ["sequence-0"]
         wrapper.weight_dequant_scale = {}
         wrapper.module = types.SimpleNamespace(
             layer_idx=layer_idx,

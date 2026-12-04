@@ -50,16 +50,16 @@ class DeepSeekV4FlashAttnWrapper(AttnWrapperBase):
         self.module.clear_runtime_tensors()
 
     def forward(self, *args, **kwargs):
-        if self.phase == "decode":
-            kwargs["position_ids"] = AttnWrapperBase.position_ids
-            kwargs["cache_seqlens"] = AttnWrapperBase.cache_seqlens
-            past_key_states = AttnWrapperBase.past_key_states
+        if self.phase_state.phase == "decode":
+            kwargs["position_ids"] = AttnWrapperBase.current_phase_state().position_ids
+            kwargs["cache_seqlens"] = AttnWrapperBase.current_phase_state().cache_seqlens
+            past_key_states = AttnWrapperBase.current_phase_state().past_key_states
             if past_key_states is not None:
                 kwargs["past_key_value"] = past_key_states[self.layer_idx]
         self._load_runtime_tensors()
         try:
             result = self.module(*args, **kwargs)
-            if self.phase == "prefill":
+            if self.phase_state.phase == "prefill":
                 self._offload_prefill_kv(result[2], kwargs.get("attention_mask"))
             return result
         finally:
@@ -72,12 +72,12 @@ class DeepSeekV4FlashAttnWrapper(AttnWrapperBase):
     ) -> None:
         host_view = getattr(self.core_engine, "host_paged_kv_worker_view", None)
         if host_view is None:
-            host_view = AttnWrapperBase.host_paged_kv_worker_view
-        if host_view is None or AttnWrapperBase.cur_batch is None:
+            host_view = AttnWrapperBase.current_phase_state().host_paged_kv_worker_view
+        if host_view is None or AttnWrapperBase.current_phase_state().cur_batch is None:
             return
 
         if attention_mask is None:
-            attention_mask = AttnWrapperBase.attention_mask
+            attention_mask = AttnWrapperBase.current_phase_state().attention_mask
         if attention_mask is None:
             seq_lens = [offload_kv.size(1)] * offload_kv.size(0)
         else:
@@ -94,7 +94,7 @@ class DeepSeekV4FlashAttnWrapper(AttnWrapperBase):
             seq_kv = offload_kv[seq_idx : seq_idx + 1, :seq_len].unsqueeze(2)
             task = host_view.async_offload_layer_kv_to_host(
                 layer_idx=self.layer_idx,
-                sequence_ids=[AttnWrapperBase.cur_batch[seq_idx]],
+                sequence_ids=[AttnWrapperBase.current_phase_state().cur_batch[seq_idx]],
                 k_tensor=seq_kv,
                 v_tensor=None,
                 sequence_lengths=[seq_len],

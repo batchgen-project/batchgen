@@ -183,7 +183,7 @@ class FullAttnSegment:
             query, key = cuda_rope(query, key, cos, sin, num_valid_tokens=nvt)
 
         # === KV write (direct kernel call with static buffers) ===
-        gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+        gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
         k_cache, v_cache, _ = gpu_kv_manager.get_layer_kv_with_page_table(
             self.layer_idx
         )
@@ -881,7 +881,7 @@ class WholeModelSegment:
             # input, so only the fixed-address cache tensors are needed; they
             # exist on a rank that holds no sequence and has never built an
             # active page table, which still has to capture this graph.
-            gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+            gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
             k_cache, v_cache = gpu_kv_manager.get_layer_kv_cache(layer_idx)
             run_paged_kv_token_update_fused(
                 k_cache=k_cache,
