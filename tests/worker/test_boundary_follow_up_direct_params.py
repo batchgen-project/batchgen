@@ -109,11 +109,47 @@ def _assert_caller_order(tree):
     assert boundary.body[start].value is dispatch[0]
     assert boundary.body[end - 2].value is verifier[0]
     assert mapper_refs == [verifier[0].keywords[2].value]
-    watermark = boundary.body[end]
+    (decision,) = [
+        node for node in ast.walk(run)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "decide_after_page_boundary"
+    ]
+    assert ast.unparse(boundary.body[end].targets[0]) == "_decision"
+    assert boundary.body[end].value is decision
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in decision.keywords} == {
+        "watermark_triggered": "watermark_triggered",
+        "timing": "timing",
+        "decode_uuids": "decode_uuids",
+        "batch": "batch",
+        "pending_async_task": "pending_async_task",
+        "pending_load_uuids": "pending_load_uuids",
+        "pending_load_local": "pending_load_local",
+        "pending_load_global": "pending_load_global",
+        "gpu_manager": "gpu_manager",
+        "force_host_boundary": "force_host_boundary",
+        "new_tokens": "new_tokens",
+        "rank": "self.rank",
+        "global_batch_size": "global_batch_size",
+        "admission_queue": "self._admission_queue",
+        "global_batch": "self.global_batch",
+        "host_kv_page_stats": "getattr(self, '_host_kv_page_stats', None)",
+        "cumulative_decode_iterations": "self._cumulative_decode_iterations",
+        "cumulative_decode_boundaries": "self._cumulative_decode_boundaries",
+        "wait_pending_kv_append_tasks": "self._wait_pending_kv_append_tasks",
+        "integrate_pending_async_load": "self._integrate_pending_async_load",
+        "put_sequences_on_hold": "self._put_sequences_on_hold",
+        "poll_admissions": "self._poll_admissions",
+        "rebuild_page_table_for_batch": "self._rebuild_page_table_for_batch",
+        "sync_decode_moe_rank_counts": "self._sync_decode_moe_rank_counts",
+        "rebuild_input_tokens": "self._rebuild_input_tokens",
+        "host_capacity_due_all_ranks": "self._host_capacity_due_all_ranks",
+    }
+    (helper,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name == "decide_after_page_boundary"]
+    watermark = helper.body[1]
     assert isinstance(watermark, ast.If)
     assert ast.unparse(watermark.test) == "watermark_triggered"
     assert ast.unparse(watermark.body[0]) == (
-        "num_waited = self._wait_pending_kv_append_tasks(sync_distributed_errors=True)"
+        "num_waited = wait_pending_kv_append_tasks(sync_distributed_errors=True)"
     )
 
 
@@ -330,6 +366,8 @@ def _execute_boundary(worker):
     entry = ast.parse("""
 def execute(self, gpu_manager):
     decode_uuids, batch = self.initial_uuids, self.initial_batch
+    new_tokens = None
+    global_batch_size = len(decode_uuids)
     pending_async_task = self.task
     pending_load_uuids, pending_load_local, pending_load_global = self.load_lists
     _pending_step, _readback_ring = self.pending, self.ring
@@ -352,6 +390,9 @@ def execute(self, gpu_manager):
         return outcome
 
     scope = dict(verify_boundary_page_table=verifier,
+                 decide_after_page_boundary=decode_engine.decide_after_page_boundary,
+                 _BOUNDARY_BREAK=decode_engine._BOUNDARY_BREAK,
+                 _BOUNDARY_CONTINUE=decode_engine._BOUNDARY_CONTINUE,
                  _DECODE_WAIT_COMPLETED=decode_engine._DECODE_WAIT_COMPLETED,
                  logging=Mock())
     exec(compile(ast.fix_missing_locations(entry), decode_engine.__file__, "exec"), scope)
@@ -412,7 +453,19 @@ def test_recovery_rebuilds_once_from_the_pre_mapper_snapshot(slots, mutate_durin
 def test_boundary_wiring_preserves_dispatch_and_shutdown_order():
     _assert_caller_order(_engine_tree())
 
+    def unexpected(*args, **kwargs):
+        raise AssertionError("unexpected post-boundary collaborator")
+
     worker = _BoundaryWorker(completed=True, failure=None)
+    worker._cumulative_decode_iterations = 2
+    worker._admission_queue = None
+    worker.global_batch = object()
+    worker._integrate_pending_async_load = unexpected
+    worker._poll_admissions = unexpected
+    worker._rebuild_page_table_for_batch = unexpected
+    worker._sync_decode_moe_rank_counts = unexpected
+    worker._rebuild_input_tokens = unexpected
+    worker._host_capacity_due_all_ranks = unexpected
     assert _execute_boundary(worker) == (True, None, False)
     assert worker.events == _SUCCESS_THROUGH_LOOKUP + [
         ("rebuild", [20]), "repair callback", "outcome", "watermark", "hold",
