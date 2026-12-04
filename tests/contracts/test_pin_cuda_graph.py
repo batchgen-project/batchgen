@@ -41,6 +41,9 @@ PINS = {
                 "decode_iter",
                 "input_ids",
                 "device",
+                "attention_mask",
+                "graph_required",
+                "debug_values",
             ],
             "members": {},
             "public_methods": [],
@@ -65,7 +68,7 @@ PINS = {
         "GraphDecision": {
             "kind": "class",
             "bases": [],
-            "fields": ["mode", "bucket", "reason", "fail_on_eager"],
+            "fields": ["mode", "bucket", "reason", "fail_on_eager", "span_exceeded"],
             "members": {},
             "public_methods": [],
             "methods": {},
@@ -110,10 +113,13 @@ PINS = {
                 "check_capture_reuse",
                 "criticality_probe_request",
                 "debug_options",
+                "decode_eager_forward",
                 "eligibility",
                 "install_criticality_probe",
                 "is_supported",
+                "needs_capture_for_batch",
                 "on_capture_oom",
+                "on_decode_step_pre_forward",
                 "post_capture_finalize",
                 "prepare_capture",
                 "prepare_replay_inputs",
@@ -123,6 +129,7 @@ PINS = {
                 "select_buckets",
                 "set_criticality_probe_request",
                 "stage_post_graph_kv",
+                "validate_decode_batch_admission",
             ],
             "methods": {
                 "is_supported": {
@@ -225,6 +232,46 @@ PINS = {
                 "post_capture_finalize": {
                     "params": ["self", "manager", "plan", "setup_ctx"],
                     "returns": "Dict[str, Any]",
+                },
+                # Phase E2-c decode-lifecycle hooks (default no-op/passthrough).
+                "validate_decode_batch_admission": {
+                    "params": ["self", "decode_batch", "global_batch"],
+                    "returns": "None",
+                },
+                "needs_capture_for_batch": {
+                    "params": [
+                        "self",
+                        "existing_manager",
+                        "max_rank_bsz",
+                        "gpu_kv_manager",
+                        "log_state_change",
+                        "rank",
+                    ],
+                    "returns": "bool",
+                },
+                "on_decode_step_pre_forward": {
+                    "params": [
+                        "self",
+                        "manager",
+                        "local_bsz",
+                        "max_rank_bsz",
+                        "rank_counts",
+                        "gpu_kv_manager",
+                        "decode_iter",
+                        "rank",
+                        "graph_required",
+                    ],
+                    "returns": "None",
+                },
+                "decode_eager_forward": {
+                    "params": [
+                        "self",
+                        "model",
+                        "new_tokens",
+                        "attention_mask",
+                        "position_ids",
+                    ],
+                    "returns": "Any",
                 },
             },
         },

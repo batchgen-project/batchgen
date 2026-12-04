@@ -1507,7 +1507,7 @@ def test_glm5_layer_signature_uses_stable_page_table_storage():
     assert signature[1][1] == (4, 9)
 
 
-def test_glm5_deep_free_resets_graph_runtime_and_adapter_state(monkeypatch):
+def test_glm5_deep_free_resets_segmented_graph_capture_attempts(monkeypatch):
     from batchgen.batchgen_worker import BatchGenWorker
     from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
