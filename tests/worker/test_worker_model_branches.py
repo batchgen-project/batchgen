@@ -27,7 +27,7 @@ MODEL_FAMILY_RE = re.compile(
 # must remain at 0.
 KNOWN_MODEL_BRANCH_SPANS = {
     "batchgen/batchgen_worker.py": 95,
-    "batchgen/worker/decode_engine.py": 339,
+    "batchgen/worker/decode_engine.py": 104,
 }
 
 
