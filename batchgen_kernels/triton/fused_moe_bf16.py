@@ -215,8 +215,10 @@ def moe_align_block_size(
     return sorted_ids, expert_ids, num_tokens_post_padded
 
 
-def _pick_config(m_slots: int):
-    return _CONFIG_SMALL if m_slots <= 1024 else _CONFIG_LARGE
+def _pick_config(m_slots: int, num_experts: int = 256):
+    if m_slots <= 1024 or (num_experts <= 16 and m_slots <= 4096):
+        return _CONFIG_SMALL
+    return _CONFIG_LARGE
 
 
 def _stage_gemm(a, b, c, sorted_ids, expert_ids, num_post, top_k, num_valid, config):
@@ -253,7 +255,7 @@ def _stage_gemm(a, b, c, sorted_ids, expert_ids, num_post, top_k, num_valid, con
     )
 
 
-_MAX_CHUNK_TOKENS = 16384
+_MAX_CHUNK_TOKENS = 4096
 
 
 def _fused_moe_bf16_chunk(
@@ -271,7 +273,7 @@ def _fused_moe_bf16_chunk(
     H = w2.shape[1]
     top_k = topk_ids.shape[1]
 
-    config = _pick_config(M * top_k)
+    config = _pick_config(M * top_k, E)
     block_m = config[0]
     sorted_ids, expert_ids, num_post = moe_align_block_size(topk_ids, block_m, E)
 
