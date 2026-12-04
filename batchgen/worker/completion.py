@@ -172,6 +172,7 @@ class CompletionOutlet:
     response_queue: Any
     kv_capacity_engine: Any
     step_observability_engine: Any
+    batch_logprobs: Optional[dict] = None
 
     def _trajectory_decoded_tokens(self, seq: "SequenceEntry"):
         traj = self.decode_ctx.sched.trajectories
@@ -221,6 +222,17 @@ class CompletionOutlet:
                         cached = 0 if state is None else int(state.compute_cached_tokens)
                     my_tokens[uuid] = (text, cached)
 
+        if self.batch_logprobs:
+            # Request IDs are strings. The optional None key carries sparse
+            # histories even from former owners that no longer hold the row.
+            parts = {
+                uuid: self.batch_logprobs[uuid].records
+                for uuid in completed_uuids
+                if uuid in self.batch_logprobs and self.batch_logprobs[uuid].records
+            }
+            if parts:
+                my_tokens[None] = parts
+
         all_tokens = [None] * facts.world_size
         dist.all_gather_object(all_tokens, my_tokens)
 
@@ -228,6 +240,12 @@ class CompletionOutlet:
         owner_cached = {}
         for src_rank, rank_tokens in enumerate(all_tokens):
             if rank_tokens:
+                parts = rank_tokens.pop(None, None)
+                if parts and facts.rank == 0 and self.batch_logprobs is not None:
+                    for uuid, records in parts.items():
+                        history = self.batch_logprobs.get(uuid)
+                        if history is not None and records is not history.records:
+                            history.merge(records)
                 for uuid, (text, cached) in rank_tokens.items():
                     merged[uuid] = text
                     if cached is None:
@@ -302,6 +320,13 @@ class CompletionOutlet:
                 seq.original_prompt_length, cached_tokens, computed_tokens,
                 seq.decoded_length, rank,
             )
+        fields = {}
+        if self.batch_logprobs:
+            history = self.batch_logprobs.pop(uuid, None)
+            if rank == 0 and history is not None:
+                fields = {"token_logprobs": [
+                    history.records.get(i) for i in range(len(history.records))
+                ]}
         if rank != 0 or self.response_queue is None:
             return
         text = gathered_text if gathered_text is not None else fallback_text
@@ -320,4 +345,5 @@ class CompletionOutlet:
             "computed_tokens": computed_tokens,
             "admitted_at": seq.admitted_at,
             "completed_at": time.time(),
+            **fields,
         })
