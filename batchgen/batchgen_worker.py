@@ -9,7 +9,6 @@ import math
 import os
 import socket
 import threading
-import sys
 import time
 from typing import (
 	AbstractSet,
@@ -213,6 +212,7 @@ from batchgen.worker.worker_lifecycle_engine import (
 	build_rank_context,
 	release_decode_graph_state,
 	unregister_fp8_weights,
+	verify_manager_model_hooks,
 	verify_manager_phase_contract,
 )
 from batchgen.worker.step_observability_engine import StepObservabilityEngine
@@ -1270,9 +1270,10 @@ class BatchGenWorker:
 		# Prepack and decode preemption configuration from args
 		self.enable_prepack = args.enable_prepack
 		self.glm5_disable_decode_host_kv_staging = args.glm5_disable_decode_host_kv_staging
-		if self.glm5_disable_decode_host_kv_staging:
+		disable_decode_host_kv_staging = self.glm5_disable_decode_host_kv_staging
+		if disable_decode_host_kv_staging:
 			logging.warning(
-				"GLM-5 decode host-KV staging DISABLED (diagnostic A/B): "
+				"Decode host-KV staging DISABLED (diagnostic A/B): "
 				"decode tokens will NOT be appended to host KV"
 			)
 		self.host_kv_watermark = args.host_kv_watermark
@@ -1778,85 +1779,14 @@ class BatchGenWorker:
 					phase,
 				)
 
-	def _glm5_dispatch_trace_enabled(self, debug: Optional[dict]) -> bool:
-		return isinstance(debug, dict) and self._debug_flag_enabled(debug.get("glm5_dispatch_trace"))
-
 	def _flush_glm5_dispatch_trace_summary(self, reason: str) -> None:
-		if not getattr(GLM5AttnWrapper, "glm5_dispatch_trace_enabled", False):
-			return
-		counts = dict(getattr(GLM5AttnWrapper, "glm5_dispatch_counts", {}) or {})
-		if not counts:
-			return
-		context = getattr(GLM5AttnWrapper, "glm5_dispatch_trace_context", None) or {}
-		counts_text = ",".join(f"{key}={counts[key]}" for key in sorted(counts))
-		logging.warning(
-			"[GLM5_DISPATCH_TRACE] rank=%s summary reason=%s trace=%s "
-			"batch_ids=%s global_ids=%s bsz=%s counts=%s",
-			context.get("rank", self.rank),
-			reason,
-			getattr(GLM5AttnWrapper, "glm5_dispatch_trace_id", None) or "unknown",
-			context.get("batch_ids", "-"),
-			context.get("global_ids", "-"),
-			context.get("bsz", "-"),
-			counts_text,
-		)
+		self.parallel_manager.flush_decode_dispatch_trace(reason, self.rank)
 
 	def _configure_glm5_dispatch_trace(self, batch_sequences) -> None:
 		debug = AttnWrapperBase.current_phase_state().batchgen_debug or {}
-		if not isinstance(debug, dict):
-			debug = {}
-		enabled = self._glm5_dispatch_trace_enabled(debug)
-		if not enabled:
-			if getattr(GLM5AttnWrapper, "glm5_dispatch_trace_enabled", False):
-				self._flush_glm5_dispatch_trace_summary("disabled")
-			GLM5AttnWrapper.glm5_dispatch_trace_enabled = False
-			GLM5AttnWrapper.glm5_dispatch_trace_id = None
-			GLM5AttnWrapper.glm5_dispatch_trace_context = None
-			GLM5AttnWrapper.glm5_dispatch_counts = {}
-			GLM5AttnWrapper.glm5_dispatch_seen = set()
-			return
-
-		seqs = list(batch_sequences or [])
-		batch_ids = sorted({
-			str(getattr(seq, "batch_id", None) or "-") for seq in seqs
-		})
-		global_ids = [str(getattr(seq, "global_idx", "-")) for seq in sorted(
-			seqs,
-			key=lambda seq: getattr(seq, "global_idx", -1),
-		)]
-		context = {
-			"rank": self.rank,
-			"batch_ids": ",".join(batch_ids) if batch_ids else "-",
-			"global_ids": ",".join(global_ids) if global_ids else "-",
-			"bsz": len(seqs),
-			"glm5_moe_router_mode": debug.get("glm5_moe_router_mode", "-"),
-		}
-		trace_id = (
-			f"batches={context['batch_ids']}|global_ids={context['global_ids']}|"
-			f"router={context['glm5_moe_router_mode']}"
+		self.parallel_manager.configure_decode_dispatch_trace(
+			debug, batch_sequences, self.rank
 		)
-		if (
-			not getattr(GLM5AttnWrapper, "glm5_dispatch_trace_enabled", False)
-			or getattr(GLM5AttnWrapper, "glm5_dispatch_trace_id", None) != trace_id
-		):
-			self._flush_glm5_dispatch_trace_summary("switch")
-			GLM5AttnWrapper.glm5_dispatch_trace_enabled = True
-			GLM5AttnWrapper.glm5_dispatch_trace_id = trace_id
-			GLM5AttnWrapper.glm5_dispatch_trace_context = context
-			GLM5AttnWrapper.glm5_dispatch_counts = {}
-			GLM5AttnWrapper.glm5_dispatch_seen = set()
-			logging.warning(
-				"[GLM5_DISPATCH_TRACE] rank=%s begin trace=%s batch_ids=%s "
-				"global_ids=%s bsz=%s debug_moe_router=%s",
-				self.rank,
-				trace_id,
-				context["batch_ids"],
-				context["global_ids"],
-				context["bsz"],
-				context["glm5_moe_router_mode"],
-			)
-		else:
-			GLM5AttnWrapper.glm5_dispatch_trace_context = context
 
 	def _debug_sequences_for_decode_uuids(self, decode_uuids) -> list:
 		if self.global_batch is None:
@@ -4065,6 +3995,7 @@ class BatchGenWorker:
 		self._traj.bind_parallel_manager(self.parallel_manager)
 		self._resolve_server_layout()
 		self._verify_manager_phase_contract()
+		self._verify_manager_model_hooks()
 
 		# The token pool is fixed for the lifetime of the worker. Its byte budget
 		# is explicit, while the number of admitted trajectories is derived from
@@ -7796,7 +7727,7 @@ class BatchGenWorker:
 		if outcome.replica_plan_installed:
 			self._replica_plan_installed = True
 
-	def _install_prefill_weight_copy_pipeline(self, k3_prefill_profile: bool) -> None:
+	def _install_prefill_weight_copy_pipeline(self, prefill_profile_enabled: bool) -> None:
 		"""Point the H2D copy engine at the prefill weight-copy schedule.
 
 		Requires ``self.weight_copy_task`` from the configure_prefill that just
@@ -7832,16 +7763,8 @@ class BatchGenWorker:
 				)
 		if not sp8_reentry:
 			self.core_engine.reset_prefill_buffer()
-		self.core_engine.reset_weight_stream_profile(k3_prefill_profile)
-		if streamed_sp8 or k3_prefill_profile:
-			from batchgen.models.moonshotai.kimi_linear.k3.mxfp4_expert import (
-				KimiK3MXFP4ExpertWrapper,
-			)
-			KimiK3MXFP4ExpertWrapper.reset_prefill_profile(k3_prefill_profile)
-			from batchgen.moe.streamed_sp8_mxfp4 import (
-				StreamedSP8MXFP4MoELayer,
-			)
-			StreamedSP8MXFP4MoELayer.reset_prefill_profile(k3_prefill_profile)
+		self.core_engine.reset_weight_stream_profile(prefill_profile_enabled)
+		self.parallel_manager.reset_prefill_profile(prefill_profile_enabled)
 		self.core_engine.set_weight_copy_queue(self.weight_copy_task)
 		if not streamed_sp8 and any(self.weight_copy_task.values()):
 			self._install_replica_transport()
@@ -8107,6 +8030,10 @@ class BatchGenWorker:
 		# D5: read-only check over a declared input (raise semantics
 		# unchanged).
 		verify_manager_phase_contract(parallel_manager=self.parallel_manager)
+
+	def _verify_manager_model_hooks(self) -> None:
+		"""Refuse service when the active manager misses a required model hook."""
+		verify_manager_model_hooks(parallel_manager=self.parallel_manager)
 
 	def _phase_exit_mode(self, live: PhaseKey, desired: PhaseKey) -> ExitMode:
 		"""SUSPEND only when the outgoing instance can be resumed as is.
@@ -11429,7 +11356,6 @@ class BatchGenWorker:
 				rank=self.rank,
 				torch_device=self.torch_device,
 				model=self.model,
-				model_config=self.model_config,
 				engine_config=self.engine_config,
 				pool=self.global_batch,
 				local_to_uuid=self._local_to_uuid_map,
@@ -11441,7 +11367,7 @@ class BatchGenWorker:
 			# is one of them: removing model-specific branches is Phase E2's,
 			# so the branch is kept and only its route changes.
 			_bind_prefill_host_views=self._bind_prefill_host_views,
-			_prefill_deepseek_family_name=self._prefill_deepseek_family_name,
+			_prepare_model_attention_for_phase=self._prepare_model_attention_for_phase,
 			_trajectory_tokens=self._trajectory_tokens,
 			feed_watchdog=self.feed_watchdog,
 			_bind_prefill_step_metadata=self._bind_prefill_step_metadata,
@@ -11468,8 +11394,6 @@ class BatchGenWorker:
 				rank=self.rank,
 				world_size=self.world_size,
 				torch_device=self.torch_device,
-				model=self.model,
-				model_config=self.model_config,
 				engine_config=self.engine_config,
 				pool=self.global_batch,
 				local_to_uuid=self._local_to_uuid_map,
@@ -11505,12 +11429,12 @@ class BatchGenWorker:
 			# pass's context and supplies the unsharded-gather recorder.
 			_bind_prefill_host_views=self._bind_prefill_host_views,
 			_prefill_prepacked_pool=self._prefill_prepacked_pool,
-			_prefill_deepseek_family_name=self._prefill_deepseek_family_name,
+			_prepare_model_attention_for_phase=self._prepare_model_attention_for_phase,
 			_trajectory_tokens=self._trajectory_tokens,
 			_plan_prefill_micro_batches=self._plan_prefill_micro_batches,
 			_debug_flag_enabled=self._debug_flag_enabled,
-			_k3_prefill_profile_flag_name=self._k3_prefill_profile_flag_name,
-			_glm5_lmhead_fp32_flag_name=self._glm5_lmhead_fp32_flag_name,
+			_prefill_profile_debug_key=self._prefill_profile_debug_key,
+			_prefill_lmhead_fp32_debug_key=self._prefill_lmhead_fp32_debug_key,
 			feed_watchdog=self.feed_watchdog,
 			_sync_prefill_moe_rank_counts=self._sync_prefill_moe_rank_counts,
 			_prefix_materialization_kv_config=self._prefix_materialization_kv_config,
@@ -11521,7 +11445,7 @@ class BatchGenWorker:
 			_retire_prefill_pending_offloads=self._retire_prefill_pending_offloads,
 			_close_prefix_materialization=self._close_prefix_materialization,
 			_clear_prefill_prefix_materialization=self._clear_prefill_prefix_materialization,
-			_emit_k3_prefill_profile_log=self._emit_k3_prefill_profile_log,
+			_emit_prefill_profile_log=self._emit_prefill_profile_log,
 			_reset_prefill_prepack_metadata=self._reset_prefill_prepack_metadata,
 			_log_prefill_timing=self._log_prefill_timing,
 			_write_prefill_tokens=self._write_prefill_tokens,
@@ -11765,18 +11689,18 @@ class BatchGenWorker:
 			prefill_prefix_materialization=None,
 		)
 
-	# S5b model-name routing (spec F3): the moved prefill bodies read these
-	# model-family constants through the worker so no model-name literal enters
-	# batchgen/worker/. Each returns exactly the original string constant.
+	# Model-owned prefill hooks (Phase E2-a): the worker routes attention
+	# setup, debug-key lookup and prefill profiling through parallel_manager
+	# hooks verified at startup by verify_model_hooks().
 
-	def _prefill_deepseek_family_name(self) -> str:
-		return "deepseek"
+	def _prepare_model_attention_for_phase(self, phase: str) -> None:
+		self.parallel_manager.prepare_model_attention_for_phase(self.model, phase)
 
-	def _k3_prefill_profile_flag_name(self) -> str:
-		return "k3_prefill_profile"
+	def _prefill_profile_debug_key(self) -> Optional[str]:
+		return self.parallel_manager.prefill_profile_debug_key()
 
-	def _glm5_lmhead_fp32_flag_name(self) -> str:
-		return "glm5_lmhead_fp32"
+	def _prefill_lmhead_fp32_debug_key(self) -> Optional[str]:
+		return self.parallel_manager.prefill_lmhead_fp32_debug_key()
 
 	def _new_prefill_temporary_gpu_kv_manager(self, gpu_config) -> GPUPagedKVCacheManager:
 		# S5b carve-out #6 (spec §S5b): the engine module must stay importable
@@ -11787,47 +11711,15 @@ class BatchGenWorker:
 			device=self.local_rank,
 		)
 
-	def _emit_k3_prefill_profile_log(self, k3_profile_topk) -> None:
-		"""Log the per-rank K3 prefill profile record (one JSON line)."""
-		from batchgen.models.moonshotai.kimi_linear.k3.mxfp4_expert import (
-			KimiK3MXFP4ExpertWrapper,
+	def _emit_prefill_profile_log(self, profile_topk) -> None:
+		"""Delegate per-rank prefill profile logging to the active model manager."""
+		self.parallel_manager.emit_prefill_profile_log(
+			profile_topk,
+			self.rank,
+			self.local_rank,
+			self.core_engine,
+			self._weight_passes,
 		)
-		from batchgen.moe.streamed_sp8_mxfp4 import (
-			StreamedSP8MXFP4MoELayer,
-		)
-		free_hbm, total_hbm = torch.cuda.mem_get_info(self.local_rank)
-		# The top-k ``.cpu()`` transfers above have drained the compute stream.
-		# Pending ingress events precede the ready events that stream waited on,
-		# so every timing pair is complete before ``elapsed_time`` is queried.
-		logging.info("[K3_PREFILL_PROFILE] %s", json.dumps({
-			"rank": self.rank,
-			"hbm": {
-				"current_allocated_bytes": torch.cuda.memory_allocated(
-					self.local_rank
-				),
-				"current_reserved_bytes": torch.cuda.memory_reserved(
-					self.local_rank
-				),
-				"peak_allocated_bytes": torch.cuda.max_memory_allocated(
-					self.local_rank
-				),
-				"peak_reserved_bytes": torch.cuda.max_memory_reserved(
-					self.local_rank
-				),
-				"free_bytes": free_hbm,
-				"total_bytes": total_hbm,
-			},
-			"weight_stream": self.core_engine.get_weight_stream_profile(),
-			# The exact module counts of the profiled forward's passes.
-			"weight_passes": self._weight_passes.totals,
-			"expert_consumer": (
-				KimiK3MXFP4ExpertWrapper.prefill_profile_snapshot()
-			),
-			"streamed_sp8": (
-				StreamedSP8MXFP4MoELayer.prefill_profile_snapshot()
-			),
-			"logit_topk": k3_profile_topk,
-		}, separators=(",", ":")))
 
 	# ============ RANK-0 BOUNDARY DECISION COMPUTATION ============
 
@@ -13481,8 +13373,7 @@ class BatchGenWorker:
 				"decode-phase context; a decode phase enters through "
 				"_enter_decode_phase_context in generate()"
 			)
-		if "deepseek" in self.model_config.model_type:
-			self.model.model._use_flash_attention_2 = True
+		self.parallel_manager.prepare_model_attention_for_phase(self.model, "decode")
 
 		strategy = strategy_for(self.engine_config.Basic_Config.attn_mode)
 		if strategy is not DecodeStrategy.DECOUPLED_GPU:
@@ -13699,7 +13590,7 @@ class BatchGenWorker:
 					seqlens_tensor = torch.tensor(cache_seqlens, dtype=torch.int64)
 					positions = torch.arange(max_len)
 					attention_mask = (positions.unsqueeze(0) < seqlens_tensor.unsqueeze(1)).to(torch.int64)
-					if "deepseek" not in self.model_config.model_type:
+					if not self.parallel_manager.legacy_decode_uses_mask_position_ids():
 						position_ids = (seqlens_tensor - 1).unsqueeze(-1)
 					else:
 						position_ids = create_position_ids_from_attention_mask(attention_mask)
@@ -13792,7 +13683,7 @@ class BatchGenWorker:
 					seqlens_tensor = torch.tensor(cache_seqlens, dtype=torch.int64, device=self.torch_device)
 					positions = torch.arange(max_len, device=self.torch_device)
 					attention_mask = (positions.unsqueeze(0) < seqlens_tensor.unsqueeze(1)).to(torch.int64)
-					if "deepseek" in self.model_config.model_type:
+					if self.parallel_manager.legacy_decode_uses_mask_position_ids():
 						position_ids = create_position_ids_from_attention_mask(attention_mask)
 					else:
 						position_ids = (seqlens_tensor - 1).unsqueeze(-1)
@@ -13957,18 +13848,9 @@ class BatchGenWorker:
 			torch.cuda.synchronize(self.torch_device)
 		_df_t1 = time.perf_counter()
 
-		# Free WGMMA shared buffers if they exist (class-level, survives model deletion).
-		# Only when the GLM-5 model module is already loaded: importing it here
-		# on a non-GLM-5 server walks the GLM-5 JIT extensions -- MEASURED r33
-		# (K3, 2x8 H200, shared TORCH_EXTENSIONS_DIR): del=30.2 s on every rank
-		# of one node (0.2 s on the other) at the first decode configure.
-		_glm5_model_module = sys.modules.get("batchgen.models.glm.glm5.model")
-		if _glm5_model_module is not None:
-			Glm5MoE = getattr(_glm5_model_module, "Glm5MoE", None)
-			if Glm5MoE is not None and getattr(Glm5MoE, '_wgmma_shared_bufs', None) is not None:
-				Glm5MoE._wgmma_shared_bufs.free_buffers()
-				Glm5MoE._wgmma_shared_bufs = None
-				Glm5MoE._wgmma_next_layer_id = 0
+		# Free model-owned class-level shared buffers that survive model deletion.
+		if getattr(self, "parallel_manager", None) is not None:
+			self.parallel_manager.release_class_level_buffers()
 
 		# Delete model directly without CPU transfer
 		del self.model

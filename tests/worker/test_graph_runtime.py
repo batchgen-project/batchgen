@@ -298,6 +298,7 @@ def _deep_free_worker(*, held: bool):
             holds_instance=lambda name: held and name == "decode",
             persistent_phase_instances=False,
             model=None,
+            release_class_level_buffers=lambda: None,
         ),
         _log_phase_memory_ledger=lambda tag: None,
     )

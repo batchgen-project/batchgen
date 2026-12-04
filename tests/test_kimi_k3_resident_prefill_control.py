@@ -3419,24 +3419,27 @@ def test_streamed_sp8_profile_counts_grouped_assignments():
 
 def test_streamed_sp8_profile_is_emitted_separately_from_legacy_expert_profile():
     path = ROOT / "batchgen" / "batchgen_worker.py"
+    k3_psm_path = (
+        ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "Parallel_Strategy_Manager.py"
+    )
     function = _function(
         path.parent / "worker" / "prefill_engine.py",
         "PrefillEngine", "_config_prefill_for_batch",
     )
     assert function is not None
-    source = path.read_text()
+    source = k3_psm_path.read_text()
 
     assert (
-        "StreamedSP8MXFP4MoELayer.reset_prefill_profile(k3_prefill_profile)"
+        "StreamedSP8MXFP4MoELayer.reset_prefill_profile(enabled)"
         in source
     )
     assert (
-        "KimiK3MXFP4ExpertWrapper.reset_prefill_profile(k3_prefill_profile)"
+        "KimiK3MXFP4ExpertWrapper.reset_prefill_profile(enabled)"
         in source
     )
-    assert "if streamed_sp8 or k3_prefill_profile:" in source
-    assert '"streamed_sp8": (' in source
-    assert '"expert_consumer": (' in source
+    assert "if streamed_sp8 or enabled:" in source
+    assert '"streamed_sp8":' in source
+    assert '"expert_consumer":' in source
     # R2: _config_prefill_for_batch's body now lives on PrefillEngine; read the
     # delegated engine segment for the statement that moved with it.
     from tests.worker_method_source import prefill_engine_method_node
