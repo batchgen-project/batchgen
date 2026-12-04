@@ -721,7 +721,9 @@ class HyV4DecodeStepGraph:
         for bucket in self.bucketing.bucket_sizes:
             b = int(bucket)
             self._collective_barrier()
-            with torch.inference_mode():
+            # Use no_grad() rather than inference_mode() so static buffers allocated
+            # inside setup_static_buffers remain normal tensors updatable under no_grad().
+            with torch.no_grad():
                 mgr.warmup_and_capture_buckets([b])
             self._collective_barrier()
 
