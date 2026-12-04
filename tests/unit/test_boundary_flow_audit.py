@@ -754,16 +754,18 @@ def test_the_carry_out_is_one_method_with_a_declared_result():
         "None", "async_load_tensors",
     ]
 
-    # The worker's method builds the context and the outlet, calls apply once,
-    # and keeps the pointer bundle.
+    # The worker's method builds the context and the worker-free outlet,
+    # calls apply once, and keeps the pointer bundle.
     wiring = _worker_function("_apply_boundary_decisions")
     applies = _calls(wiring, "apply")
     assert len(applies) == 1
-    assert ast.unparse(applies[0].args[0]) == "self._decode_phase_context()"
+    assert ast.unparse(applies[0].args[0]) == "decode_ctx"
+    assert "decode_ctx = self._decode_phase_context()" in ast.unparse(wiring)
+    assert "outlet = self._completion_outlet(decode_ctx)" in ast.unparse(wiring)
     outlet = applies[0].args[1]
     assert {kw.arg: ast.unparse(kw.value) for kw in outlet.keywords} == {
-        "gather_completed_tokens": "self._gather_completed_tokens",
-        "report_completion": "self._report_completion",
+        "gather_completed_tokens": "outlet.gather_completed_tokens",
+        "report_completion": "outlet.report_completion",
     }
     assert "self._async_load_tensors = async_load_tensors" in ast.unparse(wiring)
 

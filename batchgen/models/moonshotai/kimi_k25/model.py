@@ -1270,10 +1270,10 @@ class KimiK25DecoderLayer(nn.Module):
 
         if use_graph:
             try:
-                gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
+                gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
                 _, _, page_table = gpu_kv_manager.get_layer_kv_with_page_table(self.layer_idx)
-                slot_indices = gpu_kv_manager._gpu_page_table_manager._slot_index_tensor
-                cache_seqlens = AttnWrapperBase.cache_seqlens
+                slot_indices = gpu_kv_manager.page_table_slot_index_tensor
+                cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 
                 pt = page_table[:batch_size]
                 if self._graph_max_pages > 0 and pt.shape[1] < self._graph_max_pages:
@@ -1295,7 +1295,7 @@ class KimiK25DecoderLayer(nn.Module):
                 hidden_states = out["normed"]
                 residual = out["residual"]
 
-                kv_cb = getattr(AttnWrapperBase, 'kv_append_callback', None)
+                kv_cb = AttnWrapperBase.current_phase_state().kv_append_callback
                 if kv_cb is not None:
                     kv_cb(self.layer_idx, out["k_tensor"][:batch_size].clone(), None)
 
