@@ -335,7 +335,11 @@ def test_the_manager_preloads_the_dsa_runtime_for_a_dsa_model(monkeypatch):
     calls = []
     monkeypatch.setattr(dsa_runtime, "preload_dsa_runtime",
                         lambda: calls.append("dsa") or ("x",))
-    manager = SimpleNamespace(rank=0, loaded_model_config=SimpleNamespace(dsa=lambda: object()))
+    manager = SimpleNamespace(
+        rank=0,
+        loaded_model_config=SimpleNamespace(dsa=lambda: object()),
+        _preload_family_runtime_extensions=lambda: (),
+    )
     assert _hook()(manager) == ("x",)
     assert calls == ["dsa"]
 
@@ -347,4 +351,8 @@ def test_the_manager_preloads_the_dsa_runtime_for_a_dsa_model(monkeypatch):
 def test_the_manager_adds_nothing_for_a_dense_model(monkeypatch, config):
     monkeypatch.setattr(dsa_runtime, "preload_dsa_runtime",
                         lambda: pytest.fail("a dense model must not load DSA kernels"))
-    assert _hook()(SimpleNamespace(rank=0, loaded_model_config=config)) == ()
+    assert _hook()(SimpleNamespace(
+        rank=0,
+        loaded_model_config=config,
+        _preload_family_runtime_extensions=lambda: (),
+    )) == ()

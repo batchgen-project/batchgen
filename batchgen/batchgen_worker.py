@@ -9546,7 +9546,7 @@ class BatchGenWorker:
 			_load_materialized_segments=self._load_materialized_segments,
 			_prefill_model_pass=self._prefill_model_pass,
 			_select_tokens=self._select_tokens,
-			_release_kda_state_slots=self._release_recurrent_state_slots,
+			_release_recurrent_state_slots=self._release_recurrent_state_slots,
 			_drop_prefill_pool_offload_recorder=self._drop_prefill_pool_offload_recorder,
 			_unbind_prefill_pool_segments=self._unbind_prefill_pool_segments,
 			_write_prefill_tokens=self._write_prefill_tokens,

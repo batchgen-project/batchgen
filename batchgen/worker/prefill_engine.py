@@ -3942,7 +3942,7 @@ class PrefillEngine:
         _load_materialized_segments: Callable[..., int],
         _prefill_model_pass: Callable[..., object],
         _select_tokens: Callable[..., torch.Tensor],
-        _release_kda_state_slots: Callable[[list], None],
+        _release_recurrent_state_slots: Callable[[list], None],
         _drop_prefill_pool_offload_recorder: Callable[[], None],
         _unbind_prefill_pool_segments: Callable[[], None],
         _write_prefill_tokens: Callable[..., torch.Tensor],
@@ -4137,7 +4137,7 @@ class PrefillEngine:
             # A segment's recurrent state is keyed by its pseudo sequence id and
             # has to live across the chunks that continue it, so it is released
             # here — the wave is over and no later batch carries those ids.
-            _release_kda_state_slots(list(wave.segment_sids.values()))
+            _release_recurrent_state_slots(list(wave.segment_sids.values()))
             if materialized_loader is not None:
                 for group_loader in materialized_loader.values():
                     group_loader.release()

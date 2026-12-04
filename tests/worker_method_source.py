@@ -506,7 +506,7 @@ class _ContextToWorker(ast.NodeTransformer):
                 "_load_materialized_segments": (
                     "self._load_materialized_segments"
                 ),
-                "_release_kda_state_slots": "self._release_kda_state_slots",
+                "_release_recurrent_state_slots": "self._release_recurrent_state_slots",
                 "_drop_prefill_pool_offload_recorder": (
                     "self._drop_prefill_pool_offload_recorder"
                 ),
