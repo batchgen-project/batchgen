@@ -21,35 +21,40 @@ def _stored(nodes) -> set[str]:
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
 
 
-def _run_function() -> ast.FunctionDef:
+def _target_functions() -> list[ast.FunctionDef]:
     tree = ast.parse(SOURCE.read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode":
+    found = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "prepare_decode_step_replay_metadata":
+            found.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name == "DecoupledGpuDecode":
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "run":
-                    return item
-    raise AssertionError("DecoupledGpuDecode.run not found")
+                    found.append(item)
+    if len(found) != 2:
+        raise AssertionError("DecoupledGpuDecode.run or prepare_decode_step_replay_metadata not found")
+    return found
 
 
 def test_names_bound_only_for_rows_are_not_read_after_the_branch():
-    run = _run_function()
     problems = []
-    for parent in ast.walk(run):
-        body = getattr(parent, "body", None)
-        if not isinstance(body, list):
-            continue
-        for index, stmt in enumerate(body):
-            if not (isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) and stmt.test.id == "batch"):
+    for fn in _target_functions():
+        for parent in ast.walk(fn):
+            body = getattr(parent, "body", None)
+            if not isinstance(body, list):
                 continue
-            only_rows = _stored(stmt.body) - _stored(stmt.orelse) - _stored(body[:index])
-            for later in body[index + 1:]:
-                for node in ast.walk(later):
-                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in only_rows:
-                        problems.append(f"{node.id} read at line {node.lineno}")
+            for index, stmt in enumerate(body):
+                if not (isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) and stmt.test.id == "batch"):
+                    continue
+                only_rows = _stored(stmt.body) - _stored(stmt.orelse) - _stored(body[:index])
+                for later in body[index + 1:]:
+                    for node in ast.walk(later):
+                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in only_rows:
+                            problems.append(f"{fn.name}: {node.id} read at line {node.lineno}")
     assert not problems, "names bound only when the batch has rows are read on every path: " + ", ".join(problems)
 
 
 def test_empty_path_binds_the_context_metadata():
-    run = _run_function()
-    stores = _stored(run.body)
+    fn = next(f for f in _target_functions() if f.name == "prepare_decode_step_replay_metadata")
+    stores = _stored(fn.body)
     assert {"cache_seqlens", "max_ctx"} <= stores

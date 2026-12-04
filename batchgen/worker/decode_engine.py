@@ -1024,6 +1024,195 @@ def decide_after_page_boundary(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class DecodeStepForwardMetadataOutcome:
+    batch_sequences: list
+    global_decode_sequences: list
+    probe_mismatch_logged: bool
+
+
+def prepare_decode_step_forward_metadata(
+    *,
+    rank: int,
+    batch: List[int],
+    decode_uuids: List[str],
+    global_batch: Any,
+    local_to_uuid_map: Any,
+    debug_sequences_for_decode_uuids: Callable[[List[str]], list],
+    read_decode_step_model_metadata: Callable[..., bool],
+    probe_adapter: Any,
+    probe_round_request: Any,
+    probe_mismatch_logged: bool,
+    decode_assert_enabled: bool,
+) -> DecodeStepForwardMetadataOutcome:
+    """Resolve per-step row lists, refresh step metadata, and check KV page bounds."""
+    batch_sequences = (
+        [global_batch.get_sequence(local_to_uuid_map[idx]) for idx in batch]
+        if batch
+        else []
+    )
+    global_decode_sequences = debug_sequences_for_decode_uuids(decode_uuids)
+    probe_mismatch_logged = read_decode_step_model_metadata(
+        global_decode_sequences,
+        batch,
+        probe_adapter,
+        probe_round_request,
+        probe_mismatch_logged,
+    )
+    if decode_assert_enabled and batch:
+        for seq in batch_sequences:
+            max_tokens = seq.gpu_pages_allocated * SequenceEntry.PAGE_SIZE
+            if seq.current_context_length > max_tokens:
+                logging.error(
+                    f"DECODE_ASSERT FAIL rank={rank}: {seq.uuid[:8]} gid={seq.global_idx} "
+                    f"ctx={seq.current_context_length} > max_tokens={max_tokens} "
+                    f"(pages={seq.gpu_pages_allocated}, PAGE_SIZE={SequenceEntry.PAGE_SIZE}, "
+                    f"prompt={seq.prompt_length}, orig_prompt={seq.original_prompt_length}, "
+                    f"decoded={seq.decoded_length}, baseline={seq.reentry_decoded_baseline}, "
+                    f"status={seq.status})"
+                )
+                raise RuntimeError(
+                    f"cache_seqlens overrun: ctx={seq.current_context_length} > "
+                    f"pages={seq.gpu_pages_allocated}×{SequenceEntry.PAGE_SIZE}="
+                    f"{max_tokens} for {seq.uuid[:8]}"
+                )
+    return DecodeStepForwardMetadataOutcome(
+        batch_sequences=batch_sequences,
+        global_decode_sequences=global_decode_sequences,
+        probe_mismatch_logged=probe_mismatch_logged,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeStepReplayMetadataOutcome:
+    new_tokens: Any
+    page_table_verified_this_batch: bool
+
+
+def prepare_decode_step_replay_metadata(
+    *,
+    rank: int,
+    decode_group_idx: Any,
+    local_iteration: int,
+    batch: List[int],
+    batch_sequences: list,
+    new_tokens: Any,
+    page_table_verified_this_batch: bool,
+    gpu_manager: Any,
+    multi_batch_diag: bool,
+    rebind_decode_replay_model_metadata: Callable[..., Any],
+) -> DecodeStepReplayMetadataOutcome:
+    """Validate context lengths, log multi-batch diagnostics, and rebind replay metadata."""
+    cache_seqlens = []
+    max_ctx = 0
+    if batch:
+        for seq in batch_sequences:
+            ctx_len = seq.current_context_length
+            expected = seq.original_prompt_length + seq.decoded_length
+            if ctx_len != expected:
+                logging.error(
+                    f"Rank {rank}: CTX MISMATCH {seq.uuid[:8]} gid={seq.global_idx}: "
+                    f"ctx={ctx_len} expected={expected} (orig_prompt={seq.original_prompt_length}, "
+                    f"prompt={seq.prompt_length}, decoded={seq.decoded_length})"
+                )
+                seq.log_event(
+                    SeqEvent.CTX_MISMATCH,
+                    rank,
+                    f"ctx={ctx_len}, expected={expected}, prompt={seq.prompt_length}",
+                )
+                lifespan.dump_lifespan(seq.uuid, seq.global_idx, seq._lifespan_log, "CTX_MISMATCH")
+                ctx_len = seq.repair_context_identity()
+            cache_seqlens.append(ctx_len)
+
+        max_ctx = max(cache_seqlens)
+
+        if multi_batch_diag and rank == 0 and local_iteration <= 1:
+            fresh = [
+                (s.uuid[:8], s.decoded_length, ctx)
+                for s, ctx in zip(batch_sequences, cache_seqlens)
+                if s.decoded_length <= 1
+            ]
+            resumed = [
+                (s.uuid[:8], s.decoded_length, ctx, s.gpu_pages_allocated)
+                for s, ctx in zip(batch_sequences, cache_seqlens)
+                if s.decoded_length > 1
+            ]
+            logging.info(
+                f"[MULTI_DIAG] decode_group={decode_group_idx} iter={local_iteration}: "
+                f"batch={len(batch)}, fresh={len(fresh)}, resumed={len(resumed)}, "
+                f"max_ctx={max_ctx}"
+            )
+            for uid, dl, ctx in fresh[:5]:
+                logging.info(f"[MULTI_DIAG]   FRESH: {uid} decoded={dl} cache_seqlen={ctx}")
+            for uid, dl, ctx, pg in resumed[:5]:
+                logging.info(
+                    f"[MULTI_DIAG]   RESUMED: {uid} decoded={dl} cache_seqlen={ctx} gpu_pages={pg}"
+                )
+
+    new_tokens, page_table_verified_this_batch = rebind_decode_replay_model_metadata(
+        batch_sequences,
+        cache_seqlens,
+        max_ctx,
+        batch,
+        new_tokens,
+        page_table_verified_this_batch,
+        gpu_manager,
+    )
+    return DecodeStepReplayMetadataOutcome(
+        new_tokens=new_tokens,
+        page_table_verified_this_batch=page_table_verified_this_batch,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeStepKvAndProfilingOutcome:
+    nsys_forward_idx: Any
+
+
+def prepare_decode_step_kv_and_profiling(
+    *,
+    rank: int,
+    local_iteration: int,
+    cumulative_decode_iterations: int,
+    batch: List[int],
+    batch_sequences: list,
+    gpu_manager: Any,
+    graph_state: Any,
+    live_max_rank_bsz: int,
+    live_rank_counts: Any,
+    install_decode_kv_append_callbacks: Callable[[List[int], list], None],
+    glm5_whole_model_graph_current_bucket_missing: Callable[[], bool],
+    log_glm5_graph_path_for_forward: Callable[..., None],
+    nsys_decode_profile_begin_forward: Callable[..., Any],
+) -> DecodeStepKvAndProfilingOutcome:
+    """Install KV append callbacks, log decode graph path, and start forward profiling."""
+    install_decode_kv_append_callbacks(batch, batch_sequences)
+    if glm5_whole_model_graph_current_bucket_missing():
+        logging.info(
+            f"Rank {rank}: GLM-5 whole-model CUDA graph was not captured "
+            "during decode configuration; using eager decode instead of "
+            "capturing in the decode loop"
+        )
+        graph_state.glm5_whole_model_graph_capture_attempted_for_batch = True
+
+    log_glm5_graph_path_for_forward(
+        local_bsz=len(batch),
+        max_rank_bsz=live_max_rank_bsz,
+        rank_counts=live_rank_counts,
+        gpu_manager=gpu_manager,
+        decode_iter=cumulative_decode_iterations,
+    )
+
+    nsys_forward_idx = nsys_decode_profile_begin_forward(
+        local_iteration=local_iteration,
+        local_bsz=len(batch),
+        max_rank_bsz=live_max_rank_bsz,
+    )
+    return DecodeStepKvAndProfilingOutcome(
+        nsys_forward_idx=nsys_forward_idx,
+    )
+
+
 class DecodeModelStateBinder(Protocol):
     def _bind_decode_entry_model_state(
         self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch
@@ -1318,38 +1507,22 @@ class DecoupledGpuDecode:
             # Forward pass
             forward_start = time.perf_counter()
 
-            # Pre-compute batch_sequences for use in both forward setup and update loop
-            batch_sequences = [self.global_batch.get_sequence(self._local_to_uuid_map[idx]) for idx in batch] if batch else []
-            global_decode_sequences = self._debug_sequences_for_decode_uuids(decode_uuids)
-            _probe_mismatch_logged = binder._read_decode_step_model_metadata(
-                global_decode_sequences,
-                batch,
-                _probe_adapter,
-                _probe_round_request,
-                _probe_mismatch_logged,
+            _step_prep = prepare_decode_step_forward_metadata(
+                rank=self.rank,
+                batch=batch,
+                decode_uuids=decode_uuids,
+                global_batch=self.global_batch if batch else None,
+                local_to_uuid_map=self._local_to_uuid_map if batch else None,
+                debug_sequences_for_decode_uuids=self._debug_sequences_for_decode_uuids,
+                read_decode_step_model_metadata=binder._read_decode_step_model_metadata,
+                probe_adapter=_probe_adapter,
+                probe_round_request=_probe_round_request,
+                probe_mismatch_logged=_probe_mismatch_logged,
+                decode_assert_enabled=BATCHGEN_DECODE_ASSERT,
             )
-
-            # Phase C: MoE-only graph mode retired; no MoE-specific warmup needed.
-
-            # Invariant check: cache_seqlens must not exceed allocated pages.
-            # Violations cause FlashAttention to read -1 sentinel → CUDA illegal access.
-            if BATCHGEN_DECODE_ASSERT and batch:
-                for seq in batch_sequences:
-                    max_tokens = seq.gpu_pages_allocated * SequenceEntry.PAGE_SIZE
-                    if seq.current_context_length > max_tokens:
-                        logging.error(
-                            f"DECODE_ASSERT FAIL rank={self.rank}: {seq.uuid[:8]} gid={seq.global_idx} "
-                            f"ctx={seq.current_context_length} > max_tokens={max_tokens} "
-                            f"(pages={seq.gpu_pages_allocated}, PAGE_SIZE={SequenceEntry.PAGE_SIZE}, "
-                            f"prompt={seq.prompt_length}, orig_prompt={seq.original_prompt_length}, "
-                            f"decoded={seq.decoded_length}, baseline={seq.reentry_decoded_baseline}, "
-                            f"status={seq.status})"
-                        )
-                        raise RuntimeError(
-                            f"cache_seqlens overrun: ctx={seq.current_context_length} > "
-                            f"pages={seq.gpu_pages_allocated}×{SequenceEntry.PAGE_SIZE}="
-                            f"{max_tokens} for {seq.uuid[:8]}"
-                        )
+            batch_sequences = _step_prep.batch_sequences
+            _probe_mismatch_logged = _step_prep.probe_mismatch_logged
+            del _step_prep
 
             _split_t0 = time.perf_counter()
             # Start marker of this step's device forward+sample time. Takes a
@@ -1358,116 +1531,62 @@ class DecoupledGpuDecode:
             # Probe level of this step; stays None unless the graph replays.
             _probe_tag = None
             with torch.inference_mode():
-                # A rank with no decode rows still runs the step (MoE
-                # collectives) and binds empty metadata; the binder reads
-                # these only for a non-empty batch, but they are its
-                # arguments on every path.
-                cache_seqlens = []
-                max_ctx = 0
-                if batch:
-                    # Collect context lengths with invariant validation
-                    # ALWAYS: current_context_length == original_prompt_length + decoded_length
-                    for seq in batch_sequences:
-                        ctx_len = seq.current_context_length
-                        expected = seq.original_prompt_length + seq.decoded_length
-                        if ctx_len != expected:
-                            logging.error(
-                                f"Rank {self.rank}: CTX MISMATCH {seq.uuid[:8]} gid={seq.global_idx}: "
-                                f"ctx={ctx_len} expected={expected} (orig_prompt={seq.original_prompt_length}, "
-                                f"prompt={seq.prompt_length}, decoded={seq.decoded_length})"
-                            )
-                            seq.log_event(SeqEvent.CTX_MISMATCH, self.rank,
-                                f"ctx={ctx_len}, expected={expected}, prompt={seq.prompt_length}")
-                            lifespan.dump_lifespan(seq.uuid, seq.global_idx, seq._lifespan_log, "CTX_MISMATCH")
-                            ctx_len = seq.repair_context_identity()
-                        cache_seqlens.append(ctx_len)
-
-                    max_ctx = max(cache_seqlens)
-
-                    # DIAG: Log cache_seqlens at first iteration of each decode group
-                    if BATCHGEN_MULTI_BATCH_DIAG and self.rank == 0 and local_iteration <= 1:
-                        fresh = [(s.uuid[:8], s.decoded_length, ctx) for s, ctx in zip(batch_sequences, cache_seqlens) if s.decoded_length <= 1]
-                        resumed = [(s.uuid[:8], s.decoded_length, ctx, s.gpu_pages_allocated) for s, ctx in zip(batch_sequences, cache_seqlens) if s.decoded_length > 1]
-                        logging.info(
-                            f"[MULTI_DIAG] decode_group={self._decode_group_idx} iter={local_iteration}: "
-                            f"batch={len(batch)}, fresh={len(fresh)}, resumed={len(resumed)}, "
-                            f"max_ctx={max_ctx}"
-                        )
-                        for uid, dl, ctx in fresh[:5]:
-                            logging.info(f"[MULTI_DIAG]   FRESH: {uid} decoded={dl} cache_seqlen={ctx}")
-                        for uid, dl, ctx, pg in resumed[:5]:
-                            logging.info(f"[MULTI_DIAG]   RESUMED: {uid} decoded={dl} cache_seqlen={ctx} gpu_pages={pg}")
-
-                new_tokens, _page_table_verified_this_batch = binder._rebind_decode_replay_model_metadata(
-                    batch_sequences,
-                    cache_seqlens,
-                    max_ctx,
-                    batch,
-                    new_tokens,
-                    _page_table_verified_this_batch,
-                    gpu_manager,
+                _replay_prep = prepare_decode_step_replay_metadata(
+                    rank=self.rank,
+                    decode_group_idx=self._decode_group_idx,
+                    local_iteration=local_iteration,
+                    batch=batch,
+                    batch_sequences=batch_sequences,
+                    new_tokens=new_tokens,
+                    page_table_verified_this_batch=_page_table_verified_this_batch,
+                    gpu_manager=gpu_manager,
+                    multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG,
+                    rebind_decode_replay_model_metadata=binder._rebind_decode_replay_model_metadata,
                 )
-                
-                # NOTE: Do NOT skip forward pass even with empty batch!
-                # MoE models have all-to-all collective operations that ALL ranks must participate in.
-                # Skipping would cause deadlock as other ranks wait for this rank.
+                new_tokens = _replay_prep.new_tokens
+                _page_table_verified_this_batch = _replay_prep.page_table_verified_this_batch
+                del _replay_prep
 
-                # MoE buffer sync: only needed at decision boundaries (batch size changes).
-                # Between boundaries, batch size is constant — skip the all_reduce + .item()
-                # CPU-GPU sync that drains the GPU pipeline every step.
-                # The sync is done in _page_boundary_fast and at initial setup (line ~7099).
-                # Phase C: layer-graph mode retired; only whole-model needs the
-                # globally-synced rank-count reuse.
+                # Empty-local-row ranks still participate in MoE / CUDA-graph
+                # collectives, so ensure synced rank counts are fresh before
+                # callbacks, logging, and forward dispatch.
                 if (
                     self._graph.whole_model_graph
                     or self._glm5_whole_model_graph_requested_for_current_batch()
                 ):
-                    # Whole-model graph needs globally synced counts for NCCL bucket
-                    # matching, but the count vector only changes at decode-entry,
-                    # page-boundary, and async-load-finalize sync points. Reusing it
-                    # avoids a per-token NCCL all_gather + D2H .item() sync.
-                    _all_rank_counts = getattr(worker, "_current_decode_rank_token_counts", None)
-                    _cached_local_bsz = int(getattr(worker, "_current_decode_local_batch_size", -1))
-                    _max_bs = int(getattr(worker, "_current_decode_max_rank_batch_size", 0) or 0)
+                    _all_rank_counts = getattr(self, "_current_decode_rank_token_counts", None)
+                    _cached_local_bsz = int(getattr(self, "_current_decode_local_batch_size", -1))
+                    _max_bs = int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0)
                     if _all_rank_counts is None or _max_bs <= 0 or _cached_local_bsz != len(batch):
                         _max_bs = self._sync_decode_moe_rank_counts(
                             batch,
                             reason="decode_step_batch_change",
                         )
-                        _all_rank_counts = getattr(worker, "_current_decode_rank_token_counts", None)
+                        _all_rank_counts = getattr(self, "_current_decode_rank_token_counts", None)
                     _max_bs = max(int(_max_bs), 1)
                 else:
-                    # Per-layer graph or eager: no NCCL in graph, use local batch size
                     _max_bs = max(len(batch), 1)
                     _all_rank_counts = None
 
-                binder._install_decode_kv_append_callbacks(batch, batch_sequences)
-                # Phase C: layer-graph mode retired; only the whole-model graph
-                # may need re-warmup here.
-                if self._glm5_whole_model_graph_current_bucket_missing():
-                    logging.info(
-                        f"Rank {self.rank}: GLM-5 whole-model CUDA graph was not captured "
-                        "during decode configuration; using eager decode instead of "
-                        "capturing in the decode loop"
-                    )
-                    self._graph.glm5_whole_model_graph_capture_attempted_for_batch = True
-
-                self._log_glm5_graph_path_for_forward(
-                    local_bsz=len(batch),
-                    max_rank_bsz=int(getattr(worker, "_current_decode_max_rank_batch_size", 0) or 0),
-                    rank_counts=getattr(worker, "_current_decode_rank_token_counts", None),
-                    gpu_manager=gpu_manager,
-                    decode_iter=self._cumulative_decode_iterations,
-                )
-                # Phase C: DSA-only graph metadata prep retired (DSA graph mode
-                # is no longer reachable). The whole-model graph's FA3 sparse
-                # decode needs no per-forward attention scheduler metadata.
-
-                _nsys_forward_idx = self._nsys_decode_profile_begin_forward(
+                _post_prep = prepare_decode_step_kv_and_profiling(
+                    rank=self.rank,
                     local_iteration=local_iteration,
-                    local_bsz=len(batch),
-                    max_rank_bsz=int(getattr(worker, "_current_decode_max_rank_batch_size", 0) or 0),
+                    cumulative_decode_iterations=self._cumulative_decode_iterations,
+                    batch=batch,
+                    batch_sequences=batch_sequences,
+                    gpu_manager=gpu_manager,
+                    graph_state=self._graph,
+                    live_max_rank_bsz=int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0),
+                    live_rank_counts=getattr(self, "_current_decode_rank_token_counts", None),
+                    install_decode_kv_append_callbacks=binder._install_decode_kv_append_callbacks,
+                    glm5_whole_model_graph_current_bucket_missing=(
+                        self._glm5_whole_model_graph_current_bucket_missing
+                    ),
+                    log_glm5_graph_path_for_forward=self._log_glm5_graph_path_for_forward,
+                    nsys_decode_profile_begin_forward=self._nsys_decode_profile_begin_forward,
                 )
+                _nsys_forward_idx = _post_prep.nsys_forward_idx
+                del _post_prep
 
                 # Forward
                 # Phase C: layer-graph mode retired. The whole-model graph
