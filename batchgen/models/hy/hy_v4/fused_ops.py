@@ -319,7 +319,7 @@ def fused_hy4_router_topk(
         NORM_TOPK_PROB=bool(norm_topk_prob),
         FILTER_LOCAL=filter_local,
         HAS_VALID_MASK=has_vm,
-        num_warps=4,
+        num_warps=1,
     )
     return out_w, out_i
 

@@ -283,6 +283,8 @@ def triton_ihc_post(
     x: torch.Tensor,
     residual: torch.Tensor,
     post: torch.Tensor,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Scatter a sub-block output back over the iHC residual channels."""
     assert x.dim() == 2
@@ -300,9 +302,12 @@ def triton_ihc_post(
     if num_tokens == 0:
         return torch.empty((0, hc_mult, hidden_size), dtype=x.dtype, device=x.device)
 
-    output = torch.empty(
-        (num_tokens, hc_mult, hidden_size), dtype=x.dtype, device=x.device
-    )
+    if inplace and residual.dtype == x.dtype:
+        output = residual
+    else:
+        output = torch.empty(
+            (num_tokens, hc_mult, hidden_size), dtype=x.dtype, device=x.device
+        )
     _ihc_post_kernel[(num_tokens, triton.cdiv(hidden_size, _BLOCK_D))](
         x,
         residual,

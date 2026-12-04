@@ -250,15 +250,20 @@ class HyV4HCPre(nn.Module):
         return y.to(x.dtype), post
 
 
-def hy4_hc_post(x: torch.Tensor, residual: torch.Tensor,
-                post: torch.Tensor) -> torch.Tensor:
+def hy4_hc_post(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    *,
+    inplace: bool = False,
+) -> torch.Tensor:
     """iHC post: y[n,i,d] = post[n,i] * x[n,d] + residual[n,i,d] (fp32)."""
     if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
         from batchgen.models.hy.hy_v4.vendor.vllm_0_35.nvidia.triton_ihc import (
             triton_ihc_post,
         )
 
-        return triton_ihc_post(x, residual, post)
+        return triton_ihc_post(x, residual, post, inplace=inplace)
     dtype = x.dtype
     y = post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + residual.float()
     return y.to(dtype)
@@ -335,11 +340,11 @@ def hy4_layer_body(
     x = hc_prepare_input(hidden_states, hc_mult, hidden_size)
     reduced, post_gates = hc_attn_pre(x)
     attn_out = attn_fn(input_layernorm(reduced))
-    x = hy4_hc_post(attn_out, x, post_gates)
+    x = hy4_hc_post(attn_out, x, post_gates, inplace=True)
 
     reduced, post_gates = hc_mlp_pre(x)
     mlp_out = mlp_fn(post_attention_layernorm(reduced))
-    return hy4_hc_post(mlp_out, x, post_gates)
+    return hy4_hc_post(mlp_out, x, post_gates, inplace=True)
 
 
 def clamped_swiglu(gate: torch.Tensor, up: torch.Tensor,

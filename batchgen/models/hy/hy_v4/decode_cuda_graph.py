@@ -68,11 +68,17 @@ from batchgen.models.wrappers import AttnWrapperBase
 
 logger = logging.getLogger(__name__)
 
-# Per-DP-group decode graph buckets. Under DP=4 x TP=8 x EP=32, buckets below
-# TP=8 use 2D DP-full EP while buckets >= TP=8 use 2D hierarchical sharded EP,
-# covering global concurrency B=1..512 (group B=1..128).
+# Per-DP-group decode graph buckets. Under DP=4 x TP=8 x EP=32:
+# - bucket <= _DP_FULL_MAX_BUCKET (1..32, global B=1..128) runs 2D DP-full EP
+#   (dp4 all_gather -> dp4 reduce_scatter -> tp8 all_reduce: 3 collectives) and
+#   FA3 auto-split (num_splits=0) to saturate all SMs at low batch size.
+# - bucket > _DP_FULL_MAX_BUCKET (48..128, global B=192..512) runs world-EP
+#   sharded collectives (world32 all_gather -> world32 reduce_scatter -> tp8
+#   all_gather: 3 collectives, 1/8 inter-node payload) and FA3 num_splits=1.
 DEFAULT_HY4_TP8_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_HY4_TP1_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
+_DP_FULL_MAX_BUCKET = 32
+_FA3_AUTOSPLIT_MAX_BUCKET = 32
 _WARMUP_ITERS = 3
 
 
@@ -227,6 +233,26 @@ class HyV4DecodeStepGraph:
         self.dp_rank = self.rank // max(1, self.tp_size)
         self.dp_group = dp_group
         self.dp_gloo_group = dp_gloo_group
+        self._dp_comm = None
+        self._tp_comm = None
+        if (
+            self.device.type == "cuda"
+            and dist.is_available()
+            and dist.is_initialized()
+        ):
+            from batchgen.distributed.device_communicators.pynccl import (
+                PyNcclCommunicator,
+            )
+
+            if self.dp_size > 1 and self.dp_group is not None:
+                comm = PyNcclCommunicator(self.dp_group, device=self.device)
+                if comm.available:
+                    self._dp_comm = comm
+            if self.tp_size > 1 and self.tp_group is not None:
+                comm = PyNcclCommunicator(self.tp_group, device=self.device)
+                if comm.available:
+                    self._tp_comm = comm
+            torch.cuda.synchronize(self.device)
         self.max_context_length = int(max_context_length)
         self.shared_expert_weights = dict(shared_expert_weights)
         self._shared_expert_packed: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {
@@ -468,29 +494,29 @@ class HyV4DecodeStepGraph:
                 swiglu_limit=resident.swiglu_limit,
             )
             partial.add_(shared_part)
-            dist.all_reduce(partial, op=ReduceOp.SUM, group=self.tp_group)
+            if self._tp_comm is not None:
+                with self._tp_comm.change_state(enable=True):
+                    self._tp_comm.all_reduce(partial, op=ReduceOp.SUM)
+            else:
+                dist.all_reduce(partial, op=ReduceOp.SUM, group=self.tp_group)
             return partial
 
-        # Case 3: 2D hierarchical sharded EP (dp_size > 1, tp_size > 1, bucket >= tp_size).
-        # Shards rows across TP ranks before the 4-rank cross-node DP collectives
-        # so inter-node RDMA volume shrinks by tp_size while keeping 4-rank latency.
-        if self.tp_size > 1 and bucket >= self.tp_size:
+        # Case 3: large-batch world-EP sharded collectives (dp_size > 1, tp_size > 1,
+        # bucket > _DP_FULL_MAX_BUCKET). Uses 3 direct PyNccl collectives per layer:
+        # world all_gather(local_bucket) -> world reduce_scatter(SUM) -> tp all_gather,
+        # folding the TP-sharded shared expert into this DP group's contiguous world slice.
+        if self.tp_size > 1 and bucket > _DP_FULL_MAX_BUCKET:
             local_bucket = bucket // self.tp_size
             x_local = h2d.narrow(
                 0, self.tp_rank * local_bucket, local_bucket
             ).contiguous()
-            dp_gathered = torch.empty(
-                (self.dp_size * local_bucket, self.hidden_size),
-                dtype=h2d.dtype,
-                device=self.device,
-            )
-            dist.all_gather_into_tensor(dp_gathered, x_local, group=self.dp_group)
             all_tokens = torch.empty(
                 (self.world_size * local_bucket, self.hidden_size),
                 dtype=h2d.dtype,
                 device=self.device,
             )
-            dist.all_gather_into_tensor(all_tokens, dp_gathered, group=self.tp_group)
+            with resident.comm.change_state(enable=True):
+                resident.comm.all_gather(all_tokens, x_local)
 
             masked_weight, local_ids = moe.gate.route_local_ep(
                 all_tokens,
@@ -506,45 +532,42 @@ class HyV4DecodeStepGraph:
                 local_ids,
                 swiglu_limit=resident.swiglu_limit,
             )
-            # Fold TP-sharded shared expert into this node's DP slice [:, dp_rank, :, :].
-            partial.view(
-                self.tp_size, self.dp_size, local_bucket, self.hidden_size
-            )[:, self.dp_rank, :, :].add_(
-                shared_part.view(self.tp_size, local_bucket, self.hidden_size)
-            )
-            tp_reduced = torch.empty(
-                (self.dp_size * local_bucket, self.hidden_size),
-                dtype=partial.dtype,
-                device=self.device,
-            )
-            dist.reduce_scatter_tensor(
-                tp_reduced, partial, op=ReduceOp.SUM, group=self.tp_group
-            )
+            # World layout is [dp_rank, tp_rank, local_bucket, H], so
+            # [dp_rank * bucket : (dp_rank + 1) * bucket] matches h2d row order.
+            partial.narrow(0, self.dp_rank * bucket, bucket).add_(shared_part)
             my_slice = torch.empty(
                 (local_bucket, self.hidden_size),
                 dtype=partial.dtype,
                 device=self.device,
             )
-            dist.reduce_scatter_tensor(
-                my_slice, tp_reduced, op=ReduceOp.SUM, group=self.dp_group
-            )
+            with resident.comm.change_state(enable=True):
+                resident.comm.reduce_scatter(my_slice, partial, op=ReduceOp.SUM)
             out = torch.empty(
                 (bucket, self.hidden_size),
                 dtype=partial.dtype,
                 device=self.device,
             )
-            dist.all_gather_into_tensor(out, my_slice, group=self.tp_group)
+            if self._tp_comm is not None:
+                with self._tp_comm.change_state(enable=True):
+                    self._tp_comm.all_gather(out, my_slice)
+            else:
+                dist.all_gather_into_tensor(out, my_slice, group=self.tp_group)
             return out
 
-        # Case 4: 2D DP-full EP (dp_size > 1, bucket < tp_size or tp_size == 1).
-        # Runs 4-rank DP all_gather / reduce_scatter directly on [bucket, H],
-        # enabling sub-TP8 buckets (1, 2, 4) with minimal inter-node payload.
+        # Case 4: 2D DP-full EP (dp_size > 1, bucket <= _DP_FULL_MAX_BUCKET or tp_size == 1).
+        # Runs 4-rank DP PyNccl all_gather / reduce_scatter directly on [bucket, H],
+        # followed by intra-node TP PyNccl all_reduce (3 collectives total per layer).
         all_tokens = torch.empty(
             (self.dp_size * bucket, self.hidden_size),
             dtype=h2d.dtype,
             device=self.device,
         )
-        dist.all_gather_into_tensor(all_tokens, h2d.contiguous(), group=self.dp_group)
+        h2d_c = h2d.contiguous()
+        if self._dp_comm is not None:
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.all_gather(all_tokens, h2d_c)
+        else:
+            dist.all_gather_into_tensor(all_tokens, h2d_c, group=self.dp_group)
         masked_weight, local_ids = moe.gate.route_local_ep(
             all_tokens,
             expert_start=resident.expert_start,
@@ -563,11 +586,19 @@ class HyV4DecodeStepGraph:
         dp_slice = torch.empty(
             (bucket, self.hidden_size), dtype=partial.dtype, device=self.device
         )
-        dist.reduce_scatter_tensor(
-            dp_slice, partial, op=ReduceOp.SUM, group=self.dp_group
-        )
+        if self._dp_comm is not None:
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.reduce_scatter(dp_slice, partial, op=ReduceOp.SUM)
+        else:
+            dist.reduce_scatter_tensor(
+                dp_slice, partial, op=ReduceOp.SUM, group=self.dp_group
+            )
         if self.tp_size > 1:
-            dist.all_reduce(dp_slice, op=ReduceOp.SUM, group=self.tp_group)
+            if self._tp_comm is not None:
+                with self._tp_comm.change_state(enable=True):
+                    self._tp_comm.all_reduce(dp_slice, op=ReduceOp.SUM)
+            else:
+                dist.all_reduce(dp_slice, op=ReduceOp.SUM, group=self.tp_group)
         return dp_slice
 
     def _forward_body(
@@ -614,34 +645,35 @@ class HyV4DecodeStepGraph:
         if self.model_config.first_k_dense_replace < self.num_layers:
             if self.dp_size == 1:
                 all_valid_mask = valid_i32
-            elif self.tp_size > 1 and bucket >= self.tp_size:
+            elif self.tp_size > 1 and bucket > _DP_FULL_MAX_BUCKET:
                 local_bucket = bucket // self.tp_size
                 v_local = valid_i32.narrow(
                     0, self.tp_rank * local_bucket, local_bucket
                 ).contiguous()
-                dp_v = torch.empty(
-                    (self.dp_size * local_bucket,),
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-                dist.all_gather_into_tensor(dp_v, v_local, group=self.dp_group)
                 all_valid_mask = torch.empty(
                     (self.world_size * local_bucket,),
                     dtype=torch.int32,
                     device=self.device,
                 )
-                dist.all_gather_into_tensor(
-                    all_valid_mask, dp_v, group=self.tp_group
-                )
+                first_res = layers[self.model_config.first_k_dense_replace].mlp._resident_ep_moe
+                if first_res is not None and first_res.comm is not None:
+                    with first_res.comm.change_state(enable=True):
+                        first_res.comm.all_gather(all_valid_mask, v_local)
+                else:
+                    dist.all_gather_into_tensor(all_valid_mask, v_local)
             else:
                 all_valid_mask = torch.empty(
                     (self.dp_size * bucket,),
                     dtype=torch.int32,
                     device=self.device,
                 )
-                dist.all_gather_into_tensor(
-                    all_valid_mask, valid_i32, group=self.dp_group
-                )
+                if self._dp_comm is not None:
+                    with self._dp_comm.change_state(enable=True):
+                        self._dp_comm.all_gather(all_valid_mask, valid_i32)
+                else:
+                    dist.all_gather_into_tensor(
+                        all_valid_mask, valid_i32, group=self.dp_group
+                    )
 
         mla_schedule = None
         mqa_schedule_meta = None
@@ -732,6 +764,7 @@ class HyV4DecodeStepGraph:
 
             if sparse:
                 q_abs = absorb_q(attn, q_nope)
+                fa3_splits = 0 if bucket <= _FA3_AUTOSPLIT_MAX_BUCKET else 1
                 o_latent, lse = sparse_mla_decode(
                     q_rope.unsqueeze(1).to(blocked_k.dtype).contiguous(),
                     q_abs.unsqueeze(1).to(blocked_k.dtype).contiguous(),
@@ -740,8 +773,11 @@ class HyV4DecodeStepGraph:
                     st.valid_lengths,
                     float(attn.softmax_scale),
                     return_lse=True,
+                    num_splits=fa3_splits,
                 )
-                attn_out = finish_absorbed_with_sink(attn, o_latent, lse, normed)
+                attn_out = finish_absorbed_with_sink(
+                    attn, o_latent, lse, normed, tp_comm=self._tp_comm
+                )
             else:
                 q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
                 query = (
@@ -760,11 +796,13 @@ class HyV4DecodeStepGraph:
                     schedule=mla_schedule,
                     return_lse=True,
                 )
-                attn_out = finish_absorbed_with_sink(attn, o_latent, lse, normed)
+                attn_out = finish_absorbed_with_sink(
+                    attn, o_latent, lse, normed, tp_comm=self._tp_comm
+                )
 
             # Mask padded rows with torch.where so seqlen=0 never propagates NaN.
             attn_out = torch.where(valid_col, attn_out, zero_2d)
-            x = hy4_hc_post(attn_out, x, post_gates)
+            x = hy4_hc_post(attn_out, x, post_gates, inplace=True)
 
             # --- MLP / MoE sub-block ---
             reduced, post_gates = layer.hc_mlp_layer(x)
@@ -780,7 +818,7 @@ class HyV4DecodeStepGraph:
                     all_valid_mask=all_valid_mask,
                 )
             mlp_out = torch.where(valid_col, mlp_out, zero_2d)
-            x = hy4_hc_post(mlp_out, x, post_gates)
+            x = hy4_hc_post(mlp_out, x, post_gates, inplace=True)
 
         out = inner.norm(inner.hc_head(x))
         return torch.where(valid_col, out, zero_2d)

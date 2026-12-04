@@ -55,12 +55,18 @@ def bind_absorbed_kv_weights(module) -> None:
     module._w_uv_t = view[:, nope:, :].transpose(1, 2).contiguous()  # [H_local, lora, v_dim]
 
 
-def _reduce_tp(module, tensor: torch.Tensor) -> torch.Tensor:
+def _reduce_tp(module, tensor: torch.Tensor, tp_comm=None) -> torch.Tensor:
     tp_size = int(getattr(module, "attn_tp_size", 1))
     if tp_size > 1:
-        import torch.distributed as dist
+        if tp_comm is not None:
+            from torch.distributed import ReduceOp
 
-        dist.all_reduce(tensor, group=module.attn_tp_group)
+            with tp_comm.change_state(enable=True):
+                tp_comm.all_reduce(tensor, op=ReduceOp.SUM)
+        else:
+            import torch.distributed as dist
+
+            dist.all_reduce(tensor, group=module.attn_tp_group)
     return tensor
 
 
@@ -131,6 +137,8 @@ def finish_absorbed_with_sink(
     o_latent: torch.Tensor,
     lse: torch.Tensor,
     hidden_2d: torch.Tensor,
+    *,
+    tp_comm=None,
 ) -> torch.Tensor:
     """Out-absorb ``o_latent``, apply FP32 learnable sink + sigmoid gate, ``o_proj``, TP reduce.
 
@@ -170,7 +178,7 @@ def finish_absorbed_with_sink(
             n, h_local * module.v_head_dim
         )
     out = F.linear(gated, module.o_proj.weight)
-    return _reduce_tp(module, out)
+    return _reduce_tp(module, out, tp_comm=tp_comm)
 
 
 def _normalize_lse_nh(
@@ -233,7 +241,7 @@ def finish_dense_with_sink(
             n, h_local * module.v_head_dim
         )
     out = F.linear(gated, module.o_proj.weight)
-    return _reduce_tp(module, out)
+    return _reduce_tp(module, out, tp_comm=tp_comm)
 
 
 def decode_dense_mla(
