@@ -235,6 +235,17 @@ class HyV4DecodeStepGraph:
         self.dp_gloo_group = dp_gloo_group
         self._dp_comm = None
         self._tp_comm = None
+        self._shared_stream = (
+            torch.cuda.Stream(device=self.device)
+            if self.device.type == "cuda"
+            else None
+        )
+        self._ev_moe_in = (
+            torch.cuda.Event() if self.device.type == "cuda" else None
+        )
+        self._ev_shared_done = (
+            torch.cuda.Event() if self.device.type == "cuda" else None
+        )
         if (
             self.device.type == "cuda"
             and dist.is_available()
@@ -456,10 +467,10 @@ class HyV4DecodeStepGraph:
 
         resident = moe._resident_ep_moe
         guw, dw = self._shared_expert_packed[layer_idx]
-        shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
 
         # Case 1: single rank (canary / world_size == 1).
         if self.world_size == 1:
+            shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
             masked_weight, local_ids = moe.gate.route_local_ep(
                 h2d,
                 expert_start=resident.expert_start,
@@ -479,6 +490,7 @@ class HyV4DecodeStepGraph:
 
         # Case 2: single DP group with intra-node TP=EP (dp_size == 1, tp_size > 1).
         if self.dp_size == 1:
+            shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
             masked_weight, local_ids = moe.gate.route_local_ep(
                 h2d,
                 expert_start=resident.expert_start,
@@ -501,6 +513,16 @@ class HyV4DecodeStepGraph:
                 dist.all_reduce(partial, op=ReduceOp.SUM, group=self.tp_group)
             return partial
 
+        # Fork shared-expert GEMMs onto _shared_stream so they overlap with the
+        # cross-node RDMA all_gather on the main capture stream.
+        main_stream = (
+            torch.cuda.current_stream(self.device)
+            if self._shared_stream is not None
+            else None
+        )
+        if main_stream is not None:
+            self._ev_moe_in.record(main_stream)
+
         # Case 3: large-batch world-EP sharded collectives (dp_size > 1, tp_size > 1,
         # bucket > _DP_FULL_MAX_BUCKET). Uses 3 direct PyNccl collectives per layer:
         # world all_gather(local_bucket) -> world reduce_scatter(SUM) -> tp all_gather,
@@ -518,6 +540,16 @@ class HyV4DecodeStepGraph:
             with resident.comm.change_state(enable=True):
                 resident.comm.all_gather(all_tokens, x_local)
 
+            if main_stream is not None:
+                self._shared_stream.wait_event(self._ev_moe_in)
+                with torch.cuda.stream(self._shared_stream):
+                    shared_part = F.linear(
+                        fused_silu_mul_packed(F.linear(h2d, guw)), dw
+                    )
+                    self._ev_shared_done.record(self._shared_stream)
+            else:
+                shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
+
             masked_weight, local_ids = moe.gate.route_local_ep(
                 all_tokens,
                 expert_start=resident.expert_start,
@@ -532,6 +564,8 @@ class HyV4DecodeStepGraph:
                 local_ids,
                 swiglu_limit=resident.swiglu_limit,
             )
+            if main_stream is not None:
+                main_stream.wait_event(self._ev_shared_done)
             # World layout is [dp_rank, tp_rank, local_bucket, H], so
             # [dp_rank * bucket : (dp_rank + 1) * bucket] matches h2d row order.
             partial.narrow(0, self.dp_rank * bucket, bucket).add_(shared_part)
@@ -568,6 +602,17 @@ class HyV4DecodeStepGraph:
                 self._dp_comm.all_gather(all_tokens, h2d_c)
         else:
             dist.all_gather_into_tensor(all_tokens, h2d_c, group=self.dp_group)
+
+        if main_stream is not None:
+            self._shared_stream.wait_event(self._ev_moe_in)
+            with torch.cuda.stream(self._shared_stream):
+                shared_part = F.linear(
+                    fused_silu_mul_packed(F.linear(h2d, guw)), dw
+                )
+                self._ev_shared_done.record(self._shared_stream)
+        else:
+            shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
+
         masked_weight, local_ids = moe.gate.route_local_ep(
             all_tokens,
             expert_start=resident.expert_start,
@@ -582,6 +627,8 @@ class HyV4DecodeStepGraph:
             local_ids,
             swiglu_limit=resident.swiglu_limit,
         )
+        if main_stream is not None:
+            main_stream.wait_event(self._ev_shared_done)
         partial.narrow(0, self.dp_rank * bucket, bucket).add_(shared_part)
         dp_slice = torch.empty(
             (bucket, self.hidden_size), dtype=partial.dtype, device=self.device
