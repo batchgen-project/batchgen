@@ -243,7 +243,7 @@ class PositionMappedGPUPagedKVCacheManager(GPUPagedKVCacheManager):
                 f"{self.manager_name}: GPU page table is not initialized"
             )
         if slot_indices is None:
-            slot_indices = self._gpu_page_table_manager._slot_index_tensor
+            slot_indices = self.page_table_slot_index_tensor
             if slot_indices is None:
                 raise RuntimeError(
                     f"{self.manager_name}: slot indices are unavailable"

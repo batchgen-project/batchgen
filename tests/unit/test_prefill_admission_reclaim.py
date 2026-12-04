@@ -557,6 +557,26 @@ class FakeWorker:
     def _publish_trajectory_pool_capacity(self):
         self.published_capacity += 1
 
+    def _prefill_phase_context(self):
+        return SimpleNamespace(
+            facts=SimpleNamespace(
+                rank=self.rank,
+                world_size=self.world_size,
+                local_world_size=self.local_world_size,
+                local_rank=self.local_rank,
+                device=self.torch_device,
+                enable_prefix_cache=self.enable_prefix_cache,
+                attn_tp_size=1,
+                rank_ctx=self.rank_ctx,
+            ),
+            sched=SimpleNamespace(
+                pool=self.global_batch,
+                trajectories=self._traj,
+                seq_table=self.seq_table,
+            ),
+            prefix=self._prefix,
+        )
+
 
 class FakeResponseQueue:
     """Collects the per-request completions rank 0 publishes."""

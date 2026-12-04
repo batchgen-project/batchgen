@@ -18,8 +18,10 @@ boundary-time decision + repetition-flag mutation) and the cross-rank
 
 from __future__ import annotations
 
+import logging
+import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, FrozenSet
+from typing import TYPE_CHECKING, Any, FrozenSet, List, Optional
 
 from batchgen import lifespan
 from batchgen.lifespan import SeqEvent
@@ -114,3 +116,208 @@ class CompletionHandler:
                 seq.uuid, seq.global_idx, seq._lifespan_log, f"COMPLETE_{finish.upper()}"
             )
         return finish
+
+
+def decode_tokens_to_string(
+    tokens,
+    *,
+    tokenizer: Any,
+    eos_token_ids: FrozenSet[int],
+    pad_token_id: int,
+    detokenization_include_special_tokens: bool,
+    min_tokens: int = 1,
+) -> str:
+    """Decode token IDs to string, ending at (and including) the first EOS token."""
+    if tokens.dim() > 1:
+        tokens = tokens.squeeze(0)
+
+    tokens_list = tokens.tolist()
+    eos_positions = [
+        i for i, t in enumerate(tokens_list) if t in eos_token_ids and i >= min_tokens
+    ]
+    if eos_positions:
+        end_pos = eos_positions[0] + 1
+    else:
+        early_eos = [
+            i for i, t in enumerate(tokens_list[:min_tokens]) if t in eos_token_ids
+        ]
+        if early_eos and all(
+            t == pad_token_id for t in tokens_list[early_eos[0] + 1:]
+        ):
+            end_pos = early_eos[0] + 1
+        else:
+            non_pad = [i for i, t in enumerate(tokens_list) if t != pad_token_id]
+            end_pos = non_pad[-1] + 1 if non_pad else len(tokens_list)
+
+    return tokenizer.decode(
+        tokens_list[:end_pos],
+        skip_special_tokens=(not detokenization_include_special_tokens),
+    )
+
+
+@dataclass(frozen=True)
+class CompletionOutlet:
+    """Worker-free completion outlet for gathering text and sending completions.
+
+    Holds only the frozen decode context, completion config, tokenizer/book,
+    response queue, and stateless engines — never ``BatchGenWorker``.
+    """
+
+    decode_ctx: Any
+    completion_ctx: CompletionContext
+    query_book: Any
+    tokenizer: Any
+    pad_token_id: int
+    detokenization_include_special_tokens: bool
+    response_queue: Any
+    kv_capacity_engine: Any
+    step_observability_engine: Any
+
+    def _trajectory_decoded_tokens(self, seq: "SequenceEntry"):
+        traj = self.decode_ctx.sched.trajectories
+        if traj.trajectory_book is None:
+            raise RuntimeError(f"sequence {seq.uuid} has no active trajectory slot")
+        try:
+            slot = traj.slot_for(seq.uuid)
+        except KeyError as exc:
+            raise RuntimeError(
+                f"sequence {seq.uuid} has no active trajectory reservation"
+            ) from exc
+        return traj.generated_tokens(slot)
+
+    def _decode_tokens(self, tokens, min_tokens: int = 1) -> str:
+        return decode_tokens_to_string(
+            tokens,
+            tokenizer=self.tokenizer,
+            eos_token_ids=self.completion_ctx.eos_token_ids,
+            pad_token_id=self.pad_token_id,
+            detokenization_include_special_tokens=self.detokenization_include_special_tokens,
+            min_tokens=min_tokens,
+        )
+
+    def gather_completed_tokens(self, completed_uuids: List[str]) -> dict:
+        """Gather decoded tokens from owning ranks for completed sequences."""
+        if not completed_uuids:
+            return {}
+        import torch.distributed as dist
+
+        sched = self.decode_ctx.sched
+        facts = self.decode_ctx.facts
+        uuid_to_local = sched.seq_table.uuid_to_local
+        my_tokens = {}
+        for uuid in completed_uuids:
+            if uuid in uuid_to_local:
+                local_idx = uuid_to_local[uuid]
+                seq = sched.pool.get_sequence(uuid)
+                if seq is not None and local_idx in self.query_book:
+                    decoded_tokens = self._trajectory_decoded_tokens(seq)
+                    try:
+                        text = self._decode_tokens(decoded_tokens)
+                    except Exception:
+                        text = ""
+                    cached = None
+                    if facts.rank_ctx.owns_host_kv(seq):
+                        state = sched.prefix.prefix_sequence_states.get(seq.global_idx)
+                        cached = 0 if state is None else int(state.compute_cached_tokens)
+                    my_tokens[uuid] = (text, cached)
+
+        all_tokens = [None] * facts.world_size
+        dist.all_gather_object(all_tokens, my_tokens)
+
+        merged = {}
+        owner_cached = {}
+        for src_rank, rank_tokens in enumerate(all_tokens):
+            if rank_tokens:
+                for uuid, (text, cached) in rank_tokens.items():
+                    merged[uuid] = text
+                    if cached is None:
+                        continue
+                    if uuid in owner_cached and owner_cached[uuid][1] != cached:
+                        raise RuntimeError(
+                            f"cached_tokens for {uuid} disagree between host-KV "
+                            f"owners: rank {owner_cached[uuid][0]} reports "
+                            f"{owner_cached[uuid][1]}, rank {src_rank} reports {cached}"
+                        )
+                    owner_cached[uuid] = (src_rank, cached)
+        missing = sorted(set(merged) - set(owner_cached))
+        if missing:
+            raise RuntimeError(
+                f"no host-KV owner reported cached_tokens for completed "
+                f"sequence(s) {missing[:8]} ({len(missing)} total)"
+            )
+        for uuid, (_, cached) in owner_cached.items():
+            seq = sched.pool.get_sequence(uuid)
+            if seq is not None:
+                seq.prefix_cached_tokens = cached
+        return merged
+
+    def report_completion(
+        self, uuid: str, gathered_text: Optional[str] = None
+    ) -> None:
+        """Report a single sequence completion and release its trajectory/slot state."""
+        sched = self.decode_ctx.sched
+        rank = self.completion_ctx.rank
+        seq = sched.pool.get_sequence(uuid)
+        if seq is None:
+            return
+        fallback_text = ""
+        trajectory_slot = None
+        traj = sched.trajectories
+        if traj.trajectory_book is not None and traj.trajectory_book.has_sequence(uuid):
+            trajectory_slot = traj.trajectory_book.slot_for(uuid)
+        if (
+            rank == 0
+            and gathered_text is None
+            and seq.decoded_length > 0
+            and trajectory_slot is not None
+        ):
+            try:
+                fallback_text = self._decode_tokens(
+                    self._trajectory_decoded_tokens(seq)
+                )
+            except Exception:
+                fallback_text = ""
+
+        self.kv_capacity_engine._release_completed_trajectory_slot(
+            self.decode_ctx, trajectory_slot
+        )
+        traj.publish_pool_capacity(
+            response_queue=self.response_queue,
+            rank=rank,
+            model_context_length=self.completion_ctx.model_context_length,
+        )
+        self.kv_capacity_engine._release_completed_slot_index(
+            self.decode_ctx, seq, uuid, query_book=self.query_book
+        )
+        self.step_observability_engine._maybe_emit_prefix_drain_metric(self.decode_ctx)
+
+        cached_tokens = int(seq.prefix_cached_tokens)
+        computed_tokens = max(int(seq.prompt_length) - cached_tokens, 0)
+        if seq.session_id is not None and seq.assigned_rank == rank:
+            logging.info(
+                "[SESSION] complete request=%s traj=%s session=%s parent=%s "
+                "prompt_tokens=%d cached_tokens=%d computed_tokens=%d "
+                "decoded_tokens=%d rank=%d",
+                seq.uuid, seq.traj_id, seq.session_id, seq.parent_session_id,
+                seq.original_prompt_length, cached_tokens, computed_tokens,
+                seq.decoded_length, rank,
+            )
+        if rank != 0 or self.response_queue is None:
+            return
+        text = gathered_text if gathered_text is not None else fallback_text
+        self.response_queue.put({
+            "type": "completion",
+            "request_id": uuid,
+            "batch_id": getattr(seq, "batch_id", None),
+            "global_idx": seq.global_idx,
+            "text": text,
+            "prompt_length": seq.original_prompt_length,
+            "decoded_length": seq.decoded_length,
+            "finish_reason": CompletionHandler.get_finish_reason(
+                self.completion_ctx, seq
+            ),
+            "cached_tokens": cached_tokens,
+            "computed_tokens": computed_tokens,
+            "admitted_at": seq.admitted_at,
+            "completed_at": time.time(),
+        })

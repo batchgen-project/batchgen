@@ -1470,7 +1470,7 @@ class KimiLinearParallelStrategyManager:
         from .dsa_prewarm import KimiDsaDeployment
 
         basic = self.engine_config.Basic_Config
-        manager_config = getattr(AttnWrapperBase.gpu_paged_kv_manager,
+        manager_config = getattr(AttnWrapperBase.current_phase_state().gpu_paged_kv_manager,
                                  "config", None)
         page_size = int(
             getattr(manager_config, "page_size_tokens", 0)
@@ -1935,7 +1935,7 @@ class KimiLinearParallelStrategyManager:
             raise StartupDecodeProbeError(
                 "startup decode probe requires the configured EP communicator"
             )
-        if getattr(AttnWrapperBase, "phase", None) != "decode":
+        if AttnWrapperBase.current_phase_state().phase != "decode":
             raise StartupDecodeProbeError(
                 "startup decode probe requires the decode phase to be live"
             )
@@ -2044,8 +2044,9 @@ class KimiLinearParallelStrategyManager:
                         "already holds a KDA state slot"
                     )
 
+        ps = AttnWrapperBase.current_phase_state()
         saved_attention_state = {
-            name: getattr(AttnWrapperBase, name)
+            name: getattr(ps, name)
             for name in (
                 "gpu_paged_kv_manager",
                 "gpu_paged_kv_manager_aux",

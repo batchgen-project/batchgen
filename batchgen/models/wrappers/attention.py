@@ -25,12 +25,13 @@ Provides common functionality for attention module wrappers:
 """
 
 import logging
-from typing import Any, ClassVar, Dict, List, Optional, Sequence, Set, Tuple
+from typing import ClassVar, Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
 
 from .base import BaseModuleWrapper
+from .phase_state import ModelPhaseState, get_phase_state
 
 
 class AttnWrapperBase(BaseModuleWrapper):
@@ -95,14 +96,9 @@ class AttnWrapperBase(BaseModuleWrapper):
     - _forward_decode(): Decode phase forward
     """
 
-    # Class-level state (shared across all instances)
-    cur_batch: ClassVar[Optional[List[int]]] = None
-    attention_mask: ClassVar[Optional[torch.Tensor]] = None
-    position_ids: ClassVar[Optional[torch.Tensor]] = None
+    # Class-level state (non-phase-state; per-step phase state lives on ModelPhaseState
+    # via current_phase_state() / self.phase_state).
     kv_quantization_factor: ClassVar[Optional[List]] = None
-    kv_append_callback: ClassVar[Optional[callable]] = None
-    kv_append_callback_aux: ClassVar[Optional[callable]] = None
-    batchgen_debug: ClassVar[Optional[Dict[str, Any]]] = None
     # Phase C: glm5_dispatch_trace_* moved to GLM5AttnWrapper subclass
     # (batchgen/models/glm/glm5/wrappers.py) per audit §A finding #8 — these
     # are GLM-5-specific debug instrumentation and don't belong on the
@@ -229,56 +225,15 @@ class AttnWrapperBase(BaseModuleWrapper):
         if task is not None:
             cls.pending_prefill_offload_tasks.append(task)
 
-    # Prepack mode state
-    prepack_mode: ClassVar[bool] = False
-    prepack_cu_seqlens: ClassVar[Optional[torch.Tensor]] = None
-    prepack_max_seqlen: ClassVar[Optional[int]] = None
-    prepack_num_sequences: ClassVar[Optional[int]] = None
-    prepack_seq_lengths: ClassVar[Optional[List[int]]] = None
-    prepack_full_seq_lengths: ClassVar[Optional[List[int]]] = None
-    prepack_compute_cached_tokens: ClassVar[Optional[List[int]]] = None
-    prepack_attached_tokens: ClassVar[Optional[List[int]]] = None
-    prefill_prefix_materialization: ClassVar[Optional[object]] = None
-    # In-wave prefix pool (batchgen/prefix_reuse): the pool, the plan chunk
-    # being run, and each row's Host destination start (row ids in cur_batch).
-    prefill_pool: ClassVar[Optional[object]] = None
-    prefill_pool_batch: ClassVar[Optional[object]] = None
-    prefill_pool_row_starts: ClassVar[Optional[List[int]]] = None
-    # Pseudo Host sequence id of each pooled segment, for KDA state forks.
-    prefill_pool_segment_sids: ClassVar[Optional[dict]] = None
-    # Segment ids this wave LOADS instead of computing (M3 Slice 3). A loaded
-    # segment ran no row, so it has no recurrent state to fork and no pseudo
-    # sequence id; its reader resumes from its own restored slot. Empty tuple
-    # in every wave that materializes nothing.
-    prefill_pool_materialized_segments: ClassVar[tuple] = ()
-    # Engine layer -> dense pool row, -1 for a layer the pool does not hold.
-    # The pool holds one row per attention layer it caches, which is NOT the
-    # Host cache's physical layer unless that cache compresses the same axis.
-    prefill_pool_layer_map: ClassVar[Optional[tuple]] = None
-    # Server-level ``debug_state.prefix_pool_offload_check``: when the worker
-    # installs a PoolOffloadCheckRecorder here, every pooled row the rank
-    # offloads has its SOURCE bytes digested at offload-issue time, and the
-    # worker compares them against the destination Host pages once the wave's
-    # D2H retires (batchgen/prefix_reuse/offload_check.py). None -- the default
-    # -- is the entire cost of the check being off.
-    prefill_pool_offload_recorder: ClassVar[Optional[object]] = None
+    @property
+    def phase_state(self) -> ModelPhaseState:
+        """Structured phase state for this attention wrapper instance."""
+        return get_phase_state(AttnWrapperBase)
 
-    # KV cache state
-    past_key_states: ClassVar[Optional[List[torch.Tensor]]] = None
-    scale: ClassVar[Optional[List[torch.Tensor]]] = None
-    cache_seqlens: ClassVar[Optional[torch.Tensor]] = None
-    max_seqlen: ClassVar[Optional[int]] = None
-    # Phase C: _dsa_short_count and glm5_decode_*_slot_indices moved to
-    # GLM5AttnWrapper subclass (batchgen/models/glm/glm5/wrappers.py)
-    # per audit §A finding #8.
-    gpu_paged_kv_manager: ClassVar[Optional[object]] = None
-    host_paged_kv_worker_view: ClassVar[Optional[object]] = None
-    # DSA auxiliary caches (indexer KV for DeepSeek Sparse Attention)
-    gpu_paged_kv_manager_aux: ClassVar[Optional[object]] = None
-    host_paged_kv_worker_view_aux: ClassVar[Optional[object]] = None
-
-    # Execution phase
-    phase: ClassVar[str] = "prefill"
+    @classmethod
+    def current_phase_state(cls) -> ModelPhaseState:
+        """Structured phase state bound on ``AttnWrapperBase``."""
+        return get_phase_state(AttnWrapperBase)
 
     def __init__(
         self,
@@ -391,9 +346,10 @@ class AttnWrapperBase(BaseModuleWrapper):
             Output tensor and optional attention weights/cache
         """
         rank = self.get_rank_safe()
+        phase = self.phase_state.phase
         logging.debug(
             f"[Rank {rank} Layer {self.layer_idx}] "
-            f"Attn forward. Phase: {self.phase}"
+            f"Attn forward. Phase: {phase}"
         )
 
         # Load weights if not persistent (non-persistent attention modules)
@@ -405,7 +361,7 @@ class AttnWrapperBase(BaseModuleWrapper):
         # Route to appropriate phase handler
         # Extract hidden_states to avoid passing it twice (positionally and in kwargs)
         hidden_states = kwargs.pop("hidden_states", None)
-        if self.phase == "prefill":
+        if phase == "prefill":
             result = self._forward_prefill(hidden_states, **kwargs)
         else:
             result = self._forward_decode(hidden_states, **kwargs)
@@ -419,7 +375,7 @@ class AttnWrapperBase(BaseModuleWrapper):
 
         logging.debug(
             f"[Rank {rank} Layer {self.layer_idx}] "
-            f"Attn forward complete. Phase: {self.phase}"
+            f"Attn forward complete. Phase: {phase}"
         )
 
         return result

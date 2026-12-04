@@ -19,11 +19,10 @@ conventional spelling for any future holder).  Unambiguous names are checked
 on every receiver.  Not caught: aliasing through a local variable whose name
 is not a holder spelling, and mutation via ``getattr``/``setattr`` strings.
 
-The tree currently contains known outside writes: the worker and the prefill
-engine still initialize and rebind the store's fields directly.  They are
-pinned in ``KNOWN_OFFENDERS`` (one entry per file and kind of write, no line
-numbers so the list does not churn); the test asserts exact equality, so the
-list can shrink deliberately but never grow silently.
+The acceptance target is one writer for trajectory state, and it is reached:
+every outside mutation now goes through ``TrajectoryStore`` methods, so
+``KNOWN_OFFENDERS`` is empty.  The test asserts exact equality, so any future
+outside write fails immediately.
 """
 import ast
 from functools import cache
@@ -170,24 +169,9 @@ def _offences(tree: ast.Module, private: set, public: set, ambiguous: set):
     return found
 
 
-# The exact outside writes that exist today.  Entries may only be removed
-# (by moving the write behind a TrajectoryStore method), never added.
-KNOWN_OFFENDERS = [
-    "batchgen/batchgen_worker.py: .trajectory_attachments.pop(",
-    "batchgen/batchgen_worker.py: item write on .trajectory_attachments",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_arena_payload",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_attachments",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_book",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_frontier_committer",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_memfd",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_mirrored_restores",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_pool_capacity_signature",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_restorer",
-    "batchgen/batchgen_worker.py: rebinding .trajectory_session_groups",
-    "batchgen/worker/prefill_engine.py: item write on .trajectory_attachments",
-    "batchgen/worker/prefill_engine.py: rebinding .trajectory_arena_payload",
-    "batchgen/worker/prefill_engine.py: rebinding .trajectory_mirrored_restores",
-]
+# Every outside write has moved behind a TrajectoryStore method, so the list is
+# empty and stays empty.
+KNOWN_OFFENDERS = []
 
 
 def test_only_the_trajectory_store_writes_its_state():

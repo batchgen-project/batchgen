@@ -1096,7 +1096,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # Use cache_seqlens from parameter, fall back to class attribute
         seqlens = cache_seqlens
         if seqlens is None:
-            seqlens = AttnWrapperBase.cache_seqlens
+            seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 
         # Use GQA attention with sinks from batchgen/attention/gqa/
         output = gqa_attention_with_sinks(
@@ -1249,8 +1249,8 @@ class GptOssAttnWrapper(AttnWrapperBase):
             return (hidden_states, None, None)
 
         # Get gpu_paged_kv_manager and cache_seqlens from class-level state
-        gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
-        cache_seqlens = AttnWrapperBase.cache_seqlens
+        gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
+        cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 
         if gpu_kv_manager is None:
             # Fallback to legacy tuple-based cache if paged manager not set
@@ -1290,7 +1290,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             from batchgen.attention.fused_kernels import cuda_qkv_wgmma
             if False:  # was: diagnostic print to verify eager path uses WGMMA
                 print("[WGMMA-QKV] eager decode: using cuda_qkv_wgmma (layer 0)")
-            max_seqlen = AttnWrapperBase.max_seqlen
+            max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
             cos_table = self.module.rotary_emb.cos_cached[:max_seqlen].to(hidden_states.dtype)
             sin_table = self.module.rotary_emb.sin_cached[:max_seqlen].to(hidden_states.dtype)
             rope_cos = cos_table[current_token_position]  # [batch, head_dim]
@@ -1315,7 +1315,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             value = value.view(batch, seq_len, self.num_kv_heads, self.head_dim)
 
             if cache_seqlens is not None:
-                max_seqlen = AttnWrapperBase.max_seqlen
+                max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
                 cos, sin = self.module.rotary_emb(value.transpose(1, 2), seq_len=max_seqlen)
                 cos = cos[current_token_position].unsqueeze(1)
                 sin = sin[current_token_position].unsqueeze(1)
@@ -1461,7 +1461,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # Append KV to host for continuous batching (async operation)
         # This ensures host KV is updated when sequences go ON_HOLD
         # CRITICAL: GPT-OSS uses GQA with separate K and V caches, so we MUST pass both!
-        kv_append_callback = getattr(AttnWrapperBase, 'kv_append_callback', None)
+        kv_append_callback = AttnWrapperBase.current_phase_state().kv_append_callback
         if kv_append_callback is not None:
             # Host KV manager expects [B, T, H, D] shape (4D tensor)
             # key/value are already [batch, 1, num_kv_heads, head_dim] - pass directly
@@ -1512,15 +1512,15 @@ class GptOssAttnWrapper(AttnWrapperBase):
             self.sinks = self.sinks.to(query.device)
 
         # Get class-level state
-        gpu_kv_manager = AttnWrapperBase.gpu_paged_kv_manager
-        cache_seqlens = AttnWrapperBase.cache_seqlens
+        gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
+        cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 
         # === RoPE ===
         if cache_seqlens is not None:
             micro_cache_seqlens = cache_seqlens
             current_token_position = micro_cache_seqlens - 1
 
-            max_seqlen = AttnWrapperBase.max_seqlen
+            max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
             cos, sin = self.module.rotary_emb(value.transpose(1, 2), seq_len=max_seqlen)
             cos = cos[current_token_position].unsqueeze(1)
             sin = sin[current_token_position].unsqueeze(1)
@@ -1562,7 +1562,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         attn_output = self.module.o_proj(attn_output)
 
         # === KV append callback ===
-        kv_append_callback = getattr(AttnWrapperBase, 'kv_append_callback', None)
+        kv_append_callback = AttnWrapperBase.current_phase_state().kv_append_callback
         if kv_append_callback is not None:
             kv_append_callback(self.layer_idx, key, value)
 
@@ -1691,16 +1691,15 @@ class GptOssAttnWrapper(AttnWrapperBase):
         total_tokens = hidden_states_2d.shape[0]
 
         # Get prepack metadata from class variables
-        cu_seqlens = AttnWrapperBase.prepack_cu_seqlens
-        max_seqlen = AttnWrapperBase.prepack_max_seqlen
-        num_sequences = AttnWrapperBase.prepack_num_sequences
-        seq_lengths = AttnWrapperBase.prepack_seq_lengths
-        full_seq_lengths = AttnWrapperBase.prepack_full_seq_lengths
-        compute_cached_tokens = AttnWrapperBase.prepack_compute_cached_tokens
-        attached_tokens = AttnWrapperBase.prepack_attached_tokens
-        materialization = AttnWrapperBase.prefill_prefix_materialization
+        cu_seqlens = AttnWrapperBase.current_phase_state().prepack_cu_seqlens
+        max_seqlen = AttnWrapperBase.current_phase_state().prepack_max_seqlen
+        num_sequences = AttnWrapperBase.current_phase_state().prepack_num_sequences
+        full_seq_lengths = AttnWrapperBase.current_phase_state().prepack_full_seq_lengths
+        compute_cached_tokens = AttnWrapperBase.current_phase_state().prepack_compute_cached_tokens
+        attached_tokens = AttnWrapperBase.current_phase_state().prepack_attached_tokens
+        materialization = AttnWrapperBase.current_phase_state().prefill_prefix_materialization
         prefix_reuse_mode = materialization is not None
-        pool_batch = AttnWrapperBase.prefill_pool_batch
+        pool_batch = AttnWrapperBase.current_phase_state().prefill_pool_batch
         if pool_batch is not None:
             if prefix_reuse_mode:
                 raise RuntimeError("prefix pool and materialization are exclusive")
@@ -1838,7 +1837,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             from batchgen.prefix_reuse.executor import pool_prefill_attention
 
             attn_output, lse = pool_prefill_attention(
-                pool=AttnWrapperBase.prefill_pool,
+                pool=AttnWrapperBase.current_phase_state().prefill_pool,
                 layer_idx=self.layer_idx,
                 batch=pool_batch,
                 query=query,
@@ -1899,7 +1898,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         attn_output = self.module.o_proj(attn_output)  # [total_tokens, hidden_size]
 
         # Offload KV cache per sequence to host
-        global_sequence_ids = AttnWrapperBase.cur_batch
+        global_sequence_ids = AttnWrapperBase.current_phase_state().cur_batch
 
         torch.cuda.current_stream().synchronize()  # Make sure KV is ready
 
@@ -1938,7 +1937,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         if pool_batch is not None:
             self._offload_prefill_pool_rows(
                 key, value, global_sequence_ids, pool_batch.row_bounds,
-                AttnWrapperBase.prefill_pool_row_starts,
+                AttnWrapperBase.current_phase_state().prefill_pool_row_starts,
             )
             num_sequences = 0  # rows handled above
         for seq_idx in range(num_sequences):
@@ -2061,14 +2060,14 @@ class GptOssAttnWrapper(AttnWrapperBase):
             Tuple of (output, attn_weights, kv_cache)
         """
         # Start timing if enabled
-        if PrefillTimingStats.enabled and self.phase == "prefill":
+        if PrefillTimingStats.enabled and self.phase_state.phase == "prefill":
             torch.cuda.synchronize()
             start_time = time.perf_counter()
 
         rank = self.get_rank_safe()
         logging.debug(
             f"[Rank {rank} Layer {self.layer_idx}] "
-            f"GPT-OSS attn forward. Phase: {self.phase}, "
+            f"GPT-OSS attn forward. Phase: {self.phase_state.phase}, "
             f"sliding={self.is_sliding}"
         )
 
@@ -2103,12 +2102,12 @@ class GptOssAttnWrapper(AttnWrapperBase):
 
         # Route to phase handler
         # Check for prepack mode first (takes precedence during prefill)
-        if self.phase == "prefill" and AttnWrapperBase.prepack_mode:
+        if self.phase_state.phase == "prefill" and AttnWrapperBase.current_phase_state().prepack_mode:
             result = self._forward_prefill_prepacked(
                 hidden_states,
-                position_ids=AttnWrapperBase.position_ids,
+                position_ids=AttnWrapperBase.current_phase_state().position_ids,
             )
-        elif self.phase == "prefill":
+        elif self.phase_state.phase == "prefill":
             result = self._forward_prefill(
                 hidden_states,
                 attention_mask=attention_mask,
@@ -2137,11 +2136,11 @@ class GptOssAttnWrapper(AttnWrapperBase):
 
         logging.debug(
             f"[Rank {rank} Layer {self.layer_idx}] "
-            f"GPT-OSS attn forward complete. Phase: {self.phase}"
+            f"GPT-OSS attn forward complete. Phase: {self.phase_state.phase}"
         )
 
         # Record timing if enabled
-        if PrefillTimingStats.enabled and self.phase == "prefill":
+        if PrefillTimingStats.enabled and self.phase_state.phase == "prefill":
             torch.cuda.synchronize()
             elapsed_ms = (time.perf_counter() - start_time) * 1000
             PrefillTimingStats.record_attn(self.layer_idx, elapsed_ms)

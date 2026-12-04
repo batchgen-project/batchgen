@@ -576,7 +576,7 @@ def _run_mla_kv_write(update, elements: int, page_size: int, rows_list,
 def _page_size_tokens() -> int:
     from batchgen.models.wrappers import AttnWrapperBase
 
-    manager = getattr(AttnWrapperBase, "gpu_paged_kv_manager", None)
+    manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
     size = getattr(getattr(manager, "config", None), "page_size_tokens", None)
     return int(size) if size else DEFAULT_PAGE_SIZE_TOKENS
 

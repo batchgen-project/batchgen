@@ -727,7 +727,14 @@ class SequenceEntry:
         self.prompt_length = reentry_length
         self.current_context_length = reentry_length
 
-    def commit_host_reservation(self, pages: int, tokens: int, owned: int) -> None:
+    def commit_host_reservation(
+        self,
+        pages: int,
+        tokens: int,
+        owned: int,
+        *,
+        kda_record_pages: Optional[int] = None,
+    ) -> None:
         """Commit a host-KV reservation after the owning allocator succeeded.
 
         ``pages`` becomes the host page count, ``tokens`` the host token
@@ -751,9 +758,16 @@ class SequenceEntry:
                 f"host reservation commit for sequence {self.global_idx}: "
                 f"owned={owned} exceeds pages={pages}"
             )
+        if kda_record_pages is not None and int(kda_record_pages) < 0:
+            raise HostReservationCommitError(
+                f"host reservation commit for sequence {self.global_idx}: "
+                f"kda_record_pages must be non-negative, got {kda_record_pages}"
+            )
         self.host_pages_allocated = pages
         self.host_token_capacity = tokens
         self.host_owned_pages = owned
+        if kda_record_pages is not None:
+            self.kda_record_pages = int(kda_record_pages)
 
     def share_owned_pages(self, shared_pages: int, *, where: str) -> None:
         """Deduct pages that left the sequence's own Host chain for shared
@@ -796,7 +810,9 @@ class SequenceEntry:
         """
         self.prompt_length = prompt_length
 
-    def bind_admitted_prompt(self, actual_prompt_len: int) -> None:
+    def bind_admitted_prompt(
+        self, actual_prompt_len: int, *, clear_dense_views: bool = False
+    ) -> None:
         """Bind the admitted prompt's tokenized length as the length identity.
 
         Admission stamps the effective prompt, the original prompt and the
@@ -814,6 +830,9 @@ class SequenceEntry:
                 "prompt of a sequence that already decoded would erase its "
                 "context identity"
             )
+        if clear_dense_views:
+            self.input_ids = None
+            self.decoded_tokens = None
         self.prompt_length = actual_prompt_len
         self.original_prompt_length = actual_prompt_len
         self.current_context_length = actual_prompt_len

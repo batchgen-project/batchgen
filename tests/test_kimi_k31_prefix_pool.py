@@ -551,16 +551,17 @@ class _RowView:
 
 
 def _bind_pool_offload(monkeypatch, *, aux, bounds, starts, ids):
+    ps = AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(
-        AttnWrapperBase, "prefill_pool_batch",
+        ps, "prefill_pool_batch",
         SimpleNamespace(row_bounds=bounds, items=()), raising=False)
     monkeypatch.setattr(
-        AttnWrapperBase, "prefill_pool_row_starts", starts, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "cur_batch", ids, raising=False)
+        ps, "prefill_pool_row_starts", starts, raising=False)
+    monkeypatch.setattr(ps, "cur_batch", ids, raising=False)
     monkeypatch.setattr(
-        AttnWrapperBase, "prefill_pool_offload_recorder", None, raising=False)
+        ps, "prefill_pool_offload_recorder", None, raising=False)
     monkeypatch.setattr(
-        AttnWrapperBase, "host_paged_kv_worker_view_aux", aux, raising=False)
+        ps, "host_paged_kv_worker_view_aux", aux, raising=False)
     pinned, tracked = [], []
     monkeypatch.setattr(
         AttnWrapperBase, "pin_prefill_offload_tensor",
