@@ -619,18 +619,9 @@ MODEL_FORWARD = re.compile(
     r"|.*\brun_model_with_probes"
 )
 
-# Model forwards that run outside every weight pass, each with its reason.
-_GRAPH_COMPARE_RERUN = (
-    "GLM-5 whole-model graph compare: the eager re-run of a step that a "
-    "CUDA graph replayed. A graph cannot stream, so every weight it reads is "
-    "resident and the re-run leases nothing; a streamed weight would fail "
-    "loud in get_weights, which refuses a lease outside a pass."
-)
-UNSTREAMED_FORWARDS = {
-    ("execute_decode_step_forward_and_sample", "model.model"): _GRAPH_COMPARE_RERUN,
-    ("execute_decode_step_forward_and_sample", "graph_state.whole_model_segment.run_model_with_probes"):
-        _GRAPH_COMPARE_RERUN,
-}
+# Model forwards that run outside every weight pass (empty after E2-c moved
+# eager graph-compare reruns into ModelCudaGraphAdapter.run_eager_reference).
+UNSTREAMED_FORWARDS: dict = {}
 
 
 def _is_model_forward(func):
@@ -639,11 +630,11 @@ def _is_model_forward(func):
 
 def test_no_other_model_forward_escapes_the_weight_passes():
     """Every eager model forward or decoder-layer drive is one of the wrapped
-    sites or a listed unstreamed one; ``_glm5_decode_model_forward`` is the
+    sites or a listed unstreamed one; ``_decode_model_forward`` is the
     forward itself."""
     wrapped = {
         "prefill", "_prefill_model_pass",
-        "_decoding_legacy_modes", "_glm5_decode_model_forward",
+        "_decoding_legacy_modes", "_decode_model_forward",
         "run_legacy_cpu_attn_decode_step", "run_legacy_microbatch_gpu_decode_step",
     }
     found = set()
@@ -667,7 +658,7 @@ def test_no_other_model_forward_escapes_the_weight_passes():
         if isinstance(function, ast.FunctionDef)
         and _forward_calls(
             function,
-            lambda func: func in ("self._glm5_decode_model_forward", "decode_model_forward"),
+            lambda func: func in ("self._decode_model_forward", "decode_model_forward"),
         )
     }
     assert callers == {"execute_decode_step_forward_and_sample"}

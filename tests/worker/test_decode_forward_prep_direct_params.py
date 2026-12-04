@@ -169,10 +169,14 @@ def test_prepare_decode_step_replay_metadata_handles_empty_rank():
     assert outcome.page_table_verified_this_batch is True
 
 
-def test_prepare_decode_step_kv_and_profiling_order_and_missing_bucket_flag():
+def test_prepare_decode_step_kv_and_profiling_order_and_adapter_pre_forward():
     events = []
+    adapter = SimpleNamespace(
+        on_decode_step_pre_forward=lambda **kw: events.append(("pre_forward", kw))
+    )
     graph_state = SimpleNamespace(
-        glm5_whole_model_graph_capture_attempted_for_batch=False
+        cuda_graph_adapter=adapter,
+        cuda_graph_manager="mgr",
     )
 
     outcome = prepare_decode_step_kv_and_profiling(
@@ -185,13 +189,10 @@ def test_prepare_decode_step_kv_and_profiling_order_and_missing_bucket_flag():
         graph_state=graph_state,
         live_max_rank_bsz=4,
         live_rank_counts=[2, 4],
+        whole_model_graph_requested=True,
         install_decode_kv_append_callbacks=lambda b, seqs: events.append(
             ("install_kv", list(b), list(seqs))
         ),
-        glm5_whole_model_graph_current_bucket_missing=lambda: (
-            events.append(("check_missing",)) or True
-        ),
-        log_glm5_graph_path_for_forward=lambda **kw: events.append(("log_path", kw)),
         nsys_decode_profile_begin_forward=lambda **kw: (
             events.append(("nsys_begin", kw)) or 99
         ),
@@ -199,17 +200,17 @@ def test_prepare_decode_step_kv_and_profiling_order_and_missing_bucket_flag():
 
     assert isinstance(outcome, DecodeStepKvAndProfilingOutcome)
     assert outcome.nsys_forward_idx == 99
-    assert graph_state.glm5_whole_model_graph_capture_attempted_for_batch is True
     assert [e[0] for e in events] == [
         "install_kv",
-        "check_missing",
-        "log_path",
+        "pre_forward",
         "nsys_begin",
     ]
+    assert events[1][1]["manager"] == "mgr"
+    assert events[1][1]["max_rank_bsz"] == 4
+    assert events[1][1]["rank_counts"] == [2, 4]
+    assert events[1][1]["decode_iter"] == 12
+    assert events[1][1]["graph_required"] is True
     assert events[2][1]["max_rank_bsz"] == 4
-    assert events[2][1]["rank_counts"] == [2, 4]
-    assert events[2][1]["decode_iter"] == 12
-    assert events[3][1]["max_rank_bsz"] == 4
 
 
 def test_slot10_helpers_called_inside_inference_mode_in_decode_engine():

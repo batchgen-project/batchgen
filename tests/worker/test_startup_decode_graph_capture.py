@@ -35,15 +35,13 @@ import pytest
 
 import batchgen.cuda_graph as cuda_graph_module
 from batchgen.config.cuda_graph_flag_policy import (
+    any_cuda_graph_requested,
     cli_enables_whole_model_graph,
-    glm5_whole_model_cuda_graph_requested,
+    should_warmup_decode_graphs_before_decode,
+    whole_model_cuda_graph_requested,
 )
-from batchgen.config.model_name_utils import is_kimi_k25_backend_model
 from batchgen.cuda_graph import BatchSizeBucketing
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
-from batchgen.models.glm.glm5.cuda_graph_policy import (
-    glm5_whole_model_cuda_graph_requested_for_model,
-)
 from batchgen.models.wrappers import AttnWrapperBase
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
 from batchgen.worker import startup_transient as st
@@ -72,12 +70,10 @@ _METHOD_NAMES = [
     "_decode_graph_capture_needed_at_configure",
     "_assert_decode_graph_capture_allowed",
     "_record_decode_graph_capture",
-    "_glm5_whole_model_graph_current_bucket_missing",
     "_whole_model_decode_graphs_requested",
     "_manager_decode_graphs_persist",
     "_manager_decode_prewarm_compiles_kernels",
     "_prewarm_startup_decode_jit",
-    "_glm5_whole_model_graph_requested_for_current_batch",
 ]
 
 
@@ -95,14 +91,12 @@ def _load(cuda=None, dist=None):
         "ExitMode": ExitMode,
         "PhaseKey": PhaseKey,
         "AttnWrapperBase": AttnWrapperBase,
-        "is_kimi_k25_backend_model": is_kimi_k25_backend_model,
+        "any_cuda_graph_requested": any_cuda_graph_requested,
         "cli_enables_whole_model_graph": cli_enables_whole_model_graph,
-        "glm5_whole_model_cuda_graph_requested_for_model": (
-            glm5_whole_model_cuda_graph_requested_for_model
+        "should_warmup_decode_graphs_before_decode": (
+            should_warmup_decode_graphs_before_decode
         ),
-        # rb5: the branch re-homed the predicate behind cuda_graph_flag_policy
-        # (S4b); the body reads this spelling, not the _for_model one.
-        "glm5_whole_model_cuda_graph_requested": glm5_whole_model_cuda_graph_requested,
+        "whole_model_cuda_graph_requested": whole_model_cuda_graph_requested,
         "check_decode_width_within_buckets": check_decode_width_within_buckets,
     })
 
@@ -142,11 +136,14 @@ def _record_capture(worker, gpu_manager):
     bucketing = BatchSizeBucketing(BUCKETS)
     worker._graph.cuda_graph_manager = FakeGraphManager(bucketing)
     worker._graph.whole_model_graph = True
-    worker._graph.glm5_whole_model_graph = True
     worker._graph.whole_model_bucketing = bucketing
     worker._graph.whole_model_segment = SimpleNamespace(max_seqlen=1 << 17)
-    worker._graph.glm5_whole_model_graph_capture_attempted_for_batch = True
-    worker._graph.glm5_whole_model_graph_signature = worker._glm5_whole_model_graph_capture_signature()
+    adapter = worker._graph.cuda_graph_adapter
+    if adapter is not None:
+        adapter._whole_model_active = True
+        adapter._capture_attempted = True
+        adapter._table_sig = ("page-tables", None)
+        adapter._ctx = SimpleNamespace(max_seqlen_cap=1 << 17)
     worker._graph.decode_graph_captures += 1
 
 
@@ -206,6 +203,9 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
             rank=0,
         )
         adapter._table_signature = lambda _ctx: ("page-tables", None)
+        adapter._table_signature_from_managers = (
+            lambda _mgr, probe_request=None: ("page-tables", None)
+        )
         graph_state.cuda_graph_adapter = adapter
     elif "gpt-oss" in model_name.lower():
         from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import GptOssCudaGraphAdapter
@@ -257,15 +257,9 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         model=None, core_engine=None, glm5_disable_decode_host_kv_staging=False,
         _bind_graph_capture_kv_manager=unexpected_capture_helper,
         _bind_graph_capture_kv_managers=unexpected_capture_helper,
-        _glm5_whole_model_graph_timing_requested_for_current_batch=lambda: False,
-        _glm5_dsa_graph_score_capacity_tokens=unexpected_capture_helper,
         _deployment_context_bound_tokens=unexpected_capture_helper,
         _warn_decode_graph_span_exceeded=unexpected_capture_helper,
-        _glm5_dsa_graph_required_tokens=unexpected_capture_helper,
-        _release_glm5_whole_model_graph_state=unexpected_capture_helper,
-        _glm5_whole_model_graph_probe_layers=unexpected_capture_helper,
-        _make_glm5_whole_model_capture_inputs=unexpected_capture_helper,
-        _glm5_whole_model_graph_capture_signature=lambda bucket=None: ("page-tables", None),
+        _release_stale_whole_model_graph_state=unexpected_capture_helper,
         _decode_graph_bucket_sizes=lambda: list(BUCKETS),
         _max_decode_rank_bsz=lambda: 8,
         # The [SERVER_CONFIG] snapshot (tested in tests/unit/test_server_config.py)
@@ -349,7 +343,9 @@ def test_real_setup_refuses_to_recapture_a_torn_down_retained_instance():
     worker = _worker(GLM5, retains_decode=True, graphs=True)
     worker.prepare_deployment()
     worker._graph.cuda_graph_manager = None
-    worker._graph.glm5_whole_model_graph = False
+    worker._graph.whole_model_graph = False
+    worker._graph.cuda_graph_adapter._whole_model_active = False
+    worker._graph.cuda_graph_adapter._capture_attempted = False
     worker._graph.whole_model_segment = None
     # The reuse switch names the teardown first ...
     with pytest.raises(RuntimeError, match="tore down the captured decode graph state"):

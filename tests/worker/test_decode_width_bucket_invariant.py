@@ -28,6 +28,7 @@ import pytest
 from batchgen.config.cuda_graph_flag_policy import (
     cli_enables_whole_model_graph,
     glm5_whole_model_cuda_graph_requested,
+    whole_model_cuda_graph_requested,
 )
 from batchgen.cuda_graph.buckets import (
     DecodeWidthExceedsGraphBucketError,
@@ -54,7 +55,6 @@ GPT_OSS = "openai/gpt-oss-120b"
 _METHODS = load_worker_methods(
     [
         "_whole_model_decode_graphs_requested",
-        "_glm5_whole_model_graph_requested_for_current_batch",
         "_decode_graph_bucket_sizes",
         "_decode_graph_top_bucket",
         "_check_decode_width_within_graph_buckets",
@@ -73,9 +73,8 @@ _METHODS = load_worker_methods(
         "decode_graph_bucket_sizes": decode_graph_bucket_sizes,
         "check_decode_width_within_buckets": check_decode_width_within_buckets,
         "DecodeWidthExceedsGraphBucketError": DecodeWidthExceedsGraphBucketError,
-        # rb5: the branch re-homed the predicate behind cuda_graph_flag_policy
-        # (S4b); the body reads this spelling, not the _for_model one.
         "glm5_whole_model_cuda_graph_requested": glm5_whole_model_cuda_graph_requested,
+        "whole_model_cuda_graph_requested": whole_model_cuda_graph_requested,
     },
 )
 # S10a: _max_decode_rank_bsz runs in KVCapacityEngine; lift the shaped body
@@ -444,4 +443,4 @@ def test_decode_loop_has_no_over_bucket_eager_exemption():
     # The check precedes the graph/eager dispatch decision.
     assert source.index(
         "assert_decode_step_within_graph_buckets(max_bs)"
-    ) < source.index("use_graph = (")
+    ) < source.index("decision = adapter.eligibility(")

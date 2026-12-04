@@ -151,20 +151,8 @@ class GraphRuntime:
         self.whole_model_bucketing = None
         self.whole_model_segment = None
         self.whole_model_segment_name = None
-        self.k25_whole_model_graph = False
         self.decode_graph_captures = 0
         self.decode_graph_span_warn_monotonic = None
-
-        # --- compatibility state read by decode_engine until E2-c -------
-        self.glm5_whole_model_graph = False
-        self.glm5_whole_model_graph_failed_buckets = set()
-        self.glm5_whole_model_graph_capture_attempted_for_batch = False
-        self.glm5_whole_model_graph_state_change_after_capture_logged = False
-        self.glm5_whole_model_graph_signature = None
-        self.glm5_whole_model_graph_unavailable_reason = None
-        self.glm5_whole_model_all_short = False
-        self.glm5_whole_model_index_topk = 0
-        self.glm5_whole_model_capture_input_ids = None
 
     # ------------------------------------------------------------------ #
     # cuda_graph-layer constructors
@@ -211,30 +199,21 @@ class GraphRuntime:
                 [m.value for m in self.cuda_graph_adapter.advertised_modes()],
             )
 
-    def capture_reuse_snapshot(self) -> Tuple[bool, frozenset, Any]:
-        """Snapshot reuse metadata for `CaptureSetupContext`."""
-        return (
-            bool(self.glm5_whole_model_graph_capture_attempted_for_batch),
-            frozenset(self.glm5_whole_model_graph_failed_buckets),
-            self.glm5_whole_model_graph_signature,
-        )
-
     def has_stale_whole_model_graph(self) -> bool:
         """Whether a previous whole-model graph or segment is resident."""
         return bool(
             self.whole_model_graph
-            or self.glm5_whole_model_graph
             or self.whole_model_segment is not None
         )
 
     def apply_adapter_flags(self, flags: Iterable[Tuple[str, Any]]) -> None:
-        """Publish adapter-declared compatibility attributes on this runtime."""
+        """Publish adapter-declared attributes on this runtime."""
         for attr, value in flags:
             setattr(self, attr, value)
 
     def record_failed_bucket(self, attr_name: Optional[str], bucket: Optional[int]) -> None:
-        """Record an OOM-failed bucket into the adapter-declared set attribute."""
-        if attr_name and bucket is not None:
+        """Record an OOM-failed bucket into an adapter-declared set attribute if present."""
+        if attr_name and bucket is not None and hasattr(self, attr_name):
             getattr(self, attr_name).add(int(bucket))
 
     # ------------------------------------------------------------------ #
@@ -279,7 +258,6 @@ class GraphRuntime:
         _bind_graph_capture_kv_managers: Callable,
         _record_decode_graph_capture: Callable,
         _warn_decode_graph_span_exceeded: Callable,
-        _required_graph_tokens: Callable,
         _deployment_context_bound_tokens: Callable,
         _release_stale_graph_state: Callable,
     ) -> GraphSetupOutcome:
@@ -317,7 +295,6 @@ class GraphRuntime:
             setup_decode_graph_ladder_logged = True
 
         bucketing = ctx._graph.new_bucketing(bucket_sizes)
-        capture_attempted, failed_buckets, existing_sig = ctx._graph.capture_reuse_snapshot()
 
         def _release_if_stale(*, empty_cuda_cache: bool = True) -> None:
             if (
@@ -351,14 +328,10 @@ class GraphRuntime:
             criticality_probe_recapture=bool(ctx._criticality_probe_recapture),
             cur_batch=tuple(ctx.cur_batch or ()),
             current_max_seqlen=int(ctx.current_max_seqlen or 0),
-            capture_attempted=capture_attempted,
-            failed_buckets=failed_buckets,
-            existing_signature=existing_sig,
             debug_values=ctx.debug_values,
             bind_capture_kv_manager=_bind_graph_capture_kv_manager,
             bind_capture_kv_managers=_bind_graph_capture_kv_managers,
             warn_span_exceeded=_warn_decode_graph_span_exceeded,
-            required_tokens_fn=_required_graph_tokens,
             deployment_context_tokens_fn=_deployment_context_bound_tokens,
             release_stale_graph_state=_release_if_stale,
         )

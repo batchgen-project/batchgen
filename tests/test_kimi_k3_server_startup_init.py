@@ -326,7 +326,7 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
         model=None,
         weight_copy_task=None,
         parallel_manager=manager,
-        _k3_startup_completed=False,
+        _pre_readiness_startup_completed=False,
     )
     worker.Init = lambda *args, **kwargs: trace.append(("Init", args, kwargs))
     worker._preload_kimi_k3_runtime_extensions = lambda: trace.append(
@@ -400,7 +400,7 @@ def test_kimi_k3_startup_builds_decode_shards_then_the_prefill_phase():
     ]
     assert worker.model == "prefill-model"
     assert worker.weight_copy_task == {"routed_expert": ["e0"]}
-    assert worker._k3_startup_completed
+    assert worker._pre_readiness_startup_completed
 
 
 class _FlashMLAStub(ModuleType):

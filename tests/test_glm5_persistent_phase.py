@@ -245,7 +245,7 @@ def test_persistent_startup_capture_follows_cuda_graph_enablement(
         _assert_phase_switch_clean=lambda label, reused: None,
         _install_decode_weight_copy_queue=lambda: calls.append("install_decode"),
         _init_gpu_kv_with_actual_size=lambda: calls.append("init_gpu_kv"),
-        _glm5_whole_model_graph_requested_for_current_batch=(
+        _whole_model_decode_graphs_requested=(
             lambda: graph_requested
         ),
         _probe_startup_transient=lambda *, seam, capture: calls.append(

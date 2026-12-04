@@ -119,3 +119,59 @@ def glm5_whole_model_cuda_graph_requested(
         model_name,
         enable_cuda_graph=enable_cuda_graph,
     )
+
+
+def any_cuda_graph_requested(
+    model_name: str | None,
+    *,
+    enable_cuda_graph: bool,
+) -> bool:
+    """True when ``--enable-cuda-graph`` turns on any decode CUDA graph for ``model_name``."""
+    return bool(
+        glm5_any_cuda_graph_requested(
+            model_name,
+            enable_cuda_graph=enable_cuda_graph,
+        )
+        or cli_enables_whole_model_graph(
+            model_name,
+            enable_cuda_graph=enable_cuda_graph,
+        )
+    )
+
+
+def whole_model_cuda_graph_requested(
+    model_name: str | None,
+    *,
+    enable_cuda_graph: bool,
+) -> bool:
+    """True when ``--enable-cuda-graph`` requests a whole-model decode CUDA graph."""
+    return bool(
+        glm5_whole_model_cuda_graph_requested(
+            model_name,
+            enable_cuda_graph=enable_cuda_graph,
+        )
+        or cli_enables_whole_model_graph(
+            model_name,
+            enable_cuda_graph=enable_cuda_graph,
+        )
+    )
+
+
+def should_warmup_decode_graphs_before_decode(
+    *,
+    graph_manager_is_initialized: bool,
+    global_batch_has_queueing: bool,
+    model_name: str | None,
+    enable_cuda_graph: bool,
+) -> bool:
+    """Delegate pre-decode CUDA graph warmup decision from the config layer."""
+    from batchgen.models.glm.glm5.cuda_graph_policy import (
+        should_warmup_cuda_graphs_before_decode,
+    )
+
+    return should_warmup_cuda_graphs_before_decode(
+        graph_manager_is_initialized=graph_manager_is_initialized,
+        global_batch_has_queueing=global_batch_has_queueing,
+        model_name=model_name,
+        enable_cuda_graph=enable_cuda_graph,
+    )

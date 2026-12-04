@@ -769,24 +769,49 @@ def test_server_disable_cuda_graphs_sets_no_glm_env(tmp_path, monkeypatch):
 
 def test_worker_enable_cuda_graph_requests_glm5_whole_model_path(monkeypatch):
     from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.cuda_graph.adapter import BatchState, GraphMode
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "batchgen_debug", {}, raising=False)
 
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
+    )
     worker = object.__new__(BatchGenWorker)
     worker.model_name = "zai-org/GLM-5-FP8"
     worker.args = types.SimpleNamespace(enable_cuda_graph=True, disable_cuda_graphs=False)
+    worker.engine_config = types.SimpleNamespace(
+        Basic_Config=types.SimpleNamespace(enable_cuda_graphs=True)
+    )
     worker._debug_state_values = None
     worker._graph = make_graph_state()
-    worker._graph.glm5_whole_model_graph_unavailable_reason = None
+    worker._graph.cuda_graph_adapter = adapter
     worker._graph.cuda_graph_manager = None
-    worker._graph.glm5_whole_model_graph = False
 
-    assert worker._glm5_whole_model_graph_requested_for_current_batch()
-    assert worker._glm5_whole_graph_path_state(1) == ("eager", None, "no_manager")
+    assert worker._whole_model_decode_graphs_requested()
+    decision = adapter.eligibility(
+        BatchState(
+            local_bsz=1,
+            max_rank_bsz=1,
+            rank_token_counts=None,
+            cache_seqlens=None,
+            position_ids=None,
+            max_seqlen=0,
+            cur_batch_sequence_ids=(),
+            gpu_kv_manager=None,
+            decode_iter=0,
+            graph_required=True,
+        )
+    )
+    assert decision.mode is GraphMode.EAGER
+    assert decision.bucket is None
+    assert decision.reason == "adapter_not_built"
 
     worker.args = types.SimpleNamespace(enable_cuda_graph=True, disable_cuda_graphs=True)
-    assert not worker._glm5_whole_model_graph_requested_for_current_batch()
-    assert worker._glm5_whole_graph_path_state(1) == ("disabled", None, "not_requested")
+    assert not worker._whole_model_decode_graphs_requested()
 
 
 def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
@@ -969,18 +994,18 @@ def test_glm5_gpu_kv_config_uses_model_max_for_graph_page_table():
 
 
 def test_glm5_dsa_graph_score_capacity_uses_page_table_capacity():
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     primary_page_table = torch.empty(2, 320, dtype=torch.int32)
     aux_page_table = torch.empty(2, 512, dtype=torch.int32)
-    assert BatchGenWorker._glm5_dsa_graph_score_capacity_tokens(
+    assert Glm5CudaGraphAdapter._score_capacity_tokens(
         primary_page_table,
         64,
         aux_page_table,
         64,
         deployment_context_tokens=131072,
     ) == 20480
-    assert BatchGenWorker._glm5_dsa_graph_score_capacity_tokens(
+    assert Glm5CudaGraphAdapter._score_capacity_tokens(
         primary_page_table,
         64,
         aux_page_table,
@@ -989,36 +1014,9 @@ def test_glm5_dsa_graph_score_capacity_uses_page_table_capacity():
     ) == 16889
 
 
-def test_glm5_layer_graph_compare_eager_reference_runs_on_a_copy_of_the_debug_values(
-    monkeypatch,
-):
+def test_glm5_composite_fallback_forward_delegates_through_decode_model_forward(monkeypatch):
     from batchgen.batchgen_worker import BatchGenWorker
-
-    original_debug = {
-        "glm5_layer_graph_compare": True,
-        "glm5_moe_router_mode": "custom",
-    }
-    ps = AttnWrapperBase.current_phase_state()
-    monkeypatch.setattr(
-        ps,
-        "batchgen_debug",
-        original_debug,
-        raising=False,
-    )
-
-    worker = object.__new__(BatchGenWorker)
-    with worker._glm5_force_segmented_graph_eager():
-        active_debug = ps.batchgen_debug
-        assert active_debug is not original_debug
-        # The per-layer graph modes are retired: nothing is forced, the eager
-        # re-run only gets its own copy.
-        assert active_debug == original_debug
-
-    assert ps.batchgen_debug is original_debug
-
-
-def test_glm5_composite_fallback_forward_runs_on_a_copy_of_the_debug_values(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     original_debug = {
         "glm5_moe_router_mode": "custom",
@@ -1049,8 +1047,15 @@ def test_glm5_composite_fallback_forward_runs_on_a_copy_of_the_debug_values(monk
     worker.model_name = "zai-org/GLM-5-FP8"
     worker.args = types.SimpleNamespace(enable_cuda_graph=True, disable_cuda_graphs=False)
     worker.model = FakeModel()
+    worker._graph = make_graph_state()
+    worker._graph.cuda_graph_adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
+    )
 
-    out = worker._glm5_decode_model_forward(torch.zeros(2, 1, dtype=torch.long))
+    out = worker._decode_model_forward(torch.zeros(2, 1, dtype=torch.long))
 
     assert out.logits.shape == (2, 1, 4)
     assert seen_debug == {"glm5_moe_router_mode": "custom"}
@@ -1060,7 +1065,11 @@ def test_glm5_composite_fallback_forward_runs_on_a_copy_of_the_debug_values(monk
 def test_glm5_whole_graph_uses_eager_when_decode_exceeds_captured_seqlen(
     monkeypatch,
 ):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.cuda_graph.adapter import BatchState, GraphMode
+    from batchgen.models.glm.glm5.cuda_graph_adapter import (
+        Glm5CudaGraphAdapter,
+        SEGMENT_NAME_WHOLE_MODEL,
+    )
 
     class FakeManager:
         bucketing = BatchSizeBucketing([1, 2, 4])
@@ -1074,95 +1083,109 @@ def test_glm5_whole_graph_uses_eager_when_decode_exceeds_captured_seqlen(
         def drop_bucket(self, bucket_size):
             self.dropped.append(bucket_size)
 
-    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
-        GLM5ParallelStrategyManager,
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
     )
-
-    worker = object.__new__(BatchGenWorker)
-    worker.rank = 0
-    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
-    worker.model_name = "zai-org/GLM-5-FP8"
-    worker.args = types.SimpleNamespace(enable_cuda_graph=True, disable_cuda_graphs=False)
-    worker._debug_state_values = None
-    worker._current_decode_max_rank_batch_size = 1
-    manager = FakeManager()
-    worker._graph = make_graph_state()
-    worker._graph.cuda_graph_manager = manager
-    worker._graph.whole_model_segment = types.SimpleNamespace(max_seqlen=8192)
-    worker._graph.whole_model_bucketing = FakeManager.bucketing
-    worker._graph.whole_model_graph = True
-    worker._graph.glm5_whole_model_graph = True
-    worker._graph.glm5_whole_model_graph_failed_buckets = set()
-    worker._graph.glm5_whole_model_graph_capture_attempted_for_batch = True
-    worker._graph.glm5_whole_model_graph_state_change_after_capture_logged = False
-    worker._graph.glm5_whole_model_graph_signature = ("same",)
-    worker._graph.glm5_whole_model_graph_unavailable_reason = None
+    adapter._ctx = types.SimpleNamespace(
+        bucketing=FakeManager.bucketing,
+        max_seqlen_cap=8192,
+        gpu_kv_manager=object(),
+        num_heads=64,
+    )
+    adapter._whole_model_active = True
+    adapter._capture_attempted = True
+    adapter._table_sig = ("same",)
+    adapter._captured_signatures[(SEGMENT_NAME_WHOLE_MODEL, 1)] = ("sig", 1)
     monkeypatch.setattr(
-        worker,
-        "_glm5_whole_model_graph_capture_signature",
-        lambda *args: ("same",),
+        adapter, "_table_signature_from_managers", lambda *args, **kwargs: ("same",)
+    )
+    monkeypatch.setattr(
+        adapter, "capture_signature", lambda **kwargs: ("sig", kwargs["bucket"])
     )
     monkeypatch.setattr(
         AttnWrapperBase.current_phase_state(), "max_seqlen", 9000, raising=False
     )
 
-    assert not worker._glm5_whole_model_graph_current_bucket_missing()
-    assert worker._graph.cuda_graph_manager is manager
-    assert worker._graph.whole_model_segment is not None
-    assert worker._graph.whole_model_bucketing is FakeManager.bucketing
-    assert worker._graph.whole_model_graph
-    assert worker._graph.glm5_whole_model_graph
-    assert worker._graph.glm5_whole_model_graph_signature == ("same",)
-    assert manager.dropped == []
-    assert worker._glm5_whole_graph_path_state(1) == (
-        "eager",
-        1,
-        "max_seqlen_exceeds_capture",
+    manager = FakeManager()
+    assert not adapter.needs_capture_for_batch(
+        manager, max_rank_bsz=1, gpu_kv_manager=object()
     )
+    assert manager.dropped == []
+    decision = adapter.eligibility(
+        BatchState(
+            local_bsz=1,
+            max_rank_bsz=1,
+            rank_token_counts=None,
+            cache_seqlens=None,
+            position_ids=None,
+            max_seqlen=9000,
+            cur_batch_sequence_ids=(),
+            gpu_kv_manager=None,
+            decode_iter=0,
+            graph_required=True,
+        )
+    )
+    assert decision.mode is GraphMode.EAGER
+    assert decision.bucket == 1
+    assert decision.reason == "max_seqlen_exceeds_capture"
+    assert decision.span_exceeded == (9000, 8192)
+    assert decision.fail_on_eager is False
 
 
 def test_glm5_whole_graph_keeps_replaying_beyond_8192_context(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
-
-    class FakeManager:
-        bucketing = BatchSizeBucketing([1, 2, 4])
-
-        def has_bucket_for_all_segments(self, batch_size):
-            return True
-
-    worker = object.__new__(BatchGenWorker)
-    worker.model_name = "zai-org/GLM-5-FP8"
-    worker.args = types.SimpleNamespace(
-        disable_cuda_graphs=False,
-        enable_cuda_graph=True,
+    from batchgen.cuda_graph.adapter import BatchState, GraphMode
+    from batchgen.models.glm.glm5.cuda_graph_adapter import (
+        Glm5CudaGraphAdapter,
+        SEGMENT_NAME_WHOLE_MODEL,
     )
-    worker._debug_state_values = None
-    worker._graph = make_graph_state()
-    worker._graph.cuda_graph_manager = FakeManager()
-    worker._graph.whole_model_segment = types.SimpleNamespace(max_seqlen=131072)
-    worker._graph.glm5_whole_model_graph = True
-    worker._graph.glm5_whole_model_graph_failed_buckets = set()
-    worker._graph.glm5_whole_model_graph_signature = ("same",)
-    worker._graph.glm5_whole_model_graph_unavailable_reason = None
-    worker._debug_state_values = {"glm5_whole_model_graph_compare": True}
-    monkeypatch.setattr(
-        worker,
-        "_glm5_whole_model_graph_capture_signature",
-        lambda *args: ("same",),
+
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
     )
+    adapter._ctx = types.SimpleNamespace(
+        bucketing=BatchSizeBucketing([1, 2, 4]),
+        max_seqlen_cap=131072,
+        gpu_kv_manager=object(),
+        num_heads=64,
+    )
+    adapter._whole_model_active = True
+    adapter._captured_signatures[(SEGMENT_NAME_WHOLE_MODEL, 1)] = ("same",)
+    monkeypatch.setattr(adapter, "capture_signature", lambda **kwargs: ("same",))
     monkeypatch.setattr(
         AttnWrapperBase.current_phase_state(), "max_seqlen", 9000, raising=False
     )
 
-    assert worker._glm5_whole_graph_path_state(1) == (
-        "graph",
-        1,
-        "captured",
+    decision = adapter.eligibility(
+        BatchState(
+            local_bsz=1,
+            max_rank_bsz=1,
+            rank_token_counts=None,
+            cache_seqlens=None,
+            position_ids=None,
+            max_seqlen=9000,
+            cur_batch_sequence_ids=(),
+            gpu_kv_manager=None,
+            decode_iter=0,
+            graph_required=True,
+        )
     )
+    assert decision.mode is GraphMode.WHOLE_MODEL
+    assert decision.bucket == 1
+    assert decision.reason == "captured"
 
 
 def test_glm5_whole_graph_missing_bucket_after_capture_uses_eager(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.cuda_graph.adapter import BatchState, GraphMode
+    from batchgen.models.glm.glm5.cuda_graph_adapter import (
+        Glm5CudaGraphAdapter,
+        SEGMENT_NAME_WHOLE_MODEL,
+    )
 
     class FakeManager:
         bucketing = BatchSizeBucketing([1, 2, 4])
@@ -1171,41 +1194,50 @@ def test_glm5_whole_graph_missing_bucket_after_capture_uses_eager(monkeypatch):
             bucket = self.bucketing.get_padded_size(batch_size)
             return bucket == 1
 
-    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
-        GLM5ParallelStrategyManager,
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
     )
-
-    worker = object.__new__(BatchGenWorker)
-    worker.rank = 0
-    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
-    worker.model_name = "zai-org/GLM-5-FP8"
-    worker.args = types.SimpleNamespace(enable_cuda_graph=True, disable_cuda_graphs=False)
-    worker._debug_state_values = None
-    worker._current_decode_max_rank_batch_size = 3
-    manager = FakeManager()
-    worker._graph = make_graph_state()
-    worker._graph.cuda_graph_manager = manager
-    worker._graph.whole_model_segment = types.SimpleNamespace(max_seqlen=8192)
-    worker._graph.whole_model_graph = True
-    worker._graph.glm5_whole_model_graph = True
-    worker._graph.glm5_whole_model_graph_failed_buckets = set()
-    worker._graph.glm5_whole_model_graph_capture_attempted_for_batch = True
-    worker._graph.glm5_whole_model_graph_state_change_after_capture_logged = False
-    worker._graph.glm5_whole_model_graph_signature = ("same",)
-    worker._graph.glm5_whole_model_graph_unavailable_reason = None
+    adapter._ctx = types.SimpleNamespace(
+        bucketing=FakeManager.bucketing,
+        max_seqlen_cap=8192,
+        gpu_kv_manager=object(),
+        num_heads=64,
+    )
+    adapter._whole_model_active = True
+    adapter._capture_attempted = True
+    adapter._table_sig = ("same",)
+    adapter._captured_signatures[(SEGMENT_NAME_WHOLE_MODEL, 1)] = ("same",)
     monkeypatch.setattr(
-        worker,
-        "_glm5_whole_model_graph_capture_signature",
-        lambda *args: ("same",),
+        adapter, "_table_signature_from_managers", lambda *args, **kwargs: ("same",)
     )
-    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "max_seqlen", 100, raising=False)
+    monkeypatch.setattr(adapter, "capture_signature", lambda **kwargs: ("same",))
+    monkeypatch.setattr(
+        AttnWrapperBase.current_phase_state(), "max_seqlen", 100, raising=False
+    )
 
-    assert not worker._glm5_whole_model_graph_current_bucket_missing()
-    assert worker._glm5_whole_graph_path_state(3) == (
-        "eager",
-        4,
-        "bucket_not_captured",
+    assert not adapter.needs_capture_for_batch(
+        FakeManager(), max_rank_bsz=3, gpu_kv_manager=object()
     )
+    decision = adapter.eligibility(
+        BatchState(
+            local_bsz=3,
+            max_rank_bsz=3,
+            rank_token_counts=None,
+            cache_seqlens=None,
+            position_ids=None,
+            max_seqlen=100,
+            cur_batch_sequence_ids=(),
+            gpu_kv_manager=None,
+            decode_iter=0,
+            graph_required=False,
+        )
+    )
+    assert decision.mode is GraphMode.EAGER
+    assert decision.bucket == 4
+    assert decision.reason == "bucket_not_captured"
 
 
 def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
@@ -1217,6 +1249,7 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     import batchgen.models.glm.glm5.layer_cuda_graph_segments as layer_segments_module
     import batchgen.models.glm.glm5.reuse_topk_segment as reuse_segments
     import batchgen.models.glm.glm5.whole_model_cuda_graph_segments as whole_segments
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     class FakeManager:
         instances = []
@@ -1343,6 +1376,7 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
         cuda_graph_num_buckets=4,
     )
     worker.model_config = types.SimpleNamespace(max_position_embeddings=512, index_topk=8)
+    worker.engine_config = types.SimpleNamespace()
     worker.global_batch = None
     worker.torch_device = torch.device("cpu")
     worker._debug_state_values = None
@@ -1358,38 +1392,24 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     worker._current_decode_max_rank_batch_size = 2
     worker._current_decode_rank_token_counts = torch.tensor([2, 2], dtype=torch.int64)
     worker._graph = make_graph_state()
-    worker._graph.cuda_graph_manager = None
-    worker._graph.cuda_graph_adapter = None
-    worker._graph.whole_model_segment = None
-    worker._graph.whole_model_bucketing = None
-    worker._graph.whole_model_graph = False
-    worker._graph.glm5_whole_model_graph = False
-    worker._graph.glm5_whole_model_graph_failed_buckets = set()
-    worker._graph.glm5_whole_model_graph_capture_attempted_for_batch = False
-    worker._graph.glm5_whole_model_graph_state_change_after_capture_logged = False
-    worker._graph.glm5_whole_model_graph_signature = None
-    worker._graph.glm5_whole_model_graph_unavailable_reason = None
-    worker._graph.glm5_whole_model_capture_input_ids = None
-    worker._glm5_whole_model_graph_requested_for_current_batch = lambda: True
-    worker._glm5_whole_model_graph_compare_requested_for_current_batch = lambda: False
-    worker._glm5_whole_model_graph_timing_requested_for_current_batch = lambda: False
-    worker._glm5_whole_model_graph_capture_signature = lambda: ("sig",)
+    adapter = Glm5CudaGraphAdapter(
+        model_config=worker.model_config,
+        engine_config=worker.engine_config,
+        world_size=2,
+        rank=0,
+    )
+    adapter._table_signature = lambda _ctx: ("sig",)
+    real_bind = adapter.bind_capture_inputs
+
+    def spy_bind(segment, bucket, setup_ctx):
+        bucket_inputs.append(bucket)
+        return real_bind(segment, bucket, setup_ctx)
+
+    adapter.bind_capture_inputs = spy_bind
+    worker._graph.cuda_graph_adapter = adapter
     monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "cur_batch", [10, 11], raising=False)
     monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "max_seqlen", 128, raising=False)
 
-    def fake_capture_inputs(*, bucket, num_heads):
-        bucket_inputs.append((bucket, num_heads))
-        return {
-            "input_ids": torch.empty((0, 1), dtype=torch.int64),
-            "cache_seqlens": torch.empty((0,), dtype=torch.int32),
-            "position_ids": torch.empty((0, 1), dtype=torch.int64),
-            "primary_slot_indices": torch.empty((0,), dtype=torch.int32),
-            "aux_slot_indices": torch.empty((0,), dtype=torch.int32),
-            "rank_token_counts": torch.zeros((2,), dtype=torch.int64),
-            "num_valid_tokens": torch.zeros((1,), dtype=torch.int32),
-        }
-
-    worker._make_glm5_whole_model_capture_inputs = fake_capture_inputs
     gpu_manager = types.SimpleNamespace(
         primary=FakeKVManager(),
         auxiliary=FakeKVManager(),
@@ -1402,7 +1422,7 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     expected_buckets = [8, 4, 2, 1]
     capture_manager = FakeManager.instances[-1]
     assert capture_manager.captured == expected_buckets
-    assert bucket_inputs == [(bucket, 64) for bucket in expected_buckets]
+    assert bucket_inputs == expected_buckets
     assert len(reuse_segment_kwargs) == 1
     assert reuse_segment_kwargs[0]["wrapper"].module.indexer is None
     # No budgets -> the AttnWrapperBase.current_phase_state().max_seqlen fallback (128) exceeds
@@ -1410,15 +1430,16 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     assert len(full_segment_kwargs) == 1
     assert full_segment_kwargs[0]["all_short"] is False
     assert reuse_segment_kwargs[0]["all_short"] is False
-    assert worker._graph.glm5_whole_model_all_short is False
+    assert adapter._all_short is False
     # The aux staging stream takes the aux pool's dtype (bf16 for an AoS pool).
     assert FakeWholeSegment.instances[-1].kwargs["aux_kv_staging_dtype"] is torch.bfloat16
-    assert worker._graph.glm5_whole_model_graph_capture_attempted_for_batch
-    assert worker._graph.glm5_whole_model_graph_signature == ("sig",)
+    assert adapter._capture_attempted
+    assert adapter._table_sig == ("sig",)
 
 
-def test_glm5_release_whole_model_graph_state_preserves_capture_inputs():
+def test_glm5_release_whole_model_graph_state_resets_graph_and_adapter():
     from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     class FakeBucketing:
         bucket_sizes = [4, 8]
@@ -1434,32 +1455,35 @@ def test_glm5_release_whole_model_graph_state_preserves_capture_inputs():
 
     worker = object.__new__(BatchGenWorker)
     manager = FakeManager()
-    capture_ids = object()
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
+    )
+    adapter._whole_model_active = True
+    adapter._table_sig = ("old",)
     worker.torch_device = torch.device("cpu")
     worker._graph = make_graph_state()
     worker._graph.cuda_graph_manager = manager
     worker._graph.whole_model_segment = object()
     worker._graph.whole_model_bucketing = FakeBucketing()
     worker._graph.whole_model_graph = True
-    worker._graph.glm5_whole_model_graph = True
-    worker._graph.glm5_whole_model_graph_signature = ("old",)
-    worker._graph.glm5_whole_model_capture_input_ids = capture_ids
-    worker._graph.cuda_graph_adapter = None
+    worker._graph.cuda_graph_adapter = adapter
 
-    worker._release_glm5_whole_model_graph_state(empty_cuda_cache=False)
+    worker._release_stale_whole_model_graph_state(empty_cuda_cache=False)
 
     assert manager.dropped == [4, 8]
     assert worker._graph.cuda_graph_manager is None
     assert worker._graph.whole_model_segment is None
     assert worker._graph.whole_model_bucketing is None
     assert not worker._graph.whole_model_graph
-    assert not worker._graph.glm5_whole_model_graph
-    assert worker._graph.glm5_whole_model_graph_signature is None
-    assert worker._graph.glm5_whole_model_capture_input_ids is capture_ids
+    assert not adapter._whole_model_active
+    assert adapter._table_sig is None
 
 
 def test_glm5_layer_signature_uses_stable_page_table_storage():
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     class FakeManager:
         def __init__(self, storage):
@@ -1473,14 +1497,9 @@ def test_glm5_layer_signature_uses_stable_page_table_storage():
 
     primary = FakeManager(torch.empty(4, 8, dtype=torch.int32))
     aux = FakeManager(torch.empty(4, 9, dtype=torch.int32))
-    worker = object.__new__(BatchGenWorker)
-    worker.gpu_paged_kv_cache_manager = types.SimpleNamespace(
-        primary=primary,
-        auxiliary=aux,
-    )
-    worker.core_engine = types.SimpleNamespace()
+    gpu_manager = types.SimpleNamespace(primary=primary, auxiliary=aux)
 
-    signature = worker._glm5_whole_model_graph_capture_signature()
+    signature = Glm5CudaGraphAdapter._table_signature_from_managers(gpu_manager)
 
     assert signature[0][0] == primary.storage.data_ptr()
     assert signature[0][1] == (4, 8)
@@ -1488,32 +1507,35 @@ def test_glm5_layer_signature_uses_stable_page_table_storage():
     assert signature[1][1] == (4, 9)
 
 
-def test_glm5_deep_free_resets_segmented_graph_capture_attempts(monkeypatch):
+def test_glm5_deep_free_resets_graph_runtime_and_adapter_state(monkeypatch):
     from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     class FakeModel:
         pass
 
-    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
-        GLM5ParallelStrategyManager,
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
     )
+    adapter._whole_model_active = True
+    adapter._failed_buckets = {64}
+    adapter._table_sig = object()
+    adapter._unavailable_reason = "stale"
 
     worker = object.__new__(BatchGenWorker)
     worker.rank = 0
-    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
     worker.model = FakeModel()
     worker.torch_device = torch.device("cpu")
     worker.parallel_manager = None
     worker._graph = make_graph_state()
     worker._graph.cuda_graph_manager = object()
+    worker._graph.cuda_graph_adapter = adapter
     worker._graph.whole_model_segment = object()
     worker._graph.whole_model_bucketing = object()
-    worker._graph.glm5_whole_model_capture_input_ids = object()
     worker._graph.whole_model_graph = True
-    worker._graph.glm5_whole_model_graph = True
-    worker._graph.glm5_whole_model_graph_failed_buckets = {64}
-    worker._graph.glm5_whole_model_graph_signature = object()
-    worker._graph.glm5_whole_model_graph_unavailable_reason = "stale"
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     worker.deep_free_model_memory()
@@ -1522,46 +1544,26 @@ def test_glm5_deep_free_resets_segmented_graph_capture_attempts(monkeypatch):
     assert worker._graph.cuda_graph_manager is None
     assert worker._graph.whole_model_segment is None
     assert worker._graph.whole_model_bucketing is None
-    assert worker._graph.glm5_whole_model_capture_input_ids is None
     assert not worker._graph.whole_model_graph
-    assert not worker._graph.glm5_whole_model_graph
-    assert worker._graph.glm5_whole_model_graph_failed_buckets == set()
-    assert worker._graph.glm5_whole_model_graph_signature is None
-    assert worker._graph.glm5_whole_model_graph_unavailable_reason is None
-    # The Phase-C segmented (layer / MoE / DSA) graph state is gone (S6).
+    assert not adapter._whole_model_active
+    assert adapter._failed_buckets == set()
+    assert adapter._table_sig is None
+    assert adapter._unavailable_reason is None
+    # Both Phase-C segmented and E2-c GLM-5/K2.5 fields are gone from GraphRuntime.
     for name in (
+        "glm5_whole_model_graph",
+        "glm5_whole_model_graph_failed_buckets",
+        "glm5_whole_model_graph_signature",
+        "glm5_whole_model_graph_unavailable_reason",
+        "k25_whole_model_graph",
         "glm5_moe_cuda_graph_manager",
         "glm5_layer_cuda_graph_manager",
-        "glm5_dsa_graph_capture_attempted_for_batch",
-        "glm5_moe_graph_capture_attempted_for_batch",
-        "glm5_layer_graph_capture_attempted_for_batch",
-        "glm5_dsa_graph_page_table_change_after_capture_logged",
-        "glm5_layer_graph_failed_buckets",
-        "glm5_moe_graph_failed_buckets",
-        "glm5_layer_graph_signature",
-        "glm5_layer_graph_max_seqlen",
     ):
         assert not hasattr(worker._graph, name), name
 
 
-def test_glm5_graph_path_log_flag_uses_batch_debug_only(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
-
-    worker = object.__new__(BatchGenWorker)
-    worker._debug_state_values = {"glm5_graph_path_log": True}
-
-    assert worker._glm5_graph_path_log_requested_for_current_batch()
-
-    worker._debug_state_values = None
-    assert not worker._glm5_graph_path_log_requested_for_current_batch()
-
-    # S6c: the retired env var is not honored.
-    monkeypatch.setenv("BATCHGEN_GLM5_GRAPH_PATH_LOG", "1")
-    assert not worker._glm5_graph_path_log_requested_for_current_batch()
-
-
 def test_glm5_graph_path_log_default_skips_hot_path_state(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     class RankCountsSentinel:
         @property
@@ -1571,49 +1573,70 @@ def test_glm5_graph_path_log_default_skips_hot_path_state(monkeypatch):
         def detach(self):
             raise AssertionError("rank_counts must not be copied to CPU")
 
-    from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (
-        GLM5ParallelStrategyManager,
-    )
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "batchgen_debug", None, raising=False)
+    # Retired env var must not activate hot-path logging.
+    monkeypatch.setenv("BATCHGEN_GLM5_GRAPH_PATH_LOG", "1")
 
-    worker = object.__new__(BatchGenWorker)
-    worker.rank = 0
-    worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
-    worker.model_name = "zai-org/GLM-5-FP8"
-    worker._debug_state_values = None
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
+    )
     monkeypatch.setattr(
-        worker,
-        "_glm5_whole_graph_path_state",
+        adapter,
+        "eligibility",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("state check")),
     )
 
-    worker._log_glm5_graph_path_for_forward(
+    adapter.on_decode_step_pre_forward(
+        manager=None,
         local_bsz=1,
         max_rank_bsz=1,
         rank_counts=RankCountsSentinel(),
-        gpu_manager=object(),
+        gpu_kv_manager=object(),
         decode_iter=7,
+        rank=0,
+        graph_required=False,
     )
 
 
-def test_glm5_graph_path_state_reports_over_bucket_eager(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
+def test_glm5_graph_path_state_reports_over_bucket_eager():
+    from batchgen.cuda_graph.adapter import BatchState, GraphMode
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
-    worker = object.__new__(BatchGenWorker)
-    worker.model_name = "zai-org/GLM-5-FP8"
-    worker.args = types.SimpleNamespace(enable_cuda_graph=True, disable_cuda_graphs=False)
-    worker._debug_state_values = None
-    worker._graph = make_graph_state()
-    worker._graph.glm5_whole_model_graph_unavailable_reason = None
-    worker._graph.cuda_graph_manager = types.SimpleNamespace(
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
+    )
+    adapter._ctx = types.SimpleNamespace(
         bucketing=BatchSizeBucketing([1, 2]),
+        max_seqlen_cap=8192,
+        gpu_kv_manager=object(),
+        num_heads=64,
     )
-    worker._graph.glm5_whole_model_graph = True
+    adapter._whole_model_active = True
 
-    assert worker._glm5_whole_graph_path_state(3) == (
-        "eager",
-        None,
-        "over_bucket",
+    decision = adapter.eligibility(
+        BatchState(
+            local_bsz=3,
+            max_rank_bsz=3,
+            rank_token_counts=None,
+            cache_seqlens=None,
+            position_ids=None,
+            max_seqlen=100,
+            cur_batch_sequence_ids=(),
+            gpu_kv_manager=None,
+            decode_iter=0,
+            graph_required=False,
+        )
     )
+    assert decision.mode is GraphMode.EAGER
+    assert decision.bucket is None
+    assert decision.reason == "over_bucket"
 
 
 def test_glm5_whole_model_segment_composes_decoder_layer_segments():

@@ -97,9 +97,6 @@ SPAN_FLOOR = GRAPH_CONTEXT_SPAN_FLOOR_TOKENS
 WARN_INTERVAL_S = _assigned_value(
     ast.parse(STEP_OBSERVABILITY_SOURCE.read_text()).body, "_GRAPH_SPAN_WARN_INTERVAL_S"
 )
-EAGER_SERVABLE_REASONS = _class_constant(
-    "_WHOLE_GRAPH_EAGER_SERVABLE_REASONS"
-)
 
 
 class _StubAttnWrapperBase:
@@ -421,60 +418,121 @@ def test_captured_span_helper_has_no_default_for_the_bound():
 # --------------------------------------------------------------------------- #
 
 
-def _path_state_worker(*, captured_span: int, bucket: int = 2):
-    bucketing = types.SimpleNamespace(get_padded_size=lambda n: bucket)
-    manager = types.SimpleNamespace(
-        bucketing=bucketing,
-        has_bucket_for_all_segments=lambda n: True,
+def _path_state_adapter(*, captured_span: int, bucket: int = 2):
+    from batchgen.models.glm.glm5.cuda_graph_adapter import (
+        Glm5CudaGraphAdapter,
+        SEGMENT_NAME_WHOLE_MODEL,
+        _Glm5AdapterContext,
     )
-    return types.SimpleNamespace(
-        model_name="glm-5.3",
-        _glm5_whole_model_graph_requested_for_current_batch=lambda: True,
-        _glm5_whole_model_graph_capture_signature=lambda bucket_: "sig",
-        _graph=make_graph_state(
-            glm5_whole_model_graph_unavailable_reason=None,
-            cuda_graph_manager=manager,
-            glm5_whole_model_graph=True,
-            glm5_whole_model_graph_failed_buckets=set(),
-            whole_model_segment=types.SimpleNamespace(max_seqlen=captured_span),
-            glm5_whole_model_all_short=False,
-            glm5_whole_model_index_topk=2048,
-            glm5_whole_model_graph_signature="sig",
-        ),
+
+    bucketing = types.SimpleNamespace(get_padded_size=lambda n: bucket)
+    adapter = Glm5CudaGraphAdapter(
+        model_config=types.SimpleNamespace(),
+        engine_config=types.SimpleNamespace(),
+        world_size=1,
+        rank=0,
+    )
+    adapter._ctx = _Glm5AdapterContext(
+        model=types.SimpleNamespace(),
+        bucketing=bucketing,
+        gpu_kv_manager=None,
+        world_size=1,
+        rank=0,
+        device=None,
+        max_seqlen_cap=captured_span,
+        whole_model_segment=types.SimpleNamespace(max_seqlen=captured_span),
+        bundle=None,
+        num_heads=64,
+        index_topk=2048,
+    )
+    adapter.capture_signature = lambda **kw: "sig"
+    adapter.record_capture(
+        segment_name=SEGMENT_NAME_WHOLE_MODEL,
+        bucket=bucket,
+        signature="sig",
+    )
+    return adapter
+
+
+def _make_batch_state(*, max_rank_bsz: int = 2, graph_required: bool = True):
+    from batchgen.cuda_graph.adapter import BatchState
+
+    return BatchState(
+        local_bsz=max_rank_bsz,
+        max_rank_bsz=max_rank_bsz,
+        rank_token_counts=None,
+        cache_seqlens=None,
+        position_ids=None,
+        max_seqlen=0,
+        cur_batch_sequence_ids=(),
+        gpu_kv_manager=None,
+        decode_iter=0,
+        graph_required=graph_required,
     )
 
 
 def test_step_past_the_span_reports_the_exceeds_capture_state(monkeypatch):
-    path_state = _compile("_glm5_whole_graph_path_state")
-    monkeypatch.setattr(_StubAttnWrapperBase, "max_seqlen", 65536)
-    worker = _path_state_worker(captured_span=32832)
+    from batchgen.cuda_graph.adapter import GraphMode
+    from batchgen.models.glm.glm5 import cuda_graph_adapter as mod
 
-    assert path_state(worker, 2) == ("eager", 2, "max_seqlen_exceeds_capture")
+    monkeypatch.setattr(mod, "AttnWrapperBase", _StubAttnWrapperBase)
+    monkeypatch.setattr(_StubAttnWrapperBase, "max_seqlen", 65536)
+    adapter = _path_state_adapter(captured_span=32832)
+
+    decision = adapter.eligibility(_make_batch_state(max_rank_bsz=2))
+    assert decision.mode is GraphMode.EAGER
+    assert decision.bucket == 2
+    assert decision.reason == "max_seqlen_exceeds_capture"
+    assert decision.span_exceeded == (65536, 32832)
+    assert decision.fail_on_eager is False
 
 
 def test_step_inside_the_span_replays_the_graph(monkeypatch):
-    path_state = _compile("_glm5_whole_graph_path_state")
+    from batchgen.cuda_graph.adapter import GraphMode
+    from batchgen.models.glm.glm5 import cuda_graph_adapter as mod
+
+    monkeypatch.setattr(mod, "AttnWrapperBase", _StubAttnWrapperBase)
     monkeypatch.setattr(_StubAttnWrapperBase, "max_seqlen", 65536)
-    worker = _path_state_worker(captured_span=1048576)
+    adapter = _path_state_adapter(captured_span=1048576)
 
-    assert path_state(worker, 2) == ("graph", 2, "captured")
+    decision = adapter.eligibility(_make_batch_state(max_rank_bsz=2))
+    assert decision.mode is GraphMode.WHOLE_MODEL
+    assert decision.bucket == 2
+    assert decision.reason == "captured"
+    assert decision.span_exceeded is None
+    assert decision.fail_on_eager is False
 
 
-def test_exceeds_capture_is_the_one_eager_servable_reason():
-    # Eager decode is length-agnostic, so this state is correctness-neutral.
-    # Every other reason means the capture is missing or stale, which must stay
-    # fail-loud rather than silently degrade a whole run to eager.
-    assert EAGER_SERVABLE_REASONS == frozenset({"max_seqlen_exceeds_capture"})
+def test_exceeds_capture_is_the_one_eager_servable_reason(monkeypatch):
+    # Eager decode is length-agnostic, so max_seqlen_exceeds_capture leaves
+    # fail_on_eager=False and populates span_exceeded; every other reason
+    # (e.g. missing bucket, changed page table) sets fail_on_eager=True.
+    from batchgen.models.glm.glm5 import cuda_graph_adapter as mod
+
+    monkeypatch.setattr(mod, "AttnWrapperBase", _StubAttnWrapperBase)
+    monkeypatch.setattr(_StubAttnWrapperBase, "max_seqlen", 65536)
+    adapter = _path_state_adapter(captured_span=32832)
+    span_decision = adapter.eligibility(_make_batch_state(max_rank_bsz=2, graph_required=True))
+    assert span_decision.reason == "max_seqlen_exceeds_capture"
+    assert span_decision.fail_on_eager is False
+    assert span_decision.span_exceeded == (65536, 32832)
+
+    # Different signature => not eager-servable => fail_on_eager=True.
+    monkeypatch.setattr(_StubAttnWrapperBase, "max_seqlen", 1024)
+    adapter.capture_signature = lambda **kw: "changed-sig"
+    stale_decision = adapter.eligibility(_make_batch_state(max_rank_bsz=2, graph_required=True))
+    assert stale_decision.reason == "page_table_storage_changed"
+    assert stale_decision.fail_on_eager is True
+    assert stale_decision.span_exceeded is None
 
 
 def test_decode_step_only_raises_for_a_non_eager_servable_reason():
-    """The required-graph fatal must sit under the eager-servable branch.
+    """The required-graph fatal must sit under the non-span_exceeded branch.
 
     This is the line that killed every rank: the decode step raised whenever
     no replayable graph existed, including for a step merely longer than the
     capture.
     """
-    # S4b: the decode loop body (and this raise) runs in DecoupledGpuDecode.
     engine_tree = ast.parse(
         (_WORKER_SRC.parent / "worker" / "decode_engine.py").read_text()
     )
@@ -491,14 +549,9 @@ def test_decode_step_only_raises_for_a_non_eager_servable_reason():
         for scope in (_worker_class(), engine_tree)
         for node in ast.walk(scope)
         if isinstance(node, ast.If)
-        and (
-            "_WHOLE_GRAPH_EAGER_SERVABLE_REASONS" in ast.unparse(node.test)
-            or "whole_graph_eager_servable_reasons" in ast.unparse(node.test)
-        )
+        and "span_exceeded" in ast.unparse(node.test)
     ]
     assert len(guards) == 1
-    # The raise is in the `else`, i.e. it is reached only for reasons eager
-    # decode cannot stand in for.
     assert raises[0] in list(ast.walk(ast.Module(body=guards[0].orelse, type_ignores=[])))
     assert raises[0] not in list(
         ast.walk(ast.Module(body=guards[0].body, type_ignores=[]))
@@ -508,16 +561,32 @@ def test_decode_step_only_raises_for_a_non_eager_servable_reason():
 def test_capture_no_longer_raises_when_the_batch_is_past_the_span():
     # Capturing at the span still serves every shorter step, so a batch that
     # is already longer is a WARN plus an eager step, not a capture error.
+    from pathlib import Path
+
+    adapter_path = (
+        Path(__file__).resolve().parents[1]
+        / "batchgen"
+        / "models"
+        / "glm"
+        / "glm5"
+        / "cuda_graph_adapter.py"
+    )
+    adapter_tree = ast.parse(adapter_path.read_text(encoding="utf-8"))
+    adapter_cls = next(
+        node
+        for node in adapter_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "Glm5CudaGraphAdapter"
+    )
     owners = [
         stmt
-        for stmt in _worker_class().body
+        for stmt in adapter_cls.body
         if isinstance(stmt, ast.FunctionDef)
-        and "self._glm5_dsa_graph_score_capacity_tokens" in ast.unparse(stmt)
+        and "self._score_capacity_tokens" in ast.unparse(stmt)
     ]
     assert len(owners) == 1
     src = ast.unparse(owners[0])
     assert "exceeds model/KV capacity" not in src
-    assert "self._warn_decode_graph_span_exceeded(" in src
+    assert "setup_ctx.warn_span_exceeded(" in src
     # The AST-wiring contract in test_glm5_worker_fa3_wiring.py pins this name.
     assert "graph_max_seqlen = int(capacity_seqlen)" in src
 

@@ -100,8 +100,6 @@ class _MockCaptureAdapter(ModelCudaGraphAdapter):
             max_seqlen_cap=256,
             criticality_probe=probe,
             update_criticality_probe=True,
-            oom_reset_flags=(("glm5_whole_model_graph", False),),
-            oom_failed_bucket_attr="glm5_whole_model_graph_failed_buckets",
         )
 
     def bind_capture_inputs(self, segment, bucket: int, setup_ctx: CaptureSetupContext) -> None:
@@ -110,6 +108,8 @@ class _MockCaptureAdapter(ModelCudaGraphAdapter):
             raise torch.OutOfMemoryError("input allocation failed")
 
     def on_capture_oom(self, bucket, manager, exc, setup_ctx: CaptureSetupContext) -> bool:
+        if bucket is not None:
+            self._failed_buckets.add(int(bucket))
         return self._suppress_oom
 
 
@@ -145,13 +145,15 @@ def test_nonfatal_capture_oom_matches_original_worker_terminal_state(
 
     graph = GraphRuntime()
     graph.new_manager = FakeManager
-    graph.cuda_graph_adapter = _MockCaptureAdapter(
+    adapter = _MockCaptureAdapter(
         events=events,
         installed_probe=installed_probe,
         probe_requested=probe_requested,
         failure_site=failure_site,
         suppress_oom=True,
     )
+    adapter._failed_buckets = set()
+    graph.cuda_graph_adapter = adapter
 
     outcomes = []
     real_setup = graph._setup_cuda_graphs
@@ -186,7 +188,7 @@ def test_nonfatal_capture_oom_matches_original_worker_terminal_state(
         _record_decode_graph_capture=lambda: events.append("record"),
         _warn_decode_graph_span_exceeded=lambda *_: None,
         _deployment_context_bound_tokens=lambda: 256,
-        _release_glm5_whole_model_graph_state=lambda **_: None,
+        _release_stale_whole_model_graph_state=lambda **_: None,
     )
     delegator = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
     assert delegator(worker, SimpleNamespace()) is None
@@ -199,7 +201,7 @@ def test_nonfatal_capture_oom_matches_original_worker_terminal_state(
     assert ("install" in events) is probe_requested
     assert ("capture" in events) is (failure_site == "capture")
     assert events[-2:] == [("drop", 4), "empty_cache"]
-    assert graph.glm5_whole_model_graph_failed_buckets == {4}
+    assert adapter._failed_buckets == {4}
     assert graph.cuda_graph_manager is None
     assert graph.whole_model_segment is None
     assert "record" not in events
@@ -229,7 +231,7 @@ def test_setup_cuda_graphs_without_adapter_fails_loud_k5():
         _record_decode_graph_capture=lambda: None,
         _warn_decode_graph_span_exceeded=lambda *_: None,
         _deployment_context_bound_tokens=lambda: 256,
-        _release_glm5_whole_model_graph_state=lambda **_: None,
+        _release_stale_whole_model_graph_state=lambda **_: None,
     )
     delegator = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
     with pytest.raises(RuntimeError, match="without a ModelCudaGraphAdapter"):
