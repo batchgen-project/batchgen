@@ -76,16 +76,38 @@ def project_mla_2d(
     q = F.linear(q_a_norm, module.q_b_proj.weight).view(
         n, module.num_heads, module.q_head_dim
     )
-    q_nope, q_rope = torch.split(
-        q, [module.qk_nope_head_dim, module.qk_rope_head_dim], dim=-1
-    )
-    q_rope = apply_rope_interleaved(
-        q_rope.transpose(0, 1), cos, sin
-    ).transpose(0, 1).contiguous()
+    q_nope = q[:, :, : module.qk_nope_head_dim]
+    q_rope_in = q[:, :, module.qk_nope_head_dim :]
+    kv_a_raw = F.linear(hidden_2d, module.kv_a_proj_with_mqa.weight)
 
+    kv_lora = module.config.kv_lora_rank
+    half_rope = module.qk_rope_head_dim // 2
+    if (
+        hidden_2d.is_cuda
+        and hidden_2d.dtype in (torch.bfloat16, torch.float16)
+        and (kv_lora & (kv_lora - 1)) == 0
+        and (half_rope & (half_rope - 1)) == 0
+    ):
+        from batchgen.models.hy.hy_v4.fused_ops import (
+            fused_interleaved_rope_q_and_kv,
+        )
+
+        q_rope, new_kv = fused_interleaved_rope_q_and_kv(
+            q_rope_in,
+            kv_a_raw,
+            module.kv_a_layernorm.weight,
+            cos,
+            sin,
+            module.kv_a_layernorm.variance_epsilon,
+        )
+        return q_a_norm, q_nope, q_rope, new_kv
+
+    q_rope = apply_rope_interleaved(
+        q_rope_in.transpose(0, 1), cos, sin
+    ).transpose(0, 1).contiguous()
     kv_a, k_rope = torch.split(
-        F.linear(hidden_2d, module.kv_a_proj_with_mqa.weight),
-        [module.config.kv_lora_rank, module.qk_rope_head_dim],
+        kv_a_raw,
+        [kv_lora, module.qk_rope_head_dim],
         dim=-1,
     )
     c_kv = module.kv_a_layernorm(kv_a)
@@ -131,14 +153,22 @@ def finish_absorbed_with_sink(
     o_v = torch.bmm(o_latent.transpose(0, 1), w_uv_t).transpose(0, 1)
 
     lse_nh = _normalize_lse_nh(lse, n, h_local)
-    sink = module.learnable_sink_param.float().view(1, h_local, 1)
-    sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
-    gate = torch.sigmoid(
-        F.linear(hidden_2d, module.linear_gate.weight).float()
-    ).view(n, h_local, module.v_head_dim)
-    gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
-        n, h_local * module.v_head_dim
-    )
+    gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
+    if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
+        from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
+
+        gated = fused_sink_sigmoid_gate(
+            o_v, lse_nh, module.learnable_sink_param, gate_logits
+        )
+    else:
+        sink = module.learnable_sink_param.float().view(1, h_local, 1)
+        sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
+        gate = torch.sigmoid(gate_logits.float()).view(
+            n, h_local, module.v_head_dim
+        )
+        gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
+            n, h_local * module.v_head_dim
+        )
     out = F.linear(gated, module.o_proj.weight)
     return _reduce_tp(module, out)
 
@@ -186,14 +216,22 @@ def finish_dense_with_sink(
     n = hidden_2d.shape[0]
     h_local = module.num_heads
     lse_nh = _normalize_lse_nh(lse, n, h_local, layout=lse_layout)
-    sink = module.learnable_sink_param.float().view(1, h_local, 1)
-    sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
-    gate = torch.sigmoid(
-        F.linear(hidden_2d, module.linear_gate.weight).float()
-    ).view(n, h_local, module.v_head_dim)
-    gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
-        n, h_local * module.v_head_dim
-    )
+    gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
+    if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
+        from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
+
+        gated = fused_sink_sigmoid_gate(
+            o_v, lse_nh, module.learnable_sink_param, gate_logits
+        )
+    else:
+        sink = module.learnable_sink_param.float().view(1, h_local, 1)
+        sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
+        gate = torch.sigmoid(gate_logits.float()).view(
+            n, h_local, module.v_head_dim
+        )
+        gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
+            n, h_local * module.v_head_dim
+        )
     out = F.linear(gated, module.o_proj.weight)
     return _reduce_tp(module, out)
 

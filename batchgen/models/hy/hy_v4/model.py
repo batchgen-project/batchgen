@@ -36,6 +36,20 @@ class HyV4RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and self.weight.dtype == x.dtype
+        ):
+            from batchgen_kernels.common.mgn import fused_rmsnorm
+
+            orig_shape = x.shape
+            out = fused_rmsnorm(
+                x.reshape(-1, orig_shape[-1]).contiguous(),
+                self.weight,
+                self.variance_epsilon,
+            )
+            return out.view(orig_shape)
         dtype = x.dtype
         x = x.to(torch.float32)
         variance = x.pow(2).mean(-1, keepdim=True)
@@ -361,9 +375,54 @@ class HyV4MoEGate(nn.Module):
         self.e_score_correction_bias = nn.Parameter(
             torch.zeros(config.n_routed_experts))
 
+    def _router_logits_fp32(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if (
+            x2d.is_cuda
+            and x2d.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+        ):
+            # BF16 Tensor Core GEMM accumulates in FP32 and writes FP32 directly
+            # without materializing an FP32 copy of hidden_states or weight.
+            return torch.mm(x2d, self.weight.t(), out_dtype=torch.float32)
+        return F.linear(x2d.float(), self.weight.float())
+
+    def route_local_ep(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        expert_start: int,
+        num_local_experts: int,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fused router + resident-EP local-expert filter + optional padded-row mask."""
+        from batchgen.models.hy.hy_v4.fused_ops import fused_hy4_router_topk
+
+        logits = self._router_logits_fp32(hidden_states)
+        return fused_hy4_router_topk(
+            logits,
+            self.e_score_correction_bias,
+            top_k=self.num_experts_per_tok,
+            norm_topk_prob=self.norm_topk_prob,
+            routed_scaling_factor=self.routed_scaling_factor,
+            expert_start=expert_start,
+            num_local_experts=num_local_experts,
+            valid_mask=valid_mask,
+        )
+
     def forward(self, hidden_states: torch.Tensor
                 ) -> Tuple[torch.Tensor, torch.Tensor]:
-        logits = F.linear(hidden_states.float(), self.weight.float())
+        logits = self._router_logits_fp32(hidden_states)
+        if logits.is_cuda:
+            from batchgen.models.hy.hy_v4.fused_ops import fused_hy4_router_topk
+
+            return fused_hy4_router_topk(
+                logits,
+                self.e_score_correction_bias,
+                top_k=self.num_experts_per_tok,
+                norm_topk_prob=self.norm_topk_prob,
+                routed_scaling_factor=self.routed_scaling_factor,
+            )
         scores = torch.sigmoid(logits)
         biased = scores + self.e_score_correction_bias.float().unsqueeze(0)
         _, topk_indices = torch.topk(

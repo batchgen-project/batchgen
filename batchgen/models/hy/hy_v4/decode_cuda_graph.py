@@ -222,6 +222,10 @@ class HyV4DecodeStepGraph:
         self.tp_group = tp_group
         self.max_context_length = int(max_context_length)
         self.shared_expert_weights = dict(shared_expert_weights)
+        self._shared_expert_packed: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {
+            layer_idx: (torch.cat((gw, uw), dim=0).contiguous(), dw)
+            for layer_idx, (gw, uw, dw) in shared_expert_weights.items()
+        }
         self.hidden_size = int(model_config.hidden_size)
         self.num_layers = int(model_config.num_hidden_layers)
         self.index_topk = int(model_config.index_topk)
@@ -417,16 +421,21 @@ class HyV4DecodeStepGraph:
         padded_valid_col: Optional[torch.Tensor],
         original_map: Optional[torch.Tensor],
         original_valid_col: Optional[torch.Tensor],
+        all_valid_mask: Optional[torch.Tensor],
     ) -> torch.Tensor:
+        from batchgen.models.hy.hy_v4.fused_ops import fused_silu_mul_packed
         from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
 
         resident = moe._resident_ep_moe
         if self.tp_size > 1:
             local_bucket = bucket // self.tp_size
             padded = h2d.index_select(0, padded_map) * padded_valid_col
-            x_local = padded.narrow(0, self.tp_rank * local_bucket, local_bucket).contiguous()
+            x_local = padded.narrow(
+                0, self.tp_rank * local_bucket, local_bucket
+            ).contiguous()
         else:
             local_bucket = bucket
+            padded = h2d
             x_local = h2d
 
         num_global = resident.world_size * local_bucket
@@ -439,13 +448,12 @@ class HyV4DecodeStepGraph:
             with resident.comm.change_state(enable=True):
                 resident.comm.all_gather(all_tokens, x_local)
 
-        topk_weights, topk_indices = moe.gate(all_tokens)
-        local_ids = topk_indices - resident.expert_start
-        local_mask = (local_ids >= 0) & (local_ids < resident.num_local_experts)
-        local_ids = torch.where(
-            local_mask, local_ids, torch.full_like(local_ids, -1)
+        masked_weight, local_ids = moe.gate.route_local_ep(
+            all_tokens,
+            expert_start=resident.expert_start,
+            num_local_experts=resident.num_local_experts,
+            valid_mask=all_valid_mask,
         )
-        masked_weight = topk_weights * local_mask.to(topk_weights.dtype)
 
         partial = fused_moe_bf16(
             all_tokens,
@@ -455,25 +463,46 @@ class HyV4DecodeStepGraph:
             local_ids,
             swiglu_limit=resident.swiglu_limit,
         )
-        if resident.world_size > 1:
-            with resident.comm.change_state(enable=True):
-                resident.comm.all_reduce(partial, op=ReduceOp.SUM)
 
+        # Compute TP-sharded shared expert on the permuted group rows and fold
+        # directly into this TP group's slice of ``partial`` before the world EP
+        # combine: each TP rank adds its own partial sum, so the EP SUM reduces
+        # both routed and shared experts together with zero extra TP all_reduce.
+        guw, dw = self._shared_expert_packed[layer_idx]
+        act = fused_silu_mul_packed(F.linear(padded, guw))
+        shared_part = F.linear(act, dw)
         if self.tp_size > 1:
-            # All ranks in the TP group sit contiguously in ``partial`` after the
-            # world EP all_reduce: slicing directly avoids a redundant TP all_gather.
             tp_group_start = (resident.rank // self.tp_size) * bucket
-            group_partial = partial.narrow(0, tp_group_start, bucket)
-            routed = group_partial.index_select(0, original_map) * original_valid_col
+            partial.narrow(0, tp_group_start, bucket).add_(shared_part)
         else:
-            routed = partial.narrow(0, resident.rank * local_bucket, local_bucket)
+            partial.narrow(0, resident.rank * local_bucket, local_bucket).add_(
+                shared_part
+            )
 
-        gw, uw, dw = self.shared_expert_weights[layer_idx]
-        act = (F.silu(F.linear(h2d, gw).float()) * F.linear(h2d, uw).float()).to(h2d.dtype)
-        shared = F.linear(act, dw)
-        if self.tp_size > 1:
-            dist.all_reduce(shared, group=self.tp_group)
-        return routed + shared
+        if resident.world_size > 1:
+            # Reduce-scatter across world EP halves inter-node combine traffic
+            # vs all_reduce; within a TP node, NVLink all_gather reconstructs
+            # the group's contiguous bucket slice.
+            my_slice = torch.empty(
+                (local_bucket, self.hidden_size),
+                dtype=partial.dtype,
+                device=self.device,
+            )
+            with resident.comm.change_state(enable=True):
+                resident.comm.reduce_scatter(my_slice, partial, op=ReduceOp.SUM)
+            if self.tp_size > 1:
+                group_combined = torch.empty(
+                    (bucket, self.hidden_size),
+                    dtype=partial.dtype,
+                    device=self.device,
+                )
+                dist.all_gather_into_tensor(
+                    group_combined, my_slice, group=self.tp_group
+                )
+                return group_combined.index_select(0, original_map) * original_valid_col
+            return my_slice
+
+        return partial
 
     def _forward_body(
         self,
@@ -518,12 +547,8 @@ class HyV4DecodeStepGraph:
             maps = self._row_maps[bucket]
             selector_row = num_valid_tokens.reshape(1).to(torch.long).clamp(min=0, max=bucket)
             padded_map = maps.padded_indices.index_select(0, selector_row).squeeze(0)
-            padded_valid_col = (
-                maps.padded_valid.index_select(0, selector_row)
-                .squeeze(0)
-                .to(torch.bfloat16)
-                .unsqueeze(-1)
-            )
+            padded_valid_1d = maps.padded_valid.index_select(0, selector_row).squeeze(0)
+            padded_valid_col = padded_valid_1d.to(torch.bfloat16).unsqueeze(-1)
             original_map = maps.original_indices.index_select(0, selector_row).squeeze(0)
             original_valid_col = (
                 maps.original_valid.index_select(0, selector_row)
@@ -531,8 +556,32 @@ class HyV4DecodeStepGraph:
                 .to(torch.bfloat16)
                 .unsqueeze(-1)
             )
+            local_bucket = bucket // self.tp_size
+            local_valid_i32 = (
+                padded_valid_1d.narrow(0, self.tp_rank * local_bucket, local_bucket)
+                .to(torch.int32)
+                .contiguous()
+            )
         else:
             padded_map = padded_valid_col = original_map = original_valid_col = None
+            local_bucket = bucket
+            local_valid_i32 = valid_1d.to(torch.int32).contiguous()
+
+        all_valid_mask: Optional[torch.Tensor] = None
+        if self.model_config.first_k_dense_replace < self.num_layers:
+            first_moe = layers[self.model_config.first_k_dense_replace].mlp
+            first_resident = getattr(first_moe, "_resident_ep_moe", None)
+            if first_resident is not None:
+                if first_resident.world_size == 1:
+                    all_valid_mask = local_valid_i32
+                else:
+                    all_valid_mask = torch.empty(
+                        (first_resident.world_size * local_bucket,),
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                    with first_resident.comm.change_state(enable=True):
+                        first_resident.comm.all_gather(all_valid_mask, local_valid_i32)
 
         mla_schedule = None
         mqa_schedule_meta = None
@@ -634,7 +683,7 @@ class HyV4DecodeStepGraph:
                 )
                 attn_out = finish_absorbed_with_sink(attn, o_latent, lse, normed)
             else:
-                q_abs = absorb_q(attn, q_nope)
+                q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
                 query = (
                     torch.cat((q_abs, q_rope), dim=-1)
                     .unsqueeze(1)
@@ -672,6 +721,7 @@ class HyV4DecodeStepGraph:
                     padded_valid_col=padded_valid_col,
                     original_map=original_map,
                     original_valid_col=original_valid_col,
+                    all_valid_mask=all_valid_mask,
                 )
             mlp_out = torch.where(valid_col, mlp_out, zero_2d)
             x = hy4_hc_post(mlp_out, x, post_gates)

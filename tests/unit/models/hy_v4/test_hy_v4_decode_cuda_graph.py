@@ -81,3 +81,97 @@ def test_project_lm_head_preserves_fp32_contract():
     out_bf16 = project_lm_head(lm_head, hidden, enable_fp32=False)
     assert out_bf16.dtype == torch.bfloat16
     assert torch.equal(out_bf16, lm_head(hidden))
+
+
+def test_route_local_ep_matches_gate_plus_local_and_valid_mask():
+    from batchgen.models.hy.hy_v4.config import HyV4Config
+    from batchgen.models.hy.hy_v4.model import HyV4MoEGate
+
+    torch.manual_seed(0)
+    cfg = HyV4Config(
+        num_hidden_layers=2,
+        hidden_size=32,
+        n_routed_experts=16,
+        num_experts_per_tok=4,
+    )
+    gate = HyV4MoEGate(cfg)
+    with torch.no_grad():
+        gate.weight.normal_(0.0, 0.02)
+        gate.e_score_correction_bias.normal_(0.0, 0.05)
+    x = torch.randn(10, 32)
+    valid_mask = torch.tensor([1, 1, 0, 1, 0, 0, 1, 1, 1, 0], dtype=torch.int32)
+
+    ref_w, ref_i = gate(x)
+    local_ids = ref_i - 4
+    local_mask = (local_ids >= 0) & (local_ids < 4) & valid_mask.bool().unsqueeze(-1)
+    ref_local_i = torch.where(local_mask, local_ids, torch.full_like(local_ids, -1))
+    ref_local_w = ref_w * local_mask.to(ref_w.dtype)
+
+    got_w, got_i = gate.route_local_ep(
+        x, expert_start=4, num_local_experts=4, valid_mask=valid_mask
+    )
+    assert torch.equal(got_i, ref_local_i)
+    assert torch.allclose(got_w, ref_local_w, atol=1e-6, rtol=1e-6)
+
+
+def test_folded_shared_ep_reduce_scatter_algebra_tp8_dp4():
+    """Verify shared-expert folding into EP reduce_scatter + TP all_gather."""
+    torch.manual_seed(7)
+    world_size, tp_size = 32, 8
+    dp_groups = world_size // tp_size
+    bucket = 16
+    local_bucket = bucket // tp_size
+    hidden = 12
+    maps = _build_bucket_row_maps(bucket, tp_size, torch.device("cpu"))
+
+    valid_counts = [0, 3, 11, 16]
+    h2d_per_group = [torch.randn(bucket, hidden) for _ in range(dp_groups)]
+    # Synthetic routed partial contribution per rank over all 4*bucket global rows.
+    routed_partials = [
+        torch.randn(world_size * local_bucket, hidden) for _ in range(world_size)
+    ]
+    # Synthetic TP-sharded shared linear operator per rank.
+    shared_w = [torch.randn(hidden, hidden) * 0.1 for _ in range(world_size)]
+
+    # Reference: all_reduce routed, then add TP-all-reduced shared.
+    total_routed = sum(routed_partials)
+    ref_group_out = []
+    for g in range(dp_groups):
+        vc = valid_counts[g]
+        orig_map = maps.original_indices[vc]
+        orig_valid = maps.original_valid[vc].float().unsqueeze(-1)
+        routed_g = total_routed[g * bucket : (g + 1) * bucket].index_select(0, orig_map) * orig_valid
+        h2d_valid = h2d_per_group[g].clone()
+        h2d_valid[vc:] = 0
+        shared_g = sum(
+            h2d_valid @ shared_w[g * tp_size + r].t() for r in range(tp_size)
+        )
+        ref_group_out.append(routed_g + shared_g)
+
+    # Folded: each rank adds shared(padded) into partial[g*bucket:(g+1)*bucket],
+    # reduce_scatter across world_size, then all_gather across tp_group.
+    folded_partials = []
+    for rank in range(world_size):
+        g = rank // tp_size
+        vc = valid_counts[g]
+        padded_map = maps.padded_indices[vc]
+        padded_valid = maps.padded_valid[vc].float().unsqueeze(-1)
+        padded = h2d_per_group[g].index_select(0, padded_map) * padded_valid
+        p = routed_partials[rank].clone()
+        p[g * bucket : (g + 1) * bucket].add_(padded @ shared_w[rank].t())
+        folded_partials.append(p)
+
+    reduced_sum = sum(folded_partials)
+    for g in range(dp_groups):
+        vc = valid_counts[g]
+        orig_map = maps.original_indices[vc]
+        orig_valid = maps.original_valid[vc].float().unsqueeze(-1)
+        slices = [
+            reduced_sum[
+                (g * tp_size + r) * local_bucket : (g * tp_size + r + 1) * local_bucket
+            ]
+            for r in range(tp_size)
+        ]
+        group_combined = torch.cat(slices, dim=0)
+        got = group_combined.index_select(0, orig_map) * orig_valid
+        assert torch.allclose(got, ref_group_out[g], atol=1e-5, rtol=1e-5)
