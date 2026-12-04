@@ -360,9 +360,10 @@ def test_the_decode_release_resets_the_k25_descriptors():
 def test_the_oom_rollback_quarantines_only_the_failing_bucket():
     """PINNED, NOT ENDORSED: the capture-OOM bookkeeping gap.
 
-    The GLM-5 capture-OOM handler nulls the whole manager but adds only the
-    bucket that failed to the failed set, so buckets already captured in that
-    episode are dropped with the manager yet stay eligible next warmup.
+    The capture-OOM handler nulls the whole manager but records only the
+    bucket that failed into the adapter-declared failed set, so buckets
+    already captured in that episode are dropped with the manager yet stay
+    eligible next warmup.
     """
     setup = _worker_method("_setup_cuda_graphs")
     handler = next(
@@ -371,16 +372,15 @@ def test_the_oom_rollback_quarantines_only_the_failing_bucket():
         if isinstance(node, ast.ExceptHandler)
         and "OutOfMemoryError" in ast.unparse(node.type)
     )
-    adds = [
+    records = [
         ast.unparse(node)
         for node in ast.walk(handler)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func)
-        == "self._graph.glm5_whole_model_graph_failed_buckets.add"
+        and ast.unparse(node.func) == "self._graph.record_failed_bucket"
     ]
-    assert adds == [
-        "self._graph.glm5_whole_model_graph_failed_buckets.add(capture_bucket)"
-    ], adds
+    assert records == [
+        "self._graph.record_failed_bucket(plan.oom_failed_bucket_attr, current_bucket)"
+    ], records
     assert "cuda_graph_manager" in _graph_fields_assigned_in(handler)
 
 
@@ -404,12 +404,15 @@ def test_a_failed_bucket_is_added_and_filters_the_capture_list():
 
 
 def test_the_capture_loop_filters_against_the_runtimes_failed_set():
-    # Repatriation: the capture loop's text lives in GraphRuntime now; the
-    # pin reads the delegated engine body (verbatim worker spelling).
+    # E2-b: GraphRuntime snapshots failed_buckets into CaptureSetupContext and
+    # Glm5CudaGraphAdapter.check_capture_reuse filters against it.
     src = delegated_method_source("_setup_cuda_graphs")
-    assert (
-        "failed_buckets = ctx._graph.glm5_whole_model_graph_failed_buckets" in src
-    )
+    assert "capture_reuse_snapshot()" in src
+    assert "failed_buckets=failed_buckets" in src
+    adapter_src = (
+        _ROOT / "batchgen" / "models" / "glm" / "glm5" / "cuda_graph_adapter.py"
+    ).read_text()
+    assert "setup_ctx.failed_buckets" in adapter_src
 
 
 # --------------------------------------------------------------------------- #
@@ -683,16 +686,10 @@ def test_graph_runtime_never_names_worker():
         "_decode_graph_bucket_sizes", "_max_decode_rank_bsz",
         "_assert_decode_graph_capture_allowed", "_bind_graph_capture_kv_manager",
         "_bind_graph_capture_kv_managers", "_record_decode_graph_capture",
-        "_glm5_whole_model_graph_requested_for_current_batch",
-        "_glm5_whole_model_graph_capture_signature",
-        "_glm5_whole_model_graph_timing_requested_for_current_batch",
-        "_glm5_dsa_graph_score_capacity_tokens",
-        "_deployment_context_bound_tokens",
         "_warn_decode_graph_span_exceeded",
-        "_glm5_dsa_graph_required_tokens",
-        "_release_glm5_whole_model_graph_state",
-        "_glm5_whole_model_graph_probe_layers",
-        "_make_glm5_whole_model_capture_inputs",
+        "_required_graph_tokens",
+        "_deployment_context_bound_tokens",
+        "_release_stale_graph_state",
     }
     assert {arg.arg for arg in setup.args.kwonlyargs} == expected_helpers
     assert all(ast.unparse(arg.annotation) == "Callable" for arg in setup.args.kwonlyargs)

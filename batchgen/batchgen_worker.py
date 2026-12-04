@@ -230,7 +230,6 @@ from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.utils import config_torch_module_initializer
 from batchgen.config.model_name_utils import (
-	is_kimi_k25_backend_model,
 	# Re-exported for the worker main loop: which served ids take the
 	# pre-readiness startup is a model-name fact (exact ids, not a family).
 	runs_startup_before_readiness,
@@ -12177,32 +12176,25 @@ class BatchGenWorker:
 		)
 
 	def _warmup_cuda_graphs(self):
-		"""One-time CUDA graph warmup phase with model guard.
-
-		Called from generate() after model and GPU KV manager are ready.
-		Only captures graphs for supported models (currently GPT-OSS-120B).
-		"""
-		# Model guard: only capture for supported models
-		# Phase C: layer / MoE / DSA / DSA-full segmented graph modes are retired
-		# (predicate functions return False); only the whole-model graph remains
-		# on GLM-5, plus K2.5's per-layer attn segment and GPT-OSS-120B's
-		# whole-model graph.
-		model_name = getattr(self, 'model_name', '') or ''
-		model_name_l = model_name.lower()
-		glm5_whole_graph_enabled = (
-			self._glm5_whole_model_graph_requested_for_current_batch()
+		"""One-time CUDA graph warmup phase routed through the model's adapter."""
+		args = getattr(self, "args", None)
+		if getattr(args, "disable_cuda_graphs", False):
+			return
+		enable_graphs = bool(
+			getattr(self.engine_config.Basic_Config, "enable_cuda_graphs", False)
+			or getattr(args, "enable_cuda_graph", False)
 		)
+		if not enable_graphs:
+			return
 		if not self.engine_config.Basic_Config.enable_cuda_graphs:
-			if glm5_whole_graph_enabled:
-				self.engine_config.Basic_Config.enable_cuda_graphs = True
-			else:
-				return
-		if (
-			"gpt-oss-120b" not in model_name_l
-			and not is_kimi_k25_backend_model(model_name)
-			and not glm5_whole_graph_enabled
-		):
-			logging.info(f"Rank {self.rank}: CUDA graphs not supported for '{model_name}', skipping")
+			self.engine_config.Basic_Config.enable_cuda_graphs = True
+		adapter = self._graph.cuda_graph_adapter
+		if adapter is None or not adapter.is_supported(self.engine_config):
+			logging.info(
+				"Rank %s: CUDA graphs not supported via adapter for '%s', skipping",
+				self.rank,
+				getattr(self, "model_name", "") or "",
+			)
 			return
 
 		gpu_manager = self._get_cuda_graph_gpu_manager()
@@ -12860,7 +12852,17 @@ class BatchGenWorker:
 		method had already assigned them. Explicit helpers and graph/model/KV
 		mutations stay live; a caught OOM that returns normally binds its outcome.
 		"""
+		from batchgen.models.wrappers.attention import AttnWrapperBase
 		from batchgen.worker.graph_runtime import GRAPH_SETUP_UNCHANGED, GraphSetupContext
+
+		debug_fn = getattr(self, "_debug_values", None)
+		debug_values = debug_fn() if callable(debug_fn) else None
+		req_fn = getattr(self, "_glm5_dsa_graph_required_tokens", None)
+		required_graph_tokens = (
+			(lambda seq_ids, page_size: req_fn(seq_ids, page_size=page_size))
+			if callable(req_fn)
+			else None
+		)
 
 		ctx = GraphSetupContext(
 			_graph=self._graph,
@@ -12879,6 +12881,10 @@ class BatchGenWorker:
 			_current_decode_rank_token_counts=getattr(self, "_current_decode_rank_token_counts", None),
 			_criticality_probe_recapture=getattr(self, "_criticality_probe_recapture", False),
 			_criticality_probe_request=getattr(self, "_criticality_probe_request", None),
+			engine_config=getattr(self, "engine_config", None),
+			cur_batch=tuple(AttnWrapperBase.current_phase_state().cur_batch or ()),
+			current_max_seqlen=int(AttnWrapperBase.current_phase_state().max_seqlen or 0),
+			debug_values=debug_values if isinstance(debug_values, dict) else None,
 		)
 		outcome = self._graph._setup_cuda_graphs(
 			ctx, gpu_manager,
@@ -12888,16 +12894,10 @@ class BatchGenWorker:
 			_bind_graph_capture_kv_manager=self._bind_graph_capture_kv_manager,
 			_bind_graph_capture_kv_managers=self._bind_graph_capture_kv_managers,
 			_record_decode_graph_capture=self._record_decode_graph_capture,
-			_glm5_whole_model_graph_requested_for_current_batch=self._glm5_whole_model_graph_requested_for_current_batch,
-			_glm5_whole_model_graph_capture_signature=self._glm5_whole_model_graph_capture_signature,
-			_glm5_whole_model_graph_timing_requested_for_current_batch=self._glm5_whole_model_graph_timing_requested_for_current_batch,
-			_glm5_dsa_graph_score_capacity_tokens=self._glm5_dsa_graph_score_capacity_tokens,
-			_deployment_context_bound_tokens=self._deployment_context_bound_tokens,
-			_warn_decode_graph_span_exceeded=self._warn_decode_graph_span_exceeded,
-			_glm5_dsa_graph_required_tokens=self._glm5_dsa_graph_required_tokens,
-			_release_glm5_whole_model_graph_state=self._release_glm5_whole_model_graph_state,
-			_glm5_whole_model_graph_probe_layers=self._glm5_whole_model_graph_probe_layers,
-			_make_glm5_whole_model_capture_inputs=self._make_glm5_whole_model_capture_inputs,
+			_warn_decode_graph_span_exceeded=getattr(self, "_warn_decode_graph_span_exceeded", None),
+			_required_graph_tokens=required_graph_tokens,
+			_deployment_context_bound_tokens=getattr(self, "_deployment_context_bound_tokens", None),
+			_release_stale_graph_state=getattr(self, "_release_glm5_whole_model_graph_state", None),
 		)
 		if outcome._decode_graph_ladder_logged is not GRAPH_SETUP_UNCHANGED:
 			self._decode_graph_ladder_logged = outcome._decode_graph_ladder_logged

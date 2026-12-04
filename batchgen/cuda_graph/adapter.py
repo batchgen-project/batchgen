@@ -28,7 +28,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Hashable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Hashable, Iterable, List, Literal, Optional, Sequence, Tuple
 
 import torch
 
@@ -144,6 +144,94 @@ class SegmentBundle:
 
 
 # ---------------------------------------------------------------------------
+# Capture-strategy contracts (GraphRuntime._setup_cuda_graphs -> adapter)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CaptureSetupContext:
+    """Worker-free frozen snapshot passed to `ModelCudaGraphAdapter` during capture.
+
+    Carries zero `BatchGenWorker` references: adapters receive only the model,
+    config, KV manager, rank/geometry metadata, and narrow lifecycle callbacks
+    owned by the graph setup orchestrator.
+    """
+    model: Any
+    model_name: str
+    model_config: Any
+    engine_config: Any
+    args: Any
+    bucketing: BatchSizeBucketing
+    gpu_kv_manager: Any
+    core_engine: Any
+    device: torch.device
+    rank: int
+    world_size: int
+    local_bsz: int
+    max_bsz: int
+    rank_token_counts: Optional[torch.Tensor]
+    disable_decode_host_kv_staging: bool
+    deployment_context_tokens: int
+    criticality_probe_request: Any
+    criticality_probe_recapture: bool
+    cur_batch: Tuple[int, ...] = ()
+    current_max_seqlen: int = 0
+    capture_attempted: bool = False
+    failed_buckets: frozenset = field(default_factory=frozenset)
+    existing_signature: Any = None
+    debug_values: Optional[Dict[str, Any]] = None
+    bind_capture_kv_manager: Optional[Callable[[Any], None]] = None
+    bind_capture_kv_managers: Optional[Callable[[Any, Any], None]] = None
+    warn_span_exceeded: Optional[Callable[[int, int], None]] = None
+    required_tokens_fn: Optional[Callable[[Sequence[int], int], int]] = None
+    deployment_context_tokens_fn: Optional[Callable[[], int]] = None
+    release_stale_graph_state: Optional[Callable[..., None]] = None
+
+
+@dataclass(frozen=True)
+class CaptureReuseDecision:
+    """Result of `adapter.check_capture_reuse(...)`.
+
+    `action`:
+      - ``"capture"``: proceed to capture ``capture_buckets``.
+      - ``"reuse"``: existing graphs cover all requested buckets; skip capture.
+      - ``"defer"``: wrapper/batch state not yet bound; skip capture without
+        marking the attempt complete.
+      - ``"skip_eager"``: fall back to eager for this batch without recapturing.
+    """
+    action: Literal["reuse", "capture", "defer", "skip_eager"]
+    capture_buckets: Tuple[int, ...] = ()
+    reason: str = ""
+    mark_capture_attempted: bool = False
+    runtime_flags: Tuple[Tuple[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class CapturePlan:
+    """Model-owned capture plan executed by `GraphRuntime._setup_cuda_graphs`.
+
+    `GraphRuntime` owns `CUDAGraphManager` creation, segment registration, K1
+    capture-once gating, collective barriers, `warmup_and_capture_*`, and OOM
+    handling; the adapter supplies the segments, bucket order, and pre/post
+    model hooks.
+    """
+    segments: Tuple[Tuple[str, CapturableSegment], ...]
+    whole_model_segment: Optional[CapturableSegment] = None
+    whole_model_segment_name: Optional[str] = None
+    whole_model_graph: bool = True
+    capture_buckets: Tuple[int, ...] = ()
+    per_bucket_capture: bool = False
+    requires_collective_barrier: bool = True
+    max_seqlen_cap: int = 0
+    criticality_probe: Optional[Any] = None
+    update_criticality_probe: bool = False
+    release_stale_before_capture: bool = False
+    runtime_flags: Tuple[Tuple[str, Any], ...] = ()
+    oom_reset_flags: Tuple[Tuple[str, Any], ...] = ()
+    oom_failed_bucket_attr: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
 # Adapter ABC
 # ---------------------------------------------------------------------------
 
@@ -240,6 +328,129 @@ class ModelCudaGraphAdapter(ABC):
         `get_static_input_specs(bucket)` keys exactly. Tensors are copied
         into the segment's static buffers by the manager.
         """
+
+    # ---- Capture lifecycle (GraphRuntime._setup_cuda_graphs seam) -------
+
+    def check_capture_reuse(
+        self,
+        existing_manager: Optional[CUDAGraphManager],
+        setup_ctx: CaptureSetupContext,
+    ) -> CaptureReuseDecision:
+        """Decide whether to capture, reuse, defer, or skip to eager.
+
+        Default requests fresh capture for all buckets in ``setup_ctx.bucketing``.
+        Models with batch-bound signatures or failed-bucket quarantine override
+        this method.
+        """
+        return CaptureReuseDecision(
+            action="capture",
+            capture_buckets=tuple(int(b) for b in setup_ctx.bucketing.bucket_sizes),
+            reason="default_capture",
+        )
+
+    def prepare_capture(
+        self,
+        setup_ctx: CaptureSetupContext,
+        capture_buckets: Sequence[int],
+    ) -> CapturePlan:
+        """Run model-owned pre-warm, KV-manager binding, and segment construction.
+
+        Called by `GraphRuntime._setup_cuda_graphs` AFTER the K1 capture-once
+        gate and AFTER any stale graph release, and BEFORE `CUDAGraphManager`
+        registration and warmup/capture.
+
+        Adapters MUST NOT invoke `torch.cuda.CUDAGraph`, `capture_begin`, or
+        `warmup_and_capture_*` here: graph capture remains owned exclusively by
+        `GraphRuntime` and `CUDAGraphManager` (K1).
+        """
+        max_rope_len = int(
+            getattr(setup_ctx.model_config, "max_position_embeddings", 131072)
+        )
+        if setup_ctx.bind_capture_kv_manager is not None:
+            setup_ctx.bind_capture_kv_manager(setup_ctx.gpu_kv_manager)
+        bundle = self.build_segments(
+            model=setup_ctx.model,
+            bucketing=setup_ctx.bucketing,
+            gpu_kv_manager=setup_ctx.gpu_kv_manager,
+            world_size=setup_ctx.world_size,
+            rank=setup_ctx.rank,
+            device=setup_ctx.device,
+            max_seqlen_cap=max_rope_len,
+        )
+        segments: List[Tuple[str, CapturableSegment]] = []
+        whole_name: Optional[str] = None
+        if bundle.whole_model is not None:
+            whole_name = "whole_model"
+            segments.append((whole_name, bundle.whole_model))
+        else:
+            for mapping in (bundle.attn, bundle.moe, bundle.layer):
+                for seg_name, seg in mapping.items():
+                    segments.append((seg_name, seg))
+        return CapturePlan(
+            segments=tuple(segments),
+            whole_model_segment=bundle.whole_model,
+            whole_model_segment_name=whole_name,
+            whole_model_graph=bundle.whole_model is not None,
+            capture_buckets=tuple(int(b) for b in capture_buckets),
+            per_bucket_capture=False,
+            requires_collective_barrier=True,
+            max_seqlen_cap=max_rope_len,
+        )
+
+    def bind_capture_inputs(
+        self,
+        segment: Optional[CapturableSegment],
+        bucket: int,
+        setup_ctx: CaptureSetupContext,
+    ) -> None:
+        """Bind per-bucket static inputs before `warmup_and_capture_buckets`.
+
+        Called only when `CapturePlan.per_bucket_capture` is True. Default is a
+        no-op.
+        """
+        return
+
+    def on_capture_oom(
+        self,
+        bucket: Optional[int],
+        manager: CUDAGraphManager,
+        exc: BaseException,
+        setup_ctx: CaptureSetupContext,
+    ) -> bool:
+        """Model-owned OOM cleanup hook after `manager.drop_bucket(bucket)`.
+
+        Returns ``True`` to suppress the OOM and fall back to eager decode, or
+        ``False`` to re-raise (fail-loud default).
+        """
+        return False
+
+    def post_capture_finalize(
+        self,
+        manager: CUDAGraphManager,
+        plan: CapturePlan,
+        setup_ctx: CaptureSetupContext,
+    ) -> Dict[str, Any]:
+        """Post-capture bookkeeping after `warmup_and_capture_*` succeeds.
+
+        Records capture signatures, applies any model-owned post-capture state
+        transitions (e.g. clearing capture flags, releasing eager MoE buffers),
+        and optionally returns a mapping of `GraphRuntime` compatibility fields
+        to publish alongside the manager.
+        """
+        record_capture = getattr(self, "record_capture", None)
+        if record_capture is not None and plan.whole_model_segment_name is not None:
+            for bucket in plan.capture_buckets:
+                sig = self.capture_signature(
+                    bucket=int(bucket),
+                    gpu_kv_manager=setup_ctx.gpu_kv_manager,
+                    max_seqlen=int(plan.max_seqlen_cap),
+                )
+                record_capture(
+                    segment_name=plan.whole_model_segment_name,
+                    bucket=int(bucket),
+                    signature=sig,
+                )
+        return {}
 
     # ---- Step-time ------------------------------------------------------
 
@@ -454,6 +665,9 @@ __all__ = [
     "GraphDecision",
     "DebugOpts",
     "SegmentBundle",
+    "CaptureSetupContext",
+    "CaptureReuseDecision",
+    "CapturePlan",
     "ModelCudaGraphAdapter",
     "HasCudaGraphAdapter",
 ]
