@@ -52,11 +52,12 @@ _page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
 """
 
 _VERIFIER_BODY = """
-if batch and gpu_manager and gpu_manager.is_initialized and gpu_manager._gpu_page_table_manager:
-    post_boundary_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
-    post_boundary_batch_global_ids = local_indices_to_global_seq_ids(batch)
-    if post_boundary_slot_order != post_boundary_batch_global_ids:
-        gpu_manager.rebuild_page_table(post_boundary_batch_global_ids)
+if batch and gpu_manager and gpu_manager.is_initialized:
+    post_boundary_slot_order = gpu_manager.page_table_slot_order
+    if post_boundary_slot_order is not None:
+        post_boundary_batch_global_ids = local_indices_to_global_seq_ids(batch)
+        if post_boundary_slot_order != post_boundary_batch_global_ids:
+            gpu_manager.rebuild_page_table(post_boundary_batch_global_ids)
 _page_table_verified_this_batch = True
 return BoundaryFollowUpOutcome(page_table_verified_this_batch=_page_table_verified_this_batch)
 """
@@ -190,9 +191,12 @@ class _Manager:
         return self.initialized
 
     @property
-    def _gpu_page_table_manager(self):
+    def page_table_slot_order(self):
         self.events.append("get page table")
-        return self.page_table
+        if not self.page_table:
+            return None
+        slots = self.page_table.slot_to_seq_id
+        return list(slots) if slots else []
 
     def rebuild_page_table(self, ids):
         self.events.append(("rebuild", ids))
@@ -239,8 +243,8 @@ def test_required_keyword_contract_and_equal_order():
         outcome.page_table_verified_this_batch = False
     assert outcome.page_table_verified_this_batch is True
     assert events == [
-        "manager truthiness", "check initialization", "get page table", "get page table",
-        "read slots", "get page table", "read slots", "map rows",
+        "manager truthiness", "check initialization", "get page table",
+        "read slots", "map rows",
     ]
 
 
@@ -253,7 +257,7 @@ def test_required_keyword_contract_and_equal_order():
         ("missing page table", ["manager truthiness", "check initialization", "get page table"]),
         ("falsey page table", ["manager truthiness", "check initialization", "get page table"]),
         ("empty slots", [
-            "manager truthiness", "check initialization", "get page table", "get page table",
+            "manager truthiness", "check initialization", "get page table",
             "read slots", ("rebuild", [20]),
         ]),
     ],
@@ -409,7 +413,7 @@ def execute(self, gpu_manager):
 _SUCCESS_THROUGH_LOOKUP = [
     "drain", "warn rows", "dispatch", ("row epoch", 9), ("_cumulative_boundary_ms", 12.5),
     ("_cumulative_decode_boundaries", 4), "verify", "manager truthiness", "check initialization",
-    "get page table", "get page table", "read slots", "get page table", "read slots", "map rows",
+    "get page table", "read slots", "map rows",
 ]
 
 

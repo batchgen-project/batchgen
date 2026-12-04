@@ -442,6 +442,10 @@ class DualKVCacheCoordinator:
 		return self.primary._gpu_page_table_manager
 
 	@property
+	def page_table_gpu_table(self):
+		return self.primary.page_table_gpu_table
+
+	@property
 	def page_table_slot_index_tensor(self):
 		return self.primary.page_table_slot_index_tensor
 

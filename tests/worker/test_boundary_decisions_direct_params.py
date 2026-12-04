@@ -753,6 +753,7 @@ def _admission_trace(case, rank, *, poll=None, helper=decode_engine.decide_after
     worker._stamp_prefix_prefill_order = lambda uuids: events.append(("prefix order", uuids))
     worker.prefix_cache_runtime_config = SimpleNamespace(group_specs=[SimpleNamespace(raw_page_tokens=2)])
     worker._server_prefill_token_cap = lambda: 32
+    worker._response_queue = None
     worker.query_book = {}
     tokens_by_slot = {}
     worker._traj = SimpleNamespace(trajectory_book=SimpleNamespace(
@@ -1025,7 +1026,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
 
     attn = object()
     worker.manager = SimpleNamespace(
-        is_initialized=True, _gpu_page_table_manager=None, _sequences={50: object()},
+        is_initialized=True, _gpu_page_table_manager=None, page_table_slot_order=None, _sequences={50: object()},
         clear_page_table=lambda: events.append("clear page table"),
         rebuild_page_table=lambda ids: events.append(("rebuild page table", ids)),
         free_pages_for_sequences=lambda ids: events.append(("free pages", ids)),

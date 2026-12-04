@@ -1,6 +1,146 @@
-"""Decoupled GPU decode loop behind a model-state binder."""
+"""Decoupled GPU decode helpers behind explicit parameter and collaborator contracts."""
 
 from __future__ import annotations
+
+MODULE_CONTRACT = {
+    "reads": (
+        "batch_sequences[]._lifespan_log",
+        "batch_sequences[].advance_one_token",
+        "batch_sequences[].current_context_length",
+        "batch_sequences[].decoded_length",
+        "batch_sequences[].global_idx",
+        "batch_sequences[].gpu_pages_allocated",
+        "batch_sequences[].log_event",
+        "batch_sequences[].original_prompt_length",
+        "batch_sequences[].prompt_length",
+        "batch_sequences[].repair_context_identity",
+        "batch_sequences[].uuid",
+        "core_engine.submit_to_KV_queue",
+        "decode_step_graph.begin_decode_step",
+        "decode_step_graph.end_decode_step",
+        "decode_step_graph.replay_whole_model_step",
+        "forward_event_ring.take_summary",
+        "fwd_ring.harvest",
+        "fwd_ring.take_summary",
+        "global_batch.get_sequence",
+        "global_batch.get_sequence()._lifespan_log",
+        "global_batch.get_sequence()._rep_count",
+        "global_batch.get_sequence()._rep_detected",
+        "global_batch.get_sequence()._rep_last_token",
+        "global_batch.get_sequence().advance_one_token",
+        "global_batch.get_sequence().current_context_length",
+        "global_batch.get_sequence().decoded_length",
+        "global_batch.get_sequence().finish_and_release",
+        "global_batch.get_sequence().global_idx",
+        "global_batch.get_sequence().gpu_pages_allocated",
+        "global_batch.get_sequence().had_initial_gpu_reservation",
+        "global_batch.get_sequence().host_pages_allocated",
+        "global_batch.get_sequence().log_event",
+        "global_batch.get_sequence().max_decode_length",
+        "global_batch.get_sequence().prompt_length",
+        "global_batch.get_sequence().status",
+        "global_batch.get_sequence().uuid",
+        "global_batch.get_sequences_by_status",
+        "global_batch.has_evicted",
+        "global_batch.has_queueing",
+        "gpu_manager.is_initialized",
+        "gpu_manager.page_table_gpu_table",
+        "gpu_manager.page_table_gpu_table.shape",
+        "gpu_manager.page_table_slot_index_tensor",
+        "gpu_manager.page_table_slot_order",
+        "gpu_manager.rebuild_page_table",
+        "graph_state.compare_decode_outputs",
+        "graph_state.cuda_graph_adapter",
+        "graph_state.cuda_graph_manager",
+        "graph_state.glm5_whole_model_all_short",
+        "graph_state.glm5_whole_model_graph",
+        "graph_state.glm5_whole_model_graph_failed_buckets",
+        "graph_state.glm5_whole_model_graph_signature",
+        "graph_state.glm5_whole_model_index_topk",
+        "graph_state.k25_whole_model_graph",
+        "graph_state.make_batch_state",
+        "graph_state.whole_model_bucketing",
+        "graph_state.whole_model_graph",
+        "graph_state.whole_model_segment",
+        "graph_state.whole_model_segment._kv_buffers",
+        "graph_state.whole_model_segment.num_layers",
+        "local_to_uuid_map.get",
+        "model.lm_head",
+        "model.model",
+        "model_config.num_hidden_layers",
+        "new_tokens.shape",
+        "new_tokens.to",
+        "new_tokens_pinned.shape",
+        "new_tokens_ready.record",
+        "pending_async_load_task.wait",
+        "pending_async_task.wait",
+        "pending_step.local_iteration",
+        "probe.before_replay",
+        "probe.begin_round",
+        "probe.record",
+        "probe.report",
+        "profile_capture.log_suffix",
+        "readback_ring.launch",
+        "sequences_with_gpu_kv.drop",
+        "sequences_with_gpu_kv.mark_resident",
+        "step_counters.add_step",
+        "step_counters.begin_round",
+        "step_counters.end_round",
+        "step_counters.maybe_emit",
+        "timing.barrier_ms",
+        "timing.extension_ms",
+        "timing.finalize_load_ms",
+        "timing.gather_ms",
+        "timing.load_alloc_ms",
+        "timing.load_launch_ms",
+        "timing.load_select_ms",
+        "timing.moe_buffer_update_ms",
+        "timing.num_completed",
+        "timing.num_kv_append_tasks",
+        "timing.num_loaded",
+        "timing.num_onhold",
+        "timing.process_ms",
+        "timing.rebuild_ms",
+        "timing.sync_decode_uuids_ms",
+        "timing.total_active",
+        "timing.total_completed_cumulative",
+        "timing.total_ms",
+        "timing.total_prefilled",
+        "timing.wait_async_load_ms",
+        "timing.wait_kv_append_ms",
+        "weight_passes.begin",
+        "weight_passes.end",
+    ),
+    "writes": (
+        "graph_state.glm5_whole_model_graph_capture_attempted_for_batch",
+        "timing.barrier_ms",
+        "timing.finalize_load_ms",
+        "timing.moe_buffer_update_ms",
+        "timing.num_kv_append_tasks",
+        "timing.rebuild_ms",
+        "timing.sync_decode_uuids_ms",
+        "timing.total_active",
+        "timing.total_completed_cumulative",
+        "timing.total_ms",
+        "timing.total_prefilled",
+        "timing.wait_async_load_ms",
+        "timing.wait_kv_append_ms",
+    ),
+    "writes_via_local": (
+        "global_batch.get_sequence()._rep_count",
+        "global_batch.get_sequence()._rep_detected",
+        "global_batch.get_sequence()._rep_last_token",
+        "global_batch.get_sequence().eos_reached",
+    ),
+    "mutates": (
+        "new_tokens_pinned[].copy_()",
+    ),
+    "orderings": (
+        "page-boundary wait for KV append and async loads precedes boundary planning, page-table rebuild, MoE rank-count sync, and the single closing dist.barrier().",
+        "deferred decode readback waits on the previous step's CUDA event before consuming pinned token buffers and skips buffer reads when the wait is abandoned.",
+        "decode forward replay/eager execution and sampling precede post-graph KV staging and KV-append callback submission.",
+    ),
+}
 
 import logging
 import math
@@ -599,8 +739,8 @@ def dispatch_page_boundary(
         if batch and gpu_manager is not None and gpu_manager.is_initialized:
             rebuild_page_table_for_batch(batch, gpu_manager)
             # Verify page table matches batch, fix if needed
-            if gpu_manager._gpu_page_table_manager:
-                post_finalize_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
+            post_finalize_slot_order = gpu_manager.page_table_slot_order
+            if post_finalize_slot_order is not None:
                 post_finalize_batch_global_ids = local_indices_to_global_seq_ids(batch)
                 if post_finalize_slot_order != post_finalize_batch_global_ids:
                     gpu_manager.rebuild_page_table(post_finalize_batch_global_ids)
@@ -633,11 +773,12 @@ def dispatch_page_boundary(
         )
     rebuild_page_table_for_batch(batch, gpu_manager)
     if cb_debug and gpu_manager and gpu_manager.is_initialized:
-        mgr = gpu_manager._gpu_page_table_manager
-        if mgr and mgr.gpu_table is not None:
+        gpu_table = gpu_manager.page_table_gpu_table
+        slot_order = gpu_manager.page_table_slot_order
+        if gpu_table is not None and slot_order is not None:
             logging.debug(
-                f"Rank {rank}: After rebuild: gpu_table.shape={mgr.gpu_table.shape}, "
-                f"slot_to_seq_id_len={len(mgr.slot_to_seq_id)}"
+                f"Rank {rank}: After rebuild: gpu_table.shape={gpu_table.shape}, "
+                f"slot_to_seq_id_len={len(slot_order)}"
             )
     timing.rebuild_ms = (time.perf_counter() - t0) * 1000
 
@@ -681,13 +822,14 @@ def dispatch_page_boundary(
 
     # FINAL VERIFICATION: Ensure page table matches batch before returning
     if batch and gpu_manager and gpu_manager.is_initialized:
-        mgr = gpu_manager._gpu_page_table_manager
-        if mgr and mgr.gpu_table is not None:
-            if len(mgr.slot_to_seq_id) != len(batch):
+        gpu_table = gpu_manager.page_table_gpu_table
+        slot_order = gpu_manager.page_table_slot_order
+        if gpu_table is not None and slot_order is not None:
+            if len(slot_order) != len(batch):
                 logging.error(
                     f"Rank {rank}: CRITICAL - Page table STILL mismatched at function return! "
-                    f"active_slots={len(mgr.slot_to_seq_id)}, batch_size={len(batch)}, "
-                    f"gpu_table.shape={tuple(mgr.gpu_table.shape)}"
+                    f"active_slots={len(slot_order)}, batch_size={len(batch)}, "
+                    f"gpu_table.shape={tuple(gpu_table.shape)}"
                 )
 
     timing.total_ms = (time.perf_counter() - boundary_start) * 1000
@@ -745,13 +887,14 @@ def verify_boundary_page_table(
     local_indices_to_global_seq_ids: Callable[[list[int]], list[int]],
 ) -> BoundaryFollowUpOutcome:
     # Post-boundary: verify page table matches batch and fix if needed
-    if batch and gpu_manager and gpu_manager.is_initialized and gpu_manager._gpu_page_table_manager:
-        post_boundary_slot_order = list(gpu_manager._gpu_page_table_manager.slot_to_seq_id) if gpu_manager._gpu_page_table_manager.slot_to_seq_id else []
-        post_boundary_batch_global_ids = local_indices_to_global_seq_ids(batch)
+    if batch and gpu_manager and gpu_manager.is_initialized:
+        post_boundary_slot_order = gpu_manager.page_table_slot_order
+        if post_boundary_slot_order is not None:
+            post_boundary_batch_global_ids = local_indices_to_global_seq_ids(batch)
 
-        if post_boundary_slot_order != post_boundary_batch_global_ids:
-            # Fix: Rebuild page table to match batch
-            gpu_manager.rebuild_page_table(post_boundary_batch_global_ids)
+            if post_boundary_slot_order != post_boundary_batch_global_ids:
+                # Fix: Rebuild page table to match batch
+                gpu_manager.rebuild_page_table(post_boundary_batch_global_ids)
 
     # Page table is now verified for this batch
     _page_table_verified_this_batch = True
@@ -1443,10 +1586,9 @@ def execute_decode_step_forward_and_sample(
                     time.perf_counter() - replay_start
                 ) * 1000.0
         else:
-            pt_mgr = gpu_manager._gpu_page_table_manager
             pt_slice, slot_slice = whole_model_replay_page_inputs(
-                active_page_table=pt_mgr.gpu_table,
-                slot_index_tensor=pt_mgr._slot_index_tensor,
+                active_page_table=gpu_manager.page_table_gpu_table,
+                slot_index_tensor=gpu_manager.page_table_slot_index_tensor,
                 batch_size=batch_size,
                 max_pages_per_seq=graph_state.whole_model_segment.max_pages_per_seq,
                 device=torch_device,
