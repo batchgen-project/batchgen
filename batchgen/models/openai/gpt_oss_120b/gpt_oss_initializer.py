@@ -342,3 +342,16 @@ class GptOssInitializer:
             self.model_config,
             self.loaded_model_config,
         )
+
+    def get_cuda_graph_adapter(self):
+        """Return the GPT-OSS-120B decode CUDA-graph adapter."""
+        from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import (
+            GptOssCudaGraphAdapter,
+        )
+
+        return GptOssCudaGraphAdapter(
+            model_config=self.model_config,
+            engine_config=self.engine_config,
+            world_size=self.world_size,
+            rank=self.global_rank,
+        )

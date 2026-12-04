@@ -103,14 +103,19 @@ PINS = {
             "members": {},
             "public_methods": [
                 "advertised_modes",
+                "bind_capture_inputs",
                 "build_segments",
                 "capture_inputs_for",
                 "capture_signature",
+                "check_capture_reuse",
                 "criticality_probe_request",
                 "debug_options",
                 "eligibility",
                 "install_criticality_probe",
                 "is_supported",
+                "on_capture_oom",
+                "post_capture_finalize",
+                "prepare_capture",
                 "prepare_replay_inputs",
                 "release_all",
                 "release_context",
@@ -199,6 +204,27 @@ PINS = {
                 "install_criticality_probe": {
                     "params": ["self", "request", "whole_model_segment", "device"],
                     "returns": "Any",
+                },
+                # Phase E2-b capture-strategy hooks (default generic implementation).
+                "check_capture_reuse": {
+                    "params": ["self", "existing_manager", "setup_ctx"],
+                    "returns": "CaptureReuseDecision",
+                },
+                "prepare_capture": {
+                    "params": ["self", "setup_ctx", "capture_buckets"],
+                    "returns": "CapturePlan",
+                },
+                "bind_capture_inputs": {
+                    "params": ["self", "segment", "bucket", "setup_ctx"],
+                    "returns": "None",
+                },
+                "on_capture_oom": {
+                    "params": ["self", "bucket", "manager", "exc", "setup_ctx"],
+                    "returns": "bool",
+                },
+                "post_capture_finalize": {
+                    "params": ["self", "manager", "plan", "setup_ctx"],
+                    "returns": "Dict[str, Any]",
                 },
             },
         },

@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, Hashable, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple
 
 import torch
 
 from batchgen.cuda_graph.adapter import (
     BatchState,
+    CapturePlan,
+    CaptureReuseDecision,
+    CaptureSetupContext,
     DebugOpts,
     GraphDecision,
     GraphMode,
@@ -203,6 +206,88 @@ class KimiK25CudaGraphAdapter(ModelCudaGraphAdapter):
             bundle=bundle,
         )
         return bundle
+
+    # ---- Capture lifecycle ----------------------------------------------
+
+    def check_capture_reuse(
+        self,
+        existing_manager: Optional[CUDAGraphManager],
+        setup_ctx: CaptureSetupContext,
+    ) -> CaptureReuseDecision:
+        return CaptureReuseDecision(
+            action="capture",
+            capture_buckets=tuple(int(b) for b in setup_ctx.bucketing.bucket_sizes),
+            reason="k25_capture",
+        )
+
+    def prepare_capture(
+        self,
+        setup_ctx: CaptureSetupContext,
+        capture_buckets: Sequence[int],
+    ) -> CapturePlan:
+        max_rope_len = int(
+            getattr(setup_ctx.model_config, "max_position_embeddings", 131072)
+        )
+        rotary_emb = setup_ctx.model.model._shared_rotary_emb
+        dummy = torch.zeros(1, 1, 1, rotary_emb.dim, device=setup_ctx.device)
+        rotary_emb(dummy, seq_len=max_rope_len)
+
+        if setup_ctx.bind_capture_kv_manager is not None:
+            setup_ctx.bind_capture_kv_manager(setup_ctx.gpu_kv_manager)
+
+        bundle = self.build_segments(
+            model=setup_ctx.model,
+            bucketing=setup_ctx.bucketing,
+            gpu_kv_manager=setup_ctx.gpu_kv_manager,
+            world_size=setup_ctx.world_size,
+            rank=setup_ctx.rank,
+            device=setup_ctx.device,
+            max_seqlen_cap=max_rope_len,
+        )
+        whole_seg = bundle.whole_model
+        if setup_ctx.rank == 0:
+            logging.info(
+                "CUDA graph capture (K2.5 whole-model): segment=%s × %d buckets %s",
+                SEGMENT_NAME_WHOLE_MODEL,
+                len(setup_ctx.bucketing.bucket_sizes),
+                setup_ctx.bucketing.bucket_sizes,
+            )
+        return CapturePlan(
+            segments=((SEGMENT_NAME_WHOLE_MODEL, whole_seg),),
+            whole_model_segment=whole_seg,
+            whole_model_segment_name=SEGMENT_NAME_WHOLE_MODEL,
+            whole_model_graph=True,
+            capture_buckets=tuple(int(b) for b in capture_buckets),
+            per_bucket_capture=False,
+            requires_collective_barrier=True,
+            max_seqlen_cap=max_rope_len,
+            runtime_flags=(("k25_whole_model_graph", True),),
+        )
+
+    def post_capture_finalize(
+        self,
+        manager: CUDAGraphManager,
+        plan: CapturePlan,
+        setup_ctx: CaptureSetupContext,
+    ) -> Dict[str, Any]:
+        for bucket in plan.capture_buckets:
+            sig = self.capture_signature(
+                bucket=int(bucket),
+                gpu_kv_manager=setup_ctx.gpu_kv_manager,
+                max_seqlen=int(plan.max_seqlen_cap),
+            )
+            self.record_capture(
+                segment_name=SEGMENT_NAME_WHOLE_MODEL,
+                bucket=int(bucket),
+                signature=sig,
+            )
+        if setup_ctx.rank == 0:
+            stats = manager.get_capture_stats()
+            logging.info(
+                "CUDA graphs ready (K2.5 whole-model): %.0fms",
+                stats["total_capture_time_ms"],
+            )
+        return {}
 
     # ---- Capture-time ---------------------------------------------------
 
