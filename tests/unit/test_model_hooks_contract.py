@@ -25,6 +25,7 @@ ALL_PSM_SPECS = (
     ("batchgen/models/deepseek/deepseekv3/Parallel_Strategy_Manager.py", "DeepseekV3ParallelStrategyManager"),
     ("batchgen/models/deepseek/deepseekv4_flash/Parallel_Strategy_Manager.py", "DeepSeekV4FlashParallelStrategyManager"),
     ("batchgen/models/glm/glm5/Parallel_Strategy_Manager.py", "GLM5ParallelStrategyManager"),
+    ("batchgen/models/hy/hy_v4/Parallel_Strategy_Manager.py", "HyV4ParallelStrategyManager"),
     ("batchgen/models/minimax/minimax_m25/Parallel_Strategy_Manager.py", "MiniMaxM25ParallelStrategyManager"),
     ("batchgen/models/moonshotai/kimi_k25/Parallel_Strategy_Manager.py", "KimiK25ParallelStrategyManager"),
     ("batchgen/models/moonshotai/kimi_linear/Parallel_Strategy_Manager.py", "KimiLinearParallelStrategyManager"),
