@@ -525,6 +525,7 @@ class HyV4ParallelStrategyManager:
         self.decode_instance = None
         self.persistent_phase_instances = False
         self._attn_tp_groups = {}
+        self._dp_groups = {}
         self._resident_ep_shards = {}
         self._resident_ep_built = False
         self._shared_attn_gpu = {}
@@ -661,6 +662,7 @@ class HyV4ParallelStrategyManager:
             tp_size = int(config.layout.attention.group_size)
             tp_rank = self.global_rank % tp_size
             tp_group = self._ensure_attn_tp_group(tp_size) if tp_size > 1 else None
+            dp_group, dp_gloo_group = self._ensure_dp_groups(tp_size)
             shared_w = {}
             for i in range(config.first_k_dense_replace, len(instance.model.model.layers)):
                 sw = instance.weights.resident_experts[f"shared_expert_{i}"]
@@ -685,6 +687,8 @@ class HyV4ParallelStrategyManager:
                 tp_size=tp_size,
                 tp_rank=tp_rank,
                 tp_group=tp_group,
+                dp_group=dp_group,
+                dp_gloo_group=dp_gloo_group,
                 max_context_length=max_ctx,
                 shared_expert_weights=shared_w,
             )
@@ -811,6 +815,26 @@ class HyV4ParallelStrategyManager:
                 my_group = grp
         self._attn_tp_groups[tp_size] = my_group
         return my_group
+
+    def _ensure_dp_groups(self, tp_size: int):
+        dp_size = self.world_size // max(1, tp_size)
+        if dp_size <= 1:
+            return None, None
+        if tp_size in self._dp_groups:
+            return self._dp_groups[tp_size]
+        import torch.distributed as dist
+
+        my_nccl = None
+        my_gloo = None
+        for t in range(tp_size):
+            ranks = [g * tp_size + t for g in range(dp_size)]
+            grp_nccl = dist.new_group(ranks=ranks)
+            grp_gloo = dist.new_group(ranks=ranks, backend="gloo")
+            if self.global_rank in ranks:
+                my_nccl = grp_nccl
+                my_gloo = grp_gloo
+        self._dp_groups[tp_size] = (my_nccl, my_gloo)
+        return my_nccl, my_gloo
 
     def configure_prefill(self, comm=None):
         rich = self.loaded_model_config
