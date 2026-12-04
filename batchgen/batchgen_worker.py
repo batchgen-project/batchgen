@@ -218,6 +218,7 @@ from batchgen.worker.decode_engine import (
 	prepare_decode_step_replay_metadata,
 	record_decode_step_heartbeat,
 	record_host_kv_health,
+	resolve_decode_step_rank_batch_size,
 	verify_boundary_page_table,
 )
 from batchgen.worker.prefill_engine import PrefillEngine, _UNSET
@@ -13520,23 +13521,25 @@ class BatchGenWorker:
 				_page_table_verified_this_batch = _replay_prep.page_table_verified_this_batch
 				del _replay_prep
 
-				if (
-					self._graph.whole_model_graph
-					or self._glm5_whole_model_graph_requested_for_current_batch()
-				):
+				_max_bs, _all_rank_counts, _rank_counts_synced = resolve_decode_step_rank_batch_size(
+					batch=batch,
+					whole_model_graph=self._graph.whole_model_graph,
+					glm5_whole_model_graph_requested_for_current_batch=(
+						self._glm5_whole_model_graph_requested_for_current_batch
+					),
+					current_decode_rank_token_counts=getattr(
+						self, "_current_decode_rank_token_counts", None
+					),
+					current_decode_local_batch_size=int(
+						getattr(self, "_current_decode_local_batch_size", -1)
+					),
+					current_decode_max_rank_batch_size=int(
+						getattr(self, "_current_decode_max_rank_batch_size", 0) or 0
+					),
+					sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
+				)
+				if _rank_counts_synced:
 					_all_rank_counts = getattr(self, "_current_decode_rank_token_counts", None)
-					_cached_local_bsz = int(getattr(self, "_current_decode_local_batch_size", -1))
-					_max_bs = int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0)
-					if _all_rank_counts is None or _max_bs <= 0 or _cached_local_bsz != len(batch):
-						_max_bs = self._sync_decode_moe_rank_counts(
-							batch,
-							reason="decode_step_batch_change",
-						)
-						_all_rank_counts = getattr(self, "_current_decode_rank_token_counts", None)
-					_max_bs = max(int(_max_bs), 1)
-				else:
-					_max_bs = max(len(batch), 1)
-					_all_rank_counts = None
 
 				_post_prep = prepare_decode_step_kv_and_profiling(
 					rank=self.rank,

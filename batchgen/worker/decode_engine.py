@@ -2332,3 +2332,32 @@ def run_legacy_microbatch_gpu_decode_step(
             repetition_check_enabled=repetition_check_enabled,
         )
     return new_tokens
+
+
+def resolve_decode_step_rank_batch_size(
+    *,
+    batch: List[int],
+    whole_model_graph: bool,
+    glm5_whole_model_graph_requested_for_current_batch: Callable[[], bool],
+    current_decode_rank_token_counts: Any,
+    current_decode_local_batch_size: int,
+    current_decode_max_rank_batch_size: int,
+    sync_decode_moe_rank_counts: Callable[..., int],
+) -> Tuple[int, Any, bool]:
+    """Resolve the step's global max rank batch size and whether counts refreshed."""
+    synced = False
+    if whole_model_graph or glm5_whole_model_graph_requested_for_current_batch():
+        all_rank_counts = current_decode_rank_token_counts
+        cached_local_bsz = int(current_decode_local_batch_size)
+        max_bs = int(current_decode_max_rank_batch_size or 0)
+        if all_rank_counts is None or max_bs <= 0 or cached_local_bsz != len(batch):
+            max_bs = sync_decode_moe_rank_counts(
+                batch,
+                reason="decode_step_batch_change",
+            )
+            synced = True
+        max_bs = max(int(max_bs), 1)
+    else:
+        max_bs = max(len(batch), 1)
+        all_rank_counts = None
+    return max_bs, all_rank_counts, synced
