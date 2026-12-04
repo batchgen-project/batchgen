@@ -423,9 +423,8 @@ def test_two_consecutive_probe_calls_restore_all_published_state(monkeypatch):
     for moe in moes:
         moe.num_tokens_per_rank = 7  # worker-synced pre-probe width
 
-    ps = AttnWrapperBase.current_phase_state()
     saved_attention = {
-        name: getattr(ps, name) for name in _SAVED_ATTENTION_NAMES
+        name: getattr(AttnWrapperBase.current_phase_state(), name) for name in _SAVED_ATTENTION_NAMES
     }
     saved_wrapper = {
         name: getattr(GLM5AttnWrapper, name)
@@ -441,7 +440,7 @@ def test_two_consecutive_probe_calls_restore_all_published_state(monkeypatch):
             primary_slots=GLM5AttnWrapper.glm5_decode_primary_slot_indices,
             aux_slots=GLM5AttnWrapper.glm5_decode_aux_slot_indices,
             rank_counts=Glm5MoE._rank_token_counts,
-            debug=ps.batchgen_debug,
+            debug=AttnWrapperBase.current_phase_state().batchgen_debug,
             ntp=[moe.num_tokens_per_rank for moe in moes],
         )
 
@@ -471,7 +470,7 @@ def test_two_consecutive_probe_calls_restore_all_published_state(monkeypatch):
     for name, value in saved_wrapper.items():
         assert getattr(GLM5AttnWrapper, name) is value
     for name, value in saved_attention.items():
-        assert getattr(ps, name) is value
+        assert getattr(AttnWrapperBase.current_phase_state(), name) is value
 
 
 def test_probe_restores_state_on_step_failure(monkeypatch):
@@ -479,9 +478,8 @@ def test_probe_restores_state_on_step_failure(monkeypatch):
     for moe in moes:
         moe.num_tokens_per_rank = 7
 
-    ps = AttnWrapperBase.current_phase_state()
     saved_attention = {
-        name: getattr(ps, name) for name in _SAVED_ATTENTION_NAMES
+        name: getattr(AttnWrapperBase.current_phase_state(), name) for name in _SAVED_ATTENTION_NAMES
     }
     saved_wrapper = {
         name: getattr(GLM5AttnWrapper, name)
@@ -502,7 +500,7 @@ def test_probe_restores_state_on_step_failure(monkeypatch):
     for name, value in saved_wrapper.items():
         assert getattr(GLM5AttnWrapper, name) is value
     for name, value in saved_attention.items():
-        assert getattr(ps, name) is value
+        assert getattr(AttnWrapperBase.current_phase_state(), name) is value
 
 
 # --------------------------------------------------------------------------- #
@@ -524,8 +522,8 @@ def test_probe_installs_long_rows_and_page_split_aux_for_glm52(monkeypatch):
     seen = {}
 
     def record():
-        primary = AttnWrapperBase.gpu_paged_kv_manager
-        aux = AttnWrapperBase.gpu_paged_kv_manager_aux
+        primary = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
+        aux = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux
         assert aux is not None
         aux_blocked, aux_v, aux_table = aux.get_layer_kv_with_page_table(1)
         primary_blocked, primary_v, primary_table = (
@@ -545,13 +543,13 @@ def test_probe_installs_long_rows_and_page_split_aux_for_glm52(monkeypatch):
             primary_page_size=primary.config.page_size_tokens,
             primary_slot_map=dict(primary._gpu_page_table_manager.seq_id_to_slot),
             aux_slot_map=dict(aux._gpu_page_table_manager.seq_id_to_slot),
-            cur_batch=list(AttnWrapperBase.cur_batch),
-            cache_seqlens=AttnWrapperBase.cache_seqlens.clone(),
-            max_seqlen=AttnWrapperBase.max_seqlen,
-            position_ids=AttnWrapperBase.position_ids.clone(),
+            cur_batch=list(AttnWrapperBase.current_phase_state().cur_batch),
+            cache_seqlens=AttnWrapperBase.current_phase_state().cache_seqlens.clone(),
+            max_seqlen=AttnWrapperBase.current_phase_state().max_seqlen,
+            position_ids=AttnWrapperBase.current_phase_state().position_ids.clone(),
             callbacks=(
-                AttnWrapperBase.kv_append_callback,
-                AttnWrapperBase.kv_append_callback_aux,
+                AttnWrapperBase.current_phase_state().kv_append_callback,
+                AttnWrapperBase.current_phase_state().kv_append_callback_aux,
             ),
         )
 
@@ -598,7 +596,7 @@ def test_probe_installs_bf16_aos_aux_for_glm5_base(monkeypatch):
     seen = {}
 
     def record():
-        aux = AttnWrapperBase.gpu_paged_kv_manager_aux
+        aux = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux
         aux_blocked, _, _ = aux.get_layer_kv_with_page_table(0)
         seen.update(
             aux_shape=tuple(aux_blocked.shape),
@@ -622,12 +620,12 @@ def test_probe_primary_write_read_round_trip_through_slot_indices(monkeypatch):
     manager, model, _ = _build_probe_manager(monkeypatch)
 
     def record():
-        primary = AttnWrapperBase.gpu_paged_kv_manager
+        primary = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
         page_size = primary.config.page_size_tokens
         slot_of = primary._gpu_page_table_manager.seq_id_to_slot
-        bsz = len(AttnWrapperBase.cur_batch)
+        bsz = len(AttnWrapperBase.current_phase_state().cur_batch)
         slot_indices = torch.tensor(
-            [slot_of[sid] for sid in AttnWrapperBase.cur_batch],
+            [slot_of[sid] for sid in AttnWrapperBase.current_phase_state().cur_batch],
             dtype=torch.int32,
         )
         positions = torch.full((bsz,), DSA_TOPK, dtype=torch.int32)
@@ -643,7 +641,7 @@ def test_probe_primary_write_read_round_trip_through_slot_indices(monkeypatch):
         )
         blocked, _, table = primary.get_layer_kv_with_page_table(1)
         pages = []
-        for row, sid in enumerate(AttnWrapperBase.cur_batch):
+        for row, sid in enumerate(AttnWrapperBase.current_phase_state().cur_batch):
             page = int(table[slot_of[sid], DSA_TOPK // page_size])
             pages.append(page)
             got = blocked[page, DSA_TOPK % page_size, 0]
@@ -673,8 +671,8 @@ def test_two_probe_calls_drop_every_synthetic_surface(monkeypatch):
     surface_refs = []
     model.probe_recorder = lambda: surface_refs.extend(
         (
-            weakref.ref(AttnWrapperBase.gpu_paged_kv_manager),
-            weakref.ref(AttnWrapperBase.gpu_paged_kv_manager_aux),
+            weakref.ref(AttnWrapperBase.current_phase_state().gpu_paged_kv_manager),
+            weakref.ref(AttnWrapperBase.current_phase_state().gpu_paged_kv_manager_aux),
         )
     )
 

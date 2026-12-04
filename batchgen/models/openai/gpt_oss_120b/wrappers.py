@@ -2060,14 +2060,14 @@ class GptOssAttnWrapper(AttnWrapperBase):
             Tuple of (output, attn_weights, kv_cache)
         """
         # Start timing if enabled
-        if PrefillTimingStats.enabled and self.phase == "prefill":
+        if PrefillTimingStats.enabled and self.phase_state.phase == "prefill":
             torch.cuda.synchronize()
             start_time = time.perf_counter()
 
         rank = self.get_rank_safe()
         logging.debug(
             f"[Rank {rank} Layer {self.layer_idx}] "
-            f"GPT-OSS attn forward. Phase: {self.phase}, "
+            f"GPT-OSS attn forward. Phase: {self.phase_state.phase}, "
             f"sliding={self.is_sliding}"
         )
 
@@ -2102,12 +2102,12 @@ class GptOssAttnWrapper(AttnWrapperBase):
 
         # Route to phase handler
         # Check for prepack mode first (takes precedence during prefill)
-        if self.phase == "prefill" and AttnWrapperBase.current_phase_state().prepack_mode:
+        if self.phase_state.phase == "prefill" and AttnWrapperBase.current_phase_state().prepack_mode:
             result = self._forward_prefill_prepacked(
                 hidden_states,
                 position_ids=AttnWrapperBase.current_phase_state().position_ids,
             )
-        elif self.phase == "prefill":
+        elif self.phase_state.phase == "prefill":
             result = self._forward_prefill(
                 hidden_states,
                 attention_mask=attention_mask,
@@ -2136,11 +2136,11 @@ class GptOssAttnWrapper(AttnWrapperBase):
 
         logging.debug(
             f"[Rank {rank} Layer {self.layer_idx}] "
-            f"GPT-OSS attn forward complete. Phase: {self.phase}"
+            f"GPT-OSS attn forward complete. Phase: {self.phase_state.phase}"
         )
 
         # Record timing if enabled
-        if PrefillTimingStats.enabled and self.phase == "prefill":
+        if PrefillTimingStats.enabled and self.phase_state.phase == "prefill":
             torch.cuda.synchronize()
             elapsed_ms = (time.perf_counter() - start_time) * 1000
             PrefillTimingStats.record_attn(self.layer_idx, elapsed_ms)
