@@ -187,6 +187,16 @@ MODEL_CONFIGS = {
         "default_thinking": True,
         "thinking_field": "enable_thinking",
     },
+    "hy4": {
+        "system_prompt": (
+            "You are an expert at answering multiple-choice questions. "
+            "Follow the examples provided, reason step by step, then give "
+            "your final answer in the format: The answer is (X)."
+        ),
+        "query_template": "{prefix}Q: {question}\n{options}A:",
+        "default_thinking": True,
+        "thinking_field": "enable_thinking",
+    },
 }
 
 
@@ -274,6 +284,14 @@ def parse_gptoss(text: str) -> Tuple[str, Optional[str]]:
     return search, _extract_letter(search)
 
 
+def parse_hy4(text: str) -> Tuple[str, Optional[str]]:
+    """Parse HY4 output: search after </think:opensource> tag when present."""
+    tag = "</think:opensource>"
+    pos = text.find(tag)
+    search = text[pos + len(tag):] if pos != -1 else text
+    return search, _extract_letter(search)
+
+
 PARSERS = {
     "glm5": parse_glm5,
     "kimi-k25": parse_r1,
@@ -281,6 +299,7 @@ PARSERS = {
     "gpt-oss": parse_gptoss,
     "minimax": parse_r1,
     "deepseek-v4-flash": parse_r1,
+    "hy4": parse_hy4,
 }
 
 
