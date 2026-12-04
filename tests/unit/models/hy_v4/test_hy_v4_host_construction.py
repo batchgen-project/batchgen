@@ -148,7 +148,7 @@ def test_engine_projects_checkpoint_geometry_and_precision(checkpoint):
     "options, refusal",
     [
         ({"prefill_moe_mode": "resident_ep"}, r"resident_ep .*full-resident prefill.*BF16"),
-        ({"world_size": 3, "prefill_attention_tp": 3}, r"--prefill-attention-tp 3 .*prefill attention=dp:streamed"),
+        ({"world_size": 3, "prefill_attention_tp": 3}, r"--prefill-attention-tp 3 must divide"),
         ({"world_size": 2}, r"decode world-EP layout over 2 ranks cannot evenly partition 3"),
         ({"world_size": 9}, r"requires world_size in \[1, 8\] or a multiple of 8.*9"),
         ({"world_size": 16}, r"decode world-EP layout over 16 ranks cannot evenly partition 3"),
@@ -241,7 +241,7 @@ def test_native_init_passes_the_worker_storage_to_core_before_initializing(full_
         assert engine.Basic_Config.device == 1
         assert engine.Basic_Config.device_torch == torch.device("cuda:1")
         assert engine.GPU_Buffer_Config.num_prefill_module_buffer == {
-            "attn": 1, "routed_expert": 1, "shared_expert": 1,
+            "attn": 2, "routed_expert": 2, "shared_expert": 2,
         }
         assert engine.GPU_Buffer_Config.num_decoding_module_buffer == {"routed_expert": 0}
         assert engine.GPU_Buffer_Config.tensor_dtypes == {

@@ -35,7 +35,7 @@ def _attention_module(cfg):
 
 
 def _run_phase(wrapper, inputs):
-    if wrapper.phase == "decode":
+    if wrapper.phase_state.phase == "decode":
         return wrapper(hidden_states=inputs[:, -1:], past_hidden_states=inputs[:, :-1])[0]
     return wrapper(hidden_states=inputs)[0]
 
@@ -43,7 +43,7 @@ def _run_phase(wrapper, inputs):
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_gate_is_elementwise_before_o_proj(phase, monkeypatch):
     torch.manual_seed(0)
-    monkeypatch.setattr(AttnWrapperBase, "phase", phase)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", phase)
     cfg = _tiny_cfg()
     mla = _attention_module(cfg)
     wrapper = HyV4AttnWrapper(mla, 0, None, None, cfg)
@@ -71,7 +71,7 @@ def test_gate_is_elementwise_before_o_proj(phase, monkeypatch):
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_sinks_change_the_per_head_softmax_denominator(phase, monkeypatch):
-    monkeypatch.setattr(AttnWrapperBase, "phase", phase)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", phase)
     cfg = _tiny_cfg()
     mla = _attention_module(cfg)
     wrapper = HyV4AttnWrapper(mla, 0, None, None, cfg)
@@ -139,7 +139,7 @@ def test_indexer_rows_change_wrapper_output_and_are_shared(phase, monkeypatch):
     shared_mla = HyV4MLA(cfg, 1).bfloat16()
     shared_mla.rotary_emb = mla.rotary_emb
     shared = HyV4AttnWrapper(shared_mla, 1, None, None, cfg)
-    full.phase = shared.phase = phase
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", phase)
     inputs = torch.randn(1, 3, cfg.hidden_size, dtype=torch.bfloat16)
     options = {"attention_mask": torch.tensor([[True, True, False]])}
     if phase == "decode":
@@ -182,12 +182,12 @@ def test_indexer_rows_change_wrapper_output_and_are_shared(phase, monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_indexer_padding_and_masked_key_contribute_zero(phase):
+def test_indexer_padding_and_masked_key_contribute_zero(phase, monkeypatch):
     cfg = _tiny_cfg()
     cfg.index_topk = 2
     mla = _attention_module(cfg)
     wrapper = HyV4AttnWrapper(mla, 0, None, None, cfg)
-    wrapper.phase = phase
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", phase)
 
     # Only V depends on hidden lane 0. Q, K, the gate logits and the sink are zero.
     with torch.no_grad():
