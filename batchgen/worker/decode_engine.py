@@ -132,7 +132,6 @@ MODULE_CONTRACT = {
 }
 
 import logging
-import math
 import os
 import time
 from dataclasses import dataclass
@@ -142,7 +141,6 @@ import torch
 import torch.distributed as dist
 
 from batchgen import lifespan
-from batchgen.config.legacy_kv_accounting import legacy_past_kv_byte_size
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
 from batchgen.lifespan import SeqEvent
 from batchgen.prefill.batch_order import local_indices_to_uuid_order

@@ -234,7 +234,6 @@ from batchgen.worker.worker_lifecycle_engine import (
 from batchgen.worker.step_observability_engine import StepObservabilityEngine
 from batchgen.worker.rank_sync_engine import (
     CommunicatorContext,
-    PortRangeContext,
     PrefillMoeContext,
     QuiesceContext,
     RankSyncEngine,
@@ -266,7 +265,6 @@ from batchgen.worker.completion import (
 )
 from batchgen.worker.sync import (
 	SyncContext,
-	SyncCoordinator,
 	TorchDistCollectiveBackend,
 )
 from batchgen.worker.prefill import (
@@ -280,11 +278,9 @@ from batchgen.worker.startup_phases import NULL_STARTUP_PHASE_REPORTER
 from batchgen.worker import startup_transient as _startup_transient
 from batchgen.worker.boundary import (
 	BoundaryDecisionRequest,
-	BoundaryHandler,
 	BoundarySeqMeta,
 )
 from batchgen.worker.decode import (
-	DecodeBatchRequest,
 	DecodeCapacitySnapshot,
 )
 from batchgen.cuda_graph.buckets import (
@@ -300,13 +296,9 @@ from batchgen.config.max_model_len import (
 )
 from batchgen.worker.kv_manager import (
 	GPU_KV_POOL_HEADROOM_GB,
-	KVCacheManager,
 	KVStats,
-	KVUtilizationRequest,
 	MigrationCandidate,
-	MigrationPlanRequest,
 	PageTableCapacityRequest,
-	WatermarkTriggerRequest,
 )
 from batchgen.worker.kv_plan import (
 	NodeCapacityReport,
@@ -391,7 +383,6 @@ from batchgen.prefill.prepack import (
 # FastBoundaryTimingStats: Timing dataclass for page boundary operations
 from batchgen.continuous_batching import (
 	AdaptiveChunkSizer,
-	BoundaryDecisions,
 	FastBoundaryTimingStats,
 	host_kv_owner_reports,
 )
