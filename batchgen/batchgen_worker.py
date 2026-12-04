@@ -11645,7 +11645,6 @@ class BatchGenWorker:
 		self._setup_cuda_graphs(gpu_manager)
 		self._finalize_gpu_kv_pool_after_capture(gpu_manager)
 
-	@staticmethod
 	def _debug_flag_enabled(self, value) -> bool:
 		if isinstance(value, bool):
 			return value

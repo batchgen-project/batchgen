@@ -118,3 +118,29 @@ def test_worker_and_engine_have_no_model_named_definitions():
     assert offenders == {}, (
         f"Model/architecture-named definitions found in worker layer: {offenders}"
     )
+
+
+def test_worker_and_engine_method_decorators_match_signature():
+    """Guard against orphaned @staticmethod/@classmethod decorators after method moves."""
+    files = [REPO / "batchgen" / "batchgen_worker.py"] + sorted(
+        (REPO / "batchgen" / "worker").rglob("*.py")
+    )
+    bad: list[str] = []
+    for path in files:
+        rel = str(path.relative_to(REPO))
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for item in node.body:
+                if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                decs = {ast.unparse(d) for d in item.decorator_list}
+                first = item.args.args[0].arg if item.args.args else None
+                if "staticmethod" in decs and first in ("self", "cls"):
+                    bad.append(f"{rel}:{item.lineno} {node.name}.{item.name} (@staticmethod with {first})")
+                elif "classmethod" in decs and first == "self":
+                    bad.append(f"{rel}:{item.lineno} {node.name}.{item.name} (@classmethod with self)")
+                elif "staticmethod" not in decs and "classmethod" not in decs and first != "self":
+                    bad.append(f"{rel}:{item.lineno} {node.name}.{item.name} (missing self)")
+    assert bad == [], f"Inconsistent method decorators in worker layer: {bad}"
