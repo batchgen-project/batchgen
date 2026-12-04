@@ -1,0 +1,1136 @@
+"""Whole-model decode CUDA graph driver for HY4-A49B (DP x TP8 x EP32).
+
+Captures the full 78-layer HY4 transformer body (embedding -> 78x [iHC + MLA
+attention + iHC + dense/resident-EP MoE + shared expert] -> hc_head -> norm)
+into one CUDA graph per ``(bucket, regime)`` pair:
+
+  - ``dense`` regime (``max_seqlen <= index_topk``): one hoisted FlashMLA
+    ``decode_schedule`` across all 78 layers + ``mla_paged_decode`` + FP32
+    learnable sink + pre-``o_proj`` sigmoid gate; writes new FP8 index keys
+    on the 21 ``full`` layers without running DeepGEMM scoring.
+  - ``sparse`` regime (``max_seqlen > index_topk``): one hoisted
+    ``paged_mqa_step_prologue_out`` per step, DeepGEMM
+    ``paged_mqa_score_and_topk_prepared_out`` + ``transform_selected_positions_out``
+    on the 21 ``full`` layers only, reused ``(physical, lengths)`` on all 57
+    ``shared`` layers into ``sparse_mla_decode``.
+
+Resident-EP collective optimization: after the world EP ``all_reduce(SUM)``
+over ``[world_size * local_bucket, hidden]``, each rank already holds the
+complete TP-group output slice ``partial[tp_group_start : tp_group_end]``,
+eliminating 77 intra-group ``all_gather_rows`` collectives per decode step.
+
+Lifecycle:
+  - Installed on the kept decode instance by ``HyV4ParallelStrategyManager``.
+  - ``prewarm_decode_graphs`` compiles Triton/DeepGEMM kernels and captures
+    every ``(bucket, regime)`` graph once before server readiness (K1: zero
+    post-readiness compiles/captures).
+  - Subsequent decode configures verify the reserved KV pool data pointers
+    have not moved and replay the sealed ladder directly.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.distributed import ReduceOp
+
+from batchgen.attention.mla.paged_decode import decode_schedule, mla_paged_decode
+from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode
+from batchgen.cuda_graph.graph_manager import (
+    BatchSizeBucketing,
+    CUDAGraphManager,
+    TensorSpec,
+)
+from batchgen.models.hy.hy_v4.model import (
+    hc_prepare_input,
+    hy4_hc_post,
+    project_lm_head,
+)
+from batchgen.models.hy.hy_v4.moe_tp_reshard import balanced_row_split
+from batchgen.models.hy.hy_v4.serving_attn import (
+    absorb_q,
+    bind_absorbed_kv_weights,
+    finish_absorbed_with_sink,
+    project_mla_2d,
+)
+from batchgen.models.hy.hy_v4.serving_indexer import (
+    ensure_rotary_tables,
+    project_index_q_and_gates,
+    quantize_index_q_and_fold_gates,
+    write_decode_index_keys_fp8,
+)
+from batchgen.models.wrappers import AttnWrapperBase
+
+logger = logging.getLogger(__name__)
+
+# Per-DP-group decode graph buckets. Under DP=4 x TP=8 x EP=32:
+# - bucket <= _DP_FULL_MAX_BUCKET (1..32, global B=1..128) runs 2D DP-full EP
+#   (dp4 all_gather -> dp4 reduce_scatter -> tp8 all_reduce: 3 collectives) and
+#   FA3 auto-split (num_splits=0) to saturate all SMs at low batch size.
+# - bucket > _DP_FULL_MAX_BUCKET (48..128, global B=192..512) runs world-EP
+#   sharded collectives (world32 all_gather -> world32 reduce_scatter -> tp8
+#   all_gather: 3 collectives, 1/8 inter-node payload) and FA3 num_splits=1.
+DEFAULT_HY4_TP8_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
+DEFAULT_HY4_TP1_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
+_DP_FULL_MAX_BUCKET = 48
+_FA3_AUTOSPLIT_MAX_BUCKET = 32
+_WARMUP_ITERS = 3
+
+
+@dataclass
+class _BucketRowMaps:
+    """Device-resident balanced TP row maps for one group bucket."""
+
+    padded_indices: torch.Tensor   # [bucket + 1, bucket] int64
+    padded_valid: torch.Tensor     # [bucket + 1, bucket] bool
+    original_indices: torch.Tensor # [bucket + 1, bucket] int64
+    original_valid: torch.Tensor   # [bucket + 1, bucket] bool
+    local_bucket: int
+
+
+@dataclass
+class _BucketStatics:
+    """Fixed-address GPU buffers refreshed before each graph replay."""
+
+    bucket: int
+    input_ids: torch.Tensor            # [bucket, 1] int64
+    positions: torch.Tensor            # [bucket] int32
+    cache_seqlens: torch.Tensor        # [bucket] int32
+    num_valid_tokens: torch.Tensor     # [1] int32
+    page_table: torch.Tensor           # [bucket, max_pages] int32
+    aux_page_table: torch.Tensor       # [bucket, max_aux_pages] int32
+    slot_indices: torch.Tensor         # [bucket] int32 (0..bucket-1)
+    # Sparse indexer static scratch (shared across 21 full layers per step)
+    mqa_block_table: torch.Tensor      # [bucket, max_aux_pages] int32
+    mqa_context_lens: torch.Tensor     # [bucket, 1] int32
+    mqa_dg_context_lens: torch.Tensor  # [bucket, 1] int32
+    q_fp8: torch.Tensor                # [bucket, 1, index_n_heads, index_head_dim] e4m3
+    top_k: torch.Tensor                # [bucket, index_topk] int32
+    physical: torch.Tensor             # [bucket, index_topk] int32
+    valid_lengths: torch.Tensor        # [bucket] int32
+
+
+class _HyV4WholeSegment:
+    """CapturableSegment adapter binding one HY4 regime (dense or sparse)."""
+
+    def __init__(self, owner: "HyV4DecodeStepGraph", *, sparse: bool) -> None:
+        self._owner = owner
+        self._sparse = bool(sparse)
+
+    def get_static_input_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
+        del bucket_size
+        return {
+            "input_ids": TensorSpec(("batch_size", 1), torch.int64),
+            "num_valid_tokens": TensorSpec((1,), torch.int32),
+        }
+
+    def get_static_output_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
+        del bucket_size
+        return {
+            "hidden_states": TensorSpec(
+                ("batch_size", self._owner.hidden_size), torch.bfloat16
+            )
+        }
+
+    def setup_static_buffers(self, bucket_size: int) -> None:
+        st = self._owner._build_bucket_statics(int(bucket_size))
+        st.input_ids.zero_()
+        st.positions.zero_()
+        st.cache_seqlens.fill_(1)
+        st.num_valid_tokens.zero_()
+        st.page_table.zero_()
+        st.aux_page_table.zero_()
+
+    def release_static_buffers(self, bucket_size: int) -> None:
+        del bucket_size
+
+    def forward(
+        self, *, input_ids: torch.Tensor, num_valid_tokens: torch.Tensor
+    ) -> Dict[str, torch.Tensor]:
+        bucket = int(input_ids.shape[0])
+        st = self._owner._statics[bucket]
+        out = self._owner._forward_body(
+            st,
+            input_ids=input_ids,
+            num_valid_tokens=num_valid_tokens,
+            sparse=self._sparse,
+        )
+        return {"hidden_states": out}
+
+
+def _build_bucket_row_maps(
+    bucket: int, tp_size: int, device: torch.device
+) -> _BucketRowMaps:
+    if bucket % tp_size != 0:
+        raise ValueError(
+            f"HyV4 decode graph bucket {bucket} must be divisible by tp_size={tp_size}"
+        )
+    local_bucket = bucket // tp_size
+    padded_indices_cpu = torch.zeros((bucket + 1, bucket), dtype=torch.long)
+    padded_valid_cpu = torch.zeros((bucket + 1, bucket), dtype=torch.bool)
+    original_indices_cpu = torch.zeros((bucket + 1, bucket), dtype=torch.long)
+    original_valid_cpu = torch.zeros((bucket + 1, bucket), dtype=torch.bool)
+
+    for valid_rows in range(bucket + 1):
+        splits = balanced_row_split(valid_rows, tp_size)
+        for group_rank, (start, end) in enumerate(splits):
+            for local_pos, row in enumerate(range(start, end)):
+                rank_major_pos = group_rank * local_bucket + local_pos
+                padded_indices_cpu[valid_rows, rank_major_pos] = row
+                padded_valid_cpu[valid_rows, rank_major_pos] = True
+                original_indices_cpu[valid_rows, row] = rank_major_pos
+                original_valid_cpu[valid_rows, row] = True
+
+    return _BucketRowMaps(
+        padded_indices=padded_indices_cpu.to(device=device, non_blocking=True),
+        padded_valid=padded_valid_cpu.to(device=device, non_blocking=True),
+        original_indices=original_indices_cpu.to(device=device, non_blocking=True),
+        original_valid=original_valid_cpu.to(device=device, non_blocking=True),
+        local_bucket=local_bucket,
+    )
+
+
+class HyV4DecodeStepGraph:
+    """Whole-model CUDA graph decode driver implementing the worker step API.
+
+    Worker ``decode_engine.py`` calls:
+      1. ``begin_decode_step(new_tokens) -> bool``
+      2. ``replay_whole_model_step(new_tokens) -> Tensor[bsz, 1, vocab]``
+      3. ``end_decode_step()``
+    """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        model_config,
+        *,
+        device: torch.device,
+        rank: int,
+        world_size: int,
+        tp_size: int,
+        tp_rank: int,
+        tp_group,
+        max_context_length: int,
+        shared_expert_weights: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        dp_group=None,
+        dp_gloo_group=None,
+        buckets: Optional[Sequence[int]] = None,
+    ) -> None:
+        self.model = model
+        self.model_config = model_config
+        self.device = device
+        self.rank = int(rank)
+        self.world_size = int(world_size)
+        self.tp_size = int(tp_size)
+        self.tp_rank = int(tp_rank)
+        self.tp_group = tp_group
+        self.dp_size = self.world_size // max(1, self.tp_size)
+        self.dp_rank = self.rank // max(1, self.tp_size)
+        self.dp_group = dp_group
+        self.dp_gloo_group = dp_gloo_group
+        self._dp_comm = None
+        self._tp_comm = None
+        self._shared_stream = (
+            torch.cuda.Stream(device=self.device)
+            if self.device.type == "cuda"
+            else None
+        )
+        self._ev_moe_in = (
+            torch.cuda.Event() if self.device.type == "cuda" else None
+        )
+        self._ev_shared_done = (
+            torch.cuda.Event() if self.device.type == "cuda" else None
+        )
+        if (
+            self.device.type == "cuda"
+            and dist.is_available()
+            and dist.is_initialized()
+        ):
+            from batchgen.distributed.device_communicators.pynccl import (
+                PyNcclCommunicator,
+            )
+
+            if self.dp_size > 1 and self.dp_group is not None:
+                comm = PyNcclCommunicator(self.dp_group, device=self.device)
+                if comm.available:
+                    self._dp_comm = comm
+            if self.tp_size > 1 and self.tp_group is not None:
+                comm = PyNcclCommunicator(self.tp_group, device=self.device)
+                if comm.available:
+                    self._tp_comm = comm
+            torch.cuda.synchronize(self.device)
+        self.max_context_length = int(max_context_length)
+        self.shared_expert_weights = dict(shared_expert_weights)
+        self._shared_expert_packed: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {
+            layer_idx: (torch.cat((gw, uw), dim=0).contiguous(), dw)
+            for layer_idx, (gw, uw, dw) in shared_expert_weights.items()
+        }
+        self.hidden_size = int(model_config.hidden_size)
+        self.num_layers = int(model_config.num_hidden_layers)
+        self.index_topk = int(model_config.index_topk)
+        self.index_n_heads = int(model_config.index_n_heads)
+        self.index_head_dim = int(model_config.index_head_dim)
+        self.kv_dim = int(model_config.kv_lora_rank + model_config.qk_rope_head_dim)
+        self.indexer_types = tuple(model_config.indexer_types)
+        self.full_layers = tuple(
+            i for i, kind in enumerate(self.indexer_types) if kind == "full"
+        )
+        self._full_layer_pos = {
+            layer_idx: pos for pos, layer_idx in enumerate(self.full_layers)
+        }
+
+        if buckets is None:
+            default_b = DEFAULT_HY4_TP8_BUCKETS if self.tp_size > 1 else DEFAULT_HY4_TP1_BUCKETS
+            bucket_list = list(default_b)
+        else:
+            bucket_list = sorted(int(b) for b in buckets)
+        if self.tp_size > 1:
+            bad = [b for b in bucket_list if b > self.tp_size and b % self.tp_size != 0]
+            if bad:
+                raise ValueError(
+                    f"HyV4DecodeStepGraph: buckets {bad} above tp_size={self.tp_size} "
+                    f"must be divisible by tp_size={self.tp_size}"
+                )
+        self.bucketing = BatchSizeBucketing(bucket_list)
+        self.max_bucket = int(self.bucketing.bucket_sizes[-1])
+
+        self._ladder_captured = False
+        self._kv_signature: Optional[Tuple[int, ...]] = None
+        self._graph_manager: Optional[CUDAGraphManager] = None
+        self._seg_dense_name = "hy_v4/whole_dense"
+        self._seg_sparse_name = "hy_v4/whole_sparse"
+        self._statics: Dict[int, _BucketStatics] = {}
+        self._row_maps: Dict[int, _BucketRowMaps] = {}
+
+        # Bound KV caches (fixed VMM addresses verified on every resume/step)
+        self._primary_k_caches: List[torch.Tensor] = []
+        self._aux_k_caches: Dict[int, torch.Tensor] = {}
+        self._page_size = 0
+        self._aux_page_size = 0
+        self._max_pages = 0
+        self._max_aux_pages = 0
+
+        # Static host-KV staging buffers filled inside the captured graph
+        self._kv_key_buffer: Optional[torch.Tensor] = None
+        self._index_key_buffer: Optional[torch.Tensor] = None
+        self._index_scale_buffer: Optional[torch.Tensor] = None
+
+        # Per-step armed state
+        self._step_active = False
+        self._step_bucket = 0
+        self._step_regime = "dense"
+        self._step_bsz = 0
+        self._fallbacks_logged: Dict[str, int] = {}
+
+    @property
+    def ladder_captured(self) -> bool:
+        return self._ladder_captured
+
+    def _warn_fallback(self, reason: str) -> None:
+        n = self._fallbacks_logged.get(reason, 0) + 1
+        self._fallbacks_logged[reason] = n
+        if n == 1 or n in (10, 100, 1000) or n % 10000 == 0:
+            logger.warning(
+                "[HY4_DECODE_GRAPH] rank=%d eager fallback (x%d): %s",
+                self.rank,
+                n,
+                reason,
+            )
+
+    def _kv_pool_signature(self, primary_mgr, aux_mgr) -> Tuple[object, ...]:
+        sig: List[object] = [int(primary_mgr.config.page_size_tokens)]
+        for i in range(self.num_layers):
+            k_cache, _ = primary_mgr.get_layer_kv_cache(i)
+            sig.append((int(k_cache.data_ptr()), tuple(k_cache.shape)))
+        if aux_mgr is not None:
+            sig.append(int(aux_mgr.config.page_size_tokens))
+            for i in self.full_layers:
+                aux_k, _ = aux_mgr.get_layer_kv_cache(i)
+                sig.append((int(aux_k.data_ptr()), tuple(aux_k.shape)))
+        return tuple(sig)
+
+    def _require_signature(self, primary_mgr, aux_mgr) -> None:
+        sig = self._kv_pool_signature(primary_mgr, aux_mgr)
+        if sig != self._kv_signature:
+            raise RuntimeError(
+                f"[HY4_DECODE_GRAPH] rank={self.rank}: GPU KV pool addresses changed "
+                "after graph ladder capture; reserved VMM KV pool must remap in place"
+            )
+
+    def _collective_barrier(self) -> None:
+        torch.cuda.synchronize(self.device)
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+
+    def _bind_kv_caches(self, primary_mgr, aux_mgr) -> None:
+        self._page_size = int(primary_mgr.config.page_size_tokens)
+        self._primary_k_caches = []
+        for i in range(self.num_layers):
+            k_cache, _ = primary_mgr.get_layer_kv_cache(i)
+            self._primary_k_caches.append(k_cache)
+        self._max_pages = max(
+            1,
+            (self.max_context_length + self._page_size - 1) // self._page_size,
+        )
+
+        if aux_mgr is None:
+            raise RuntimeError("HyV4DecodeStepGraph requires auxiliary GPU KV manager")
+        self._aux_page_size = int(aux_mgr.config.page_size_tokens)
+        self._aux_k_caches = {}
+        for i in self.full_layers:
+            aux_k, _ = aux_mgr.get_layer_kv_cache(i)
+            self._aux_k_caches[i] = aux_k
+        self._max_aux_pages = max(
+            1,
+            (self.max_context_length + self._aux_page_size - 1) // self._aux_page_size,
+        )
+
+        # Ensure rotary tables & absorbed KV weights exist on GPU before capture.
+        rotary = self.model.model.layers[0].self_attn.module.rotary_emb
+        ensure_rotary_tables(
+            rotary,
+            max(self.max_context_length + 64, 65536),
+            self.device,
+        )
+        for layer in self.model.model.layers:
+            attn_mod = layer.self_attn.module
+            if getattr(attn_mod, "_w_uk", None) is None:
+                bind_absorbed_kv_weights(attn_mod)
+
+        # Allocate shared post-replay host-KV staging buffers once.
+        self._kv_key_buffer = torch.zeros(
+            self.num_layers,
+            self.max_bucket,
+            1,
+            1,
+            self.kv_dim,
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        self._index_key_buffer = torch.zeros(
+            len(self.full_layers),
+            self.max_bucket,
+            self.index_head_dim,
+            dtype=torch.float8_e4m3fn,
+            device=self.device,
+        )
+        self._index_scale_buffer = torch.zeros(
+            len(self.full_layers),
+            self.max_bucket,
+            dtype=torch.float32,
+            device=self.device,
+        )
+
+    def _build_bucket_statics(self, bucket: int) -> _BucketStatics:
+        if bucket in self._statics:
+            return self._statics[bucket]
+        st = _BucketStatics(
+            bucket=bucket,
+            input_ids=torch.zeros((bucket, 1), dtype=torch.int64, device=self.device),
+            positions=torch.zeros((bucket,), dtype=torch.int32, device=self.device),
+            cache_seqlens=torch.ones((bucket,), dtype=torch.int32, device=self.device),
+            num_valid_tokens=torch.zeros((1,), dtype=torch.int32, device=self.device),
+            page_table=torch.zeros((bucket, self._max_pages), dtype=torch.int32, device=self.device),
+            aux_page_table=torch.zeros((bucket, self._max_aux_pages), dtype=torch.int32, device=self.device),
+            slot_indices=torch.arange(bucket, dtype=torch.int32, device=self.device),
+            mqa_block_table=torch.zeros((bucket, self._max_aux_pages), dtype=torch.int32, device=self.device),
+            mqa_context_lens=torch.zeros((bucket, 1), dtype=torch.int32, device=self.device),
+            mqa_dg_context_lens=torch.ones((bucket, 1), dtype=torch.int32, device=self.device),
+            q_fp8=torch.zeros((bucket, 1, self.index_n_heads, self.index_head_dim), dtype=torch.float8_e4m3fn, device=self.device),
+            top_k=torch.zeros((bucket, self.index_topk), dtype=torch.int32, device=self.device),
+            physical=torch.zeros((bucket, self.index_topk), dtype=torch.int32, device=self.device),
+            valid_lengths=torch.zeros((bucket,), dtype=torch.int32, device=self.device),
+        )
+        self._statics[bucket] = st
+        return st
+
+    # ------------------------------------------------------------------ #
+    #  Graph-capturable 78-layer transformer body                        #
+    # ------------------------------------------------------------------ #
+
+    def _run_resident_ep_moe_graph(
+        self,
+        layer_idx: int,
+        moe,
+        h2d: torch.Tensor,
+        *,
+        bucket: int,
+        all_valid_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        from batchgen.models.hy.hy_v4.fused_ops import fused_silu_mul_packed
+        from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
+
+        resident = moe._resident_ep_moe
+        guw, dw = self._shared_expert_packed[layer_idx]
+
+        # Case 1: single rank (canary / world_size == 1).
+        if self.world_size == 1:
+            shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
+            masked_weight, local_ids = moe.gate.route_local_ep(
+                h2d,
+                expert_start=resident.expert_start,
+                num_local_experts=resident.num_local_experts,
+                valid_mask=all_valid_mask,
+            )
+            partial = fused_moe_bf16(
+                h2d,
+                resident.w13,
+                resident.w2,
+                masked_weight,
+                local_ids,
+                swiglu_limit=resident.swiglu_limit,
+            )
+            partial.add_(shared_part)
+            return partial
+
+        # Case 2: single DP group with intra-node TP=EP (dp_size == 1, tp_size > 1).
+        if self.dp_size == 1:
+            shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
+            masked_weight, local_ids = moe.gate.route_local_ep(
+                h2d,
+                expert_start=resident.expert_start,
+                num_local_experts=resident.num_local_experts,
+                valid_mask=all_valid_mask,
+            )
+            partial = fused_moe_bf16(
+                h2d,
+                resident.w13,
+                resident.w2,
+                masked_weight,
+                local_ids,
+                swiglu_limit=resident.swiglu_limit,
+            )
+            partial.add_(shared_part)
+            if self._tp_comm is not None:
+                with self._tp_comm.change_state(enable=True):
+                    self._tp_comm.all_reduce(partial, op=ReduceOp.SUM)
+            else:
+                dist.all_reduce(partial, op=ReduceOp.SUM, group=self.tp_group)
+            return partial
+
+        # Fork shared-expert GEMMs onto _shared_stream so they overlap with the
+        # cross-node RDMA all_gather on the main capture stream.
+        main_stream = (
+            torch.cuda.current_stream(self.device)
+            if self._shared_stream is not None
+            else None
+        )
+        if main_stream is not None:
+            self._ev_moe_in.record(main_stream)
+
+        # Case 3: large-batch world-EP sharded collectives (dp_size > 1, tp_size > 1,
+        # bucket > _DP_FULL_MAX_BUCKET). Uses 3 direct PyNccl collectives per layer:
+        # world all_gather(local_bucket) -> world reduce_scatter(SUM) -> tp all_gather,
+        # folding the TP-sharded shared expert into this DP group's contiguous world slice.
+        if self.tp_size > 1 and bucket > _DP_FULL_MAX_BUCKET:
+            local_bucket = bucket // self.tp_size
+            x_local = h2d.narrow(
+                0, self.tp_rank * local_bucket, local_bucket
+            ).contiguous()
+            all_tokens = torch.empty(
+                (self.world_size * local_bucket, self.hidden_size),
+                dtype=h2d.dtype,
+                device=self.device,
+            )
+            with resident.comm.change_state(enable=True):
+                resident.comm.all_gather(all_tokens, x_local)
+
+            if main_stream is not None:
+                self._shared_stream.wait_event(self._ev_moe_in)
+                with torch.cuda.stream(self._shared_stream):
+                    shared_part = F.linear(
+                        fused_silu_mul_packed(F.linear(h2d, guw)), dw
+                    )
+                    self._ev_shared_done.record(self._shared_stream)
+            else:
+                shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
+
+            masked_weight, local_ids = moe.gate.route_local_ep(
+                all_tokens,
+                expert_start=resident.expert_start,
+                num_local_experts=resident.num_local_experts,
+                valid_mask=all_valid_mask,
+            )
+            partial = fused_moe_bf16(
+                all_tokens,
+                resident.w13,
+                resident.w2,
+                masked_weight,
+                local_ids,
+                swiglu_limit=resident.swiglu_limit,
+            )
+            if main_stream is not None:
+                main_stream.wait_event(self._ev_shared_done)
+            # World layout is [dp_rank, tp_rank, local_bucket, H], so
+            # [dp_rank * bucket : (dp_rank + 1) * bucket] matches h2d row order.
+            partial.narrow(0, self.dp_rank * bucket, bucket).add_(shared_part)
+            my_slice = torch.empty(
+                (local_bucket, self.hidden_size),
+                dtype=partial.dtype,
+                device=self.device,
+            )
+            with resident.comm.change_state(enable=True):
+                resident.comm.reduce_scatter(my_slice, partial, op=ReduceOp.SUM)
+            out = torch.empty(
+                (bucket, self.hidden_size),
+                dtype=partial.dtype,
+                device=self.device,
+            )
+            if self._tp_comm is not None:
+                with self._tp_comm.change_state(enable=True):
+                    self._tp_comm.all_gather(out, my_slice)
+            else:
+                dist.all_gather_into_tensor(out, my_slice, group=self.tp_group)
+            return out
+
+        # Case 4: 2D DP-full EP (dp_size > 1, bucket <= _DP_FULL_MAX_BUCKET or tp_size == 1).
+        # Runs 4-rank DP PyNccl all_gather / reduce_scatter directly on [bucket, H],
+        # followed by intra-node TP PyNccl all_reduce (3 collectives total per layer).
+        all_tokens = torch.empty(
+            (self.dp_size * bucket, self.hidden_size),
+            dtype=h2d.dtype,
+            device=self.device,
+        )
+        h2d_c = h2d.contiguous()
+        if self._dp_comm is not None:
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.all_gather(all_tokens, h2d_c)
+        else:
+            dist.all_gather_into_tensor(all_tokens, h2d_c, group=self.dp_group)
+
+        if main_stream is not None:
+            self._shared_stream.wait_event(self._ev_moe_in)
+            with torch.cuda.stream(self._shared_stream):
+                shared_part = F.linear(
+                    fused_silu_mul_packed(F.linear(h2d, guw)), dw
+                )
+                self._ev_shared_done.record(self._shared_stream)
+        else:
+            shared_part = F.linear(fused_silu_mul_packed(F.linear(h2d, guw)), dw)
+
+        masked_weight, local_ids = moe.gate.route_local_ep(
+            all_tokens,
+            expert_start=resident.expert_start,
+            num_local_experts=resident.num_local_experts,
+            valid_mask=all_valid_mask,
+        )
+        partial = fused_moe_bf16(
+            all_tokens,
+            resident.w13,
+            resident.w2,
+            masked_weight,
+            local_ids,
+            swiglu_limit=resident.swiglu_limit,
+        )
+        if main_stream is not None:
+            main_stream.wait_event(self._ev_shared_done)
+        partial.narrow(0, self.dp_rank * bucket, bucket).add_(shared_part)
+        dp_slice = torch.empty(
+            (bucket, self.hidden_size), dtype=partial.dtype, device=self.device
+        )
+        if self._dp_comm is not None:
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.reduce_scatter(dp_slice, partial, op=ReduceOp.SUM)
+        else:
+            dist.reduce_scatter_tensor(
+                dp_slice, partial, op=ReduceOp.SUM, group=self.dp_group
+            )
+        if self.tp_size > 1:
+            if self._tp_comm is not None:
+                with self._tp_comm.change_state(enable=True):
+                    self._tp_comm.all_reduce(dp_slice, op=ReduceOp.SUM)
+            else:
+                dist.all_reduce(dp_slice, op=ReduceOp.SUM, group=self.tp_group)
+        return dp_slice
+
+    def _forward_body(
+        self,
+        st: _BucketStatics,
+        *,
+        input_ids: torch.Tensor,
+        num_valid_tokens: torch.Tensor,
+        sparse: bool,
+    ) -> torch.Tensor:
+        from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
+            paged_mqa_score_and_topk_prepared_out,
+            paged_mqa_step_prologue_out,
+        )
+        from batchgen_kernels.attention.dsa.selected_page_table import (
+            transform_selected_positions_out,
+        )
+        from batchgen_kernels.triton.kv_cache import run_paged_kv_token_update_fused
+
+        bucket = st.bucket
+        inner = self.model.model
+        layers = inner.layers
+        first_attn = layers[0].self_attn.module
+        rotary = first_attn.rotary_emb
+        cos_cache, sin_cache = rotary._cos_cache, rotary._sin_cache
+
+        valid_1d = (
+            torch.arange(bucket, dtype=torch.int32, device=self.device)
+            < num_valid_tokens
+        )
+        valid_col = valid_1d.unsqueeze(-1)
+        zero_2d = torch.zeros((bucket, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+
+        h0 = inner.embed_tokens(input_ids.reshape(-1))
+        h0 = torch.where(valid_col, h0, zero_2d)
+        x = hc_prepare_input(h0, self.model_config.hc_mult, self.hidden_size)
+
+        pos_long = st.positions.long()
+        cos = cos_cache.index_select(0, pos_long)
+        sin = sin_cache.index_select(0, pos_long)
+
+        valid_i32 = valid_1d.to(torch.int32).contiguous()
+        all_valid_mask: Optional[torch.Tensor] = None
+        if self.model_config.first_k_dense_replace < self.num_layers:
+            if self.dp_size == 1:
+                all_valid_mask = valid_i32
+            elif self.tp_size > 1 and bucket > _DP_FULL_MAX_BUCKET:
+                local_bucket = bucket // self.tp_size
+                v_local = valid_i32.narrow(
+                    0, self.tp_rank * local_bucket, local_bucket
+                ).contiguous()
+                all_valid_mask = torch.empty(
+                    (self.world_size * local_bucket,),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                first_res = layers[self.model_config.first_k_dense_replace].mlp._resident_ep_moe
+                if first_res is not None and first_res.comm is not None:
+                    with first_res.comm.change_state(enable=True):
+                        first_res.comm.all_gather(all_valid_mask, v_local)
+                else:
+                    dist.all_gather_into_tensor(all_valid_mask, v_local)
+            else:
+                all_valid_mask = torch.empty(
+                    (self.dp_size * bucket,),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                if self._dp_comm is not None:
+                    with self._dp_comm.change_state(enable=True):
+                        self._dp_comm.all_gather(all_valid_mask, valid_i32)
+                else:
+                    dist.all_gather_into_tensor(
+                        all_valid_mask, valid_i32, group=self.dp_group
+                    )
+
+        mla_schedule = None
+        mqa_schedule_meta = None
+        if not sparse:
+            mla_schedule = decode_schedule(st.cache_seqlens, int(first_attn.num_heads))
+        else:
+            mqa_schedule_meta = paged_mqa_step_prologue_out(
+                aux_page_table=st.aux_page_table,
+                aux_slot_indices=st.slot_indices,
+                cache_seqlens=st.cache_seqlens,
+                block_table=st.mqa_block_table,
+                context_lens=st.mqa_context_lens,
+                deep_gemm_context_lens=st.mqa_dg_context_lens,
+                page_size=self._aux_page_size,
+                num_valid_tokens=num_valid_tokens,
+            )
+        cap_i32 = (st.cache_seqlens - 1).clamp(min=0).unsqueeze(-1)
+        sparse_max_seqlen = self._max_aux_pages * self._aux_page_size
+
+        for layer_idx, layer in enumerate(layers):
+            # --- Attention sub-block ---
+            reduced, post_gates = layer.hc_attn_layer(x)
+            normed = layer.input_layernorm(reduced)
+
+            attn = layer.self_attn.module
+            q_a_norm, q_nope, q_rope, new_kv = project_mla_2d(attn, normed, cos, sin)
+            blocked_k = self._primary_k_caches[layer_idx]
+            run_paged_kv_token_update_fused(
+                k_cache=blocked_k,
+                k_tokens=new_kv,
+                page_table=st.page_table,
+                slot_indices=st.slot_indices,
+                token_indices=st.positions,
+                page_size_tokens=self._page_size,
+                num_valid_tokens=num_valid_tokens,
+            )
+            self._kv_key_buffer[layer_idx, :bucket, 0, 0].copy_(new_kv)
+
+            full = self.indexer_types[layer_idx] == "full"
+            if full:
+                pos_idx = self._full_layer_pos[layer_idx]
+                aux_blocked_k = self._aux_k_caches[layer_idx]
+                write_decode_index_keys_fp8(
+                    attn.indexer,
+                    normed,
+                    cos_cache=cos_cache,
+                    sin_cache=sin_cache,
+                    positions=st.positions,
+                    aux_blocked_k=aux_blocked_k,
+                    aux_page_table=st.aux_page_table,
+                    slot_indices=st.slot_indices,
+                    page_size=self._aux_page_size,
+                    k_fp8_out=self._index_key_buffer[pos_idx, :bucket],
+                    scales_out=self._index_scale_buffer[pos_idx, :bucket],
+                    num_valid_tokens=num_valid_tokens,
+                )
+                if sparse:
+                    q_idx, gates = project_index_q_and_gates(
+                        attn.indexer, q_a_norm, normed, cos, sin
+                    )
+                    q_fp8, score_weights = quantize_index_q_and_fold_gates(q_idx, gates)
+                    st.q_fp8.view(
+                        bucket, self.index_n_heads, self.index_head_dim
+                    ).copy_(q_fp8)
+                    paged_mqa_score_and_topk_prepared_out(
+                        q=q_idx,
+                        aux_blocked_k=aux_blocked_k,
+                        head_gates=score_weights,
+                        cache_seqlens=st.cache_seqlens,
+                        q_fp8=st.q_fp8,
+                        block_table=st.mqa_block_table,
+                        context_lens=st.mqa_context_lens,
+                        deep_gemm_context_lens=st.mqa_dg_context_lens,
+                        schedule_meta=mqa_schedule_meta,
+                        top_k_indices=st.top_k,
+                        topk=self.index_topk,
+                        max_seqlen=sparse_max_seqlen,
+                        index_head_dim=self.index_head_dim,
+                        page_size=self._aux_page_size,
+                        num_valid_tokens=num_valid_tokens,
+                        q_prequantized=True,
+                    )
+                    clamped_topk = torch.minimum(st.top_k, cap_i32)
+                    transform_selected_positions_out(
+                        st.page_table,
+                        st.cache_seqlens,
+                        clamped_topk,
+                        st.physical,
+                        st.valid_lengths,
+                        page_size=self._page_size,
+                        num_valid_tokens=num_valid_tokens,
+                    )
+
+            if sparse:
+                q_abs = absorb_q(attn, q_nope)
+                fa3_splits = 0 if bucket <= _FA3_AUTOSPLIT_MAX_BUCKET else 1
+                o_latent, lse = sparse_mla_decode(
+                    q_rope.unsqueeze(1).to(blocked_k.dtype).contiguous(),
+                    q_abs.unsqueeze(1).to(blocked_k.dtype).contiguous(),
+                    blocked_k,
+                    st.physical,
+                    st.valid_lengths,
+                    float(attn.softmax_scale),
+                    return_lse=True,
+                    num_splits=fa3_splits,
+                )
+                attn_out = finish_absorbed_with_sink(
+                    attn, o_latent, lse, normed, tp_comm=self._tp_comm
+                )
+            else:
+                q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
+                query = (
+                    torch.cat((q_abs, q_rope), dim=-1)
+                    .unsqueeze(1)
+                    .to(blocked_k.dtype)
+                    .contiguous()
+                )
+                o_latent, lse = mla_paged_decode(
+                    query,
+                    blocked_k,
+                    st.page_table,
+                    st.cache_seqlens,
+                    self.model_config.kv_lora_rank,
+                    float(attn.softmax_scale),
+                    schedule=mla_schedule,
+                    return_lse=True,
+                )
+                attn_out = finish_absorbed_with_sink(
+                    attn, o_latent, lse, normed, tp_comm=self._tp_comm
+                )
+
+            # Padded rows (tok >= num_valid_tokens) are skipped inside in-place
+            # triton_ihc_post so x stays zero without a separate torch.where launch.
+            x = hy4_hc_post(
+                attn_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
+            )
+
+            # --- MLP / MoE sub-block ---
+            reduced, post_gates = layer.hc_mlp_layer(x)
+            normed = layer.post_attention_layernorm(reduced)
+            if layer_idx < self.model_config.first_k_dense_replace:
+                mlp_out = layer.mlp(normed)
+            else:
+                mlp_out = self._run_resident_ep_moe_graph(
+                    layer_idx,
+                    layer.mlp,
+                    normed,
+                    bucket=bucket,
+                    all_valid_mask=all_valid_mask,
+                )
+            x = hy4_hc_post(
+                mlp_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
+            )
+
+        out = inner.norm(inner.hc_head(x))
+        return torch.where(valid_col, out, zero_2d)
+
+    # ------------------------------------------------------------------ #
+    #  Prewarm + capture-once before readiness (K1)                      #
+    # ------------------------------------------------------------------ #
+
+    def prewarm_decode_graphs(self) -> bool:
+        ps = AttnWrapperBase.current_phase_state()
+        if ps.phase != "decode":
+            return False
+        primary_mgr = ps.gpu_paged_kv_manager
+        aux_mgr = ps.gpu_paged_kv_manager_aux
+        if primary_mgr is None or aux_mgr is None:
+            return False
+
+        if self._ladder_captured:
+            self._require_signature(primary_mgr, aux_mgr)
+            return True
+
+        from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
+            warm_paged_mqa_logits,
+        )
+
+        start = time.perf_counter()
+        self._bind_kv_caches(primary_mgr, aux_mgr)
+        self._kv_signature = self._kv_pool_signature(primary_mgr, aux_mgr)
+
+        first_aux = self._aux_k_caches[self.full_layers[0]]
+        sparse_max_seqlen = self._max_aux_pages * self._aux_page_size
+        for bucket in self.bucketing.bucket_sizes:
+            warm_paged_mqa_logits(
+                aux_blocked_k=first_aux,
+                batch=int(bucket),
+                num_heads=self.index_n_heads,
+                index_head_dim=self.index_head_dim,
+                max_pages_per_seq=self._max_aux_pages,
+                max_seqlen=sparse_max_seqlen,
+                page_size=self._aux_page_size,
+            )
+
+        mgr = CUDAGraphManager(self.bucketing, device=self.device)
+        mgr.WARMUP_ITERATIONS = _WARMUP_ITERS
+        mgr.WARMUP_ITERATIONS_SUBSEQUENT = _WARMUP_ITERS
+        mgr.register_segment(self._seg_dense_name, _HyV4WholeSegment(self, sparse=False))
+        mgr.register_segment(self._seg_sparse_name, _HyV4WholeSegment(self, sparse=True))
+
+        for bucket in self.bucketing.bucket_sizes:
+            b = int(bucket)
+            self._collective_barrier()
+            # Use no_grad() rather than inference_mode() so static buffers allocated
+            # inside setup_static_buffers remain normal tensors updatable under no_grad().
+            with torch.no_grad():
+                mgr.warmup_and_capture_buckets([b])
+            self._collective_barrier()
+
+        self._graph_manager = mgr
+        self._ladder_captured = True
+        torch.cuda.empty_cache()
+        if self.rank == 0:
+            logger.info(
+                "[HY4_DECODE_GRAPH] rank=0 captured whole-model decode ladder "
+                "(buckets=%s regimes=dense+sparse TP=%d EP=%d) in %.2fs",
+                list(self.bucketing.bucket_sizes),
+                self.tp_size,
+                self.world_size,
+                time.perf_counter() - start,
+            )
+        return True
+
+    # ------------------------------------------------------------------ #
+    #  Worker decode_engine step API                                     #
+    # ------------------------------------------------------------------ #
+
+    def _aligned_page_table_slice(
+        self, manager, seq_ids: Sequence[int], max_cols: int
+    ) -> torch.Tensor:
+        ps = AttnWrapperBase.current_phase_state()
+        _, _, raw_table = manager.get_layer_kv_with_page_table(
+            0 if manager is ps.gpu_paged_kv_manager else self.full_layers[0]
+        )
+        ptm = manager._gpu_page_table_manager
+        if list(seq_ids) != ptm.slot_to_seq_id:
+            slot_map = ptm.seq_id_to_slot
+            slots = torch.tensor(
+                [int(slot_map[int(s)]) for s in seq_ids],
+                device="cpu",
+                dtype=torch.long,
+            )
+            raw_table = raw_table.index_select(0, slots.to(raw_table.device, non_blocking=True))
+        cols = min(int(raw_table.shape[1]), max_cols)
+        return raw_table[:, :cols].to(dtype=torch.int32)
+
+    def _synced_bucket(self, local_bsz: int) -> Optional[int]:
+        if self.dp_gloo_group is not None:
+            max_bsz_t = torch.tensor([int(local_bsz)], dtype=torch.int64)
+            dist.all_reduce(max_bsz_t, op=ReduceOp.MAX, group=self.dp_gloo_group)
+            group_size = int(max_bsz_t.item())
+        else:
+            from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+
+            ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
+            group_size = max(int(local_bsz), self.tp_size * ntp)
+        if group_size <= 0:
+            return None
+        try:
+            return int(self.bucketing.get_padded_size(group_size))
+        except ValueError:
+            self._warn_fallback(
+                f"group batch {group_size} exceeds top bucket {self.max_bucket}"
+            )
+            return None
+
+    def begin_decode_step(self, input_ids: torch.Tensor) -> bool:
+        self._step_active = False
+        ps = AttnWrapperBase.current_phase_state()
+        if ps.phase != "decode" or not self._ladder_captured:
+            return False
+        primary_mgr = ps.gpu_paged_kv_manager
+        aux_mgr = ps.gpu_paged_kv_manager_aux
+        if primary_mgr is None or aux_mgr is None:
+            return False
+
+        seq_ids = list(ps.cur_batch or [])
+        bsz = len(seq_ids)
+        bucket = self._synced_bucket(bsz)
+        if bucket is None:
+            return False
+
+        if bsz > bucket:
+            self._warn_fallback(f"local bsz {bsz} > synced bucket {bucket}")
+            return False
+
+        self._require_signature(primary_mgr, aux_mgr)
+        st = self._statics[bucket]
+        max_seqlen = int(ps.max_seqlen or 0)
+        regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
+        if self._graph_manager is None:
+            self._warn_fallback("graph manager not initialized")
+            return False
+
+        if bsz > 0:
+            if (
+                not isinstance(input_ids, torch.Tensor)
+                or input_ids.ndim != 2
+                or input_ids.shape != (bsz, 1)
+            ):
+                self._warn_fallback("unexpected decode input_ids shape")
+                return False
+            positions = ps.position_ids
+            seqlens = ps.cache_seqlens
+            if positions is None or seqlens is None:
+                self._warn_fallback("missing position_ids or cache_seqlens")
+                return False
+
+            st.input_ids[:bsz].copy_(input_ids, non_blocking=True)
+            if bsz < bucket:
+                st.input_ids[bsz:].zero_()
+            st.positions[:bsz].copy_(positions[:, 0].to(torch.int32), non_blocking=True)
+            if bsz < bucket:
+                st.positions[bsz:].zero_()
+            st.cache_seqlens[:bsz].copy_(seqlens.to(torch.int32), non_blocking=True)
+            if bsz < bucket:
+                st.cache_seqlens[bsz:].fill_(1)
+            st.num_valid_tokens.fill_(bsz)
+
+            pt_rows = self._aligned_page_table_slice(primary_mgr, seq_ids, self._max_pages)
+            cols = int(pt_rows.shape[1])
+            st.page_table[:bsz, :cols].copy_(pt_rows, non_blocking=True)
+            if bsz < bucket:
+                st.page_table[bsz:, :cols].zero_()
+
+            aux_rows = self._aligned_page_table_slice(aux_mgr, seq_ids, self._max_aux_pages)
+            aux_cols = int(aux_rows.shape[1])
+            st.aux_page_table[:bsz, :aux_cols].copy_(aux_rows, non_blocking=True)
+            if bsz < bucket:
+                st.aux_page_table[bsz:, :aux_cols].zero_()
+        else:
+            # Empty DP rank: replay dense graph with 0 valid rows to match EP collectives.
+            st.input_ids.zero_()
+            st.positions.zero_()
+            st.cache_seqlens.fill_(1)
+            st.num_valid_tokens.zero_()
+
+        self._step_bucket = bucket
+        self._step_regime = regime
+        self._step_bsz = bsz
+        self._step_active = True
+        return True
+
+    def replay_whole_model_step(self, input_ids: torch.Tensor) -> torch.Tensor:
+        del input_ids
+        if not self._step_active:
+            raise RuntimeError("HyV4DecodeStepGraph.replay_whole_model_step called unarmed")
+
+        bucket = self._step_bucket
+        regime = self._step_regime
+        bsz = self._step_bsz
+        st = self._statics[bucket]
+        seg_name = self._seg_sparse_name if regime == "sparse" else self._seg_dense_name
+        graph_out = self._graph_manager.replay(
+            seg_name,
+            bucket,
+            input_ids=st.input_ids,
+            num_valid_tokens=st.num_valid_tokens,
+        )
+
+        if bsz == 0:
+            vocab = int(self.model.config.vocab_size)
+            dtype = torch.float32 if self.model.config.enable_lm_head_fp32 else torch.bfloat16
+            return torch.empty((0, 1, vocab), dtype=dtype, device=self.device)
+
+        ps = AttnWrapperBase.current_phase_state()
+        kv_cb = ps.kv_append_callback
+        if kv_cb is not None and self._kv_key_buffer is not None:
+            # Clone once so deferred D2H host-KV offloads never alias the next
+            # step's graph replay writing into the static staging buffers.
+            staged_kv = self._kv_key_buffer[:, :bsz].clone()
+            for layer_idx in range(self.num_layers):
+                kv_cb(layer_idx, staged_kv[layer_idx], None)
+        aux_cb = ps.kv_append_callback_aux
+        if aux_cb is not None and self._index_key_buffer is not None:
+            staged_ik = self._index_key_buffer[:, :bsz].clone()
+            staged_is = self._index_scale_buffer[:, :bsz].clone()
+            for pos_idx, layer_idx in enumerate(self.full_layers):
+                aux_cb(
+                    layer_idx,
+                    staged_ik[pos_idx].view(bsz, 1, 1, self.index_head_dim),
+                    None,
+                    staged_is[pos_idx],
+                )
+
+        hidden = graph_out["hidden_states"][:bsz]
+        logits = project_lm_head(
+            self.model.lm_head,
+            hidden,
+            enable_fp32=bool(self.model.config.enable_lm_head_fp32),
+        )
+        return logits.unsqueeze(1)
+
+    def end_decode_step(self) -> None:
+        self._step_active = False
+
+    def release(self) -> None:
+        if self._graph_manager is not None:
+            for b in list(self.bucketing.bucket_sizes):
+                self._graph_manager.drop_bucket(int(b))
+            self._graph_manager = None
+        self._statics.clear()
+        self._row_maps.clear()
+        self._primary_k_caches.clear()
+        self._aux_k_caches.clear()
+        self._kv_key_buffer = None
+        self._index_key_buffer = None
+        self._index_scale_buffer = None
+        self._ladder_captured = False
+        self._kv_signature = None
+        self._step_active = False

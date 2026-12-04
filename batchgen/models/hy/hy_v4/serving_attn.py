@@ -1,0 +1,405 @@
+"""HY4-A49B serving attention fast path (absorbed FlashMLA / FA3 + FP8 DSA + FP32 sink).
+
+All three serving regimes share the exact same projection, absorption, FP32
+learnable-sink scaling, pre-``o_proj`` elementwise sigmoid gate, and intra-group
+TP all-reduce:
+
+  - Dense decode (``max_seqlen <= index_topk``): ``mla_paged_decode(..., return_lse=True)``
+  - Sparse decode (``max_seqlen > index_topk`` or CUDA graph): page-split FP8
+    DSA indexer (``fused_indexer_k_norm_rope_write_fp8`` + DeepGEMM
+    ``fp8_paged_mqa_logits`` + ``fast_topk_2048_out``) on ``full`` layers,
+    reused on ``shared`` layers, followed by ``sparse_mla_decode(..., return_lse=True)``
+  - Packed prefill: ``sparse_mla_prefill(..., return_lse=True)`` (or dense FA3
+    varlen when ``max_seqlen <= index_topk``), plus async host-KV offload for
+    both primary compressed KV and full-layer FP8 page-split indexer keys.
+
+Exact sink identity (no custom attention kernel required):
+    Without sink: ``o = sum_j (exp(s_j) / Z) v_j``, ``lse = ln(Z)``.
+    With per-head FP32 sink ``s_sink`` (zero value):
+    ``o_sink = o * (Z / (Z + exp(s_sink))) = o * sigmoid(lse - s_sink)``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+
+from batchgen.attention.mla.paged_decode import DecodeSchedule, mla_paged_decode
+from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
+from batchgen.models.hy.hy_v4.model import apply_rope_interleaved
+
+
+@dataclass
+class HyV4ServingIndexerState:
+    """Cross-layer indexer selection carried from each ``full`` layer to its ``shared`` followers."""
+
+    topk_indices: Optional[torch.Tensor] = None
+    # Packed prefill causal bounds shared across all 78 layers of one micro-batch.
+    causal_starts: Optional[torch.Tensor] = None
+    causal_ends: Optional[torch.Tensor] = None
+    causal_lengths: Optional[torch.Tensor] = None
+
+
+def bind_absorbed_kv_weights(module) -> None:
+    """Pre-split ``kv_b_proj.weight`` into contiguous ``(w_uk, w_uv)`` for cuBLAS bmm."""
+    w = module.kv_b_proj.weight.data
+    h_local = module.num_heads
+    nope = module.qk_nope_head_dim
+    v_dim = module.v_head_dim
+    lora = module.config.kv_lora_rank
+    view = w.view(h_local, nope + v_dim, lora)
+    module._w_uk = view[:, :nope, :].contiguous()
+    module._w_uv_t = view[:, nope:, :].transpose(1, 2).contiguous()  # [H_local, lora, v_dim]
+
+
+def _reduce_tp(module, tensor: torch.Tensor, tp_comm=None) -> torch.Tensor:
+    tp_size = int(getattr(module, "attn_tp_size", 1))
+    if tp_size > 1:
+        if tp_comm is not None:
+            from torch.distributed import ReduceOp
+
+            with tp_comm.change_state(enable=True):
+                tp_comm.all_reduce(tensor, op=ReduceOp.SUM)
+        else:
+            import torch.distributed as dist
+
+            dist.all_reduce(tensor, group=module.attn_tp_group)
+    return tensor
+
+
+def project_mla_2d(
+    module,
+    hidden_2d: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project 2-D ``[N, H]`` tokens to ``(q_a_norm, q_nope, q_rope, new_kv_576)``."""
+    n = hidden_2d.shape[0]
+    q_a_norm = module.q_a_layernorm(F.linear(hidden_2d, module.q_a_proj.weight))
+    q = F.linear(q_a_norm, module.q_b_proj.weight).view(
+        n, module.num_heads, module.q_head_dim
+    )
+    q_nope = q[:, :, : module.qk_nope_head_dim]
+    q_rope_in = q[:, :, module.qk_nope_head_dim :]
+    kv_a_raw = F.linear(hidden_2d, module.kv_a_proj_with_mqa.weight)
+
+    kv_lora = module.config.kv_lora_rank
+    half_rope = module.qk_rope_head_dim // 2
+    if (
+        hidden_2d.is_cuda
+        and hidden_2d.dtype in (torch.bfloat16, torch.float16)
+        and (kv_lora & (kv_lora - 1)) == 0
+        and (half_rope & (half_rope - 1)) == 0
+    ):
+        from batchgen.models.hy.hy_v4.fused_ops import (
+            fused_interleaved_rope_q_and_kv,
+        )
+
+        q_rope, new_kv = fused_interleaved_rope_q_and_kv(
+            q_rope_in,
+            kv_a_raw,
+            module.kv_a_layernorm.weight,
+            cos,
+            sin,
+            module.kv_a_layernorm.variance_epsilon,
+        )
+        return q_a_norm, q_nope, q_rope, new_kv
+
+    q_rope = apply_rope_interleaved(
+        q_rope_in.transpose(0, 1), cos, sin
+    ).transpose(0, 1).contiguous()
+    kv_a, k_rope = torch.split(
+        kv_a_raw,
+        [kv_lora, module.qk_rope_head_dim],
+        dim=-1,
+    )
+    c_kv = module.kv_a_layernorm(kv_a)
+    k_rope = apply_rope_interleaved(k_rope.unsqueeze(0), cos, sin).squeeze(0)
+    new_kv = torch.cat((c_kv, k_rope), dim=-1).contiguous()
+    return q_a_norm, q_nope, q_rope, new_kv
+
+
+def absorb_q(module, q_nope: torch.Tensor) -> torch.Tensor:
+    """``q_nope [N, H_local, 192]`` -> ``q_absorbed [N, H_local, 512]``."""
+    w_uk = getattr(module, "_w_uk", None)
+    if w_uk is None:
+        bind_absorbed_kv_weights(module)
+        w_uk = module._w_uk
+    # [H_local, N, 192] @ [H_local, 192, 512] -> [H_local, N, 512] -> [N, H_local, 512]
+    return torch.bmm(q_nope.transpose(0, 1), w_uk).transpose(0, 1).contiguous()
+
+
+def finish_absorbed_with_sink(
+    module,
+    o_latent: torch.Tensor,
+    lse: torch.Tensor,
+    hidden_2d: torch.Tensor,
+    *,
+    tp_comm=None,
+) -> torch.Tensor:
+    """Out-absorb ``o_latent``, apply FP32 learnable sink + sigmoid gate, ``o_proj``, TP reduce.
+
+    Args:
+        o_latent: ``[N, 1, H_local, 512]`` or ``[N, H_local, 512]`` absorbed MLA output.
+        lse: natural-log softmax LSE from FlashMLA or FA3, shaped ``[N, H_local, 1]``,
+            ``[N, H_local]``, or ``[H_local, N]`` (caller normalizes to ``[N, H_local]``).
+        hidden_2d: ``[N, hidden]`` pre-attention normalized hidden states.
+    """
+    n = hidden_2d.shape[0]
+    h_local = module.num_heads
+    if o_latent.ndim == 4:
+        o_latent = o_latent.squeeze(1)
+    w_uv_t = getattr(module, "_w_uv_t", None)
+    if w_uv_t is None:
+        bind_absorbed_kv_weights(module)
+        w_uv_t = module._w_uv_t
+
+    # [H_local, N, 512] @ [H_local, 512, 256] -> [N, H_local, 256]
+    o_v = torch.bmm(o_latent.transpose(0, 1), w_uv_t).transpose(0, 1)
+
+    lse_nh = _normalize_lse_nh(lse, n, h_local)
+    gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
+    if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
+        from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
+
+        gated = fused_sink_sigmoid_gate(
+            o_v, lse_nh, module.learnable_sink_param, gate_logits
+        )
+    else:
+        sink = module.learnable_sink_param.float().view(1, h_local, 1)
+        sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
+        gate = torch.sigmoid(gate_logits.float()).view(
+            n, h_local, module.v_head_dim
+        )
+        gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
+            n, h_local * module.v_head_dim
+        )
+    out = F.linear(gated, module.o_proj.weight)
+    return _reduce_tp(module, out, tp_comm=tp_comm)
+
+
+def _normalize_lse_nh(
+    lse: torch.Tensor, n: int, h_local: int, *, layout: str = "nh"
+) -> torch.Tensor:
+    """Normalize FlashMLA / FA3 natural-log LSE to FP32 ``[N, H_local]``.
+
+    ``layout`` disambiguates 2-D ``[N, H_local]`` vs ``[H_local, N]`` when
+    ``n == h_local`` (e.g. ``B = H_local = 8`` under TP=8): FA3 varlen returns
+    ``[H_local, total_q]`` (``layout="hn"``), whereas FlashMLA / FA3 kvcache
+    return 3-D ``[B, H_local, 1]`` (or ``[B, 1, H_local]``).
+    """
+    t = lse.float()
+    if t.ndim == 3:
+        if t.shape == (n, h_local, 1):
+            return t.squeeze(-1)
+        if t.shape == (n, 1, h_local):
+            return t.squeeze(1)
+    if t.ndim == 2:
+        if layout == "hn":
+            if t.shape == (h_local, n):
+                return t.transpose(0, 1)
+        elif layout == "nh":
+            if t.shape == (n, h_local):
+                return t
+        else:
+            raise ValueError(f"HY4 serving attention: unknown LSE layout {layout!r}")
+    raise ValueError(
+        f"HY4 serving attention: unexpected LSE shape {tuple(lse.shape)} "
+        f"for N={n}, H_local={h_local}, layout={layout!r}"
+    )
+
+
+def finish_dense_with_sink(
+    module,
+    o_v: torch.Tensor,
+    lse: torch.Tensor,
+    hidden_2d: torch.Tensor,
+    *,
+    lse_layout: str = "hn",
+    tp_comm=None,
+) -> torch.Tensor:
+    """Apply FP32 learnable sink + pre-``o_proj`` sigmoid gate on uncompressed ``o_v [N, H_local, 256]``."""
+    n = hidden_2d.shape[0]
+    h_local = module.num_heads
+    lse_nh = _normalize_lse_nh(lse, n, h_local, layout=lse_layout)
+    gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
+    if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
+        from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
+
+        gated = fused_sink_sigmoid_gate(
+            o_v, lse_nh, module.learnable_sink_param, gate_logits
+        )
+    else:
+        sink = module.learnable_sink_param.float().view(1, h_local, 1)
+        sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
+        gate = torch.sigmoid(gate_logits.float()).view(
+            n, h_local, module.v_head_dim
+        )
+        gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
+            n, h_local * module.v_head_dim
+        )
+    out = F.linear(gated, module.o_proj.weight)
+    return _reduce_tp(module, out, tp_comm=tp_comm)
+
+
+def decode_dense_mla(
+    module,
+    hidden_2d: torch.Tensor,
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    blocked_k: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    *,
+    schedule: Optional[DecodeSchedule] = None,
+) -> torch.Tensor:
+    """Dense paged absorbed MLA decode via FlashMLA + exact FP32 learnable sink."""
+    q_abs = absorb_q(module, q_nope)
+    query = torch.cat((q_abs, q_rope), dim=-1).unsqueeze(1).to(blocked_k.dtype).contiguous()
+    o_latent, lse = mla_paged_decode(
+        query,
+        blocked_k,
+        block_table,
+        cache_seqlens,
+        module.config.kv_lora_rank,
+        float(module.softmax_scale),
+        schedule=schedule,
+        return_lse=True,
+    )
+    return finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)
+
+
+def decode_sparse_mla(
+    module,
+    hidden_2d: torch.Tensor,
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    blocked_k: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    top_k: Optional[torch.Tensor],
+    page_size: int,
+    *,
+    num_valid_tokens: Optional[torch.Tensor] = None,
+    physical_indices: Optional[torch.Tensor] = None,
+    valid_lengths: Optional[torch.Tensor] = None,
+    return_physical: bool = False,
+):
+    """Sparse paged absorbed MLA decode via FA3 + exact FP32 learnable sink."""
+    if physical_indices is None or valid_lengths is None:
+        from batchgen_kernels.attention.dsa.selected_page_table import (
+            transform_selected_positions_out,
+        )
+
+        if top_k is None:
+            raise ValueError("decode_sparse_mla requires top_k or precomputed physical_indices")
+        bsz, width = top_k.shape
+        device = block_table.device
+        physical_indices = torch.empty(bsz, width, dtype=torch.int32, device=device)
+        valid_lengths = torch.empty(bsz, dtype=torch.int32, device=device)
+        transform_selected_positions_out(
+            block_table,
+            cache_seqlens.to(device=device, dtype=torch.int32),
+            top_k.to(device),
+            physical_indices,
+            valid_lengths,
+            page_size=int(page_size),
+            num_valid_tokens=num_valid_tokens,
+        )
+    q_abs = absorb_q(module, q_nope)
+    o_latent, lse = sparse_mla_decode(
+        q_rope.unsqueeze(1).to(blocked_k.dtype).contiguous(),
+        q_abs.unsqueeze(1).to(blocked_k.dtype).contiguous(),
+        blocked_k,
+        physical_indices,
+        valid_lengths,
+        float(module.softmax_scale),
+        return_lse=True,
+    )
+    out = finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)
+    if return_physical:
+        return out, physical_indices, valid_lengths
+    return out
+
+
+def prefill_dense_varlen_mla(
+    module,
+    hidden_2d: torch.Tensor,
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    new_kv: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+) -> torch.Tensor:
+    """Packed dense causal prefill (``max_seqlen <= index_topk``) via FA3 varlen."""
+    from flash_attn_interface import _flash_attn_forward
+
+    t = hidden_2d.shape[0]
+    h_local = module.num_heads
+    lora = module.config.kv_lora_rank
+    c_kv, k_rope = torch.split(new_kv, [lora, module.qk_rope_head_dim], dim=-1)
+    kv_b = F.linear(c_kv, module.kv_b_proj.weight).view(
+        t, h_local, module.qk_nope_head_dim + module.v_head_dim
+    )
+    k_nope, v = torch.split(kv_b, [module.qk_nope_head_dim, module.v_head_dim], dim=-1)
+    q = torch.cat((q_nope, q_rope), dim=-1).contiguous()
+    k = torch.cat(
+        (k_nope, k_rope.unsqueeze(1).expand(t, h_local, module.qk_rope_head_dim)),
+        dim=-1,
+    ).contiguous()
+    v = v.contiguous()
+    out, lse, *_ = _flash_attn_forward(
+        q=q,
+        k=k,
+        v=v,
+        k_new=None,
+        v_new=None,
+        qv=None,
+        out=None,
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_k=cu_seqlens,
+        cu_seqlens_k_new=None,
+        seqused_q=None,
+        seqused_k=None,
+        max_seqlen_q=int(max_seqlen),
+        max_seqlen_k=int(max_seqlen),
+        page_table=None,
+        kv_batch_idx=None,
+        leftpad_k=None,
+        rotary_cos=None,
+        rotary_sin=None,
+        seqlens_rotary=None,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        softmax_scale=float(module.softmax_scale),
+        causal=True,
+    )
+    return finish_dense_with_sink(module, out, lse, hidden_2d)
+
+
+def prefill_sparse_mla(
+    module,
+    hidden_2d: torch.Tensor,
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    new_kv: torch.Tensor,
+    topk_indices: torch.Tensor,
+    causal_lengths: torch.Tensor,
+) -> torch.Tensor:
+    """Packed sparse absorbed MLA prefill (``max_seqlen > index_topk``) via FA3."""
+    q_abs = absorb_q(module, q_nope)
+    active_lengths = causal_lengths.clamp(max=topk_indices.shape[1]).to(torch.int32).contiguous()
+    o_latent, lse = sparse_mla_prefill(
+        q_rope.unsqueeze(1).to(new_kv.dtype).contiguous(),
+        q_abs.unsqueeze(1).to(new_kv.dtype).contiguous(),
+        new_kv,
+        topk_indices.to(torch.int32).contiguous(),
+        active_lengths,
+        float(module.softmax_scale),
+        return_lse=True,
+    )
+    return finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)

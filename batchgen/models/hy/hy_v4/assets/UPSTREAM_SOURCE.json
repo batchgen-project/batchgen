@@ -1,0 +1,19 @@
+{
+  "repo_id": "tencent/Hy4",
+  "mirror": "HuggingFace Hub",
+  "mirror_url": "https://huggingface.co/tencent/Hy4",
+  "revision": "main",
+  "download_scope": "Tokenizer surface only: tokenizer.json, tokenizer_config.json, generation_config.json, chat_template.jinja",
+  "md5": {
+    "chat_template.jinja": "49cb6d54d9cc23a877bbf3c3ade0a1d7",
+    "generation_config.json": "f0108adcc8428ee9ec3ddd3f06209554",
+    "tokenizer.json": "a2c2b1320e95e8bb64cfd0e5f52d9a8d",
+    "tokenizer_config.json": "7bd05adaf2b99e8fbd967fc2f1928ef7"
+  },
+  "notes": [
+    "Downloaded 2026-11-30 via direct resolve URLs from the public HF repo.",
+    "No-oracle vendoring path: these md5s MUST be re-verified against the SERVED checkpoint once it is staged; a mismatch is a hard error (checkpoint assets are the source of truth).",
+    "tokenizer_config.json has an EMPTY added_tokens_decoder and no chat_template key: the special-token table is built from tokenizer.json added_tokens (832 entries, ids 120000-120831), and the chat template is the standalone chat_template.jinja.",
+    "eos/bos/pad agree across generation_config (120025/120000/120002) and tokenizer_config token strings."
+  ]
+}
