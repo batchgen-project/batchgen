@@ -120,6 +120,25 @@ def project_index_q_and_gates(
     return q_idx, gates
 
 
+def quantize_index_q_and_fold_gates(
+    q_idx: torch.Tensor,
+    gates: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Dynamically quantize indexer Q per-(token, head) to FP8 and fold scales into gates.
+
+    Because ``ReLU(q . k) == s * ReLU((q / s) . k)`` for every ``s > 0``, folding
+    per-(token, head) ``q_scale`` into ``head_gates`` preserves exact score scaling
+    before FP8 rounding while keeping every head inside full e4m3 dynamic range,
+    matching packed prefill and upstream vLLM's indexer Q quantization. Uses the
+    same amax floor (1e-4) and reciprocal multiply contract as ``quantize_indexer_k_fp8``.
+    """
+    amax = q_idx.abs().float().amax(dim=-1, keepdim=True).clamp(1e-4)
+    q_scales = amax / 448.0
+    q_fp8 = (q_idx * (1.0 / q_scales)).to(torch.float8_e4m3fn).contiguous()
+    score_weights = (gates * q_scales.squeeze(-1)).contiguous()
+    return q_fp8, score_weights
+
+
 def score_decode_long_rows(
     indexer,
     hidden_2d: torch.Tensor,
@@ -136,26 +155,36 @@ def score_decode_long_rows(
     index_topk: int,
 ) -> torch.Tensor:
     """Score paged FP8 aux cache with DeepGEMM and return ``[B, topk]`` int64 logical positions."""
-    from batchgen_kernels.attention.dsa.paged_mqa_scorer import paged_mqa_score_and_topk
+    from batchgen_kernels.attention.dsa.paged_mqa_scorer import paged_mqa_score_and_topk_out
 
     bsz = hidden_2d.shape[0]
     device = hidden_2d.device
     q_idx, gates = project_index_q_and_gates(indexer, q_a_norm, hidden_2d, cos, sin)
-    batch_table = aux_page_table.index_select(
-        0, aux_slots.to(device=aux_page_table.device, dtype=torch.long)
-    ).to(torch.int32).contiguous()
+    q_fp8, score_weights = quantize_index_q_and_fold_gates(q_idx, gates)
+    q_fp8_4d = q_fp8.view(bsz, 1, indexer.index_n_heads, indexer.index_head_dim)
     seqlens_i32 = cache_seqlens.to(device=device, dtype=torch.int32).contiguous()
     width = min(int(index_topk), int(max_seqlen))
-    selected = paged_mqa_score_and_topk(
+    block_table = torch.empty(
+        (bsz, int(aux_page_table.shape[1])), dtype=torch.int32, device=device
+    )
+    context_lens = torch.empty((bsz, 1), dtype=torch.int32, device=device)
+    selected = torch.empty((bsz, width), dtype=torch.int32, device=device)
+    paged_mqa_score_and_topk_out(
         q=q_idx,
         aux_blocked_k=aux_blocked_k,
-        block_table=batch_table,
-        head_gates=gates,
+        aux_page_table=aux_page_table,
+        aux_slot_indices=aux_slots.to(device=device, dtype=torch.int32),
+        head_gates=score_weights,
         cache_seqlens=seqlens_i32,
+        q_fp8=q_fp8_4d,
+        block_table=block_table,
+        context_lens=context_lens,
+        top_k_indices=selected,
         topk=width,
         max_seqlen=int(max_seqlen),
         index_head_dim=int(indexer.index_head_dim),
         page_size=int(page_size),
+        q_prequantized=True,
     )
     cap = (seqlens_i32.long() - 1).clamp(min=0)
     clamped = torch.minimum(selected.long(), cap.unsqueeze(-1))
@@ -239,11 +268,9 @@ def prefill_index_keys_and_topk(
             cos[start:end],
             sin[start:end],
         )
-        # Per-head FP8 quantization of Q; fold q_scale into head gates.
-        q_fp8, q_scales = quantize_indexer_k_fp8(q_idx)
-        score_weights = (gates * q_scales).contiguous()
+        q_fp8, score_weights = quantize_index_q_and_fold_gates(q_idx, gates)
         logits = deep_gemm.fp8_mqa_logits(
-            q_fp8.contiguous(),
+            q_fp8,
             k_pair,
             score_weights,
             causal_starts[start:end],
@@ -256,6 +283,6 @@ def prefill_index_keys_and_topk(
         # Convert sequence-local offsets to packed-global offsets; keep -1 as -1.
         valid = chunk_out >= 0
         chunk_out.copy_(torch.where(valid, chunk_out + causal_starts[start:end].unsqueeze(-1), chunk_out))
-        del q_idx, gates, q_fp8, q_scales, score_weights, logits
+        del q_idx, gates, q_fp8, score_weights, logits
 
     return k_fp8, k_scales, topk_out

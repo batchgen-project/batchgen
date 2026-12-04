@@ -269,7 +269,20 @@ def hy4_hc_post(
         )
     dtype = x.dtype
     y = post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + residual.float()
-    return y.to(dtype)
+    out = y.to(dtype)
+    if num_valid_tokens is not None:
+        if not inplace or residual.dtype != dtype:
+            raise ValueError(
+                "hy4_hc_post with num_valid_tokens requires inplace=True and "
+                "residual.dtype == x.dtype"
+            )
+        row_idx = torch.arange(x.shape[0], device=x.device)
+        valid = (row_idx < num_valid_tokens.to(device=x.device)).view(-1, 1, 1)
+        out = torch.where(valid, out, residual)
+    if inplace and residual.dtype == dtype:
+        residual.copy_(out)
+        return residual
+    return out
 
 
 class HyV4HCHead(nn.Module):
