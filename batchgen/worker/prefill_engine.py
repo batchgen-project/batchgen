@@ -149,7 +149,6 @@ MODULE_CONTRACT = {
         "ctx.local_to_uuid",
         "ctx.model",
         "ctx.model.model.layers[].self_attn",
-        "ctx.model_config",
         "ctx.model_name",
         "ctx.parallel_manager",
         "ctx.pool",
@@ -243,7 +242,6 @@ MODULE_CONTRACT = {
         "wave.uuids",
     ),
     "writes": (
-        "ctx.model.model._use_flash_attention_2",
         "prefix_states[]",
         "wave.executor",
         "wave.pool",

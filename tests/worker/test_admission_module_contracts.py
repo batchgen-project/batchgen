@@ -380,7 +380,6 @@ def test_each_module_has_only_its_named_write_surface():
             # model wrapper, prefix/trajectory state, and sequence entries it is
             # handed by the worker.
             "writes": {
-                "ctx.model.model._use_flash_attention_2",
                 "prefix_states[]",
                 "wave.executor",
                 "wave.pool",
