@@ -77,7 +77,7 @@ logger = logging.getLogger(__name__)
 #   all_gather: 3 collectives, 1/8 inter-node payload) and FA3 num_splits=1.
 DEFAULT_HY4_TP8_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_HY4_TP1_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
-_DP_FULL_MAX_BUCKET = 32
+_DP_FULL_MAX_BUCKET = 128
 _FA3_AUTOSPLIT_MAX_BUCKET = 32
 _WARMUP_ITERS = 3
 
@@ -800,9 +800,11 @@ class HyV4DecodeStepGraph:
                     attn, o_latent, lse, normed, tp_comm=self._tp_comm
                 )
 
-            # Mask padded rows with torch.where so seqlen=0 never propagates NaN.
-            attn_out = torch.where(valid_col, attn_out, zero_2d)
-            x = hy4_hc_post(attn_out, x, post_gates, inplace=True)
+            # Padded rows (tok >= num_valid_tokens) are skipped inside in-place
+            # triton_ihc_post so x stays zero without a separate torch.where launch.
+            x = hy4_hc_post(
+                attn_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
+            )
 
             # --- MLP / MoE sub-block ---
             reduced, post_gates = layer.hc_mlp_layer(x)
@@ -817,8 +819,9 @@ class HyV4DecodeStepGraph:
                     bucket=bucket,
                     all_valid_mask=all_valid_mask,
                 )
-            mlp_out = torch.where(valid_col, mlp_out, zero_2d)
-            x = hy4_hc_post(mlp_out, x, post_gates, inplace=True)
+            x = hy4_hc_post(
+                mlp_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
+            )
 
         out = inner.norm(inner.hc_head(x))
         return torch.where(valid_col, out, zero_2d)

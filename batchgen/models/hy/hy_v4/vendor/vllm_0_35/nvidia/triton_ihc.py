@@ -162,12 +162,18 @@ def _ihc_post_kernel(
     residual_ptr,
     post_ptr,
     output_ptr,
+    num_valid_ptr,
     HIDDEN_SIZE: tl.constexpr,
     HC_MULT: tl.constexpr,
     HC_POW2: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_VALID_TOKENS: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
+    if HAS_VALID_TOKENS:
+        num_valid = tl.load(num_valid_ptr).to(tl.int64)
+        if token_idx >= num_valid:
+            return
     hidden_block_idx = tl.program_id(1)
     hc_idx = tl.arange(0, HC_POW2)
     hc_mask = hc_idx < HC_MULT
@@ -285,6 +291,7 @@ def triton_ihc_post(
     post: torch.Tensor,
     *,
     inplace: bool = False,
+    num_valid_tokens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Scatter a sub-block output back over the iHC residual channels."""
     assert x.dim() == 2
@@ -302,21 +309,26 @@ def triton_ihc_post(
     if num_tokens == 0:
         return torch.empty((0, hc_mult, hidden_size), dtype=x.dtype, device=x.device)
 
-    if inplace and residual.dtype == x.dtype:
+    use_inplace = bool(inplace and residual.dtype == x.dtype)
+    if use_inplace:
         output = residual
     else:
         output = torch.empty(
             (num_tokens, hc_mult, hidden_size), dtype=x.dtype, device=x.device
         )
+    has_valid = bool(use_inplace and num_valid_tokens is not None)
+    nv_ptr = num_valid_tokens if has_valid else output
     _ihc_post_kernel[(num_tokens, triton.cdiv(hidden_size, _BLOCK_D))](
         x,
         residual,
         post,
         output,
+        nv_ptr,
         HIDDEN_SIZE=hidden_size,
         HC_MULT=hc_mult,
         HC_POW2=triton.next_power_of_2(hc_mult),
         BLOCK_D=_BLOCK_D,
+        HAS_VALID_TOKENS=has_valid,
         num_warps=4,
         enable_fp_fusion=False,
     )

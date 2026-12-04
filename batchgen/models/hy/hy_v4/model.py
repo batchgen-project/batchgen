@@ -256,6 +256,7 @@ def hy4_hc_post(
     post: torch.Tensor,
     *,
     inplace: bool = False,
+    num_valid_tokens: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """iHC post: y[n,i,d] = post[n,i] * x[n,d] + residual[n,i,d] (fp32)."""
     if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
@@ -263,7 +264,9 @@ def hy4_hc_post(
             triton_ihc_post,
         )
 
-        return triton_ihc_post(x, residual, post, inplace=inplace)
+        return triton_ihc_post(
+            x, residual, post, inplace=inplace, num_valid_tokens=num_valid_tokens
+        )
     dtype = x.dtype
     y = post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + residual.float()
     return y.to(dtype)

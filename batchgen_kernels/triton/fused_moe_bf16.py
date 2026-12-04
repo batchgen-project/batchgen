@@ -27,6 +27,7 @@ from batchgen_kernels.triton.moe_weighted_sum import moe_weighted_sum_triton
 
 # (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, num_stages)
 _CONFIG_LARGE = (64, 64, 32, 8, 4, 3)
+_CONFIG_MED = (32, 128, 128, 8, 8, 3)
 _CONFIG_SMALL = (16, 128, 128, 8, 8, 3)
 _ALIGN_TRITON_MAX_EXPERTS = 32
 _ALIGN_TRITON_MAX_SLOTS = 8192
@@ -327,7 +328,9 @@ def moe_align_block_size(
 
 
 def _pick_config(m_slots: int, num_experts: int = 256):
-    if m_slots <= 1024 or (num_experts <= 16 and m_slots <= 4096):
+    if num_experts <= 16 and 2048 <= m_slots <= 4096:
+        return _CONFIG_MED
+    if m_slots <= 1024 or (num_experts <= 16 and m_slots < 2048):
         return _CONFIG_SMALL
     return _CONFIG_LARGE
 
