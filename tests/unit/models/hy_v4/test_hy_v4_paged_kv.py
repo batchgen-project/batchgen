@@ -62,10 +62,10 @@ class _HostView:
 
 
 def _bind_step(patch, seq_ids, lengths):
-    patch.setattr(AttnWrapperBase, "cur_batch", seq_ids)
-    patch.setattr(AttnWrapperBase, "cache_seqlens", torch.tensor(lengths, dtype=torch.int32))
-    patch.setattr(AttnWrapperBase, "max_seqlen", max(lengths, default=0))
-    patch.setattr(AttnWrapperBase, "position_ids", torch.tensor(lengths, dtype=torch.long)[:, None] - 1)
+    patch.setattr(AttnWrapperBase.current_phase_state(), "cur_batch", seq_ids)
+    patch.setattr(AttnWrapperBase.current_phase_state(), "cache_seqlens", torch.tensor(lengths, dtype=torch.int32))
+    patch.setattr(AttnWrapperBase.current_phase_state(), "max_seqlen", max(lengths, default=0))
+    patch.setattr(AttnWrapperBase.current_phase_state(), "position_ids", torch.tensor(lengths, dtype=torch.long)[:, None] - 1)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -80,7 +80,7 @@ def test_paged_decode_logits_match_hidden_state_replay(monkeypatch, dtype):
         if name != "learnable_sink_param" and not name.startswith("indexer.k_norm."):
             parameter.data = parameter.to(dtype)
     wrapper = HyV4AttnWrapper(attn, 0, None, None, cfg)
-    wrapper.phase = "decode"
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "decode")
     lm_head = torch.nn.Linear(cfg.hidden_size, 11, bias=False, dtype=dtype)
     primary = _Pages([0], cfg.compressed_kv_dim, {42: [6, -1], 91: [4, 2]}, dtype=dtype)
     auxiliary = _Pages([0], cfg.index_head_dim, {91: [7, 3], 42: [5, -1]}, dtype=dtype)
@@ -98,14 +98,14 @@ def test_paged_decode_logits_match_hidden_state_replay(monkeypatch, dtype):
         replay, _, _ = wrapper(token, past_hidden_states=history)
         expected.append(lm_head(replay))
 
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager", primary)
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", auxiliary)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager", primary)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager_aux", auxiliary)
     _bind_step(monkeypatch, [91, 42], [4, 2])
     output, weights, present = wrapper(torch.cat([context[:, -1:] for context in contexts]))
     assert weights is present is None
     torch.testing.assert_close(lm_head(output), torch.cat(expected))
 
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", None)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager_aux", None)
     first_page = primary.layers[0].clone()
     with pytest.raises(NotImplementedError, match="auxiliary GPU KV manager"):
         wrapper(torch.cat([context[:, -1:] for context in contexts]))
@@ -138,7 +138,7 @@ def test_prefill_offloads_and_decode_reads_and_extends_pages(monkeypatch):
         if cfg.indexer_types[i] == "full":
             attn.indexer = HyV4IndexerProjections(cfg)
         layer.self_attn = HyV4AttnWrapper(attn, i, None, None, cfg)
-        layer.self_attn.phase = "prefill"
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "prefill")
 
     trajectory = {91: [1, 3, 5, 7, 9], 42: [2, 4, 6, 8]}
     prompt_lengths = {91: 3, 42: 2}
@@ -149,15 +149,15 @@ def test_prefill_offloads_and_decode_reads_and_extends_pages(monkeypatch):
     }
 
     host, host_aux = _HostView(), _HostView()
-    monkeypatch.setattr(AttnWrapperBase, "host_paged_kv_worker_view", host)
-    monkeypatch.setattr(AttnWrapperBase, "host_paged_kv_worker_view_aux", host_aux)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view", host)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view_aux", host_aux)
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tensors", [])
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tasks", [])
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_layer_idx", None)
     with monkeypatch.context() as patch:
-        patch.setattr(AttnWrapperBase, "host_paged_kv_worker_view_aux", None)
-        patch.setattr(AttnWrapperBase, "cur_batch", [91])
-        patch.setattr(AttnWrapperBase, "attention_mask", torch.ones((1, 3)))
+        patch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view_aux", None)
+        patch.setattr(AttnWrapperBase.current_phase_state(), "cur_batch", [91])
+        patch.setattr(AttnWrapperBase.current_phase_state(), "attention_mask", torch.ones((1, 3)))
         with pytest.raises(NotImplementedError, match="auxiliary host KV view"):
             model(torch.tensor([[1, 3, 5]]))
         assert not AttnWrapperBase.pending_prefill_offload_tasks
@@ -165,8 +165,8 @@ def test_prefill_offloads_and_decode_reads_and_extends_pages(monkeypatch):
     for seq_id, length in prompt_lengths.items():
         prompt = torch.tensor([trajectory[seq_id][:length] + [0] * (3 - length)])
         mask = torch.tensor([[1] * length + [0] * (3 - length)])
-        monkeypatch.setattr(AttnWrapperBase, "cur_batch", [seq_id])
-        monkeypatch.setattr(AttnWrapperBase, "attention_mask", mask)
+        monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "cur_batch", [seq_id])
+        monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "attention_mask", mask)
         logits = model(prompt, attention_mask=mask).logits
         assert logits.shape == (1, length, cfg.vocab_size)
         torch.testing.assert_close(logits[:, -1:], expected[seq_id, length], atol=1e-6, rtol=1e-5)
@@ -181,22 +181,21 @@ def test_prefill_offloads_and_decode_reads_and_extends_pages(monkeypatch):
     auxiliary = _Pages((0, 2), cfg.index_head_dim, {91: [2, 4, 1], 42: [5, 7, -1]})
     host.stage(primary)
     host_aux.stage(auxiliary)
-    for layer in model.model.layers:
-        layer.self_attn.phase = "decode"
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager", primary)
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", auxiliary)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "decode")
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager", primary)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager_aux", auxiliary)
     for step in (1, 2):
         primary_appends, aux_appends = {}, {}
-        monkeypatch.setattr(AttnWrapperBase, "kv_append_callback",
+        monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "kv_append_callback",
                             lambda i, k, v, pa=primary_appends: pa.update({i: k}))
-        monkeypatch.setattr(AttnWrapperBase, "kv_append_callback_aux",
+        monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "kv_append_callback_aux",
                             lambda i, k, v, aa=aux_appends: aa.update({i: k}))
         seq_ids = list(trajectory)
         lengths = [prompt_lengths[seq_id] + step for seq_id in seq_ids]
         _bind_step(monkeypatch, seq_ids, lengths)
         tokens = torch.tensor([[trajectory[seq_id][length - 1]]
                                for seq_id, length in zip(seq_ids, lengths)])
-        logits = model(tokens, position_ids=AttnWrapperBase.position_ids).logits
+        logits = model(tokens, position_ids=AttnWrapperBase.current_phase_state().position_ids).logits
         torch.testing.assert_close(
             logits, torch.cat([expected[seq_id, length] for seq_id, length in zip(seq_ids, lengths)]),
             atol=1e-6, rtol=1e-5,

@@ -36,6 +36,20 @@ class HyV4RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and self.weight.dtype == x.dtype
+        ):
+            from batchgen_kernels.common.mgn import fused_rmsnorm
+
+            orig_shape = x.shape
+            out = fused_rmsnorm(
+                x.reshape(-1, orig_shape[-1]).contiguous(),
+                self.weight,
+                self.variance_epsilon,
+            )
+            return out.view(orig_shape)
         dtype = x.dtype
         x = x.to(torch.float32)
         variance = x.pow(2).mean(-1, keepdim=True)
@@ -208,6 +222,20 @@ class HyV4HCPre(nn.Module):
         self.hc_base = nn.Parameter(torch.zeros(2 * hc, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            from batchgen.models.hy.hy_v4.vendor.vllm_0_35.nvidia.triton_ihc import (
+                triton_ihc_pre,
+            )
+
+            return triton_ihc_pre(
+                x,
+                self.hc_fn.weight,
+                self.hc_scale,
+                self.hc_base,
+                self.magnitude,
+                self.hc_eps,
+                self.layernorm_epsilon,
+            )
         shape = x.size()  # [tokens, hc, d]
         hc = self.hc_mult
         x_flat = x.flatten(1).float()
@@ -222,9 +250,23 @@ class HyV4HCPre(nn.Module):
         return y.to(x.dtype), post
 
 
-def hy4_hc_post(x: torch.Tensor, residual: torch.Tensor,
-                post: torch.Tensor) -> torch.Tensor:
+def hy4_hc_post(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    *,
+    inplace: bool = False,
+    num_valid_tokens: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """iHC post: y[n,i,d] = post[n,i] * x[n,d] + residual[n,i,d] (fp32)."""
+    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+        from batchgen.models.hy.hy_v4.vendor.vllm_0_35.nvidia.triton_ihc import (
+            triton_ihc_post,
+        )
+
+        return triton_ihc_post(
+            x, residual, post, inplace=inplace, num_valid_tokens=num_valid_tokens
+        )
     dtype = x.dtype
     y = post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + residual.float()
     return y.to(dtype)
@@ -301,11 +343,11 @@ def hy4_layer_body(
     x = hc_prepare_input(hidden_states, hc_mult, hidden_size)
     reduced, post_gates = hc_attn_pre(x)
     attn_out = attn_fn(input_layernorm(reduced))
-    x = hy4_hc_post(attn_out, x, post_gates)
+    x = hy4_hc_post(attn_out, x, post_gates, inplace=True)
 
     reduced, post_gates = hc_mlp_pre(x)
     mlp_out = mlp_fn(post_attention_layernorm(reduced))
-    return hy4_hc_post(mlp_out, x, post_gates)
+    return hy4_hc_post(mlp_out, x, post_gates, inplace=True)
 
 
 def clamped_swiglu(gate: torch.Tensor, up: torch.Tensor,
@@ -341,9 +383,54 @@ class HyV4MoEGate(nn.Module):
         self.e_score_correction_bias = nn.Parameter(
             torch.zeros(config.n_routed_experts))
 
+    def _router_logits_fp32(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if (
+            x2d.is_cuda
+            and x2d.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+        ):
+            # BF16 Tensor Core GEMM accumulates in FP32 and writes FP32 directly
+            # without materializing an FP32 copy of hidden_states or weight.
+            return torch.mm(x2d, self.weight.t(), out_dtype=torch.float32)
+        return F.linear(x2d.float(), self.weight.float())
+
+    def route_local_ep(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        expert_start: int,
+        num_local_experts: int,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fused router + resident-EP local-expert filter + optional padded-row mask."""
+        from batchgen.models.hy.hy_v4.fused_ops import fused_hy4_router_topk
+
+        logits = self._router_logits_fp32(hidden_states)
+        return fused_hy4_router_topk(
+            logits,
+            self.e_score_correction_bias,
+            top_k=self.num_experts_per_tok,
+            norm_topk_prob=self.norm_topk_prob,
+            routed_scaling_factor=self.routed_scaling_factor,
+            expert_start=expert_start,
+            num_local_experts=num_local_experts,
+            valid_mask=valid_mask,
+        )
+
     def forward(self, hidden_states: torch.Tensor
                 ) -> Tuple[torch.Tensor, torch.Tensor]:
-        logits = F.linear(hidden_states.float(), self.weight.float())
+        logits = self._router_logits_fp32(hidden_states)
+        if logits.is_cuda:
+            from batchgen.models.hy.hy_v4.fused_ops import fused_hy4_router_topk
+
+            return fused_hy4_router_topk(
+                logits,
+                self.e_score_correction_bias,
+                top_k=self.num_experts_per_tok,
+                norm_topk_prob=self.norm_topk_prob,
+                routed_scaling_factor=self.routed_scaling_factor,
+            )
         scores = torch.sigmoid(logits)
         biased = scores + self.e_score_correction_bias.float().unsqueeze(0)
         _, topk_indices = torch.topk(
@@ -426,9 +513,13 @@ class HyV4MLP(nn.Module):
 
 @dataclass
 class HyV4IndexerSelection:
-    """Most recent full layer's selection within one eager forward."""
+    """Most recent full layer's selection within one forward pass."""
 
     indices: Optional[torch.Tensor] = None
+    causal_lengths: Optional[torch.Tensor] = None
+    physical_indices: Optional[torch.Tensor] = None
+    valid_lengths: Optional[torch.Tensor] = None
+    dense_schedule: Optional[object] = None
 
 
 class HyV4DecoderLayer(nn.Module):
@@ -546,6 +637,27 @@ class HyV4Model(nn.Module):
         return self.norm(hidden_states)
 
 
+def project_lm_head(
+    lm_head: nn.Linear,
+    hidden: torch.Tensor,
+    *,
+    enable_fp32: bool,
+) -> torch.Tensor:
+    """Project final hidden states to logits, preserving FP32 output without a full-weight FP32 copy."""
+    if not enable_fp32:
+        return lm_head(hidden)
+    weight = lm_head.weight
+    if (
+        hidden.is_cuda
+        and hidden.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+    ):
+        # BF16 Tensor Core GEMM accumulates in FP32 and writes FP32 directly,
+        # avoiding materializing a full-vocabulary FP32 copy of lm_head.weight.
+        return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
+    return torch.mm(hidden.float(), weight.t().float())
+
+
 class HyV4ForCausalLM(nn.Module):
     """Eager reference LM: fp32-OUTPUT head GEMM (accumulator dtype is an
     open parity question — ledger E4-vLLM-head; do not claim more here)."""
@@ -562,9 +674,9 @@ class HyV4ForCausalLM(nn.Module):
                 position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         hidden = self.model(input_ids, attention_mask=attention_mask,
                             position_ids=position_ids)
-        if self.config.enable_lm_head_fp32:
-            return torch.mm(hidden.float(), self.lm_head.weight.t().float())
-        return self.lm_head(hidden)
+        return project_lm_head(
+            self.lm_head, hidden, enable_fp32=bool(self.config.enable_lm_head_fp32)
+        )
 
 
 class HyV4IndexerProjections(nn.Module):
