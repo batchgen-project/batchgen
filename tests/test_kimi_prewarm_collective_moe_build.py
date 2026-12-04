@@ -120,11 +120,9 @@ def _make_graph(*, whole_available: bool, all_nonempty: bool):
 
 @pytest.fixture(autouse=True)
 def _decode_phase(monkeypatch):
-    ps = cgs.AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(cgs, "_debug_mode", lambda: None)
-    monkeypatch.setattr(ps, "phase", "decode")
-    monkeypatch.setattr(ps, "gpu_paged_kv_manager", _KV())
-    monkeypatch.setattr(ps, "cur_batch", None)
+    monkeypatch.setattr(cgs.AttnWrapperBase.current_phase_state(), "phase", "decode", raising=False)
+    monkeypatch.setattr(cgs.AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager", _KV(), raising=False)
     monkeypatch.setattr(
         cgs.KimiLinearKDAWrapper,
         "state_manager",

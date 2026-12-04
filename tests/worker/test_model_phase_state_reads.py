@@ -24,8 +24,7 @@ PHASE_STATE_PATH = MODELS_DIR / "wrappers" / "phase_state.py"
 # getattr(AttnWrapperBase, "<PHASE_STATE_FIELD>", ...) reads.
 # Shrinks to {} as M2 migrates each family (gpt_oss -> glm5 -> kimi_linear ->
 # kimi_k25 -> deepseekv3 -> deepseekv4_flash -> minimax).
-KNOWN_FAMILY_READ_COUNTS = {
-}
+KNOWN_FAMILY_READ_COUNTS = {}
 
 
 def _phase_state_fields() -> frozenset:
@@ -118,3 +117,56 @@ def test_non_model_direct_phase_state_class_reads_are_zero():
         "AttnWrapperBase.current_phase_state(), not class attributes:\n"
         + "\n".join(offenders)
     )
+
+
+def test_attn_wrapper_subclasses_do_not_read_phase_state_via_self_or_cls():
+    """Subclasses of AttnWrapperBase must read phase state via self.phase_state
+    or AttnWrapperBase.current_phase_state(), never via inherited class attrs."""
+    fields = _phase_state_fields()
+    offenders = []
+    for path in sorted((REPO / "batchgen").rglob("*.py")):
+        if path.name == "phase_state.py":
+            continue
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for cls in [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
+            bases = [ast.unparse(b) for b in cls.bases]
+            if not any("AttnWrapper" in b for b in bases) and cls.name != "AttnWrapperBase":
+                continue
+            for node in ast.walk(cls):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in ("self", "cls")
+                    and node.attr in fields
+                ):
+                    if cls.name == "GptOssAttnWrapper" and node.attr == "scale":
+                        continue
+                    rel = path.relative_to(REPO)
+                    offenders.append(
+                        f"{rel}:{node.lineno} {cls.name}.{node.value.id}.{node.attr}"
+                    )
+    assert not offenders, (
+        "AttnWrapper subclasses must use self.phase_state.<field>, not inherited "
+        "class attributes:\n" + "\n".join(offenders)
+    )
+
+
+def test_attn_wrapper_base_defines_no_phase_state_class_attrs_and_bind_does_not_dual_write():
+    """M3: AttnWrapperBase defines zero PHASE_STATE_FIELDS class attributes,
+    and phase_state.bind_* writes only to ModelPhaseState (no class-attr dual write)."""
+    from batchgen.models.wrappers import phase_state
+    from batchgen.models.wrappers.attention import AttnWrapperBase
+
+    fields = _phase_state_fields()
+    declared = sorted(fields.intersection(AttnWrapperBase.__dict__.keys()))
+    assert not declared, (
+        f"AttnWrapperBase still declares retired phase-state class attrs: {declared}"
+    )
+
+    prev = AttnWrapperBase.current_phase_state().max_seqlen
+    try:
+        phase_state.bind_step(AttnWrapperBase, max_seqlen=42)
+        assert AttnWrapperBase.current_phase_state().max_seqlen == 42
+        assert "max_seqlen" not in AttnWrapperBase.__dict__
+    finally:
+        phase_state.bind_step(AttnWrapperBase, max_seqlen=prev)
