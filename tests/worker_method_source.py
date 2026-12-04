@@ -472,8 +472,8 @@ class _ContextToWorker(ast.NodeTransformer):
                 # the pooled driver is the direct engine call, restored by
                 # ``_restore_pool_model_pass_call`` below.
                 "_bind_prefill_host_views": "self._bind_prefill_host_views",
-                "_prefill_deepseek_family_name": (
-                    "self._prefill_deepseek_family_name"
+                "_prepare_model_attention_for_phase": (
+                    "self._prepare_model_attention_for_phase"
                 ),
                 "feed_watchdog": "self.feed_watchdog",
                 "_bind_prefill_step_metadata": (
@@ -527,11 +527,11 @@ class _ContextToWorker(ast.NodeTransformer):
                 # model pass is NOT here, for the same reason as in the
                 # pooled driver: its pre-move spelling is the direct engine
                 # call, restored by ``_restore_model_pass_call`` below.
-                "_k3_prefill_profile_flag_name": (
-                    "self._k3_prefill_profile_flag_name"
+                "_prefill_profile_debug_key": (
+                    "self._prefill_profile_debug_key"
                 ),
-                "_glm5_lmhead_fp32_flag_name": (
-                    "self._glm5_lmhead_fp32_flag_name"
+                "_prefill_lmhead_fp32_debug_key": (
+                    "self._prefill_lmhead_fp32_debug_key"
                 ),
                 "_sync_prefill_moe_rank_counts": (
                     "self._sync_prefill_moe_rank_counts"
@@ -551,8 +551,8 @@ class _ContextToWorker(ast.NodeTransformer):
                 "_clear_prefill_prefix_materialization": (
                     "self._clear_prefill_prefix_materialization"
                 ),
-                "_emit_k3_prefill_profile_log": (
-                    "self._emit_k3_prefill_profile_log"
+                "_emit_prefill_profile_log": (
+                    "self._emit_prefill_profile_log"
                 ),
                 "_reset_prefill_prepack_metadata": (
                     "self._reset_prefill_prepack_metadata"
