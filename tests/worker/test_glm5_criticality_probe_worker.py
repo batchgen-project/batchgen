@@ -201,15 +201,11 @@ class _Kv:
 
 
 def test_worker_capture_signature_carries_the_request():
-    cls = _isolated(["_glm5_whole_model_graph_capture_signature"], Optional=Optional)
-    worker = cls()
+    adapter = _adapter()
     gpu = SimpleNamespace(primary=_Kv(), auxiliary=_Kv())
-    worker._get_cuda_graph_gpu_manager = lambda: gpu
-    worker.core_engine = SimpleNamespace(gpu_paged_kv_manager_aux=None)
-    plain = worker._glm5_whole_model_graph_capture_signature()
+    plain = adapter._table_signature_from_managers(gpu, probe_request=None)
     assert len(plain) == 3 and plain[-1] is None
-    worker._criticality_probe_request = ("probe",)
-    probed = worker._glm5_whole_model_graph_capture_signature()
+    probed = adapter._table_signature_from_managers(gpu, probe_request=("probe",))
     assert probed[:-1] == plain[:-1] and probed[-1] == ("probe",)
 
 
@@ -435,7 +431,7 @@ def _find_all(text, needle):
 def test_release_drops_the_installed_probe():
     # The probe's spin nodes live in the decode graphs, so it goes with them.
     assert "self._criticality_probe = None" in ast.unparse(
-        _method_ast("_release_glm5_whole_model_graph_state")
+        _method_ast("_release_stale_whole_model_graph_state")
     )
     # D5: the decode release is a plain engine function; it returns the probe
     # as None in its outcome and the worker binds it at the call site.
@@ -462,15 +458,15 @@ def test_decode_loop_updates_the_table_before_each_glm5_replay_and_tags_the_pair
     replays = [
         node for node in ast.walk(fwd)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "graph_state.cuda_graph_manager.replay"
+        and ast.unparse(node.func) in ("manager.replay", "graph_state.cuda_graph_manager.replay")
     ]
     glm5_replays = [
         node for node in replays
         if ast.unparse(node.args[0]) in ("wm_seg_name", "'glm5_whole_model'")
     ]
-    assert len(glm5_replays) == 2
+    assert len(glm5_replays) == 1
     before = _calls(fwd, "before_replay")
-    assert len(before) == 2
+    assert len(before) == 1
     for replay, update in zip(sorted(n.lineno for n in glm5_replays), before):
         assert update < replay
         assert not [r.lineno for r in replays if update < r.lineno < replay]

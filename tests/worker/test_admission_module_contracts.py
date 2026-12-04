@@ -337,10 +337,8 @@ def test_each_module_has_only_its_named_write_surface():
         },
         "decode_engine.py": {
             # Stateless decode helpers write only caller-owned boundary timing,
-            # graph capture-attempted flag, sequence EOS/repetition guards, and
-            # the pinned token readback slot buffer.
+            # sequence EOS/repetition guards, and the pinned token readback slot buffer.
             "writes": {
-                "graph_state.glm5_whole_model_graph_capture_attempted_for_batch",
                 "timing.barrier_ms",
                 "timing.finalize_load_ms",
                 "timing.moe_buffer_update_ms",
@@ -433,16 +431,6 @@ def test_each_module_has_only_its_named_write_surface():
             "writes": {
                 "graph.cuda_graph_manager",
                 "graph.decode_graph_captures",
-                "graph.glm5_whole_model_all_short",
-                "graph.glm5_whole_model_capture_input_ids",
-                "graph.glm5_whole_model_graph",
-                "graph.glm5_whole_model_graph_capture_attempted_for_batch",
-                "graph.glm5_whole_model_graph_failed_buckets",
-                "graph.glm5_whole_model_graph_signature",
-                "graph.glm5_whole_model_graph_state_change_after_capture_logged",
-                "graph.glm5_whole_model_graph_unavailable_reason",
-                "graph.glm5_whole_model_index_topk",
-                "graph.k25_whole_model_graph",
                 "graph.whole_model_bucketing",
                 "graph.whole_model_graph",
                 "graph.whole_model_segment",

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from batchgen.cuda_graph.adapter import DebugOpts, GraphDecision, GraphMode
 from batchgen.worker.decode_engine import (
     DecodeStepForwardOutcome,
     execute_decode_step_forward_and_sample,
@@ -21,16 +22,12 @@ _WORKER_PATH = (
 def _base_kwargs(**overrides):
     graph_state = SimpleNamespace(
         whole_model_graph=False,
-        glm5_whole_model_graph=False,
-        k25_whole_model_graph=False,
         cuda_graph_manager=None,
         cuda_graph_adapter=None,
-        whole_model_bucketing=SimpleNamespace(get_padded_size=lambda n: n),
-        whole_model_segment=SimpleNamespace(max_seqlen=4096, max_pages_per_seq=4),
-        glm5_whole_model_all_short=False,
-        glm5_whole_model_index_topk=0,
-        glm5_whole_model_graph_failed_buckets=set(),
-        glm5_whole_model_graph_signature="sig",
+        make_batch_state=lambda **kw: SimpleNamespace(**kw),
+        compare_decode_outputs=lambda **kw: SimpleNamespace(
+            passed=True, max_abs=0.0, max_rel=0.0, mismatched_keys=[], probe_results={}
+        ),
     )
     defaults = dict(
         rank=0,
@@ -44,32 +41,18 @@ def _base_kwargs(**overrides):
         torch_device=torch.device("cpu"),
         gpu_manager=SimpleNamespace(),
         graph_state=graph_state,
-        core_engine=SimpleNamespace(),
-        model=SimpleNamespace(),
         weight_passes=SimpleNamespace(begin=lambda **kw: None, end=lambda: None),
         decode_step_graph=None,
         sampling_residency=None,
         probe=None,
-        whole_graph_eager_servable_reasons=("span_exceeded",),
+        whole_model_graph_requested=False,
         assert_decode_step_within_graph_buckets=lambda _n: None,
         read_decode_max_seqlen=lambda: 128,
         read_decode_cache_seqlens=lambda: torch.tensor([128, 128]),
         read_decode_position_ids=lambda: torch.tensor([[127], [127]]),
         read_decode_cur_batch=lambda: [0, 1],
-        read_decode_attention_mask=lambda: None,
-        read_decode_kv_append_callbacks=lambda: (None, None),
-        whole_graph_capture_signature=lambda _b: "sig",
-        whole_graph_requested_for_current_batch=lambda: False,
-        whole_graph_path_state=lambda _n: (False, 2, "missing_bucket"),
         warn_decode_graph_span_exceeded=lambda _cur, _cap: None,
-        whole_graph_compare_requested_for_current_batch=lambda: False,
-        whole_graph_timing_requested_for_current_batch=lambda: False,
         decode_whole_model_segment_name=lambda: "whole_model",
-        prepare_layer_graph_inputs=lambda **kw: {},
-        whole_model_replay_page_inputs=lambda **kw: (None, None),
-        force_segmented_graph_eager=lambda: None,
-        compare_whole_model_graph_logits=lambda **kw: {"ok": True},
-        whole_graph_compare_fail_on_mismatch=lambda: False,
         select_tokens=lambda logits, seqs, **kw: torch.argmax(logits, dim=-1, keepdim=True),
         decode_model_forward=lambda inp: SimpleNamespace(logits=torch.zeros(2, 1, 8)),
         nsys_decode_profile_end_forward=lambda _idx: None,
@@ -138,21 +121,49 @@ def test_eager_path_returns_selected_tokens_and_ends_nsys():
 
 
 def test_required_graph_raises_when_not_eager_servable():
+    adapter = SimpleNamespace(
+        eligibility=lambda _bs: GraphDecision(
+            mode=GraphMode.EAGER,
+            bucket=4,
+            reason="missing_bucket",
+            fail_on_eager=True,
+        ),
+    )
+    graph_state = SimpleNamespace(
+        whole_model_graph=False,
+        cuda_graph_manager=None,
+        cuda_graph_adapter=adapter,
+        make_batch_state=lambda **kw: SimpleNamespace(**kw),
+    )
     with pytest.raises(RuntimeError, match="no replayable whole-model graph"):
         execute_decode_step_forward_and_sample(
             **_base_kwargs(
-                whole_graph_requested_for_current_batch=lambda: True,
-                whole_graph_path_state=lambda _n: (False, 4, "missing_bucket"),
+                graph_state=graph_state,
+                whole_model_graph_requested=True,
             )
         )
 
 
 def test_required_graph_warns_and_runs_eager_when_span_exceeded():
     warns = []
+    adapter = SimpleNamespace(
+        eligibility=lambda _bs: GraphDecision(
+            mode=GraphMode.EAGER,
+            bucket=4,
+            reason="max_seqlen_exceeds_capture",
+            span_exceeded=(8192, 4096),
+        ),
+    )
+    graph_state = SimpleNamespace(
+        whole_model_graph=True,
+        cuda_graph_manager=SimpleNamespace(),
+        cuda_graph_adapter=adapter,
+        make_batch_state=lambda **kw: SimpleNamespace(**kw),
+    )
     out = execute_decode_step_forward_and_sample(
         **_base_kwargs(
-            whole_graph_requested_for_current_batch=lambda: True,
-            whole_graph_path_state=lambda _n: (False, 4, "span_exceeded"),
+            graph_state=graph_state,
+            whole_model_graph_requested=True,
             read_decode_max_seqlen=lambda: 8192,
             warn_decode_graph_span_exceeded=lambda cur, cap: warns.append((cur, cap)),
         )
@@ -167,30 +178,22 @@ def test_adapter_graph_replay_stages_kv_and_returns_probe_tag():
     fake_logits[0, 2] = 5.0
     fake_logits[1, 5] = 5.0
 
-    decision = SimpleNamespace(mode=SimpleNamespace(value="whole_model"), reason="ok", bucket=4)
+    decision = GraphDecision(mode=GraphMode.WHOLE_MODEL, reason="ok", bucket=4)
     adapter = SimpleNamespace(
         eligibility=lambda bs: (events.append("eligibility") or decision),
+        debug_options=lambda bs: DebugOpts(),
         prepare_replay_inputs=lambda **kw: (events.append("prepare_replay") or {"x": 1}),
         stage_post_graph_kv=lambda **kw: events.append("stage_kv"),
     )
     manager = SimpleNamespace(
-        has_bucket_for_all_segments=lambda _n: True,
-        replay=lambda seg, max_bs, **kw: (
-            events.append(("replay", seg, max_bs)) or {"logits": fake_logits}
+        replay=lambda seg, bucket, **kw: (
+            events.append(("replay", seg, bucket)) or {"logits": fake_logits}
         ),
     )
     graph_state = SimpleNamespace(
         whole_model_graph=True,
-        glm5_whole_model_graph=True,
-        k25_whole_model_graph=False,
         cuda_graph_manager=manager,
         cuda_graph_adapter=adapter,
-        whole_model_bucketing=SimpleNamespace(get_padded_size=lambda n: 4),
-        whole_model_segment=SimpleNamespace(max_seqlen=4096),
-        glm5_whole_model_all_short=False,
-        glm5_whole_model_index_topk=0,
-        glm5_whole_model_graph_failed_buckets=set(),
-        glm5_whole_model_graph_signature="sig",
         make_batch_state=lambda **kw: SimpleNamespace(**kw),
     )
     probe = SimpleNamespace(before_replay=lambda it: f"lvl_{it}")
@@ -207,7 +210,7 @@ def test_adapter_graph_replay_stages_kv_and_returns_probe_tag():
     assert events == [
         "eligibility",
         "prepare_replay",
-        ("replay", "glm5_whole_model", 2),
+        ("replay", "glm5_whole_model", 4),
         "stage_kv",
     ]
 

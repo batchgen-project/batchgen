@@ -45,36 +45,25 @@ _ROOT = Path(__file__).resolve().parents[2]
 _WORKER_SRC = _ROOT / "batchgen" / "batchgen_worker.py"
 
 
-# The seven fields the worker never assigned in ``__init__``: every read of
+# The fields the worker never assigned in ``__init__``: every read of
 # them before the first capture went through a getattr default.
 LATE_INIT = {
     "whole_model_bucketing": None,
     "whole_model_segment": None,
     "whole_model_segment_name": None,
-    "k25_whole_model_graph": False,
-    "glm5_whole_model_all_short": False,
-    "glm5_whole_model_index_topk": 0,
-    "glm5_whole_model_capture_input_ids": None,
 }
 
-# Every field, with the value a fresh runtime starts at.
+# Every field, with the value a fresh runtime starts at (model-agnostic after E2-c).
 INITIAL = {
     "cuda_graph_manager": None,
     "cuda_graph_adapter": None,
     "whole_model_graph": False,
     "decode_graph_captures": 0,
     "decode_graph_span_warn_monotonic": None,
-    "glm5_whole_model_graph": False,
-    "glm5_whole_model_graph_failed_buckets": set(),
-    "glm5_whole_model_graph_capture_attempted_for_batch": False,
-    "glm5_whole_model_graph_state_change_after_capture_logged": False,
-    "glm5_whole_model_graph_signature": None,
-    "glm5_whole_model_graph_unavailable_reason": None,
     **LATE_INIT,
 }
 
-# The Phase-C retired-mode fields S6 deleted: never set to a non-default value
-# by any writer, read only by two phase-switch asserts that saw them None.
+# The retired model-specific fields deleted in S6 and Phase E2-c.
 DELETED_PHASE_C_FIELDS = (
     "cuda_graph_adapter_dual",
     "glm5_moe_cuda_graph_manager",
@@ -87,6 +76,16 @@ DELETED_PHASE_C_FIELDS = (
     "glm5_dsa_graph_capture_attempted_for_batch",
     "glm5_moe_graph_capture_attempted_for_batch",
     "glm5_dsa_graph_page_table_change_after_capture_logged",
+    "k25_whole_model_graph",
+    "glm5_whole_model_graph",
+    "glm5_whole_model_graph_failed_buckets",
+    "glm5_whole_model_graph_capture_attempted_for_batch",
+    "glm5_whole_model_graph_state_change_after_capture_logged",
+    "glm5_whole_model_graph_signature",
+    "glm5_whole_model_graph_unavailable_reason",
+    "glm5_whole_model_all_short",
+    "glm5_whole_model_index_topk",
+    "glm5_whole_model_capture_input_ids",
 )
 
 
@@ -148,7 +147,7 @@ def _release_fields() -> set:
 # --------------------------------------------------------------------------- #
 
 
-def test_the_runtime_owns_exactly_the_eighteen_graph_fields():
+def test_the_runtime_owns_exactly_the_eight_graph_fields():
     graph = GraphRuntime()
     own = {
         name
@@ -156,7 +155,7 @@ def test_the_runtime_owns_exactly_the_eighteen_graph_fields():
         if not name.startswith("_")
     }
     assert own == set(INITIAL), (own ^ set(INITIAL))
-    assert len(own) == 18, len(own)
+    assert len(own) == 8, len(own)
 
 
 def test_the_phase_c_fields_are_gone_from_runtime_worker_and_engine():
@@ -178,7 +177,7 @@ def test_each_field_starts_at_the_value_its_old_getattr_default_returned(
     assert getattr(GraphRuntime(), name) == expected
 
 
-def test_the_late_init_seven_are_falsy_so_a_direct_read_replaces_getattr():
+def test_the_late_init_fields_are_falsy_so_a_direct_read_replaces_getattr():
     """The worker now reads these without a default; absent used to mean falsy."""
     graph = GraphRuntime()
     for name in LATE_INIT:
@@ -201,10 +200,14 @@ def test_the_segment_name_default_is_spelled_at_the_read_not_in_the_field():
     assert '"_whole_model_segment_name"' not in src
 
 
-def test_a_set_field_is_per_instance_not_shared():
-    a, b = GraphRuntime(), GraphRuntime()
-    a.glm5_whole_model_graph_failed_buckets.add(64)
-    assert b.glm5_whole_model_graph_failed_buckets == set()
+def test_failed_buckets_are_owned_per_adapter_instance_not_shared():
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
+
+    a = Glm5CudaGraphAdapter(model_config=None, engine_config=None, world_size=1, rank=0)
+    b = Glm5CudaGraphAdapter(model_config=None, engine_config=None, world_size=1, rank=0)
+    a.record_capture_failure(bucket=64)
+    assert a._failed_buckets == {64}
+    assert b._failed_buckets == set()
 
 
 # --------------------------------------------------------------------------- #
@@ -287,7 +290,6 @@ def _deep_free_worker(*, held: bool):
     graph.cuda_graph_manager = object()
     graph.whole_model_segment = object()
     graph.whole_model_graph = True
-    graph.k25_whole_model_graph = True
     graph.whole_model_segment_name = "k25_whole_model"
     worker = SimpleNamespace(
         _graph=graph,
@@ -333,37 +335,26 @@ def test_the_deep_free_refuses_a_held_instance_and_releases_otherwise(held):
         assert graph.cuda_graph_manager is None
         assert graph.whole_model_segment is None
         assert graph.whole_model_graph is False
-        assert graph.k25_whole_model_graph is False
         assert graph.whole_model_segment_name is None
 
 
-def test_the_decode_release_resets_the_k25_descriptors():
-    """S6 (declared change): the K2.5 capture's two descriptors are released
-    with the graphs they describe.
-
-    ``k25_whole_model_graph`` / ``whole_model_segment_name`` are written only
-    by the K2.5 capture. They used to survive the decode-instance release, so
-    a release followed by a capture of another mode started from a stale True
-    / stale name (unobservable on the replay path, which also requires the
-    released manager). The release now returns both to their defaults.
+def test_the_decode_release_resets_the_whole_model_segment_descriptor():
+    """E2-c: ``whole_model_segment_name`` is released with the graphs it describes,
+    while the retired ``k25_whole_model_graph`` flag is gone from GraphRuntime.
     """
     reset = _release_fields()
-    assert {"k25_whole_model_graph", "whole_model_segment_name"} <= reset
+    assert "whole_model_segment_name" in reset
     graph = GraphRuntime()
-    graph.k25_whole_model_graph = True
+    assert not hasattr(graph, "k25_whole_model_graph")
     graph.whole_model_segment_name = "k25_whole_model"
     _release_decode_graph_state()(SimpleNamespace(_graph=graph, _criticality_probe=None))
-    assert graph.k25_whole_model_graph is False
     assert graph.whole_model_segment_name is None
 
 
 def test_the_oom_rollback_quarantines_only_the_failing_bucket():
-    """PINNED, NOT ENDORSED: the capture-OOM bookkeeping gap.
-
-    The capture-OOM handler nulls the whole manager but records only the
-    bucket that failed into the adapter-declared failed set, so buckets
-    already captured in that episode are dropped with the manager yet stay
-    eligible next warmup.
+    """Capture-OOM rolls back the manager and delegates failed-bucket recording
+    to the model adapter's ``on_capture_oom`` hook (plus legacy ``record_failed_bucket``
+    when a plan supplies one).
     """
     setup = _worker_method("_setup_cuda_graphs")
     handler = next(
@@ -372,47 +363,50 @@ def test_the_oom_rollback_quarantines_only_the_failing_bucket():
         if isinstance(node, ast.ExceptHandler)
         and "OutOfMemoryError" in ast.unparse(node.type)
     )
-    records = [
-        ast.unparse(node)
+    calls = [
+        ast.unparse(node.func)
         for node in ast.walk(handler)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "self._graph.record_failed_bucket"
     ]
-    assert records == [
-        "self._graph.record_failed_bucket(plan.oom_failed_bucket_attr, current_bucket)"
-    ], records
+    assert "adapter.on_capture_oom" in calls, calls
     assert "cuda_graph_manager" in _graph_fields_assigned_in(handler)
 
 
 # --------------------------------------------------------------------------- #
-# failed-bucket quarantine
+# failed-bucket quarantine (adapter-owned since E2-c)
 # --------------------------------------------------------------------------- #
 
 
 def test_a_failed_bucket_is_added_and_filters_the_capture_list():
-    graph = GraphRuntime()
-    graph.glm5_whole_model_graph_failed_buckets.add(64)
-    graph.glm5_whole_model_graph_failed_buckets.add(64)
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
-    assert graph.glm5_whole_model_graph_failed_buckets == {64}
+    adapter = Glm5CudaGraphAdapter(
+        model_config=SimpleNamespace(),
+        engine_config=SimpleNamespace(),
+        world_size=1,
+        rank=0,
+    )
+    adapter.record_capture_failure(bucket=64)
+    adapter.record_capture_failure(bucket=64)
+
+    assert adapter._failed_buckets == {64}
     bucket_sizes = [1, 16, 64, 128]
     assert [
         bucket
         for bucket in bucket_sizes
-        if bucket not in graph.glm5_whole_model_graph_failed_buckets
+        if bucket not in adapter._failed_buckets
     ] == [1, 16, 128]
 
 
-def test_the_capture_loop_filters_against_the_runtimes_failed_set():
-    # E2-b: GraphRuntime snapshots failed_buckets into CaptureSetupContext and
-    # Glm5CudaGraphAdapter.check_capture_reuse filters against it.
+def test_the_capture_loop_filters_against_the_adapters_failed_set():
+    # E2-c: failed_buckets lives exclusively on Glm5CudaGraphAdapter;
+    # GraphRuntime is model-agnostic and check_capture_reuse filters against it.
     src = delegated_method_source("_setup_cuda_graphs")
-    assert "capture_reuse_snapshot()" in src
-    assert "failed_buckets=failed_buckets" in src
+    assert "capture_reuse_snapshot()" not in src
     adapter_src = (
         _ROOT / "batchgen" / "models" / "glm" / "glm5" / "cuda_graph_adapter.py"
     ).read_text()
-    assert "setup_ctx.failed_buckets" in adapter_src
+    assert "self._failed_buckets" in adapter_src
 
 
 # --------------------------------------------------------------------------- #
@@ -687,7 +681,6 @@ def test_graph_runtime_never_names_worker():
         "_assert_decode_graph_capture_allowed", "_bind_graph_capture_kv_manager",
         "_bind_graph_capture_kv_managers", "_record_decode_graph_capture",
         "_warn_decode_graph_span_exceeded",
-        "_required_graph_tokens",
         "_deployment_context_bound_tokens",
         "_release_stale_graph_state",
     }

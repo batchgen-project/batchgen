@@ -25,7 +25,6 @@ import pytest
 from batchgen.sequence import SequenceStatus
 from tests.worker_method_source import (
     delegated_method_names,
-    delegated_method_source,
     worker_shaped_method_node,
 )
 
@@ -125,7 +124,7 @@ def test_build_block_derives_all_short_from_required_tokens():
     # scoring kernels use), never from model_config: a local-checkpoint
     # config may not carry the field.
     assert "index_topk_cfg = int(getattr(first_indexer, 'index_topk', 0) or 0)" in src
-    assert "('glm5_whole_model_index_topk', index_topk_cfg)" in src
+    assert "self._index_topk = index_topk_cfg" in src
     assert "model_config, 'index_topk'" not in src
     # ONE general graph lifetime (POIS 2026-10-13): the lifetime is no longer
     # derived per batch from required_seqlen vs index_topk. That derivation
@@ -138,9 +137,9 @@ def test_build_block_derives_all_short_from_required_tokens():
         "all_short = bool(index_topk_cfg) and required_seqlen <= index_topk_cfg"
         not in src
     )
-    assert "('glm5_whole_model_all_short', all_short)" in src
+    assert "self._all_short = all_short" in src
     # graph_max_seqlen keeps the capacity-based sizing.
-    assert "graph_max_seqlen = int(self._score_capacity_tokens(" in src
+    assert "graph_max_seqlen = int(capacity_seqlen)" in src
 
 
 @pytest.mark.parametrize("ctor", ["Glm5FullDsaAttnSegment", "Glm5ReuseTopkAttnSegment"])
@@ -152,55 +151,22 @@ def test_both_segment_constructors_receive_all_short(ctor):
 
 
 def test_all_short_flag_is_reset_with_the_whole_model_segment():
-    tree = _tree(_WORKER_SRC)
-    # The delegated engine bodies (worker shape) are scanned alongside the
-    # worker; D5 made the release-state helper a plain engine function over
-    # the handed graph-state object, and Phase E2-b moved capture-OOM rollback
-    # into Glm5CudaGraphAdapter.prepare_capture / on_capture_oom.
-    functions = list(ast.walk(tree)) + [
-        worker_shaped_method_node(name) for name in sorted(delegated_method_names())
-    ] + list(ast.walk(_tree(
-        _REPO_ROOT / "batchgen/worker/worker_lifecycle_engine.py"
-    )))
-    resets = 0
-    for fn in functions:
-        if not isinstance(fn, ast.FunctionDef):
-            continue
-        for body in (
-            getattr(node, field)
-            for node in ast.walk(fn)
-            for field in ("body", "orelse", "handlers", "finalbody")
-            if isinstance(getattr(node, field, None), list)
-        ):
-            for idx, stmt in enumerate(body):
-                if ast.unparse(stmt) not in (
-                    "self._graph.whole_model_segment = None",
-                    "graph.whole_model_segment = None",
-                ):
-                    continue
-                following = [ast.unparse(s) for s in body[idx + 1 : idx + 2]]
-                if fn.name == "_setup_cuda_graphs":
-                    tail = "\n".join(ast.unparse(s) for s in body[idx + 1 : idx + 6])
-                    assert "apply_adapter_flags(plan.oom_reset_flags)" in tail, (fn.name, tail)
-                    resets += 1
-                    continue
-                assert following in (
-                    ["self._graph.glm5_whole_model_all_short = False"],
-                    ["graph.glm5_whole_model_all_short = False"],
-                ), (
-                    fn.name,
-                    following,
-                )
-                resets += 1
+    # Phase E2-c: _all_short is owned by Glm5CudaGraphAdapter and reset in
+    # on_capture_oom, release_all, and release_context — which are called from
+    # capture-OOM rollback, stale-graph release, and model unload.
     adapter_src = (
         _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
     ).read_text()
-    assert (
-        "('glm5_whole_model_all_short', False)" in adapter_src
-        or '("glm5_whole_model_all_short", False)' in adapter_src
-    )
-    # Release-state helper, capture-OOM rollback, and model unload.
-    assert resets >= 3
+    adapter_tree = ast.parse(adapter_src)
+    cls = _class(adapter_tree, "Glm5CudaGraphAdapter")
+    for method_name in ("on_capture_oom", "release_all", "release_context"):
+        fn = next(
+            n for n in cls.body
+            if isinstance(n, ast.FunctionDef) and n.name == method_name
+        )
+        fn_src = ast.unparse(fn)
+        assert "self._all_short = False" in fn_src, method_name
+        assert "self._index_topk = 0" in fn_src, method_name
 
 
 # --------------------------------------------------------------------------- #
@@ -208,9 +174,16 @@ def test_all_short_flag_is_reset_with_the_whole_model_segment():
 # --------------------------------------------------------------------------- #
 
 def test_whole_graph_path_state_has_all_short_exceeded_eager_return():
-    fn = _worker_method("_glm5_whole_graph_path_state")
+    adapter_tree = ast.parse(
+        (_REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py").read_text()
+    )
+    cls = _class(adapter_tree, "Glm5CudaGraphAdapter")
+    fn = next(
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "eligibility"
+    )
     returns = [ast.unparse(node.value) for node in ast.walk(fn) if isinstance(node, ast.Return)]
-    assert "('eager', bucket, 'all_short_exceeded')" in returns
+    assert any("all_short_exceeded" in r for r in returns), returns
     guard = next(
         node
         for node in ast.walk(fn)
@@ -221,14 +194,13 @@ def test_whole_graph_path_state_has_all_short_exceeded_eager_return():
         )
     )
     test_src = ast.unparse(guard.test)
-    assert "glm5_whole_model_all_short" in test_src
+    assert "self._all_short" in test_src
     assert "current_max_seqlen > index_topk_cfg" in test_src
     # The check runs after the captured-max_seqlen guard.
     order = [r for r in returns if "max_seqlen_exceeds_capture" in r or "all_short_exceeded" in r]
-    assert order == [
-        "('eager', bucket, 'max_seqlen_exceeds_capture')",
-        "('eager', bucket, 'all_short_exceeded')",
-    ]
+    assert len(order) == 2
+    assert "max_seqlen_exceeds_capture" in order[0]
+    assert "all_short_exceeded" in order[1]
 
 
 # --------------------------------------------------------------------------- #
@@ -252,8 +224,12 @@ def test_full_dsa_segment_class_has_no_flashmla():
 
 
 def test_worker_replay_and_capture_inputs_carry_no_scheduler_metadata():
-    for name in ("_prepare_glm5_layer_graph_inputs", "_make_glm5_whole_model_capture_inputs"):
-        fn = _worker_method(name)
+    adapter_tree = ast.parse(
+        (_REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py").read_text()
+    )
+    cls = _class(adapter_tree, "Glm5CudaGraphAdapter")
+    for name in ("prepare_replay_inputs", "capture_inputs_for"):
+        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
         assert not _calls_to(fn, "prepare_sparse_flash_mla_decode_tensor_metadata"), name
         returned = [n.value for n in ast.walk(fn) if isinstance(n, ast.Return)]
         keys = {
@@ -365,15 +341,17 @@ def test_required_tokens_floor_is_one_page(required_tokens):
 
 
 def test_inline_replay_gate_blocks_an_exceeded_all_short_graph():
-    """The decode loop's inline gate (not just the advisory path-state) must
+    """Glm5CudaGraphAdapter.eligibility (the sole replay gate after E2-c) must
     refuse to replay an all_short capture once the longest context passes
     index_topk; under a required graph that surfaces as reason=all_short_exceeded."""
-    source = _DECODE_ENGINE_SRC.read_text()
-    gate = source[source.index("whole_graph_active = bool("):]
-    gate = gate[: gate.index("use_graph = (")]
+    adapter_src = (
+        _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
+    ).read_text()
+    gate = adapter_src[adapter_src.index("def eligibility("):]
+    gate = gate[: gate.index("def prepare_replay_inputs(")]
     assert "all_short_exceeded" in gate
-    assert "not all_short_exceeded" in gate
-    assert "glm5_whole_model_all_short" in gate
+    assert "self._all_short" in gate
+    assert "self._index_topk" in gate
 
 
 def test_admission_refuses_over_budget_rows_in_an_all_short_lifetime():
@@ -381,35 +359,31 @@ def test_admission_refuses_over_budget_rows_in_an_all_short_lifetime():
     an all_short capture is live, identically on every rank, so no rank can
     diverge from the collective mid-replay."""
     source = _WORKER_SRC.read_text()
-    # The selection itself is DecodeEntry.select; the worker runs this guard
-    # on its result before anything else reads the batch.
     anchor = source.index("def _prepare_decode_batch")
     window = source[anchor: anchor + 2500]
     assert window.index("DecodeEntry().select(") < window.index(
-        "glm5_whole_model_all_short"
+        "validate_decode_batch_admission("
     )
-    assert "glm5_whole_model_all_short" in window
-    assert "kv_token_budget" in window
-    assert "raise RuntimeError" in window
+    adapter_src = (
+        _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
+    ).read_text()
+    admit = adapter_src[adapter_src.index("def validate_decode_batch_admission("):]
+    admit = admit[: admit.index("def needs_capture_for_batch(")]
+    assert "self._all_short" in admit
+    assert "kv_token_budget" in admit
+    assert "raise RuntimeError" in admit
 
 
 def test_guards_read_the_stored_index_topk():
-    # Repatriation: the capture loop's consumers live in GraphRuntime and
-    # Glm5CudaGraphAdapter now; the count spans worker + delegated + adapter.
+    # Phase E2-c: _index_topk is owned by Glm5CudaGraphAdapter and read by
+    # both validate_decode_batch_admission and eligibility.
     adapter_source = (
         _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
     ).read_text()
-    source = (
-        _WORKER_SRC.read_text()
-        + delegated_method_source("_setup_cuda_graphs")
-        + adapter_source
-    )
-    assert source.count("glm5_whole_model_index_topk", 0) >= 5
-    # No guard reads index_topk off model_config any more (the step-state
-    # hint helper at module level is a separate, pre-existing consumer).
-    engine_source = _DECODE_ENGINE_SRC.read_text()
-    gate = engine_source[engine_source.index("whole_graph_active = bool("):]
-    gate = gate[: gate.index("use_graph = (")]
-    assert "glm5_whole_model_index_topk" in gate
-    admission = source[source.index("def _prepare_decode_batch"):][:2500]
-    assert "glm5_whole_model_index_topk" in admission
+    assert adapter_source.count("self._index_topk") >= 5
+    admit = adapter_source[adapter_source.index("def validate_decode_batch_admission("):]
+    admit = admit[: admit.index("def needs_capture_for_batch(")]
+    assert "self._index_topk" in admit
+    elig = adapter_source[adapter_source.index("def eligibility("):]
+    elig = elig[: elig.index("def prepare_replay_inputs(")]
+    assert "self._index_topk" in elig

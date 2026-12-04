@@ -497,9 +497,7 @@ def test_release_decode_graph_state_resets_the_handed_object_and_returns_the_pro
     graph.cuda_graph_manager = object()
     graph.whole_model_segment = object()
     graph.whole_model_graph = True
-    graph.k25_whole_model_graph = True
     graph.whole_model_segment_name = "k25_whole_model"
-    graph.glm5_whole_model_graph_failed_buckets = {64}
     graph.cuda_graph_adapter = SimpleNamespace(
         release_context=lambda: released.append(True)
     )
@@ -510,9 +508,7 @@ def test_release_decode_graph_state_resets_the_handed_object_and_returns_the_pro
     assert graph.cuda_graph_manager is None
     assert graph.whole_model_segment is None
     assert graph.whole_model_graph is False
-    assert graph.k25_whole_model_graph is False
     assert graph.whole_model_segment_name is None
-    assert graph.glm5_whole_model_graph_failed_buckets == set()
 
 
 def test_release_decode_graph_state_tolerates_a_missing_adapter():

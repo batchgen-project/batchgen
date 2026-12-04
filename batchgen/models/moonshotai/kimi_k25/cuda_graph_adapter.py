@@ -261,7 +261,6 @@ class KimiK25CudaGraphAdapter(ModelCudaGraphAdapter):
             per_bucket_capture=False,
             requires_collective_barrier=True,
             max_seqlen_cap=max_rope_len,
-            runtime_flags=(("k25_whole_model_graph", True),),
         )
 
     def post_capture_finalize(
@@ -382,7 +381,10 @@ class KimiK25CudaGraphAdapter(ModelCudaGraphAdapter):
             and current_max_seqlen > captured_max_seqlen
         ):
             return GraphDecision(
-                mode=GraphMode.EAGER, bucket=bucket, reason="max_seqlen_exceeds_capture",
+                mode=GraphMode.EAGER,
+                bucket=bucket,
+                reason="max_seqlen_exceeds_capture",
+                span_exceeded=(current_max_seqlen, captured_max_seqlen),
             )
 
         sig = self.capture_signature(

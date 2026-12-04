@@ -32,16 +32,6 @@ MODULE_CONTRACT = {
     "writes": (
         "graph.cuda_graph_manager",
         "graph.decode_graph_captures",
-        "graph.glm5_whole_model_all_short",
-        "graph.glm5_whole_model_capture_input_ids",
-        "graph.glm5_whole_model_graph",
-        "graph.glm5_whole_model_graph_capture_attempted_for_batch",
-        "graph.glm5_whole_model_graph_failed_buckets",
-        "graph.glm5_whole_model_graph_signature",
-        "graph.glm5_whole_model_graph_state_change_after_capture_logged",
-        "graph.glm5_whole_model_graph_unavailable_reason",
-        "graph.glm5_whole_model_index_topk",
-        "graph.k25_whole_model_graph",
         "graph.whole_model_bucketing",
         "graph.whole_model_graph",
         "graph.whole_model_segment",
@@ -165,21 +155,9 @@ def release_decode_graph_state(*, graph) -> DecodeGraphReleaseOutcome:
     """
     graph.cuda_graph_manager = None
     graph.whole_model_segment = None
-    graph.glm5_whole_model_all_short = False
-    graph.glm5_whole_model_index_topk = 0
     graph.whole_model_bucketing = None
-    graph.glm5_whole_model_capture_input_ids = None
     graph.whole_model_graph = False
-    # The K2.5 capture's two descriptors go with the graphs they describe,
-    # so a later capture of any mode starts from the field defaults.
-    graph.k25_whole_model_graph = False
     graph.whole_model_segment_name = None
-    graph.glm5_whole_model_graph = False
-    graph.glm5_whole_model_graph_failed_buckets = set()
-    graph.glm5_whole_model_graph_capture_attempted_for_batch = False
-    graph.glm5_whole_model_graph_state_change_after_capture_logged = False
-    graph.glm5_whole_model_graph_signature = None
-    graph.glm5_whole_model_graph_unavailable_reason = None
     # Adapter holds Python refs to model/segment/KV manager via _ctx;
     # without release_context() the captured segment's static KV buffers
     # survive empty_cache() and prefill OOMs on the next batch.

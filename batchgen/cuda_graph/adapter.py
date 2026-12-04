@@ -79,6 +79,9 @@ class BatchState:
     decode_iter: int
     input_ids: Optional[torch.Tensor] = None
     device: Optional[torch.device] = None
+    attention_mask: Optional[torch.Tensor] = None
+    graph_required: bool = False
+    debug_values: Optional[Dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -90,14 +93,17 @@ class GraphDecision:
     """Result of `adapter.eligibility(batch_state)`.
 
     `reason` is a debug breadcrumb, not a control-flow input — the worker
-    branches on `mode` alone. `fail_on_eager` is set when the developer has
-    requested `BATCHGEN_DECODE_GRAPH_COMPARE_FAIL=1` and the adapter detects
-    a mode unexpectedly fell back to EAGER.
+    branches on `mode` alone. `fail_on_eager` is set when a required graph
+    is unexpectedly unavailable (fail-loud). `span_exceeded` carries
+    ``(current_max_seqlen, captured_max_seqlen)`` when an eager fallback is
+    an expected long-context span overrun that should trigger the rate-limited
+    span warning instead of raising.
     """
     mode: GraphMode
     bucket: Optional[int]
     reason: str = ""
     fail_on_eager: bool = False
+    span_exceeded: Optional[Tuple[int, int]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +459,70 @@ class ModelCudaGraphAdapter(ABC):
         return {}
 
     # ---- Step-time ------------------------------------------------------
+
+    def validate_decode_batch_admission(
+        self,
+        decode_batch: Sequence[int],
+        global_batch: Any,
+    ) -> None:
+        """Validate that admitted decode sequences fit this graph lifetime.
+
+        Default is a no-op. Models with span-restricted captures (e.g. an
+        ``all_short`` DSA graph lifetime) override to fail loud before decode
+        starts.
+        """
+        return
+
+    def needs_capture_for_batch(
+        self,
+        existing_manager: Optional[CUDAGraphManager],
+        *,
+        max_rank_bsz: int,
+        gpu_kv_manager: Any,
+        log_state_change: bool = False,
+        rank: int = 0,
+    ) -> bool:
+        """Return True if this decode batch requires a (re-)capture before decoding.
+
+        Default returns False (the generic warmup trigger suffices). Models
+        that check per-bucket capture coverage and page-table signatures
+        override this method.
+        """
+        return False
+
+    def on_decode_step_pre_forward(
+        self,
+        *,
+        manager: Optional[CUDAGraphManager],
+        local_bsz: int,
+        max_rank_bsz: int,
+        rank_counts: Any,
+        gpu_kv_manager: Any,
+        decode_iter: int,
+        rank: int,
+        graph_required: bool = False,
+    ) -> None:
+        """Optional model-specific pre-forward diagnostics before replay/eager.
+
+        MUST be a cheap cached-flag check in steady decode with zero host sync.
+        """
+        return
+
+    def decode_eager_forward(
+        self,
+        model: Any,
+        new_tokens: torch.Tensor,
+        *,
+        attention_mask: Any,
+        position_ids: Any,
+    ) -> Any:
+        """Run eager decode forward when no CUDA graph replays this step."""
+        return model(
+            new_tokens,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=False,
+        )
 
     @abstractmethod
     def eligibility(self, batch_state: BatchState) -> GraphDecision:

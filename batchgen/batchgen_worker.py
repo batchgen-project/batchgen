@@ -250,10 +250,10 @@ from batchgen.config.model_name_utils import (
 	runs_startup_before_readiness,
 )
 from batchgen.config.cuda_graph_flag_policy import (
-	cli_enables_whole_model_graph,
-	glm5_any_cuda_graph_requested,
-	glm5_whole_model_cuda_graph_requested,
+	any_cuda_graph_requested,
 	require_cuda_graph_flag_supported,
+	should_warmup_decode_graphs_before_decode,
+	whole_model_cuda_graph_requested,
 )
 from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
 from batchgen.native_loader import core_engine
@@ -1236,7 +1236,7 @@ class BatchGenWorker:
 		# Kimi-K3 pre-readiness startup (prepare_kimi_k3_startup). The first
 		# flag makes that pass idempotent; the second hands the prepared prefill
 		# phase to the first real admission so it is not torn down and rebuilt.
-		self._k3_startup_completed = False
+		self._pre_readiness_startup_completed = False
 		# The prefill MoE mode of every wave of this server, as a resolved
 		# 1-tuple (None = unresolved; see _server_prefill_moe_mode). Nothing
 		# changes it for the server's lifetime.
@@ -4063,21 +4063,10 @@ class BatchGenWorker:
 		)
 		if self.args.disable_cuda_graphs:
 			self.engine_config.Basic_Config.enable_cuda_graphs = False
-		elif (
-			"glm" in (getattr(self, "model_name", "") or "").lower()
-			and glm5_any_cuda_graph_requested(
-				getattr(self, "model_name", None),
-				enable_cuda_graph=getattr(self.args, "enable_cuda_graph", False),
-			)
-		):
-			self.engine_config.Basic_Config.enable_cuda_graphs = True
-		elif cli_enables_whole_model_graph(
+		elif any_cuda_graph_requested(
 			getattr(self, "model_name", None),
 			enable_cuda_graph=getattr(self.args, "enable_cuda_graph", False),
 		):
-			# K2.5 (cuda-graph adapter) and GPT-OSS-120B whole-model decode
-			# graphs. The config flag defaults off; --enable-cuda-graph flips it
-			# on so _warmup_cuda_graphs() reaches _setup_cuda_graphs().
 			self.engine_config.Basic_Config.enable_cuda_graphs = True
 
 		# Set EP offloading config from command-line args
@@ -5840,25 +5829,9 @@ class BatchGenWorker:
 			getattr(self, "_decode_padding_bsz", 0) or 0,
 		)
 
-		# An all_short whole-model capture never runs indexer scoring, so a
-		# sequence whose KV budget can outgrow index_topk must never join the
-		# decode batch of such a lifetime. Admission is deterministic across
-		# ranks, so this raises on every rank together (a clean failure)
-		# instead of one rank leaving the graph mid-collective.
-		if decode_batch and self._graph.glm5_whole_model_all_short:
-			index_topk = int(self._graph.glm5_whole_model_index_topk or 0)
-			if index_topk:
-				over_budget = [
-					uuid for uuid in decode_batch
-					if int(self.global_batch.get_sequence(uuid).kv_token_budget) > index_topk
-				]
-				if over_budget:
-					raise RuntimeError(
-						"GLM-5 all_short whole-model graph lifetime cannot admit "
-						f"{len(over_budget)} sequence(s) with kv_token_budget > "
-						f"index_topk={index_topk} (first: {over_budget[0]}); "
-						"restart the server for workloads with longer budgets"
-					)
+		adapter = self._graph.cuda_graph_adapter
+		if decode_batch and adapter is not None:
+			adapter.validate_decode_batch_admission(decode_batch, self.global_batch)
 
 		if self.rank == 0:
 			logging.info(
@@ -6466,7 +6439,7 @@ class BatchGenWorker:
 		Collective (Init, _ensure_pynccl_communicator and configure_decoding all
 		run torch.distributed collectives) and idempotent.
 		"""
-		if self._k3_startup_completed:
+		if self._pre_readiness_startup_completed:
 			return
 
 		logging.info(
@@ -6529,7 +6502,7 @@ class BatchGenWorker:
 			with self._startup_phase("prewarm"):
 				prewarm_exchange()
 
-		self._k3_startup_completed = True
+		self._pre_readiness_startup_completed = True
 		logging.info(f"Rank {self.rank}: [K3_STARTUP] Prefill phase ready")
 
 	def _preload_kimi_k3_runtime_extensions(self) -> None:
@@ -8313,21 +8286,13 @@ class BatchGenWorker:
 		))
 
 	def _whole_model_decode_graphs_requested(self) -> bool:
-		"""Whether this deployment requests whole-model decode graphs: GLM-5
-		whole-model, GPT-OSS-120B or Kimi K2.5 under ``--enable-cuda-graph``.
-		Eager deployments answer False, and nothing that keys on this
-		predicate changes for them."""
+		"""Whether this deployment requests whole-model decode graphs under
+		``--enable-cuda-graph``. Eager deployments answer False."""
 		args = getattr(self, "args", None)
 		if args is None or getattr(args, "disable_cuda_graphs", False):
 			return False
-		model_name = getattr(self, "model_name", None)
-		if (
-			"glm" in (model_name or "").lower()
-			and self._glm5_whole_model_graph_requested_for_current_batch()
-		):
-			return True
-		return cli_enables_whole_model_graph(
-			model_name,
+		return whole_model_cuda_graph_requested(
+			getattr(self, "model_name", None),
 			enable_cuda_graph=getattr(args, "enable_cuda_graph", False),
 		)
 
@@ -8638,7 +8603,7 @@ class BatchGenWorker:
 		self._install_decode_weight_copy_queue()
 		self._decode_padding_bsz = decode_width
 		self._init_gpu_kv_with_actual_size()
-		capture = self._glm5_whole_model_graph_requested_for_current_batch()
+		capture = self._whole_model_decode_graphs_requested()
 		# The probe runs the capture exactly once whether or not it can
 		# measure it, so capture behavior is unchanged by the probe. With no
 		# graph to capture, a manager whose decode prewarm compiles kernels
@@ -12277,166 +12242,21 @@ class BatchGenWorker:
 			)
 		return float(value["seconds"]) if value["rank"] == self.rank else 0.0
 
-	def _glm5_graph_path_log_requested_for_current_batch(self) -> bool:
-		debug = self._debug_values() or {}
-		if not isinstance(debug, dict):
-			return False
-		return self._debug_flag_enabled(debug.get("glm5_graph_path_log"))
-
-	def _glm5_whole_model_graph_requested_for_current_batch(self) -> bool:
-		# Phase C: whole-model graph is the only supported GLM-5 graph mode.
-		# Activation gated solely by --enable-cuda-graph CLI flag (translated
-		# into engine_config.Basic_Config.enable_cuda_graphs upstream).
-		# Old per-mode env vars (BATCHGEN_GLM5_WHOLE_MODEL_CUDA_GRAPH etc.)
-		# are retired — `BATCHGEN_DECODE_GRAPH_COMPARE=1` (developer-only)
-		# is the supported way to enable the compare facility.
-		if getattr(getattr(self, "args", None), "disable_cuda_graphs", False):
-			return False
-		return glm5_whole_model_cuda_graph_requested(
-			getattr(self, "model_name", None),
-			enable_cuda_graph=getattr(
-				getattr(self, "args", None),
-				"enable_cuda_graph",
-				False,
-			),
-		)
-
-	def _glm5_whole_model_graph_compare_requested_for_current_batch(self) -> bool:
-		debug = self._debug_values() or {}
-		if not isinstance(debug, dict):
-			return False
-		return self._debug_flag_enabled(debug.get("glm5_whole_model_graph_compare"))
-
-	def _glm5_whole_model_graph_timing_requested_for_current_batch(self) -> bool:
-		debug = self._debug_values() or {}
-		if isinstance(debug, dict) and self._debug_flag_enabled(debug.get("glm5_whole_model_graph_timing")):
-			return True
-		return self._glm5_whole_model_graph_compare_requested_for_current_batch()
-
-	def _glm5_whole_model_graph_compare_fail_on_mismatch(self) -> bool:
-		debug = self._debug_values() or {}
-		if not isinstance(debug, dict):
-			return False
-		return self._debug_flag_enabled(debug.get("glm5_whole_model_graph_compare_fail"))
-
-	def _glm5_whole_model_graph_debug_value(self, key: str):
-		"""The current batch's ``batchgen_debug[key]`` (None when absent)."""
-		debug = self._debug_values() or {}
-		if not isinstance(debug, dict):
-			return None
-		return debug.get(key)
-
-	def _glm5_whole_model_graph_compare_tolerance(self, key: str) -> float:
-		"""``glm5_whole_model_graph_compare_atol`` / ``_rtol``: default 1e-2.
-
-		A number, or a string ``float()`` parses (the grammar of the env vars
-		these keys replace). Anything else is refused by name.
-		"""
-		value = self._glm5_whole_model_graph_debug_value(key)
-		if value is None:
-			return 1e-2
-		if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-			raise ValueError(f"debug_state.{key} must be a number, got {value!r}")
-		try:
-			return float(value)
-		except ValueError as exc:
-			raise ValueError(f"debug_state.{key} must be a number, got {value!r}") from exc
-
-	def _glm5_whole_model_graph_probe_layers(self, num_layers: int) -> tuple:
-		"""``glm5_whole_model_graph_probe_layers``: decoder layers to probe.
-
-		``"all"``, a comma-separated index string (the grammar of the env var
-		this key replaces), or a list of ints; absent/empty means no probes.
-		Anything else is refused by name.
-		"""
-		value = self._glm5_whole_model_graph_debug_value("glm5_whole_model_graph_probe_layers")
-		if value is None:
-			return ()
-		if isinstance(value, str):
-			if value.strip().lower() == "all":
-				return tuple(range(num_layers))
-			return tuple(int(part.strip()) for part in value.split(",") if part.strip())
-		if isinstance(value, (list, tuple)) and all(
-			isinstance(item, int) and not isinstance(item, bool) for item in value
-		):
-			return tuple(value)
-		raise ValueError(
-			"debug_state.glm5_whole_model_graph_probe_layers must be \"all\", a "
-			f"comma-separated index string or a list of ints, got {value!r}"
-		)
-
-	@contextmanager
-	def _glm5_force_segmented_graph_eager(self):
-		# The per-layer graph modes this used to switch off are retired, so
-		# nothing is forced any more: the eager re-run only gets its own copy
-		# of the bound debug values, restored afterwards.
-		old_debug = AttnWrapperBase.current_phase_state().batchgen_debug
-		debug = dict(old_debug) if isinstance(old_debug, dict) else {}
-		phase_state.bind_debug(AttnWrapperBase, batchgen_debug=debug)
-		try:
-			yield
-		finally:
-			phase_state.bind_debug(AttnWrapperBase, batchgen_debug=old_debug)
-
-	def _glm5_decode_model_forward(self, new_tokens: torch.Tensor):
-		def _forward():
-			return self.model(
+	def _decode_model_forward(self, new_tokens: torch.Tensor):
+		state = AttnWrapperBase.current_phase_state()
+		adapter = self._graph.cuda_graph_adapter
+		if adapter is not None:
+			return adapter.decode_eager_forward(
+				self.model,
 				new_tokens,
-				attention_mask=AttnWrapperBase.current_phase_state().attention_mask,
-				position_ids=AttnWrapperBase.current_phase_state().position_ids,
-				use_cache=False,
+				attention_mask=state.attention_mask,
+				position_ids=state.position_ids,
 			)
-
-		# Phase C: layer/MoE/DSA segmented graph modes are retired; the
-		# whole-model graph composes per-layer captures internally so the
-		# eager fallback always runs through `_forward()` directly. The
-		# legacy `_glm5_force_segmented_graph_eager` wrap stays for the
-		# compare-mode eager re-run path (used in the legacy whole-model
-		# compare branch that still wraps `self.model.model(...)`).
-		if self._glm5_whole_model_graph_requested_for_current_batch():
-			with self._glm5_force_segmented_graph_eager():
-				return _forward()
-		return _forward()
-
-	def _glm5_whole_model_graph_capture_signature(self, bucket_size: Optional[int] = None):
-		gpu_manager = self._get_cuda_graph_gpu_manager()
-		if gpu_manager is None:
-			return None
-		primary_manager = getattr(gpu_manager, "primary", gpu_manager)
-		aux_manager = getattr(
-			gpu_manager,
-			"auxiliary",
-			getattr(self.core_engine, "gpu_paged_kv_manager_aux", None),
-		)
-		if aux_manager is None:
-			return None
-
-		def _table_sig(manager):
-			get_storage = getattr(manager, "get_cuda_graph_page_table_storage", None)
-			get_graph_table = getattr(manager, "get_cuda_graph_page_table", None)
-			try:
-				if get_storage is not None:
-					table = get_storage()
-				else:
-					table = get_graph_table() if get_graph_table is not None else None
-			except RuntimeError:
-				return None
-			if table is None:
-				return None
-			return (
-				int(table.data_ptr()),
-				tuple(int(dim) for dim in table.shape),
-				str(table.dtype),
-				str(table.device),
-			)
-
-		return (
-			_table_sig(primary_manager),
-			_table_sig(aux_manager),
-			# The round's criticality probe request (None without one): its
-			# spin nodes change the graph, so a graph captured for another
-			# request must not replay.
-			getattr(self, "_criticality_probe_request", None),
+		return self.model(
+			new_tokens,
+			attention_mask=state.attention_mask,
+			position_ids=state.position_ids,
+			use_cache=False,
 		)
 
 	def _configure_criticality_probe(self, debug: Optional[dict]) -> None:
@@ -12479,94 +12299,40 @@ class BatchGenWorker:
 	def _decode_graph_capture_needed_at_configure(self, has_queueing: bool) -> bool:
 		"""Whether this decode configure runs the CUDA graph warmup/capture.
 
-		Phase C: layer / DSA / MoE / segmented graph modes are retired; only
-		the whole-model graph remains for GLM-5. Warmup triggers when (a) the
-		generic should_warmup helper says so, (b) the whole-model graph is
-		requested but no graph manager exists, (c) the current bucket is
-		missing, or (d) a changed criticality probe request armed a recapture.
-		A decode instance whose graphs were captured before readiness answers
-		False on every configure.
+		Warmup triggers when (a) the generic should_warmup helper says so,
+		(b) a whole-model graph is requested with no graph manager yet,
+		(c) the model's adapter reports the current batch needs capture, or
+		(d) a changed criticality probe request armed a recapture. A decode
+		instance whose graphs were captured before readiness answers False on
+		every configure.
 		"""
-		from batchgen.models.glm.glm5.cuda_graph_policy import (
-			should_warmup_cuda_graphs_before_decode,
-		)
-
-		glm5_whole_graph_requested = (
-			self._glm5_whole_model_graph_requested_for_current_batch()
-		)
-		generic_cuda_graph_warmup_needed = should_warmup_cuda_graphs_before_decode(
+		whole_graph_requested = self._whole_model_decode_graphs_requested()
+		generic_cuda_graph_warmup_needed = should_warmup_decode_graphs_before_decode(
 			graph_manager_is_initialized=self._graph.cuda_graph_manager is not None,
 			global_batch_has_queueing=has_queueing,
 			model_name=getattr(self, "model_name", None),
 			enable_cuda_graph=getattr(self.args, "enable_cuda_graph", False),
 		)
+		adapter = self._graph.cuda_graph_adapter
+		adapter_needs_capture = bool(
+			whole_graph_requested
+			and adapter is not None
+			and adapter.needs_capture_for_batch(
+				self._graph.cuda_graph_manager,
+				max_rank_bsz=int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0),
+				gpu_kv_manager=self._get_cuda_graph_gpu_manager(),
+				log_state_change=True,
+				rank=self.rank,
+			)
+		)
 		return bool(
 			generic_cuda_graph_warmup_needed
-			or (glm5_whole_graph_requested and self._graph.cuda_graph_manager is None)
-			or self._glm5_whole_model_graph_current_bucket_missing()
+			or (whole_graph_requested and self._graph.cuda_graph_manager is None)
+			or adapter_needs_capture
 			or self._criticality_probe_recapture
 		)
 
-	def _glm5_whole_model_graph_current_bucket_missing(self) -> bool:
-		model_name_l = (getattr(self, 'model_name', '') or '').lower()
-		if (
-			not self._glm5_whole_model_graph_requested_for_current_batch()
-			or "glm" not in model_name_l
-		):
-			return False
-		if self._graph.glm5_whole_model_graph_unavailable_reason:
-			return False
-		max_bsz = int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0)
-		if max_bsz <= 0:
-			return False
-		capture_attempted = bool(
-			self._graph.glm5_whole_model_graph_capture_attempted_for_batch
-		)
-		if self._graph.cuda_graph_manager is None or not self._graph.glm5_whole_model_graph:
-			return not capture_attempted
-		try:
-			bucket = self._graph.cuda_graph_manager.bucketing.get_padded_size(max_bsz)
-		except ValueError:
-			return False
-		if bucket in self._graph.glm5_whole_model_graph_failed_buckets:
-			return False
-		if not self._graph.cuda_graph_manager.has_bucket_for_all_segments(max_bsz):
-			if capture_attempted:
-				return False
-			return True
-		current_max_seqlen = int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
-		captured_max_seqlen = int(getattr(self._graph.whole_model_segment, "max_seqlen", 0) or 0)
-		if (
-			current_max_seqlen > 0
-			and captured_max_seqlen > 0
-			and current_max_seqlen > captured_max_seqlen
-		):
-			if (
-				capture_attempted
-				and not self._graph.glm5_whole_model_graph_state_change_after_capture_logged
-			):
-				logging.info(
-					f"Rank {self.rank}: GLM-5 whole-model CUDA graph max_seqlen "
-					f"{captured_max_seqlen} is below current decode max_seqlen "
-					f"{current_max_seqlen}; using eager decode instead of recapturing"
-				)
-				self._graph.glm5_whole_model_graph_state_change_after_capture_logged = True
-			return not capture_attempted
-		signature = self._glm5_whole_model_graph_capture_signature(bucket)
-		if signature != self._graph.glm5_whole_model_graph_signature:
-			if (
-				capture_attempted
-				and not self._graph.glm5_whole_model_graph_state_change_after_capture_logged
-			):
-				logging.info(
-					f"Rank {self.rank}: GLM-5 whole-model CUDA graph page-table storage "
-					"changed after configured capture; using eager decode instead of recapturing"
-				)
-				self._graph.glm5_whole_model_graph_state_change_after_capture_logged = True
-			return not capture_attempted
-		return False
-
-	def _release_glm5_whole_model_graph_state(self, *, empty_cuda_cache: bool = False) -> None:
+	def _release_stale_whole_model_graph_state(self, *, empty_cuda_cache: bool = False) -> None:
 		manager = self._graph.cuda_graph_manager
 		segment = self._graph.whole_model_segment
 		device = getattr(self, "torch_device", None)
@@ -12585,36 +12351,24 @@ class BatchGenWorker:
 					release(int(bucket))
 		self._graph.cuda_graph_manager = None
 		self._graph.whole_model_segment = None
-		self._graph.glm5_whole_model_all_short = False
-		self._graph.glm5_whole_model_index_topk = 0
 		self._graph.whole_model_bucketing = None
 		self._graph.whole_model_graph = False
-		self._graph.glm5_whole_model_graph = False
-		self._graph.glm5_whole_model_graph_signature = None
+		self._graph.whole_model_segment_name = None
 		# The probe belongs to the released graph (its spin nodes bake the
 		# probe's delay table), so it goes with it.
 		self._criticality_probe = None
-		# Phase B: also drop the adapter's reference to the captured segment so
-		# the next worker generation starts from a clean adapter context.
 		if self._graph.cuda_graph_adapter is not None:
 			try:
 				self._graph.cuda_graph_adapter.release_all(manager=None)
 			except Exception as _exc:
 				logging.warning(
-					"Phase B: failed to release adapter state: %s", _exc,
+					"Failed to release cuda-graph adapter state: %s", _exc,
 				)
 		manager = None
 		segment = None
 		gc.collect()
 		if empty_cuda_cache and torch.cuda.is_available():
 			torch.cuda.empty_cache()
-
-	# Path states that mean "this step cannot replay the graph" but are still
-	# served correctly by eager decode, so a required graph must NOT make them
-	# fatal. A step longer than the captured span is the only such state: the
-	# eager decode path is length-agnostic. Every other reason means the
-	# capture itself is missing or stale, which stays fail-loud.
-	_WHOLE_GRAPH_EAGER_SERVABLE_REASONS = frozenset({"max_seqlen_exceeds_capture"})
 
 	def _warn_decode_graph_span_exceeded(self, step_max_seqlen: int, span: int) -> None:
 		# D2: the engine never receives the worker; the span-warn clock is
@@ -12630,150 +12384,6 @@ class BatchGenWorker:
 			span,
 			graph_state=self._graph,
 		)
-
-	def _glm5_whole_graph_path_state(self, max_rank_bsz: int):
-		model_name_l = (getattr(self, "model_name", "") or "").lower()
-		if (
-			not self._glm5_whole_model_graph_requested_for_current_batch()
-			or "glm" not in model_name_l
-		):
-			return "disabled", None, "not_requested"
-		if max_rank_bsz <= 0:
-			return "eager", None, "empty_global_batch"
-		if self._graph.glm5_whole_model_graph_unavailable_reason:
-			return "eager", None, "unavailable"
-		manager = self._graph.cuda_graph_manager
-		if manager is None or not self._graph.glm5_whole_model_graph:
-			return "eager", None, "no_manager"
-		try:
-			bucket = manager.bucketing.get_padded_size(max_rank_bsz)
-		except ValueError:
-			return "eager", None, "over_bucket"
-		if bucket in self._graph.glm5_whole_model_graph_failed_buckets:
-			return "eager", bucket, "failed_bucket"
-		if not manager.has_bucket_for_all_segments(max_rank_bsz):
-			return "eager", bucket, "bucket_not_captured"
-		current_max_seqlen = int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
-		captured_max_seqlen = int(getattr(self._graph.whole_model_segment, "max_seqlen", 0) or 0)
-		if (
-			current_max_seqlen > 0
-			and captured_max_seqlen > 0
-			and current_max_seqlen > captured_max_seqlen
-		):
-			return "eager", bucket, "max_seqlen_exceeds_capture"
-		# An all_short capture never runs indexer scoring, so rows past
-		# index_topk must leave the graph; the eager path still selects
-		# top-k correctly for them.
-		index_topk_cfg = int(self._graph.glm5_whole_model_index_topk or 0)
-		if (
-			self._graph.glm5_whole_model_all_short
-			and index_topk_cfg > 0
-			and current_max_seqlen > index_topk_cfg
-		):
-			return "eager", bucket, "all_short_exceeded"
-		signature = self._glm5_whole_model_graph_capture_signature(bucket)
-		if signature != self._graph.glm5_whole_model_graph_signature:
-			return "eager", bucket, "page_table_storage_changed"
-		return "graph", bucket, "captured"
-
-	def _prepare_glm5_layer_graph_inputs(
-		self,
-		*,
-		local_bsz: int,
-		bucket: int,
-		gpu_manager,
-		graph_max_seqlen_override: int | None = None,
-	):
-		primary_manager = getattr(gpu_manager, "primary", gpu_manager)
-		aux_manager = getattr(
-			gpu_manager,
-			"auxiliary",
-			getattr(self.core_engine, "gpu_paged_kv_manager_aux", None),
-		)
-		if aux_manager is None:
-			raise RuntimeError("GLM-5 layer graph replay requires auxiliary GPU KV manager")
-
-		active_sequence_ids = list(AttnWrapperBase.current_phase_state().cur_batch or [])
-
-		def _graph_slots(manager):
-			ensure_graph_table = getattr(manager, "ensure_cuda_graph_page_table", None)
-			if ensure_graph_table is not None:
-				ensure_graph_table(active_sequence_ids)
-			slot_indices = manager.page_table_slot_index_tensor
-			if slot_indices is None:
-				slot_indices = torch.arange(
-					local_bsz,
-					dtype=torch.int32,
-					device=self.torch_device,
-				)
-			return slot_indices[:local_bsz].to(dtype=torch.int32, device=self.torch_device)
-
-		cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
-		position_ids = AttnWrapperBase.current_phase_state().position_ids
-		if cache_seqlens is None or position_ids is None:
-			raise RuntimeError("GLM-5 layer graph replay requires decode metadata")
-		if local_bsz > 0:
-			cache_seqlens_i32 = cache_seqlens[:local_bsz].to(dtype=torch.int32, device=self.torch_device)
-			position_ids_i64 = position_ids[:local_bsz].to(dtype=torch.int64, device=self.torch_device)
-		else:
-			cache_seqlens_i32 = torch.empty((0,), dtype=torch.int32, device=self.torch_device)
-			position_ids_i64 = torch.empty((0, 1), dtype=torch.int64, device=self.torch_device)
-
-		num_valid_tokens = torch.empty((1,), dtype=torch.int32, device=self.torch_device)
-		num_valid_tokens.fill_(local_bsz)
-		return {
-			"cache_seqlens": cache_seqlens_i32,
-			"position_ids": position_ids_i64,
-			"primary_slot_indices": _graph_slots(primary_manager),
-			"aux_slot_indices": _graph_slots(aux_manager),
-			"num_valid_tokens": num_valid_tokens,
-		}
-
-	def _log_glm5_graph_path_for_forward(
-		self,
-		*,
-		local_bsz: int,
-		max_rank_bsz: int,
-		rank_counts,
-		gpu_manager,
-		decode_iter: int,
-	) -> None:
-		# Phase C: layer / DSA / MoE / segmented graph modes are retired;
-		# the log shows only the whole-model graph path.
-		model_name_l = (getattr(self, "model_name", "") or "").lower()
-		if "glm" not in model_name_l or not self._glm5_graph_path_log_requested_for_current_batch():
-			return
-		whole_path, whole_bucket, whole_reason = self._glm5_whole_graph_path_state(max_rank_bsz)
-		counts_repr = None if rank_counts is None else f"device_tensor(shape={tuple(rank_counts.shape)})"
-		logging.info(
-			"[GLM5_GRAPH_PATH] rank=%s decode_iter=%s local_bsz=%s "
-			"max_rank_bsz=%s rank_counts=%s "
-			"whole=%s whole_bucket=%s whole_reason=%s",
-			self.rank,
-			decode_iter,
-			local_bsz,
-			max_rank_bsz,
-			counts_repr,
-			whole_path,
-			whole_bucket,
-			whole_reason,
-		)
-
-	def _make_glm5_whole_model_capture_inputs(
-		self,
-		*,
-		bucket: int,
-		num_heads: int,
-	):
-		return {
-			"input_ids": torch.empty((0, 1), dtype=torch.int64, device=self.torch_device),
-			"cache_seqlens": torch.empty((0,), dtype=torch.int32, device=self.torch_device),
-			"position_ids": torch.empty((0, 1), dtype=torch.int64, device=self.torch_device),
-			"primary_slot_indices": torch.empty((0,), dtype=torch.int32, device=self.torch_device),
-			"aux_slot_indices": torch.empty((0,), dtype=torch.int32, device=self.torch_device),
-			"rank_token_counts": torch.zeros((self.world_size,), dtype=torch.int64, device=self.torch_device),
-			"num_valid_tokens": torch.zeros((1,), dtype=torch.int32, device=self.torch_device),
-		}
 
 	def _finalize_gpu_kv_pool_after_capture(self, gpu_manager) -> None:
 		# Resolve values and live collaborators at the worker boundary.
@@ -12811,12 +12421,6 @@ class BatchGenWorker:
 
 		debug_fn = getattr(self, "_debug_values", None)
 		debug_values = debug_fn() if callable(debug_fn) else None
-		req_fn = getattr(self, "_glm5_dsa_graph_required_tokens", None)
-		required_graph_tokens = (
-			(lambda seq_ids, page_size: req_fn(seq_ids, page_size=page_size))
-			if callable(req_fn)
-			else None
-		)
 
 		ctx = GraphSetupContext(
 			_graph=self._graph,
@@ -12849,9 +12453,8 @@ class BatchGenWorker:
 			_bind_graph_capture_kv_managers=self._bind_graph_capture_kv_managers,
 			_record_decode_graph_capture=self._record_decode_graph_capture,
 			_warn_decode_graph_span_exceeded=getattr(self, "_warn_decode_graph_span_exceeded", None),
-			_required_graph_tokens=required_graph_tokens,
 			_deployment_context_bound_tokens=getattr(self, "_deployment_context_bound_tokens", None),
-			_release_stale_graph_state=getattr(self, "_release_glm5_whole_model_graph_state", None),
+			_release_stale_graph_state=getattr(self, "_release_stale_whole_model_graph_state", None),
 		)
 		if outcome._decode_graph_ladder_logged is not GRAPH_SETUP_UNCHANGED:
 			self._decode_graph_ladder_logged = outcome._decode_graph_ladder_logged
@@ -13284,22 +12887,6 @@ class BatchGenWorker:
 		GLM5AttnWrapper.glm5_decode_aux_slot_indices = None
 		GLM5AttnWrapper.glm5_dsa_graph_forward_state = None
 
-	def _whole_model_replay_page_inputs(self, **kwargs):
-		from batchgen.models.openai.gpt_oss_120b.whole_model_graph_inputs import (
-			whole_model_replay_page_inputs,
-		)
-		return whole_model_replay_page_inputs(**kwargs)
-
-	def _compare_glm5_whole_model_graph_logits(self, **kwargs):
-		from batchgen.models.glm.glm5.whole_model_cuda_graph_segments import (
-			compare_glm5_whole_model_graph_logits,
-		)
-		return compare_glm5_whole_model_graph_logits(
-			**kwargs,
-			atol=self._glm5_whole_model_graph_compare_tolerance("glm5_whole_model_graph_compare_atol"),
-			rtol=self._glm5_whole_model_graph_compare_tolerance("glm5_whole_model_graph_compare_rtol"),
-		)
-
 	def _decode_whole_model_segment_name(self):
 		return self._graph.whole_model_segment_name or "glm5_whole_model"
 
@@ -13624,12 +13211,11 @@ class BatchGenWorker:
 				_page_table_verified_this_batch = _replay_prep.page_table_verified_this_batch
 				del _replay_prep
 
+				_whole_model_graph_requested = self._whole_model_decode_graphs_requested()
 				_max_bs, _all_rank_counts, _rank_counts_synced = resolve_decode_step_rank_batch_size(
 					batch=batch,
 					whole_model_graph=self._graph.whole_model_graph,
-					glm5_whole_model_graph_requested_for_current_batch=(
-						self._glm5_whole_model_graph_requested_for_current_batch
-					),
+					whole_model_graph_requested=_whole_model_graph_requested,
 					current_decode_rank_token_counts=getattr(
 						self, "_current_decode_rank_token_counts", None
 					),
@@ -13654,11 +13240,8 @@ class BatchGenWorker:
 					graph_state=self._graph,
 					live_max_rank_bsz=int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0),
 					live_rank_counts=getattr(self, "_current_decode_rank_token_counts", None),
+					whole_model_graph_requested=_whole_model_graph_requested,
 					install_decode_kv_append_callbacks=self._install_decode_kv_append_callbacks,
-					glm5_whole_model_graph_current_bucket_missing=(
-						self._glm5_whole_model_graph_current_bucket_missing
-					),
-					log_glm5_graph_path_for_forward=self._log_glm5_graph_path_for_forward,
 					nsys_decode_profile_begin_forward=self._nsys_decode_profile_begin_forward,
 				)
 				_nsys_forward_idx = _post_prep.nsys_forward_idx
@@ -13676,42 +13259,20 @@ class BatchGenWorker:
 					torch_device=self.torch_device,
 					gpu_manager=gpu_manager,
 					graph_state=self._graph,
-					core_engine=self.core_engine,
-					model=self.model,
 					weight_passes=self._weight_passes,
 					decode_step_graph=_decode_step_graph,
 					sampling_residency=_sampling_residency,
 					probe=_probe,
-					whole_graph_eager_servable_reasons=self._WHOLE_GRAPH_EAGER_SERVABLE_REASONS,
+					whole_model_graph_requested=_whole_model_graph_requested,
 					assert_decode_step_within_graph_buckets=self._assert_decode_step_within_graph_buckets,
 					read_decode_max_seqlen=self._read_decode_max_seqlen,
 					read_decode_cache_seqlens=self._read_decode_cache_seqlens,
 					read_decode_position_ids=self._read_decode_position_ids,
 					read_decode_cur_batch=self._read_decode_cur_batch,
-					read_decode_attention_mask=self._read_decode_attention_mask,
-					read_decode_kv_append_callbacks=self._read_decode_kv_append_callbacks,
-					whole_graph_capture_signature=self._glm5_whole_model_graph_capture_signature,
-					whole_graph_requested_for_current_batch=(
-						self._glm5_whole_model_graph_requested_for_current_batch
-					),
-					whole_graph_path_state=self._glm5_whole_graph_path_state,
 					warn_decode_graph_span_exceeded=self._warn_decode_graph_span_exceeded,
-					whole_graph_compare_requested_for_current_batch=(
-						self._glm5_whole_model_graph_compare_requested_for_current_batch
-					),
-					whole_graph_timing_requested_for_current_batch=(
-						self._glm5_whole_model_graph_timing_requested_for_current_batch
-					),
 					decode_whole_model_segment_name=self._decode_whole_model_segment_name,
-					prepare_layer_graph_inputs=self._prepare_glm5_layer_graph_inputs,
-					whole_model_replay_page_inputs=self._whole_model_replay_page_inputs,
-					force_segmented_graph_eager=self._glm5_force_segmented_graph_eager,
-					compare_whole_model_graph_logits=self._compare_glm5_whole_model_graph_logits,
-					whole_graph_compare_fail_on_mismatch=(
-						self._glm5_whole_model_graph_compare_fail_on_mismatch
-					),
 					select_tokens=self._select_tokens,
-					decode_model_forward=self._glm5_decode_model_forward,
+					decode_model_forward=self._decode_model_forward,
 					nsys_decode_profile_end_forward=self._nsys_decode_profile_end_forward,
 				)
 				new_tokens_out = _fwd_out.new_tokens

@@ -46,27 +46,20 @@ MODULE_CONTRACT = {
         "gpu_manager.is_initialized",
         "gpu_manager.page_table_gpu_table",
         "gpu_manager.page_table_gpu_table.shape",
-        "gpu_manager.page_table_slot_index_tensor",
         "gpu_manager.page_table_slot_order",
         "gpu_manager.rebuild_page_table",
         "graph_state.compare_decode_outputs",
         "graph_state.cuda_graph_adapter",
+        "graph_state.cuda_graph_adapter.debug_options",
+        "graph_state.cuda_graph_adapter.eligibility",
+        "graph_state.cuda_graph_adapter.on_decode_step_pre_forward",
+        "graph_state.cuda_graph_adapter.prepare_replay_inputs",
+        "graph_state.cuda_graph_adapter.stage_post_graph_kv",
         "graph_state.cuda_graph_manager",
-        "graph_state.glm5_whole_model_all_short",
-        "graph_state.glm5_whole_model_graph",
-        "graph_state.glm5_whole_model_graph_failed_buckets",
-        "graph_state.glm5_whole_model_graph_signature",
-        "graph_state.glm5_whole_model_index_topk",
-        "graph_state.k25_whole_model_graph",
+        "graph_state.cuda_graph_manager.replay",
         "graph_state.make_batch_state",
-        "graph_state.whole_model_bucketing",
         "graph_state.whole_model_graph",
-        "graph_state.whole_model_segment",
-        "graph_state.whole_model_segment._kv_buffers",
-        "graph_state.whole_model_segment.num_layers",
         "local_to_uuid_map.get",
-        "model.lm_head",
-        "model.model",
         "model_config.num_hidden_layers",
         "new_tokens.shape",
         "new_tokens.to",
@@ -112,7 +105,6 @@ MODULE_CONTRACT = {
         "weight_passes.end",
     ),
     "writes": (
-        "graph_state.glm5_whole_model_graph_capture_attempted_for_batch",
         "timing.barrier_ms",
         "timing.finalize_load_ms",
         "timing.moe_buffer_update_ms",
@@ -157,7 +149,6 @@ from batchgen.config.legacy_kv_accounting import legacy_past_kv_byte_size
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
 from batchgen.lifespan import SeqEvent
 from batchgen.prefill.batch_order import local_indices_to_uuid_order
-from batchgen.sampling import greedy_decode
 from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.deferred_readback import (
     DeferredTokenReadbackError,
@@ -1324,28 +1315,24 @@ def prepare_decode_step_kv_and_profiling(
     graph_state: Any,
     live_max_rank_bsz: int,
     live_rank_counts: Any,
+    whole_model_graph_requested: bool,
     install_decode_kv_append_callbacks: Callable[[List[int], list], None],
-    glm5_whole_model_graph_current_bucket_missing: Callable[[], bool],
-    log_glm5_graph_path_for_forward: Callable[..., None],
     nsys_decode_profile_begin_forward: Callable[..., Any],
 ) -> DecodeStepKvAndProfilingOutcome:
-    """Install KV append callbacks, log decode graph path, and start forward profiling."""
+    """Install KV append callbacks, run adapter pre-forward diagnostics, and start forward profiling."""
     install_decode_kv_append_callbacks(batch, batch_sequences)
-    if glm5_whole_model_graph_current_bucket_missing():
-        logging.info(
-            f"Rank {rank}: GLM-5 whole-model CUDA graph was not captured "
-            "during decode configuration; using eager decode instead of "
-            "capturing in the decode loop"
+    adapter = graph_state.cuda_graph_adapter
+    if adapter is not None:
+        adapter.on_decode_step_pre_forward(
+            manager=graph_state.cuda_graph_manager,
+            local_bsz=len(batch),
+            max_rank_bsz=live_max_rank_bsz,
+            rank_counts=live_rank_counts,
+            gpu_kv_manager=gpu_manager,
+            decode_iter=cumulative_decode_iterations,
+            rank=rank,
+            graph_required=bool(whole_model_graph_requested),
         )
-        graph_state.glm5_whole_model_graph_capture_attempted_for_batch = True
-
-    log_glm5_graph_path_for_forward(
-        local_bsz=len(batch),
-        max_rank_bsz=live_max_rank_bsz,
-        rank_counts=live_rank_counts,
-        gpu_manager=gpu_manager,
-        decode_iter=cumulative_decode_iterations,
-    )
 
     nsys_forward_idx = nsys_decode_profile_begin_forward(
         local_iteration=local_iteration,
@@ -1376,395 +1363,161 @@ def execute_decode_step_forward_and_sample(
     torch_device: Any,
     gpu_manager: Any,
     graph_state: Any,
-    core_engine: Any,
-    model: Any,
     weight_passes: Any,
     decode_step_graph: Any,
     sampling_residency: Any,
     probe: Any,
-    whole_graph_eager_servable_reasons: Any,
+    whole_model_graph_requested: bool,
     assert_decode_step_within_graph_buckets: Callable[[int], None],
     read_decode_max_seqlen: Callable[[], int],
     read_decode_cache_seqlens: Callable[[], Any],
     read_decode_position_ids: Callable[[], Any],
     read_decode_cur_batch: Callable[[], Any],
-    read_decode_attention_mask: Callable[[], Any],
-    read_decode_kv_append_callbacks: Callable[[], tuple[Any, Any]],
-    whole_graph_capture_signature: Callable[[int], Any],
-    whole_graph_requested_for_current_batch: Callable[[], bool],
-    whole_graph_path_state: Callable[[int], tuple[Any, Any, Any]],
     warn_decode_graph_span_exceeded: Callable[[int, int], None],
-    whole_graph_compare_requested_for_current_batch: Callable[[], bool],
-    whole_graph_timing_requested_for_current_batch: Callable[[], bool],
     decode_whole_model_segment_name: Callable[[], str],
-    prepare_layer_graph_inputs: Callable[..., dict],
-    whole_model_replay_page_inputs: Callable[..., tuple[Any, Any]],
-    force_segmented_graph_eager: Callable[[], Any],
-    compare_whole_model_graph_logits: Callable[..., dict],
-    whole_graph_compare_fail_on_mismatch: Callable[[], bool],
     select_tokens: Callable[..., Any],
     decode_model_forward: Callable[[Any], Any],
     nsys_decode_profile_end_forward: Callable[[Any], None],
 ) -> DecodeStepForwardOutcome:
-    """Execute one decode forward (CUDA graph replay or eager), sampling, and KV staging."""
+    """Execute one decode forward (adapter CUDA graph replay or eager), sampling, and KV staging."""
     probe_tag = None
     assert_decode_step_within_graph_buckets(max_bs)
-    whole_graph_active = bool(
-        graph_state.glm5_whole_model_graph
-        and graph_state.cuda_graph_manager is not None
-    )
-    if whole_graph_active:
-        whole_bucket = graph_state.whole_model_bucketing.get_padded_size(max_bs)
-        all_short_exceeded = bool(
-            graph_state.glm5_whole_model_all_short
-            and int(graph_state.glm5_whole_model_index_topk or 0)
-            and read_decode_max_seqlen()
-            > int(graph_state.glm5_whole_model_index_topk)
-        )
-        whole_graph_active = (
-            not all_short_exceeded
-            and whole_bucket not in graph_state.glm5_whole_model_graph_failed_buckets
-            and graph_state.cuda_graph_manager.has_bucket_for_all_segments(max_bs)
-            and read_decode_max_seqlen()
-            <= int(getattr(graph_state.whole_model_segment, "max_seqlen", 0))
-            and whole_graph_capture_signature(whole_bucket)
-            == graph_state.glm5_whole_model_graph_signature
-        )
-    if (
-        whole_graph_requested_for_current_batch()
-        and not whole_graph_active
+    adapter = graph_state.cuda_graph_adapter
+    manager = graph_state.cuda_graph_manager
+    batch_size = len(batch)
+    use_graph = False
+    adapter_batch_state = None
+    adapter_decision = None
+    if adapter is not None and (
+        (graph_state.whole_model_graph and manager is not None)
+        or whole_model_graph_requested
     ):
-        _, required_bucket, required_reason = whole_graph_path_state(max_bs)
-        if required_reason in whole_graph_eager_servable_reasons:
-            warn_decode_graph_span_exceeded(
-                read_decode_max_seqlen(),
-                int(getattr(graph_state.whole_model_segment, "max_seqlen", 0) or 0),
-            )
-        else:
+        adapter_batch_state = graph_state.make_batch_state(
+            local_bsz=batch_size,
+            max_rank_bsz=max_bs,
+            rank_token_counts=all_rank_counts,
+            cache_seqlens=read_decode_cache_seqlens(),
+            position_ids=read_decode_position_ids(),
+            max_seqlen=read_decode_max_seqlen(),
+            cur_batch_sequence_ids=read_decode_cur_batch(),
+            gpu_kv_manager=gpu_manager,
+            decode_iter=local_iteration,
+            input_ids=new_tokens,
+            device=torch_device,
+            graph_required=bool(whole_model_graph_requested),
+        )
+        adapter_decision = adapter.eligibility(adapter_batch_state)
+        if (
+            adapter_decision.mode.value == "whole_model"
+            and graph_state.whole_model_graph
+            and manager is not None
+        ):
+            use_graph = True
+        elif adapter_decision.span_exceeded is not None:
+            warn_decode_graph_span_exceeded(*adapter_decision.span_exceeded)
+        elif adapter_decision.fail_on_eager:
             raise RuntimeError(
-                "GLM-5 whole-model CUDA graph was required but no replayable "
+                "Whole-model CUDA graph was required but no replayable "
                 "whole-model graph is available for this decode step "
-                f"(bucket={required_bucket}, reason={required_reason})"
+                f"(bucket={adapter_decision.bucket}, reason={adapter_decision.reason})"
             )
-    use_graph = (
-        graph_state.whole_model_graph
-        and graph_state.cuda_graph_manager is not None
-        and (
-            not graph_state.glm5_whole_model_graph
-            or whole_graph_active
-        )
-    )
+
     if use_graph:
-        whole_compare = bool(
-            graph_state.glm5_whole_model_graph
-            and whole_graph_compare_requested_for_current_batch()
-        )
-        whole_timing = bool(
-            graph_state.glm5_whole_model_graph
-            and whole_graph_timing_requested_for_current_batch()
-        )
-        whole_timing_items = {}
-        skip_graph_kv_offload = False
-        batch_size = len(batch)
-        bucket = graph_state.whole_model_bucketing.get_padded_size(max_bs)
-        k25_whole_active = graph_state.k25_whole_model_graph
-        adapter_dual_active = (
-            graph_state.cuda_graph_adapter is not None
-            and (
-                k25_whole_active
-                or graph_state.glm5_whole_model_graph
-            )
-        )
         wm_seg_name = decode_whole_model_segment_name()
-        adapter_decision = None
-        adapter_batch_state = None
-        if adapter_dual_active:
-            adapter_batch_state = graph_state.make_batch_state(
-                local_bsz=batch_size,
-                max_rank_bsz=max_bs,
-                rank_token_counts=all_rank_counts,
-                cache_seqlens=read_decode_cache_seqlens(),
-                position_ids=read_decode_position_ids(),
-                max_seqlen=read_decode_max_seqlen(),
-                cur_batch_sequence_ids=read_decode_cur_batch(),
-                gpu_kv_manager=gpu_manager,
-                decode_iter=0,
-                input_ids=new_tokens,
-                device=torch_device,
-            )
-            adapter_decision = graph_state.cuda_graph_adapter.eligibility(adapter_batch_state)
-            if adapter_decision.mode.value != "whole_model":
-                logging.info(
-                    "Phase B: adapter eligibility=%s/%s; using legacy path for parity",
-                    adapter_decision.mode.value, adapter_decision.reason,
-                )
-                adapter_dual_active = False
-        if adapter_dual_active:
-            replay_inputs = graph_state.cuda_graph_adapter.prepare_replay_inputs(
+        dbg = adapter.debug_options(adapter_batch_state)
+        replay_inputs = adapter.prepare_replay_inputs(
+            decision=adapter_decision,
+            batch_state=adapter_batch_state,
+            segment_name=wm_seg_name,
+        )
+        if probe is not None:
+            probe_tag = probe.before_replay(local_iteration)
+        timing_items = {}
+        if dbg.timing:
+            torch.cuda.synchronize(torch_device)
+            replay_start = time.perf_counter()
+        graph_out = manager.replay(
+            wm_seg_name,
+            adapter_decision.bucket if adapter_decision.bucket is not None else max_bs,
+            **replay_inputs,
+        )
+        if dbg.timing:
+            torch.cuda.synchronize(torch_device)
+            timing_items["replay_ms"] = (
+                time.perf_counter() - replay_start
+            ) * 1000.0
+        logits = graph_out["logits"][:batch_size]
+        if dbg.compare_against_eager:
+            graph_cmp = {}
+            for k, v in graph_out.items():
+                vs = v[:batch_size]
+                if k.startswith("probe_layer_") and k.endswith("_hidden"):
+                    idx = int(k[len("probe_layer_"):-len("_hidden")])
+                    graph_cmp[f"hidden_states_layer_{idx}"] = vs
+                else:
+                    graph_cmp[k] = vs
+            if dbg.timing:
+                torch.cuda.synchronize(torch_device)
+                eager_start = time.perf_counter()
+            report = graph_state.compare_decode_outputs(
+                adapter=adapter,
                 decision=adapter_decision,
                 batch_state=adapter_batch_state,
                 segment_name=wm_seg_name,
+                captured_inputs=replay_inputs,
+                graph_outputs=graph_cmp,
+                probe_layers=dbg.probe_layers,
+                atol=dbg.compare_atol,
+                rtol=dbg.compare_rtol,
+                fail_on_mismatch=dbg.fail_on_mismatch,
             )
-            if probe is not None:
-                probe_tag = probe.before_replay(local_iteration)
-            if whole_timing:
+            if dbg.timing:
                 torch.cuda.synchronize(torch_device)
-                replay_start = time.perf_counter()
-            graph_out = graph_state.cuda_graph_manager.replay(
-                wm_seg_name, max_bs, **replay_inputs,
-            )
-            if whole_timing:
-                torch.cuda.synchronize(torch_device)
-                whole_timing_items["replay_ms"] = (
-                    time.perf_counter() - replay_start
-                ) * 1000.0
-            if k25_whole_active:
-                dbg = graph_state.cuda_graph_adapter.debug_options(adapter_batch_state)
-                if dbg.compare_against_eager:
-                    graph_cmp = {}
-                    for k, v in graph_out.items():
-                        vs = v[:batch_size]
-                        if k.startswith("probe_layer_") and k.endswith("_hidden"):
-                            idx = int(k[len("probe_layer_"):-len("_hidden")])
-                            graph_cmp[f"hidden_states_layer_{idx}"] = vs
-                        else:
-                            graph_cmp[k] = vs
-                    report = graph_state.compare_decode_outputs(
-                        adapter=graph_state.cuda_graph_adapter,
-                        decision=adapter_decision,
-                        batch_state=adapter_batch_state,
-                        segment_name=wm_seg_name,
-                        captured_inputs=replay_inputs,
-                        graph_outputs=graph_cmp,
-                        probe_layers=dbg.probe_layers,
-                        atol=dbg.compare_atol,
-                        rtol=dbg.compare_rtol,
-                        fail_on_mismatch=dbg.fail_on_mismatch,
-                    )
-                    log_fn = logging.info if report.passed else logging.error
-                    log_fn(
-                        "[K25_WHOLE_GRAPH_COMPARE] rank=%s bucket=%s batch=%s "
-                        "status=%s max_abs=%.6g max_rel=%.6g mismatched=%s "
-                        "probes=%s",
-                        rank, adapter_decision.bucket, batch_size,
-                        "OK" if report.passed else "MISMATCH",
-                        report.max_abs, report.max_rel,
-                        report.mismatched_keys, report.probe_results,
-                    )
-        elif graph_state.glm5_whole_model_graph:
-            aux_manager = getattr(
-                gpu_manager,
-                "auxiliary",
-                getattr(core_engine, "gpu_paged_kv_manager_aux", None),
-            )
-            if aux_manager is None:
-                raise RuntimeError("GLM-5 whole-model graph replay requires auxiliary GPU KV manager")
-            graph_inputs = prepare_layer_graph_inputs(
-                local_bsz=batch_size,
-                bucket=bucket,
-                gpu_manager=gpu_manager,
-                graph_max_seqlen_override=int(getattr(graph_state.whole_model_segment, "max_seqlen", 0) or 0),
-            )
-            if probe is not None:
-                probe_tag = probe.before_replay(local_iteration)
-            if whole_timing:
-                torch.cuda.synchronize(torch_device)
-                replay_start = time.perf_counter()
-            graph_out = graph_state.cuda_graph_manager.replay(
-                "glm5_whole_model", max_bs,
-                input_ids=new_tokens[:batch_size],
-                cache_seqlens=graph_inputs["cache_seqlens"],
-                position_ids=graph_inputs["position_ids"],
-                primary_slot_indices=graph_inputs["primary_slot_indices"],
-                aux_slot_indices=graph_inputs["aux_slot_indices"],
-                rank_token_counts=all_rank_counts,
-                num_valid_tokens=graph_inputs["num_valid_tokens"],
-            )
-            if whole_timing:
-                torch.cuda.synchronize(torch_device)
-                whole_timing_items["replay_ms"] = (
-                    time.perf_counter() - replay_start
-                ) * 1000.0
-        else:
-            pt_slice, slot_slice = whole_model_replay_page_inputs(
-                active_page_table=gpu_manager.page_table_gpu_table,
-                slot_index_tensor=gpu_manager.page_table_slot_index_tensor,
-                batch_size=batch_size,
-                max_pages_per_seq=graph_state.whole_model_segment.max_pages_per_seq,
-                device=torch_device,
-            )
-            graph_out = graph_state.cuda_graph_manager.replay(
-                "whole_model", bucket,
-                input_ids=new_tokens,
-                cache_seqlens=read_decode_cache_seqlens()[:batch_size],
-                page_table=pt_slice,
-                slot_indices=slot_slice,
-            )
-
-        logits = graph_out["logits"][:batch_size]
-        graph_hidden_states = graph_out.get("hidden_states")
-        if graph_hidden_states is not None:
-            graph_hidden_states = graph_hidden_states[:batch_size]
-        if whole_compare:
-            graph_probe_hidden_states = {
-                key: value[:batch_size]
-                for key, value in graph_out.items()
-                if key.startswith("probe_layer_")
-            }
-            graph_tokens_for_compare = greedy_decode(logits)
-            if whole_timing:
-                torch.cuda.synchronize(torch_device)
-                eager_start = time.perf_counter()
-            with force_segmented_graph_eager():
-                if getattr(graph_state.whole_model_segment, "compare_probe_layers", ()):
-                    eager_probe_outputs = graph_state.whole_model_segment.run_model_with_probes(
-                        input_ids=new_tokens,
-                        attention_mask=read_decode_attention_mask(),
-                        position_ids=read_decode_position_ids(),
-                        use_layer_segments=False,
-                    )
-                    eager_hidden_states = eager_probe_outputs["hidden_states"]
-                    eager_logits = eager_probe_outputs["logits"]
-                    eager_probe_hidden_states = {
-                        key: value
-                        for key, value in eager_probe_outputs.items()
-                        if key.startswith("probe_layer_")
-                    }
-                else:
-                    eager_model_outputs = model.model(
-                        input_ids=new_tokens,
-                        attention_mask=read_decode_attention_mask(),
-                        position_ids=read_decode_position_ids(),
-                        use_cache=False,
-                    )
-                    eager_hidden_states = eager_model_outputs[0][:, -1, :]
-                    eager_logits = model.lm_head(eager_model_outputs[0])[:, -1, :]
-                    eager_probe_hidden_states = {}
-            if whole_timing:
-                torch.cuda.synchronize(torch_device)
-                whole_timing_items["eager_ms"] = (
+                timing_items["eager_ms"] = (
                     time.perf_counter() - eager_start
                 ) * 1000.0
-            eager_tokens_for_compare = greedy_decode(eager_logits)
-            new_tokens_out = select_tokens(eager_logits, batch_sequences)
-            compare = compare_whole_model_graph_logits(
-                eager_logits=eager_logits,
-                graph_logits=logits,
-                eager_hidden_states=eager_hidden_states,
-                graph_hidden_states=graph_hidden_states,
-                eager_probe_hidden_states=eager_probe_hidden_states,
-                graph_probe_hidden_states=graph_probe_hidden_states,
-                eager_tokens=eager_tokens_for_compare,
-                graph_tokens=graph_tokens_for_compare,
-            )
-            log_fn = logging.info if compare["ok"] else logging.error
+            log_fn = logging.info if report.passed else logging.error
             log_fn(
-                "[GLM5_WHOLE_GRAPH_COMPARE] rank=%s bucket=%s batch=%s status=%s "
-                "max_abs=%.6g mean_abs=%.6g hidden_max_abs=%.6g "
-                "hidden_mean_abs=%.6g probe_first_mismatch=%s "
-                "probe_max_abs=%.6g probe_mean_abs=%.6g "
-                "argmax_mismatch=%s token_mismatch=%s",
+                "[DECODE_GRAPH_COMPARE] segment=%s rank=%s bucket=%s batch=%s "
+                "status=%s max_abs=%.6g max_rel=%.6g mismatched=%s probes=%s",
+                wm_seg_name,
                 rank,
-                bucket,
+                adapter_decision.bucket,
                 batch_size,
-                "OK" if compare["ok"] else "MISMATCH",
-                compare["max_abs"],
-                compare["mean_abs"],
-                compare["hidden_max_abs"],
-                compare["hidden_mean_abs"],
-                compare["probe_first_mismatch"],
-                compare["probe_max_abs"],
-                compare["probe_mean_abs"],
-                compare["argmax_mismatch"],
-                compare["token_mismatch"],
+                "OK" if report.passed else "MISMATCH",
+                report.max_abs,
+                report.max_rel,
+                report.mismatched_keys,
+                report.probe_results,
             )
-            if not compare["ok"] and whole_graph_compare_fail_on_mismatch():
-                raise RuntimeError(f"GLM-5 whole-model CUDA graph compare mismatch: {compare}")
-            skip_graph_kv_offload = True
-        else:
-            new_tokens_out = select_tokens(
-                logits,
-                batch_sequences,
-                residency=sampling_residency,
-                batch_rows=batch,
-            )
-
-        if not skip_graph_kv_offload and adapter_dual_active:
-            if whole_timing:
-                offload_start = time.perf_counter()
-            graph_state.cuda_graph_adapter.stage_post_graph_kv(
-                decision=adapter_decision,
-                batch_state=adapter_batch_state,
-                graph_outputs=graph_out,
-            )
-            if whole_timing:
-                whole_timing_items["offload_callback_ms"] = (
-                    time.perf_counter() - offload_start
-                ) * 1000.0
-        elif not skip_graph_kv_offload:
-            if whole_timing:
-                offload_start = time.perf_counter()
-            kv_cb, aux_cb = read_decode_kv_append_callbacks()
-            wm_seg = graph_state.whole_model_segment
-            if (
-                batch_size > 0
-                and kv_cb is not None
-                and wm_seg is not None
-                and wm_seg._kv_buffers is not None
-            ):
-                primary_stage = None
-                primary_key_buffer = getattr(wm_seg, "_kv_key_buffer", None)
-                if primary_key_buffer is not None:
-                    primary_stage = primary_key_buffer[:, :batch_size].clone()
-                for layer_idx in range(wm_seg.num_layers):
-                    kv_buf = wm_seg._kv_buffers[layer_idx]
-                    v_buf = kv_buf.get("value")
-                    v_clone = (
-                        v_buf[:batch_size].clone()
-                        if v_buf is not None
-                        and v_buf.numel() > 0
-                        and not getattr(wm_seg, "_no_v_cache", False)
-                        else None
-                    )
-                    k_tensor = (
-                        primary_stage[layer_idx]
-                        if primary_stage is not None
-                        else kv_buf["key"][:batch_size].clone()
-                    )
-                    kv_cb(
-                        layer_idx,
-                        k_tensor,
-                        v_clone,
-                    )
-            aux_buffers = getattr(wm_seg, "_aux_kv_buffers", None) if wm_seg is not None else None
-            if batch_size > 0 and aux_cb is not None and aux_buffers is not None:
-                aux_stage = None
-                aux_key_buffer = getattr(wm_seg, "_aux_kv_key_buffer", None)
-                if aux_key_buffer is not None:
-                    aux_stage = aux_key_buffer[:, :batch_size].clone()
-                for layer_idx in range(wm_seg.num_layers):
-                    aux_cb(
-                        layer_idx,
-                        aux_stage[layer_idx]
-                        if aux_stage is not None
-                        else aux_buffers[layer_idx]["key"][:batch_size].clone(),
-                        None,
-                    )
-            if whole_timing:
-                whole_timing_items["offload_callback_ms"] = (
-                    time.perf_counter() - offload_start
-                ) * 1000.0
-        if whole_timing:
+        new_tokens_out = select_tokens(
+            logits,
+            batch_sequences,
+            residency=sampling_residency,
+            batch_rows=batch,
+        )
+        if dbg.timing:
+            offload_start = time.perf_counter()
+        adapter.stage_post_graph_kv(
+            decision=adapter_decision,
+            batch_state=adapter_batch_state,
+            graph_outputs=graph_out,
+        )
+        if dbg.timing:
+            timing_items["offload_callback_ms"] = (
+                time.perf_counter() - offload_start
+            ) * 1000.0
             logging.info(
-                "[GLM5_WHOLE_GRAPH_TIMING] rank=%s bucket=%s batch=%s replay_ms=%.3f "
-                "eager_ms=%.3f offload_callback_ms=%.3f compare=%s",
+                "[DECODE_GRAPH_TIMING] segment=%s rank=%s bucket=%s batch=%s "
+                "replay_ms=%.3f eager_ms=%.3f offload_callback_ms=%.3f compare=%s",
+                wm_seg_name,
                 rank,
-                bucket,
+                adapter_decision.bucket,
                 batch_size,
-                whole_timing_items.get("replay_ms", -1.0),
-                whole_timing_items.get("eager_ms", -1.0),
-                whole_timing_items.get("offload_callback_ms", -1.0),
-                whole_compare,
+                timing_items.get("replay_ms", -1.0),
+                timing_items.get("eager_ms", -1.0),
+                timing_items.get("offload_callback_ms", -1.0),
+                dbg.compare_against_eager,
             )
     else:
         weight_passes.begin(carry=True)
@@ -2480,7 +2233,7 @@ def resolve_decode_step_rank_batch_size(
     *,
     batch: List[int],
     whole_model_graph: bool,
-    glm5_whole_model_graph_requested_for_current_batch: Callable[[], bool],
+    whole_model_graph_requested: bool,
     current_decode_rank_token_counts: Any,
     current_decode_local_batch_size: int,
     current_decode_max_rank_batch_size: int,
@@ -2488,7 +2241,7 @@ def resolve_decode_step_rank_batch_size(
 ) -> tuple[int, Any, bool]:
     """Resolve the step's global max rank batch size and whether counts refreshed."""
     synced = False
-    if whole_model_graph or glm5_whole_model_graph_requested_for_current_batch():
+    if whole_model_graph or whole_model_graph_requested:
         all_rank_counts = current_decode_rank_token_counts
         cached_local_bsz = int(current_decode_local_batch_size)
         max_bs = int(current_decode_max_rank_batch_size or 0)

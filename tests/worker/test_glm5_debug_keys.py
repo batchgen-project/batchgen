@@ -16,14 +16,11 @@ kernel stack.
 from __future__ import annotations
 
 import ast
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
 import pytest
-
-from tests.worker_method_source import load_worker_methods
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -48,35 +45,29 @@ RETIRED_ENV_VARS = (
     "BATCHGEN_GLM5_MOE_GRAPH_COMPARE_ATOL",
 )
 
-_METHODS = (
-    "_debug_flag_enabled",
-    "_glm5_graph_path_log_requested_for_current_batch",
-    "_glm5_whole_model_graph_compare_requested_for_current_batch",
-    "_glm5_whole_model_graph_timing_requested_for_current_batch",
-    "_glm5_whole_model_graph_compare_fail_on_mismatch",
-    "_glm5_whole_model_graph_debug_value",
-    "_glm5_whole_model_graph_compare_tolerance",
-    "_glm5_whole_model_graph_probe_layers",
-    "_compare_glm5_whole_model_graph_logits",
-)
+def _adapter(debug: Optional[dict], *, num_layers: int = 4):
+    from batchgen.cuda_graph.adapter import BatchState
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
-
-class _Worker:
-    """Carries the compiled worker methods and the adopted debug state."""
-
-
-def _worker(debug: Optional[dict], *, wrapper_debug=None):
-    # ``wrapper_debug`` is what the attention wrappers were last bound to; the
-    # worker's own readers must not consult it.
-    wrapper = SimpleNamespace(batchgen_debug=wrapper_debug)
-    methods = load_worker_methods(
-        _METHODS, {"AttnWrapperBase": wrapper, "Optional": Optional}
+    adapter = Glm5CudaGraphAdapter(
+        model_config=SimpleNamespace(num_hidden_layers=num_layers),
+        engine_config=SimpleNamespace(),
+        world_size=1,
+        rank=0,
     )
-    worker = _Worker()
-    for name, fn in methods.items():
-        setattr(worker, name, fn.__get__(worker))
-    worker._debug_values = lambda: debug or None
-    return worker
+    state = BatchState(
+        local_bsz=1,
+        max_rank_bsz=1,
+        rank_token_counts=None,
+        cache_seqlens=None,
+        position_ids=None,
+        max_seqlen=0,
+        cur_batch_sequence_ids=(),
+        gpu_kv_manager=None,
+        decode_iter=0,
+        debug_values=debug if debug is not None else {},
+    )
+    return adapter, state
 
 
 @pytest.fixture
@@ -92,25 +83,26 @@ def all_retired_env_vars_set(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "method,key",
+    "attr,key",
     [
-        ("_glm5_graph_path_log_requested_for_current_batch", "glm5_graph_path_log"),
-        ("_glm5_whole_model_graph_compare_requested_for_current_batch", "glm5_whole_model_graph_compare"),
-        ("_glm5_whole_model_graph_timing_requested_for_current_batch", "glm5_whole_model_graph_timing"),
-        ("_glm5_whole_model_graph_compare_fail_on_mismatch", "glm5_whole_model_graph_compare_fail"),
+        ("log_path_breadcrumbs", "glm5_graph_path_log"),
+        ("compare_against_eager", "glm5_whole_model_graph_compare"),
+        ("timing", "glm5_whole_model_graph_timing"),
+        ("fail_on_mismatch", "glm5_whole_model_graph_compare_fail"),
     ],
 )
 def test_each_flag_follows_its_key_and_ignores_the_retired_env(
-    method, key, all_retired_env_vars_set
+    attr, key, all_retired_env_vars_set
 ):
-    assert getattr(_worker({key: True}), method)()
-    assert not getattr(_worker({}), method)()
-    # One source: what the wrappers were last bound to is not a second channel.
-    assert not getattr(_worker(None, wrapper_debug={key: True}), method)()
+    adapter, state = _adapter({key: True})
+    assert getattr(adapter.debug_options(state), attr) is True
+    adapter_empty, state_empty = _adapter({})
+    assert getattr(adapter_empty.debug_options(state_empty), attr) is False
 
 
 def test_timing_also_follows_the_compare_key():
-    assert _worker({"glm5_whole_model_graph_compare": True})._glm5_whole_model_graph_timing_requested_for_current_batch()
+    adapter, state = _adapter({"glm5_whole_model_graph_compare": True})
+    assert adapter.debug_options(state).timing is True
 
 
 def test_dispatch_trace_follows_its_key_and_ignores_the_retired_env(all_retired_env_vars_set):
@@ -144,58 +136,51 @@ def test_dispatch_trace_follows_its_key_and_ignores_the_retired_env(all_retired_
 
 
 def test_probe_layers_follow_the_key_with_the_env_grammar(all_retired_env_vars_set):
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
+
     key = "glm5_whole_model_graph_probe_layers"
-    assert _worker({})._glm5_whole_model_graph_probe_layers(4) == ()
-    assert _worker({key: "all"})._glm5_whole_model_graph_probe_layers(4) == (0, 1, 2, 3)
-    assert _worker({key: " ALL "})._glm5_whole_model_graph_probe_layers(3) == (0, 1, 2)
-    assert _worker({key: "3, 20,77"})._glm5_whole_model_graph_probe_layers(80) == (3, 20, 77)
-    assert _worker({key: ""})._glm5_whole_model_graph_probe_layers(4) == ()
-    assert _worker({key: [1, 2]})._glm5_whole_model_graph_probe_layers(4) == (1, 2)
+    assert Glm5CudaGraphAdapter._parse_probe_layers({}, 4) == ()
+    assert Glm5CudaGraphAdapter._parse_probe_layers({key: "all"}, 4) == (0, 1, 2, 3)
+    assert Glm5CudaGraphAdapter._parse_probe_layers({key: " ALL "}, 3) == (0, 1, 2)
+    assert Glm5CudaGraphAdapter._parse_probe_layers({key: "3, 20,77"}, 80) == (3, 20, 77)
+    assert Glm5CudaGraphAdapter._parse_probe_layers({key: ""}, 4) == ()
+    assert Glm5CudaGraphAdapter._parse_probe_layers({key: [1, 2]}, 4) == (1, 2)
 
 
 @pytest.mark.parametrize("bad", [True, 3, {"layers": 1}, [1, "2"]])
 def test_probe_layers_refuse_other_shapes_by_name(bad):
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
+
     with pytest.raises(ValueError, match="glm5_whole_model_graph_probe_layers"):
-        _worker({"glm5_whole_model_graph_probe_layers": bad})._glm5_whole_model_graph_probe_layers(4)
+        Glm5CudaGraphAdapter._parse_probe_layers({"glm5_whole_model_graph_probe_layers": bad}, 4)
 
 
 # ------------------------------------------------------- compare tolerances
 
 
-def _compare_kwargs(monkeypatch, worker):
-    seen = {}
-
-    def fake_compare(**kwargs):
-        seen.update(kwargs)
-        return {"ok": True}
-
-    monkeypatch.setitem(
-        sys.modules,
-        "batchgen.models.glm.glm5.whole_model_cuda_graph_segments",
-        SimpleNamespace(compare_glm5_whole_model_graph_logits=fake_compare),
-    )
-    worker._compare_glm5_whole_model_graph_logits(eager_logits="e", graph_logits="g")
-    return seen
+def test_compare_tolerances_default_to_the_old_env_defaults(all_retired_env_vars_set):
+    adapter, state = _adapter({})
+    opts = adapter.debug_options(state)
+    assert opts.compare_atol == 1e-2 and opts.compare_rtol == 1e-2
 
 
-def test_compare_tolerances_default_to_the_old_env_defaults(monkeypatch, all_retired_env_vars_set):
-    seen = _compare_kwargs(monkeypatch, _worker({}))
-    assert seen == {"eager_logits": "e", "graph_logits": "g", "atol": 1e-2, "rtol": 1e-2}
-
-
-def test_compare_tolerances_follow_their_keys(monkeypatch):
-    seen = _compare_kwargs(monkeypatch, _worker({
+def test_compare_tolerances_follow_their_keys():
+    adapter, state = _adapter({
         "glm5_whole_model_graph_compare_atol": 0.25,
         "glm5_whole_model_graph_compare_rtol": "3e-2",
-    }))
-    assert seen["atol"] == 0.25 and seen["rtol"] == 3e-2
+    })
+    opts = adapter.debug_options(state)
+    assert opts.compare_atol == 0.25 and opts.compare_rtol == 3e-2
 
 
 @pytest.mark.parametrize("bad", [True, "loose", [1e-2]])
 def test_compare_tolerances_refuse_non_numbers_by_name(bad):
+    from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
+
     with pytest.raises(ValueError, match="glm5_whole_model_graph_compare_atol"):
-        _worker({"glm5_whole_model_graph_compare_atol": bad})._glm5_whole_model_graph_compare_tolerance(
-            "glm5_whole_model_graph_compare_atol"
+        Glm5CudaGraphAdapter._parse_compare_tolerance(
+            {"glm5_whole_model_graph_compare_atol": bad},
+            "glm5_whole_model_graph_compare_atol",
         )
 
 

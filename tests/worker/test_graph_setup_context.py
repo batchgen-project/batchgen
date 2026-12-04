@@ -49,6 +49,28 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         from batchgen.native_loader import core_engine as _real_core_engine  # noqa: F401
     except Exception:
         module("batchgen.native_loader", core_engine=SimpleNamespace())
+    try:
+        import triton as _real_triton  # noqa: F401
+    except Exception:
+        class _DummyTL(ModuleType):
+            def __getattr__(self, _name):
+                return object
+
+        tl_mod = _DummyTL("triton.language")
+        tl_mod.__path__ = []
+        extra_mod = ModuleType("triton.language.extra")
+        extra_mod.libdevice = SimpleNamespace()
+        monkeypatch.setitem(sys.modules, "triton.language", tl_mod)
+        monkeypatch.setitem(sys.modules, "triton.language.extra", extra_mod)
+        module(
+            "triton",
+            jit=lambda fn=None, **kw: (fn if fn is not None else (lambda f: f)),
+            autotune=lambda *a, **kw: (lambda f: f),
+            heuristics=lambda *a, **kw: (lambda f: f),
+            Config=lambda *a, **kw: SimpleNamespace(),
+            cdiv=lambda a, b: (a + b - 1) // b,
+            language=tl_mod,
+        )
 
     class Segment:
         def __init__(self, *args, **kwargs):
@@ -156,7 +178,6 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         _current_decode_rank_token_counts=torch.ones((1,), dtype=torch.int64),
         _decode_graph_bucket_sizes=lambda: [1, 2, 4],
         _max_decode_rank_bsz=lambda: 4,
-        _glm5_whole_model_graph_requested_for_current_batch=lambda: True,
         _assert_decode_graph_capture_allowed=lambda: events.append("allowed"),
         # The D2-shape span-warn delegator resolves the frozen decode context
         # beside the graph state; the engine reads only ctx.facts.rank.
@@ -164,8 +185,6 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         model_context_length=256, global_batch=None, _debug_state_values=None,
         _bind_graph_capture_kv_managers=lambda *args: events.append("bind_kv"),
         _bind_graph_capture_kv_manager=lambda *args: events.append("bind_kv"),
-        _glm5_whole_model_graph_capture_signature=lambda: (len(events),),
-        _glm5_whole_model_graph_timing_requested_for_current_batch=lambda: False,
     )
 
     if prior_probe is not None:
@@ -181,10 +200,9 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         return probe
 
     helper_names = [
-        "_glm5_dsa_graph_score_capacity_tokens", "_deployment_context_bound_tokens",
-        "_warn_decode_graph_span_exceeded", "_glm5_dsa_graph_required_tokens",
-        "_release_glm5_whole_model_graph_state", "_glm5_whole_model_graph_probe_layers",
-        "_make_glm5_whole_model_capture_inputs", "_glm5_whole_model_graph_debug_value",
+        "_deployment_context_bound_tokens",
+        "_warn_decode_graph_span_exceeded",
+        "_release_stale_whole_model_graph_state",
     ]
     helpers = load_worker_methods(helper_names, {
         "torch": torch, "gc": gc, "logging": logging, "math": math,
@@ -196,13 +214,6 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         else:
             setattr(worker, name, MethodType(helper, worker))
     worker._debug_values = lambda: worker._debug_state_values
-    real_capture_inputs = worker._make_glm5_whole_model_capture_inputs
-
-    def capture_inputs(**kwargs):
-        events.append(("make_inputs", kwargs["bucket"]))
-        if failure == "helper":
-            raise torch.OutOfMemoryError("input helper failed")
-        return real_capture_inputs(**kwargs)
 
     def record():
         events.append("record")
@@ -213,7 +224,7 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         assert worker._criticality_probe is None
         assert graph.cuda_graph_manager is None
         assert graph.whole_model_segment is None
-        assert graph.glm5_whole_model_graph is False
+        assert graph.whole_model_graph is False
 
     from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
@@ -238,7 +249,6 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
 
     adapter.bind_capture_inputs = bind_inputs
     graph.cuda_graph_adapter = adapter
-    worker._make_glm5_whole_model_capture_inputs = capture_inputs
     worker._record_decode_graph_capture = record
     setup = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
     manager = SimpleNamespace(
@@ -290,7 +300,7 @@ def test_oom_rolls_back_graph_but_does_not_bind_outcome_before_reraise(monkeypat
     assert worker._criticality_probe is prior_probe
     assert worker._criticality_probe_recapture is True
     assert not hasattr(worker, "_decode_graph_ladder_logged")
-    assert worker._graph.glm5_whole_model_graph_failed_buckets == {4}
+    assert worker._graph.cuda_graph_adapter._failed_buckets == {4}
     assert worker._graph.cuda_graph_manager is None
     assert worker._graph.whole_model_segment is None
     assert worker._graph.decode_graph_captures == 0
@@ -326,9 +336,10 @@ def test_changed_state_without_armed_recapture_preserves_probe(monkeypatch):
     worker._criticality_probe = probe
     worker._criticality_probe_recapture = False
     worker._graph.cuda_graph_manager = SimpleNamespace(has_bucket_for_all_segments=lambda _: False)
-    worker._graph.glm5_whole_model_graph = True
-    worker._graph.glm5_whole_model_graph_signature = ("prior",)
-    worker._graph.glm5_whole_model_graph_capture_attempted_for_batch = True
+    worker._graph.whole_model_graph = True
+    worker._graph.cuda_graph_adapter._whole_model_active = True
+    worker._graph.cuda_graph_adapter._table_sig = ("prior",)
+    worker._graph.cuda_graph_adapter._capture_attempted = True
     worker.events.clear()
     run()
     assert worker.events == [("bind", "_decode_graph_ladder_logged", True)]
@@ -360,9 +371,10 @@ def test_gpt_oss_capture_keeps_probe_fields_untouched(monkeypatch):
 def test_armed_recapture_releases_before_install_and_clears_after_record(monkeypatch):
     worker, run, probe = _worker(monkeypatch)
     worker._graph.cuda_graph_manager = SimpleNamespace(has_bucket_for_all_segments=lambda _: False)
-    worker._graph.glm5_whole_model_graph = True
-    worker._graph.glm5_whole_model_graph_signature = ("prior",)
-    worker._graph.glm5_whole_model_graph_capture_attempted_for_batch = True
+    worker._graph.whole_model_graph = True
+    worker._graph.cuda_graph_adapter._whole_model_active = True
+    worker._graph.cuda_graph_adapter._table_sig = ("prior",)
+    worker._graph.cuda_graph_adapter._capture_attempted = True
     run()
     assert worker.events.index("release") < worker.events.index("install")
     assert worker.events.index("install") < worker.events.index("record")
@@ -422,12 +434,13 @@ def test_existing_graph_and_signature_return_without_touching_probe(monkeypatch)
     worker, run, _ = _worker(monkeypatch, prior_probe=prior_probe)
     manager = SimpleNamespace(has_bucket_for_all_segments=lambda _: True)
     worker._graph.cuda_graph_manager = manager
-    worker._graph.glm5_whole_model_graph = True
-    worker._graph.glm5_whole_model_graph_signature = ("same",)
+    worker._graph.whole_model_graph = True
+    worker._graph.cuda_graph_adapter._whole_model_active = True
+    worker._graph.cuda_graph_adapter._table_sig = ("same",)
     worker._graph.cuda_graph_adapter._table_signature = lambda _ctx: ("same",)
     run()
     assert worker._graph.cuda_graph_manager is manager
-    assert worker._graph.glm5_whole_model_graph_capture_attempted_for_batch is True
+    assert worker._graph.cuda_graph_adapter._capture_attempted is True
     assert worker._criticality_probe is prior_probe
     assert worker._criticality_probe_recapture is True
     assert worker.events == [("bind", "_decode_graph_ladder_logged", True)]

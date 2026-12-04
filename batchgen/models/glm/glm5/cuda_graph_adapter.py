@@ -1,18 +1,8 @@
 """GLM-5 reference implementation of `ModelCudaGraphAdapter`.
 
-Production-equivalent: lifts logic from the worker's `_glm5_*` methods so the
-adapter is the single source of truth for capture signature, eligibility,
-replay-input preparation, and post-graph KV staging. The legacy worker
-methods stay for Phase B's dual-path safety net (gated by
-`BATCHGEN_DECODE_GRAPH_ADAPTER_DUAL=1`) and are deleted in Phase C.
-
-Logic moved from `batchgen_worker.py`:
-  - `_glm5_whole_model_graph_capture_signature` (9823) -> `capture_signature`
-  - `_glm5_whole_graph_path_state` (9948) -> `eligibility`
-  - `_prepare_glm5_layer_graph_inputs` (10253) -> `prepare_replay_inputs`
-  - `_make_glm5_whole_model_capture_inputs` (10533) -> `capture_inputs_for`
-  - post-replay KV-callback block (12246-12295) -> `stage_post_graph_kv`
-  - eager-compare path (12162-12241) wraps `run_eager_reference`
+Single source of truth for GLM-5 decode CUDA-graph capture strategy, capture
+signature, eligibility, replay-input preparation, post-graph KV staging, and
+eager-vs-graph comparison.
 """
 
 from __future__ import annotations
@@ -111,6 +101,15 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         self._capture_attempted: bool = False
         self._fallback_warned: set = set()
         self._state_change_logged: bool = False
+        self._all_short: bool = False
+        self._index_topk: int = 0
+        self._unavailable_reason: Optional[str] = None
+        self._table_sig: Any = None
+        self._whole_model_active: bool = False
+        self._num_valid_tokens_buf: Optional[torch.Tensor] = None
+        self._num_valid_tokens_bsz: int = -1
+        self._debug_cache_key: Any = None
+        self._debug_cache_opts: Optional[DebugOpts] = None
 
     # ---- Boot-time ------------------------------------------------------
 
@@ -333,6 +332,23 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             f"comma-separated index string or a list of ints, got {value!r}"
         )
 
+    @staticmethod
+    def _parse_compare_tolerance(
+        debug_values: Optional[Dict[str, Any]],
+        key: str,
+    ) -> float:
+        if not isinstance(debug_values, dict):
+            return 1e-2
+        value = debug_values.get(key)
+        if value is None:
+            return 1e-2
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ValueError(f"debug_state.{key} must be a number, got {value!r}")
+        try:
+            return float(value)
+        except ValueError as exc:
+            raise ValueError(f"debug_state.{key} must be a number, got {value!r}") from exc
+
     @classmethod
     def _timing_requested(cls, debug_values: Optional[Dict[str, Any]]) -> bool:
         if not isinstance(debug_values, dict):
@@ -342,15 +358,21 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         return cls._debug_flag_enabled(debug_values.get("glm5_whole_model_graph_compare"))
 
     @staticmethod
-    def _table_signature(setup_ctx: CaptureSetupContext) -> Optional[Tuple[Any, Any, Any]]:
-        gpu_manager = setup_ctx.gpu_kv_manager
+    def _table_signature_from_managers(
+        gpu_manager: Any,
+        *,
+        core_engine: Any = None,
+        probe_request: Any = None,
+    ) -> Optional[Tuple[Any, Any, Any]]:
         if gpu_manager is None:
             return None
         primary_manager = getattr(gpu_manager, "primary", gpu_manager)
         aux_manager = getattr(
             gpu_manager,
             "auxiliary",
-            getattr(setup_ctx.core_engine, "gpu_paged_kv_manager_aux", None),
+            getattr(core_engine, "gpu_paged_kv_manager_aux", None)
+            if core_engine is not None
+            else None,
         )
         if aux_manager is None:
             return None
@@ -377,7 +399,15 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         return (
             _sig(primary_manager),
             _sig(aux_manager),
-            setup_ctx.criticality_probe_request,
+            probe_request,
+        )
+
+    @classmethod
+    def _table_signature(cls, setup_ctx: CaptureSetupContext) -> Optional[Tuple[Any, Any, Any]]:
+        return cls._table_signature_from_managers(
+            setup_ctx.gpu_kv_manager,
+            core_engine=setup_ctx.core_engine,
+            probe_request=setup_ctx.criticality_probe_request,
         )
 
     def check_capture_reuse(
@@ -410,24 +440,27 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             )
             return CaptureReuseDecision(action="defer", reason="wrapper_state_unbound")
 
+        existing_sig = (
+            self._table_sig
+            if self._table_sig is not None
+            else setup_ctx.existing_signature
+        )
+        capture_attempted = bool(self._capture_attempted or setup_ctx.capture_attempted)
         current_sig = self._table_signature(setup_ctx)
-        if existing_manager is not None and setup_ctx.existing_signature is not None:
+        if existing_manager is not None and existing_sig is not None:
             missing_configured = any(
                 not existing_manager.has_bucket_for_all_segments(bucket)
                 for bucket in capture_buckets
             )
-            if not missing_configured and current_sig == setup_ctx.existing_signature:
+            if not missing_configured and current_sig == existing_sig:
                 self._capture_attempted = True
                 return CaptureReuseDecision(
                     action="reuse",
                     capture_buckets=capture_buckets,
                     reason="signature_match",
                     mark_capture_attempted=True,
-                    runtime_flags=(
-                        ("glm5_whole_model_graph_capture_attempted_for_batch", True),
-                    ),
                 )
-            if setup_ctx.capture_attempted and not setup_ctx.criticality_probe_recapture:
+            if capture_attempted and not setup_ctx.criticality_probe_recapture:
                 logger.info(
                     "Rank %s: GLM-5 whole-model CUDA graph state changed after "
                     "configure-time capture; using eager decode instead of recapturing",
@@ -494,19 +527,18 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             and setup_ctx.deployment_context_tokens_fn is not None
             else int(setup_ctx.deployment_context_tokens)
         )
-        graph_max_seqlen = int(
-            self._score_capacity_tokens(
-                primary_page_table,
-                primary_page_size,
-                aux_page_table,
-                aux_page_size,
-                deployment_context_tokens=dep_ctx_tokens,
-                span_cap_tokens=graph_context_span_cap_tokens(
-                    bucket_sizes=setup_ctx.bucketing.bucket_sizes,
-                    aux_is_page_split=aux_is_page_split,
-                ),
-            )
+        capacity_seqlen = self._score_capacity_tokens(
+            primary_page_table,
+            primary_page_size,
+            aux_page_table,
+            aux_page_size,
+            deployment_context_tokens=dep_ctx_tokens,
+            span_cap_tokens=graph_context_span_cap_tokens(
+                bucket_sizes=setup_ctx.bucketing.bucket_sizes,
+                aux_is_page_split=aux_is_page_split,
+            ),
         )
+        graph_max_seqlen = int(capacity_seqlen)
         if setup_ctx.current_max_seqlen > graph_max_seqlen and setup_ctx.warn_span_exceeded is not None:
             setup_ctx.warn_span_exceeded(setup_ctx.current_max_seqlen, graph_max_seqlen)
 
@@ -759,6 +791,11 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             )
 
         ordered_buckets = tuple(sorted((int(b) for b in capture_buckets), reverse=True))
+        self._all_short = all_short
+        self._index_topk = index_topk_cfg
+        self._capture_attempted = True
+        self._whole_model_active = True
+        self._unavailable_reason = None
         logger.info(
             "Rank %s: capturing GLM-5 whole-model CUDA graph "
             "segment=%s buckets=%s, context_capacity=%s",
@@ -779,19 +816,6 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             criticality_probe=probe,
             update_criticality_probe=True,
             release_stale_before_capture=False,
-            runtime_flags=(
-                ("glm5_whole_model_graph", True),
-                ("glm5_whole_model_all_short", all_short),
-                ("glm5_whole_model_index_topk", index_topk_cfg),
-                ("glm5_whole_model_graph_capture_attempted_for_batch", True),
-            ),
-            oom_reset_flags=(
-                ("glm5_whole_model_graph", False),
-                ("glm5_whole_model_all_short", False),
-                ("glm5_whole_model_index_topk", 0),
-                ("glm5_whole_model_capture_input_ids", None),
-            ),
-            oom_failed_bucket_attr="glm5_whole_model_graph_failed_buckets",
             metadata={
                 "moe_layers": moe_layers,
                 "num_heads": num_heads,
@@ -826,6 +850,10 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
     ) -> bool:
         if bucket is not None:
             self.record_capture_failure(bucket=int(bucket))
+        self._whole_model_active = False
+        self._all_short = False
+        self._index_topk = 0
+        self._table_sig = None
         return False
 
     def post_capture_finalize(
@@ -845,6 +873,8 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
                 bucket=int(bucket),
                 signature=sig,
             )
+        self._table_sig = self._table_signature(setup_ctx)
+        self._whole_model_active = True
         moe_layers = plan.metadata.get("moe_layers") or ()
         for mlp in moe_layers[:1]:
             eager_moe_freed = mlp.release_eager_decode_buffers()
@@ -870,9 +900,7 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
                 display_buckets,
                 stats["total_capture_time_ms"],
             )
-        return {
-            "glm5_whole_model_graph_signature": self._table_signature(setup_ctx),
-        }
+        return {}
 
     # ---- Capture-time ---------------------------------------------------
 
@@ -962,28 +990,188 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
 
     # ---- Step-time ------------------------------------------------------
 
-    def eligibility(self, batch_state: BatchState) -> GraphDecision:
-        """Single state machine replacing the 4 `_glm5_*_path_state` methods.
+    def validate_decode_batch_admission(
+        self,
+        decode_batch: Sequence[int],
+        global_batch: Any,
+    ) -> None:
+        if decode_batch and self._all_short:
+            index_topk = int(self._index_topk or 0)
+            if index_topk:
+                over_budget = [
+                    uuid for uuid in decode_batch
+                    if int(global_batch.get_sequence(uuid).kv_token_budget) > index_topk
+                ]
+                if over_budget:
+                    raise RuntimeError(
+                        "GLM-5 all_short whole-model graph lifetime cannot admit "
+                        f"{len(over_budget)} sequence(s) with kv_token_budget > "
+                        f"index_topk={index_topk} (first: {over_budget[0]}); "
+                        "restart the server for workloads with longer budgets"
+                    )
 
-        Lifted from `_glm5_whole_graph_path_state` (worker:9948).
-        """
+    def needs_capture_for_batch(
+        self,
+        existing_manager: Optional[CUDAGraphManager],
+        *,
+        max_rank_bsz: int,
+        gpu_kv_manager: Any,
+        log_state_change: bool = False,
+        rank: int = 0,
+    ) -> bool:
+        if self._unavailable_reason:
+            return False
+        max_bsz = int(max_rank_bsz or 0)
+        if max_bsz <= 0:
+            return False
+        capture_attempted = bool(self._capture_attempted)
+        if existing_manager is None or not self._whole_model_active:
+            return not capture_attempted
+        try:
+            bucket = existing_manager.bucketing.get_padded_size(max_bsz)
+        except ValueError:
+            return False
+        if bucket in self._failed_buckets:
+            return False
+        if not existing_manager.has_bucket_for_all_segments(max_bsz):
+            return not capture_attempted
+        current_max_seqlen = int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
+        captured_max_seqlen = int(self._ctx.max_seqlen_cap) if self._ctx is not None else 0
+        if (
+            current_max_seqlen > 0
+            and captured_max_seqlen > 0
+            and current_max_seqlen > captured_max_seqlen
+        ):
+            if log_state_change and capture_attempted and not self._state_change_logged:
+                logger.info(
+                    "Rank %s: GLM-5 whole-model CUDA graph max_seqlen %s is below "
+                    "current decode max_seqlen %s; using eager decode instead of recapturing",
+                    rank,
+                    captured_max_seqlen,
+                    current_max_seqlen,
+                )
+                self._state_change_logged = True
+            return not capture_attempted
+        sig = self._table_signature_from_managers(
+            gpu_kv_manager,
+            probe_request=self._round_criticality_probe_request,
+        )
+        if self._table_sig is not None and sig != self._table_sig:
+            if log_state_change and capture_attempted and not self._state_change_logged:
+                logger.info(
+                    "Rank %s: GLM-5 whole-model CUDA graph page-table storage "
+                    "changed after configured capture; using eager decode instead of recapturing",
+                    rank,
+                )
+                self._state_change_logged = True
+            return not capture_attempted
+        return False
+
+    def on_decode_step_pre_forward(
+        self,
+        *,
+        manager: Optional[CUDAGraphManager],
+        local_bsz: int,
+        max_rank_bsz: int,
+        rank_counts: Any,
+        gpu_kv_manager: Any,
+        decode_iter: int,
+        rank: int,
+        graph_required: bool = False,
+    ) -> None:
+        if graph_required and self.needs_capture_for_batch(
+            manager,
+            max_rank_bsz=max_rank_bsz,
+            gpu_kv_manager=gpu_kv_manager,
+            log_state_change=True,
+            rank=rank,
+        ):
+            logger.info(
+                "Rank %s: GLM-5 whole-model CUDA graph was not captured "
+                "during decode configuration; using eager decode instead of "
+                "capturing in the decode loop",
+                rank,
+            )
+            self._capture_attempted = True
+
+        debug = AttnWrapperBase.current_phase_state().batchgen_debug
+        if not isinstance(debug, dict) or not self._debug_flag_enabled(
+            debug.get("glm5_graph_path_log")
+        ):
+            return
+        probe_state = BatchState(
+            local_bsz=int(local_bsz),
+            max_rank_bsz=int(max_rank_bsz),
+            rank_token_counts=rank_counts,
+            cache_seqlens=None,
+            position_ids=None,
+            max_seqlen=int(AttnWrapperBase.current_phase_state().max_seqlen or 0),
+            cur_batch_sequence_ids=(),
+            gpu_kv_manager=gpu_kv_manager,
+            decode_iter=int(decode_iter),
+            graph_required=bool(graph_required),
+        )
+        decision = self.eligibility(probe_state)
+        whole_path = (
+            "graph"
+            if decision.mode is GraphMode.WHOLE_MODEL
+            else ("disabled" if not graph_required else "eager")
+        )
+        counts_repr = (
+            None
+            if rank_counts is None
+            else f"device_tensor(shape={tuple(rank_counts.shape)})"
+        )
+        logger.info(
+            "[GLM5_GRAPH_PATH] rank=%s decode_iter=%s local_bsz=%s "
+            "max_rank_bsz=%s rank_counts=%s "
+            "whole=%s whole_bucket=%s whole_reason=%s",
+            rank,
+            decode_iter,
+            local_bsz,
+            max_rank_bsz,
+            counts_repr,
+            whole_path,
+            decision.bucket,
+            decision.reason,
+        )
+
+    def eligibility(self, batch_state: BatchState) -> GraphDecision:
+        """Single state machine for GLM-5 whole-model decode replay eligibility."""
+        def _eager(
+            bucket: Optional[int],
+            reason: str,
+            *,
+            span_exceeded: Optional[Tuple[int, int]] = None,
+        ) -> GraphDecision:
+            return GraphDecision(
+                mode=GraphMode.EAGER,
+                bucket=bucket,
+                reason=reason,
+                fail_on_eager=bool(batch_state.graph_required and span_exceeded is None),
+                span_exceeded=span_exceeded,
+            )
+
+        if self._unavailable_reason:
+            return _eager(None, "unavailable")
+
         if self._ctx is None:
-            return GraphDecision(mode=GraphMode.EAGER, bucket=None, reason="adapter_not_built")
+            return _eager(None, "adapter_not_built")
 
         max_rank_bsz = int(batch_state.max_rank_bsz)
         if max_rank_bsz <= 0:
-            return GraphDecision(mode=GraphMode.EAGER, bucket=None, reason="empty_global_batch")
+            return _eager(None, "empty_global_batch")
 
         bucketing = self._ctx.bucketing
         try:
             bucket = bucketing.get_padded_size(max_rank_bsz)
         except ValueError:
-            return GraphDecision(mode=GraphMode.EAGER, bucket=None, reason="over_bucket")
+            return _eager(None, "over_bucket")
 
         if bucket in self._failed_buckets:
-            return GraphDecision(mode=GraphMode.EAGER, bucket=bucket, reason="failed_bucket")
+            return _eager(bucket, "failed_bucket")
 
-        # max_seqlen check: AttnWrapperBase.max_seqlen reflects current decode
+        # max_seqlen check: AttnWrapperBase phase state reflects current decode
         # max_seqlen; segment.max_seqlen is what was captured.
         current_max_seqlen = int(AttnWrapperBase.current_phase_state().max_seqlen or 0)
         captured_max_seqlen = int(self._ctx.max_seqlen_cap)
@@ -992,10 +1180,17 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             and captured_max_seqlen > 0
             and current_max_seqlen > captured_max_seqlen
         ):
-            return GraphDecision(
-                mode=GraphMode.EAGER, bucket=bucket,
-                reason="max_seqlen_exceeds_capture",
+            return _eager(
+                bucket,
+                "max_seqlen_exceeds_capture",
+                span_exceeded=(current_max_seqlen, captured_max_seqlen),
             )
+
+        # An all_short capture never runs indexer scoring, so rows past
+        # index_topk must leave the graph; eager still selects top-k.
+        index_topk_cfg = int(self._index_topk or 0)
+        if self._all_short and index_topk_cfg > 0 and current_max_seqlen > index_topk_cfg:
+            return _eager(bucket, "all_short_exceeded")
 
         # Capture-signature check.
         sig = self.capture_signature(
@@ -1005,14 +1200,9 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         )
         captured_sig = self._captured_signatures.get((SEGMENT_NAME_WHOLE_MODEL, bucket))
         if captured_sig is None:
-            return GraphDecision(
-                mode=GraphMode.EAGER, bucket=bucket, reason="bucket_not_captured",
-            )
+            return _eager(bucket, "bucket_not_captured")
         if captured_sig != sig:
-            return GraphDecision(
-                mode=GraphMode.EAGER, bucket=bucket,
-                reason="page_table_storage_changed",
-            )
+            return _eager(bucket, "page_table_storage_changed")
 
         return GraphDecision(mode=GraphMode.WHOLE_MODEL, bucket=bucket, reason="captured")
 
@@ -1025,10 +1215,8 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
     ) -> Dict[str, torch.Tensor]:
         """Build the kwargs dict for `manager.replay(SEGMENT_NAME_WHOLE_MODEL, ...)`.
 
-        Lifted from `_prepare_glm5_layer_graph_inputs` (worker:10253) +
-        the inline replay-arg construction at worker:12104-12124. Includes
-        `input_ids` and `rank_token_counts` so the worker passes exactly
-        this dict to `manager.replay`.
+        Reuses a pre-allocated 1-element GPU ``num_valid_tokens`` tensor updated
+        only when ``local_bsz`` changes (zero per-step allocation or host sync).
         """
         self._require_ctx()
 
@@ -1036,6 +1224,8 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         gpu_manager = batch_state.gpu_kv_manager or self._ctx.gpu_kv_manager
         primary_manager = getattr(gpu_manager, "primary", gpu_manager)
         aux_manager = getattr(gpu_manager, "auxiliary", None)
+        if aux_manager is None:
+            aux_manager = getattr(self._ctx.gpu_kv_manager, "auxiliary", None)
         if aux_manager is None:
             raise RuntimeError(
                 "Glm5CudaGraphAdapter.prepare_replay_inputs requires auxiliary GPU KV manager"
@@ -1068,8 +1258,12 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             cache_seqlens_i32 = torch.empty((0,), dtype=torch.int32, device=device)
             position_ids_i64 = torch.empty((0, 1), dtype=torch.int64, device=device)
 
-        num_valid_tokens = torch.empty((1,), dtype=torch.int32, device=device)
-        num_valid_tokens.fill_(local_bsz)
+        if self._num_valid_tokens_buf is None or self._num_valid_tokens_buf.device != device:
+            self._num_valid_tokens_buf = torch.empty((1,), dtype=torch.int32, device=device)
+            self._num_valid_tokens_bsz = -1
+        if self._num_valid_tokens_bsz != local_bsz:
+            self._num_valid_tokens_buf.fill_(local_bsz)
+            self._num_valid_tokens_bsz = local_bsz
 
         rank_token_counts = batch_state.rank_token_counts
         if rank_token_counts is None:
@@ -1091,7 +1285,7 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             "primary_slot_indices": _graph_slots(primary_manager),
             "aux_slot_indices": _graph_slots(aux_manager),
             "rank_token_counts": rank_token_counts,
-            "num_valid_tokens": num_valid_tokens,
+            "num_valid_tokens": self._num_valid_tokens_buf,
         }
 
     def stage_post_graph_kv(
@@ -1191,7 +1385,67 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         return out
 
     def debug_options(self, batch_state: BatchState) -> DebugOpts:
-        return DecodeGraphFlags.from_env().to_debug_opts()
+        debug = (
+            batch_state.debug_values
+            if batch_state.debug_values is not None
+            else AttnWrapperBase.current_phase_state().batchgen_debug
+        )
+        env_opts = DecodeGraphFlags.from_env().to_debug_opts()
+        if not isinstance(debug, dict) or not debug:
+            return env_opts
+        cache_key = (id(debug), env_opts)
+        if self._debug_cache_key == cache_key and self._debug_cache_opts is not None:
+            return self._debug_cache_opts
+        compare = bool(
+            env_opts.compare_against_eager
+            or self._debug_flag_enabled(debug.get("glm5_whole_model_graph_compare"))
+        )
+        timing = bool(
+            env_opts.timing
+            or self._debug_flag_enabled(debug.get("glm5_whole_model_graph_timing"))
+            or compare
+        )
+        fail_on_mismatch = bool(
+            env_opts.fail_on_mismatch
+            or self._debug_flag_enabled(debug.get("glm5_whole_model_graph_compare_fail"))
+        )
+        log_path = bool(
+            env_opts.log_path_breadcrumbs
+            or self._debug_flag_enabled(debug.get("glm5_graph_path_log"))
+        )
+        atol = (
+            self._parse_compare_tolerance(debug, "glm5_whole_model_graph_compare_atol")
+            if "glm5_whole_model_graph_compare_atol" in debug
+            else env_opts.compare_atol
+        )
+        rtol = (
+            self._parse_compare_tolerance(debug, "glm5_whole_model_graph_compare_rtol")
+            if "glm5_whole_model_graph_compare_rtol" in debug
+            else env_opts.compare_rtol
+        )
+        ctx_model = getattr(self._ctx, "model", None) if self._ctx is not None else None
+        num_layers = (
+            len(ctx_model.model.layers)
+            if ctx_model is not None and hasattr(ctx_model, "model")
+            else int(getattr(self.model_config, "num_hidden_layers", 0) or 0)
+        )
+        probe_layers = (
+            self._parse_probe_layers(debug, num_layers)
+            if "glm5_whole_model_graph_probe_layers" in debug
+            else env_opts.probe_layers
+        )
+        opts = DebugOpts(
+            compare_against_eager=compare,
+            fail_on_mismatch=fail_on_mismatch,
+            log_path_breadcrumbs=log_path,
+            timing=timing,
+            compare_atol=atol,
+            compare_rtol=rtol,
+            probe_layers=probe_layers,
+        )
+        self._debug_cache_key = cache_key
+        self._debug_cache_opts = opts
+        return opts
 
     def release_all(self, *, manager: Optional[CUDAGraphManager]) -> None:
         super().release_all(manager=manager)
@@ -1201,6 +1455,15 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         self._capture_attempted = False
         self._fallback_warned.clear()
         self._state_change_logged = False
+        self._all_short = False
+        self._index_topk = 0
+        self._unavailable_reason = None
+        self._table_sig = None
+        self._whole_model_active = False
+        self._num_valid_tokens_buf = None
+        self._num_valid_tokens_bsz = -1
+        self._debug_cache_key = None
+        self._debug_cache_opts = None
 
     def release_context(self) -> None:
         # _ctx pins model + whole_model_segment + gpu_kv_manager + bundle;
@@ -1211,6 +1474,15 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
         self._captured_signatures.clear()
         self._capture_attempted = False
         self._state_change_logged = False
+        self._all_short = False
+        self._index_topk = 0
+        self._unavailable_reason = None
+        self._table_sig = None
+        self._whole_model_active = False
+        self._num_valid_tokens_buf = None
+        self._num_valid_tokens_bsz = -1
+        self._debug_cache_key = None
+        self._debug_cache_opts = None
 
     # ---- Worker hooks (Phase B): record capture / failure -----
 
