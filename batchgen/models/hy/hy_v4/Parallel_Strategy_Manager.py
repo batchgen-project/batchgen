@@ -624,6 +624,7 @@ class HyV4ParallelStrategyManager:
                 self.model = instance.model
                 self.weight_copy_task = instance.weight_copy_task
                 self._active_phase = key.phase
+                self._bind_active_attn_tp(int(instance.config.layout.attention.group_size))
                 return instance.model, instance.weight_copy_task
             if (
                 same_key
@@ -631,6 +632,7 @@ class HyV4ParallelStrategyManager:
                 and config.comm is instance.config.comm
             ):
                 self._active_phase = key.phase
+                self._bind_active_attn_tp(int(instance.config.layout.attention.group_size))
                 return instance.model, instance.weight_copy_task
         if self._active_phase is not None or (
             not can_persist
@@ -946,14 +948,19 @@ class HyV4ParallelStrategyManager:
             weights.resident_experts[expert.module_key] = host_weights
         return expert
 
+    def _bind_active_attn_tp(self, tp_size: int):
+        tp_group = self._ensure_attn_tp_group(tp_size) if tp_size > 1 else None
+        self.attn_tp_size = tp_size
+        self.attn_tp_group = tp_group
+        return tp_group
+
     def _materialize_phase(self, instance):
         device = self._cuda_device("phase_enter")
         model, weights = instance.model, instance.weights
         config = instance.config
         tp_size = int(config.layout.attention.group_size)
         tp_rank = self.global_rank % tp_size
-        tp_group = self._ensure_attn_tp_group(tp_size) if tp_size > 1 else None
-        self.attn_tp_size = tp_size
+        tp_group = self._bind_active_attn_tp(tp_size)
 
         use_resident_ep = (
             device.type == "cuda"
