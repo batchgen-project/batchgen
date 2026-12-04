@@ -15,10 +15,8 @@ compiling its AST against stub globals and calling it with a stub ``self``.
 """
 
 import ast
-import math
 import pathlib
 import types
-import typing
 
 import pytest
 

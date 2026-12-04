@@ -1794,7 +1794,7 @@ class KimiLinearParallelStrategyManager:
         except ImportError as e:
             raise RuntimeError(
                 f"Rank {self.rank}: required Kimi-K3 extension flash_mla failed to load - {e}"
-            )
+            ) from e
         for symbol in ("flash_mla_with_kvcache", "get_mla_metadata"):
             if not callable(getattr(flash_mla, symbol, None)):
                 raise RuntimeError(
