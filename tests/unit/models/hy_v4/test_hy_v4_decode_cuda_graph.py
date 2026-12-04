@@ -11,6 +11,7 @@ from batchgen.models.hy.hy_v4.decode_cuda_graph import (
     HyV4DecodeStepGraph,
     _build_bucket_row_maps,
 )
+from batchgen.models.hy.hy_v4.model import project_lm_head
 
 
 def test_bucket_row_maps_roundtrip_tp8():
@@ -67,3 +68,16 @@ def test_decode_step_graph_rejects_indivisible_buckets():
             shared_expert_weights={},
             buckets=(4, 8),
         )
+
+
+def test_project_lm_head_preserves_fp32_contract():
+    lm_head = torch.nn.Linear(16, 32, bias=False, dtype=torch.bfloat16)
+    hidden = torch.randn(3, 16, dtype=torch.bfloat16)
+    out_fp32 = project_lm_head(lm_head, hidden, enable_fp32=True)
+    expected = torch.mm(hidden.float(), lm_head.weight.t().float())
+    assert out_fp32.dtype == torch.float32
+    assert torch.equal(out_fp32, expected)
+
+    out_bf16 = project_lm_head(lm_head, hidden, enable_fp32=False)
+    assert out_bf16.dtype == torch.bfloat16
+    assert torch.equal(out_bf16, lm_head(hidden))
