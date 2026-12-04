@@ -266,6 +266,7 @@ def test_assembled_eager_prefill_obeys_worker_surface_and_streamed_lease_order(
 
     manager.core_engine = SimpleNamespace(get_weights=get_weights, free_weights_buffer_async=release)
     key = PhaseKey("prefill", "streamed")
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "prefill")
     model, task = manager.phase_enter(key, PhaseEnterContext())
     installed.update(name for keys in task.values() for name in keys)
     ids = torch.tensor([[1, 2, 3]])
@@ -293,14 +294,15 @@ def test_assembled_eager_prefill_obeys_worker_surface_and_streamed_lease_order(
 
     layer = model.model.layers[0]
     with monkeypatch.context() as patch:
-        patch.setattr(layer.self_attn, "prepack_mode", True)
+        patch.setattr(AttnWrapperBase.current_phase_state(), "prepack_mode", True)
         with pytest.raises(NotImplementedError, match="packed prefill"):
             layer(model.model.embed_tokens(ids), past_key_value=None, output_attentions=False, use_cache=False)
     manager.phase_exit(key, ExitMode.RETIRE)
 
     decode_key = PhaseKey("decode", "streamed")
     decode, _ = manager.phase_enter(decode_key, PhaseEnterContext(object(), 2))
-    monkeypatch.setattr(decode.model.layers[0].self_attn, "gpu_paged_kv_manager", object())
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "decode")
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager", object())
     with pytest.raises(NotImplementedError, match="paged decode requires bound per-step KV metadata"):
         decode(ids[:, :1].expand(2, -1), position_ids=position_ids[:, :1], use_cache=False)
     manager.phase_exit(decode_key, ExitMode.RETIRE)
@@ -373,14 +375,15 @@ def test_assembled_weight_passes_span_two_micro_batches_and_prefill_reentry(
     passes = WeightPasses(engine, rank=0)
 
     host, host_aux = _HostView(), _HostView()
-    monkeypatch.setattr(AttnWrapperBase, "host_paged_kv_worker_view", host)
-    monkeypatch.setattr(AttnWrapperBase, "host_paged_kv_worker_view_aux", host_aux)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view", host)
+    monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "host_paged_kv_worker_view_aux", host_aux)
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tensors", [])
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_tasks", [])
     monkeypatch.setattr(AttnWrapperBase, "pending_prefill_offload_layer_idx", None)
     prefill_key = PhaseKey("prefill", "streamed")
 
     def prefill_wave(prompts, expected_open):
+        monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "phase", "prefill")
         model, task = manager.phase_enter(prefill_key, PhaseEnterContext())
         engine.set_weight_copy_queue(task)
         with passes.scope("prefill"):
@@ -389,8 +392,8 @@ def test_assembled_weight_passes_span_two_micro_batches_and_prefill_reentry(
                 assert tuple(engine.open) == expected_open[i]
                 ids = torch.tensor([tokens])
                 mask = torch.ones_like(ids)
-                monkeypatch.setattr(AttnWrapperBase, "cur_batch", [seq_id])
-                monkeypatch.setattr(AttnWrapperBase, "attention_mask", mask)
+                monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "cur_batch", [seq_id])
+                monkeypatch.setattr(AttnWrapperBase.current_phase_state(), "attention_mask", mask)
                 assert model(ids, attention_mask=mask).logits.isfinite().all()
                 passes.end()
         assert passes.totals["passes"] == len(prompts)
@@ -413,8 +416,9 @@ def test_assembled_weight_passes_span_two_micro_batches_and_prefill_reentry(
     host.stage(primary)
     host_aux.stage(auxiliary)
     with monkeypatch.context() as patch:
-        patch.setattr(AttnWrapperBase, "gpu_paged_kv_manager", primary)
-        patch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", auxiliary)
+        patch.setattr(AttnWrapperBase.current_phase_state(), "phase", "decode")
+        patch.setattr(AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager", primary)
+        patch.setattr(AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager_aux", auxiliary)
         _bind_step(patch, [11, 12], [3, 3])
         with passes.scope("decode"):
             passes.begin()

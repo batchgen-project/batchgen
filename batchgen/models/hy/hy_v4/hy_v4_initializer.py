@@ -6,13 +6,20 @@ import torch
 
 from batchgen.config.config import EngineConfig, ModelConfig
 from batchgen.parallel_declaration import (
+    ModuleParallelism,
     PHASE_DECODE,
     PHASE_PREFILL,
+    PhaseLayout,
     RESIDENCY_PARTIAL,
+    RESIDENCY_RESIDENT,
+    RESIDENCY_STREAMED,
+    SCHEME_DP,
+    SCHEME_EP,
+    SCHEME_TP,
+    ServerLayout,
     UnsupportedLayoutError,
     check_planned_server_layout,
     check_requested_group_sizes,
-    replicated_prefill_world_ep_decode_layout,
 )
 
 from .config import load_checkpoint_config, refuse_debug_num_layers
@@ -25,22 +32,24 @@ from .Parallel_Strategy_Manager import (
 from .weight_map import refuse_deferred_requests
 
 
+def _resolve_hy4_attention_tp(requested, world_size: int, num_heads: int, flag: str) -> int:
+    if requested is None:
+        return 1
+    tp = int(requested)
+    if tp < 1 or tp > 8 or world_size % tp != 0 or num_heads % tp != 0:
+        raise UnsupportedLayoutError(
+            f"HyV4Initializer.planner: {flag} {tp} must divide both "
+            f"min(world_size={world_size}, 8) and num_attention_heads={num_heads}"
+        )
+    return tp
+
+
 class _HyV4HostPlanner:
     """Project a layout and its tensor geometry without budgeting device memory."""
 
     def __init__(self, args, rich, parameter_server):
         self.config = EngineConfig()
         basic = self.config.Basic_Config
-        mode = getattr(args, "prefill_moe_mode", None)
-        if mode == "resident_ep":
-            raise UnsupportedLayoutError(
-                "HyV4Initializer.planner: --prefill-moe-mode resident_ep (full-resident "
-                "prefill) is unavailable for HY4-A49B BF16 routed experts"
-            )
-        if mode not in (None, "streamed"):
-            raise UnsupportedLayoutError(
-                f"HyV4Initializer.planner: --prefill-moe-mode {mode!r} is not implemented"
-            )
         kv_dtype = getattr(args, "kv_dtype", "bfloat16")
         if kv_dtype not in ("bf16", "bfloat16"):
             raise NotImplementedError(
@@ -53,14 +62,40 @@ class _HyV4HostPlanner:
         basic.weight_dtype_torch = basic.kv_dtype_torch = basic.activation_dtype_torch = torch.bfloat16
         basic.world_size = getattr(args, "world_size", 1)
         basic.rank = getattr(args, "rank", getattr(args, "global_rank", 0))
-        basic.prefill_moe_mode = "streamed"
+
+        prefill_attn_tp = _resolve_hy4_attention_tp(
+            getattr(args, "prefill_attention_tp", None),
+            basic.world_size,
+            rich.num_attention_heads,
+            "--prefill-attention-tp",
+        )
+        decode_attn_tp = _resolve_hy4_attention_tp(
+            getattr(args, "decode_attention_tp", None),
+            basic.world_size,
+            rich.num_attention_heads,
+            "--decode-attention-tp",
+        )
+        mode = getattr(args, "prefill_moe_mode", None)
+        if mode is None:
+            mode = "streamed"
+        if mode == "resident_ep" and prefill_attn_tp == 1:
+            raise UnsupportedLayoutError(
+                "HyV4Initializer.planner: --prefill-moe-mode resident_ep (full-resident "
+                "prefill) requires --prefill-attention-tp > 1 for HY4-A49B BF16 routed experts"
+            )
+        if mode not in ("streamed", "resident_ep"):
+            raise UnsupportedLayoutError(
+                f"HyV4Initializer.planner: --prefill-moe-mode {mode!r} is not implemented"
+            )
+
+        basic.prefill_moe_mode = mode
         basic.prefill_moe_ep = getattr(args, "prefill_moe_ep", None)
-        # The padded eager caller splits a wave into single-sequence forwards.
-        self.config.Module_Batching_Config.MoE_prefill_micro_batch_size = 1
-        # The eager reference layout is padded, never prepacked; the worker
-        # reads this declaration and serves prefill through the micro-batch
-        # path (the wrapper's require_eager_layout stays as the backstop).
-        self.config.Module_Batching_Config.prefill_prepack_supported = False
+        # Serving fast path supports packed variable-length prefill when TP or
+        # resident-EP is active; default DP-streamed keeps eager single-seq
+        # micro-batch compatibility unless prepack is explicitly enabled.
+        fast_prefill = (prefill_attn_tp > 1) or (mode == "resident_ep")
+        self.config.Module_Batching_Config.MoE_prefill_micro_batch_size = 8 if fast_prefill else 1
+        self.config.Module_Batching_Config.prefill_prepack_supported = fast_prefill
         basic.set_max_prompt_length(getattr(args, "max_prompt_length", None))
         basic.max_decoding_length = getattr(args, "max_decoding_length", None)
         basic.num_queries = getattr(args, "num_queries", None)
@@ -72,8 +107,29 @@ class _HyV4HostPlanner:
         shard_size, resident = resolve_decode_expert_split(rich, ep, basic.world_size)
         ep.num_local_expert_per_layer = resident
 
-        layout = replicated_prefill_world_ep_decode_layout(
-            basic.world_size, decode_moe_fully_resident=resident == shard_size,
+        prefill_attn_mod = (
+            ModuleParallelism(SCHEME_TP, RESIDENCY_RESIDENT, group_size=prefill_attn_tp)
+            if prefill_attn_tp > 1
+            else ModuleParallelism(SCHEME_DP, RESIDENCY_STREAMED)
+        )
+        prefill_moe_mod = (
+            ModuleParallelism(SCHEME_EP, RESIDENCY_RESIDENT, group_size=basic.world_size)
+            if mode == "resident_ep"
+            else ModuleParallelism(SCHEME_DP, RESIDENCY_STREAMED)
+        )
+        decode_attn_mod = (
+            ModuleParallelism(SCHEME_TP, RESIDENCY_RESIDENT, group_size=decode_attn_tp)
+            if decode_attn_tp > 1
+            else ModuleParallelism(SCHEME_DP, RESIDENCY_RESIDENT)
+        )
+        decode_moe_mod = ModuleParallelism(
+            SCHEME_EP,
+            RESIDENCY_RESIDENT if resident == shard_size else RESIDENCY_PARTIAL,
+            group_size=basic.world_size,
+        )
+        layout = ServerLayout(
+            prefill=PhaseLayout(PHASE_PREFILL, prefill_attn_mod, prefill_moe_mod, basic.world_size),
+            decode=PhaseLayout(PHASE_DECODE, decode_attn_mod, decode_moe_mod, basic.world_size),
         )
         check_planned_server_layout(HyV4ParallelStrategyManager, layout, basic.world_size)
         check_requested_group_sizes(
@@ -213,10 +269,15 @@ class HyV4Initializer:
             basic.device = self.device
             basic.device_torch = torch.device("cuda", self.device)
             buffers = config.GPU_Buffer_Config
-            # One slot per streamed type is the minimum for serialized lease
-            # consumption. The decode phase only streams offloaded experts.
-            buffers.num_prefill_module_buffer = dict.fromkeys(basic.module_types, 1)
+            prefill = basic.server_layout.prefill
             decode = basic.server_layout.decode
+            # Double-buffer streamed modules for H2D/compute overlap (C8);
+            # resident phases require zero streaming staging buffers.
+            buffers.num_prefill_module_buffer = {
+                "attn": 0 if prefill.attention.residency == RESIDENCY_RESIDENT else 2,
+                "routed_expert": 0 if prefill.moe.residency == RESIDENCY_RESIDENT else 2,
+                "shared_expert": 0 if prefill.moe.residency == RESIDENCY_RESIDENT else 2,
+            }
             buffers.num_decoding_module_buffer = {
                 "routed_expert": int(decode.moe.residency == RESIDENCY_PARTIAL),
             }
