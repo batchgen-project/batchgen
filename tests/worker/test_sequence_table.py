@@ -321,7 +321,7 @@ def test_a_release_filter_keyed_on_membership_sees_nothing_after_unbind():
 # only then calls `_report_completion`, which unbinds. Two are worker methods;
 # the third, the page boundary's carry-out, is BoundaryExecutor.apply and is
 # checked on its own below.
-_ORDERED_METHODS = ("generate", "_decoding_legacy_modes")
+_ORDERED_METHODS = ("generate",)
 
 
 def _worker_method(name):
@@ -350,7 +350,6 @@ def _self_call_lines(method, called):
 def test_kv_release_precedes_report_completion_at_every_ordering_fix_site(name):
     helper_by_site = {
         "generate": "select_and_sync_decode_wave_batch",
-        "_decoding_legacy_modes": "run_legacy_decode_page_boundary",
     }
     if name in helper_by_site:
         engine_tree = ast.parse(

@@ -277,13 +277,12 @@ def test_every_completion_site_releases_before_reporting():
             )
             previous_report = report
 
-    # The decode-wave and legacy-boundary sites were extracted into decode_engine.
+    # The decode-wave site was extracted into decode_engine.
     decode_engine_tree = ast.parse(
         (WORKER.parent / "worker" / "decode_engine.py").read_text()
     )
     for fn_name in (
         "select_and_sync_decode_wave_batch",
-        "run_legacy_decode_page_boundary",
     ):
         fn = next(
             node for node in decode_engine_tree.body

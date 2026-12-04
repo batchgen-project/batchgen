@@ -147,12 +147,15 @@ def test_worker_reads_mode_only_once_at_decode_entry():
 
     assert len(reads(tree)) == 1
     assert reads(tree) == reads(methods["decoding_continuous"])
-    assert reads(methods["_decoding_legacy_modes"]) == []
-    legacy = methods["_decoding_legacy_modes"]
-    assert "strategy" in [arg.arg for arg in legacy.args.args]
-    heads = [ast.unparse(n.test) for n in ast.walk(legacy) if isinstance(n, ast.If)]
-    for name in ("CPU_ATTN", "LEGACY_MICROBATCH_GPU", "HYBRID_CPU_GPU"):
-        assert f"strategy is DecodeStrategy.{name}" in heads
+    assert "_decoding_legacy_modes" not in methods
+    # Non-DECOUPLED_GPU strategies fail fast with NotImplementedError.
+    decode_entry = methods["decoding_continuous"]
+    raises = [
+        ast.unparse(n.exc)
+        for n in ast.walk(decode_entry)
+        if isinstance(n, ast.Raise) and n.exc is not None
+    ]
+    assert any("NotImplementedError" in r for r in raises)
 
 
 @pytest.mark.parametrize("raw_mode, model_type, forced_mode, expected", [

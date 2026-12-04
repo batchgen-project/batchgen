@@ -1980,19 +1980,15 @@ def test_due_check_delegators_pass_the_completion_predicate(monkeypatch):
     worker._held_decode_phase_context = object()
     worker._is_sequence_completed = lambda seq: False
     seen = []
-    engine._host_capacity_due_local = (
-        lambda ctx, batch, **helpers: seen.append(("local", ctx, batch, helpers))
-    )
     engine._host_capacity_due_all_ranks = (
         lambda ctx, batch, **helpers: seen.append(("all", ctx, batch, helpers))
     )
-    worker._host_capacity_due_local([1, 2])
     worker._host_capacity_due_all_ranks([3])
-    assert [row[0] for row in seen] == ["local", "all"]
+    assert [row[0] for row in seen] == ["all"]
     for _, ctx, batch, helpers in seen:
         assert ctx is worker._held_decode_phase_context
         assert helpers == {"_is_sequence_completed": worker._is_sequence_completed}
-    assert [row[2] for row in seen] == [[1, 2], [3]]
+    assert [row[2] for row in seen] == [[3]]
 
 
 # ---- D6.4: the decode KV append to host and the host-to-GPU KV load ---------
@@ -3010,22 +3006,17 @@ def test_capacity_load_and_allocate_delegators_pass_the_phase_context(
     engine._ensure_host_kv_append_capacity = (
         lambda ctx, ids, lengths: seen.append(("capacity", ctx, ids, lengths))
     )
-    engine._load_host_kv_to_gpu = (
-        lambda ctx, mgr, ids: seen.append(("load", ctx, mgr, ids))
-    )
     engine._allocate_gpu_kv_two_page_buffer = (
         lambda ctx, rows, load, preflight:
         seen.append(("allocate", ctx, rows, load, preflight))
     )
     worker._ensure_host_kv_append_capacity([1], [2])
-    worker._load_host_kv_to_gpu("mgr", [10])
     worker._allocate_gpu_kv_two_page_buffer([3], False, True)
-    assert [row[0] for row in seen] == ["capacity", "load", "allocate"]
+    assert [row[0] for row in seen] == ["capacity", "allocate"]
     for row in seen:
         assert row[1] is worker._held_decode_phase_context
     assert seen[0][2:] == ([1], [2])
-    assert seen[1][2:] == ("mgr", [10])
-    assert seen[2][2:] == ([3], False, True)
+    assert seen[1][2:] == ([3], False, True)
 
 
 def test_integrate_delegator_injects_the_finalize_collaborator(monkeypatch):

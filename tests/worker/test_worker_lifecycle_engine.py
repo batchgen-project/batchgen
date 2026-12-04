@@ -116,6 +116,7 @@ def resident_weight_handoff():
                 "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
                 "require_cuda_graph_flag_supported": no_op,
                 "get_parallel_strategy_manager": lambda _: phase_manager,
+                "verify_manager_model_hooks": no_op,
             },
         )
         worker = SimpleNamespace(

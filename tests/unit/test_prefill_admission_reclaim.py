@@ -134,13 +134,19 @@ def _worker_methods(dist):
         node for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
     )
-    # S10a: a delegated method compiles from its engine body (worker shape).
-    wanted = [
-        worker_shaped_method_node(node.name)
-        if node.name in delegated_method_names()
-        else copy.deepcopy(node)
+    # S10a: a delegated method compiles from its engine body (worker shape),
+    # even after its dead same-name delegator is removed from BatchGenWorker.
+    worker_by_name = {
+        node.name: node
         for node in worker.body
-        if isinstance(node, ast.FunctionDef) and node.name in METHODS
+        if isinstance(node, ast.FunctionDef)
+    }
+    delegated = delegated_method_names()
+    wanted = [
+        worker_shaped_method_node(name)
+        if name in delegated
+        else copy.deepcopy(worker_by_name[name])
+        for name in METHODS
     ]
     assert {node.name for node in wanted} == set(METHODS)
     module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
