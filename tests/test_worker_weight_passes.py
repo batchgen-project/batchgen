@@ -717,22 +717,33 @@ def test_worker_calls_no_removed_weight_buffer_binding():
 
 def test_profiled_prefill_records_the_pass_counts_without_stopping_the_producer():
     prefill = _method("prefill_prepacked")
-    # S5b: the K3 profile record moved verbatim into the worker helper the
-    # engine body calls at the span's former position (spec F3 item 4).
-    # D7.6 converted the driver, so that helper arrives as a keyword-only
-    # collaborator and the call is a bare name; the invariant -- the driver
-    # still records through the worker's own helper, and neither stops the
-    # producer -- is unchanged.
-    profile_log = _method("_emit_k3_prefill_profile_log")
+    # Phase E2-a: the prefill profile log moved onto the active model's
+    # parallel manager (KimiLinearParallelStrategyManager.emit_prefill_profile_log),
+    # called unconditionally via the worker's ``_emit_prefill_profile_log`` hook.
+    profile_log = _method("_emit_prefill_profile_log")
     assert any(
         isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "_emit_k3_prefill_profile_log"
+        and ast.unparse(node.func) == "_emit_prefill_profile_log"
         for node in ast.walk(prefill)
     )
-    assert "_emit_k3_prefill_profile_log" in {
+    assert "_emit_prefill_profile_log" in {
         arg.arg for arg in prefill.args.kwonlyargs
     }
-    for function in (prefill, profile_log):
+    k3_psm_path = (
+        Path(__file__).resolve().parents[1]
+        / "batchgen"
+        / "models"
+        / "moonshotai"
+        / "kimi_linear"
+        / "Parallel_Strategy_Manager.py"
+    )
+    k3_psm_tree = ast.parse(k3_psm_path.read_text())
+    k3_profile_log = next(
+        node for node in ast.walk(k3_psm_tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "emit_prefill_profile_log"
+    )
+    for function in (prefill, profile_log, k3_profile_log):
         assert not any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -740,7 +751,7 @@ def test_profiled_prefill_records_the_pass_counts_without_stopping_the_producer(
             for node in ast.walk(function)
         )
     record = next(
-        node for node in ast.walk(profile_log)
+        node for node in ast.walk(k3_profile_log)
         if isinstance(node, ast.Dict)
         and any(
             isinstance(key, ast.Constant) and key.value == "weight_stream"
@@ -749,8 +760,8 @@ def test_profiled_prefill_records_the_pass_counts_without_stopping_the_producer(
     )
     values = {key.value: ast.unparse(value)
               for key, value in zip(record.keys, record.values)}
-    assert values["weight_stream"] == "self.core_engine.get_weight_stream_profile()"
-    assert values["weight_passes"] == "self._weight_passes.totals"
+    assert values["weight_stream"] == "core_engine.get_weight_stream_profile()"
+    assert values["weight_passes"] == "weight_passes.totals"
 
 
 # The two worker methods that stop the producer: the prefill install, and the
