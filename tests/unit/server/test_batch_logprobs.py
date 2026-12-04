@@ -183,3 +183,137 @@ def test_default_result(scheduler_module):
     scheduler, item = finalize(scheduler_module, "/v1/completions", None, requested_k=None)
     assert item["response"]["body"]["choices"][0]["logprobs"] is None
     scheduler._get_tokenizer.assert_not_called()
+
+
+def test_completion_outlet_gathers_merges_and_emits_token_logprobs():
+    from batchgen.worker.completion import CompletionContext, CompletionOutlet
+
+    h0 = TokenLogprobHistory(1)
+    row0 = torch.tensor([0.5, 1.0])
+    h0.stage(0, row0, row0.argmax())
+    h0.commit(0, 1)
+
+    h1 = TokenLogprobHistory(1)
+    row1 = torch.tensor([2.0, 0.2])
+    h1.stage(1, row1, row1.argmax())
+    h1.commit(1, 0)
+
+    seq = SimpleNamespace(
+        uuid="req-1",
+        global_idx=7,
+        batch_id="batch-1",
+        original_prompt_length=10,
+        prompt_length=10,
+        decoded_length=2,
+        max_decode_length=2,
+        current_context_length=12,
+        eos_reached=False,
+        _rep_detected=False,
+        _lifespan_log=[],
+        prefix_cached_tokens=0,
+        session_id=None,
+        assigned_rank=1,
+        admitted_at=1.0,
+        log_event=lambda *a, **k: None,
+    )
+    pool = SimpleNamespace(get_sequence=lambda u: seq if u == "req-1" else None)
+    traj = SimpleNamespace(
+        trajectory_book=None,
+        publish_pool_capacity=lambda **k: None,
+    )
+    decode_ctx = SimpleNamespace(
+        sched=SimpleNamespace(
+            pool=pool,
+            seq_table=SimpleNamespace(uuid_to_local={}),
+            trajectories=traj,
+            prefix=SimpleNamespace(prefix_sequence_states={}),
+        ),
+        facts=SimpleNamespace(
+            rank=0,
+            world_size=2,
+            rank_ctx=SimpleNamespace(owns_host_kv=lambda s: False),
+        ),
+    )
+    response_queue = Mock()
+    batch_logprobs = {"req-1": h0}
+    outlet = CompletionOutlet(
+        decode_ctx=decode_ctx,
+        completion_ctx=CompletionContext(eos_token_ids=frozenset(), model_context_length=64, rank=0),
+        query_book={},
+        tokenizer=None,
+        pad_token_id=0,
+        detokenization_include_special_tokens=False,
+        response_queue=response_queue,
+        kv_capacity_engine=SimpleNamespace(
+            _release_completed_trajectory_slot=lambda *a, **k: None,
+            _release_completed_slot_index=lambda *a, **k: None,
+        ),
+        step_observability_engine=SimpleNamespace(
+            _maybe_emit_prefix_drain_metric=lambda *a, **k: None,
+        ),
+        batch_logprobs=batch_logprobs,
+    )
+
+    def fake_all_gather(out, local_obj):
+        out[0] = dict(local_obj)
+        out[1] = {"req-1": ("ok", 0), None: {"req-1": dict(h1.records)}}
+
+    with patch("torch.distributed.all_gather_object", side_effect=fake_all_gather):
+        gathered = outlet.gather_completed_tokens(["req-1"])
+    assert gathered == {"req-1": "ok"}
+
+    outlet.report_completion("req-1", gathered_text=gathered["req-1"])
+    assert "req-1" not in batch_logprobs
+    payload = response_queue.put.call_args.args[0]
+    assert payload["token_logprobs"] == [h0.records[0], h1.records[1]]
+
+
+def test_completion_outlet_pops_logprobs_on_non_zero_rank():
+    from batchgen.worker.completion import CompletionContext, CompletionOutlet
+
+    seq = SimpleNamespace(
+        uuid="req-2",
+        global_idx=8,
+        batch_id="batch-1",
+        original_prompt_length=10,
+        prompt_length=10,
+        decoded_length=1,
+        max_decode_length=1,
+        current_context_length=11,
+        eos_reached=False,
+        _rep_detected=False,
+        _lifespan_log=[],
+        prefix_cached_tokens=0,
+        session_id=None,
+        assigned_rank=1,
+        admitted_at=1.0,
+        log_event=lambda *a, **k: None,
+    )
+    decode_ctx = SimpleNamespace(
+        sched=SimpleNamespace(
+            pool=SimpleNamespace(get_sequence=lambda u: seq),
+            trajectories=SimpleNamespace(trajectory_book=None, publish_pool_capacity=lambda **k: None),
+        ),
+    )
+    batch_logprobs = {"req-2": TokenLogprobHistory(1)}
+    response_queue = Mock()
+    outlet = CompletionOutlet(
+        decode_ctx=decode_ctx,
+        completion_ctx=CompletionContext(eos_token_ids=frozenset(), model_context_length=64, rank=1),
+        query_book={},
+        tokenizer=None,
+        pad_token_id=0,
+        detokenization_include_special_tokens=False,
+        response_queue=response_queue,
+        kv_capacity_engine=SimpleNamespace(
+            _release_completed_trajectory_slot=lambda *a, **k: None,
+            _release_completed_slot_index=lambda *a, **k: None,
+        ),
+        step_observability_engine=SimpleNamespace(
+            _maybe_emit_prefix_drain_metric=lambda *a, **k: None,
+        ),
+        batch_logprobs=batch_logprobs,
+    )
+    outlet.report_completion("req-2", gathered_text="x")
+    assert "req-2" not in batch_logprobs
+    response_queue.put.assert_not_called()

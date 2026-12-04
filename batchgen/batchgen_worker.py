@@ -3013,7 +3013,9 @@ class BatchGenWorker:
 				parts = rank_tokens.pop(None, None)
 				if parts and self.rank == 0:
 					for uuid, records in parts.items():
-						self._batch_logprobs[uuid].merge(records)
+						history = self._batch_logprobs.get(uuid)
+						if history is not None and records is not history.records:
+							history.merge(records)
 				for uuid, (text, cached) in rank_tokens.items():
 					merged[uuid] = text
 					if cached is None:
@@ -3139,7 +3141,11 @@ class BatchGenWorker:
 		if getattr(self, "_batch_logprobs", None) and batch_sequences:
 			for row, seq in enumerate(batch_sequences):
 				history = self._batch_logprobs.get(seq.uuid)
-				if history is not None and self._owns_host_kv(seq):
+				if (
+					history is not None
+					and self._owns_host_kv(seq)
+					and not self._is_sequence_completed(seq)
+				):
 					history.stage(seq.decoded_length, logits[row], selected[row])
 		return selected
 
@@ -11750,6 +11756,7 @@ class BatchGenWorker:
 			response_queue=self._response_queue,
 			kv_capacity_engine=kv_engine,
 			step_observability_engine=obs_engine,
+			batch_logprobs=getattr(self, "_batch_logprobs", None),
 		)
 
 	def _apply_boundary_decisions(
