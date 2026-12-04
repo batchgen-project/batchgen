@@ -189,7 +189,6 @@ from batchgen.query_book import (
 	reset_query_book,
 )
 from batchgen.config.decode_strategy import DecodeStrategy, strategy_for
-from batchgen.config.legacy_kv_accounting import legacy_past_kv_byte_size
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.trajectory_store import (
     TrajectoryStore,
