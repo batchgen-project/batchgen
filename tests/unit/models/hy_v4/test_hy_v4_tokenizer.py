@@ -311,18 +311,17 @@ class TestHFOracle:
             tok.apply_chat_template(msgs, tokenize=False, tools=SAMPLE_TOOLS)
 
 
-class TestRegistryInertness:
-    """PR-split documentation: the class registers under type 'hy_v4', but the
-    core-only TOKENIZER_NAME_PATTERNS has no HY4 entry yet (PR-B). Until it
-    lands, name-based detection must NOT resolve to hy_v4 — this test flips
-    when PR-B lands, reminding us to remove the inertness assertion."""
+class TestRegistryRouting:
+    """Verify HY4 model aliases resolve to HyV4Tokenizer once core registry landed."""
 
-    def test_type_registered_but_name_not_routed(self):
+    def test_type_registered_and_names_routed(self):
         from batchgen.config.tokenizer_registry import (
             TOKENIZER_NAME_PATTERNS,
             TOKENIZER_REGISTRY,
+            resolve_tokenizer_type,
         )
         assert TOKENIZER_REGISTRY.get("hy_v4") is HyV4Tokenizer
-        assert not any(
-            v == "hy_v4" for v in TOKENIZER_NAME_PATTERNS.values()
-        ), "PR-B landed: delete this inertness assertion and add routing tests"
+        assert any(v == "hy_v4" for v in TOKENIZER_NAME_PATTERNS.values())
+        for name in ("tencent/Hy4", "tencent-Hy4", "hy4-a49b"):
+            assert resolve_tokenizer_type(name) == "hy_v4"
+            assert TOKENIZER_REGISTRY[resolve_tokenizer_type(name)] is HyV4Tokenizer

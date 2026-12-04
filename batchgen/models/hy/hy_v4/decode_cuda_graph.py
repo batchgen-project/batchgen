@@ -62,6 +62,7 @@ from batchgen.models.hy.hy_v4.serving_attn import (
 from batchgen.models.hy.hy_v4.serving_indexer import (
     ensure_rotary_tables,
     project_index_q_and_gates,
+    quantize_index_q_and_fold_gates,
     write_decode_index_keys_fp8,
 )
 from batchgen.models.wrappers import AttnWrapperBase
@@ -781,10 +782,14 @@ class HyV4DecodeStepGraph:
                     q_idx, gates = project_index_q_and_gates(
                         attn.indexer, q_a_norm, normed, cos, sin
                     )
+                    q_fp8, score_weights = quantize_index_q_and_fold_gates(q_idx, gates)
+                    st.q_fp8.view(
+                        bucket, self.index_n_heads, self.index_head_dim
+                    ).copy_(q_fp8)
                     paged_mqa_score_and_topk_prepared_out(
                         q=q_idx,
                         aux_blocked_k=aux_blocked_k,
-                        head_gates=gates,
+                        head_gates=score_weights,
                         cache_seqlens=st.cache_seqlens,
                         q_fp8=st.q_fp8,
                         block_table=st.mqa_block_table,
@@ -797,6 +802,7 @@ class HyV4DecodeStepGraph:
                         index_head_dim=self.index_head_dim,
                         page_size=self._aux_page_size,
                         num_valid_tokens=num_valid_tokens,
+                        q_prequantized=True,
                     )
                     clamped_topk = torch.minimum(st.top_k, cap_i32)
                     transform_selected_positions_out(

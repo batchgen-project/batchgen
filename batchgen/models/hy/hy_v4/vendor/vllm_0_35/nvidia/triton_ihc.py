@@ -310,13 +310,18 @@ def triton_ihc_post(
         return torch.empty((0, hc_mult, hidden_size), dtype=x.dtype, device=x.device)
 
     use_inplace = bool(inplace and residual.dtype == x.dtype)
+    if num_valid_tokens is not None and not use_inplace:
+        raise ValueError(
+            "triton_ihc_post with num_valid_tokens requires inplace=True and "
+            "residual.dtype == x.dtype"
+        )
     if use_inplace:
         output = residual
     else:
         output = torch.empty(
             (num_tokens, hc_mult, hidden_size), dtype=x.dtype, device=x.device
         )
-    has_valid = bool(use_inplace and num_valid_tokens is not None)
+    has_valid = bool(num_valid_tokens is not None)
     nv_ptr = num_valid_tokens if has_valid else output
     _ihc_post_kernel[(num_tokens, triton.cdiv(hidden_size, _BLOCK_D))](
         x,

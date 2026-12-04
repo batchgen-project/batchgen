@@ -229,7 +229,8 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 aux = ps.host_paged_kv_worker_view_aux
                 if aux is None or getattr(aux, "is_page_split", False):
                     raise NotImplementedError(
-                        "HyV4 paged prefill requires a plain auxiliary host KV view for indexer keys"
+                        "HyV4 non-prepacked eager paged prefill requires a plain "
+                        "auxiliary host KV view; use prepacked prefill for page-split FP8 aux KV"
                     )
             AttnWrapperBase.retire_pending_prefill_offloads_before_layer(self.layer_idx)
         return self._forward_eager(
