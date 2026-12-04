@@ -1650,6 +1650,177 @@ def execute_decode_step_forward_and_sample(
     )
 
 
+_READBACK_SHUTDOWN = "shutdown"
+_READBACK_COMPLETED = "completed"
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeStepReadbackOutcome:
+    control: str
+    pending_step: Any
+    new_tokens_pinned: Any
+    forward_ms_delta: float
+
+
+def complete_decode_step_readback(
+    *,
+    deferred_readback: bool,
+    new_tokens: Any,
+    batch: List[int],
+    batch_sequences: list,
+    local_iteration: int,
+    forward_start: float,
+    split_t0: float,
+    split_t1: float,
+    torch_device: Any,
+    readback_ring: Any,
+    pending_step: Any,
+    new_tokens_pinned: Any,
+    new_tokens_ready: Any,
+    pending_kv_append_tasks: list,
+    step_split: Any,
+    fwd_ring: Any,
+    probe: Any,
+    finish_deferred_decode_step: Callable[..., Any],
+    begin_deferred_decode_step: Callable[..., Any],
+    flush_deferred_kv_to_host: Callable[[], None],
+    wait_decode_tokens: Callable[[Any], Any],
+    wait_pending_kv_append_tasks: Callable[..., Any],
+    cohort_shutdown_requested: Callable[[], bool],
+    is_sequence_completed: Callable[[Any], bool],
+    append_trajectory_tokens: Callable[[list, list], None],
+    apply_decode_row_token: Callable[[Any, int, int, int], None],
+) -> DecodeStepReadbackOutcome:
+    """Complete deferred or immediate token readback, host KV drain, writeback, and timing."""
+    if deferred_readback:
+        bs = new_tokens.shape[0]
+        rb_slot = readback_ring.launch(
+            new_tokens, bs, torch.cuda.current_stream(torch_device)
+        )
+        split_t2 = time.perf_counter()
+        rb_marks = []
+        if pending_step is not None:
+            finish = finish_deferred_decode_step(
+                pending_step, readback_ring, overlapped=True, marks=rb_marks
+            )
+            pending_step = None
+            if finish != _DECODE_WAIT_COMPLETED:
+                return DecodeStepReadbackOutcome(
+                    control=_READBACK_SHUTDOWN,
+                    pending_step=pending_step,
+                    new_tokens_pinned=new_tokens_pinned,
+                    forward_ms_delta=0.0,
+                )
+        else:
+            rb_marks = [split_t2, split_t2, split_t2]
+        flush_deferred_kv_to_host()
+        split_kv = time.perf_counter()
+        pending_step = begin_deferred_decode_step(
+            batch, batch_sequences, rb_slot, bs, local_iteration
+        )
+        split_end = time.perf_counter()
+        forward_ms_delta = (split_end - forward_start) * 1000
+        accumulate_decode_step_split(
+            step_split,
+            deferred_decode_step_marks(
+                forward_start, split_t0, split_t1, split_t2,
+                rb_marks[0], rb_marks[1], rb_marks[2],
+                split_kv, split_end,
+            ),
+        )
+        harvested = fwd_ring.harvest()
+        if probe is not None:
+            for tag, elapsed_ms in harvested:
+                probe.record(tag, elapsed_ms)
+        from batchgen.timing import get_decode_timer
+        dt = get_decode_timer()
+        if dt and dt.enabled:
+            dt.log_summary()
+            dt.reset()
+        return DecodeStepReadbackOutcome(
+            control=_READBACK_COMPLETED,
+            pending_step=pending_step,
+            new_tokens_pinned=new_tokens_pinned,
+            forward_ms_delta=forward_ms_delta,
+        )
+
+    bs = new_tokens.shape[0]
+    if bs > new_tokens_pinned.shape[0]:
+        new_tokens_pinned = torch.empty(bs, 1, dtype=torch.long, pin_memory=True)
+    new_tokens_pinned[:bs].copy_(new_tokens[:bs], non_blocking=True)
+    new_tokens_ready.record(torch.cuda.current_stream(torch_device))
+
+    flush_deferred_kv_to_host()
+    split_t2 = time.perf_counter()
+    decode_wait = wait_decode_tokens(new_tokens_ready)
+    split_t3 = time.perf_counter()
+
+    if decode_wait == _DECODE_WAIT_ABANDONED:
+        return DecodeStepReadbackOutcome(
+            control=_READBACK_SHUTDOWN,
+            pending_step=pending_step,
+            new_tokens_pinned=new_tokens_pinned,
+            forward_ms_delta=0.0,
+        )
+
+    if pending_kv_append_tasks:
+        wait_pending_kv_append_tasks(defer_errors=True)
+
+    if cohort_shutdown_requested():
+        return DecodeStepReadbackOutcome(
+            control=_READBACK_SHUTDOWN,
+            pending_step=pending_step,
+            new_tokens_pinned=new_tokens_pinned,
+            forward_ms_delta=0.0,
+        )
+
+    split_t4 = time.perf_counter()
+    new_token_ids = new_tokens_pinned[:bs].reshape(-1).tolist()
+    if len(new_token_ids) < len(batch_sequences):
+        raise RuntimeError(
+            f"decode sampled {len(new_token_ids)} tokens for "
+            f"{len(batch_sequences)} rows"
+        )
+
+    row_active = [
+        not is_sequence_completed(seq) for seq in batch_sequences
+    ]
+    append_trajectory_tokens(
+        [seq for seq, live in zip(batch_sequences, row_active) if live],
+        [tok for tok, live in zip(new_token_ids, row_active) if live],
+    )
+
+    for i, (_local_idx, seq) in enumerate(zip(batch, batch_sequences)):
+        if not row_active[i]:
+            continue
+        seq.advance_one_token()
+        token_id = new_token_ids[i]
+        apply_decode_row_token(seq, token_id, i, local_iteration)
+
+    split_t5 = time.perf_counter()
+    forward_ms_delta = (split_t5 - forward_start) * 1000
+    accumulate_decode_step_split(
+        step_split,
+        (forward_start, split_t0, split_t1, split_t2, split_t3, split_t4, split_t5),
+    )
+    harvested = fwd_ring.harvest()
+    if probe is not None:
+        for tag, elapsed_ms in harvested:
+            probe.record(tag, elapsed_ms)
+
+    from batchgen.timing import get_decode_timer
+    dt = get_decode_timer()
+    if dt and dt.enabled:
+        dt.log_summary()
+        dt.reset()
+    return DecodeStepReadbackOutcome(
+        control=_READBACK_COMPLETED,
+        pending_step=pending_step,
+        new_tokens_pinned=new_tokens_pinned,
+        forward_ms_delta=forward_ms_delta,
+    )
+
+
 class DecodeModelStateBinder(Protocol):
     def _bind_decode_entry_model_state(
         self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch
@@ -2084,208 +2255,44 @@ class DecoupledGpuDecode:
             # End marker, queued on the same stream ahead of the token copy below.
             _fwd_ring.end(_fwd_slot, torch.cuda.current_stream(self.torch_device), tag=_probe_tag)
 
-            if _deferred_readback:
-                # [DEFERRED_READBACK] This step is enqueued; only now wait for
-                # the PREVIOUS step's tokens, so its host tail (KV drain,
-                # bookkeeping, next setup) runs while this forward runs.
-                bs = new_tokens.shape[0]
-                _rb_slot = _readback_ring.launch(
-                    new_tokens, bs, torch.cuda.current_stream(self.torch_device)
-                )
-                _split_t2 = time.perf_counter()
-                _rb_marks = []
-                if _pending_step is not None:
-                    _finish = self._finish_deferred_decode_step(
-                        _pending_step, _readback_ring, overlapped=True, marks=_rb_marks
-                    )
-                    _pending_step = None
-                    if _finish != _DECODE_WAIT_COMPLETED:
-                        self._cohort_shutdown_observed = True
-                        self._quiesce_decode_for_cohort_shutdown(pending_async_task)
-                        return decode_uuids, batch
-                else:
-                    _rb_marks = [_split_t2, _split_t2, _split_t2]
-                # One step's host-KV appends in flight at a time: the previous
-                # step's were drained just above.
-                self._flush_deferred_kv_to_host()
-                _split_kv = time.perf_counter()
-                _pending_step = self._begin_deferred_decode_step(
-                    batch, batch_sequences, _rb_slot, bs, local_iteration
-                )
-                _split_end = time.perf_counter()
-                self._cumulative_forward_ms += (_split_end - forward_start) * 1000
-                accumulate_decode_step_split(
-                    _step_split,
-                    deferred_decode_step_marks(
-                        forward_start, _split_t0, _split_t1, _split_t2,
-                        _rb_marks[0], _rb_marks[1], _rb_marks[2],
-                        _split_kv, _split_end,
-                    ),
-                )
-                _harvested = _fwd_ring.harvest()
-                if _probe is not None:
-                    for _tag, _elapsed_ms in _harvested:
-                        _probe.record(_tag, _elapsed_ms)
-                from batchgen.timing import get_decode_timer
-                _dt = get_decode_timer()
-                if _dt and _dt.enabled:
-                    _dt.log_summary()
-                    _dt.reset()
-                continue
-
-            # P1: Non-blocking GPU→CPU token transfer via pinned memory. Record the
-            # exact token-readback boundary before launching host-KV copies on their
-            # independent D2H stream.
-            bs = new_tokens.shape[0]
-            if bs > _new_tokens_pinned.shape[0]:
-                _new_tokens_pinned = torch.empty(bs, 1, dtype=torch.long, pin_memory=True)
-            _new_tokens_pinned[:bs].copy_(new_tokens[:bs], non_blocking=True)
-            _new_tokens_ready.record(torch.cuda.current_stream(self.torch_device))
-
-            # Host-KV offload orders its own stream with a device-side event, so
-            # launching it needs no host wait. The host first waits for the
-            # sampled-token readback (needed for exact EOS and output bookkeeping),
-            # then drains the append tasks below.
-            self._flush_deferred_kv_to_host()
-            _split_t2 = time.perf_counter()
-            # --- The measured production wedge point, made pollable ---
-            # This was a blocking `_new_tokens_ready.synchronize()`.  A rank
-            # whose peer died mid-decode blocks there below Python and runs
-            # nothing again: the teardown boundary below is unreachable, and
-            # aborting the dead communicator does not free it.
-            # _wait_decode_tokens keeps
-            # that exact call, byte for byte, whenever the shutdown probe is
-            # unarmed, and otherwise polls the event so the flag can be seen.
-            _decode_wait = self._wait_decode_tokens(_new_tokens_ready)
-            _split_t3 = time.perf_counter()
-
-            # --- Decode-step teardown boundary (the abandoned token wait) ---
-            # The wait gave up on an event that may never fire, so NOTHING this
-            # step produced may be read: the sampled tokens are not in the
-            # pinned buffer, and the step's host-KV appends are parked behind
-            # the same dead device work.  That is why this exit sits BEFORE the
-            # per-step drain below rather than after it -- that drain is
-            # unbounded and ends in a device sync, i.e. the same unwakeable
-            # state one level down.  The D1 invariant it exists for is kept
-            # instead by _quiesce_decode_for_cohort_shutdown, which runs the
-            # same local drain under a deadline and self-exits rather than
-            # unwind with those unlocked page-table readers still live.
-            #
-            # As with the two flag checks, the exit RETURNS (a break would run
-            # the post-loop drain, which syncs errors across ranks on the
-            # aborted communicator) and latches, so the supervisor names this
-            # ordered-via-decode-boundary.
-            if _decode_wait == _DECODE_WAIT_ABANDONED:
+            _rb_out = complete_decode_step_readback(
+                deferred_readback=_deferred_readback,
+                new_tokens=new_tokens,
+                batch=batch,
+                batch_sequences=batch_sequences,
+                local_iteration=local_iteration,
+                forward_start=forward_start,
+                split_t0=_split_t0,
+                split_t1=_split_t1,
+                torch_device=self.torch_device,
+                readback_ring=_readback_ring,
+                pending_step=_pending_step,
+                new_tokens_pinned=_new_tokens_pinned,
+                new_tokens_ready=_new_tokens_ready,
+                pending_kv_append_tasks=self._pending_kv_append_tasks,
+                step_split=_step_split,
+                fwd_ring=_fwd_ring,
+                probe=_probe,
+                finish_deferred_decode_step=self._finish_deferred_decode_step,
+                begin_deferred_decode_step=self._begin_deferred_decode_step,
+                flush_deferred_kv_to_host=self._flush_deferred_kv_to_host,
+                wait_decode_tokens=self._wait_decode_tokens,
+                wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+                cohort_shutdown_requested=self._cohort_shutdown_requested,
+                is_sequence_completed=self._is_sequence_completed,
+                append_trajectory_tokens=self._append_trajectory_tokens,
+                apply_decode_row_token=self._apply_decode_row_token,
+            )
+            _pending_step = _rb_out.pending_step
+            _new_tokens_pinned = _rb_out.new_tokens_pinned
+            _rb_control = _rb_out.control
+            _rb_ms_delta = _rb_out.forward_ms_delta
+            del _rb_out
+            if _rb_control == _READBACK_SHUTDOWN:
                 self._cohort_shutdown_observed = True
                 self._quiesce_decode_for_cohort_shutdown(pending_async_task)
                 return decode_uuids, batch
-
-            # [KV_APPEND_DRAIN] Complete this step's host appends before the
-            # next step. Each task is a std::async thread that reads the worker
-            # view's page table on its own thread at execution time, with no
-            # lock. Letting up to 256 of them stay in flight across steps meant
-            # they could overlap the next admission wave's register/allocate on
-            # the main thread; a torn read then lands one token's KV in a page
-            # that now belongs to a freshly prefilled sequence. Measured on the
-            # 512x4096 K3 contract: every victim was in a wave after the first
-            # and collapsed at its 2nd or ~28th token, while the first wave (no
-            # page-table mutation in flight) was clean. The drain sits after the
-            # token readback only so its wait (which ends in a full device sync)
-            # gets its own split slot instead of being charged to the copy
-            # launch; nothing between the launch above and here touches a page
-            # table. defer_errors=True keeps it a purely local wait (a guarded
-            # collective would deadlock when only some ranks have tasks); the
-            # deferred errors surface at the next boundary PHASE 0 or loop-exit
-            # drain, both of which sync errors across ranks.
-            if self._pending_kv_append_tasks:
-                self._wait_pending_kv_append_tasks(defer_errors=True)
-
-            # --- Decode-step teardown boundary (the measured wedge point) ---
-            # The sync a few lines up is where a rank whose peer died mid-decode
-            # is stuck, far below Python, and where the cohort abort releases it.
-            # The release is SILENT: the sync returns normally and nothing raises
-            # afterwards -- in graph mode nothing ever will -- so this flag test
-            # is the only thing that can retire the freed rank.  It sits as close
-            # to the sync as the step's own invariants allow, because the window
-            # is finite: the rank resumes stepping and then re-wedges
-            # permanently, with no second warning.
-            #
-            # It sits AFTER the drain above, not before it, and that ordering is
-            # a correctness requirement rather than a preference.  The appends
-            # this step launched are std::async threads holding unlocked
-            # pointers into the worker view's page table, and the ordered
-            # teardown this exit leads to releases that mapping.  Returning with
-            # them still in flight is a use-after-free during teardown, so the
-            # step always finishes draining what it started.
-            #
-            # The exit is a RETURN, not a break.  Breaking would fall into this
-            # loop's post-loop cleanup, which drains with
-            # sync_distributed_errors=True and so issues a fresh
-            # dist.all_gather_object on the communicator that was just aborted
-            # -- which the dead peer will never join.
-            if self._cohort_shutdown_requested():
-                self._cohort_shutdown_observed = True
-                self._quiesce_decode_for_cohort_shutdown(pending_async_task)
-                return decode_uuids, batch
-
-            _split_t4 = time.perf_counter()
-            # One host read of this step's sampled tokens for the whole
-            # microbatch, replacing two `.item()` calls per row below.
-            new_token_ids = _new_tokens_pinned[:bs].reshape(-1).tolist()
-            if len(new_token_ids) < len(batch_sequences):
-                raise RuntimeError(
-                    f"decode sampled {len(new_token_ids)} tokens for "
-                    f"{len(batch_sequences)} rows"
-                )
-
-            # [COMPLETED_ROW_SKIP] A row that is already retired must not
-            # receive a trajectory token and must not be advanced below;
-            # losing this skip writes a token into a retired row's book.
-            # The predicate is still evaluated exactly once per row, and it
-            # reads only that row's own fields, so deciding every row before
-            # the appends cannot change any row's answer.
-            _row_active = [
-                not self._is_sequence_completed(seq) for seq in batch_sequences
-            ]
-            # One batched QueryBook append for the step, over the live rows
-            # only, instead of one pybind call per row.
-            self._append_trajectory_tokens(
-                [seq for seq, live in zip(batch_sequences, _row_active) if live],
-                [tok for tok, live in zip(new_token_ids, _row_active) if live],
-            )
-
-            # Update sequences (reuse batch_sequences from forward pass setup)
-            for i, (local_idx, seq) in enumerate(zip(batch, batch_sequences)):
-                if not _row_active[i]:
-                    continue
-
-                seq.advance_one_token()
-
-                # Already on the host from this step's single tolist()
-                token_id = new_token_ids[i]
-                self._apply_decode_row_token(seq, token_id, i, local_iteration)
-
-            _split_t5 = time.perf_counter()
-            self._cumulative_forward_ms += (_split_t5 - forward_start) * 1000
-            # Per-step CPU wall split (setup, fwd_launch, kv_launch, readback,
-            # kv_drain, bookkeeping), without adding any device sync of its own.
-            accumulate_decode_step_split(
-                _step_split,
-                (forward_start, _split_t0, _split_t1, _split_t2, _split_t3, _split_t4, _split_t5),
-            )
-            # Non-blocking harvest of finished forward timing pairs; elapsed
-            # time is read only from pairs whose two events already completed.
-            _harvested = _fwd_ring.harvest()
-            if _probe is not None:
-                for _tag, _elapsed_ms in _harvested:
-                    _probe.record(_tag, _elapsed_ms)
-
-            # Decode timing ablation (BATCHGEN_DECODE_TIMING=1)
-            from batchgen.timing import get_decode_timer
-            _dt = get_decode_timer()
-            if _dt and _dt.enabled:
-                _dt.log_summary()
-                _dt.reset()
+            self._cumulative_forward_ms += _rb_ms_delta
 
         finish_decode_round(
             rank=self.rank,

@@ -36,9 +36,13 @@ def _method(name):
 
 
 def _is_wait_call(node):
-    return (isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "_wait_pending_kv_append_tasks")
+    return (
+        isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "_wait_pending_kv_append_tasks")
+            or (isinstance(node.func, ast.Name) and node.func.id == "wait_pending_kv_append_tasks")
+        )
+    )
 
 
 def _stmt_calls(stmt, func_src):
@@ -60,24 +64,18 @@ def test_flush_only_launches_appends():
 
 
 def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
-    fn = _method("decoding_continuous")
-    loop = next(n for n in fn.body
-                if isinstance(n, ast.While) and ast.unparse(n.test) == "decode_uuids")
-    body = loop.body
+    engine_tree = ast.parse(ENGINE.read_text())
+    rb_fn = next(
+        n for n in engine_tree.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name == "complete_decode_step_readback"
+    )
+    body = rb_fn.body
 
-    flush = _single(body, lambda s: _stmt_calls(s, "self._flush_deferred_kv_to_host"),
+    flush = _single(body, lambda s: _stmt_calls(s, "flush_deferred_kv_to_host"),
                     "host-KV append launch")
-    # The readback is now a bounded, pollable wait on the same event instead of
-    # a blocking `_new_tokens_ready.synchronize()`: a rank whose peer died
-    # mid-decode blocks in that sync below Python and never reaches the drain
-    # below at all. `_wait_decode_tokens` still performs exactly that sync when
-    # no cohort teardown probe is armed, and still returns only once the event
-    # has fired on every path that reports COMPLETED, so the drain's ordering
-    # requirement is unchanged.
-    readback = _single(body, lambda s: _stmt_calls(s, "self._wait_decode_tokens"),
+    readback = _single(body, lambda s: _stmt_calls(s, "wait_decode_tokens"),
                        "sampled-token readback")
-    # The per-step drain is an `if` whose own body is the wait. The boundary
-    # block's watermark wait is nested deeper and is a different drain.
     drain = _single(
         body,
         lambda s: isinstance(s, ast.If) and any(
@@ -93,9 +91,9 @@ def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
     assert flush < readback < drain < bookkeeping
 
     stmt = body[drain]
-    # `if self._pending_kv_append_tasks:` -- a bare truthiness guard
-    assert isinstance(stmt.test, ast.Attribute) and \
-        stmt.test.attr == "_pending_kv_append_tasks", (
+    # `if pending_kv_append_tasks:` -- a bare truthiness guard
+    assert isinstance(stmt.test, ast.Name) and \
+        stmt.test.id == "pending_kv_append_tasks", (
             "the wait must not be gated on a task-count threshold: "
             + ast.dump(stmt.test))
     assert not stmt.orelse
@@ -124,10 +122,15 @@ def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
         if not exits:
             continue
         assert len(exits) == 1 and isinstance(exits[0], ast.Return), ast.dump(stmt)
-        quiesces = [n for n in ast.walk(stmt)
-                    if isinstance(n, ast.Call)
-                    and ast.unparse(n.func)
-                    == "self._quiesce_decode_for_cohort_shutdown"]
-        assert len(quiesces) == 1, (
+        assert "_READBACK_SHUTDOWN" in ast.unparse(exits[0]), (
             "an exit between the append launch and the per-step drain must "
-            "drain through the bounded quiesce instead: " + ast.unparse(stmt))
+            "signal _READBACK_SHUTDOWN so the caller quiesces: " + ast.unparse(stmt)
+        )
+    run_fn = _method("decoding_continuous")
+    shutdown_handlers = [
+        n for n in ast.walk(run_fn)
+        if isinstance(n, ast.If)
+        and ast.unparse(n.test) == "_rb_control == _READBACK_SHUTDOWN"
+    ]
+    assert len(shutdown_handlers) == 1
+    assert "self._quiesce_decode_for_cohort_shutdown" in ast.unparse(shutdown_handlers[0])

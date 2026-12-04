@@ -81,6 +81,16 @@ def _loop_exits(stmts):
     return found
 
 
+def _readback_helper():
+    source = ENGINE.read_text()
+    tree = ast.parse(source)
+    return next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "complete_decode_step_readback"
+    )
+
+
 def test_forward_event_pair_brackets_forward_and_sample():
     _, fn = _decoding_continuous()
     body = _decode_loop(fn).body
@@ -95,18 +105,21 @@ def test_forward_event_pair_brackets_forward_and_sample():
     )
     t1 = _index(body, _assigns("_split_t1"), "_split_t1")
     end = _index(body, _calls("_fwd_ring.end"), "_fwd_ring.end")
-    token_copy = _index(body, _calls("_new_tokens_pinned[:bs].copy_"), "token copy")
+    readback = _index(body, _calls("complete_decode_step_readback"), "readback call")
 
-    assert begin == t0 + 1 and begin < forward < t1 < end < token_copy
+    assert begin == t0 + 1 and begin < forward < t1 < end < readback
     # The end marker is recorded on the stream that produced the tokens.
     assert "current_stream(self.torch_device)" in ast.unparse(body[end])
     # Every begun slot reaches end(): nothing between them can leave the
     # decode-loop iteration early.
     assert _loop_exits(body[begin + 1:end]) == []
 
+    rb_body = _readback_helper().body
+    _index(rb_body, _calls("new_tokens_pinned[:bs].copy_"), "token copy")
+
 
 def test_forward_events_are_timing_events_harvested_after_the_split():
-    source, fn = _decoding_continuous()
+    source, _ = _decoding_continuous()
     initialize = next(
         node for node in ast.parse(source).body
         if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
@@ -119,14 +132,14 @@ def test_forward_events_are_timing_events_harvested_after_the_split():
     assert ast.unparse(ring_ctor[0].args[0]) == "FORWARD_EVENT_RING_SLOTS"
     assert "torch.cuda.Event(enable_timing=True)" in ast.unparse(ring_ctor[0].args[1])
 
-    body = _decode_loop(fn).body
-    t5 = _index(body, _assigns("_split_t5"), "_split_t5")
+    body = _readback_helper().body
+    t5 = _index(body, _assigns("split_t5"), "split_t5")
     accumulate = _index(body, _calls("accumulate_decode_step_split"), "split accumulate")
-    harvest = _index(body, _calls("_fwd_ring.harvest"), "_fwd_ring.harvest")
+    harvest = _index(body, _calls("fwd_ring.harvest"), "fwd_ring.harvest")
     assert t5 < accumulate < harvest
     marks = ast.unparse(body[accumulate].value.args[1])
     assert marks == (
-        "(forward_start, _split_t0, _split_t1, _split_t2, _split_t3, _split_t4, _split_t5)"
+        "(forward_start, split_t0, split_t1, split_t2, split_t3, split_t4, split_t5)"
     )
 
 

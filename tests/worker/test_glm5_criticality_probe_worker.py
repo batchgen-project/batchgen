@@ -468,13 +468,18 @@ def test_decode_loop_updates_the_table_before_each_glm5_replay_and_tags_the_pair
     ]
     assert len(ends) == 1
     assert [ast.unparse(kw.value) for kw in ends[0].keywords if kw.arg == "tag"] == ["_probe_tag"]
+    rb = next(
+        node for node in ENGINE_TREE.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "complete_decode_step_readback"
+    )
     harvests = [
-        node for node in ast.walk(loop)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_fwd_ring.harvest"
+        node for node in ast.walk(rb)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "fwd_ring.harvest"
     ]
     records = [
-        node for node in ast.walk(loop)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_probe.record"
+        node for node in ast.walk(rb)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "probe.record"
     ]
     assert len(harvests) == 2 and len(records) == 2
     finish = next(
