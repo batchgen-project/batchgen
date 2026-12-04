@@ -627,16 +627,17 @@ def test_helpers():
 # --------------------------------------------------------------------------- #
 
 def _bind_decode(monkeypatch, primary, aux, seq_ids, lengths, *, primary_cb, aux_cb):
-    monkeypatch.setattr(AttnWrapperBase, "position_ids",
+    ps = AttnWrapperBase.current_phase_state()
+    monkeypatch.setattr(ps, "position_ids",
                         torch.tensor([[n - 1] for n in lengths]), raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "cache_seqlens",
+    monkeypatch.setattr(ps, "cache_seqlens",
                         torch.tensor(lengths, dtype=torch.int32), raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "max_seqlen", max(lengths), raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager", primary, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "gpu_paged_kv_manager_aux", aux, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "cur_batch", seq_ids, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback", primary_cb, raising=False)
-    monkeypatch.setattr(AttnWrapperBase, "kv_append_callback_aux", aux_cb, raising=False)
+    monkeypatch.setattr(ps, "max_seqlen", max(lengths), raising=False)
+    monkeypatch.setattr(ps, "gpu_paged_kv_manager", primary, raising=False)
+    monkeypatch.setattr(ps, "gpu_paged_kv_manager_aux", aux, raising=False)
+    monkeypatch.setattr(ps, "cur_batch", seq_ids, raising=False)
+    monkeypatch.setattr(ps, "kv_append_callback", primary_cb, raising=False)
+    monkeypatch.setattr(ps, "kv_append_callback_aux", aux_cb, raising=False)
 
 
 def test_wrapper_appends_both_host_regions(writer, monkeypatch):

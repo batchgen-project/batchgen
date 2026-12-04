@@ -720,11 +720,11 @@ class Glm5WholeModelSegment:
         bucket_size = int(input_ids.shape[0])
         self._set_moe_bucket_state(bucket_size, rank_token_counts)
 
-        old_cache_seqlens = AttnWrapperBase.cache_seqlens
-        old_position_ids = AttnWrapperBase.position_ids
-        old_max_seqlen = AttnWrapperBase.max_seqlen
-        old_kv_cb = AttnWrapperBase.kv_append_callback
-        old_aux_cb = AttnWrapperBase.kv_append_callback_aux
+        old_cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
+        old_position_ids = AttnWrapperBase.current_phase_state().position_ids
+        old_max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
+        old_kv_cb = AttnWrapperBase.current_phase_state().kv_append_callback
+        old_aux_cb = AttnWrapperBase.current_phase_state().kv_append_callback_aux
         old_dsa_short_count = GLM5AttnWrapper._dsa_short_count
         old_primary_slots = GLM5AttnWrapper.glm5_decode_primary_slot_indices
         old_aux_slots = GLM5AttnWrapper.glm5_decode_aux_slot_indices
