@@ -77,7 +77,7 @@ logger = logging.getLogger(__name__)
 #   all_gather: 3 collectives, 1/8 inter-node payload) and FA3 num_splits=1.
 DEFAULT_HY4_TP8_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_HY4_TP1_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
-_DP_FULL_MAX_BUCKET = 128
+_DP_FULL_MAX_BUCKET = 48
 _FA3_AUTOSPLIT_MAX_BUCKET = 32
 _WARMUP_ITERS = 3
 

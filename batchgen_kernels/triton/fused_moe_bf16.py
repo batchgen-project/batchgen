@@ -328,9 +328,9 @@ def moe_align_block_size(
 
 
 def _pick_config(m_slots: int, num_experts: int = 256):
-    if num_experts <= 16 and 2048 <= m_slots <= 4096:
+    if num_experts <= 16 and 2048 < m_slots <= 4096:
         return _CONFIG_MED
-    if m_slots <= 1024 or (num_experts <= 16 and m_slots < 2048):
+    if m_slots <= 1024 or (num_experts <= 16 and m_slots <= 2048):
         return _CONFIG_SMALL
     return _CONFIG_LARGE
 
