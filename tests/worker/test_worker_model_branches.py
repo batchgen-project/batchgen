@@ -83,3 +83,38 @@ def test_worker_and_engine_model_branch_spans_only_shrink():
         "Model-branch spans changed; update KNOWN_MODEL_BRANCH_SPANS when "
         f"shrinking: measured={measured} budget={KNOWN_MODEL_BRANCH_SPANS}"
     )
+
+
+MODEL_DEF_RE = re.compile(
+    r"(glm|kimi|k3|k25|k2_5|k2\.5|k2\.6|deepseek|gpt_oss|qwen|minimax|mixtral|dsa)",
+    re.IGNORECASE,
+)
+WORKER_ARCH_DEF_RE = re.compile(
+    r"(glm|kimi|k3|k25|k2_5|k2\.5|k2\.6|deepseek|gpt_oss|qwen|minimax|mixtral|dsa|kda)",
+    re.IGNORECASE,
+)
+
+
+def test_worker_and_engine_have_no_model_named_definitions():
+    """No function, method, or class in batchgen_worker.py or batchgen/worker/**
+    may carry a model-family or DSA name; model-specific hooks belong in
+    batchgen/models/** or behind a generic adapter/protocol seam."""
+    files = [REPO / "batchgen" / "batchgen_worker.py"] + sorted(
+        (REPO / "batchgen" / "worker").rglob("*.py")
+    )
+    offenders: dict[str, list[str]] = {}
+    for path in files:
+        rel = str(path.relative_to(REPO))
+        tree = ast.parse(path.read_text(), filename=str(path))
+        pattern = WORKER_ARCH_DEF_RE if rel == "batchgen/batchgen_worker.py" else MODEL_DEF_RE
+        bad = [
+            f"{node.name}@L{node.lineno}"
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and pattern.search(node.name)
+        ]
+        if bad:
+            offenders[rel] = bad
+    assert offenders == {}, (
+        f"Model/architecture-named definitions found in worker layer: {offenders}"
+    )

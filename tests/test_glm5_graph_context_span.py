@@ -340,7 +340,8 @@ def test_prewarm_geometry_applies_the_same_span_cap():
 
 @pytest.fixture
 def capacity_tokens():
-    return _compile("_glm5_dsa_graph_score_capacity_tokens")
+    from batchgen.models.glm.glm5.triton_prewarm import glm5_dsa_graph_score_capacity_tokens
+    return glm5_dsa_graph_score_capacity_tokens
 
 
 def test_captured_span_is_the_deployment_bound_when_tables_allow_it(
@@ -406,7 +407,7 @@ def test_captured_span_requires_the_deployment_bound(capacity_tokens):
 
 
 def test_captured_span_helper_has_no_default_for_the_bound():
-    fn = _worker_method("_glm5_dsa_graph_score_capacity_tokens")
+    fn = next(n for n in ast.walk(ast.parse((pathlib.Path(__file__).resolve().parents[1] / "batchgen/models/glm/glm5/triton_prewarm.py").read_text())) if isinstance(n, ast.FunctionDef) and n.name == "glm5_dsa_graph_score_capacity_tokens")
     names = [a.arg for a in fn.args.kwonlyargs]
     defaults = dict(zip(names, fn.args.kw_defaults))
     assert names == ["deployment_context_tokens", "span_cap_tokens"]

@@ -99,8 +99,8 @@ def _function_containing_call(callee: str) -> ast.FunctionDef:
 # --------------------------------------------------------------------------- #
 
 def test_required_tokens_helper_signature():
-    fn = _worker_method("_glm5_dsa_graph_required_tokens")
-    assert [a.arg for a in fn.args.args] == ["self", "active_sequence_ids"]
+    fn = next(n for n in ast.walk(ast.parse((pathlib.Path(__file__).resolve().parents[1] / "batchgen/models/glm/glm5/triton_prewarm.py").read_text())) if isinstance(n, ast.FunctionDef) and n.name == "glm5_dsa_graph_required_tokens")
+    assert [a.arg for a in fn.args.args] == ["worker", "active_sequence_ids"]
     assert [a.arg for a in fn.args.kwonlyargs] == ["page_size"]
 
 
@@ -252,16 +252,8 @@ class _StubAttnWrapperBase:
 
 
 def _required_tokens_fn():
-    fn = _worker_method("_glm5_dsa_graph_required_tokens")
-    module = ast.Module(body=[fn], type_ignores=[])
-    namespace = {
-        "math": math,
-        "Sequence": typing.Sequence,
-        "SequenceStatus": SequenceStatus,
-        "AttnWrapperBase": _StubAttnWrapperBase,
-    }
-    exec(compile(module, str(_WORKER_SRC), "exec"), namespace)
-    return namespace["_glm5_dsa_graph_required_tokens"]
+    from batchgen.models.glm.glm5.triton_prewarm import glm5_dsa_graph_required_tokens
+    return glm5_dsa_graph_required_tokens
 
 
 def _seq(gid: int, budget: int, status=SequenceStatus.IN_DECODE):

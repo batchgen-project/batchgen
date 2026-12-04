@@ -114,7 +114,7 @@ def _startup_guard():
         node
         for node in ast.walk(impl)
         if isinstance(node, ast.If)
-        and "prepare_kimi_k3_startup" in _calls(node)
+        and "prepare_pre_readiness_startup" in _calls(node)
     )
 
 
@@ -127,7 +127,7 @@ def test_kimi_k3_startup_runs_before_the_all_worker_barrier_and_ready_signal():
     impl = _function(MAIN_LOOP, "_server_worker_main_impl")
     calls = _calls(impl)
 
-    startup = calls["prepare_kimi_k3_startup"]
+    startup = calls["prepare_pre_readiness_startup"]
     ready = calls["_signal_local_worker_manager_ready"]
     assert len(startup) == 1 and len(ready) == 1
 
@@ -293,14 +293,13 @@ def test_kimi_k3_startup_is_gated_on_the_exact_model_ids():
 
 
 def test_the_startup_pass_resolves_the_models_own_runtime_extensions():
-    """After the family-wide preload, the model package's own native
-    dependencies (Kimi-K3.1's DSA kernels) resolve before readiness."""
-    startup = _function(WORKER, "prepare_kimi_k3_startup", "BatchGenWorker")
+    """The startup pass resolves model/family native dependencies through
+    the parallel manager's preload_runtime_extensions hook before readiness."""
+    startup = _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     calls = _calls(startup)
-    family = calls["_preload_kimi_k3_runtime_extensions"]
     model = calls["preload_model_extensions"]
-    assert len(family) == 1 and len(model) == 1
-    assert family[0] < model[0] < min(calls["_ensure_pynccl_communicator"])
+    assert len(model) == 1
+    assert model[0] < min(calls["_ensure_pynccl_communicator"])
     assert "getattr(self.parallel_manager, 'preload_runtime_extensions', None)" in (
         _body_source(startup)
     )
@@ -329,7 +328,7 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
         _pre_readiness_startup_completed=False,
     )
     worker.Init = lambda *args, **kwargs: trace.append(("Init", args, kwargs))
-    worker._preload_kimi_k3_runtime_extensions = lambda: trace.append(
+    manager.preload_runtime_extensions = lambda: trace.append(
         ("preload_runtime_extensions",)
     )
     worker._ensure_pynccl_communicator = lambda: trace.append(("ensure_pynccl",))
@@ -360,7 +359,7 @@ def _bind_startup(worker):
     return _isolated_method(
         WORKER,
         "BatchGenWorker",
-        "prepare_kimi_k3_startup",
+        "prepare_pre_readiness_startup",
         {
             "logging": SimpleNamespace(info=lambda *a, **k: None),
             "_K3_STARTUP_MAX_DECODING_LENGTH": _module_constant(
@@ -437,12 +436,12 @@ def _bind_preload(monkeypatch, trace, rank, flash_mla):
 
     worker = SimpleNamespace(
         rank=rank,
-        _warmup_kimi_k3_flash_mla=lambda module: trace.append("flash_mla.warmup"),
+        _warmup_flash_mla=lambda module: trace.append("flash_mla.warmup"),
     )
     return _isolated_method(
-        WORKER,
-        "BatchGenWorker",
-        "_preload_kimi_k3_runtime_extensions",
+        (ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "Parallel_Strategy_Manager.py"),
+        "KimiLinearParallelStrategyManager",
+        "_preload_family_runtime_extensions",
         {"logging": SimpleNamespace(info=lambda *a, **k: None)},
     ).__get__(worker)
 
@@ -564,7 +563,7 @@ def test_kimi_k3_decode_imports_only_the_validated_flashmla_symbols(
     # otherwise the readiness check can drift away from the failing path.
     # (The Blackwell launch is proven by the warmup, which runs the seam.)
     source = _body_source(
-        _function(WORKER, "_preload_kimi_k3_runtime_extensions", "BatchGenWorker")
+        _function((ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "Parallel_Strategy_Manager.py"), "_preload_family_runtime_extensions", "KimiLinearParallelStrategyManager")
     )
     for symbol in imported:
         assert symbol in source
@@ -645,9 +644,9 @@ def test_kimi_k3_flashmla_warmup_launches_the_real_decode_kernel_and_syncs(
     monkeypatch.setattr(paged_decode, "mla_paged_decode", seam)
 
     warmup = _isolated_method(
-        WORKER,
-        "BatchGenWorker",
-        "_warmup_kimi_k3_flash_mla",
+        (ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "Parallel_Strategy_Manager.py"),
+        "KimiLinearParallelStrategyManager",
+        "_warmup_flash_mla",
         {"torch": FakeTorch},
     ).__get__(SimpleNamespace(rank=11))
     warmup(object())
@@ -675,9 +674,9 @@ def test_kimi_k3_startup_fails_closed_when_a_runtime_extension_is_missing(
 
     worker = SimpleNamespace(rank=14)
     preload = _isolated_method(
-        WORKER,
-        "BatchGenWorker",
-        "_preload_kimi_k3_runtime_extensions",
+        (ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "Parallel_Strategy_Manager.py"),
+        "KimiLinearParallelStrategyManager",
+        "_preload_family_runtime_extensions",
         {"logging": SimpleNamespace(info=lambda *a, **k: None)},
     ).__get__(worker)
 
@@ -696,7 +695,7 @@ def test_kimi_k3_startup_uses_the_runtime_decode_batch_cap():
     # is not a caller argument: _load_decode_model derives it itself, so no
     # call site can size a decode configure differently.
     startup = _body_source(
-        _function(WORKER, "prepare_kimi_k3_startup", "BatchGenWorker")
+        _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     )
     assert "self._load_decode_model(comm=self.comm)" in startup
     load = _function(WORKER, "_load_decode_model", "BatchGenWorker")
@@ -727,7 +726,7 @@ def test_kimi_k3_startup_follows_the_topology_default_prefill_mode():
     assert ("set_prefill_moe_mode", "streamed") in trace
     # The mode is the server mode every wave uses, never a literal here.
     source = _body_source(
-        _function(WORKER, "prepare_kimi_k3_startup", "BatchGenWorker")
+        _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     )
     assert "self._server_prefill_moe_mode()" in source
     for literal in ("'streamed_sp8'", "'resident_ep'", "'streamed'"):
@@ -745,7 +744,7 @@ def test_kimi_k3_startup_leaves_request_shaped_allocations_to_admission():
     called = {entry[0] for entry in trace}
     assert "prefill_output" not in called
     source = _body_source(
-        _function(WORKER, "prepare_kimi_k3_startup", "BatchGenWorker")
+        _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     )
     assert "_ensure_buffer_pool" not in source
     assert "prepare_resident_ep_prefill_output" not in source
@@ -955,7 +954,7 @@ def test_non_streamed_prefill_reallocates_the_ring_on_every_install(monkeypatch)
 
 
 def test_startup_and_per_batch_prefill_share_one_installer():
-    startup = _function(WORKER, "prepare_kimi_k3_startup", "BatchGenWorker")
+    startup = _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     # R2: _config_prefill_for_batch's body lives on PrefillEngine.
     from tests.worker_method_source import prefill_engine_method_node
 
@@ -1014,5 +1013,5 @@ def test_pynccl_helper_keeps_the_collective_creation_contract():
 
 
 def test_startup_uses_the_same_helper_as_generate():
-    startup = _function(WORKER, "prepare_kimi_k3_startup", "BatchGenWorker")
+    startup = _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     assert "_ensure_pynccl_communicator" in _calls(startup)

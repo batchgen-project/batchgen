@@ -3896,7 +3896,7 @@ def test_prefill_transaction_delegators_pass_the_phase_context(monkeypatch):
     worker._held_decode_phase_context = object()
     worker._owns_host_kv = lambda seq: True
     worker._prefill_pool_segment_host_pages = lambda: 4
-    worker._kda_record_pages_per_sequence = lambda: 3
+    worker._recurrent_record_pages_per_sequence = lambda: 3
     seen = []
     engine._prefill_host_reservation_plan = (
         lambda ctx, uuids, **helpers:

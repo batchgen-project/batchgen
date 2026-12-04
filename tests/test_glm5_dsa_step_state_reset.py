@@ -8,7 +8,9 @@ the previous decode step.
 
 import torch
 
-from batchgen.batchgen_worker import _reset_glm5_dsa_step_state
+from batchgen.models.wrappers.attention import (
+    reset_sparse_decode_step_state as _reset_glm5_dsa_step_state,
+)
 
 
 class _Wrapper:
