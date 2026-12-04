@@ -2485,7 +2485,7 @@ def resolve_decode_step_rank_batch_size(
     current_decode_local_batch_size: int,
     current_decode_max_rank_batch_size: int,
     sync_decode_moe_rank_counts: Callable[..., int],
-) -> Tuple[int, Any, bool]:
+) -> tuple[int, Any, bool]:
     """Resolve the step's global max rank batch size and whether counts refreshed."""
     synced = False
     if whole_model_graph or glm5_whole_model_graph_requested_for_current_batch():
