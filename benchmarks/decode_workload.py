@@ -530,6 +530,142 @@ def build(args: argparse.Namespace) -> int:
     return 0
 
 
+def replay(args: argparse.Namespace) -> int:
+    """Stamp per-request recorded output lengths L_i from a natural-EOS reference
+    run onto a base workload JSONL with ignore_eos=True, producing an exact
+    apple-to-apple BCT replay workload + manifest with oversubscription check."""
+    recorded: dict[str, int] = {}
+    prompt_from_out: dict[str, int] = {}
+    for out_path in args.recorded_outputs:
+        with out_path.open(encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                cid = obj.get("custom_id")
+                if not cid:
+                    continue
+                facts = workload_policy.output_facts(obj)
+                comp = facts.get("completion_tokens")
+                if comp is None or int(comp) <= 0:
+                    raise SystemExit(f"missing positive completion_tokens for {cid} in {out_path}")
+                recorded[cid] = int(comp)
+                pt = facts.get("prompt_tokens")
+                if pt is not None:
+                    prompt_from_out[cid] = int(pt)
+
+    in_rows: list[dict[str, Any]] = []
+    with args.input.open(encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                in_rows.append(json.loads(line))
+    if not in_rows:
+        raise SystemExit(f"input workload is empty: {args.input}")
+
+    missing = [r.get("custom_id") for r in in_rows if r.get("custom_id") not in recorded]
+    if missing:
+        raise SystemExit(
+            f"recorded outputs missing {len(missing)}/{len(in_rows)} custom_ids "
+            f"(first 5: {missing[:5]})"
+        )
+
+    out_lines: list[str] = []
+    lengths: list[int] = []
+    prompt_totals: list[int] = []
+    for row in in_rows:
+        cid = row["custom_id"]
+        li = recorded[cid]
+        lengths.append(li)
+        if cid in prompt_from_out:
+            prompt_totals.append(prompt_from_out[cid])
+        body = dict(row["body"])
+        if "max_tokens" in body and "max_completion_tokens" not in body:
+            body["max_tokens"] = li
+        else:
+            body["max_completion_tokens"] = li
+        body["ignore_eos"] = True
+        row_out = dict(row)
+        row_out["body"] = body
+        out_lines.append(json.dumps(row_out, sort_keys=True, ensure_ascii=False))
+
+    payload = ("\n".join(out_lines) + "\n").encode("utf-8")
+    total_prompt = sum(prompt_totals) if len(prompt_totals) == len(in_rows) else None
+    total_comp = sum(lengths)
+    sorted_lens = sorted(lengths)
+    p50 = sorted_lens[len(sorted_lens) // 2]
+    p90 = sorted_lens[min(len(sorted_lens) - 1, int(len(sorted_lens) * 0.9))]
+
+    oversub_ratio = None
+    if args.gpu_kv_pool_tokens and total_prompt is not None:
+        oversub_ratio = (total_prompt + total_comp) / float(args.gpu_kv_pool_tokens)
+        if args.min_oversubscription and oversub_ratio < args.min_oversubscription:
+            msg = (
+                f"oversubscription_ratio={oversub_ratio:.2f}x is below "
+                f"--min-oversubscription={args.min_oversubscription:.2f}x "
+                f"(total_kv={total_prompt + total_comp:,}, pool={args.gpu_kv_pool_tokens:,})"
+            )
+            if args.strict_oversubscription:
+                raise SystemExit("ERROR: " + msg)
+            print("WARNING: " + msg, file=sys.stderr)
+
+    base_manifest: dict[str, Any] = {}
+    if args.input_manifest and args.input_manifest.exists():
+        base_manifest = json.loads(args.input_manifest.read_text(encoding="utf-8"))
+        if total_prompt is None and isinstance(base_manifest.get("rows"), list):
+            total_prompt = sum(int(r.get("predicted_prompt_tokens", 0)) for r in base_manifest["rows"])
+            if args.gpu_kv_pool_tokens:
+                oversub_ratio = (total_prompt + total_comp) / float(args.gpu_kv_pool_tokens)
+
+    profile_name = args.profile or base_manifest.get("profile") or args.input.stem
+    stem = f"{profile_name}_n{len(in_rows)}_replay"
+    manifest = dict(base_manifest)
+    manifest.update({
+        "schema_version": workload_policy.WORKLOAD_SCHEMA,
+        "profile": profile_name,
+        "replay_mode": "per_request_recorded_length",
+        "ignore_eos": True,
+        "request_count": len(in_rows),
+        "target_global_batch": len(in_rows),
+        "request_jsonl_sha256": workload_policy.sha256_bytes(payload),
+        "recorded_outputs_sha256": _sha256_files(list(args.recorded_outputs)),
+        "recorded_completion_tokens": {
+            "total": total_comp,
+            "min": sorted_lens[0],
+            "p50": p50,
+            "mean": round(statistics.mean(lengths), 2),
+            "p90": p90,
+            "max": sorted_lens[-1],
+        },
+    })
+    if total_prompt is not None:
+        manifest["total_prompt_tokens"] = total_prompt
+        manifest["total_kv_tokens"] = total_prompt + total_comp
+    if oversub_ratio is not None:
+        manifest["gpu_kv_pool_tokens"] = args.gpu_kv_pool_tokens
+        manifest["oversubscription_ratio"] = round(oversub_ratio, 3)
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    out_jsonl = args.out_dir / f"{stem}.jsonl"
+    out_manifest = args.out_dir / f"{stem}.manifest.json"
+    out_jsonl.write_bytes(payload)
+    out_manifest.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps({
+        "jsonl": str(out_jsonl),
+        "manifest": str(out_manifest),
+        "rows": len(in_rows),
+        "total_prompt_tokens": total_prompt,
+        "total_completion_tokens": total_comp,
+        "mean_completion_tokens": round(statistics.mean(lengths), 1),
+        "p50_completion_tokens": p50,
+        "oversubscription_ratio": round(oversub_ratio, 2) if oversub_ratio is not None else None,
+        "request_jsonl_sha256": manifest["request_jsonl_sha256"],
+    }, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -560,7 +696,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Write a workload whose rows cannot all be admitted at once (diagnostic only; "
              "the manifest says oversubscribed: true).",
     )
+    r = sub.add_parser("replay")
+    r.add_argument("--input", type=Path, required=True, help="base workload JSONL whose prompts are replayed")
+    r.add_argument("--input-manifest", type=Path, help="optional base manifest JSON to inherit metadata from")
+    r.add_argument("--recorded-outputs", type=Path, nargs="+", required=True,
+                   help="reference natural-EOS output JSONL file(s) supplying per-row completion_tokens L_i")
+    r.add_argument("--profile", help="override canonical profile name in output stem and manifest")
+    r.add_argument("--gpu-kv-pool-tokens", type=int,
+                   help="aggregate GPU KV pool tokens of the target cluster for oversubscription_ratio accounting")
+    r.add_argument("--min-oversubscription", type=float, default=4.0,
+                   help="target minimum KV oversubscription ratio (default: 4.0x)")
+    r.add_argument("--strict-oversubscription", action="store_true",
+                   help="fail if oversubscription_ratio < --min-oversubscription")
+    r.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.command == "replay":
+        return replay(args)
     if args.rows <= 0:
         raise SystemExit("--rows must be positive")
     return build(args)
