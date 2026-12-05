@@ -352,22 +352,26 @@ class BoundaryPlanner:
         )
 
         # Merge sequence state. G==1: each uuid appears exactly once (single owner).
-        # G>1 (Option 1): the uuid is reported by all G ranks of its group, so pin a
-        # CANONICAL owning_rank = decode_dp_group*G (the group leader) instead of
-        # last-writer-wins (which would arbitrarily land on the highest group rank).
+        # G>1 (Option 1): the uuid is reported by all G ranks of its group (already
+        # validated to agree on decoded/completion state above); take the CANONICAL
+        # group leader rank ``decode_dp_group * G`` instead of last-writer-wins.
         _G_merge = ctx.facts.attn_tp_size
         global_seq_state = {}
         for rank_idx, payload in enumerate(all_payloads):
             if payload and payload['seq_state']:
                 for uuid, state in payload['seq_state'].items():
-                    global_seq_state[uuid] = state
                     if _G_merge > 1:
                         _g = state.get('decode_dp_group')
-                        global_seq_state[uuid]['owning_rank'] = (
-                            _g * _G_merge if _g is not None else rank_idx
-                        )
+                        leader_rank = _g * _G_merge if _g is not None else rank_idx
+                        if rank_idx != leader_rank and uuid in global_seq_state:
+                            continue
+                        merged = dict(state)
+                        merged['owning_rank'] = leader_rank
+                        global_seq_state[uuid] = merged
                     else:
-                        global_seq_state[uuid]['owning_rank'] = rank_idx
+                        merged = dict(state)
+                        merged['owning_rank'] = rank_idx
+                        global_seq_state[uuid] = merged
 
         # Merge candidate state
         global_candidate_info = {}

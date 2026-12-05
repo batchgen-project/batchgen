@@ -208,6 +208,16 @@ def validate_boundary_payload_alignment(
     active_group: Dict[str, Any] = {}       # uuid -> decode_dp_group (G>1)
     candidate_group: Dict[str, Any] = {}
     active_owned: Dict[str, Dict[int, Any]] = {}  # uuid -> rank -> host_owned_pages (G>1)
+    _TP_CONSISTENCY_FIELDS = (
+        "decoded_length",
+        "current_context_length",
+        "eos_reached",
+        "rep_detected",
+        "completed",
+    )
+    active_tp_fields: Dict[str, Dict[str, Dict[int, Any]]] = {
+        field: {} for field in _TP_CONSISTENCY_FIELDS
+    }
     active_wrong_owner: List[Tuple[str, int, Any]] = []
     candidate_wrong_owner: List[Tuple[str, int, Any]] = []
     candidate_bad_status: List[Tuple[str, int, Any]] = []
@@ -233,6 +243,10 @@ def validate_boundary_payload_alignment(
                 active_owned.setdefault(uuid, {})[rank_idx] = (
                     state.get("host_owned_pages") if isinstance(state, dict) else None
                 )
+                if isinstance(state, dict):
+                    for field in _TP_CONSISTENCY_FIELDS:
+                        if field in state:
+                            active_tp_fields[field].setdefault(uuid, {})[rank_idx] = state[field]
                 # Owner check is group membership: rank // G == decode_dp_group.
                 if not isinstance(group, int) or rank_idx // G != group:
                     active_wrong_owner.append((uuid, rank_idx, group))
@@ -319,6 +333,20 @@ def validate_boundary_payload_alignment(
                     for uuid, per_rank in sorted(owned_diverged.items())[:8]
                 )
             )
+        for field in _TP_CONSISTENCY_FIELDS:
+            field_diverged = {
+                uuid: per_rank for uuid, per_rank in active_tp_fields[field].items()
+                if len(set(per_rank.values())) > 1
+            }
+            if field_diverged:
+                errors.append(
+                    f"{field.upper()} diverged across serve-group ranks: "
+                    + ", ".join(
+                        f"{uuid}(group={active_group.get(uuid)}, "
+                        f"{field}_by_rank={dict(sorted(per_rank.items()))})"
+                        for uuid, per_rank in sorted(field_diverged.items())[:8]
+                    )
+                )
     else:
         duplicate_active = {
             uuid: ranks for uuid, ranks in active_reports.items() if len(ranks) != 1
