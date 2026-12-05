@@ -8,6 +8,7 @@ Streamed weights use the core engine's module-key leases. Serving attention
 offloads prompt KV to host and extends the worker's paged cache in decode.
 """
 
+import types
 from typing import Callable, Dict, Optional, Tuple
 
 import torch
@@ -66,6 +67,40 @@ def _validate_weight_source(core_engine, persistent: bool) -> None:
             "HyV4 streamed weights require core_engine.get_weights and "
             "core_engine.free_weights_buffer_async"
         )
+
+
+def _materialize_pool_segment_index_keys(
+    self, *, index_keys: torch.Tensor, slots: torch.Tensor
+) -> int:
+    """Worker seam: write materialized index keys into this full layer's pool row."""
+    ps = self.phase_state
+    pool = ps.prefill_pool
+    if pool is None or ps.prefill_pool_batch is None:
+        raise RuntimeError(
+            f"HyV4 full layer {self.layer_idx} was asked to materialize index keys "
+            "outside a prefix-pool wave"
+        )
+    indexer_row = (pool.indexer_row or {}).get(self.layer_idx)
+    if pool.indexer is None or indexer_row is None:
+        raise RuntimeError(
+            f"HyV4 full layer {self.layer_idx} has no prefix-pool indexer row "
+            "to materialize into"
+        )
+    total_tokens = int(index_keys.shape[0])
+    if int(slots.numel()) != total_tokens:
+        raise ValueError(
+            f"HyV4 full layer {self.layer_idx}: materializing {total_tokens} "
+            f"index key(s) into {int(slots.numel())} pool slot(s)"
+        )
+    row = pool.indexer[indexer_row]
+    width = int(row.shape[-1])
+    if int(index_keys.shape[-1]) != width:
+        raise ValueError(
+            f"HyV4 full layer {self.layer_idx}: expected index key width {width}, "
+            f"got {int(index_keys.shape[-1])}"
+        )
+    row.view(-1, width)[slots] = index_keys.to(row.dtype)
+    return total_tokens
 
 
 class HyV4AttnWrapper(AttnWrapperBase):
@@ -134,6 +169,13 @@ class HyV4AttnWrapper(AttnWrapperBase):
         )
         self.serving_fast_path = False
         self.indexer_rope_permuted = False
+        if indexer_type == "full":
+            # Expose index-key materialization ONLY on full-indexer layers so
+            # PrefillEngine._materialized_pool_index_key_layers discovers the
+            # exact 21 physical aux layers in pool-row order.
+            self.materialize_pool_segment_index_keys = types.MethodType(
+                _materialize_pool_segment_index_keys, self
+            )
 
     def project_indexer(
         self, hidden_states: torch.Tensor, position_ids: torch.Tensor,
@@ -262,6 +304,14 @@ class HyV4AttnWrapper(AttnWrapperBase):
             return hidden_states, None, None
 
         ps = self.phase_state
+        if ps.prefill_pool_batch is not None:
+            return self._forward_prefill_pooled(
+                hidden_states,
+                hidden_2d,
+                position_ids=position_ids,
+                indexer_selection=indexer_selection,
+            )
+
         cu_seqlens = ps.prepack_cu_seqlens.to(
             device=hidden_2d.device, dtype=torch.int32
         ).contiguous()
@@ -369,6 +419,211 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 attn, hidden_2d, q_nope, q_rope, new_kv, cu_seqlens, max_seqlen
             )
         return out.view_as(hidden_states), None, None
+
+    def _forward_prefill_pooled(
+        self,
+        hidden_states: torch.Tensor,
+        hidden_2d: torch.Tensor,
+        *,
+        position_ids: Optional[torch.Tensor] = None,
+        indexer_selection: Optional[HyV4IndexerSelection] = None,
+    ) -> Tuple[torch.Tensor, None, None]:
+        from batchgen.models.hy.hy_v4.serving_attn import (
+            prefill_sparse_mla,
+            project_mla_2d,
+        )
+        from batchgen.models.hy.hy_v4.serving_indexer import (
+            build_hy4_pool_prefill,
+            ensure_rotary_tables,
+            prefill_pooled_index_keys_and_topk,
+        )
+
+        ps = self.phase_state
+        pool = ps.prefill_pool
+        pool_batch = ps.prefill_pool_batch
+        if pool is None or pool_batch is None:
+            raise RuntimeError(
+                f"HyV4 pooled prefill layer {self.layer_idx} requires an active prefix pool"
+            )
+        if position_ids is None:
+            position_ids = ps.position_ids
+        positions = position_ids.reshape(-1).to(device=hidden_2d.device)
+
+        pool_ctx = indexer_selection.pool_ctx if indexer_selection is not None else None
+        if pool_ctx is None:
+            pool_ctx = build_hy4_pool_prefill(
+                page_table=pool_batch.page_table,
+                cache_seqlens=pool_batch.cache_seqlens,
+                cu_seqlens_q=pool_batch.cu_seqlens_q,
+                position_ids=positions,
+                slots=pool_batch.slots,
+                page_tokens=int(pool.page_tokens),
+                max_cache_seqlen=int(pool_batch.max_cache_seqlen),
+            )
+            if indexer_selection is not None:
+                indexer_selection.pool_ctx = pool_ctx
+
+        attn = self.module
+        cos_cache, sin_cache = ensure_rotary_tables(
+            attn.rotary_emb,
+            max(pool_ctx.max_cache_seqlen + 16, 65536),
+            hidden_2d.device,
+        )
+        cos = cos_cache.index_select(0, positions.long())
+        sin = sin_cache.index_select(0, positions.long())
+        q_a_norm, q_nope, q_rope, new_kv = project_mla_2d(attn, hidden_2d, cos, sin)
+
+        latent_flat = pool.k[self.layer_idx].view(-1, new_kv.shape[-1])
+        latent_flat[pool_ctx.slots] = new_kv.to(latent_flat.dtype)
+
+        full = self.model_config.indexer_types[self.layer_idx] == "full"
+        k_perm = None
+        if full:
+            indexer_row = (pool.indexer_row or {}).get(self.layer_idx)
+            if pool.indexer is None or indexer_row is None:
+                raise RuntimeError(
+                    f"HyV4 full layer {self.layer_idx} has no prefix-pool indexer row"
+                )
+            indexer_flat = pool.indexer[indexer_row].view(
+                -1, self.model_config.index_head_dim
+            )
+            k_perm, topk = prefill_pooled_index_keys_and_topk(
+                attn.indexer,
+                q_a_norm,
+                hidden_2d,
+                cos,
+                sin,
+                indexer_flat=indexer_flat,
+                pool_ctx=pool_ctx,
+                index_topk=self.model_config.index_topk,
+            )
+            if indexer_selection is not None:
+                indexer_selection.indices = topk
+                indexer_selection.causal_lengths = pool_ctx.causal_lengths
+        else:
+            if (
+                indexer_selection is None
+                or indexer_selection.indices is None
+                or indexer_selection.causal_lengths is None
+            ):
+                raise ValueError(
+                    "HyV4 shared indexer pooled prefill requires preceding full layer selection"
+                )
+            topk = indexer_selection.indices
+
+        self._offload_prefill_pool_rows(new_kv, k_perm)
+        out = prefill_sparse_mla(
+            attn, hidden_2d, q_nope, q_rope, latent_flat, topk, pool_ctx.causal_lengths
+        )
+        return out.view_as(hidden_states), None, None
+
+    def _offload_prefill_pool_rows(
+        self,
+        new_kv: torch.Tensor,
+        k_perm: Optional[torch.Tensor],
+    ) -> None:
+        """Offload pooled chunk rows to their Host KV destinations at row starts."""
+        ps = self.phase_state
+        primary_view = ps.host_paged_kv_worker_view
+        aux_view = ps.host_paged_kv_worker_view_aux if k_perm is not None else None
+        if primary_view is None and aux_view is None:
+            return
+        AttnWrapperBase.retire_pending_prefill_offloads_before_layer(self.layer_idx)
+        pool_batch = ps.prefill_pool_batch
+        bounds = pool_batch.row_bounds
+        starts = ps.prefill_pool_row_starts
+        sequence_ids = list(ps.cur_batch or [])
+        num_rows = len(bounds) - 1
+        if len(sequence_ids) != num_rows or len(starts) != num_rows:
+            raise RuntimeError(
+                f"HyV4 pooled KV offload metadata mismatch on layer {self.layer_idx}: "
+                f"rows={num_rows}, seq_ids={len(sequence_ids)}, starts={len(starts)}"
+            )
+        recorder = ps.prefill_pool_offload_recorder
+        items = pool_batch.items if recorder is not None else ()
+        if aux_view is not None and not getattr(aux_view, "is_page_split", False):
+            raise RuntimeError(
+                f"HyV4 pooled prefill layer {self.layer_idx}: auxiliary host KV "
+                "must use page-split FP8 profile"
+            )
+        quantize_fn = None
+        if aux_view is not None:
+            from batchgen_kernels.attention.dsa.indexer_k_quant import (
+                quantize_indexer_k_fp8,
+            )
+
+            quantize_fn = quantize_indexer_k_fp8
+
+        for row, (start, end) in enumerate(zip(bounds, bounds[1:])):
+            count = int(end - start)
+            if count <= 0:
+                continue
+            seq_id = sequence_ids[row]
+            raw_start = int(starts[row])
+            if primary_view is not None:
+                row_kv = new_kv[start:end].view(1, count, 1, new_kv.shape[-1]).contiguous()
+                if recorder is not None:
+                    recorder.record_row(
+                        view=primary_view,
+                        layer_idx=self.layer_idx,
+                        row=row,
+                        kind=items[row].kind,
+                        host_sid=seq_id,
+                        dest_start_tokens=raw_start,
+                        token_count=count,
+                        source=row_kv,
+                    )
+                task = primary_view.async_offload_layer_kv_range_to_host(
+                    layer_idx=self.layer_idx,
+                    sequence_ids=[seq_id],
+                    k_tensor=row_kv,
+                    v_tensor=None,
+                    raw_start_positions=[raw_start],
+                    token_counts=[count],
+                )
+                AttnWrapperBase.pin_prefill_offload_tensor(row_kv, self.layer_idx)
+                AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
+            if aux_view is not None:
+                row_k_fp8, row_scales = quantize_fn(k_perm[start:end].contiguous())
+                row_k_fp8 = row_k_fp8.view(1, count, 1, k_perm.shape[-1]).contiguous()
+                row_scales = row_scales.reshape(1, count).contiguous()
+                aux_task = aux_view.async_offload_layer_kv_range_to_host(
+                    layer_idx=self.layer_idx,
+                    sequence_ids=[seq_id],
+                    k_tensor=row_k_fp8,
+                    v_tensor=None,
+                    raw_start_positions=[raw_start],
+                    token_counts=[count],
+                    scale_tensor=row_scales,
+                )
+                AttnWrapperBase.pin_prefill_offload_tensor(row_k_fp8, self.layer_idx)
+                AttnWrapperBase.pin_prefill_offload_tensor(row_scales, self.layer_idx)
+                AttnWrapperBase.track_prefill_offload_task(aux_task, self.layer_idx)
+
+    def materialize_pool_segment(self, *, latent: torch.Tensor, slots: torch.Tensor) -> int:
+        """Worker seam: write one materialized MLA latent slab into this layer's pool row."""
+        ps = self.phase_state
+        pool = ps.prefill_pool
+        if pool is None or ps.prefill_pool_batch is None:
+            raise RuntimeError(
+                f"HyV4 layer {self.layer_idx} was asked to materialize latent "
+                "outside a prefix-pool wave"
+            )
+        total_tokens = int(latent.shape[0])
+        if int(slots.numel()) != total_tokens:
+            raise ValueError(
+                f"HyV4 layer {self.layer_idx}: materializing {total_tokens} latent "
+                f"token(s) into {int(slots.numel())} pool slot(s)"
+            )
+        row = pool.k[self.layer_idx]
+        width = int(row.shape[-1])
+        if int(latent.shape[-1]) != width:
+            raise ValueError(
+                f"HyV4 layer {self.layer_idx}: expected latent width {width}, "
+                f"got {int(latent.shape[-1])}"
+            )
+        row.view(-1, width)[slots] = latent.to(row.dtype)
+        return total_tokens
 
     def serving_prefill_length(self, tokens):
         ps = self.phase_state

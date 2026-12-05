@@ -10,6 +10,7 @@ enabling zero-overhead reuse of ``fused_indexer_k_norm_rope_write_fp8`` and
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -215,23 +216,13 @@ def build_packed_causal_bounds(
     )
 
 
-def prefill_index_keys_and_topk(
+def compute_prefill_index_keys_bf16(
     indexer,
-    q_a_norm: torch.Tensor,
     hidden_2d: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-    *,
-    causal_starts: torch.Tensor,
-    causal_ends: torch.Tensor,
-    causal_lengths: torch.Tensor,
-    max_seqlen: int,
-    index_topk: int,
-    compute_topk: bool,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Compute prefill FP8 index keys (for host offload) and optional packed-global top-k."""
-    from batchgen_kernels.attention.dsa.indexer_k_quant import quantize_indexer_k_fp8
-
+) -> torch.Tensor:
+    """Project BF16 permuted prefill index keys (leading-64 interleaved RoPE)."""
     r = indexer.rope_dim
     k = F.linear(hidden_2d, indexer.wk.weight)
     k = F.layer_norm(
@@ -242,12 +233,114 @@ def prefill_index_keys_and_topk(
         indexer.k_norm.eps,
     ).to(k.dtype)
     k_rot = apply_rope_interleaved(k[:, :r].unsqueeze(0), cos, sin).squeeze(0)
-    k_perm = torch.cat((k_rot, k[:, r:]), dim=-1).contiguous()
-    k_fp8, k_scales = quantize_indexer_k_fp8(k_perm)
+    return torch.cat((k_rot, k[:, r:]), dim=-1).contiguous()
 
-    if not compute_topk:
-        return k_fp8, k_scales, None
 
+@dataclass(frozen=True)
+class HyV4PoolPrefill:
+    """Addressing for one in-wave prefix-pool chunk (shared across all 78 layers)."""
+
+    slots: torch.Tensor
+    key_slots: torch.Tensor
+    causal_starts: torch.Tensor
+    causal_ends: torch.Tensor
+    causal_lengths: torch.Tensor
+    max_cache_seqlen: int
+
+
+def build_hy4_pool_prefill(
+    *,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    position_ids: torch.Tensor,
+    slots: torch.Tensor,
+    page_tokens: int,
+    max_cache_seqlen: int,
+) -> HyV4PoolPrefill:
+    """Address a pool chunk whose rows hold ancestor pages followed by their own."""
+    device = page_table.device
+    rows = int(cache_seqlens.numel())
+    cache = cache_seqlens.to(torch.int64)
+    key_offsets = torch.zeros(rows + 1, dtype=torch.int64, device=device)
+    key_offsets[1:] = torch.cumsum(cache, 0)
+    total_keys = int(key_offsets[-1])
+    key_rows = torch.repeat_interleave(
+        torch.arange(rows, device=device), cache, output_size=total_keys
+    )
+    t = torch.arange(total_keys, device=device) - key_offsets[:-1][key_rows]
+    key_slots = (
+        page_table.to(torch.int64)[key_rows, t // page_tokens] * page_tokens
+        + t % page_tokens
+    )
+    pos = position_ids.reshape(-1).to(device=device, dtype=torch.int64)
+    q_lengths = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).to(torch.int64)
+    q_rows = torch.repeat_interleave(
+        torch.arange(rows, device=device), q_lengths, output_size=pos.numel()
+    )
+    starts = key_offsets[:-1][q_rows]
+    ends = starts + pos + 1
+    lengths = pos + 1
+    return HyV4PoolPrefill(
+        slots=slots.to(device=device, dtype=torch.int64),
+        key_slots=key_slots.contiguous(),
+        causal_starts=starts.to(torch.int32).contiguous(),
+        causal_ends=ends.to(torch.int32).contiguous(),
+        causal_lengths=lengths.to(torch.int32).contiguous(),
+        max_cache_seqlen=int(max_cache_seqlen),
+    )
+
+
+def map_topk_to_pool_slots_(
+    topk_indices: torch.Tensor,
+    key_slots: torch.Tensor,
+    rows_per_step: int = 8192,
+) -> torch.Tensor:
+    """Replace key-list offsets by pool slot indices in place; -1 stays -1."""
+    for start in range(0, topk_indices.shape[0], rows_per_step):
+        view = topk_indices[start : start + rows_per_step]
+        mapped = key_slots[view.clamp(min=0).to(torch.int64)].to(torch.int32)
+        view.copy_(torch.where(view >= 0, mapped, view))
+    return topk_indices
+
+
+def dense_pool_causal_slots(
+    pool_ctx: HyV4PoolPrefill,
+    *,
+    rows_per_step: int = 4096,
+) -> torch.Tensor:
+    """Build exact causal pool-slot indices when ``max_cache_seqlen <= index_topk``."""
+    total_tokens = int(pool_ctx.causal_lengths.numel())
+    width = max(1, int(pool_ctx.max_cache_seqlen))
+    device = pool_ctx.causal_lengths.device
+    out = torch.full((total_tokens, width), -1, dtype=torch.int32, device=device)
+    max_key_idx = max(int(pool_ctx.key_slots.numel()) - 1, 0)
+    ar = torch.arange(width, device=device, dtype=torch.int64).unsqueeze(0)
+    for start in range(0, total_tokens, rows_per_step):
+        end = min(start + rows_per_step, total_tokens)
+        lengths = pool_ctx.causal_lengths[start:end].to(torch.int64).unsqueeze(1)
+        starts = pool_ctx.causal_starts[start:end].to(torch.int64).unsqueeze(1)
+        valid = ar < lengths
+        idx = (starts + ar).clamp(max=max_key_idx)
+        mapped = pool_ctx.key_slots[idx].to(torch.int32)
+        out[start:end] = torch.where(valid, mapped, -1)
+    return out
+
+
+def _score_mqa_topk_chunked(
+    indexer,
+    q_a_norm: torch.Tensor,
+    hidden_2d: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    k_pair: Tuple[torch.Tensor, torch.Tensor],
+    causal_starts: torch.Tensor,
+    causal_ends: torch.Tensor,
+    causal_lengths: torch.Tensor,
+    max_seqlen: int,
+    index_topk: int,
+) -> torch.Tensor:
     import deep_gemm
     from batchgen_kernels.attention.dsa.fast_topk_cuda import fast_topk_2048_out
 
@@ -257,7 +350,6 @@ def prefill_index_keys_and_topk(
     score_width = ((int(max_seqlen) + 255) // 256) * 256
     # Chunk query rows to bound [chunk, score_width] fp32 logits buffer (~128 MiB cap).
     chunk_rows = max(256, min(4096, (32 * 1024 * 1024) // max(score_width, 1)))
-    k_pair = (k_fp8.contiguous(), k_scales.contiguous())
 
     for start in range(0, total_tokens, chunk_rows):
         end = min(start + chunk_rows, total_tokens)
@@ -280,9 +372,90 @@ def prefill_index_keys_and_topk(
         )
         chunk_out = topk_out[start:end]
         fast_topk_2048_out(logits, causal_lengths[start:end], chunk_out)
-        # Convert sequence-local offsets to packed-global offsets; keep -1 as -1.
         valid = chunk_out >= 0
-        chunk_out.copy_(torch.where(valid, chunk_out + causal_starts[start:end].unsqueeze(-1), chunk_out))
+        chunk_out.copy_(
+            torch.where(valid, chunk_out + causal_starts[start:end].unsqueeze(-1), chunk_out)
+        )
         del q_idx, gates, q_fp8, score_weights, logits
 
+    return topk_out
+
+
+def prefill_index_keys_and_topk(
+    indexer,
+    q_a_norm: torch.Tensor,
+    hidden_2d: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    causal_starts: torch.Tensor,
+    causal_ends: torch.Tensor,
+    causal_lengths: torch.Tensor,
+    max_seqlen: int,
+    index_topk: int,
+    compute_topk: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Compute prefill FP8 index keys (for host offload) and optional packed-global top-k."""
+    from batchgen_kernels.attention.dsa.indexer_k_quant import quantize_indexer_k_fp8
+
+    k_perm = compute_prefill_index_keys_bf16(indexer, hidden_2d, cos, sin)
+    k_fp8, k_scales = quantize_indexer_k_fp8(k_perm)
+
+    if not compute_topk:
+        return k_fp8, k_scales, None
+
+    topk_out = _score_mqa_topk_chunked(
+        indexer,
+        q_a_norm,
+        hidden_2d,
+        cos,
+        sin,
+        k_pair=(k_fp8.contiguous(), k_scales.contiguous()),
+        causal_starts=causal_starts,
+        causal_ends=causal_ends,
+        causal_lengths=causal_lengths,
+        max_seqlen=max_seqlen,
+        index_topk=index_topk,
+    )
     return k_fp8, k_scales, topk_out
+
+
+def prefill_pooled_index_keys_and_topk(
+    indexer,
+    q_a_norm: torch.Tensor,
+    hidden_2d: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    indexer_flat: torch.Tensor,
+    pool_ctx: HyV4PoolPrefill,
+    index_topk: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Write BF16 index keys to pool and return ``(k_perm, topk_pool_slots)``."""
+    k_perm = compute_prefill_index_keys_bf16(indexer, hidden_2d, cos, sin)
+    indexer_flat[pool_ctx.slots] = k_perm.to(indexer_flat.dtype)
+
+    if pool_ctx.max_cache_seqlen <= index_topk:
+        return k_perm, dense_pool_causal_slots(pool_ctx)
+
+    from batchgen_kernels.attention.dsa.indexer_k_quant import quantize_indexer_k_fp8
+
+    score_k = indexer_flat[pool_ctx.key_slots]
+    score_k_fp8, score_k_scales = quantize_indexer_k_fp8(score_k)
+    del score_k
+    topk_out = _score_mqa_topk_chunked(
+        indexer,
+        q_a_norm,
+        hidden_2d,
+        cos,
+        sin,
+        k_pair=(score_k_fp8.contiguous(), score_k_scales.contiguous()),
+        causal_starts=pool_ctx.causal_starts,
+        causal_ends=pool_ctx.causal_ends,
+        causal_lengths=pool_ctx.causal_lengths,
+        max_seqlen=pool_ctx.max_cache_seqlen,
+        index_topk=index_topk,
+    )
+    del score_k_fp8, score_k_scales
+    map_topk_to_pool_slots_(topk_out, pool_ctx.key_slots)
+    return k_perm, topk_out
