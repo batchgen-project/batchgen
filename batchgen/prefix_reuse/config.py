@@ -20,8 +20,12 @@ _GLM_DSA_MODEL_TYPES = frozenset({"glm_moe_dsa_5_2", "glm_moe_dsa_5_3"})
 # auxiliary one, both on the same 24 physical rows and the same page size, so
 # one page table addresses both.
 _KIMI_DSA_MODEL_TYPES = frozenset({"kimi_k31"})
+# HY4-A49B sparse DSA prefill: dual-region -- 78 MLA latent layers in the
+# primary region and 21 full-indexer page-split FP8 layers in the auxiliary
+# region, both on page size 64.
+_HY_DSA_MODEL_TYPES = frozenset({"hy_v4_vl"})
 # Every dual-region (latent + indexer) prefill path, i.e. two KV groups.
-_DSA_MODEL_TYPES = _GLM_DSA_MODEL_TYPES | _KIMI_DSA_MODEL_TYPES
+_DSA_MODEL_TYPES = _GLM_DSA_MODEL_TYPES | _KIMI_DSA_MODEL_TYPES | _HY_DSA_MODEL_TYPES
 # Kimi-K3 and Kimi-Linear-48B dense MLA prefill: one Host-KV region holding
 # the latent -- the kimi_k3_mla profile (24 physical layers of 1 head x 576
 # bf16, page 64) over 93 engine layers, or kimi_linear_mla over 27. No indexer,
@@ -106,7 +110,7 @@ def require_prefix_cache_model_support(model_name: str) -> str:
     ):
         raise ValueError(
             "prefix cache reuse currently supports only GPT-OSS, Kimi-K3, "
-            "Kimi-K3.1 and models on the GLM-5.2 sparse DSA prefill path; "
+            "Kimi-K3.1, HY4-A49B and models on the GLM-5.2 sparse DSA prefill path; "
             f"model {model_name!r} (type {model_type!r}) is unsupported"
         )
     return model_type

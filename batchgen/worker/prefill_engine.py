@@ -1159,16 +1159,18 @@ class PrefillEngine:
             )
         if workspace <= 0 or ctx._prefix_integrity:
             return False
+        group_safe = _pool_prefill_group_safe()
         if (
             hasattr(ctx.parallel_manager, "prefill_uses_resident_ep")
             and ctx.parallel_manager.prefill_uses_resident_ep()
+            and not group_safe
         ) or (
             attn_group_size != 1
-            and not _pool_prefill_group_safe()
+            and not group_safe
         ):
             raise RuntimeError(
                 "the prefill prefix pool runs per DP rank; this model's prefill "
-                "joins cross-rank collectives"
+                "joins cross-rank collectives without declaring group-safe pool prefill"
             )
         return True
 
@@ -2418,12 +2420,18 @@ class PrefillEngine:
                     "indexer profile, so the auxiliary pages cannot be read "
                     "back as index keys"
                 )
-            if int(aux_geometry.num_layers) != int(geometry.num_layers):
+            expected_aux_layers = (
+                len(wave.pool.indexer_row)
+                if getattr(wave, "pool", None) is not None
+                and getattr(wave.pool, "indexer_row", None)
+                else int(geometry.num_layers)
+            )
+            if int(aux_geometry.num_layers) != expected_aux_layers:
                 raise RuntimeError(
                     "the DSA indexer region keeps "
                     f"{int(aux_geometry.num_layers)} row(s) against the "
-                    f"latent region's {int(geometry.num_layers)}; a prefix "
-                    "load addresses both by the same row"
+                    f"expected {expected_aux_layers} pool indexer row(s); a prefix "
+                    "load addresses the auxiliary region in pool-row order"
                 )
             loaders[1] = PageSplitIndexKeyLoader(
                 worker_view=views[1],
@@ -3946,6 +3954,7 @@ class PrefillEngine:
         _drop_prefill_pool_offload_recorder: Callable[[], None],
         _unbind_prefill_pool_segments: Callable[[], None],
         _write_prefill_tokens: Callable[..., torch.Tensor],
+        _sync_prefill_moe_rank_counts: Optional[Callable[..., Any]] = None,
     ) -> torch.Tensor:
         """Prefill a planned wave: each pooled segment once, then every tail.
 
@@ -3970,8 +3979,11 @@ class PrefillEngine:
         from batchgen.prefix_reuse.wave_plan import prefill_plan_work
 
         wave = ctx._prefill_pool_wave
+        pool_base = ctx._prefill_pool_base
         if wave.pool is None:
-            _construct_prefill_pool(wave)
+            constructed_base = _construct_prefill_pool(wave)
+            if constructed_base is not None:
+                pool_base = constructed_base
         index_of = {uuid: index for index, uuid in enumerate(wave.uuids)}
         order = [index_of[ctx.local_to_uuid[local_idx]] for local_idx in batch]
         if sorted(order) != list(range(len(wave.uuids))):
@@ -4002,7 +4014,7 @@ class PrefillEngine:
         executed = 0
         workspace_peak = 0
         reserved_peak = 0
-        base_alloc, base_reserved, base_other = ctx._prefill_pool_base
+        base_alloc, base_reserved, base_other = pool_base
         # As in prefill_prepacked: layers offload through these views, and a DSA
         # model writes its indexer keys through the aux one.
         _bind_prefill_pool_segments(wave)
@@ -4039,6 +4051,19 @@ class PrefillEngine:
                 materialized_tokens += _load_materialized_segments(
                     wave, rows, materialized_loader
                 )
+                if (
+                    hasattr(ctx.parallel_manager, "prefill_uses_resident_ep")
+                    and ctx.parallel_manager.prefill_uses_resident_ep()
+                ):
+                    if _sync_prefill_moe_rank_counts is None:
+                        raise RuntimeError(
+                            f"Rank {ctx.rank}: resident-EP pool prefill requires "
+                            "_sync_prefill_moe_rank_counts collaborator"
+                        )
+                    _sync_prefill_moe_rank_counts(
+                        int(rows.input_ids.numel()),
+                        reason=f"prefill_pool_chunk_{chunk_index}",
+                    )
                 # The ONE model loop (embed -> layers -> depth-mix -> norm ->
                 # tail gather -> lm_head), shared with the prepacked driver.
                 # A chunk with no tail rows computes pooled segments only:
