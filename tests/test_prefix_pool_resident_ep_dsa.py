@@ -85,7 +85,10 @@ def test_prefill_prefix_pool_enabled_allows_resident_ep_when_group_safe():
             SimpleNamespace(semantic=PrefixKVGroupSemantic.DSA_INDEXER_KEYS),
         )
     )
-    pm = SimpleNamespace(prefill_uses_resident_ep=lambda: True)
+    pm = SimpleNamespace(
+        prefill_uses_resident_ep=lambda: True,
+        supports_resident_ep_pool_prefill=lambda: True,
+    )
     ctx = PrefillPrefixPoolEnabledContext(
         enable_prefix_cache=True,
         engine_config=engine_config,
@@ -103,6 +106,19 @@ def test_prefill_prefix_pool_enabled_allows_resident_ep_when_group_safe():
     with pytest.raises(RuntimeError, match="group-safe pool prefill"):
         engine._prefill_prefix_pool_enabled(
             ctx, attn_group_size=8, _pool_prefill_group_safe=lambda: False
+        )
+    # Without supports_resident_ep_pool_prefill, resident-EP stays refused even if group-safe.
+    pm_no_ep = SimpleNamespace(prefill_uses_resident_ep=lambda: True)
+    ctx_no_ep = PrefillPrefixPoolEnabledContext(
+        enable_prefix_cache=True,
+        engine_config=engine_config,
+        prefix_runtime=prefix_runtime,
+        _prefix_integrity=False,
+        parallel_manager=pm_no_ep,
+    )
+    with pytest.raises(RuntimeError, match="joins cross-rank collectives"):
+        engine._prefill_prefix_pool_enabled(
+            ctx_no_ep, attn_group_size=8, _pool_prefill_group_safe=lambda: True
         )
 
 

@@ -146,8 +146,10 @@ group), by default what the weight topology needs. The retired value
 batch or debug flag changes it. The model's strategy manager validates the
 mode against its topology at construction and refuses an impossible one by
 name at startup; a model without prefill MoE modes refuses the flag.
-`resident_ep` cannot be combined with `--enable-prefix-cache`
-(`validate_server_args` refuses the pair by name).
+`resident_ep` can be combined with `--enable-prefix-cache` only on models
+that declare resident-EP prefix-pool support (`prefix_reuse_supports_resident_ep`,
+such as `hy_v4_vl`); for all other models `validate_server_args` refuses the
+pair by name.
 
 # Layout group sizes (`--<phase>-attention-tp`, `--<phase>-moe-ep`)
 

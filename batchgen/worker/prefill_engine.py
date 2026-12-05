@@ -1160,10 +1160,16 @@ class PrefillEngine:
         if workspace <= 0 or ctx._prefix_integrity:
             return False
         group_safe = _pool_prefill_group_safe()
+        resident_ep_safe_fn = getattr(
+            ctx.parallel_manager, "supports_resident_ep_pool_prefill", None
+        )
+        resident_ep_safe = (
+            resident_ep_safe_fn is not None and bool(resident_ep_safe_fn())
+        )
         if (
             hasattr(ctx.parallel_manager, "prefill_uses_resident_ep")
             and ctx.parallel_manager.prefill_uses_resident_ep()
-            and not group_safe
+            and not (group_safe and resident_ep_safe)
         ) or (
             attn_group_size != 1
             and not group_safe

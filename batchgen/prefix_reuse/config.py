@@ -36,6 +36,9 @@ _MLA_LATENT_MODEL_TYPES = frozenset({"kimi_k3", "kimi_linear"})
 # have no cross-wave materialization path, so prefix caching without a planner
 # pool workspace must be refused rather than silently served the other way.
 _POOL_ONLY_MODEL_TYPES = _DSA_MODEL_TYPES | _MLA_LATENT_MODEL_TYPES
+# Models whose resident-EP prefill path supports group-identical prefix pooling
+# with per-chunk EP token-count synchronization.
+_RESIDENT_EP_POOL_MODEL_TYPES = frozenset({"hy_v4_vl"})
 
 
 class PrefixKVGroupSemantic(str, Enum):
@@ -120,6 +123,12 @@ def prefix_reuse_requires_prefill_pool(model_type: str) -> bool:
     """True when only the in-wave prefix pool can serve this model's reuse."""
 
     return model_type in _POOL_ONLY_MODEL_TYPES
+
+
+def prefix_reuse_supports_resident_ep(model_type: str) -> bool:
+    """True when this model's resident-EP prefill path supports prefix pooling."""
+
+    return model_type in _RESIDENT_EP_POOL_MODEL_TYPES
 
 
 def host_kv_page_bytes_all_layers(

@@ -1026,15 +1026,17 @@ def validate_server_args(args: ServerArgs) -> None:
         raise ValueError("--host-kv-cache-size must be a positive number of GB")
     if args.enable_prefix_cache:
         from batchgen.prefix_reuse.config import (
+            prefix_reuse_supports_resident_ep,
             require_prefix_cache_model_support,
         )
 
-        require_prefix_cache_model_support(args.model)
-        if args.prefill_moe_mode == "resident_ep":
-            # The in-wave prefix pool plans its chunk forwards per DP rank,
-            # while every resident-EP prefill pass joins EP-world collectives
-            # whose per-pass row counts the pool's chunk loop does not
-            # synchronize; the worker would refuse the first pooled wave.
+        model_type = require_prefix_cache_model_support(args.model)
+        if (
+            args.prefill_moe_mode == "resident_ep"
+            and not prefix_reuse_supports_resident_ep(model_type)
+        ):
+            # Models that do not synchronize per-chunk EP row counts on the
+            # prefix-pool path cannot combine resident_ep with prefix reuse.
             raise ValueError(
                 "--prefill-moe-mode resident_ep cannot run with "
                 "--enable-prefix-cache: the prefill prefix pool runs per DP "
