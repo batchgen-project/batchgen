@@ -159,6 +159,7 @@ def finish_absorbed_with_sink(
 
     # [H_local, N, 512] @ [H_local, 512, 256] -> [N, H_local, 256]
     o_v = torch.bmm(o_latent.transpose(0, 1), w_uv_t).transpose(0, 1)
+    del o_latent
 
     lse_nh = _normalize_lse_nh(lse, n, h_local)
     gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
@@ -177,7 +178,9 @@ def finish_absorbed_with_sink(
         gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
             n, h_local * module.v_head_dim
         )
+    del o_v, gate_logits, lse_nh
     out = F.linear(gated, module.o_proj.weight)
+    del gated
     return _reduce_tp(module, out, tp_comm=tp_comm)
 
 
@@ -241,7 +244,9 @@ def finish_dense_with_sink(
         gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
             n, h_local * module.v_head_dim
         )
+    del o_v, gate_logits, lse_nh
     out = F.linear(gated, module.o_proj.weight)
+    del gated
     return _reduce_tp(module, out, tp_comm=tp_comm)
 
 
@@ -402,4 +407,5 @@ def prefill_sparse_mla(
         float(module.softmax_scale),
         return_lse=True,
     )
+    del q_abs, active_lengths
     return finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)

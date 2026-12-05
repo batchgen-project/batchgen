@@ -512,9 +512,11 @@ class HyV4AttnWrapper(AttnWrapperBase):
             topk = indexer_selection.indices
 
         self._offload_prefill_pool_rows(new_kv, k_perm)
+        del q_a_norm, cos, sin, new_kv, k_perm
         out = prefill_sparse_mla(
             attn, hidden_2d, q_nope, q_rope, latent_flat, topk, pool_ctx.causal_lengths
         )
+        del q_nope, q_rope
         return out.view_as(hidden_states), None, None
 
     def _offload_prefill_pool_rows(
