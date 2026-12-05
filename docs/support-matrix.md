@@ -12,6 +12,7 @@ This page is the README-specific map of current model support. It is deliberatel
 
 | Model family | Approx. scale | Precision / path | Hardware or topology | Support level | Evidence and notes |
 | --- | ---: | --- | --- | --- | --- |
+| HY4-A49B (`tencent/Hy4`) | 78L MoE (256E top-8, ~49B active) | BF16 + page-split FP8 DSA indexer | 4×8 H20 guide | Documented deployment · Benchmark evidence | Unified DP=4 × TP=8 × EP=32 with whole-model decode CUDA graphs, dual-region KV cache, and host KV offloading; see [Selected results](../README.md#selected-results) and [`benchmarks/README.md`](../benchmarks/README.md) for the three public evaluation suites (`nqa64k-distinct-v1`, `lcb-fixed4096-v1`, `glm-dsa-diverse-v2`). |
 | DeepSeek-R1 / V3 | 671B | FP8 | 2×8 H20 guide; H200 evaluation | Documented deployment · Benchmark evidence | Published OSDI'26 BCT results: 1.66× faster than SGLang-Opt on 16×H20 for 8K → 2K. |
 | Kimi-K2.5 | 1.04T | INT4 / W4A16 | 16× H20 long-context campaign | Benchmark evidence | 255K prefill comparison uses SGLang 0.5.9 DP8/TP16: 1.61× faster in the recorded workload. |
 | Kimi-K3 | 2.8T | MXFP4, 896 experts | 2×8 H200; 4×8 H20 guides | Documented deployment · Benchmark evidence | Exact-64K comparison uses SGLang 0.5.18 TP16/EP16: 1.42× faster in the recorded workload. |
@@ -42,6 +43,7 @@ For a production rollout, start from the deployment guide, confirm the checkpoin
 
 ## Related guides
 
+- [HY4-A49B (`tencent/Hy4`) on H20](deploy-hy4-h20.md)
 - [DeepSeek-R1 on H20](deploy-deepseek-r1-h20.md)
 - [Kimi-K3 on H200](deploy-kimi-k3-h200.md)
 - [Kimi-K3 on H20](deploy-kimi-k3-h20.md)

@@ -627,6 +627,166 @@
    ],
    "min_stratum_fraction": 1.0,
    "capacity_note": "Massively oversubscribes the GPU KV pool (312 x ~64.1k prompt tokens) with no cross-row prefix sharing available; host-KV streaming and prefill scheduling are the mechanisms under test: build with --allow-oversubscribed."
+  },
+  "narrativeqa-64k-distinct": {
+   "workload_kind": "decode",
+   "workload_class": "recorded-length-replay",
+   "description": "Standard model-agnostic long-context distinct benchmark: 312+ distinct NarrativeQA books truncated to a 64k-token prefix (one question per book, ~0.1% cross-request prefix overlap). Natural-EOS recording uses max_completion_tokens=4096; apple-to-apple BCT benchmarking replays per-request recorded lengths L_i with ignore_eos=true via decode_workload.py replay.",
+   "lane": "single_batch",
+   "distinct_prompts": true,
+   "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0
+   },
+   "enable_thinking": true,
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   },
+   "ignore_eos": false,
+   "max_completion_tokens": 4096,
+   "selection_seed": 20261105,
+   "strata": {
+    "G": {
+     "source": "narrativeqa_grouped",
+     "groups": 600,
+     "rows_per_group": 1,
+     "prefix_tokens_target": 64000,
+     "weight": 1.0
+    }
+   },
+   "required_strata": [
+    "G"
+   ],
+   "min_stratum_fraction": 1.0,
+   "capacity_note": "Recommended >= 4.0x GPU KV oversubscription (312 rows = ~20.9M KV tokens; scale up to 600 rows on larger KV pools). Build with --allow-oversubscribed."
+  },
+  "narrativeqa-64k-grouped": {
+   "workload_kind": "decode",
+   "workload_class": "recorded-length-replay",
+   "description": "Standard model-agnostic long-context shared-prefix benchmark: 64+ distinct NarrativeQA books truncated to a 64k-token prefix, 8 questions per book (512+ rows; up to 87.5% prefix reuse). Replay per-request recorded lengths L_i with ignore_eos=true via decode_workload.py replay for apple-to-apple BCT.",
+   "lane": "single_batch",
+   "distinct_prompts": true,
+   "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0
+   },
+   "enable_thinking": true,
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   },
+   "ignore_eos": false,
+   "max_completion_tokens": 4096,
+   "selection_seed": 20261103,
+   "strata": {
+    "G": {
+     "source": "narrativeqa_grouped",
+     "groups": 128,
+     "rows_per_group": 8,
+     "prefix_tokens_target": 64000,
+     "weight": 1.0
+    }
+   },
+   "required_strata": [
+    "G"
+   ],
+   "min_stratum_fraction": 1.0,
+   "capacity_note": "Recommended >= 4.0x deduplicated GPU KV oversubscription (512 rows = ~5.6M deduplicated KV tokens; scale to 1024 rows on larger KV pools). Build with --allow-oversubscribed."
+  },
+  "livecodebench-codegen": {
+   "workload_kind": "decode",
+   "workload_class": "recorded-length-replay",
+   "description": "Standard model-agnostic coding benchmark: 1024 distinct LiveCodeBench (code_generation_lite) competitive-programming prompts across easy, medium, and hard splits. Natural-EOS recording uses max_completion_tokens=4096; apple-to-apple BCT benchmarking replays per-request recorded lengths L_i with ignore_eos=true via decode_workload.py replay.",
+   "lane": "single_batch",
+   "distinct_prompts": true,
+   "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0
+   },
+   "enable_thinking": true,
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   },
+   "ignore_eos": false,
+   "max_completion_tokens": 4096,
+   "selection_seed": 20261204,
+   "strata": {
+    "C": {
+     "source": "livecodebench",
+     "prompt_tokens": [
+      1,
+      4000
+     ],
+     "difficulties": [
+      "easy",
+      "medium",
+      "hard"
+     ],
+     "weight": 1.0
+    }
+   },
+   "required_strata": [
+    "C"
+   ],
+   "min_stratum_fraction": 1.0,
+   "capacity_note": "Recommended >= 4.0x GPU KV oversubscription (1024 distinct rows ~= 4.7M KV tokens; scale via multi-sample avg@k on larger KV pools). Build with --allow-oversubscribed."
+  },
+  "eval-mixed-mmlu-longbench": {
+   "workload_kind": "decode",
+   "workload_class": "recorded-length-replay",
+   "description": "Standard model-agnostic mixed general-evaluation benchmark: 75% MMLU-Pro + 25% LongBench stratified across short (600-1000), crossing (1100-1900), and long (2100-2600) prompt bands. Natural-EOS recording uses max_completion_tokens=4096; apple-to-apple BCT benchmarking replays per-request recorded lengths L_i with ignore_eos=true via decode_workload.py replay.",
+   "lane": "single_batch",
+   "distinct_prompts": true,
+   "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0
+   },
+   "enable_thinking": true,
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   },
+   "ignore_eos": false,
+   "max_completion_tokens": 4096,
+   "selection_seed": 20261009,
+   "strata": {
+    "S": {
+     "source": "mmlu_pro",
+     "shots": [
+      2,
+      3
+     ],
+     "prompt_tokens": [
+      600,
+      1000
+     ],
+     "weight": 0.45
+    },
+    "X": {
+     "source": "mmlu_pro",
+     "shots": [
+      5
+     ],
+     "prompt_tokens": [
+      1100,
+      1900
+     ],
+     "weight": 0.3
+    },
+    "L": {
+     "source": "longbench",
+     "prompt_tokens": [
+      2100,
+      2600
+     ],
+     "weight": 0.25
+    }
+   },
+   "required_strata": [
+    "S",
+    "X",
+    "L"
+   ],
+   "min_stratum_fraction": 0.2,
+   "capacity_note": "Recommended >= 4.0x GPU KV oversubscription (2048 distinct rows ~= 5.1M-7.2M KV tokens; scale to 4096 distinct rows on larger KV pools). Build with --allow-oversubscribed."
   }
  },
  "pending_profiles_comment": "Prefix-reuse family profiles not registered yet: controlled prefix-tree, long-tail, re-entry.",
@@ -748,6 +908,32 @@
     "wave_matrix": [
      "moe-matrix-exact-ctx-v1"
     ]
+   }
+  },
+  {
+   "name": "hy4",
+   "match": [
+    "hy4",
+    "hy4-a49b",
+    "tencent/Hy4",
+    "tencent-Hy4",
+    "~(^|/)Hy4/?$"
+   ],
+   "moe": true,
+   "dsa_index_topk": 2048,
+   "mmlu_template": "hy4",
+   "profiles": {
+    "single_batch": [
+     "narrativeqa-64k-distinct",
+     "narrativeqa-64k-grouped",
+     "livecodebench-codegen",
+     "eval-mixed-mmlu-longbench",
+     "glm-dsa-diverse-v2",
+     "lcb-fixed4096-v1",
+     "nqa64k-distinct-v1",
+     "nqa64k-grouped-v1"
+    ],
+    "wave_matrix": []
    }
   }
  ]
