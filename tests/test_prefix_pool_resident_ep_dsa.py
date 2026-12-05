@@ -299,3 +299,46 @@ def test_prefill_prepacked_pool_syncs_resident_ep_and_reads_constructed_pool_bas
         )
         assert out.tolist() == [42]
         assert sync_calls == [(4, "prefill_pool_chunk_0")]
+
+
+def test_half_pool_chunk_cap_enables_64k_grouped_sharing_without_psm_layout():
+    """Regression: 64K shared-prefix books (~1,000 pages) under a 2,912-page
+    pool and 131K token_cap must cap chunk_tokens to half the pool so segments
+    fit instead of starving to 0 shared segments."""
+    from batchgen.prefix_reuse.pool import scratch_pages_bound
+    from batchgen.prefix_reuse.wave_plan import (
+        plan_wave_prefix_sharing,
+        validate_wave_prefix_plan,
+    )
+
+    page_tokens = 64
+    total_pages = 2912
+    # 2 books x 4 Qs = 8 prompts of 64,064+70 tokens.
+    prompts = []
+    for b in range(2):
+        book = [1000 + b * 100000 + i for i in range(64008)]
+        for q in range(4):
+            prompts.append(book + [9000000 + b * 100 + q * 10 + j for j in range(60)])
+
+    uncapped_scratch = scratch_pages_bound(131072, max(map(len, prompts)), len(prompts), page_tokens)
+    uncapped_plan = plan_wave_prefix_sharing(
+        prompts,
+        block_tokens=page_tokens,
+        pool_pages=total_pages - uncapped_scratch,
+        chunk_tokens=131072,
+        same_chunk_ancestors=True,
+    )
+    assert len(uncapped_plan.segments) == 0
+
+    capped_chunk = min(131072, max(0, (total_pages - len(prompts)) // 2) * page_tokens)
+    capped_scratch = scratch_pages_bound(capped_chunk, max(map(len, prompts)), len(prompts), page_tokens)
+    capped_plan = plan_wave_prefix_sharing(
+        prompts,
+        block_tokens=page_tokens,
+        pool_pages=total_pages - capped_scratch,
+        chunk_tokens=capped_chunk,
+        same_chunk_ancestors=True,
+    )
+    validate_wave_prefix_plan(capped_plan, prompts)
+    assert len(capped_plan.segments) == 2
+    assert capped_plan.saved_tokens >= 6 * 64000

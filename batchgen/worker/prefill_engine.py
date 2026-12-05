@@ -1159,7 +1159,6 @@ class PrefillEngine:
             )
         if workspace <= 0 or ctx._prefix_integrity:
             return False
-        group_safe = _pool_prefill_group_safe()
         resident_ep_safe_fn = getattr(
             ctx.parallel_manager, "supports_resident_ep_pool_prefill", None
         )
@@ -1169,10 +1168,10 @@ class PrefillEngine:
         if (
             hasattr(ctx.parallel_manager, "prefill_uses_resident_ep")
             and ctx.parallel_manager.prefill_uses_resident_ep()
-            and not (group_safe and resident_ep_safe)
+            and not (resident_ep_safe and _pool_prefill_group_safe())
         ) or (
             attn_group_size != 1
-            and not group_safe
+            and not _pool_prefill_group_safe()
         ):
             raise RuntimeError(
                 "the prefill prefix pool runs per DP rank; this model's prefill "
@@ -1675,20 +1674,22 @@ class PrefillEngine:
                     "the serve group could not confirm the mirrored frontier set",
                 )
             hits = []
-        if _prefill_pool_psm_layout() is not None:
-            # The pool holds EVERY token of a chunk, tails as well as segments,
-            # so a chunk wider than the pool can never be planned; leave half the
-            # pages for the pooled segments those tails read.
-            pool_chunk_tokens = (
-                max(0, (total_pages - len(prompts)) // 2) * page_tokens
+        # The pool holds EVERY token of a chunk, tails as well as segments,
+        # so a chunk wider than the pool can never be planned; leave half the
+        # pages for the pooled segments those tails read. This invariant holds
+        # for every pool model (with or without a custom PSM pool layout): an
+        # uncapped token_cap (e.g. 131K tokens = 2,048 scratch pages) can
+        # otherwise leave fewer segment pages than a single 64K shared prefix.
+        pool_chunk_tokens = (
+            max(0, (total_pages - len(prompts)) // 2) * page_tokens
+        )
+        if pool_chunk_tokens < chunk_tokens:
+            logging.info(
+                "[PREFIX_POOL] Rank %s caps the pool chunk at %d tokens "
+                "(cap %d): %d pool pages hold every chunk token",
+                ctx.rank, pool_chunk_tokens, chunk_tokens, total_pages,
             )
-            if pool_chunk_tokens < chunk_tokens:
-                logging.info(
-                    "[PREFIX_POOL] Rank %s caps the pool chunk at %d tokens "
-                    "(cap %d): %d pool pages hold every chunk token",
-                    ctx.rank, pool_chunk_tokens, chunk_tokens, total_pages,
-                )
-                chunk_tokens = pool_chunk_tokens
+            chunk_tokens = pool_chunk_tokens
         scratch = scratch_pages_bound(
             chunk_tokens, max(len(prompt) for prompt in prompts), len(prompts), page_tokens
         )

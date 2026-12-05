@@ -642,8 +642,9 @@ def test_pool_budget_is_the_group_minimum(monkeypatch):
 
 
 def test_host_geometry_still_sizes_a_model_without_a_psm_layout(monkeypatch):
-    # GPT-OSS/GLM declare no layout, so the pool stays the Host geometry's and
-    # no chunk cap is applied: byte-identical to the pre-S3 planner.
+    # GPT-OSS/GLM/HY4 declare no custom PSM layout, so the pool stays the Host
+    # geometry's while the universal half-pool chunk cap still reserves half
+    # the pool pages for shared segments: (20 - 2) // 2 * 4 = 36 < TOKEN_CAP.
     _stub_heavy_modules(monkeypatch, free_state_slots=None)
     fake_dist = FakeDist()
     worker = _plan_worker(
@@ -661,7 +662,7 @@ def test_host_geometry_still_sizes_a_model_without_a_psm_layout(monkeypatch):
     assert wave.pool.page_bytes == host_page_bytes
     assert wave.pool.num_pages == 20
     assert wave.pool.k.shape[-2:] == (1, 8)
-    assert wave.plan.chunk_tokens == TOKEN_CAP
+    assert wave.plan.chunk_tokens == 36
 
 
 # --------------------------------------------------------------------------- #
