@@ -775,6 +775,10 @@ class HyV4ParallelStrategyManager:
     def prefill_uses_resident_ep(self) -> bool:
         return self.default_prefill_moe_mode() == "resident_ep"
 
+    def supports_group_pool_prefill(self) -> bool:
+        """Every rank in an attention-TP serve group runs the identical pool wave."""
+        return True
+
     def set_num_tokens_per_rank(self, num_tokens_per_rank: int) -> None:
         from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
