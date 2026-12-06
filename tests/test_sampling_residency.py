@@ -45,7 +45,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from batchgen.sampling import sample_tokens  # noqa: E402
-from batchgen.sequence import SequenceBatch, SequenceStatus  # noqa: E402
+from batchgen.sequence import SequenceBatch, SequenceStatus
+from batchgen.worker.sequence_table import SequenceTable  # noqa: E402
 from batchgen.worker.sampling_residency import (  # noqa: E402
     DecodeSamplingResidency,
     SamplingResidencyRowError,
@@ -99,10 +100,14 @@ class FakeWorker:
         self.model = _Params()
         self.rank = 0
         self.global_batch = global_batch if global_batch is not None else SequenceBatch()
-        self._decode_row_epoch = 0
+        self._seq_table = SequenceTable()
         self._methods = methods
         for name, fn in methods.items():
             setattr(self, name, fn.__get__(self, FakeWorker))
+
+    @property
+    def _decode_row_epoch(self) -> int:
+        return self._seq_table.row_epoch
 
 
 class FakeSequence:

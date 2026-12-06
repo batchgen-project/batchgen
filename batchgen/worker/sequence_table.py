@@ -22,6 +22,24 @@ Imports: stdlib only.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": (
+        "Single-writer owner of one worker rank's local slot <-> sequence uuid "
+        "bindings and monotonic decode row epoch."
+    ),
+    "state_lifetime": "batch",
+    "owned_mutable_state": (
+        "SequenceTable._local_to_uuid",
+        "SequenceTable._uuid_to_local",
+        "SequenceTable._free",
+        "SequenceTable._next",
+        "SequenceTable._row_epoch",
+    ),
+    "allowed_collaborators": (
+        "batchgen.worker.rank_context",
+    ),
+}
+
 from collections.abc import Set as AbstractSetABC
 from types import MappingProxyType
 from typing import (
@@ -79,6 +97,7 @@ class SequenceTable:
         "_uuid_to_local",
         "_free",
         "_next",
+        "_row_epoch",
         "_local_to_uuid_view",
         "_uuid_to_local_view",
         "_free_view",
@@ -89,6 +108,7 @@ class SequenceTable:
         self._uuid_to_local: Dict[str, int] = {}
         self._free: Set[int] = set()
         self._next: int = 0
+        self._row_epoch: int = 0
         self._make_views()
 
     @classmethod
@@ -113,6 +133,7 @@ class SequenceTable:
         table._uuid_to_local = uuid_to_local
         table._free = free_local_indices
         table._next = int(next_local_idx)
+        table._row_epoch = 0
         table._make_views()
         return table
 
@@ -184,7 +205,23 @@ class SequenceTable:
         self._free.clear()
         self._next = 0
 
+    def bump_row_epoch(self) -> int:
+        """Advance and return the monotonic decode row-order epoch.
+
+        Callers stamp this whenever the ordered decode row set changes (page
+        boundary rebind, async-load finalization, host-KV rebalance remap, or
+        persistent batch reset). Consumers keyed by row order (resident
+        sampling-parameter tensors) invalidate against this value.
+        """
+        self._row_epoch += 1
+        return self._row_epoch
+
     # ----------------------------------------------------------------- reads
+
+    @property
+    def row_epoch(self) -> int:
+        """Current monotonic decode row-order epoch."""
+        return self._row_epoch
 
     @property
     def local_to_uuid(self) -> Mapping[int, str]:

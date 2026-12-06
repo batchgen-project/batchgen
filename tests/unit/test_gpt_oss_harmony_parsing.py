@@ -51,7 +51,6 @@ from batchgen.models.openai.gpt_oss_120b.tokenizer import (
     parse_harmony,
 )
 from batchgen.worker.completion import CompletionContext, CompletionHandler
-from tests.worker_method_source import load_worker_methods
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_DIR = ROOT / "batchgen" / "models" / "openai" / "gpt_oss_120b"
@@ -691,9 +690,7 @@ def test_non_harmony_model_default_leaves_content_raw(tmp_path):
 # --------------------------------------------------------------------------- #
 
 
-_WORKER_DECODE = load_worker_methods(
-    ["_decode_tokens_to_string"], {"torch": torch}
-)["_decode_tokens_to_string"]
+from batchgen.worker.completion import decode_tokens_to_string as _DECODE_TOKENS_TO_STRING
 
 
 def _load_server_args_module():
@@ -737,12 +734,13 @@ def _served_message(tmp_path, tok, sampled_text, *, max_tokens=None,
             break
     # The trajectory buffer is padded past the generated tokens.
     buffer = torch.tensor(generated + [tok.pad_token_id] * 4, dtype=torch.int64)
-    worker = SimpleNamespace(
-        eos_token_ids=tok.eos_token_ids, pad_token_id=tok.pad_token_id,
+    text = _DECODE_TOKENS_TO_STRING(
+        buffer,
         tokenizer=tok,
+        eos_token_ids=frozenset(tok.eos_token_ids),
+        pad_token_id=tok.pad_token_id,
         detokenization_include_special_tokens=include_special_tokens,
     )
-    text = _WORKER_DECODE(worker, buffer)
     scheduler = _scheduler(tmp_path, parse_thinking, parse_tool_call, tok=tok)
     body = scheduler._chat_completion_body(MODEL, _worker_result(text), int(time.time()))
     return text, body["choices"][0]["message"]

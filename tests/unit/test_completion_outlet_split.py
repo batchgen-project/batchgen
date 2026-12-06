@@ -17,6 +17,7 @@ import pathlib
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 _WORKER = _ROOT / "batchgen" / "batchgen_worker.py"
+_COMPLETION = _ROOT / "batchgen" / "worker" / "completion.py"
 _ENGINE = _ROOT / "batchgen" / "worker" / "kv_capacity_engine.py"
 
 # The engine methods this split introduced.
@@ -64,28 +65,47 @@ def test_engine_release_methods_never_touch_the_output_path():
 def test_report_completion_runs_its_duties_in_the_original_order():
     """read -> trajectory slot release -> capacity publish -> slot/index
     release -> prefix drain metric -> send, derived from the real source."""
-    method = _class_method(_WORKER, "BatchGenWorker", "_report_completion")
-    calls = [
+    worker_method = _class_method(_WORKER, "BatchGenWorker", "_report_completion")
+    worker_attrs = [
+        node.func.attr
+        for node in sorted(
+            (
+                node
+                for node in ast.walk(worker_method)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            ),
+            key=lambda node: (node.lineno, node.col_offset),
+        )
+    ]
+    assert set(worker_attrs) == {"_completion_outlet", "report_completion"}
+
+    method = _class_method(_COMPLETION, "CompletionOutlet", "report_completion")
+    ordered_calls = [
         node.func.attr
         for node in sorted(
             (
                 node
                 for node in ast.walk(method)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "self"
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             ),
             key=lambda node: (node.lineno, node.col_offset),
         )
+        if node.func.attr in {
+            "get_sequence",
+            "_release_completed_trajectory_slot",
+            "publish_pool_capacity",
+            "_release_completed_slot_index",
+            "_maybe_emit_prefix_drain_metric",
+            "put",
+        }
     ]
-    assert calls == [
-        "_completion_outlet_read",
+    assert ordered_calls == [
+        "get_sequence",
         "_release_completed_trajectory_slot",
-        "_publish_trajectory_pool_capacity",
+        "publish_pool_capacity",
         "_release_completed_slot_index",
         "_maybe_emit_prefix_drain_metric",
-        "_completion_outlet_send",
+        "put",
     ]
     # The unknown-uuid early return sits between the read and the releases,
     # so a missing row releases nothing and sends nothing.
@@ -102,7 +122,7 @@ def test_report_completion_runs_its_duties_in_the_original_order():
         if any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "_completion_outlet_read"
+            and node.func.attr == "get_sequence"
             for node in ast.walk(statement)
         )
     )

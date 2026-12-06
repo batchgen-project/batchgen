@@ -23,6 +23,7 @@ import torch
 from batchgen.query_book import release_query_book_slot
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
+from batchgen.worker.completion import CompletionContext, CompletionOutlet
 from tests.worker.worker_fakes import (
     attach_identity,
     attach_prefix_state,
@@ -31,21 +32,22 @@ from tests.worker.worker_fakes import (
 from tests.worker_method_source import (
     load_worker_functions,
     load_worker_methods,
-    load_worker_shaped_methods,
 )
 
 # What the other rank contributes to the next all_gather_object.
 _PEER = {"payload": {}}
+_DIST_OVERRIDE = {"fn": None}
 
 
 def _all_gather_object(output, local):
+    if _DIST_OVERRIDE["fn"] is not None:
+        return _DIST_OVERRIDE["fn"](output, local)
     output[0] = local
     output[1] = _PEER["payload"]
 
 
 _METHODS = load_worker_methods(
-    ["_admit_sequences_from_message", "_report_completion", "_gather_completed_tokens",
-     "_owns_host_kv", "_decode_attn_tp_size"],
+    ["_admit_sequences_from_message", "_owns_host_kv", "_decode_attn_tp_size"],
     {
         "SequenceEntry": SequenceEntry,
         "logging": logging,
@@ -55,29 +57,28 @@ _METHODS = load_worker_methods(
         "_admitted_prompt_ids": load_worker_functions(
             ["_admitted_prompt_ids"], {"np": np, "torch": torch},
         )["_admitted_prompt_ids"],
-        "dist": SimpleNamespace(all_gather_object=_all_gather_object),
     },
 )
-# Completion split: `_report_completion` orchestrates the worker outlet
-# pair and the two engine release methods; the engine bodies compile back in
-# worker shape so the fake drives the statements that actually run.
-_METHODS.update(load_worker_shaped_methods(
-    [
-        "_completion_outlet_read",
-        "_completion_outlet_send",
-        "_release_completed_trajectory_slot",
-        "_release_completed_slot_index",
-    ],
-    {
-        "logging": logging,
-        "time": time,
-        "release_query_book_slot": release_query_book_slot,
-    },
-))
 
 
 def _ids(length):
     return np.zeros(length, dtype=np.int32)
+
+
+class _StubTokenizer:
+    def decode(self, token_ids, *, skip_special_tokens=True):
+        return "answer"
+
+
+class _StubTrajectoryBook:
+    def has_sequence(self, uuid):
+        return False
+
+    def slot_for(self, uuid):
+        return 0
+
+    def generated_tokens(self, slot):
+        return torch.tensor([1, 2, 3], dtype=torch.int32)
 
 
 class _Worker:
@@ -85,12 +86,6 @@ class _Worker:
     max_input_length = 1 << 20
     max_decoding_length = 64
     _admit_sequences_from_message = _METHODS["_admit_sequences_from_message"]
-    _report_completion = _METHODS["_report_completion"]
-    _completion_outlet_read = _METHODS["_completion_outlet_read"]
-    _completion_outlet_send = _METHODS["_completion_outlet_send"]
-    _release_completed_trajectory_slot = _METHODS["_release_completed_trajectory_slot"]
-    _release_completed_slot_index = _METHODS["_release_completed_slot_index"]
-    _gather_completed_tokens = _METHODS["_gather_completed_tokens"]
     _owns_host_kv = _METHODS["_owns_host_kv"]
     _decode_attn_tp_size = _METHODS["_decode_attn_tp_size"]
 
@@ -99,16 +94,78 @@ class _Worker:
         self.parallel_manager = SimpleNamespace(attn_tp_size=attn_tp_size)
         self.global_batch = SequenceBatch()
         self._group_uuids = set()
-        # `world_size` is the class attribute above; read it rather than
-        # restating it, so the two cannot drift.
         attach_identity(self, rank=rank, world_size=self.world_size,
                         local_world_size=self.world_size,
                         decode_group_size=attn_tp_size)
         attach_trajectory_state(self)
         attach_prefix_state(self)
+        self._traj.trajectory_book = _StubTrajectoryBook()
         self.query_book = {}
         self._prefix.prefix_sequence_states = {}
         self._response_queue = queue.Queue() if rank == 0 else None
+        self.tokenizer = _StubTokenizer()
+        self.eos_token_ids = frozenset()
+        self.pad_token_id = 0
+        self.detokenization_include_special_tokens = False
+        self.model_context_length = 4096
+
+    def _outlet(self) -> CompletionOutlet:
+        decode_ctx = SimpleNamespace(
+            facts=SimpleNamespace(
+                rank=self.rank,
+                world_size=self.world_size,
+                rank_ctx=self.rank_ctx,
+            ),
+            sched=SimpleNamespace(
+                pool=self.global_batch,
+                seq_table=self.seq_table,
+                trajectories=self._traj,
+                prefix=self._prefix,
+            ),
+        )
+        return CompletionOutlet(
+            decode_ctx=decode_ctx,
+            completion_ctx=CompletionContext(
+                eos_token_ids=self.eos_token_ids,
+                model_context_length=self.model_context_length,
+                rank=self.rank,
+            ),
+            query_book=self.query_book,
+            tokenizer=self.tokenizer,
+            pad_token_id=self.pad_token_id,
+            detokenization_include_special_tokens=self.detokenization_include_special_tokens,
+            response_queue=self._response_queue,
+            kv_capacity_engine=SimpleNamespace(
+                _release_completed_trajectory_slot=lambda ctx, slot: (
+                    ctx.sched.trajectories.trajectory_book.release(slot)
+                    if slot is not None
+                    else None
+                ),
+                _release_completed_slot_index=lambda ctx, seq, uuid, query_book: (
+                    seq.release_buffer_slot(),
+                    release_query_book_slot(uuid, query_book=query_book, table=ctx.sched.seq_table),
+                ),
+            ),
+            step_observability_engine=SimpleNamespace(
+                _maybe_emit_prefix_drain_metric=lambda _ctx: None
+            ),
+        )
+
+    def _gather_completed_tokens(self, completed_uuids):
+        orig = torch.distributed.all_gather_object
+        torch.distributed.all_gather_object = _all_gather_object
+        try:
+            return self._outlet().gather_completed_tokens(completed_uuids)
+        finally:
+            torch.distributed.all_gather_object = orig
+
+    def _report_completion(self, uuid, gathered_text=None):
+        orig_pub = self._traj.publish_pool_capacity
+        self._traj.publish_pool_capacity = lambda **_: None
+        try:
+            self._outlet().report_completion(uuid, gathered_text=gathered_text)
+        finally:
+            self._traj.publish_pool_capacity = orig_pub
 
     def _bind_admitted_prompts(self, uuids, prompt_ids):
         for uuid, token_ids in zip(uuids, prompt_ids):
@@ -297,23 +354,21 @@ def _gather_on_all_ranks(workers, uuids):
             payloads[rank] = local
         return gather
 
-    original = _METHODS["_gather_completed_tokens"].__globals__["dist"]
+    original = _DIST_OVERRIDE["fn"]
     try:
         for worker in workers:
-            _METHODS["_gather_completed_tokens"].__globals__["dist"] = SimpleNamespace(
-                all_gather_object=capture(worker.rank))
+            _DIST_OVERRIDE["fn"] = capture(worker.rank)
             worker._gather_completed_tokens(uuids)
         results = []
         for worker in workers:
             def replay(output, local):
                 for rank in range(len(output)):
                     output[rank] = payloads[rank]
-            _METHODS["_gather_completed_tokens"].__globals__["dist"] = SimpleNamespace(
-                all_gather_object=replay)
+            _DIST_OVERRIDE["fn"] = replay
             results.append(worker._gather_completed_tokens(uuids))
         return results
     finally:
-        _METHODS["_gather_completed_tokens"].__globals__["dist"] = original
+        _DIST_OVERRIDE["fn"] = original
 
 
 def test_g2_follower_does_not_overwrite_the_leaders_cached_tokens():
@@ -327,18 +382,17 @@ def test_g2_follower_does_not_overwrite_the_leaders_cached_tokens():
 def test_g2_only_the_host_kv_leader_contributes_a_cached_count():
     leader, follower = _g2_group()
     seen = {}
-    original = _METHODS["_gather_completed_tokens"].__globals__["dist"]
+    original = _DIST_OVERRIDE["fn"]
 
     def record(output, local):
         seen["local"] = local
         output[0] = output[1] = {}
 
-    _METHODS["_gather_completed_tokens"].__globals__["dist"] = SimpleNamespace(
-        all_gather_object=record)
+    _DIST_OVERRIDE["fn"] = record
     try:
         follower._gather_completed_tokens(["turn_abc"])
     finally:
-        _METHODS["_gather_completed_tokens"].__globals__["dist"] = original
+        _DIST_OVERRIDE["fn"] = original
     assert seen["local"] == {"turn_abc": ("answer", None)}
 
 

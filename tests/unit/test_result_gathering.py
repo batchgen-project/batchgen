@@ -11,14 +11,7 @@ import torch
 from dataclasses import dataclass
 from typing import List, Set, Optional
 
-from tests.worker_method_source import load_worker_methods
-
-
-# ---- The real BatchGenWorker._decode_tokens_to_string on a stub worker ----
-
-_DECODE = load_worker_methods(
-    ["_decode_tokens_to_string"], {"torch": torch}
-)["_decode_tokens_to_string"]
+from batchgen.worker.completion import decode_tokens_to_string
 
 
 class MockTokenizer:
@@ -48,7 +41,14 @@ class MockWorker:
         self.tokenizer = MockTokenizer(eos_token_ids)
 
     def _decode_tokens_to_string(self, tokens: torch.Tensor, min_tokens: int = 1) -> str:
-        return _DECODE(self, tokens, min_tokens=min_tokens)
+        return decode_tokens_to_string(
+            tokens,
+            tokenizer=self.tokenizer,
+            eos_token_ids=self.eos_token_ids,
+            pad_token_id=self.pad_token_id,
+            detokenization_include_special_tokens=self.detokenization_include_special_tokens,
+            min_tokens=min_tokens,
+        )
 
 
 # ---- Tests ----
