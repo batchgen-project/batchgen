@@ -45,6 +45,7 @@ state across module boundaries.
 | Page-boundary completion, extension, eviction, ON_HOLD, and async load planning | `batchgen/worker/admission/boundary_planner.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
 | Page-boundary plan execution | `batchgen/worker/admission/boundary_executor.py` | `stateless` | Stateless executor; receives `kv_capacity_engine` kw-only arg |
 | Status-transition plan vocabulary (`StatusEdge`, `TransitionPlan`, `apply_or_raise`) | `batchgen/worker/admission/plan.py` | `stateless` | Single vocabulary for `SequenceBatch` status changes |
+| Tensor-based cross-rank completion & decode-UUID synchronization (`SyncCoordinator`, `CollectiveBackend`) | `batchgen/worker/sync.py` | `stateless` | Collective backend injected via protocol; AST-verified `MODULE_CONTRACT` |
 
 ## Boundary Rules (Enforced Statically)
 

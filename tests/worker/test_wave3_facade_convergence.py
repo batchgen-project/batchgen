@@ -37,6 +37,7 @@ CORE_WORKER_MODULES = (
     "batchgen/worker/admission/boundary_planner.py",
     "batchgen/worker/admission/boundary_executor.py",
     "batchgen/worker/admission/plan.py",
+    "batchgen/worker/sync.py",
 )
 
 
@@ -53,7 +54,7 @@ def _read_module_contract(rel_path: str) -> dict:
 
 
 def test_every_core_worker_module_declares_valid_k15_contract() -> None:
-    assert len(CORE_WORKER_MODULES) == 28
+    assert len(CORE_WORKER_MODULES) == 29
     for rel_path in CORE_WORKER_MODULES:
         contract = _read_module_contract(rel_path)
         assert isinstance(contract.get("purpose"), str) and contract["purpose"].strip(), rel_path
