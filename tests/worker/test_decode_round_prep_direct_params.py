@@ -410,7 +410,7 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         index for index, stmt in enumerate(run.body)
         if isinstance(stmt, ast.Assign) and stmt.value is prep_call
     )
-    assert_statements_match(run.body[prep_index - 6:prep_index + 14], """
+    assert_statements_match(run.body[prep_index - 9:prep_index + 14], """
         gpu_manager = self.gpu_paged_kv_cache_manager
         if gpu_manager is None:
             gpu_manager = getattr(self.core_engine, "gpu_paged_kv_manager", None)
@@ -418,8 +418,14 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         self._bind_decode_entry_model_state(
             gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
         )
-        self._pending_kv_append_tasks = []
-        self._pending_kv_append_tensors = []
+        async_dma = getattr(self, "_async_dma", None)
+        if async_dma is None:
+            from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+            async_dma = DecodeRoundAsyncChannel()
+            self._async_dma = async_dma
+        async_dma.reset_round()
+        self._pending_kv_append_tasks = async_dma.pending_kv_append_tasks
+        self._pending_kv_append_tensors = async_dma.pending_kv_append_tensors
         _prep_out = prepare_decode_round(
             batch=batch,
             local_to_uuid_map=self._local_to_uuid_map,
