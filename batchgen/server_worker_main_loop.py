@@ -582,6 +582,9 @@ def server_worker_main(
 	rendezvous_flag: Optional[Any] = None,
 	phase_record: Optional[Any] = None,
 ):
+	from batchgen.composition_root import ensure_kv_catalog_initialized
+
+	ensure_kv_catalog_initialized()
 	try:
 		_server_worker_main_impl(
 			rank_idx,

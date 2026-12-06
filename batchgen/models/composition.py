@@ -17,6 +17,7 @@ from batchgen.config.model_name_utils import is_kimi_k25_backend_model
 from batchgen.contracts.distributed_weight_store import (
     DistributedWeightStoreAdapter,
 )
+from batchgen.contracts.kv_profile import HostKVCatalog
 from batchgen.contracts.parameter_server import (
     LocalParameterServerProtocol,
     LocalParameterServerRequest,
@@ -30,6 +31,7 @@ from batchgen.models.host_weight_budgets import (
     UnknownModelByteSizeError as UnknownModelByteSizeError,
     get_model_byte_size as get_model_byte_size,
 )
+from batchgen.models.kv_profiles import ensure_default_kv_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,11 @@ _HY_V4_EXACT_ALIASES = frozenset({"tencent/hy4", "tencent/hy4-fp8", "hy4-a49b"})
 _K3_DISTRIBUTED_NODE_COUNTS = (2, 4)
 _K3_FAMILY_MODEL_TYPES = frozenset({"kimi_k3", "kimi_k31"})
 _SHARED_RUNTIME_QUALIFIED_EXACT_ID = "openai/gpt-oss-120b"
+
+
+def ensure_kv_catalog_initialized() -> HostKVCatalog:
+    """Install and return the frozen default model Host/GPU KV profile catalog."""
+    return ensure_default_kv_catalog()
 
 
 def get_declared_host_weight_budgets() -> Dict[str, int]:

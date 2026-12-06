@@ -1057,6 +1057,9 @@ class BatchGenWorker:
 
 
 	def __init__(self, args: BatchGenWorkerArgs):
+		from batchgen.composition_root import ensure_kv_catalog_initialized
+
+		ensure_kv_catalog_initialized()
 		logging.info(f"Rank {args.global_rank}: Initializing BatchGenWorker.")
 		# One worker per process: the model wrappers' phase state is process
 		# wide. Claimed before any configuration, GPU or shared-memory work so

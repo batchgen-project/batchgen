@@ -12,12 +12,17 @@ import pytest
 pytest.importorskip("triton")  # host-KV config imports the triton-backed GPU manager
 
 from batchgen.kv_cache.host_kv_mananger_config import (  # noqa: E402
-    _GLM5_2_INDEXER_LAYER_MAP,
-    _GLM5_2_INDEXER_LOGICAL_LAYERS,
     _resolve_indexer_profile,
     build_gpu_kv_config_aux,
 )
 from batchgen.models.glm.glm5.dsa_schedule import dsa_layer_skips_topk  # noqa: E402
+from batchgen.models.kv_profiles import (  # noqa: E402
+    GLM5_2_INDEXER_LAYER_MAP as _GLM5_2_INDEXER_LAYER_MAP,
+    GLM5_2_INDEXER_LOGICAL_LAYERS as _GLM5_2_INDEXER_LOGICAL_LAYERS,
+    ensure_default_kv_catalog,
+)
+
+ensure_default_kv_catalog()
 
 
 def test_layer_map_matches_dsa_schedule():

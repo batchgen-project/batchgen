@@ -18,6 +18,7 @@ from batchgen.kernel_compat import check_kernels_version
 # extensions, and a stale kernels package must fail on its version check.
 check_kernels_version()
 
+from batchgen.composition_root import ensure_kv_catalog_initialized
 from batchgen.eventlog.process import (
     configure_process,
     new_run_identity,
@@ -33,6 +34,7 @@ from batchgen.runtime_preflight import RuntimePreflightError, run_runtime_prefli
 
 
 def main():
+    ensure_kv_catalog_initialized()
     # Nothing is configured yet: a parse failure reaches stderr through
     # logging.lastResort, and the event log starts once the args are known.
     try:

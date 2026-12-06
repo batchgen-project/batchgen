@@ -48,6 +48,7 @@ from .planner import DeepSeekV3Planner, deepseekv3_server_layout
 
 from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
 from batchgen.models.host_weight_budgets import get_model_byte_size
+from batchgen.models.kv_profiles import ensure_default_kv_catalog
 
 def ceil_div(x: int, y: int) -> int:
     """
@@ -142,6 +143,7 @@ def deepseek_v3_dequantization(
 
 class DeepseekV3Initializer:
     def __init__(self, input_arguments):
+        ensure_default_kv_catalog()
         self.loaded_model_config = DeepseekV3Config()
         self.loaded_model_config._name_or_path = input_arguments.huggingface_ckpt_name
         self.loaded_model_config.architectures = ["DeepseekV3ForCausalLM"]
