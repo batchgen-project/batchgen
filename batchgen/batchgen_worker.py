@@ -5600,6 +5600,8 @@ class BatchGenWorker:
 				self._transition_phase(prefill_key)
 				self.set_phase("prefill")
 				self._install_prefill_weight_copy_pipeline(False)
+				if self.enable_prefix_cache:
+					self._measure_prefill_prefix_kv_budget()
 		logging.info("Deployment max_model_len verified: %s", self.model_context_length)
 
 	def prepare_pre_readiness_startup(self) -> None:
@@ -5678,6 +5680,9 @@ class BatchGenWorker:
 		if prewarm_exchange is not None:
 			with self._startup_phase("prewarm"):
 				prewarm_exchange()
+
+		if self.enable_prefix_cache:
+			self._measure_prefill_prefix_kv_budget()
 
 		self._pre_readiness_startup_completed = True
 		logging.info(f"Rank {self.rank}: [K3_STARTUP] Prefill phase ready")

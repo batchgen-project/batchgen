@@ -10,7 +10,7 @@ EMPTY = REGISTRY.empty
 
 
 def test_every_key_declares_owner_phase_tier_and_summary():
-    assert len(REGISTRY.keys) == 36
+    assert len(REGISTRY.keys) == 37
     for name, key in REGISTRY.keys.items():
         assert key.name == name
         assert key.owner in ("core", "kimi_linear", "glm5"), name
@@ -19,12 +19,12 @@ def test_every_key_declares_owner_phase_tier_and_summary():
         assert key.summary and callable(key.parse), name
 
 
-def test_the_rewarm_tier_is_exactly_the_six_keys_baked_into_graphs_or_instances():
+def test_the_rewarm_tier_is_exactly_the_seven_keys_baked_into_graphs_or_instances():
     rewarm = {name for name, key in REGISTRY.keys.items() if key.tier == ds.TIER_REWARM}
     assert rewarm == {
         "k3_prefill_profile", "kimi_decode_graph_mode", "glm5_moe_tilem_avg",
         "glm52_recv_count_hist", "glm5_whole_model_graph_probe_layers",
-        "glm5_criticality_probe",
+        "glm5_criticality_probe", "prefix_cache_debug_stats",
     }
 
 

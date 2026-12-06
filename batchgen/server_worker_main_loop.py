@@ -489,6 +489,54 @@ def _resolve_main_loop_exit(
 	return EXIT_PATH_ABORT
 
 
+def _destroy_process_groups_in_creation_order() -> None:
+	"""Destroy torch.distributed subgroups in reverse numeric creation order.
+
+	PyTorch's ``destroy_process_group(None)`` sorts ``_world.pg_names`` as
+	strings (``"2" > "11" > "1"``). On 2D meshes with >= 10 subgroups (such as
+	4x8 TP+DP deployments), node 0's TP group (``"1"``) sorts after DP groups
+	``"10".."20"`` while nodes 1..3's TP groups (``"2".."4"``) sort before
+	them, causing an AB-BA deadlock inside ``ncclCommDestroy`` during
+	``/v1/workers/restart``. Destroying non-WORLD subgroups in reverse numeric
+	creation order first establishes one globally acyclic teardown order across
+	every rank before tearing down WORLD.
+	"""
+	from torch.distributed.distributed_c10d import GroupMember, _world
+
+	world_pg = GroupMember.WORLD
+	subgroups = [
+		(pg, name)
+		for pg, name in list(_world.pg_names.items())
+		if pg is not world_pg
+	]
+
+	def _creation_sort_key(item):
+		_, name = item
+		try:
+			return (1, int(name), "")
+		except (TypeError, ValueError):
+			return (0, 0, str(name))
+
+	for pg, _ in sorted(subgroups, key=_creation_sort_key, reverse=True):
+		dist.destroy_process_group(pg)
+	dist.destroy_process_group()
+
+
+def _worker_shutdown_callback_impl() -> None:
+	"""Shared signal-callback teardown of process groups."""
+	start = time.monotonic()
+	try:
+		if dist.is_available() and dist.is_initialized():
+			_destroy_process_groups_in_creation_order()
+	except Exception:
+		pass
+	finally:
+		logging.info(
+			"[shutdown] worker process-group teardown elapsed=%.3fs",
+			time.monotonic() - start,
+		)
+
+
 def _setup_nccl_env():
 	"""
 	Set up NCCL environment variables for better reliability in multi-node setups.
@@ -667,17 +715,7 @@ def _server_worker_main_impl(
 	# blocked in NCCL operations when node 0 is killed.
 	def _worker_shutdown_callback():
 		"""Cleanup callback when worker receives termination signal."""
-		start = time.monotonic()
-		try:
-			if dist.is_available() and dist.is_initialized():
-				dist.destroy_process_group()
-		except Exception:
-			pass
-		finally:
-			logging.info(
-				"[shutdown] worker process-group teardown elapsed=%.3fs",
-				time.monotonic() - start,
-			)
+		_worker_shutdown_callback_impl()
 
 	install_worker_signal_handlers(_worker_shutdown_callback)
 
@@ -1104,7 +1142,7 @@ def _server_worker_main_impl(
 	# block on a sibling communicator -- the exact failure mode the per-group
 	# abort exists to avoid.
 	if dist.is_available() and dist.is_initialized() and not aborted.is_set():
-		dist.destroy_process_group()
+		_destroy_process_groups_in_creation_order()
 	logging.info(
 		"[shutdown] worker exit path=%s rank=%s", exit_path, global_rank
 	)

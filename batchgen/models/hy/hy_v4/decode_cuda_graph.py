@@ -1134,3 +1134,15 @@ class HyV4DecodeStepGraph:
         self._ladder_captured = False
         self._kv_signature = None
         self._step_active = False
+        for comm_attr in ("_dp_comm", "_tp_comm"):
+            comm = getattr(self, comm_attr, None)
+            if comm is not None:
+                try:
+                    comm.destroy()
+                except Exception as exc:
+                    logger.warning(
+                        "HyV4DecodeStepGraph.release: %s.destroy() failed: %s",
+                        comm_attr,
+                        exc,
+                    )
+                setattr(self, comm_attr, None)
