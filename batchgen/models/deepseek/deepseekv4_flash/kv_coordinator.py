@@ -9,6 +9,13 @@ from __future__ import annotations
 
 from typing import Any
 
+MODULE_CONTRACT = {
+    "purpose": "Compose DeepSeek-V4 multi-rate paged KV and compressed state components with ordered init and reverse-order teardown.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ["swa", "compressor_c4", "compressor_c128", "indexer_c4", "compressor_c4_state", "compressor_c128_state", "indexer_c4_state"],
+    "allowed_collaborators": ["batchgen/kv_cache/"],
+}
+
 SWA = "swa"
 COMPRESSOR_C4 = "compressor_c4"
 COMPRESSOR_C128 = "compressor_c128"
