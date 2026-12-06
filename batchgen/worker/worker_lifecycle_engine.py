@@ -164,6 +164,18 @@ def unregister_fp8_weights(*, model, loaded_model_config, model_config) -> None:
                 model.model.layers[layer_idx].mlp.cleanup()
 
 
+def clear_attributes(
+    target: Any,
+    attrs: tuple[str, ...],
+    *,
+    only_existing: bool = False,
+) -> None:
+    """Clear each named attribute on ``target`` to ``None``."""
+    for attr in attrs:
+        if not only_existing or hasattr(target, attr):
+            setattr(target, attr, None)
+
+
 @dataclass(frozen=True)
 class RuntimeTeardownTargets:
     """Ordered callbacks/handles owned by a worker process during shutdown."""
