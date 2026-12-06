@@ -19,7 +19,6 @@ import torch
 import torch.multiprocessing as mp
 
 from batchgen.batchgen_worker import BatchGenWorkerArgs
-from batchgen.config.model_name_utils import is_kimi_k25_backend_model
 from batchgen.server_debug_state import DebugState
 from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
 from batchgen.native_loader import core_engine as bg_lib
@@ -2655,139 +2654,31 @@ class WorkerManager:
     def _load_model_locally(
         self, _hf_cache_dir: Path, converted_ckpt_dir: Path
     ) -> None:
-        model_lower = self.args.model.lower()
-        if "deepseek-v4" in model_lower:
-            from batchgen.models.deepseek.deepseekv4_flash.deepseekv4_flash_parameter_server import (
-                DeepSeekV4Flash_Parameter_Server,
-            )
+        from batchgen.composition_root import create_local_parameter_server
+        from batchgen.contracts.parameter_server import (
+            LocalParameterServerRequest,
+        )
 
-            parameter_server = DeepSeekV4Flash_Parameter_Server(
-                self.args.model,
-                self.args.cache_dir,
-                converted_ckpt_dir,
-                self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
-            )
-        elif "deepseek" in model_lower:
-            from batchgen.models.deepseek.deepseek_parameter_server import (
-                DeepSeek_Parameter_Server,
-            )
-
-            parameter_server = DeepSeek_Parameter_Server(
-                self.args.model,
-                self.args.cache_dir,
-                converted_ckpt_dir,
-                self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
-            )
-        elif "mixtral" in self.args.model.lower():
-            from batchgen.models.mixtral.mixtral_parameter_server import (
-                Mixtral_Parameter_Server,
-            )
-
-            parameter_server = Mixtral_Parameter_Server(
-                self.args.model, self.args.cache_dir, converted_ckpt_dir,
-                enable_thp=self.args.fast_init,
-            )
-        elif "gpt-oss-120b" in self.args.model.lower():
-            from batchgen.models.openai.gpt_oss_120b.gpt_oss_parameter_server import (
-                GptOss_Parameter_Server,
-            )
-
-            parameter_server = GptOss_Parameter_Server(
-                self.args.model,
-                self.args.cache_dir,
-                converted_ckpt_dir,
-                self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
+        parameter_server = create_local_parameter_server(
+            LocalParameterServerRequest(
+                model_name=self.args.model,
+                cache_dir=getattr(self.args, "cache_dir", None),
+                converted_ckpt_dir=converted_ckpt_dir,
+                enable_hugetlbfs=getattr(self.args, "enable_hugetlbfs", False),
+                enable_thp=getattr(self.args, "fast_init", False),
                 debug_num_layers=getattr(self.args, "debug_num_layers", None),
             )
-        elif "kimi-linear" in self.args.model.lower() or "kimi-k3" in self.args.model.lower():
-            from batchgen.models.moonshotai.kimi_linear.kimi_parameter_server import (
-                KimiLinear_Parameter_Server,
-            )
-
-            parameter_server = KimiLinear_Parameter_Server(
-                self.args.model,
-                self.args.cache_dir,
-                converted_ckpt_dir,
-                self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
-                debug_num_layers=getattr(self.args, "debug_num_layers", None),
-            )
-        elif is_kimi_k25_backend_model(self.args.model):
-            from batchgen.models.moonshotai.kimi_k25.kimi_parameter_server import (
-                KimiK25_Parameter_Server,
-            )
-
-            parameter_server = KimiK25_Parameter_Server(
-                self.args.model,
-                self.args.cache_dir,
-                converted_ckpt_dir,
-                self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
-            )
-        elif "minimax" in self.args.model.lower():
-            from batchgen.models.minimax.minimax_m25.minimax_m25_parameter_server import (
-                MiniMaxM25_Parameter_Server,
-            )
-
-            parameter_server = MiniMaxM25_Parameter_Server(
-                self.args.model,
-                self.args.cache_dir,
-                converted_ckpt_dir,
-                self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
-            )
-        elif "glm-5" in self.args.model.lower() or "glm5" in self.args.model.lower():
-            import sys as _diag_sys, time as _diag_time
-            def _diag(msg):
-                print(f"[DIAG {_diag_time.time():.3f}] {msg}", flush=True)
-                _diag_sys.stdout.flush()
-            _diag("    glm5: importing GLM5_Parameter_Server")
-            from batchgen.models.glm.glm5.glm5_parameter_server import (
-                GLM5_Parameter_Server,
-            )
-            _diag("    glm5: constructing GLM5_Parameter_Server")
-            parameter_server = GLM5_Parameter_Server(
-                self.args.model,
-                self.args.cache_dir,
-                converted_ckpt_dir,
-                self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
-                debug_num_layers=getattr(self.args, "debug_num_layers", None),
-            )
-            _diag("    glm5: GLM5_Parameter_Server constructed")
-        elif model_lower in ("tencent/hy4", "tencent/hy4-fp8", "hy4-a49b"):
-            from batchgen.models.hy.hy_v4.hy_v4_parameter_server import (
-                HyV4NativeParameterServer,
-            )
-
-            parameter_server = HyV4NativeParameterServer(
-                self.args.model,
-                self.args.cache_dir,
-                converted_ckpt_dir,
-                self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
-                debug_num_layers=getattr(self.args, "debug_num_layers", None),
-            )
-        else:
-            raise NotImplementedError(
-                f"Model type for {self.args.model} not supported"
-            )
-
-        import sys as _diag_sys2, time as _diag_time2
-        def _diag2(msg):
-            print(f"[DIAG {_diag_time2.time():.3f}] {msg}", flush=True)
-            _diag_sys2.stdout.flush()
-        _diag2("    >>> parameter_server.Init()")
+        )
+        logger.info("Calling parameter_server.Init() for %s", self.args.model)
         shm_name, tensor_meta_shm_name = parameter_server.Init()
-        _diag2("    <<< parameter_server.Init() returned")
         # Publish the owner before anything else can fail: a startup rollback
         # has to be able to release the regions Init just created.
         self.parameter_server_instance = parameter_server
         ps_size = parameter_server.parameter_server.byte_size()
-        _diag2(f"    ps_size={ps_size / 1024**3:.2f} GB; getting skeleton_state_dict")
+        logger.info(
+            "Local parameter server size=%.2f GB; fetching skeleton_state_dict",
+            ps_size / 1024**3,
+        )
 
         # Stash skeleton_state_dict in a memfd to avoid passing tensors through mp.spawn
         skeleton_state_dict = parameter_server.parameter_server.get_skeleton_state_dict()
