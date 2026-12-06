@@ -264,26 +264,49 @@ def test_worker_manager_publishes_weight_memfds_in_every_mode(method_name):
 
 def test_worker_manager_forwards_the_metadata_fd_to_workers():
     source = WORKER_MANAGER.read_text()
+    composition_path = WORKER_MANAGER.parents[1] / "models" / "composition.py"
+    composition_source = composition_path.read_text()
 
     assert "tensor_meta_memfd_fd=self._get_tensor_meta_memfd_fd()," in source
     # --fast-init now means THP only, for every parameter server.
     assert "enable_memfd" not in source
+    assert "enable_memfd" not in composition_source
     tree = ast.parse(source)
     local_dispatch = next(
         node for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "_load_model_locally"
     )
+    request_calls = [
+        node for node in ast.walk(local_dispatch)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "LocalParameterServerRequest"
+    ]
+    assert len(request_calls) == 1
+    req_thp = next(
+        (kw.value for kw in request_calls[0].keywords if kw.arg == "enable_thp"),
+        None,
+    )
+    assert req_thp is not None and "fast_init" in ast.unparse(req_thp)
+
+    comp_tree = ast.parse(composition_source)
+    comp_factory = next(
+        node for node in ast.walk(comp_tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "create_local_parameter_server"
+    )
     constructors = [
-        node.value for node in ast.walk(local_dispatch)
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
-        and any(isinstance(target, ast.Name) and target.id == "parameter_server" for target in node.targets)
+        node.value for node in ast.walk(comp_factory)
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Call)
     ]
     host_kv_allocations = [
         node for node in ast.walk(tree) if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute) and node.func.attr == "allocate_host_kv_cache"
     ]
     assert constructors and host_kv_allocations
-    for call in constructors + host_kv_allocations:
+    for call in constructors:
+        thp = next((keyword.value for keyword in call.keywords if keyword.arg == "enable_thp"), None)
+        assert thp is not None and ast.unparse(thp) == "request.enable_thp", ast.unparse(call.func)
+    for call in host_kv_allocations:
         thp = next((keyword.value for keyword in call.keywords if keyword.arg == "enable_thp"), None)
         assert thp is not None and ast.unparse(thp) == "self.args.fast_init", ast.unparse(call.func)
 
