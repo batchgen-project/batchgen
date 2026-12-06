@@ -127,10 +127,7 @@ def test_runtime_identity_rejects_malformed_run_ids(run_id):
 )
 def test_query_book_creator_cannot_touch_a_same_named_segment():
     """The QueryBook label is a memfd tag, so it can never collide on a name."""
-    namespace = _isolated_worker_namespace(
-        "NodeSharedMemfd", "allocate_node_shared_int64"
-    )
-    allocate = namespace["allocate_node_shared_int64"]
+    from batchgen.worker.node_memory_allocator import allocate_node_shared_int64 as allocate
     label = f"batchgen_query_book_collision_{uuid.uuid4().hex}"
     owner = shared_memory.SharedMemory(name=label, create=True, size=64)
     try:

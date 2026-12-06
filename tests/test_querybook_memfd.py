@@ -18,7 +18,7 @@ import fcntl
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict
 from uuid import uuid4
 
 import pytest
@@ -29,6 +29,7 @@ from tests.worker_method_source import worker_shaped_method_node
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+ALLOCATOR = ROOT / "batchgen" / "worker" / "node_memory_allocator.py"
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 
 HELPERS = ("NodeSharedMemfd", "allocate_node_shared_int64")
@@ -39,7 +40,7 @@ requires_memfd = pytest.mark.skipif(
 
 
 def _worker_tree() -> ast.Module:
-    return ast.parse(WORKER.read_text(), filename=str(WORKER))
+    return ast.parse(ALLOCATOR.read_text(), filename=str(ALLOCATOR))
 
 
 def _top_level(tree: ast.Module, name: str) -> ast.AST:
@@ -91,24 +92,10 @@ def _bare_calls(node: ast.AST, name: str) -> int:
 
 
 def _allocator():
-    """Exec the memfd helpers out of the worker without importing the worker.
+    """Return the production node-shared allocator directly on CPU."""
+    from batchgen.worker.node_memory_allocator import allocate_node_shared_int64
 
-    Re-derived inside spawned children too, so the attaching side of the test
-    runs the production code rather than a copy of it.
-    """
-    tree = _worker_tree()
-    module = ast.Module(
-        body=[_top_level(tree, name) for name in HELPERS], type_ignores=[]
-    )
-    namespace = {
-        "QueryBookPoolCapacityError": RuntimeError,
-        "Tuple": Tuple,
-        "os": os,
-        "torch": torch,
-        "create_memfd": _create_memfd(),
-    }
-    exec(compile(ast.fix_missing_locations(module), str(WORKER), "exec"), namespace)
-    return namespace["allocate_node_shared_int64"]
+    return allocate_node_shared_int64
 
 
 # --------------------------------------------------------------------------
@@ -117,14 +104,17 @@ def _allocator():
 
 
 def test_worker_never_names_the_input_ids_region():
-    source = WORKER.read_text()
+    worker_source = WORKER.read_text()
+    allocator_source = ALLOCATOR.read_text()
 
-    assert "shared_memory" not in source
-    assert "shm_open" not in source
-    assert "create_memfd(label)" in source
+    assert "shared_memory" not in worker_source
+    assert "shm_open" not in worker_source
+    assert "shared_memory" not in allocator_source
+    assert "shm_open" not in allocator_source
+    assert "create_memfd(label)" in allocator_source
     # Attachers reach the creator's descriptor, and their handle must not
     # survive an exec either.
-    assert 'f"/proc/{creator_pid}/fd/{creator_fd}", os.O_RDWR | os.O_CLOEXEC' in source
+    assert 'f"/proc/{creator_pid}/fd/{creator_fd}", os.O_RDWR | os.O_CLOEXEC' in allocator_source
 
 
 def test_allocator_creates_no_name_and_unlinks_nothing():

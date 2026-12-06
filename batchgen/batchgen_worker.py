@@ -178,7 +178,6 @@ from batchgen.prefill.batch_order import (
 	prefill_sequence_spans_to_cu_seqlens,
 	prefill_sequence_spans_to_global_seq_ids,
 )
-from batchgen.memfd import create_memfd
 from batchgen.query_book import (
 	QueryBook,
 	QueryBookPoolCapacityError,
@@ -240,6 +239,11 @@ from batchgen.worker.rank_sync_engine import (
 )
 
 
+from batchgen.worker.node_memory_allocator import (
+    NodeSharedMemfd as NodeSharedMemfd,
+    allocate_node_shared_int64 as allocate_node_shared_int64,
+    allocate_node_shared_tensor as allocate_node_shared_tensor,
+)
 from batchgen.worker.rank_context import RankContext, node_of_rank
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.gpu_residency import GpuResidencySet
@@ -627,149 +631,8 @@ class _WeightPasses:
 
 
 
-class NodeSharedMemfd:
-	"""One node's anonymous memfd for the QueryBook ``input_ids`` table.
-
-	``fd`` is this rank's own descriptor onto the region: the creator's memfd
-	itself, or the handle an attacher got from ``/proc/<creator>/fd/<N>``. The
-	region carries no name anywhere in the filesystem, so the kernel reclaims
-	it with the last mapping however the processes died.
-
-	``release_fd`` drops only the descriptor. ``mapping`` deliberately stays
-	open: views handed out before a pool grow may still be live, and unmapping
-	under them would segfault. The mapping itself keeps the memfd alive, so a
-	released fd never shortens the region's life.
-	"""
-
-	def __init__(self, fd: int, mapping):
-		self.fd = fd
-		self.mapping = mapping
-
-	def release_fd(self) -> None:
-		if self.fd < 0:
-			return
-		try:
-			os.close(self.fd)
-		except OSError:
-			pass
-		self.fd = -1
-
-
-def allocate_node_shared_int64(
-	label: str,
-	rows: int,
-	width: int,
-	is_creator: bool,
-	exchange,
-	barrier,
-) -> Tuple[torch.Tensor, NodeSharedMemfd]:
-	"""Map ONE int64 ``[rows, width]`` CPU tensor per node into every worker.
-
-	The prompt ids are identical on every rank (every rank receives them in the
-	admission message, ``_bind_admitted_prompts``), so each worker used to hold its own
-	private copy of the same input-ids table — ``world_size`` duplicates of the
-	same bytes, which is what OOM-killed the node.
-
-	``is_creator`` must be true on exactly one rank per node. The creator makes
-	an UNNAMED memfd (``ftruncate`` guarantees it is zero-filled, matching the
-	``torch.zeros`` it replaces) and the rest open it through
-	``/proc/<creator_pid>/fd/<N>``. ``label`` never names an object: it is only
-	the ``memfd:`` tag that shows up in ``/proc/<pid>/fd`` and ``/proc/<pid>/maps``.
-
-	``exchange(pid, fd) -> (creator_pid, creator_fd)`` publishes this rank's
-	identity and returns the node creator's. It must synchronize — the creator's
-	memfd only exists once it has entered — which is why it REPLACES the barrier
-	that used to sit here rather than adding to it. ``barrier`` still guards the
-	other end: no fd may be released until every rank has mapped the region.
-
-	Returns ``(tensor, memfd)``. The caller MUST keep ``memfd`` alive for as long
-	as the tensor is reachable: the tensor points straight into the mapping.
-	"""
-	import mmap
-
-	nbytes = rows * width * 8
-	fd = -1
-	if is_creator:
-		fd = create_memfd(label)
-		os.ftruncate(fd, nbytes)
-	creator_pid, creator_fd = exchange(os.getpid(), fd)
-	if not is_creator:
-		if creator_pid < 0 or creator_fd < 0:
-			raise RuntimeError(
-				f"no rank published a memfd for the '{label}' input_ids region "
-				f"(got pid={creator_pid}, fd={creator_fd})"
-			)
-		fd = os.open(
-			f"/proc/{creator_pid}/fd/{creator_fd}", os.O_RDWR | os.O_CLOEXEC
-		)
-	try:
-		size = os.fstat(fd).st_size
-		if size < nbytes:
-			raise QueryBookPoolCapacityError(
-				f"shared input_ids memfd '{label}' is {size} bytes, "
-				f"need {nbytes} ({rows} rows x {width} tokens x 8B)"
-			)
-		mapping = mmap.mmap(fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-	except BaseException:
-		os.close(fd)
-		raise
-	# Admissions can later mutate this persistent mapping outside InferenceMode.
-	with torch.inference_mode(False):
-		buf = torch.frombuffer(mapping, dtype=torch.int64, count=rows * width).view(rows, width)
-	# Nobody may release an fd until every rank has mapped it.
-	barrier()
-	return buf, NodeSharedMemfd(fd, mapping)
-
-
-def allocate_node_shared_tensor(
-	label: str,
-	rows: int,
-	width: int,
-	dtype: torch.dtype,
-	is_creator: bool,
-	exchange,
-	barrier,
-) -> Tuple[torch.Tensor, NodeSharedMemfd]:
-	"""Map one anonymous node-shared CPU tensor into every local worker.
-
-	The creator publishes its memfd identity through ``exchange``. All ranks
-	then map the same fixed-size region and wait at ``barrier`` before any
-	caller can release its descriptor. This is the int32 counterpart of the
-	legacy int64 input table helper and is used by the unified trajectory book.
-	"""
-	import mmap
-	if dtype not in (torch.uint8, torch.int32, torch.int64):
-		raise ValueError(f"unsupported shared tensor dtype: {dtype}")
-	if rows <= 0 or width <= 0:
-		raise ValueError(f"shared tensor shape must be positive, got ({rows}, {width})")
-	element_bytes = torch.empty((), dtype=dtype).element_size()
-	nbytes = rows * width * element_bytes
-	fd = -1
-	if is_creator:
-		fd = create_memfd(label)
-		os.ftruncate(fd, nbytes)
-	creator_pid, creator_fd = exchange(os.getpid(), fd)
-	if not is_creator:
-		if creator_pid < 0 or creator_fd < 0:
-			raise RuntimeError(
-				f"no rank published a memfd for '{label}' "
-				f"(got pid={creator_pid}, fd={creator_fd})"
-			)
-		fd = os.open(f"/proc/{creator_pid}/fd/{creator_fd}", os.O_RDWR | os.O_CLOEXEC)
-	try:
-		size = os.fstat(fd).st_size
-		if size < nbytes:
-			raise QueryBookPoolCapacityError(
-				f"shared memfd '{label}' is {size} bytes, need {nbytes}"
-			)
-		mapping = mmap.mmap(fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-		with torch.inference_mode(False):
-			buf = torch.frombuffer(mapping, dtype=dtype, count=rows * width).view(rows, width)
-	except BaseException:
-		os.close(fd)
-		raise
-	barrier()
-	return buf, NodeSharedMemfd(fd, mapping)
+# NodeSharedMemfd, allocate_node_shared_int64, and allocate_node_shared_tensor
+# are owned by batchgen.worker.node_memory_allocator and imported above.
 
 
 class QueryBookBufferPool:

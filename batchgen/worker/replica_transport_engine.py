@@ -19,6 +19,18 @@ pipeline's lifecycle.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": (
+        "Install the node-local replica weight transport plan, cohort control "
+        "block, and peer ring segments for a prefill phase."
+    ),
+    "state_lifetime": "phase",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.native_loader",
+        "batchgen.weight_replica_group",
+        "batchgen.weight_replica_transport",
+        "batchgen.worker.node_memory_allocator",
+    ),
     "reads": (
         "ctx.core_engine",
         "ctx.cross_node_broadcast_plan",
@@ -126,7 +138,7 @@ def _install_replica_transport(
     # The statements are the worker method's (repatriation R3), re-rooted on
     # the frozen context (D1): every former ``self.`` read is a ``ctx.``
     # field and the two former worker writes travel in the outcome.
-    from batchgen.batchgen_worker import allocate_node_shared_tensor
+    from batchgen.worker.node_memory_allocator import allocate_node_shared_tensor
     from batchgen.weight_replica_group import (
         RankRecord,
         compute_replica_groups,
