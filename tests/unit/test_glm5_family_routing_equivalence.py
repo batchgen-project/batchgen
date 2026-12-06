@@ -445,7 +445,6 @@ GUARDED_COPY_FILES = frozenset({
     "batchgen/kv_cache/host_kv_mananger_config.py",
     "batchgen/prefix_reuse/config.py",
     "batchgen/runtime_preflight.py",
-    "batchgen/server/process_utils.py",
     # The tokenizer registry must load without any model package: its CPU
     # tests (test_kimi_k3_tokenizer.py, test_glm52_tokenizer.py) load it
     # against an empty batchgen.models, so it cannot import the registry.

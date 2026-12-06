@@ -98,7 +98,7 @@ def test_routing_sources_include_kimi_k26():
     assert "Kimi-K2.6" in shared_text or "kimi-k2.6" in shared_text
 
     direct_paths = [
-        REPO_ROOT / "batchgen" / "server" / "process_utils.py",
+        REPO_ROOT / "batchgen" / "models" / "host_weight_budgets.py",
         REPO_ROOT / "batchgen" / "kv_cache" / "host_kv_mananger_config.py",
     ]
     for path in direct_paths:
@@ -110,7 +110,7 @@ def test_routing_sources_include_kimi_k26():
         REPO_ROOT / "batchgen" / "config" / "tokenizer_registry.py",
         REPO_ROOT / "batchgen" / "get_initializer.py",
         REPO_ROOT / "batchgen" / "get_parallel_strategy_manager.py",
-        REPO_ROOT / "batchgen" / "server" / "worker_manager.py",
+        REPO_ROOT / "batchgen" / "models" / "composition.py",
     ]
     for path in helper_paths:
         text = path.read_text()

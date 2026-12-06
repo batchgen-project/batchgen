@@ -9,12 +9,15 @@ Owned by the model layer (L4) and consumed by:
 from __future__ import annotations
 
 from batchgen.config import model_identity
+from batchgen.models.glm.glm5.releases import (
+    model_byte_sizes as _glm5_model_byte_sizes,
+)
 
 MODULE_CONTRACT = {
     "purpose": "Declare per-model host weight memory envelopes and exact/variant resolution in the model layer.",
     "state_lifetime": "stateless",
     "owned_mutable_state": [],
-    "allowed_collaborators": [],
+    "allowed_collaborators": ["batchgen/models/glm/glm5/releases.py"],
 }
 
 MODEL_BYTE_SIZES: dict[str, int] = {
@@ -44,20 +47,8 @@ MODEL_BYTE_SIZES: dict[str, int] = {
     "moonshotai/Kimi-K3.1-Pro": 1_561_217_377_280 + 96 * 4096,
     # MiniMax-M2.5: ~225GB FP8 experts + ~8GB BF16 (attn/embed/router) ~= 233GB
     "MiniMaxAI/MiniMax-M2.5": 250 * 1024**3,
-    # GLM-5-FP8: 675GB FP8 experts + 17.3GB attn+DSA + 4.5GB embed/dense ~= 700GB + buffer
-    "zai-org/GLM-5-FP8": 760 * 1024**3,
-    # GLM-5: 1350GB BF16 experts + 17.3GB attn+DSA + 5.4GB shared + 4.5GB embed/dense ~= 1380GB + buffer
-    "zai-org/GLM-5": 1400 * 1024**3,
-    # GLM-5.1 / GLM-5.1-FP8: same architecture + param count as GLM-5 (754B), same sizes.
-    "zai-org/GLM-5.1-FP8": 760 * 1024**3,
-    "zai-org/GLM-5.1": 1400 * 1024**3,
-    # GLM-5.2 / GLM-5.2-FP8: same architecture family + sizes as GLM-5.1.
-    "zai-org/GLM-5.2-FP8": 760 * 1024**3,
-    "zai-org/GLM-5.2": 1400 * 1024**3,
-    # GLM-5.3 FP8 has the same released tensor total and host-weight envelope
-    # as GLM-5.2 FP8.
-    "zai-org/GLM-5.3-FP8": 760 * 1024**3,
-    "zai-org/GLM-5.3": 1400 * 1024**3,
+    # GLM-5 family envelopes generated from the single GLM-5 release registry.
+    **_glm5_model_byte_sizes(),
 }
 
 _MODEL_BYTE_SIZE_INDEX = model_identity.build_index(MODEL_BYTE_SIZES)
