@@ -231,6 +231,10 @@ from batchgen.worker.worker_lifecycle_engine import (
 	verify_manager_phase_contract,
 )
 from batchgen.worker.step_observability_engine import StepObservabilityEngine
+from batchgen.worker.async_dma_channel import (
+    DecodeRoundAsyncChannel,
+    quiesce_decode_for_cohort_shutdown,
+)
 from batchgen.worker.rank_sync_engine import (
     CommunicatorContext,
     PrefillMoeContext,
@@ -1026,6 +1030,7 @@ class BatchGenWorker:
 		self._kv_capacity_engine = KVCapacityEngine()
 		self._step_observability_engine = StepObservabilityEngine()
 		self._rank_sync_engine = RankSyncEngine(nccl_port=self.pynccl_port_base)
+		self._async_dma = DecodeRoundAsyncChannel()
 		# Phase 5.1b of worker decouple (issue #175): dual-path gate for the
 		# KVCacheManager stats tier. NATIVE=1 routes the 3 read-only stat
 		# helpers through `batchgen.worker.kv_manager.KVCacheManager`.
@@ -3239,7 +3244,8 @@ class BatchGenWorker:
 		os._exit(outcome.exit_code)
 
 	def _quiesce_decode_for_cohort_shutdown(self, pending_async_task=None) -> None:
-		outcome = self._rank_sync_engine._quiesce_decode_for_cohort_shutdown(
+		outcome = quiesce_decode_for_cohort_shutdown(
+			self._rank_sync_engine,
 			QuiesceContext(
 				rank=self.rank, torch_device=self.torch_device,
 				pending_kv_append_tasks=getattr(self, "_pending_kv_append_tasks", ()),
@@ -12017,8 +12023,13 @@ class BatchGenWorker:
 		)
 
 		# Async state
-		self._pending_kv_append_tasks = []
-		self._pending_kv_append_tensors = []
+		async_dma = getattr(self, "_async_dma", None)
+		if async_dma is None:
+			async_dma = DecodeRoundAsyncChannel()
+			self._async_dma = async_dma
+		async_dma.reset_round()
+		self._pending_kv_append_tasks = async_dma.pending_kv_append_tasks
+		self._pending_kv_append_tensors = async_dma.pending_kv_append_tensors
 		_prep_out = prepare_decode_round(
 			batch=batch,
 			local_to_uuid_map=self._local_to_uuid_map,

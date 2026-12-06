@@ -39,7 +39,6 @@ MODULE_CONTRACT = {
         "context.global_batch",
         "context.local_rank",
         "context.parallel_manager",
-        "context.pending_kv_append_tasks",
         "context.pynccl_port_base",
         "context.pynccl_port_span",
         "context.rank",
@@ -53,8 +52,6 @@ MODULE_CONTRACT = {
         "decode_all_rank_counts.shape",
         "decode_all_rank_counts.tolist",
         "decode_local_count_tensor.fill_",
-        "pending_async_task.done",
-        "pending_async_task.wait",
         "pending_tasks[].done",
     ),
     "writes": (),
@@ -356,98 +353,6 @@ class RankSyncEngine:
         flush_logs_before_exit()
         record_exit(WORKER_SELF_EXIT_CODE, _COHORT_QUIESCE_DEADLINE_REASON)
         return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)
-
-    def _quiesce_decode_for_cohort_shutdown(
-        self, context: QuiesceContext, *, pending_async_task=None,
-        wait_pending_kv_append_tasks: Callable[..., Any],
-        disable_decode_watchdog: Callable[[], None],
-    ) -> QuiesceOutcome:
-        """Let LOCAL in-flight decode work finish before the ordered teardown.
-
-        Called on the decode loop's teardown exits.  Everything waited on here
-        is work this rank already launched and that holds raw pointers into
-        mappings the ordered teardown is about to release -- the host-KV append
-        tasks (std::async threads reading the worker view's page table with no
-        lock) and an async host->GPU KV load.  Returning out of decode with
-        either still in flight is a use-after-free during teardown, which is
-        why the exit quiesces instead of just leaving.
-
-        Every wait here is deliberately LOCAL.  ``defer_errors=True`` keeps the
-        append drain off the cross-rank error sync, which is the one thing this
-        exit must never do: the peer whose death started this teardown will
-        never join a collective again, so a guarded one would hang exactly
-        where the unfixed code hung.
-
-        Nothing raises out of here.  This runs on a teardown path whose whole
-        purpose is to unwind normally -- an exception would escape as an error
-        and lose the ordered exit -- so a failed quiesce is logged and the
-        teardown continues; the process is about to drop these mappings anyway.
-
-        The quiesce is BOUNDED, by one shared ``_COHORT_QUIESCE_DEADLINE_S``
-        budget, and the bound is established by NON-BLOCKING PROBES ONLY.  On
-        the exit taken when the step's token event was ABANDONED the step's
-        device work is parked behind the dead collective, so every wait here is
-        parked with it -- and MEASURED, the append task's ``wait`` blocks while
-        HOLDING THE GIL (no ``gil_scoped_release`` in its binding), which
-        freezes the deadline meant to bound it, the abort watchdog and the
-        supervisor's self-exit net.  A blocking wait therefore may not be
-        called, on this thread or any other, until something non-blocking has
-        proven it cannot block:
-
-          1. every pending host-KV append task reports ``done()``;
-          2. the async KV load task reports ``done()`` (the dual coordinator's
-             composite task answers for both of its halves);
-          3. the device-work probe recorded at entry reports ``query()``, which
-             is what the load drain's unbounded device sync became.
-
-        All three inside the budget: the real drains then run with every future
-        ready and the ordered unwind proceeds exactly as before.  Any of them
-        expiring is the one case that may not unwind at all (the readers are
-        still live, holding page-table pointers), so it self-exits with the
-        reason recorded, inside ~5 s instead of the supervisor's grace window.
-        On the healthy clean-restart exits all three probes answer immediately.
-        """
-        deadline = time.perf_counter() + _COHORT_QUIESCE_DEADLINE_S
-        device_event = self._record_quiesce_device_event(context)
-
-        quiesced = self._poll_until(
-            rank=context.rank,
-            ready=lambda: self._pending_kv_appends_done(
-                pending_tasks=context.pending_kv_append_tasks
-            ),
-            deadline=deadline,
-        )
-        if quiesced and pending_async_task is not None:
-            quiesced = self._poll_until(rank=context.rank, ready=lambda: pending_async_task.done(), deadline=deadline)
-        if quiesced:
-            quiesced = device_event is not None and self._poll_until(
-                rank=context.rank, ready=device_event.query, deadline=deadline
-            )
-
-        if quiesced:
-            try:
-                if context.pending_kv_append_tasks:
-                    wait_pending_kv_append_tasks(defer_errors=True)
-            except BaseException:
-                logging.warning(
-                    "Rank %s: draining host-KV appends at the decode teardown "
-                    "boundary failed; continuing the ordered teardown",
-                    context.rank,
-                    exc_info=True,
-                )
-            try:
-                if pending_async_task is not None:
-                    pending_async_task.wait()
-            except BaseException:
-                logging.warning(
-                    "Rank %s: draining the pending async KV load at the decode "
-                    "teardown boundary failed; continuing the ordered teardown",
-                    context.rank,
-                    exc_info=True,
-                )
-
-        disable_decode_watchdog()
-        return QuiesceOutcome(self_exit_required=not quiesced)
 
     # ---- Communicator handles ----------------------------------------------
 
