@@ -310,7 +310,9 @@ def test_replicated_weights_outside_multinode_k3_is_refused(tmp_path, model, nno
 
 
 def test_k3_is_the_registered_identity_not_a_substring(tmp_path):
-    is_k3 = server_args_module._is_kimi_k3_model
+    from batchgen.composition_root import get_model_launch_capabilities
+
+    is_k3 = lambda m: get_model_launch_capabilities(m).supports_distributed_weight_store
     assert is_k3("moonshotai/Kimi-K3")
     # K3.1 is K3 plus the DSA indexer on the same store layout; like K3 its
     # converted checkpoint does not fit one node's host memory, so it takes

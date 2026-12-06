@@ -207,3 +207,22 @@ alongside sampled tokens, committing only accepted trajectory steps, merging
 sparse histories across migrations on rank 0, and formatting OpenAI-compatible
 `logprobs` payloads in the batch output item. Requests without `logprobs`
 allocate no per-request logprob state.
+
+# Server Change-Routing Table
+
+Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
+`batchgen.models.*` directly. Model-specific wiring flows exclusively through
+`batchgen/composition_root.py` and typed interfaces in `batchgen/contracts/`.
+
+| Change / Concern | Owning Module | Boundary Notes |
+|------------------|---------------|----------------|
+| CLI parsing, flag validation, weight-source preflight | `batchgen/server/server_args.py` | Queries `batchgen/composition_root.py` for `ModelLaunchCapabilities`, CUDA graph policy, and distributed-store preflight |
+| Host weight byte budgets & hugepage sizing | `batchgen/models/host_weight_budgets.py` (declared), `batchgen/server/process_utils.py` (hugepage/process helpers) | `process_utils.py` delegates `MODEL_BYTE_SIZES` / `get_model_byte_size` via `composition_root` |
+| Local parameter server creation vs. lifecycle | `batchgen/models/composition.py` (instantiation), `batchgen/server/worker_manager.py` (`Init()`, immediate instance publication, rollback, worker-pool restart) | `WorkerManager` owns lifecycle & rollback; never imports concrete parameter server classes |
+| Distributed weight store tmpfs staging, NUMA interleave, `use.lock`, `COMPLETE`, `run`/`resident` lifecycle | `batchgen/server/weight_store_staging.py` | Consumes format/manifest adapter (`DistributedWeightStoreAdapter`) via `composition_root` |
+| HTTP endpoints, `/v1/models`, `/v1/workers/*`, `/v1/admin/debug-state` | `batchgen/server/http_server.py` | Delegates scheduling to `BatchScheduler` and worker control to `WorkerManager` |
+| Batch scheduling, tokenization, admission, output recording | `batchgen/server/batch_scheduler.py` | Single owner of `BatchObject.request_counts` and pool result recording |
+| Request/response schemas & error payloads | `batchgen/server/io_struct.py` | Pure data schemas; no worker or model imports |
+| Persistent batch/file metadata & startup recovery | `batchgen/server/storage_manager.py` | Owns on-disk batch/file storage and orphaned-batch recovery |
+| Process run locks & runtime directory layout | `batchgen/server/runtime_locks.py` | Owns exclusive/shared run locks |
+

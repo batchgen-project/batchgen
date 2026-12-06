@@ -1,0 +1,342 @@
+"""Model-layer provider wiring owned by the L4 model package.
+
+All concrete model-family imports live here inside ``batchgen/models/`` and are
+exposed to server/worker entrypoints solely through ``batchgen.composition_root``.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any, Dict, Optional, Union
+
+from batchgen.config.cuda_graph_flag_policy import (
+    require_cuda_graph_flag_supported as _require_cuda_graph_flag_supported,
+)
+from batchgen.config.model_name_utils import is_kimi_k25_backend_model
+from batchgen.contracts.distributed_weight_store import (
+    DistributedWeightStoreAdapter,
+)
+from batchgen.contracts.parameter_server import (
+    LocalParameterServerProtocol,
+    LocalParameterServerRequest,
+)
+from batchgen.contracts.server_launch import (
+    DistributedWeightStorePreflightRequest,
+    ModelLaunchCapabilities,
+)
+from batchgen.models.host_weight_budgets import (
+    MODEL_BYTE_SIZES,
+    UnknownModelByteSizeError as UnknownModelByteSizeError,
+    get_model_byte_size as get_model_byte_size,
+)
+
+logger = logging.getLogger(__name__)
+
+MODULE_CONTRACT = {
+    "purpose": "Bind concrete L4 model providers, weight budgets, and launch capabilities to narrow control-plane requests.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": [],
+    "allowed_collaborators": [
+        "batchgen/models/",
+        "batchgen/config/model_name_utils.py",
+        "batchgen/config/model_registry.py",
+        "batchgen/config/cuda_graph_flag_policy.py",
+    ],
+}
+
+_HY_V4_EXACT_ALIASES = frozenset({"tencent/hy4", "tencent/hy4-fp8", "hy4-a49b"})
+_K3_DISTRIBUTED_NODE_COUNTS = (2, 4)
+_K3_FAMILY_MODEL_TYPES = frozenset({"kimi_k3", "kimi_k31"})
+_SHARED_RUNTIME_QUALIFIED_EXACT_ID = "openai/gpt-oss-120b"
+
+
+def get_declared_host_weight_budgets() -> Dict[str, int]:
+    """Return the model-declared host weight byte-size table."""
+    return MODEL_BYTE_SIZES
+
+
+def _is_kimi_k3_registered_model(model_name: Optional[str]) -> bool:
+    from batchgen.config.model_registry import (
+        _detect_model_type_from_identifier,
+    )
+
+    model_type = _detect_model_type_from_identifier(model_name or "")
+    return model_type in _K3_FAMILY_MODEL_TYPES
+
+
+def get_model_launch_capabilities(model_name: Optional[str]) -> ModelLaunchCapabilities:
+    """Resolve model-specific launch capabilities without leaking model rules into L1."""
+    is_k3 = _is_kimi_k3_registered_model(model_name)
+    # Exact release ID qualification only — local aliases must not widen shared-mode scope.
+    supports_shared = model_name == _SHARED_RUNTIME_QUALIFIED_EXACT_ID
+    return ModelLaunchCapabilities(
+        supports_distributed_weight_store=is_k3,
+        distributed_weight_node_counts=_K3_DISTRIBUTED_NODE_COUNTS if is_k3 else (),
+        distributed_weight_gpus_per_node=8,
+        default_multi_node_distributed_weights=is_k3,
+        distributed_store_unsupported_message=(
+            "--distributed-weight-config currently supports Kimi-K3 only"
+        ),
+        distributed_store_topology_message=(
+            "Kimi-K3 distributed host weights require "
+            "--nnodes 2 --world-size 16 or --nnodes 4 --world-size 32"
+        ),
+        multi_node_default_distributed_message=(
+            "Kimi-K3 multi-node defaults to the distributed host-weight "
+            "store: pass --distributed-weight-config <node.json> (build "
+            "it with python -m "
+            "batchgen.models.moonshotai.kimi_linear.store_builder, see "
+            "docs/deploy-kimi-k3-h200.md §6), or opt in to the replicated "
+            "parameter server with --replicated-weights (it needs room "
+            "for the whole checkpoint in host memory on every node and is "
+            "not safe on shared nodes)"
+        ),
+        replicated_weights_refusal_message=(
+            "--replicated-weights only selects the weight source of a "
+            "multi-node Kimi-K3 launch (--nnodes > 1); every other launch "
+            "already uses the replicated parameter server, so drop the flag"
+        ),
+        supports_shared_runtime=supports_shared,
+        shared_runtime_refusal_message=(
+            "shared mode is qualified only for openai/gpt-oss-120b"
+        ),
+    )
+
+
+def require_cuda_graph_flag_supported(
+    model_name: str, *, enable_cuda_graph: bool
+) -> None:
+    """Validate --enable-cuda-graph against the model-layer graph flag policy."""
+    _require_cuda_graph_flag_supported(
+        model_name, enable_cuda_graph=enable_cuda_graph
+    )
+
+
+def get_distributed_weight_store_adapter() -> DistributedWeightStoreAdapter:
+    """Return the model-layer distributed weight store format/manifest adapter."""
+    from batchgen.models.moonshotai.kimi_linear.distributed_weight_store import (
+        DistributedMetadataError,
+        load_distributed_weight_config,
+        read_distributed_weight_config,
+    )
+    from batchgen.models.moonshotai.kimi_linear.store_builder import (
+        DEFAULT_READ_BUFFER_BYTES,
+        K3StoreBuilderError,
+        K3StoreManifestError,
+        MANIFEST_FILE_NAME,
+        METADATA_FILE_NAME,
+        STAGED_COMPLETE_FILE_NAME,
+        STORE_FILE_NAME,
+        complete_staged_store,
+        hash_store_segment,
+        manifest_segment_spans,
+        parallel_map,
+        rebuild_command,
+        staged_store_id,
+        verify_store_manifest,
+    )
+
+    return DistributedWeightStoreAdapter(
+        store_file_name=STORE_FILE_NAME,
+        metadata_file_name=METADATA_FILE_NAME,
+        manifest_file_name=MANIFEST_FILE_NAME,
+        complete_file_name=STAGED_COMPLETE_FILE_NAME,
+        default_read_buffer_bytes=DEFAULT_READ_BUFFER_BYTES,
+        manifest_error_types=(K3StoreManifestError, ValueError, OSError),
+        layout_error_types=(K3StoreBuilderError, DistributedMetadataError, OSError),
+        read_config=read_distributed_weight_config,
+        load_and_verify_config=load_distributed_weight_config,
+        verify_manifest=verify_store_manifest,
+        staged_store_id=staged_store_id,
+        manifest_segment_spans=manifest_segment_spans,
+        hash_store_segment=hash_store_segment,
+        parallel_map=parallel_map,
+        complete_staged_store=complete_staged_store,
+        rebuild_command=rebuild_command,
+        node_shm_label=lambda node_rank: f"distributed_k3_node{node_rank}",
+    )
+
+
+def load_distributed_weight_store_config(
+    config_path: Union[Path, str],
+) -> Dict[str, Any]:
+    """Load and verify a node's distributed host-weight store configuration."""
+    return get_distributed_weight_store_adapter().load_and_verify_config(config_path)
+
+
+def verify_published_distributed_weight_store(
+    request: DistributedWeightStorePreflightRequest,
+) -> None:
+    """Verify a published distributed host-weight store manifest and node rank binding."""
+    from batchgen.models.moonshotai.kimi_linear.store_builder import (
+        K3StoreManifestError,
+        complete_staged_store,
+        rebuild_command,
+        verify_published_store,
+    )
+
+    verified = verify_published_store(
+        request.config_path,
+        converted_ckpt=request.converted_ckpt,
+        cache_dir=request.cache_dir,
+        node_rank=request.node_rank,
+        num_nodes=request.num_nodes,
+        spot_check_store_path=complete_staged_store(request.config_path),
+    )
+    config = verified["config"]
+    if (config["node_rank"], config["num_nodes"]) != (
+        request.node_rank,
+        request.num_nodes,
+    ):
+        raise K3StoreManifestError(
+            f"{request.config_path} is node {config['node_rank']} "
+            f"of {config['num_nodes']}, but this launch is --node-rank "
+            f"{request.node_rank} --nnodes {request.num_nodes}: pass this node's own "
+            "config, or build it with: "
+            + rebuild_command(
+                request.config_path.parent / f"node{request.node_rank}.json",
+                None,
+                converted_ckpt=request.converted_ckpt,
+                cache_dir=request.cache_dir,
+                manifest=verified["manifest"],
+                node_rank=request.node_rank,
+                num_nodes=request.num_nodes,
+            )
+        )
+
+
+def create_local_parameter_server(
+    request: LocalParameterServerRequest,
+) -> LocalParameterServerProtocol:
+    """Instantiate the model-specific local parameter server without calling Init().
+
+    Preserves exact dispatch precedence and per-model constructor signatures.
+    The caller (WorkerManager) owns Init(), immediate instance publication, and
+    rollback on any post-Init failure.
+    """
+    model_name = request.model_name
+    model_lower = model_name.lower()
+
+    if "deepseek-v4" in model_lower:
+        from batchgen.models.deepseek.deepseekv4_flash.deepseekv4_flash_parameter_server import (
+            DeepSeekV4Flash_Parameter_Server,
+        )
+
+        return DeepSeekV4Flash_Parameter_Server(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            request.enable_hugetlbfs,
+            enable_thp=request.enable_thp,
+        )
+
+    if "deepseek" in model_lower:
+        from batchgen.models.deepseek.deepseek_parameter_server import (
+            DeepSeek_Parameter_Server,
+        )
+
+        return DeepSeek_Parameter_Server(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            request.enable_hugetlbfs,
+            enable_thp=request.enable_thp,
+        )
+
+    if "mixtral" in model_lower:
+        from batchgen.models.mixtral.mixtral_parameter_server import (
+            Mixtral_Parameter_Server,
+        )
+
+        return Mixtral_Parameter_Server(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            enable_thp=request.enable_thp,
+        )
+
+    if "gpt-oss-120b" in model_lower:
+        from batchgen.models.openai.gpt_oss_120b.gpt_oss_parameter_server import (
+            GptOss_Parameter_Server,
+        )
+
+        return GptOss_Parameter_Server(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            request.enable_hugetlbfs,
+            enable_thp=request.enable_thp,
+            debug_num_layers=request.debug_num_layers,
+        )
+
+    if "kimi-linear" in model_lower or "kimi-k3" in model_lower:
+        from batchgen.models.moonshotai.kimi_linear.kimi_parameter_server import (
+            KimiLinear_Parameter_Server,
+        )
+
+        return KimiLinear_Parameter_Server(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            request.enable_hugetlbfs,
+            enable_thp=request.enable_thp,
+            debug_num_layers=request.debug_num_layers,
+        )
+
+    if is_kimi_k25_backend_model(model_name):
+        from batchgen.models.moonshotai.kimi_k25.kimi_parameter_server import (
+            KimiK25_Parameter_Server,
+        )
+
+        return KimiK25_Parameter_Server(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            request.enable_hugetlbfs,
+            enable_thp=request.enable_thp,
+        )
+
+    if "minimax" in model_lower:
+        from batchgen.models.minimax.minimax_m25.minimax_m25_parameter_server import (
+            MiniMaxM25_Parameter_Server,
+        )
+
+        return MiniMaxM25_Parameter_Server(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            request.enable_hugetlbfs,
+            enable_thp=request.enable_thp,
+        )
+
+    if "glm-5" in model_lower or "glm5" in model_lower:
+        logger.debug("Importing GLM5_Parameter_Server for %s", model_name)
+        from batchgen.models.glm.glm5.glm5_parameter_server import (
+            GLM5_Parameter_Server,
+        )
+
+        return GLM5_Parameter_Server(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            request.enable_hugetlbfs,
+            enable_thp=request.enable_thp,
+            debug_num_layers=request.debug_num_layers,
+        )
+
+    if model_lower in _HY_V4_EXACT_ALIASES:
+        from batchgen.models.hy.hy_v4.hy_v4_parameter_server import (
+            HyV4NativeParameterServer,
+        )
+
+        return HyV4NativeParameterServer(
+            model_name,
+            request.cache_dir,
+            request.converted_ckpt_dir,
+            request.enable_hugetlbfs,
+            enable_thp=request.enable_thp,
+            debug_num_layers=request.debug_num_layers,
+        )
+
+    raise NotImplementedError(f"Model type for {model_name} not supported")
