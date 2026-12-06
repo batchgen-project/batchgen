@@ -4081,11 +4081,6 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 		)
 
-	def _get_or_create_gloo_group(self):
-		return self._rank_sync_engine._get_or_create_gloo_group(
-			rank=self.rank, world_size=self.world_size,
-		)
-
 	def _get_host_kv_utilization(self) -> Dict[str, int]:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
@@ -4201,10 +4196,15 @@ class BatchGenWorker:
 			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
+		rank_sync = self._rank_sync_engine
+		rank = self.rank
+		world_size = self.world_size
 		return engine._execute_kv_migrations_parallel(
 			self._decode_phase_context(),
 			migrations,
-			_get_or_create_gloo_group=self._get_or_create_gloo_group,
+			_get_or_create_gloo_group=lambda: rank_sync._get_or_create_gloo_group(
+				rank=rank, world_size=world_size
+			),
 			_execute_single_kv_migration=self._execute_single_kv_migration,
 		)
 
@@ -4215,6 +4215,9 @@ class BatchGenWorker:
 			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
+		rank_sync = self._rank_sync_engine
+		rank = self.rank
+		world_size = self.world_size
 		outcome = engine._execute_single_kv_migration(
 			self._decode_phase_context(),
 			uuid,
@@ -4222,7 +4225,9 @@ class BatchGenWorker:
 			to_rank,
 			_trajectory_tokens=self._trajectory_tokens,
 			_trajectory_slot=self._trajectory_slot,
-			_get_or_create_gloo_group=self._get_or_create_gloo_group,
+			_get_or_create_gloo_group=lambda: rank_sync._get_or_create_gloo_group(
+				rank=rank, world_size=world_size
+			),
 		)
 		# Only the destination rank stages a received trajectory; both stores
 		# are created on first use and ADDED to, so the round's entry goes in
@@ -10895,6 +10900,7 @@ class BatchGenWorker:
 			),
 			decisions, decode_uuids, batch, gpu_manager, worker_view,
 			global_seq_state, chunk_size, timing, boundary_start, t0,
+			kv_capacity_engine=getattr(self, "_kv_capacity_engine", None),
 		)
 		if async_load_tensors is not None:
 			self._async_load_tensors = async_load_tensors

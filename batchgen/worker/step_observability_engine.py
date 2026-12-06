@@ -29,6 +29,23 @@ duplicate that declaration.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": (
+        "Own worker rank step observability: batch/phase memory logging, "
+        "Nsight decode-capture window counters, phase-switch clock, and "
+        "prefix-cache metric emission."
+    ),
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "StepObservabilityEngine._nsys_decode_profile_forward_count",
+        "StepObservabilityEngine._nsys_decode_profile_started",
+        "StepObservabilityEngine._nsys_decode_profile_stopped",
+        "StepObservabilityEngine._phase_end",
+    ),
+    "allowed_collaborators": (
+        "batchgen.config.graph_span_policy",
+        "batchgen.prefix_reuse.metrics",
+        "batchgen.worker.admission.context",
+    ),
     "reads": (
         "ctx.core_engine",
         "ctx.facts",
@@ -91,6 +108,33 @@ def _parse_nsys_controller_ranks() -> Set[int]:
 BATCHGEN_NSYS_DECODE_PROFILE_CONTROLLER_RANKS = _parse_nsys_controller_ranks()
 if BATCHGEN_NSYS_DECODE_PROFILE and not BATCHGEN_NSYS_DECODE_PROFILE_CONTROLLER_RANKS:
     raise ValueError("BATCHGEN_NSYS_DECODE_PROFILE_CONTROLLER_RANKS must not be empty")
+
+
+def emit_prefix_cache_metric_for_ctx(
+    ctx: DecodePhaseContext, phase: str, **fields
+) -> None:
+    """Stateless helper emitting one prefix-cache metric row for ``ctx``."""
+    if not ctx.facts.prefix_cache_debug_stats:
+        return
+    from batchgen.prefix_reuse.metrics import emit_prefix_cache_metric
+
+    emit_prefix_cache_metric(
+        phase=phase,
+        rank=ctx.facts.rank,
+        **fields,
+    )
+
+
+def prefix_host_resource_fields_for_ctx(
+    ctx: DecodePhaseContext,
+) -> dict[str, int]:
+    """Stateless helper collecting host prefix-cache resource counters."""
+    from batchgen.prefix_reuse.metrics import host_resource_fields
+
+    return host_resource_fields(
+        coordinator=ctx.prefix_coordinator,
+        worker_view=ctx.core_engine.host_paged_kv_worker_view,
+    )
 
 
 class StepObservabilityEngine:
@@ -487,15 +531,7 @@ class StepObservabilityEngine:
     def _emit_prefix_cache_metric(
         self, ctx: DecodePhaseContext, phase: str, **fields
     ) -> None:
-        if not ctx.facts.prefix_cache_debug_stats:
-            return
-        from batchgen.prefix_reuse.metrics import emit_prefix_cache_metric
-
-        emit_prefix_cache_metric(
-            phase=phase,
-            rank=ctx.facts.rank,
-            **fields,
-        )
+        emit_prefix_cache_metric_for_ctx(ctx, phase, **fields)
 
     def _maybe_emit_prefix_drain_metric(self, ctx: DecodePhaseContext) -> None:
         """Emit one prefix_drain row when the live sequence set drains to empty.
@@ -528,9 +564,4 @@ class StepObservabilityEngine:
     def _prefix_host_resource_fields(
         self, ctx: DecodePhaseContext
     ) -> dict[str, int]:
-        from batchgen.prefix_reuse.metrics import host_resource_fields
-
-        return host_resource_fields(
-            coordinator=ctx.prefix_coordinator,
-            worker_view=ctx.core_engine.host_paged_kv_worker_view,
-        )
+        return prefix_host_resource_fields_for_ctx(ctx)
