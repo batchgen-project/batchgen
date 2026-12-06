@@ -14,6 +14,7 @@ import copy
 import logging
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -21,6 +22,7 @@ import torch
 from batchgen.query_book import release_query_book_slot
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
+from batchgen.worker.completion import CompletionContext, CompletionOutlet
 from tests.worker.worker_fakes import attach_identity, attach_prefix_state, attach_trajectory_state
 from tests.worker_method_source import load_worker_shaped_methods
 
@@ -47,26 +49,14 @@ _NAMESPACE = {
 exec(compile(ast.fix_missing_locations(ast.Module(
     body=[
         copy.deepcopy(_method(name)) for name in (
-            "_report_completion",
             "_admit_sequences_from_message",
             "_admitted_prompt_ids",
         )
     ],
     type_ignores=[],
 )), str(WORKER), "exec"), _NAMESPACE)
-# Completion split: `_report_completion` now orchestrates the outlet pair
-# (worker) and the two engine release methods; the engine bodies compile back
-# in worker shape so the fake drives the statements that actually run. D2
-# moved the drain body onto the step-observability engine as a function of
-# the frozen context, so it compiles back the same way.
 _NAMESPACE.update(load_worker_shaped_methods(
-    [
-        "_completion_outlet_read",
-        "_completion_outlet_send",
-        "_release_completed_trajectory_slot",
-        "_release_completed_slot_index",
-        "_maybe_emit_prefix_drain_metric",
-    ],
+    ["_maybe_emit_prefix_drain_metric"],
     _NAMESPACE,
 ))
 
@@ -78,13 +68,51 @@ class _Worker:
     max_decoding_length = 64
     _response_queue = None
 
-    _report_completion = _NAMESPACE["_report_completion"]
-    _completion_outlet_read = _NAMESPACE["_completion_outlet_read"]
-    _completion_outlet_send = _NAMESPACE["_completion_outlet_send"]
-    _release_completed_trajectory_slot = _NAMESPACE["_release_completed_trajectory_slot"]
-    _release_completed_slot_index = _NAMESPACE["_release_completed_slot_index"]
     _maybe_emit_prefix_drain_metric = _NAMESPACE["_maybe_emit_prefix_drain_metric"]
     _admit_sequences_from_message = _NAMESPACE["_admit_sequences_from_message"]
+
+    def _report_completion(self, uuid, gathered_text=None):
+        decode_ctx = SimpleNamespace(
+            facts=SimpleNamespace(
+                rank=self.rank,
+                world_size=self.world_size,
+                rank_ctx=self.rank_ctx,
+            ),
+            sched=SimpleNamespace(
+                pool=self.global_batch,
+                seq_table=self.seq_table,
+                trajectories=self._traj,
+                prefix=self._prefix,
+            ),
+        )
+        outlet = CompletionOutlet(
+            decode_ctx=decode_ctx,
+            completion_ctx=CompletionContext(
+                eos_token_ids=frozenset(),
+                model_context_length=4096,
+                rank=self.rank,
+            ),
+            query_book=self.query_book,
+            tokenizer=None,
+            pad_token_id=0,
+            detokenization_include_special_tokens=False,
+            response_queue=self._response_queue,
+            kv_capacity_engine=SimpleNamespace(
+                _release_completed_trajectory_slot=lambda ctx, slot: (
+                    ctx.sched.trajectories.trajectory_book.release(slot)
+                    if slot is not None
+                    else None
+                ),
+                _release_completed_slot_index=lambda ctx, seq, uuid, query_book: (
+                    seq.release_buffer_slot(),
+                    release_query_book_slot(uuid, query_book=query_book, table=ctx.sched.seq_table),
+                ),
+            ),
+            step_observability_engine=SimpleNamespace(
+                _maybe_emit_prefix_drain_metric=lambda _ctx: self._maybe_emit_prefix_drain_metric()
+            ),
+        )
+        outlet.report_completion(uuid, gathered_text=gathered_text)
 
     def __init__(self, *, enable_prefix_cache=True, debug_stats=True):
         self.enable_prefix_cache = enable_prefix_cache

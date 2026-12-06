@@ -19,6 +19,36 @@ timing.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": (
+        "Single-writer owner of the worker rank's node-shared trajectory book, "
+        "frontier committer/restorer, KDA record store, and per-pass frontier "
+        "mirror state."
+    ),
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "TrajectoryStore._parallel_manager",
+        "TrajectoryStore.trajectory_book",
+        "TrajectoryStore.trajectory_memfd",
+        "TrajectoryStore.trajectory_pool_capacity_signature",
+        "TrajectoryStore.trajectory_frontier_committer",
+        "TrajectoryStore.trajectory_restorer",
+        "TrajectoryStore.kda_record_store",
+        "TrajectoryStore.trajectory_attachments",
+        "TrajectoryStore.trajectory_arena_payload",
+        "TrajectoryStore.trajectory_mirrored_restores",
+        "TrajectoryStore.trajectory_session_groups",
+    ),
+    "allowed_collaborators": (
+        "batchgen.kv_cache.dual_host_kv_coordinator",
+        "batchgen.prefix_reuse.kda_record_map",
+        "batchgen.prefix_reuse.kda_record_store",
+        "batchgen.prefix_reuse.trajectory_commit",
+        "batchgen.prefix_reuse.trajectory_frontier",
+        "batchgen.prefix_reuse.trajectory_restore",
+    ),
+}
+
 import logging
 from typing import Any, Callable, Iterable, Optional
 
@@ -120,6 +150,18 @@ class TrajectoryStore:
     def generated_tokens(self, slot):
         if self.trajectory_book is None:
             raise RuntimeError("unified trajectory pool is not initialized")
+        return self.trajectory_book.generated_tokens(slot)
+
+    def decoded_tokens_for_sequence(self, uuid: str):
+        """Return generated tokens for ``uuid`` from its active trajectory reservation."""
+        if self.trajectory_book is None:
+            raise RuntimeError(f"sequence {uuid} has no active trajectory slot")
+        try:
+            slot = self.trajectory_book.slot_for(uuid)
+        except KeyError as exc:
+            raise RuntimeError(
+                f"sequence {uuid} has no active trajectory reservation"
+            ) from exc
         return self.trajectory_book.generated_tokens(slot)
 
     def copy_span_to(self, slot, out, *, start: int, length: int) -> None:

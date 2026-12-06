@@ -18,6 +18,24 @@ boundary-time decision + repetition-flag mutation) and the cross-rank
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": (
+        "Single owner of sequence completion predicates, token detokenization, "
+        "cross-rank completed-token gather, and ordered completion "
+        "release/reporting."
+    ),
+    "state_lifetime": "phase",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.lifespan",
+        "batchgen.sequence",
+        "batchgen.worker.admission.context",
+        "batchgen.worker.kv_capacity_engine",
+        "batchgen.worker.step_observability_engine",
+        "batchgen.worker.trajectory_store",
+    ),
+}
+
 import logging
 import time
 from dataclasses import dataclass
@@ -175,16 +193,7 @@ class CompletionOutlet:
     batch_logprobs: Optional[dict] = None
 
     def _trajectory_decoded_tokens(self, seq: "SequenceEntry"):
-        traj = self.decode_ctx.sched.trajectories
-        if traj.trajectory_book is None:
-            raise RuntimeError(f"sequence {seq.uuid} has no active trajectory slot")
-        try:
-            slot = traj.slot_for(seq.uuid)
-        except KeyError as exc:
-            raise RuntimeError(
-                f"sequence {seq.uuid} has no active trajectory reservation"
-            ) from exc
-        return traj.generated_tokens(slot)
+        return self.decode_ctx.sched.trajectories.decoded_tokens_for_sequence(seq.uuid)
 
     def _decode_tokens(self, tokens, min_tokens: int = 1) -> str:
         return decode_tokens_to_string(

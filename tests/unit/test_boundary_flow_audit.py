@@ -165,6 +165,7 @@ def test_load_budget_is_free_pages_minus_extension_only():
 def _functions() -> Dict[str, List[Tuple[str, ast.FunctionDef]]]:
     files = [_ROOT / "batchgen" / "batchgen_worker.py"]
     files += sorted((_ROOT / "batchgen" / "worker").glob("*_engine.py"))
+    files.append(_ROOT / "batchgen" / "worker" / "completion.py")
     files.append(_ROOT / "batchgen" / "worker" / "admission" / "plan.py")
     index: Dict[str, List[Tuple[str, ast.FunctionDef]]] = {}
     for path in files:
@@ -313,8 +314,8 @@ def _status_reads(node: ast.AST) -> Set[Tuple[str, str]]:
 # The executor reaches the completion outlet through its CompletionIO argument;
 # these are the worker methods the caller binds to its two fields.
 _COMPLETION_OUTLET = {
-    "gather_completed_tokens": "_gather_completed_tokens",
-    "report_completion": "_report_completion",
+    "gather_completed_tokens": "gather_completed_tokens",
+    "report_completion": "report_completion",
 }
 
 

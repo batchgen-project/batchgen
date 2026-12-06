@@ -1,16 +1,28 @@
+"""Direct CPU tests for completion usage accounting through CompletionOutlet."""
+
 from queue import SimpleQueue
 from types import SimpleNamespace
 
 import torch
 
-import batchgen.batchgen_worker as worker_module
-from batchgen.batchgen_worker import BatchGenWorker
+from batchgen.query_book import release_query_book_slot
 from batchgen.sequence import SequenceEntry, SequenceStatus
-from tests.worker.worker_fakes import (
-    attach_identity,
-    attach_prefix_state,
-    attach_trajectory_state,
-)
+from batchgen.worker.completion import CompletionContext, CompletionOutlet
+from batchgen.worker.rank_context import RankContext
+from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.trajectory_store import TrajectoryStore
+
+
+class _CPUSlotReleaser:
+    @staticmethod
+    def _release_completed_trajectory_slot(ctx, trajectory_slot):
+        if trajectory_slot is not None:
+            ctx.sched.trajectories.trajectory_book.release(trajectory_slot)
+
+    @staticmethod
+    def _release_completed_slot_index(ctx, seq, uuid, query_book):
+        seq.release_buffer_slot()
+        release_query_book_slot(uuid, query_book=query_book, table=ctx.sched.seq_table)
 
 
 class _TrajectoryBook:
@@ -34,6 +46,64 @@ class _TrajectoryBook:
     def release(self, slot):
         self.released.append(slot)
 
+    def reservation_total_capacity(self, _ctx_len):
+        return 16
+
+    def reservation_free_count(self, _ctx_len):
+        return 16
+
+    free_page_count = 16
+    active_count = 0
+    largest_free_extent_pages = 16
+
+
+def _make_outlet(
+    seq,
+    *,
+    generated=None,
+    bound=None,
+    query_book=None,
+    tokenizer=None,
+    eos_token_ids=frozenset(),
+    pad_token_id=0,
+    response_queue=None,
+    prefix_states=None,
+):
+    seq_table = SequenceTable()
+    for uuid, local_idx in (bound or {}).items():
+        seq_table.bind(uuid, local_idx)
+    traj = TrajectoryStore()
+    traj.trajectory_book = _TrajectoryBook(generated)
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+    )
+    decode_ctx = SimpleNamespace(
+        facts=SimpleNamespace(rank=0, world_size=1, rank_ctx=rank_ctx),
+        sched=SimpleNamespace(
+            pool=SimpleNamespace(get_sequence=lambda uuid: seq if uuid == seq.uuid else None),
+            seq_table=seq_table,
+            trajectories=traj,
+            prefix=SimpleNamespace(prefix_sequence_states=dict(prefix_states or {})),
+        ),
+    )
+    obs = SimpleNamespace(_maybe_emit_prefix_drain_metric=lambda _ctx: None)
+    outlet = CompletionOutlet(
+        decode_ctx=decode_ctx,
+        completion_ctx=CompletionContext(
+            eos_token_ids=frozenset(eos_token_ids),
+            model_context_length=4096,
+            rank=0,
+        ),
+        query_book=query_book if query_book is not None else {},
+        tokenizer=tokenizer,
+        pad_token_id=pad_token_id,
+        detokenization_include_special_tokens=False,
+        response_queue=response_queue,
+        kv_capacity_engine=_CPUSlotReleaser(),
+        step_observability_engine=obs,
+    )
+    return outlet, traj
+
 
 def test_report_completion_keeps_original_prompt_length_after_reentry():
     seq = SequenceEntry(
@@ -44,34 +114,21 @@ def test_report_completion_keeps_original_prompt_length_after_reentry():
     )
     seq.prompt_length = 228
     seq.decoded_length = 128
+    seq.eos_reached = True
     seq.status = SequenceStatus.COMPLETED
 
     response_queue = SimpleQueue()
-    # Completion split: `_report_completion` reaches the engine release
-    # methods through the real delegators, which build a decode phase context,
-    # so the fake is a real-class skeleton carrying the context's inputs.
-    worker = object.__new__(BatchGenWorker)
-    worker.global_batch = SimpleNamespace(get_sequence=lambda uuid: seq)
-    worker.query_book = {}
-    worker._response_queue = response_queue
-    worker._get_finish_reason = lambda _seq: "stop"
-    worker._publish_trajectory_pool_capacity = lambda: None
-    worker._maybe_emit_prefix_drain_metric = lambda: None
-    worker.torch_device = torch.device("cpu")
-    worker.enable_prefix_cache = False
-    worker.enable_host_kv_eviction = False
-    worker.host_kv_chunk_size = 0
-    worker.prefix_cache_debug_stats = False
-    worker.gpu_paged_kv_cache_manager = None
-    attach_identity(worker, rank=0, world_size=1, local_world_size=1)
-    attach_trajectory_state(worker, trajectory_book=_TrajectoryBook())
-    attach_prefix_state(worker)
+    outlet, _ = _make_outlet(seq, response_queue=response_queue)
 
-    BatchGenWorker._report_completion(worker, seq.uuid, gathered_text="answer")
-    result = response_queue.get()
+    outlet.report_completion(seq.uuid, gathered_text="answer")
+    items = []
+    while not response_queue.empty():
+        items.append(response_queue.get())
+    result = next(item for item in items if item["type"] == "completion")
 
     assert result["prompt_length"] == 100
     assert result["decoded_length"] == 128
+    assert result["finish_reason"] == "stop"
 
 
 def test_gather_completed_tokens_decodes_through_the_stop_token(monkeypatch):
@@ -84,6 +141,7 @@ def test_gather_completed_tokens_decodes_through_the_stop_token(monkeypatch):
         max_decode_length=32,
     )
     seq.decoded_length = 2
+    seq.assigned_rank = 0
 
     class Tokenizer:
         def decode(self, token_ids, *, skip_special_tokens):
@@ -91,29 +149,22 @@ def test_gather_completed_tokens_decodes_through_the_stop_token(monkeypatch):
             assert skip_special_tokens is True
             return "answer"
 
-    seq.assigned_rank = 0
-    worker = object.__new__(BatchGenWorker)
-    # Single rank, G=1: it owns the sequence's host KV and so reports its
-    # cached-token count (none here: no prefix state).
-    attach_identity(worker, rank=0, world_size=1, local_world_size=1,
-                    bound={seq.uuid: 0})
-    attach_trajectory_state(worker)
-    attach_prefix_state(worker)
-    worker.global_batch = SimpleNamespace(get_sequence=lambda uuid: seq)
-    worker.query_book = {0: SimpleNamespace()}
-    worker._traj.trajectory_book = _TrajectoryBook({seq.uuid: [42, 154827]})
-    worker.eos_token_ids = {154820, 154827, 154829}
-    worker.pad_token_id = 154820
-    worker.detokenization_include_special_tokens = False
-    worker.tokenizer = Tokenizer()
-    worker._prefix.prefix_sequence_states = {}
+    outlet, _ = _make_outlet(
+        seq,
+        generated={seq.uuid: [42, 154827]},
+        bound={seq.uuid: 0},
+        query_book={0: SimpleNamespace()},
+        tokenizer=Tokenizer(),
+        eos_token_ids={154820, 154827, 154829},
+        pad_token_id=154820,
+    )
 
     def gather(output, local):
         output[0] = local
 
-    monkeypatch.setattr(worker_module.dist, "all_gather_object", gather)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
 
-    assert worker._gather_completed_tokens([seq.uuid]) == {seq.uuid: "answer"}
+    assert outlet.gather_completed_tokens([seq.uuid]) == {seq.uuid: "answer"}
 
 
 def test_report_completion_fallback_decodes_through_the_stop_token():
@@ -124,6 +175,7 @@ def test_report_completion_fallback_decodes_through_the_stop_token():
         max_decode_length=32,
     )
     seq.decoded_length = 2
+    seq.eos_reached = True
     seq.status = SequenceStatus.COMPLETED
 
     class Tokenizer:
@@ -132,25 +184,22 @@ def test_report_completion_fallback_decodes_through_the_stop_token():
             assert skip_special_tokens is True
             return "answer"
 
-    worker = object.__new__(BatchGenWorker)
-    worker.global_batch = SimpleNamespace(get_sequence=lambda uuid: seq)
-    attach_identity(worker, rank=0, world_size=1, local_world_size=1)
-    attach_trajectory_state(worker)
-    attach_prefix_state(worker)
-    worker.query_book = {}
-    worker._response_queue = SimpleQueue()
-    worker.eos_token_ids = {154820, 154827, 154829}
-    worker.pad_token_id = 154820
-    worker.detokenization_include_special_tokens = False
-    worker.tokenizer = Tokenizer()
-    worker._get_finish_reason = lambda _seq: "stop"
-    worker._traj.trajectory_book = _TrajectoryBook({seq.uuid: [42, 154827]})
-    worker._publish_trajectory_pool_capacity = lambda: None
-    worker.enable_prefix_cache = False
+    response_queue = SimpleQueue()
+    outlet, traj = _make_outlet(
+        seq,
+        generated={seq.uuid: [42, 154827]},
+        tokenizer=Tokenizer(),
+        eos_token_ids={154820, 154827, 154829},
+        pad_token_id=154820,
+        response_queue=response_queue,
+    )
 
-    worker._report_completion(seq.uuid)
+    outlet.report_completion(seq.uuid)
 
-    assert worker._response_queue.get()["text"] == "answer"
+    items = []
+    while not response_queue.empty():
+        items.append(response_queue.get())
+    completion = next(item for item in items if item["type"] == "completion")
+    assert completion["text"] == "answer"
     # Completion is the single release point of the trajectory reservation.
-    # migrated: worker._trajectory_book -> worker._traj.trajectory_book, same owner object.
-    assert worker._traj.trajectory_book.released == [0]
+    assert traj.trajectory_book.released == [0]

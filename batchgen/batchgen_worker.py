@@ -390,7 +390,7 @@ from batchgen.continuous_batching import (
 from batchgen.sampling import sample_tokens
 from batchgen.worker.token_logprobs import TokenLogprobHistory
 
-_NO_LOGPROB_FIELDS = {}
+# Cached prefix-cache fields sentinel removed with `_completion_outlet_send`.
 # Migration data structures for KV cache migration between nodes
 from batchgen.worker.kv_migration_types import MigrationOp
 
@@ -1150,14 +1150,9 @@ class BatchGenWorker:
 		self.device = args.device
 		self.torch_device = torch.device(f"cuda:{args.device}")
 
-		# Monotone stamp for the ORDERED decode row set: the local-index list
-		# `batch` and the `_local_to_uuid_map` it is resolved through. Decode
-		# keeps per-request sampling-parameter tensors resident on device and
-		# may only reuse them while row set AND row order are unchanged.
-		# `SequenceBatch.composition_epoch` covers the parameter source
-		# (membership); this covers the rows. Keying on membership alone would
-		# silently mis-order the temperature vector after a page boundary.
-		self._decode_row_epoch = 0
+		# Decode row-order epoch is owned by ``self.seq_table`` (initialized
+		# below with ``SequenceTable``); ``_decode_row_epoch`` reads it and
+		# ``_bump_decode_row_epoch`` advances it through the single writer.
 
 		# CUDA graph state: every field of the decode-graph state machine is
 		# owned by `batchgen.worker.graph_runtime.GraphRuntime`, which also
@@ -2682,7 +2677,7 @@ class BatchGenWorker:
 
 	def _trajectory_decoded_tokens(self, seq: SequenceEntry) -> torch.Tensor:
 		"""Materialize generated tokens for output and repetition checks."""
-		return self._traj.generated_tokens(self._trajectory_slot(seq))
+		return self._traj.decoded_tokens_for_sequence(seq.uuid)
 
 	def _append_trajectory_token(self, seq: SequenceEntry, token_id: int) -> int:
 		index = self._write_trajectory_token(seq, token_id)
@@ -2762,238 +2757,23 @@ class BatchGenWorker:
 		)
 
 	def _report_completion(self, uuid: str, gathered_text: str = None) -> None:
-		"""Report a single sequence completion to the response queue.
-
-		Also frees the QueryBook buffer slot so it can be reused by new admissions.
-
-		Split by duty, keeping the original statement order: the output
-		path is the `_completion_outlet_read` / `_completion_outlet_send` pair
-		on the worker, the pure resource releases run in the KV capacity
-		engine, and the worker-side capacity publish and drain metric stay at
-		their original positions between them.
-
-		Args:
-			uuid: Sequence UUID.
-			gathered_text: Pre-gathered decoded text from _gather_completed_tokens.
-				If provided, uses this instead of reading from local decoded_tokens
-				(which may be empty on rank 0 for sequences owned by other ranks).
-		"""
-		outlet = self._completion_outlet_read(uuid, gathered_text)
-		if outlet is None:
-			return
-		seq, fallback_text, trajectory_slot = outlet
-		self._release_completed_trajectory_slot(trajectory_slot)
-		self._publish_trajectory_pool_capacity()
-		self._release_completed_slot_index(seq, uuid)
-		self._maybe_emit_prefix_drain_metric()
-		self._completion_outlet_send(uuid, seq, gathered_text, fallback_text)
-
-	def _completion_outlet_read(self, uuid: str, gathered_text: str = None):
-		"""Read side of the completion outlet: the row and its fallback text.
-
-		Returns ``None`` for an unknown uuid (the completion was already
-		reported), else ``(seq, fallback_text, trajectory_slot)``. The
-		fallback text is decoded on rank 0 only, and only when the caller did
-		not pre-gather the text.
-		"""
-		seq = self.global_batch.get_sequence(uuid)
-		if seq is None:
-			return
-		fallback_text = ""
-		trajectory_slot = None
-		if self._traj.trajectory_book is not None and self._traj.trajectory_book.has_sequence(uuid):
-			trajectory_slot = self._traj.trajectory_book.slot_for(uuid)
-		if (
-			self.rank == 0
-			and gathered_text is None
-			and seq.decoded_length > 0
-			and trajectory_slot is not None
-		):
-			try:
-				fallback_text = self._decode_tokens_to_string(
-					self._trajectory_decoded_tokens(seq)
-				)
-			except Exception:
-				fallback_text = ""
-		return seq, fallback_text, trajectory_slot
-
-	def _release_completed_trajectory_slot(self, trajectory_slot) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._release_completed_trajectory_slot(
-			self._decode_phase_context(),
-			trajectory_slot,
-		)
-
-	def _release_completed_slot_index(self, seq, uuid: str) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._release_completed_slot_index(
-			self._decode_phase_context(),
-			seq,
-			uuid,
-			query_book=self.query_book,
-		)
-
-	def _completion_outlet_send(
-		self, uuid: str, seq, gathered_text: str, fallback_text: str
-	) -> None:
-		"""Send side of the completion outlet: session log and result put."""
-		# Cached/computed refer to the sequence's last prefill: computed is the
-		# prompt tokens that prefill ran, cached the ones it took from cache.
-		cached_tokens = int(seq.prefix_cached_tokens)
-		computed_tokens = max(int(seq.prompt_length) - cached_tokens, 0)
-		if seq.session_id is not None and seq.assigned_rank == self.rank:
-			logging.info(
-				"[SESSION] complete request=%s traj=%s session=%s parent=%s "
-				"prompt_tokens=%d cached_tokens=%d computed_tokens=%d "
-				"decoded_tokens=%d rank=%d",
-				seq.uuid, seq.traj_id, seq.session_id, seq.parent_session_id,
-				seq.original_prompt_length, cached_tokens, computed_tokens,
-				seq.decoded_length, self.rank,
-			)
-
-		# Only rank 0 sends to response queue
-		fields = _NO_LOGPROB_FIELDS
-		if getattr(self, "_batch_logprobs", None):
-			history = self._batch_logprobs.pop(uuid, None)
-			if self.rank == 0 and history is not None:
-				fields = {"token_logprobs": [
-					history.records.get(i) for i in range(len(history.records))
-				]}
-		if self.rank != 0 or self._response_queue is None:
-			return
-
-		# Use gathered text if provided, otherwise read from local buffer
-		text = gathered_text if gathered_text is not None else fallback_text
-		self._response_queue.put({
-			"type": "completion",
-			"request_id": uuid,
-			"batch_id": getattr(seq, "batch_id", None),
-			"global_idx": seq.global_idx,
-			"text": text,
-			# Re-entry turns prior completion tokens into the internal prompt so
-			# the KV state can be recomputed.  OpenAI usage must still report the
-			# caller's original prompt, not that internal reconstructed length.
-			"prompt_length": seq.original_prompt_length,
-			"decoded_length": seq.decoded_length,
-			"finish_reason": self._get_finish_reason(seq),
-			"cached_tokens": cached_tokens,
-			"computed_tokens": computed_tokens,
-			"admitted_at": seq.admitted_at,
-			"completed_at": time.time(),
-			**fields,
-		})
+		"""Report a single sequence completion through ``CompletionOutlet``."""
+		self._completion_outlet().report_completion(uuid, gathered_text=gathered_text)
 
 	def _gather_completed_tokens(self, completed_uuids: List[str]) -> dict:
-		"""Gather decoded tokens from owning ranks for completed sequences.
-
-		Each rank writes decoded tokens only for sequences it owns. This method
-		uses all_gather_object to collect tokens from all ranks so rank 0 can
-		report them correctly.
-
-		Returns:
-			Dict mapping uuid -> decoded text string.
-		"""
-		if not completed_uuids:
-			return {}
-
-		# Each rank provides tokens for its locally-owned completed sequences.
-		# The prompt tokens their last prefill took from the prefix cache come
-		# only from the rank that owns the sequence's host KV
-		# (_owns_host_kv): under G>1 every rank of the serve group holds the
-		# sequence, but only the leader drives its prefix state, so a
-		# follower's count is not authoritative. Others send None.
-		my_tokens = {}
-		for uuid in completed_uuids:
-			if uuid in self._uuid_to_local_map:
-				local_idx = self._uuid_to_local_map[uuid]
-				seq = self.global_batch.get_sequence(uuid)
-				if seq is not None and local_idx in self.query_book:
-					decoded_tokens = self._trajectory_decoded_tokens(seq)
-					try:
-						text = self._decode_tokens_to_string(decoded_tokens)
-					except Exception:
-						text = ""
-					cached = None
-					if self._owns_host_kv(seq):
-						state = self._prefix.prefix_sequence_states.get(seq.global_idx)
-						cached = 0 if state is None else int(state.compute_cached_tokens)
-					my_tokens[uuid] = (text, cached)
-
-		if getattr(self, "_batch_logprobs", None):
-			# Request IDs are strings. The optional None key carries sparse
-			# histories even from former owners that no longer hold the row.
-			parts = {
-				uuid: self._batch_logprobs[uuid].records for uuid in completed_uuids
-				if uuid in self._batch_logprobs and self._batch_logprobs[uuid].records
-			}
-			if parts:
-				my_tokens[None] = parts
-
-		# All ranks participate in gather
-		all_tokens = [None] * self.world_size
-		dist.all_gather_object(all_tokens, my_tokens)
-
-		# Merge. Under G>1 a uuid arrives from every rank of its serve group;
-		# exactly one of them (the host-KV owner) carries its cached count.
-		# Every rank merges the same gathered data, so a violation raises on
-		# all ranks alike rather than desynchronising them.
-		merged = {}
-		owner_cached = {}
-		for src_rank, rank_tokens in enumerate(all_tokens):
-			if rank_tokens:
-				parts = rank_tokens.pop(None, None)
-				if parts and self.rank == 0:
-					for uuid, records in parts.items():
-						history = self._batch_logprobs.get(uuid)
-						if history is not None and records is not history.records:
-							history.merge(records)
-				for uuid, (text, cached) in rank_tokens.items():
-					merged[uuid] = text
-					if cached is None:
-						continue
-					if uuid in owner_cached and owner_cached[uuid][1] != cached:
-						raise RuntimeError(
-							f"cached_tokens for {uuid} disagree between host-KV "
-							f"owners: rank {owner_cached[uuid][0]} reports "
-							f"{owner_cached[uuid][1]}, rank {src_rank} reports {cached}"
-						)
-					owner_cached[uuid] = (src_rank, cached)
-		missing = sorted(set(merged) - set(owner_cached))
-		if missing:
-			raise RuntimeError(
-				f"no host-KV owner reported cached_tokens for completed "
-				f"sequence(s) {missing[:8]} ({len(missing)} total)"
-			)
-		for uuid, (_, cached) in owner_cached.items():
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is not None:
-				seq.prefix_cached_tokens = cached
-		return merged
+		"""Gather decoded tokens from owning ranks through ``CompletionOutlet``."""
+		return self._completion_outlet().gather_completed_tokens(completed_uuids)
 
 	# ============ End Request Pool Methods ============
 
-	def _bump_decode_row_epoch(self) -> int:
-		"""Stamp a change to the ordered decode row set.
+	@property
+	def _decode_row_epoch(self) -> int:
+		"""Monotone stamp for the ordered decode row set (owned by SequenceTable)."""
+		return self.seq_table.row_epoch
 
-		Call sites are the two places `batch` is rebound (the page boundary
-		planner and the async-load finalizer) and the host-rebalance remap of
-		`_local_to_uuid_map`, which can change which sequence a row resolves to
-		without changing `batch` at all. Anything that holds state keyed to the
-		row order -- today, the resident sampling-parameter tensors -- is
-		invalidated by this.
-		"""
-		self._decode_row_epoch += 1
-		return self._decode_row_epoch
+	def _bump_decode_row_epoch(self) -> int:
+		"""Stamp a change to the ordered decode row set via ``SequenceTable``."""
+		return self.seq_table.bump_row_epoch()
 
 	def _build_sampling_tensors(self, batch_sequences: list) -> tuple:
 		"""Build [B] sampling param tensors for the active decode batch.
@@ -6924,55 +6704,17 @@ class BatchGenWorker:
 			self._log_decode_timing()
 
 	def _decode_tokens_to_string(self, tokens: torch.Tensor, min_tokens: int = 1) -> str:
-		"""Decode token IDs to string, ending at (and including) the first EOS token.
+		"""Decode token IDs to string via ``batchgen.worker.completion``."""
+		from batchgen.worker.completion import decode_tokens_to_string
 
-		The stop token is always decoded with the completion; the tokenizer's
-		``decode(skip_special_tokens=True)`` decides whether it shows in the
-		text (see ``BaseTokenizer.decode``). A stop token that terminates the
-		model's output grammar (GPT-OSS ``<|call|>``, ``<|return|>``) stays,
-		so its parser can tell a complete message from a ``max_tokens``
-		truncation; every other stop token is dropped by the decode.
-
-		Args:
-			tokens: Tensor of token IDs, shape [1, seq_len] or [seq_len]
-			min_tokens: Minimum tokens before considering EOS (to avoid empty outputs)
-
-		Returns:
-			Decoded string, ending at the first valid EOS position
-		"""
-		# Flatten to 1D if needed
-		if tokens.dim() > 1:
-			tokens = tokens.squeeze(0)
-
-		tokens_list = tokens.tolist()
-
-		# Find first EOS token position (after min_tokens)
-		eos_positions = [i for i, t in enumerate(tokens_list) if t in self.eos_token_ids and i >= min_tokens]
-
-		if eos_positions:
-			end_pos = eos_positions[0] + 1  # Include the stop token itself
-		else:
-			# The min-token floor only defers to a LATER EOS. When the
-			# sequence genuinely ended below the floor (e.g. a first-token
-			# stop: nothing but padding follows the early EOS), honor that
-			# stop; the old fallback decoded the whole non-pad slice and
-			# resurrected the stop token as text.
-			early_eos = [
-				i for i, t in enumerate(tokens_list[:min_tokens])
-				if t in self.eos_token_ids
-			]
-			if early_eos and all(
-				t == self.pad_token_id
-				for t in tokens_list[early_eos[0] + 1:]
-			):
-				end_pos = early_eos[0] + 1  # Include the stop token itself
-			else:
-				# No EOS found, use all non-padding tokens
-				non_pad = [i for i, t in enumerate(tokens_list) if t != self.pad_token_id]
-				end_pos = non_pad[-1] + 1 if non_pad else len(tokens_list)
-
-		# Decode tokens up to end position
-		return self.tokenizer.decode(tokens_list[:end_pos], skip_special_tokens=(not self.detokenization_include_special_tokens))
+		return decode_tokens_to_string(
+			tokens,
+			tokenizer=self.tokenizer,
+			eos_token_ids=self.eos_token_ids,
+			pad_token_id=self.pad_token_id,
+			detokenization_include_special_tokens=self.detokenization_include_special_tokens,
+			min_tokens=min_tokens,
+		)
 
 	# ============ Phase Configuration ============
 
