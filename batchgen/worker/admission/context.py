@@ -9,6 +9,13 @@ from __future__ import annotations
 # place, and the orderings it relies on. A change here that the source
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
+    "purpose": (
+        "Define frozen typed context bundles (RankFacts, SchedulingState, "
+        "DecodePhaseContext, PrefillPhaseContext) passed across worker seams."
+    ),
+    "state_lifetime": "phase",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
     "reads": (),
     "writes": (),
     "writes_via_local": (),

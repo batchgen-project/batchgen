@@ -29,6 +29,18 @@ from __future__ import annotations
 # place, and the orderings it relies on. A change here that the source
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
+    "purpose": (
+        "Select the next prefill wave candidates under node host-KV budgets "
+        "and shared-prefix reservations without mutating worker state."
+    ),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.decode_dp_group",
+        "batchgen.query_book",
+        "batchgen.sequence",
+        "batchgen.worker.prefill",
+    ),
     "reads": (
         "ctx.facts",
         "ctx.prefix",

@@ -10,6 +10,23 @@ global ids, candidate ids, live-id collections and token accessors.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": (
+        "Own one worker rank's prefix-reuse sequence states, pool pseudo-sid "
+        "namespace/refcounts, digest cache, and shared-prefix credit latches."
+    ),
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "_prefix_sequence_states",
+        "_pool_member_sids",
+        "_pool_sid_members",
+        "_pool_sid_counter",
+        "_prefix_digest_cache",
+        "_prefix_drain_logged",
+    ),
+    "allowed_collaborators": ("batchgen.prefix_reuse.prefill",),
+}
+
 import hashlib
 import logging
 import time

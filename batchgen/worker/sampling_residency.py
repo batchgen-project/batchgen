@@ -102,6 +102,23 @@ be tested without a device; ``DecodeSamplingResidency`` itself runs on CPU with
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": (
+        "Maintain device-resident per-request sampling parameter tensors and "
+        "cast host branch decisions across decode steps, rebuilding only on "
+        "composition or row-epoch changes."
+    ),
+    "state_lifetime": "round",
+    "owned_mutable_state": (
+        "_device_temps",
+        "_device_top_ps",
+        "_device_top_ks",
+        "_cached_key",
+        "_cached_decisions",
+    ),
+    "allowed_collaborators": ("batchgen.sampling",),
+}
+
 from dataclasses import dataclass, replace
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 

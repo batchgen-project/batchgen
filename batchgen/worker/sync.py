@@ -30,6 +30,16 @@ from __future__ import annotations
 # place, and the orderings it relies on. A change here that the source
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
+    "purpose": (
+        "Tensor-based cross-rank completion and decode-UUID synchronization "
+        "over an injected CollectiveBackend protocol."
+    ),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.sequence",
+        "batchgen.worker.admission.plan",
+    ),
     "reads": (
         "ctx.global_batch",
         "ctx.global_batch.get_sequence().eos_reached",

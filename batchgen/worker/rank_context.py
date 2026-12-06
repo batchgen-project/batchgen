@@ -20,6 +20,16 @@ module). Nothing else.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": (
+        "Provide the immutable rank/world/node/decode-group identity value "
+        "object and pure ownership predicates for one worker rank."
+    ),
+    "state_lifetime": "process",
+    "owned_mutable_state": (),
+    "allowed_collaborators": ("batchgen.decode_dp_group",),
+}
+
 import math
 from dataclasses import dataclass
 

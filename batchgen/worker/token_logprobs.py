@@ -5,6 +5,16 @@
 
 """Per-sequence top-k logprob readback history for batch API requests."""
 
+MODULE_CONTRACT = {
+	"purpose": (
+		"Track opt-in per-sequence top-k token logprob readbacks across "
+		"decode steps, phase transitions, and rank migrations."
+	),
+	"state_lifetime": "batch",
+	"owned_mutable_state": ("pending", "records"),
+	"allowed_collaborators": (),
+}
+
 import torch
 
 

@@ -18,6 +18,18 @@ from __future__ import annotations
 # place, and the orderings it relies on. A change here that the source
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
+    "purpose": (
+        "Select the initial decode wave batch from replicated sequence "
+        "statuses and live collective GPU-KV capacity snapshots."
+    ),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.sequence",
+        "batchgen.worker.decode",
+        "batchgen.worker.kv_capacity_engine",
+        "batchgen.worker.shared_prefix_charge",
+    ),
     "reads": (
         "capacity.free_pages",
         "capacity.total_pages",

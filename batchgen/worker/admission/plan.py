@@ -20,6 +20,13 @@ from __future__ import annotations
 # place, and the orderings it relies on. A change here that the source
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
+    "purpose": (
+        "Expose the status-transition plan vocabulary and batch-apply helpers "
+        "shared by admission policies and executors."
+    ),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": ("batchgen.sequence",),
     "reads": (
         "batch.apply",
         "pool.apply",

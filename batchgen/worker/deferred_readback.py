@@ -26,6 +26,16 @@ ring's slot discipline is testable on CPU, like ``step_timing.ForwardEventRing``
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": (
+        "Own depth-1 deferred sampled-token readback slots and CUDA events "
+        "for overlapping decode steps with host stop/trajectory harvesting."
+    ),
+    "state_lifetime": "round",
+    "owned_mutable_state": ("_slots", "_pending"),
+    "allowed_collaborators": (),
+}
+
 from dataclasses import dataclass
 from typing import Any, Callable, List, Sequence
 
