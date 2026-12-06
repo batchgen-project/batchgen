@@ -6,14 +6,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from batchgen.config.cuda_graph_flag_policy import require_cuda_graph_flag_supported
+from batchgen.composition_root import (
+    get_model_launch_capabilities,
+    require_cuda_graph_flag_supported,
+    verify_published_distributed_weight_store,
+)
+from batchgen.contracts.server_launch import (
+    DistributedWeightStorePreflightRequest,
+)
 from batchgen.eventlog.process import (
     DEFAULT_LOG_LEVEL,
     add_logging_args,
     resolve_log_dir,
-)
-from batchgen.models.glm.glm5.cuda_graph_policy import (
-    is_glm5_fp8_graph_default_model,
 )
 from batchgen.server.runtime_identity import RuntimeIdentity
 
@@ -62,16 +66,6 @@ class WeightSourceError(ValueError):
     """The launch names no usable host-weight source for its model/topology."""
 
 
-#: Node counts the Kimi-K3 distributed host-weight store supports (eight TP8
-#: workers per node); the store loader enforces the same set.
-_K3_DISTRIBUTED_NODE_COUNTS = (2, 4)
-
-
-#: Registry types of the Kimi-K3 family: K3, and K3.1 (K3 + the DSA indexer,
-#: the same 92 x 896 routed-expert topology and host-weight store layout).
-_K3_FAMILY_MODEL_TYPES = frozenset({"kimi_k3", "kimi_k31"})
-
-
 def _prefill_moe_mode(value: str) -> str:
     """--prefill-moe-mode: streamed or resident_ep. The retired value that
     named an expert group inside the mode is refused with its replacement."""
@@ -86,22 +80,6 @@ def _prefill_moe_mode(value: str) -> str:
             f"invalid choice: {value!r} (choose from 'streamed', 'resident_ep')"
         )
     return mode
-
-
-def _is_kimi_k3_model(model_name: Optional[str]) -> bool:
-    """A registered Kimi-K3-family identity, not a substring guess.
-
-    Resolved through the config registry every startup path already uses
-    (``model_registry._detect_model_type_from_identifier``), so a model that
-    the registry does not bind to a K3-family type is not treated as K3 here
-    either.
-    """
-    from batchgen.config.model_registry import (
-        _detect_model_type_from_identifier,
-    )
-
-    model_type = _detect_model_type_from_identifier(model_name or "")
-    return model_type in _K3_FAMILY_MODEL_TYPES
 
 
 def _launch_converted_ckpt_dir(args: "ServerArgs") -> Optional[Path]:
@@ -132,52 +110,25 @@ def _validate_distributed_weight_source(args: "ServerArgs") -> None:
             "distributed_weight_config does not exist: "
             f"{args.distributed_weight_config}"
         )
-    if not _is_kimi_k3_model(args.model):
-        raise WeightSourceError(
-            "--distributed-weight-config currently supports Kimi-K3 only"
-        )
+    caps = get_model_launch_capabilities(args.model)
+    if not caps.supports_distributed_weight_store:
+        raise WeightSourceError(caps.distributed_store_unsupported_message)
     if (
-        args.nnodes not in _K3_DISTRIBUTED_NODE_COUNTS
-        or args.world_size != args.nnodes * 8
+        args.nnodes not in caps.distributed_weight_node_counts
+        or args.world_size != args.nnodes * caps.distributed_weight_gpus_per_node
     ):
-        raise WeightSourceError(
-            "Kimi-K3 distributed host weights require "
-            "--nnodes 2 --world-size 16 or --nnodes 4 --world-size 32"
-        )
-    from batchgen.models.moonshotai.kimi_linear.store_builder import (
-        K3StoreManifestError,
-        complete_staged_store,
-        rebuild_command,
-        verify_published_store,
-    )
+        raise WeightSourceError(caps.distributed_store_topology_message)
 
-    converted_ckpt = _launch_converted_ckpt_dir(args)
-    verified = verify_published_store(
-        args.distributed_weight_config,
-        converted_ckpt=converted_ckpt,
-        cache_dir=args.cache_dir,
-        node_rank=args.node_rank,
-        num_nodes=args.nnodes,
-        spot_check_store_path=complete_staged_store(args.distributed_weight_config),
-    )
-    config = verified["config"]
-    if (config["node_rank"], config["num_nodes"]) != (args.node_rank, args.nnodes):
-        raise K3StoreManifestError(
-            f"{args.distributed_weight_config} is node {config['node_rank']} "
-            f"of {config['num_nodes']}, but this launch is --node-rank "
-            f"{args.node_rank} --nnodes {args.nnodes}: pass this node's own "
-            "config, or build it with: "
-            + rebuild_command(
-                args.distributed_weight_config.parent
-                / f"node{args.node_rank}.json",
-                None,
-                converted_ckpt=converted_ckpt,
-                cache_dir=args.cache_dir,
-                manifest=verified["manifest"],
-                node_rank=args.node_rank,
-                num_nodes=args.nnodes,
-            )
+    verify_published_distributed_weight_store(
+        DistributedWeightStorePreflightRequest(
+            model_name=args.model,
+            config_path=args.distributed_weight_config,
+            converted_ckpt=_launch_converted_ckpt_dir(args),
+            cache_dir=args.cache_dir,
+            node_rank=args.node_rank,
+            num_nodes=args.nnodes,
         )
+    )
 
 
 @dataclass
@@ -1046,31 +997,16 @@ def validate_server_args(args: ServerArgs) -> None:
         args.model, enable_cuda_graph=args.enable_cuda_graph
     )
     validate_shared_runtime_capability(args)
+    launch_caps = get_model_launch_capabilities(args.model)
     if args.distributed_weight_config is not None:
         _validate_distributed_weight_source(args)
-    elif _is_kimi_k3_model(args.model) and args.nnodes > 1:
+    elif launch_caps.default_multi_node_distributed_weights and args.nnodes > 1:
         if not args.replicated_weights:
-            # The distributed host-weight store is the default Kimi-K3
-            # multi-node path. The replicated parameter server stages the
-            # whole checkpoint on every node, which does not fit shared
-            # multi-tenant hosts (the multi-tenant warning in
-            # docs/deploy-kimi-k3-h200.md), so it is an explicit opt-in.
             raise WeightSourceError(
-                "Kimi-K3 multi-node defaults to the distributed host-weight "
-                "store: pass --distributed-weight-config <node.json> (build "
-                "it with python -m "
-                "batchgen.models.moonshotai.kimi_linear.store_builder, see "
-                "docs/deploy-kimi-k3-h200.md §6), or opt in to the replicated "
-                "parameter server with --replicated-weights (it needs room "
-                "for the whole checkpoint in host memory on every node and is "
-                "not safe on shared nodes)"
+                launch_caps.multi_node_default_distributed_message
             )
     elif args.replicated_weights:
-        raise WeightSourceError(
-            "--replicated-weights only selects the weight source of a "
-            "multi-node Kimi-K3 launch (--nnodes > 1); every other launch "
-            "already uses the replicated parameter server, so drop the flag"
-        )
+        raise WeightSourceError(launch_caps.replicated_weights_refusal_message)
     if args.watchdog_timeout is not None and args.watchdog_timeout < 0:
         raise ValueError("watchdog_timeout must be non-negative (0 to disable)")
     if args.watchdog_heartbeat_interval is not None:
@@ -1143,8 +1079,9 @@ def validate_shared_runtime_capability(args: ServerArgs) -> None:
         raise ValueError("runtime_mode must be 'exclusive' or 'shared'")
     if args.lane_lease_manifest_fd is None or args.lane_lease_manifest_fd < 0:
         raise ValueError("shared mode requires --lane-lease-manifest-fd")
-    if args.model != "openai/gpt-oss-120b":
-        raise ValueError("shared mode is qualified only for openai/gpt-oss-120b")
+    launch_caps = get_model_launch_capabilities(args.model)
+    if not launch_caps.supports_shared_runtime:
+        raise ValueError(launch_caps.shared_runtime_refusal_message)
     if args.nnodes != 1 or args.node_rank != 0:
         raise ValueError("shared mode requires one node with node_rank 0")
     if args.world_size not in {1, 2, 4, 8}:
