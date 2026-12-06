@@ -17,6 +17,19 @@ from __future__ import annotations
 # place, and the orderings it relies on. A change here that the source
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
+    "purpose": (
+        "Plan page-boundary decode completions, GPU-KV extensions, host "
+        "evictions, ON_HOLD transitions, and async host-to-GPU loads."
+    ),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.lifespan",
+        "batchgen.sequence",
+        "batchgen.worker.boundary",
+        "batchgen.worker.decode",
+        "batchgen.worker.kv_capacity_engine",
+    ),
     "reads": (
         "ctx.core_engine",
         "ctx.facts",

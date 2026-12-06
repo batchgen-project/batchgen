@@ -1,0 +1,84 @@
+# Worker Control Plane (`batchgen/worker/`, L3)
+
+`batchgen/worker/` implements the decoupled worker control plane behind explicit,
+statically enforced K15 module boundaries (`MODULE_CONTRACT`: `purpose`,
+`state_lifetime`, `owned_mutable_state`, `allowed_collaborators`).
+
+`BatchGenWorker` (`batchgen/batchgen_worker.py`) is the worker process facade:
+it bootstraps and wires single-owner state stores and stateless/phase/round
+engines, and orchestrates top-level prefill/decode loops. Domain logic, state
+mutation, and cross-rank collectives live in their single owning modules below.
+
+## Worker Control-Plane Change-Routing Table
+
+Before editing any worker control-plane behavior, locate the single owning
+module in the table below. Do not scatter ad-hoc helpers or duplicate mutable
+state across module boundaries.
+
+| Change / Concern | Owning Module | Lifetime | Boundary Notes |
+|------------------|---------------|----------|----------------|
+| Worker process watchdogs, startup-phase reporting, manager hook/phase contract verification, ordered runtime teardown | `batchgen/worker/worker_lifecycle_engine.py` | `process` | CPU-importable; `server_worker_main_loop._shutdown_worker_runtime` delegates here |
+| Immutable rank/world/node/decode-group identity & ownership predicates | `batchgen/worker/rank_context.py` | `process` | Pure value object + predicates (`owns_sequence`, `owns_host_kv`) |
+| Node-shared memfd allocation & int64/tensor IPC helpers | `batchgen/worker/node_memory_allocator.py` | `process` | CPU-importable leaf; breaks `batchgen_worker <-> replica_transport_engine` cycle |
+| Weight replica transport & cross-node synchronization | `batchgen/worker/replica_transport_engine.py` | `process` | Never imports `batchgen_worker` |
+| Rank collectives, decode MoE rank counts, cohort shutdown probe | `batchgen/worker/rank_sync_engine.py` | `process` | No KV/DMA ownership (`RankSync <-> KV` cycle eliminated) |
+| Prefix-reuse sequence states, pool pseudo-sids, digest cache, credit latches | `batchgen/worker/prefix_reuse_state.py` | `process` | Single writer of prefix sequence states |
+| Decode CUDA-graph state handles, capture-once guard, model-agnostic capture orchestration | `batchgen/worker/graph_runtime.py` | `process` | Model-specific capture/replay lives on `ModelCudaGraphAdapter` |
+| Active local sequence index table, slot mapping, monotonic row epoch | `batchgen/worker/sequence_table.py` | `batch` | Single writer of `_row_epoch` and local-to-UUID slot bindings |
+| Trajectory token buffers, slot allocation/release, decoded-token slices, frontier mirror | `batchgen/worker/trajectory_store.py` | `batch` | Single writer of trajectory buffers and pass mirrors |
+| Completion detokenization, usage accounting, logprobs attachment, IPC result delivery | `batchgen/worker/completion.py` | `batch` | CPU-importable; `CompletionOutlet` owns result framing and delivery |
+| Opt-in per-sequence top-k token logprob readback history | `batchgen/worker/token_logprobs.py` | `batch` | Zero allocation when `logprobs` is not requested |
+| Phase-scoped decode context lifecycle & GPU-KV rebind / active-phase invariants | `batchgen/worker/phase_runtime.py` | `phase` | Single writer of `held_decode_phase_context`; refuses mid-phase GPU-KV rebind |
+| Frozen admission context bundles (`RankFacts`, `SchedulingState`, `DecodePhaseContext`, `PrefillPhaseContext`) | `batchgen/worker/admission/context.py` | `phase` | Frozen dataclasses; no behavior |
+| Rank-local GPU KV residency set (`mark_resident`, `drop`, `drop_all`) | `batchgen/worker/gpu_residency.py` | `phase` | Single writer of GPU-resident sequence UUIDs |
+| Serve-group (`G>1`) host-KV, prefix-state, segment, KDA record, and trajectory mirror collective | `batchgen/worker/prefill_mirror.py` | `phase` | CPU-importable; unconditional `all_gather_object` outside leader branch |
+| Prefill wave planning, pool construction, chunk execution, prepacked prefill driver | `batchgen/worker/prefill_engine.py` | `stateless` | Stateless engine over frozen contexts + explicit collaborators |
+| GPU/host KV capacity sizing, watermarks, migration planning/execution, host-KV reclaim | `batchgen/worker/kv_capacity_engine.py` | `stateless` | Receives `pool_segment_pages` by value (`Prefill <-> KV` cycle eliminated) |
+| Step observability, prefix-cache metrics, host-resource fields, drain telemetry | `batchgen/worker/step_observability_engine.py` | `stateless` | Exposes stateless context helpers (`emit_prefix_cache_metric_for_ctx`) |
+| Decoupled GPU decode wave driver, step replay, deferred readback/sampling harvest | `batchgen/worker/decode_engine.py` | `round` | Explicit parameters; zero worker references |
+| Round-owned async H2D/D2H DMA channel & cohort-shutdown quiesce | `batchgen/worker/async_dma_channel.py` | `round` | Owns `DecodeRoundAsyncChannel` and `quiesce_decode_for_cohort_shutdown` |
+| Resident device sampling-parameter tensors & cast host decisions | `batchgen/worker/sampling_residency.py` | `round` | Rebuilds only on composition/row epoch change |
+| Depth-1 deferred sampled-token readback ring & CUDA events | `batchgen/worker/deferred_readback.py` | `round` | Overlaps decode step replay with host harvesting |
+| Request intake, decode DP group assignment, prefix rank packing | `batchgen/worker/admission/intake.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
+| Prefill wave candidate selection under node host-KV budgets | `batchgen/worker/admission/prefill_selection.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
+| Decode entry batch selection from live collective capacity | `batchgen/worker/admission/decode_entry.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
+| Page-boundary completion, extension, eviction, ON_HOLD, and async load planning | `batchgen/worker/admission/boundary_planner.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
+| Page-boundary plan execution | `batchgen/worker/admission/boundary_executor.py` | `stateless` | Stateless executor; receives `kv_capacity_engine` kw-only arg |
+| Status-transition plan vocabulary (`StatusEdge`, `TransitionPlan`, `apply_or_raise`) | `batchgen/worker/admission/plan.py` | `stateless` | Single vocabulary for `SequenceBatch` status changes |
+
+## Boundary Rules (Enforced Statically)
+
+1. **Zero L3 import cycles:** No module under `batchgen/worker/` may import
+   `batchgen.batchgen_worker`.
+2. **Zero model-family imports in `batchgen_worker.py`:** Model-specific
+   attention, sparse-index, dispatch-trace, and timing hooks belong in
+   `batchgen/model_hooks.py` (`MODEL_HOOK_SIGNATURES`) and are verified at
+   worker startup across every registered `ParallelStrategyManager`.
+3. **No responsibility cycles:**
+   - `RankSyncEngine` does not own decode DMA quiesce (`async_dma_channel.py` owns it).
+   - `KVCapacityEngine` does not call back into `PrefillEngine` (`pool_segment_pages` is passed by value).
+4. **No dual runtime paths (K9) and no silent fallbacks:** Every migration
+   switches production directly to the single owning module and fails loudly on
+   contract violations.
+5. **K15 `MODULE_CONTRACT`:** Every core module declares `purpose`,
+   `state_lifetime` (`process` | `batch` | `phase` | `round` | `stateless`),
+   `owned_mutable_state`, and `allowed_collaborators`.
+
+## Direct CPU Verification Entrypoints
+
+Core worker modules are directly testable on CPU without CUDA or `triton`:
+
+- `tests/worker/test_lifecycle_teardown_order.py`
+- `tests/worker/test_wave1_state_stores.py`
+- `tests/worker/test_wave1_comm_replica.py`
+- `tests/worker/test_wave2_kv_binding_migration.py`
+- `tests/worker/test_wave2_dma_quiesce.py`
+- `tests/worker/test_wave2_prefill_admission_mirror.py`
+- `tests/worker/test_wave2_prefill_mirror.py`
+- `tests/worker/test_wave3_graph_model_hooks.py`
+- `tests/worker/test_wave3_phase_runtime.py`
+- `tests/worker/test_wave3_facade_convergence.py`
+- `tests/worker/test_admission_module_contracts.py`
+- `tests/worker/test_engine_methods_take_no_worker.py`
+- `tests/worker/test_worker_capturing_closures.py`
+- `tests/worker/test_engine_closures_over_the_worker.py`

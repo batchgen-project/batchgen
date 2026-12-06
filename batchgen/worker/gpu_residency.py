@@ -28,6 +28,16 @@ Imports: stdlib only.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": (
+        "Own the rank-local set of sequence UUIDs that currently hold "
+        "allocated GPU KV pages behind explicit mark/drop mutations."
+    ),
+    "state_lifetime": "phase",
+    "owned_mutable_state": ("_resident",),
+    "allowed_collaborators": (),
+}
+
 from collections.abc import Set as AbstractSetABC
 from typing import Iterator, Set
 

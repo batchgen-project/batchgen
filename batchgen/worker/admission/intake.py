@@ -22,6 +22,19 @@ This module owns the four worker intake and sharing-placement operations under
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": (
+        "Admit new request messages into the worker global batch, assign "
+        "decode DP groups / prefix rank packing, and manage intake query-book "
+        "slots."
+    ),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.prefix_reuse.rank_packing",
+        "batchgen.prefix_reuse.wave_plan",
+        "batchgen.query_book",
+        "batchgen.sequence",
+    ),
     "reads": (
         "ctx.device",
         "ctx.model_context_length",
