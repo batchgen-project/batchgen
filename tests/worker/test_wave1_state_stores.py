@@ -47,6 +47,54 @@ def test_sequence_table_owns_monotonic_row_epoch():
     assert table.row_epoch == 2
 
 
+def test_worker_row_epoch_delegates_to_public_seq_table():
+    import ast
+    from pathlib import Path
+
+    worker_path = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    source = worker_path.read_text()
+    tree = ast.parse(source)
+    cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker"
+    )
+    init_fn = next(
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+    )
+    init_assigns = {
+        n.attr
+        for n in ast.walk(init_fn)
+        if isinstance(n, ast.Attribute)
+        and isinstance(n.ctx, ast.Store)
+        and isinstance(n.value, ast.Name)
+        and n.value.id == "self"
+    }
+    assert "seq_table" in init_assigns
+    bad_reads = [
+        n.lineno
+        for n in ast.walk(cls)
+        if isinstance(n, ast.Attribute)
+        and isinstance(n.value, ast.Name)
+        and n.value.id == "self"
+        and n.attr == "_seq_table"
+    ]
+    assert bad_reads == [], f"BatchGenWorker still references self._seq_table at {bad_reads}"
+
+    ns = {}
+    for fn_name in ("_decode_row_epoch", "_bump_decode_row_epoch"):
+        fn = next(
+            n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == fn_name
+        )
+        mod = ast.Module(body=[fn], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        exec(compile(mod, str(worker_path), "exec"), ns)
+
+    worker = SimpleNamespace(seq_table=SequenceTable())
+    assert ns["_decode_row_epoch"].fget(worker) == 0
+    assert ns["_bump_decode_row_epoch"](worker) == 1
+    assert ns["_decode_row_epoch"].fget(worker) == 1
+    assert worker.seq_table.row_epoch == 1
+
+
 def test_trajectory_store_decoded_tokens_for_sequence_fails_loud():
     store = TrajectoryStore()
     with pytest.raises(RuntimeError, match="no active trajectory slot"):
