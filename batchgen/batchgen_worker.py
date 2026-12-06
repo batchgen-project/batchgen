@@ -3266,6 +3266,13 @@ class BatchGenWorker:
 	# semantics (getter is None until something is installed, setter
 	# lazily builds the engine).
 
+	def _ensure_lifecycle_engine(self):
+		engine = getattr(self, "_worker_lifecycle_engine", None)
+		if engine is None:
+			engine = WorkerLifecycleEngine()
+			self._worker_lifecycle_engine = engine
+		return engine
+
 	@property
 	def _watchdog(self):
 		"""The engine-owned run watchdog handle."""
@@ -3274,12 +3281,7 @@ class BatchGenWorker:
 
 	@_watchdog.setter
 	def _watchdog(self, watchdog):
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		engine._watchdog = watchdog
+		self._ensure_lifecycle_engine()._watchdog = watchdog
 
 	@property
 	def _decode_watchdog(self):
@@ -3289,34 +3291,15 @@ class BatchGenWorker:
 
 	@_decode_watchdog.setter
 	def _decode_watchdog(self, watchdog):
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		engine._decode_watchdog = watchdog
+		self._ensure_lifecycle_engine()._decode_watchdog = watchdog
 
 	def set_watchdog(self, watchdog) -> None:
 		# The engine owns the handle; the worker only delegates.
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine.set_watchdog(
-			watchdog=watchdog,
-		)
+		return self._ensure_lifecycle_engine().set_watchdog(watchdog=watchdog)
 
 	def set_decode_watchdog(self, watchdog) -> None:
 		# The engine owns the handle; the worker only delegates.
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine.set_decode_watchdog(
-			watchdog=watchdog,
-		)
+		return self._ensure_lifecycle_engine().set_decode_watchdog(watchdog=watchdog)
 
 	# This worker's slot in the server's shared startup-phase record, installed
 	# by the supervisor.  The handle is engine-owned state (D5); this property
@@ -3333,34 +3316,17 @@ class BatchGenWorker:
 
 	@_startup_phase_reporter.setter
 	def _startup_phase_reporter(self, reporter):
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		engine._startup_phase_reporter = reporter
+		self._ensure_lifecycle_engine()._startup_phase_reporter = reporter
 
 	def set_startup_phase_reporter(self, reporter) -> None:
 		# The engine owns the handle; the worker only delegates.
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine.set_startup_phase_reporter(
+		return self._ensure_lifecycle_engine().set_startup_phase_reporter(
 			reporter=reporter,
 		)
 
 	def _startup_phase(self, name: str):
 		# The engine owns the reporter; the worker only delegates.
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine._startup_phase(
-			name=name,
-		)
+		return self._ensure_lifecycle_engine()._startup_phase(name=name)
 
 	@property
 	def _cohort_shutdown_probe(self):
@@ -3654,12 +3620,7 @@ class BatchGenWorker:
 
 	def feed_watchdog(self) -> None:
 		# The engine owns the handle; the worker only delegates.
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine.feed_watchdog()
+		return self._ensure_lifecycle_engine().feed_watchdog()
 
 	def feed_decode_watchdog(self) -> None:
 		# The engine owns the handle (reached through the property bridge);

@@ -23,11 +23,34 @@ worker attribute.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": "Own worker watchdog handles, startup-phase reporting, manager lifecycle contract checks, and ordered runtime teardown.",
+    "state_lifetime": "process",
+    "owned_mutable_state": [
+        "_watchdog",
+        "_decode_watchdog",
+        "_startup_phase_reporter",
+    ],
+    "allowed_collaborators": [
+        "batchgen/model_hooks.py",
+        "batchgen/phase_lifecycle.py",
+        "batchgen/worker/rank_context.py",
+        "batchgen/worker/startup_phases.py",
+    ],
     "reads": (
         "graph.cuda_graph_adapter",
         "loaded_model_config.first_k_dense_replace",
         "model.model",
         "model_config.num_local_experts",
+        "targets.collect_garbage",
+        "targets.core_engine",
+        "targets.core_engine.terminate",
+        "targets.drop_buffers_and_state",
+        "targets.drop_engine_refs",
+        "targets.drop_model_and_kv",
+        "targets.drop_weights_storage",
+        "targets.graph",
+        "targets.graph.drop_refs_for_shutdown",
+        "targets.rank",
     ),
     "writes": (
         "graph.cuda_graph_manager",
@@ -43,11 +66,15 @@ MODULE_CONTRACT = {
     "orderings": (
         "the decode watchdog is installed disabled and is enabled only around decode iterations; enabling feeds it once so its timer starts fresh.",
         "the decode-graph release drops the captured graphs' bookkeeping before the adapter's release_context, and a later decode instance captures its own graphs (counter reset last).",
+        "runtime teardown terminates core_engine first (propagating failure without unmapping weights), then drops model/KV refs, graph refs, buffer pools, initializer/engine refs + GC, and drops weights_storage last + GC.",
     ),
 }
 
+import gc
+import logging
+import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from batchgen.model_hooks import verify_model_hooks
 from batchgen.phase_lifecycle import verify_phase_contract
@@ -135,6 +162,80 @@ def unregister_fp8_weights(*, model, loaded_model_config, model_config) -> None:
                     model.model.layers[layer_idx].mlp.experts[routed_expert_idx]._unregister_fp8_weights()
             if hasattr(model.model.layers[layer_idx].mlp, "cleanup"):
                 model.model.layers[layer_idx].mlp.cleanup()
+
+
+def clear_attributes(
+    target: Any,
+    attrs: tuple[str, ...],
+    *,
+    only_existing: bool = False,
+) -> None:
+    """Clear each named attribute on ``target`` to ``None``."""
+    for attr in attrs:
+        if not only_existing or hasattr(target, attr):
+            setattr(target, attr, None)
+
+
+@dataclass(frozen=True)
+class RuntimeTeardownTargets:
+    """Ordered callbacks/handles owned by a worker process during shutdown."""
+
+    rank: Any
+    core_engine: Any
+    graph: Any
+    drop_model_and_kv: Callable[[], None]
+    drop_buffers_and_state: Callable[[], None]
+    drop_engine_refs: Callable[[], None]
+    drop_weights_storage: Callable[[], None]
+    collect_garbage: Callable[[], Any] = gc.collect
+
+
+def teardown_runtime_resources(targets: RuntimeTeardownTargets) -> float:
+    """Release native engine, Python model/KV/graph refs, and weight mappings in order.
+
+    ``BatchGen`` keeps a non-owning C++ reference to ``Weights_Storage`` and its
+    H2D/D2H workers can still hold pointers into that mapping. If
+    ``core_engine.terminate()`` raises, propagate immediately without releasing
+    ``weights_storage`` so the supervisor's fail-closed ``os._exit`` path lets
+    the kernel unmap the process safely.
+    """
+    start = time.monotonic()
+
+    engine = targets.core_engine
+    if engine is not None:
+        try:
+            engine.terminate()
+        except Exception:
+            logging.warning(
+                "Rank %s: core engine termination failed during worker shutdown",
+                targets.rank,
+                exc_info=True,
+            )
+            raise
+
+    targets.drop_model_and_kv()
+
+    graph = targets.graph
+    if graph is not None:
+        graph.drop_refs_for_shutdown()
+
+    targets.drop_buffers_and_state()
+    targets.drop_engine_refs()
+    engine = None
+    targets.collect_garbage()
+
+    # Deliberately last: C++ engine held a non-owning reference and destructor
+    # runs cudaHostUnregister/munmap/shm_unlink.
+    targets.drop_weights_storage()
+    targets.collect_garbage()
+
+    elapsed = time.monotonic() - start
+    logging.info(
+        "Rank %s: ordered runtime shutdown completed in %.3fs",
+        targets.rank,
+        elapsed,
+    )
+    return elapsed
 
 
 @dataclass(frozen=True)

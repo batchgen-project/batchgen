@@ -239,14 +239,15 @@ def _host_class(extra=()):
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
     )
+    wanted = set(BRIDGED) | set(extra) | {"_ensure_lifecycle_engine"}
     defs = [
         node
         for node in cls.body
         if isinstance(node, ast.FunctionDef)
-        and (node.name in BRIDGED or node.name in extra)
+        and node.name in wanted
     ]
-    # One getter and one setter per bridged attribute, plus the extras.
-    assert len(defs) == 2 * len(BRIDGED) + len(extra), [d.name for d in defs]
+    # One getter and one setter per bridged attribute, plus _ensure_lifecycle_engine and extras.
+    assert len(defs) == 2 * len(BRIDGED) + 1 + len(extra), [d.name for d in defs]
     module = ast.Module(
         body=[
             ast.ClassDef(
@@ -255,7 +256,10 @@ def _host_class(extra=()):
         ],
         type_ignores=[],
     )
-    namespace = {"NULL_STARTUP_PHASE_REPORTER": NULL_STARTUP_PHASE_REPORTER}
+    namespace = {
+        "NULL_STARTUP_PHASE_REPORTER": NULL_STARTUP_PHASE_REPORTER,
+        "WorkerLifecycleEngine": WorkerLifecycleEngine,
+    }
     exec(compile(ast.fix_missing_locations(module), str(WORKER_SRC), "exec"), namespace)
     return namespace["Host"]
 
