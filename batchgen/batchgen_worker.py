@@ -266,7 +266,6 @@ from batchgen.worker.completion import (
     CompletionContext,
     CompletionHandler,
     CompletionOutlet,
-    decode_tokens_to_string,
 )
 from batchgen.worker.sync import (
 	SyncContext,
@@ -6569,6 +6568,8 @@ class BatchGenWorker:
 
 	def _decode_tokens_to_string(self, tokens: torch.Tensor, min_tokens: int = 1) -> str:
 		"""Decode token IDs to string via ``batchgen.worker.completion``."""
+		from batchgen.worker.completion import decode_tokens_to_string
+
 		return decode_tokens_to_string(
 			tokens,
 			tokenizer=self.tokenizer,
