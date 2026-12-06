@@ -68,5 +68,5 @@ def test_worker_manager_distributed_daemon_rejects_unsupported_model() -> None:
         args=SimpleNamespace(model="zai-org/GLM-5.2-FP8", nnodes=2, node_rank=0),
         _distributed_weight_config_path=Path("/nonexistent/node0.json"),
     )
-    with pytest.raises(ValueError, match="supports Kimi-K3 only"):
+    with pytest.raises(ValueError, match="supports Kimi-K3 and HY4-A49B only"):
         ns["_start_distributed_weight_daemon"](dummy)

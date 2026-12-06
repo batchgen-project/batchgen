@@ -101,9 +101,11 @@ def test_phase_build_uses_plan_and_retires_leases(
     }
 
     expected_keys = ["attn_0", "indexer_0", "attn_1"]
-    expected_keys.extend(f"expert_1_{j}" for j in (*resident, *streamed, -1))
+    expected_keys.extend(f"routed_expert_1_{j}" for j in (*resident, *streamed))
+    expected_keys.append("shared_expert_1")
     expected_keys.extend(("attn_2", "indexer_2"))
-    expected_keys.extend(f"expert_2_{j}" for j in (*resident, *streamed, -1))
+    expected_keys.extend(f"routed_expert_2_{j}" for j in (*resident, *streamed))
+    expected_keys.append("shared_expert_2")
     assert acquired == expected_keys
     assert outstanding == set(expected_keys) and not released
 
@@ -165,7 +167,7 @@ def test_cuda_refusal_releases_all_phase_leases(make_manager, monkeypatch, phase
     with pytest.raises(NotImplementedError, match="phase_enter: CUDA is unavailable"):
         manager.phase_enter(PhaseKey(phase, "streamed"), PhaseEnterContext(object(), 1))
     assert acquired[:3] == ["attn_0", "indexer_0", "attn_1"]
-    assert acquired[-1] == "expert_2_-1"
+    assert acquired[-1] == "shared_expert_2"
     assert released == acquired[::-1] and not outstanding
     assert not any(manager.holds_instance(phase) for phase in ("prefill", "decode"))
     assert manager.model is None and manager.weight_copy_task == {}
@@ -177,7 +179,7 @@ def test_failed_acquisition_releases_earlier_leases_and_allows_retry(make_manage
     get_weights = manager.parameter_server.get_weights
 
     def fail_at_first_expert(key):
-        if key == "expert_1_0":
+        if key == "routed_expert_1_0":
             raise KeyError(key)
         return get_weights(key)
 
@@ -185,7 +187,7 @@ def test_failed_acquisition_releases_earlier_leases_and_allows_retry(make_manage
     ctx = PhaseEnterContext()
     with monkeypatch.context() as patch:
         patch.setattr(manager.parameter_server, "get_weights", fail_at_first_expert)
-        with pytest.raises(KeyError, match="expert_1_0"):
+        with pytest.raises(KeyError, match="routed_expert_1_0"):
             manager.phase_enter(key, ctx)
     assert acquired == ["attn_0", "indexer_0", "attn_1"]
     assert released == acquired[::-1] and not outstanding

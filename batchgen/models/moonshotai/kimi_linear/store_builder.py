@@ -468,7 +468,11 @@ def _check_no_overlap(
         previous_end, previous_name = end, name
 
 
-def read_shard_metadata(converted_ckpt: Path) -> List[ShardMetadata]:
+def read_shard_metadata(
+    converted_ckpt: Path,
+    *,
+    allow_logical_aliases: bool = False,
+) -> List[ShardMetadata]:
     """Parse and validate every ``*.json`` sidecar in ``converted_ckpt``.
 
     Schema and the ``file_name`` -> ``.bin`` resolution are
@@ -529,8 +533,27 @@ def read_shard_metadata(converted_ckpt: Path) -> List[ShardMetadata]:
             ckpt_name: _parse_tensor(json_path, ckpt_name, info, file_bytes, bin_path)
             for ckpt_name, info in raw["state_dict"].items()
         }
-        _check_no_overlap(json_path, state_dict)
-        tensor_total = sum(entry[3] for entry in state_dict.values())
+        if allow_logical_aliases:
+            unique_spans = sorted({
+                (entry[2], entry[2] + entry[3], ckpt_name)
+                for ckpt_name, entry in state_dict.items()
+            }, key=lambda item: (item[0], item[1]))
+            deduped: Dict[Tuple[int, int], str] = {}
+            for begin, end, name in unique_spans:
+                deduped.setdefault((begin, end), name)
+            prev_end, prev_name = 0, None
+            tensor_total = 0
+            for (begin, end), name in sorted(deduped.items()):
+                if begin < prev_end:
+                    raise K3StoreBuilderError(
+                        f"{json_path}: extent {name} at [{begin}, {end}) overlaps "
+                        f"extent {prev_name}, which ends at {prev_end}"
+                    )
+                prev_end, prev_name = end, name
+                tensor_total += end - begin
+        else:
+            _check_no_overlap(json_path, state_dict)
+            tensor_total = sum(entry[3] for entry in state_dict.values())
         if tensor_total != total_byte_size:
             raise K3StoreBuilderError(
                 f"{json_path}: tensor byte sizes sum to {tensor_total} B but "
@@ -586,9 +609,16 @@ def checkpoint_fingerprint(shards: Sequence[ShardMetadata]) -> str:
     return hasher.hexdigest()
 
 
-def checkpoint_identity(converted_ckpt: Path) -> Dict[str, Any]:
+def checkpoint_identity(
+    converted_ckpt: Path,
+    *,
+    allow_logical_aliases: bool = False,
+) -> Dict[str, Any]:
     """Validate ``converted_ckpt`` and return its identity record."""
-    shards = read_shard_metadata(converted_ckpt)
+    shards = read_shard_metadata(
+        converted_ckpt,
+        allow_logical_aliases=allow_logical_aliases,
+    )
     return {
         "converted_ckpt": os.path.abspath(converted_ckpt),
         "fingerprint": checkpoint_fingerprint(shards),
@@ -1980,11 +2010,12 @@ def _builder_argv(
     node_rank: Any,
     node_ips: Any,
     config: Mapping[str, Any],
+    builder_module: str = BUILDER_MODULE,
 ) -> List[str]:
     argv = [
         "python",
         "-m",
-        BUILDER_MODULE,
+        builder_module,
         "--converted-ckpt",
         str(converted_ckpt),
         "--cache-dir",
@@ -2040,6 +2071,12 @@ def rebuild_command(
         if isinstance(model_config, Mapping) and model_config.get("path")
         else None
     )
+    builder_info = manifest.get("builder") if isinstance(manifest, Mapping) else None
+    builder_mod = (
+        str(builder_info.get("module"))
+        if isinstance(builder_info, Mapping) and builder_info.get("module")
+        else BUILDER_MODULE
+    )
     argv = _builder_argv(
         converted_ckpt=(
             os.path.abspath(converted_ckpt)
@@ -2060,6 +2097,7 @@ def rebuild_command(
         node_rank=config.get("node_rank", node_rank if node_rank is not None else "<node-rank>"),
         node_ips=config.get("node_ips") or "<node-ips>",
         config=config,
+        builder_module=builder_mod,
     )
     return shlex.join(argv)
 
@@ -2131,7 +2169,7 @@ def verify_store_manifest(
     try:
         store_entry = manifest["store"]
         metadata_entry = manifest["metadata"]
-        pairs = (
+        pairs = [
             ("node_rank", manifest["node_rank"], config["node_rank"]),
             ("num_nodes", manifest["num_nodes"], config["num_nodes"]),
             ("store_bytes", store_entry["bytes"], config["store_bytes"]),
@@ -2141,7 +2179,11 @@ def verify_store_manifest(
                 config["replicated_bytes"],
             ),
             ("module_bytes", store_entry["module_bytes"], config["module_bytes"]),
-        )
+        ]
+        if "num_moe_layers" in config:
+            pairs.append(("num_moe_layers", manifest["n_layers"], config["num_moe_layers"]))
+        if "num_experts" in config:
+            pairs.append(("num_experts", manifest["n_experts"], config["num_experts"]))
         published_metadata = (int(metadata_entry["bytes"]), str(metadata_entry["digest"]))
         for name, published, configured in pairs:
             if int(published) != int(configured):
@@ -2391,8 +2433,17 @@ def verify_published_store(
             "or --cache-dir), so the store's checkpoint identity cannot be "
             "verified"
         )
+    builder_info = manifest.get("builder") if isinstance(manifest, Mapping) else None
+    builder_mod = (
+        str(builder_info.get("module"))
+        if isinstance(builder_info, Mapping) and builder_info.get("module")
+        else BUILDER_MODULE
+    )
     try:
-        identity = checkpoint_identity(Path(converted_ckpt))
+        identity = checkpoint_identity(
+            Path(converted_ckpt),
+            allow_logical_aliases=(builder_mod != BUILDER_MODULE),
+        )
     except K3StoreBuilderError as error:
         refuse(
             f"the launch's converted checkpoint {converted_ckpt} cannot be "

@@ -945,13 +945,14 @@ class HyV4ParallelStrategyManager:
 
     def _assemble_expert(self, layer_idx, expert_idx, weights, rich, resident):
         # The skeleton's fused expert parameters have no individual submodules.
-        # Both placements use the landed wrapper's per-key weight interface.
+        # Both placements use the landed wrapper's canonical module_key
+        # (routed_expert_<l>_<i> / shared_expert_<l>), matching both local and
+        # distributed host-weight stores.
         expert = HyV4ExpertWrapper(
             None, layer_idx, expert_idx, weights, self.engine_config, rich,
         )
         expert.phase = rich.phase
-        key = f"expert_{layer_idx}_{expert_idx}"
-        host_weights = weights.acquire(key)
+        host_weights = weights.acquire(expert.module_key)
         if resident:
             weights.resident_experts[expert.module_key] = host_weights
         return expert
