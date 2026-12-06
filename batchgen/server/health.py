@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Thread-safe server health state shared between watchdogs and /health HTTP endpoints.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'ServerHealthState._healthy',
+        'ServerHealthState._reason',
+    ),
+    "allowed_collaborators": (),
+}
+
 import threading
 from typing import Tuple
 

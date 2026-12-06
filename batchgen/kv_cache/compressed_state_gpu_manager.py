@@ -1,5 +1,16 @@
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Model-agnostic GPU state manager for compressed recurrent/compressor KV states.',
+    "state_lifetime": 'phase',
+    "owned_mutable_state": ('CompressedStateGPUManager._slots',),
+    "allowed_collaborators": (
+        'batchgen.kv_cache.compressed_ratio_gpu_kv_kernels',
+        'batchgen.kv_cache.coordinator_utils',
+        'batchgen.kv_cache.gpu_paged_kv_manager',
+    ),
+}
+
 from dataclasses import dataclass
 from typing import Optional, Sequence, Union
 

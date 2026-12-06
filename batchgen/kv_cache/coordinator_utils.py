@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Shared model-agnostic layer-mapping resolution and validation helpers for heterogeneous KV coordinators.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 from collections.abc import Sequence
 
 import torch

@@ -25,6 +25,18 @@ device synchronisation, so the window logic is testable on CPU.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'One-shot Nsight/torch decode profile capture state machine armed via server debug state.',
+    "state_lifetime": 'round',
+    "owned_mutable_state": (
+        'DecodeProfileCapture._armed',
+        'DecodeProfileCapture._active',
+        'DecodeProfileCapture._done',
+        'DecodeProfileCapture._steps',
+    ),
+    "allowed_collaborators": (),
+}
+
 import logging
 import os
 from typing import Any, Callable, Optional

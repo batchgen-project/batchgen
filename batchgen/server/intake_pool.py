@@ -11,6 +11,16 @@ is rejected.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Capacity-limited priority-partitioned pool of raw incoming batch requests.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'IntakePool._queues',
+        'IntakePool._batches',
+    ),
+    "allowed_collaborators": (),
+}
+
 import logging
 import threading
 import time

@@ -30,6 +30,13 @@ only callers, so it takes no lock.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Server-side registry of interactive agent turn sessions and lifecycle state.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": ('SessionRegistry._sessions',),
+    "allowed_collaborators": (),
+}
+
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field

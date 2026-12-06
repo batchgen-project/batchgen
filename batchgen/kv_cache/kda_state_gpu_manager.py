@@ -1,5 +1,18 @@
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Model-agnostic GPU slot pool manager for per-sequence KDA recurrent attention states.',
+    "state_lifetime": 'phase',
+    "owned_mutable_state": (
+        'KDAStateGPUManager._slots',
+        'KDAStateGPUManager._free_slots',
+    ),
+    "allowed_collaborators": (
+        'batchgen.kv_cache.coordinator_utils',
+        'batchgen.kv_cache.gpu_paged_kv_manager',
+    ),
+}
+
 import logging
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, Union

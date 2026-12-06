@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Process lifecycle helpers and host-weight budget lookup via the composition root.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": ('batchgen.composition_root',),
+}
+
 import ctypes
 import logging
 import multiprocessing

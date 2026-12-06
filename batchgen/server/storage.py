@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Disk-backed persistence for uploaded batch input files, output JSONLs, and batch metadata.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": ('StorageManager._root',),
+    "allowed_collaborators": ('batchgen.server.io_struct',),
+}
+
 import fcntl
 import json
 import logging

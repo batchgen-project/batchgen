@@ -2,6 +2,24 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'FastAPI HTTP server exposing OpenAI-compatible batch, turn, admin debug-state, and health endpoints.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": ('app.state',),
+    "allowed_collaborators": (
+        'batchgen.config.model_registry',
+        'batchgen.deprecation',
+        'batchgen.server.batch_scheduler',
+        'batchgen.server.health',
+        'batchgen.server.io_struct',
+        'batchgen.server.restart_coordinator',
+        'batchgen.server.server_args',
+        'batchgen.server.storage',
+        'batchgen.server.turn_api',
+        'batchgen.server.worker_manager',
+    ),
+}
+
 import asyncio
 import hashlib
 import json

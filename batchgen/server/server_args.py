@@ -1,5 +1,16 @@
 """Server argument parsing and validation utilities."""
 
+MODULE_CONTRACT = {
+    "purpose": 'Server CLI argument schema, parsing, and model-agnostic validation via narrow launch capabilities.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        'batchgen.composition_root',
+        'batchgen.prefix_reuse.config',
+        'batchgen.server.runtime_identity',
+    ),
+}
+
 import argparse
 import socket
 from dataclasses import dataclass, field

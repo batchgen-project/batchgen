@@ -28,6 +28,17 @@ returned plan stay on the worker.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Pure rank-0 page-boundary scheduling decisions (completion, extension, eviction, on-hold, async load planning).',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        'batchgen.continuous_batching',
+        'batchgen.decode_dp_group',
+        'batchgen.worker.decode',
+    ),
+}
+
 import logging
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Tuple

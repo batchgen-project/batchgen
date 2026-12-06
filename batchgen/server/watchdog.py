@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Lock-free watchdog timers for detecting hung worker processes.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'Watchdog._active',
+        'Watchdog._last_beat',
+    ),
+    "allowed_collaborators": (),
+}
+
 import logging
 import signal
 import subprocess

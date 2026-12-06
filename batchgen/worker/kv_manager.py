@@ -81,6 +81,17 @@ that the worker wires to its real KV managers; tests wire a fake.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Read-only KV stats facade, CUDA-graph page-table capacity math, pool sizing math, watermark and migration planning.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        'batchgen.kv_cache.gpu_paged_kv_manager',
+        'batchgen.query_book',
+        'batchgen.worker.kv_migration_types',
+    ),
+}
+
 import logging
 import math
 from dataclasses import dataclass, replace

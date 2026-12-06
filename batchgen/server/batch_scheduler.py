@@ -2,6 +2,28 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Server-side batch and turn scheduling loop bridging intake/scheduling pools, storage, and worker manager.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'BatchScheduler._running',
+        'BatchScheduler._intake_pool',
+        'BatchScheduler._scheduling_pool',
+        'BatchScheduler._sessions',
+        'BatchScheduler._max_model_len',
+    ),
+    "allowed_collaborators": (
+        'batchgen.config.tokenizer_registry',
+        'batchgen.server.agent_sessions',
+        'batchgen.server.intake_pool',
+        'batchgen.server.io_struct',
+        'batchgen.server.scheduling_pool',
+        'batchgen.server.server_args',
+        'batchgen.server.storage',
+        'batchgen.server.worker_manager',
+    ),
+}
+
 import asyncio
 import concurrent.futures
 import json
