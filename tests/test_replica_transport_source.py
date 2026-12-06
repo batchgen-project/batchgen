@@ -12,7 +12,6 @@ import dataclasses
 import logging
 import os
 import socket
-import sys
 import time
 import types
 from pathlib import Path
@@ -261,17 +260,16 @@ def _load_transport(dist):
 
 @pytest.fixture
 def fake_worker_module(monkeypatch):
-    """The install's late ``allocate_node_shared_tensor`` import, unreachable
+    """The install's ``allocate_node_shared_tensor`` import, unreachable
     on every decline path these CPU tests drive."""
-    import batchgen  # noqa: F401  (parent package; CPU-importable)
-
-    module = types.ModuleType("batchgen.batchgen_worker")
+    import batchgen.worker.node_memory_allocator as allocator_mod
 
     def allocate_node_shared_tensor(**_kwargs):
         raise AssertionError("decline paths never allocate the control block")
 
-    module.allocate_node_shared_tensor = allocate_node_shared_tensor
-    monkeypatch.setitem(sys.modules, "batchgen.batchgen_worker", module)
+    monkeypatch.setattr(
+        allocator_mod, "allocate_node_shared_tensor", allocate_node_shared_tensor
+    )
 
 
 def _context(namespace, **overrides):

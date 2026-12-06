@@ -13,6 +13,28 @@ by the caller return in frozen outcomes. Process exit stays with the caller.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": (
+        "Own cross-rank synchronization primitives for a worker rank: cohort "
+        "shutdown probe, bounded local decode quiesce, Gloo/PyNccl/NVSHMEM "
+        "communicators, SyncCoordinator facade, and per-step MoE count sync."
+    ),
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "RankSyncEngine.nccl_port",
+        "RankSyncEngine.gloo_group",
+        "RankSyncEngine.pynccl_comm",
+        "RankSyncEngine.ep_group",
+        "RankSyncEngine.nvshmem_initialized",
+        "RankSyncEngine._cohort_shutdown_event",
+    ),
+    "allowed_collaborators": (
+        "batchgen.decode_dp_group",
+        "batchgen.distributed.device_communicators.pynccl",
+        "batchgen.distributed.utils",
+        "batchgen.worker.admission.context",
+        "batchgen.worker.decode_engine",
+        "batchgen.worker.sync",
+    ),
     "reads": (
         "context.global_batch",
         "context.local_rank",
