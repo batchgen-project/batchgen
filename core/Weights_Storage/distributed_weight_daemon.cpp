@@ -52,8 +52,8 @@ using batchgen::distributed_weights::Response;
 
 constexpr std::uint64_t kBootstrapMagic = 0x4b33523452444d41ULL;
 constexpr int kRails = 8;
-constexpr int kLayers = 92;
-constexpr int kExperts = 896;
+constexpr int kDefaultLayers = 92;
+constexpr int kDefaultExperts = 896;
 constexpr int kDefaultWorkers = 8;
 // The summary keeps the most recent cohort swaps only.
 constexpr size_t kSwapLogEntries = 32;
@@ -292,14 +292,16 @@ double elapsed_seconds(Clock::time_point begin,
     return std::chrono::duration<double>(end - begin).count();
 }
 
-std::pair<int, int> parse_module_key(const std::string& key) {
+std::pair<int, int> parse_module_key(const std::string& key,
+                                     int max_layers,
+                                     int max_experts) {
     int layer = -1;
     int expert = -1;
     char tail = '\0';
     if (std::sscanf(key.c_str(), "routed_expert_%d_%d%c",
                     &layer, &expert, &tail) != 2 ||
-        layer < 1 || layer > kLayers ||
-        expert < 0 || expert >= kExperts) {
+        layer < 1 || layer > max_layers ||
+        expert < 0 || expert >= max_experts) {
         fail("invalid routed expert module key: " + key);
     }
     return {layer, expert};
@@ -504,7 +506,15 @@ struct DistributedWeightDaemon::Impl {
             node_rank >= num_nodes) {
             fail("invalid distributed weight node topology");
         }
-        experts_per_owner = kExperts / num_nodes;
+        num_layers = config.value("num_moe_layers", kDefaultLayers);
+        num_experts = config.value("num_experts", kDefaultExperts);
+        if (num_layers <= 0 || num_experts <= 0) {
+            fail("distributed weight num_moe_layers and num_experts must be positive");
+        }
+        if (num_experts % num_nodes != 0) {
+            fail("distributed weight num_experts must divide evenly across num_nodes");
+        }
+        experts_per_owner = num_experts / num_nodes;
         if (depth <= 0 || depth % superchunk != 0 ||
             superchunk <= 0 || outstanding <= 0 ||
             workers != kDefaultWorkers ||
@@ -512,8 +522,8 @@ struct DistributedWeightDaemon::Impl {
             !config.at("worker_sharded").is_boolean() ||
             !worker_sharded ||
             (worker_sharded &&
-             (kExperts % workers != 0 ||
-              (kExperts / workers) % superchunk != 0))) {
+             (num_experts % workers != 0 ||
+              (num_experts / workers) % superchunk != 0))) {
             fail("invalid distributed weight ring configuration");
         }
         staging_bytes =
@@ -548,6 +558,8 @@ struct DistributedWeightDaemon::Impl {
     int superchunk = 8;
     int outstanding = 8;
     int workers = kDefaultWorkers;
+    int num_layers = kDefaultLayers;
+    int num_experts = kDefaultExperts;
     bool worker_sharded = false;
     std::string transport = "host_rdma";
     bool hierarchical_gdr = false;
@@ -1358,7 +1370,7 @@ struct DistributedWeightDaemon::Impl {
             fail("hierarchical_gdr forbids remote host acquire: " +
                  module_key);
         }
-        const auto [layer, expert] = parse_module_key(module_key);
+        const auto [layer, expert] = ParseModuleKey(module_key);
         const int owner = expert / experts_per_owner;
         if (owner == node_rank) {
             fail("daemon received a local module acquire: " +
@@ -1509,13 +1521,17 @@ struct DistributedWeightDaemon::Impl {
         ++stats.release_count;
     }
 
+    std::pair<int, int> ParseModuleKey(const std::string& key) const {
+        return parse_module_key(key, num_layers, num_experts);
+    }
+
     std::uint32_t ExpectedWorkers(
         const std::string& module_key) const {
         if (!worker_sharded) {
             return all_workers_mask;
         }
-        const auto [layer, expert] = parse_module_key(module_key);
-        const int experts_per_worker = kExperts / workers;
+        const auto [layer, expert] = ParseModuleKey(module_key);
+        const int experts_per_worker = num_experts / workers;
         const int worker = expert / experts_per_worker;
         (void)layer;
         return static_cast<std::uint32_t>(1) << worker;
@@ -1535,14 +1551,14 @@ struct DistributedWeightDaemon::Impl {
     std::vector<std::string> BuildSchedule() const {
         std::vector<std::string> schedule;
         schedule.reserve(
-            kLayers * (kExperts - experts_per_owner));
+            num_layers * (num_experts - experts_per_owner));
         if (worker_sharded) {
-            const int experts_per_worker = kExperts / workers;
+            const int experts_per_worker = num_experts / workers;
             // Round-robin complete superchunks across worker shards. Every
             // worker's first requested module is then within the initial ring
             // fill; a layer-major expert sweep would strand high TP ranks
             // behind get_weights()' stall timeout.
-            for (int layer = 1; layer <= kLayers; ++layer) {
+            for (int layer = 1; layer <= num_layers; ++layer) {
                 for (int chunk_offset = 0;
                      chunk_offset < experts_per_worker;
                      chunk_offset += superchunk) {
@@ -1562,8 +1578,8 @@ struct DistributedWeightDaemon::Impl {
             }
             return schedule;
         }
-        for (int layer = 1; layer <= kLayers; ++layer) {
-            for (int expert = 0; expert < kExperts; ++expert) {
+        for (int layer = 1; layer <= num_layers; ++layer) {
+            for (int expert = 0; expert < num_experts; ++expert) {
                 if (expert / experts_per_owner == node_rank) {
                     continue;
                 }
@@ -1576,7 +1592,7 @@ struct DistributedWeightDaemon::Impl {
     }
 
     std::uint64_t RemoteOffset(const std::string& module_key) const {
-        const auto [layer, expert] = parse_module_key(module_key);
+        const auto [layer, expert] = ParseModuleKey(module_key);
         return replicated_bytes +
                (static_cast<std::uint64_t>(layer - 1) *
                     experts_per_owner +
@@ -1763,7 +1779,7 @@ struct DistributedWeightDaemon::Impl {
                     }
                 }
                 const auto [layer, first_expert] =
-                    parse_module_key(schedule[next]);
+                    ParseModuleKey(schedule[next]);
                 const int owner =
                     first_expert / experts_per_owner;
                 if (next + superchunk > schedule.size()) {
@@ -1771,7 +1787,7 @@ struct DistributedWeightDaemon::Impl {
                 }
                 for (int index = 0; index < superchunk; ++index) {
                     const auto [next_layer, next_expert] =
-                        parse_module_key(schedule[next + index]);
+                        ParseModuleKey(schedule[next + index]);
                     if (next_layer != layer ||
                         next_expert != first_expert + index ||
                         next_expert / experts_per_owner != owner) {
@@ -1928,6 +1944,8 @@ struct DistributedWeightDaemon::Impl {
         summary["depth"] = depth;
         summary["superchunk"] = superchunk;
         summary["outstanding"] = outstanding;
+        summary["num_moe_layers"] = num_layers;
+        summary["num_experts"] = num_experts;
         summary["worker_sharded"] = worker_sharded;
         summary["transport"] = transport;
         summary["store_bytes"] = store_bytes;
