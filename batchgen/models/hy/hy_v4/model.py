@@ -533,6 +533,7 @@ class HyV4IndexerSelection:
     physical_indices: Optional[torch.Tensor] = None
     valid_lengths: Optional[torch.Tensor] = None
     dense_schedule: Optional[object] = None
+    pool_ctx: Optional[object] = None
 
 
 class HyV4DecoderLayer(nn.Module):

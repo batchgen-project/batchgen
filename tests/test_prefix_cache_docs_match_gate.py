@@ -23,6 +23,7 @@ _DOC_NAMES = {
     "glm_moe_dsa_5_2": "GLM-5.2",
     "glm_moe_dsa_5_3": "GLM-5.3",
     "kimi_k31": "Kimi-K3.1",
+    "hy_v4_vl": "HY4-A49B",
     "kimi_k3": "Kimi-K3",
     "kimi_linear": "Kimi-Linear",
 }
