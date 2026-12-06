@@ -88,7 +88,9 @@ def mirror_group_host_kv(
     ):
         segments = None
         if wave is not None:
-            from batchgen.prefix_reuse.wave_runtime import segment_mirror_payload
+            from batchgen.prefix_reuse.wave_runtime import (
+                segment_mirror_payload,
+            )
 
             segments = segment_mirror_payload(wave)
         page_tables = host_page_table_payload(global_batch, host_views, uuids)
