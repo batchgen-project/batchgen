@@ -3961,7 +3961,7 @@ class PrefillEngine:
         _drop_prefill_pool_offload_recorder: Callable[[], None],
         _unbind_prefill_pool_segments: Callable[[], None],
         _write_prefill_tokens: Callable[..., torch.Tensor],
-        _sync_prefill_moe_rank_counts: Optional[Callable[..., Any]] = None,
+        _sync_prefill_moe_rank_counts: Optional[Callable[..., object]] = None,
     ) -> torch.Tensor:
         """Prefill a planned wave: each pooled segment once, then every tail.
 
