@@ -50,6 +50,11 @@ MODEL_HOOK_SIGNATURES = {
         "core_engine",
         "weight_passes",
     ),
+    "on_decode_step_metadata": ("self", "cache_seqlens", "index_topk"),
+    "on_decode_step_empty": ("self",),
+    "on_decode_round_cleanup": ("self",),
+    "log_prefill_timing": ("self",),
+    "log_decode_timing": ("self",),
 }
 
 

@@ -37,10 +37,6 @@ from batchgen.gemm.deepgemm_pdl_policy import apply_deepgemm_pdl
 from batchgen.models.wrappers import BaseModuleWrapper, AttnWrapperBase, ExpertWrapperBase
 # The one module that assigns the wrappers' per-phase class attributes.
 from batchgen.models.wrappers import phase_state
-# Phase C: GLM-5-specific ClassVars (dispatch_trace_*, _dsa_short_count,
-# glm5_decode_*_slot_indices, glm5_dsa_*) live on GLM5AttnWrapper, not
-# AttnWrapperBase, per audit §A finding #8.
-from batchgen.models.glm.glm5.wrappers import GLM5AttnWrapper
 # Captured-span policy, shared with the Triton prewarm so the kernels warmed
 # before capture are the ones the capture compiles.
 from batchgen.config.graph_span_policy import (
@@ -195,7 +191,6 @@ from batchgen.worker.trajectory_store import (
 )
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker import decode_engine as _decode_engine
-from batchgen.models.wrappers.attention import reset_sparse_decode_step_state
 from batchgen.worker.decode_engine import (
 	BATCHGEN_CB_DEBUG,
 	BATCHGEN_DECODE_ASSERT,
@@ -2716,24 +2711,12 @@ class BatchGenWorker:
 		)
 
 	def _log_prefill_timing(self):
-		"""Log prefill timing stats if available (GPT-OSS specific)."""
-		try:
-			from batchgen.models.openai.gpt_oss_120b.wrappers import PrefillTimingStats
-			if PrefillTimingStats.enabled:
-				PrefillTimingStats.log_summary()
-				PrefillTimingStats.reset()  # Reset for next prefill batch
-		except ImportError:
-			pass  # Not GPT-OSS or module not available
+		"""Log prefill timing stats via the active model's parallel manager."""
+		self.parallel_manager.log_prefill_timing()
 
 	def _log_decode_timing(self):
-		"""Log decode timing stats if available (GPT-OSS specific)."""
-		try:
-			from batchgen.models.openai.gpt_oss_120b.wrappers import DecodeTimingStats
-			if DecodeTimingStats.enabled:
-				DecodeTimingStats.log_summary()
-				DecodeTimingStats.reset()  # Reset for next decode batch
-		except ImportError:
-			pass  # Not GPT-OSS or module not available
+		"""Log decode timing stats via the active model's parallel manager."""
+		self.parallel_manager.log_decode_timing()
 
 	# The run and decode watchdog handles are engine-owned state (D5); the
 	# two properties bridge the historical attribute spellings, so a test
@@ -11037,15 +11020,10 @@ class BatchGenWorker:
 			max_seqlen=max_ctx,
 			cur_batch=cur_batch,
 		)
-		index_topk = getattr(self.model_config, "index_topk", None)
-		if index_topk is not None and cache_view.numel() > 0:
-			GLM5AttnWrapper._dsa_short_count = int((cache_view <= int(index_topk)).sum().item())
-		else:
-			GLM5AttnWrapper._dsa_short_count = 0 if cache_view.numel() == 0 else None
-
-		# GLM-5.2 DSA indexer reuse: clear prev top-k once per decode step (before layer 0)
-		# so shared layers never reuse a stale value carried over from the previous step.
-		GLM5AttnWrapper._dsa_prev_topk_indices = None
+		self.parallel_manager.on_decode_step_metadata(
+			cache_view,
+			getattr(self.model_config, "index_topk", None),
+		)
 		gpu_manager = self._get_cuda_graph_gpu_manager()
 		if gpu_manager is not None and cur_batch:
 			manager = getattr(gpu_manager, "primary", gpu_manager)
@@ -11521,13 +11499,10 @@ class BatchGenWorker:
 				max_seqlen=max_ctx,
 			)
 
-			# Per-step DSA dispatch hint: count sequences whose cache is
-			# short enough to take the dense short-circuit instead of
-			# indexer scoring. Computing once here instead of inside
-			# every layer's _forward_decode_dsa drops 77 of 78 D2H syncs
-			# per decode step on DSA models (GLM-5).
-			reset_sparse_decode_step_state(
-				GLM5AttnWrapper,
+			# Per-step sparse-attention dispatch hint owned by the active model's
+			# parallel manager (no-op for dense models; single D2H short-count
+			# hint + prev-topk reset on sparse-index models).
+			self.parallel_manager.on_decode_step_metadata(
 				_bound_state.cache_seqlens,
 				getattr(self.model_config, "index_topk", None),
 			)
@@ -11554,8 +11529,7 @@ class BatchGenWorker:
 				max_seqlen=0,
 				cur_batch=[],
 			)
-			GLM5AttnWrapper._dsa_short_count = 0
-			GLM5AttnWrapper.glm5_dsa_graph_forward_state = None
+			self.parallel_manager.on_decode_step_empty()
 			self._decode_metadata_batch_key = None
 			self._decode_metadata_cpu_seqlens = None
 
@@ -11767,19 +11741,12 @@ class BatchGenWorker:
 		self._decode_profile_capture_state().end_round()
 		self.parallel_manager.flush_decode_dispatch_trace("decode_end", self.rank)
 		phase_state.bind_debug(AttnWrapperBase, batchgen_debug=None)
-		GLM5AttnWrapper.glm5_dispatch_trace_enabled = False
-		GLM5AttnWrapper.glm5_dispatch_trace_id = None
-		GLM5AttnWrapper.glm5_dispatch_trace_context = None
-		GLM5AttnWrapper.glm5_dispatch_counts = {}
-		GLM5AttnWrapper.glm5_dispatch_seen = set()
 		phase_state.bind_kv_append(
 			AttnWrapperBase,
 			kv_append_callback=None,
 			kv_append_callback_aux=None,
 		)
-		GLM5AttnWrapper.glm5_decode_primary_slot_indices = None
-		GLM5AttnWrapper.glm5_decode_aux_slot_indices = None
-		GLM5AttnWrapper.glm5_dsa_graph_forward_state = None
+		self.parallel_manager.on_decode_round_cleanup()
 
 	def _decode_whole_model_segment_name(self):
 		return self._graph.whole_model_segment_name or "glm5_whole_model"

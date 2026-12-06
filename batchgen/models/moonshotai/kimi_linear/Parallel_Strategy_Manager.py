@@ -3955,3 +3955,18 @@ class KimiLinearParallelStrategyManager:
                 separators=(",", ":"),
             ),
         )
+
+    def on_decode_step_metadata(self, cache_seqlens, index_topk) -> None:
+        return None
+
+    def on_decode_step_empty(self) -> None:
+        return None
+
+    def on_decode_round_cleanup(self) -> None:
+        return None
+
+    def log_prefill_timing(self) -> None:
+        return None
+
+    def log_decode_timing(self) -> None:
+        return None
