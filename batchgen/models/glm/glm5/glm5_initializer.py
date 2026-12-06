@@ -28,6 +28,7 @@ from .config import assert_indexer_schedule_consistent
 from .set_basic_config import set_basic_config
 from .planner import GLM5Planner, glm5_server_layout
 from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
+from batchgen.models.kv_profiles import ensure_default_kv_catalog
 
 try:
     from batchgen.core_engine import batchgen as core_engine
@@ -38,6 +39,7 @@ except ImportError:
 
 class GLM5Initializer:
     def __init__(self, input_arguments):
+        ensure_default_kv_catalog()
         self.model_name = input_arguments.huggingface_ckpt_name
         # Local checkpoint dir holding config.json (pre-downloaded model files).
         # None for a bare HF id -> resolver falls back to rich defaults.

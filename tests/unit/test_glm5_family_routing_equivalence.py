@@ -138,6 +138,8 @@ BMC = _real_module(
     "batchgen.config.batchgen_model_config", "batchgen/config/batchgen_model_config.py"
 )
 RP = _real_module("batchgen.runtime_preflight", "batchgen/runtime_preflight.py")
+from batchgen.models import kv_profiles as KV_PROFILES
+KV_CATALOG = KV_PROFILES.ensure_default_kv_catalog()
 HK = _load_file(
     "_glm5_routing_host_kv", "batchgen/kv_cache/host_kv_mananger_config.py",
     stubs=_host_kv_stubs(),
@@ -389,8 +391,8 @@ def _glm_items(table):
 
 # (name, table getter, whether values are routing and must match)
 CONSUMER_TABLES = (
-    ("host_kv_primary", lambda: HK._PROFILE_ALIASES, True),
-    ("host_kv_indexer", lambda: HK._INDEXER_PROFILE_ALIASES, True),
+    ("host_kv_primary", lambda: KV_CATALOG.primary_aliases, True),
+    ("host_kv_indexer", lambda: KV_CATALOG.aux_aliases, True),
     ("cuda_graph_fp8_default", lambda: CG._GLM5_FP8_GRAPH_DEFAULT_PATTERNS, False),
     ("model_name_patterns", lambda: MR.MODEL_NAME_PATTERNS, False),
     ("config_variants", lambda: BMC._SUPPORTED_VARIANTS, False),
@@ -440,9 +442,7 @@ _IDENTIFIER = re.compile(
 GUARDED_COPY_FILES = frozenset({
     # These sit below or above the model layer (L4) and cannot import the
     # release registry under the layer boundary rule, so their tables stay
-    # literal until the model registration seam (sub-project
-    # batchgen-kv-profile-registration-seam) lands.
-    "batchgen/kv_cache/host_kv_mananger_config.py",
+    # literal until their respective model registration seams land.
     "batchgen/prefix_reuse/config.py",
     "batchgen/runtime_preflight.py",
     # The tokenizer registry must load without any model package: its CPU
@@ -532,7 +532,7 @@ def test_guarded_copy_host_kv_aliases_equal_the_registry():
     # Exact-key lookups: content matters, insertion order does not.
     primary = FAMILY.primary_host_kv_aliases()
     assert len(primary) == len(set(primary))
-    assert _glm_alias_rows(HK._PROFILE_ALIASES) == {
+    assert _glm_alias_rows(KV_CATALOG.primary_aliases) == {
         alias: FAMILY.GLM5_PRIMARY_HOST_KV_PROFILE for alias in primary
     }
     indexer = {
@@ -540,7 +540,7 @@ def test_guarded_copy_host_kv_aliases_equal_the_registry():
         for profile, aliases in FAMILY.indexer_host_kv_aliases().items()
         for alias in aliases
     }
-    assert _glm_alias_rows(HK._INDEXER_PROFILE_ALIASES) == indexer
+    assert _glm_alias_rows(KV_CATALOG.aux_aliases) == indexer
 
 
 def test_guarded_copy_prefix_reuse_types_equal_the_registry():
@@ -649,8 +649,8 @@ _LEGACY_SPARSE_PREFILL_MODEL_TYPES = ("glm_moe_dsa_5_2", "glm_moe_dsa_5_3")
 
 
 def test_host_kv_aliases_match_the_legacy_tables():
-    assert dict(_glm_items(HK._PROFILE_ALIASES)) == _LEGACY_PRIMARY_ALIASES
-    assert dict(_glm_items(HK._INDEXER_PROFILE_ALIASES)) == _LEGACY_INDEXER_ALIASES
+    assert dict(_glm_items(dict(KV_CATALOG.primary_aliases))) == _LEGACY_PRIMARY_ALIASES
+    assert dict(_glm_items(dict(KV_CATALOG.aux_aliases))) == _LEGACY_INDEXER_ALIASES
 
 
 def test_cuda_graph_patterns_match_the_legacy_table():
@@ -730,7 +730,7 @@ def _check_checkpoint_anchor(config_dir):
         layer for layer in range(num_layers)
         if not SCHEDULE.dsa_layer_skips_topk(config, layer)
     )
-    profile = HK._PROFILE_REGISTRY[geometry.indexer_host_kv_profile]
+    profile = KV_CATALOG.profiles[geometry.indexer_host_kv_profile]
     assert full_layers == _stored_indexer_layers(profile, num_layers), (
         "full_layers of the checkpoint differ from the layers its indexer "
         f"profile {geometry.indexer_host_kv_profile!r} stores"
@@ -823,8 +823,8 @@ def test_release_resolves_to_its_own_registered_identity(release):
             FAMILY.GLM5_CONFIG_MODULE, release.config_class,
         )
 
-    assert FAMILY.GLM5_PRIMARY_HOST_KV_PROFILE in HK._PROFILE_REGISTRY
-    assert release.geometry.indexer_host_kv_profile in HK._PROFILE_REGISTRY
+    assert FAMILY.GLM5_PRIMARY_HOST_KV_PROFILE in KV_CATALOG.profiles
+    assert release.geometry.indexer_host_kv_profile in KV_CATALOG.profiles
 
 
 @pytest.mark.parametrize("table", [

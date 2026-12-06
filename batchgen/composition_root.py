@@ -10,6 +10,7 @@ from __future__ import annotations
 from batchgen.models.composition import (
     UnknownModelByteSizeError,
     create_local_parameter_server,
+    ensure_kv_catalog_initialized,
     get_declared_host_weight_budgets,
     get_distributed_weight_store_adapter,
     get_model_byte_size,
@@ -31,6 +32,7 @@ MODULE_CONTRACT = {
 __all__ = [
     "UnknownModelByteSizeError",
     "create_local_parameter_server",
+    "ensure_kv_catalog_initialized",
     "get_declared_host_weight_budgets",
     "get_distributed_weight_store_adapter",
     "get_model_byte_size",

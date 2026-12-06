@@ -229,6 +229,9 @@ class WorkerManager:
         *,
         debug_state: DebugState,
     ):
+        from batchgen.composition_root import ensure_kv_catalog_initialized
+
+        ensure_kv_catalog_initialized()
         self.args = server_args
         try:
             mp.set_start_method("spawn", force=True)

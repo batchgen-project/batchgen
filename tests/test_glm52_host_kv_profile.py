@@ -3,11 +3,13 @@ import sys
 import types
 from pathlib import Path
 
+from batchgen.models import kv_profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_host_kv_config(monkeypatch):
+    kv_profiles.ensure_default_kv_catalog()
     gpu_config = types.ModuleType(
         "batchgen.kv_cache.gpu_paged_kv_manager"
     )
@@ -46,10 +48,10 @@ def test_glm52_uses_glm5_primary_and_its_own_indexer_host_kv_profile(monkeypatch
         "GLM-5.2-FP8",
         "GLM-5.2",
     ):
-        assert config._resolve_profile(model_name) is config._GLM5_MLA_PROFILE
+        assert config._resolve_profile(model_name) is kv_profiles.GLM5_MLA_PROFILE
         assert (
             config._resolve_indexer_profile(model_name)
-            is config._GLM5_2_INDEXER_PROFILE
+            is kv_profiles.GLM5_2_INDEXER_PROFILE
         )
 
 
@@ -65,10 +67,10 @@ def test_glm53_uses_glm5_primary_and_glm52_indexer_host_kv_profiles(monkeypatch)
         "GLM-5.3-FP8",
         "GLM-5.3",
     ):
-        assert config._resolve_profile(model_name) is config._GLM5_MLA_PROFILE
+        assert config._resolve_profile(model_name) is kv_profiles.GLM5_MLA_PROFILE
         assert (
             config._resolve_indexer_profile(model_name)
-            is config._GLM5_2_INDEXER_PROFILE
+            is kv_profiles.GLM5_2_INDEXER_PROFILE
         )
 
 
@@ -81,17 +83,18 @@ def test_only_glm52_aux_is_page_split_fp8(monkeypatch):
     """
 
     config = _load_host_kv_config(monkeypatch)
+    profiles = kv_profiles.DEFAULT_KV_CATALOG.profiles
 
-    page_split = [
+    page_split = sorted(
         name
-        for name, profile in config._PROFILE_REGISTRY.items()
+        for name, profile in profiles.items()
         if profile.page_format == config.PAGE_FORMAT_FP8_PAGE_SPLIT
-    ]
+    )
     # GLM-5.2, HY4-A49B, and K3.1 carry their indexer keys in the page-split
     # FP8 layout; every other profile stays flat.
     assert page_split == ["glm5_2_indexer", "hy4_indexer", "kimi_k31_indexer"]
 
-    for name, profile in config._PROFILE_REGISTRY.items():
+    for name, profile in profiles.items():
         if name in ("glm5_2_indexer", "hy4_indexer", "kimi_k31_indexer"):
             continue
         assert profile.page_format == config.PAGE_FORMAT_CONTIGUOUS_AOS, name
@@ -103,9 +106,9 @@ def test_only_glm52_aux_is_page_split_fp8(monkeypatch):
 def test_glm52_aux_page_identity(monkeypatch):
     """The exact bytes of the GLM-5.2 aux page and the pair's page identity."""
 
-    config = _load_host_kv_config(monkeypatch)
-    aux = config._GLM5_2_INDEXER_PROFILE
-    primary = config._GLM5_MLA_PROFILE
+    _load_host_kv_config(monkeypatch)
+    aux = kv_profiles.GLM5_2_INDEXER_PROFILE
+    primary = kv_profiles.GLM5_MLA_PROFILE
 
     assert aux.kv_dtype == "float8_e4m3fn"
     assert aux.is_page_split
@@ -141,7 +144,7 @@ def test_page_split_profile_validation_rejects_mismatches(monkeypatch):
     )
     # The declaration itself is the gate: a page-split profile cannot be bf16,
     # cannot have heads or a V cache, and its k_head_dim must be a byte count.
-    config._HostKVModelProfile(**base)
+    config.HostKVModelProfile(**base)
     for override in (
         {"kv_dtype": "bfloat16"},
         {"num_k_heads": 2},
@@ -151,4 +154,4 @@ def test_page_split_profile_validation_rejects_mismatches(monkeypatch):
         {"page_format": "something_else"},
     ):
         with _pytest.raises(ValueError):
-            config._HostKVModelProfile(**{**base, **override})
+            config.HostKVModelProfile(**{**base, **override})

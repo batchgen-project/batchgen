@@ -1062,6 +1062,9 @@ class BatchGenWorker:
 		# wide. Claimed before any configuration, GPU or shared-memory work so
 		# a second worker fails here without side effects.
 		claim_process_phase_state(self)
+		from batchgen.composition_root import ensure_kv_catalog_initialized
+
+		ensure_kv_catalog_initialized()
 
 		# Configure page buffer settings from args (must be done before using the globals)
 		configure_page_buffers(

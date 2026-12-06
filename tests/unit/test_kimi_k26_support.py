@@ -99,7 +99,7 @@ def test_routing_sources_include_kimi_k26():
 
     direct_paths = [
         REPO_ROOT / "batchgen" / "models" / "host_weight_budgets.py",
-        REPO_ROOT / "batchgen" / "kv_cache" / "host_kv_mananger_config.py",
+        REPO_ROOT / "batchgen" / "models" / "kv_profiles.py",
     ]
     for path in direct_paths:
         text = path.read_text()

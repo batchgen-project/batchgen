@@ -33,6 +33,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from batchgen.models import kv_profiles
 from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,6 +69,7 @@ K31_IDS = (
 def _load_host_kv_config(monkeypatch):
     """``host_kv_mananger_config`` by file path: ``batchgen.kv_cache.__init__``
     imports triton, so the package cannot be imported on a CPU box."""
+    kv_profiles.ensure_default_kv_catalog()
     gpu_config = types.ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
 
     class _GPUPagedKVConfig(SimpleNamespace):
@@ -105,9 +107,9 @@ def _profile_bytes_per_token(profile) -> int:
 @pytest.mark.parametrize("model_id", K31_IDS)
 def test_k31_reuses_k3s_primary_and_gets_its_own_indexer_profile(monkeypatch, model_id):
     config = _load_host_kv_config(monkeypatch)
-    assert config._resolve_profile(model_id) is config._KIMI_K3_MLA_PROFILE
+    assert config._resolve_profile(model_id) is kv_profiles.KIMI_K3_MLA_PROFILE
     assert (config._resolve_indexer_profile(model_id)
-            is config._KIMI_K31_INDEXER_PROFILE)
+            is kv_profiles.KIMI_K31_INDEXER_PROFILE)
     assert config.is_dsa_model(model_id)
 
 
@@ -116,7 +118,7 @@ def test_kimi_k3_stays_dense(monkeypatch):
     that is also what keeps its single-coordinator path intact."""
     config = _load_host_kv_config(monkeypatch)
     for model_id in ("moonshotai/Kimi-K3", "Kimi-K3", "kimi_k3"):
-        assert config._resolve_profile(model_id) is config._KIMI_K3_MLA_PROFILE
+        assert config._resolve_profile(model_id) is kv_profiles.KIMI_K3_MLA_PROFILE
         assert config._resolve_indexer_profile(model_id) is None
         assert not config.is_dsa_model(model_id)
 
@@ -124,13 +126,13 @@ def test_kimi_k3_stays_dense(monkeypatch):
 def test_kimi_linear_48b_is_untouched(monkeypatch):
     config = _load_host_kv_config(monkeypatch)
     model_id = "moonshotai/Kimi-Linear-48B-A3B-Instruct"
-    assert config._resolve_profile(model_id) is config._KIMI_LINEAR_MLA_PROFILE
+    assert config._resolve_profile(model_id) is kv_profiles.KIMI_LINEAR_MLA_PROFILE
     assert not config.is_dsa_model(model_id)
 
 
 def test_indexer_profile_geometry(monkeypatch):
-    config = _load_host_kv_config(monkeypatch)
-    aux = config._KIMI_K31_INDEXER_PROFILE
+    _load_host_kv_config(monkeypatch)
+    aux = kv_profiles.KIMI_K31_INDEXER_PROFILE
     assert aux.num_layers == 24
     assert aux.num_k_heads == 1
     assert aux.num_v_heads == 0 and aux.v_head_dim == 0
@@ -145,9 +147,9 @@ def test_indexer_profile_geometry(monkeypatch):
 def test_indexer_profile_has_the_page_split_route_geometry(monkeypatch):
     """Per layer, the K3.1 aux record is the record the production page-split
     route already stores and scores; only the layer map differs."""
-    config = _load_host_kv_config(monkeypatch)
-    aux = config._KIMI_K31_INDEXER_PROFILE
-    reference = config._GLM5_2_INDEXER_PROFILE
+    _load_host_kv_config(monkeypatch)
+    aux = kv_profiles.KIMI_K31_INDEXER_PROFILE
+    reference = kv_profiles.GLM5_2_INDEXER_PROFILE
     for field in ("num_k_heads", "k_head_dim", "num_v_heads", "v_head_dim",
                   "kv_dtype", "page_size", "page_format"):
         assert getattr(aux, field) == getattr(reference, field), field
@@ -157,9 +159,9 @@ def test_indexer_profile_has_the_page_split_route_geometry(monkeypatch):
 def test_indexer_layer_map_is_the_full_attention_layers(monkeypatch):
     """One page table serves both regions, so the aux map must put its 24 dense
     rows on the same logical layers the primary latent cache does."""
-    config = _load_host_kv_config(monkeypatch)
-    aux = config._KIMI_K31_INDEXER_PROFILE
-    primary = config._KIMI_K3_MLA_PROFILE
+    _load_host_kv_config(monkeypatch)
+    aux = kv_profiles.KIMI_K31_INDEXER_PROFILE
+    primary = kv_profiles.KIMI_K3_MLA_PROFILE
     aux_map = aux.logical_to_physical_layer
     assert len(aux_map) == K3_ENGINE_LAYERS
     mapped = tuple(i for i, p in enumerate(aux_map) if p is not None and p >= 0)
@@ -172,9 +174,9 @@ def test_indexer_layer_map_is_the_full_attention_layers(monkeypatch):
 def test_primary_and_aux_page_sizes_agree(monkeypatch):
     """``_compute_dual_page_count`` refuses a mismatch; pin it here so the two
     profiles cannot drift apart silently."""
-    config = _load_host_kv_config(monkeypatch)
-    assert (config._KIMI_K31_INDEXER_PROFILE.page_size
-            == config._KIMI_K3_MLA_PROFILE.page_size == 64)
+    _load_host_kv_config(monkeypatch)
+    assert (kv_profiles.KIMI_K31_INDEXER_PROFILE.page_size
+            == kv_profiles.KIMI_K3_MLA_PROFILE.page_size == 64)
 
 
 def test_per_token_bytes(monkeypatch):
@@ -218,8 +220,8 @@ def test_dual_host_configs_split_one_page_count(monkeypatch):
     budget = 64 * (1 << 30)
     primary, aux, num_pages = dual._compute_dual_page_count(
         "moonshotai/Kimi-K3.1-Pro", budget)
-    assert primary is config._KIMI_K3_MLA_PROFILE
-    assert aux is config._KIMI_K31_INDEXER_PROFILE
+    assert primary is kv_profiles.KIMI_K3_MLA_PROFILE
+    assert aux is kv_profiles.KIMI_K31_INDEXER_PROFILE
     assert num_pages > 0
     combined = (primary.bytes_per_page() * primary.num_layers
                 + aux.bytes_per_page() * aux.num_layers)
@@ -279,20 +281,20 @@ def test_other_models_profiles_are_unchanged(monkeypatch):
     """Regression: adding K3.1 must not move any existing resolution."""
     config = _load_host_kv_config(monkeypatch)
     expected = {
-        "zai-org/GLM-5": ("_GLM5_MLA_PROFILE", "_GLM5_INDEXER_PROFILE"),
-        "zai-org/GLM-5.1": ("_GLM5_MLA_PROFILE", "_GLM5_INDEXER_PROFILE"),
-        "zai-org/GLM-5.2": ("_GLM5_MLA_PROFILE", "_GLM5_2_INDEXER_PROFILE"),
-        "zai-org/GLM-5.3": ("_GLM5_MLA_PROFILE", "_GLM5_2_INDEXER_PROFILE"),
+        "zai-org/GLM-5": ("GLM5_MLA_PROFILE", "GLM5_INDEXER_PROFILE"),
+        "zai-org/GLM-5.1": ("GLM5_MLA_PROFILE", "GLM5_INDEXER_PROFILE"),
+        "zai-org/GLM-5.2": ("GLM5_MLA_PROFILE", "GLM5_2_INDEXER_PROFILE"),
+        "zai-org/GLM-5.3": ("GLM5_MLA_PROFILE", "GLM5_2_INDEXER_PROFILE"),
         "deepseek-ai/DeepSeek-V3.2": (
-            "_DEEPSEEK_MLA_PROFILE", "_DEEPSEEK_V3_2_INDEXER_PROFILE"),
-        "openai/gpt-oss-120b": ("_GPT_OSS_GQA_PROFILE", None),
-        "MiniMaxAI/MiniMax-M2.5": ("_MINIMAX_M25_GQA_PROFILE", None),
+            "DEEPSEEK_MLA_PROFILE", "DEEPSEEK_V3_2_INDEXER_PROFILE"),
+        "openai/gpt-oss-120b": ("GPT_OSS_GQA_PROFILE", None),
+        "MiniMaxAI/MiniMax-M2.5": ("MINIMAX_M25_GQA_PROFILE", None),
     }
     for model_id, (primary_name, aux_name) in expected.items():
-        assert config._resolve_profile(model_id) is getattr(config, primary_name)
+        assert config._resolve_profile(model_id) is getattr(kv_profiles, primary_name)
         got_aux = config._resolve_indexer_profile(model_id)
         assert got_aux is (None if aux_name is None
-                           else getattr(config, aux_name)), model_id
+                           else getattr(kv_profiles, aux_name)), model_id
 
 
 def test_an_unlisted_kimi_identifier_still_fails_loud(monkeypatch):

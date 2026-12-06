@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from batchgen.config import model_identity
+from batchgen.models import kv_profiles
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST_KV_CONFIG = ROOT / "batchgen" / "kv_cache" / "host_kv_mananger_config.py"
@@ -28,6 +29,7 @@ GIB = 1024 ** 3
 
 @pytest.fixture
 def hk(monkeypatch):
+    kv_profiles.ensure_default_kv_catalog()
     gpu_config = types.ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
     gpu_config.GPUPagedKVConfig = type("GPUPagedKVConfig", (SimpleNamespace,), {})
     native_loader = types.ModuleType("batchgen.native_loader")
@@ -58,24 +60,24 @@ def hk(monkeypatch):
     "model, primary, indexer",
     [
         # Local checkpoint directories named after the release.
-        ("/data/zai-org/GLM-5.3-FP8", "_GLM5_MLA_PROFILE", "_GLM5_2_INDEXER_PROFILE"),
-        ("/staged/models/GLM-5.3-FP8/", "_GLM5_MLA_PROFILE", "_GLM5_2_INDEXER_PROFILE"),
-        ("/shared/models/Kimi-K3.1-Pro", "_KIMI_K3_MLA_PROFILE", "_KIMI_K31_INDEXER_PROFILE"),
-        ("/shared/models/Kimi-K3", "_KIMI_K3_MLA_PROFILE", None),
+        ("/data/zai-org/GLM-5.3-FP8", "GLM5_MLA_PROFILE", "GLM5_2_INDEXER_PROFILE"),
+        ("/staged/models/GLM-5.3-FP8/", "GLM5_MLA_PROFILE", "GLM5_2_INDEXER_PROFILE"),
+        ("/shared/models/Kimi-K3.1-Pro", "KIMI_K3_MLA_PROFILE", "KIMI_K31_INDEXER_PROFILE"),
+        ("/shared/models/Kimi-K3", "KIMI_K3_MLA_PROFILE", None),
         # Base, instruct and dated variants of a registered id.
-        ("moonshotai/Kimi-Linear-48B-A3B", "_KIMI_LINEAR_MLA_PROFILE", None),
-        ("moonshotai/Kimi-Linear-48B-A3B-Base", "_KIMI_LINEAR_MLA_PROFILE", None),
-        ("moonshotai/Kimi-Linear-48B-A3B-Instruct", "_KIMI_LINEAR_MLA_PROFILE", None),
-        ("deepseek-ai/DeepSeek-V3-0324", "_DEEPSEEK_MLA_PROFILE", None),
+        ("moonshotai/Kimi-Linear-48B-A3B", "KIMI_LINEAR_MLA_PROFILE", None),
+        ("moonshotai/Kimi-Linear-48B-A3B-Base", "KIMI_LINEAR_MLA_PROFILE", None),
+        ("moonshotai/Kimi-Linear-48B-A3B-Instruct", "KIMI_LINEAR_MLA_PROFILE", None),
+        ("deepseek-ai/DeepSeek-V3-0324", "DEEPSEEK_MLA_PROFILE", None),
         # Registered ids keep resolving exactly as before.
-        ("zai-org/GLM-5.2-FP8", "_GLM5_MLA_PROFILE", "_GLM5_2_INDEXER_PROFILE"),
-        ("zai-org/GLM-5.1", "_GLM5_MLA_PROFILE", "_GLM5_INDEXER_PROFILE"),
-        ("openai/gpt-oss-120b", "_GPT_OSS_GQA_PROFILE", None),
+        ("zai-org/GLM-5.2-FP8", "GLM5_MLA_PROFILE", "GLM5_2_INDEXER_PROFILE"),
+        ("zai-org/GLM-5.1", "GLM5_MLA_PROFILE", "GLM5_INDEXER_PROFILE"),
+        ("openai/gpt-oss-120b", "GPT_OSS_GQA_PROFILE", None),
     ],
 )
 def test_a_model_value_resolves_to_the_registered_profiles(hk, model, primary, indexer):
-    assert hk._resolve_profile(model) is getattr(hk, primary)
-    expected = None if indexer is None else getattr(hk, indexer)
+    assert hk._resolve_profile(model) is getattr(kv_profiles, primary)
+    expected = None if indexer is None else getattr(kv_profiles, indexer)
     assert hk._resolve_indexer_profile(model) is expected
     assert hk.is_dsa_model(model) is (indexer is not None)
 
@@ -98,7 +100,7 @@ def test_hy4_builds_a_bf16_mla_host_profile(hk, model):
 @pytest.mark.parametrize("model", ["tencent/Hy4", "hy4-a49b"])
 def test_hy4_builds_a_page_split_fp8_aux_indexer_profile(hk, model):
     aux_profile = hk._resolve_indexer_profile(model)
-    assert aux_profile is hk._HY4_INDEXER_PROFILE
+    assert aux_profile is kv_profiles.HY4_INDEXER_PROFILE
     assert aux_profile.is_page_split
     assert aux_profile.page_format == hk.PAGE_FORMAT_FP8_PAGE_SPLIT
     assert aux_profile.kv_dtype == "float8_e4m3fn"

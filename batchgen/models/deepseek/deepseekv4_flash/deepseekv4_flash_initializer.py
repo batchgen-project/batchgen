@@ -23,6 +23,7 @@ import torch
 from batchgen.config.config import EngineConfig, ModelConfig
 from batchgen.config.engine_config_parser import parse_config_from_json
 from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
+from batchgen.models.kv_profiles import ensure_default_kv_catalog
 from batchgen.config.decode_strategy import apply_normalized_attn_mode
 
 from .set_basic_config import deepseekv4_flash_server_layout, set_basic_config
@@ -37,6 +38,7 @@ except ImportError:
 
 class DeepSeekV4FlashInitializer:
     def __init__(self, input_arguments):
+        ensure_default_kv_catalog()
         self.loaded_model_config = None
         self.host_kv_cache_size = input_arguments.host_kv_cache_size
         self.host_kv_cache_byte_size = input_arguments.host_kv_cache_size * (1024**3)
