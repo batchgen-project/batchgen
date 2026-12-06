@@ -1853,8 +1853,10 @@ def test_ordered_teardown_is_not_poisoned_by_the_abort():
     )
     destroy_at = _index_of(
         lambda node: isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "destroy_process_group"
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "destroy_process_group")
+            or (isinstance(node.func, ast.Name) and node.func.id == "_destroy_process_groups_in_creation_order")
+        )
     )
     # The C++ release (storage unregister/munmap) runs first and is untouched
     # by the abort, which only tears down communicators.
