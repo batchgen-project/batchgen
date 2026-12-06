@@ -68,7 +68,7 @@ def _detect_model_type_from_identifier(model_identifier: str):
     for pattern, model_type in _KNOWN_IDENTIFIER_PATTERNS:
         if pattern.lower() in model_identifier.lower():
             return model_type
-    from batchgen.config.model_registry import _detect_model_type_from_identifier as detect
+    from batchgen.config.model_registry import detect_model_type_from_identifier as detect
 
     return detect(model_identifier)
 

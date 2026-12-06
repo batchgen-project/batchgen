@@ -104,9 +104,9 @@ def test_context_carries_the_prefix_state_object():
     assert context.sched.prefix is worker._prefix
 
 
-def test_context_carries_the_kv_stats_flags_as_plain_facts():
-    """The stats-tier flags are set once at worker init and never rebound."""
+def test_context_has_no_legacy_kv_stats_dual_path_flags():
+    """K9 single canonical path: legacy KV_STATS_NATIVE/COMPARE flags are retired."""
     worker = _Worker()
     context = _build_context(worker)
-    assert context.facts.kv_stats_native is True
-    assert context.facts.kv_stats_compare is False
+    assert not hasattr(context.facts, "kv_stats_native")
+    assert not hasattr(context.facts, "kv_stats_compare")

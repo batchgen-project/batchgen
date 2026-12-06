@@ -71,7 +71,7 @@ import os
 import socket
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, List, Set, Tuple
+from typing import Any, Callable, List, Protocol, Set, Tuple
 
 import torch
 import torch.distributed as dist
@@ -115,9 +115,20 @@ else:
 # (core/KV_Storage/host_paged_kv_worker_view.h:93-99) is a `wait_for(0s)` status
 # test, and a CUDA event query is the same class of probe for device work; both
 # are safe to call under the GIL because neither can wait.
-_COHORT_QUIESCE_DEADLINE_S = 5.0
+COHORT_QUIESCE_DEADLINE_S = 5.0
+_COHORT_QUIESCE_DEADLINE_S = COHORT_QUIESCE_DEADLINE_S
 _COHORT_QUIESCE_POLL_INTERVAL_S = 1e-3
 _COHORT_QUIESCE_DEADLINE_REASON = "quiesce-deadline"
+
+
+class QuiesceProbeProtocol(Protocol):
+    """Narrow public protocol for bounded non-blocking decode quiesce probes."""
+
+    def poll_until(self, *, rank: int, ready: Callable[[], bool], deadline: float) -> bool: ...
+
+    def pending_kv_appends_done(self, *, pending_tasks: Any) -> bool: ...
+
+    def record_quiesce_device_event(self, context: "QuiesceContext") -> Any: ...
 
 
 def _is_port_available(host: str, port: int) -> bool:
@@ -235,7 +246,7 @@ class RankSyncEngine:
         probe = self._cohort_shutdown_probe_value
         return probe is not None and probe()
 
-    def _poll_until(self, *, rank: int, ready: Callable[[], bool], deadline: float) -> bool:
+    def poll_until(self, *, rank: int, ready: Callable[[], bool], deadline: float) -> bool:
         """Poll one NON-BLOCKING readiness probe until the shared deadline.
 
         ``ready()`` must answer "is this work finished?" without waiting:
@@ -275,7 +286,7 @@ class RankSyncEngine:
             )
             return False
 
-    def _pending_kv_appends_done(self, *, pending_tasks) -> bool:
+    def pending_kv_appends_done(self, *, pending_tasks) -> bool:
         """Has every pending host-KV append task finished?  Never waits.
 
         ``done()`` is ``future_.wait_for(0s) == ready`` in the native task
@@ -290,7 +301,7 @@ class RankSyncEngine:
                 return False
         return True
 
-    def _record_quiesce_device_event(self, context: QuiesceContext):
+    def record_quiesce_device_event(self, context: QuiesceContext):
         """A non-blocking probe for the device work this rank already queued.
 
         This replaces the ``torch.cuda.synchronize(context.torch_device)`` the load

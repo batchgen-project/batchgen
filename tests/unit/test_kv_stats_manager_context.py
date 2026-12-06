@@ -116,18 +116,15 @@ def test_backend_and_manager_factory_never_mention_a_worker():
 # --------------------------------------------------------------------------- #
 
 
-def _stats_worker(*, native: bool, compare: bool, host_view) -> types.SimpleNamespace:
+def _stats_worker(*, host_view) -> types.SimpleNamespace:
     """A stand-in carrying exactly what the free-pages read touches."""
     worker = types.SimpleNamespace(
-        _kv_stats_native=native,
-        _kv_stats_compare=compare,
         host_paged_kv_worker_view=host_view,
         gpu_paged_kv_cache_manager=None,
     )
     methods = load_worker_shaped_methods(
         [
             "_get_host_kv_free_pages",
-            "_legacy_get_host_kv_free_pages",
             "_make_kv_cache_manager",
         ],
         {
@@ -141,25 +138,20 @@ def _stats_worker(*, native: bool, compare: bool, host_view) -> types.SimpleName
     return worker
 
 
-def test_free_pages_legacy_path_matches_the_old_return():
-    """compare=0, native=0: one legacy read of the host view."""
+def test_free_pages_routes_unconditionally_through_kv_cache_manager():
+    """Single canonical path (K9): one read through the fresh KVCacheManager."""
     view = _FakeHostView(free=42, used=58, total=100)
-    worker = _stats_worker(native=False, compare=False, host_view=view)
+    worker = _stats_worker(host_view=view)
     assert worker._get_host_kv_free_pages() == 42
     assert view.calls == 1
 
 
-def test_free_pages_native_path_matches_the_old_return():
-    """compare=0, native=1: one read through the fresh manager."""
-    view = _FakeHostView(free=7, used=3, total=10)
-    worker = _stats_worker(native=True, compare=False, host_view=view)
-    assert worker._get_host_kv_free_pages() == 7
-    assert view.calls == 1
-
-
-def test_free_pages_compare_path_runs_both_and_returns_legacy():
-    """compare=1, native=0: both paths read the view; legacy is returned."""
-    view = _FakeHostView(free=9, used=1, total=10)
-    worker = _stats_worker(native=False, compare=True, host_view=view)
-    assert worker._get_host_kv_free_pages() == 9
-    assert view.calls == 2
+def test_legacy_kv_stats_helpers_are_retired():
+    """No legacy dual-path KV stats helpers remain on KVCapacityEngine."""
+    tree = _engine_tree()
+    cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "KVCapacityEngine"
+    )
+    names = {n.name for n in cls.body if isinstance(n, ast.FunctionDef)}
+    assert "_legacy_get_host_kv_free_pages" not in names
+    assert "_legacy_get_host_kv_utilization" not in names

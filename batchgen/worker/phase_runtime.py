@@ -52,11 +52,16 @@ class PhaseRuntime:
     """Single-writer owner of a worker rank's held decode-phase context."""
 
     def __init__(self) -> None:
-        self.held_decode_phase_context: Optional[Any] = None
+        self._held_decode_phase_context: Optional[Any] = None
+
+    @property
+    def held_decode_phase_context(self) -> Optional[Any]:
+        """Read-only view of the currently held decode-phase context."""
+        return self._held_decode_phase_context
 
     def assert_can_enter_decode_phase(self, *, rank: Any) -> None:
         """Fail loud if a previous decode phase left a held context behind."""
-        if self.held_decode_phase_context is not None:
+        if self._held_decode_phase_context is not None:
             raise RuntimeError(
                 f"Rank {rank}: decode-phase entry found a held decode "
                 "context; the previous decode phase did not exit through "
@@ -65,19 +70,24 @@ class PhaseRuntime:
 
     def enter_decode_phase(self, context: Any, *, rank: Any) -> Any:
         """Pin ``context`` as the running decode phase's single context."""
+        if context is None:
+            raise ValueError(
+                f"Rank {rank}: enter_decode_phase requires a non-None context; "
+                "use exit_decode_phase() to clear"
+            )
         self.assert_can_enter_decode_phase(rank=rank)
-        self.held_decode_phase_context = context
+        self._held_decode_phase_context = context
         return context
 
     def exit_decode_phase(self) -> None:
         """Drop the held decode-phase context unconditionally."""
-        self.held_decode_phase_context = None
+        self._held_decode_phase_context = None
 
     def assert_gpu_kv_rebind_allowed(self, *, rank: Any) -> None:
-        assert_gpu_kv_rebind_allowed(self.held_decode_phase_context, rank=rank)
+        assert_gpu_kv_rebind_allowed(self._held_decode_phase_context, rank=rank)
 
     def assert_decode_phase_active(self, *, rank: Any) -> None:
-        assert_decode_phase_active(self.held_decode_phase_context, rank=rank)
+        assert_decode_phase_active(self._held_decode_phase_context, rank=rank)
 
 
 __all__ = [

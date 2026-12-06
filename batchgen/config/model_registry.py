@@ -196,7 +196,7 @@ def _warn_if_unlisted_glm5_variant(model_identifier: str, matched_pattern: str) 
         )
 
 
-def _detect_model_type_from_identifier(model_identifier: str) -> Optional[str]:
+def detect_model_type_from_identifier(model_identifier: str) -> Optional[str]:
     """Detect model type from HuggingFace model identifier.
 
     Args:
@@ -215,6 +215,9 @@ def _detect_model_type_from_identifier(model_identifier: str) -> Optional[str]:
             _warn_if_unlisted_glm5_variant(model_identifier, pattern)
             return model_type
     return None
+
+
+_detect_model_type_from_identifier = detect_model_type_from_identifier
 
 
 def load_config(model_identifier: str) -> "BaseModelConfig":
@@ -251,7 +254,7 @@ def load_config(model_identifier: str) -> "BaseModelConfig":
 
     # Step 1: Try to detect model type from identifier patterns (HF model IDs).
     if not _is_local_dir:
-        detected_type = _detect_model_type_from_identifier(model_identifier)
+        detected_type = detect_model_type_from_identifier(model_identifier)
         if detected_type and detected_type in CONFIG_REGISTRY:
             logger.info(f"Using built-in config for model_type={detected_type}")
             config = CONFIG_REGISTRY[detected_type]()

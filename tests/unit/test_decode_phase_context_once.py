@@ -107,10 +107,6 @@ class _Worker:
     def _held_decode_phase_context(self):
         return self._phase_runtime.held_decode_phase_context
 
-    @_held_decode_phase_context.setter
-    def _held_decode_phase_context(self, value):
-        self._phase_runtime.held_decode_phase_context = value
-
     def _counted_build(self):
         self.build_count += 1
         return _METHODS["_build_decode_phase_context"](self)

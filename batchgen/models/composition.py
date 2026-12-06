@@ -65,10 +65,10 @@ def get_declared_host_weight_budgets() -> Dict[str, int]:
 
 def _is_kimi_k3_registered_model(model_name: Optional[str]) -> bool:
     from batchgen.config.model_registry import (
-        _detect_model_type_from_identifier,
+        detect_model_type_from_identifier,
     )
 
-    model_type = _detect_model_type_from_identifier(model_name or "")
+    model_type = detect_model_type_from_identifier(model_name or "")
     return model_type in _K3_FAMILY_MODEL_TYPES
 
 

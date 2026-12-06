@@ -1037,6 +1037,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
         Attn_Wrapper=attn, host_kv_owner_reports=lambda all_states, group_size: {},
     )
     for name in (
+        "_ensure_async_dma",
         "_wait_pending_kv_append_tasks", "_integrate_pending_async_load",
         "_finalize_async_load_minimal", "_put_sequences_on_hold", "_sync_sequence_metadata",
         "_sync_decode_moe_rank_counts", "_rebuild_page_table_for_batch", "_host_capacity_due_all_ranks",

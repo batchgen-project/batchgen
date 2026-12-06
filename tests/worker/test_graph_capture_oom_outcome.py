@@ -190,7 +190,8 @@ def test_nonfatal_capture_oom_matches_original_worker_terminal_state(
         _deployment_context_bound_tokens=lambda: 256,
         _release_stale_whole_model_graph_state=lambda **_: None,
     )
-    delegator = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
+    from batchgen.models.wrappers.attention import AttnWrapperBase
+    delegator = load_worker_methods(["_setup_cuda_graphs"], {"AttnWrapperBase": AttnWrapperBase})["_setup_cuda_graphs"]
     assert delegator(worker, SimpleNamespace()) is None
 
     assert len(outcomes) == 1
@@ -233,6 +234,7 @@ def test_setup_cuda_graphs_without_adapter_fails_loud_k5():
         _deployment_context_bound_tokens=lambda: 256,
         _release_stale_whole_model_graph_state=lambda **_: None,
     )
-    delegator = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
+    from batchgen.models.wrappers.attention import AttnWrapperBase
+    delegator = load_worker_methods(["_setup_cuda_graphs"], {"AttnWrapperBase": AttnWrapperBase})["_setup_cuda_graphs"]
     with pytest.raises(RuntimeError, match="without a ModelCudaGraphAdapter"):
         delegator(worker, SimpleNamespace())

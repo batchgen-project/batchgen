@@ -86,7 +86,7 @@ METHODS = {
     # D6.2: KV stats, host views, the decode cap and the deployment length.
     "_make_kv_utilization_request", "_get_host_kv_utilization",
     "_get_host_kv_total_pages", "_log_host_kv_health", "_max_decode_rank_bsz",
-    "_legacy_get_host_kv_utilization", "_verify_deployment_max_model_len",
+    "_verify_deployment_max_model_len",
     # D6.3: the host-KV watermark, the host-capacity due checks and the KV
     # migration plan / execution / rebalance.
     "_make_watermark_trigger_request", "_credit_reclaimable_prefix_pages",

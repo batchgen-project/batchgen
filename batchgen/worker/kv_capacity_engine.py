@@ -1451,31 +1451,15 @@ class KVCapacityEngine:
         )
 
     def _get_host_kv_free_pages(self, ctx) -> int:
-        if ctx.facts.kv_stats_compare:
-            legacy = self._legacy_get_host_kv_free_pages(ctx)
-            native = self._make_kv_cache_manager(ctx).get_host_free_pages()
-            assert legacy == native, f"kv_stats compare mismatch: get_host_kv_free_pages legacy={legacy} native={native}"
-            return native if ctx.facts.kv_stats_native else legacy
-        if ctx.facts.kv_stats_native:
-            return self._make_kv_cache_manager(ctx).get_host_free_pages()
-        return self._legacy_get_host_kv_free_pages(ctx)
-
-    def _legacy_get_host_kv_free_pages(self, ctx) -> int:
-        """Get current free pages from host KV cache."""
-        stats = ctx.host_view.get_stats()
-        return stats.num_free_pages
+        """Get current free pages from host KV cache via KVCacheManager."""
+        return self._make_kv_cache_manager(ctx).get_host_free_pages()
 
     def _get_host_kv_utilization(self, ctx) -> Dict[str, int]:
-        if ctx.facts.kv_stats_compare:
-            legacy = self._legacy_get_host_kv_utilization(ctx)
-            native_obj = self._make_kv_cache_manager(ctx).get_host_utilization(self._make_kv_utilization_request(ctx))
-            native = _dataclasses.asdict(native_obj)
-            assert legacy == native, f"kv_stats compare mismatch: get_host_kv_utilization legacy={legacy} native={native}"
-            return native if ctx.facts.kv_stats_native else legacy
-        if ctx.facts.kv_stats_native:
-            native_obj = self._make_kv_cache_manager(ctx).get_host_utilization(self._make_kv_utilization_request(ctx))
-            return _dataclasses.asdict(native_obj)
-        return self._legacy_get_host_kv_utilization(ctx)
+        """Get per-node host KV utilization via KVCacheManager."""
+        native_obj = self._make_kv_cache_manager(ctx).get_host_utilization(
+            self._make_kv_utilization_request(ctx)
+        )
+        return _dataclasses.asdict(native_obj)
 
     def _gather_host_kv_stats_by_node(self, ctx, worker_view: Optional[object]) -> List[Dict[str, int]]:
         """Gather one host-KV pool stat record per node.
@@ -3641,71 +3625,6 @@ class KVCapacityEngine:
                 logging.info(
                     f"Rank {ctx.rank}: Reset GPU allocation state for {reset_count} sequences"
                 )
-
-    def _legacy_get_host_kv_utilization(self, ctx) -> Dict[str, int]:
-        """Get host KV stats counting sequences with KV in host memory.
-
-        Valid sequences = PREFILLED, ON_HOLD, and IN_DECODE (all have KV in host).
-        - PREFILLED: KV stored in host after prefill
-        - ON_HOLD: KV retained in host when evicted from GPU
-        - IN_DECODE: KV streams to host after each attention layer
-
-        Free pages = Total - used by valid sequences.
-
-        IMPORTANT: Host KV is shared per-node, so we count sequences from ALL ranks
-        on this node, not just this rank.
-
-        Returns:
-            Dict with: rank, node_id, num_free_pages, num_total_pages, num_used_pages, free_percent
-        """
-        stats = ctx.host_view.get_stats()
-
-        # Count pages used by sequences with KV in host on THIS NODE (all ranks on node)
-        # Host KV is shared across all GPUs on a node
-        node_id = ctx.facts.rank_ctx.node_id
-        node_rank_start = node_id * ctx.facts.local_world_size
-        node_rank_end = min(node_rank_start + ctx.facts.local_world_size, ctx.facts.world_size)
-
-        # CRITICAL FIX: IN_DECODE sequences also have KV in host (streams after each layer)
-        valid_statuses = {SequenceStatus.PREFILLED, SequenceStatus.ON_HOLD, SequenceStatus.IN_DECODE}
-
-        # Count sequences per status for detailed logging
-        status_counts = {status: [] for status in valid_statuses}
-        for rank_on_node in range(node_rank_start, node_rank_end):
-            for status in valid_statuses:
-                seqs = ctx.sched.pool.get_sequences_for_rank_with_status(rank_on_node, status)
-                status_counts[status].extend(seqs)
-
-        valid_sequences = []
-        for seqs in status_counts.values():
-            valid_sequences.extend(seqs)
-
-        # Use C++ ground truth for page counts — shared memory atomic counters
-        # are accurate per-node, unlike per-sequence host_pages_allocated which
-        # is stale on non-owner ranks between metadata syncs.
-        used_pages = stats.num_used_pages
-        free_pages = stats.num_free_pages
-        free_percent = int((free_pages / stats.num_total_pages) * 100) if stats.num_total_pages > 0 else 100
-
-        if ctx.facts.local_rank == 0:
-            logging.debug(
-                f"[HOST_KV_UTIL] C++ stats: used={used_pages}, free={free_pages}, "
-                f"total={stats.num_total_pages}, {len(valid_sequences)} valid seqs"
-            )
-
-        return {
-            'rank': ctx.facts.rank,
-            'node_id': ctx.facts.rank_ctx.node_id,
-            'num_free_pages': free_pages,
-            'num_total_pages': stats.num_total_pages,
-            'num_used_pages': used_pages,
-            'free_percent': free_percent,
-            # Include sequence counts for global aggregation
-            'num_in_decode': len(status_counts[SequenceStatus.IN_DECODE]),
-            'num_onhold': len(status_counts[SequenceStatus.ON_HOLD]),
-            'num_prefilled': len(status_counts[SequenceStatus.PREFILLED]),
-            'num_valid_sequences': len(valid_sequences),
-        }
 
     def _verify_deployment_max_model_len(
         self, ctx: DeploymentVerifyContext, pool_gb: float, *,

@@ -172,17 +172,25 @@ class EntrySentinel(Exception):
 
 @pytest.fixture
 def round_entry(monkeypatch):
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     trace = []
     stop_at_watchdog = EntrySentinel()
     step_counters = object()
+    async_dma = DecodeRoundAsyncChannel()
+    async_dma.pending_kv_append_tasks.append(object())
+    async_dma.pending_kv_append_tensors.append(object())
     worker = RecordingWorker(
         trace=trace,
         gpu_paged_kv_cache_manager=object(),
         core_engine=SimpleNamespace(),
         _graph=SimpleNamespace(cuda_graph_adapter=None),
+        _async_dma=async_dma,
+        _ensure_async_dma=lambda: async_dma,
         _decode_tokens_unread=True,
-        _pending_kv_append_tasks=[object()],
-        _pending_kv_append_tensors=[object()],
+        _cumulative_decode_iterations=0,
+        _cumulative_decode_boundaries=0,
+        _cumulative_boundary_ms=0.0,
+        _cumulative_forward_ms=0.0,
         rank=1,
         torch_device="cuda:0",
         model=SimpleNamespace(parameters=Mock()),
@@ -191,7 +199,8 @@ def round_entry(monkeypatch):
         enable_decode_watchdog=Mock(side_effect=stop_at_watchdog),
     )
     entry = SimpleNamespace(
-        trace=trace, worker=worker, stop_at_watchdog=stop_at_watchdog,
+        trace=trace, worker=worker, async_dma=async_dma,
+        stop_at_watchdog=stop_at_watchdog,
         step_counters=step_counters, binder_error=None, cuda_available=False,
     )
 
@@ -245,8 +254,6 @@ def round_entry(monkeypatch):
 
 ENTRY_START = [
     ("binder",),
-    ("store", "_pending_kv_append_tasks", []),
-    ("store", "_pending_kv_append_tensors", []),
     ("read", "_local_to_uuid_map"),
     ("read", "_sequences_with_gpu_kv"),
     ("prepare",),
@@ -270,16 +277,10 @@ def test_empty_batch_defers_device_memory_query(round_entry, cuda_available):
         round_entry.run([], UnexpectedRowAccess(), UnexpectedRowAccess())
     assert caught.value is round_entry.stop_at_watchdog
     assert round_entry.prep_outcome == DecodeRoundPrepOutcome(None, [], [], [])
+    assert round_entry.async_dma.pending_kv_append_tasks == []
+    assert round_entry.async_dma.pending_kv_append_tensors == []
     assert round_entry.trace == [
         *ENTRY_START,
-        ("read", "_cumulative_decode_iterations"),
-        ("store", "_cumulative_decode_iterations", 0),
-        ("read", "_cumulative_decode_boundaries"),
-        ("store", "_cumulative_decode_boundaries", 0),
-        ("read", "_cumulative_boundary_ms"),
-        ("store", "_cumulative_boundary_ms", 0.0),
-        ("read", "_cumulative_forward_ms"),
-        ("store", "_cumulative_forward_ms", 0.0),
         ("cuda_available",),
         *(("read", name) for name in COUNTER_DEFAULTS),
         ("observability",),
@@ -302,14 +303,8 @@ def test_caller_validates_batch_before_checking_and_publishing_counters(round_en
     if counters_present:
         worker_state.update(zip(COUNTER_DEFAULTS, (8, 2, 12.5, None)))
         expected_counters = (8, 2, 12.5, None)
-        guard_trace = [("read", name) for name in COUNTER_DEFAULTS]
     else:
         expected_counters = (0, 0, 0.0, 0.0)
-        guard_trace = [
-            event
-            for name, default in COUNTER_DEFAULTS.items()
-            for event in (("read", name), ("store", name, default))
-        ]
 
     batch, mapping, owner = normal_rows(round_entry.trace)
     with pytest.raises(EntrySentinel) as caught:
@@ -318,7 +313,6 @@ def test_caller_validates_batch_before_checking_and_publishing_counters(round_en
     assert round_entry.trace == [
         *ENTRY_START,
         *NORMAL_ROW_TRACE,
-        *guard_trace,
         ("cuda_available",),
         *(("read", name) for name in COUNTER_DEFAULTS),
         ("observability",),
@@ -332,16 +326,16 @@ def test_caller_validates_batch_before_checking_and_publishing_counters(round_en
 
 
 def test_later_lookup_failure_preserves_published_lists_and_first_mark(round_entry):
-    worker_state = vars(round_entry.worker)
-    old_tasks, old_tensors = (worker_state[name] for name in KV_APPEND_LISTS)
+    old_tasks = round_entry.async_dma.pending_kv_append_tasks
+    old_tensors = round_entry.async_dma.pending_kv_append_tensors
     sentinel = EntrySentinel("lookup")
     owner = RecordingResidency([], round_entry.trace)
 
     def lookup(local_idx):
         round_entry.trace.append(("lookup", local_idx))
-        tasks, tensors = (worker_state[name] for name in KV_APPEND_LISTS)
-        assert tasks == tensors == []
-        assert len({id(tasks), id(tensors), id(old_tasks), id(old_tensors)}) == 4
+        assert round_entry.async_dma.pending_kv_append_tasks is old_tasks
+        assert round_entry.async_dma.pending_kv_append_tensors is old_tensors
+        assert old_tasks == [] and old_tensors == []
         if local_idx == 9:
             raise sentinel
         return "fresh"
@@ -357,19 +351,18 @@ def test_later_lookup_failure_preserves_published_lists_and_first_mark(round_ent
         ("lookup", 9),
     ]
     assert set(owner) == {"fresh"}
-    assert not any(name in worker_state for name in COUNTER_DEFAULTS)
 
 
 def test_binder_failure_precedes_both_list_stores_and_preparation(round_entry):
-    worker_state = vars(round_entry.worker)
-    old_tasks, old_tensors = (worker_state[name] for name in KV_APPEND_LISTS)
+    old_task = round_entry.async_dma.pending_kv_append_tasks[0]
+    old_tensor = round_entry.async_dma.pending_kv_append_tensors[0]
     round_entry.binder_error = EntrySentinel("binder")
 
     with pytest.raises(EntrySentinel) as caught:
         round_entry.run([], object(), object())
     assert caught.value is round_entry.binder_error
-    assert worker_state["_pending_kv_append_tasks"] is old_tasks
-    assert worker_state["_pending_kv_append_tensors"] is old_tensors
+    assert round_entry.async_dma.pending_kv_append_tasks == [old_task]
+    assert round_entry.async_dma.pending_kv_append_tensors == [old_tensor]
     assert round_entry.trace == [("binder",)]
 
 
@@ -410,7 +403,7 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         index for index, stmt in enumerate(run.body)
         if isinstance(stmt, ast.Assign) and stmt.value is prep_call
     )
-    assert_statements_match(run.body[prep_index - 9:prep_index + 14], """
+    assert_statements_match(run.body[prep_index - 6:prep_index + 10], """
         gpu_manager = self.gpu_paged_kv_cache_manager
         if gpu_manager is None:
             gpu_manager = getattr(self.core_engine, "gpu_paged_kv_manager", None)
@@ -418,14 +411,8 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         self._bind_decode_entry_model_state(
             gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
         )
-        async_dma = getattr(self, "_async_dma", None)
-        if async_dma is None:
-            from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-            async_dma = DecodeRoundAsyncChannel()
-            self._async_dma = async_dma
+        async_dma = self._ensure_async_dma()
         async_dma.reset_round()
-        self._pending_kv_append_tasks = async_dma.pending_kv_append_tasks
-        self._pending_kv_append_tensors = async_dma.pending_kv_append_tensors
         _prep_out = prepare_decode_round(
             batch=batch,
             local_to_uuid_map=self._local_to_uuid_map,
@@ -435,14 +422,6 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         pending_load_uuids = _prep_out.pending_load_uuids
         pending_load_local = _prep_out.pending_load_local
         pending_load_global = _prep_out.pending_load_global
-        if not hasattr(self, '_cumulative_decode_iterations'):
-            self._cumulative_decode_iterations = 0
-        if not hasattr(self, '_cumulative_decode_boundaries'):
-            self._cumulative_decode_boundaries = 0
-        if not hasattr(self, '_cumulative_boundary_ms'):
-            self._cumulative_boundary_ms = 0.0
-        if not hasattr(self, '_cumulative_forward_ms'):
-            self._cumulative_forward_ms = 0.0
         _dev_mem_query = (
             functools.partial(torch.cuda.mem_get_info, self.torch_device)
             if torch.cuda.is_available()

@@ -639,8 +639,7 @@ def pool(*, prefilled=0, onhold=0, in_decode=0):
 
 
 def phase_context(*, host_view=None, sequences=None, rank=0, world_size=1,
-                  local_rank=0, local_world_size=1, node_id=0,
-                  native=False, compare=False):
+                  local_rank=0, local_world_size=1, node_id=0):
     """The real decode phase context the free-page reads already take."""
     return DecodePhaseContext(
         facts=RankFacts(
@@ -649,12 +648,24 @@ def phase_context(*, host_view=None, sequences=None, rank=0, world_size=1,
             rank_ctx=SimpleNamespace(node_id=node_id, num_nodes=1),
             attn_tp_size=1, device="cpu", page_size=64, decision_interval=1,
             enable_prefix_cache=False, enable_host_kv_eviction=False,
-            host_kv_chunk_size=1, kv_stats_native=native, kv_stats_compare=compare,
+            host_kv_chunk_size=1,
         ),
         sched=SchedulingState(pool=sequences, seq_table=None, trajectories=None),
         gpu_kv=None, host_view=host_view, core_engine=None, gpu_resident=None,
         prefix_coordinator=None, prefix_runtime=None, chunk_sizer=None,
     )
+
+
+def _real_kv_cache_manager(context):
+    stats = context.host_view.get_stats()
+    return KVCacheManager(backend=SimpleNamespace(
+        get_host_stats=lambda: KVStats(
+            num_free_pages=stats.num_free_pages,
+            num_used_pages=stats.num_used_pages,
+            num_total_pages=stats.num_total_pages,
+        ),
+        get_gpu_stats=lambda: None,
+    ))
 
 
 def d62(**extra):
@@ -670,7 +681,9 @@ def d62(**extra):
     }
     namespace.update(extra)
     ns = load_kv_capacity(namespace)
-    return ns, ns["KVCapacityEngine"](), events
+    engine = ns["KVCapacityEngine"]()
+    engine._make_kv_cache_manager = _real_kv_cache_manager
+    return ns, engine, events
 
 
 def test_utilization_request_is_the_phase_context_identity():
@@ -684,41 +697,34 @@ def test_utilization_request_is_the_phase_context_identity():
     assert request.global_batch is sequences
 
 
-def test_legacy_host_utilization_counts_every_rank_on_the_node():
-    _, engine, events = d62()
+def test_host_utilization_counts_every_rank_on_the_node():
+    _, engine, _ = d62()
     ctx = phase_context(
         host_view=view(free=4, used=6, total=10),
         sequences=pool(prefilled=2, onhold=1, in_decode=3),
         world_size=4, local_world_size=2, node_id=1, rank=2,
     )
-    assert engine._legacy_get_host_kv_utilization(ctx) == {
+    assert engine._get_host_kv_utilization(ctx) == {
         "rank": 2, "node_id": 1, "num_free_pages": 4, "num_total_pages": 10,
         "num_used_pages": 6, "free_percent": 40, "num_in_decode": 6,
         "num_onhold": 2, "num_prefilled": 4, "num_valid_sequences": 12,
     }
-    # The node leader logs the C++ stats line; a follower stays silent.
-    assert [kind for kind, _ in events] == ["debug"]
-    events.clear()
     follower = replace(ctx, facts=replace(ctx.facts, local_rank=1))
-    assert engine._legacy_get_host_kv_utilization(follower)["rank"] == 2
-    assert events == []
+    assert engine._get_host_kv_utilization(follower)["rank"] == 2
 
 
-def test_legacy_host_utilization_of_an_empty_pool_reports_full_free():
+def test_host_utilization_of_an_empty_pool_reports_full_free():
     _, engine, _ = d62()
     ctx = phase_context(host_view=view(free=0, used=0, total=0), sequences=pool())
-    result = engine._legacy_get_host_kv_utilization(ctx)
+    result = engine._get_host_kv_utilization(ctx)
     assert (result["free_percent"], result["num_valid_sequences"]) == (100, 0)
 
 
-@pytest.mark.parametrize("native,compare", [(False, False), (True, False),
-                                            (False, True), (True, True)])
-def test_host_utilization_native_and_legacy_paths_agree(native, compare):
+def test_host_utilization_routes_unconditionally_through_kv_cache_manager():
     _, engine, _ = d62()
     ctx = phase_context(
         host_view=view(free=4, used=6, total=10),
         sequences=pool(prefilled=2, onhold=1, in_decode=3),
-        native=native, compare=compare,
     )
     built = []
 
@@ -735,27 +741,10 @@ def test_host_utilization_native_and_legacy_paths_agree(native, compare):
         ))
 
     engine._make_kv_cache_manager = manager
-    assert engine._get_host_kv_utilization(ctx) == (
-        engine._legacy_get_host_kv_utilization(ctx)
-    )
-    # The manager is built only on a path that reads the native backend, and
-    # from the SAME context the delegator passed in.
-    assert built == [ctx] * (1 if native or compare else 0)
-
-
-def test_host_utilization_compare_mismatch_refuses():
-    _, engine, _ = d62()
-    ctx = phase_context(host_view=view(), sequences=pool(), compare=True)
-    engine._make_kv_cache_manager = lambda context: KVCacheManager(
-        backend=SimpleNamespace(
-            get_host_stats=lambda: KVStats(
-                num_free_pages=1, num_used_pages=1, num_total_pages=2,
-            ),
-            get_gpu_stats=lambda: None,
-        ),
-    )
-    with pytest.raises(AssertionError, match="kv_stats compare mismatch"):
-        engine._get_host_kv_utilization(ctx)
+    result = engine._get_host_kv_utilization(ctx)
+    assert result["num_free_pages"] == 4
+    assert result["free_percent"] == 40
+    assert built == [ctx]
 
 
 def test_total_pages_reads_the_declared_view():
@@ -2860,6 +2849,7 @@ def test_two_page_allocation_reports_an_insufficient_page_runtime_error():
 
 
 D64_HELPERS = (
+    "_ensure_async_dma",
     "_decode_phase_context", "_deferred_kv_flush_context",
     "_pending_kv_append_tensor_list",
 )
@@ -2868,21 +2858,21 @@ D64_HELPERS = (
 def test_flush_delegator_shares_the_channel_and_resets_in_the_old_order(
     monkeypatch,
 ):
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     ns, engine, _ = runtime()
     worker = load_delegators(monkeypatch, ns, D64_HELPERS)
     worker._kv_capacity_engine = engine
+    worker._async_dma = DecodeRoundAsyncChannel()
     worker._deferred_kv_entries = [("entry",)]
     worker._deferred_kv_batch = ([1], [2])
     worker._deferred_kv_worker_view = "view"
-    worker._pending_kv_append_tasks = []
     seen = []
 
     def flush(ctx, tasks, tensors, **helpers):
         seen.append((ctx, tasks, tensors, sorted(helpers)))
-        # The list the engine appends into is the worker's own, created by the
-        # delegator so the later drain clears the very same object.
+        # The list the engine appends into is DecodeRoundAsyncChannel's own.
         tensors.append("retained")
-        assert tensors is worker._pending_kv_append_tensors
+        assert tensors is worker._async_dma.pending_kv_append_tensors
         return ns["DeferredKVFlushOutcome"](
             _deferred_kv_entries=[], _deferred_kv_entries_aux=[],
             _deferred_kv_batch=None, _deferred_kv_worker_view=None,
@@ -2893,8 +2883,10 @@ def test_flush_delegator_shares_the_channel_and_resets_in_the_old_order(
     assert worker._flush_deferred_kv_to_host() is None
     ctx, tasks, tensors, helpers = seen[0]
     assert helpers == ["_ensure_host_kv_append_capacity"]
-    assert tasks is worker._pending_kv_append_tasks
-    assert worker._pending_kv_append_tensors == ["retained"]
+    assert tasks is worker._async_dma.pending_kv_append_tasks
+    assert worker._async_dma.pending_kv_append_tensors == ["retained"]
+    assert not hasattr(worker, "_pending_kv_append_tasks")
+    assert not hasattr(worker, "_pending_kv_append_tensors")
     # The context carries the forward's channel with the pre-move defaults.
     assert ctx.deferred_entries == [("entry",)]
     assert ctx.deferred_batch == ([1], [2])
@@ -2907,18 +2899,19 @@ def test_flush_delegator_shares_the_channel_and_resets_in_the_old_order(
     assert worker._deferred_kv_worker_view is None
     assert worker._deferred_kv_worker_view_aux is None
     # A second flush reuses the SAME tensor list, never a fresh one.
-    held = worker._pending_kv_append_tensors
+    held = worker._async_dma.pending_kv_append_tensors
     worker._flush_deferred_kv_to_host()
     assert seen[-1][2] is held
 
 
 def test_flush_delegator_leaves_the_untouched_fields_alone(monkeypatch):
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     ns, engine, _ = runtime()
     worker = load_delegators(monkeypatch, ns, D64_HELPERS)
     worker._kv_capacity_engine = engine
+    worker._async_dma = DecodeRoundAsyncChannel()
     worker._deferred_kv_batch = ([3], [4])
     worker._deferred_kv_worker_view = "view"
-    worker._pending_kv_append_tasks = []
     engine._flush_deferred_kv_to_host = lambda *a, **kw: (
         ns["DeferredKVFlushOutcome"](
             _deferred_kv_entries=[], _deferred_kv_entries_aux=[],
@@ -2980,11 +2973,13 @@ def test_aux_slot_delegator_works_without_a_coordinator_attribute(monkeypatch):
 def test_aux_append_delegator_hands_over_the_channel_and_collaborators(
     monkeypatch,
 ):
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     ns, engine, _ = runtime()
     worker = load_delegators(monkeypatch, ns, D64_HELPERS)
     worker._kv_capacity_engine = engine
     worker._held_decode_phase_context = object()
-    worker._pending_kv_append_tasks = ["t"]
+    worker._async_dma = DecodeRoundAsyncChannel()
+    worker._async_dma.pending_kv_append_tasks.append("t")
     # The drain is a worker method of its own, outside this stage's set.
     worker._wait_pending_kv_append_tasks = lambda **kwargs: 0
     seen = []
@@ -2995,8 +2990,8 @@ def test_aux_append_delegator_hands_over_the_channel_and_collaborators(
     worker._append_decode_kv_to_host_aux_async(5, [0], "k", "v", "s")
     ctx, tasks, tensors, args, helpers = seen[0]
     assert ctx is worker._held_decode_phase_context
-    assert tasks is worker._pending_kv_append_tasks
-    assert tensors is worker._pending_kv_append_tensors
+    assert tasks is worker._async_dma.pending_kv_append_tasks
+    assert tensors is worker._async_dma.pending_kv_append_tensors
     assert args == (5, [0], "k", "v", "s")
     assert helpers == [
         "_aux_layers_with_slots", "_wait_pending_kv_append_tasks",

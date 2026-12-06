@@ -54,3 +54,31 @@ def test_phase_runtime_enter_exit_and_rebind_guards() -> None:
     assert_gpu_kv_rebind_allowed(None, rank=1)
     with pytest.raises(RuntimeError, match="no held decode-phase context"):
         assert_decode_phase_active(None, rank=1)
+
+    # Single-writer enforcement: direct attribute writes and entering None both fail loud.
+    with pytest.raises(AttributeError):
+        rt.held_decode_phase_context = object()  # type: ignore[misc]
+    with pytest.raises(ValueError, match="non-None"):
+        rt.enter_decode_phase(None, rank=1)
+
+
+def test_worker_held_decode_phase_context_has_no_setter() -> None:
+    """BatchGenWorker._held_decode_phase_context must be read-only (no bypass setter)."""
+    import ast
+    from pathlib import Path
+
+    worker_src = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    tree = ast.parse(worker_src.read_text(encoding="utf-8"), filename=str(worker_src))
+    cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker"
+    )
+    setters = [
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name == "_held_decode_phase_context"
+        and any(
+            isinstance(d, ast.Attribute) and d.attr == "setter"
+            for d in n.decorator_list
+        )
+    ]
+    assert setters == []

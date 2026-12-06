@@ -104,9 +104,9 @@ def require_prefix_cache_model_support(model_name: str) -> str:
 
     if not isinstance(model_name, str):
         raise ValueError("prefix cache model name must be a string")
-    from batchgen.config.model_registry import _detect_model_type_from_identifier
+    from batchgen.config.model_registry import detect_model_type_from_identifier
 
-    model_type = _detect_model_type_from_identifier(model_name.strip())
+    model_type = detect_model_type_from_identifier(model_name.strip())
     if (
         model_type
         not in _FULL_KV_MODEL_TYPES | _DSA_MODEL_TYPES | _MLA_LATENT_MODEL_TYPES

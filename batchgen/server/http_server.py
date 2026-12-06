@@ -42,7 +42,7 @@ from batchgen.server.batch_scheduler import BatchScheduler, parse_batch_file
 from batchgen.config.model_registry import (
     CONFIG_REGISTRY,
     DEBUG_KEY_REGISTRY,
-    _detect_model_type_from_identifier,
+    detect_model_type_from_identifier,
 )
 from batchgen.server.io_struct import (
     BatchObject,
@@ -255,7 +255,7 @@ def create_app(
 
             # Validate the model identity before starting the workers. The
             # advertised length comes from their later capacity publication.
-            detected_type = _detect_model_type_from_identifier(
+            detected_type = detect_model_type_from_identifier(
                 server_args.model
             )
             if detected_type is None or detected_type not in CONFIG_REGISTRY:

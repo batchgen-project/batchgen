@@ -74,13 +74,13 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
         def __init__(self, poll_results):
             self._results = list(poll_results)
 
-        def _record_quiesce_device_event(self, context):
+        def record_quiesce_device_event(self, context):
             return SimpleNamespace(query=lambda: True)
 
-        def _pending_kv_appends_done(self, *, pending_tasks):
+        def pending_kv_appends_done(self, *, pending_tasks):
             return all(task.done() for task in pending_tasks)
 
-        def _poll_until(self, *, rank, ready, deadline):
+        def poll_until(self, *, rank, ready, deadline):
             ready()
             return self._results.pop(0)
 
