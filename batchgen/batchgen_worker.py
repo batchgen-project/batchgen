@@ -1012,7 +1012,7 @@ class BatchGenWorker:
 		self.device = args.device
 		self.torch_device = torch.device(f"cuda:{args.device}")
 
-		# Decode row-order epoch is owned by ``self._seq_table`` (initialized
+		# Decode row-order epoch is owned by ``self.seq_table`` (initialized
 		# below with ``SequenceTable``); ``_decode_row_epoch`` reads it and
 		# ``_bump_decode_row_epoch`` advances it through the single writer.
 
@@ -2480,11 +2480,11 @@ class BatchGenWorker:
 	@property
 	def _decode_row_epoch(self) -> int:
 		"""Monotone stamp for the ordered decode row set (owned by SequenceTable)."""
-		return self._seq_table.row_epoch
+		return self.seq_table.row_epoch
 
 	def _bump_decode_row_epoch(self) -> int:
 		"""Stamp a change to the ordered decode row set via ``SequenceTable``."""
-		return self._seq_table.bump_row_epoch()
+		return self.seq_table.bump_row_epoch()
 
 	def _build_sampling_tensors(self, batch_sequences: list) -> tuple:
 		"""Build [B] sampling param tensors for the active decode batch.
