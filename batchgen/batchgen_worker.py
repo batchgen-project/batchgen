@@ -2029,210 +2029,51 @@ class BatchGenWorker:
 		*,
 		trajectory: bool = False,
 	) -> None:
-		"""Copy the serve-group leader's host-KV bookkeeping onto its followers.
+		"""Copy the serve-group leader's host-KV bookkeeping onto its followers."""
+		from batchgen.worker.prefill_mirror import mirror_group_host_kv
 
-		G>1 replicates a sequence onto all G ranks of its group, but only the
-		leader (``_owns_host_kv``) registers / allocates it in the per-node
-		SHARED host region, so the other G-1 ranks come out of prefill config
-		with an empty worker-view page table and no prefix state entry
-		entry for sequences they must still read. Both are rank-local views of
-		page ids the leader has already committed, so one object all-gather
-		reproduces them exactly: every follower installs ITS OWN leader's entry.
-
-		The payload is plain tuples and dicts — the coordinator attachment and
-		its lookup result belong to the leader alone — so a mirrored state
-		carries ``lookup_result=None`` plus the leader's page ids per KV group,
-		which is how ``shared_page_ids_for_group`` resolves a planned chain. A
-		prefill prefix-pool wave adds its segments' pseudo sequence ids and Host
-		pages, so every rank's segment row offloads land on the leader's pages.
-
-		No-op for G==1, where the host-KV owner is the only rank holding the
-		sequence. For G>1 every rank reaches the collective: the admission is
-		identical on all ranks while ``uuids`` is not, and the gather sits
-		outside the leader branch.
-		"""
-		G = self._decode_attn_tp_size()
-		if G <= 1:
+		group_size = self._decode_attn_tp_size()
+		if group_size <= 1:
 			return
-		from batchgen.decode_dp_group import (
-			host_kv_owner_rank,
-			host_page_table_payload,
-			install_host_page_tables,
-			require_serve_group_within_node,
+		mirror_group_host_kv(
+			uuids=uuids,
+			prefix_states=prefix_states,
+			trajectory=trajectory,
+			group_size=group_size,
+			rank=self.rank,
+			world_size=self.world_size,
+			local_world_size=self.local_world_size,
+			global_batch=self.global_batch,
+			host_views=self._host_views_by_group(),
+			wave=getattr(self, "_prefill_pool_wave", None),
+			prefix_state_owner=self._prefix,
+			traj_store=getattr(self, "_traj", None),
+			owns_host_kv=self._owns_host_kv,
+			finalize_trajectory_frontiers=(
+				self._finalize_trajectory_frontiers if trajectory else None
+			),
+			recurrent_record_mirror_payload=self._recurrent_record_mirror_payload,
+			adopt_recurrent_record_mirror=self._adopt_recurrent_record_mirror,
+			reserve_trajectory_arenas=(
+				self._reserve_trajectory_arenas if trajectory else None
+			),
+			trajectory_restore_payload=(
+				self._trajectory_restore_payload if trajectory else None
+			),
+			trajectory_session_summary=(
+				self._trajectory_session_summary if trajectory else None
+			),
+			fold_trajectory_session_groups=(
+				self._fold_trajectory_session_groups if trajectory else None
+			),
+			adopt_mirrored_trajectory_arenas=(
+				self._adopt_mirrored_trajectory_arenas if trajectory else None
+			),
+			trajectory_group_geometry=(
+				self._trajectory_group_geometry if trajectory else None
+			),
+			dist_module=dist,
 		)
-		from batchgen.prefix_reuse.prefill import PrefixCacheSequenceState
-
-		require_serve_group_within_node(G, self.local_world_size)
-
-		host_views = self._host_views_by_group()
-		wave = getattr(self, "_prefill_pool_wave", None)
-		if trajectory:
-			# Pendings created during a pass's DECODE phase (a commit whose
-			# D2H retired after the post-prefill finalize, e.g. the last
-			# overflow wave's sequence) would otherwise install only at the
-			# NEXT pass's post-prefill finalize -- one publish window too
-			# late for this gather. Ordering is the pass boundary itself: a
-			# rank reaches this config only after returning from the previous
-			# pass, so every rank's shard writes for those pendings are done,
-			# and no pending from THIS pass can exist yet (its prefill has
-			# not run).
-			self._finalize_trajectory_frontiers()
-		payload = None
-		if uuids and all(
-			self._owns_host_kv(self.global_batch.get_sequence(uuid))
-			for uuid in uuids
-		):
-			segments = None
-			if wave is not None:
-				from batchgen.prefix_reuse.wave_runtime import segment_mirror_payload
-
-				segments = segment_mirror_payload(wave)
-			page_tables = host_page_table_payload(
-				self.global_batch, host_views, uuids
-			)
-			global_ids = page_tables["global_ids"]
-			prefix = {}
-			for global_id in global_ids:
-				state = prefix_states.get(global_id)
-				if state is None:
-					continue
-				prefix[global_id] = (
-					int(state.attached_tokens),
-					int(state.compute_cached_tokens),
-					{
-						group_id: tuple(
-							int(page)
-							for page in state.shared_page_ids_for_group(group_id)
-						)
-						for group_id in host_views
-					},
-					# The plan's restore decision travels with the start it
-					# set, so a follower's state carries the leader's.
-					int(state.trajectory_restore_boundary),
-				)
-			payload = {
-				**page_tables,
-				"prefix": prefix,
-				# A pooled segment's Host pages are the leader's too, but every
-				# rank of the group offloads the segment rows it computed, so the
-				# followers need the pages those rows must land on.
-				"segments": segments,
-				# 方案甲, UNGATED: every admitted sequence's per-sequence KDA
-				# record arena (reserved by the leader at admission) rides
-				# this same gather, so each follower can address its own unit
-				# windows at the wave's prefill end. Empty for a model
-				# without recurrent state.
-				"kda_records": self._recurrent_record_mirror_payload(uuids),
-				# M3 Slice 1c rides THIS gather rather than adding one: the
-				# G-wide snapshot arena's page ids (so every rank can address
-				# its own shard window at the commit boundary) and the leader's
-				# frontier hits (so the group restores on one decision).
-				"frontier_arenas": (
-					self._reserve_trajectory_arenas(uuids)
-					if trajectory
-					else {}
-				),
-				"frontier_restores": (
-					self._trajectory_restore_payload() if trajectory else {}
-				),
-				# M3 Slice 3a: this group's committed sessions. The gather
-				# below is over the DEFAULT process group -- the whole world,
-				# not the serve group -- so one leader's summary reaches every
-				# rank of every group, which is what makes the admission pin
-				# world-consistent.
-				"frontier_sessions": (
-					self._trajectory_session_summary() if trajectory else {}
-				),
-			}
-		if payload is None and trajectory:
-			# A leader with no prefill sequence this pass still speaks for its
-			# group's committed sessions: the summary is registry state, not
-			# pass state, and every rank's admission pin folds it from this
-			# same gather. Gating it on having host KV to mirror starves the
-			# world map whenever a flag-on pass lands entirely on the other
-			# group(s) -- the other groups' sessions then surface only one
-			# pass later, after that pass's pins and pool plan already ran.
-			summary = self._trajectory_session_summary()
-			if summary:
-				payload = {"frontier_sessions": summary}
-
-		gathered = [None] * self.world_size
-		dist.all_gather_object(gathered, payload)
-
-		if trajectory:
-			# EVERY rank folds EVERY leader's summary -- leaders included, so
-			# this runs before the leader's early return below. Group
-			# assignment is replicated across ranks and must agree, so its
-			# input may not be a rank-local subset.
-			self._fold_trajectory_session_groups(gathered)
-
-		leader = host_kv_owner_rank(self.rank // G, G)
-		if leader == self.rank:
-			return
-		entry = gathered[leader]
-		if entry is None or "global_ids" not in entry:
-			# None, or a summary-only payload from a leader that served no
-			# prefill this pass: either way the leader mirrored no host KV
-			# (the fold above already consumed its session summary).
-			if uuids:
-				raise RuntimeError(
-					f"Rank {self.rank}: serve-group leader {leader} mirrored no "
-					f"host KV for the {len(uuids)} sequences this rank serves"
-				)
-			return
-		install_host_page_tables(host_views, entry)
-		segments = entry.get("segments")
-		if (segments is None) != (wave is None):
-			raise RuntimeError(
-				f"Rank {self.rank}: serve-group leader {leader} planned "
-				f"{'a' if segments is not None else 'no'} prefix pool wave while "
-				f"this rank planned {'one' if wave is not None else 'none'}"
-			)
-		if segments is not None:
-			from batchgen.prefix_reuse.wave_runtime import install_mirrored_segments
-
-			install_mirrored_segments(wave, segments, host_views)
-		for global_id, (attached, cached, shared, restore) in entry["prefix"].items():
-			state = PrefixCacheSequenceState(
-				lookup_result=None,
-				attached_tokens=attached,
-				compute_cached_tokens=cached,
-				planned_shared_page_ids={
-					int(group_id): tuple(pages)
-					for group_id, pages in shared.items()
-				},
-				trajectory_restore_boundary=int(restore),
-			)
-			prefix_states[global_id] = state
-			self._prefix.install_state(global_id, state)
-		# 方案甲 follower side, ungated: adopt the leader's per-sequence
-		# record arenas so this rank's unit writes at the prefill end land
-		# in the right windows.
-		self._adopt_recurrent_record_mirror(entry.get("kda_records") or {})
-		if trajectory:
-			# M3 Slice 1c, follower side. Both halves come from the leader: the
-			# arena this rank writes its own units into, and the hit it must
-			# restore. Taking the leader's decision is what keeps the group's
-			# prefill in lockstep -- G independent lookups could disagree, and
-			# a rank that declined while its peers restored would run the same
-			# suffix against a zeroed head shard.
-			self._traj.set_pass_mirror(
-				arena_payload=entry.get("frontier_arenas") or {},
-				mirrored_restores=entry.get("frontier_restores") or {},
-			)
-			self._adopt_mirrored_trajectory_arenas(
-				self._traj.trajectory_arena_payload
-			)
-			if self._traj.trajectory_arena_payload or self._traj.trajectory_mirrored_restores:
-				logging.info(
-					"[TRAJECTORY_FRONTIER] Rank %s group_rank=%s adopted %s arena(s) "
-					"and %s mirrored restore(s) from serve-group leader %s",
-					self.rank,
-					self._trajectory_group_geometry()[1],
-					len(self._traj.trajectory_arena_payload),
-					len(self._traj.trajectory_mirrored_restores),
-					leader,
-				)
 
 	def _mirror_group_host_page_tables(self, uuids: List[str]) -> None:
 		# Resolve values and live collaborators at the worker boundary.
