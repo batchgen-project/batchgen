@@ -51,10 +51,6 @@ from batchgen.worker.startup_phases import (
 	PHASE_COMMUNICATOR_INIT,
 	PHASE_MODEL_BUILD,
 )
-from batchgen.worker.worker_lifecycle_engine import (
-	RuntimeTeardownTargets,
-	teardown_runtime_resources,
-)
 
 
 _WORKER_FATAL_STORE_KEY = "batchgen_worker_fatal_v1"
@@ -113,42 +109,52 @@ def _shutdown_worker_runtime(worker) -> None:
 		return
 	worker._runtime_shutdown_complete = True
 
-	def _drop_attrs(attrs) -> None:
-		for attr in attrs:
-			if hasattr(worker, attr):
-				setattr(worker, attr, None)
+	from functools import partial
 
-	def _drop_engine_refs() -> None:
-		worker.initializer = None
-		worker.core_engine = None
-
-	def _drop_weights_storage() -> None:
-		worker.weights_storage = None
+	from batchgen.worker.worker_lifecycle_engine import (
+		RuntimeTeardownTargets,
+		clear_attributes,
+		teardown_runtime_resources,
+	)
 
 	teardown_runtime_resources(
 		RuntimeTeardownTargets(
 			rank=getattr(worker, "rank", "unknown"),
 			core_engine=getattr(worker, "core_engine", None),
 			graph=getattr(worker, "_graph", None),
-			drop_model_and_kv=lambda: _drop_attrs(
+			drop_model_and_kv=partial(
+				clear_attributes,
+				worker,
 				(
 					"model",
 					"parallel_manager",
 					"gpu_paged_kv_cache_manager",
 					"host_paged_kv_worker_view",
 					"host_paged_kv_worker_view_aux",
-				)
+				),
+				only_existing=True,
 			),
-			drop_buffers_and_state=lambda: _drop_attrs(
+			drop_buffers_and_state=partial(
+				clear_attributes,
+				worker,
 				(
 					"_buffer_pool",
 					"_retired_buffer_pools",
 					"skeleton_state_dict",
 					"global_batch",
-				)
+				),
+				only_existing=True,
 			),
-			drop_engine_refs=_drop_engine_refs,
-			drop_weights_storage=_drop_weights_storage,
+			drop_engine_refs=partial(
+				clear_attributes,
+				worker,
+				("initializer", "core_engine"),
+			),
+			drop_weights_storage=partial(
+				clear_attributes,
+				worker,
+				("weights_storage",),
+			),
 			collect_garbage=gc.collect,
 		)
 	)
