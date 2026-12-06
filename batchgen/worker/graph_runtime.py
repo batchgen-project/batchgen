@@ -25,6 +25,27 @@ calls observe the patched symbol.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": (
+        "Own one worker rank's decode CUDA-graph state handles, capture-once "
+        "counter, and model-agnostic graph capture orchestration."
+    ),
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "cuda_graph_adapter",
+        "cuda_graph_manager",
+        "whole_model_graph",
+        "whole_model_segment",
+        "whole_model_bucketing",
+        "whole_model_segment_name",
+        "decode_graph_captures",
+        "graph_span_warn_last_step",
+    ),
+    "allowed_collaborators": (
+        "batchgen.cuda_graph",
+        "batchgen.cuda_graph.adapter",
+        "batchgen.cuda_graph.buckets",
+        "batchgen.cuda_graph.compare",
+    ),
     "reads": (
         "ctx._criticality_probe_recapture",
         "ctx._criticality_probe_request",
@@ -68,17 +89,15 @@ MODULE_CONTRACT = {
     ),
 }
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
-
-import logging
 
 import torch
 import torch.distributed as dist
 
 from batchgen.cuda_graph.adapter import CaptureSetupContext
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
-
 
 # A missing outcome field means "do not bind", distinct from clearing a probe.
 GRAPH_SETUP_UNCHANGED = object()

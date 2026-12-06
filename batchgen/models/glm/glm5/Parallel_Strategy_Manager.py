@@ -2517,3 +2517,39 @@ class GLM5ParallelStrategyManager:
 
     def emit_prefill_profile_log(self, profile_topk, rank, local_rank, core_engine, weight_passes) -> None:
         return None
+
+    def on_decode_step_metadata(self, cache_seqlens, index_topk) -> None:
+        from batchgen.models.glm.glm5.wrappers import GLM5AttnWrapper
+        from batchgen.models.wrappers.attention import reset_sparse_decode_step_state
+
+        if cache_seqlens.numel() == 0:
+            GLM5AttnWrapper._dsa_short_count = 0
+            GLM5AttnWrapper._dsa_prev_topk_indices = None
+        else:
+            reset_sparse_decode_step_state(
+                GLM5AttnWrapper, cache_seqlens, index_topk
+            )
+
+    def on_decode_step_empty(self) -> None:
+        from batchgen.models.glm.glm5.wrappers import GLM5AttnWrapper
+
+        GLM5AttnWrapper._dsa_short_count = 0
+        GLM5AttnWrapper.glm5_dsa_graph_forward_state = None
+
+    def on_decode_round_cleanup(self) -> None:
+        from batchgen.models.glm.glm5.wrappers import GLM5AttnWrapper
+
+        GLM5AttnWrapper.glm5_dispatch_trace_enabled = False
+        GLM5AttnWrapper.glm5_dispatch_trace_id = None
+        GLM5AttnWrapper.glm5_dispatch_trace_context = None
+        GLM5AttnWrapper.glm5_dispatch_counts = {}
+        GLM5AttnWrapper.glm5_dispatch_seen = set()
+        GLM5AttnWrapper.glm5_decode_primary_slot_indices = None
+        GLM5AttnWrapper.glm5_decode_aux_slot_indices = None
+        GLM5AttnWrapper.glm5_dsa_graph_forward_state = None
+
+    def log_prefill_timing(self) -> None:
+        return None
+
+    def log_decode_timing(self) -> None:
+        return None

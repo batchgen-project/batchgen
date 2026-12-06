@@ -2101,3 +2101,26 @@ class GptOssParallelStrategyManager:
 
     def emit_prefill_profile_log(self, profile_topk, rank, local_rank, core_engine, weight_passes) -> None:
         return None
+
+    def on_decode_step_metadata(self, cache_seqlens, index_topk) -> None:
+        return None
+
+    def on_decode_step_empty(self) -> None:
+        return None
+
+    def on_decode_round_cleanup(self) -> None:
+        return None
+
+    def log_prefill_timing(self) -> None:
+        from batchgen.models.openai.gpt_oss_120b.wrappers import PrefillTimingStats
+
+        if PrefillTimingStats.enabled:
+            PrefillTimingStats.log_summary()
+            PrefillTimingStats.reset()
+
+    def log_decode_timing(self) -> None:
+        from batchgen.models.openai.gpt_oss_120b.wrappers import DecodeTimingStats
+
+        if DecodeTimingStats.enabled:
+            DecodeTimingStats.log_summary()
+            DecodeTimingStats.reset()
