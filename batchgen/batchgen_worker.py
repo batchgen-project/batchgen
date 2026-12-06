@@ -4602,7 +4602,9 @@ class BatchGenWorker:
 			owner_requests,
 			local_error,
 			kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence(),
-			_prefill_pool_segment_host_pages=self._prefill_pool_segment_host_pages,
+			pool_segment_pages=(
+				self._prefill_pool_segment_host_pages() if owner_requests else 0
+			),
 		)
 
 	def _retry_prefill_host_capacity_after_reclaim(
@@ -4617,14 +4619,16 @@ class BatchGenWorker:
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
 		# The retry calls the capacity vote as a sibling, so the two values
-		# the vote's own delegator resolves travel with it: the re-check
-		# charges the same KDA record pages and pooled-segment pages.
+		# resolved from the live wave travel by value: the re-check charges
+		# the same KDA record pages and pooled-segment pages.
 		return engine._retry_prefill_host_capacity_after_reclaim(
 			self._decode_phase_context(),
 			owner_requests,
 			capacity_rows,
 			kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence(),
-			_prefill_pool_segment_host_pages=self._prefill_pool_segment_host_pages,
+			pool_segment_pages=(
+				self._prefill_pool_segment_host_pages() if owner_requests else 0
+			),
 		)
 
 	def _reclaim_host_prefix_pages_for_growth(

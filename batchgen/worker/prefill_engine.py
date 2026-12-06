@@ -108,6 +108,40 @@ design.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": (
+        "Stateless worker prefill wave planning, prefix-pool construction, "
+        "prefill admission, execution, and re-entry preparation engine."
+    ),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.kv_cache.host_kv_mananger_config",
+        "batchgen.lifespan",
+        "batchgen.native_loader",
+        "batchgen.phase_lifecycle",
+        "batchgen.prefill.batch_order",
+        "batchgen.prefill.prepack",
+        "batchgen.prefix_reuse.config",
+        "batchgen.prefix_reuse.epilogue_trace",
+        "batchgen.prefix_reuse.eviction",
+        "batchgen.prefix_reuse.executor",
+        "batchgen.prefix_reuse.executor_cost",
+        "batchgen.prefix_reuse.kernel_dump",
+        "batchgen.prefix_reuse.levels",
+        "batchgen.prefix_reuse.materialization",
+        "batchgen.prefix_reuse.offload_check",
+        "batchgen.prefix_reuse.pool",
+        "batchgen.prefix_reuse.pool_materialize",
+        "batchgen.prefix_reuse.prefill",
+        "batchgen.prefix_reuse.probe_guard",
+        "batchgen.prefix_reuse.trajectory_restore",
+        "batchgen.prefix_reuse.wave_plan",
+        "batchgen.prefix_reuse.wave_runtime",
+        "batchgen.query_book",
+        "batchgen.sequence",
+        "batchgen.worker.decode_engine",
+        "batchgen.worker.prefill",
+    ),
     "reads": (
         "aux_geometry.k_head_dim",
         "aux_geometry.kv_dtype",

@@ -382,6 +382,9 @@ class _ContextToWorker(ast.NodeTransformer):
                 "_prefill_pool_segment_host_pages": (
                     "self._prefill_pool_segment_host_pages"
                 ),
+                "pool_segment_pages": (
+                    "self._prefill_pool_segment_host_pages()"
+                ),
                 "_owns_host_kv": "self._owns_host_kv",
                 "_assign_decode_dp_groups": "self._assign_decode_dp_groups",
                 "_prepare_decode_batch": "self._prepare_decode_batch",
@@ -664,7 +667,10 @@ class _ContextToWorker(ast.NodeTransformer):
 # (with its default) after adopting the delegator's arguments, and a sibling
 # call that forwards it drops the keyword the delegator would have supplied.
 DELEGATOR_EXTRA_VALUE_ARGS = {
-    "_collective_prefill_host_capacity_ok": ("kda_record_pages_per_sequence",),
+    "_collective_prefill_host_capacity_ok": (
+        "kda_record_pages_per_sequence",
+        "pool_segment_pages",
+    ),
 }
 
 
