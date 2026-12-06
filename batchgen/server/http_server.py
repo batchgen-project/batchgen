@@ -229,10 +229,15 @@ def create_app(
                     "process: %s",
                     len(orphaned), orphaned,
                 )
+        initial_debug_state = (
+            DEBUG_KEY_REGISTRY.empty.changed(set={"prefix_cache_debug_stats": True})
+            if server_args.prefix_cache_debug_stats
+            else DEBUG_KEY_REGISTRY.empty
+        )
         worker = WorkerManager(
             server_args,
             worker_exit_state=worker_exit_state,
-            debug_state=DEBUG_KEY_REGISTRY.empty,
+            debug_state=initial_debug_state,
         )
         app.state.server_args = server_args
         app.state.worker = worker

@@ -200,6 +200,8 @@ CORE_KEYS = (
          "raise on a kernel compile after readiness"),
     key("prefix_trajectory_commit", "core", "both", parse_choice("on", "off"),
          "commit decode trajectories into the prefix pool"),
+    key("prefix_cache_debug_stats", "core", "both", parse_bool,
+         "emit per-phase prefix-cache observability metrics", tier=TIER_REWARM),
 )
 
 CORE_RETIRED = {
