@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import math
 import sys
 import types
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 import torch
-import torch.nn.functional as F
 
 from batchgen.models.hy.hy_v4.config import HyV4Config
 from batchgen.models.hy.hy_v4.model import (
