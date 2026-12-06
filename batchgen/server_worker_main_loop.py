@@ -51,6 +51,10 @@ from batchgen.worker.startup_phases import (
 	PHASE_COMMUNICATOR_INIT,
 	PHASE_MODEL_BUILD,
 )
+from batchgen.worker.worker_lifecycle_engine import (
+	RuntimeTeardownTargets,
+	teardown_runtime_resources,
+)
 
 
 _WORKER_FATAL_STORE_KEY = "batchgen_worker_fatal_v1"
@@ -100,78 +104,53 @@ _run_lock_file = None
 def _shutdown_worker_runtime(worker) -> None:
 	"""Release the engine before the worker-owned weight mapping.
 
-	``BatchGen`` keeps a non-owning C++ reference to ``Weights_Storage`` and
-	its H2D/D2H workers can still hold pointers into that mapping.  Python's
-	attribute destruction order is not an ownership contract, so the sentinel
-	path performs the order explicitly: stop the engine, drop every Python
-	owner that can retain it or a weight tensor, then release the storage last.
-	Signal-driven ``os._exit`` remains the fail-closed fallback when this path
-	cannot run (for example, a worker blocked in a native collective).
+	Delegates the ordered teardown protocol (native engine -> model/KV ->
+	graph -> buffer pools -> engine refs + GC -> weights_storage + GC) to
+	``worker_lifecycle_engine.teardown_runtime_resources`` while preserving
+	idempotency and keeping server-owned resources intact across cohort restart.
 	"""
 	if getattr(worker, "_runtime_shutdown_complete", False):
 		return
 	worker._runtime_shutdown_complete = True
-	start = time.monotonic()
 
-	engine = getattr(worker, "core_engine", None)
-	if engine is not None:
-		try:
-			engine.terminate()
-		except Exception:
-			logging.warning(
-				"Rank %s: core engine termination failed during worker shutdown",
-				getattr(worker, "rank", "unknown"),
-				exc_info=True,
-			)
-			# Do not release the mapping while a native engine may still own
-			# pointers into it.  Propagating reaches the worker supervisor's
-			# os._exit fail-closed path, where the kernel unmaps the process.
-			raise
+	def _drop_attrs(attrs) -> None:
+		for attr in attrs:
+			if hasattr(worker, attr):
+				setattr(worker, attr, None)
 
-	# These objects may retain the BatchGen binding, model tensors, or CUDA
-	# graph references.  Drop them before the storage object below.
-	for attr in (
-		"model",
-		"parallel_manager",
-		"gpu_paged_kv_cache_manager",
-		"host_paged_kv_worker_view",
-		"host_paged_kv_worker_view_aux",
-	):
-		if hasattr(worker, attr):
-			setattr(worker, attr, None)
+	def _drop_engine_refs() -> None:
+		worker.initializer = None
+		worker.core_engine = None
 
-	# The decode-graph refs sit here, at the position they held in the list
-	# above: after the KV views and before the buffer pools, and before the
-	# first gc.collect() and the weights_storage release below.  GraphRuntime
-	# drops them in its own order -- adapter first, because its `_ctx` holds
-	# model, segment and KV-manager references.
-	graph = getattr(worker, "_graph", None)
-	if graph is not None:
-		graph.drop_refs_for_shutdown()
+	def _drop_weights_storage() -> None:
+		worker.weights_storage = None
 
-	for attr in (
-		"_buffer_pool",
-		"_retired_buffer_pools",
-		"skeleton_state_dict",
-		"global_batch",
-	):
-		if hasattr(worker, attr):
-			setattr(worker, attr, None)
-
-	# The model-specific initializer retains the same C++ BatchGen object.
-	worker.initializer = None
-	worker.core_engine = None
-	engine = None
-	gc.collect()
-
-	# This is deliberately last: the C++ engine has a non-owning reference to
-	# it, and the destructor performs cudaHostUnregister/munmap/shm_unlink.
-	worker.weights_storage = None
-	gc.collect()
-	logging.info(
-		"Rank %s: ordered runtime shutdown completed in %.3fs",
-		getattr(worker, "rank", "unknown"),
-		time.monotonic() - start,
+	teardown_runtime_resources(
+		RuntimeTeardownTargets(
+			rank=getattr(worker, "rank", "unknown"),
+			core_engine=getattr(worker, "core_engine", None),
+			graph=getattr(worker, "_graph", None),
+			drop_model_and_kv=lambda: _drop_attrs(
+				(
+					"model",
+					"parallel_manager",
+					"gpu_paged_kv_cache_manager",
+					"host_paged_kv_worker_view",
+					"host_paged_kv_worker_view_aux",
+				)
+			),
+			drop_buffers_and_state=lambda: _drop_attrs(
+				(
+					"_buffer_pool",
+					"_retired_buffer_pools",
+					"skeleton_state_dict",
+					"global_batch",
+				)
+			),
+			drop_engine_refs=_drop_engine_refs,
+			drop_weights_storage=_drop_weights_storage,
+			collect_garbage=gc.collect,
+		)
 	)
 
 
