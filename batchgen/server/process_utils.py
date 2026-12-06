@@ -35,7 +35,7 @@ DEFAULT_HUGEPAGE_SIZE = 2 * 1024 * 1024
 # Model byte_size lookup table declared by the model layer and resolved via
 # composition_root so the server layer carries no hardcoded model names.
 from batchgen.composition_root import (
-    UnknownModelByteSizeError,
+    UnknownModelByteSizeError as UnknownModelByteSizeError,
     get_declared_host_weight_budgets,
     get_model_byte_size as _get_model_byte_size,
 )

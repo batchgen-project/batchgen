@@ -23,8 +23,8 @@ from batchgen.contracts.server_launch import (
 )
 from batchgen.models.host_weight_budgets import (
     MODEL_BYTE_SIZES,
-    UnknownModelByteSizeError,
-    get_model_byte_size,
+    UnknownModelByteSizeError as UnknownModelByteSizeError,
+    get_model_byte_size as get_model_byte_size,
 )
 
 logger = logging.getLogger(__name__)
