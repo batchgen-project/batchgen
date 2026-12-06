@@ -57,7 +57,7 @@ def test_mirror_group_host_kv_is_noop_when_group_size_is_one() -> None:
         trajectory_session_summary=lambda: {},
         fold_trajectory_session_groups=lambda gathered: called.append("fold"),
         adopt_mirrored_trajectory_arenas=lambda payload: None,
-        trajectory_group_rank=lambda: 0,
+        trajectory_group_geometry=lambda: (0, 0),
         dist_module=fake_dist,
     )
     assert fake_dist.gather_calls == 0
@@ -93,7 +93,7 @@ def test_mirror_group_host_kv_folds_sessions_on_leader_and_errors_on_missing_pay
         trajectory_session_summary=lambda: {"sess-1": 0},
         fold_trajectory_session_groups=lambda gathered: folded.append(list(gathered)),
         adopt_mirrored_trajectory_arenas=lambda payload: None,
-        trajectory_group_rank=lambda: 0,
+        trajectory_group_geometry=lambda: (0, 0),
         dist_module=fake_dist,
     )
     assert finalized == [0]
@@ -126,7 +126,7 @@ def test_mirror_group_host_kv_folds_sessions_on_leader_and_errors_on_missing_pay
             trajectory_session_summary=lambda: {},
             fold_trajectory_session_groups=lambda gathered: folded.append(list(gathered)),
             adopt_mirrored_trajectory_arenas=lambda payload: None,
-            trajectory_group_rank=lambda: 1,
+            trajectory_group_geometry=lambda: (0, 1),
             dist_module=fake_dist,
         )
     assert len(folded) == 2
