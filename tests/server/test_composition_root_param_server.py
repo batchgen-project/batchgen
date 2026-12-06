@@ -175,8 +175,12 @@ def test_create_local_parameter_server_rejects_unknown_models(unknown: str) -> N
         create_local_parameter_server(req)
 
 
-def test_worker_manager_publishes_owner_immediately_after_init_before_post_init_failure() -> None:
+def test_worker_manager_publishes_owner_immediately_after_init_before_post_init_failure(
+    monkeypatch,
+) -> None:
     """AST-isolated test of WorkerManager._load_model_locally rollback ownership invariant."""
+    import batchgen.composition_root as composition_root
+
     wm_path = Path(__file__).resolve().parents[2] / "batchgen" / "server" / "worker_manager.py"
     tree = ast.parse(wm_path.read_text(encoding="utf-8"), filename=str(wm_path))
 
@@ -213,10 +217,10 @@ def test_worker_manager_publishes_owner_immediately_after_init_before_post_init_
         created.append((req, ps))
         return ps
 
+    monkeypatch.setattr(composition_root, "create_local_parameter_server", _fake_create)
+
     ns = {
         "Path": Path,
-        "LocalParameterServerRequest": LocalParameterServerRequest,
-        "create_local_parameter_server": _fake_create,
         "logger": SimpleNamespace(debug=lambda *a, **k: None, info=lambda *a, **k: None),
     }
     mod = ast.Module(body=[method_node], type_ignores=[])
