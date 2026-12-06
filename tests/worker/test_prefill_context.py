@@ -4201,8 +4201,10 @@ def test_the_chunk_bound_falls_to_the_page_identity_when_that_is_tighter(
         assert calls["scratch"][0] == expected, pages
 
 
-def test_a_model_without_a_psm_layout_keeps_the_whole_token_cap(monkeypatch):
-    """No pool-page cap at all: the wave is the server cap's, as it was."""
+def test_a_model_without_a_psm_layout_also_caps_chunk_to_half_pool(monkeypatch):
+    """Every pool model holds chunk tails and segments in the same pool, so
+    even without a custom PSM layout the chunk cap leaves half the pool pages
+    for shared segments (and keeps the full token_cap when the pool is large)."""
     ns, engine = wave_runtime([])
     calls = planner_modules(monkeypatch)
     ctx = wave_plan_context(ns, page_budget=16, prompts=["ab", "cd"])
@@ -4210,7 +4212,14 @@ def test_a_model_without_a_psm_layout_keeps_the_whole_token_cap(monkeypatch):
     run_plan(ns, engine, ctx, uuids=("u0", "u1"), token_cap=64,
              psm_layout=None)
 
-    assert calls["plan"][2]["chunk_tokens"] == 64
+    assert calls["plan"][2]["chunk_tokens"] == 28
+    assert calls["scratch"][0] == 28
+
+    calls_wide = planner_modules(monkeypatch)
+    ctx_wide = wave_plan_context(ns, page_budget=40, prompts=["ab", "cd"])
+    run_plan(ns, engine, ctx_wide, uuids=("u0", "u1"), token_cap=64,
+             psm_layout=None)
+    assert calls_wide["plan"][2]["chunk_tokens"] == 64
 
 
 def test_the_pool_pages_are_the_budget_minus_the_scratch_bound(monkeypatch):
@@ -5801,7 +5810,8 @@ def execution_worker(monkeypatch, ns, engine):
     for name in (
         "_bind_prefill_host_views", "_prepare_model_attention_for_phase",
         "_trajectory_tokens", "feed_watchdog", "_bind_prefill_step_metadata",
-        "_bind_prefill_step_batch", "_select_tokens",
+        "_bind_prefill_step_batch", "_select_tokens", "_select_prefill_tokens",
+        "_sync_prefill_moe_rank_counts",
         "_append_trajectory_batch", "_should_stop_at_eos",
         "_append_trajectory_token", "_record_unsharded_epilogue_gather",
         "_bind_prefill_pool_segments", "_bind_prefill_pool_layer_state",
@@ -5835,7 +5845,7 @@ def test_the_padded_forward_delegator_builds_its_context(monkeypatch):
         "feed_watchdog": worker.feed_watchdog,
         "_bind_prefill_step_metadata": worker._bind_prefill_step_metadata,
         "_bind_prefill_step_batch": worker._bind_prefill_step_batch,
-        "_select_tokens": worker._select_tokens,
+        "_select_tokens": worker._select_prefill_tokens,
         "_append_trajectory_batch": worker._append_trajectory_batch,
         "_should_stop_at_eos": worker._should_stop_at_eos,
     }
@@ -5891,7 +5901,7 @@ def test_the_writeback_delegator_builds_its_narrow_context(monkeypatch):
     }
 
 
-def test_the_pool_driver_delegator_passes_fourteen_collaborators(monkeypatch):
+def test_the_pool_driver_delegator_passes_fifteen_collaborators(monkeypatch):
     ns, engine = runtime()
     worker = execution_worker(monkeypatch, ns, engine)
     seen = []
@@ -5918,10 +5928,16 @@ def test_the_pool_driver_delegator_passes_fourteen_collaborators(monkeypatch):
         "_prefill_model_pass", "_select_tokens", "_release_recurrent_state_slots",
         "_drop_prefill_pool_offload_recorder",
         "_unbind_prefill_pool_segments", "_write_prefill_tokens",
+        "_sync_prefill_moe_rank_counts",
     }
-    assert len(kwargs) == 14
+    assert len(kwargs) == 15
     for name, value in kwargs.items():
-        assert value == getattr(worker, name), name
+        expected = (
+            worker._select_prefill_tokens
+            if name == "_select_tokens"
+            else getattr(worker, name)
+        )
+        assert value == expected, name
 
 
 def test_the_pool_driver_delegator_reads_the_live_wave_and_baseline(monkeypatch):
@@ -6419,6 +6435,7 @@ def prepacked_worker(monkeypatch, ns, engine):
     worker._server_prefill_token_cap = lambda: 4096
     for name in PREPACKED_COLLABORATORS:
         setattr(worker, name, lambda *a, _n=name, **k: _n)
+    worker._select_prefill_tokens = lambda *a, **k: "_select_prefill_tokens"
     return worker
 
 
@@ -6452,7 +6469,12 @@ def test_the_prepacked_delegator_builds_its_context(monkeypatch):
     assert set(kwargs) == set(PREPACKED_COLLABORATORS)
     assert len(kwargs) == 22
     for name, value in kwargs.items():
-        assert value == getattr(worker, name), name
+        expected = (
+            worker._select_prefill_tokens
+            if name == "_select_tokens"
+            else getattr(worker, name)
+        )
+        assert value == expected, name
 
 
 def test_the_prepacked_delegator_passes_the_pass_count_miss_as_none(monkeypatch):

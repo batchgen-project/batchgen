@@ -120,6 +120,20 @@ def test_resident_ep_prefill_with_the_prefix_cache_is_refused_at_startup(
         )
 
 
+def test_resident_ep_prefill_with_prefix_cache_is_admitted_for_hy4(tmp_path):
+    validate_server_args(
+        _args(
+            tmp_path,
+            model="tencent/Hy4",
+            distributed_weight_config=None,
+            nnodes=1,
+            world_size=8,
+            enable_prefix_cache=True,
+            prefill_moe_mode="resident_ep",
+        )
+    )
+
+
 def test_prefill_moe_mode_flag_parses_to_server_args():
     parser = server_args_module._build_parser()
     base = ["--model", "m", "--host-kv-cache-size", "1"]
