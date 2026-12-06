@@ -124,12 +124,25 @@ def read_distributed_weight_config(path: str | Path) -> dict[str, Any]:
         )
     if config["worker_sharded"] is not True:
         raise ValueError(
-            "K3 distributed host weights require worker_sharded=true; "
-            "each TP8 worker must acquire only its 112-expert ingress shard"
+            "distributed host weights require worker_sharded=true; "
+            "each TP8 worker must acquire only its ingress expert shard"
         )
     if int(config["workers"]) != 8:
         raise ValueError(
-            "K3 distributed host weights require workers=8 per node"
+            "distributed host weights require workers=8 per node"
+        )
+    for topo_key in ("num_moe_layers", "num_experts"):
+        if topo_key in config:
+            val = config[topo_key]
+            if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+                raise ValueError(
+                    f"distributed weight {topo_key} must be a positive "
+                    f"integer; got {val!r}"
+                )
+    if "num_experts" in config and config["num_experts"] % (num_nodes * 8) != 0:
+        raise ValueError(
+            f"distributed weight num_experts={config['num_experts']} must "
+            f"divide evenly across {num_nodes * 8} world ranks"
         )
     # Optional; an existing config without the key keeps the validated
     # host-RDMA transport. Normalized into the returned dict so every caller

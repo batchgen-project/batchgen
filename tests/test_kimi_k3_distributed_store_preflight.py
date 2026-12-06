@@ -324,7 +324,7 @@ def test_k3_is_the_registered_identity_not_a_substring(tmp_path):
     # claim it -- and the distributed store refuses it.
     assert not is_k3("someorg/kimi-k3-unregistered")
     launch(tmp_path, model="someorg/kimi-k3-unregistered")
-    with pytest.raises(WeightSourceError, match="supports Kimi-K3 only"):
+    with pytest.raises(WeightSourceError, match="supports Kimi-K3 and HY4-A49B only"):
         launch(
             tmp_path,
             "--distributed-weight-config", Path(__file__),

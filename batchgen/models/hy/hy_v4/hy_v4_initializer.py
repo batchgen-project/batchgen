@@ -157,9 +157,12 @@ class _HyV4HostPlanner:
         # The parameter server checks every parameter against the HY4 meta
         # graph. Read the module shapes from its existing lease representation.
         first_moe = rich.first_k_dense_replace
+        basic = self.config.Basic_Config
+        experts_per_rank = max(1, rich.n_routed_experts // max(1, basic.world_size))
+        local_expert = (basic.rank * experts_per_rank) % rich.n_routed_experts
         module_keys = {
             "attn": "attn_0",
-            "routed_expert": f"routed_expert_{first_moe}_0",
+            "routed_expert": f"routed_expert_{first_moe}_{local_expert}",
             "shared_expert": f"shared_expert_{first_moe}",
         }
         self.config.Basic_Config.module_types = list(module_keys)
@@ -203,6 +206,7 @@ class HyV4Initializer:
         self._uses_publication = (
             self.skeleton_state_dict is not None
             or getattr(input_arguments, "shm_name", None) is not None
+            or getattr(input_arguments, "distributed_weight_config", None) is not None
         )
         if self._uses_publication and not self.skeleton_state_dict:
             raise ValueError("HyV4Initializer: native publication requires skeleton_state_dict")

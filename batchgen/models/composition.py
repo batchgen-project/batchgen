@@ -72,36 +72,53 @@ def _is_kimi_k3_registered_model(model_name: Optional[str]) -> bool:
     return model_type in _K3_FAMILY_MODEL_TYPES
 
 
+def _is_hy_v4_registered_model(model_name: Optional[str]) -> bool:
+    name = (model_name or "").strip().lower()
+    if name in _HY_V4_EXACT_ALIASES:
+        return True
+    from batchgen.config.model_registry import (
+        _detect_model_type_from_identifier,
+    )
+
+    return _detect_model_type_from_identifier(model_name or "") == "hy_v4_vl"
+
+
 def get_model_launch_capabilities(model_name: Optional[str]) -> ModelLaunchCapabilities:
     """Resolve model-specific launch capabilities without leaking model rules into L1."""
     is_k3 = _is_kimi_k3_registered_model(model_name)
+    is_hy4 = _is_hy_v4_registered_model(model_name)
+    supports_dist = is_k3 or is_hy4
     # Exact release ID qualification only — local aliases must not widen shared-mode scope.
     supports_shared = model_name == _SHARED_RUNTIME_QUALIFIED_EXACT_ID
+    family_label = "HY4-A49B" if is_hy4 else "Kimi-K3"
+    builder_mod = (
+        "batchgen.models.hy.hy_v4.store_builder"
+        if is_hy4
+        else "batchgen.models.moonshotai.kimi_linear.store_builder"
+    )
     return ModelLaunchCapabilities(
-        supports_distributed_weight_store=is_k3,
-        distributed_weight_node_counts=_K3_DISTRIBUTED_NODE_COUNTS if is_k3 else (),
+        supports_distributed_weight_store=supports_dist,
+        distributed_weight_node_counts=_K3_DISTRIBUTED_NODE_COUNTS if supports_dist else (),
         distributed_weight_gpus_per_node=8,
-        default_multi_node_distributed_weights=is_k3,
+        default_multi_node_distributed_weights=supports_dist,
         distributed_store_unsupported_message=(
-            "--distributed-weight-config currently supports Kimi-K3 only"
+            "--distributed-weight-config currently supports Kimi-K3 and HY4-A49B only"
         ),
         distributed_store_topology_message=(
-            "Kimi-K3 distributed host weights require "
+            f"{family_label} distributed host weights require "
             "--nnodes 2 --world-size 16 or --nnodes 4 --world-size 32"
         ),
         multi_node_default_distributed_message=(
-            "Kimi-K3 multi-node defaults to the distributed host-weight "
+            f"{family_label} multi-node defaults to the distributed host-weight "
             "store: pass --distributed-weight-config <node.json> (build "
-            "it with python -m "
-            "batchgen.models.moonshotai.kimi_linear.store_builder, see "
-            "docs/deploy-kimi-k3-h200.md §6), or opt in to the replicated "
+            f"it with python -m {builder_mod}), or opt in to the replicated "
             "parameter server with --replicated-weights (it needs room "
             "for the whole checkpoint in host memory on every node and is "
             "not safe on shared nodes)"
         ),
         replicated_weights_refusal_message=(
             "--replicated-weights only selects the weight source of a "
-            "multi-node Kimi-K3 launch (--nnodes > 1); every other launch "
+            "multi-node distributed-weight launch (--nnodes > 1); every other launch "
             "already uses the replicated parameter server, so drop the flag"
         ),
         supports_shared_runtime=supports_shared,
