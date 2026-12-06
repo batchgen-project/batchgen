@@ -11,8 +11,10 @@ from batchgen.models.composition import (
     UnknownModelByteSizeError,
     create_local_parameter_server,
     get_declared_host_weight_budgets,
+    get_distributed_weight_store_adapter,
     get_model_byte_size,
     get_model_launch_capabilities,
+    load_distributed_weight_store_config,
     require_cuda_graph_flag_supported,
     verify_published_distributed_weight_store,
 )
@@ -30,8 +32,10 @@ __all__ = [
     "UnknownModelByteSizeError",
     "create_local_parameter_server",
     "get_declared_host_weight_budgets",
+    "get_distributed_weight_store_adapter",
     "get_model_byte_size",
     "get_model_launch_capabilities",
+    "load_distributed_weight_store_config",
     "require_cuda_graph_flag_supported",
     "verify_published_distributed_weight_store",
 ]

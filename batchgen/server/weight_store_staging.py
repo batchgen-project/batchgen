@@ -1,4 +1,4 @@
-"""Stage a Kimi-K3 distributed weight store into a managed tmpfs directory.
+"""Stage a distributed weight store into a server-managed tmpfs directory.
 
 The store builder's output (``store_path`` and its completion manifest) is the
 **source**: a deployment input BatchGen never deletes. When the node config
@@ -42,27 +42,32 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, ContextManager, Iterator, List, Optional, Tuple
 
-from batchgen.models.moonshotai.kimi_linear.distributed_weight_store import (
-    DistributedMetadataError,
-    load_distributed_weight_config,
-    read_distributed_weight_config,
-)
-from batchgen.models.moonshotai.kimi_linear.store_builder import (
-    DEFAULT_READ_BUFFER_BYTES,
-    METADATA_FILE_NAME,
-    MANIFEST_FILE_NAME,
-    STAGED_COMPLETE_FILE_NAME as COMPLETE_FILE_NAME,
-    STORE_FILE_NAME,
-    K3StoreBuilderError,
-    K3StoreManifestError,
-    hash_store_segment,
-    manifest_segment_spans,
-    parallel_map,
-    complete_staged_store,
-    rebuild_command,
-    staged_store_id,
-    verify_store_manifest,
-)
+from batchgen.composition_root import get_distributed_weight_store_adapter
+
+MODULE_CONTRACT = {
+    "purpose": "Own tmpfs mount checks, NUMA interleave, use.lock concurrency, atomic COMPLETE publication, and run/resident lifecycle for staged distributed weight stores.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ["staged tmpfs directories", "use.lock flock descriptors"],
+    "allowed_collaborators": ["batchgen/composition_root.py"],
+}
+
+_ADAPTER = get_distributed_weight_store_adapter()
+DEFAULT_READ_BUFFER_BYTES = _ADAPTER.default_read_buffer_bytes
+METADATA_FILE_NAME = _ADAPTER.metadata_file_name
+MANIFEST_FILE_NAME = _ADAPTER.manifest_file_name
+COMPLETE_FILE_NAME = _ADAPTER.complete_file_name
+STORE_FILE_NAME = _ADAPTER.store_file_name
+_MANIFEST_ERROR_TYPES = _ADAPTER.manifest_error_types
+_LAYOUT_ERROR_TYPES = _ADAPTER.layout_error_types
+load_distributed_weight_config = _ADAPTER.load_and_verify_config
+read_distributed_weight_config = _ADAPTER.read_config
+verify_store_manifest = _ADAPTER.verify_manifest
+staged_store_id = _ADAPTER.staged_store_id
+manifest_segment_spans = _ADAPTER.manifest_segment_spans
+hash_store_segment = _ADAPTER.hash_store_segment
+parallel_map = _ADAPTER.parallel_map
+complete_staged_store = _ADAPTER.complete_staged_store
+rebuild_command = _ADAPTER.rebuild_command
 
 logger = logging.getLogger(__name__)
 
@@ -481,7 +486,7 @@ class _Stager:
         self.write_effective_config()
         try:
             load_distributed_weight_config(self.effective_config_path)
-        except (K3StoreManifestError, ValueError, OSError) as error:
+        except _MANIFEST_ERROR_TYPES as error:
             return "invalid", str(error)
         return "valid", None
 
@@ -532,7 +537,7 @@ class _Stager:
         try:
             segment_spans = manifest_segment_spans(self.config, manifest)
             metadata = Path(str(self.config["metadata_path"])).read_bytes()
-        except (K3StoreBuilderError, DistributedMetadataError, OSError) as error:
+        except _LAYOUT_ERROR_TYPES as error:
             raise WeightStoreStagingError(
                 f"cannot read the store layout of {self.config_path}: {error}"
             ) from error
@@ -619,7 +624,7 @@ class _Stager:
         self.write_effective_config()
         try:
             load_distributed_weight_config(self.effective_config_path)
-        except (K3StoreManifestError, ValueError, OSError) as error:
+        except _MANIFEST_ERROR_TYPES as error:
             raise WeightStoreStagingError(
                 f"the staged weight store {self.directory} fails the manifest "
                 f"gate after copying: {error}"

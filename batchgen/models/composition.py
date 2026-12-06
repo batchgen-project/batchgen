@@ -7,12 +7,16 @@ exposed to server/worker entrypoints solely through ``batchgen.composition_root`
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional, Union
 
 from batchgen.config.cuda_graph_flag_policy import (
     require_cuda_graph_flag_supported as _require_cuda_graph_flag_supported,
 )
 from batchgen.config.model_name_utils import is_kimi_k25_backend_model
+from batchgen.contracts.distributed_weight_store import (
+    DistributedWeightStoreAdapter,
+)
 from batchgen.contracts.parameter_server import (
     LocalParameterServerProtocol,
     LocalParameterServerRequest,
@@ -107,6 +111,58 @@ def require_cuda_graph_flag_supported(
     _require_cuda_graph_flag_supported(
         model_name, enable_cuda_graph=enable_cuda_graph
     )
+
+
+def get_distributed_weight_store_adapter() -> DistributedWeightStoreAdapter:
+    """Return the model-layer distributed weight store format/manifest adapter."""
+    from batchgen.models.moonshotai.kimi_linear.distributed_weight_store import (
+        DistributedMetadataError,
+        load_distributed_weight_config,
+        read_distributed_weight_config,
+    )
+    from batchgen.models.moonshotai.kimi_linear.store_builder import (
+        DEFAULT_READ_BUFFER_BYTES,
+        K3StoreBuilderError,
+        K3StoreManifestError,
+        MANIFEST_FILE_NAME,
+        METADATA_FILE_NAME,
+        STAGED_COMPLETE_FILE_NAME,
+        STORE_FILE_NAME,
+        complete_staged_store,
+        hash_store_segment,
+        manifest_segment_spans,
+        parallel_map,
+        rebuild_command,
+        staged_store_id,
+        verify_store_manifest,
+    )
+
+    return DistributedWeightStoreAdapter(
+        store_file_name=STORE_FILE_NAME,
+        metadata_file_name=METADATA_FILE_NAME,
+        manifest_file_name=MANIFEST_FILE_NAME,
+        complete_file_name=STAGED_COMPLETE_FILE_NAME,
+        default_read_buffer_bytes=DEFAULT_READ_BUFFER_BYTES,
+        manifest_error_types=(K3StoreManifestError, ValueError, OSError),
+        layout_error_types=(K3StoreBuilderError, DistributedMetadataError, OSError),
+        read_config=read_distributed_weight_config,
+        load_and_verify_config=load_distributed_weight_config,
+        verify_manifest=verify_store_manifest,
+        staged_store_id=staged_store_id,
+        manifest_segment_spans=manifest_segment_spans,
+        hash_store_segment=hash_store_segment,
+        parallel_map=parallel_map,
+        complete_staged_store=complete_staged_store,
+        rebuild_command=rebuild_command,
+        node_shm_label=lambda node_rank: f"distributed_k3_node{node_rank}",
+    )
+
+
+def load_distributed_weight_store_config(
+    config_path: Union[Path, str],
+) -> Dict[str, Any]:
+    """Load and verify a node's distributed host-weight store configuration."""
+    return get_distributed_weight_store_adapter().load_and_verify_config(config_path)
 
 
 def verify_published_distributed_weight_store(

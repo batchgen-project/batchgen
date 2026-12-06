@@ -2594,16 +2594,17 @@ class WorkerManager:
             )
 
     def _start_distributed_weight_daemon(self) -> None:
-        if "kimi-k3" not in self.args.model.lower():
-            raise ValueError(
-                "--distributed-weight-config currently supports Kimi-K3 only"
-            )
-        from batchgen.models.moonshotai.kimi_linear.distributed_weight_store import (
-            load_distributed_weight_config,
+        from batchgen.composition_root import (
+            get_model_launch_capabilities,
+            load_distributed_weight_store_config,
         )
 
+        caps = get_model_launch_capabilities(self.args.model)
+        if not caps.supports_distributed_weight_store:
+            raise ValueError(caps.distributed_store_unsupported_message)
+
         config_path = self._distributed_weight_config_path
-        config = load_distributed_weight_config(config_path)
+        config = load_distributed_weight_store_config(config_path)
         if int(config["num_nodes"]) != int(self.args.nnodes):
             raise ValueError(
                 "distributed weight config lists "
@@ -2627,15 +2628,18 @@ class WorkerManager:
         )
 
     def _load_model_from_distributed_store(self) -> None:
+        from batchgen.composition_root import get_distributed_weight_store_adapter
+
         config = self.distributed_weight_config
         if config is None:
             raise RuntimeError("distributed weight config is not loaded")
+        adapter = get_distributed_weight_store_adapter()
         self._close_skeleton_memfd()
         self.skeleton_state_dict = None
         self.parameter_server_instance = None
         self.model_info = {
             "huggingface_ckpt_name": self.args.model,
-            "shm_name": f"distributed_k3_node{self.args.node_rank}",
+            "shm_name": adapter.node_shm_label(self.args.node_rank),
             "tensor_meta_shm_name": "",
             "converted_ckpt_dir": self.args.converted_ckpt_dir,
             "parameter_server_size": int(config["store_bytes"]),
