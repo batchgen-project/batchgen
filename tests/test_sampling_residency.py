@@ -100,14 +100,14 @@ class FakeWorker:
         self.model = _Params()
         self.rank = 0
         self.global_batch = global_batch if global_batch is not None else SequenceBatch()
-        self._seq_table = SequenceTable()
+        self.seq_table = SequenceTable()
         self._methods = methods
         for name, fn in methods.items():
             setattr(self, name, fn.__get__(self, FakeWorker))
 
     @property
     def _decode_row_epoch(self) -> int:
-        return self._seq_table.row_epoch
+        return self.seq_table.row_epoch
 
 
 class FakeSequence:
