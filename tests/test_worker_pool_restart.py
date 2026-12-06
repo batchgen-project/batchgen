@@ -3130,6 +3130,7 @@ _WORKER_DECODE_WAIT_MEMBERS = (
     "_cohort_shutdown_probe",
     "set_cohort_shutdown_probe",
     "_cohort_shutdown_requested",
+    "_ensure_async_dma",
     "_wait_decode_tokens",
     "_poll_until",
     "_pending_kv_appends_done",
@@ -3261,11 +3262,12 @@ def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
 
 
 def _decode_wait_worker(namespace: Dict[str, Any], **attrs):
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     worker = namespace["_DecodeWait"]()
     worker._cohort_shutdown_probe = None
     worker._cohort_shutdown_observed = False
     worker._decode_watchdog = None
-    worker._pending_kv_append_tasks = []
+    worker._async_dma = DecodeRoundAsyncChannel()
     worker._wait_pending_kv_append_tasks = lambda **kwargs: None
     worker.rank = 3
     worker.torch_device = "cuda:3"
@@ -3760,7 +3762,7 @@ def test_the_quiesce_holds_no_thread_and_blocks_only_after_its_probes():
         index for index, stmt in enumerate(helper.body)
         if any(
             call in _called_funcs(stmt)
-            for call in ("self._poll_until", "rank_sync._poll_until")
+            for call in ("self._poll_until", "rank_sync._poll_until", "rank_sync.poll_until")
         )
     ]
     assert len(probes) == 3, (
@@ -3834,7 +3836,7 @@ def test_a_quiesce_that_lands_unwinds_in_order_and_never_self_exits():
     ns = _load_worker_decode_wait(torch=_quiesce_torch(event))
     worker = _decode_wait_worker(ns)
     # A None entry is what the real drain skips; the probe must skip it too.
-    worker._pending_kv_append_tasks = [append, None]
+    worker._async_dma.pending_kv_append_tasks[:] = [append, None]
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
     worker._decode_watchdog = SimpleNamespace(_active=True)
 
@@ -3869,10 +3871,11 @@ def test_appends_that_never_finish_self_exit_without_ever_blocking():
     ns = _load_worker_decode_wait(
         os=os_stub,
         torch=_quiesce_torch(event),
+        COHORT_QUIESCE_DEADLINE_S=0.05,
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
-    worker._pending_kv_append_tasks = [stuck]
+    worker._async_dma.pending_kv_append_tasks[:] = [stuck]
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
     worker._decode_watchdog = SimpleNamespace(_active=True)
 
@@ -3909,10 +3912,11 @@ def test_a_partially_drained_append_set_is_not_good_enough():
     ns = _load_worker_decode_wait(
         os=os_stub,
         torch=_quiesce_torch(_FakeEvent(fires_after=0)),
+        COHORT_QUIESCE_DEADLINE_S=0.05,
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
-    worker._pending_kv_append_tasks = [finished, stuck]
+    worker._async_dma.pending_kv_append_tasks[:] = [finished, stuck]
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
 
     status, records = _run_quiesce_expecting_self_exit(worker, module_stub, None)
@@ -3938,10 +3942,11 @@ def test_an_async_load_that_never_finishes_self_exits_before_the_drains():
     ns = _load_worker_decode_wait(
         os=os_stub,
         torch=_quiesce_torch(_FakeEvent(fires_after=0)),
+        COHORT_QUIESCE_DEADLINE_S=0.05,
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
-    worker._pending_kv_append_tasks = [append]
+    worker._async_dma.pending_kv_append_tasks[:] = [append]
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
 
     status, records = _run_quiesce_expecting_self_exit(worker, module_stub, load)
@@ -3975,10 +3980,11 @@ def test_the_device_probe_replaces_the_sync_and_respects_the_deadline():
     ns = _load_worker_decode_wait(
         os=os_stub,
         torch=_quiesce_torch(never),
+        COHORT_QUIESCE_DEADLINE_S=0.05,
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
-    worker._pending_kv_append_tasks = [_FakeKVTask()]
+    worker._async_dma.pending_kv_append_tasks[:] = [_FakeKVTask()]
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
 
     started = time.perf_counter()
@@ -4009,6 +4015,7 @@ def test_a_device_probe_that_cannot_be_recorded_is_not_proof():
     ns = _load_worker_decode_wait(
         os=os_stub,
         torch=SimpleNamespace(cuda=_Cuda),
+        COHORT_QUIESCE_DEADLINE_S=0.05,
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
@@ -4122,16 +4129,16 @@ def test_the_append_probe_skips_nothing_that_matters():
     ns = _load_worker_decode_wait()
     worker = _decode_wait_worker(ns)
 
-    worker._pending_kv_append_tasks = []
+    worker._async_dma.pending_kv_append_tasks.clear()
     assert worker._pending_kv_appends_done() is True
 
     done, pending = _FakeKVTask(done_after=0), _FakeKVTask(done_after=1)
-    worker._pending_kv_append_tasks = [done, None, pending]
+    worker._async_dma.pending_kv_append_tasks[:] = [done, None, pending]
     assert worker._pending_kv_appends_done() is False
     assert worker._pending_kv_appends_done() is True
     assert done.waits == 0 and pending.waits == 0
 
-    del worker._pending_kv_append_tasks
+    del worker._async_dma
     assert worker._pending_kv_appends_done() is True
 
 

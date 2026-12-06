@@ -250,7 +250,8 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
     adapter.bind_capture_inputs = bind_inputs
     graph.cuda_graph_adapter = adapter
     worker._record_decode_graph_capture = record
-    setup = load_worker_methods(["_setup_cuda_graphs"], {})["_setup_cuda_graphs"]
+    from batchgen.models.wrappers.attention import AttnWrapperBase
+    setup = load_worker_methods(["_setup_cuda_graphs"], {"AttnWrapperBase": AttnWrapperBase})["_setup_cuda_graphs"]
     manager = SimpleNamespace(
         primary=KVManager(), auxiliary=KVManager(), config=KVManager.config,
     )

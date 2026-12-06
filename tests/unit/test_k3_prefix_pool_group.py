@@ -42,6 +42,7 @@ from tests.worker.worker_fakes import (
     attach_trajectory_state,
 )
 import torch
+from batchgen.models.wrappers.attention import AttnWrapperBase
 
 from batchgen.prefix_reuse import wave_runtime
 from batchgen.prefix_reuse.config import PrefixKVGroupSemantic
@@ -156,6 +157,7 @@ def _worker_methods(names, globals_=None):
         "List": List, "Optional": Optional, "Sequence": Sequence,
         "hashlib": hashlib, "logging": logging, "math": math,
         "replace": dataclasses.replace,
+        "AttnWrapperBase": AttnWrapperBase,
         "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
         **(globals_ or {}),
     }

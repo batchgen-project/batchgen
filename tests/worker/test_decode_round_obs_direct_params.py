@@ -216,7 +216,15 @@ def test_model_device_mismatch_raises_before_sampling_and_heartbeat(obs_inputs, 
 @pytest.mark.parametrize(
     "existing_counters, expected_counters",
     [
-        ({}, (0, 0, 0.0, 0.0)),
+        (
+            {
+                "_cumulative_decode_iterations": 0,
+                "_cumulative_decode_boundaries": 0,
+                "_cumulative_boundary_ms": 0.0,
+                "_cumulative_forward_ms": 0.0,
+            },
+            (0, 0, 0.0, 0.0),
+        ),
         (
             {
                 "_cumulative_decode_iterations": 8,
@@ -231,6 +239,7 @@ def test_model_device_mismatch_raises_before_sampling_and_heartbeat(obs_inputs, 
 def test_caller_binds_worker_state_at_round_entry(
     monkeypatch, actions, existing_counters, expected_counters,
 ):
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     class UnexpectedResidencyAccess:
         def __contains__(self, uuid):
             raise AssertionError(f"Unexpected residency check for {uuid!r}")
@@ -239,12 +248,15 @@ def test_caller_binds_worker_state_at_round_entry(
             raise AssertionError(f"Unexpected residency mark for {uuid!r}")
 
     batch = [1]
+    async_dma = DecodeRoundAsyncChannel()
     worker = SimpleNamespace(
         gpu_paged_kv_cache_manager=object(),
         core_engine=SimpleNamespace(),
         _local_to_uuid_map={},
         _sequences_with_gpu_kv=UnexpectedResidencyAccess(),
         _graph=SimpleNamespace(cuda_graph_adapter=None),
+        _async_dma=async_dma,
+        _ensure_async_dma=lambda: async_dma,
         _decode_tokens_unread=True,
         rank=1,
         global_batch=batch,

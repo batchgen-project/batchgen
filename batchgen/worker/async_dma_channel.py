@@ -36,9 +36,10 @@ import time
 from typing import Any, Callable, List
 
 from batchgen.worker.rank_sync_engine import (
-    _COHORT_QUIESCE_DEADLINE_S,
+    COHORT_QUIESCE_DEADLINE_S,
     QuiesceContext,
     QuiesceOutcome,
+    QuiesceProbeProtocol,
 )
 
 
@@ -78,7 +79,7 @@ class DecodeRoundAsyncChannel:
 
 
 def quiesce_decode_for_cohort_shutdown(
-    rank_sync: Any,
+    rank_sync: QuiesceProbeProtocol,
     context: QuiesceContext,
     *,
     pending_async_task: Any = None,
@@ -89,28 +90,28 @@ def quiesce_decode_for_cohort_shutdown(
 
     Establishes readiness with three non-blocking probes (pending host-KV
     append futures, pending async load future, and a device event query) under
-    one shared ``_COHORT_QUIESCE_DEADLINE_S`` budget before running any
+    one shared ``COHORT_QUIESCE_DEADLINE_S`` budget before running any
     blocking wait. If any probe expires, skips all blocking waits and returns
     ``QuiesceOutcome(self_exit_required=True)``.
     """
-    deadline = time.perf_counter() + _COHORT_QUIESCE_DEADLINE_S
-    device_event = rank_sync._record_quiesce_device_event(context)
+    deadline = time.perf_counter() + COHORT_QUIESCE_DEADLINE_S
+    device_event = rank_sync.record_quiesce_device_event(context)
 
-    quiesced = rank_sync._poll_until(
+    quiesced = rank_sync.poll_until(
         rank=context.rank,
-        ready=lambda: rank_sync._pending_kv_appends_done(
+        ready=lambda: rank_sync.pending_kv_appends_done(
             pending_tasks=context.pending_kv_append_tasks
         ),
         deadline=deadline,
     )
     if quiesced and pending_async_task is not None:
-        quiesced = rank_sync._poll_until(
+        quiesced = rank_sync.poll_until(
             rank=context.rank,
             ready=lambda: pending_async_task.done(),
             deadline=deadline,
         )
     if quiesced:
-        quiesced = device_event is not None and rank_sync._poll_until(
+        quiesced = device_event is not None and rank_sync.poll_until(
             rank=context.rank,
             ready=device_event.query,
             deadline=deadline,

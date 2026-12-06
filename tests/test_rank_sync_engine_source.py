@@ -28,10 +28,15 @@ def engine_method(name):
             if isinstance(node, ast.FunctionDef)
             and node.name == "quiesce_decode_for_cohort_shutdown"
         ))
+    public_name = {
+        "_poll_until": "poll_until",
+        "_pending_kv_appends_done": "pending_kv_appends_done",
+        "_record_quiesce_device_event": "record_quiesce_device_event",
+    }.get(name, name)
     cls = next(node for node in ast.parse(ENGINE.read_text()).body
                if isinstance(node, ast.ClassDef) and node.name == "RankSyncEngine")
     return copy.deepcopy(next(node for node in cls.body
-                              if isinstance(node, ast.FunctionDef) and node.name == name))
+                              if isinstance(node, ast.FunctionDef) and node.name == public_name))
 
 
 def load_rank_sync(namespace):
@@ -47,7 +52,8 @@ def load_rank_sync(namespace):
              or (isinstance(node, ast.ImportFrom) and node.module == "__future__")
              or (isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name)
-                         and target.id.startswith("_COHORT_QUIESCE_")
+                         and (target.id.startswith("_COHORT_QUIESCE_")
+                              or target.id == "COHORT_QUIESCE_DEADLINE_S")
                          for target in node.targets))]
     dma_tree = ast.parse(ASYNC_DMA.read_text())
     dma_nodes = [
@@ -55,7 +61,9 @@ def load_rank_sync(namespace):
         if isinstance(node, ast.FunctionDef)
         and node.name == "quiesce_decode_for_cohort_shutdown"
     ]
-    for name, value in dict(__name__=__name__, dataclass=dataclasses.dataclass, gc=gc,
+    from typing import Protocol
+    for name, value in dict(__name__=__name__, dataclass=dataclasses.dataclass,
+                            Protocol=Protocol, gc=gc,
                             logging=logging, os=os, socket=socket, time=time).items():
         namespace.setdefault(name, value)
     exec(compile(ast.Module(body=nodes + dma_nodes, type_ignores=[]), str(ENGINE), "exec"), namespace)

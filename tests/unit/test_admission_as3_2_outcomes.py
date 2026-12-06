@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.admission.context import MoeCountsOutcome, WaitOutcome
 from tests.worker_method_source import load_worker_methods
 
 
 _METHODS = load_worker_methods(
     [
+        "_ensure_async_dma",
         "_wait_pending_kv_append_tasks",
         "_sync_decode_moe_rank_counts",
     ],
@@ -21,23 +23,29 @@ class _Worker(SimpleNamespace):
     def _decode_phase_context(self):
         return "context"
 
+    def _ensure_async_dma(self):
+        return _METHODS["_ensure_async_dma"](self)
 
-def test_wait_outcome_creates_deferred_error_attribute_only_on_copy_back():
+
+def test_wait_outcome_uses_single_owner_async_dma_deferred_error_list():
     outcome = WaitOutcome(3, ("ValueError: failed",))
+    channel = DecodeRoundAsyncChannel()
 
     class Engine:
         def _wait_pending_kv_append_tasks(self, ctx, **kwargs):
             assert ctx == "context"
-            assert kwargs["pending_tasks"] is None
-            assert kwargs["pending_tensors"] is None
-            assert kwargs["deferred_errors"] is None
+            assert kwargs["pending_tasks"] is channel.pending_kv_append_tasks
+            assert kwargs["pending_tensors"] is channel.pending_kv_append_tensors
+            assert kwargs["deferred_errors"] is channel.deferred_kv_append_wait_errors
+            kwargs["deferred_errors"].append("ValueError: failed")
             return outcome
 
-    worker = _Worker(_kv_capacity_engine=Engine())
+    worker = _Worker(_kv_capacity_engine=Engine(), _async_dma=channel)
     method = _METHODS["_wait_pending_kv_append_tasks"]
 
     assert method(worker, defer_errors=True) == 3
-    assert worker._deferred_kv_append_wait_errors == ["ValueError: failed"]
+    assert channel.deferred_kv_append_wait_errors == ["ValueError: failed"]
+    assert not hasattr(worker, "_deferred_kv_append_wait_errors")
 
 
 def test_moe_counts_outcome_copies_all_five_rebound_values():

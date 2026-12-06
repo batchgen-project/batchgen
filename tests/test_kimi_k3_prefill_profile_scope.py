@@ -292,6 +292,6 @@ def test_prefill_config_boundary_uses_pure_bound_readers_and_no_worker_parameter
         assert len(reader.body) == 1
         assert ast.unparse(reader.body[0]) == "return self._" + name
         assert keywords[name] == "self." + reader_name
-    assert keywords["pending_kv_append_tasks"] == "getattr(self, '_pending_kv_append_tasks', ())"
+    assert keywords["pending_kv_append_tasks"] == "self._ensure_async_dma().pending_kv_append_tasks"
     assert not any(isinstance(node, ast.Lambda) for node in ast.walk(caller))
     assert not any(isinstance(node, ast.Lambda) for node in ast.walk(engine))

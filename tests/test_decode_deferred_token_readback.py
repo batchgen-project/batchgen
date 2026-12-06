@@ -305,6 +305,8 @@ def _make_worker(ns, seqs, stream, log):
     book = Book(seqs, first_token=lambda s: 3 + s.global_idx)
     by_uuid = {s.uuid: s for s in seqs}
     kv_waits = []
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+    async_dma = DecodeRoundAsyncChannel()
     worker = ns["_ProbeWorker"](
         rank=0,
         eos_token_ids=[EOS],
@@ -313,9 +315,11 @@ def _make_worker(ns, seqs, stream, log):
         _local_to_uuid_map={i: s.uuid for i, s in enumerate(seqs)},
         global_batch=SimpleNamespace(get_sequence=by_uuid.get),
         _decode_tokens_unread=False,
-        _pending_kv_append_tasks=[],
+        _async_dma=async_dma,
+        _pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
         kv_waits=kv_waits,
     )
+    worker._ensure_async_dma = lambda: worker._async_dma
     worker._cohort_shutdown_probe = None
     attach_trajectory_state(worker, trajectory_book=book)
 

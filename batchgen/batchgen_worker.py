@@ -1025,12 +1025,11 @@ class BatchGenWorker:
 		self._step_observability_engine = StepObservabilityEngine()
 		self._rank_sync_engine = RankSyncEngine(nccl_port=self.pynccl_port_base)
 		self._async_dma = DecodeRoundAsyncChannel()
-		# Phase 5.1b of worker decouple (issue #175): dual-path gate for the
-		# KVCacheManager stats tier. NATIVE=1 routes the 3 read-only stat
-		# helpers through `batchgen.worker.kv_manager.KVCacheManager`.
-		# COMPARE=1 runs both paths and asserts equal results.
-		self._kv_stats_native = os.environ.get("BATCHGEN_WORKER_KV_STATS_NATIVE", "0") == "1"
-		self._kv_stats_compare = os.environ.get("BATCHGEN_WORKER_KV_STATS_COMPARE", "0") == "1"
+		# Cumulative decode counters persist across prefill/decode switches.
+		self._cumulative_decode_iterations = 0
+		self._cumulative_decode_boundaries = 0
+		self._cumulative_boundary_ms = 0.0
+		self._cumulative_forward_ms = 0.0
 		# Decode criticality probe. The model's graph adapter parses the request
 		# from batchgen_debug and builds the probe; the worker only holds the
 		# round's request (set at decode configure), the probe installed in the
@@ -1937,8 +1936,6 @@ class BatchGenWorker:
 				enable_host_kv_eviction=self.enable_host_kv_eviction,
 				host_kv_chunk_size=self.host_kv_chunk_size,
 				prefix_cache_debug_stats=self.prefix_cache_debug_stats,
-				kv_stats_native=self._kv_stats_native,
-				kv_stats_compare=self._kv_stats_compare,
 				shared_prefix_admission=self.shared_prefix_admission,
 			),
 			sched=SchedulingState(
@@ -1966,14 +1963,18 @@ class BatchGenWorker:
 			self._phase_runtime = runtime
 		return runtime
 
+	def _ensure_async_dma(self) -> DecodeRoundAsyncChannel:
+		async_dma = getattr(self, "_async_dma", None)
+		if async_dma is None:
+			from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+			async_dma = DecodeRoundAsyncChannel()
+			self._async_dma = async_dma
+		return async_dma
+
 	@property
 	def _held_decode_phase_context(self) -> Optional[DecodePhaseContext]:
 		runtime = getattr(self, "_phase_runtime", None)
 		return None if runtime is None else runtime.held_decode_phase_context
-
-	@_held_decode_phase_context.setter
-	def _held_decode_phase_context(self, value: Optional[DecodePhaseContext]) -> None:
-		self._ensure_phase_runtime().held_decode_phase_context = value
 
 	def _enter_decode_phase_context(self) -> None:
 		"""Decode-phase entry: build and pin the phase's ONE admission context."""
@@ -3027,7 +3028,7 @@ class BatchGenWorker:
 		if status == _DECODE_WAIT_ABANDONED:
 			ring.abandon(step.slot)
 			return _DECODE_WAIT_ABANDONED
-		if self._pending_kv_append_tasks:
+		if self._ensure_async_dma().pending_kv_append_tasks:
 			self._wait_pending_kv_append_tasks(
 				defer_errors=True, device_sync=not overlapped
 			)
@@ -3055,17 +3056,17 @@ class BatchGenWorker:
 		)
 
 	def _poll_until(self, ready, deadline) -> bool:
-		return self._rank_sync_engine._poll_until(
+		return self._rank_sync_engine.poll_until(
 			rank=self.rank, ready=ready, deadline=deadline,
 		)
 
 	def _pending_kv_appends_done(self) -> bool:
-		return self._rank_sync_engine._pending_kv_appends_done(
-			pending_tasks=getattr(self, "_pending_kv_append_tasks", ()),
+		return self._rank_sync_engine.pending_kv_appends_done(
+			pending_tasks=self._ensure_async_dma().pending_kv_append_tasks,
 		)
 
 	def _record_quiesce_device_event(self):
-		return self._rank_sync_engine._record_quiesce_device_event(
+		return self._rank_sync_engine.record_quiesce_device_event(
 			QuiesceContext(rank=self.rank, torch_device=self.torch_device),
 		)
 
@@ -3078,7 +3079,7 @@ class BatchGenWorker:
 			self._rank_sync_engine,
 			QuiesceContext(
 				rank=self.rank, torch_device=self.torch_device,
-				pending_kv_append_tasks=getattr(self, "_pending_kv_append_tasks", ()),
+				pending_kv_append_tasks=self._ensure_async_dma().pending_kv_append_tasks,
 			),
 			pending_async_task=pending_async_task,
 			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
@@ -3224,18 +3225,8 @@ class BatchGenWorker:
 		)
 
 	def _pending_kv_append_tensor_list(self) -> list:
-		"""The append-tensor list, created here so both halves share ONE.
-
-		The pre-move bodies created this list on first use INSIDE the launch
-		and found it with hasattr on every later append, so it has to exist
-		before the engine runs: a copy would strand the tensors the in-flight
-		D2H copies read from, and the per-step drain clears the SAME object.
-		An empty list reads exactly as that hasattr miss did, because the
-		drain's only use of it is ``clear()``.
-		"""
-		if not hasattr(self, '_pending_kv_append_tensors'):
-			self._pending_kv_append_tensors = []
-		return self._pending_kv_append_tensors
+		"""Return the single round-owned append-tensor keepalive list."""
+		return self._ensure_async_dma().pending_kv_append_tensors
 
 	def _flush_deferred_kv_to_host(self) -> None:
 		# Resolve values and live collaborators at the worker boundary.
@@ -3245,12 +3236,11 @@ class BatchGenWorker:
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
 		from batchgen.worker.kv_capacity_engine import GPU_KV_UNCHANGED
+		async_dma = self._ensure_async_dma()
 		outcome = engine._flush_deferred_kv_to_host(
 			self._deferred_kv_flush_context(),
-			# A worker-owned container passed explicitly, exactly as the
-			# pending KV-append channel reaches _wait_pending_kv_append_tasks.
-			getattr(self, "_pending_kv_append_tasks", None),
-			self._pending_kv_append_tensor_list(),
+			async_dma.pending_kv_append_tasks,
+			async_dma.pending_kv_append_tensors,
 			_ensure_host_kv_append_capacity=self._ensure_host_kv_append_capacity,
 		)
 		# The channel reset, in the order the pre-move tail wrote it. The early
@@ -3329,12 +3319,11 @@ class BatchGenWorker:
 			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
+		async_dma = self._ensure_async_dma()
 		return engine._append_decode_kv_to_host_aux_async(
 			self._decode_phase_context(),
-			# The same two worker-owned containers as the deferred flush; this
-			# body drains them itself at its cap, so they come in by reference.
-			getattr(self, "_pending_kv_append_tasks", None),
-			self._pending_kv_append_tensor_list(),
+			async_dma.pending_kv_append_tasks,
+			async_dma.pending_kv_append_tensors,
 			layer_idx,
 			batch,
 			k_tensor,
@@ -3894,11 +3883,7 @@ class BatchGenWorker:
 			keep_buffers=keep_buffers,
 		)
 
-	# Phase 5.1b of worker decouple (issue #175): the 3 read-only KV stat
-	# helpers below route through `KVCacheManager` when
-	# BATCHGEN_WORKER_KV_STATS_NATIVE=1; COMPARE=1 runs both paths and
-	# asserts equal results. Phase 5.1c deletes the legacy bodies after
-	# parity validation.
+	# Read-only KV stats route unconditionally through KVCacheManager.
 
 	def _get_host_kv_free_pages(self) -> int:
 		# Resolve values and live collaborators at the worker boundary.
@@ -6101,9 +6086,8 @@ class BatchGenWorker:
 						# the CPU thread may not have run yet, so torch.cuda.synchronize
 						# would have nothing to wait for. Wait on every captured future
 						# first, then sync the device to flush the d2h stream.
-						from batchgen.models.wrappers.attention import AttnWrapperBase as _AWB
 						_offload_wait_start = time.perf_counter()
-						num_retired = _AWB.retire_pending_prefill_offloads(
+						num_retired = AttnWrapperBase.retire_pending_prefill_offloads(
 							device=self.torch_device,
 							reason="end of prefill",
 						)
@@ -7230,7 +7214,7 @@ class BatchGenWorker:
 			token_cap=self._server_prefill_token_cap(),
 			attn_group_size=self._prefill_attn_tp_size(),
 			live_phase_key=self._live_phase_key,
-			pending_kv_append_tasks=getattr(self, "_pending_kv_append_tasks", ()),
+			pending_kv_append_tasks=self._ensure_async_dma().pending_kv_append_tasks,
 			phase_k3_prefill_profile=self._read_phase_prefill_profile,
 			phase_prefill_debug=self._read_phase_prefill_debug,
 			prefix=self._prefix,
@@ -8276,13 +8260,11 @@ class BatchGenWorker:
 	def _close_active_prefix_materializations(self) -> None:
 		"""Release temporary prefix-prefill GPU buffers after success or error."""
 
-		from batchgen.models.wrappers.attention import AttnWrapperBase as _AWB
-
-		phase_state.bind_prepack(_AWB, prefill_prefix_materialization=None)
+		phase_state.bind_prepack(AttnWrapperBase, prefill_prefix_materialization=None)
 		if not self._prefix.active_prefix_materializations:
 			return
 		try:
-			_AWB.retire_pending_prefill_offloads(
+			AttnWrapperBase.retire_pending_prefill_offloads(
 				device=self.torch_device,
 				reason="prefix materialization cleanup",
 			)
@@ -8882,8 +8864,6 @@ class BatchGenWorker:
 		layer's prefix into the wrong row, and attention would read plausible
 		numbers from the wrong depth.
 		"""
-		from batchgen.models.wrappers.attention import AttnWrapperBase
-
 		layer_map = AttnWrapperBase.current_phase_state().prefill_pool_layer_map
 		if not layer_map:
 			raise RuntimeError(
@@ -9158,7 +9138,6 @@ class BatchGenWorker:
 		``_finish_prefill_pool_wave`` publishes the segments and drops the
 		pseudo-sequence page tables the check reads back through.
 		"""
-		from batchgen.models.wrappers.attention import AttnWrapperBase
 		from batchgen.prefix_reuse.offload_check import verify_pool_offload_rows
 
 		from batchgen.prefix_reuse.probe_guard import run_probe
@@ -11319,7 +11298,6 @@ class BatchGenWorker:
 		method had already assigned them. Explicit helpers and graph/model/KV
 		mutations stay live; a caught OOM that returns normally binds its outcome.
 		"""
-		from batchgen.models.wrappers.attention import AttnWrapperBase
 		from batchgen.worker.graph_runtime import GRAPH_SETUP_UNCHANGED, GraphSetupContext
 
 		debug_fn = getattr(self, "_debug_values", None)
@@ -11653,9 +11631,10 @@ class BatchGenWorker:
 					kv_engine = KVCapacityEngine()
 					self._kv_capacity_engine = kv_engine
 				decode_ctx = self._decode_phase_context()
-				pending_tasks = getattr(self, "_pending_kv_append_tasks", None)
-				pending_tensors = self._pending_kv_append_tensor_list()
-				deferred_errors = getattr(self, "_deferred_kv_append_wait_errors", None)
+				async_dma = self._ensure_async_dma()
+				pending_tasks = async_dma.pending_kv_append_tasks
+				pending_tensors = async_dma.pending_kv_append_tensors
+				deferred_errors = async_dma.deferred_kv_append_wait_errors
 
 				def _aux_layers_value():
 					return valid_layers
@@ -11838,15 +11817,9 @@ class BatchGenWorker:
 			batch,
 		)
 
-		# Async state
-		async_dma = getattr(self, "_async_dma", None)
-		if async_dma is None:
-			from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-			async_dma = DecodeRoundAsyncChannel()
-			self._async_dma = async_dma
+		# Async state (owned solely by DecodeRoundAsyncChannel)
+		async_dma = self._ensure_async_dma()
 		async_dma.reset_round()
-		self._pending_kv_append_tasks = async_dma.pending_kv_append_tasks
-		self._pending_kv_append_tensors = async_dma.pending_kv_append_tensors
 		_prep_out = prepare_decode_round(
 			batch=batch,
 			local_to_uuid_map=self._local_to_uuid_map,
@@ -11856,16 +11829,6 @@ class BatchGenWorker:
 		pending_load_uuids = _prep_out.pending_load_uuids
 		pending_load_local = _prep_out.pending_load_local
 		pending_load_global = _prep_out.pending_load_global
-
-		# Use cumulative counters that persist across prefill/decode switches
-		if not hasattr(self, '_cumulative_decode_iterations'):
-			self._cumulative_decode_iterations = 0
-		if not hasattr(self, '_cumulative_decode_boundaries'):
-			self._cumulative_decode_boundaries = 0
-		if not hasattr(self, '_cumulative_boundary_ms'):
-			self._cumulative_boundary_ms = 0.0
-		if not hasattr(self, '_cumulative_forward_ms'):
-			self._cumulative_forward_ms = 0.0
 
 		# Device-memory query for the heartbeat's dev_mem fields: one
 		# cudaMemGetInfo per throttled line, never per step, and no query at
@@ -12183,7 +12146,7 @@ class BatchGenWorker:
 				pending_step=_pending_step,
 				new_tokens_pinned=_new_tokens_pinned,
 				new_tokens_ready=_new_tokens_ready,
-				pending_kv_append_tasks=self._pending_kv_append_tasks,
+				pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
 				step_split=_step_split,
 				fwd_ring=_fwd_ring,
 				probe=_probe,
@@ -12244,20 +12207,16 @@ class BatchGenWorker:
 			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
-		deferred_errors = getattr(
-			self, "_deferred_kv_append_wait_errors", None
-		)
+		async_dma = self._ensure_async_dma()
 		outcome = engine._wait_pending_kv_append_tasks(
 			self._decode_phase_context(),
 			sync_distributed_errors=sync_distributed_errors,
 			defer_errors=defer_errors,
 			device_sync=device_sync,
-			pending_tasks=getattr(self, "_pending_kv_append_tasks", None),
-			pending_tensors=getattr(self, "_pending_kv_append_tensors", None),
-			deferred_errors=deferred_errors,
+			pending_tasks=async_dma.pending_kv_append_tasks,
+			pending_tensors=async_dma.pending_kv_append_tensors,
+			deferred_errors=async_dma.deferred_kv_append_wait_errors,
 		)
-		if outcome.new_deferred_errors is not None and deferred_errors is None:
-			self._deferred_kv_append_wait_errors = list(outcome.new_deferred_errors)
 		return outcome.num_tasks
 
 	def _rebuild_page_table_for_batch(
