@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -17,7 +18,8 @@ def _install_native_loader_stub() -> None:
         return
     try:
         importlib.import_module("batchgen.native_loader")
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logging.warning("Installing CPU test stub for batchgen.native_loader: %s", exc)
         stub = types.ModuleType("batchgen.native_loader")
         stub.core_engine = SimpleNamespace()
         sys.modules["batchgen.native_loader"] = stub
