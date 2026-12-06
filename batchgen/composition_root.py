@@ -7,7 +7,15 @@ module rather than importing concrete model packages directly.
 
 from __future__ import annotations
 
-from batchgen.models.composition import create_local_parameter_server
+from batchgen.models.composition import (
+    UnknownModelByteSizeError,
+    create_local_parameter_server,
+    get_declared_host_weight_budgets,
+    get_model_byte_size,
+    get_model_launch_capabilities,
+    require_cuda_graph_flag_supported,
+    verify_published_distributed_weight_store,
+)
 
 MODULE_CONTRACT = {
     "purpose": "Sole authorized process composition root exposing narrow model-provider factories to server and worker entrypoints.",
@@ -19,5 +27,11 @@ MODULE_CONTRACT = {
 }
 
 __all__ = [
+    "UnknownModelByteSizeError",
     "create_local_parameter_server",
+    "get_declared_host_weight_budgets",
+    "get_model_byte_size",
+    "get_model_launch_capabilities",
+    "require_cuda_graph_flag_supported",
+    "verify_published_distributed_weight_store",
 ]

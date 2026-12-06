@@ -47,7 +47,7 @@ from .set_basic_config import set_basic_config
 from .planner import DeepSeekV3Planner, deepseekv3_server_layout
 
 from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
-from batchgen.server.process_utils import get_model_byte_size
+from batchgen.models.host_weight_budgets import get_model_byte_size
 
 def ceil_div(x: int, y: int) -> int:
     """

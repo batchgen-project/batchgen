@@ -31,7 +31,7 @@ from .deepseekv2.configuration_deepseek_v2 import DeepseekV2Config as HFDeepseek
 from .deepseekv3.configuration_deepseek_v3 import DeepseekV3Config as HFDeepseekV3Config
 from ...ckpt_converter.ckpt_converter import ckpt_converter
 from batchgen.config.model_registry import load_config
-from batchgen.server.process_utils import get_model_byte_size
+from batchgen.models.host_weight_budgets import get_model_byte_size
 from batchgen.eventlog.process import native_log_level
 
 try:

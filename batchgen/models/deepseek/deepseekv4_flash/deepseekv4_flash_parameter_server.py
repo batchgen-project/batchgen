@@ -25,7 +25,7 @@ import torch
 
 from batchgen.ckpt_converter.ckpt_converter import ckpt_converter
 from batchgen.config.model_registry import load_config
-from batchgen.server.process_utils import get_model_byte_size
+from batchgen.models.host_weight_budgets import get_model_byte_size
 
 from .tensor_contract import build_v4_weight_contract
 from batchgen.eventlog.process import native_log_level
