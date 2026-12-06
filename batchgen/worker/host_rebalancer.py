@@ -23,6 +23,13 @@ the node topology; the handler is pure and deterministic.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Group cross-node host-KV migration operations into conflict-free parallel execution rounds.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": ('batchgen.worker.kv_migration_types',),
+}
+
 from typing import TYPE_CHECKING, List, Sequence
 
 if TYPE_CHECKING:

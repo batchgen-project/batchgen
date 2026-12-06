@@ -1,5 +1,12 @@
 """Node-local worker readiness signaling."""
 
+MODULE_CONTRACT = {
+    "purpose": 'Node-local worker readiness signaling helpers.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import logging
 from typing import Any, Optional
 

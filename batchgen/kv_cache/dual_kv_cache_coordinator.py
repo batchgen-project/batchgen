@@ -12,6 +12,16 @@ as a drop-in replacement.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Model-agnostic dual GPU paged KV coordinator pairing primary and auxiliary GPU pools.',
+    "state_lifetime": 'phase',
+    "owned_mutable_state": (
+        'DualKVCacheCoordinator.primary',
+        'DualKVCacheCoordinator.auxiliary',
+    ),
+    "allowed_collaborators": ('batchgen.kv_cache.gpu_paged_kv_manager',),
+}
+
 import contextlib
 import logging
 from dataclasses import dataclass

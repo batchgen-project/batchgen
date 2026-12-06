@@ -35,6 +35,13 @@ every rejection would leak the charge and shrink the pool forever.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Shared-prefix-aware refcounted capacity accounting ledger for prefill and decode admission.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 

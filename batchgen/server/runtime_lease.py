@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Validation and lifetime ownership of launcher-transferred GPU lane leases.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": ('LaneLease._fd',),
+    "allowed_collaborators": (),
+}
+
 import fcntl
 import hashlib
 import json

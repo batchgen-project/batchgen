@@ -1,5 +1,16 @@
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Model-agnostic sliding-window attention (SWA) GPU paged KV cache manager.',
+    "state_lifetime": 'phase',
+    "owned_mutable_state": ('SWAGPUPagedKVCacheManager._swa_states',),
+    "allowed_collaborators": (
+        'batchgen.kv_cache.coordinator_utils',
+        'batchgen.kv_cache.gpu_paged_kv_manager',
+        'batchgen.kv_cache.position_mapped_gpu_paged_kv_manager',
+    ),
+}
+
 from dataclasses import dataclass
 from typing import Optional, Sequence, Union
 

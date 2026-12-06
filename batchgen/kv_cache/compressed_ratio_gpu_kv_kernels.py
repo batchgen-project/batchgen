@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Model-agnostic GPU kernels for compressed-ratio paged KV cache writes and reads.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 from typing import Optional
 
 import torch

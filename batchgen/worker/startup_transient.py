@@ -33,6 +33,13 @@ startup; a capture runs once per process, so it is measured once.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Measure and represent startup decode transient device memory overhead above steady state.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import dataclasses
 import logging
 from dataclasses import dataclass

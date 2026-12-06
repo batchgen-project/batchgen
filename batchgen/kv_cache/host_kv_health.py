@@ -13,6 +13,13 @@ belongs on a periodic line only, never on a per-step path.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Format one-line host-KV region health summaries for decode heartbeats.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 
 def format_host_kv_health(region: str, stats) -> str:
 	"""Format audited host-KV stats; plain ``get_stats()`` output is rejected."""

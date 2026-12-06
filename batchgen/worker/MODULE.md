@@ -20,13 +20,13 @@ state across module boundaries.
 | Worker process watchdogs, startup-phase reporting, manager hook/phase contract verification, ordered runtime teardown | `batchgen/worker/worker_lifecycle_engine.py` | `process` | CPU-importable; `server_worker_main_loop._shutdown_worker_runtime` delegates here |
 | Immutable rank/world/node/decode-group identity & ownership predicates | `batchgen/worker/rank_context.py` | `process` | Pure value object + predicates (`owns_sequence`, `owns_host_kv`) |
 | Node-shared memfd allocation & int64/tensor IPC helpers | `batchgen/worker/node_memory_allocator.py` | `process` | CPU-importable leaf; breaks `batchgen_worker <-> replica_transport_engine` cycle |
-| Weight replica transport & cross-node synchronization | `batchgen/worker/replica_transport_engine.py` | `process` | Never imports `batchgen_worker` |
+| Weight replica transport & cross-node synchronization | `batchgen/worker/replica_transport_engine.py` | `phase` | Never imports `batchgen_worker` |
 | Rank collectives, decode MoE rank counts, cohort shutdown probe | `batchgen/worker/rank_sync_engine.py` | `process` | No KV/DMA ownership (`RankSync <-> KV` cycle eliminated) |
 | Prefix-reuse sequence states, pool pseudo-sids, digest cache, credit latches | `batchgen/worker/prefix_reuse_state.py` | `process` | Single writer of prefix sequence states |
 | Decode CUDA-graph state handles, capture-once guard, model-agnostic capture orchestration | `batchgen/worker/graph_runtime.py` | `process` | Model-specific capture/replay lives on `ModelCudaGraphAdapter` |
 | Active local sequence index table, slot mapping, monotonic row epoch | `batchgen/worker/sequence_table.py` | `batch` | Single writer of `_row_epoch` and local-to-UUID slot bindings |
-| Trajectory token buffers, slot allocation/release, decoded-token slices, frontier mirror | `batchgen/worker/trajectory_store.py` | `batch` | Single writer of trajectory buffers and pass mirrors |
-| Completion detokenization, usage accounting, logprobs attachment, IPC result delivery | `batchgen/worker/completion.py` | `batch` | CPU-importable; `CompletionOutlet` owns result framing and delivery |
+| Trajectory token buffers, slot allocation/release, decoded-token slices, frontier mirror | `batchgen/worker/trajectory_store.py` | `process` | Single writer of trajectory buffers and pass mirrors |
+| Completion detokenization, usage accounting, logprobs attachment, IPC result delivery | `batchgen/worker/completion.py` | `phase` | CPU-importable; `CompletionOutlet` owns result framing and delivery |
 | Opt-in per-sequence top-k token logprob readback history | `batchgen/worker/token_logprobs.py` | `batch` | Zero allocation when `logprobs` is not requested |
 | Phase-scoped decode context lifecycle & GPU-KV rebind / active-phase invariants | `batchgen/worker/phase_runtime.py` | `phase` | Single writer of `held_decode_phase_context`; refuses mid-phase GPU-KV rebind |
 | Frozen admission context bundles (`RankFacts`, `SchedulingState`, `DecodePhaseContext`, `PrefillPhaseContext`) | `batchgen/worker/admission/context.py` | `phase` | Frozen dataclasses; no behavior |
@@ -34,7 +34,7 @@ state across module boundaries.
 | Serve-group (`G>1`) host-KV, prefix-state, segment, KDA record, and trajectory mirror collective | `batchgen/worker/prefill_mirror.py` | `phase` | CPU-importable; unconditional `all_gather_object` outside leader branch |
 | Prefill wave planning, pool construction, chunk execution, prepacked prefill driver | `batchgen/worker/prefill_engine.py` | `stateless` | Stateless engine over frozen contexts + explicit collaborators |
 | GPU/host KV capacity sizing, watermarks, migration planning/execution, host-KV reclaim | `batchgen/worker/kv_capacity_engine.py` | `stateless` | Receives `pool_segment_pages` by value (`Prefill <-> KV` cycle eliminated) |
-| Step observability, prefix-cache metrics, host-resource fields, drain telemetry | `batchgen/worker/step_observability_engine.py` | `stateless` | Exposes stateless context helpers (`emit_prefix_cache_metric_for_ctx`) |
+| Step observability, prefix-cache metrics, host-resource fields, drain telemetry | `batchgen/worker/step_observability_engine.py` | `process` | Owns Nsight capture window counters & phase clock; exposes `emit_prefix_cache_metric_for_ctx` |
 | Decoupled GPU decode wave driver, step replay, deferred readback/sampling harvest | `batchgen/worker/decode_engine.py` | `round` | Explicit parameters; zero worker references |
 | Round-owned async H2D/D2H DMA channel & cohort-shutdown quiesce | `batchgen/worker/async_dma_channel.py` | `round` | Owns `DecodeRoundAsyncChannel` and `quiesce_decode_for_cohort_shutdown` |
 | Resident device sampling-parameter tensors & cast host decisions | `batchgen/worker/sampling_residency.py` | `round` | Rebuilds only on composition/row epoch change |
@@ -46,6 +46,22 @@ state across module boundaries.
 | Page-boundary plan execution | `batchgen/worker/admission/boundary_executor.py` | `stateless` | Stateless executor; receives `kv_capacity_engine` kw-only arg |
 | Status-transition plan vocabulary (`StatusEdge`, `TransitionPlan`, `apply_or_raise`) | `batchgen/worker/admission/plan.py` | `stateless` | Single vocabulary for `SequenceBatch` status changes |
 | Tensor-based cross-rank completion & decode-UUID synchronization (`SyncCoordinator`, `CollectiveBackend`) | `batchgen/worker/sync.py` | `stateless` | Collective backend injected via protocol; AST-verified `MODULE_CONTRACT` |
+| Pure rank-0 page-boundary scheduling decisions | `batchgen/worker/boundary.py` | `stateless` | Pure boundary policy helper |
+| Worker cohort imported source revision identity (`CodeIdentity`) | `batchgen/worker/code_identity.py` | `process` | Computed once at cohort startup |
+| Pure GPU-capacity-bounded decode batch admission selection | `batchgen/worker/decode.py` | `stateless` | Pure decode selection & capacity reduction |
+| One-shot decode profile capture state machine (`DecodeProfileCapture`) | `batchgen/worker/decode_profile.py` | `round` | Armed via server debug state |
+| Conflict-free cross-node host-KV migration round grouping | `batchgen/worker/host_rebalancer.py` | `stateless` | Pure round grouper |
+| Pure UUID / local-slot / global-index lookup helpers | `batchgen/worker/indexing.py` | `stateless` | Pure index mapping helpers |
+| Worker-side per-sequence KDA recurrent host-record lifecycle helpers | `batchgen/worker/kda_lifecycle.py` | `stateless` | Explicit store parameter; no hidden worker state |
+| Read-only KV stats facade, page-table capacity math, pool/watermark/migration planning | `batchgen/worker/kv_manager.py` | `stateless` | Pure planning + backend protocol |
+| Frozen cross-node host-KV migration value types (`MigrationOp`, `HostKVStats`) | `batchgen/worker/kv_migration_types.py` | `stateless` | Pure frozen dataclasses |
+| Pure host/GPU KV capacity arithmetic and per-node capacity verdicts | `batchgen/worker/kv_plan.py` | `stateless` | Pure arithmetic |
+| Pure host-KV-capacity-bounded prefill wave selection | `batchgen/worker/prefill.py` | `stateless` | Pure prefill candidate selection |
+| Immutable worker cohort runtime configuration snapshot (`ServerConfig`) | `batchgen/worker/server_config.py` | `process` | Published at startup readiness |
+| Shared-prefix refcounted capacity accounting ledger | `batchgen/worker/shared_prefix_charge.py` | `stateless` | Pure accounting ledger |
+| Lock-free shared startup phase reporter & watchdog | `batchgen/worker/startup_phases.py` | `process` | Shared between server and workers |
+| Startup decode transient device memory measurement (`StartupTransient`) | `batchgen/worker/startup_transient.py` | `process` | Measured once at startup |
+| Continuous-decode forward CUDA-event timing ring (`ForwardEventRing`) | `batchgen/worker/step_timing.py` | `round` | Drives rank-0 decode heartbeat timing |
 
 ## Boundary Rules (Enforced Statically)
 

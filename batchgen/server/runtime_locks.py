@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Host-local flock lifetime locks preventing conflicting BatchGen runtimes.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": ('RuntimeLocks._fds',),
+    "allowed_collaborators": (
+        'batchgen.server.process_utils',
+        'batchgen.server.runtime_identity',
+    ),
+}
+
 import fcntl
 import logging
 import os

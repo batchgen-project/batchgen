@@ -38,6 +38,13 @@ Imports: stdlib only (no torch, no batchgen).
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Pure host and GPU KV capacity arithmetic and per-node capacity verdicts.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import math
 from dataclasses import dataclass
 from typing import Dict, Iterable, Mapping, Optional, Tuple

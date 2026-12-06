@@ -22,6 +22,13 @@ structural absence).
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Worker-side per-sequence KDA recurrent host-record allocation, offload, restore, and release helpers.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import logging
 from typing import Iterable, Sequence, Tuple
 

@@ -24,6 +24,13 @@ consumes; the handler is pure and deterministic.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Pure host-KV-capacity-bounded prefill wave selection and wave cap records.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": ('batchgen.worker.shared_prefix_charge',),
+}
+
 import logging
 import math
 from dataclasses import dataclass

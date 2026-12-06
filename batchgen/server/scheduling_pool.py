@@ -8,6 +8,16 @@ IntakePool at decision boundaries.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Fixed-capacity pool of tokenized sequences and active batch trackers awaiting worker admission.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'SchedulingPool._entries',
+        'SchedulingPool._trackers',
+    ),
+    "allowed_collaborators": ('batchgen.server.intake_pool',),
+}
+
 import logging
 import threading
 import time

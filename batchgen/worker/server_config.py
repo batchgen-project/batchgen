@@ -41,6 +41,13 @@ Every value is reported as its owner holds it, never re-derived:
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Immutable worker cohort runtime configuration snapshot (layouts, buckets, KV pools, capacities).',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple

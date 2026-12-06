@@ -1,5 +1,15 @@
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Model-agnostic GPU paged KV manager with explicit logical-to-physical position mapping.',
+    "state_lifetime": 'phase',
+    "owned_mutable_state": ('PositionMappedGPUPagedKVCacheManager._sequences',),
+    "allowed_collaborators": (
+        'batchgen.kv_cache.coordinator_utils',
+        'batchgen.kv_cache.gpu_paged_kv_manager',
+    ),
+}
+
 from typing import Optional, Sequence, Union
 
 import torch

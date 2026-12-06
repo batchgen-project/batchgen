@@ -1,5 +1,20 @@
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Model-agnostic GPU paged KV pool allocator, CUDA-graph page-table manager, and bulk host/GPU transfer engine.',
+    "state_lifetime": 'phase',
+    "owned_mutable_state": (
+        'GPUPagedKVCacheManager._sequences',
+        'GPUPagedKVCacheManager._free_pages',
+        'GPUPagedKVCacheManager._page_table',
+    ),
+    "allowed_collaborators": (
+        'batchgen.cuda_graph.vmm_arena',
+        'batchgen.kv_cache.coordinator_utils',
+        'batchgen.kv_cache.gpu_kv_kernels',
+    ),
+}
+
 import contextlib
 import logging
 import os

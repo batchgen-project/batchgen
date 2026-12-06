@@ -31,6 +31,16 @@ time written by a worker is directly comparable in the manager.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Lock-free shared startup phase reporter and startup phase watchdog between server and workers.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'StartupPhaseReporter._phase',
+        'StartupPhaseWatchdog._thread',
+    ),
+    "allowed_collaborators": (),
+}
+
 import contextlib
 import logging
 import threading

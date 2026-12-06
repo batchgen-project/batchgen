@@ -2,6 +2,38 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Server-side worker pool process supervisor, parameter-server/host-KV bootstrap, restart and teardown orchestrator.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'WorkerManager.workers',
+        'WorkerManager.parameter_server_instance',
+        'WorkerManager.host_kv_manager',
+        'WorkerManager._generation',
+        'WorkerManager._debug_state',
+    ),
+    "allowed_collaborators": (
+        'batchgen.batchgen_worker',
+        'batchgen.composition_root',
+        'batchgen.kv_cache.dual_host_kv_coordinator',
+        'batchgen.kv_cache.host_kv_mananger_config',
+        'batchgen.memfd',
+        'batchgen.parameter_server_client',
+        'batchgen.prefix_reuse.config',
+        'batchgen.server.gpu_arch',
+        'batchgen.server.process_utils',
+        'batchgen.server.restart_coordinator',
+        'batchgen.server.runtime_lease',
+        'batchgen.server.runtime_locks',
+        'batchgen.server.server_args',
+        'batchgen.server.weight_store_staging',
+        'batchgen.server_worker_main_loop',
+        'batchgen.worker.code_identity',
+        'batchgen.worker.server_config',
+        'batchgen.worker.startup_phases',
+    ),
+}
+
 import contextlib
 import gc
 import json

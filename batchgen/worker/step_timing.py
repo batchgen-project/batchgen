@@ -21,6 +21,16 @@ logic is testable on CPU with fake events.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Continuous-decode forward CUDA-event timing ring for rank-0 heartbeat reporting.',
+    "state_lifetime": 'round',
+    "owned_mutable_state": (
+        'ForwardEventRing._pending',
+        'ForwardEventRing._pool',
+    ),
+    "allowed_collaborators": (),
+}
+
 from typing import Any, Callable, List, Optional, Protocol, Sequence, Tuple
 
 

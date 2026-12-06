@@ -16,6 +16,16 @@ marked GPU/host-resident.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Model-agnostic dual host-KV coordinator pairing primary and auxiliary paged host pools.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'DualHostKVCoordinator.primary',
+        'DualHostKVCoordinator.auxiliary',
+    ),
+    "allowed_collaborators": ('batchgen.kv_cache.host_kv_mananger_config',),
+}
+
 import logging
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple

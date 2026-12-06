@@ -33,6 +33,16 @@ brings up.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Multi-node coordinated worker-pool restart protocol over the control store.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (
+        'RestartCoordinator._generation',
+        'RestartCoordinator._follower_thread',
+    ),
+    "allowed_collaborators": (),
+}
+
 import json
 import logging
 import threading

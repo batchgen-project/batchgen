@@ -27,6 +27,13 @@ across ranks (candidates sorted by ``global_idx``).
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Pure GPU-capacity-bounded decode batch admission selection and capacity snapshot reduction.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": ('batchgen.worker.shared_prefix_charge',),
+}
+
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 

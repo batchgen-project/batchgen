@@ -18,6 +18,16 @@ routes its worker completion; it coexists with running batches.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'HTTP route registration for per-turn agent API (/v1/turns and /v1/sessions).',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        'batchgen.server.agent_sessions',
+        'batchgen.server.io_struct',
+    ),
+}
+
 import asyncio
 import json
 import time

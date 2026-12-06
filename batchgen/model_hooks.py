@@ -30,6 +30,13 @@ before serving rather than silently taking an implicit default.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Declare startup-verified model lifecycle, timing, and diagnostic hook signatures.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import inspect
 from typing import Any, List
 

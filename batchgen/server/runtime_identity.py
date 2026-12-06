@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Immutable run identity and shared-memory/IPC namespace names for one server instance.',
+    "state_lifetime": 'process',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import re
 import secrets
 import tempfile

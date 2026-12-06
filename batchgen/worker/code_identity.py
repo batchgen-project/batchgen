@@ -32,6 +32,13 @@ answer that does not parse, a repository without a commit -- yields revision
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": "Compute and serialize the worker cohort's immutable imported source revision identity.",
+    "state_lifetime": 'process',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import re
 import subprocess
 from dataclasses import dataclass

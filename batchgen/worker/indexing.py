@@ -15,6 +15,13 @@ is a typed view, not a state copy.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Pure UUID, local slot index, and global sequence index lookup helpers.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Mapping

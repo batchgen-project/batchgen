@@ -5,6 +5,13 @@ Classes:
     HostKVStats: Host KV cache utilization statistics for one rank
 """
 
+MODULE_CONTRACT = {
+    "purpose": 'Frozen value types (MigrationOp, HostKVStats) for cross-node host-KV migration.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 from dataclasses import dataclass
 
 

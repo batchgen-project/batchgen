@@ -7,6 +7,13 @@ request/response shapes for batch execution, file management, and worker input.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": 'Pydantic HTTP request/response schemas and batch object builders for the server API.',
+    "state_lifetime": 'stateless',
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import logging
 from datetime import datetime
 from enum import Enum

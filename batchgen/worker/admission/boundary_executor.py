@@ -23,18 +23,18 @@ MODULE_CONTRACT = {
         "completion/eviction release, host growth, status application, GPU page "
         "extension, on-hold, and async host-to-GPU KV load."
     ),
-    "state_lifetime": "round",
+    "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.decode_dp_group",
         "batchgen.kv_cache.dual_kv_cache_coordinator",
         "batchgen.lifespan",
         "batchgen.sequence",
-        "batchgen.worker",
         "batchgen.worker.admission.boundary_planner",
         "batchgen.worker.admission.plan",
         "batchgen.worker.decode_engine",
         "batchgen.worker.indexing",
+        "batchgen.worker.kda_lifecycle",
         "batchgen.worker.kv_capacity_engine",
     ),
     "reads": (
