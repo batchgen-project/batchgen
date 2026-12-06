@@ -2051,15 +2051,29 @@ class BatchGenWorker:
 			prefix_state_owner=self._prefix,
 			traj_store=getattr(self, "_traj", None),
 			owns_host_kv=self._owns_host_kv,
-			finalize_trajectory_frontiers=lambda: self._finalize_trajectory_frontiers(),
+			finalize_trajectory_frontiers=(
+				self._finalize_trajectory_frontiers if trajectory else None
+			),
 			recurrent_record_mirror_payload=self._recurrent_record_mirror_payload,
 			adopt_recurrent_record_mirror=self._adopt_recurrent_record_mirror,
-			reserve_trajectory_arenas=lambda ids: self._reserve_trajectory_arenas(ids),
-			trajectory_restore_payload=lambda: self._trajectory_restore_payload(),
-			trajectory_session_summary=lambda: self._trajectory_session_summary(),
-			fold_trajectory_session_groups=lambda gathered: self._fold_trajectory_session_groups(gathered),
-			adopt_mirrored_trajectory_arenas=lambda payload: self._adopt_mirrored_trajectory_arenas(payload),
-			trajectory_group_rank=lambda: self._trajectory_group_geometry()[1],
+			reserve_trajectory_arenas=(
+				self._reserve_trajectory_arenas if trajectory else None
+			),
+			trajectory_restore_payload=(
+				self._trajectory_restore_payload if trajectory else None
+			),
+			trajectory_session_summary=(
+				self._trajectory_session_summary if trajectory else None
+			),
+			fold_trajectory_session_groups=(
+				self._fold_trajectory_session_groups if trajectory else None
+			),
+			adopt_mirrored_trajectory_arenas=(
+				self._adopt_mirrored_trajectory_arenas if trajectory else None
+			),
+			trajectory_group_geometry=(
+				self._trajectory_group_geometry if trajectory else None
+			),
 			dist_module=dist,
 		)
 
