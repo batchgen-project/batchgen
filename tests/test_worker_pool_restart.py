@@ -3756,7 +3756,10 @@ def test_the_quiesce_holds_no_thread_and_blocks_only_after_its_probes():
     )
     probes = [
         index for index, stmt in enumerate(helper.body)
-        if "self._poll_until" in _called_funcs(stmt)
+        if any(
+            call in _called_funcs(stmt)
+            for call in ("self._poll_until", "rank_sync._poll_until")
+        )
     ]
     assert len(probes) == 3, (
         "three stages must be proven before anything blocks -- appends, the "

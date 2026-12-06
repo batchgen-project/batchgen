@@ -16,10 +16,18 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "batchgen/worker/rank_sync_engine.py"
+ASYNC_DMA = ROOT / "batchgen/worker/async_dma_channel.py"
 WORKER = ROOT / "batchgen/batchgen_worker.py"
 
 
 def engine_method(name):
+    if name == "_quiesce_decode_for_cohort_shutdown":
+        tree = ast.parse(ASYNC_DMA.read_text())
+        return copy.deepcopy(next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "quiesce_decode_for_cohort_shutdown"
+        ))
     cls = next(node for node in ast.parse(ENGINE.read_text()).body
                if isinstance(node, ast.ClassDef) and node.name == "RankSyncEngine")
     return copy.deepcopy(next(node for node in cls.body
@@ -41,10 +49,16 @@ def load_rank_sync(namespace):
                  and any(isinstance(target, ast.Name)
                          and target.id.startswith("_COHORT_QUIESCE_")
                          for target in node.targets))]
+    dma_tree = ast.parse(ASYNC_DMA.read_text())
+    dma_nodes = [
+        node for node in dma_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "quiesce_decode_for_cohort_shutdown"
+    ]
     for name, value in dict(__name__=__name__, dataclass=dataclasses.dataclass, gc=gc,
                             logging=logging, os=os, socket=socket, time=time).items():
         namespace.setdefault(name, value)
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ENGINE), "exec"), namespace)
+    exec(compile(ast.Module(body=nodes + dma_nodes, type_ignores=[]), str(ENGINE), "exec"), namespace)
     return namespace
 
 
