@@ -36,6 +36,7 @@ python -m batchgen.launch_http_server \
     --prefill-attention-tp 8 \
     --prefill-moe-mode resident_ep \
     --decode-attention-tp 8 \
+    --enable-prefix-cache \
     --fast-init \
     --max-model-len 73728 \
     --storage-path /shared/storage/hy4
@@ -43,7 +44,8 @@ python -m batchgen.launch_http_server \
 
 Notes:
 
-- `--max-model-len 73728` supports 64K-token prompts plus 4K-token completions (such as `nqa64k-distinct-v1`); pass `--max-model-len 32768` or `-1` if your workload uses shorter contexts.
+- `--enable-prefix-cache` enables the dual-region (MLA latent + page-split FP8 DSA indexer) in-wave prefix pool, prefix-aware `packing_v2` DP-group placement, Host-KV deduplication, and GPU decode page sharing.
+- `--max-model-len 73728` supports 64K-token prompts plus 4K-token completions (such as `nqa64k-distinct-v1` and `nqa64k-grouped-v1`); pass `--max-model-len 32768` or `-1` if your workload uses shorter contexts.
 - `--gpu-memory-frac` defaults to `0.90`, yielding ~21.7 GiB/rank of device KV cache (~3,930 64-token pages per DP group = 1,006,080 aggregate GPU KV tokens across 4 DP groups) while retaining headroom for whole-model CUDA graphs and 131K-token packed prefill micro-batches.
 - Verify readiness via `curl -s http://127.0.0.1:10900/health` (`{"status":"healthy"}`).
 

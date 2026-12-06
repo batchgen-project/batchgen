@@ -10,6 +10,32 @@ from pathlib import Path
 
 
 DATE_RE = re.compile(r"(?<!\d)(20\d{2}/(?:0[1-9]|1[0-2]))(?!\d)")
+ARTICLE_LINK_RE = re.compile(r"\((docs/articles/[^)\s]+\.md)\)")
+
+
+def verify_linked_articles(readme_path: Path, lines: list[str]) -> int:
+    """Ensure every docs/articles/*.md link in News exists and carries Performance + Deployment sections."""
+    repo_root = readme_path.resolve().parent
+    seen: list[str] = []
+    for line in lines:
+        for rel in ARTICLE_LINK_RE.findall(line):
+            if rel not in seen:
+                seen.append(rel)
+    for rel in seen:
+        article = repo_root / rel
+        if not article.is_file():
+            raise SystemExit(f"README News links to missing release article: {rel}")
+        text = article.read_text(encoding="utf-8")
+        lower = text.lower()
+        if not re.search(r"(?m)^##\s+.*performance", lower):
+            raise SystemExit(
+                f"Release article {rel} is missing a '## ... Performance ...' section"
+            )
+        if not re.search(r"(?m)^##\s+.*deploy", lower):
+            raise SystemExit(
+                f"Release article {rel} is missing a '## ... Deploy...' section"
+            )
+    return len(seen)
 
 
 def news_lines(text: str) -> list[str]:
@@ -96,7 +122,8 @@ def main() -> int:
                 f"{len(missing)} historical line(s) rewritten"
             )
 
-    print(f"README News OK: {len(dates)} entries, newest-first")
+    linked_articles = verify_linked_articles(Path(args.readme), current_lines)
+    print(f"README News OK: {len(dates)} entries, newest-first ({linked_articles} linked article(s) verified)")
     if args.base_ref and not missing:
         print(f"README News history preserved from {args.base_ref}")
     return 0
