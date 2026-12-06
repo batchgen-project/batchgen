@@ -8737,6 +8737,7 @@ class BatchGenWorker:
 		# exit of that body raises, so the sentinel guard is what says so.
 		if outcome._prefill_pool_base is not PREFILL_UNCHANGED:
 			self._prefill_pool_base = outcome._prefill_pool_base
+		return self._prefill_pool_base
 
 	def _check_pool_plan_identical(self, plan, group) -> None:
 		# Resolve values and live collaborators at the worker boundary.
@@ -9033,6 +9034,7 @@ class BatchGenWorker:
 			_drop_prefill_pool_offload_recorder=self._drop_prefill_pool_offload_recorder,
 			_unbind_prefill_pool_segments=self._unbind_prefill_pool_segments,
 			_write_prefill_tokens=self._write_prefill_tokens,
+			_sync_prefill_moe_rank_counts=self._sync_prefill_moe_rank_counts,
 		)
 
 	def _pool_probe_context(self):
