@@ -1315,7 +1315,9 @@ class BatchGenWorker:
 		# phase by _enter_decode_phase_context (in generate(), after the
 		# wave's GPU KV pool init) and dropped by _exit_decode_phase_context
 		# on every path out of the phase; None outside a decode phase.
-		self._held_decode_phase_context: Optional[DecodePhaseContext] = None
+		# Phase-scoped decode context owner (Slice 9: PhaseRuntime).
+		from batchgen.worker.phase_runtime import PhaseRuntime
+		self._phase_runtime = PhaseRuntime()
 		# Set once by _bind_gpu_paged_kv_manager and never cleared: whether
 		# this process has ever created a GPU KV pool.
 		self._gpu_kv_pool_created = False
@@ -1956,27 +1958,32 @@ class BatchGenWorker:
 			parallel_manager=getattr(self, "parallel_manager", None),
 		)
 
-	def _enter_decode_phase_context(self) -> None:
-		"""Decode-phase entry: build the phase's ONE admission context.
+	def _ensure_phase_runtime(self):
+		runtime = getattr(self, "_phase_runtime", None)
+		if runtime is None:
+			from batchgen.worker.phase_runtime import PhaseRuntime
+			runtime = PhaseRuntime()
+			self._phase_runtime = runtime
+		return runtime
 
-		Runs once per decode wave in ``generate``, after the wave's decode
-		model load and GPU KV pool init — the pool bind
-		(``_bind_gpu_paged_kv_manager``) is the only post-setup reassignment
-		of a context field, so building after it lets the held context carry
-		the live pool for the whole phase. Entering with a context still
-		held is a lifecycle bug, never a refresh point.
-		"""
-		if self._held_decode_phase_context is not None:
-			raise RuntimeError(
-				f"Rank {self.rank}: decode-phase entry found a held decode "
-				"context; the previous decode phase did not exit through "
-				"_exit_decode_phase_context"
-			)
-		self._held_decode_phase_context = self._build_decode_phase_context()
+	@property
+	def _held_decode_phase_context(self) -> Optional[DecodePhaseContext]:
+		runtime = getattr(self, "_phase_runtime", None)
+		return None if runtime is None else runtime.held_decode_phase_context
+
+	@_held_decode_phase_context.setter
+	def _held_decode_phase_context(self, value: Optional[DecodePhaseContext]) -> None:
+		self._ensure_phase_runtime().held_decode_phase_context = value
+
+	def _enter_decode_phase_context(self) -> None:
+		"""Decode-phase entry: build and pin the phase's ONE admission context."""
+		runtime = self._ensure_phase_runtime()
+		runtime.assert_can_enter_decode_phase(rank=self.rank)
+		runtime.enter_decode_phase(self._build_decode_phase_context(), rank=self.rank)
 
 	def _exit_decode_phase_context(self) -> None:
 		"""Decode-phase exit: drop the held context, on every path out."""
-		self._held_decode_phase_context = None
+		self._ensure_phase_runtime().exit_decode_phase()
 
 	def _decode_phase_context(self) -> DecodePhaseContext:
 		"""The running decode phase's held context; a fresh build outside one.
@@ -3707,15 +3714,8 @@ class BatchGenWorker:
 		)
 
 	def _bind_gpu_paged_kv_manager(self, manager) -> None:
-		if self._held_decode_phase_context is not None:
-			# The one post-setup reassignment of a decode-context field. A
-			# decode phase holds the context built at its entry, so a rebind
-			# while one is held would strand that phase on the old pool.
-			raise RuntimeError(
-				f"Rank {self.rank}: GPU KV manager rebind while a decode-phase "
-				"context is held; the pool is created before decode-phase "
-				"entry, never inside a decode phase"
-			)
+		from batchgen.worker.phase_runtime import assert_gpu_kv_rebind_allowed
+		assert_gpu_kv_rebind_allowed(self._held_decode_phase_context, rank=self.rank)
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -11785,12 +11785,8 @@ class BatchGenWorker:
 		3. Reduced logging overhead
 		4. No timing object allocation in hot path
 		"""
-		if self._held_decode_phase_context is None:
-			raise RuntimeError(
-				f"Rank {self.rank}: decoding_continuous entered with no held "
-				"decode-phase context; a decode phase enters through "
-				"_enter_decode_phase_context in generate()"
-			)
+		from batchgen.worker.phase_runtime import assert_decode_phase_active
+		assert_decode_phase_active(self._held_decode_phase_context, rank=self.rank)
 		self.parallel_manager.prepare_model_attention_for_phase(self.model, "decode")
 
 		strategy = strategy_for(self.engine_config.Basic_Config.attn_mode)
