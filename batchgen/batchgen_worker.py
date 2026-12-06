@@ -11834,6 +11834,7 @@ class BatchGenWorker:
 		# Async state
 		async_dma = getattr(self, "_async_dma", None)
 		if async_dma is None:
+			from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 			async_dma = DecodeRoundAsyncChannel()
 			self._async_dma = async_dma
 		async_dma.reset_round()
