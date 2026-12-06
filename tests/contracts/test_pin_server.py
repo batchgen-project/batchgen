@@ -60,7 +60,7 @@ PINS = {
         "BatchError": {
             "kind": "class",
             "bases": ["BaseModel"],
-            "fields": ["code", "message"],
+            "fields": ["code", "message", "status_code"],
             "members": {},
             "public_methods": [],
             "methods": {},
@@ -417,7 +417,15 @@ PINS = {
         "ModelObject": {
             "kind": "class",
             "bases": ["BaseModel"],
-            "fields": ["id", "object", "created", "owned_by", "max_context_length"],
+            "fields": [
+                "id",
+                "object",
+                "created",
+                "owned_by",
+                "max_context_length",
+                "max_model_len",
+                "startup_transient",
+            ],
             "members": {},
             "public_methods": [],
             "methods": {},
