@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from batchgen.contracts.kv_profile import (
-    PAGE_FORMAT_CONTIGUOUS_AOS,
     PAGE_FORMAT_FP8_PAGE_SPLIT,
     HostKVCatalogEntry,
     HostKVModelProfile,
