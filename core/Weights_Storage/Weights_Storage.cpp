@@ -45,9 +45,8 @@ using batchgen::distributed_weights::Operation;
 using batchgen::distributed_weights::Request;
 using batchgen::distributed_weights::Response;
 
-constexpr int kKimiK3Experts = 896;
-constexpr int kKimiK3Workers = 8;
-constexpr int kKimiK3ExpertsPerWorker = kKimiK3Experts / kKimiK3Workers;
+constexpr int kDefaultDistributedExperts = 896;
+constexpr int kDistributedWorkers = 8;
 constexpr int64_t kPinAlignment = 2 * 1024 * 1024;
 
 // Trailing expert index of "routed_expert_<layer>_<expert>", or -1 when the
@@ -339,8 +338,21 @@ void Weights_Storage::InitDistributed(const std::string& config_path,
         !config.at("worker_sharded").is_boolean() ||
         !config.at("worker_sharded").get<bool>()) {
         throw std::runtime_error(
-            "distributed K3 weights require worker_sharded=true");
+            "distributed weights require worker_sharded=true");
     }
+    const int num_experts =
+        config.value("num_experts", kDefaultDistributedExperts);
+    if (num_experts <= 0 ||
+        num_experts % kDistributedWorkers != 0 ||
+        num_experts % (kDistributedWorkers * num_nodes) != 0) {
+        throw std::runtime_error(
+            "distributed weight num_experts=" +
+            std::to_string(num_experts) +
+            " must be positive and divisible by " +
+            std::to_string(kDistributedWorkers * num_nodes));
+    }
+    const int experts_per_worker = num_experts / kDistributedWorkers;
+    const int experts_per_owner = num_experts / num_nodes;
 
     this->compact_fd_ = open(store_path.c_str(), O_RDWR);
     if (this->compact_fd_ < 0) {
@@ -370,17 +382,17 @@ void Weights_Storage::InitDistributed(const std::string& config_path,
     // The full mapping stays in every worker because get_tensor hands pageable
     // views of the local modules to Torch. Only the DMA pinning below is
     // narrowed, and only for hierarchical_gdr.
-    if (this->device_id_ < 0 || this->device_id_ >= kKimiK3Workers) {
+    if (this->device_id_ < 0 || this->device_id_ >= kDistributedWorkers) {
         throw std::runtime_error(
             "distributed weights require a TP slot in [0, " +
-            std::to_string(kKimiK3Workers) + "), got " +
+            std::to_string(kDistributedWorkers) + "), got " +
             std::to_string(this->device_id_));
     }
     const int pin_source_node =
-        (this->device_id_ * num_nodes) / kKimiK3Workers;
-    this->pin_expert_begin_ = this->device_id_ * kKimiK3ExpertsPerWorker;
+        (this->device_id_ * num_nodes) / kDistributedWorkers;
+    this->pin_expert_begin_ = this->device_id_ * experts_per_worker;
     this->pin_expert_end_ =
-        this->pin_expert_begin_ + kKimiK3ExpertsPerWorker;
+        this->pin_expert_begin_ + experts_per_worker;
     this->pin_source_ = this->hierarchical_gdr_ &&
                         this->local_node_rank_ == pin_source_node;
     // MEASURED (r27, world16): the resident shard build after the first
@@ -389,9 +401,9 @@ void Weights_Storage::InitDistributed(const std::string& config_path,
     // 63-146 s on every other rank (pageable copies of unregistered store
     // pages) -- 146 s inside the client wall.
     const int experts_per_ep_rank =
-        kKimiK3Experts / (kKimiK3Workers * num_nodes);
+        num_experts / (kDistributedWorkers * num_nodes);
     this->resident_expert_begin_ =
-        (this->local_node_rank_ * kKimiK3Workers + this->device_id_) *
+        (this->local_node_rank_ * kDistributedWorkers + this->device_id_) *
         experts_per_ep_rank;
     this->resident_expert_end_ =
         this->resident_expert_begin_ + experts_per_ep_rank;
@@ -449,8 +461,7 @@ void Weights_Storage::InitDistributed(const std::string& config_path,
                     "distributed owned module is not a routed expert: " +
                     module_key);
             }
-            const int experts_per_owner = kKimiK3Experts / num_nodes;
-            if (expert >= kKimiK3Experts ||
+            if (expert >= num_experts ||
                 owner != expert / experts_per_owner) {
                 throw std::runtime_error(
                     "distributed routed-expert owner mismatch: " +
