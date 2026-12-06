@@ -55,6 +55,41 @@ delegator for every moved method.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": (
+        "Stateless worker KV capacity, GPU/Host KV pool binding, watermark, "
+        "host-KV migration, deferred KV offload, and host-to-GPU load engine."
+    ),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.config.max_model_len",
+        "batchgen.decode_dp_group",
+        "batchgen.kv_cache.dual_host_kv_coordinator",
+        "batchgen.kv_cache.dual_kv_cache_coordinator",
+        "batchgen.kv_cache.gpu_paged_kv_manager",
+        "batchgen.kv_cache.host_kv_health",
+        "batchgen.kv_cache.host_kv_mananger_config",
+        "batchgen.lifespan",
+        "batchgen.native_loader",
+        "batchgen.prefix_reuse.eviction",
+        "batchgen.query_book",
+        "batchgen.sequence",
+        "batchgen.worker",
+        "batchgen.worker.admission.context",
+        "batchgen.worker.admission.plan",
+        "batchgen.worker.boundary",
+        "batchgen.worker.decode",
+        "batchgen.worker.decode_engine",
+        "batchgen.worker.host_rebalancer",
+        "batchgen.worker.indexing",
+        "batchgen.worker.kv_manager",
+        "batchgen.worker.kv_migration_types",
+        "batchgen.worker.kv_plan",
+        "batchgen.worker.prefill",
+        "batchgen.worker.prefix_reuse_state",
+        "batchgen.worker.rank_context",
+        "batchgen.worker.step_observability_engine",
+    ),
     "reads": (
         "ctx._aux_layers_with_slots_cache",
         "ctx._deployment_length_verified",
@@ -282,7 +317,10 @@ from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.kv_migration_types import MigrationOp
 from batchgen.worker.host_rebalancer import HostKVRebalancer
-from batchgen.worker.step_observability_engine import StepObservabilityEngine
+from batchgen.worker.step_observability_engine import (
+    emit_prefix_cache_metric_for_ctx,
+    prefix_host_resource_fields_for_ctx,
+)
 from batchgen.worker.kv_manager import (
     GPU_KV_POOL_HEADROOM_GB,
     KVCacheManager,
@@ -2082,14 +2120,14 @@ class KVCapacityEngine:
                         target,
                     )
                     if ctx.facts.prefix_cache_debug_stats:
-                        StepObservabilityEngine()._emit_prefix_cache_metric(
+                        emit_prefix_cache_metric_for_ctx(
                             ctx,
                             "prefix_reclaim",
                             reason=reason,
                             node=int(node_id),
                             page_target=int(target),
                             released_pages=int(released),
-                            **StepObservabilityEngine()._prefix_host_resource_fields(ctx),
+                            **prefix_host_resource_fields_for_ctx(ctx),
                         )
             except Exception:
                 logging.exception("[PREFIX_CACHE] %s eviction failed", reason)
@@ -2744,7 +2782,7 @@ class KVCapacityEngine:
                 if isinstance(page_keys, DualPoolPageKeys)
                 else page_keys
             )
-            StepObservabilityEngine()._emit_prefix_cache_metric(
+            emit_prefix_cache_metric_for_ctx(
                 ctx,
                 "prefix_gpu_share",
                 sequences=len(global_sequence_ids),

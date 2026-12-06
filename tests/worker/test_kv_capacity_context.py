@@ -1894,7 +1894,11 @@ def test_delegator_adds_the_received_payload_without_replacing_the_stores(monkey
     worker._held_decode_phase_context = object()
     worker._trajectory_tokens = lambda seq, dtype: None
     worker._trajectory_slot = lambda seq: 0
-    worker._get_or_create_gloo_group = lambda: "gloo"
+    worker.rank = 0
+    worker.world_size = 2
+    worker._rank_sync_engine = SimpleNamespace(
+        _get_or_create_gloo_group=lambda *, rank, world_size: "gloo"
+    )
     seen = []
 
     def execute(ctx, uuid, from_rank, to_rank, **helpers):
@@ -1941,7 +1945,11 @@ def test_rebalance_delegator_hands_over_the_worker_owned_containers(monkeypatch)
     worker._decode_attn_tp_size = lambda: 1
     worker._trajectory_tokens = lambda seq, dtype: None
     worker._trajectory_slot = lambda seq: 0
-    worker._get_or_create_gloo_group = lambda: "gloo"
+    worker.rank = 0
+    worker.world_size = 2
+    worker._rank_sync_engine = SimpleNamespace(
+        _get_or_create_gloo_group=lambda *, rank, world_size: "gloo"
+    )
     seen = []
 
     def rebalance(ctx, preemption, book, pending, **helpers):

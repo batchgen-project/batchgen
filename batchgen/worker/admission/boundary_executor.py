@@ -18,6 +18,25 @@ from __future__ import annotations
 # place, and the orderings it relies on. A change here that the source
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
+    "purpose": (
+        "Carry out rank-0 broadcast page-boundary decisions on one worker rank: "
+        "completion/eviction release, host growth, status application, GPU page "
+        "extension, on-hold, and async host-to-GPU KV load."
+    ),
+    "state_lifetime": "round",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.decode_dp_group",
+        "batchgen.kv_cache.dual_kv_cache_coordinator",
+        "batchgen.lifespan",
+        "batchgen.sequence",
+        "batchgen.worker",
+        "batchgen.worker.admission.boundary_planner",
+        "batchgen.worker.admission.plan",
+        "batchgen.worker.decode_engine",
+        "batchgen.worker.indexing",
+        "batchgen.worker.kv_capacity_engine",
+    ),
     "reads": (
         "completion.gather_completed_tokens",
         "completion.report_completion",
@@ -142,6 +161,8 @@ class BoundaryExecutor:
         timing,
         boundary_start: float,
         t0: float,
+        *,
+        kv_capacity_engine: KVCapacityEngine | None = None,
     ):
         """Carry out the broadcast boundary decisions on this rank.
 
@@ -153,7 +174,11 @@ class BoundaryExecutor:
         which the caller must keep alive until the load is waited for; None
         when no load was launched.
         """
-        kv = KVCapacityEngine()
+        kv = (
+            kv_capacity_engine
+            if kv_capacity_engine is not None
+            else KVCapacityEngine()
+        )
         async_load_tensors = None
         # ========== PHASE 4: EXECUTE DECISIONS LOCALLY ==========
         # All ranks execute the same decisions, but only operate on locally-owned sequences
