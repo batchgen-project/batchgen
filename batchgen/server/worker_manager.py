@@ -19,8 +19,6 @@ import torch
 import torch.multiprocessing as mp
 
 from batchgen.batchgen_worker import BatchGenWorkerArgs
-from batchgen.composition_root import create_local_parameter_server
-from batchgen.contracts.parameter_server import LocalParameterServerRequest
 from batchgen.server_debug_state import DebugState
 from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
 from batchgen.native_loader import core_engine as bg_lib
@@ -2660,23 +2658,28 @@ class WorkerManager:
     def _load_model_locally(
         self, _hf_cache_dir: Path, converted_ckpt_dir: Path
     ) -> None:
+        from batchgen.composition_root import create_local_parameter_server
+        from batchgen.contracts.parameter_server import (
+            LocalParameterServerRequest,
+        )
+
         parameter_server = create_local_parameter_server(
             LocalParameterServerRequest(
                 model_name=self.args.model,
-                cache_dir=self.args.cache_dir,
+                cache_dir=getattr(self.args, "cache_dir", None),
                 converted_ckpt_dir=converted_ckpt_dir,
-                enable_hugetlbfs=self.args.enable_hugetlbfs,
-                enable_thp=self.args.fast_init,
+                enable_hugetlbfs=getattr(self.args, "enable_hugetlbfs", False),
+                enable_thp=getattr(self.args, "fast_init", False),
                 debug_num_layers=getattr(self.args, "debug_num_layers", None),
             )
         )
-        logger.debug("Calling parameter_server.Init() for %s", self.args.model)
+        logger.info("Calling parameter_server.Init() for %s", self.args.model)
         shm_name, tensor_meta_shm_name = parameter_server.Init()
         # Publish the owner before anything else can fail: a startup rollback
         # has to be able to release the regions Init just created.
         self.parameter_server_instance = parameter_server
         ps_size = parameter_server.parameter_server.byte_size()
-        logger.debug(
+        logger.info(
             "Local parameter server size=%.2f GB; fetching skeleton_state_dict",
             ps_size / 1024**3,
         )
