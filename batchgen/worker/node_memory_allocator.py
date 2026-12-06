@@ -24,6 +24,7 @@ MODULE_CONTRACT = {
     ),
 }
 
+import logging
 import mmap
 import os
 from typing import Callable, Tuple
@@ -53,8 +54,12 @@ class NodeSharedMemfd:
             return
         try:
             os.close(self.fd)
-        except OSError:
-            pass
+        except OSError as exc:
+            logging.warning(
+                "NodeSharedMemfd.release_fd: os.close(%d) failed: %s",
+                self.fd,
+                exc,
+            )
         self.fd = -1
 
 
