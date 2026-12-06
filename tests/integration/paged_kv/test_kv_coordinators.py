@@ -6,7 +6,7 @@ import torch
 from batchgen.kv_cache.compressed_ratio_gpu_paged_kv_manager import (
     CompressedRatioGPUPagedKVCacheManager,
 )
-from batchgen.kv_cache.deepseek_v4_kv_coordinator import (
+from batchgen.models.deepseek.deepseekv4_flash.kv_coordinator import (
     COMPRESSOR_C4,
     COMPRESSOR_C4_STATE,
     COMPRESSOR_C128,
