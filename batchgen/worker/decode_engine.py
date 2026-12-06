@@ -3,6 +3,24 @@
 from __future__ import annotations
 
 MODULE_CONTRACT = {
+    "purpose": (
+        "Execute decoupled GPU decode wave orchestration, step replay, "
+        "deferred readback/sampling harvest, and page-boundary scheduling "
+        "behind explicit parameters."
+    ),
+    "state_lifetime": "round",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.eventlog.counters",
+        "batchgen.lifespan",
+        "batchgen.prefill.batch_order",
+        "batchgen.sequence",
+        "batchgen.timing",
+        "batchgen.worker.deferred_readback",
+        "batchgen.worker.gpu_residency",
+        "batchgen.worker.sampling_residency",
+        "batchgen.worker.step_timing",
+    ),
     "reads": (
         "batch_sequences[]._lifespan_log",
         "batch_sequences[].advance_one_token",

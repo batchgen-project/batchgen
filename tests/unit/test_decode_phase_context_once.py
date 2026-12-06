@@ -42,11 +42,13 @@ from batchgen.worker.admission.context import (
     SchedulingState,
 )
 from batchgen.worker.gpu_residency import GpuResidencySet
+from batchgen.worker.phase_runtime import PhaseRuntime
 from tests.kv_capacity_source import load_kv_capacity
 from tests.worker_method_source import WORKER_CLASS, WORKER_SOURCE, load_worker_methods
 
 _METHODS = load_worker_methods(
     [
+        "_ensure_phase_runtime",
         "_build_decode_phase_context",
         "_decode_phase_context",
         "_enter_decode_phase_context",
@@ -90,13 +92,24 @@ class _Worker:
         self.prefix_cache_runtime_config = object()
         self.adaptive_chunk_sizer = None
         self.parallel_manager = SimpleNamespace(attn_tp_size=2)
-        self._held_decode_phase_context = None
+        self._phase_runtime = PhaseRuntime()
         self.build_count = 0
         # The lifted methods are plain functions; instance attributes make
         # `self._build_decode_phase_context()` resolve to the real compiled
         # builder (with a call counter) exactly as on the worker.
         self._build_decode_phase_context = self._counted_build
         self._decode_attn_tp_size = lambda: self.parallel_manager.attn_tp_size
+
+    def _ensure_phase_runtime(self):
+        return _METHODS["_ensure_phase_runtime"](self)
+
+    @property
+    def _held_decode_phase_context(self):
+        return self._phase_runtime.held_decode_phase_context
+
+    @_held_decode_phase_context.setter
+    def _held_decode_phase_context(self, value):
+        self._phase_runtime.held_decode_phase_context = value
 
     def _counted_build(self):
         self.build_count += 1
@@ -283,8 +296,9 @@ def test_decoding_continuous_refuses_to_run_with_no_held_context():
     guards = [
         node
         for node in ast.walk(method)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "self._held_decode_phase_context is None"
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "assert_decode_phase_active"
     ]
     assert len(guards) == 1
-    assert any(isinstance(stmt, ast.Raise) for stmt in guards[0].body)
+    assert ast.unparse(guards[0].args[0]) == "self._held_decode_phase_context"
