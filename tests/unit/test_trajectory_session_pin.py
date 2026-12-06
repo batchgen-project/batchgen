@@ -676,13 +676,28 @@ def test_a_flag_off_mirror_publishes_no_summary_and_builds_no_map(stub_modules):
 
 def test_the_fold_runs_before_the_leaders_early_return():
     """Source-level: a leader must fold too, or its own ranks disagree."""
-    mirror = _worker_method_node("_mirror_group_host_kv")
+    from pathlib import Path
+
+    mirror_tree = ast.parse(
+        (
+            Path(__file__).resolve().parents[2]
+            / "batchgen"
+            / "worker"
+            / "prefill_mirror.py"
+        ).read_text(encoding="utf-8")
+    )
+    mirror = next(
+        node
+        for node in mirror_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "mirror_group_host_kv"
+    )
     fold_line = next(
         node.lineno
         for node in ast.walk(mirror)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_fold_trajectory_session_groups"
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "fold_trajectory_session_groups"
     )
     leader_return_line = next(
         node.lineno

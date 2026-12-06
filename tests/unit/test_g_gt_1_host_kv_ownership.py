@@ -496,7 +496,22 @@ def test_mirror_is_reached_outside_the_leader_gate():
         )
 
     # The mirror itself keeps the gather outside its own leader branch.
-    mirror = _worker_method_node("_mirror_group_host_kv")
+    from pathlib import Path
+
+    mirror_tree = ast.parse(
+        (
+            Path(__file__).resolve().parents[2]
+            / "batchgen"
+            / "worker"
+            / "prefill_mirror.py"
+        ).read_text(encoding="utf-8")
+    )
+    mirror = next(
+        node
+        for node in mirror_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "mirror_group_host_kv"
+    )
     mirror_parents = {}
     for parent in ast.walk(mirror):
         for child in ast.iter_child_nodes(parent):
@@ -511,7 +526,10 @@ def test_mirror_is_reached_outside_the_leader_gate():
         node = mirror_parents[node]
         assert not (
             isinstance(node, ast.If)
-            and _reads_gate(node.test, _gate_names(mirror))
+            and any(
+                isinstance(n, ast.Name) and n.id == "owns_host_kv"
+                for n in ast.walk(node.test)
+            )
         ), "the mirror's gather sits inside its leader-only branch"
 
 
