@@ -1961,8 +1961,7 @@ class KVCapacityEngine:
         owner_requests: List[Tuple[str, int]],
         local_error: bool = False,
         kda_record_pages_per_sequence: int = 0,
-        *,
-        _prefill_pool_segment_host_pages: Callable[[], int],
+        pool_segment_pages: int = 0,
     ) -> Tuple[bool, Optional[Dict[int, Tuple[int, int]]]]:
         """Check a fresh per-node host-KV snapshot before any mutation.
 
@@ -1982,10 +1981,10 @@ class KVCapacityEngine:
 
         Every collective stayed where it was: the all_gather of the per-rank
         reports and the MIN all_reduce of the decision sit in the same
-        statement positions, under the same branches, as before the move. The
-        pooled-segment page count arrives as an injected collaborator because
-        it is a PrefillEngine computation, not a state read, and the KDA
-        record pages stay the value parameter the delegator resolves.
+        statement positions, under the same branches, as before the move. Both
+        ``pool_segment_pages`` (resolved from the live prefill wave at
+        transaction entry) and ``kda_record_pages_per_sequence`` arrive as
+        plain integer values so KV never calls back into Prefill.
         """
         # Members' demands exclude their shared chains, but the pooled
         # segments themselves allocate one Host copy (mirrored per group, so
@@ -1998,7 +1997,7 @@ class KVCapacityEngine:
             [int(tokens) for _, tokens in owner_requests],
             page_size=ctx.facts.page_size,
             pool_segment_pages=(
-                _prefill_pool_segment_host_pages() if owner_requests else 0
+                int(pool_segment_pages) if owner_requests else 0
             ),
             # 方案甲: each owned sequence also reserves its KDA record pages
             # in the same transaction, so the preflight must see them or the
@@ -2187,8 +2186,7 @@ class KVCapacityEngine:
         owner_requests: List[Tuple[str, int]],
         capacity_rows: Dict[int, Tuple[int, int]],
         kda_record_pages_per_sequence: int = 0,
-        *,
-        _prefill_pool_segment_host_pages: Callable[[], int],
+        pool_segment_pages: int = 0,
     ) -> bool:
         """Reclaim this node's host-page deficit once, then re-check capacity.
 
@@ -2210,7 +2208,7 @@ class KVCapacityEngine:
         Both halves are sibling engine operations now, called with THIS
         context instead of through the worker, so the reclaim and the second
         capacity collective run in the same two statement positions as before.
-        The two values the vote's own delegator used to resolve travel with
+        The two values the vote's own delegator resolved travel by value with
         the call, so the re-check charges the same KDA record pages and the
         same pooled-segment pages the first vote charged.
         """
@@ -2223,7 +2221,7 @@ class KVCapacityEngine:
         capacity_ok, _ = self._collective_prefill_host_capacity_ok(
             ctx, owner_requests,
             kda_record_pages_per_sequence=kda_record_pages_per_sequence,
-            _prefill_pool_segment_host_pages=_prefill_pool_segment_host_pages,
+            pool_segment_pages=pool_segment_pages,
         )
         return capacity_ok
 

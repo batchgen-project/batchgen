@@ -3253,7 +3253,7 @@ def test_vote_on_one_rank_fits_and_reports_its_own_row():
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=stats_view(10, 20)),
         [("a", 2 * PAGE)],
-        _prefill_pool_segment_host_pages=lambda: 0,
+        pool_segment_pages=0,
     ) == (True, {0: (2, 10)})
 
 
@@ -3262,28 +3262,24 @@ def test_vote_on_one_rank_with_a_broken_snapshot_refuses_the_rows():
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=stats_view(10, 20, fail=True)),
         [("a", PAGE)],
-        _prefill_pool_segment_host_pages=lambda: 0,
+        pool_segment_pages=0,
     ) == (False, None)
     assert [kind for kind, _ in events] == ["exception"]
 
 
 def test_vote_charges_the_segment_pages_only_with_owner_demand():
-    """The collaborator is the right operand of the owner-demand test."""
+    """Segment pages are charged by value only when this rank has owner demand."""
     _, engine, _ = d65()
-    asked = []
-    segments = lambda: asked.append("asked") or 3
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=stats_view(10, 20)), [],
-        _prefill_pool_segment_host_pages=segments,
+        pool_segment_pages=3,
     ) == (True, {0: (0, 10)})
-    assert asked == []
     # 2 KV pages + 3 segment pages + 1 KDA record page for the one sequence.
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=stats_view(10, 20)), [("a", 2 * PAGE)],
         kda_record_pages_per_sequence=1,
-        _prefill_pool_segment_host_pages=segments,
+        pool_segment_pages=3,
     ) == (True, {0: (6, 10)})
-    assert asked == ["asked"]
 
 
 def test_vote_falls_back_to_the_core_engine_host_view():
@@ -3292,12 +3288,12 @@ def test_vote_falls_back_to_the_core_engine_host_view():
     core = SimpleNamespace(host_paged_kv_worker_view=stats_view(8, 16))
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=None, core_engine=core), [("a", PAGE)],
-        _prefill_pool_segment_host_pages=lambda: 0,
+        pool_segment_pages=0,
     ) == (True, {0: (1, 8)})
     # No view anywhere is the broken-snapshot path, not a crash.
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=None, core_engine=None), [("a", PAGE)],
-        _prefill_pool_segment_host_pages=lambda: 0,
+        pool_segment_pages=0,
     ) == (False, None)
 
 
@@ -3308,7 +3304,7 @@ def test_vote_gathers_the_reports_then_reduces_the_decision():
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(world_size=2, host_view=stats_view(10, 20)),
         [("a", 2 * PAGE)],
-        _prefill_pool_segment_host_pages=lambda: 0,
+        pool_segment_pages=0,
     ) == (True, {0: (5, 10)})
     assert [row[0] for row in events] == ["all_gather", "all_reduce"]
     assert events[0][1] == (0, 2, 10, 20, 0)
@@ -3322,7 +3318,7 @@ def test_vote_drops_the_rows_when_a_peer_reduced_them_away():
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(world_size=2, host_view=stats_view(10, 20)),
         [("a", PAGE)],
-        _prefill_pool_segment_host_pages=lambda: 0,
+        pool_segment_pages=0,
     ) == (True, None)
     assert [row[0] for row in events] == ["all_gather", "all_reduce"]
 
@@ -3335,7 +3331,7 @@ def test_vote_refuses_a_multi_rank_deployment_without_a_process_group():
         engine._collective_prefill_host_capacity_ok(
             vote_context(world_size=2, host_view=stats_view(10, 20)),
             [("a", PAGE)],
-            _prefill_pool_segment_host_pages=lambda: 0,
+            pool_segment_pages=0,
         )
 
 
@@ -3356,11 +3352,10 @@ def test_retry_reclaims_this_node_deficit_then_rechecks_once():
         seen.append(("recheck", ctx, requests, kwargs)) or (True, None)
     )
     ctx = vote_context(rank=2, world_size=4)
-    segments = lambda: 0
     assert engine._retry_prefill_host_capacity_after_reclaim(
         ctx, [("a", PAGE)], {1: (9, 4)},
         kda_record_pages_per_sequence=5,
-        _prefill_pool_segment_host_pages=segments,
+        pool_segment_pages=7,
     ) is True
     # Exactly one reclaim, then exactly one re-check, in that order, both on
     # THIS context -- rank 2 of local_world_size 2 is node 1.
@@ -3368,10 +3363,10 @@ def test_retry_reclaims_this_node_deficit_then_rechecks_once():
     assert seen[0][1] is ctx and seen[1][1] is ctx
     assert seen[0][2] == 5  # need 9 - free 4
     assert seen[0][3] == "host_reserve"
-    # Both values the vote's own delegator resolves travel with the re-check.
+    # Both values resolved from the live wave travel by value to the re-check.
     assert seen[1][3] == {
         "kda_record_pages_per_sequence": 5,
-        "_prefill_pool_segment_host_pages": segments,
+        "pool_segment_pages": 7,
     }
 
 
@@ -3385,7 +3380,7 @@ def test_retry_returns_the_second_verdict_unchanged():
     )
     assert engine._retry_prefill_host_capacity_after_reclaim(
         vote_context(), [("a", PAGE)], {0: (9, 1)},
-        _prefill_pool_segment_host_pages=lambda: 0,
+        pool_segment_pages=0,
     ) is False
 
 
@@ -3930,9 +3925,7 @@ def test_prefill_transaction_delegators_pass_the_phase_context(monkeypatch):
     assert seen[1][3] is True
     assert seen[1][4] == {
         "kda_record_pages_per_sequence": 3,
-        "_prefill_pool_segment_host_pages": (
-            worker._prefill_pool_segment_host_pages
-        ),
+        "pool_segment_pages": 4,
     }
     assert seen[2][4] == seen[1][4]
 
