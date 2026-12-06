@@ -638,7 +638,11 @@ def test_the_adapter_ref_is_dropped_before_the_manager_and_the_segment():
 
 def test_the_ordered_shutdown_calls_the_runtime_instead_of_five_setattrs():
     loop = (_ROOT / "batchgen" / "server_worker_main_loop.py").read_text()
-    assert "graph.drop_refs_for_shutdown()" in loop
+    lifecycle = (
+        _ROOT / "batchgen" / "worker" / "worker_lifecycle_engine.py"
+    ).read_text()
+    assert "teardown_runtime_resources(" in loop
+    assert "graph.drop_refs_for_shutdown()" in lifecycle
     for old in (
         '"_cuda_graph_adapter"',
         '"_cuda_graph_manager"',
@@ -647,6 +651,7 @@ def test_the_ordered_shutdown_calls_the_runtime_instead_of_five_setattrs():
         '"_whole_model_segment"',
     ):
         assert old not in loop, old
+        assert old not in lifecycle, old
 
 
 def test_graph_runtime_never_names_worker():
