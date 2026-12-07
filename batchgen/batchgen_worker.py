@@ -1,3 +1,260 @@
+MODULE_CONTRACT = {
+    "purpose": "Wire rank-local state owners and orchestrate worker startup, prefill and decode.",
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "BatchGenWorker.DECISION_INTERVAL",
+        "BatchGenWorker._admission_queue",
+        "BatchGenWorker._async_dma",
+        "BatchGenWorker._aux_layers_with_slots_cache",
+        "BatchGenWorker._batch_logprobs",
+        "BatchGenWorker._boundary_count",
+        "BatchGenWorker._buffer_pool",
+        "BatchGenWorker._buffer_pool_generation",
+        "BatchGenWorker._cohort_shutdown_observed",
+        "BatchGenWorker._core_initialized",
+        "BatchGenWorker._criticality_probe",
+        "BatchGenWorker._criticality_probe_recapture",
+        "BatchGenWorker._criticality_probe_request",
+        "BatchGenWorker._cross_comm_stop",
+        "BatchGenWorker._cross_comm_thread",
+        "BatchGenWorker._cross_node_broadcast_plan",
+        "BatchGenWorker._cumulative_boundary_ms",
+        "BatchGenWorker._cumulative_decode_boundaries",
+        "BatchGenWorker._cumulative_decode_iterations",
+        "BatchGenWorker._cumulative_forward_ms",
+        "BatchGenWorker._current_decode_local_batch_size",
+        "BatchGenWorker._current_decode_max_rank_batch_size",
+        "BatchGenWorker._current_decode_rank_token_counts",
+        "BatchGenWorker._debug_state",
+        "BatchGenWorker._debug_state_logged_generation",
+        "BatchGenWorker._debug_state_values",
+        "BatchGenWorker._decode_all_rank_counts",
+        "BatchGenWorker._decode_cache_seqlens_cpu_staging",
+        "BatchGenWorker._decode_cache_seqlens_i32",
+        "BatchGenWorker._decode_graph_ladder_logged",
+        "BatchGenWorker._decode_group_idx",
+        "BatchGenWorker._decode_local_count_tensor",
+        "BatchGenWorker._decode_metadata_batch_key",
+        "BatchGenWorker._decode_metadata_cpu_seqlens",
+        "BatchGenWorker._decode_metadata_staging_event",
+        "BatchGenWorker._decode_padding_bsz",
+        "BatchGenWorker._decode_position_ids_i64",
+        "BatchGenWorker._decode_profile_capture",
+        "BatchGenWorker._decode_tokens_unread",
+        "BatchGenWorker._deferred_kv_batch",
+        "BatchGenWorker._deferred_kv_entries",
+        "BatchGenWorker._deferred_kv_entries_aux",
+        "BatchGenWorker._deferred_kv_worker_view",
+        "BatchGenWorker._deferred_kv_worker_view_aux",
+        "BatchGenWorker._deployment_length_verified",
+        "BatchGenWorker._gpu_kv_cached_pool_gb",
+        "BatchGenWorker._gpu_kv_pool_created",
+        "BatchGenWorker._gpu_kv_sizing_provisional",
+        "BatchGenWorker._graph",
+        "BatchGenWorker._group_uuids",
+        "BatchGenWorker._host_kv_page_bytes_all_layers",
+        "BatchGenWorker._host_kv_page_stats",
+        "BatchGenWorker._host_kv_page_tokens",
+        "BatchGenWorker._input_ids_pool_size_gb",
+        "BatchGenWorker._kda_record_map_memfd_identity",
+        "BatchGenWorker._kept_phase_keys",
+        "BatchGenWorker._kv_capacity_engine",
+        "BatchGenWorker._live_phase_key",
+        "BatchGenWorker._logged_migration_skip_tp",
+        "BatchGenWorker._logged_sampling",
+        "BatchGenWorker._max_pool_size",
+        "BatchGenWorker._migrated_sequences",
+        "BatchGenWorker._pending_debug_state",
+        "BatchGenWorker._pending_migrated_query_book",
+        "BatchGenWorker._phase",
+        "BatchGenWorker._phase_k3_prefill_profile",
+        "BatchGenWorker._phase_mem_switch_index",
+        "BatchGenWorker._phase_prefill_debug",
+        "BatchGenWorker._phase_profile_overrides",
+        "BatchGenWorker._phase_runtime",
+        "BatchGenWorker._pre_readiness_startup_completed",
+        "BatchGenWorker._prefill_admission_live",
+        "BatchGenWorker._prefill_admission_selection",
+        "BatchGenWorker._prefill_admission_state",
+        "BatchGenWorker._prefill_admission_totals",
+        "BatchGenWorker._prefill_engine",
+        "BatchGenWorker._prefill_global_passes",
+        "BatchGenWorker._prefill_pool_base",
+        "BatchGenWorker._prefill_pool_layout_cache",
+        "BatchGenWorker._prefill_pool_page_budget",
+        "BatchGenWorker._prefill_pool_wave",
+        "BatchGenWorker._prefill_prefix_kv_budget_bytes",
+        "BatchGenWorker._prefill_progress_guard",
+        "BatchGenWorker._prefill_reservation_outcome",
+        "BatchGenWorker._prefill_wave_debug",
+        "BatchGenWorker._prefill_wave_ordinal",
+        "BatchGenWorker._prefill_wave_uuids",
+        "BatchGenWorker._prefix",
+        "BatchGenWorker._prefix_rank_cost_profiles",
+        "BatchGenWorker._prompt_tensors",
+        "BatchGenWorker._query_book_shm_prefix",
+        "BatchGenWorker._rank_sync_engine",
+        "BatchGenWorker._rejected_sequences",
+        "BatchGenWorker._replica_block_cache",
+        "BatchGenWorker._replica_plan_installed",
+        "BatchGenWorker._response_queue",
+        "BatchGenWorker._retired_buffer_pools",
+        "BatchGenWorker._sequences_with_gpu_kv",
+        "BatchGenWorker._server_layout",
+        "BatchGenWorker._server_prefill_moe_mode_resolved",
+        "BatchGenWorker._shutdown_requested",
+        "BatchGenWorker._step_counters",
+        "BatchGenWorker._step_observability_engine",
+        "BatchGenWorker._stop_token_ids",
+        "BatchGenWorker._streamed_sp8_h2d_installed",
+        "BatchGenWorker._streamed_sp8_weight_copy_fingerprint",
+        "BatchGenWorker._timing_logged",
+        "BatchGenWorker._traj",
+        "BatchGenWorker._watermark_check_counter",
+        "BatchGenWorker._weight_passes",
+        "BatchGenWorker._worker_lifecycle_engine",
+        "BatchGenWorker.adaptive_chunk_sizer",
+        "BatchGenWorker.comm",
+        "BatchGenWorker.core_engine",
+        "BatchGenWorker.device",
+        "BatchGenWorker.enable_prepack",
+        "BatchGenWorker.engine_config",
+        "BatchGenWorker.eos_token_id",
+        "BatchGenWorker.eos_token_ids",
+        "BatchGenWorker.global_batch",
+        "BatchGenWorker.global_host_kv_cache_size_gb",
+        "BatchGenWorker.gpu_kv_cache_size_gb",
+        "BatchGenWorker.gpu_paged_kv_cache_manager",
+        "BatchGenWorker.host_kv_cache_size",
+        "BatchGenWorker.host_paged_kv_worker_view",
+        "BatchGenWorker.host_paged_kv_worker_view_aux",
+        "BatchGenWorker.initializer",
+        "BatchGenWorker.input_arguments",
+        "BatchGenWorker.loaded_model_config",
+        "BatchGenWorker.max_decoding_length",
+        "BatchGenWorker.max_input_length",
+        "BatchGenWorker.model",
+        "BatchGenWorker.model_batch_book",
+        "BatchGenWorker.model_config",
+        "BatchGenWorker.model_context_length",
+        "BatchGenWorker.num_global_queries",
+        "BatchGenWorker.num_k_storage_tokens",
+        "BatchGenWorker.num_local_queries",
+        "BatchGenWorker.pad_token_id",
+        "BatchGenWorker.parallel_manager",
+        "BatchGenWorker.prefill_binding_cap_counts",
+        "BatchGenWorker.prefix_cache_coordinator",
+        "BatchGenWorker.prefix_cache_debug_stats",
+        "BatchGenWorker.rank_ctx",
+        "BatchGenWorker.seq_table",
+        "BatchGenWorker.server_config",
+        "BatchGenWorker.shared_prefix_admission",
+        "BatchGenWorker.startup_transient",
+        "BatchGenWorker.token_k_cache_byte_size",
+        "BatchGenWorker.tokenizer",
+        "BatchGenWorker.torch_device",
+        "BatchGenWorker.weight_copy_task",
+        "QueryBookBufferPool.decoded_tokens_buffer",
+        "QueryBookBufferPool.input_ids_buffer",
+        "QueryBookBufferPool.input_ids_memfd",
+        "_WeightPasses._carried",
+        "_WeightPasses._carried_produce_only",
+        "_WeightPasses._current",
+        "_WeightPasses._phase",
+        "_WeightPasses.end_delay_s",
+        "_WeightPasses.totals",
+    ),
+    "allowed_collaborators": (
+        "batchgen.composition_root",
+        "batchgen.config.cuda_graph_flag_policy",
+        "batchgen.config.layer_truncation",
+        "batchgen.config.model_name_utils",
+        "batchgen.config.model_registry",
+        "batchgen.config.tokenizer_registry",
+        "batchgen.continuous_batching",
+        "batchgen.cuda_graph.buckets",
+        "batchgen.decode_dp_group",
+        "batchgen.deprecation",
+        "batchgen.distributed.device_communicators.pynccl",
+        "batchgen.distributed.utils",
+        "batchgen.gemm.deepgemm_pdl_policy",
+        "batchgen.get_initializer",
+        "batchgen.get_parallel_strategy_manager",
+        "batchgen.kv_cache.dual_host_kv_coordinator",
+        "batchgen.kv_cache.dual_kv_cache_coordinator",
+        "batchgen.kv_cache.gpu_paged_kv_manager",
+        "batchgen.kv_cache.host_kv_health",
+        "batchgen.kv_cache.host_kv_mananger_config",
+        "batchgen.models.wrappers",
+        "batchgen.models.wrappers.phase_state",
+        "batchgen.moe.streamed_sp8_mxfp4",
+        "batchgen.parallel_declaration",
+        "batchgen.parameter_server_client",
+        "batchgen.phase_lifecycle",
+        "batchgen.prefill.batch_order",
+        "batchgen.prefill.prepack",
+        "batchgen.prefix_reuse.commit",
+        "batchgen.prefix_reuse.config",
+        "batchgen.prefix_reuse.eviction",
+        "batchgen.prefix_reuse.kda_record_map",
+        "batchgen.prefix_reuse.materialization",
+        "batchgen.prefix_reuse.offload_check",
+        "batchgen.prefix_reuse.prefill",
+        "batchgen.prefix_reuse.probe_guard",
+        "batchgen.prefix_reuse.trajectory_commit",
+        "batchgen.prefix_reuse.trajectory_restore",
+        "batchgen.query_book",
+        "batchgen.sampling",
+        "batchgen.weight_replica_group",
+        "batchgen.weight_replica_transport",
+        "batchgen.worker.admission.boundary_executor",
+        "batchgen.worker.admission.boundary_planner",
+        "batchgen.worker.admission.context",
+        "batchgen.worker.admission.decode_entry",
+        "batchgen.worker.admission.intake",
+        "batchgen.worker.admission.plan",
+        "batchgen.worker.admission.prefill_selection",
+        "batchgen.worker.async_dma_channel",
+        "batchgen.worker.boundary",
+        "batchgen.worker.completion",
+        "batchgen.worker.decode",
+        "batchgen.worker.decode_engine",
+        "batchgen.worker.decode_profile",
+        "batchgen.worker.deferred_readback",
+        "batchgen.worker.gpu_residency",
+        "batchgen.worker.graph_runtime",
+        "batchgen.worker.host_rebalancer",
+        "batchgen.worker.indexing",
+        "batchgen.worker.kda_lifecycle",
+        "batchgen.worker.kv_capacity_engine",
+        "batchgen.worker.kv_manager",
+        "batchgen.worker.kv_migration_types",
+        "batchgen.worker.kv_plan",
+        "batchgen.worker.node_memory_allocator",
+        "batchgen.worker.phase_runtime",
+        "batchgen.worker.prefill",
+        "batchgen.worker.prefill_engine",
+        "batchgen.worker.prefill_mirror",
+        "batchgen.worker.prefix_reuse_state",
+        "batchgen.worker.rank_context",
+        "batchgen.worker.rank_sync_engine",
+        "batchgen.worker.replica_transport_engine",
+        "batchgen.worker.sampling_residency",
+        "batchgen.worker.sequence_table",
+        "batchgen.worker.server_config",
+        "batchgen.worker.shared_prefix_charge",
+        "batchgen.worker.startup_phases",
+        "batchgen.worker.startup_transient",
+        "batchgen.worker.step_observability_engine",
+        "batchgen.worker.step_timing",
+        "batchgen.worker.sync",
+        "batchgen.worker.token_logprobs",
+        "batchgen.worker.trajectory_store",
+        "batchgen.worker.worker_lifecycle_engine",
+        "batchgen_kernels.post_readiness",
+    ),
+}
+
 import concurrent.futures
 import copy
 import functools
@@ -3028,7 +3285,7 @@ class BatchGenWorker:
 		if status == _DECODE_WAIT_ABANDONED:
 			ring.abandon(step.slot)
 			return _DECODE_WAIT_ABANDONED
-		if self._ensure_async_dma().pending_kv_append_tasks:
+		if self._ensure_async_dma().has_pending_kv_appends():
 			self._wait_pending_kv_append_tasks(
 				defer_errors=True, device_sync=not overlapped
 			)
@@ -3075,15 +3332,17 @@ class BatchGenWorker:
 		os._exit(outcome.exit_code)
 
 	def _quiesce_decode_for_cohort_shutdown(self, pending_async_task=None) -> None:
+		async_dma = self._ensure_async_dma()
 		outcome = quiesce_decode_for_cohort_shutdown(
 			self._rank_sync_engine,
 			QuiesceContext(
 				rank=self.rank, torch_device=self.torch_device,
-				pending_kv_append_tasks=self._ensure_async_dma().pending_kv_append_tasks,
+				pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
 			),
 			pending_async_task=pending_async_task,
 			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
 			disable_decode_watchdog=self.disable_decode_watchdog,
+			take_deferred_wait_errors=async_dma.take_deferred_wait_errors,
 		)
 		if outcome.self_exit_required:
 			self._self_exit_on_quiesce_deadline()
@@ -3224,10 +3483,6 @@ class BatchGenWorker:
 			),
 		)
 
-	def _pending_kv_append_tensor_list(self) -> list:
-		"""Return the single round-owned append-tensor keepalive list."""
-		return self._ensure_async_dma().pending_kv_append_tensors
-
 	def _flush_deferred_kv_to_host(self) -> None:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
@@ -3239,8 +3494,7 @@ class BatchGenWorker:
 		async_dma = self._ensure_async_dma()
 		outcome = engine._flush_deferred_kv_to_host(
 			self._deferred_kv_flush_context(),
-			async_dma.pending_kv_append_tasks,
-			async_dma.pending_kv_append_tensors,
+			async_dma,
 			_ensure_host_kv_append_capacity=self._ensure_host_kv_append_capacity,
 		)
 		# The channel reset, in the order the pre-move tail wrote it. The early
@@ -3322,8 +3576,7 @@ class BatchGenWorker:
 		async_dma = self._ensure_async_dma()
 		return engine._append_decode_kv_to_host_aux_async(
 			self._decode_phase_context(),
-			async_dma.pending_kv_append_tasks,
-			async_dma.pending_kv_append_tensors,
+			async_dma,
 			layer_idx,
 			batch,
 			k_tensor,
@@ -6899,9 +7152,6 @@ class BatchGenWorker:
 				"its sequences, before any planner reads them"
 			)
 		prefill_debug = self._prefill_wave_debug
-		k3_prefill_profile = self._debug_flag_enabled(
-			prefill_debug.get("k3_prefill_profile")
-		)
 		self._weight_passes.end_delay_s = self._weight_pass_end_delay(
 			prefill_debug.get("weight_pass_end_delay")
 		)
@@ -6911,9 +7161,11 @@ class BatchGenWorker:
 			prefill_debug.get("k3_seam_verify_bytes")
 		)
 		self._phase_prefill_debug = prefill_debug
-		self._phase_k3_prefill_profile = k3_prefill_profile
+		self._phase_k3_prefill_profile = self._debug_flag_enabled(
+			prefill_debug.get("k3_prefill_profile")
+		)
 		self._phase_profile_overrides = (
-			(("k3_prefill_profile", k3_prefill_profile),)
+			(("k3_prefill_profile", self._phase_k3_prefill_profile),)
 			if "k3_prefill_profile" in prefill_debug
 			else ()
 		)
@@ -10723,7 +10975,7 @@ class BatchGenWorker:
 			kv_capacity_engine=getattr(self, "_kv_capacity_engine", None),
 		)
 		if async_load_tensors is not None:
-			self._async_load_tensors = async_load_tensors
+			self._ensure_async_dma().hold_async_load_tensors(async_load_tensors)
 		return tuple(outcome)
 
 	def _plan_boundary(self, decode_uuids: List[str], gpu_manager, timing, t0: float):
@@ -10828,29 +11080,18 @@ class BatchGenWorker:
 			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
-		# The engine drops the load tensors part-way through, before a step
-		# that can raise; the one-slot holder carries that back on either exit.
-		async_load_tensors_ref = (
-			[self._async_load_tensors]
-			if hasattr(self, "_async_load_tensors")
-			else None
+		updated_uuids, updated_batch = engine._finalize_async_load_minimal(
+			self._decode_phase_context(),
+			async_task,
+			pending_uuids,
+			pending_local_indices,
+			pending_global_ids,
+			current_decode_uuids,
+			current_batch,
+			gpu_manager,
+			query_book=self.query_book,
+			on_async_load_complete=self._ensure_async_dma().clear_async_load_tensors,
 		)
-		try:
-			updated_uuids, updated_batch = engine._finalize_async_load_minimal(
-				self._decode_phase_context(),
-				async_task,
-				pending_uuids,
-				pending_local_indices,
-				pending_global_ids,
-				current_decode_uuids,
-				current_batch,
-				gpu_manager,
-				query_book=self.query_book,
-				async_load_tensors_ref=async_load_tensors_ref,
-			)
-		finally:
-			if async_load_tensors_ref is not None:
-				self._async_load_tensors = async_load_tensors_ref[0]
 		# This returns a NEW ordered row list, so stamp it here rather than at
 		# each caller: both the page-boundary planner and the decode loop call
 		# this, and a caller that forgets would leave row-keyed state stale.
@@ -11632,9 +11873,6 @@ class BatchGenWorker:
 					self._kv_capacity_engine = kv_engine
 				decode_ctx = self._decode_phase_context()
 				async_dma = self._ensure_async_dma()
-				pending_tasks = async_dma.pending_kv_append_tasks
-				pending_tensors = async_dma.pending_kv_append_tensors
-				deferred_errors = async_dma.deferred_kv_append_wait_errors
 
 				def _aux_layers_value():
 					return valid_layers
@@ -11642,9 +11880,7 @@ class BatchGenWorker:
 				def _wait_aux_pending() -> int:
 					return kv_engine._wait_pending_kv_append_tasks(
 						decode_ctx,
-						pending_tasks=pending_tasks,
-						pending_tensors=pending_tensors,
-						deferred_errors=deferred_errors,
+						async_dma=async_dma,
 					).num_tasks
 
 				def kv_append_callback_aux(
@@ -11655,8 +11891,7 @@ class BatchGenWorker:
 				):
 					kv_engine._append_decode_kv_to_host_aux_async(
 						decode_ctx,
-						pending_tasks,
-						pending_tensors,
+						async_dma,
 						layer_idx,
 						current_batch,
 						k_tensor,
@@ -12146,7 +12381,7 @@ class BatchGenWorker:
 				pending_step=_pending_step,
 				new_tokens_pinned=_new_tokens_pinned,
 				new_tokens_ready=_new_tokens_ready,
-				pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
+				has_pending_kv_appends=async_dma.has_pending_kv_appends,
 				step_split=_step_split,
 				fwd_ring=_fwd_ring,
 				probe=_probe,
@@ -12213,9 +12448,7 @@ class BatchGenWorker:
 			sync_distributed_errors=sync_distributed_errors,
 			defer_errors=defer_errors,
 			device_sync=device_sync,
-			pending_tasks=async_dma.pending_kv_append_tasks,
-			pending_tensors=async_dma.pending_kv_append_tensors,
-			deferred_errors=async_dma.deferred_kv_append_wait_errors,
+			async_dma=async_dma,
 		)
 		return outcome.num_tasks
 

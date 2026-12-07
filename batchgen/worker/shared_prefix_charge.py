@@ -37,8 +37,11 @@ from __future__ import annotations
 
 MODULE_CONTRACT = {
     "purpose": 'Shared-prefix-aware refcounted capacity accounting ledger for prefill and decode admission.',
-    "state_lifetime": 'stateless',
-    "owned_mutable_state": (),
+    "state_lifetime": 'phase',
+    "owned_mutable_state": (
+        "SharedPrefixLedger._refcounts",
+        "SharedPrefixLedger._resident",
+    ),
     "allowed_collaborators": (),
 }
 
@@ -189,29 +192,37 @@ class SharedPrefixLedger:
         still reading that exact physical copy.  A release with no matching
         charge is a named failure -- see ``SharedPrefixRefcountError``.
         """
-        freed = 0
-        for segment in self._normalize(segments):
-            count = self._refcounts.get(segment.key)
+        normalized = self._normalize(segments)
+        # Validate all normalized segments before mutating self._refcounts
+        pending_counts = dict(self._refcounts)
+        for segment in normalized:
+            count = pending_counts.get(segment.key)
             if count is None:
                 raise SharedPrefixRefcountError(
                     f"release of shared segment {segment.key} that this "
                     "resource never charged"
                 )
-            if count <= 0:  # pragma: no cover - guarded by the delete below
+            if count <= 0:
                 raise SharedPrefixRefcountError(
                     f"shared segment {segment.key} has non-positive "
                     f"refcount {count} before release"
                 )
-            if count > 1:
-                self._refcounts[segment.key] = count - 1
-                continue
-            if segment.key in self._resident:
+            next_count = count - 1
+            if next_count == 0 and segment.key in self._resident:
                 raise SharedPrefixRefcountError(
                     f"release of shared segment {segment.key} would drop the "
                     "holder's own reference on a resident prefix"
                 )
-            del self._refcounts[segment.key]
-            freed += self._pages.pop(segment.key, segment.pages)
+            pending_counts[segment.key] = next_count
+
+        freed = 0
+        for segment in normalized:
+            count = self._refcounts.get(segment.key)
+            if count > 1:
+                self._refcounts[segment.key] = count - 1
+            else:
+                del self._refcounts[segment.key]
+                freed += self._pages.pop(segment.key, segment.pages)
         return freed
 
     # --------------------------------------------------------- two-phase use

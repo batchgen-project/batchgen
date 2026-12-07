@@ -216,15 +216,25 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 `batchgen.models.*` directly. Model-specific wiring flows exclusively through
 `batchgen/composition_root.py` and typed interfaces in `batchgen/contracts/`.
 
-| Change / Concern | Owning Module | Boundary Notes |
-|------------------|---------------|----------------|
-| CLI parsing, flag validation, weight-source preflight | `batchgen/server/server_args.py` | Queries `batchgen/composition_root.py` for `ModelLaunchCapabilities`, CUDA graph policy, and distributed-store preflight |
-| Host weight byte budgets & hugepage sizing | `batchgen/models/host_weight_budgets.py` (declared), `batchgen/server/process_utils.py` (hugepage/process helpers) | `process_utils.py` delegates `MODEL_BYTE_SIZES` / `get_model_byte_size` via `composition_root` |
-| Local parameter server creation vs. lifecycle | `batchgen/models/composition.py` (instantiation), `batchgen/server/worker_manager.py` (`Init()`, immediate instance publication, rollback, worker-pool restart) | `WorkerManager` owns lifecycle & rollback; never imports concrete parameter server classes |
-| Distributed weight store tmpfs staging, NUMA interleave, `use.lock`, `COMPLETE`, `run`/`resident` lifecycle | `batchgen/server/weight_store_staging.py` | Consumes format/manifest adapter (`DistributedWeightStoreAdapter`) via `composition_root` |
-| HTTP endpoints, `/v1/models`, `/v1/workers/*`, `/v1/admin/debug-state` | `batchgen/server/http_server.py` | Delegates scheduling to `BatchScheduler` and worker control to `WorkerManager` |
-| Batch scheduling, tokenization, admission, output recording | `batchgen/server/batch_scheduler.py` | Single owner of `BatchObject.request_counts` and pool result recording |
-| Request/response schemas & error payloads | `batchgen/server/io_struct.py` | Pure data schemas; no worker or model imports |
-| Persistent batch/file metadata & startup recovery | `batchgen/server/storage_manager.py` | Owns on-disk batch/file storage and orphaned-batch recovery |
-| Process run locks & runtime directory layout | `batchgen/server/runtime_locks.py` | Owns exclusive/shared run locks |
-
+| Change / Concern | Owning Module | Lifetime |
+|------------------|---------------|----------|
+| Server-side registry of interactive agent turn sessions and lifecycle state | `batchgen/server/agent_sessions.py` | `process` |
+| Batch and turn scheduling, tokenization, admission, and recording pool results and request counts | `batchgen/server/batch_scheduler.py` | `process` |
+| Compatibility export for `detect_gpu_arch` | `batchgen/server/gpu_arch.py` | `stateless` |
+| Thread-safe health state shared by watchdogs and `/health` | `batchgen/server/health.py` | `process` |
+| HTTP API, including `/v1/models`, `/v1/workers/*`, and `/v1/admin/debug-state` | `batchgen/server/http_server.py` | `process` |
+| Capacity-limited priority-partitioned pool of raw incoming batch requests | `batchgen/server/intake_pool.py` | `process` |
+| Pydantic HTTP request/response schemas and batch object builders for the server API | `batchgen/server/io_struct.py` | `stateless` |
+| Process lifecycle, hugepage sizing, and host-weight byte budgets from `batchgen/models/host_weight_budgets.py` via the composition root | `batchgen/server/process_utils.py` | `stateless` |
+| Multi-node coordinated worker-pool restart protocol over the control store | `batchgen/server/restart_coordinator.py` | `process` |
+| Immutable run identity and shared-memory/IPC namespace names for one server instance | `batchgen/server/runtime_identity.py` | `process` |
+| Validation and lifetime ownership of launcher-transferred GPU lane leases | `batchgen/server/runtime_lease.py` | `process` |
+| Host-local flock lifetime locks preventing conflicting BatchGen runtimes | `batchgen/server/runtime_locks.py` | `process` |
+| Fixed-capacity pool of tokenized sequences and active batch trackers awaiting worker admission | `batchgen/server/scheduling_pool.py` | `process` |
+| CLI parsing and validation, CUDA graph policy, and distributed-store preflight via `ModelLaunchCapabilities` and the composition root | `batchgen/server/server_args.py` | `process` |
+| Persistent batch/file metadata, output files, and orphaned-batch recovery | `batchgen/server/storage.py` | `process` |
+| Route registration for `/v1/turns` and `/v1/sessions` | `batchgen/server/turn_api.py` | `stateless` |
+| Lock-free watchdog timers for detecting hung worker processes | `batchgen/server/watchdog.py` | `process` |
+| Distributed weight store staging, NUMA interleave, `use.lock`, `COMPLETE` publication, and run/resident lifecycle via `DistributedWeightStoreAdapter` | `batchgen/server/weight_store_staging.py` | `process` |
+| Worker supervision, parameter-server and host-KV bootstrap, rollback, restart, and teardown. Parameter server construction lives in `batchgen/models/composition.py` | `batchgen/server/worker_manager.py` | `process` |
+| Node-local worker readiness signaling helpers | `batchgen/server/worker_readiness.py` | `stateless` |

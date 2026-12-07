@@ -3,7 +3,14 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": 'Model-agnostic GPU state manager for compressed recurrent/compressor KV states.',
     "state_lifetime": 'phase',
-    "owned_mutable_state": ('CompressedStateGPUManager._slots',),
+    "owned_mutable_state": (
+        "CompressedStateGPUManager._state_cache",
+        "CompressedStateGPUManager._free_state_items",
+        "CompressedStateGPUManager._sequence_state_items",
+        "CompressedStateGPUManager._prepared_state_slots",
+        "CompressedStateGPUManager._prepared_state_slot_count",
+        "CompressedStateGPUManager._is_initialized",
+    ),
     "allowed_collaborators": (
         'batchgen.kv_cache.compressed_ratio_gpu_kv_kernels',
         'batchgen.kv_cache.coordinator_utils',

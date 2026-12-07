@@ -1,3 +1,24 @@
+MODULE_CONTRACT = {
+    "purpose": "Run and supervise a worker process from startup through cohort teardown.",
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "_run_lock_file",
+    ),
+    "allowed_collaborators": (
+        "batchgen.batchgen_worker",
+        "batchgen.composition_root",
+        "batchgen.deprecation",
+        "batchgen.kernel_compat",
+        "batchgen.server.process_utils",
+        "batchgen.server.runtime_locks",
+        "batchgen.server.watchdog",
+        "batchgen.server.worker_readiness",
+        "batchgen.worker.code_identity",
+        "batchgen.worker.startup_phases",
+        "batchgen.worker.worker_lifecycle_engine",
+    ),
+}
+
 import gc
 import json
 import logging

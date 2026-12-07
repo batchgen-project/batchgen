@@ -35,8 +35,10 @@ MODULE_CONTRACT = {
     "purpose": 'Lock-free shared startup phase reporter and startup phase watchdog between server and workers.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
-        'StartupPhaseReporter._phase',
-        'StartupPhaseWatchdog._thread',
+        "StartupPhaseRecord._array",
+        "StartupPhaseWatchdog._stop_event",
+        "StartupPhaseWatchdog._thread",
+        "StartupPhaseWatchdog._fired",
     ),
     "allowed_collaborators": (),
 }

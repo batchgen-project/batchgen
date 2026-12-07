@@ -3,7 +3,11 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": 'Model-agnostic sliding-window attention (SWA) GPU paged KV cache manager.',
     "state_lifetime": 'phase',
-    "owned_mutable_state": ('SWAGPUPagedKVCacheManager._swa_states',),
+    "owned_mutable_state": (
+        "SWAGPUPagedKVCacheManager._states",
+        "SWAGPUPagedKVCacheManager._page_table_dirty",
+        "SWAGPUPagedKVCacheManager._last_page_table_order",
+    ),
     "allowed_collaborators": (
         'batchgen.kv_cache.coordinator_utils',
         'batchgen.kv_cache.gpu_paged_kv_manager',

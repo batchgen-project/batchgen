@@ -24,15 +24,23 @@ Every module under `batchgen/kv_cache/` (layer L5) is model-agnostic. Model-spec
 KV profile declarations and multi-component model coordinators live under
 `batchgen/models/` (layer L4) and consume L5 primitives downward.
 
-| Change / Concern | Owning Module | Layer |
-|------------------|---------------|-------|
-| Pure KV profile contracts & immutable `HostKVCatalog` validation | `batchgen/contracts/kv_profile.py` | X |
-| Model-family primary + auxiliary (DSA indexer) KV profile declarations | `batchgen/models/kv_profiles.py` | L4 |
-| Generic `HostPagedKVConfig`, worker view, and `GPUPagedKVConfig` builders | `batchgen/kv_cache/host_kv_mananger_config.py` | L5 |
-| Generic GPU paged KV pool, page tables, and bulk host/GPU transfers | `batchgen/kv_cache/gpu_paged_kv_manager.py` | L5 |
-| Generic primary + auxiliary dual GPU/Host KV coordinators | `batchgen/kv_cache/dual_kv_cache_coordinator.py`, `batchgen/kv_cache/dual_host_kv_coordinator.py` | L5 |
-| Generic sliding-window, position-mapped, compressed-ratio, and recurrent state managers | `batchgen/kv_cache/swa_gpu_paged_kv_manager.py`, `batchgen/kv_cache/position_mapped_gpu_paged_kv_manager.py`, `batchgen/kv_cache/compressed_ratio_gpu_paged_kv_manager.py`, `batchgen/kv_cache/compressed_state_gpu_manager.py`, `batchgen/kv_cache/kda_state_gpu_manager.py` | L5 |
-| Shared layer-mapping resolution and validation helpers | `batchgen/kv_cache/coordinator_utils.py` | L5 |
-| Kimi-Linear complementary MLA + KDA hybrid coordinator | `batchgen/models/moonshotai/kimi_linear/kv_coordinator.py` | L4 |
-| DeepSeek-V4 multi-rate component coordinator | `batchgen/models/deepseek/deepseekv4_flash/kv_coordinator.py` | L4 |
+The profile schema and immutable host catalog live in `batchgen/contracts/kv_profile.py`.
+Family profiles live in `batchgen/models/kv_profiles.py`. Kimi-Linear composes MLA
+and KDA in `batchgen/models/moonshotai/kimi_linear/kv_coordinator.py`. DeepSeek-V4
+combines multiple rates in `batchgen/models/deepseek/deepseekv4_flash/kv_coordinator.py`.
 
+| Change / Concern | Owning Module | Lifetime |
+|------------------|---------------|----------|
+| GPU kernels for compressed-ratio paged KV cache writes and reads | `batchgen/kv_cache/compressed_ratio_gpu_kv_kernels.py` | `stateless` |
+| GPU paged KV cache manager for compressed-ratio attention layers | `batchgen/kv_cache/compressed_ratio_gpu_paged_kv_manager.py` | `phase` |
+| GPU state manager for compressed recurrent/compressor KV states | `batchgen/kv_cache/compressed_state_gpu_manager.py` | `phase` |
+| Layer-mapping resolution and validation across KV coordinators | `batchgen/kv_cache/coordinator_utils.py` | `stateless` |
+| Dual host-KV coordinator pairing primary and auxiliary paged host pools | `batchgen/kv_cache/dual_host_kv_coordinator.py` | `process` |
+| Dual GPU paged KV coordinator pairing primary and auxiliary GPU pools | `batchgen/kv_cache/dual_kv_cache_coordinator.py` | `phase` |
+| Re-export facade for generic paged GPU KV cache Triton kernels | `batchgen/kv_cache/gpu_kv_kernels.py` | `stateless` |
+| GPU paged KV pool allocator, CUDA-graph page-table manager, and bulk host/GPU transfer engine | `batchgen/kv_cache/gpu_paged_kv_manager.py` | `phase` |
+| Format one-line host-KV region health summaries for decode heartbeats | `batchgen/kv_cache/host_kv_health.py` | `stateless` |
+| Build `HostPagedKVConfig`, worker views, and `GPUPagedKVConfig` from validated `HostKVModelProfile` entries | `batchgen/kv_cache/host_kv_mananger_config.py` | `stateless` |
+| GPU slot pool manager for per-sequence KDA recurrent attention states | `batchgen/kv_cache/kda_state_gpu_manager.py` | `phase` |
+| GPU paged KV manager with explicit logical-to-physical position mapping | `batchgen/kv_cache/position_mapped_gpu_paged_kv_manager.py` | `phase` |
+| Sliding-window attention (SWA) GPU paged KV cache manager | `batchgen/kv_cache/swa_gpu_paged_kv_manager.py` | `phase` |

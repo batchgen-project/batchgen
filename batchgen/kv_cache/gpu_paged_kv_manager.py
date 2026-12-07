@@ -6,7 +6,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (
         'GPUPagedKVCacheManager._sequences',
         'GPUPagedKVCacheManager._free_pages',
-        'GPUPagedKVCacheManager._page_table',
+        'GPUPagedKVCacheManager._gpu_page_table_manager',
     ),
     "allowed_collaborators": (
         'batchgen.cuda_graph.vmm_arena',

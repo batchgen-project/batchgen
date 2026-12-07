@@ -37,8 +37,15 @@ MODULE_CONTRACT = {
     "purpose": 'Multi-node coordinated worker-pool restart protocol over the control store.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
-        'RestartCoordinator._generation',
-        'RestartCoordinator._follower_thread',
+        "RestartCoordinator._epoch",
+        "RestartCoordinator._follower",
+        "RestartCoordinator._follower_stop",
+        "RestartCoordinator._heartbeat",
+        "RestartCoordinator._watchdog",
+        "RestartCoordinator._acked",
+        "RestartCoordinator._reported_error",
+        "RestartCoordinator._reported_down",
+        "RestartCoordinator._reported_lost",
     ),
     "allowed_collaborators": (),
 }

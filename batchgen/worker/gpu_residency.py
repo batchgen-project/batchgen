@@ -34,7 +34,7 @@ MODULE_CONTRACT = {
         "allocated GPU KV pages behind explicit mark/drop mutations."
     ),
     "state_lifetime": "phase",
-    "owned_mutable_state": ("_resident",),
+    "owned_mutable_state": ("GpuResidencySet._gpu_resident_uuids",),
     "allowed_collaborators": (),
 }
 

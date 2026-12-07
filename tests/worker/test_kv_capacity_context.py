@@ -16,6 +16,7 @@ from batchgen.worker.admission.context import (
     RankFacts,
     SchedulingState,
 )
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.kv_manager import (
     KVCacheManager,
     KVStats,
@@ -2080,35 +2081,27 @@ def flush_context(ns, **changes):
     return ns["DeferredKVFlushContext"](**(values | changes))
 
 
-class _RecordingChannel:
-    """The worker's append channel, recording the order of every mutation."""
+class _RecordingChannel(DecodeRoundAsyncChannel):
+    """Record the order of registrations around each launch."""
 
     def __init__(self, events):
-        self.events = events
-        self.tasks = _RecordingList(events, "task")
-        self.tensors = _RecordingList(events, "retain")
-
-
-class _RecordingList(list):
-    def __init__(self, events, label):
         super().__init__()
-        self._events = events
-        self._label = label
+        self.events = events
 
-    def append(self, item):
-        self._events.append((self._label, getattr(item, "name", item)))
-        super().append(item)
-
-    def clear(self):
-        self._events.append((self._label, "cleared"))
-        super().clear()
+    def record_kv_append(self, task, *tensors):
+        for tensor in tensors:
+            if tensor is not None:
+                self.events.append(("retain", tensor.name))
+        if task is not None:
+            self.events.append(("task", task))
+        return super().record_kv_append(task, *tensors)
 
 
 def test_deferred_flush_with_an_empty_channel_resets_nothing():
     ns, engine, events = d64()
     channel = _RecordingChannel(events)
     outcome = engine._flush_deferred_kv_to_host(
-        flush_context(ns), channel.tasks, channel.tensors,
+        flush_context(ns), channel,
         _ensure_host_kv_append_capacity=lambda ids, lengths: events.append("cap"),
     )
     unchanged = ns["GPU_KV_UNCHANGED"]
@@ -2123,7 +2116,7 @@ def test_deferred_flush_refuses_aux_entries_without_the_aux_view():
     ctx = flush_context(ns, deferred_entries_aux=[(3, _FakeTensor(), None)])
     with pytest.raises(RuntimeError, match="auxiliary host KV worker view"):
         engine._flush_deferred_kv_to_host(
-            ctx, channel.tasks, channel.tensors,
+            ctx, channel,
             _ensure_host_kv_append_capacity=lambda ids, lengths: None,
         )
     # The refusal precedes every channel mutation and every launch.
@@ -2141,7 +2134,7 @@ def test_deferred_flush_without_a_usable_batch_resets_only_the_entry_lists():
         deferred_worker_view=flush_channel(events), deferred_batch=None,
     )
     outcome = engine._flush_deferred_kv_to_host(
-        ctx, channel.tasks, channel.tensors,
+        ctx, channel,
         _ensure_host_kv_append_capacity=lambda ids, lengths: None,
     )
     unchanged = ns["GPU_KV_UNCHANGED"]
@@ -2177,7 +2170,7 @@ def test_deferred_flush_checks_capacity_before_any_launch_and_retains_in_order(
         deferred_batch=([11, 12], [63, 64]),
     )
     outcome = engine._flush_deferred_kv_to_host(
-        ctx, channel.tasks, channel.tensors,
+        ctx, channel,
         _ensure_host_kv_append_capacity=(
             lambda ids, lengths: events.append(("capacity", tuple(ids), tuple(lengths)))
         ),
@@ -2192,8 +2185,8 @@ def test_deferred_flush_checks_capacity_before_any_launch_and_retains_in_order(
         ("task", "task:(2,)"),
     ]
     # Every append landed in the objects the worker still owns.
-    assert channel.tensors == [k_primary, v_primary, k_aux, scale_aux]
-    assert channel.tasks == ["task:(1,)", "task:(2,)"]
+    assert channel.pending_kv_append_tensors == (k_primary, v_primary, k_aux, scale_aux)
+    assert channel.pending_kv_append_tasks == ("task:(1,)", "task:(2,)")
     # The whole channel is reset on the full path.
     assert outcome._deferred_kv_entries == []
     assert outcome._deferred_kv_entries_aux == []
@@ -2220,7 +2213,7 @@ def test_deferred_flush_per_layer_path_launches_before_it_retains(monkeypatch):
         deferred_batch=([5, 6], [7, 8]),
     )
     engine._flush_deferred_kv_to_host(
-        ctx, channel.tasks, channel.tensors,
+        ctx, channel,
         _ensure_host_kv_append_capacity=lambda ids, lengths: events.append("capacity"),
     )
     assert events == [
@@ -2244,10 +2237,10 @@ def test_deferred_flush_refuses_a_row_mismatch_before_handing_over_the_task(
     )
     with pytest.raises(RuntimeError, match="primary deferred KV row mismatch at layer 4"):
         engine._flush_deferred_kv_to_host(
-            ctx, channel.tasks, channel.tensors,
+            ctx, channel,
             _ensure_host_kv_append_capacity=lambda ids, lengths: None,
         )
-    assert channel.tasks == []
+    assert channel.pending_kv_append_tasks == ()
 
 
 def test_deferred_flush_skips_the_capacity_check_without_batch_metadata(
@@ -2263,7 +2256,7 @@ def test_deferred_flush_skips_the_capacity_check_without_batch_metadata(
         deferred_worker_view_aux=aux_view, deferred_batch=None,
     )
     engine._flush_deferred_kv_to_host(
-        ctx, channel.tasks, channel.tensors,
+        ctx, channel,
         _ensure_host_kv_append_capacity=lambda ids, lengths: events.append("capacity"),
     )
     # No batch metadata, so no capacity call and no launch (the aux branch
@@ -2415,7 +2408,7 @@ def test_aux_append_without_a_view_or_a_batch_never_touches_the_channel(
     channel = _RecordingChannel(events)
     ctx = aux_append_context({}, {}, aux_view=aux_view)
     engine._append_decode_kv_to_host_aux_async(
-        ctx, channel.tasks, channel.tensors, 0, batch, _FakeTensor(),
+        ctx, channel, 0, batch, _FakeTensor(),
         _aux_layers_with_slots=lambda: events.append("slots"),
         _wait_pending_kv_append_tasks=lambda: events.append("drain"),
     )
@@ -2429,13 +2422,13 @@ def test_aux_append_drops_an_unmapped_layer_before_resolving_any_row():
         {0: "u0"}, {}, aux_view=flush_channel(events, batched=False),
     )
     engine._append_decode_kv_to_host_aux_async(
-        ctx, channel.tasks, channel.tensors, 7, [0], _FakeTensor(),
+        ctx, channel, 7, [0], _FakeTensor(),
         _aux_layers_with_slots=lambda: frozenset({1, 2}),
         _wait_pending_kv_append_tasks=lambda: events.append("drain"),
     )
     # The gate returns before the row lookup, the launch and the channel.
     assert events == []
-    assert channel.tasks == [] and channel.tensors == []
+    assert channel.pending_kv_append_tasks == () and channel.pending_kv_append_tensors == ()
 
 
 def test_aux_append_launches_then_retains_then_queues_the_task():
@@ -2449,7 +2442,7 @@ def test_aux_append_launches_then_retains_then_queues_the_task():
         aux_view=flush_channel(events, batched=False),
     )
     engine._append_decode_kv_to_host_aux_async(
-        ctx, channel.tasks, channel.tensors, 3, [0, 1], k, None, scale,
+        ctx, channel, 3, [0, 1], k, None, scale,
         _aux_layers_with_slots=lambda: None,
         _wait_pending_kv_append_tasks=lambda: events.append("drain"),
     )
@@ -2470,37 +2463,40 @@ def test_aux_append_drains_only_after_the_appends_and_only_at_the_cap():
     """
     ns, engine, events = d64()
     channel = _RecordingChannel(events)
-    channel.tasks.extend(f"old:{i}" for i in range(255))
+    for i in range(255):
+        channel.record_kv_append(f"old:{i}")
+    events.clear()
     ctx = aux_append_context(
         {0: "u0"}, {"u0": SimpleNamespace(global_idx=10, current_context_length=5)},
         aux_view=flush_channel(events, batched=False),
     )
 
     def drain():
-        events.append(("drain", len(channel.tasks)))
-        channel.tasks.clear()
-        channel.tensors.clear()
+        events.append(("drain", len(channel.pending_kv_append_tasks)))
+        channel.clear_pending_kv_appends()
 
     engine._append_decode_kv_to_host_aux_async(
-        ctx, channel.tasks, channel.tensors, 3, [0], _FakeTensor(name="ka"),
+        ctx, channel, 3, [0], _FakeTensor(name="ka"),
         _aux_layers_with_slots=lambda: None,
         _wait_pending_kv_append_tasks=drain,
     )
     assert events == [
         ("launch_one", 3, "ka", None), ("retain", "ka"), ("task", "task:3"),
-        ("drain", 256), ("task", "cleared"), ("retain", "cleared"),
+        ("drain", 256),
     ]
-    assert channel.tasks == [] and channel.tensors == []
+    assert channel.pending_kv_append_tasks == () and channel.pending_kv_append_tensors == ()
     # One task short of the cap, the body queues and returns without draining.
     events.clear()
-    channel.tasks.extend(f"old:{i}" for i in range(254))
+    for i in range(254):
+        channel.record_kv_append(f"old:{i}")
+    events.clear()
     engine._append_decode_kv_to_host_aux_async(
-        ctx, channel.tasks, channel.tensors, 3, [0], _FakeTensor(name="kb"),
+        ctx, channel, 3, [0], _FakeTensor(name="kb"),
         _aux_layers_with_slots=lambda: None,
         _wait_pending_kv_append_tasks=drain,
     )
     assert [e for e in events if e[0] == "drain"] == []
-    assert len(channel.tasks) == 255
+    assert len(channel.pending_kv_append_tasks) == 255
 
 
 def load_context(ns, *, sequences=None, core_engine=..., worker_view=None,
@@ -2851,14 +2847,12 @@ def test_two_page_allocation_reports_an_insufficient_page_runtime_error():
 D64_HELPERS = (
     "_ensure_async_dma",
     "_decode_phase_context", "_deferred_kv_flush_context",
-    "_pending_kv_append_tensor_list",
 )
 
 
 def test_flush_delegator_shares_the_channel_and_resets_in_the_old_order(
     monkeypatch,
 ):
-    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     ns, engine, _ = runtime()
     worker = load_delegators(monkeypatch, ns, D64_HELPERS)
     worker._kv_capacity_engine = engine
@@ -2868,11 +2862,9 @@ def test_flush_delegator_shares_the_channel_and_resets_in_the_old_order(
     worker._deferred_kv_worker_view = "view"
     seen = []
 
-    def flush(ctx, tasks, tensors, **helpers):
-        seen.append((ctx, tasks, tensors, sorted(helpers)))
-        # The list the engine appends into is DecodeRoundAsyncChannel's own.
-        tensors.append("retained")
-        assert tensors is worker._async_dma.pending_kv_append_tensors
+    def flush(ctx, channel, **helpers):
+        seen.append((ctx, channel, sorted(helpers)))
+        channel.record_kv_append(None, "retained")
         return ns["DeferredKVFlushOutcome"](
             _deferred_kv_entries=[], _deferred_kv_entries_aux=[],
             _deferred_kv_batch=None, _deferred_kv_worker_view=None,
@@ -2881,10 +2873,10 @@ def test_flush_delegator_shares_the_channel_and_resets_in_the_old_order(
 
     engine._flush_deferred_kv_to_host = flush
     assert worker._flush_deferred_kv_to_host() is None
-    ctx, tasks, tensors, helpers = seen[0]
+    ctx, channel, helpers = seen[0]
     assert helpers == ["_ensure_host_kv_append_capacity"]
-    assert tasks is worker._async_dma.pending_kv_append_tasks
-    assert worker._async_dma.pending_kv_append_tensors == ["retained"]
+    assert channel is worker._async_dma
+    assert worker._async_dma.pending_kv_append_tensors == ("retained",)
     assert not hasattr(worker, "_pending_kv_append_tasks")
     assert not hasattr(worker, "_pending_kv_append_tensors")
     # The context carries the forward's channel with the pre-move defaults.
@@ -2898,14 +2890,13 @@ def test_flush_delegator_shares_the_channel_and_resets_in_the_old_order(
     assert worker._deferred_kv_batch is None
     assert worker._deferred_kv_worker_view is None
     assert worker._deferred_kv_worker_view_aux is None
-    # A second flush reuses the SAME tensor list, never a fresh one.
-    held = worker._async_dma.pending_kv_append_tensors
+    # Both flushes retain their sources until the common drain.
     worker._flush_deferred_kv_to_host()
-    assert seen[-1][2] is held
+    assert seen[-1][1] is channel
+    assert channel.pending_kv_append_tensors == ("retained", "retained")
 
 
 def test_flush_delegator_leaves_the_untouched_fields_alone(monkeypatch):
-    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     ns, engine, _ = runtime()
     worker = load_delegators(monkeypatch, ns, D64_HELPERS)
     worker._kv_capacity_engine = engine
@@ -2973,25 +2964,23 @@ def test_aux_slot_delegator_works_without_a_coordinator_attribute(monkeypatch):
 def test_aux_append_delegator_hands_over_the_channel_and_collaborators(
     monkeypatch,
 ):
-    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
     ns, engine, _ = runtime()
     worker = load_delegators(monkeypatch, ns, D64_HELPERS)
     worker._kv_capacity_engine = engine
     worker._held_decode_phase_context = object()
     worker._async_dma = DecodeRoundAsyncChannel()
-    worker._async_dma.pending_kv_append_tasks.append("t")
+    worker._async_dma.record_kv_append("t")
     # The drain is a worker method of its own, outside this stage's set.
     worker._wait_pending_kv_append_tasks = lambda **kwargs: 0
     seen = []
     engine._append_decode_kv_to_host_aux_async = (
-        lambda ctx, tasks, tensors, *args, **helpers:
-        seen.append((ctx, tasks, tensors, args, sorted(helpers)))
+        lambda ctx, channel, *args, **helpers:
+        seen.append((ctx, channel, args, sorted(helpers)))
     )
     worker._append_decode_kv_to_host_aux_async(5, [0], "k", "v", "s")
-    ctx, tasks, tensors, args, helpers = seen[0]
+    ctx, channel, args, helpers = seen[0]
     assert ctx is worker._held_decode_phase_context
-    assert tasks is worker._async_dma.pending_kv_append_tasks
-    assert tensors is worker._async_dma.pending_kv_append_tensors
+    assert channel is worker._async_dma
     assert args == (5, [0], "k", "v", "s")
     assert helpers == [
         "_aux_layers_with_slots", "_wait_pending_kv_append_tasks",

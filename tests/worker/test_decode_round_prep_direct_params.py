@@ -177,8 +177,6 @@ def round_entry(monkeypatch):
     stop_at_watchdog = EntrySentinel()
     step_counters = object()
     async_dma = DecodeRoundAsyncChannel()
-    async_dma.pending_kv_append_tasks.append(object())
-    async_dma.pending_kv_append_tensors.append(object())
     worker = RecordingWorker(
         trace=trace,
         gpu_paged_kv_cache_manager=object(),
@@ -277,8 +275,8 @@ def test_empty_batch_defers_device_memory_query(round_entry, cuda_available):
         round_entry.run([], UnexpectedRowAccess(), UnexpectedRowAccess())
     assert caught.value is round_entry.stop_at_watchdog
     assert round_entry.prep_outcome == DecodeRoundPrepOutcome(None, [], [], [])
-    assert round_entry.async_dma.pending_kv_append_tasks == []
-    assert round_entry.async_dma.pending_kv_append_tensors == []
+    assert round_entry.async_dma.pending_kv_append_tasks == ()
+    assert round_entry.async_dma.pending_kv_append_tensors == ()
     assert round_entry.trace == [
         *ENTRY_START,
         ("cuda_available",),
@@ -326,16 +324,13 @@ def test_caller_validates_batch_before_checking_and_publishing_counters(round_en
 
 
 def test_later_lookup_failure_preserves_published_lists_and_first_mark(round_entry):
-    old_tasks = round_entry.async_dma.pending_kv_append_tasks
-    old_tensors = round_entry.async_dma.pending_kv_append_tensors
     sentinel = EntrySentinel("lookup")
     owner = RecordingResidency([], round_entry.trace)
 
     def lookup(local_idx):
         round_entry.trace.append(("lookup", local_idx))
-        assert round_entry.async_dma.pending_kv_append_tasks is old_tasks
-        assert round_entry.async_dma.pending_kv_append_tensors is old_tensors
-        assert old_tasks == [] and old_tensors == []
+        assert round_entry.async_dma.pending_kv_append_tasks == ()
+        assert round_entry.async_dma.pending_kv_append_tensors == ()
         if local_idx == 9:
             raise sentinel
         return "fresh"
@@ -354,15 +349,15 @@ def test_later_lookup_failure_preserves_published_lists_and_first_mark(round_ent
 
 
 def test_binder_failure_precedes_both_list_stores_and_preparation(round_entry):
-    old_task = round_entry.async_dma.pending_kv_append_tasks[0]
-    old_tensor = round_entry.async_dma.pending_kv_append_tensors[0]
+    old_task, old_tensor = object(), object()
+    round_entry.async_dma.record_kv_append(old_task, old_tensor)
     round_entry.binder_error = EntrySentinel("binder")
 
     with pytest.raises(EntrySentinel) as caught:
         round_entry.run([], object(), object())
     assert caught.value is round_entry.binder_error
-    assert round_entry.async_dma.pending_kv_append_tasks == [old_task]
-    assert round_entry.async_dma.pending_kv_append_tensors == [old_tensor]
+    assert round_entry.async_dma.pending_kv_append_tasks == (old_task,)
+    assert round_entry.async_dma.pending_kv_append_tensors == (old_tensor,)
     assert round_entry.trace == [("binder",)]
 
 

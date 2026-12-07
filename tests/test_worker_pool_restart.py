@@ -2420,6 +2420,7 @@ def test_decode_loop_tests_the_cohort_flag_right_after_the_token_sync():
 
     allowed = {
         "time.perf_counter",
+        "has_pending_kv_appends",
         "wait_pending_kv_append_tasks",
         "DecodeStepReadbackOutcome",
     }
@@ -2482,7 +2483,7 @@ def test_the_decode_exit_never_strands_in_flight_local_work():
     ]
     assert len(drains) == 1
     assert [(kw.arg, ast.unparse(kw.value)) for kw in drains[0].keywords] == [
-        ("defer_errors", "True")
+        ("defer_errors", "True"), ("device_sync", "False")
     ]
 
     # And it cannot raise: this runs on a path whose purpose is to unwind
@@ -3835,15 +3836,16 @@ def test_a_quiesce_that_lands_unwinds_in_order_and_never_self_exits():
 
     ns = _load_worker_decode_wait(torch=_quiesce_torch(event))
     worker = _decode_wait_worker(ns)
-    # A None entry is what the real drain skips; the probe must skip it too.
-    worker._async_dma.pending_kv_append_tasks[:] = [append, None]
+    # Registration ignores absent task handles.
+    worker._async_dma.record_kv_append(append)
+    worker._async_dma.record_kv_append(None)
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
     worker._decode_watchdog = SimpleNamespace(_active=True)
 
     worker._quiesce_decode_for_cohort_shutdown(load)
 
     # The real drain, once, with the semantics d1fe2ab1 chose.
-    assert drained == [{"defer_errors": True}]
+    assert drained == [{"defer_errors": True, "device_sync": False}]
     # The only blocking wait taken is the load's, and only after its probe.
     assert waits == [("kv-load", "wait")]
     assert append.done_calls == 1 and load.done_calls == 1
@@ -3875,7 +3877,7 @@ def test_appends_that_never_finish_self_exit_without_ever_blocking():
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
-    worker._async_dma.pending_kv_append_tasks[:] = [stuck]
+    worker._async_dma.record_kv_append(stuck)
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
     worker._decode_watchdog = SimpleNamespace(_active=True)
 
@@ -3916,7 +3918,8 @@ def test_a_partially_drained_append_set_is_not_good_enough():
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
-    worker._async_dma.pending_kv_append_tasks[:] = [finished, stuck]
+    worker._async_dma.record_kv_append(finished)
+    worker._async_dma.record_kv_append(stuck)
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
 
     status, records = _run_quiesce_expecting_self_exit(worker, module_stub, None)
@@ -3946,7 +3949,7 @@ def test_an_async_load_that_never_finishes_self_exits_before_the_drains():
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
-    worker._async_dma.pending_kv_append_tasks[:] = [append]
+    worker._async_dma.record_kv_append(append)
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
 
     status, records = _run_quiesce_expecting_self_exit(worker, module_stub, load)
@@ -3984,7 +3987,7 @@ def test_the_device_probe_replaces_the_sync_and_respects_the_deadline():
         _COHORT_QUIESCE_DEADLINE_S=0.05,
     )
     worker = _decode_wait_worker(ns)
-    worker._async_dma.pending_kv_append_tasks[:] = [_FakeKVTask()]
+    worker._async_dma.record_kv_append(_FakeKVTask())
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
 
     started = time.perf_counter()
@@ -4129,11 +4132,13 @@ def test_the_append_probe_skips_nothing_that_matters():
     ns = _load_worker_decode_wait()
     worker = _decode_wait_worker(ns)
 
-    worker._async_dma.pending_kv_append_tasks.clear()
+    worker._async_dma.clear_pending_kv_appends()
     assert worker._pending_kv_appends_done() is True
 
     done, pending = _FakeKVTask(done_after=0), _FakeKVTask(done_after=1)
-    worker._async_dma.pending_kv_append_tasks[:] = [done, None, pending]
+    worker._async_dma.record_kv_append(done)
+    worker._async_dma.record_kv_append(None)
+    worker._async_dma.record_kv_append(pending)
     assert worker._pending_kv_appends_done() is False
     assert worker._pending_kv_appends_done() is True
     assert done.waits == 0 and pending.waits == 0

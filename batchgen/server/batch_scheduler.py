@@ -6,11 +6,13 @@ MODULE_CONTRACT = {
     "purpose": 'Server-side batch and turn scheduling loop bridging intake/scheduling pools, storage, and worker manager.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
-        'BatchScheduler._running',
-        'BatchScheduler._intake_pool',
-        'BatchScheduler._scheduling_pool',
-        'BatchScheduler._sessions',
-        'BatchScheduler._max_model_len',
+        "BatchScheduler._task",
+        "BatchScheduler._stopped",
+        "BatchScheduler._intake_pool",
+        "BatchScheduler._scheduling_pool",
+        "BatchScheduler._turn_waiters",
+        "BatchScheduler._detached_turns",
+        "BatchScheduler.max_model_len",
     ),
     "allowed_collaborators": (
         'batchgen.config.tokenizer_registry',

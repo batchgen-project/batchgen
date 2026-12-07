@@ -5,7 +5,10 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": 'Validation and lifetime ownership of launcher-transferred GPU lane leases.',
     "state_lifetime": 'process',
-    "owned_mutable_state": ('LaneLease._fd',),
+    "owned_mutable_state": (
+        "LaneLease._manifest_fd",
+        "LaneLease._resource_fds",
+    ),
     "allowed_collaborators": (),
 }
 

@@ -32,7 +32,12 @@ MODULE_CONTRACT = {
         "for overlapping decode steps with host stop/trajectory harvesting."
     ),
     "state_lifetime": "round",
-    "owned_mutable_state": ("_slots", "_pending"),
+    "owned_mutable_state": (
+        "TokenReadbackRing._buffers",
+        "TokenReadbackRing._events",
+        "TokenReadbackRing._in_flight",
+        "TokenReadbackRing._next",
+    ),
     "allowed_collaborators": (),
 }
 

@@ -3,7 +3,13 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": 'Model-agnostic GPU paged KV manager with explicit logical-to-physical position mapping.',
     "state_lifetime": 'phase',
-    "owned_mutable_state": ('PositionMappedGPUPagedKVCacheManager._sequences',),
+    "owned_mutable_state": (
+        "PositionMappedGPUPagedKVCacheManager._last_page_table_order",
+        "PositionMappedGPUPagedKVCacheManager._page_table_dirty",
+        "PositionMappedGPUPagedKVCacheManager._prepared_decode_page_table",
+        "PositionMappedGPUPagedKVCacheManager._prepared_decode_positions",
+        "PositionMappedGPUPagedKVCacheManager._prepared_decode_position_count",
+    ),
     "allowed_collaborators": (
         'batchgen.kv_cache.coordinator_utils',
         'batchgen.kv_cache.gpu_paged_kv_manager',

@@ -6,8 +6,8 @@ MODULE_CONTRACT = {
     "purpose": 'Lock-free watchdog timers for detecting hung worker processes.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
-        'Watchdog._active',
-        'Watchdog._last_beat',
+        "_WatchdogReal._active",
+        "_WatchdogReal._counter",
     ),
     "allowed_collaborators": (),
 }

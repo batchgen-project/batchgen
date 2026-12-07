@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 MODULE_CONTRACT = {
     "purpose": "Compose complementary MLA paged-KV and KDA recurrent-state managers with atomic allocation/rollback for the kimi_linear family.",
     "state_lifetime": "batch",
-    "owned_mutable_state": ["mla_manager", "kda_manager", "layer_is_kda"],
+    "owned_mutable_state": ("mla_manager", "kda_manager", "_layer_is_kda", "_active_sequences"),
     "allowed_collaborators": [
         "batchgen/kv_cache/gpu_paged_kv_manager.py",
         "batchgen/kv_cache/kda_state_gpu_manager.py",
