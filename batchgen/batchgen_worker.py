@@ -1168,7 +1168,7 @@ class BatchGenWorker:
 	"""
 	Inference Runtime with Host-KV-First scheduling and Continuous Batching.
 	"""
-	PAGE_SIZE = 64  # Tokens per page (fixed)
+	REPETITION_NGRAM_CHECK_INTERVAL = 64
 	_batch_logprobs = None  # Per-worker histories, allocated on the first opt-in.
 	# Decision frequency: check boundaries every N pages. Import-time default
 	# only; __init__ rebinds it after configure_page_buffers().
@@ -1183,7 +1183,8 @@ class BatchGenWorker:
 		claim_process_phase_state(self)
 		from batchgen.composition_root import ensure_kv_catalog_initialized
 
-		ensure_kv_catalog_initialized()
+		kv_catalog = ensure_kv_catalog_initialized()
+		self.page_size = kv_catalog.resolve_primary(args.model_name).page_size
 
 		# Configure page buffer settings from args (must be done before using the globals)
 		configure_page_buffers(
@@ -2187,7 +2188,7 @@ class BatchGenWorker:
 				rank_ctx=self.rank_ctx,
 				attn_tp_size=self._decode_attn_tp_size(),
 				device=self.torch_device,
-				page_size=self.PAGE_SIZE,
+				page_size=self.page_size,
 				decision_interval=self.DECISION_INTERVAL,
 				enable_prefix_cache=self.enable_prefix_cache,
 				enable_host_kv_eviction=self.enable_host_kv_eviction,
@@ -3171,7 +3172,7 @@ class BatchGenWorker:
 				seq._rep_last_token = token_id
 				seq._rep_count = 1
 			# Variable-length N-gram pattern check (every 64 tokens)
-			if not seq._rep_detected and seq.decoded_length >= 6 and seq.decoded_length % 64 == 0:
+			if not seq._rep_detected and seq.decoded_length >= 6 and seq.decoded_length % self.REPETITION_NGRAM_CHECK_INTERVAL == 0:
 				_dl = seq.decoded_length
 				_tokens = self._trajectory_decoded_tokens(seq)
 				if _check_repeating_pattern(_tokens, _dl):
@@ -5348,7 +5349,7 @@ class BatchGenWorker:
 		if REP_DETECTION:
 			for i in range(n):
 				seq = seqs[i]
-				if (seq.decoded_length >= 64 and not seq._rep_detected
+				if (seq.decoded_length >= self.REPETITION_NGRAM_CHECK_INTERVAL and not seq._rep_detected
 						and _repetition_check_enabled(seq)):
 					uuid = decode_uuids[i]
 					local_idx = self._uuid_to_local_map.get(uuid)

@@ -197,6 +197,7 @@ PINS = {
                 "export_active_sequence_page_counts",
                 "export_layer_page_pointer_table",
                 "extend_pages_for_sequence",
+                "free_page_count_fast",
                 "free_pages_for_sequences",
                 "get_context_kv_page_ptrs",
                 "get_kv_tensors",
@@ -221,6 +222,10 @@ PINS = {
                 "uses_fixed_address_pool",
             ],
             "methods": {
+                "free_page_count_fast": {
+                    "params": ["self"],
+                    "returns": "int",
+                },
                 "initialize": {
                     "params": ["self"],
                     "returns": "None",
@@ -420,6 +425,7 @@ PINS = {
                 "clear_page_table",
                 "copy_kv_to_tensor",
                 "copy_tensor_to_kv",
+                "count_exclusive_gpu_pages",
                 "count_mapped_leading_shared_pages",
                 "count_new_shared_pages",
                 "destroy",
@@ -428,6 +434,7 @@ PINS = {
                 "export_layer_page_pointer_table",
                 "extend_pages_for_sequence",
                 "free_page_count",
+                "free_page_count_fast",
                 "free_pages_for_sequences",
                 "get_context_kv_page_ptrs",
                 "get_cuda_graph_page_table",
@@ -461,6 +468,14 @@ PINS = {
                 "uses_logical_layer_mapping",
             ],
             "methods": {
+                "free_page_count_fast": {
+                    "params": ["self"],
+                    "returns": "int",
+                },
+                "count_exclusive_gpu_pages": {
+                    "params": ["self", "seq_id"],
+                    "returns": "int",
+                },
                 "initialize": {
                     "params": ["self"],
                     "returns": "None",

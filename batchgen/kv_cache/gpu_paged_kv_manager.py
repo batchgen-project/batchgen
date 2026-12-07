@@ -2099,6 +2099,28 @@ class GPUPagedKVCacheManager:
 		"""Return the current number of unallocated GPU KV pages."""
 		return int(self._free_pages.size)
 
+	def free_page_count_fast(self) -> int:
+		"""Read the CPU free-stack size without tensor comparisons or device waits."""
+		return self.free_page_count
+
+	def count_exclusive_gpu_pages(self, seq_id: int) -> int:
+		"""Physical pages freed by evicting this row, excluding shared prefixes.
+
+		Sequence page ids and reference counts are CPU allocator metadata.
+		A keyed page with one remaining reference is exclusive too. Unknown
+		sequences or broken reference counts are allocator errors, not zero credit.
+		"""
+		state = self._sequences[seq_id]
+		if state.pages.device.type != "cpu":
+			raise RuntimeError("Sequence page ids must remain CPU allocator metadata")
+		exclusive = 0
+		for page_id in state.pages.tolist():
+			count = self._gpu_page_refcounts.get(page_id, 0)
+			if count <= 0:
+				raise RuntimeError(f"GPU page {page_id} has no live reference")
+			exclusive += count == 1
+		return exclusive
+
 	@property
 	def has_shared_page_keys(self) -> bool:
 		"""Return whether any GPU pages are currently deduplicated by host page key."""

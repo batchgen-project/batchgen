@@ -414,6 +414,17 @@ class DualKVCacheCoordinator:
 
 	# -- Query (primary only) --
 
+	def free_page_count_fast(self) -> int:
+		"""Return usable paired capacity using CPU allocator metadata only.
+
+		Mirror validation belongs to get_stats() at diagnostic boundaries;
+		independent physical pools can have different free-page counts.
+		"""
+		return min(
+			self.primary.free_page_count_fast(),
+			self.auxiliary.free_page_count_fast(),
+		)
+
 	def get_stats(self) -> GPUPagedKVStats:
 		self.assert_mirrored_state("get_stats")
 		return self.primary.get_stats()

@@ -45,3 +45,15 @@ combines multiple rates in `batchgen/models/deepseek/deepseekv4_flash/kv_coordin
 | GPU slot pool manager for per-sequence KDA recurrent attention states | `batchgen/kv_cache/kda_state_gpu_manager.py` | `phase` |
 | GPU paged KV manager with explicit logical-to-physical position mapping | `batchgen/kv_cache/position_mapped_gpu_paged_kv_manager.py` | `phase` |
 | Sliding-window attention (SWA) GPU paged KV cache manager | `batchgen/kv_cache/swa_gpu_paged_kv_manager.py` | `phase` |
+
+# Decode scheduling capacity reads
+
+`GPUPagedKVCacheManager.free_page_count_fast()` reads the CPU free-stack size.
+`DualKVCacheCoordinator.free_page_count_fast()` returns the smaller free count
+of its independent primary and auxiliary pools without a mirror assertion or
+any device synchronization. `get_stats()` retains its diagnostic mirror check.
+
+`GPUPagedKVCacheManager.count_exclusive_gpu_pages(seq_id)` counts only pages
+whose CPU reference count is one, including keyed pages with a sole remaining
+owner. Shared pages do not provide eviction credit until the final owner is
+removed. Unknown rows and missing live references fail loudly.

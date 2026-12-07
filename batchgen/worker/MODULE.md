@@ -64,6 +64,14 @@ state across module boundaries.
 | Startup decode transient device memory measurement (`StartupTransient`) | `batchgen/worker/startup_transient.py` | `process` | Measured once at startup |
 | Continuous-decode forward CUDA-event timing ring (`ForwardEventRing`) | `batchgen/worker/step_timing.py` | `round` | Drives rank-0 decode heartbeat timing |
 
+## Admission page geometry
+
+`BatchGenWorker.page_size` is resolved from the installed `HostKVModelProfile`
+at initialization and passed unchanged into `RankFacts.page_size`. The worker's
+`REPETITION_NGRAM_CHECK_INTERVAL` remains 64 tokens, independent of KV geometry.
+This contract change does not change the legacy decision interval or the
+per-sequence page-buffer policy.
+
 ## Boundary Rules (Enforced Statically)
 
 1. **Zero L3 import cycles:** No module under `batchgen/worker/` may import
