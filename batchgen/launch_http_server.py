@@ -9,6 +9,21 @@ This launches the FastAPI server with:
 - Worker health monitoring via watchdog
 """
 
+MODULE_CONTRACT = {
+    "purpose": "Validate the HTTP server launch environment and start serving.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.composition_root",
+        "batchgen.host_memory_preflight",
+        "batchgen.kernel_compat",
+        "batchgen.launch_readiness",
+        "batchgen.runtime_preflight",
+        "batchgen.server.http_server",
+        "batchgen.server.server_args",
+    ),
+}
+
 import logging
 import sys
 

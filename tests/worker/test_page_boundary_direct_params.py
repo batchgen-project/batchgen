@@ -308,10 +308,12 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     )
     actions.decode_phase_context.return_value = context
     actions.plan_boundary.return_value = "decisions", None, None, 64, 3.0
-    actions.apply.return_value = (
-        decode_uuids, batch, task, pending_uuids, pending_local,
-        pending_global, False, pointer_bundle,
-    )
+    def apply(*args, register_async_load, **kwargs):
+        register_async_load(task, pointer_bundle)
+        return (decode_uuids, batch, task, pending_uuids, pending_local,
+                pending_global, False, pointer_bundle)
+
+    actions.apply.side_effect = apply
     monkeypatch.setitem(
         sys.modules, "batchgen.worker.admission.boundary_executor",
         SimpleNamespace(
@@ -320,11 +322,11 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
         ),
     )
 
-    def watermark():
+    def check_load_at_barrier():
+        assert channel.pending_async_load_task is task
         assert channel.async_load_tensors == (pointer_bundle,)
-        return True
 
-    actions.check_host_kv_watermark_trigger.side_effect = watermark
+    actions.barrier.side_effect = check_load_at_barrier
     outcome = worker._page_boundary_fast(decode_uuids, batch, None, None, [], [], [])
 
     assert type(outcome) is tuple and len(outcome) == 8
@@ -354,5 +356,5 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     updated = worker._finalize_async_load_minimal(*outcome[2:6], *outcome[:2], None)
 
     assert updated == (["live", "pending"], [1, 3])
-    assert channel.async_load_tensors is None
+    assert not channel.has_pending_async_load()
     actions.bump_epoch.assert_called_once_with()

@@ -1752,11 +1752,35 @@ def test_boundary_exit_names_the_abort_only_when_the_abort_fired():
     )
 
 
+@pytest.mark.parametrize("shutdown_flag", [_Flag(1), _Flag(0)])
+def test_boundary_failure_quiesces_the_registered_load_before_exit(shutdown_flag):
+    waits = []
+    task = _FakeKVTask(name="boundary load", log=waits)
+    event = _FakeEvent(fires_after=0)
+    worker = _decode_wait_worker(_load_worker_decode_wait(torch=_quiesce_torch(event)))
+    channel = worker._ensure_async_dma()
+    channel.register_async_load(task, object())
+    resolve = _load_worker_loop_helpers()["_resolve_main_loop_exit"]
+    error = RuntimeError("barrier failed after launch")
+
+    if shutdown_flag.value:
+        assert resolve(2, shutdown_flag, error, worker) == "ordered-via-abort"
+    else:
+        with pytest.raises(RuntimeError) as excinfo:
+            resolve(2, shutdown_flag, error, worker)
+        assert excinfo.value is error
+
+    assert task.done_calls == 1
+    assert waits == [("boundary load", "wait")]
+    assert not channel.has_pending_async_load()
+
+
 def test_main_loop_guard_routes_an_abort_to_the_ordered_teardown():
     ns = _load_worker_loop_helpers()
 
     exit_path = ns["_resolve_main_loop_exit"](
         2, _Flag(1), RuntimeError("NCCL communicator was aborted"),
+        _decode_wait_worker(_load_worker_decode_wait()),
     )
 
     assert exit_path == ns["EXIT_PATH_ABORT"] == "ordered-via-abort"
@@ -1769,8 +1793,9 @@ def test_main_loop_guard_reraises_a_real_collective_failure(shutdown_flag):
     ns = _load_worker_loop_helpers()
     error = RuntimeError("NCCL communicator was aborted")
 
+    worker = _decode_wait_worker(_load_worker_decode_wait())
     with pytest.raises(RuntimeError) as excinfo:
-        ns["_resolve_main_loop_exit"](2, shutdown_flag, error)
+        ns["_resolve_main_loop_exit"](2, shutdown_flag, error, worker)
 
     assert excinfo.value is error
 
@@ -3672,8 +3697,8 @@ def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
 
 
 def test_every_decode_teardown_exit_takes_the_same_ordered_route():
-    """All three teardown triggers (top of step, abandoned wait, and
-    post-drain flag) converge onto the decode loop's two identical ordered
+    """The top-of-step flag, abandoned wait and flags on either side of
+    the append drain converge onto the decode loop's two identical ordered
     exits (top-of-step flag and _rb_control == _READBACK_SHUTDOWN), so marker
     accounting and D3 clean-restart behavior cannot diverge."""
     rb = _decode_readback_helper()
@@ -3685,7 +3710,7 @@ def test_every_decode_teardown_exit_takes_the_same_ordered_route():
             "cohort_shutdown_requested()",
         )
     ]
-    assert len(rb_exits) == 2
+    assert len(rb_exits) == 3
     for rb_exit in rb_exits:
         assert "_READBACK_SHUTDOWN" in ast.unparse(rb_exit)
 
@@ -3840,7 +3865,8 @@ def test_a_quiesce_that_lands_unwinds_in_order_and_never_self_exits():
     worker._async_dma.record_kv_append(append)
     worker._async_dma.record_kv_append(None)
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
-    worker._decode_watchdog = SimpleNamespace(_active=True)
+    watchdog_changes = []
+    worker._decode_watchdog = SimpleNamespace(set_active=watchdog_changes.append)
 
     worker._quiesce_decode_for_cohort_shutdown(load)
 
@@ -3853,7 +3879,7 @@ def test_a_quiesce_that_lands_unwinds_in_order_and_never_self_exits():
     # synchronized (_quiesce_torch fails the test if anything device-syncs).
     assert event.recorded == ["stream:cuda:3"]
     assert event.queries == 1 and event.synchronized == 0
-    assert worker._decode_watchdog._active is False
+    assert watchdog_changes == [False]
 
 
 def test_appends_that_never_finish_self_exit_without_ever_blocking():
@@ -3879,7 +3905,8 @@ def test_appends_that_never_finish_self_exit_without_ever_blocking():
     worker = _decode_wait_worker(ns)
     worker._async_dma.record_kv_append(stuck)
     worker._wait_pending_kv_append_tasks = lambda **kw: drained.append(kw)
-    worker._decode_watchdog = SimpleNamespace(_active=True)
+    watchdog_changes = []
+    worker._decode_watchdog = SimpleNamespace(set_active=watchdog_changes.append)
 
     status, records = _run_quiesce_expecting_self_exit(worker, module_stub, load)
 
@@ -3900,7 +3927,7 @@ def test_appends_that_never_finish_self_exit_without_ever_blocking():
     assert "rank=3" in marker and "pid=4242" in marker
     assert marker.endswith("reason=quiesce-deadline"), marker
     # The watchdog is disabled on the way out either way.
-    assert worker._decode_watchdog._active is False
+    assert watchdog_changes == [False]
 
 
 def test_a_partially_drained_append_set_is_not_good_enough():

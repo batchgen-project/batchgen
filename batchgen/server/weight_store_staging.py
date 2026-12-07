@@ -47,7 +47,7 @@ from batchgen.composition_root import get_distributed_weight_store_adapter
 MODULE_CONTRACT = {
     "purpose": "Own tmpfs mount checks, NUMA interleave, use.lock concurrency, atomic COMPLETE publication, and run/resident lifecycle for staged distributed weight stores.",
     "state_lifetime": "process",
-    "owned_mutable_state": ["staged tmpfs directories", "use.lock flock descriptors"],
+    "owned_mutable_state": ["StagedWeightStore.directory", "StagedWeightStore._lock_fd"],
     "allowed_collaborators": ["batchgen/composition_root.py"],
 }
 

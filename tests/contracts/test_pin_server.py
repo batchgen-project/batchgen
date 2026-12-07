@@ -543,7 +543,7 @@ PINS = {
             "bases": [],
             "fields": [],
             "members": {},
-            "public_methods": ["create", "disable", "feed"],
+            "public_methods": ["create", "disable", "feed", "is_active", "set_active"],
             "methods": {
                 "create": {
                     "params": [
@@ -554,6 +554,14 @@ PINS = {
                         "dump_info",
                     ],
                     "returns": "Watchdog",
+                },
+                "is_active": {
+                    "params": ["self"],
+                    "returns": "bool",
+                },
+                "set_active": {
+                    "params": ["self", "active"],
+                    "returns": "None",
                 },
                 "feed": {
                     "params": ["self"],

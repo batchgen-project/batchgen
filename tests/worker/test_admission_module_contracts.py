@@ -430,7 +430,6 @@ def test_each_module_has_only_its_named_write_surface():
                 "graph.whole_model_graph",
                 "graph.whole_model_segment",
                 "graph.whole_model_segment_name",
-                "watchdog._active",
             },
             "writes_via_local": set(), "mutates": set(),
         },

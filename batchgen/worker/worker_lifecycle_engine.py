@@ -26,9 +26,9 @@ MODULE_CONTRACT = {
     "purpose": "Own worker watchdog handles, startup-phase reporting, manager lifecycle contract checks, and ordered runtime teardown.",
     "state_lifetime": "process",
     "owned_mutable_state": [
-        "_watchdog",
-        "_decode_watchdog",
-        "_startup_phase_reporter",
+        "WorkerLifecycleEngine._watchdog",
+        "WorkerLifecycleEngine._decode_watchdog",
+        "WorkerLifecycleEngine._startup_phase_reporter",
     ],
     "allowed_collaborators": [
         "batchgen/model_hooks.py",
@@ -51,6 +51,7 @@ MODULE_CONTRACT = {
         "targets.graph",
         "targets.graph.drop_refs_for_shutdown",
         "targets.rank",
+        "watchdog.set_active",
     ),
     "writes": (
         "graph.cuda_graph_manager",
@@ -59,7 +60,6 @@ MODULE_CONTRACT = {
         "graph.whole_model_graph",
         "graph.whole_model_segment",
         "graph.whole_model_segment_name",
-        "watchdog._active",
     ),
     "writes_via_local": (),
     "mutates": (),
@@ -303,8 +303,8 @@ class WorkerLifecycleEngine:
         """Set a per-decode-step watchdog. Starts disabled; enabled only during decode."""
         self._decode_watchdog = watchdog
         # Start disabled — only enable around actual decode iterations
-        if hasattr(watchdog, '_active'):
-            watchdog._active = False
+        if watchdog is not None:
+            watchdog.set_active(False)
 
     def feed_watchdog(self) -> None:
         """Feed the watchdog to prevent timeout during long operations."""

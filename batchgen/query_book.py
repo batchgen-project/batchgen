@@ -1122,8 +1122,9 @@ def bind_query_book_slot(
     if sequence is None:
         raise KeyError(f"Sequence with UUID {uuid} not found in global_batch")
 
+    entry = make_query_book_entry(sequence)
     local_idx = table.bind(uuid, local_idx)
-    query_book[local_idx] = make_query_book_entry(sequence)
+    query_book[local_idx] = entry
     return local_idx
 
 

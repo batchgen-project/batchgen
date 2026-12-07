@@ -11,7 +11,7 @@ MODULE_CONTRACT = {
 		"decode steps, phase transitions, and rank migrations."
 	),
 	"state_lifetime": "batch",
-	"owned_mutable_state": ("pending", "records"),
+	"owned_mutable_state": ("TokenLogprobHistory.pending", "TokenLogprobHistory.records"),
 	"allowed_collaborators": (),
 }
 

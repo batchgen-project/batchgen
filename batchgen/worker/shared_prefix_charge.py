@@ -41,6 +41,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (
         "SharedPrefixLedger._refcounts",
         "SharedPrefixLedger._resident",
+        "SharedPrefixLedger._pages",
     ),
     "allowed_collaborators": (),
 }
@@ -193,6 +194,7 @@ class SharedPrefixLedger:
         charge is a named failure -- see ``SharedPrefixRefcountError``.
         """
         normalized = self._normalize(segments)
+        self._validate_registered_pages(normalized)
         # Validate all normalized segments before mutating self._refcounts
         pending_counts = dict(self._refcounts)
         for segment in normalized:
@@ -251,12 +253,25 @@ class SharedPrefixLedger:
                 raise SharedPrefixRefcountError(
                     f"savepoint references unknown shared segment {key}"
                 )
+        for key in self._resident:
+            if restored.get(key, 0) < 1:
+                raise SharedPrefixRefcountError(
+                    f"savepoint would drop the holder's reference on resident shared segment {key}"
+                )
         for key in list(self._pages):
             if key not in restored:
                 self._pages.pop(key, None)
         self._refcounts = restored
 
     # ----------------------------------------------------------------- detail
+
+    def _validate_registered_pages(self, normalized: Sequence[SharedSegment]) -> None:
+        for segment in normalized:
+            if segment.key in self._pages and self._pages[segment.key] != segment.pages:
+                raise SharedPrefixChargeError(
+                    f"shared segment {segment.key} registered with "
+                    f"{self._pages[segment.key]} pages, got {segment.pages}"
+                )
 
     def _compute(
         self,
@@ -276,6 +291,7 @@ class SharedPrefixLedger:
                 f"min_pages must be >= 0, got {floor}"
             )
         normalized = self._normalize(segments)
+        self._validate_registered_pages(normalized)
         credited = 0
         first_reader: List[int] = []
         for segment in normalized:

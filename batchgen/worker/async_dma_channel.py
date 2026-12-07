@@ -2,8 +2,8 @@
 
 ``DecodeRoundAsyncChannel`` is the single owner of one decode round's in-flight
 host-KV append tasks, tensor keepalives, deferred append-wait errors, and
-async host-to-GPU load pointer bundles. Keeping a single channel identity per
-round lets the channel retain buffers until the corresponding drain finishes.
+the async host-to-GPU load task and its pointer bundle. The channel retains
+buffers until the corresponding drain finishes.
 
 ``quiesce_decode_for_cohort_shutdown`` coordinates non-blocking readiness
 probes (through ``RankSyncEngine``) with local KV append and async load drains
@@ -24,6 +24,7 @@ MODULE_CONTRACT = {
         "DecodeRoundAsyncChannel._pending_kv_append_tasks",
         "DecodeRoundAsyncChannel._pending_kv_append_tensors",
         "DecodeRoundAsyncChannel._deferred_kv_append_wait_errors",
+        "DecodeRoundAsyncChannel._pending_async_load_task",
         "DecodeRoundAsyncChannel._async_load_tensors",
     ),
     "allowed_collaborators": (
@@ -50,6 +51,7 @@ class DecodeRoundAsyncChannel:
         "_pending_kv_append_tasks",
         "_pending_kv_append_tensors",
         "_deferred_kv_append_wait_errors",
+        "_pending_async_load_task",
         "_async_load_tensors",
     )
 
@@ -57,6 +59,7 @@ class DecodeRoundAsyncChannel:
         self._pending_kv_append_tasks: list[Any] = []
         self._pending_kv_append_tensors: list[Any] = []
         self._deferred_kv_append_wait_errors: list[str] = []
+        self._pending_async_load_task: Any = None
         self._async_load_tensors: tuple[Any, ...] | None = None
 
     @property
@@ -74,6 +77,13 @@ class DecodeRoundAsyncChannel:
     @property
     def async_load_tensors(self) -> tuple[Any, ...] | None:
         return self._async_load_tensors
+
+    @property
+    def pending_async_load_task(self) -> Any:
+        return self._pending_async_load_task
+
+    def has_pending_async_load(self) -> bool:
+        return self._pending_async_load_task is not None or self._async_load_tensors is not None
 
     def has_pending_kv_appends(self) -> bool:
         return bool(self._pending_kv_append_tasks or self._pending_kv_append_tensors)
@@ -97,13 +107,30 @@ class DecodeRoundAsyncChannel:
         return errors
 
     def reset_round(self) -> None:
-        """Require the previous append drain; deferred errors await reporting."""
+        """Refuse a new round until its predecessor has drained its tasks."""
         if self.has_pending_kv_appends():
             raise RuntimeError("Cannot start a decode round with undrained KV appends")
+        if self._pending_async_load_task is not None:
+            raise RuntimeError("Cannot start a decode round with an undrained async KV load")
         self.clear_async_load_tensors()
+
+    def require_no_pending_async_load(self) -> None:
+        if self.has_pending_async_load():
+            raise RuntimeError("Cannot start a new async KV load while a previous async load is still active")
+
+    def register_async_load(self, task: Any, pointer_bundle: Any = None) -> None:
+        self.require_no_pending_async_load()
+        self._pending_async_load_task = task
+        if pointer_bundle is not None:
+            self._set_async_load_tensors(pointer_bundle)
 
     def hold_async_load_tensors(self, pointer_bundle: Any) -> None:
         """Retain the pointers used by a launched async host-to-GPU load."""
+        if self._async_load_tensors is not None:
+            raise RuntimeError("Cannot overwrite active async load tensors before clearing the previous load")
+        self._set_async_load_tensors(pointer_bundle)
+
+    def _set_async_load_tensors(self, pointer_bundle: Any) -> None:
         if isinstance(pointer_bundle, dict):
             self._async_load_tensors = tuple(pointer_bundle.values())
         elif isinstance(pointer_bundle, (list, tuple)):
@@ -112,7 +139,10 @@ class DecodeRoundAsyncChannel:
             self._async_load_tensors = (pointer_bundle,)
 
     def clear_async_load_tensors(self) -> None:
+        self._pending_async_load_task = None
         self._async_load_tensors = None
+
+    clear_async_load = clear_async_load_tensors
 
 
 def quiesce_decode_for_cohort_shutdown(
@@ -122,7 +152,8 @@ def quiesce_decode_for_cohort_shutdown(
     pending_async_task: Any = None,
     wait_pending_kv_append_tasks: Callable[..., Any],
     disable_decode_watchdog: Callable[[], None],
-    take_deferred_wait_errors: Callable[[], Sequence[str]] = tuple,
+    take_deferred_wait_errors: Callable[[], Sequence[str]],
+    on_async_load_drained: Callable[[], None] | None = None,
 ) -> QuiesceOutcome:
     """Let LOCAL in-flight decode work finish before ordered teardown.
 
@@ -170,6 +201,8 @@ def quiesce_decode_for_cohort_shutdown(
         try:
             if pending_async_task is not None:
                 pending_async_task.wait()
+                if on_async_load_drained is not None:
+                    on_async_load_drained()
         except BaseException:
             quiesced = False
             logging.warning(

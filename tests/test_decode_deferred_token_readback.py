@@ -606,7 +606,7 @@ def test_shutdown_after_the_drain_reads_no_token():
     stream = FakeStream()
     worker, ring, step, seq = _one_pending(ns, stream)
     worker._ensure_async_dma().record_kv_append("kv")
-    worker._cohort_shutdown_requested = lambda: True
+    worker._cohort_shutdown_requested = lambda: bool(worker.kv_waits)
     status = worker._finish_deferred_decode_step(step, ring, overlapped=True)
     assert status == ns["_DECODE_STEP_SHUTDOWN"]
     assert worker.kv_waits == [{"defer_errors": True, "device_sync": False}]
@@ -614,6 +614,22 @@ def test_shutdown_after_the_drain_reads_no_token():
     assert worker._traj.trajectory_book.tokens["u0"] == [3]  # nothing appended
     assert ring.in_flight() == 0
     assert worker._decode_tokens_unread is True
+
+
+def test_ready_event_with_shutdown_leaves_deferred_appends_for_quiesce():
+    ns = _namespace()
+    stream = FakeStream()
+    worker, ring, step, _ = _one_pending(ns, stream, probe=lambda: True)
+    ring.event(step.slot).synchronize()
+    assert ring.event(step.slot).query()
+    channel = worker._ensure_async_dma()
+    channel.record_kv_append("kv")
+
+    assert worker._finish_deferred_decode_step(step, ring, overlapped=True) == ns["_DECODE_STEP_SHUTDOWN"]
+    assert worker.kv_waits == []
+    assert channel.pending_kv_append_tasks == ("kv",)
+    assert ring.in_flight() == 0
+    assert worker._decode_tokens_unread
 
 
 def test_abandoned_wait_neither_drains_nor_reads():

@@ -21,7 +21,7 @@ MODULE_CONTRACT = {
         "invariants."
     ),
     "state_lifetime": "phase",
-    "owned_mutable_state": ("held_decode_phase_context",),
+    "owned_mutable_state": ("PhaseRuntime._held_decode_phase_context",),
     "allowed_collaborators": (),
 }
 

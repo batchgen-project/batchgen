@@ -768,7 +768,8 @@ def test_the_carry_out_is_one_method_with_a_declared_result():
         "gather_completed_tokens": "outlet.gather_completed_tokens",
         "report_completion": "outlet.report_completion",
     }
-    assert "self._ensure_async_dma().hold_async_load_tensors(async_load_tensors)" in ast.unparse(wiring)
+    kwargs = {kw.arg: ast.unparse(kw.value) for kw in applies[0].keywords}
+    assert kwargs["register_async_load"] == "async_dma.register_async_load"
 
     assert [ast.unparse(call.func) for call in _calls(
         _dispatch_function(), "apply_boundary_decisions"

@@ -12,7 +12,22 @@ from typing import Any
 MODULE_CONTRACT = {
     "purpose": "Compose DeepSeek-V4 multi-rate paged KV and compressed state components with ordered init and reverse-order teardown.",
     "state_lifetime": "process",
-    "owned_mutable_state": ["swa", "compressor_c4", "compressor_c128", "indexer_c4", "compressor_c4_state", "compressor_c128_state", "indexer_c4_state"],
+    "owned_mutable_state": [
+        "DeepSeekV4HostKVCoordinator.swa",
+        "DeepSeekV4HostKVCoordinator.compressor_c4",
+        "DeepSeekV4HostKVCoordinator.compressor_c128",
+        "DeepSeekV4HostKVCoordinator.indexer_c4",
+        "DeepSeekV4HostKVCoordinator.compressor_c4_state",
+        "DeepSeekV4HostKVCoordinator.compressor_c128_state",
+        "DeepSeekV4HostKVCoordinator.indexer_c4_state",
+        "DeepSeekV4GPUKVCoordinator.swa",
+        "DeepSeekV4GPUKVCoordinator.compressor_c4",
+        "DeepSeekV4GPUKVCoordinator.compressor_c128",
+        "DeepSeekV4GPUKVCoordinator.indexer_c4",
+        "DeepSeekV4GPUKVCoordinator.compressor_c4_state",
+        "DeepSeekV4GPUKVCoordinator.compressor_c128_state",
+        "DeepSeekV4GPUKVCoordinator.indexer_c4_state",
+    ],
     "allowed_collaborators": ["batchgen/kv_cache/"],
 }
 

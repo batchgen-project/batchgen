@@ -218,6 +218,7 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 
 | Change / Concern | Owning Module | Lifetime |
 |------------------|---------------|----------|
+| HTTP application, server arguments and watchdog exports | `batchgen/server/__init__.py` | `stateless` |
 | Server-side registry of interactive agent turn sessions and lifecycle state | `batchgen/server/agent_sessions.py` | `process` |
 | Batch and turn scheduling, tokenization, admission, and recording pool results and request counts | `batchgen/server/batch_scheduler.py` | `process` |
 | Compatibility export for `detect_gpu_arch` | `batchgen/server/gpu_arch.py` | `stateless` |

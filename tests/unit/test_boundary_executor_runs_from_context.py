@@ -29,6 +29,8 @@ import time
 import types
 from types import SimpleNamespace
 
+import pytest
+
 from tests.triton_cpu_stub import install_triton_cpu_stub
 
 install_triton_cpu_stub()
@@ -63,6 +65,7 @@ from batchgen.continuous_batching import (  # noqa: E402
 )
 from batchgen.lifespan import SeqEvent  # noqa: E402
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus  # noqa: E402
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel  # noqa: E402
 from batchgen.worker.admission.boundary_executor import (  # noqa: E402
     BoundaryExecutor,
     CompletionIO,
@@ -272,7 +275,7 @@ def _harness(monkeypatch, *, gpu_free=100, extend_raises=False):
     completion = RecordingCompletion({UUID_A: "text-a", UUID_B: "text-b"})
     return SimpleNamespace(
         pool=pool, table=table, ctx=ctx, gpu=gpu, view=view, dist=fake_dist,
-        completion=completion, seq_a=seq_a, seq_b=seq_b,
+        completion=completion, seq_a=seq_a, seq_b=seq_b, async_dma=DecodeRoundAsyncChannel(),
     )
 
 
@@ -313,6 +316,7 @@ def _apply(h, decisions):
         batch,
         gpu_manager=h.gpu,
         worker_view=h.view,
+        register_async_load=h.async_dma.register_async_load,
         global_seq_state={},
         chunk_size=PAGE,
         timing=timing,
@@ -490,3 +494,31 @@ def test_all_completed_takes_early_return_shape(monkeypatch):
         (UUID_A, "text-a"), (UUID_B, "text-b"),
     ]
     assert h.dist.calls == []
+
+
+def test_page_table_failure_after_launch_preserves_task_and_pointers(monkeypatch):
+    h = _harness(monkeypatch)
+    task, keys, values = object(), object(), object()
+    h.gpu.allocate_pages_for_sequences = lambda ids, tokens: None
+    h.gpu.get_padded_3d_page_pointers = lambda: (keys, values)
+    h.gpu.export_active_sequence_page_counts = lambda: (2,)
+    launched = False
+
+    def launch(**kwargs):
+        nonlocal launched
+        launched = True
+        return task
+
+    h.view.async_load_layer_paged_kv_to_device = launch
+    rebuild = h.gpu.rebuild_page_table
+
+    def rebuild_until_load_launched(ids):
+        if launched:
+            raise RuntimeError("page table restore failed")
+        rebuild(ids)
+
+    h.gpu.rebuild_page_table = rebuild_until_load_launched
+    with pytest.raises(RuntimeError, match="page table restore failed"):
+        _apply(h, _decisions(active_uuids=[UUID_A], new_load_uuids=[UUID_B]))
+    assert h.async_dma.pending_async_load_task is task
+    assert h.async_dma.async_load_tensors[:2] == (keys, values)
