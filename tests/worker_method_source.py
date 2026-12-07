@@ -308,9 +308,7 @@ class _ContextToWorker(ast.NodeTransformer):
             replacements = {
                 "query_book": "self.query_book",
                 "max_rank_bsz": "getattr(self, '_decode_padding_bsz', 0) or 0",
-                "pending_tasks": "self._pending_kv_append_tasks",
-                "pending_tensors": "getattr(self, '_pending_kv_append_tensors', None)",
-                "deferred_errors": "getattr(self, '_deferred_kv_append_wait_errors', [])",
+                "async_dma": "self._async_dma",
                 "decode_local_count_tensor": "self._decode_local_count_tensor",
                 "decode_all_rank_counts": "self._decode_all_rank_counts",
                 "previous_max": "getattr(self, '_current_decode_max_rank_batch_size', 0) or 0",
@@ -801,42 +799,6 @@ OUTCOME_IMPLICIT_TAIL_RETURN = {
     # The wave epilogue's pre-move body ended with its ``try``/``finally``.
     "_finish_prefill_pool_wave",
 }
-
-
-# D6.4: the pending append-tensor list is CREATED on first use inside the
-# launch and appended to afterwards, so the converted bodies take it by
-# reference under a local alias named after the attribute, bound once where the
-# pre-move body created it. Its worker spelling is that original create block,
-# which no field-by-field outcome rule can express -- the same reason the
-# migration receive needs its own restore.
-_PENDING_TENSORS_ALIAS = "_pending_kv_append_tensors"
-_PENDING_TENSORS_CREATE = """
-if not hasattr(self, '_pending_kv_append_tensors'):
-    self._pending_kv_append_tensors = []
-"""
-
-
-class _PendingTensorAliasToWorker(ast.NodeTransformer):
-    """Restore the append-tensor alias to the worker's create-then-append."""
-
-    def visit_Assign(self, node):
-        target = node.targets[0]
-        if (
-            len(node.targets) == 1
-            and isinstance(target, ast.Name)
-            and target.id == _PENDING_TENSORS_ALIAS
-        ):
-            return ast.parse(_PENDING_TENSORS_CREATE).body
-        return self.generic_visit(node)
-
-    def visit_Name(self, node):
-        if node.id == _PENDING_TENSORS_ALIAS and isinstance(node.ctx, ast.Load):
-            return ast.Attribute(
-                value=ast.Name(id="self", ctx=ast.Load()),
-                attr=_PENDING_TENSORS_ALIAS,
-                ctx=ast.Load(),
-            )
-        return node
 
 
 def _is_outcome_call(node: ast.AST, outcome: str) -> bool:
@@ -1433,11 +1395,6 @@ def engine_method_as_worker_method(node: ast.FunctionDef) -> ast.FunctionDef:
             tail = method.body[-1]
             if isinstance(tail, ast.Return) and tail.value is None:
                 del method.body[-1]
-        if any(
-            isinstance(n, ast.Name) and n.id == _PENDING_TENSORS_ALIAS
-            for n in ast.walk(method)
-        ):
-            method = _PendingTensorAliasToWorker().visit(method)
         if node.name == "_execute_single_kv_migration":
             method = _restore_migration_receive_writes(method)
         if node.name == "_cached_prefix_rank_cost_profile":

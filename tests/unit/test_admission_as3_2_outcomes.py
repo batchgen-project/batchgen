@@ -34,17 +34,15 @@ def test_wait_outcome_uses_single_owner_async_dma_deferred_error_list():
     class Engine:
         def _wait_pending_kv_append_tasks(self, ctx, **kwargs):
             assert ctx == "context"
-            assert kwargs["pending_tasks"] is channel.pending_kv_append_tasks
-            assert kwargs["pending_tensors"] is channel.pending_kv_append_tensors
-            assert kwargs["deferred_errors"] is channel.deferred_kv_append_wait_errors
-            kwargs["deferred_errors"].append("ValueError: failed")
+            assert kwargs["async_dma"] is channel
+            channel.record_deferred_wait_errors(["ValueError: failed"])
             return outcome
 
     worker = _Worker(_kv_capacity_engine=Engine(), _async_dma=channel)
     method = _METHODS["_wait_pending_kv_append_tasks"]
 
     assert method(worker, defer_errors=True) == 3
-    assert channel.deferred_kv_append_wait_errors == ["ValueError: failed"]
+    assert channel.deferred_kv_append_wait_errors == ("ValueError: failed",)
     assert not hasattr(worker, "_deferred_kv_append_wait_errors")
 
 

@@ -6,11 +6,11 @@ MODULE_CONTRACT = {
     "purpose": 'Server-side worker pool process supervisor, parameter-server/host-KV bootstrap, restart and teardown orchestrator.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
-        'WorkerManager.workers',
+        'WorkerManager.worker_process',
         'WorkerManager.parameter_server_instance',
         'WorkerManager.host_kv_manager',
         'WorkerManager._generation',
-        'WorkerManager._debug_state',
+        'WorkerManager.debug_state',
     ),
     "allowed_collaborators": (
         'batchgen.batchgen_worker',

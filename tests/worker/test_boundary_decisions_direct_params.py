@@ -17,6 +17,7 @@ import torch
 from batchgen.continuous_batching import FastBoundaryTimingStats
 from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
 from batchgen.worker.admission.context import MoeCountsOutcome, WaitOutcome
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
@@ -915,13 +916,10 @@ _COUNT_OUTCOMES = ("local_count_tensor", "all_rank_counts", "current_local_batch
 
 def _assert_protocol_source(worker):
     finalize = _worker_method(worker, "_finalize_async_load_minimal")
-    (transaction,) = [statement for statement in finalize.body if isinstance(statement, ast.Try)]
-    assert _calls(transaction, "engine._finalize_async_load_minimal")
-    _assert_statements(transaction.finalbody, ast.parse("""
-if async_load_tensors_ref is not None:
-    self._async_load_tensors = async_load_tensors_ref[0]
-""").body)
-    _assert_statements(finalize.body[finalize.body.index(transaction) + 1:], ast.parse("""
+    (call,) = _calls(finalize, "engine._finalize_async_load_minimal")
+    kwargs = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+    assert kwargs["on_async_load_complete"] == "self._ensure_async_dma().clear_async_load_tensors"
+    _assert_statements(finalize.body[-2:], ast.parse("""
 self._bump_decode_row_epoch()
 return updated_uuids, updated_batch
 """).body)
@@ -947,7 +945,7 @@ class _PublicationWorker(_BoundaryWorker):
 
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
-        if name == "_async_load_tensors" or name in _COUNT_STORES:
+        if name in _COUNT_STORES:
             self.events.append(name)
 
     def _bump_decode_row_epoch(self):
@@ -968,8 +966,10 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
         local_task = SimpleNamespace(wait=lambda: events.append("task.wait")) if rank == 0 else None
         worker.pending = (local_task, ["loaded"], local_rows, [50] if rank == 0 else [])
 
-    old_holder, cleared_holder = object(), object()
-    object.__setattr__(worker, "_async_load_tensors", old_holder)
+    old_holder = object()
+    channel = DecodeRoundAsyncChannel()
+    channel.hold_async_load_tensors(old_holder)
+    worker._async_dma = channel
     object.__setattr__(worker, "_decode_local_count_tensor", torch.zeros(1, dtype=torch.int64))
     object.__setattr__(worker, "_decode_all_rank_counts", torch.zeros(2, dtype=torch.int64))
     worker.query_book = {}
@@ -981,13 +981,14 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
     failure = RuntimeError("finalize failed")
     scope_worker = _tree(_WORKER_SOURCE)
 
-    def finalize(ctx, *args, query_book, async_load_tensors_ref):
+    def finalize(ctx, *args, query_book, on_async_load_complete):
         assert query_book is worker.query_book
-        assert async_load_tensors_ref == [old_holder]
+        assert channel.async_load_tensors == (old_holder,)
         assert all(value is expected for value, expected in
                    zip(args, (*worker.pending, worker.uuids, worker.rows, worker.manager), strict=True))
         events.append("finalize")
-        async_load_tensors_ref[0] = cleared_holder
+        on_async_load_complete()
+        events.append("clear load keepalive")
         if case == "failure":
             raise failure
         return added_uuids, local_rows
@@ -997,7 +998,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
             events.append("dist.append_errors")
             return
         assert value == {}
-        assert worker._async_load_tensors is cleared_holder and worker._decode_row_epoch == 10
+        assert channel.async_load_tensors is None and worker._decode_row_epoch == 10
         events.append("dist.hold_metadata")
 
     def gather_into_tensor(output, local):
@@ -1020,7 +1021,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
 
     def record_attention(wrapper, *, cur_batch):
         assert wrapper is attn
-        assert worker._async_load_tensors is cleared_holder and worker._decode_row_epoch == 10
+        assert channel.async_load_tensors is None and worker._decode_row_epoch == 10
         assert cur_batch == ([50] if local_rows else [])
         events.append("bind attention rows")
 
@@ -1120,7 +1121,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
     if case != "forward vote":
         if rank == 0:
             expected += ["task.wait", ("cuda.synchronize", "cpu")]
-        expected += ["dist.barrier", "finalize", "_async_load_tensors"]
+        expected += ["dist.barrier", "finalize", "clear load keepalive"]
     if case == "failure":
         outcomes = []
 
@@ -1132,7 +1133,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
         with pytest.raises(RuntimeError) as caught:
             _run_boundary(worker, helper=observe)
         assert caught.value is failure and not outcomes
-        assert worker._async_load_tensors is cleared_holder and worker._decode_row_epoch == 9
+        assert channel.async_load_tensors is None and worker._decode_row_epoch == 9
     else:
         action, outcome = _run_boundary(worker, helper=helper)
         if case == "forward vote":
@@ -1140,7 +1141,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
             assert outcome.new_tokens is worker.input_tokens
             expected += ["local vote", "dist.capacity_max"]
         else:
-            assert worker._async_load_tensors is cleared_holder and worker._decode_row_epoch == 10
+            assert channel.async_load_tensors is None and worker._decode_row_epoch == 10
             assert outcome.decode_uuids is added_uuids and outcome.batch is local_rows
             _assert_pending(outcome, worker, cleared=True)
             expected.append(("epoch", 10))
@@ -1259,8 +1260,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
     mutant_worker = deepcopy(worker)
     finalize = _worker_method(mutant_worker, "_finalize_async_load_minimal")
     body, index = _statement_site(finalize, "self._bump_decode_row_epoch()")
-    transaction = body[index - 1]
-    transaction.finalbody.insert(0, body.pop(index))
+    body[index - 1], body[index] = body[index], body[index - 1]
     with pytest.raises(AssertionError):
         _assert_protocol_source(mutant_worker)
 

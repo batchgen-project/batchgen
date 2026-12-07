@@ -316,7 +316,6 @@ def _make_worker(ns, seqs, stream, log):
         global_batch=SimpleNamespace(get_sequence=by_uuid.get),
         _decode_tokens_unread=False,
         _async_dma=async_dma,
-        _pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
         kv_waits=kv_waits,
     )
     worker._ensure_async_dma = lambda: worker._async_dma
@@ -325,8 +324,8 @@ def _make_worker(ns, seqs, stream, log):
 
     def wait_kv(**kwargs):
         kv_waits.append(kwargs)
-        log.append(("kv_drain", len(worker._pending_kv_append_tasks)))
-        worker._pending_kv_append_tasks.clear()
+        log.append(("kv_drain", len(worker._ensure_async_dma().pending_kv_append_tasks)))
+        worker._ensure_async_dma().clear_pending_kv_appends()
         return 0
 
     worker._wait_pending_kv_append_tasks = wait_kv
@@ -439,7 +438,7 @@ def _drive(mode, *, interval=4, ns=None):
                 status = worker._finish_deferred_decode_step(pending, ring, overlapped=True)
                 pending = None
                 assert status == ns["_DECODE_WAIT_COMPLETED"]
-            worker._pending_kv_append_tasks.append(("kv", local_iteration))
+            worker._ensure_async_dma().record_kv_append(("kv", local_iteration))
             pending = worker._begin_deferred_decode_step(
                 batch, batch_sequences, slot, bs, local_iteration
             )
@@ -448,9 +447,9 @@ def _drive(mode, *, interval=4, ns=None):
         # undeferred step, as the inline loop tail does it
         pinned[:bs].copy_(new_tokens[:bs], non_blocking=True)
         ready.record(stream)
-        worker._pending_kv_append_tasks.append(("kv", local_iteration))
+        worker._ensure_async_dma().record_kv_append(("kv", local_iteration))
         assert worker._wait_decode_tokens(ready) == ns["_DECODE_WAIT_COMPLETED"]
-        if worker._pending_kv_append_tasks:
+        if worker._ensure_async_dma().pending_kv_append_tasks:
             worker._wait_pending_kv_append_tasks(defer_errors=True)
         new_token_ids = pinned[:bs].reshape(-1).tolist()
         log.append(("consume", local_iteration, stream.has_queued("forward")))
@@ -606,7 +605,7 @@ def test_shutdown_after_the_drain_reads_no_token():
     ns = _namespace()
     stream = FakeStream()
     worker, ring, step, seq = _one_pending(ns, stream)
-    worker._pending_kv_append_tasks.append("kv")
+    worker._ensure_async_dma().record_kv_append("kv")
     worker._cohort_shutdown_requested = lambda: True
     status = worker._finish_deferred_decode_step(step, ring, overlapped=True)
     assert status == ns["_DECODE_STEP_SHUTDOWN"]
@@ -621,7 +620,7 @@ def test_abandoned_wait_neither_drains_nor_reads():
     ns = _namespace()
     stream = FakeStream()
     worker, ring, step, seq = _one_pending(ns, stream, probe=lambda: True)
-    worker._pending_kv_append_tasks.append("kv")
+    worker._ensure_async_dma().record_kv_append("kv")
     status = worker._finish_deferred_decode_step(step, ring, overlapped=True)
     assert status == ns["_DECODE_WAIT_ABANDONED"]
     assert worker.kv_waits == []

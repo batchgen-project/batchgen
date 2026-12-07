@@ -58,7 +58,7 @@ state across module boundaries.
 | Pure host/GPU KV capacity arithmetic and per-node capacity verdicts | `batchgen/worker/kv_plan.py` | `stateless` | Pure arithmetic |
 | Pure host-KV-capacity-bounded prefill wave selection | `batchgen/worker/prefill.py` | `stateless` | Pure prefill candidate selection |
 | Immutable worker cohort runtime configuration snapshot (`ServerConfig`) | `batchgen/worker/server_config.py` | `process` | Published at startup readiness |
-| Shared-prefix refcounted capacity accounting ledger | `batchgen/worker/shared_prefix_charge.py` | `stateless` | Pure accounting ledger |
+| Shared-prefix refcounted capacity accounting ledger | `batchgen/worker/shared_prefix_charge.py` | `phase` | Tracks charged prefix pages and reference counts per resource |
 | Lock-free shared startup phase reporter & watchdog | `batchgen/worker/startup_phases.py` | `process` | Shared between server and workers |
 | Startup decode transient device memory measurement (`StartupTransient`) | `batchgen/worker/startup_transient.py` | `process` | Measured once at startup |
 | Continuous-decode forward CUDA-event timing ring (`ForwardEventRing`) | `batchgen/worker/step_timing.py` | `round` | Drives rank-0 decode heartbeat timing |

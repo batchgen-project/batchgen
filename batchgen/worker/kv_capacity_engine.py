@@ -30,11 +30,8 @@ siblings take, with the one launch flag or latch each still needs arriving as
 an explicit value argument beside it. D6.4's decode append-to-host and
 host-to-GPU load operations take the decode phase context, except the deferred
 flush, whose five-attribute handoff channel from the decode forward is neither
-rank facts nor phase state and so declares its own value context; the worker's
-pending append-task and append-tensor lists arrive BY REFERENCE as explicit
-value arguments, the way they already reach ``_wait_pending_kv_append_tasks``,
-because the per-step drain waits on and clears the same objects the launch
-appended to.
+rank facts nor phase state and so declares its own value context. The round DMA
+channel retains tensors at launch and releases them after the drain.
 
 D6.5 converted the last seven operations, so NO operation in this file
 receives the worker any more. The prefill-admission transaction's three
@@ -76,6 +73,7 @@ MODULE_CONTRACT = {
         "batchgen.sequence",
         "batchgen.worker.admission.context",
         "batchgen.worker.admission.plan",
+        "batchgen.worker.async_dma_channel",
         "batchgen.worker.boundary",
         "batchgen.worker.decode",
         "batchgen.worker.decode_engine",
@@ -91,6 +89,13 @@ MODULE_CONTRACT = {
         "batchgen.worker.step_observability_engine",
     ),
     "reads": (
+        "async_dma.clear_pending_kv_appends",
+        "async_dma.deferred_kv_append_wait_errors",
+        "async_dma.pending_kv_append_tasks",
+        "async_dma.pending_kv_append_tasks[].wait",
+        "async_dma.record_deferred_wait_errors",
+        "async_dma.record_kv_append",
+        "async_dma.take_deferred_wait_errors",
         "ctx._aux_layers_with_slots_cache",
         "ctx._deployment_length_verified",
         "ctx._gpu_kv_cached_pool_gb",
@@ -217,8 +222,6 @@ MODULE_CONTRACT = {
         "ctx.traj.trajectory_book.page_tokens",
         "ctx.whole_model_bucketing",
         "ctx.world_size",
-        "deferred_errors.clear",
-        "deferred_errors.extend",
         "global_candidate_info.keys",
         "gpu_manager.auxiliary",
         "gpu_manager.clear_page_table",
@@ -235,11 +238,6 @@ MODULE_CONTRACT = {
         "manager.primary",
         "pending_async_task.wait",
         "pending_migrated_query_book.pop",
-        "pending_tasks.append",
-        "pending_tasks.clear",
-        "pending_tasks[].wait",
-        "pending_tensors.append",
-        "pending_tensors.clear",
         "pointers.aux_k_ptrs",
         "pointers.aux_page_counts",
         "pointers.aux_v_ptrs",
@@ -257,19 +255,12 @@ MODULE_CONTRACT = {
         "worker_view.get_stats",
     ),
     "writes": (
-        "async_load_tensors_ref[]",
         "ctx.core_engine.gpu_paged_kv_manager",
         "ctx.core_engine.gpu_paged_kv_manager_aux",
     ),
     "writes_via_local": (),
     "mutates": (
-        "deferred_errors.clear()",
-        "deferred_errors.extend()",
         "pending_migrated_query_book.pop()",
-        "pending_tasks.append()",
-        "pending_tasks.clear()",
-        "pending_tensors.append()",
-        "pending_tensors.clear()",
     ),
     "orderings": (
         "the provisional pool exists throughout graph capture; final sizing is read after capture and cached for the next pool creation.",
@@ -315,6 +306,7 @@ from batchgen.worker.decode import DecodeCapacitySnapshot, reduce_decode_capacit
 from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.admission.context import WaitOutcome
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.kv_migration_types import MigrationOp
 from batchgen.worker.host_rebalancer import HostKVRebalancer
 from batchgen.worker.step_observability_engine import (
@@ -2852,8 +2844,7 @@ class KVCapacityEngine:
 
     def _flush_deferred_kv_to_host(
         self, ctx: DeferredKVFlushContext,
-        pending_tasks,
-        pending_tensors,
+        async_dma: DecodeRoundAsyncChannel,
         *,
         _ensure_host_kv_append_capacity: Callable[[List[int], List[int]], None],
     ) -> DeferredKVFlushOutcome:
@@ -2864,11 +2855,7 @@ class KVCapacityEngine:
         dedicated D2H stream after the producer stream with a CUDA event, so this
         function must not synchronize the CPU with the producer stream first.
 
-        ``pending_tasks`` and ``pending_tensors`` are the worker's own append
-        channel, handed over BY REFERENCE exactly as they already reach
-        ``_wait_pending_kv_append_tasks``: the per-step drain waits on and
-        clears the very objects this launch appends to, so an outcome carrying
-        copies would strand the tensors the in-flight D2H copies read from.
+        The round DMA channel retains sources for the per-step drain.
         """
         # The channel reset comes back in the outcome; a branch that resets
         # nothing leaves its field at the sentinel.
@@ -2917,9 +2904,7 @@ class KVCapacityEngine:
                     f"write_pos={sequence_lengths[:8] if sequence_lengths is not None else []}"
                 )
 
-        # Fire all D2H copies
-        _pending_kv_append_tensors = pending_tensors
-
+        # Fire all D2H copies.
         _use_uva_kernel = os.environ.get(
             "BATCHGEN_KV_OFFLOAD_UVA_KERNEL", "1") == "1"
 
@@ -2935,16 +2920,13 @@ class KVCapacityEngine:
                     if v_tensor is not None:
                         _assert_deferred_kv_rows("primary_v", layer_idx, v_tensor)
                     _prepared_entries.append((layer_idx, k_tensor, v_tensor))
-                    _pending_kv_append_tensors.append(k_tensor)
-                    if v_tensor is not None:
-                        _pending_kv_append_tensors.append(v_tensor)
+                    async_dma.record_kv_append(None, k_tensor, v_tensor)
                 task = worker_view.async_append_decode_kv_to_host_batched_kernel(
                     entries=_prepared_entries,
                     sequence_ids=sequence_ids,
                     sequence_lengths=sequence_lengths,
                 )
-                if task is not None:
-                    pending_tasks.append(task)
+                async_dma.record_kv_append(task)
 
             if entries_aux and aux_view is not None and sequence_ids is not None:
                 _prepared_aux = []
@@ -2955,16 +2937,13 @@ class KVCapacityEngine:
                         k_tensor = k_tensor.unsqueeze(2)
                     _assert_deferred_kv_rows("aux", layer_idx, k_tensor)
                     _prepared_aux.append((layer_idx, k_tensor, None, scale_tensor))
-                    _pending_kv_append_tensors.append(k_tensor)
-                    if scale_tensor is not None:
-                        _pending_kv_append_tensors.append(scale_tensor)
+                    async_dma.record_kv_append(None, k_tensor, scale_tensor)
                 task = aux_view.async_append_decode_kv_to_host_batched_kernel(
                     entries=_prepared_aux,
                     sequence_ids=sequence_ids,
                     sequence_lengths=sequence_lengths,
                 )
-                if task is not None:
-                    pending_tasks.append(task)
+                async_dma.record_kv_append(task)
         else:
             if entries and worker_view is not None and sequence_ids is not None:
                 for layer_idx, k_tensor, v_tensor in entries:
@@ -2984,11 +2963,7 @@ class KVCapacityEngine:
                         sequence_lengths=sequence_lengths,
                     )
 
-                    _pending_kv_append_tensors.append(k_tensor)
-                    if v_tensor is not None:
-                        _pending_kv_append_tensors.append(v_tensor)
-                    if task is not None:
-                        pending_tasks.append(task)
+                    async_dma.record_kv_append(task, k_tensor, v_tensor)
 
             if entries_aux and aux_view is not None and sequence_ids is not None:
                 for layer_idx, k_tensor, v_tensor, scale_tensor in (
@@ -3007,11 +2982,7 @@ class KVCapacityEngine:
                         scale_tensor=scale_tensor,
                     )
 
-                    _pending_kv_append_tensors.append(k_tensor)
-                    if scale_tensor is not None:
-                        _pending_kv_append_tensors.append(scale_tensor)
-                    if task is not None:
-                        pending_tasks.append(task)
+                    async_dma.record_kv_append(task, k_tensor, scale_tensor)
 
         # This function only LAUNCHES the D2H append tasks. The decode loop
         # drains them every step right after the sampled-token readback, in
@@ -3120,8 +3091,7 @@ class KVCapacityEngine:
 
     def _append_decode_kv_to_host_aux_async(
         self, ctx,
-        pending_tasks,
-        pending_tensors,
+        async_dma: DecodeRoundAsyncChannel,
         layer_idx: int,
         batch: List[int],
         k_tensor: torch.Tensor,
@@ -3142,10 +3112,7 @@ class KVCapacityEngine:
         forgets the scales fails loud instead of leaving a page's scale region
         at its previous contents.
 
-        ``pending_tasks`` and ``pending_tensors`` are the worker's own append
-        channel by reference, as in the deferred flush: this body drains the
-        channel itself once it is full, and the drain clears the lists these
-        appends went into, so the appends have to land in those same objects.
+        The round DMA channel retains sources for the per-step drain.
         """
         aux_view = ctx.host_view_aux
         if aux_view is None or not batch:
@@ -3176,16 +3143,9 @@ class KVCapacityEngine:
             scale_tensor=scale_tensor,
         )
 
-        _pending_kv_append_tensors = pending_tensors
-        _pending_kv_append_tensors.append(k_tensor)
-        if scale_tensor is not None:
-            _pending_kv_append_tensors.append(scale_tensor)
-
-        if task is not None:
-            pending_tasks.append(task)
-
+        pending_count = async_dma.record_kv_append(task, k_tensor, scale_tensor)
         MAX_PENDING_KV_TASKS = 256
-        if len(pending_tasks) >= MAX_PENDING_KV_TASKS:
+        if pending_count >= MAX_PENDING_KV_TASKS:
             _wait_pending_kv_append_tasks()
 
     def _wait_pending_kv_append_tasks(
@@ -3194,9 +3154,7 @@ class KVCapacityEngine:
         sync_distributed_errors: bool = False,
         defer_errors: bool = False,
         device_sync: bool = True,
-        pending_tasks,
-        pending_tensors,
-        deferred_errors,
+        async_dma: DecodeRoundAsyncChannel,
     ) -> WaitOutcome:
         """
         Wait for all pending KV append tasks at page boundary.
@@ -3206,86 +3164,55 @@ class KVCapacityEngine:
         Without this, KV data may not be fully written to host memory when
         sequences are later resumed, causing KV corruption.
 
-        ``device_sync=False`` is only for the deferred-readback decode step,
-        where the next forward is already enqueued and a device-wide sync
-        would wait for it; see _finish_deferred_decode_step for why each
-        task's own copy-stream sync suffices there.
+        Deferred readback and bounded shutdown use each task's completion
+        event without waiting for unrelated work on the device.
         """
-        if pending_tasks is None:
-            if sync_distributed_errors:
-                error_payload = {
-                    "rank": ctx.facts.rank,
-                    "errors": list(deferred_errors or []),
-                } if deferred_errors else None
-                all_errors = [None] * ctx.facts.world_size
-                dist.all_gather_object(all_errors, error_payload)
-                if deferred_errors is not None:
-                    deferred_errors.clear()
-                flat_errors = [e for e in all_errors if e is not None]
-                if flat_errors:
-                    raise RuntimeError(
-                        f"KV append/offload failed on at least one rank: {flat_errors[:8]}"
-                    )
-            elif deferred_errors and not defer_errors:
-                raise RuntimeError(
-                    f"Rank {ctx.facts.rank}: KV append/offload failed: {deferred_errors[:4]}"
-                )
-            return WaitOutcome(0)
-    
+        pending_tasks = async_dma.pending_kv_append_tasks
         num_tasks = len(pending_tasks)
-        wait_errors = list(deferred_errors or [])
-        if deferred_errors:
-            deferred_errors.clear()
+        local_errors = []
         for task in pending_tasks:
-            if task is not None:
-                try:
-                    task.wait()
-                except Exception as e:
-                    wait_errors.append(f"{type(e).__name__}: {e}")
+            try:
+                task.wait()
+            except Exception as e:
+                local_errors.append(f"{type(e).__name__}: {e}")
     
         # CRITICAL FIX: Sync CUDA after waiting for tasks
         # The async tasks use a separate CUDA stream for D2H copies.
         # Even though each task internally syncs its stream via cudaEventSynchronize,
         # we need a full device sync to ensure ALL pending operations complete
         # before we allow GPU pages to be freed/reused.
-        if device_sync and num_tasks > 0 and not wait_errors:
+        if device_sync and num_tasks > 0 and not local_errors:
             try:
                 torch.cuda.synchronize(ctx.facts.device)
             except Exception as e:
-                wait_errors.append(f"{type(e).__name__}: {e}")
+                local_errors.append(f"{type(e).__name__}: {e}")
     
-        pending_tasks.clear()
-    
-        # CRITICAL: Clear tensor references AFTER tasks complete
-        # Tensors can now be safely garbage collected / memory reused
-        if pending_tensors is not None:
-            pending_tensors.clear()
-
+        # Keep all source tensors alive through the task waits and device sync.
+        async_dma.clear_pending_kv_appends()
+        async_dma.record_deferred_wait_errors(local_errors)
         if sync_distributed_errors:
+            wait_errors = async_dma.deferred_kv_append_wait_errors
             error_payload = {
                 "rank": ctx.facts.rank,
                 "errors": wait_errors,
             } if wait_errors else None
             all_errors = [None] * ctx.facts.world_size
             dist.all_gather_object(all_errors, error_payload)
+            async_dma.take_deferred_wait_errors()
             flat_errors = [e for e in all_errors if e is not None]
             if flat_errors:
                 raise RuntimeError(
                     f"KV append/offload failed on at least one rank: {flat_errors[:8]}"
                 )
-        elif wait_errors and defer_errors:
-            if deferred_errors is None:
-                deferred_errors = []
-            deferred_errors.extend(wait_errors)
-        elif wait_errors:
-            raise RuntimeError(
-                f"Rank {ctx.facts.rank}: KV append/offload failed: {wait_errors[:4]}"
-            )
-    
-        return WaitOutcome(
-            num_tasks,
-            tuple(deferred_errors) if defer_errors and wait_errors else None,
-        )
+        elif defer_errors:
+            return WaitOutcome(num_tasks, async_dma.deferred_kv_append_wait_errors or None)
+        else:
+            wait_errors = async_dma.take_deferred_wait_errors()
+            if wait_errors:
+                raise RuntimeError(
+                    f"Rank {ctx.facts.rank}: KV append/offload failed: {wait_errors[:4]}"
+                )
+        return WaitOutcome(num_tasks)
 
     # ---- Host-to-GPU KV load -----------------------------------------------
 
@@ -4611,7 +4538,7 @@ class KVCapacityEngine:
         current_batch: List[int],
         gpu_manager: GPUPagedKVCacheManager,
         query_book,
-        async_load_tensors_ref,
+        on_async_load_complete: Callable[[], None],
     ) -> Tuple[List[str], List[int]]:
         """Minimal finalize without extra rebuilds - rebuild done once at end."""
 
@@ -4694,8 +4621,7 @@ class KVCapacityEngine:
                     local_of=ctx.sched.seq_table.local_of,
                 )
 
-        if async_load_tensors_ref is not None:
-            async_load_tensors_ref[0] = None
+        on_async_load_complete()
 
         updated_uuids = current_decode_uuids + valid_pending_uuids
         updated_uuids.sort(key=lambda u: ctx.sched.pool.get_sequence(u).global_idx)

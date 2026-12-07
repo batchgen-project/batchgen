@@ -136,6 +136,20 @@ def test_resident_prefix_is_free_to_join_and_its_holder_is_never_released():
         ledger.release(segments)
 
 
+@pytest.mark.parametrize("resident", [{}, {2: 3}])
+def test_invalid_release_is_atomic_even_with_a_repeated_first_key(resident):
+    first, second = SharedSegment(1, 2), SharedSegment(2, 3)
+    ledger = SharedPrefixLedger(resident=resident)
+    ledger.charge(total_pages=4, segments=[first])
+    pages = ledger.charged_pages()
+    with pytest.raises(SharedPrefixRefcountError):
+        ledger.release([first, first, second])
+    assert ledger.charged_pages() == pages
+    assert ledger.refcount(1) == 1
+    assert ledger.refcount(2) == int(2 in resident)
+    assert ledger.release([first, first]) == first.pages
+
+
 def test_release_without_a_charge_fails_loudly():
     ledger = SharedPrefixLedger()
     with pytest.raises(SharedPrefixRefcountError, match="never charged"):

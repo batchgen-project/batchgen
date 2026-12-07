@@ -38,7 +38,7 @@ MODULE_CONTRACT = {
         "whole_model_bucketing",
         "whole_model_segment_name",
         "decode_graph_captures",
-        "graph_span_warn_last_step",
+        "decode_graph_span_warn_monotonic",
     ),
     "allowed_collaborators": (
         "batchgen.cuda_graph",

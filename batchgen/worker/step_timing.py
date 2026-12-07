@@ -25,8 +25,13 @@ MODULE_CONTRACT = {
     "purpose": 'Continuous-decode forward CUDA-event timing ring for rank-0 heartbeat reporting.',
     "state_lifetime": 'round',
     "owned_mutable_state": (
-        'ForwardEventRing._pending',
-        'ForwardEventRing._pool',
+        "ForwardEventRing._pairs",
+        "ForwardEventRing._free",
+        "ForwardEventRing._pending",
+        "ForwardEventRing._tags",
+        "ForwardEventRing._sum_ms",
+        "ForwardEventRing._max_ms",
+        "ForwardEventRing._count",
     ),
     "allowed_collaborators": (),
 }

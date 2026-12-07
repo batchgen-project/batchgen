@@ -151,13 +151,22 @@ class SequenceTable:
         member, ``set.pop``) or, if the set is empty, from the next never-used
         index.
 
-        Invariant: every slot is handed out at most once. An explicit
-        ``local_idx`` therefore leaves both allocation sources: a slot held by
-        another uuid raises ``SequenceSlotCollisionError``; the slot is removed
-        from the free set; and a slot at or beyond the next never-used index
-        advances that index past it, the skipped indices joining the free set.
-        (Rebinding a uuid that is already bound elsewhere is not checked here.)
+        Invariant: every slot is handed out at most once, and each uuid is bound
+        to at most one local slot (bijection). If ``uuid`` is already bound to
+        ``existing_local``:
+        - If ``local_idx`` is specified and matches ``existing_local``, this is an
+          idempotent no-op returning ``existing_local``.
+        - Otherwise, raises ``SequenceSlotCollisionError``.
         """
+        existing_local = self._uuid_to_local.get(uuid)
+        if existing_local is not None:
+            if local_idx is not None and local_idx == existing_local:
+                return existing_local
+            raise SequenceSlotCollisionError(
+                f"uuid {uuid!r} is already bound to local slot {existing_local}; "
+                f"cannot rebind to {local_idx!r}"
+            )
+
         if local_idx is None:
             if self._free:
                 local_idx = self._free.pop()

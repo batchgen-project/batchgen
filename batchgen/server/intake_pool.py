@@ -15,8 +15,10 @@ MODULE_CONTRACT = {
     "purpose": 'Capacity-limited priority-partitioned pool of raw incoming batch requests.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
-        'IntakePool._queues',
-        'IntakePool._batches',
+        'IntakePool._high',
+        'IntakePool._normal',
+        'IntakePool._batch_info',
+        'IntakePool._lock',
     ),
     "allowed_collaborators": (),
 }

@@ -4,8 +4,15 @@ MODULE_CONTRACT = {
     "purpose": 'Model-agnostic GPU slot pool manager for per-sequence KDA recurrent attention states.',
     "state_lifetime": 'phase',
     "owned_mutable_state": (
-        'KDAStateGPUManager._slots',
-        'KDAStateGPUManager._free_slots',
+        "KDAStateGPUManager._recurrent_state",
+        "KDAStateGPUManager._conv_q",
+        "KDAStateGPUManager._conv_k",
+        "KDAStateGPUManager._conv_v",
+        "KDAStateGPUManager._free_state_items",
+        "KDAStateGPUManager._sequence_state_items",
+        "KDAStateGPUManager._prepared_state_slots",
+        "KDAStateGPUManager._prepared_state_slot_count",
+        "KDAStateGPUManager._is_initialized",
     ),
     "allowed_collaborators": (
         'batchgen.kv_cache.coordinator_utils',

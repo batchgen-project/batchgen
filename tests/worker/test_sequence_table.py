@@ -90,6 +90,8 @@ def test_rebinding_the_same_uuid_to_its_own_slot_is_idempotent():
     table.bind("a", 3)
     assert table.bind("a", 3) == 3
     assert dict(table.local_to_uuid) == {3: "a"}
+    assert dict(table.uuid_to_local) == {"a": 3}
+    assert set(table.free_local_indices) == {0, 1, 2}
     assert table.next_local_idx == 4
 
 
@@ -116,14 +118,17 @@ def test_automatic_binds_never_reuse_an_explicit_slot():
     assert len(set(table.local_to_uuid)) == len(table) == 7
 
 
-def test_rebinding_a_uuid_to_a_new_slot_leaves_the_old_row_behind():
-    """Today's behaviour, pinned rather than endorsed: ``bind`` overwrites the
-    forward entry and adds a second reverse entry. Callers unbind first."""
+@pytest.mark.parametrize("requested_slot", [None, 1, 3, 7])
+def test_duplicate_uuid_rejection_preserves_the_bijection_and_allocator(requested_slot):
     table = SequenceTable()
-    table.bind("a", 1)
-    table.bind("a", 2)
-    assert dict(table.uuid_to_local) == {"a": 2}
-    assert dict(table.local_to_uuid) == {1: "a", 2: "a"}
+    table.bind("a", 0)
+    table.bind("b", 3)
+    with pytest.raises(SequenceSlotCollisionError, match="already bound to local slot 0"):
+        table.bind("a", requested_slot)
+    assert dict(table.local_to_uuid) == {0: "a", 3: "b"}
+    assert dict(table.uuid_to_local) == {"a": 0, "b": 3}
+    assert set(table.free_local_indices) == {1, 2}
+    assert table.next_local_idx == 4
 
 
 def test_unbind_returns_the_slot_and_frees_it():

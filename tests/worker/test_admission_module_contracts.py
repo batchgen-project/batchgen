@@ -271,7 +271,9 @@ def test_every_admission_module_declares_a_contract():
 def _compare(key, label):
     wrong = []
     for path in _modules():
-        declared = set(_contract(path)[key])
+        # The package entry point only re-exports names. Its four-key K15
+        # contract implies an empty effect set, still checked against the AST.
+        declared = set() if path.name == "__init__.py" else set(_contract(path)[key])
         actual = _derive(path)[key]
         for extra in sorted(actual - declared):
             wrong.append(f"{path.name}: {label} {extra}, not declared")
@@ -373,19 +375,12 @@ def test_each_module_has_only_its_named_write_surface():
         },
         "kv_capacity_engine.py": {
             "writes": {
-                "async_load_tensors_ref[]",
                 "ctx.core_engine.gpu_paged_kv_manager",
                 "ctx.core_engine.gpu_paged_kv_manager_aux",
             },
             "writes_via_local": set(),
             "mutates": {
-                "deferred_errors.clear()",
-                "deferred_errors.extend()",
                 "pending_migrated_query_book.pop()",
-                "pending_tasks.append()",
-                "pending_tasks.clear()",
-                "pending_tensors.append()",
-                "pending_tensors.clear()",
             },
         },
         "prefill_engine.py": {

@@ -91,11 +91,8 @@ def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
     assert flush < readback < drain < bookkeeping
 
     stmt = body[drain]
-    # `if pending_kv_append_tasks:` -- a bare truthiness guard
-    assert isinstance(stmt.test, ast.Name) and \
-        stmt.test.id == "pending_kv_append_tasks", (
-            "the wait must not be gated on a task-count threshold: "
-            + ast.dump(stmt.test))
+    # Query the live channel after flush has registered this step's appends.
+    assert ast.unparse(stmt.test) == "has_pending_kv_appends()", ast.dump(stmt.test)
     assert not stmt.orelse
     (wait_stmt,) = stmt.body
     wait = wait_stmt.value

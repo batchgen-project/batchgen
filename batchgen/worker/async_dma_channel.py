@@ -3,7 +3,7 @@
 ``DecodeRoundAsyncChannel`` is the single owner of one decode round's in-flight
 host-KV append tasks, tensor keepalives, deferred append-wait errors, and
 async host-to-GPU load pointer bundles. Keeping a single channel identity per
-round ensures producers and drains always operate on the same live lists.
+round lets the channel retain buffers until the corresponding drain finishes.
 
 ``quiesce_decode_for_cohort_shutdown`` coordinates non-blocking readiness
 probes (through ``RankSyncEngine``) with local KV append and async load drains
@@ -21,10 +21,10 @@ MODULE_CONTRACT = {
     ),
     "state_lifetime": "round",
     "owned_mutable_state": (
-        "DecodeRoundAsyncChannel.pending_kv_append_tasks",
-        "DecodeRoundAsyncChannel.pending_kv_append_tensors",
-        "DecodeRoundAsyncChannel.deferred_kv_append_wait_errors",
-        "DecodeRoundAsyncChannel.async_load_tensors",
+        "DecodeRoundAsyncChannel._pending_kv_append_tasks",
+        "DecodeRoundAsyncChannel._pending_kv_append_tensors",
+        "DecodeRoundAsyncChannel._deferred_kv_append_wait_errors",
+        "DecodeRoundAsyncChannel._async_load_tensors",
     ),
     "allowed_collaborators": (
         "batchgen.worker.rank_sync_engine",
@@ -33,7 +33,7 @@ MODULE_CONTRACT = {
 
 import logging
 import time
-from typing import Any, Callable, List
+from typing import Any, Callable, Sequence
 
 from batchgen.worker.rank_sync_engine import (
     COHORT_QUIESCE_DEADLINE_S,
@@ -47,35 +47,72 @@ class DecodeRoundAsyncChannel:
     """Single round-scoped owner of pending KV append DMA and load keepalives."""
 
     __slots__ = (
-        "pending_kv_append_tasks",
-        "pending_kv_append_tensors",
-        "deferred_kv_append_wait_errors",
-        "async_load_tensors",
+        "_pending_kv_append_tasks",
+        "_pending_kv_append_tensors",
+        "_deferred_kv_append_wait_errors",
+        "_async_load_tensors",
     )
 
     def __init__(self) -> None:
-        self.pending_kv_append_tasks: List[Any] = []
-        self.pending_kv_append_tensors: List[Any] = []
-        self.deferred_kv_append_wait_errors: List[Any] = []
-        self.async_load_tensors: Any = None
+        self._pending_kv_append_tasks: list[Any] = []
+        self._pending_kv_append_tensors: list[Any] = []
+        self._deferred_kv_append_wait_errors: list[str] = []
+        self._async_load_tensors: tuple[Any, ...] | None = None
+
+    @property
+    def pending_kv_append_tasks(self) -> tuple[Any, ...]:
+        return tuple(self._pending_kv_append_tasks)
+
+    @property
+    def pending_kv_append_tensors(self) -> tuple[Any, ...]:
+        return tuple(self._pending_kv_append_tensors)
+
+    @property
+    def deferred_kv_append_wait_errors(self) -> tuple[str, ...]:
+        return tuple(self._deferred_kv_append_wait_errors)
+
+    @property
+    def async_load_tensors(self) -> tuple[Any, ...] | None:
+        return self._async_load_tensors
+
+    def has_pending_kv_appends(self) -> bool:
+        return bool(self._pending_kv_append_tasks or self._pending_kv_append_tensors)
+
+    def record_kv_append(self, task: Any, *tensors: Any) -> int:
+        self._pending_kv_append_tensors.extend(t for t in tensors if t is not None)
+        if task is not None:
+            self._pending_kv_append_tasks.append(task)
+        return len(self._pending_kv_append_tasks)
+
+    def clear_pending_kv_appends(self) -> None:
+        self._pending_kv_append_tasks.clear()
+        self._pending_kv_append_tensors.clear()
+
+    def record_deferred_wait_errors(self, errors: Sequence[str]) -> None:
+        self._deferred_kv_append_wait_errors.extend(errors)
+
+    def take_deferred_wait_errors(self) -> tuple[str, ...]:
+        errors = self.deferred_kv_append_wait_errors
+        self._deferred_kv_append_wait_errors.clear()
+        return errors
 
     def reset_round(self) -> None:
-        """Clear pending append lists and load keepalive at decode round entry.
-
-        Clears lists in place so any reference held by the current round
-        observes the same backing container.
-        """
-        self.pending_kv_append_tasks.clear()
-        self.pending_kv_append_tensors.clear()
-        self.async_load_tensors = None
+        """Require the previous append drain; deferred errors await reporting."""
+        if self.has_pending_kv_appends():
+            raise RuntimeError("Cannot start a decode round with undrained KV appends")
+        self.clear_async_load_tensors()
 
     def hold_async_load_tensors(self, pointer_bundle: Any) -> None:
-        """Keep a launched async host-to-GPU load's pointer bundle alive."""
-        self.async_load_tensors = pointer_bundle
+        """Retain the pointers used by a launched async host-to-GPU load."""
+        if isinstance(pointer_bundle, dict):
+            self._async_load_tensors = tuple(pointer_bundle.values())
+        elif isinstance(pointer_bundle, (list, tuple)):
+            self._async_load_tensors = tuple(pointer_bundle)
+        else:
+            self._async_load_tensors = (pointer_bundle,)
 
     def clear_async_load_tensors(self) -> None:
-        """Release the async host-to-GPU load pointer bundle after wait."""
-        self.async_load_tensors = None
+        self._async_load_tensors = None
 
 
 def quiesce_decode_for_cohort_shutdown(
@@ -85,6 +122,7 @@ def quiesce_decode_for_cohort_shutdown(
     pending_async_task: Any = None,
     wait_pending_kv_append_tasks: Callable[..., Any],
     disable_decode_watchdog: Callable[[], None],
+    take_deferred_wait_errors: Callable[[], Sequence[str]] = tuple,
 ) -> QuiesceOutcome:
     """Let LOCAL in-flight decode work finish before ordered teardown.
 
@@ -120,11 +158,12 @@ def quiesce_decode_for_cohort_shutdown(
     if quiesced:
         try:
             if context.pending_kv_append_tasks:
-                wait_pending_kv_append_tasks(defer_errors=True)
+                wait_pending_kv_append_tasks(defer_errors=True, device_sync=False)
         except BaseException:
+            quiesced = False
             logging.warning(
                 "Rank %s: draining host-KV appends at the decode teardown "
-                "boundary failed; continuing the ordered teardown",
+                "boundary failed; worker self-exit required",
                 context.rank,
                 exc_info=True,
             )
@@ -132,12 +171,20 @@ def quiesce_decode_for_cohort_shutdown(
             if pending_async_task is not None:
                 pending_async_task.wait()
         except BaseException:
+            quiesced = False
             logging.warning(
                 "Rank %s: draining the pending async KV load at the decode "
-                "teardown boundary failed; continuing the ordered teardown",
+                "teardown boundary failed; worker self-exit required",
                 context.rank,
                 exc_info=True,
             )
+
+        # The normal append drain defers task.wait() errors for a collective.
+        # Shutdown has no later collective, so report them here before exiting.
+        errors = take_deferred_wait_errors()
+        if errors:
+            quiesced = False
+            logging.warning("Rank %s: host-KV append drain failed: %s", context.rank, errors)
 
     disable_decode_watchdog()
     return QuiesceOutcome(self_exit_required=not quiesced)

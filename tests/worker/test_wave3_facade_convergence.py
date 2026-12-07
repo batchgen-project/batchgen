@@ -96,17 +96,38 @@ def test_every_core_worker_module_declares_valid_k15_contract() -> None:
         assert "batchgen.batchgen_worker" not in contract["allowed_collaborators"], rel_path
 
 
-def test_worker_module_doc_routes_every_core_module() -> None:
-    doc = (REPO / "batchgen" / "worker" / "MODULE.md").read_text(encoding="utf-8")
-    assert "## Worker Control-Plane Change-Routing Table" in doc
-    worker_files = [
-        p.relative_to(REPO).as_posix()
-        for p in sorted((REPO / "batchgen" / "worker").rglob("*.py"))
-        if p.name != "__init__.py"
-    ]
-    assert len(worker_files) == 45
-    for rel_path in worker_files:
-        assert f"`{rel_path}`" in doc, f"missing from batchgen/worker/MODULE.md: {rel_path}"
+def test_control_plane_entrypoint_contracts():
+    for path, lifetime in (
+        ("batchgen/batchgen_worker.py", "process"),
+        ("batchgen/server_worker_main_loop.py", "process"),
+        ("batchgen/server/__init__.py", "stateless"),
+        ("batchgen/kv_cache/__init__.py", "stateless"),
+        ("batchgen/worker/admission/__init__.py", "stateless"),
+    ):
+        contract = _read_module_contract(path)
+        assert set(contract) == {"purpose", "state_lifetime", "owned_mutable_state",
+                                 "allowed_collaborators"}
+        assert contract["state_lifetime"] == lifetime
+        if lifetime == "stateless":
+            assert contract["owned_mutable_state"] == ()
+
+    tree = ast.parse((REPO / "batchgen/worker/__init__.py").read_text())
+    assert ast.get_docstring(tree) and len(tree.body) == 1
+
+
+def test_control_plane_routing_tables_match_module_lifetimes():
+    for package in ("worker", "server", "kv_cache"):
+        root = REPO / "batchgen" / package
+        rows = [line.split("|") for line in (root / "MODULE.md").read_text().splitlines()
+                if line.startswith("|")]
+        for path in root.rglob("*.py"):
+            if path.name == "__init__.py":
+                continue
+            rel = path.relative_to(REPO).as_posix()
+            lifetime = _read_module_contract(rel)["state_lifetime"]
+            matches = [row for row in rows if row[2].strip() == f"`{rel}`"]
+            assert len(matches) == 1, rel
+            assert matches[0][3].strip() == f"`{lifetime}`", rel
 
 
 def test_no_worker_submodule_imports_batchgen_worker() -> None:

@@ -1586,7 +1586,7 @@ def complete_decode_step_readback(
     pending_step: Any,
     new_tokens_pinned: Any,
     new_tokens_ready: Any,
-    pending_kv_append_tasks: list,
+    has_pending_kv_appends: Callable[[], bool],
     step_split: Any,
     fwd_ring: Any,
     probe: Any,
@@ -1672,7 +1672,7 @@ def complete_decode_step_readback(
             forward_ms_delta=0.0,
         )
 
-    if pending_kv_append_tasks:
+    if has_pending_kv_appends():
         wait_pending_kv_append_tasks(defer_errors=True)
 
     if cohort_shutdown_requested():

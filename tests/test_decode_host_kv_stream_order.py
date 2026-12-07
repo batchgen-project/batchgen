@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import math
 
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.kv_plan import effective_chunk_size
 
 
@@ -91,8 +92,7 @@ def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
         _deferred_kv_worker_view=_View(),
         _deferred_kv_worker_view_aux=None,
         _deferred_kv_batch=([11, 12], [63, 64]),
-        _pending_kv_append_tasks=[],
-        _pending_kv_append_tensors=[],
+        _async_dma=DecodeRoundAsyncChannel(),
         _ensure_host_kv_append_capacity=lambda ids, lengths: trace.append(
             ("capacity", ids, lengths)
         ),
@@ -107,8 +107,8 @@ def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
     assert trace[0] == ("capacity", [11, 12], [63, 64])
     assert trace[1][0] == "launch"
     assert trace[1][1]["entries"] == [(7, tensor, None)]
-    assert worker._pending_kv_append_tasks == [task]
-    assert worker._pending_kv_append_tensors == [tensor]
+    assert worker._async_dma.pending_kv_append_tasks == (task,)
+    assert worker._async_dma.pending_kv_append_tensors == (tensor,)
     assert worker._deferred_kv_entries == []
     assert worker._deferred_kv_batch is None
 

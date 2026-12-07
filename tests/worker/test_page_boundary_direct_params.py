@@ -14,6 +14,7 @@ import pytest
 from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
 from batchgen.continuous_batching import FastBoundaryTimingStats
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
 from batchgen.worker.admission.plan import StatusEdge
 from batchgen.worker.decode_engine import (
@@ -267,7 +268,9 @@ def test_count_is_published_before_debug_summary_and_raising_watermark(
 def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     inputs, actions, worker_methods, monkeypatch,
 ):
+    channel = DecodeRoundAsyncChannel()
     worker = SimpleNamespace(
+        _ensure_async_dma=lambda: channel,
         rank=0, world_size=1, torch_device="cpu", core_engine=inputs["core_engine"],
         global_batch=inputs["global_batch"], _local_to_uuid_map={1: "live", 3: "pending"},
         _boundary_count=0,
@@ -318,7 +321,7 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     )
 
     def watermark():
-        assert worker._async_load_tensors is pointer_bundle
+        assert channel.async_load_tensors == (pointer_bundle,)
         return True
 
     actions.check_host_kv_watermark_trigger.side_effect = watermark
@@ -328,10 +331,10 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     timing = actions.plan_boundary.call_args.args[2]
     expected = decode_uuids, batch, task, pending_uuids, pending_local, pending_global, timing, True
     assert all(actual is expected_item for actual, expected_item in zip(outcome, expected))
-    assert worker._async_load_tensors is pointer_bundle
+    assert channel.async_load_tensors == (pointer_bundle,)
 
     def apply_status(*args):
-        assert worker._async_load_tensors is pointer_bundle
+        assert channel.async_load_tensors == (pointer_bundle,)
 
     # Run the real finalizer without importing the engine's native dependencies.
     namespace = {
@@ -351,5 +354,5 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     updated = worker._finalize_async_load_minimal(*outcome[2:6], *outcome[:2], None)
 
     assert updated == (["live", "pending"], [1, 3])
-    assert worker._async_load_tensors is None
+    assert channel.async_load_tensors is None
     actions.bump_epoch.assert_called_once_with()

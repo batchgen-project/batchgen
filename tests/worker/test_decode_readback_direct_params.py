@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import torch
 
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
 from batchgen.worker.decode_engine import (
     _DECODE_WAIT_ABANDONED,
@@ -42,7 +43,7 @@ def _base_kwargs(**overrides):
         pending_step=None,
         new_tokens_pinned=torch.zeros(4, 1, dtype=torch.long),
         new_tokens_ready=SimpleNamespace(record=lambda stream: None),
-        pending_kv_append_tasks=[],
+        has_pending_kv_appends=lambda: False,
         step_split=new_decode_step_split(),
         fwd_ring=SimpleNamespace(harvest=lambda: []),
         probe=None,
@@ -72,18 +73,18 @@ def test_complete_decode_step_readback_signature_takes_no_worker():
 def test_immediate_readback_skips_completed_rows_and_drains_kv(monkeypatch):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     events = []
-    tasks = []
+    channel = DecodeRoundAsyncChannel()
     s0 = _FakeSeq("s0", completed=False)
     s1 = _FakeSeq("s1", completed=True)
 
     def _flush():
         events.append("flush")
-        tasks.append("kv_task")
+        channel.record_kv_append("kv_task")
 
     out = complete_decode_step_readback(
         **_base_kwargs(
             batch_sequences=[s0, s1],
-            pending_kv_append_tasks=tasks,
+            has_pending_kv_appends=channel.has_pending_kv_appends,
             flush_deferred_kv_to_host=_flush,
             wait_decode_tokens=lambda _ev: (
                 events.append("wait_tokens") or _DECODE_WAIT_COMPLETED
@@ -120,7 +121,7 @@ def test_immediate_readback_returns_shutdown_on_abandoned_wait_before_kv_drain(m
     drained = []
     out = complete_decode_step_readback(
         **_base_kwargs(
-            pending_kv_append_tasks=["t"],
+            has_pending_kv_appends=lambda: True,
             wait_decode_tokens=lambda _ev: _DECODE_WAIT_ABANDONED,
             wait_pending_kv_append_tasks=lambda **kw: drained.append(kw),
         )
@@ -135,7 +136,7 @@ def test_immediate_readback_drains_kv_before_post_drain_shutdown(monkeypatch):
     events = []
     out = complete_decode_step_readback(
         **_base_kwargs(
-            pending_kv_append_tasks=["t"],
+            has_pending_kv_appends=lambda: True,
             wait_pending_kv_append_tasks=lambda **kw: events.append(("drain", kw)),
             cohort_shutdown_requested=lambda: (events.append("shutdown_check") or True),
             append_trajectory_tokens=lambda *a: events.append("should_not_append"),
