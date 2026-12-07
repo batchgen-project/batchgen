@@ -603,6 +603,22 @@ def _setup_nccl_env():
 			"NCCL_NVLS_ENABLE=0 (NVLS off — avoids multicast registration cost "
 			"during CUDA-graph capture; export NCCL_NVLS_ENABLE=1 to re-enable)")
 
+	# NCCL_GRAPH_REGISTER: disable automatic CUDA-graph user-buffer registration
+	# by default. On NCCL 2.27+ with PyTorch expandable_segments:True VMM pools,
+	# automatic graph registration registers 20 MiB virtual-memory segments over
+	# InfiniBand (e.g. multi-node DP-full AllGather >= 2 MiB), which can deadlock
+	# in recvProxyProgress (reg=1, posted>0, received=0) on graph replay while
+	# adding IB MR registration overhead during capture. Disabling it matches or
+	# beats replay latency with zero user-buffer MR registrations; export
+	# NCCL_GRAPH_REGISTER=1 to opt back in explicitly. Must be set before NCCL
+	# communicator initialization.
+	if os.environ.get("NCCL_GRAPH_REGISTER") is None:
+		os.environ["NCCL_GRAPH_REGISTER"] = "0"
+		logging.info(
+			"NCCL_GRAPH_REGISTER=0 (graph auto-registration off — avoids "
+			"NCCL IB recvProxyProgress deadlocks under expandable_segments VMM "
+			"pools; export NCCL_GRAPH_REGISTER=1 to re-enable)")
+
 
 def server_worker_main(
 	rank_idx: int,
