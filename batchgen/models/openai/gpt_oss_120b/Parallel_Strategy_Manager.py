@@ -184,7 +184,12 @@ class GptOssParallelStrategyManager:
         local_rank: int,
         global_rank: int,
         world_size: int,
+        *,
+        max_draft_k: int = 0,
     ):
+        from .planner import gpt_oss_verify_token_capacity
+        gpt_oss_verify_token_capacity(1, max_draft_k)
+        self.max_draft_k = max_draft_k
         self.loaded_model_config = loaded_model_config
         self.engine_config = engine_config
         self.model_config = model_config
@@ -1269,7 +1274,11 @@ class GptOssParallelStrategyManager:
             decode_moe.to(device)
 
             if ep_enabled:
-                decode_moe.init_num_tokens(self.padding_bsz)
+                from .planner import gpt_oss_verify_token_capacity
+                decode_moe.init_num_tokens(gpt_oss_verify_token_capacity(
+                    self.padding_bsz, self.max_draft_k,
+                ))
+                decode_moe.set_num_tokens_per_rank(self.padding_bsz)
 
             self.model.model.layers[layer_idx].mlp = decode_moe
 
@@ -1700,7 +1709,9 @@ class GptOssParallelStrategyManager:
                 "startup decode probe found no configured decode MoE layers"
             )
 
+        saved_moe_counts = [(moe, moe.num_tokens_per_rank) for moe in decode_moes]
         plan_bsz = plan.batch_size
+        query_length = self.max_draft_k + 1
         local_rank = getattr(self, "local_rank", None)
         if local_rank is None:
             local_rank = torch.cuda.current_device()
@@ -1733,6 +1744,8 @@ class GptOssParallelStrategyManager:
             for name in (
                 "gpu_paged_kv_manager",
                 "cache_seqlens",
+                "cache_seqlens_cpu",
+                "flashinfer_plans",
                 "max_seqlen",
                 "cur_batch",
                 "position_ids",
@@ -1782,20 +1795,18 @@ class GptOssParallelStrategyManager:
                     raise StartupDecodeProbeError(
                         "startup decode probe found no deployment page size"
                     )
-                if page_size < plan.past_tokens + 1:
-                    raise StartupDecodeProbeError(
-                        "startup decode probe needs past_tokens + 1 to fit one "
-                        f"page (page_size={page_size})"
-                    )
                 pages_per_row = (
-                    plan.past_tokens + 1 + page_size - 1
+                    plan.past_tokens + query_length + page_size - 1
                 ) // page_size
                 self.page_size = page_size
-                self.page_table = torch.arange(
+                from types import SimpleNamespace
+                self.config = SimpleNamespace(page_size_tokens=page_size)
+                self.page_table_cpu = torch.arange(
                     plan_bsz * pages_per_row,
                     dtype=torch.int32,
-                    device=device,
                 ).view(plan_bsz, pages_per_row)
+                self.page_table = self.page_table_cpu.to(device)
+                self.page_table_slot_index_tensor = torch.arange(plan_bsz, dtype=torch.int32, device=device)
                 self.k_cache = torch.zeros(
                     (
                         len(layers),
@@ -1809,32 +1820,17 @@ class GptOssParallelStrategyManager:
                 )
                 self.v_cache = torch.zeros_like(self.k_cache)
 
-            def update_layer_decode_new_token(
-                self,
-                *,
-                k_tensor,
-                v_tensor,
-                sequence_lengths,
-                layer_idx,
-                batch_slice=None,
-                **_kwargs,
-            ):
-                if batch_slice is not None:
-                    start, end = batch_slice
-                    rows = slice(start, end)
-                    lengths = sequence_lengths[start:end]
-                else:
-                    rows = slice(None)
-                    lengths = sequence_lengths
-                lengths = lengths.to(dtype=torch.long)
-                page_indices = lengths // self.page_size
-                offsets = lengths % self.page_size
-                pages = self.page_table[rows].gather(
-                    1, page_indices[:, None]
-                ).squeeze(1)
-                self.k_cache[layer_idx, pages, offsets] = k_tensor[:, 0]
-                if v_tensor is not None:
-                    self.v_cache[layer_idx, pages, offsets] = v_tensor[:, 0]
+            def export_cpu_page_table(self, rows):
+                return self.page_table_cpu
+
+            def update_layer_decode_tokens(self, k, v, layer_idx, slots, *, token_indices, valid_token_widths):
+                from batchgen.kv_cache.gpu_kv_kernels import run_paged_kv_token_update_fused
+                run_paged_kv_token_update_fused(
+                    k_cache=self.k_cache[layer_idx], v_cache=self.v_cache[layer_idx],
+                    k_tokens=k.flatten(0, 1).flatten(1), v_tokens=v.flatten(0, 1).flatten(1),
+                    page_table=self.page_table, slot_indices=slots.repeat_interleave(query_length),
+                    token_indices=token_indices, page_size_tokens=self.page_size,
+                )
 
             def get_layer_kv_with_page_table(self, layer_idx):
                 return (
@@ -1853,18 +1849,20 @@ class GptOssParallelStrategyManager:
                 layer._moe_segment_name = None
 
             synthetic_kv = _SyntheticPagedKV()
+            self.set_num_tokens_per_rank(plan_bsz * query_length)
             phase_state.bind_decode_entry(
                 AttnWrapperBase, gpu_paged_kv_manager=synthetic_kv
             )
             phase_state.bind_step(
                 AttnWrapperBase,
                 cache_seqlens=torch.full(
-                    (plan_bsz,), plan.past_tokens + 1,
+                    (plan_bsz,), plan.past_tokens + query_length,
                     dtype=torch.int32,
                     device=device,
                 ),
-                max_seqlen=plan.past_tokens + 1,
-                cur_batch=None,
+                cache_seqlens_cpu=(plan.past_tokens + query_length,) * plan_bsz,
+                max_seqlen=plan.past_tokens + query_length,
+                cur_batch=tuple(range(plan_bsz)),
                 position_ids=None,
                 attention_mask=None,
             )
@@ -1906,19 +1904,16 @@ class GptOssParallelStrategyManager:
                 patched_routers.append((router, original))
 
             input_ids = torch.zeros(
-                (plan_bsz, 1), dtype=torch.long, device=device
+                (plan_bsz, query_length), dtype=torch.long, device=device
             )
-            position_ids = torch.full(
-                (plan_bsz, 1), plan.past_tokens,
-                dtype=torch.long,
-                device=device,
-            )
+            position_ids = (torch.arange(query_length, device=device) + plan.past_tokens)[None, :].expand(plan_bsz, -1)
             outputs = model(
                 input_ids=input_ids,
                 position_ids=position_ids,
                 past_key_values=None,
                 use_cache=False,
                 return_dict=True,
+                verify=query_length > 1,
             )
             logits = outputs.logits[:, -1, :]
             from batchgen.sampling import sample_tokens
@@ -1928,6 +1923,9 @@ class GptOssParallelStrategyManager:
             del sampled_tokens, logits, outputs, synthetic_kv
             del position_ids, input_ids
         finally:
+            for moe, count in saved_moe_counts:
+                if count is not None:
+                    moe.set_num_tokens_per_rank(count)
             for router, original in reversed(patched_routers):
                 if original is None:
                     router.__dict__.pop("forward", None)
@@ -1950,13 +1948,10 @@ class GptOssParallelStrategyManager:
         return self.state_dict_name_map
 
     def set_num_tokens_per_rank(self, num_tokens_per_rank: int):
-        """Dynamically update num_tokens_per_rank for all MoE layers.
+        """Bind the host-agreed token count within startup-allocated capacity.
 
-        Called by worker after AllReduce(MAX) to synchronize buffer size
-        across all ranks before each decode step.
-
-        Args:
-            num_tokens_per_rank: The max batch size across all ranks for this page
+        The serving control passes flattened verify tokens, not sequences.
+        Phase entry passes the single-token decode width. Neither reallocates.
         """
         for layer_idx in range(self.model_config.num_hidden_layers):
             layer = self.model.model.layers[layer_idx].mlp

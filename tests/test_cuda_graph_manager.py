@@ -21,7 +21,7 @@ def test_warmup_and_capture_buckets_captures_only_requested_buckets():
     manager = _make_uninitialized_manager([1, 2, 4])
     captured = []
 
-    def fake_capture_one(self, name, segment, bucket_size):
+    def fake_capture_one(self, name, segment, bucket_size, *, warmup_iters):
         captured.append((name, bucket_size))
         self._graphs[name][bucket_size] = object()
 
@@ -39,7 +39,7 @@ def test_warmup_and_capture_all_captures_every_configured_bucket_once():
     manager = _make_uninitialized_manager([1, 2, 4, 8])
     captured = []
 
-    def fake_capture_one(self, name, segment, bucket_size):
+    def fake_capture_one(self, name, segment, bucket_size, *, warmup_iters):
         captured.append((name, bucket_size))
         self._graphs[name][bucket_size] = object()
 
@@ -172,6 +172,7 @@ def test_capture_one_initializes_static_inputs_before_warmup(monkeypatch):
         def __exit__(self, exc_type, exc, tb):
             return False
 
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: object())
     monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: FakeGraph())
 
@@ -251,6 +252,7 @@ def test_capture_one_records_phase_memory_stats(monkeypatch):
         def __exit__(self, exc_type, exc, tb):
             return False
 
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: object())
     monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: FakeGraph())
 

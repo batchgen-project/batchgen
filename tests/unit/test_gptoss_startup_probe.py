@@ -47,3 +47,77 @@ def test_probe_refuses_without_cuda(monkeypatch):
 
     with pytest.raises(StartupDecodeProbeError, match="requires CUDA"):
         manager.startup_decode_probe_step(8)
+
+
+@pytest.mark.parametrize('k', [0, 3, 9])
+def test_startup_probe_exercises_verify_width_and_restores_state(monkeypatch, k):
+    """Execute the real startup method with CPU allocation and kernel boundaries."""
+    import importlib
+    from types import SimpleNamespace as NS
+    from torch import nn
+    from batchgen.models.wrappers.attention import AttnWrapperBase
+    from tests.models.test_gpt_oss_graph_verify_contract import moe
+    module = importlib.import_module('batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager')
+    state = NS(phase='decode', gpu_paged_kv_manager=None, cache_seqlens=None,
+               cache_seqlens_cpu=None, flashinfer_plans=None, max_seqlen=128,
+               cur_batch=None, position_ids=None, attention_mask=None,
+               kv_append_callback=None, kv_append_callback_aux=None)
+    saved = vars(state).copy()
+    monkeypatch.setattr(AttnWrapperBase, 'current_phase_state', classmethod(lambda cls: state))
+    def bind(cls, **values):
+        vars(state).update(values)
+    for name in ('bind_decode_entry', 'bind_step', 'bind_kv_append'):
+        monkeypatch.setattr(module.phase_state, name, bind)
+    monkeypatch.setattr(module.phase_state, 'restore_saved_state', lambda cls, values: vars(state).update(values))
+    writes = []
+    kernels = importlib.import_module('batchgen.kv_cache.gpu_kv_kernels')
+    monkeypatch.setattr(kernels, 'run_paged_kv_token_update_fused', lambda **kw: writes.append(kw))
+    class CPUTorch:
+        cuda = NS(is_available=lambda: True)
+        @staticmethod
+        def device(*args):
+            return torch.device('cpu')
+        def __getattr__(self, name):
+            return getattr(torch, name)
+    monkeypatch.setattr(module, 'torch', CPUTorch())
+    import batchgen.sampling as sampling
+    monkeypatch.setattr(sampling, 'sample_tokens', lambda logits, **kw: logits.argmax(-1))
+    layer = nn.Module()
+    layer.mlp = moe()
+    layer.mlp.init_num_tokens(2 * (k + 1))
+    layer.mlp.set_num_tokens_per_rank(1)
+    layer.self_attn = NS(num_kv_heads=1, head_dim=4, sinks=None)
+    layer.cuda_graph_manager = object()
+    layer._full_attn_segment_name, layer._moe_segment_name = 'attn', 'moe'
+    graph = layer.cuda_graph_manager
+    calls = []
+    class Probe(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([layer])
+        def forward(self, *, input_ids, position_ids, verify, **kwargs):
+            calls.append(input_ids.shape)
+            assert input_ids.shape == (2, k + 1)
+            assert verify == (k > 0)
+            assert state.cache_seqlens_cpu == (k + 2,) * 2
+            assert layer.mlp.num_tokens_per_rank == 2 * (k + 1)
+            manager = state.gpu_paged_kv_manager
+            table = manager.export_cpu_page_table(state.cur_batch)
+            assert manager.config.page_size_tokens == 4
+            assert table.shape == (2, (k + 5) // 4)
+            values = torch.zeros(2, k + 1, 1, 4, dtype=torch.bfloat16)
+            manager.update_layer_decode_tokens(values, values, 0,
+                manager.page_table_slot_index_tensor,
+                token_indices=position_ids.flatten(),
+                valid_token_widths=torch.full((2,), k + 1, dtype=torch.int32))
+            return NS(logits=torch.zeros(2, k + 1, 3))
+    manager = GptOssParallelStrategyManager(None, NS(Device_Paged_KV_Config=NS(page_size=4)),
+        NS(num_hidden_layers=1), None, None, 0, 0, 8, max_draft_k=k)
+    manager.model, manager.padding_bsz, manager.comm = Probe(), 2, object()
+    manager.startup_decode_probe_step(2)
+    assert calls == [(2, k + 1)]
+    assert writes[0]['k_tokens'].shape == (2 * (k + 1), 4)
+    assert layer.mlp.num_tokens_per_rank == 1
+    assert layer.cuda_graph_manager is graph
+    assert vars(state) == saved

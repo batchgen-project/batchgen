@@ -116,7 +116,8 @@ def test_cli_to_worker_and_serving_settings(tmp_path, monkeypatch, name):
         assert worker.spec_tap_store.capture_layer_indices == settings.capture_layer_indices
         assert (settings.config is None) == (name in ("mtp", "dfly"))
         assert composition_root.native_spec_manager_options(settings) == (
-            {"load_mtp_layer": True} if name == "mtp" else {})
+            {"load_mtp_layer": True} if name == "mtp" else
+            {"max_draft_k": settings.num_tokens} if name in ("eagle3", "dflash") else {})
 
 
 @pytest.mark.parametrize("name", list(MODELS))

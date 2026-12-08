@@ -255,6 +255,7 @@ class SharedMoEBufferPool:
         num_local_experts: int,
         N_intermediate: int,
         device: torch.device,
+        use_wgmma: bool = True,
     ):
         self.W = world_size
         self.H = hidden_size
@@ -263,6 +264,7 @@ class SharedMoEBufferPool:
         self.E_local = num_local_experts
         self.N_inter = N_intermediate
         self.device = device
+        self.use_wgmma = use_wgmma
         self._base = {}
         self._views = {}
         self._tma_descs = {}
@@ -281,6 +283,18 @@ class SharedMoEBufferPool:
         # Base allocations at max size
         b["padded"]          = torch.zeros(max_B, H, dtype=torch.bfloat16, device=d)
         b["all_tokens"]      = torch.zeros(WB_max, H, dtype=torch.bfloat16, device=d)
+        b["moe_output"]      = torch.zeros(WB_max, H, dtype=torch.bfloat16, device=d)
+        b["local_output"]    = torch.zeros(max_B, H, dtype=torch.bfloat16, device=d)
+        if not self.use_wgmma:
+            for B in bucket_sizes:
+                self._views[B] = {
+                    "padded": b["padded"][:B],
+                    "all_tokens": b["all_tokens"][:self.W * B],
+                    "moe_output": b["moe_output"][:self.W * B],
+                    "local_output": b["local_output"][:B],
+                }
+                self._tma_descs[B] = {}
+            return
         b["router_logits"]   = torch.empty(WB_max, self.E, dtype=torch.bfloat16, device=d)
         b["router_f32"]      = torch.empty(WB_max, self.E, dtype=torch.float32, device=d)
         b["topk_indices"]    = torch.empty(WB_max, self.K, dtype=torch.int32, device=d)
@@ -292,8 +306,6 @@ class SharedMoEBufferPool:
         b["dispatched_x"]    = torch.zeros(disp_max, H, dtype=torch.bfloat16, device=d)
         b["intermediate"]    = torch.zeros(disp_max, self.N_inter, dtype=torch.bfloat16, device=d)
         b["sorted_output"]   = torch.zeros(disp_max, H, dtype=torch.bfloat16, device=d)
-        b["moe_output"]      = torch.zeros(WB_max, H, dtype=torch.bfloat16, device=d)
-        b["local_output"]    = torch.zeros(max_B, H, dtype=torch.bfloat16, device=d)
 
         total_bytes = sum(t.nelement() * t.element_size() for t in b.values())
         logger.info(
@@ -344,6 +356,60 @@ class SharedMoEBufferPool:
 # ---------------------------------------------------------------------------
 # MoE segment (lightweight — references shared pool)
 # ---------------------------------------------------------------------------
+
+class GroupedBF16MoESegment:
+    """Blackwell graph backend using the model's grouped BF16 computation.
+
+    Shared fixed-address collective buffers belong to the graph pool. Temporary
+    grouped-MM allocations belong to the CUDA graph allocator. Both whole-model
+    and layer graphs use the same router, expert offsets and weighted reduction.
+    """
+
+    def __init__(self, moe_decode, pool, comm, world_size, rank, device, *, compute_only=False):
+        if moe_decode._bf16_gate_w_t is None or pool.use_wgmma:
+            raise ValueError("Grouped BF16 graph requires prepared BF16 experts and a BF16 pool")
+        if moe_decode.non_persistent_expert_indices:
+            raise ValueError("Grouped BF16 graphs require resident local experts")
+        self.moe = moe_decode
+        self.pool, self.comm = pool, comm
+        self.world_size, self.rank, self.device = world_size, rank, device
+        self.hidden_size = moe_decode.hidden_size
+        self.compute_only = compute_only
+
+    def setup_static_buffers(self, bucket_size):
+        self.comm.disabled = False
+
+    def get_static_input_specs(self, bucket_size):
+        name = "padded" if self.compute_only else "hidden_states"
+        return {name: TensorSpec(("batch_size", self.hidden_size), torch.bfloat16)}
+
+    def get_static_output_specs(self, bucket_size):
+        rows = self.world_size * bucket_size if self.compute_only else "batch_size"
+        return {"moe_output": TensorSpec((rows, self.hidden_size), torch.bfloat16)}
+
+    @torch.inference_mode()
+    def forward(self, hidden_states=None, *, padded=None):
+        import torch.distributed as dist
+        inputs = padded if self.compute_only else hidden_states
+        batch = inputs.shape[0]
+        buffers, _ = self.pool.get(batch)
+        with self.comm.change_state(enable=True):
+            self.comm.all_gather(buffers["all_tokens"], inputs,
+                                 stream=torch.cuda.current_stream(self.device))
+        indices, weights = self.moe.route_tokens(buffers["all_tokens"])
+        buffers["moe_output"].copy_(self.moe._grouped_forward_bf16(
+            buffers["all_tokens"], indices, weights, self.moe.expert_start,
+            len(self.moe.persistent_expert_indices),
+        ))
+        if self.compute_only:
+            return {"moe_output": buffers["moe_output"]}
+        with self.comm.change_state(enable=True):
+            self.comm.all_reduce(buffers["moe_output"], op=dist.ReduceOp.SUM,
+                                 stream=torch.cuda.current_stream(self.device))
+        start = self.rank * batch
+        buffers["local_output"].copy_(buffers["moe_output"][start:start + batch])
+        return {"moe_output": buffers["local_output"]}
+
 
 class MoESegment:
     """MoE block as a CUDA-graph-capturable segment (EP, persistent experts only).

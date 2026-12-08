@@ -109,6 +109,8 @@ def create_serving_spec_runtime(**kwargs):
 
 
 def native_spec_manager_options(settings):
+    if settings is not None and settings.model_name.lower().rsplit("/", 1)[-1] == "gpt-oss-120b":
+        return {"max_draft_k": settings.num_tokens}
     return {"load_mtp_layer": True} if settings is not None and settings.algorithm == "mtp" else {}
 
 

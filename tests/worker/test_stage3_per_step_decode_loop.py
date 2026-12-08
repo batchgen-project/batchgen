@@ -330,7 +330,6 @@ def test_moe_budget_counts_rows_times_maximum_step_width(rows, width):
         batch=list(range(rows)), whole_model_graph=True, whole_model_graph_requested=False,
         current_decode_rank_token_counts=(rows, 0), current_decode_local_batch_size=rows,
         current_decode_max_rank_batch_size=rows,
-        sync_decode_moe_rank_counts=lambda *a, **kw: pytest.fail("unexpected collective"),
         max_step_tokens=width,
     )
     assert (maximum, counts, refreshed) == (rows * width, (rows * width, 0), False)

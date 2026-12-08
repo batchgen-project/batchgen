@@ -99,7 +99,7 @@ def prepare_gqa(model, *, device, dtype, batch, query_length, verify_context=Non
             plans[window] = fi.prepare_paged(
                 qo, table, lengths.flatten(), page_size=manager.config.page_size_tokens,
                 head_dim=first.head_dim, sliding_window=window,
-                previous=previous.get(window), **common,
+                previous=previous.get(window), fixed_schedule=True, **common,
             )
             plans[window].refresh_paged(live_table, live_lengths.flatten())
     phase_state.bind_step(AttnWrapperBase, flashinfer_plans=plans)
@@ -154,6 +154,7 @@ def prepare_decode_graph_plans(attentions, *, batch, max_pages, page_size, devic
             num_kv_heads=attn.num_kv_heads, head_dim=attn.head_dim,
             dtype=torch.bfloat16, device=device, softmax_scale=attn.scale,
             sliding_window=window,
+            fixed_schedule=True,
         )
     cache[batch] = plans
     return plans

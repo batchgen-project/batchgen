@@ -1955,27 +1955,27 @@ def resolve_decode_step_rank_batch_size(
     current_decode_rank_token_counts: Any,
     current_decode_local_batch_size: int,
     current_decode_max_rank_batch_size: int,
-    sync_decode_moe_rank_counts: Callable[..., int],
     max_step_tokens: int = 1,
 ) -> tuple[int, Any, bool]:
-    """Resolve the step's global max rank batch size and whether counts refreshed."""
-    synced = False
-    if whole_model_graph or whole_model_graph_requested:
-        all_rank_counts = current_decode_rank_token_counts
-        cached_local_bsz = int(current_decode_local_batch_size)
-        max_bs = int(current_decode_max_rank_batch_size or 0)
-        if all_rank_counts is None or max_bs <= 0 or cached_local_bsz != len(batch):
-            max_bs = sync_decode_moe_rank_counts(
-                batch,
-                reason="decode_step_batch_change",
-            )
-            synced = True
-        max_bs = max(int(max_bs), 1)
-    else:
-        max_bs = max(len(batch), 1)
-        all_rank_counts = None
+    """Use the count agreement published at the coordinated membership boundary.
+
+    A rank-local batch change must never trigger a collective here: peers with
+    unchanged rows would enter their forward instead. Both eager and graph
+    execution use the agreed maximum, including when this rank has zero rows.
+    """
+    all_rank_counts = current_decode_rank_token_counts
+    if (all_rank_counts is None or current_decode_local_batch_size != len(batch)
+            or current_decode_max_rank_batch_size < len(batch)):
+        raise RuntimeError("decode membership changed without coordinated rank-count agreement")
+    max_bs = max(current_decode_max_rank_batch_size, 1)
     if max_step_tokens < 1:
         raise ValueError("max_step_tokens must be positive")
-    if all_rank_counts is not None:
-        all_rank_counts = tuple(int(rows) * max_step_tokens for rows in all_rank_counts)
-    return max_bs * max_step_tokens, all_rank_counts, synced
+    if isinstance(all_rank_counts, torch.Tensor):
+        # Rank masks stay on device; iterating/int()-casting them would add D2H.
+        if max_step_tokens != 1:
+            all_rank_counts = all_rank_counts * max_step_tokens
+    else:
+        if any(type(rows) is not int or rows < 0 for rows in all_rank_counts):
+            raise ValueError("host rank counts must be nonnegative integers")
+        all_rank_counts = tuple(rows * max_step_tokens for rows in all_rank_counts)
+    return max_bs * max_step_tokens, all_rank_counts, False
