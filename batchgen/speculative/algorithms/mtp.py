@@ -18,7 +18,7 @@ from batchgen.speculative.algorithms.common import (
     GatedMLP,
     RMSNorm,
     Rotary,
-    attend,
+    absorbed_mla,
     checkpoint_state,
     preserve_module_shapes,
     strict_load,
@@ -388,13 +388,16 @@ class DflyMLA(nn.Module):
             or any(t.dtype != x.dtype for t in (context.latent, context.rope))
         ):
             raise ValueError("DFly context dtype/device mismatch")
+        assert self.kv_b_proj.bias is None, "absorbed MLA requires a bias-free KV projection"
+        if b == 0 or width == 0:
+            return x.new_empty((b, width, cfg.hidden_size))
         q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x))).reshape(
             b, width, cfg.num_attention_heads, cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
         )
         q_nope, q_rope = q.split(
             (cfg.qk_nope_head_dim, cfg.qk_rope_head_dim), dim=-1
         )
-        q = torch.cat((q_nope, self.rotary(q_rope, positions)), dim=-1)
+        q_rope = self.rotary(q_rope, positions)
         latent, rope = self.kv_a_proj_with_mqa(x).split(
             (cfg.kv_lora_rank, cfg.qk_rope_head_dim), dim=-1
         )
@@ -408,21 +411,13 @@ class DflyMLA(nn.Module):
             p = torch.arange(width, device=x.device)
             local = local & (p[None] <= p[:, None])[None]
         mask = torch.cat((context.mask, local), dim=-1)
-        # Only expanded sparse KV and attention are row-local. Keep the large
-        # target-context projection bounded while batching all query-block
-        # norms, projections, gating and decoder operations.
-        rows = []
-        for row in range(b):
-            expanded = self.kv_b_proj(latent[row:row + 1]).reshape(
-                1, c + width, cfg.num_attention_heads, cfg.qk_nope_head_dim + cfg.v_head_dim
-            )
-            k_nope, v = expanded.split((cfg.qk_nope_head_dim, cfg.v_head_dim), dim=-1)
-            k = torch.cat((k_nope, rope[row:row + 1, :, None].expand(
-                -1, -1, cfg.num_attention_heads, -1)), dim=-1)
-            rows.append(attend(q[row:row + 1], k, v, mask[row:row + 1],
-                               sink=self.learnable_sink_param).flatten(-2))
-        output = (torch.cat(rows, dim=0) if rows else
-                  x.new_empty((0, width, cfg.num_attention_heads * cfg.v_head_dim)))
+        weight = self.kv_b_proj.weight.reshape(
+            cfg.num_attention_heads, cfg.qk_nope_head_dim + cfg.v_head_dim, cfg.kv_lora_rank)
+        output = absorbed_mla(
+            q_nope, q_rope, latent, rope, weight, mask,
+            scale=(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) ** -0.5,
+            sink=self.learnable_sink_param,
+        )
         output = (
             output.float() * torch.sigmoid(self.linear_gate(x).float())
         ).to(x.dtype)

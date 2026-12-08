@@ -338,7 +338,7 @@ def test_dfly_batches_non_attention_ops_preserving_sink_and_sparse_rows(dtype, c
             if not name.startswith("layers.") or not isinstance(module, nn.Linear) and "layernorm" not in name:
                 continue
             if name.endswith("kv_b_proj"):
-                continue  # Expanded target KV remains bounded to one row.
+                continue  # Absorbed attention reads the weights directly.
             counts[name] = []
             def record(module, args, output, key=name):
                 counts[key].append(args[0].shape[0])
@@ -347,7 +347,8 @@ def test_dfly_batches_non_attention_ops_preserving_sink_and_sparse_rows(dtype, c
         actual = head(embeddings, target, positions, contexts)
         for handle in handles:
             handle.remove()
-    assert counts and all(calls == [batch] for calls in counts.values())
+    assert counts and all(calls == ([] if batch == 0 and ".self_attn." in name else [batch])
+                          for name, calls in counts.items())
     tolerance = 0.008 if dtype == torch.bfloat16 else 2e-6
     torch.testing.assert_close(actual, reference, atol=tolerance, rtol=tolerance)
     for context, saved in zip(contexts, before):

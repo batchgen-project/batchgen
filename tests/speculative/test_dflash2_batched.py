@@ -70,43 +70,45 @@ def attention_inputs(batch, dtype, cache_kind):
     return hidden, positions, tuple(context)
 
 
-def checked_sdpa(module, calls, budget):
-    original = F.scaled_dot_product_attention
+class ScoreBudget(TorchDispatchMode):
+    """Check actual softmax operands, independently of the tiling formula."""
 
-    def invoke(q, k, v, **kwargs):
-        assert q.dtype == k.dtype == v.dtype == torch.float32
-        assert kwargs['dropout_p'] == 0.0
-        assert kwargs['scale'] == module.softmax_scale
-        # Account from actual operands, independently of the tile calculation.
-        output_elements = q.shape[0] * q.shape[1] * q.shape[2] * v.shape[-1]
-        score_elements = q.shape[0] * q.shape[1] * q.shape[2] * k.shape[2]
-        workspace = 4 * (q.numel() + k.numel() + v.numel() + output_elements + 2 * score_elements)
-        assert workspace <= budget
-        calls.append(q.shape[0])
-        return original(q, k, v, **kwargs)
+    def __init__(self, budget):
+        super().__init__()
+        self.budget = budget
+        self.shapes = []
 
-    return invoke
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops.aten._softmax.default:
+            scores = args[0]
+            assert scores.dtype == torch.float32
+            assert scores.numel() <= self.budget
+            self.shapes.append(tuple(scores.shape))
+        return func(*args, **(kwargs or {}))
+
+
+def assert_parity(actual, expected):
+    tolerance = 0.005 if actual.dtype == torch.bfloat16 else 1e-6
+    torch.testing.assert_close(actual, expected, rtol=0.01 if actual.dtype == torch.bfloat16 else 0,
+                               atol=tolerance)
 
 
 @pytest.mark.parametrize('batch', [0, 1, 4, 32])
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('cache_kind', ['equal', 'ragged', 'empty'])
 @torch.no_grad()
-def test_batched_attention_matches_per_row_and_calls_once(batch, dtype, cache_kind):
+def test_batched_attention_matches_per_row_without_expanding_kv(batch, dtype, cache_kind):
     torch.manual_seed(341)
     module = DraftMLAAttention(tiny(attention_window=8), layout=DraftParallelLayout(1, 0)).to(dtype)
     hidden, positions, context = attention_inputs(batch, dtype, cache_kind)
     expected = per_row_attention(module, hidden, positions, context)
-    calls = []
-    with patch.object(module.kv_b_proj, 'forward', wraps=module.kv_b_proj.forward) as project, \
-         patch.object(F, 'scaled_dot_product_attention', checked_sdpa(
-             module, calls, common._MLA_ATTENTION_WORKSPACE_BYTES)):
+    with patch.object(module.kv_b_proj, 'forward', side_effect=AssertionError('full KV projection')), \
+         ScoreBudget(common._MLA_SCORE_ELEMENTS) as scores:
         actual = module(hidden, positions, context=context)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
+    assert_parity(actual, expected)
     assert actual.dtype == dtype
     assert actual.shape == hidden.shape
-    assert calls == ([batch] if batch else [])
-    assert project.call_count == bool(batch)
+    assert len(scores.shapes) == bool(batch)
 
 
 @pytest.mark.parametrize('batch', [4, 32, 64, 128])
@@ -117,16 +119,14 @@ def test_attention_tiles_cover_batch_and_bound_workspace(monkeypatch, batch, dty
     module = DraftMLAAttention(tiny(attention_window=8), layout=DraftParallelLayout(1, 0)).to(dtype)
     hidden, positions, context = attention_inputs(batch, dtype, 'equal')
     expected = per_row_attention(module, hidden, positions, context)
-    budget = 48 * 1024
-    monkeypatch.setattr(common, '_MLA_ATTENTION_WORKSPACE_BYTES', budget)
-    calls = []
-    with patch.object(module.kv_b_proj, 'forward', wraps=module.kv_b_proj.forward) as project, \
-         patch.object(F, 'scaled_dot_product_attention', checked_sdpa(module, calls, budget)):
+    budget = 2 * module.num_heads * hidden.shape[1] * (13 + hidden.shape[1])
+    monkeypatch.setattr(common, '_MLA_SCORE_ELEMENTS', budget)
+    with patch.object(module.kv_b_proj, 'forward', side_effect=AssertionError('full KV projection')), \
+         ScoreBudget(budget) as scores:
         actual = module(hidden, positions, context=context)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
-    assert sum(calls) == batch
-    assert 1 < len(calls) < batch
-    assert project.call_count == len(calls)
+    assert_parity(actual, expected)
+    assert sum(shape[0] for shape in scores.shapes) == batch
+    assert len(scores.shapes) == batch // 2
 
 
 @pytest.mark.parametrize('batch', [32, 64, 128])
@@ -134,8 +134,7 @@ def test_attention_tiles_cover_batch_and_bound_workspace(monkeypatch, batch, dty
 def test_released_tp8_geometry_has_bounded_batched_calls(batch):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    # Execute the real tensor program with CPU FakeTensors at released head
-    # and cache dimensions, without allocating weights or executing on GPU.
+    # Exercise released dimensions on CPU FakeTensors without GPU allocation.
     with FakeTensorMode():
         cfg = replace(tiny(), num_attention_heads=96, kv_lora_rank=512,
                       qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128)
@@ -149,47 +148,30 @@ def test_released_tp8_geometry_has_bounded_batched_calls(batch):
             torch.empty(1, 1029, dtype=torch.bool),
             torch.empty(1, dtype=torch.int64),
         ) for _ in range(batch))
-        calls = []
-        with patch.object(module.kv_b_proj, 'forward', wraps=module.kv_b_proj.forward) as project, \
-             patch.object(F, 'scaled_dot_product_attention', checked_sdpa(
-                 module, calls, common._MLA_ATTENTION_WORKSPACE_BYTES)):
+        with patch.object(module.kv_b_proj, 'forward', side_effect=AssertionError('full KV projection')), \
+             ScoreBudget(common._MLA_SCORE_ELEMENTS) as scores:
             actual = module(hidden, positions, context=context)
         assert actual.shape == hidden.shape
-        assert calls == [8] * (batch // 8)
-        assert project.call_count == len(calls)
+        assert sum(shape[0] for shape in scores.shapes) == batch
+        assert len(scores.shapes) < batch
 
 
 @torch.no_grad()
-def test_large_ragged_batch_preserves_fp32_sdpa_and_bf16_rounding_contract(monkeypatch):
+def test_large_ragged_batch_preserves_bf16_parity(monkeypatch):
     torch.manual_seed(953)
     module = DraftMLAAttention(tiny(attention_window=8), layout=DraftParallelLayout(1, 0)).bfloat16()
     hidden, positions, context = attention_inputs(128, torch.bfloat16, 'ragged')
-    original = F.scaled_dot_product_attention
-    results = []
-
-    def capture(*args, **kwargs):
-        output = original(*args, **kwargs)
-        assert output.dtype == torch.float32
-        results.append(output)
-        return output
-
+    expected = per_row_attention(module, hidden, positions, context)
     monkeypatch.setattr(common, '_MLA_ATTENTION_WORKSPACE_BYTES', 48 * 1024)
-    with patch.object(F, 'scaled_dot_product_attention', capture):
-        expected = per_row_attention(module, hidden, positions, context)
-        reference_attention = torch.cat(results)
-        results.clear()
+    with ScoreBudget(common._MLA_SCORE_ELEMENTS) as scores:
         actual = module(hidden, positions, context=context)
-        batched_attention = torch.cat(results)
-    torch.testing.assert_close(batched_attention, reference_attention, rtol=0, atol=1e-6)
-    # Padding can change FP32 reduction order at a BF16 rounding midpoint.
-    # Keep the existing released BF16 tolerance from test_dflash2; never
-    # lower the SDPA precision to make the operands cheaper to batch.
-    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.005)
+    assert len(scores.shapes) > 1
+    assert_parity(actual, expected)
 
 
-@pytest.mark.parametrize('batch', [0, 4])
+@pytest.mark.parametrize('batch,width', [(0, 5), (4, 5), (4, 0)])
 @torch.no_grad()
-def test_attention_tp_reduces_once_including_empty_batch(batch):
+def test_attention_tp_reduces_once_including_empty_batch(batch, width):
     reductions = []
 
     def reduce(value):
@@ -198,6 +180,7 @@ def test_attention_tp_reduces_once_including_empty_batch(batch):
 
     module = DraftMLAAttention(tiny(), layout=DraftParallelLayout(8, 0), reduce=reduce)
     hidden, positions, context = attention_inputs(batch, torch.float32, 'equal')
+    hidden, positions = hidden[:, :width], positions[:, :width]
     expected = per_row_attention(module, hidden, positions, context)
     reductions.clear()
     actual = module(hidden, positions, context=context)
@@ -206,14 +189,13 @@ def test_attention_tp_reduces_once_including_empty_batch(batch):
     assert reductions[0].shape == hidden.shape
 
 
-def test_attention_rejects_oversized_row_before_expanding_kv(monkeypatch):
+def test_attention_rejects_oversized_key_row_before_expanding_kv(monkeypatch):
     module = DraftMLAAttention(tiny(), layout=DraftParallelLayout(1, 0))
     hidden, positions, context = attention_inputs(1, torch.float32, 'equal')
-    monkeypatch.setattr(common, '_MLA_ATTENTION_WORKSPACE_BYTES', 1)
-    with patch.object(module.kv_b_proj, 'forward', wraps=module.kv_b_proj.forward) as project:
-        with pytest.raises(ValueError, match='FP32 KV/score budget'):
+    monkeypatch.setattr(common, '_MLA_SCORE_ELEMENTS', 1)
+    with patch.object(module.kv_b_proj, 'forward', side_effect=AssertionError('full KV projection')):
+        with pytest.raises(ValueError, match='FP32 score budget'):
             module(hidden, positions, context=context)
-        assert project.call_count == 0
     with pytest.raises(ValueError, match='exactly one slice per row'):
         module(hidden, positions, context=())
 

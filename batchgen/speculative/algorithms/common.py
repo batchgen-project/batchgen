@@ -41,6 +41,68 @@ MODULE_CONTRACT = {
 
 
 _MLA_ATTENTION_WORKSPACE_BYTES = 128 * 1024 * 1024
+_MLA_SCORE_ELEMENTS = 16 * 1024 * 1024
+
+
+def absorbed_mla(q_nope, q_rope, latent, rope, weight, mask, *, scale, sink=None):
+    """Attend in latent space; expand only output tokens, never cached KV.
+
+    Queries are [B,W,H,D], compressed keys are [B,K,D], and weight is
+    [H,nope+value,latent]. Bound each FP32 score/probability tensor to 64 MiB,
+    including the optional zero-valued sink. Tile heads/queries as well as
+    batches so a single long-context sequence need not fit all heads at once.
+    """
+    batch, width, heads, nope_dim = q_nope.shape
+    value_dim = weight.shape[1] - nope_dim
+    if batch == 0 or width == 0:
+        return q_nope.new_empty((batch, width, heads * value_dim))
+    key_width = latent.shape[1] + (1 if sink is not None else 0)
+    if key_width > _MLA_SCORE_ELEMENTS:
+        raise ValueError("MLA attention key row exceeds the FP32 score budget")
+    lanes = _MLA_SCORE_ELEMENTS // max(1, key_width)
+    batch_tile = max(1, lanes // (heads * width))
+    head_tile = min(heads, max(1, lanes // min(width, lanes)))
+    query_tile = min(width, max(1, lanes // head_tile))
+    w_uk, w_uv = weight.split((nope_dim, value_dim), dim=1)
+    batches = []
+    for first in range(0, batch, batch_tile):
+        last = min(batch, first + batch_tile)
+        latent_fp32 = latent[first:last].float().unsqueeze(1)
+        rope_fp32 = rope[first:last].float().unsqueeze(1)
+        head_outputs = []
+        for h in range(0, heads, head_tile):
+            end_h = min(heads, h + head_tile)
+            query_outputs = []
+            for start in range(0, width, query_tile):
+                stop = min(width, start + query_tile)
+                query = q_nope[first:last, start:stop, h:end_h].transpose(1, 2)
+                absorbed = torch.matmul(query, w_uk[h:end_h].unsqueeze(0))
+                scores = torch.matmul(absorbed.float(), latent_fp32.transpose(-1, -2))
+                scores = scores + torch.matmul(
+                    q_rope[first:last, start:stop, h:end_h].float().transpose(1, 2),
+                    rope_fp32.transpose(-1, -2),
+                )
+                scores = scores * scale
+                visible = mask[first:last, None, start:stop]
+                scores = scores.masked_fill(~visible, -torch.inf)
+                if sink is not None:
+                    scores = torch.cat((scores, sink[h:end_h].float()[None, :, None, None].expand(
+                        last - first, -1, stop - start, 1)), dim=-1)
+                    probs = torch.softmax(scores, dim=-1)[..., :-1]
+                else:
+                    # SDPA returns zero for a fully masked query. Avoid NaNs
+                    # in softmax itself, including when autograd is enabled.
+                    any_visible = visible.any(dim=-1, keepdim=True)
+                    scores = torch.where(any_visible, scores, 0.0)
+                    probs = torch.where(any_visible, torch.softmax(scores, dim=-1), 0.0)
+                # Keep the reduction and value projection in FP32, rounding
+                # once at the same output boundary as the expanded SDPA path.
+                context = torch.matmul(probs, latent_fp32)
+                output = torch.matmul(context, w_uv[h:end_h].float().transpose(-1, -2).unsqueeze(0))
+                query_outputs.append(output.transpose(1, 2).to(q_nope.dtype))
+            head_outputs.append(torch.cat(query_outputs, dim=1))
+        batches.append(torch.cat(head_outputs, dim=2).flatten(-2))
+    return torch.cat(batches, dim=0)
 
 
 def validate_dimensions(cfg):
@@ -249,6 +311,10 @@ class DraftMLAAttention(nn.Module):
         if len(context) != hidden.shape[0]:
             raise ValueError("MLA context must contain exactly one slice per row")
         batch, width, _ = hidden.shape
+        assert self.kv_b_proj.bias is None, "absorbed MLA requires a bias-free KV projection"
+        if batch == 0 or width == 0:
+            output = hidden.new_empty((batch, width, self.o_proj.out_features))
+            return self.reduce(output) if self.layout.tp_size > 1 else output
         query = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden))).reshape(
             batch, width, self.num_heads, self.nope_dim + self.rope_dim)
         q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
@@ -256,15 +322,12 @@ class DraftMLAAttention(nn.Module):
         latent, rope_key = self.project_kv(hidden, positions)
         cache_width = max((cached.latent.shape[1] for cached in context), default=0)
         key_width = cache_width + width
-        # Budget FP32 Q/K/V, output and both score/probability matrices even
-        # when SDPA selects its math backend. Compressed inputs and released-
-        # dtype projections are separate from this attention workspace.
-        row_bytes = 4 * self.num_heads * (
-            (key_width + width) * (self.nope_dim + self.rope_dim + self.v_dim)
-            + 2 * width * key_width
+        # Bound batch stacking of compressed inputs; absorbed_mla separately
+        # tiles scores, including heads/queries of a single long-context row.
+        row_bytes = 4 * (
+            key_width * (self.kv_rank + self.rope_dim)
+            + width * self.num_heads * (self.kv_rank + self.v_dim)
         )
-        if batch and row_bytes > _MLA_ATTENTION_WORKSPACE_BYTES:
-            raise ValueError("MLA attention row exceeds the FP32 KV/score budget")
         batch_tile = max(1, _MLA_ATTENTION_WORKSPACE_BYTES // max(1, row_bytes))
         outputs = []
         for start in range(0, batch, batch_tile):
@@ -292,20 +355,14 @@ class DraftMLAAttention(nn.Module):
 
         combined = torch.cat((stack_cache("latent"), latent), 1)
         key_rope = torch.cat((stack_cache("rope_key"), rope_key), 1)
-        projected = self.kv_b_proj(combined).reshape(
-            query.shape[0], combined.shape[1], self.num_heads, self.nope_dim + self.v_dim)
-        key_nope, value = projected.split((self.nope_dim, self.v_dim), -1)
-        key = torch.cat((key_nope, key_rope.unsqueeze(2).expand(-1, -1, self.num_heads, -1)), -1)
         key_positions = torch.cat((stack_cache("positions"), positions), 1)
         valid = torch.cat((stack_cache("mask"), torch.ones_like(positions, dtype=torch.bool)), 1)
         distance = positions[:, :, None] - key_positions[:, None]
         mask = valid[:, None] & (distance >= 0) & (distance < self.window)
-        attended = F.scaled_dot_product_attention(
-            query.float().transpose(1, 2), key.float().transpose(1, 2),
-            value.float().transpose(1, 2), attn_mask=mask[:, None],
-            dropout_p=0.0, scale=self.softmax_scale,
-        ).transpose(1, 2).to(query.dtype)
-        return attended.flatten(-2)
+        q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
+        weight = self.kv_b_proj.weight.reshape(
+            self.num_heads, self.nope_dim + self.v_dim, self.kv_rank)
+        return absorbed_mla(q_nope, q_rope, combined, key_rope, weight, mask, scale=self.softmax_scale)
 
 
 class GatedMLP(nn.Module):

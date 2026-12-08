@@ -10,7 +10,6 @@ from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from batchgen.models.hy.hy_v4.config import HyV4Config
-from batchgen.speculative.algorithms import common
 from batchgen.speculative.algorithms.mtp import (
     DflyTargetKV, HyV4DflyAlgorithm, HyV4DflyConfig, HyV4DflyHead,
 )
@@ -97,21 +96,22 @@ def test_bf16_head_keeps_checkpoint_sink_dtype_and_uses_fp32_softmax(monkeypatch
         checkpoint_name = "model.dfly_layers." + name.removeprefix("layers.")
         torch.testing.assert_close(parameter, state[checkpoint_name], rtol=0, atol=0)
 
-    sdpa = common.F.scaled_dot_product_attention
+    softmax = torch.softmax
     calls = []
 
-    def checked_sdpa(q, k, v, *, attn_mask, dropout_p, scale):
-        assert q.dtype == k.dtype == v.dtype == attn_mask.dtype == torch.float32
+    def checked_softmax(scores, dim):
+        assert scores.dtype == torch.float32 and dim == -1
         layer = algorithm.head.layers[len(calls)].self_attn
-        expected_sink = layer.learnable_sink_param.float()[None, :, None].expand_as(attn_mask[..., -1])
-        torch.testing.assert_close(attn_mask[..., -1], expected_sink, rtol=0, atol=0)
-        result = sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, scale=scale)
-        reference = torch.softmax(q @ k.transpose(-2, -1) * scale + attn_mask, dim=-1) @ v
+        expected_sink = layer.learnable_sink_param.float()[None, :, None].expand_as(scores[..., -1])
+        torch.testing.assert_close(scores[..., -1], expected_sink, rtol=0, atol=0)
+        result = softmax(scores, dim=dim)
+        unnormalized = (scores - scores.amax(dim=-1, keepdim=True)).exp()
+        reference = unnormalized / unnormalized.sum(dim=-1, keepdim=True)
         torch.testing.assert_close(result, reference, rtol=2e-5, atol=2e-6)
         calls.append(layer.learnable_sink_param.dtype)
         return result
 
-    monkeypatch.setattr(common.F, "scaled_dot_product_attention", checked_sdpa)
+    monkeypatch.setattr(torch, "softmax", checked_softmax)
     embeddings = torch.randn(1, 7, cfg.hidden_size, dtype=torch.bfloat16)
     with torch.no_grad():
         hidden = algorithm.head(embeddings, embeddings[:, :1], torch.arange(7)[None], _contexts(cfg, 7))
