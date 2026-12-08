@@ -767,9 +767,12 @@ def _worker_shutdown_callback_impl(
 		pass
 	finally:
 		try:
-			logging.info(
-				"[shutdown] worker process-group teardown elapsed=%.3fs",
-				time.monotonic() - start,
+			os.write(
+				2,
+				(
+					f"[shutdown] worker process-group teardown "
+					f"elapsed={time.monotonic() - start:.3f}s\n"
+				).encode("utf-8", errors="replace"),
 			)
 		except BaseException:
 			pass
