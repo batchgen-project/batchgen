@@ -38,6 +38,7 @@ MODULE_CONTRACT = {
 }
 
 import inspect
+import types
 from typing import Any, List
 
 MODEL_HOOK_SIGNATURES = {
@@ -116,7 +117,7 @@ def _signature_errors(
 
 
 def verify_model_hooks(manager: Any) -> List[str]:
-    """Return one readable error per missing or drifted model hook on ``manager``."""
+    """Return one readable error per missing, drifted, or shadowed model hook on ``manager``."""
     cls = type(manager)
     owner = cls.__qualname__
     errors: List[str] = []
@@ -126,7 +127,38 @@ def verify_model_hooks(manager: Any) -> List[str]:
         except AttributeError:
             errors.append(f"{owner}.{name}: required model hook is missing")
             continue
-        errors.extend(_signature_errors(owner, name, member, expected))
+        sig_errors = _signature_errors(owner, name, member, expected)
+        if sig_errors:
+            errors.extend(sig_errors)
+            continue
+        try:
+            inst_static = inspect.getattr_static(manager, name)
+        except AttributeError:
+            errors.append(f"{owner}.{name}: required model hook is missing on instance")
+            continue
+        if inst_static is not member:
+            errors.append(
+                f"{owner}.{name}: instance attribute shadows required class method "
+                f"(got {type(inst_static).__name__})"
+            )
+            continue
+        try:
+            bound = getattr(manager, name)
+        except Exception as exc:
+            errors.append(
+                f"{owner}.{name}: failed to bind required model hook on instance "
+                f"({type(exc).__name__}: {exc})"
+            )
+            continue
+        if not (
+            isinstance(bound, types.MethodType)
+            and bound.__func__ is member
+            and bound.__self__ is manager
+        ):
+            errors.append(
+                f"{owner}.{name}: instance lookup did not bind to the verified "
+                f"class method (got {type(bound).__name__})"
+            )
     return errors
 
 
