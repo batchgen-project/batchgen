@@ -61,8 +61,8 @@ def no_cuda(monkeypatch):
     torch.set_num_threads(old)
 
 
-def checkpoint(tmp_path, name):
-    cfg = config_for(name)
+def checkpoint(tmp_path, name, cfg=None):
+    cfg = config_for(name) if cfg is None else cfg
     head = (Eagle3DraftHead if name == 'eagle3' else DFlashBlockDrafter)(cfg).bfloat16()
     save_file(head.state_dict(), str(tmp_path / 'model.safetensors'))
     (tmp_path / 'config.json').write_text(json.dumps(asdict(cfg)))
@@ -168,10 +168,11 @@ class HostPool:
         return task
 
 
-def live_runtime(tmp_path, monkeypatch, name='eagle3', rows=2):
-    path = checkpoint(tmp_path, name)
-    settings = composition_root.resolve_serving_spec_settings(model_name='gpt-oss-120b', algorithm=name,
-                        draft_path=path, num_tokens=3 if name == 'eagle3' else 15)
+def live_runtime(tmp_path, monkeypatch, name='eagle3', rows=2, *, settings=None, reserve=0):
+    if settings is None:
+        path = checkpoint(tmp_path, name)
+        settings = composition_root.resolve_serving_spec_settings(model_name='gpt-oss-120b', algorithm=name,
+                            draft_path=path, num_tokens=3 if name == 'eagle3' else 15)
     store = SpecHiddenTapStore(settings.capture_layer_indices)
     model = CPUModel(settings.config)
     runtime = composition_root.create_serving_spec_runtime(settings=settings, model=model, store=store,
@@ -197,7 +198,7 @@ def live_runtime(tmp_path, monkeypatch, name='eagle3', rows=2):
                             DualHostKVCoordinator=type('DualHost', (), {}))
     stepper = factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=pool, async_dma=dma)
     control = StepScheduler(transport=LocalSingleRankStepControlTransport(), async_dma=dma,
-                           page_size=64, max_step_tokens=settings.num_tokens + 1, executor=stepper)
+                           page_size=64, max_step_tokens=settings.num_tokens + 1, crossing_reserve_pages=reserve, executor=stepper)
     worker._decode_step_scheduler = control
     control.bind(seqs, model_context_length=128)
     return worker, control, seqs, store, runtime, pool, host, dma
@@ -245,7 +246,8 @@ def test_live_stepper_retired_counts_host_kv_eviction_resume(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('draft_bytes', [0, 3 * 1024**2])
-def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_bytes):
+@pytest.mark.parametrize('headroom', [0, 1024**2])
+def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_bytes, headroom):
     import sys
     from types import ModuleType
     from tests.worker.test_kv_capacity_context import runtime as capacity_runtime
@@ -261,7 +263,7 @@ def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_b
                 _phase='decode', _gpu_kv_cached_pool_gb=None, _kv_capacity_engine=engine)
     def create(**kw):
         order.append('draft')
-        return NS(draft_allocation_bytes=draft_bytes)
+        return NS(draft_allocation_bytes=draft_bytes + headroom, resident_draft_allocation_bytes=draft_bytes)
     monkeypatch.setattr(composition_root, 'create_serving_spec_runtime', create)
     worker._ensure_spec_runtime = worker_method('_ensure_spec_runtime').__get__(worker)
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda *a: None)
@@ -271,12 +273,13 @@ def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_b
     worker._verify_deployment_max_model_len = Mock()
     def allocate(**kw):
         order.append('pool')
-        assert kw['gpu_kv_cache_size_gb'] * 1024**3 == 5.5 * 1024**3 - draft_bytes
+        assert kw['gpu_kv_cache_size_gb'] * 1024**3 == 5.5 * 1024**3 - draft_bytes - headroom
         return object()
     worker._initialize_gpu_kv_manager_fixed_size = allocate
     worker_method('_init_gpu_kv_with_actual_size')(worker)
     assert order == ['draft', 'pool']
-    assert worker.draft_allocation_bytes == draft_bytes
+    assert worker.draft_allocation_bytes == draft_bytes + headroom
+    assert worker.resident_draft_allocation_bytes == draft_bytes
 
 
 def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypatch):

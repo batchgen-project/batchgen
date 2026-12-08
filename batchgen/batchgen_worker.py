@@ -3,6 +3,8 @@ MODULE_CONTRACT = {
     "state_lifetime": "process",
     "owned_mutable_state": (
         "BatchGenWorker.max_step_tokens",
+        "BatchGenWorker.draft_allocation_bytes",
+        "BatchGenWorker.resident_draft_allocation_bytes",
         "BatchGenWorker._decode_step_scheduler",
         "BatchGenWorker._step_control_transport",
         "BatchGenWorker._step_boundary_transport",
@@ -1191,6 +1193,7 @@ class BatchGenWorker:
 	_spec_settings = None
 	_spec_runtime = None
 	draft_allocation_bytes = 0
+	resident_draft_allocation_bytes = 0
 
 
 	def __init__(self, args: BatchGenWorkerArgs):
@@ -1223,6 +1226,7 @@ class BatchGenWorker:
 			() if self._spec_settings is None else self._spec_settings.capture_layer_indices)
 		self._spec_runtime = None
 		self.draft_allocation_bytes = 0
+		self.resident_draft_allocation_bytes = 0
 		self.max_step_tokens = admission.max_step_tokens
 		self.crossing_reserve_pages = admission.crossing_reserve_pages
 		self.draft_kv_pages_per_seq = admission.draft_kv_pages_per_seq
@@ -1806,7 +1810,7 @@ class BatchGenWorker:
 		from batchgen.worker.kv_capacity_engine import GPUKVMemoryContext
 		ctx = GPUKVMemoryContext(self.rank, self.local_rank, self.torch_device, self.gpu_memory_frac,
 			draft_allocation_bytes=self.draft_allocation_bytes,
-			resident_draft_allocation_bytes=self.draft_allocation_bytes)
+			resident_draft_allocation_bytes=self.resident_draft_allocation_bytes)
 		return engine._calculate_gpu_kv_cache_size(
 			ctx,
 		)
@@ -8326,6 +8330,7 @@ class BatchGenWorker:
 			max_rows=self._max_decode_rank_bsz(), eos_token_ids=self.eos_token_ids,
 		)
 		self.draft_allocation_bytes = self._spec_runtime.draft_allocation_bytes
+		self.resident_draft_allocation_bytes = self._spec_runtime.resident_draft_allocation_bytes
 		self.decode_lifecycle_observer = self._spec_runtime
 
 	def _init_gpu_kv_with_actual_size(self) -> None:
@@ -8344,7 +8349,7 @@ class BatchGenWorker:
 			_phase=getattr(self, "_phase", None),
 			_gpu_kv_cached_pool_gb=self._gpu_kv_cached_pool_gb,
 			draft_allocation_bytes=self.draft_allocation_bytes,
-			resident_draft_allocation_bytes=self.draft_allocation_bytes,
+			resident_draft_allocation_bytes=self.resident_draft_allocation_bytes,
 		)
 		outcome = engine._init_gpu_kv_with_actual_size(
 			ctx,
@@ -12488,11 +12493,8 @@ class BatchGenWorker:
 						current_decode_max_rank_batch_size=int(
 							getattr(self, "_current_decode_max_rank_batch_size", 0) or 0
 						),
-						sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
 						max_step_tokens=self.max_step_tokens,
 					)
-					if _rank_counts_synced:
-						_all_rank_counts = tuple(n * self.max_step_tokens for n in self._current_decode_rank_token_counts)
 				else:
 					_whole_model_graph_requested = False
 					_max_bs, _all_rank_counts, _rank_counts_synced = len(batch), None, False
@@ -12839,6 +12841,7 @@ class BatchGenWorker:
 			self._spec_runtime = None
 			self.decode_lifecycle_observer = None
 			self.draft_allocation_bytes = 0
+			self.resident_draft_allocation_bytes = 0
 
 		# Delete model directly without CPU transfer
 		del self.model

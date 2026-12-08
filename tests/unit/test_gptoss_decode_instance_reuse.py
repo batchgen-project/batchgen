@@ -438,6 +438,7 @@ def _isolated_worker_class():
 def _worker(manager, events):
     worker = _isolated_worker_class()()
     worker.rank = 0
+    worker._spec_runtime = None
     worker._live_phase_key = None
     # GPT-OSS declares no prefill MoE modes: the server mode is None.
     worker._server_prefill_moe_mode_resolved = (None,)

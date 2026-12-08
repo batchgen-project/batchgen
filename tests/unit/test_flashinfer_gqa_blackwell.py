@@ -6,11 +6,6 @@ import torch
 from batchgen.attention.gqa import flashinfer_gqa as fi
 
 
-@pytest.fixture(autouse=True)
-def isolated_workspaces(monkeypatch):
-    monkeypatch.setattr(fi, "_WORKSPACES", {})
-
-
 @pytest.mark.parametrize("capability, expected", [((10, 3), True), ((10, 0), True), ((9, 0), False)])
 def test_capability_dispatch(monkeypatch, capability, expected):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -28,7 +23,7 @@ def test_cpu_does_not_query_cuda_capability(monkeypatch):
     assert not fi.is_blackwell()
 
 
-def test_workspace_reused_per_device(monkeypatch):
+def test_workspace_is_owned_by_each_wrapper(monkeypatch):
     allocations = []
 
     def allocate(size, *, dtype, device):
@@ -38,12 +33,14 @@ def test_workspace_reused_per_device(monkeypatch):
     monkeypatch.setattr(torch, "empty", allocate)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     first = fi.workspace(torch.device("cuda:0"))
-    assert fi.workspace(torch.device("cuda:0")) is first
+    assert fi.workspace(torch.device("cuda:0")) is not first
     second = fi.workspace(torch.device("cuda"))
     assert second is not first
-    assert fi.workspace(torch.device("cuda:1")) is second
+    assert fi.workspace(torch.device("cuda:1")) is not second
     assert allocations == [
         (128 * 1024 * 1024, torch.uint8, torch.device("cuda:0")),
+        (128 * 1024 * 1024, torch.uint8, torch.device("cuda:0")),
+        (128 * 1024 * 1024, torch.uint8, torch.device("cuda:1")),
         (128 * 1024 * 1024, torch.uint8, torch.device("cuda:1")),
     ]
 
@@ -90,6 +87,10 @@ def flashinfer_mock(monkeypatch):
     class Wrapper:
         def __init__(self, ws, **kwargs):
             self.workspace = ws
+            # FlashInfer owns these per wrapper; emulate planning writes so
+            # later plans cannot silently clobber an earlier window/bucket.
+            self._int_workspace_buffer = torch.empty(1, dtype=torch.int32)
+            self._pin_memory_int_workspace_buffer = torch.empty(1, dtype=torch.int32)
             self.options = kwargs
             self.plans = []
             self.runs = []
@@ -98,6 +99,10 @@ def flashinfer_mock(monkeypatch):
         def plan(self, *args, **kwargs):
             assert all(x.device.type == 'cpu' for x in args if isinstance(x, torch.Tensor))
             self.plans.append((args, kwargs))
+            self.marker = len(wrappers) % 255
+            self.workspace[0] = self.marker
+            self._int_workspace_buffer[0] = self.marker
+            self._pin_memory_int_workspace_buffer[0] = self.marker
             self.value_dim = kwargs.get('head_dim_vo', args[-2] if len(args) == 8 else args[-1])
 
         def run(self, q, k, v=None, *, return_lse):
@@ -189,7 +194,7 @@ def test_replanning_reuses_workspace_and_refreshes_query_rows(flashinfer_mock):
     assert pointers == [x.data_ptr() for x in plan.metadata]
     torch.testing.assert_close(plan.valid_queries, torch.tensor([False, False, False, True]))
     other = fi.prepare_paged(torch.tensor([0, 1, 4]), table, torch.tensor([8, 4]), sliding_window=128, **args)
-    assert plan.wrapper.workspace is other.wrapper.workspace
+    assert plan.wrapper.workspace is not other.wrapper.workspace
     assert plan.wrapper.workspace.numel() == 128 * 1024 * 1024
     assert plan.wrapper.options['use_cuda_graph']
     assert plan.wrapper.plans[-1][1]['disable_split_kv']
@@ -311,13 +316,13 @@ def test_model_prepares_two_plans_before_decode_and_verify_layers(model_planning
     ps.cache_seqlens = torch.tensor([6, 0], dtype=torch.int32)
     ap.prepare_gqa(model, device='cpu', dtype=torch.float32, batch=2, query_length=1)
     assert all(ps.flashinfer_plans[k] is previous[k] for k in previous)
-    assert sum(len(w.plans) for w in flashinfer_mock) == 4
+    assert sum(len(w.plans) for w in flashinfer_mock) == 2
     context = SimpleNamespace(primary=manager, view=SimpleNamespace(
         plan=SimpleNamespace(batch_key=(8, 9), ctx_upper=(5, 6), kv_token_budgets=(8, 8)),
         state=SimpleNamespace(cache_seqlens=torch.tensor([4, 5], dtype=torch.int32)),
         write_widths=torch.tensor([2, 0], dtype=torch.int32)))
     ap.prepare_gqa(model, device='cpu', dtype=torch.float32, batch=2, query_length=3, verify_context=context)
-    assert sum(len(w.plans) for w in flashinfer_mock) == 6
+    assert sum(len(w.plans) for w in flashinfer_mock) == 4
     for plan in ps.flashinfer_plans.values():
         torch.testing.assert_close(plan.valid_queries, torch.tensor([True, True, True, False, False, False]))
         torch.testing.assert_close(plan.metadata[2], torch.tensor([1, 2, 2, 1, 1, 1], dtype=torch.int32))
@@ -349,6 +354,12 @@ def test_graph_capacity_plans_retained_per_bucket_and_refreshed_without_planning
     ap.prepare_decode_graph_plans(batch=4, **args)
     assert len(flashinfer_mock) == 4
     assert ap.prepare_decode_graph_plans(batch=2, **args) is plans
+    for field in ('workspace', '_int_workspace_buffer', '_pin_memory_int_workspace_buffer'):
+        buffers = [getattr(w, field) for w in flashinfer_mock]
+        assert len({buffer.data_ptr() for buffer in buffers}) == 4
+        for w, buffer in zip(flashinfer_mock, buffers):
+            assert buffer.flatten()[0] == w.marker
+    addresses = {window: tuple(t.data_ptr() for t in p.metadata) for window, p in plans.items()}
     table = torch.tensor([[2, 3, -1], [-1, -1, -1]], dtype=torch.int32)
     with monkeypatch.context() as m:
         forbidden = _forbid_host_reads(m)
@@ -358,6 +369,36 @@ def test_graph_capacity_plans_retained_per_bucket_and_refreshed_without_planning
     for plan in plans.values():
         torch.testing.assert_close(plan.metadata[0], torch.tensor([0, 2, 3], dtype=torch.int32))
         torch.testing.assert_close(plan.valid_queries, torch.tensor([True, False]))
+    assert addresses == {window: tuple(t.data_ptr() for t in p.metadata) for window, p in plans.items()}
+
+
+def test_decode_plan_survives_local_retirement_and_page_crossing(model_planning, flashinfer_mock, monkeypatch):
+    ap, model, ps, manager = model_planning
+    ps.phase = 'decode'
+    manager.export_cpu_page_table = lambda ids: torch.arange(len(ids) * 3, dtype=torch.int32).reshape(len(ids), 3)
+    for rows, length in ((4, 3), (4, 5), (3, 7), (3, 9), (0, 9)):
+        ps.cur_batch = tuple(range(rows))
+        ps.cache_seqlens_cpu = (length,) * rows
+        ps.cache_seqlens = torch.full((rows,), length, dtype=torch.int32)
+        before = ps.flashinfer_plans or {}
+        ap.prepare_gqa(model, device='cpu', dtype=torch.float32, batch=rows, query_length=1)
+        if rows == 0:
+            assert ps.flashinfer_plans is before
+            continue
+        plans = ps.flashinfer_plans
+        assert plans[None].wrapper.workspace is not plans[128].wrapper.workspace
+        with monkeypatch.context() as m:
+            forbidden = _forbid_host_reads(m)
+            for window, plan in plans.items():
+                m.setattr(plan.wrapper, 'plan', forbidden)
+                fi.paged(torch.zeros(rows, 1, 4, 8), torch.zeros(12, 4, 2, 8),
+                         torch.zeros(12, 4, 2, 8), flashinfer_plan=plan,
+                         softmax_scale=0.25, sliding_window=window)
+        for window, plan in plans.items():
+            assert len(plan.wrapper.plans) == 1
+            if window in before and before[window].signature == plan.signature:
+                assert plan is before[window]
+    assert len(flashinfer_mock) == 4
 
 
 def test_cpu_page_table_uses_allocator_order_without_device_reads(monkeypatch):
@@ -408,7 +449,8 @@ def test_mla_cpu_plan_reuse_run_only_and_lse(monkeypatch, mla_flashinfer_mock):
     plan = prepare_mla_decode(table, lengths, **args)
     reused = prepare_mla_decode(table, lengths, previous=plan, **args)
     assert reused is plan and len(mla_flashinfer_mock) == 2
-    assert plan.wrapper.workspace is fi.workspace(torch.device('cpu'))
+    assert plan.wrapper.workspace is reused.wrapper.workspace
+    assert plan.wrapper.workspace.numel() == 128 * 1024 * 1024
     q = torch.zeros(2, 1, 8, 576, dtype=torch.bfloat16)
     kv = torch.zeros(3, 64, 1, 576, dtype=torch.bfloat16)
     with monkeypatch.context() as m:

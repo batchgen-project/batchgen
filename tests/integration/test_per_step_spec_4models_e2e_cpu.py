@@ -50,7 +50,7 @@ GLM = Shape('GLM-5.3', 78, 6144, tuple(range(78)), (0, 1, 2) + tuple(range(6, 78
 HY = Shape('HY4-A49B', 78, 6144, tuple(range(78)), (0, 1) + tuple(range(5, 78, 4)))
 KIMI = Shape('Kimi-K3.1', 93, 7168, tuple(range(3, 92, 4)) + (92,), tuple(range(3, 92, 4)) + (92,))
 PAIRS = [(s, a, k) for s, choices in (
-    (GPT, [('eagle3', 3), ('dflash', 15)]),
+    (GPT, [('eagle3', 3), ('dflash', 9), ('dflash', 15)]),
     (GLM, [('eagle3', 3), ('dflash', 15), ('mtp', 1)]),
     (HY, [('eagle3', 3), ('dflash', 15), ('dfly', 4)]),
     (KIMI, [('eagle3', 3), ('dflash', 15)]),
@@ -278,11 +278,13 @@ class KDATransaction:
             torch.testing.assert_close(actual, wanted.expand_as(actual), rtol=0, atol=1e-5 if actual.dtype == torch.float32 else 0)
 
 
-@pytest.mark.parametrize('shape,name,k', PAIRS, ids=[f'{s.name}-{a}' for s, a, _ in PAIRS])
+@pytest.mark.parametrize('shape,name,k', PAIRS, ids=[f'{s.name}-{a}-{k}' for s, a, k in PAIRS])
 @pytest.mark.parametrize('reserve', [0, 1])
 def test_multistep_composition(shape, name, k, reserve, monkeypatch):
     batch, start = k + 3, 63
     cfg = config_for(name, hidden_size=shape.hidden, dfly_enable_ihc=True) if name == 'dfly' else config_for(name, hidden_size=shape.hidden)
+    if name == 'dflash':
+        cfg = replace(cfg, block_size=k + 1)
     weights, bindings = checkpoint(name, cfg)
     ids, epochs = tuple(range(batch)), tuple(range(batch))
     taps = {l: torch.zeros((batch, start, *((4,) if name == 'dfly' else ()), shape.hidden), dtype=torch.bfloat16)

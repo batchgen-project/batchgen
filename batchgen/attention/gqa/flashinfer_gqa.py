@@ -1,7 +1,7 @@
 """FlashInfer attention adapters for capability 10.x devices.
 
-The workspace is shared by sequential attention calls on each device's compute
-stream. Page metadata has a shape-derived capacity: unused indices after the
+Each wrapper owns its workspace for its full lifetime, including graph replay.
+Page metadata has a shape-derived capacity: unused indices after the
 last indptr are ignored, avoiding a device-dependent allocation or host read.
 """
 
@@ -17,13 +17,12 @@ from .sink_correction import apply_sink_correction
 
 MODULE_CONTRACT = {
     "purpose": "Adapt ragged and paged FlashInfer attention to the GQA tensor and sink contracts.",
-    "state_lifetime": "process",
-    "owned_mutable_state": ("_WORKSPACES",),
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
     "allowed_collaborators": ("batchgen.attention.gqa.sink_correction",),
 }
 
 _WORKSPACE_BYTES = 128 * 1024 * 1024
-_WORKSPACES: dict[torch.device, torch.Tensor] = {}
 
 
 def is_blackwell() -> bool:
@@ -31,15 +30,16 @@ def is_blackwell() -> bool:
 
 
 def workspace(device: torch.device) -> torch.Tensor:
-    """Return the process-lifetime scratch buffer for an explicit device."""
+    """Allocate a wrapper-owned buffer; distinct plans must never alias it.
+
+    FlashInfer allocates its device-integer and pinned-integer planning buffers
+    in each wrapper constructor. The caller supplies only this float workspace.
+    Reusing a plan reuses all three; a new window or graph bucket owns new ones.
+    """
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    buffer = _WORKSPACES.get(device)
-    if buffer is None:
-        buffer = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-        _WORKSPACES[device] = buffer
-    return buffer
+    return torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
 
 
 def _window_left(sliding_window: int | None) -> int:
@@ -101,6 +101,7 @@ class FlashInferPlan:
     valid_queries: torch.Tensor
     query_rows: torch.Tensor
     metadata: tuple = ()
+    fixed_schedule: bool = False
 
     def refresh_paged(self, page_table, cache_seqlens):
         """Refresh exact device lengths once before the layer loop, without D2H."""
@@ -152,12 +153,15 @@ def prepare_ragged(
 def prepare_paged(
     qo_indptr, page_table, cache_seqlens, *, page_size, num_q_heads, num_kv_heads,
     head_dim, dtype, device, softmax_scale=None, sliding_window=None, previous=None,
+    fixed_schedule=False,
 ):
     """Plan from CPU rows; ``cache_seqlens`` may be exact reserved upper bounds.
 
     When planning bounds, call ``refresh_paged`` with exact device lengths
     before running any layer. Split KV is disabled so the schedule is invariant
     to shorter KV lengths. Padding pages are never consumed by valid queries.
+    ``fixed_schedule`` prepares single-query rows at the full table capacity
+    once; its caller must refresh before each run, including the first run.
     """
     import flashinfer
 
@@ -172,12 +176,17 @@ def prepare_paged(
         raise ValueError("query, KV lengths and page table must share the same row order")
     if bool((lengths < 0).any()) or bool((lengths > table.shape[1] * page_size).any()):
         raise ValueError("cache lengths exceed the prepared page-table capacity")
-    indptr, indices, last_len = _paged_kv_metadata(table, lengths, page_size)
+    if fixed_schedule and not bool((qo.diff() == 1).all()):
+        raise ValueError("a fixed paged schedule requires one query per row")
+    planned_lengths = torch.full_like(lengths, table.shape[1] * page_size) if fixed_schedule else lengths
+    indptr, indices, last_len = _paged_kv_metadata(table, planned_lengths, page_size)
     scale = head_dim ** -0.5 if softmax_scale is None else softmax_scale
     signature = (int(qo[-1]), len(qo), num_q_heads, num_kv_heads, head_dim,
                  head_dim, dtype, device, _window_left(sliding_window), scale,
                  table.shape[1], page_size)
-    if previous is None or previous.signature != signature or previous.kind != "paged":
+    reuse = (previous is not None and previous.signature == signature
+             and previous.kind == "paged" and previous.fixed_schedule == fixed_schedule)
+    if not reuse:
         qo_buf = qo.to(device, non_blocking=True)
         buffers = tuple(value.to(device, non_blocking=True) for value in (indptr, indices, last_len))
         wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
@@ -187,10 +196,16 @@ def prepare_paged(
         )
         rows = torch.repeat_interleave(torch.arange(len(lengths)), qo.diff().long())
         previous = FlashInferPlan(wrapper, "paged", signature,
-                                  (lengths[rows] > 0).to(device, non_blocking=True), rows.to(device, non_blocking=True), buffers)
+                                  (lengths[rows] > 0).to(device, non_blocking=True), rows.to(device, non_blocking=True),
+                                  buffers, fixed_schedule)
     else:
         previous.query_rows.copy_(torch.repeat_interleave(torch.arange(len(lengths)), qo.diff().long()).to(device, non_blocking=True))
         previous.valid_queries.copy_((lengths.repeat_interleave(qo.diff().long()) > 0).to(device, non_blocking=True))
+    if fixed_schedule and reuse:
+        # One query per row and no split KV give a length-independent schedule.
+        # The caller refreshes device page IDs and exact lengths before run().
+        # Never rewrite a pinned planning buffer while its prior H2D is pending.
+        return previous
     previous.wrapper.plan(
         qo, indptr, indices, last_len, num_q_heads, num_kv_heads, head_dim, page_size,
         causal=True, window_left=_window_left(sliding_window), sm_scale=scale,

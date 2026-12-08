@@ -117,6 +117,7 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
     ) -> SegmentBundle:
         from batchgen.models.openai.gpt_oss_120b.cuda_graph_segments import (
             FullAttnSegment,
+            GroupedBF16MoESegment,
             MoEComputeSegment,
             MoESegment,
             SharedMoEBufferPool,
@@ -143,6 +144,12 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                 and hasattr(moe_decode, "comm")
                 and moe_decode.comm is not None
             ):
+                grouped_bf16 = moe_decode._bf16_gate_w_t is not None
+                if (not grouped_bf16 and device.type == "cuda"
+                        and torch.cuda.get_device_capability(device)[0] != 9):
+                    raise ValueError("GPT-OSS graphs on this device require prepared BF16 experts")
+                if moe_decode.non_persistent_expert_indices:
+                    raise ValueError("GPT-OSS CUDA graphs require resident local experts")
                 if moe_pool is None:
                     moe_pool = SharedMoEBufferPool(
                         world_size=world_size,
@@ -150,11 +157,15 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                         total_experts=moe_decode.total_experts,
                         num_experts_per_tok=moe_decode.num_experts_per_tok,
                         num_local_experts=len(moe_decode.persistent_expert_indices),
-                        N_intermediate=moe_decode.gate_weight_ref.shape[0],
+                        N_intermediate=moe_decode.config.intermediate_size,
                         device=device,
+                        use_wgmma=not grouped_bf16,
                     )
                     moe_pool.setup(bucketing.bucket_sizes)
-                moe_seg = MoESegment(
+                elif moe_pool.use_wgmma == grouped_bf16:
+                    raise ValueError("GPT-OSS MoE layers must use the same graph backend")
+                segment_type = GroupedBF16MoESegment if grouped_bf16 else MoESegment
+                moe_seg = segment_type(
                     moe_decode,
                     moe_pool,
                     moe_decode.comm,
@@ -166,13 +177,15 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                 decoder_layer._moe_bucketing = bucketing
                 moe_segments_by_layer[layer_idx] = moe_seg
                 if not self.use_whole_model and not os.environ.get("BATCHGEN_MOE_EAGER"):
-                    moe_compute_seg = MoEComputeSegment(
+                    compute_type = GroupedBF16MoESegment if grouped_bf16 else MoEComputeSegment
+                    moe_compute_seg = compute_type(
                         moe_decode,
                         moe_pool,
                         moe_decode.comm,
                         world_size,
                         rank,
                         device,
+                        **({"compute_only": True} if grouped_bf16 else {}),
                     )
                     moe_compute_segments[f"layer_{layer_idx}_moe"] = moe_compute_seg
                     has_moe_graph = True
@@ -427,12 +440,12 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
     ) -> Dict[str, torch.Tensor]:
         self._require_ctx()
         gpu_manager = batch_state.gpu_kv_manager or self._ctx.gpu_kv_manager
-        batch_size = int(batch_state.local_bsz)
+        batch_size = batch_state.local_bsz
         pt_slice, slot_slice = whole_model_replay_page_inputs(
             active_page_table=gpu_manager.page_table_gpu_table,
             slot_index_tensor=gpu_manager.page_table_slot_index_tensor,
             batch_size=batch_size,
-            max_pages_per_seq=int(self._ctx.whole_model_segment.max_pages_per_seq),
+            max_pages_per_seq=self._ctx.whole_model_segment.max_pages_per_seq,
             device=self._ctx.device,
         )
         return {

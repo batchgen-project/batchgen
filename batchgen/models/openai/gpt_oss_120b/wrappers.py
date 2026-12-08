@@ -1256,11 +1256,6 @@ class GptOssAttnWrapper(AttnWrapperBase):
         if seq_len < 1:
             raise ValueError("Decode requires at least one token per sequence")
         verify = verify or seq_len > 1
-        # Verify must not inherit diagnostic synchronization from vanilla decode.
-        do_timing = DecodeTimingStats.enabled and not verify
-        if do_timing:
-            torch.cuda.synchronize()
-            start_time = time.perf_counter()
 
         # Handle empty batch (happens when batch < world_size in EP mode)
         if batch == 0 or hidden_states.numel() == 0:
@@ -1315,8 +1310,6 @@ class GptOssAttnWrapper(AttnWrapperBase):
             ).reshape(-1)
 
         # === Stage 1+2: Project Q, K, V + RoPE ===
-        if do_timing:
-            t0 = time.perf_counter()
 
         max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
         rope_seqlen = max_seqlen + seq_len - 1 if verify_context is not None else max_seqlen
@@ -1365,25 +1358,11 @@ class GptOssAttnWrapper(AttnWrapperBase):
 
             query, key = self._apply_rotary(query, key, cos, sin)
 
-        if do_timing:
-            torch.cuda.synchronize()
-            elapsed = (time.perf_counter() - t0) * 1000
-            DecodeTimingStats.attn_projection_ms += elapsed
             # RoPE is fused into projection for WGMMA path; attribute both to projection
 
         # === Stage 3: Write new K, V to paged GPU cache ===
-        if do_timing:
-            t0 = time.perf_counter()
 
         # Shape requirement: [batch, seq_len, num_heads, head_dim]
-        # DEBUG: Check KV positions and semantics
-        if self.layer_idx == 0 and os.environ.get("BATCHGEN_DEBUG_DECODE", "0") == "1":
-            print(f"\n[DECODE ATTN L0] === KV Write Debug ===")
-            print(f"[DECODE ATTN L0] key.shape={key.shape}, value.shape={value.shape}")
-            if micro_cache_seqlens is not None:
-                print(f"[DECODE ATTN L0] cache_seqlens[:5]={micro_cache_seqlens[:5].tolist()}")
-                print(f"[DECODE ATTN L0] current_token_position[:5]={current_token_position[:5].tolist()} (KV write position)")
-            print(f"[DECODE ATTN L0] Expected: write_pos = cache_seqlens - 1")
 
         # Write every suffix position, including positions crossing page boundaries.
 
@@ -1412,13 +1391,8 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # indexes the full table through slots (including micro-batch offsets).
         page_table = page_table.index_select(0, slots.long())
 
-        if do_timing:
-            torch.cuda.synchronize()
-            DecodeTimingStats.attn_kv_update_ms += (time.perf_counter() - t0) * 1000
 
         # === Stage 4: FlashAttention with paged KV cache ===
-        if do_timing:
-            t0 = time.perf_counter()
 
         # batchgen_gqa_decode_bf16 expects:
         #   q: [batch, seqlen_q, nheads, headdim]
@@ -1430,45 +1404,6 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # e.g., if cache_seqlens=11, we wrote at position 10, so we have 11 valid KV entries (0-10)
         cache_seqlens_for_attn = micro_cache_seqlens if cache_seqlens is not None else torch.ones(batch, dtype=torch.int32, device=hidden_states.device)
 
-        # DEBUG: Show attention seqlens
-        if self.layer_idx == 0 and os.environ.get("BATCHGEN_DEBUG_DECODE", "0") == "1":
-            print(f"[DECODE ATTN L0] cache_seqlens_for_attn[:5]={cache_seqlens_for_attn[:5].tolist()} (attention reads)")
-            print(f"[DECODE ATTN L0] Expected: attention reads cache_seqlens tokens (0 to cache_seqlens-1)")
-
-            # DEBUG: Check KV cache content at position 0 for first 3 sequences (prefill data)
-            # If all sequences have identical K at position 0, that confirms prefill bug
-            print(f"[DECODE ATTN L0] === KV CACHE CONTENT CHECK (prefilled data) ===")
-            page_size = k_cache_layer.shape[1]  # page_size_tokens
-            num_to_check = min(3, batch)
-            for i in range(num_to_check):
-                # page_table is already sliced to match batch, so slot_idx = i
-                slot_idx = i
-                # Get gpu_page for position 0
-                gpu_page_pos0 = int(page_table[slot_idx, 0].item())
-                # Read K at position 0 (prefilled token)
-                k_at_pos0 = k_cache_layer[gpu_page_pos0, 0, 0, :4].cpu().tolist()  # head 0, first 4 dims
-                v_at_pos0 = v_cache_layer[gpu_page_pos0, 0, 0, :4].cpu().tolist() if v_cache_layer is not None else None
-                print(f"[DECODE ATTN L0] seq{i}: slot={slot_idx}, gpu_page_for_pos0={gpu_page_pos0}, K[pos0,:4]={k_at_pos0}")
-
-            # CRITICAL: Check K at QUESTION positions (near end of sequence)
-            # Position 0 is shared system prompt, but positions ~1000+ should differ
-            print(f"[DECODE ATTN L0] === KV CACHE CHECK at QUESTION POSITION (pos ~1000) ===")
-            for i in range(num_to_check):
-                slot_idx = i
-                cache_len = int(cache_seqlens_for_attn[i].item())
-                # Check position near end (in question portion)
-                check_pos = max(0, cache_len - 50)
-                page_idx = check_pos // page_size
-                offset = check_pos % page_size
-                gpu_page = int(page_table[slot_idx, page_idx].item())
-                k_at_question = k_cache_layer[gpu_page, offset, 0, :4].cpu().tolist()
-                print(f"[DECODE ATTN L0] seq{i}: cache_len={cache_len}, pos={check_pos}, page_idx={page_idx}, gpu_page={gpu_page}, K[pos,:4]={k_at_question}")
-
-            # Also check query values - if queries are identical, output will be identical regardless of KV
-            print(f"[DECODE ATTN L0] === QUERY CHECK ===")
-            for i in range(min(3, batch)):
-                q_sample = query[i, 0, 0, :4].cpu().tolist()  # batch i, seq 0, head 0, first 4 dims
-                print(f"[DECODE ATTN L0] seq{i}: Q[:4]={q_sample}")
 
         # Treat each query as one causal row. This keeps a budget-tail query
         # aligned to its own prefix even when fewer than K+1 writes are valid.
@@ -1501,13 +1436,8 @@ class GptOssAttnWrapper(AttnWrapperBase):
             if self.sinks is not None and lse is None:
                 raise RuntimeError("Verify attention requires LSE for sink correction")
 
-        if do_timing:
-            torch.cuda.synchronize()
-            DecodeTimingStats.attn_forward_ms += (time.perf_counter() - t0) * 1000
 
         # === Stage 5: Output projection ===
-        if do_timing:
-            t0 = time.perf_counter()
 
         # Restore sequence axes before the output projection.
         attn_output = attn_output.reshape(batch, seq_len, self.num_heads * self.head_dim)
@@ -1516,14 +1446,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         attn_output = torch.where(lengths[..., None] > 0, attn_output, 0)
         attn_output = self.module.o_proj(attn_output)
 
-        if do_timing:
-            torch.cuda.synchronize()
-            DecodeTimingStats.attn_output_proj_ms += (time.perf_counter() - t0) * 1000
 
-        # Record total attention timing
-        if do_timing:
-            elapsed_ms = (time.perf_counter() - start_time) * 1000
-            DecodeTimingStats.record_attn(self.layer_idx, elapsed_ms)
 
         # Append KV to host for continuous batching (async operation)
         # This ensures host KV is updated when sequences go ON_HOLD
@@ -2165,14 +2088,6 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # For persistent mode, get sinks from module since dequantize_weights wasn't called
         if self.sinks is None and self.persistent and hasattr(self.module, 'sinks'):
             self.sinks = self.module.sinks.data
-            if os.environ.get("BATCHGEN_DEBUG_SINKS", "0") == "1":
-                sink_min = float(self.sinks.min().item())
-                sink_max = float(self.sinks.max().item())
-                sink_mean = float(self.sinks.float().mean().item())
-                logging.info(
-                    f"Layer {self.layer_idx}: Loaded sinks from module (persistent mode), "
-                    f"shape={self.sinks.shape}, range=[{sink_min:.4f}, {sink_max:.4f}], mean={sink_mean:.4f}"
-                )
 
         # Move sinks to correct device
         if self.sinks is not None and hidden_states is not None:

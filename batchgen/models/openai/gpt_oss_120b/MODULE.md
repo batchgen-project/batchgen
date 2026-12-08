@@ -52,7 +52,8 @@ memory. Acceptance, rollback, and accepted host-KV append belong to the caller.
 The GPU pages must be writable for the candidate suffix. Verification runs
 through the eager layer path because existing per-layer graphs capture a
 single-token attention shape and a committed host-append contract. Multi-token
-whole-model graph capture and worker integration are outside this interface.
+whole-model graph capture is outside this interface. Serving uses the eager
+verify path even when single-token decode graphs are enabled.
 
 ## Blackwell attention plans
 
@@ -66,5 +67,46 @@ CUDA graph owners retain one plan per window and bucket, prepared before
 capture. With one query per row and split KV disabled, the schedule covers the
 fixed page-table capacity. Capture/replay refreshes device CSR metadata once
 before attention, without CPU reads or replanning. Each bucket retains its own
-metadata addresses; the 128 MiB scratch workspace is shared by sequential calls
-on the device compute stream. Empty rows use a safe page and are masked to zero.
+metadata addresses. Each plan owns its 128 MiB float workspace; FlashInfer's
+wrapper owns its separate device-integer and pinned-integer planning buffers.
+Windows and graph buckets never alias these buffers. Single-query decode and
+verify plans use a fixed capacity schedule and refresh exact device metadata
+without replanning. Empty rows use a safe page and are masked to zero.
+
+
+## Decode capacity and graph backends
+
+The composition root passes the configured draft depth to the strategy manager
+before model construction. The planner's exact token capacity is
+`padding_bsz * (max_draft_k + 1)`. Decode MoE allocates that capacity once before
+KV sizing, then binds host-agreed token-count views without reallocating storage.
+Counts passed at phase entry denote single-token rows; serving verify passes
+flattened token counts. A count beyond the configured capacity is an error.
+The startup probe exercises the configured verify width with CPU-owned planning
+metadata and restores the preceding count, attention plans and graph bindings.
+
+Hopper graph segments use grouped WGMMA. Blackwell segments use the prepared
+BF16 expert tensors and the same routing/grouped computation as eager verify;
+they allocate no WGMMA descriptors. Expert histograms have fixed output size,
+and nonlocal unwritten rows are masked before weighted reduction. All EP
+collectives enqueue on the current compute stream. Captured page tables are
+gathered into query order before replay, and the KV writer receives matching
+row indices. Missing slots and failed replay are errors.
+Legacy environment switches that print device tensor values are rejected at
+model construction; they are never read from decode or verify forwards.
+
+Membership changes use the count agreement published by the coordinated worker
+boundary. A local retirement must never introduce a rank-count collective in
+the forward path. Eager and graph steps retain the agreed maximum when one
+rank shrinks or becomes empty; rank masks remain on device without scalar
+conversion. The model's collectives still execute on every participating rank.
+
+The serving policy caps checkpoint capability at the requested draft depth.
+Draft headroom is a future allocation, separate from resident draft storage,
+and is deducted explicitly when the worker sizes the target KV pool. Model
+EP buffers are already resident in that measurement. Eager and graph transient
+memory still use the worker's existing memory-fraction reserve; the startup
+probe reports their measured peak separately. Each retained attention plan
+adds 128 MiB plus FlashInfer-owned planning storage. Graph plans remain live
+in the post-capture residency measurement; unchanged eager plans reuse their
+allocations and replaced plans are released with their wrappers.

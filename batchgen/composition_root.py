@@ -112,6 +112,8 @@ def native_spec_manager_options(settings):
     """Use one native-weight contract for initializer and manager construction."""
     if settings is None:
         return {}
+    if settings.model_name.lower().rsplit("/", 1)[-1] == "gpt-oss-120b":
+        return {"max_draft_k": settings.num_tokens}
     return {"mtp": {"load_mtp_layer": True}, "dfly": {"load_dfly": True}}.get(
         settings.algorithm, {}
     )

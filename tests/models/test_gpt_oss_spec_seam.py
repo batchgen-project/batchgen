@@ -243,7 +243,7 @@ def target(*, layers=36, hidden=16, vocab=29):
 
 
 @pytest.mark.parametrize("taps", [EAGLE_LAYERS, DFLASH_LAYERS, (4, 0, 2, 1, 3)])
-@pytest.mark.parametrize("seq_len", [1, 2, 4, 16])
+@pytest.mark.parametrize("seq_len", [1, 2, 4, 10, 16])
 def test_layer_outputs_are_stable_pre_norm_residuals(
     monkeypatch, taps, seq_len
 ):
@@ -306,7 +306,7 @@ def test_default_return_contract_and_optional_capture(return_dict, capture):
 
 
 @pytest.mark.parametrize("batch", [1, 8, 32])
-@pytest.mark.parametrize("k", [1, 3, 15])
+@pytest.mark.parametrize("k", [1, 3, 9, 15])
 @pytest.mark.parametrize("layer_idx", [0, 1])
 def test_verify_attention_contract(monkeypatch, cpu_ops, batch, k, layer_idx):
     seq_len = k + 1
@@ -381,7 +381,7 @@ def test_single_token_decode_still_uses_decode_backend(
     )
 
 
-@pytest.mark.parametrize("seq_len", [1, 2, 4, 16])
+@pytest.mark.parametrize("seq_len", [1, 2, 4, 10, 16])
 def test_fused_qkv_uses_flat_token_count(monkeypatch, cpu_ops, seq_len):
     obj = wrapper()
     obj._use_wgmma = True
@@ -440,7 +440,7 @@ def test_microbatch_slots_and_empty_verify(monkeypatch, cpu_ops):
 
 
 @pytest.mark.parametrize("batch", [1, 8, 32])
-@pytest.mark.parametrize("k", [1, 3, 15])
+@pytest.mark.parametrize("k", [1, 3, 9, 15])
 def test_full_verify_output_dimensions(monkeypatch, batch, k):
     # Expanded BF16 head output avoids allocating the released weight matrix.
     class ShapeHead(nn.Module):
@@ -693,7 +693,8 @@ def test_released_shape_and_precision_contract():
     assert cfg.pre_dequantize_weights is False
 
 
-def test_blackwell_verify_wrapper_consumes_prepared_plan(monkeypatch, cpu_ops):
+@pytest.mark.parametrize("width", [4, 10])
+def test_blackwell_verify_wrapper_consumes_prepared_plan(monkeypatch, cpu_ops, width):
     from batchgen.attention.gqa import flashinfer_gqa as fi
 
     class PagedWrapper:
@@ -712,15 +713,15 @@ def test_blackwell_verify_wrapper_consumes_prepared_plan(monkeypatch, cpu_ops):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda: (10, 3))
     obj = wrapper()
-    state, pages = phase(monkeypatch, 2, 3)
-    table = pages.flip(0).repeat_interleave(3, 0)
-    lengths = (state.cache_seqlens[:, None] - 3 + torch.arange(1, 4)).flatten()
-    plan = fi.prepare_paged(torch.arange(7, dtype=torch.int32), table, lengths,
+    state, pages = phase(monkeypatch, 2, width)
+    table = pages.flip(0).repeat_interleave(width, 0)
+    lengths = (state.cache_seqlens[:, None] - width + torch.arange(1, width + 1)).flatten()
+    plan = fi.prepare_paged(torch.arange(2 * width + 1, dtype=torch.int32), table, lengths,
         page_size=64, num_q_heads=4, num_kv_heads=2, head_dim=4,
         dtype=torch.bfloat16, device='cpu', softmax_scale=obj.scale, sliding_window=128)
     state.flashinfer_plans = {128: plan}
     with no_host_sync(monkeypatch):
-        output, _, _ = obj(torch.zeros(2, 3, 16, dtype=torch.bfloat16), verify=True)
-    assert output.shape == (2, 3, 16)
+        output, _, _ = obj(torch.zeros(2, width, 16, dtype=torch.bfloat16), verify=True)
+    assert output.shape == (2, width, 16)
     assert plan.wrapper.plan_calls == plan.wrapper.run_calls == 1
     assert not cpu_ops.flash  # The Hopper callable is never reached.

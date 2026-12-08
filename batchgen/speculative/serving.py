@@ -55,13 +55,15 @@ class ServingSpecSettings:
 
 
 class ServingSpecPolicy:
-    def __init__(self, control):
+    def __init__(self, control, max_draft_k):
         self.policy = create_spec_scheduling_policy()
         self.control = control
+        self.max_draft_k = max_draft_k
 
     def decide_draft_k(self, step_id, active_count, capability):
+        capability = replace(capability, max_draft_k=min(capability.max_draft_k, self.max_draft_k))
         depth = self.policy.decide_draft_k(step_id, active_count, capability)
-        return self.control.choose_depth(depth, active_count)
+        return depth if self.control is None else self.control.choose_depth(depth, active_count)
 
     def on_step_retired(self, *args):
         self.policy.on_step_retired(*args)
@@ -354,7 +356,7 @@ class ServingSpecRuntime:
             return result
         self.executor = SpeculativeDecodeStepExecutor(
             algorithm=self.algorithm,
-            policy=create_spec_scheduling_policy() if self.control is None else ServingSpecPolicy(self.control), state=state,
+            policy=ServingSpecPolicy(self.control, self.settings.num_tokens), state=state,
             verify_forward_fn=forward, compact_fn=compact_state,
             event_factory=lambda accepted, finished: None, external_readback=True,
             model_name=self.settings.model_name, has_linear_attention_state=self.linear,

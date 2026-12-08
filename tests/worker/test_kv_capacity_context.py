@@ -510,6 +510,7 @@ def load_delegators(monkeypatch, ns, extra=()):
     worker._ensure_spec_runtime = lambda: None
     worker._spec_runtime = None
     worker.draft_allocation_bytes = 0
+    worker.resident_draft_allocation_bytes = 0
     return worker
 
 
