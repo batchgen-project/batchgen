@@ -32,9 +32,8 @@ MODULE_CONTRACT = {
     ),
 }
 
-import logging
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, List, Sequence
 
 from batchgen.worker.rank_sync_engine import (
     COHORT_QUIESCE_DEADLINE_S,
@@ -179,8 +178,14 @@ def quiesce_decode_for_cohort_shutdown(
     blocking wait. If any probe expires, skips all blocking waits and returns
     ``QuiesceOutcome(self_exit_required=True)``.
     """
+    diagnostics: List[str] = []
     deadline = time.perf_counter() + COHORT_QUIESCE_DEADLINE_S
     device_event = rank_sync.record_quiesce_device_event(context)
+    if device_event is None:
+        diagnostics.append(
+            f"Rank {context.rank}: recording the decode teardown quiesce device "
+            "probe failed; treating it as not quiesced"
+        )
 
     quiesced = rank_sync.poll_until(
         rank=context.rank,
@@ -189,18 +194,33 @@ def quiesce_decode_for_cohort_shutdown(
         ),
         deadline=deadline,
     )
+    if not quiesced:
+        diagnostics.append(
+            f"Rank {context.rank}: decode teardown host-KV append probe did not "
+            "complete before deadline; worker self-exit required"
+        )
     if quiesced and pending_async_task is not None:
         quiesced = rank_sync.poll_until(
             rank=context.rank,
             ready=lambda: pending_async_task.done(),
             deadline=deadline,
         )
+        if not quiesced:
+            diagnostics.append(
+                f"Rank {context.rank}: decode teardown async KV load probe did not "
+                "complete before deadline; worker self-exit required"
+            )
     if quiesced:
         quiesced = device_event is not None and rank_sync.poll_until(
             rank=context.rank,
             ready=device_event.query,
             deadline=deadline,
         )
+        if not quiesced and device_event is not None:
+            diagnostics.append(
+                f"Rank {context.rank}: decode teardown device event probe did not "
+                "complete before deadline; worker self-exit required"
+            )
 
     if quiesced:
         try:
@@ -211,42 +231,35 @@ def quiesce_decode_for_cohort_shutdown(
             errors = take_deferred_wait_errors()
             if errors:
                 quiesced = False
-                try:
-                    logging.warning(
-                        "Rank %s: host-KV append drain failed: %s", context.rank, errors
-                    )
-                except BaseException:
-                    pass
-        except BaseException:
-            quiesced = False
-            try:
-                logging.warning(
-                    "Rank %s: draining host-KV appends at the decode teardown "
-                    "boundary failed; worker self-exit required",
-                    context.rank,
-                    exc_info=True,
+                diagnostics.append(
+                    f"Rank {context.rank}: host-KV append drain failed: {errors}"
                 )
-            except BaseException:
-                pass
+        except BaseException as exc:
+            quiesced = False
+            diagnostics.append(
+                f"Rank {context.rank}: draining host-KV appends at the decode "
+                f"teardown boundary failed ({type(exc).__name__}: {exc}); "
+                "worker self-exit required"
+            )
         try:
             if pending_async_task is not None:
                 pending_async_task.wait()
             if on_async_load_drained is not None:
                 on_async_load_drained()
-        except BaseException:
+        except BaseException as exc:
             quiesced = False
-            try:
-                logging.warning(
-                    "Rank %s: draining the pending async KV load at the decode "
-                    "teardown boundary failed; worker self-exit required",
-                    context.rank,
-                    exc_info=True,
-                )
-            except BaseException:
-                pass
+            diagnostics.append(
+                f"Rank {context.rank}: draining the pending async KV load at the "
+                f"decode teardown boundary failed ({type(exc).__name__}: {exc}); "
+                "worker self-exit required"
+            )
 
     try:
         disable_decode_watchdog()
-    except BaseException:
+    except BaseException as exc:
         quiesced = False
-    return QuiesceOutcome(self_exit_required=not quiesced)
+        diagnostics.append(
+            f"Rank {context.rank}: disabling decode watchdog at teardown failed "
+            f"({type(exc).__name__}: {exc}); worker self-exit required"
+        )
+    return QuiesceOutcome(self_exit_required=not quiesced, diagnostics=tuple(diagnostics))
