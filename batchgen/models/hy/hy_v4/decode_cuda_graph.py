@@ -39,11 +39,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed import ReduceOp
 
+logger = logging.getLogger(__name__)
+
 try:
     import triton
     import triton.language as tl
 except ImportError as _triton_exc:
-    logging.getLogger(__name__).warning(
+    logger.warning(
         "Triton unavailable during decode_cuda_graph import (%s); "
         "CUDA BF16 DP reduction requires Triton",
         _triton_exc,
@@ -88,8 +90,6 @@ from batchgen.models.hy.hy_v4.serving_indexer import (
     write_decode_index_keys_fp8,
 )
 from batchgen.models.wrappers import AttnWrapperBase
-
-logger = logging.getLogger(__name__)
 
 # Per-DP-group decode graph buckets. Under DP=4 x TP=8 x EP=32:
 # - bucket <= _DP_FULL_MAX_BUCKET runs 2D DP-full EP
