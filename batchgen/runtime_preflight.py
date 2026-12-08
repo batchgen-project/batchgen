@@ -22,7 +22,7 @@ from typing import Iterable
 
 import torch
 
-from batchgen.kernel_compat import check_kernels_version
+from batchgen.kernel_compat import check_flashinfer_version, check_kernels_version
 
 logger = logging.getLogger(__name__)
 
@@ -703,6 +703,11 @@ def run_runtime_preflight(server_args: object) -> str:
         )
         if module_name == "libucx":
             _check_ucx(module)
+        if module_name == "flashinfer":
+            try:
+                check_flashinfer_version(module)
+            except RuntimeError as exc:
+                raise RuntimePreflightError(str(exc)) from exc
 
     hopper = capability == (9, 0) and sm_count is not None
     extensions = contract.extensions + (contract.hopper_extensions if hopper else ())

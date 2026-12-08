@@ -33,7 +33,6 @@ Reference: https://github.com/openai/gpt-oss
 import logging
 import math
 import os
-import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -631,11 +630,6 @@ class GptOssMoE(nn.Module):
         batch_size, seq_len, hidden_dim = hidden_states.shape
         hidden_states_flat = hidden_states.view(-1, hidden_dim)
 
-        # ========== ROUTER TIMING ==========
-        if timing_enabled:
-            torch.cuda.synchronize()
-            router_start = time.perf_counter()
-
         # Compute routing logits
         router_logits = self.router(hidden_states_flat)  # [batch*seq, num_experts]
 
@@ -649,17 +643,8 @@ class GptOssMoE(nn.Module):
             topk_weights, topk_indices = torch.topk(router_logits, k=self.num_experts_per_tok, dim=-1)
             topk_weights = F.softmax(topk_weights, dim=-1)
 
-        if timing_enabled:
-            torch.cuda.synchronize()
-            DecodeLayerTiming.record_moe_component("router", (time.perf_counter() - router_start) * 1000)
-
         # Initialize output
         output = torch.zeros_like(hidden_states_flat)
-
-        # ========== GEMM TIMING (per-expert loop) ==========
-        if timing_enabled:
-            torch.cuda.synchronize()
-            gemm_start = time.perf_counter()
 
         # One host sync for every expert's count; idle streamed experts release
         # their slots before any expert of this layer loads.
@@ -686,10 +671,6 @@ class GptOssMoE(nn.Module):
             expert_input = hidden_states_flat[expert_mask]
             expert_output = expert(expert_input)
             output[expert_mask] += expert_output * expert_weights[expert_mask].unsqueeze(-1)
-
-        if timing_enabled:
-            torch.cuda.synchronize()
-            DecodeLayerTiming.record_moe_component("gemm", (time.perf_counter() - gemm_start) * 1000)
 
         return output.view(batch_size, seq_len, hidden_dim)
 

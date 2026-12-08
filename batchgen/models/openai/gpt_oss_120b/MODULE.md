@@ -73,6 +73,15 @@ Windows and graph buckets never alias these buffers. Single-query decode and
 verify plans use a fixed capacity schedule and refresh exact device metadata
 without replanning. Empty rows use a safe page and are masked to zero.
 
+Paged FA2 requires FlashInfer 0.7.1 or later, including its matching kernel
+packages. This is the first stable release with upstream #5176: graph plans
+must mask padded thread blocks even when split KV is disabled. Earlier
+releases can read stale request indices from reused planning workspaces when
+a local batch changes. Package requirements, server preflight, and direct
+paged-plan creation enforce the same minimum; no alternate attention path is
+selected for unequal batches. The query validity mask cannot replace the
+kernel's thread-block mask, which must be checked before any metadata read.
+
 
 ## Decode capacity and graph backends
 

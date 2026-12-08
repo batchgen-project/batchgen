@@ -1,5 +1,4 @@
 """CLI-to-serving contracts for the released GPT-OSS draft geometries."""
-from dataclasses import replace
 from types import SimpleNamespace as NS
 
 import pytest
@@ -14,7 +13,8 @@ from tests.server.test_speculative_cli import server_args_module, capture_worker
 from tests.integration.test_live_serving_worker_spec_wiring import (
     checkpoint, startup, live_runtime, retire_step, config_for,
 )
-from tests.models.test_gpt_oss_graph_verify_contract import moe, cpu_backend, no_host_reads
+from tests.models.test_gpt_oss_graph_verify_contract import moe, no_host_reads
+from tests.models.test_gpt_oss_graph_verify_contract import cpu_backend as cpu_backend
 
 
 @pytest.mark.parametrize('name,depth', [('eagle3', 3), ('dflash', 9)])

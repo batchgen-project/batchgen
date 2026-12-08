@@ -234,6 +234,9 @@ def _run_with_device(monkeypatch, model_type, capability):
     monkeypatch.setattr(preflight, "_check_tokenizer", lambda _: None)
     monkeypatch.setattr(preflight, "_check_core_engine", lambda: None)
     monkeypatch.setattr(preflight, "_check_deepgemm", lambda required_symbols: None)
+    # Version acceptance is covered by test_flashinfer_runtime_version; this
+    # fixture substitutes imports to exercise the extension-selection contract.
+    monkeypatch.setattr(preflight, "check_flashinfer_version", lambda module: None)
     monkeypatch.setattr(preflight, "_check_ucx", lambda _: None)
     monkeypatch.setattr(preflight, "_batchgen_root", lambda: site)
     monkeypatch.setattr(preflight.torch.cuda, "is_available", lambda: capability is not None)

@@ -7,7 +7,6 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
-from torch import nn
 
 from tests.triton_cpu_stub import install_triton_cpu_stub
 install_triton_cpu_stub()

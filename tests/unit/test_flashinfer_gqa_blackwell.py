@@ -112,6 +112,7 @@ def flashinfer_mock(monkeypatch):
             return (out, lse) if return_lse else out
 
     monkeypatch.setitem(sys.modules, 'flashinfer', SimpleNamespace(
+        __version__='0.7.1',
         BatchPrefillWithRaggedKVCacheWrapper=Wrapper,
         BatchPrefillWithPagedKVCacheWrapper=Wrapper,
     ))

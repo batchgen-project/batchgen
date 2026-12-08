@@ -7,11 +7,16 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from tests.models.test_gpt_oss_graph_verify_contract import moe, cpu_backend, no_host_reads
+from tests.models.test_gpt_oss_graph_verify_contract import moe, no_host_reads
+from tests.models.test_gpt_oss_graph_verify_contract import cpu_backend as cpu_backend
+from tests.models.test_gpt_oss_spec_seam import phase, wrapper
+from tests.models.test_gpt_oss_spec_seam import cpu_ops as cpu_ops
+from tests.unit.test_flashinfer_gqa_blackwell import flashinfer_mock as flashinfer_mock
 from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import GptOssParallelStrategyManager
 from batchgen.models.openai.gpt_oss_120b.cuda_graph_segments import GroupedBF16MoESegment, SharedMoEBufferPool
 from batchgen.worker.decode_engine import resolve_decode_step_rank_batch_size
 from batchgen.worker.rank_sync_engine import RankSyncEngine
+from batchgen.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
 
 
 class CollectiveGroup:
@@ -71,9 +76,12 @@ def test_eight_ranks_retire_asymmetrically_without_collective_divergence(monkeyp
     previous = [None] * 8
     engine = RankSyncEngine()
     # The count collective occurs only at the coordinated membership boundary.
-    for counts in ((4,) * 8, (3,) + (4,) * 7, (0,) + (4,) * 7, (0,) + (3,) * 7):
+    for counts in (
+        (4,) * 8, (3,) + (4,) * 7, (0,) + (4,) * 7,
+        (1, 2, 0, 3, 4, 1, 2, 4), (0,) + (3,) * 7,
+    ):
         boundary_counts = torch.tensor(counts)
-        monkeypatch.setattr(dist, 'all_gather_into_tensor', lambda out, local: out.copy_(boundary_counts))
+        monkeypatch.setattr(dist, 'all_gather_into_tensor', lambda out, local, values=boundary_counts: out.copy_(values))
         outcomes = []
         for rank, manager in enumerate(managers):
             old = previous[rank]
@@ -96,7 +104,8 @@ def test_eight_ranks_retire_asymmetrically_without_collective_divergence(monkeyp
         expected = torch.stack([layer._grouped_forward_bf16(global_inputs, indices, weights, rank, 1)
                                 for rank, layer in enumerate(layers)]).sum(0)
 
-        def forward(rank):
+        def forward(rank, outcomes=outcomes, counts=counts, padded_rows=padded_rows,
+                    inputs=inputs, padded=padded):
             layer, outcome = layers[rank], outcomes[rank]
             maximum, device_counts, refreshed = resolve_decode_step_rank_batch_size(
                 batch=list(range(counts[rank])), whole_model_graph=mode != 'eager',
@@ -124,6 +133,10 @@ def test_eight_ranks_retire_asymmetrically_without_collective_divergence(monkeyp
         for rank, output in enumerate(actual):
             torch.testing.assert_close(output, expected[rank * padded_rows:rank * padded_rows + counts[rank] * width])
         assert all(calls == group.calls[0] for calls in group.calls)
+        assert group.calls[0][-2:] == [
+            ('gather', (padded_rows, 8), 'compute'),
+            ('reduce', (8 * padded_rows, 8), 'compute'),
+        ]
         assert pointers == [(m._all_tokens_storage.data_ptr(), m._global_results_storage.data_ptr()) for m in layers]
 
 
@@ -135,3 +148,65 @@ def test_uncoordinated_local_retirement_fails_without_a_collective(graph):
             current_decode_rank_token_counts=torch.tensor([4] * 8),
             current_decode_local_batch_size=4, current_decode_max_rank_batch_size=4,
         )
+
+
+@pytest.mark.parametrize('depth', [0, 3, 9])
+def test_rank_local_attention_plan_retirement(monkeypatch, cpu_ops, flashinfer_mock, depth):
+    """Run model planning and real attention wrappers through asymmetric retirement.
+
+    Only the device kernels are substituted. Plan metadata, window selection,
+    KV row order, flattened verify queries and output masking remain real.
+    """
+    from batchgen.models import attention_plans
+    from batchgen.attention.gqa import flashinfer_gqa as fi
+    from batchgen.models.openai.gpt_oss_120b import wrappers
+
+    # cpu_ops substitutes the older decode kernel; restore the real dispatcher
+    # so the one-token case also reaches FlashInfer.
+    monkeypatch.setattr(wrappers, 'batchgen_gqa_decode_bf16', batchgen_gqa_decode_bf16)
+    monkeypatch.setattr(fi, '_WORKSPACE_BYTES', 128)
+    monkeypatch.setattr(torch.cuda, '_lazy_init', lambda: pytest.fail('CUDA forbidden'))
+    width = depth + 1
+    attentions = [wrapper(i, hidden_size=8) for i in range(2)]
+    model = NS(layers=[NS(self_attn=attn) for attn in attentions])
+    plans_by_rank = [None] * 8
+    previous_counts = [None] * 8
+    for counts in ((4,) * 8, (3,) + (4,) * 7, (0,) + (4,) * 7,
+                   (1, 2, 0, 3, 4, 1, 2, 4)):
+        for rank, rows in enumerate(counts):
+            state, pages = phase(monkeypatch, rows, width)
+            state.cur_batch = tuple(range(rows))
+            state.cache_seqlens_cpu = tuple(63 + width + r for r in range(rows))
+            state.flashinfer_plans = plans_by_rank[rank]
+            manager = state.gpu_paged_kv_manager
+            manager.export_cpu_page_table = lambda ids, table=pages: table.flip(0)
+            monkeypatch.setattr(attention_plans.phase_state, 'bind_step',
+                                lambda target, state=state, **fields: vars(state).update(fields))
+            before = len(flashinfer_mock)
+            attention_plans.prepare_gqa(model, device='cpu', dtype=torch.bfloat16,
+                                        batch=rows, query_length=width)
+            plans = state.flashinfer_plans
+            if rows and previous_counts[rank] != rows:
+                assert len(flashinfer_mock) == before + 2
+            else:
+                assert len(flashinfer_mock) == before
+            if rows:
+                for plan in plans.values():
+                    assert plan.signature[0] == rows * width
+                    assert plan.wrapper.options['use_cuda_graph']
+                    assert len(plan.wrapper.plans) == 1
+                    args, options = plan.wrapper.plans[0]
+                    assert options['disable_split_kv']
+                    torch.testing.assert_close(args[0], torch.arange(rows * width + 1, dtype=torch.int32))
+                    assert plan.valid_queries.shape == (rows * width,)
+                with no_host_reads(monkeypatch), torch.no_grad():
+                    for attn in attentions:
+                        out, _, _ = attn(torch.zeros(rows, width, 8, dtype=torch.bfloat16), verify=depth > 0)
+                        assert out.shape == (rows, width, 8)
+            else:
+                with no_host_reads(monkeypatch):
+                    for attn in attentions:
+                        empty = torch.empty(0, width, 8, dtype=torch.bfloat16)
+                        assert attn(empty, verify=depth > 0)[0] is empty
+            plans_by_rank[rank] = plans
+            previous_counts[rank] = rows
