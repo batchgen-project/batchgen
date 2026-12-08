@@ -92,11 +92,11 @@ def test_p0_3_p1_6_kda_prepare_and_cached_interface_after_compaction():
         manager.slots = torch.tensor(list(reversed(ids)), dtype=torch.int32)
     manager.prepare_decode_step = prepare
     manager.get_prepared_state_slots = lambda: manager.slots
-    interface = NS(kda_state_manager=manager)
+    interface = NS(kda_state_manager=manager, checkpoint_budget_bytes=0)
     get_interface = Mock(return_value=interface)
     model = NS(get_spec_target_interface=get_interface, model=NS(layers=[]))
     ctx = ServingVerifyContexts(model=model, model_name='Kimi-K3.1', primary=DevicePool(3),
-                               auxiliary=DevicePool(3), capture=Mock(), max_seqlen=131072)
+                               auxiliary=DevicePool(3), capture=Mock(), max_seqlen=131072, interface=get_interface())
     for ids in [(5, 8, 3), (3, 5), ()]:
         view = NS(plan=NS(batch_key=ids), write_widths=torch.ones(len(ids), dtype=torch.int32))
         result = ctx.metadata(view, torch.zeros(len(ids), 16, dtype=torch.int64))
@@ -137,8 +137,9 @@ def test_p0_5_metadata_empty_rank_without_slot_tensor(family):
     pool = torch.empty((1, 64, 1, 576), dtype=torch.bfloat16)
     primary.get_layer_kv_with_page_table = aux.get_layer_kv_with_page_table = lambda i: (pool, None, torch.empty(0, 2048, dtype=torch.int32))
     manager = NS(prepare_decode_step=Mock(), get_prepared_state_slots=lambda: torch.empty(0, dtype=torch.int32))
-    model = NS(model=NS(layers=[]), get_spec_target_interface=lambda: NS(kda_state_manager=manager))
-    ctx = ServingVerifyContexts(model=model, model_name=family, primary=primary, auxiliary=aux, capture=Mock(), max_seqlen=131072)
+    model = NS(model=NS(layers=[]), get_spec_target_interface=lambda: NS(kda_state_manager=manager, checkpoint_budget_bytes=0))
+    ctx = ServingVerifyContexts(model=model, model_name=family, primary=primary, auxiliary=aux, capture=Mock(), max_seqlen=131072,
+                               interface=model.get_spec_target_interface() if family == 'Kimi-K3.1' else None)
     view = NS(plan=NS(batch_key=()), draft_k=15, state=NS(cache_seqlens=torch.empty(0,dtype=torch.int32)),
               write_widths=torch.empty(0,dtype=torch.int32))
     result = ctx.metadata(view, torch.empty(0,16,dtype=torch.int64))

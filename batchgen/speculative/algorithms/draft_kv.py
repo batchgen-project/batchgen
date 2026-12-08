@@ -33,6 +33,9 @@ MODULE_CONTRACT = {
         "DraftKVCacheStore._zero",
         "DraftKVCacheStore._free_records",
         "DraftKVCacheStore._reserved",
+        "MLADraftKVCacheStore._records", "MLADraftKVCacheStore._free_records",
+        "MLADraftKVCacheStore._geometry", "MLADraftKVCacheStore._positions",
+        "MLADraftKVCacheStore._capacity", "MLADraftKVCacheStore._prepared",
     ),
     "allowed_collaborators": (),
 }
@@ -447,3 +450,214 @@ class DraftKVCacheStore:
             "sequence_ids": tuple(self._records),
             "logical_lengths": logical,
         }
+
+
+@dataclass(frozen=True)
+class MLADraftKVSlice:
+    """Compressed [1,C,R] latent and [1,C,D] rotated key, in ring-slot order."""
+
+    latent: torch.Tensor
+    rope_key: torch.Tensor
+    positions: torch.Tensor
+    mask: torch.Tensor
+    lengths: torch.Tensor
+
+
+@dataclass
+class _MLARecord:
+    latent: torch.Tensor
+    rope_key: torch.Tensor
+    ends: torch.Tensor
+    floors: torch.Tensor
+
+
+class MLADraftKVCacheStore:
+    """Sliding MLA context with absolute lengths and bounded rollback retention.
+
+    A ring holds window + rollback_tokens entries. Only the last window is
+    visible to attention. Rollback must retain the complete preceding window;
+    a request older than the retained history fails, rather than serving a
+    truncated context. Serving reserves every row before target-pool sizing.
+    No tensor value is read on the host.
+    """
+
+    def __init__(self, max_tokens=1024, *, rollback_tokens=5):
+        if any(type(n) is not int or n < 1 for n in (max_tokens, rollback_tokens)):
+            raise ValueError("MLA window and rollback retention must be positive")
+        self.window = max_tokens
+        self.rollback_tokens = rollback_tokens
+        self.max_tokens = max_tokens + rollback_tokens
+        self._geometry = None
+        self._records = {}
+        self._free_records = []
+        self._capacity = None
+        self._positions = None
+        self._prepared = None
+
+    def _bind(self, num_layers, latent_dim, rope_dim, dtype, device):
+        if any(type(n) is not int or n < 1 for n in (num_layers, latent_dim, rope_dim)):
+            raise ValueError("MLA cache geometry must be positive integers")
+        if dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("MLA cache must retain released BF16 or FP32 precision")
+        geometry = (num_layers, latent_dim, rope_dim, dtype, torch.device(device))
+        if self._geometry is not None and self._geometry != geometry:
+            raise ValueError("MLA cache geometry cannot change")
+        if self._geometry is None:
+            self._geometry = geometry
+            self._positions = torch.arange(self.max_tokens, device=device)
+
+    def _new_record(self):
+        layers, latent, rope, dtype, device = self._geometry
+        return _MLARecord(
+            torch.zeros(layers, self.max_tokens, latent, dtype=dtype, device=device),
+            torch.zeros(layers, self.max_tokens, rope, dtype=dtype, device=device),
+            torch.zeros(layers, dtype=torch.int64, device=device),
+            torch.zeros(layers, dtype=torch.int64, device=device),
+        )
+
+    def reserve(self, capacity, num_layers, latent_dim, rope_dim, dtype, device):
+        if self._capacity is not None or self._records or type(capacity) is not int or capacity < 1:
+            raise ValueError("reserve MLA rows once before admission")
+        self._bind(num_layers, latent_dim, rope_dim, dtype, device)
+        self._capacity = capacity
+        self._free_records = [self._new_record() for _ in range(capacity)]
+
+    def prepare_rows(self, capacities, *, token_budget=None):
+        if self._records:
+            raise RuntimeError("evict MLA rows before reprovisioning")
+        ids = _checked_seq_ids(tuple(capacities))
+        if self._capacity is not None and len(ids) > self._capacity:
+            raise ValueError("MLA admission exceeds reserved rows")
+        if any(type(n) is not int or n < 1 for n in capacities.values()):
+            raise ValueError("MLA row lengths must be positive")
+        # Fixed window storage is already charged at reserve; the target token
+        # budget does not allocate or charge these ring buffers a second time.
+        self._prepared = set(ids)
+
+    def allocate(self, seq_ids, num_layers, latent_dim, rope_dim, dtype, device):
+        ids = _checked_seq_ids(seq_ids)
+        self._bind(num_layers, latent_dim, rope_dim, dtype, device)
+        if any(sid in self._records for sid in ids):
+            raise ValueError("MLA sequence already allocated")
+        if self._capacity is not None:
+            if self._prepared is None or not set(ids) <= self._prepared:
+                raise ValueError("prepare admitted MLA rows before allocation")
+            if len(ids) > len(self._free_records):
+                raise ValueError("MLA reserved row capacity exceeded")
+        for sid in ids:
+            record = self._new_record() if self._capacity is None else self._free_records.pop()
+            record.latent.zero_()
+            record.rope_key.zero_()
+            record.ends.zero_()
+            record.floors.zero_()
+            self._records[sid] = record
+
+    def _checked(self, seq_ids, layer_idx):
+        ids = _checked_seq_ids(seq_ids)
+        if self._geometry is None:
+            raise RuntimeError("allocate MLA geometry before use")
+        if type(layer_idx) is not int or not 0 <= layer_idx < self._geometry[0]:
+            raise ValueError("invalid MLA layer index")
+        if any(sid not in self._records for sid in ids):
+            raise KeyError("unknown MLA sequence")
+        return ids
+
+    def append(self, seq_ids, layer_idx, latent, rope_key, *, counts=None, positions=None):
+        ids = self._checked(seq_ids, layer_idx)
+        _, rank, rope, dtype, device = self._geometry
+        if latent.ndim != 3 or latent.shape[0] != len(ids) or latent.shape[-1] != rank or latent.shape[1] < 1:
+            raise ValueError("MLA latent must be [B,S,latent_dim] with positive S")
+        width = latent.shape[1]
+        if rope_key.shape != (len(ids), width, rope):
+            raise ValueError("MLA RoPE key must be [B,S,rope_dim]")
+        if any(t.dtype != dtype or t.device != device for t in (latent, rope_key)):
+            raise ValueError("MLA cache input dtype/device mismatch")
+        if counts is None:
+            counts = torch.full((len(ids),), width, dtype=torch.int64, device=device)
+        if counts.shape != (len(ids),) or counts.dtype != torch.int64 or counts.device != device:
+            raise ValueError("MLA counts must be device int64 [B]")
+        torch._assert_async(((counts >= 0) & (counts <= width)).all(), "invalid MLA append counts")
+        ends = self.lengths(ids, layer_idx)
+        expected = ends[:, None] + torch.arange(width, device=device)
+        if positions is not None:
+            if positions.shape != expected.shape or positions.dtype != torch.int64 or positions.device != device:
+                raise ValueError("MLA positions must be device int64 [B,S]")
+            valid = torch.arange(width, device=device)[None] < counts[:, None]
+            torch._assert_async(((positions == expected) | ~valid).all(), "MLA append positions must be contiguous absolute positions")
+        for row, sid in enumerate(ids):
+            record = self._records[sid]
+            end = ends[row] + counts[row]
+            absolute = end - 1 - (end - 1 - self._positions).remainder(self.max_tokens)
+            source = (absolute - ends[row]).clamp(0, width - 1)
+            write = ((absolute >= ends[row]) & (absolute < end))[:, None]
+            record.latent[layer_idx].copy_(torch.where(write, latent[row].index_select(0, source), record.latent[layer_idx]))
+            record.rope_key[layer_idx].copy_(torch.where(write, rope_key[row].index_select(0, source), record.rope_key[layer_idx]))
+            record.ends[layer_idx].copy_(end)
+            record.floors[layer_idx].copy_(torch.maximum(record.floors[layer_idx], (end - self.max_tokens).clamp_min(0)))
+
+    def lengths(self, seq_ids, layer_idx=0):
+        ids = self._checked(seq_ids, layer_idx)
+        return (torch.stack([self._records[sid].ends[layer_idx] for sid in ids]) if ids else
+                torch.empty(0, dtype=torch.int64, device=self._geometry[-1]))
+
+    def slice_rows(self, seq_ids, layer_idx=0):
+        ids = self._checked(seq_ids, layer_idx)
+        rows = []
+        for sid in ids:
+            record = self._records[sid]
+            end = record.ends[layer_idx:layer_idx + 1]
+            positions = end[:, None] - 1 - (end[:, None] - 1 - self._positions).remainder(self.max_tokens)
+            mask = (positions >= (end[:, None] - self.window).clamp_min(0)) & (positions >= record.floors[layer_idx])
+            rows.append(MLADraftKVSlice(record.latent[layer_idx:layer_idx + 1],
+                                       record.rope_key[layer_idx:layer_idx + 1], positions, mask, end))
+        return tuple(rows)
+
+    def rollback(self, seq_ids, accepted_counts):
+        ids = self._checked(seq_ids, 0)
+        if (accepted_counts.shape != (len(ids),) or accepted_counts.dtype != torch.int64
+                or accepted_counts.device != self._geometry[-1]):
+            raise ValueError("MLA rollback requires absolute device int64 lengths")
+        # Validate the whole transaction before the first record is changed.
+        for row, sid in enumerate(ids):
+            record = self._records[sid]
+            length = accepted_counts[row]
+            torch._assert_async(((length >= 0) & (length <= record.ends)
+                                 & ((length - self.window).clamp_min(0) >= record.floors)).all(),
+                                "MLA rollback exceeds retained complete window")
+        for row, sid in enumerate(ids):
+            record = self._records[sid]
+            positions = record.ends[:, None] - 1 - (record.ends[:, None] - 1 - self._positions).remainder(self.max_tokens)
+            keep = ((positions >= record.floors[:, None]) & (positions < accepted_counts[row]))[..., None]
+            record.latent.copy_(torch.where(keep, record.latent, 0))
+            record.rope_key.copy_(torch.where(keep, record.rope_key, 0))
+            record.ends.copy_(accepted_counts[row].expand_as(record.ends))
+
+    def evict(self, seq_ids):
+        ids = self._checked(seq_ids, 0)
+        for sid in ids:
+            record = self._records.pop(sid)
+            if self._capacity is not None:
+                self._free_records.append(record)
+
+    finish = evict
+
+    @property
+    def bytes_per_token(self):
+        layers, rank, rope, dtype, _ = self._geometry
+        return layers * (rank + rope) * torch.empty((), dtype=dtype).element_size()
+
+    @property
+    def bytes_per_sequence(self):
+        return self.max_tokens * self.bytes_per_token + self._geometry[0] * 2 * 8
+
+    @property
+    def reserved_bytes(self):
+        if self._geometry is None:
+            return 0
+        return ((len(self._records) + len(self._free_records)) * self.bytes_per_sequence
+                + self._positions.numel() * self._positions.element_size())
+
+    def stats(self):
+        return dict(num_sequences=len(self._records), sequence_ids=tuple(self._records),
+                    allocated_bytes=self.reserved_bytes,
+                    logical_lengths=None if self._geometry is None else self.lengths(tuple(self._records)))

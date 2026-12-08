@@ -1225,7 +1225,8 @@ class BatchGenWorker:
 		)
 		from batchgen.worker.spec_tap_store import SpecHiddenTapStore
 		self.spec_tap_store = SpecHiddenTapStore(
-			() if self._spec_settings is None else self._spec_settings.capture_layer_indices)
+			() if self._spec_settings is None else self._spec_settings.capture_layer_indices,
+			capture_spec=None if self._spec_settings is None else self._spec_settings.capture_spec)
 		self._spec_runtime = None
 		self.draft_allocation_bytes = 0
 		self.resident_draft_allocation_bytes = 0
@@ -1841,7 +1842,7 @@ class BatchGenWorker:
 		ctx = GPUKVFixedSizeContext(
 			rank=self.rank, local_rank=self.local_rank,
 			huggingface_ckpt_name=self.huggingface_ckpt_name,
-			draft_bytes_per_token=(0 if self._spec_runtime is None else self._spec_runtime.draft_bytes_per_token),
+			draft_bytes_per_token=(0 if self._spec_runtime is None else self._spec_runtime.draft_pool_bytes_per_token),
 			gpu_kv_cache_size_gb=(
 				self.gpu_kv_cache_size_gb
 				if gpu_kv_cache_size_gb is None else gpu_kv_cache_size_gb

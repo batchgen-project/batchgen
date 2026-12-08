@@ -38,7 +38,7 @@ def hf_config(name):
                     draft_vocab_size=None, rope_theta=500000.0,
                     rope_scaling=dict(factor=8.0, high_freq_factor=4.0, low_freq_factor=1.0,
                                       original_max_position_embeddings=8192, rope_type="llama3"))
-    return dict(common, dflash_config=dict(mask_token_id=200000, target_layer_ids=[1, 9, 17, 25, 33]),
+    return dict(common, architectures=["DFlashDraftModel"], dflash_config=dict(mask_token_id=200000, target_layer_ids=[1, 9, 17, 25, 33]),
                 block_size=10, num_hidden_layers=8, attention_bias=True, rms_norm_eps=1e-5,
                 rope_theta=150000, rope_scaling=dict(beta_fast=32.0, beta_slow=1.0, factor=32.0,
                     original_max_position_embeddings=4096, rope_type="yarn", truncate=False))

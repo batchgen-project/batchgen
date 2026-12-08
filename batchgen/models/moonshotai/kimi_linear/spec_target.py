@@ -12,6 +12,8 @@ from functools import partial
 
 import torch
 
+from batchgen.contracts.spec_algorithm import DraftParallelLayout
+from .layer_body import validate_hidden_capture
 from .kda_spec_verify import (
     KDAVerifyInputs,
     kda_advance_accepted_only,
@@ -24,6 +26,8 @@ MODULE_CONTRACT = {
     "state_lifetime": "phase",
     "owned_mutable_state": ("KimiSpecTargetInterface._pending",),
     "allowed_collaborators": (
+        "batchgen.contracts.spec_algorithm",
+        "batchgen.models.moonshotai.kimi_linear.layer_body",
         "batchgen.models.moonshotai.kimi_linear.kda_spec_verify",
         "batchgen.models.moonshotai.kimi_linear.dsa_decode",
         "batchgen.models.moonshotai.kimi_linear.serving_modules",
@@ -217,6 +221,31 @@ class KimiSpecTargetInterface:
         return operators
 
     @property
+    def draft_parallel_layout(self):
+        # The serving strategy installs these coordinates from its planned
+        # attention layout. Standalone nn.Embedding/Linear models are TP1.
+        layer = self.model.model.layers[0]
+        attn = getattr(layer.self_attn, "module", layer.self_attn)
+        if isinstance(self.model.model.embed_tokens, torch.nn.Embedding) and isinstance(self.model.lm_head, torch.nn.Linear):
+            return DraftParallelLayout(1, 0)
+        if not all(hasattr(attn, name) for name in ("attn_tp_size", "attn_tp_rank", "attn_tp_group")):
+            raise ValueError("target has no declared draft-compatible TP layout")
+        layout = DraftParallelLayout(attn.attn_tp_size, attn.attn_tp_rank)
+        if layout.tp_size > 1 and attn.attn_tp_group is None:
+            raise ValueError("target TP layout has no process group")
+        if (self.model.model.embed_tokens.tp_group is not attn.attn_tp_group
+                or self.model.lm_head.tp_group is not attn.attn_tp_group
+                or self.model.lm_head.tp_size != layout.tp_size):
+            raise ValueError("target vocabulary and draft TP layouts disagree")
+        return layout
+
+    def draft_all_reduce(self, tensor):
+        layer = self.model.model.layers[0]
+        attn = getattr(layer.self_attn, "module", layer.self_attn)
+        torch.distributed.all_reduce(tensor, group=attn.attn_tp_group)
+        return tensor
+
+    @property
     def embed_tokens(self):
         return self.model.model.embed_tokens
 
@@ -240,7 +269,7 @@ class KimiSpecTargetInterface:
         self, *, slot_indices: torch.Tensor, checkpoint_budget_bytes: int,
         mla_verify_inputs: dict, input_ids=None, inputs_embeds=None,
         capture_layer_indices: tuple[int, ...] = (), capture_buffers=None,
-        mla_verify_fn=None, valid_token_widths=None,
+        mla_verify_fn=None, valid_token_widths=None, capture_spec=None,
     ) -> KimiSpecVerifyResult:
         """Verify [B,S] token ids or [B,S,H] embeddings without changing live KDA.
 
@@ -260,6 +289,9 @@ class KimiSpecTargetInterface:
         batch, width = shape[:2]
         if slot_indices.shape != (batch,):
             raise ValueError("slot_indices must contain one entry per sequence")
+        capture_spec = validate_hidden_capture(len(self.model.model.layers), capture_layer_indices,
+                                               capture_spec=capture_spec)
+        capture_layer_indices = capture_spec.target_layer_ids
         manager = self.kda_state_manager
         tier = manager.select_speculative_kda_tier(
             batch, width, checkpoint_budget_bytes=checkpoint_budget_bytes
@@ -276,7 +308,7 @@ class KimiSpecTargetInterface:
             output = self.model.model(
                 input_ids=input_ids, inputs_embeds=inputs_embeds,
                 capture_layer_indices=capture_layer_indices,
-                capture_buffers=capture_buffers, spec_verify_context=context,
+                capture_buffers=capture_buffers, capture_spec=capture_spec, spec_verify_context=context,
             )
             hidden, captures = output if capture_layer_indices else (output, {})
             # Keep the callable module and its TP collectives/hooks. A one-token

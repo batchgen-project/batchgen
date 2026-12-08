@@ -96,6 +96,8 @@ class Rotary(nn.Module):
         beta_slow=1.0,
         truncate=True,
         attention_factor=None,
+        mscale=None,
+        mscale_all_dim=0.0,
     ):
         super().__init__()
         if theta <= 0 or factor <= 0 or dim % 2:
@@ -122,6 +124,10 @@ class Rotary(nn.Module):
             self.yarn_low, self.yarn_high = max(low, 0), min(high, dim - 1)
             self.attention_factor = (attention_factor if attention_factor is not None else
                                      0.1 * math.log(factor) + 1.0 if factor > 1 else 1.0)
+            if mscale is not None:
+                if attention_factor is not None:
+                    raise ValueError("DeepSeek mscale and attention_factor are mutually exclusive")
+                self.attention_factor = yarn_mscale(factor, mscale) / yarn_mscale(factor, mscale_all_dim)
             if self.attention_factor <= 0:
                 raise ValueError("YARN attention_factor must be positive")
 
@@ -175,6 +181,78 @@ class Rotary(nn.Module):
         if self.interleaved:
             return torch.stack((left, right), dim=-1).flatten(-2).to(x.dtype)
         return torch.cat((left, right), dim=-1).to(x.dtype)
+
+
+def yarn_mscale(factor, multiplier):
+    if not math.isfinite(multiplier) or multiplier < 0:
+        raise ValueError("YaRN mscale must be finite and nonnegative")
+    return 1.0 if factor <= 1 else 1.0 + 0.1 * multiplier * math.log(factor)
+
+
+class DraftMLAAttention(nn.Module):
+    """MLA with replicated compressed KV and explicitly sharded attention heads."""
+
+    def __init__(self, cfg, *, layout, reduce=None):
+        super().__init__()
+        if cfg.num_attention_heads % layout.tp_size:
+            raise ValueError("draft attention heads must divide the TP layout")
+        if layout.tp_size > 1 and not callable(reduce):
+            raise ValueError("sharded draft attention requires a sum reduction")
+        self.layout, self.reduce = layout, reduce
+        self.num_heads = cfg.num_attention_heads // layout.tp_size
+        self.nope_dim, self.rope_dim = cfg.qk_nope_head_dim, cfg.qk_rope_head_dim
+        self.kv_rank, self.v_dim = cfg.kv_lora_rank, cfg.v_head_dim
+        self.window = cfg.attention_window
+        self.q_a_proj = nn.Linear(cfg.hidden_size, cfg.q_lora_rank, bias=False)
+        self.q_a_layernorm = RMSNorm(cfg.q_lora_rank, cfg.rms_norm_eps)
+        self.q_b_proj = nn.Linear(cfg.q_lora_rank, self.num_heads * (self.nope_dim + self.rope_dim), bias=False)
+        self.kv_a_proj_with_mqa = nn.Linear(cfg.hidden_size, self.kv_rank + self.rope_dim, bias=False)
+        self.kv_a_layernorm = RMSNorm(self.kv_rank, cfg.rms_norm_eps)
+        self.kv_b_proj = nn.Linear(self.kv_rank, self.num_heads * (self.nope_dim + self.v_dim), bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.v_dim, cfg.hidden_size, bias=False)
+        self.rotary = Rotary(
+            self.rope_dim, cfg.rope_theta, cfg.rope_scaling_factor,
+            interleaved=cfg.rope_interleave, rope_type=cfg.rope_type,
+            original_context=cfg.rope_original_context,
+            beta_fast=cfg.rope_beta_fast, beta_slow=cfg.rope_beta_slow,
+            mscale=cfg.rope_mscale, mscale_all_dim=cfg.rope_mscale_all_dim,
+        )
+        self.softmax_scale = ((self.nope_dim + self.rope_dim) ** -0.5
+                              * yarn_mscale(cfg.rope_scaling_factor, cfg.rope_mscale_all_dim) ** 2)
+
+    def project_kv(self, hidden, positions):
+        latent, key = self.kv_a_proj_with_mqa(hidden).split((self.kv_rank, self.rope_dim), -1)
+        return self.kv_a_layernorm(latent), self.rotary(key.unsqueeze(2), positions).squeeze(2)
+
+    def forward(self, hidden, positions, *, context):
+        if len(context) != hidden.shape[0]:
+            raise ValueError("MLA context must contain exactly one slice per row")
+        batch, width, _ = hidden.shape
+        query = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden))).reshape(
+            batch, width, self.num_heads, self.nope_dim + self.rope_dim)
+        q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
+        query = torch.cat((q_nope, self.rotary(q_rope, positions)), -1)
+        latent, rope_key = self.project_kv(hidden, positions)
+        outputs = []
+        for row, cached in enumerate(context):
+            combined = torch.cat((cached.latent, latent[row:row + 1]), 1)
+            key_rope = torch.cat((cached.rope_key, rope_key[row:row + 1]), 1)
+            projected = self.kv_b_proj(combined).reshape(1, -1, self.num_heads, self.nope_dim + self.v_dim)
+            key_nope, value = projected.split((self.nope_dim, self.v_dim), -1)
+            key = torch.cat((key_nope, key_rope.unsqueeze(2).expand(-1, -1, self.num_heads, -1)), -1)
+            key_positions = torch.cat((cached.positions, positions[row:row + 1]), 1)
+            valid = torch.cat((cached.mask, torch.ones_like(positions[row:row + 1], dtype=torch.bool)), 1)
+            distance = positions[row:row + 1, :, None] - key_positions[:, None]
+            mask = valid[:, None] & (distance >= 0) & (distance < self.window)
+            attended = F.scaled_dot_product_attention(
+                query[row:row + 1].float().transpose(1, 2), key.float().transpose(1, 2),
+                value.float().transpose(1, 2), attn_mask=mask[:, None],
+                dropout_p=0.0, scale=self.softmax_scale,
+            ).transpose(1, 2).to(hidden.dtype)
+            outputs.append(attended.flatten(-2))
+        attended = torch.cat(outputs) if outputs else hidden.new_empty((0, width, self.num_heads * self.v_dim))
+        output = self.o_proj(attended)
+        return self.reduce(output) if self.layout.tp_size > 1 else output
 
 
 class GatedMLP(nn.Module):
@@ -382,6 +460,10 @@ class AlgorithmBase:
     config_type = None
     name = ""
 
+    @property
+    def cache_geometry(self):
+        return self.cfg.num_key_value_heads, self.cfg.head_dim
+
     def __init__(
         self,
         cfg=None,
@@ -533,8 +615,7 @@ class AlgorithmBase:
             self.cache.allocate(
                 ids,
                 self.capability.draft_kv_layers,
-                self.cfg.num_key_value_heads,
-                self.cfg.head_dim,
+                *self.cache_geometry,
                 self.dtype,
                 self.device,
             )

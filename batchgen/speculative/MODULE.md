@@ -150,3 +150,36 @@ state, and reconstruction is mandatory before reuse. Target KV remains owned
 by the injected backend. Native decoder binding, HY4 sparse-context selection
 and learned carrier reduction must be supplied by model integration; these
 algorithm modules do not modify model loading or worker execution.
+
+
+## DFlash2 MLA checkpoint
+
+`DFlash2DraftModel` dispatches independently of the GQA `DFlashDraftModel`.
+The released Kimi draft reads an ordered `CaptureSpec` containing layer IDs,
+`attn_res`, hidden width and checkpoint provenance. Kimi computes each tap with
+the next decoder layer's attention depth mixer without appending to or resetting
+the residual bank. The same helper serves prefill, verify and whole-model graph
+bodies. Host history, prefix snapshots and staged retirement retain that identity;
+a mismatched stream, order, width or provenance fails before reuse.
+
+The five-layer draft uses normalized latent MLA KV, interleaved RoPE and
+DeepSeek YaRN amplitude and softmax scaling. A causal 1024-token attention window
+uses absolute positions. Each ring retains an additional verification block for
+rollback; rollback beyond a complete retained window is rejected. Serving reserves
+all rings before target-pool sizing and charges their measured fixed bytes once,
+including absolute-length metadata. Target pages have zero marginal draft cost.
+Eviction releases a row lease; resume rebuilds the ring from host target history.
+
+The explicit TP1/TP8 draft layout replicates low-rank down projections, latent KV,
+context fusion, norms, convolutions and selector tables. Attention up projections
+split heads, MLP gate/up split intermediate rows, and output/down projections
+split input columns followed by sum reductions. Target embedding and LM-head
+callables retain their own vocabulary collectives. Checkpoint loading validates
+all full tensor names, shapes and dtypes before copying rank-local slices.
+
+Each dynamic grouped convolution wraps both input and output of its sublayer.
+The candidate selector takes the target head's global top-32 logits and conditions
+each proposal on the preceding selected token. It returns the realized conditional
+proposal distribution, including point masses for greedy rows, to rejection
+sampling. Only accepted target features become conditioning KV. Draft depth zero
+still verifies and commits the anchor through the same target transaction.
