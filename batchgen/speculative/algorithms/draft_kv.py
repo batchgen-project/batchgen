@@ -1,4 +1,4 @@
-"""Fixed-capacity per-sequence draft KV buffers with device-resident lengths.
+"""Admission-sized per-sequence draft KV with device-resident lengths.
 
 Logical lengths are device int64 tensors and never cross to the host: no
 method calls item/tolist/cpu/numpy/synchronize or converts a tensor to a
@@ -83,7 +83,9 @@ def _checked_seq_ids(seq_ids: Sequence[int]) -> tuple[int, ...]:
 class DraftKVCacheStore:
     """Per-sequence draft KV records keyed on Python int sequence ids.
 
-    Capacity is fixed at max_tokens per sequence per layer and never grows.
+    The maximum capacity is fixed at max_tokens per sequence per layer.
+    Admission buffers can grow through prepare_rows at retired boundaries;
+    append and rollback never change their capacity.
     Geometry (layers, heads, head_dim, dtype, device) is fixed by the first
     allocate call, including an empty one, and every later call must match it
     exactly. Batch methods accept any subset of allocated ids in any order.
@@ -123,14 +125,24 @@ class DraftKVCacheStore:
         self._reserved = True
 
     def prepare_rows(self, capacities, *, token_budget=None):
-        if self._records:
-            raise RuntimeError("retire and evict draft rows before reprovisioning")
+        """Provision admission at a retired boundary, preserving surviving rows."""
+        if not self._records.keys() <= capacities.keys():
+            raise RuntimeError("evict removed draft rows before reprovisioning")
         if self._capacity is not None and len(capacities) > self._capacity:
             raise ValueError("draft admission exceeds reserved row count")
         if token_budget is not None and sum(capacities.values()) > token_budget:
             raise ValueError("draft admission exceeds the jointly planned token budget")
         if any(type(n) is not int or not 0 < n <= self._max_tokens for n in capacities.values()):
             raise ValueError("draft row capacity must fit the model context")
+        if any(capacities[sid] < rec.k.shape[1] for sid, rec in self._records.items()):
+            raise ValueError("cannot shrink a resident draft row")
+        for sid, rec in self._records.items():
+            extra = capacities[sid] - rec.k.shape[1]
+            if extra:
+                # Growth is an allocator-boundary operation. Preserve all
+                # committed KV and its device cursor; never replay its prefix.
+                rec.k = torch.nn.functional.pad(rec.k, (0, 0, 0, 0, 0, extra))
+                rec.v = torch.nn.functional.pad(rec.v, (0, 0, 0, 0, 0, extra))
         self._row_capacities = dict(capacities)
         self._token_budget = token_budget
 
@@ -295,25 +307,32 @@ class DraftKVCacheStore:
             (new_total <= self._max_tokens).all(),
             "draft KV capacity overflow; capacity never grows",
         )
-        positions = self._positions
+        # Scatter only the supplied block. Scanning/gathering a complete
+        # context for each one-token append makes draft work grow with the
+        # context even though only S locations change.
+        for i, sid in enumerate(ids):
+            torch._assert_async(new_total[i] <= self._records[sid].k.shape[1],
+                                "draft row exceeds admitted page capacity")
         for i, sid in enumerate(ids):
             rec = self._records[sid]
             length = rec.lengths[layer_idx]
-            positions = self._positions[:rec.k.shape[1]]
-            torch._assert_async((new_total[i] <= rec.k.shape[1]), "draft row exceeds admitted page capacity")
+            capacity = rec.k.shape[1]
+            offsets = self._positions[:min(s, capacity)]
+            positions = (length + offsets).remainder(capacity)
             cnt: Any = s if counts is None else counts[i]
             write_mask = (positions >= length) & (positions < length + cnt)
-            # Static-shaped masked write: gather with clamped source indices,
-            # then blend, so no dynamic boolean indexing and no host readback.
+            # Modulo produces distinct destinations even at capacity. Wrapped
+            # lanes are outside the valid append range and preserve old data.
+            # No duplicate scatter index can overwrite a valid final token.
             src_idx = (positions - length).clamp(0, s - 1)
             blend = write_mask[:, None, None]
             buf_k = rec.k[layer_idx]
             buf_v = rec.v[layer_idx]
-            buf_k.copy_(
-                torch.where(blend, k[i].index_select(0, src_idx), buf_k)
+            buf_k.index_copy_(
+                0, positions, torch.where(blend, k[i].index_select(0, src_idx), buf_k.index_select(0, positions))
             )
-            buf_v.copy_(
-                torch.where(blend, v[i].index_select(0, src_idx), buf_v)
+            buf_v.index_copy_(
+                0, positions, torch.where(blend, v[i].index_select(0, src_idx), buf_v.index_select(0, positions))
             )
             rec.lengths[layer_idx] += cnt
 
@@ -523,8 +542,8 @@ class MLADraftKVCacheStore:
         self._free_records = [self._new_record() for _ in range(capacity)]
 
     def prepare_rows(self, capacities, *, token_budget=None):
-        if self._records:
-            raise RuntimeError("evict MLA rows before reprovisioning")
+        if not self._records.keys() <= capacities.keys():
+            raise RuntimeError("evict removed MLA rows before reprovisioning")
         ids = _checked_seq_ids(tuple(capacities))
         if self._capacity is not None and len(ids) > self._capacity:
             raise ValueError("MLA admission exceeds reserved rows")

@@ -68,6 +68,7 @@ def test_p0_1_rope_extends_both_projection_paths(monkeypatch, gpt_cpu_ops, k, wg
     rotary.forward = extend
     context = NS(primary=state.gpu_paged_kv_manager, write=Mock(),
                  view=NS(state=NS(cache_seqlens=torch.tensor([63], dtype=torch.int32)),
+                         plan=NS(ctx_upper=(63,)),
                          write_widths=torch.tensor([k + 1], dtype=torch.int32)))
     with bind_gpt_verify_context(context):
         output = obj._forward_decode(torch.zeros(1, k + 1, 2880, dtype=torch.bfloat16), verify=True)[0]
@@ -446,7 +447,7 @@ def test_p0_9_fp32_sdpa_math_workspace_is_bounded(monkeypatch, tokens):
         calls.append((q.shape, k.shape))
         assert q.dtype == k.dtype == v.dtype == torch.float32
         assert q.shape[0] * q.shape[1] * q.shape[2] * k.shape[2] <= 16 * 1024 * 1024
-        assert k.shape[1] <= 4
+        assert k.numel() + v.numel() <= 128 * 1024 * 1024
         return q.new_empty((*q.shape[:-1], v.shape[-1]))
     monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", sdpa)
     # Shape-only meta tensors exercise production extents without HBM/DRAM allocation.

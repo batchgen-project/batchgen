@@ -66,6 +66,13 @@ single-token attention shape and a committed host-append contract. Multi-token
 whole-model graph capture is outside this interface. Serving uses the eager
 verify path even when single-token decode graphs are enabled.
 
+Verify RoPE lookup capacity comes from the scheduler's launch context bound,
+which includes unretired accepted blocks. Legacy phase metadata contains only
+retired CPU counts and cannot bound device positions. Both fused and ordinary
+QKV projection gather cached RoPE rows before dtype conversion, avoiding a
+full-prefix conversion at each layer. Insufficient rotary-cache capacity fails
+explicitly rather than shortening the lookup table.
+
 ## Blackwell attention plans
 
 The model entry prepares FlashInfer GQA plans from CPU sequence lengths and

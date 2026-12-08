@@ -330,6 +330,15 @@ class DflyTargetKV:
     mask: torch.Tensor
 
 
+class DflyRMSNorm(RMSNorm):
+    """HY native norm: FP32 normalization/scale, then activation-dtype output."""
+
+    def forward(self, x):
+        values = x.float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + self.eps)
+        return (self.weight.float() * normalized).to(x.dtype)
+
+
 class DflyMLA(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -337,12 +346,12 @@ class DflyMLA(nn.Module):
         n = cfg.num_attention_heads
         qdim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
         self.q_a_proj = nn.Linear(cfg.hidden_size, cfg.q_lora_rank, bias=False)
-        self.q_a_layernorm = RMSNorm(cfg.q_lora_rank, cfg.rms_norm_eps)
+        self.q_a_layernorm = DflyRMSNorm(cfg.q_lora_rank, cfg.rms_norm_eps)
         self.q_b_proj = nn.Linear(cfg.q_lora_rank, n * qdim, bias=False)
         self.kv_a_proj_with_mqa = nn.Linear(
             cfg.hidden_size, cfg.kv_lora_rank + cfg.qk_rope_head_dim, bias=False
         )
-        self.kv_a_layernorm = RMSNorm(cfg.kv_lora_rank, cfg.rms_norm_eps)
+        self.kv_a_layernorm = DflyRMSNorm(cfg.kv_lora_rank, cfg.rms_norm_eps)
         self.kv_b_proj = nn.Linear(
             cfg.kv_lora_rank,
             n * (cfg.qk_nope_head_dim + cfg.v_head_dim),
@@ -424,9 +433,9 @@ class DflyMLA(nn.Module):
 class DflyDecoder(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.input_layernorm = DflyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.self_attn = DflyMLA(cfg)
-        self.post_attention_layernorm = RMSNorm(
+        self.post_attention_layernorm = DflyRMSNorm(
             cfg.hidden_size, cfg.rms_norm_eps
         )
         self.mlp = GatedMLP(cfg.hidden_size, cfg.intermediate_size)
@@ -439,8 +448,8 @@ class DflyDecoder(nn.Module):
 class DflyFusion(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.enorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.hnorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.enorm = DflyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.hnorm = DflyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.eh_proj = nn.Linear(
             2 * cfg.hidden_size, cfg.hidden_size, bias=False
         )
@@ -456,8 +465,8 @@ class DflyFusion(nn.Module):
 class DflyHiddenCorrection(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.hidden_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.embed_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.hidden_norm = DflyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.embed_norm = DflyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.gate_proj = nn.Linear(
             2 * cfg.hidden_size,
             cfg.hidden_correction_intermediate_size,
@@ -490,7 +499,7 @@ class HyV4DflyHead(nn.Module):
         self.hidden_correction = DflyHiddenCorrection(cfg)
         self.confidence_head = nn.Module()
         self.confidence_head.proj = nn.Linear(cfg.hidden_size, 1, bias=True)
-        self.final_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.final_norm = DflyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.layers = nn.ModuleList(
             [DflyDecoder(cfg) for _ in range(cfg.dfly_num_hidden_layers)]
         )

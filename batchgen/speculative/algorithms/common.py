@@ -276,12 +276,22 @@ def attend(q, k, v, mask, *, sink=None):
     # Serving supplies one sequence at a time. Reject an oversized caller tile
     # before even allocating repeated FP32 KV, rather than violating the bound
     # when a single query would already exceed it.
-    if q.shape[0] * min(4, q.shape[2]) * (k.shape[1] + int(sink is not None)) > 16 * 1024 * 1024:
-        raise ValueError("attention row tile exceeds the 64 MiB FP32 score budget")
+    score_elements = 16 * 1024 * 1024
+    row_elements = q.shape[0] * (k.shape[1] + int(sink is not None))
+    kv_elements = row_elements * (k.shape[-1] + v.shape[-1])
+    # Even a single head must fit the repeated-KV workspace. The separate
+    # 512 MiB cap permits a full 131K context without unbounded batch expansion.
+    if row_elements > score_elements or kv_elements > 128 * 1024 * 1024:
+        raise ValueError("attention row tile exceeds the FP32 KV/score budget")
     repeats = q.shape[2] // k.shape[2]
+    # Derive both tiles from their actual storage instead of launching one
+    # SDPA for every four heads even for a single short decode query. Keep the
+    # FP32 arithmetic and account for repeated K/V when choosing the head tile.
+    # At least one head is necessary even when its KV alone exceeds the budget.
+    head_tile = min(q.shape[2], max(1, score_elements // max(1, kv_elements)))
     outputs = []
-    for first_head in range(0, q.shape[2], 4):
-        last_head = min(q.shape[2], first_head + 4)
+    for first_head in range(0, q.shape[2], head_tile):
+        last_head = min(q.shape[2], first_head + head_tile)
         heads = last_head - first_head
         kv_heads = torch.arange(first_head, last_head, device=k.device) // repeats
         key = k.index_select(2, kv_heads).float().transpose(1, 2)
@@ -290,7 +300,7 @@ def attend(q, k, v, mask, *, sink=None):
             key = F.pad(key, (0, 0, 0, 1))
             value = F.pad(value, (0, 0, 0, 1))
         # At most 16M FP32 score elements (64 MiB) per SDPA call.
-        chunk = max(1, (16 * 1024 * 1024) // max(1, q.shape[0] * heads * key.shape[2]))
+        chunk = max(1, score_elements // max(1, q.shape[0] * heads * key.shape[2]))
         chunks = []
         for start in range(0, q.shape[1], chunk):
             stop = min(q.shape[1], start + chunk)
@@ -351,23 +361,29 @@ class Attention(nn.Module):
         ), self.v_proj(x).reshape(shape)
 
     def forward(self, x, positions, *, context=None, causal=True):
-        if isinstance(context, tuple):
-            rows = [self.forward(x[i:i + 1], positions[i:i + 1], context=row, causal=causal)
-                    for i, row in enumerate(context)]
-            if rows:
-                return tuple(torch.cat(parts, dim=0) for parts in zip(*rows))
-            empty_kv = x.new_empty((0, x.shape[1], self.num_kv_heads, self.head_dim))
-            return x.new_empty((0, x.shape[1], self.o_proj.out_features)), empty_kv, empty_kv
         q = self.rotary(
             self.q_norm(self.q_proj(x).reshape(*x.shape[:2], self.num_heads, self.head_dim)),
             positions,
         )
         k, v = self.project_kv(x, positions)
+        if isinstance(context, tuple):
+            if len(context) != x.shape[0]:
+                raise ValueError("one draft KV row is required per input sequence")
+            rows = [self._attend(q[i:i + 1], k[i:i + 1], v[i:i + 1], row, causal)
+                    for i, row in enumerate(context)]
+            output = (torch.cat(rows, dim=0) if rows else
+                      q.new_empty((*q.shape[:2], self.num_heads * self.head_dim)))
+        else:
+            output = self._attend(q, k, v, context, causal)
+        return self.o_proj(output), k, v
+
+    def _attend(self, q, k, v, context, causal):
+        batch, width = q.shape[:2]
         local_mask = torch.ones(
-            (*x.shape[:2], x.shape[1]), dtype=torch.bool, device=x.device
+            (batch, width, width), dtype=torch.bool, device=q.device
         )
         if causal:
-            p = torch.arange(x.shape[1], device=x.device)
+            p = torch.arange(width, device=q.device)
             local_mask = local_mask & (p[None, :] <= p[:, None])[None]
         if context is None:
             all_k, all_v, mask = k, v, local_mask
@@ -377,15 +393,14 @@ class Attention(nn.Module):
                 torch.cat((context.v, v), dim=1),
             )
             visible = (
-                torch.arange(context.k.shape[1], device=x.device)[None]
+                torch.arange(context.k.shape[1], device=q.device)[None]
                 < context.lengths[:, None]
             )
             mask = torch.cat(
-                (visible[:, None].expand(-1, x.shape[1], -1), local_mask),
+                (visible[:, None].expand(-1, width, -1), local_mask),
                 dim=-1,
             )
-        output = attend(q, all_k, all_v, mask).flatten(-2)
-        return self.o_proj(output), k, v
+        return attend(q, all_k, all_v, mask).flatten(-2)
 
 
 class DecoderLayer(nn.Module):
@@ -591,23 +606,23 @@ class AlgorithmBase:
         }
 
     def _save_taps(self, view, taps, counts, *, initial=False):
+        chosen = {}
+        for layer, x in taps.items():
+            torch._assert_async(((counts >= 0) & (counts <= x.shape[1])).all(),
+                                "hidden tap count exceeds the captured block")
+            chosen[layer] = x.gather(
+                1, (counts - 1).clamp_min(0)[:, None, None].expand(-1, 1, x.shape[-1])
+            ).squeeze(1)
         for row, (seq, epoch) in enumerate(
             zip(view.state.batch_key, view.state.row_epochs)
         ):
             values = {}
-            for layer, x in taps.items():
-                chosen = (
-                    x[row]
-                    .gather(
-                        0, (counts[row] - 1).clamp_min(0).expand(1, x.shape[-1])
-                    )
-                    .squeeze(0)
-                )
+            for layer, selected in chosen.items():
                 values[layer] = (
-                    chosen
+                    selected[row]
                     if initial
                     else torch.where(
-                        counts[row] > 0, chosen, self._rows[seq][1][layer]
+                        counts[row] > 0, selected[row], self._rows[seq][1][layer]
                     )
                 )
             self._rows[seq] = (epoch, values)
@@ -677,9 +692,9 @@ class AlgorithmBase:
             raise ValueError(
                 "target lm_head must return the complete global vocabulary"
             )
-        probs = self._probabilities(logits)
         if self.sampling == "greedy":
             return logits.argmax(dim=-1), None
+        probs = self._probabilities(logits)
         # Inverse CDF uses resident random draws and handles empty batches.
         cdf = probs.cumsum(-1)
         draws = (

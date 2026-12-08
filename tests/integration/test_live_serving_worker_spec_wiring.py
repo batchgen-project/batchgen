@@ -246,6 +246,84 @@ def test_live_stepper_retired_counts_host_kv_eviction_resume(tmp_path, monkeypat
     assert store.entries == {} and not hasattr(store, "device_rows")
 
 
+@pytest.mark.parametrize('name', ['eagle3', 'dflash'])
+def test_live_boundary_preserves_survivors_and_primes_only_resumed_rows(tmp_path, monkeypatch, name):
+    worker, control, seqs, store, runtime, pool, host, dma = live_runtime(tmp_path, monkeypatch, name)
+    retire_step(worker, control, seqs, 0)
+    dma.poll_retired_offloads()
+    prime = Mock(wraps=runtime.algorithm.on_prefill)
+    restore = Mock(wraps=store.restore)
+    monkeypatch.setattr(runtime.algorithm, 'on_prefill', prime)
+    monkeypatch.setattr(store, 'restore', restore)
+    records = dict(runtime.algorithm.cache._records)
+    before = {sid: (record.k.clone(), record.v.clone(), record.lengths.clone())
+              for sid, record in records.items()}
+    # Reordering and repeated allocator boundaries retain all committed data.
+    control.bind(seqs[::-1], model_context_length=128)
+    control.bind(seqs, model_context_length=128)
+    prime.assert_not_called()
+    assert all(call.args[0] == () for call in restore.call_args_list)
+    for sid, record in records.items():
+        assert runtime.algorithm.cache._records[sid] is record
+        for actual, expected in zip((record.k, record.v, record.lengths), before[sid]):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    retire_step(worker, control, seqs, 1)
+    dma.poll_retired_offloads()
+    runtime.on_sequences_evicted([seqs[0].global_idx])
+    survivor = runtime.algorithm.cache._records[seqs[1].global_idx]
+    control.bind(seqs, model_context_length=128)
+    assert prime.call_count == 1
+    assert prime.call_args.args[0].state.batch_key == (seqs[0].global_idx,)
+    assert restore.call_args.args[0] == (seqs[0].uuid,)
+    assert runtime.algorithm.cache._records[seqs[1].global_idx] is survivor
+    retire_step(worker, control, seqs, 2)
+
+
+def test_native_mtp_boundary_grows_pages_without_resetting_cursors():
+    from batchgen.models.spec_verify_contexts import NativePagedDraftCache
+    pool = NS(allocate_pages_for_sequences=Mock(), rebuild_page_table=Mock())
+    cache = NativePagedDraftCache(model=NS(), max_rows=3, max_tokens=256, device='cpu')
+    cache.manager = pool
+    cache.prepare_rows({1: 64, 2: 64}, token_budget=128)
+    cache.allocate((1, 2))
+    cache.append((1, 2), 0, torch.empty(2, 63, 1, 4))
+    cursors = dict(cache._lengths)
+    cache.prepare_rows({2: 64, 1: 128, 3: 64}, token_budget=256)
+    cache.allocate((3,))
+    assert all(cache._lengths[sid] is value for sid, value in cursors.items())
+    assert cache.lengths((2, 1, 3)).tolist() == [63, 63, 0]
+    pool.allocate_pages_for_sequences.assert_called_with((2, 1, 3), [64, 128, 64])
+    cache.bind_active_rows((3,))
+    pool.rebuild_page_table.assert_called_with((3,))
+    cache.bind_active_rows((2, 1, 3))
+    pool.rebuild_page_table.assert_called_with((2, 1, 3))
+    with pytest.raises(ValueError, match='shrink'):
+        cache.prepare_rows({1: 64, 2: 64, 3: 64}, token_budget=192)
+
+
+def test_surviving_rank_joins_remote_prefill_without_replaying_local_rows(tmp_path, monkeypatch):
+    worker, control, seqs, store, runtime, pool, host, dma = live_runtime(tmp_path, monkeypatch)
+    retire_step(worker, control, seqs, 0)
+    dma.poll_retired_offloads()
+    records = dict(runtime.algorithm.cache._records)
+    before = {sid: record.lengths.clone() for sid, record in records.items()}
+    # A peer admits four rows with a 600-token history. This rank retains all
+    # local rows and must join the same tiled native collective schedule.
+    runtime.control = NS(uniform=torch.rand, history_width=Mock(side_effect=[600, 4]))
+    run = Mock(wraps=runtime.algorithm._run)
+    monkeypatch.setattr(runtime.algorithm, '_run', run)
+    native = NS(bind_active_rows=Mock())
+    runtime.native_resources = native
+    control.bind(seqs, model_context_length=128)
+    assert run.call_count == 5  # ceil((600 - 1) / (512 / 4))
+    assert [call.args[2].shape for call in run.call_args_list] == [(0, 128)] * 4 + [(0, 87)]
+    assert all(call.args[0].state.batch_key == () for call in run.call_args_list)
+    assert [call.args[0] for call in native.bind_active_rows.call_args_list] == [(), tuple(records)]
+    assert all(runtime.algorithm.cache._records[sid] is record for sid, record in records.items())
+    for sid, record in records.items():
+        torch.testing.assert_close(record.lengths, before[sid], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize('draft_bytes', [0, 3 * 1024**2])
 @pytest.mark.parametrize('headroom', [0, 1024**2])
 def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_bytes, headroom):

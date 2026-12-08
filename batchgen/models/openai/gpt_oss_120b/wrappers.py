@@ -1312,21 +1312,24 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # === Stage 1+2: Project Q, K, V + RoPE ===
 
         max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
-        rope_seqlen = max_seqlen + seq_len - 1 if verify_context is not None else max_seqlen
+        # Phase metadata reflects retired CPU counts. A speculative launch can
+        # already be one accepted block ahead on device. Size the lookup from
+        # the scheduler's launch bound, which includes every unretired block.
+        rope_seqlen = (max(verify_context.view.plan.ctx_upper, default=0) + seq_len
+                       if verify_context is not None else max_seqlen)
         rotary = self.module.rotary_emb
         if rope_seqlen > rotary.cos_cached.shape[0]:
             rotary(hidden_states, seq_len=rope_seqlen)
-        rope_seqlen = min(rope_seqlen, rotary.cos_cached.shape[0])
+        if rope_seqlen > rotary.cos_cached.shape[0]:
+            raise ValueError("RoPE cache does not cover the decode launch bound")
 
         if self._use_wgmma and cache_seqlens is not None:
             from batchgen.attention.fused_kernels import cuda_qkv_wgmma
             if False:  # was: diagnostic print to verify eager path uses WGMMA
                 print("[WGMMA-QKV] eager decode: using cuda_qkv_wgmma (layer 0)")
             max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
-            cos_table = self.module.rotary_emb.cos_cached[:rope_seqlen].to(hidden_states.dtype)
-            sin_table = self.module.rotary_emb.sin_cached[:rope_seqlen].to(hidden_states.dtype)
-            rope_cos = cos_table[current_token_position]  # [batch * seq_len, head_dim]
-            rope_sin = sin_table[current_token_position]  # [batch * seq_len, head_dim]
+            rope_cos = rotary.cos_cached[current_token_position].to(hidden_states.dtype)
+            rope_sin = rotary.sin_cached[current_token_position].to(hidden_states.dtype)
 
             hidden_2d = hidden_states.reshape(batch * seq_len, -1)
             query, key, value = cuda_qkv_wgmma(
@@ -1347,10 +1350,9 @@ class GptOssAttnWrapper(AttnWrapperBase):
             value = value.view(batch, seq_len, self.num_kv_heads, self.head_dim)
 
             if cache_seqlens is not None:
-                max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
-                cos, sin = self.module.rotary_emb(value.transpose(1, 2), seq_len=rope_seqlen)
-                cos = cos[current_token_position].view(batch, seq_len, self.head_dim)
-                sin = sin[current_token_position].view(batch, seq_len, self.head_dim)
+                # Convert only selected rows, not the full context at every layer.
+                cos = rotary.cos_cached[current_token_position].to(value.dtype).view(batch, seq_len, self.head_dim)
+                sin = rotary.sin_cached[current_token_position].to(value.dtype).view(batch, seq_len, self.head_dim)
             else:
                 cos, sin = self.module.rotary_emb(value.transpose(1, 2), seq_len=1)
                 cos = cos[:1]
