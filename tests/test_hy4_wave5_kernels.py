@@ -280,7 +280,7 @@ def _mla_inputs(batch):
             torch.zeros(batch, 2, dtype=torch.int32), torch.ones(batch, dtype=torch.int32)]
 
 
-@pytest.mark.parametrize("batch,splits", [(0, 16), (4, 16), (5, 8), (16, 8), (32, 8), (96, 8), (97, 4), (128, 4)])
+@pytest.mark.parametrize("batch,splits", [(0, 16), (4, 16), (5, 8), (16, 8), (32, 4), (96, 4), (97, 2), (128, 2)])
 @pytest.mark.parametrize("override", [None, 2, 16])
 def test_mla_default_splits_and_pipeline(cpu_module, monkeypatch, batch, splits, override):
     kernel, _ = cpu_module("batchgen_kernels/triton/mla_h8_decode.py")

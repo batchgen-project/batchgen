@@ -111,6 +111,17 @@ if triton is not None:
             acc += tl.load(recv_ptr + peer * N + offsets, offsets < N, 0).to(tl.float32)
         tl.store(out_ptr + offsets, acc, offsets < N)
 
+    @triton.jit
+    def _sum_dp_self_and_peers_bf16(
+        self_ptr, peers_ptr, out_ptr, N: tl.constexpr, NUM_PEERS: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < N
+        acc = tl.load(self_ptr + offsets, mask, 0).to(tl.float32)
+        for peer in tl.static_range(NUM_PEERS):
+            acc += tl.load(peers_ptr + peer * N + offsets, mask, 0).to(tl.float32)
+        tl.store(out_ptr + offsets, acc, mask)
+
 
 @dataclass
 class _BucketRowMaps:
@@ -322,8 +333,7 @@ class HyV4DecodeStepGraph:
                 PyNcclCommunicator,
             )
 
-            if (self.dp_size > 1 and self.dp_group is not None
-                    and not (2 <= self.dp_size <= 4 and self._dp_ranks is not None)):
+            if self.dp_size > 1 and self.dp_group is not None:
                 comm = PyNcclCommunicator(self.dp_group, device=self.device)
                 if comm.available:
                     self._dp_comm = comm
@@ -672,6 +682,28 @@ class HyV4DecodeStepGraph:
         """Gather DP rows directly from each peer for small CUDA groups."""
         local = local.contiguous()
         if (local.is_cuda and self.device.type == "cuda"
+                and 2 <= self.dp_size <= 4 and self._dp_comm is not None
+                and hasattr(self._dp_comm, "send") and hasattr(self._dp_comm, "recv")
+                and hasattr(self._dp_comm, "nccl")):
+            m = local.shape[0]
+            if (dp_gathered.shape != (self.dp_size * m, *local.shape[1:])
+                    or dp_gathered.dtype != local.dtype
+                    or dp_gathered.device != local.device
+                    or not dp_gathered.is_contiguous()):
+                raise ValueError("HyV4DecodeStepGraph: invalid DP all-gather output")
+            dp_gathered[self.dp_rank * m:(self.dp_rank + 1) * m].copy_(local)
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.nccl.ncclGroupStart()
+                try:
+                    for peer_dp in range(self.dp_size):
+                        if peer_dp != self.dp_rank:
+                            self._dp_comm.send(local, dst=peer_dp)
+                            self._dp_comm.recv(
+                                dp_gathered[peer_dp * m:(peer_dp + 1) * m], src=peer_dp,
+                            )
+                finally:
+                    self._dp_comm.nccl.ncclGroupEnd()
+        elif (local.is_cuda and self.device.type == "cuda"
                 and 2 <= self.dp_size <= 4 and self._dp_ranks is not None
                 and self.dp_group is not None):
             m = local.shape[0]
@@ -700,6 +732,53 @@ class HyV4DecodeStepGraph:
     def _dp_reduce_scatter(self, my_slice: torch.Tensor, tp_reduced: torch.Tensor) -> None:
         """Exchange one slice per DP peer, then sum in FP32 before the store."""
         if (tp_reduced.is_cuda and self.device.type == "cuda"
+                and 2 <= self.dp_size <= 4 and self._dp_comm is not None
+                and hasattr(self._dp_comm, "send") and hasattr(self._dp_comm, "recv")
+                and hasattr(self._dp_comm, "nccl")):
+            m = my_slice.shape[0]
+            if (tp_reduced.shape != (self.dp_size * m, *my_slice.shape[1:])
+                    or my_slice.dtype != tp_reduced.dtype
+                    or my_slice.device != tp_reduced.device
+                    or not my_slice.is_contiguous()):
+                raise ValueError("HyV4DecodeStepGraph: invalid DP reduce-scatter output")
+            use_bf16_kernel = my_slice.dtype == torch.bfloat16 and my_slice.ndim == 2
+            if use_bf16_kernel and triton is None:
+                raise RuntimeError("HyV4DecodeStepGraph: BF16 DP reduction requires Triton")
+            tp_reduced = tp_reduced.contiguous()
+            peer_recv = torch.empty(
+                ((self.dp_size - 1) * m, *my_slice.shape[1:]),
+                dtype=tp_reduced.dtype, device=tp_reduced.device,
+            )
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.nccl.ncclGroupStart()
+                try:
+                    slot = 0
+                    for peer_dp in range(self.dp_size):
+                        if peer_dp != self.dp_rank:
+                            self._dp_comm.send(
+                                tp_reduced[peer_dp * m:(peer_dp + 1) * m], dst=peer_dp,
+                            )
+                            self._dp_comm.recv(
+                                peer_recv[slot * m:(slot + 1) * m], src=peer_dp,
+                            )
+                            slot += 1
+                finally:
+                    self._dp_comm.nccl.ncclGroupEnd()
+            self_slice = tp_reduced[self.dp_rank * m:(self.dp_rank + 1) * m]
+            if use_bf16_kernel:
+                n = my_slice.numel()
+                _sum_dp_self_and_peers_bf16[(triton.cdiv(n, 256),)](
+                    self_slice, peer_recv, my_slice, n, self.dp_size - 1, 256,
+                )
+            else:
+                acc = self_slice.to(torch.float32)
+                if self.dp_size > 1:
+                    acc = acc + torch.sum(
+                        peer_recv.view(self.dp_size - 1, *my_slice.shape),
+                        dim=0, dtype=torch.float32,
+                    )
+                my_slice.copy_(acc.to(my_slice.dtype))
+        elif (tp_reduced.is_cuda and self.device.type == "cuda"
                 and 2 <= self.dp_size <= 4 and self._dp_ranks is not None
                 and self.dp_group is not None):
             if (tp_reduced.shape != (self.dp_size * my_slice.shape[0], *my_slice.shape[1:])

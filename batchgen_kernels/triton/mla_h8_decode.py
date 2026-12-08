@@ -172,10 +172,12 @@ def triton_mla_h8_decode(q_nope, q_rope, blocked_k, block_table, cache_seqlens, 
     if num_splits is None:
         if B <= 4:
             num_splits = 16
-        elif B <= 96:
+        elif B <= 16:
             num_splits = 8
-        else:
+        elif B <= 96:
             num_splits = 4
+        else:
+            num_splits = 2
     if num_splits < 1 or num_splits & (num_splits - 1):
         raise ValueError("num_splits must be a positive power of two")
 

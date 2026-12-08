@@ -38,7 +38,7 @@ def _one_hop_graph(monkeypatch, dp=4, dp_rank=1):
     graph.dp_group = object()
     graph._dp_ranks = tuple(range(0, dp * 8, 8))
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
-    graph._dp_comm = Mock()
+    graph._dp_comm = None
     return graph
 
 
@@ -113,7 +113,6 @@ def test_one_hop_all_gather_peers_self_copy_and_waits(monkeypatch, dp, ndim, dty
         graph._dp_all_gather(output, local)
         assert torch.equal(output.view(torch.int16), torch.cat(inputs).view(torch.int16))
         assert waits == list(range(2 * (dp - 1)))
-        assert not graph._dp_comm.mock_calls
 
 
 def _cpu_sum_kernel(monkeypatch):
@@ -183,7 +182,86 @@ def test_one_hop_reduce_scatter_exchange_and_fp32_sum(monkeypatch, dp, shape, dt
         assert sum(indices.numel() for indices in reads) == dp * dp * output.numel()
     else:
         assert calls == []
-    assert not graph._dp_comm.mock_calls
+
+
+@pytest.mark.parametrize("dp", [2, 3, 4])
+def test_pynccl_one_hop_all_gather_and_reduce_scatter(monkeypatch, dp):
+    """Primary CUDA path uses grouped PyNccl send/recv directly on current stream."""
+    tree = ast.parse(inspect.getsource(graph_module))
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+              and n.name == "_sum_dp_self_and_peers_bf16")
+    fn.decorator_list = []
+    tl = SimpleNamespace(constexpr=int)
+    _install_cpu_tl(tl)
+    ns = {"tl": tl}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "<dp-self-peers-cpu>", "exec"), ns)
+
+    def launch(grid, args, kwargs):
+        self_t, peers_t, out_t, n, n_peers, block = args
+        assert grid == ((n + block - 1) // block,)
+        assert n_peers == dp - 1
+        for p in range(grid[0]):
+            tl.program_id = lambda axis, _p=p: _p
+            ns[fn.name](_CpuPointer(self_t), _CpuPointer(peers_t), _CpuPointer(out_t), n, n_peers, block)
+
+    monkeypatch.setattr(graph_module, "triton", SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b))
+    monkeypatch.setattr(graph_module, "_sum_dp_self_and_peers_bf16", _KernelLaunch(launch), raising=False)
+    monkeypatch.setattr(dist, "batch_isend_irecv", Mock(side_effect=AssertionError("unexpected pg P2P")))
+    monkeypatch.setattr(dist, "all_to_all_single", Mock(side_effect=AssertionError("unexpected pg A2A")))
+
+    values = [256.0, 1.0, -256.0, 0.5][:dp]
+    for rank in range(dp):
+        graph = _one_hop_graph(monkeypatch, dp, rank)
+        events = []
+        sent, recvd = [], []
+
+        def nccl_start(_ev=events):
+            _ev.append("start")
+
+        def nccl_end(_ev=events):
+            _ev.append("end")
+
+        inputs = [torch.full((3, 5), float(p + 1), dtype=torch.bfloat16) for p in range(dp)]
+        rs_inputs = [torch.full((dp * 3, 5), values[p], dtype=torch.bfloat16) for p in range(dp)]
+
+        def send(t, dst, _sent=sent):
+            _sent.append((dst, t.clone()))
+
+        def recv_ag(t, src, _recvd=recvd, _inp=inputs):
+            _recvd.append(src)
+            t.copy_(_inp[src])
+
+        comm = SimpleNamespace(
+            change_state=lambda **kw: nullcontext(),
+            nccl=SimpleNamespace(ncclGroupStart=nccl_start, ncclGroupEnd=nccl_end),
+            send=send,
+            recv=recv_ag,
+        )
+        graph._dp_comm = comm
+        out_ag = torch.empty((dp * 3, 5), dtype=torch.bfloat16)
+        graph._dp_all_gather(out_ag, inputs[rank])
+        assert events == ["start", "end"]
+        assert [dst for dst, _ in sent] == [p for p in range(dp) if p != rank]
+        assert recvd == [p for p in range(dp) if p != rank]
+        assert torch.equal(out_ag, torch.cat(inputs))
+
+        # ReduceScatter via PyNccl grouped P2P (no self-to-self send/recv).
+        events.clear()
+        sent.clear()
+        recvd.clear()
+
+        def recv_rs(t, src, _recvd=recvd, _rs=rs_inputs, _r=rank):
+            _recvd.append(src)
+            t.copy_(_rs[src][_r * 3:(_r + 1) * 3])
+
+        comm.recv = recv_rs
+        out_rs = torch.empty((3, 5), dtype=torch.bfloat16)
+        graph._dp_reduce_scatter(out_rs, rs_inputs[rank])
+        assert events == ["start", "end"]
+        assert [dst for dst, _ in sent] == [p for p in range(dp) if p != rank]
+        assert recvd == [p for p in range(dp) if p != rank]
+        expected_rs = torch.stack([t[rank * 3:(rank + 1) * 3] for t in rs_inputs]).sum(0, dtype=torch.float32).to(torch.bfloat16)
+        assert torch.equal(out_rs, expected_rs)
 
 
 @pytest.mark.parametrize("reason", ["large_dp", "cpu_device", "cpu_tensor", "no_ranks", "no_group"])
@@ -259,7 +337,6 @@ def test_missing_triton_fails_without_collective_fallback(monkeypatch):
         graph._dp_reduce_scatter(torch.empty(3, 5, dtype=torch.bfloat16),
                                  torch.ones(12, 5, dtype=torch.bfloat16))
     a2a.assert_not_called()
-    assert not graph._dp_comm.mock_calls
 
 
 @pytest.mark.parametrize("ranks", [(0, 8, 16, 24), (0, 8, 16), (0, 16, 8, 24)])
@@ -294,7 +371,7 @@ def test_cpu_mock_group_does_not_need_rank_registry(monkeypatch):
 
 
 @pytest.mark.parametrize("dp", [2, 3, 4, 5])
-def test_one_hop_constructor_does_not_allocate_pynccl(monkeypatch, dp):
+def test_one_hop_constructor_allocates_pynccl(monkeypatch, dp):
     import batchgen.distributed.device_communicators.pynccl as pynccl
 
     class Group:
@@ -316,12 +393,8 @@ def test_one_hop_constructor_does_not_allocate_pynccl(monkeypatch, dp):
     allocate = Mock(return_value=comm)
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
     graph = _graph(dp=dp, tp=1, device="cuda", group=group)
-    if dp <= 4:
-        allocate.assert_not_called()
-        assert graph._dp_comm is None
-    else:
-        allocate.assert_called_once_with(group, device=torch.device("cuda"))
-        assert graph._dp_comm is comm
+    allocate.assert_called_once_with(group, device=torch.device("cuda"))
+    assert graph._dp_comm is comm
 
 
 @pytest.fixture
@@ -482,4 +555,4 @@ def test_one_hop_communication_errors_propagate(monkeypatch, operation):
             graph._dp_all_gather(torch.empty(12, 5), torch.ones(3, 5))
         else:
             graph._dp_reduce_scatter(torch.empty(3, 5), torch.ones(12, 5))
-    assert not graph._dp_comm.mock_calls
+    failure.assert_called_once()
