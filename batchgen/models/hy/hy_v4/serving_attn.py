@@ -84,8 +84,8 @@ def verify_causal_lengths(prefix_lengths: torch.Tensor, tokens_per_sequence: int
     """Sequence-major causal lengths: prefix[b] + 1 .. prefix[b] + K+1."""
     if prefix_lengths.ndim != 1 or prefix_lengths.dtype != torch.int32:
         raise ValueError("HY4 verify prefix_lengths must be a one-dimensional int32 tensor")
-    if type(tokens_per_sequence) is not int or tokens_per_sequence < 2:
-        raise ValueError("HY4 verify requires K+1 >= 2")
+    if type(tokens_per_sequence) is not int or tokens_per_sequence < 1:
+        raise ValueError("HY4 verify requires K+1 >= 1")
     offsets = torch.arange(1, tokens_per_sequence + 1, dtype=torch.int32,
                            device=prefix_lengths.device)
     return (prefix_lengths.unsqueeze(1) + offsets).reshape(-1).contiguous()

@@ -17,7 +17,8 @@ MODULE_CONTRACT = {
     "state_lifetime": "round",
     "owned_mutable_state": ("StepScheduler.controller", "StepScheduler._next_epoch",
         "StepScheduler._pending_readbacks", "StepScheduler._model_context_length",
-        "StepScheduler._boundary_handle", "StepScheduler._last_boundary"),
+        "StepScheduler._boundary_handle", "StepScheduler._last_boundary",
+        "StepScheduler._launch_outcomes"),
     "allowed_collaborators": (
         "batchgen.contracts.decode_step", "batchgen.worker.async_dma_channel",
         "batchgen.worker.per_step_overlap_controller",
@@ -43,13 +44,14 @@ class StepScheduler:
         self.page_size = page_size
         self.max_step_tokens = max_step_tokens
         self._pending_readbacks = set()
+        self._launch_outcomes = {}
         self._model_context_length = 0
         self._next_epoch = 0
         self.controller = None
 
     def bind(self, sequences, *, model_context_length):
         """A coordinated boundary has retired all old device and host readers."""
-        if self._pending_readbacks:
+        if self._pending_readbacks or self._launch_outcomes:
             raise RuntimeError("cannot rebind with unretired decode readbacks")
         self.async_dma.require_retired_offloads()
         self._model_context_length = model_context_length
@@ -153,7 +155,9 @@ class StepScheduler:
 
     def execute(self, output):
         prepared = self.executor.prepare_step(output.plan)
-        return self.executor.launch_step(output.plan, prepared)
+        outcome = self.executor.launch_step(output.plan, prepared)
+        self._launch_outcomes[outcome.step_id] = outcome
+        return outcome
 
     def launched(self, plan, event):
         self.controller.record_launch(plan, forward_event=event)
@@ -161,6 +165,11 @@ class StepScheduler:
 
     def offload(self, step_id):
         c = self.controller
+        launched = self._launch_outcomes.get(step_id)
+        if launched is not None and launched.offload_on_retirement:
+            if self.async_dma.pending_kv_append_tasks:
+                raise RuntimeError("accepted-only KV append cannot run before count retirement")
+            return
         tasks = tuple(NativeTaskResult(task) for task in self.async_dma.pending_kv_append_tasks)
         event = TaskCompletionEvent(tasks)
         c.record_offload(
@@ -177,9 +186,24 @@ class StepScheduler:
             retired_token_counts=tuple(counts), completion_flags=tuple(completed),
         )
         if self.executor is not None:
-            outcome = self.executor.harvest_retired_step(outcome)
+            launched = self._launch_outcomes[step_id]
+            # A backend with its own event/readback handles must retire the
+            # exact launch. The installed vanilla backend receives the CPU
+            # readback from its caller, while retaining its launch metadata.
+            candidate = launched if launched.readback_handle is not None else replace(
+                launched, retired_token_counts=outcome.retired_token_counts,
+                completion_flags=outcome.completion_flags,
+            )
+            retired = self.executor.harvest_retired_step(candidate)
+            if retired is not None and (
+                retired.retired_token_counts != outcome.retired_token_counts
+                or retired.completion_flags != outcome.completion_flags
+            ):
+                raise ValueError("CPU completion must match the executor's committed acceptance")
+            outcome = retired
             if outcome is None:
                 raise RuntimeError("executor rejected an already retired CPU readback")
+            del self._launch_outcomes[step_id]
         c.harvest(outcome)
         if self.policy is not None:
             self.policy.on_step_retired(outcome)

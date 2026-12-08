@@ -68,11 +68,15 @@ class SpecCapability:
             raise ValueError("draft KV ownership and layer count must agree")
 
     def validate_model(
-        self, model_name: str, *, has_linear_attention_state: bool
+        self, model_name: str, *, has_linear_attention_state: bool,
+        supports_kda_spec_rollback: bool = False,
     ) -> None:
+        if type(has_linear_attention_state) is not bool or type(supports_kda_spec_rollback) is not bool:
+            raise ValueError("linear-state and rollback capabilities must be explicit booleans")
         if (
             has_linear_attention_state
             and not self.supports_linear_attention_state
+            and not supports_kda_spec_rollback
         ):
             raise UnsupportedSpecModelError(
                 f"Speculative decoding is unsupported for {model_name}: "
@@ -100,6 +104,7 @@ class SpecVerifyResult:
 
     logits: Any
     hidden_taps: Mapping[int, Any]
+    transaction: Any = None
 
 
 @dataclass(frozen=True)

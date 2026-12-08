@@ -3647,8 +3647,8 @@ class Glm5ForCausalLM(nn.Module):
         if input_ids.device != cache_seqlens.device:
             raise ValueError("verify tokens and metadata must be on the same device")
         batch, width = input_ids.shape
-        if batch == 0 or width < 2:
-            raise ValueError("target verify requires a nonempty batch and K >= 1")
+        if batch == 0 or width < 1:
+            raise ValueError("target verify requires a nonempty batch and K >= 0")
         if getattr(self.config, "phase", "decode") != "decode":
             raise ValueError("verify requires the decode parallel layout")
         context = Glm5VerifyContext.build(

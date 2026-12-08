@@ -18,7 +18,7 @@ from batchgen.speculative.vanilla_adapter import VanillaDecodeStepExecutor
 MODULE_CONTRACT = {
     "purpose": "Execute a policy-selected speculative chain through a single clamped target verify.",
     "state_lifetime": "round",
-    "owned_mutable_state": (),
+    "owned_mutable_state": ("SpeculativeDecodeStepExecutor._verify_transaction",),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
         "batchgen.speculative.vanilla_adapter",
@@ -46,6 +46,8 @@ class SpeculativeDecodeStepExecutor(VanillaDecodeStepExecutor):
         event_factory,
         model_name: str,
         has_linear_attention_state: bool,
+        supports_kda_spec_rollback: bool = False,
+        retire_fn=None,
     ):
         if not isinstance(algorithm, SpecAlgorithm) or not isinstance(
             algorithm.capability, SpecCapability
@@ -60,7 +62,8 @@ class SpeculativeDecodeStepExecutor(VanillaDecodeStepExecutor):
                 "has_linear_attention_state must be explicitly boolean"
             )
         algorithm.capability.validate_model(
-            model_name, has_linear_attention_state=has_linear_attention_state
+            model_name, has_linear_attention_state=has_linear_attention_state,
+            supports_kda_spec_rollback=supports_kda_spec_rollback,
         )
         super().__init__(
             state=state,
@@ -70,6 +73,10 @@ class SpeculativeDecodeStepExecutor(VanillaDecodeStepExecutor):
         )
         self.algorithm = algorithm
         self.policy = policy
+        self.retire_fn = retire_fn
+        self.offload_on_retirement = retire_fn is not None
+        self._verify_transaction = None
+        self._requires_transaction = has_linear_attention_state and supports_kda_spec_rollback
 
     def _select_plan(self, plan):
         if plan.draft_k > self.algorithm.capability.max_draft_k:
@@ -114,6 +121,9 @@ class SpeculativeDecodeStepExecutor(VanillaDecodeStepExecutor):
         verify = self.forward_fn(view, proposal)
         if not isinstance(verify, SpecVerifyResult):
             raise TypeError("verify_forward_fn must return SpecVerifyResult")
+        self._verify_transaction = verify.transaction
+        if self._requires_transaction and verify.transaction is None:
+            raise ValueError("KDA verification must return a commit/abort transaction")
         if (
             verify.logits.shape[:2]
             != (len(view.plan.batch_key), view.draft_k + 1)
@@ -135,9 +145,23 @@ class SpeculativeDecodeStepExecutor(VanillaDecodeStepExecutor):
 
     def _on_commit(self, view, acc, verify):
         self.algorithm.on_commit(view, acc, verify)
+        if verify.transaction is not None:
+            verify.transaction.commit(acc.counts)
+            self._verify_transaction = None
         self.state = replace(self.state, hidden_taps=verify.hidden_taps)
 
+    def launch_step(self, plan, prepared):
+        try:
+            return super().launch_step(plan, prepared)
+        except Exception:
+            if self._verify_transaction is not None:
+                self._verify_transaction.abort()
+                self._verify_transaction = None
+            raise
+
     def _on_retired(self, plan, outcome):
+        if self.retire_fn is not None:
+            self.retire_fn(plan, outcome)
         self.policy.on_step_retired(
             plan.step_id, plan.draft_k, outcome.retired_token_counts
         )

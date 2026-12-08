@@ -679,6 +679,8 @@ def project_lm_head(
     if not enable_fp32:
         return lm_head(hidden)
     weight = lm_head.weight
+    shape = hidden.shape[:-1]
+    hidden = hidden.reshape(-1, hidden.shape[-1])
     if (
         hidden.is_cuda
         and hidden.dtype == torch.bfloat16
@@ -686,8 +688,10 @@ def project_lm_head(
     ):
         # BF16 Tensor Core GEMM accumulates in FP32 and writes FP32 directly,
         # avoiding materializing a full-vocabulary FP32 copy of lm_head.weight.
-        return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
-    return torch.mm(hidden.float(), weight.t().float())
+        logits = torch.mm(hidden, weight.t(), out_dtype=torch.float32)
+    else:
+        logits = torch.mm(hidden.float(), weight.t().float())
+    return logits.reshape(*shape, weight.shape[0])
 
 
 class HyV4ForCausalLM(nn.Module):
@@ -757,8 +761,8 @@ class HyV4ForCausalLM(nn.Module):
         )
 
         validate_capture_layers(capture_layer_indices, len(self.model.layers))
-        if input_ids.ndim != 2 or input_ids.shape[0] == 0 or input_ids.shape[1] < 2:
-            raise ValueError("HY4 verify requires input_ids [B, K+1] with B > 0 and K >= 1")
+        if input_ids.ndim != 2 or input_ids.shape[0] == 0 or input_ids.shape[1] < 1:
+            raise ValueError("HY4 verify requires input_ids [B, K+1] with B > 0 and K >= 0")
         if not self.config.enable_ihc:
             raise NotImplementedError("HY4 verify requires the released iHC configuration")
         batch, width = input_ids.shape

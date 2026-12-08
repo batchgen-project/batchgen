@@ -439,7 +439,8 @@ def bf16_model(cfg):
 
 
 @pytest.mark.parametrize("collapse", [False, True])
-def test_verify_interface_numerical_causality_and_sink(monkeypatch, collapse):
+@pytest.mark.parametrize("width", [1, 4])
+def test_verify_interface_numerical_causality_and_sink(monkeypatch, collapse, width):
     torch.manual_seed(11)
     cfg = tiny_config()
     model = bf16_model(cfg)
@@ -468,7 +469,7 @@ def test_verify_interface_numerical_causality_and_sink(monkeypatch, collapse):
         return out[:, None].bfloat16(), scores.logsumexp(-1)
 
     monkeypatch.setattr(sa, "sparse_mla_decode", reference)
-    batch, width, page = 2, 4, 16
+    batch, page = 2, 16
     contexts, writes, selections = [], [], []
     prefix = torch.tensor([2, 5], dtype=torch.int32)
     table = torch.arange(batch, dtype=torch.int32)[:, None].repeat_interleave(width, 0)
@@ -488,7 +489,7 @@ def test_verify_interface_numerical_causality_and_sink(monkeypatch, collapse):
         contexts.append(sa.HyV4VerifyAttentionContext(
             cache, table, writer, selector if cfg.indexer_types[i] == "full" else None,
         ))
-    ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+    ids = torch.arange(1, batch * width + 1).reshape(batch, width)
     call = dict(prefix_lengths=prefix, attention_contexts=contexts,
                 capture_layer_indices=(0, 2), capture_collapse_ihc=collapse)
     with torch.no_grad():
@@ -502,7 +503,7 @@ def test_verify_interface_numerical_causality_and_sink(monkeypatch, collapse):
                                second["logits"].view(batch, width, -1)[:, :-1], rtol=0, atol=0)
     assert not torch.equal(first["logits"], second["logits"])
     assert writes == [0, 1, 2] * 2 and selections == [0, 2] * 2
-    assert first["captured_hidden_states"][0].shape == ((8, 16) if collapse else (8, 4, 16))
+    assert first["captured_hidden_states"][0].shape == ((batch * width, 16) if collapse else (batch * width, 4, 16))
     assert len(kernel_calls) == 6
     changed[1] = 10
     with torch.no_grad():

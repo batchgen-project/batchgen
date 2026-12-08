@@ -248,7 +248,7 @@ def test_capture_invalid_layers_fail_before_forward(model_ns, indices):
 
 
 @pytest.mark.parametrize("batch", [1, 8, 32])
-@pytest.mark.parametrize("k", [1, 3, 15])
+@pytest.mark.parametrize("k", [0, 1, 3, 15])
 def test_interface_and_full_verify_logits(model_ns, batch, k):
     cls = model_ns["Glm5ForCausalLM"]
     model = cls(tiny_config())

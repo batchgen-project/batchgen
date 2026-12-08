@@ -29,6 +29,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "round",
     "owned_mutable_state": (
         "NativeMtpHead.decoder",
+        "TargetMtpHead.native_head",
         "HyV4DflyHead.layers",
         "HyV4DflyHead.mtp_fusion",
         "HyV4DflyHead.hidden_correction",
@@ -161,6 +162,21 @@ class NativeMtpAlgorithm(AutoregressiveAlgorithm):
     def load(self, engine, draft_path=None, cfg=None):
         supplied = self._configure(engine, cfg)
         decoder = getattr(engine, "mtp_decoder", None)
+        native_head = getattr(engine, "mtp_head", None)
+        if decoder is None and native_head is not None:
+            if supplied is not None or draft_path is not None:
+                raise ValueError("target MTP weights are already loaded; do not supply another checkpoint")
+            if not callable(getattr(engine, "mtp_context_provider", None)):
+                raise ValueError("target MTP head requires an mtp_context_provider")
+            if not isinstance(native_head, nn.Module):
+                raise TypeError("target MTP head must be a module")
+            if getattr(native_head, "layer_idx", None) != self.cfg.mtp_layer_idx:
+                raise ValueError("target MTP head layer differs from the draft configuration")
+            if getattr(native_head, "index_share_for_mtp_iteration", None) is not True:
+                raise ValueError("target MTP head requires index_share_for_mtp_iteration=True")
+            self.head = TargetMtpHead(self.cfg, native_head, engine.mtp_context_provider)
+            self._loaded = True
+            return
         if not isinstance(decoder, nn.Module):
             raise TypeError(
                 "native MTP requires an injected mtp_decoder module"
@@ -192,6 +208,40 @@ class NativeMtpAlgorithm(AutoregressiveAlgorithm):
         strict_load(head, state)
         self.head = head
         self._loaded = True
+
+
+class TargetMtpHead(nn.Module):
+    """Borrow the complete target head, including its fusion and final norm.
+
+    The model-specific context provider receives private committed draft KV
+    and returns (verify_context, read_kv). read_kv yields this call's K/V in
+    [B,T,N,D], after the native MLA/MoE head has run. The algorithm owns its
+    append/rollback lifecycle. The provider binds the target's logical top-k
+    with index sharing; it may not substitute a dense generic decoder.
+    """
+
+    def __init__(self, cfg, native_head, context_provider):
+        super().__init__()
+        self.cfg = cfg
+        self.native_head = native_head
+        self.context_provider = context_provider
+
+    def fuse(self, taps):
+        return taps[self.cfg.hidden_state_layers[0]]
+
+    def step(self, hidden, embedded, positions, *, context=None, metadata=None):
+        verify_context, read_kv = self.context_provider(
+            positions=positions, context=context, metadata=metadata,
+        )
+        if not callable(read_kv):
+            raise TypeError("MTP context must provide a KV capture reader")
+        output = self.native_head(embedded, hidden, verify_context=verify_context)
+        k, v = read_kv()
+        return output, k, v
+
+    def project(self, hidden, target_lm_head):
+        # Native head already applied shared_head.norm exactly once.
+        return target_lm_head(hidden)
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -223,10 +223,15 @@ class DecodeStepOutcome:
     completion_flags: tuple[bool, ...] | None = None
     primary_offload_event_tags: tuple[str, ...] = ()
     auxiliary_offload_event_tags: tuple[str, ...] = ()
+    # Accepted-only copies need retired CPU counts. Such executors register
+    # their offload events during harvest, never an empty launch-time fence.
+    offload_on_retirement: bool = False
 
     def __post_init__(self) -> None:
         _nonnegative("step_id", self.step_id)
         _validate_rows(self.batch_key, self.row_epochs)
+        if type(self.offload_on_retirement) is not bool:
+            raise ValueError("offload_on_retirement must be boolean")
         for tags in (
             self.primary_offload_event_tags,
             self.auxiliary_offload_event_tags,

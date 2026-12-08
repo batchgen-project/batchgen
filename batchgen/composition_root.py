@@ -22,10 +22,11 @@ from batchgen.models.composition import (
     verify_published_distributed_weight_store,
 )
 from batchgen.speculative.composition import (
+    compose_model_decode_executor,
     create_decode_step_executor,
     create_spec_algorithm,
     create_spec_scheduling_policy,
-    list_spec_algorithms as _list_registered_spec_algorithms,
+    list_spec_algorithms,
 )
 
 MODULE_CONTRACT = {
@@ -38,11 +39,6 @@ MODULE_CONTRACT = {
         "batchgen/speculative/composition.py",
     ],
 }
-
-def list_spec_algorithms() -> tuple[str, ...]:
-    """CLI algorithm vocabulary, including externally registered providers."""
-    return tuple(sorted({"eagle3", "dflash", "mtp", "dfly"} | set(_list_registered_spec_algorithms())))
-
 
 def validate_decode_options(
     *, speculative_algorithm=None, speculative_draft_model=None,
@@ -106,15 +102,31 @@ def require_worker_decode_backend(speculative_algorithm) -> None:
         )
 
 
-def create_runtime_decode_step_executor(*, backend_factory, **kwargs) -> DecodeStepExecutor:
-    """Construct an installed backend without importing its owning runtime layer."""
-    executor = backend_factory(**kwargs)
+def create_runtime_decode_step_executor(
+    *, backend_factory=None, speculative_algorithm=None, **kwargs,
+) -> DecodeStepExecutor:
+    """Select the composed target backend or the installed vanilla backend.
+
+    Speculative construction consumes explicit phase metadata and prefill
+    captures. Vanilla never resolves a target interface or loads a drafter.
+    """
+    if speculative_algorithm is not None:
+        if backend_factory is not None:
+            raise ValueError("speculative execution cannot also select a vanilla backend")
+        executor = compose_model_decode_executor(
+            algorithm_name=speculative_algorithm, **kwargs,
+        )
+    elif backend_factory is not None:
+        executor = backend_factory(**kwargs)
+    else:
+        executor = create_decode_step_executor(**kwargs)
     if not isinstance(executor, DecodeStepExecutor):
         raise TypeError("runtime backend must implement DecodeStepExecutor")
     return executor
 
 
 __all__ = [
+    "compose_model_decode_executor",
     "create_decode_admission_config",
     "validate_decode_options",
     "require_worker_decode_backend",

@@ -368,6 +368,7 @@ class AlgorithmBase:
         self.capability.validate_model(
             engine.model_name,
             has_linear_attention_state=engine.has_linear_attention_state,
+            supports_kda_spec_rollback=getattr(engine, "supports_kda_spec_rollback", False),
         )
         if engine.dtype not in (torch.float32, torch.bfloat16):
             raise ValueError(

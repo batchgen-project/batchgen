@@ -135,6 +135,8 @@ class VanillaDecodeStepExecutor:
     completion_flags) -> StepEvents, called after every state update.
     """
 
+    offload_on_retirement = False
+
     def __init__(
         self, *, state: DecodeTensorState, forward_fn, compact_fn, event_factory
     ):
@@ -288,6 +290,9 @@ class VanillaDecodeStepExecutor:
                 | (remaining == 0)
                 | eos_matches(acc.tokens, self.state.eos_token_ids).any(dim=1)
             )
+            # The controller closes a completed row's budget at its committed
+            # context. Keep device bounds identical during delayed compaction.
+            remaining = torch.where(finished, 0, remaining)
             last = acc.tokens.gather(
                 1, (acc.counts - 1).clamp_min(0)[:, None]
             ).squeeze(1)
@@ -313,6 +318,7 @@ class VanillaDecodeStepExecutor:
                 device_tokens=acc.tokens,
                 device_token_counts=acc.counts,
                 device_completion_flags=finished,
+                offload_on_retirement=self.offload_on_retirement,
             )
             self._pending[plan.step_id] = (prepared, outcome)
             self._last_step_id = plan.step_id
