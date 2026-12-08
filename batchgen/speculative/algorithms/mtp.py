@@ -20,6 +20,7 @@ from batchgen.speculative.algorithms.common import (
     Rotary,
     attend,
     checkpoint_state,
+    preserve_module_shapes,
     strict_load,
     validate_dimensions,
 )
@@ -87,6 +88,7 @@ class NativeMtpHead(nn.Module):
     MLA/MoE checkpoint correctly. The supplied module stays shared by reference.
     """
 
+    @preserve_module_shapes()
     def __init__(self, cfg, decoder):
         super().__init__()
         self.cfg = cfg
@@ -256,6 +258,7 @@ class HyV4DflyConfig:
     dfly_num_hidden_layers: int = 5
     dfly_block_size: int = 5
     dfly_enable_ihc: bool = False
+    dfly_mlp_type: str = "dense"
     hc_mult: int = 4
     dfly_target_kv_layers: tuple[int, ...] = (61, 65, 69, 73, 77)
     dfly_target_index_layer: tuple[int, ...] = (61, 65, 69, 73, 77)
@@ -309,6 +312,8 @@ class HyV4DflyConfig:
             raise ValueError("DFly mask token outside vocabulary")
         if self.dfly_mtp_fusion != "slot0":
             raise ValueError("only slot0 DFly fusion is implemented")
+        if self.dfly_mlp_type != "dense":
+            raise ValueError(f"unsupported DFly MLP type: {self.dfly_mlp_type!r}")
 
 
 @dataclass(frozen=True)
@@ -477,6 +482,7 @@ class DflyHiddenCorrection(nn.Module):
 
 
 class HyV4DflyHead(nn.Module):
+    @preserve_module_shapes()
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
@@ -554,10 +560,9 @@ class HyV4DflyAlgorithm(AlgorithmBase):
         # Native parameters declare their own released precision in the checkpoint.
         # Preserve it before strict loading instead of coercing all state to BF16.
         for name, parameter in head.named_parameters():
-            if name in state:
-                if state[name].dtype not in (torch.bfloat16, torch.float32):
-                    raise ValueError(f"checkpoint shape/dtype mismatch for {name}")
+            if name in state and state[name].dtype in (torch.bfloat16, torch.float32):
                 parameter.data = parameter.data.to(dtype=state[name].dtype)
+        # Unsupported precision remains a mismatch, diagnosed by strict_load.
         strict_load(head, state)
         self.head = head
         self._loaded = True

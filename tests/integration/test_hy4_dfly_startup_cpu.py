@@ -1,0 +1,208 @@
+"""Published HY4 weights through phase binding, startup, draft and verification.
+
+Released dimensions use FakeTensor CPU dispatch, not multi-GB payloads. The
+numerical case reduces compute dimensions but retains all 82 draft parameters,
+five draft layers, 78 target layers and the six-token proposal. Native target
+attention/MoE and distributed collectives have explicit CPU doubles; this is a
+loading/lifecycle regression, not released-weight or accelerator parity.
+"""
+
+from contextlib import nullcontext
+from dataclasses import replace
+import json
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+from tests.triton_cpu_stub import install_triton_cpu_stub
+install_triton_cpu_stub()
+
+from batchgen.models.hy.hy_v4.config import HyV4Config
+from batchgen.models.hy.hy_v4.hy_v4_initializer import _HyV4HostPlanner
+from batchgen.models.hy.hy_v4.hy_v4_native import PublishedWeights
+from batchgen.models.hy.hy_v4.hy_v4_parameter_server import _build_skeleton, _partition_weights
+from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import HyV4ParallelStrategyManager
+from batchgen.models.hy.hy_v4 import serving_attn
+from batchgen.phase_lifecycle import PhaseEnterContext, PhaseKey
+from batchgen.speculative.algorithms.mtp import DflyTargetKV
+from batchgen.speculative.composition import TargetVerifyAdapter
+from batchgen.speculative.serving import ServingSpecRuntime, native_config, resolve_serving_spec_settings
+from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+from tests.speculative.test_checkpoint_module_initialization import install_server_initializer
+from tests.speculative.test_stage5_algorithms import make_state, make_view, prime
+
+FIXTURES = Path(__file__).resolve().parents[1] / "unit/models/hy_v4"
+SHAPES = json.loads((FIXTURES / "dfly_tensor_shapes.json").read_text())
+
+
+def _published(cfg, shapes, sink_dtype):
+    skeleton = _build_skeleton(cfg)
+    state = {}
+    for name, parameter in skeleton.named_parameters():
+        fp32 = ("hc_" in name or name.endswith("learnable_sink_param")
+                or name.endswith("e_score_correction_bias"))
+        state[name] = torch.full(parameter.shape, 0.01,
+                                 dtype=torch.float32 if fp32 else torch.bfloat16)
+    for name, shape in shapes.items():
+        dtype = sink_dtype if name.endswith("learnable_sink_param") else torch.bfloat16
+        state[name] = torch.full(shape, 0.01, dtype=dtype)
+    resident, modules = _partition_weights(skeleton, state)
+    storage = NS(get_tensor=modules.__getitem__)
+    return PublishedWeights(storage, resident, load_dfly=True)
+
+
+def _phase_model(cfg, published, monkeypatch, tp_size):
+    # Use the actual planner and manager; only the device/collective boundary
+    # is substituted. The 8-rank case also exercises target TP sharding.
+    world_size = 8 if tp_size == 8 else 1
+    cfg.parameter_server = published
+    engine = _HyV4HostPlanner(NS(world_size=world_size, decode_attention_tp=tp_size),
+                              cfg, published).config
+    manager = HyV4ParallelStrategyManager(
+        cfg, engine, None, None, published.skeleton_state_dict, 0, 0, world_size,
+        load_dfly=True,
+    )
+    monkeypatch.setattr(manager, "_cuda_device", lambda operation: torch.device("cpu"))
+    monkeypatch.setattr(manager, "_ensure_attn_tp_group", lambda size: object())
+    model, _ = manager.phase_enter(PhaseKey("decode", "streamed"),
+                                 PhaseEnterContext(max_num_seq=1, comm=NS()))
+    return model
+
+
+def _round(runtime, monkeypatch, *, fake):
+    cfg, model = runtime.algorithm.cfg, runtime.model
+    state = make_state(cfg, b=1, ctx=3, dtype=torch.bfloat16)
+    view = make_view(state, 6)
+    selected, verified = [], []
+
+    def target_kv(view, *, kv_layer, index_layer, query_positions):
+        selected.append((kv_layer, index_layer))
+        return DflyTargetKV(
+            torch.zeros(1, 3, cfg.kv_lora_rank, dtype=torch.bfloat16),
+            torch.zeros(1, 3, cfg.qk_rope_head_dim, dtype=torch.bfloat16),
+            torch.ones(1, 7, 3, dtype=torch.bool),
+        )
+
+    runtime.contexts = NS(target_kv=target_kv)
+    # Exercise the actual HY4 verification entry and every target layer body.
+    # Native target compute is outside this CPU DFly loading regression.
+    def attention(module, hidden, cos, sin, **kwargs):
+        verified.append(hidden.shape)
+        assert kwargs["causal_lengths"].shape == (7,)
+        return hidden * 0.01
+
+    monkeypatch.setattr(serving_attn, "verify_sparse_mla", attention)
+    for layer in model.model.layers:
+        layer.mlp = torch.nn.Identity()
+    contexts = [NS(validate=lambda *a, **kw: None) for _ in model.model.layers]
+    adapter = TargetVerifyAdapter(
+        verify=runtime.verify, capture_layer_indices=(77,),
+        metadata=lambda view, inputs: dict(prefix_lengths=view.state.cache_seqlens,
+                                          attention_contexts=contexts),
+    )
+    prime(runtime.algorithm, state)
+    proposal = runtime.algorithm.propose(view, state.hidden_taps, state.last_tokens)
+    result = adapter(view, proposal)
+    accepted = runtime.algorithm.accept(proposal, result, view)
+    runtime.algorithm.on_commit(view, accepted, result)
+    assert proposal.tokens.shape == (1, 6)
+    assert result.logits.shape == (1, 7, cfg.vocab_size)
+    assert result.logits.dtype == torch.float32
+    assert result.hidden_taps[77].shape == (1, 7, cfg.hidden_size)
+    assert selected == list(zip(cfg.dfly_target_kv_layers, cfg.dfly_target_index_layer))
+    assert verified == [torch.Size((7, cfg.hidden_size))] * 78
+    assert runtime.algorithm.stats()["confidence"].shape == (1, 6)
+    assert not runtime.algorithm._pending
+    if not fake:
+        assert torch.isfinite(result.logits).all()
+        assert torch.isfinite(runtime.algorithm.stats()["confidence"]).all()
+        assert 1 <= accepted.counts.item() <= 7
+        # A second round proves commit saved a usable final accepted tap.
+        next_view = make_view(state, 6, step=1)
+        assert runtime.algorithm.propose(next_view, {}, state.last_tokens).tokens.shape == (1, 6)
+
+
+@pytest.mark.parametrize("released,tp_size,sink_dtype", [
+    (True, 1, torch.bfloat16), (True, 8, torch.float32), (False, 1, torch.float32),
+])
+def test_published_dfly_startup_draft_and_verify(monkeypatch, released, tp_size, sink_dtype):
+    def forbidden(*args, **kwargs):
+        pytest.fail("CUDA execution is forbidden in this CPU startup regression")
+
+    monkeypatch.setattr(torch.cuda, "_lazy_init", forbidden)
+    monkeypatch.setattr(torch.cuda, "init", forbidden)
+    monkeypatch.setattr(torch.cuda, "synchronize", forbidden)
+    cfg = HyV4Config.from_hf(json.loads((FIXTURES / "hf_config_tencent_hy4.json").read_text()))
+    if not released:
+        cfg = replace(cfg, hidden_size=16, intermediate_size=48, moe_intermediate_size=8,
+                      num_attention_heads=2, num_key_value_heads=2, q_lora_rank=8,
+                      kv_lora_rank=8, qk_nope_head_dim=4, qk_rope_head_dim=4,
+                      qk_head_dim=8, compressed_kv_dim=12, v_head_dim=4,
+                      n_routed_experts=2, num_local_experts=2, num_experts_per_tok=1,
+                      index_n_heads=2, index_head_dim=8, index_topk=8, vocab_size=23)
+        cfg.dfly_config = {**cfg.dfly_config, "dfly_mask_token_id": 9}
+    settings = resolve_serving_spec_settings(model_name="tencent/Hy4", algorithm="dfly",
+                                            draft_path=None, num_tokens=6)
+    install_server_initializer(monkeypatch)
+    assert torch.nn.Linear(3, 4).weight.shape == (1,)
+    # Real dimensions are never allocated. Numerical tensors use reduced widths.
+    with FakeTensorMode() if released else nullcontext():
+        if released:
+            shapes = SHAPES
+        else:
+            from batchgen.models.hy.hy_v4.hy_v4_parameter_server import _dfly_parameters
+            shapes = {n: tuple(p.shape) for n, p in _dfly_parameters(cfg).items()}
+        published = _published(cfg, shapes, sink_dtype)
+        model = _phase_model(cfg, published, monkeypatch, tp_size)
+        bound = model.get_spec_target_interface()["dfly_state_dict"]
+        assert len(bound) == 82 and bound.keys() == SHAPES.keys()
+        for name, tensor in bound.items():
+            assert tuple(tensor.shape) == tuple(shapes[name])
+            assert tensor.dtype == published.dfly_state_dict[name].dtype
+            assert tensor.device.type == "cpu"
+        # TP doubles return the full-vocabulary shape at the borrowed target seam.
+        if tp_size > 1:
+            def gather(output, local, **kwargs):
+                output.copy_(local.repeat(tp_size, 1))
+            monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+        if released:
+            # Fake storage has no address; allocation accounting only needs
+            # distinct storage identities and metadata, not real CPU pointers.
+            monkeypatch.setattr(torch.UntypedStorage, "data_ptr", lambda storage: storage._cdata)
+        runtime = ServingSpecRuntime(
+            settings=settings, model=model, store=SpecHiddenTapStore(capture_spec=settings.capture_spec),
+            device="cpu", max_cache_tokens=128,
+            contexts_factory=None, max_rows=1, native_resources_factory=lambda **kw: (None, 0),
+        )
+        expected_cfg = native_config(settings, cfg)
+        assert runtime.algorithm.cfg == expected_cfg
+        assert expected_cfg.intermediate_size == cfg.intermediate_size
+        assert expected_cfg.intermediate_size != cfg.moe_intermediate_size
+        assert expected_cfg.dfly_enable_ihc is False and expected_cfg.dfly_block_size == 7
+        assert expected_cfg.dfly_mlp_type == "dense"
+        parameters = dict(runtime.algorithm.head.named_parameters())
+        assert len(parameters) == 82
+        assert runtime.algorithm.head.state_dict().keys() == parameters.keys()
+        # RoPE builds frequencies in forward; neither persistent nor
+        # non-persistent buffers add anything to the 82-parameter inventory.
+        assert dict(runtime.algorithm.head.named_buffers()) == {}
+        for name, parameter in parameters.items():
+            source = bound["model.dfly_layers." + name.removeprefix("layers.")]
+            assert parameter.shape == source.shape and parameter.dtype == source.dtype
+            assert parameter.device == source.device
+            if not released:
+                torch.testing.assert_close(parameter, source, rtol=0, atol=0)
+        _round(runtime, monkeypatch, fake=released)
+    assert torch.nn.Linear(3, 4).weight.shape == (1,)
+
+
+def test_unsupported_dfly_mlp_type_fails_at_configuration():
+    cfg = HyV4Config.from_hf(json.loads((FIXTURES / "hf_config_tencent_hy4.json").read_text()))
+    cfg.dfly_config["dfly_mlp_type"] = "moe"
+    settings = resolve_serving_spec_settings(model_name="tencent/Hy4", algorithm="dfly",
+                                            draft_path=None, num_tokens=6)
+    with pytest.raises(ValueError, match="unsupported DFly MLP type: 'moe'"):
+        native_config(settings, cfg)

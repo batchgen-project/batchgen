@@ -15,6 +15,7 @@ from batchgen.speculative.algorithms.common import (
     GatedMLP,
     RMSNorm,
     checkpoint_state,
+    preserve_module_shapes,
     project_target_logits,
     strict_load,
     validate_dimensions,
@@ -117,6 +118,7 @@ class DFlashLayer(nn.Module):
 
 
 class DFlashBlockDrafter(nn.Module):
+    @preserve_module_shapes()
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
@@ -407,6 +409,7 @@ _SINGLE_RANK_DRAFT_LAYOUT = DraftParallelLayout(1, 0)
 
 
 class DFlash2BlockDrafter(nn.Module):
+    @preserve_module_shapes()
     def __init__(self, cfg, *, layout=_SINGLE_RANK_DRAFT_LAYOUT, reduce=None):
         super().__init__()
         self.cfg, self.layout = cfg, layout
