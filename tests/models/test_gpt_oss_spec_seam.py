@@ -777,3 +777,113 @@ def test_blackwell_verify_wrapper_consumes_prepared_plan(monkeypatch, cpu_ops, w
     assert output.shape == (2, width, 16)
     assert plan.wrapper.plan_calls == plan.wrapper.run_calls == 1
     assert not cpu_ops.flash  # The Hopper callable is never reached.
+
+
+@pytest.mark.parametrize("k", [3, 9])
+@pytest.mark.parametrize("rank", range(8))
+@pytest.mark.parametrize("fused_qkv", [False, True])
+def test_verify_rope_uses_launch_bound_with_unretired_page_crossing(
+    monkeypatch, cpu_ops, k, rank, fused_qkv,
+):
+    from batchgen.models.spec_verify_contexts import (
+        BoundedVerifyWriter, bind_gpt_verify_context,
+    )
+
+    batch, width = 4, k + 1
+    obj = wrapper()
+    obj._use_wgmma = fused_qkv
+    state, _ = phase(monkeypatch, batch, width)
+    # All 32 prompt lengths, including both endpoints, are exercised in
+    # rank-local groups. Each rank crosses 64-token boundaries during the run.
+    starts = torch.linspace(1036, 1348, 32).long()[rank * batch:(rank + 1) * batch]
+    rotary = obj.module.rotary_emb
+    rotary.cos_cached = torch.arange(4096, dtype=torch.bfloat16)[:, None].expand(4096, 4)
+    rotary.sin_cached = -rotary.cos_cached
+    rotary.max_seq_len_cached = 4096
+    pool = state.gpu_paged_kv_manager
+    pages = torch.arange(batch * 32, dtype=torch.int32).reshape(batch, 32)
+    cache = torch.zeros(batch * 32, 64, 2, 4, dtype=torch.bfloat16)
+    pool.get_layer_kv_with_page_table = lambda _: (cache, cache, pages)
+    writes = []
+    pool.update_layer_decode_tokens = lambda *a, **kw: writes.append((a, kw))
+    crossed = torch.zeros(batch, dtype=torch.bool)
+    for iteration in range(1, 13):
+        prefix = starts + (iteration - 1) * width
+        # CPU counters normally retire promptly; iteration 9 leaves the
+        # preceding result pending. Launch bounds include that pending step.
+        retired = prefix - (width if iteration == 9 else 0)
+        state.max_seqlen = int(retired.max()) + 1
+        view = SimpleNamespace(
+            draft_k=k,
+            plan=SimpleNamespace(batch_key=tuple(range(batch)), ctx_upper=tuple(int(x) + 1 for x in prefix)),
+            state=SimpleNamespace(cache_seqlens=prefix.to(torch.int32)),
+            write_widths=torch.full((batch,), width, dtype=torch.int32),
+        )
+        context = BoundedVerifyWriter(view, pool, None, lambda *a, **kw: None)
+        with no_host_sync(monkeypatch), bind_gpt_verify_context(context):
+            output, _, _ = obj(torch.zeros(batch, width, 16, dtype=torch.bfloat16), verify=True)
+        positions = prefix[:, None] + torch.arange(width)
+        assert output.shape == (batch, width, 16)
+        cos, sin = cpu_ops.rope[-1]
+        torch.testing.assert_close(cos.reshape(batch, width, -1), rotary.cos_cached[positions].bfloat16())
+        torch.testing.assert_close(sin.reshape(batch, width, -1), rotary.sin_cached[positions].bfloat16())
+        torch.testing.assert_close(cpu_ops.flash[-1]["cache_seqlens"], (positions + 1).flatten().int())
+        table = cpu_ops.flash[-1]["page_table"]
+        physical = table.gather(1, (positions.flatten() // 64)[:, None])
+        expected = pages[pool.page_table_slot_index_tensor.long()].gather(1, positions // 64)
+        torch.testing.assert_close(physical.flatten(), expected.flatten())
+        assert bool(((physical >= 0) & (physical < cache.shape[0])).all())
+        crossed |= (prefix + width) // 64 > starts // 64
+    assert bool(crossed.any())
+
+
+@pytest.mark.parametrize("k", [3, 9])
+def test_verify_twelve_steps_share_two_plans_across_all_layers(monkeypatch, cpu_ops, k):
+    from batchgen.models import attention_plans
+    from batchgen.attention.gqa import flashinfer_gqa as fi
+    from batchgen.models.spec_verify_contexts import BoundedVerifyWriter
+
+    wrappers = []
+    class PagedWrapper:
+        def __init__(self, workspace, **kwargs):
+            self.plans = self.runs = 0
+            wrappers.append(self)
+        def plan(self, *args, **kwargs):
+            assert all(value.device.type == "cpu" for value in args if isinstance(value, torch.Tensor))
+            self.plans += 1
+        def run(self, q, kv, *, return_lse):
+            self.runs += 1
+            return torch.ones_like(q), torch.zeros(q.shape[:2], dtype=torch.float32)
+
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(
+        __version__="0.7.1", BatchPrefillWithPagedKVCacheWrapper=PagedWrapper))
+    monkeypatch.setattr(fi, "is_blackwell", lambda: True)
+    monkeypatch.setattr(fi, "workspace", lambda device: torch.empty(1, dtype=torch.uint8))
+    state, _ = phase(monkeypatch, 4, k + 1)
+    table = torch.arange(4 * 32, dtype=torch.int32).reshape(4, 32)
+    manager = state.gpu_paged_kv_manager
+    manager.export_cpu_page_table = lambda ids: table
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=wrapper(layer)) for layer in range(36)])
+    monkeypatch.setattr(attention_plans.phase_state, "bind_step", lambda owner, **kw: vars(state).update(kw))
+    starts = torch.tensor([1036, 1060, 1276, 1348], dtype=torch.int32)
+    cache = torch.zeros(128, 64, 2, 4, dtype=torch.bfloat16)
+    q = torch.zeros(4 * (k + 1), 4, 4, dtype=torch.bfloat16)
+    for iteration in range(12):
+        prefix = starts + iteration * (k + 1)
+        view = SimpleNamespace(
+            plan=SimpleNamespace(batch_key=(0, 1, 2, 3), ctx_upper=tuple(int(x) + 1 for x in prefix),
+                                 kv_token_budgets=(1536,) * 4),
+            state=SimpleNamespace(cache_seqlens=prefix),
+            write_widths=torch.full((4,), k + 1, dtype=torch.int32),
+        )
+        attention_plans.prepare_gqa(model, device="cpu", dtype=torch.bfloat16, batch=4,
+            query_length=k + 1, verify_context=BoundedVerifyWriter(view, manager, None, Mock()))
+        with no_host_sync(monkeypatch):
+            for layer in model.layers:
+                plan = state.flashinfer_plans[layer.self_attn.sliding_window]
+                output, _ = fi.paged(q, cache, cache, flashinfer_plan=plan,
+                    sliding_window=layer.self_attn.sliding_window, sinks=layer.self_attn.sinks)
+                assert output.shape == q.shape
+        assert len(wrappers) == 2
+        assert sum(w.plans for w in wrappers) == 2
+    assert sum(w.runs for w in wrappers) == 12 * 36

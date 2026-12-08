@@ -134,6 +134,10 @@ explicitly supports checkpoint/rollback.
   for one position). `engine.target_hidden_reduce` applies the target's learned
   carrier reduction; missing reducers fail loudly. This flag enables carrier
   input handling, not iHC inside the released dense draft blocks.
+  DFly norms follow HY's native order: normalize and apply the learned scale
+  in FP32, then return the input activation dtype. Checkpoint norm parameters
+  retain their declared dtype; FP32 scales must not promote the residual stream
+  or break the BF16 target-KV and projection contracts.
 
 Released GPT-OSS checkpoint contracts are covered by the exact config and BF16
 tensor inventories in `tests/speculative/fixtures/`. Full-size sparse safetensors
@@ -159,13 +163,30 @@ The next proposal uses the final accepted target tap, never a rejected suffix.
 DFlash instead appends the n verified target conditioning entries. Neither
 algorithm mutates the adapter's shared cache lengths or token state.
 
-`DraftKVCacheStore(max_tokens=...)` reserves a fixed per-sequence capacity. Its
+`DraftKVCacheStore(max_tokens=...)` fixes the maximum per-sequence capacity. Its
 `rollback(ids, accepted_counts)` argument is an **absolute new logical length**,
 not an increment or the adapter's acceptance count. Lengths stay on device;
 `slice_active` returns padded K/V plus device lengths and a mask. Stats expose
 allocation sizes from tensor metadata and logical lengths as tensors. Overflow
 fails; no capacity growth or host length mirror is hidden in the hot path.
+At retired allocator boundaries, `prepare_rows` can enlarge admitted buffers
+within the joint token budget while retaining committed KV and device cursors.
+Row reorder and page growth retain surviving draft state. Only newly admitted
+or resumed rows restore host history and rerun draft prefill. Native MTP selects
+that prefill cohort's page-table rows, then restores the full decode cohort;
+empty peers participate in the globally agreed prefill collective schedule.
+MLA rings retain their absolute cursors and fixed storage across boundaries.
+Append scatters only the supplied token block, with unique destination indices
+and masked wrapped lanes; it never gathers an entire context for one token.
 The eager reference gathers padded buffers and is not a serving memory planner.
+
+Greedy sampling selects directly from logits without constructing discarded
+full-vocabulary probabilities. Ragged draft attention projects the batch once,
+then attends to each row's admitted KV. FP32 attention derives its head/query
+tiles from tensor geometry and a score-storage budget. Commit gathers each
+captured layer's accepted hidden states in one batch and validates count bounds.
+CPU regressions check numerical results and operation counts; GPU latency and
+released-checkpoint quality require separate hardware validation.
 
 Finish and eviction drop private state. Resume rebuilds it from the complete
 restored context. Private draft KV has no host mirror: it is disposable derived

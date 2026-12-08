@@ -348,18 +348,25 @@ class NativePagedDraftCache:
     def prepare_rows(self, capacities, *, token_budget=None):
         if self.manager is None:
             raise RuntimeError("joint KV capacity must be configured before native admission")
-        if self._lengths:
-            raise RuntimeError("retire native draft rows before reprovisioning")
+        if not self._lengths.keys() <= capacities.keys():
+            raise RuntimeError("evict removed native draft rows before reprovisioning")
         if len(capacities) > self.max_rows:
             raise ValueError("native draft admission exceeds row capacity")
         if any(type(n) is not int or not 0 < n <= self.max_tokens for n in capacities.values()):
             raise ValueError("native draft row capacity must fit the model context")
+        if any(capacities[sid] < self._capacities[sid] for sid in self._lengths):
+            raise ValueError("cannot shrink a resident native draft row")
         if token_budget is not None and sum((n + 63) // 64 * 64 for n in capacities.values()) > token_budget:
             raise ValueError("native draft admission exceeds the jointly planned token budget")
         if capacities:
             self.manager.allocate_pages_for_sequences(tuple(capacities), list(capacities.values()))
-        self.manager.rebuild_page_table(tuple(capacities))
+        self.bind_active_rows(tuple(capacities))
         self._capacities = dict(capacities)
+
+    def bind_active_rows(self, ids):
+        """Select a retired-boundary prefill or decode cohort without eviction."""
+        if ids:
+            self.manager.rebuild_page_table(ids)
 
     def allocate(self, ids, *geometry):
         if any(sid in self._lengths for sid in ids):
