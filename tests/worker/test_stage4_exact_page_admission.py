@@ -336,10 +336,11 @@ def test_exact_draft_charge_requires_matching_provider_capability():
 
 
 @pytest.mark.parametrize('name', ['eagle3', 'dflash', 'mtp', 'dfly'])
-def test_missing_worker_backend_fails_before_gpu_initialization(name):
-    from batchgen.composition_root import require_worker_decode_backend
-    with pytest.raises(ValueError, match='multi-token worker decode backend'):
-        require_worker_decode_backend(name)
+def test_invalid_serving_configuration_fails_before_gpu_initialization(name):
+    from batchgen.composition_root import resolve_serving_spec_settings
+    with pytest.raises(ValueError):
+        resolve_serving_spec_settings(model_name='gpt-oss-120b', algorithm=name,
+                                      draft_path=None, num_tokens=3)
 
 
 def test_onhold_keeps_host_growth_needed_for_exact_resume():

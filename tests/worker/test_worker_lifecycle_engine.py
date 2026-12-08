@@ -130,7 +130,7 @@ def resident_weight_handoff():
             rank=0, local_rank=0, global_rank=0, world_size=1,
             huggingface_ckpt_name="example/model", hf_cache_dir=None, cache_dir=None,
             converted_ckpt_dir=None, max_input_length=8, max_decoding_length=8,
-            skeleton_state_dict=skeleton, weights_storage=storage, shm_name="weights",
+            skeleton_state_dict=skeleton, weights_storage=storage, shm_name="weights", _spec_settings=None,
             tensor_meta_shm_name="metadata", kv_dtype="bfloat16", dist_init_addr=None,
             gpu_arch=None, host_paged_kv_worker_view=None, enable_prepack=False,
             _graph=SimpleNamespace(adopt_adapter=no_op),

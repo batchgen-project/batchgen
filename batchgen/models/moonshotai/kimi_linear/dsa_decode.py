@@ -452,7 +452,7 @@ def dsa_decode_graph_safe(
     aux_blocked_k: torch.Tensor,
     aux_page_table: torch.Tensor,
     aux_page_size: int,
-    max_seqlen: int,
+    max_seqlen: int, kv_writer=None,
 ) -> KimiDsaGraphStep:
     """One Kimi-K3.1 DSA layer decode step with no host synchronization.
 
@@ -482,7 +482,7 @@ def dsa_decode_graph_safe(
         hidden_flat,
         aux_blocked_k=aux_blocked_k,
         aux_page_table=aux_page_table,
-        slot_indices=slot_indices,
+        slot_indices=slot_indices if kv_writer is None else torch.full_like(slot_indices, -1),
         token_indices=token_indices,
         page_size=aux_page_size,
         num_valid_tokens=num_valid_tokens,
@@ -495,11 +495,15 @@ def dsa_decode_graph_safe(
         k_cache=blocked_k,
         k_tokens=k_tensor.view(bsz, -1),
         page_table=page_table,
-        slot_indices=slot_indices,
+        slot_indices=slot_indices if kv_writer is None else torch.full_like(slot_indices, -1),
         token_indices=token_indices,
         page_size_tokens=int(page_size_tokens),
         num_valid_tokens=num_valid_tokens,
     )
+    if kv_writer is not None:
+        kv_writer(layer_idx, k_tensor)
+        kv_writer(layer_idx, index_k_fp8.reshape(bsz, 1, 1, -1),
+                  scales=index_scales, auxiliary=True)
     absorbed_q, out_absorb = _absorb(module, q_nope)
 
     # 3. score every row
@@ -547,6 +551,7 @@ def dsa_decode_graph_safe(
         int(page_size_tokens),
         num_valid_tokens=num_valid_tokens,
     )
+    attn_out = torch.where((cache_seqlens > 0).reshape(bsz, *([1] * (attn_out.ndim - 1))), attn_out, 0)
     attn_output = _finish(module, attn_out, out_absorb, hidden_flat)
     return KimiDsaGraphStep(
         attn_output.view(bsz, 1, -1), k_tensor, index_k_fp8, index_scales)
@@ -558,6 +563,7 @@ def dsa_verify_multi_token(
     aux_page_table: torch.Tensor, num_valid_sequences: torch.Tensor,
     page_size_tokens: int, blocked_k: torch.Tensor,
     aux_blocked_k: torch.Tensor, aux_page_size: int, max_seqlen: int,
+    valid_token_widths=None, kv_writer=None,
 ) -> KimiDsaGraphStep:
     """Causal DSA verify over flat N=B*S rows using sparse_mla_decode.
 
@@ -575,6 +581,14 @@ def dsa_verify_multi_token(
     if hidden_states.ndim != 3 or hidden_states.shape[1] < 1:
         raise ValueError("verify hidden_states must be [batch, positive width, hidden]")
     batch, width, hidden = hidden_states.shape
+    if batch == 0:
+        return KimiDsaGraphStep(
+            hidden_states.new_empty((0, width, hidden)),
+            blocked_k.new_empty((0, width, 1, blocked_k.shape[-1])),
+            torch.empty((0, width, 1, module.indexer.index_head_dim),
+                        dtype=torch.float8_e4m3fn, device=hidden_states.device),
+            torch.empty((0, width), dtype=torch.float32, device=hidden_states.device),
+        )
     if (start_positions.shape != (batch,)
             or start_positions.dtype not in (torch.int32, torch.int64)
             or start_positions.device != hidden_states.device):
@@ -590,22 +604,25 @@ def dsa_verify_multi_token(
         "num_valid_sequences outside verify batch",
     )
     valid = torch.arange(batch, device=hidden_states.device) < num_valid_sequences
+    widths = torch.full_like(start_positions, width) if valid_token_widths is None else valid_token_widths
     torch._assert_async(
-        ((~valid) | ((start_positions >= 0) & (start_positions + width <= max_seqlen))).all(),
+        ((~valid) | ((start_positions >= 0) & (widths >= 0) & (widths <= width)
+                     & (start_positions + widths <= max_seqlen))).all(),
         "verify span outside reserved context capacity",
     )
     positions = start_positions[:, None] + torch.arange(width, device=hidden_states.device)
-    lengths = torch.where(valid[:, None], positions + 1, 0).reshape(batch * width).to(torch.int32)
+    causal = torch.minimum(positions + 1, (start_positions + widths)[:, None])
+    lengths = torch.where((valid & (widths > 0))[:, None], causal, 0).reshape(batch * width).to(torch.int32)
     step = dsa_decode_graph_safe(
         module, hidden_states.reshape(batch * width, 1, hidden), layer_idx=layer_idx,
         page_table=page_table.repeat_interleave(width, dim=0),
         aux_page_table=aux_page_table.repeat_interleave(width, dim=0),
         slot_indices=torch.arange(batch * width, dtype=torch.int32, device=hidden_states.device),
-        token_indices=positions.reshape(batch * width).to(torch.int32),
+        token_indices=positions.clamp(max=max_seqlen - 1).reshape(batch * width).to(torch.int32),
         cache_seqlens=lengths, num_valid_tokens=num_valid_sequences * width,
         page_size_tokens=page_size_tokens, blocked_k=blocked_k,
         aux_blocked_k=aux_blocked_k, aux_page_size=aux_page_size,
-        max_seqlen=max_seqlen,
+        max_seqlen=max_seqlen, kv_writer=kv_writer,
     )
     return KimiDsaGraphStep(
         step.attn_output.reshape(batch, width, hidden),

@@ -246,7 +246,7 @@ def test_empty_padding_and_duplicate_zero_rows(tier, batch):
     assert output.shape == (batch, 4, 2, 4)
     for a, b in zip(pools(mgr), expected):
         torch.testing.assert_close(a, b, rtol=0, atol=1e-5)
-    assert mgr.select_speculative_kda_tier(0, 1, checkpoint_budget_bytes=0) == 'checkpoint'
+    assert mgr.select_speculative_kda_tier(0, 1, checkpoint_budget_bytes=0) == 'readonly_recompute'
 
 
 @pytest.mark.parametrize("slots,counts", [([1, 1], [1, 2]), ([1, 2], [-1, 1]),
@@ -430,7 +430,7 @@ def test_target_interface_hybrid_stack_and_both_tiers(num_layers):
     interface = model.get_spec_target_interface()
     assert interface.kda_state_manager is mgr
     assert interface.embed_tokens is model.model.embed_tokens
-    assert interface.lm_head is model.lm_head
+    assert callable(interface.lm_head)
     assert interface.has_linear_attention_state and interface.supports_kda_spec_rollback
     ids = torch.tensor([[1, 2, 3, 4], [3, 4, 5, 6]])
     slots, counts = torch.tensor([2, 5]), torch.tensor([0, 3])

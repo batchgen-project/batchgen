@@ -161,6 +161,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
     real_setup = methods.pop("_setup_cuda_graphs")
     Worker = type("Worker", (), dict(methods))
     worker = Worker()
+    worker._spec_settings = None
 
     def unexpected_capture_helper(*args, **kwargs):
         raise AssertionError("retained-instance setup must return or refuse before calling capture helpers")
@@ -197,7 +198,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
     if "glm" in model_name.lower():
         from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
         adapter = Glm5CudaGraphAdapter(
-            model_config=SimpleNamespace(),
+            model_config=SimpleNamespace(num_hidden_layers=36),
             engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
             world_size=1,
             rank=0,
@@ -210,7 +211,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
     elif "gpt-oss" in model_name.lower():
         from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import GptOssCudaGraphAdapter
         graph_state.cuda_graph_adapter = GptOssCudaGraphAdapter(
-            model_config=SimpleNamespace(),
+            model_config=SimpleNamespace(num_hidden_layers=36),
             engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
             world_size=1,
             rank=0,
@@ -254,7 +255,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         _get_cuda_graph_gpu_manager=lambda: object(),
         _finalize_gpu_kv_pool_after_capture=lambda gpu_manager: events.append("pool_finalized"),
         _setup_cuda_graphs=setup,
-        model_config=SimpleNamespace(),
+        model_config=SimpleNamespace(num_hidden_layers=36),
         model=None, core_engine=None, glm5_disable_decode_host_kv_staging=False,
         _bind_graph_capture_kv_manager=unexpected_capture_helper,
         _bind_graph_capture_kv_managers=unexpected_capture_helper,

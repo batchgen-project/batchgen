@@ -99,7 +99,6 @@ def test_normal_round_finish_call_order_on_nonzero_rank(finish_inputs, actions, 
     assert actions.mock_calls == [
         call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
         call.pending_async_task.wait(),
-        call.synchronize(finish_inputs["torch_device"]),
         call.on_async_load_complete(),
         call.perf_counter(),
         call.step_counters.end_round(100.0),

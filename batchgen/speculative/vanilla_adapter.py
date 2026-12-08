@@ -46,6 +46,7 @@ class DecodeTensorState:
     last_tokens: torch.Tensor
     hidden_taps: Mapping[int, Any] = field(default_factory=dict)
     eos_token_ids: tuple[int, ...] = ()
+    eos_enabled: torch.Tensor | None = None
 
     def __post_init__(self):
         if (
@@ -76,6 +77,12 @@ class DecodeTensorState:
             raise ValueError(
                 "eos_token_ids must be a tuple of non-negative integers"
             )
+        if self.eos_enabled is not None and (
+            self.eos_enabled.shape != self.cache_seqlens.shape
+            or self.eos_enabled.dtype != torch.bool
+            or self.eos_enabled.device != self.cache_seqlens.device
+        ):
+            raise ValueError("eos_enabled must be bool [B] on the row-state device")
         torch._assert_async(
             (self.cache_seqlens >= 0).all(), "negative cache length"
         )
@@ -138,7 +145,7 @@ class VanillaDecodeStepExecutor:
     offload_on_retirement = False
 
     def __init__(
-        self, *, state: DecodeTensorState, forward_fn, compact_fn, event_factory
+        self, *, state: DecodeTensorState, forward_fn, compact_fn, event_factory, external_readback=False
     ):
         if not isinstance(state, DecodeTensorState):
             raise TypeError("state must be DecodeTensorState")
@@ -150,6 +157,7 @@ class VanillaDecodeStepExecutor:
         self.forward_fn = forward_fn
         self.compact_fn = compact_fn
         self.event_factory = event_factory
+        self.external_readback = external_readback
         self._prepared = None
         self._pending = {}
         self._last_step_id = -1
@@ -282,13 +290,14 @@ class VanillaDecodeStepExecutor:
                 row_finished_mask=self.state.row_finished_mask,
                 remaining_budget=limit,
                 eos_token_ids=self.state.eos_token_ids,
+                eos_enabled=self.state.eos_enabled,
             )
             counts32 = acc.counts.to(torch.int32)
             remaining = self.state.remaining_budget - counts32
             finished = (
                 self.state.row_finished_mask
                 | (remaining == 0)
-                | eos_matches(acc.tokens, self.state.eos_token_ids).any(dim=1)
+                | eos_matches(acc.tokens, self.state.eos_token_ids, self.state.eos_enabled).any(dim=1)
             )
             # The controller closes a completed row's budget at its committed
             # context. Keep device bounds identical during delayed compaction.
@@ -307,14 +316,14 @@ class VanillaDecodeStepExecutor:
                 ),
             )
             events = self.event_factory(acc, finished)
-            if not isinstance(events, StepEvents):
+            if not self.external_readback and not isinstance(events, StepEvents):
                 raise TypeError("event_factory must return StepEvents")
             outcome = DecodeStepOutcome(
                 plan.step_id,
                 plan.batch_key,
                 plan.row_epochs,
-                forward_handle=events.forward_event,
-                readback_handle=events,
+                forward_handle=None if self.external_readback else events.forward_event,
+                readback_handle=None if self.external_readback else events,
                 device_tokens=acc.tokens,
                 device_token_counts=acc.counts,
                 device_completion_flags=finished,
@@ -332,13 +341,25 @@ class VanillaDecodeStepExecutor:
     ) -> DecodeStepOutcome | None:
         self._require_healthy()
         pending = self._pending.get(outcome.step_id)
-        if pending is None or pending[1] is not outcome:
+        if pending is None:
+            raise ValueError("unknown or mismatched pending outcome")
+        if pending[1] is not outcome and not (
+            self.external_readback and outcome.device_tokens is pending[1].device_tokens
+            and outcome.device_token_counts is pending[1].device_token_counts
+        ):
             raise ValueError("unknown or mismatched pending outcome")
         prepared, _ = pending
         outcome.validate_for(prepared.launch_plan)
         events = outcome.readback_handle
         if outcome.step_id != next(iter(self._pending)):
             return None
+        if self.external_readback:
+            if outcome.retired_token_counts is None:
+                return None
+            outcome.validate_for(prepared.view.plan)
+            self._on_retired(prepared.view.plan, outcome)
+            del self._pending[outcome.step_id]
+            return outcome
         try:
             if (
                 not events.forward_event.query()

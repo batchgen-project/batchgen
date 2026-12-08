@@ -382,9 +382,9 @@ def _assert_caller(tree):
     _assert_statements(after, ast.parse(rebinds + """
 _control = _decision.control
 del _decision
-step_control.bind([self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch], model_context_length=self.model_context_length)
 if _control == _BOUNDARY_BREAK:
     break
+step_control.bind([self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch], model_context_length=self.model_context_length)
 if _control == _BOUNDARY_CONTINUE:
     continue
 """).body)
@@ -570,6 +570,7 @@ class _Pool(SequenceBatch):
 
 
 class _BoundaryWorker:
+    _spec_settings = None
     model_context_length = 10000
 
     def _completion_outlet(self):
@@ -959,10 +960,11 @@ self._bump_decode_row_epoch()
 return updated_uuids, updated_batch
 """).body)
     counts = _worker_method(worker, "_sync_decode_moe_rank_counts")
-    assert _calls(counts, "self._rank_sync_engine._sync_decode_moe_rank_counts") == [counts.body[0].value]
+    assert _calls(counts, "self._rank_sync_engine._sync_decode_moe_rank_counts") == [counts.body[1].value]
     stores = "\n".join(f"self.{field} = outcome.{value}"
                        for field, value in zip(_COUNT_STORES, _COUNT_OUTCOMES, strict=True))
-    _assert_statements(counts.body[1:], ast.parse(stores + "\nreturn outcome.max_batch_size").body)
+    _assert_statements(counts.body[:1], ast.parse("if self._spec_settings is not None:\n    return len(batch)").body)
+    _assert_statements(counts.body[2:], ast.parse(stores + "\nreturn outcome.max_batch_size").body)
 
     for name, keyword, value in (
         ("_integrate_pending_async_load", "_finalize_async_load_minimal", "self._finalize_async_load_minimal"),
@@ -1250,7 +1252,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
         else:
             control_index = next(i for i, node in enumerate(body)
                                  if ast.unparse(node) == "_control = _decision.control")
-            control, release, rebind, break_branch, continue_branch = body[control_index:]
+            control, release, break_branch, rebind, continue_branch = body[control_index:]
             rebinds = body[prefix_length + 1:control_index]
             body[prefix_length + 1:] = [control, break_branch, *rebinds, release, continue_branch]
         with pytest.raises(AssertionError):
@@ -1305,7 +1307,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
             mutant_worker = deepcopy(worker)
             counts = _worker_method(mutant_worker, "_sync_decode_moe_rank_counts")
             body = counts.body
-            body[left + 1], body[right + 1] = body[right + 1], body[left + 1]
+            body[left + 2], body[right + 2] = body[right + 2], body[left + 2]
             with pytest.raises(AssertionError):
                 _assert_protocol_source(mutant_worker)
 

@@ -89,6 +89,10 @@ MODULE_CONTRACT = {
         "batchgen.worker.step_observability_engine",
     ),
     "reads": (
+        "ctx.draft_bytes_per_token",
+        "ctx.draft_allocation_bytes",
+        "ctx.resident_draft_allocation_bytes",
+
         "async_dma.clear_pending_kv_appends",
         "async_dma.deferred_kv_append_wait_errors",
         "async_dma.pending_kv_append_tasks",
@@ -430,6 +434,8 @@ class GPUKVMemoryContext:
     local_rank: int
     torch_device: object
     gpu_memory_frac: float
+    draft_allocation_bytes: int = 0
+    resident_draft_allocation_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -443,6 +449,7 @@ class GPUKVFixedSizeContext:
     local_rank: int
     huggingface_ckpt_name: str
     gpu_kv_cache_size_gb: Optional[float]
+    draft_bytes_per_token: int = 0
 
 
 @dataclass(frozen=True)
@@ -471,6 +478,8 @@ class GPUKVInitContext:
     gpu_paged_kv_cache_manager: object
     _phase: Optional[str]
     _gpu_kv_cached_pool_gb: Optional[float]
+    draft_allocation_bytes: int = 0
+    resident_draft_allocation_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -739,6 +748,7 @@ class KVCapacityEngine:
             free_mem_gb = free_mem_bytes / (1024 ** 3)
             total_mem_gb = total_mem_bytes / (1024 ** 3)
             used_mem_gb = total_mem_gb - free_mem_gb
+            used_mem_gb += (ctx.draft_allocation_bytes - ctx.resident_draft_allocation_bytes) / (1024 ** 3)
 
             # Formula: gpu_kv_cache = total * frac - used (single definition:
             # kv_plan.provisional_pool_gb).
@@ -831,7 +841,8 @@ class KVCapacityEngine:
             combined_bytes_per_page = primary_bytes_per_page + aux_bytes_per_page
 
             total_bytes = int(gpu_kv_cache_size_gb * (1024 ** 3))
-            num_pages = total_bytes // combined_bytes_per_page
+            num_pages = total_bytes // (combined_bytes_per_page
+                                        + ctx.draft_bytes_per_token * primary_profile.page_size)
 
             primary_config = GPUPagedKVConfig(
                 num_layers=primary_profile.num_layers,
@@ -904,6 +915,14 @@ class KVCapacityEngine:
                 model_name=ctx.huggingface_ckpt_name,
                 gpu_kv_cache_size_gb=gpu_kv_cache_size_gb,
             )
+            if ctx.draft_bytes_per_token:
+                # Target and private draft KV share one exact token budget.
+                from dataclasses import replace
+                total_bytes = int(gpu_kv_cache_size_gb * (1024 ** 3))
+                target_page_bytes = config.num_layers * (config.num_k_heads * config.k_head_dim
+                    + config.num_v_heads * config.v_head_dim) * config.page_size_tokens * torch.empty((), dtype=config.kv_dtype).element_size()
+                config = replace(config, num_pages=total_bytes //
+                    (target_page_bytes + ctx.draft_bytes_per_token * config.page_size_tokens))
             config = _with_cuda_graph_page_table_capacity(config)
 
             manager = GPUPagedKVCacheManager(
@@ -1101,6 +1120,7 @@ class KVCapacityEngine:
         free_mem_gb = free_mem_bytes / (1024 ** 3)
         total_mem_gb = total_mem_bytes / (1024 ** 3)
         used_mem_gb = total_mem_gb - free_mem_gb
+        used_mem_gb += (ctx.draft_allocation_bytes - ctx.resident_draft_allocation_bytes) / (1024 ** 3)
 
         local_pool_gb = provisional_pool_gb(
             total_mem_gb, ctx.gpu_memory_frac, used_mem_gb, floor_gb=None

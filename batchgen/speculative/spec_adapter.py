@@ -47,7 +47,7 @@ class SpeculativeDecodeStepExecutor(VanillaDecodeStepExecutor):
         model_name: str,
         has_linear_attention_state: bool,
         supports_kda_spec_rollback: bool = False,
-        retire_fn=None,
+        retire_fn=None, external_readback=False, commit_observer=None,
     ):
         if not isinstance(algorithm, SpecAlgorithm) or not isinstance(
             algorithm.capability, SpecCapability
@@ -69,11 +69,12 @@ class SpeculativeDecodeStepExecutor(VanillaDecodeStepExecutor):
             state=state,
             forward_fn=verify_forward_fn,
             compact_fn=compact_fn,
-            event_factory=event_factory,
+            event_factory=event_factory, external_readback=external_readback,
         )
         self.algorithm = algorithm
         self.policy = policy
         self.retire_fn = retire_fn
+        self.commit_observer = commit_observer
         self.offload_on_retirement = retire_fn is not None
         self._verify_transaction = None
         self._requires_transaction = has_linear_attention_state and supports_kda_spec_rollback
@@ -148,6 +149,8 @@ class SpeculativeDecodeStepExecutor(VanillaDecodeStepExecutor):
         if verify.transaction is not None:
             verify.transaction.commit(acc.counts)
             self._verify_transaction = None
+        if self.commit_observer is not None:
+            self.commit_observer(view, acc, verify)
         self.state = replace(self.state, hidden_taps=verify.hidden_taps)
 
     def launch_step(self, plan, prepared):

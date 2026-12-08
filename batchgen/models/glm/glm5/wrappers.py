@@ -1560,6 +1560,13 @@ class GLM5AttnWrapper(AttnWrapperBase):
         the indexer and sparse selection see only each query's causal prefix.
         The carry belongs to this invocation, never to class-level decode state.
         """
+        rows = hidden_states.shape[0]
+        if rows == 0:
+            if self.module.indexer is not None:
+                context.topk_indices = torch.empty(
+                    (0, self.module.indexer.index_topk), dtype=torch.int32,
+                    device=hidden_states.device)
+            return hidden_states.new_empty((0, 1, self.module.hidden_size))
         from batchgen.attention.dsa.glm5_decode_selector import (
             _absorb_q_nope, _q_b_wq_b_merged_operand,
         )
@@ -1629,10 +1636,13 @@ class GLM5AttnWrapper(AttnWrapperBase):
         ).view(rows, 1, 1, attn.compressed_kv_dim)
         positions = context.position_ids.reshape(rows)
         primary = context.primary_manager
-        primary.update_layer_decode_new_token(
-            k_tensor=primary_k, v_tensor=None, sequence_lengths=positions.to(torch.int32),
-            layer_idx=self.layer_idx, slot_indices=context.primary_slot_indices,
-        )
+        if context.kv_writer is None:
+            primary.update_layer_decode_tokens(
+                primary_k, None, self.layer_idx, context.primary_slot_indices,
+                positions.to(torch.int32), valid_token_widths=torch.ones_like(positions),
+            )
+        else:
+            context.kv_writer(self.layer_idx, primary_k)
         aux_k = aux_scales = None
         if indexer is not None:
             from batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda import (
@@ -1655,10 +1665,18 @@ class GLM5AttnWrapper(AttnWrapperBase):
             ).unsqueeze(2)
             aux_k, aux_scales = write_aux_indexer_k(
                 aux_blocked_k=aux_cache, indexer_k=k, page_table=aux_table,
-                slot_indices=context.aux_slot_indices,
+                slot_indices=torch.full_like(context.aux_slot_indices, -1),
                 token_indices=positions.to(torch.int32),
                 page_size_tokens=aux.config.page_size_tokens,
             )
+            if context.kv_writer is None:
+                aux.update_layer_decode_tokens(
+                    aux_k, None, self.layer_idx, context.aux_slot_indices,
+                    positions.to(torch.int32), valid_token_widths=torch.ones_like(positions),
+                    scale_tensor=aux_scales.reshape(rows, 1),
+                )
+            else:
+                context.kv_writer(self.layer_idx, aux_k, scales=aux_scales, auxiliary=True)
             context.topk_indices = indexer.score_and_select_paged(
                 q_a=q_a.unsqueeze(1), hidden_states=hidden_states,
                 indexer_blocked_k=aux_cache,
@@ -1691,6 +1709,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         )
         if context.kv_callback is not None:
             context.kv_callback(self.layer_idx, primary_k, aux_k, aux_scales)
+        output = torch.where((lengths > 0).reshape(rows, *([1] * (output.ndim - 1))), output, 0)
         return self._project_dsa_attn_heads(absorb_out(output, self._fp8_absorb_weights))
 
     def _forward_decode_dsa_eager(

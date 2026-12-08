@@ -1,0 +1,479 @@
+"""Model-owned serving verification metadata and bounded provisional KV writes."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+import torch
+
+MODULE_CONTRACT = {
+    "purpose": "Bind target verification to bounded primary and auxiliary paged KV writes.",
+    "state_lifetime": "phase",
+    "owned_mutable_state": ("_gpt_context", "ServingVerifyContexts.last_topk"),
+    "allowed_collaborators": (
+        "batchgen.models.glm.glm5.spec_seam",
+        "batchgen.models.hy.hy_v4.serving_attn",
+        "batchgen.models.hy.hy_v4.serving_indexer",
+        "batchgen.speculative.algorithms.mtp",
+        "batchgen.kv_cache.gpu_paged_kv_manager",
+    ),
+}
+
+_gpt_context = ContextVar("gpt_verify_context", default=None)
+
+
+def current_gpt_verify_context():
+    return _gpt_context.get()
+
+
+def bind_serving_spec_counts(*, model_name, manager, counts, device, host_counts=None):
+    """Bind a host-known token layout without a device scalar readback."""
+    group_size = getattr(manager, "attn_tp_size", 1)
+    if hasattr(manager, "set_num_tokens_per_rank"):
+        manager.set_num_tokens_per_rank((max(counts, default=0) + group_size - 1) // group_size)
+    if hasattr(manager, "set_rank_token_counts"):
+        # Kimi consumes only the nonempty verdict; GLM consumes device counts
+        # in its MoE padding mask. Keep the Kimi verdict on its CPU source.
+        name = model_name.lower().rsplit("/", 1)[-1]
+        target = "cpu" if name in ("kimi-k3.1", "kimi-k3.1-pro") else device
+        host = torch.tensor(counts, dtype=torch.int64) if host_counts is None else host_counts
+        manager.set_rank_token_counts(host.to(target, non_blocking=True))
+
+
+class BoundedVerifyWriter:
+    """One row identity, prefix and device width shared by every target layer."""
+    def __init__(self, view, primary, auxiliary, capture):
+        self.view, self.primary, self.auxiliary = view, primary, auxiliary
+        self.capture = capture
+
+    def write(self, layer, k, v=None, scales=None, *, auxiliary=False):
+        manager = self.auxiliary if auxiliary else self.primary
+        if manager is None:
+            raise ValueError("auxiliary verify write requires an auxiliary pool")
+        b, width = len(self.view.plan.batch_key), self.view.draft_k + 1
+        k = k.reshape(b, width, *k.shape[-2:]).contiguous()
+        v = None if v is None else v.reshape(b, width, *v.shape[-2:]).contiguous()
+        scales = None if scales is None else scales.reshape(b, width).contiguous()
+        slots = manager.page_table_slot_index_tensor
+        manager.update_layer_decode_tokens(
+            k, v, layer, slots, self.view.state.cache_seqlens,
+            valid_token_widths=self.view.write_widths, scale_tensor=scales,
+        )
+        self.capture(self.view, layer=layer, k=k, v=v, scales=scales, auxiliary=auxiliary)
+
+
+class ServingVerifyContexts:
+    def __init__(self, *, model, model_name, primary, auxiliary, capture, max_seqlen,
+                 native_resources=None, interface=None, collapse_ihc=True):
+        self.model, self.model_name = model, model_name
+        self.primary, self.auxiliary = primary, auxiliary
+        self.capture, self.max_seqlen = capture, max_seqlen
+        self.last_topk = {}
+        self.native_resources = native_resources
+        self.collapse_ihc = collapse_ihc
+        self.interface = interface
+        self.kda_state_manager = None
+        if model_name.lower().rsplit("/", 1)[-1] in ("kimi-k3.1", "kimi-k3.1-pro"):
+            self.interface = model.get_spec_target_interface() if interface is None else interface
+            self.kda_state_manager = self.interface.kda_state_manager
+        self.selection_history = {}
+        self.committed_topk = {}
+
+    def bind_rows(self, entries, lengths, device):
+        self.last_topk.clear()
+        self.selection_history.clear()
+        self.committed_topk.clear()
+        config = self.model.config
+        dfly = getattr(config, "dfly_config", {})
+        layers = tuple(dfly.get("dfly_target_index_layer", ()))
+        if getattr(self.model, "mtp_head", None) is not None:
+            layers = (77,)
+        topk_width = getattr(config, "index_topk", 2048)
+        for layer in layers:
+            histories, last = [], []
+            for entry, length in zip(entries, lengths):
+                selection = entry.selections.get(layer)
+                if selection is None:
+                    if length > topk_width:
+                        raise ValueError("sparse target prefill omitted native draft index selection")
+                    keys = torch.arange(topk_width, dtype=torch.int32)[None, :]
+                    selection = torch.where(keys <= torch.arange(length)[:, None], keys, -1)
+                histories.append(selection)
+                last.append(selection[length - 1])
+            # Full history remains host authoritative. Only the final selection
+            # and bounded prefill tiles are copied to the device.
+            self.selection_history[layer] = tuple(histories)
+            self.committed_topk[layer] = (torch.stack(last).to(device) if last else
+                torch.empty((0, topk_width), dtype=torch.int32, device=device))
+
+    def selected(self, view, positions, layer):
+        batch, width = positions.shape
+        recent = self.committed_topk[layer]
+        if hasattr(view, "prefill_start"):
+            first = max(0, view.prefill_start - 1)
+            rows = [torch.nn.functional.pad(value[first:first + width],
+                    (0, 0, 0, width - value[first:first + width].shape[0]), value=-1)
+                    for value in self.selection_history[layer]]
+            return (torch.stack(rows).to(positions.device) if rows else
+                    recent[:, None].expand(0, width, recent.shape[-1]))
+        result = recent[:, None].expand(batch, width, recent.shape[-1])
+        key = "target" if layer == 77 and "target" in self.last_topk else layer
+        if key in self.last_topk:
+            verified = self.last_topk[key].reshape(batch, view.draft_k + 1, recent.shape[-1])
+            offset = positions - view.state.cache_seqlens[:, None] - 1
+            rows = torch.arange(batch, device=positions.device)[:, None]
+            replay = verified[rows, offset.clamp(min=0, max=verified.shape[1] - 1).long()]
+            result = torch.where((offset >= 0)[..., None], replay, result)
+        return result
+
+    def accepted_selections(self, view, counts):
+        batch, width = len(view.plan.batch_key), view.draft_k + 1
+        selections = {}
+        for layer in self.committed_topk:
+            if batch == 0:
+                selections[layer] = self.committed_topk[layer].new_empty((0, width, self.committed_topk[layer].shape[-1]))
+                continue
+            key = "target" if layer == 77 and "target" in self.last_topk else layer
+            values = self.last_topk[key].reshape(batch, width, self.last_topk[key].shape[-1])
+            selections[layer] = values
+            rows = torch.arange(batch, device=counts.device)
+            selected = values[rows, (counts - 1).clamp_min(0).long()]
+            self.committed_topk[layer] = torch.where(counts[:, None] > 0, selected, self.committed_topk[layer])
+        return selections
+
+    def mtp_context(self, *, positions, context, metadata):
+        from batchgen.models.glm.glm5.spec_seam import Glm5VerifyContext
+        if metadata["mtp_layer_idx"] != 78 or metadata["index_share_for_mtp_iteration"] is not True:
+            raise ValueError("native GLM MTP must use layer 78 and target index sharing")
+        manager = self.native_resources.manager
+        batch, width = positions.shape
+        slots = self._slots(manager, batch, positions.device)
+        view = metadata["view"]
+        widths = (view.state.cache_seqlens - positions[:, 0]).clamp(min=0, max=width)
+        if hasattr(view, "write_widths"):
+            widths = torch.minimum(torch.full_like(widths, width),
+                                   (view.state.remaining_budget + view.state.cache_seqlens - positions[:, 0]).clamp_min(0))
+            widths = torch.where(view.state.row_finished_mask, 0, widths)
+        self.native_resources.validate_append(view.state.batch_key, width, widths)
+        captured = {}
+        def write(layer, k, v=None, scales=None, auxiliary=False):
+            if layer != 78 or auxiliary:
+                raise ValueError("native MTP may write only primary layer 78")
+            k = k.reshape(batch, width, *k.shape[-2:]).contiguous()
+            manager.update_layer_decode_tokens(k, None, 78, slots,
+                                              context.lengths.to(torch.int32), valid_token_widths=widths)
+            captured["k"] = k
+        result = Glm5VerifyContext.build(
+            cache_seqlens=context.lengths.to(torch.int32) + width,
+            tokens_per_sequence=width, primary_slot_indices=slots, aux_slot_indices=slots,
+            primary_manager=manager, aux_manager=None, max_seqlen=manager.config.max_model_len,
+            valid_token_widths=widths, kv_writer=write,
+        )
+        result.position_ids = positions.reshape(-1, 1).clamp(max=self.max_seqlen - 1).to(torch.int64)
+        result.topk_indices = self.selected(view, positions, 77).flatten(0, 1)
+        def read():
+            if batch == 0:
+                dim = self.model.config.kv_lora_rank + self.model.config.qk_rope_head_dim
+                return torch.empty((0, width, 1, dim), dtype=torch.bfloat16,
+                                   device=positions.device), None
+            return captured["k"], None
+        return result, read
+
+    def target_kv(self, view, *, kv_layer, index_layer, query_positions):
+        from batchgen.speculative.algorithms.mtp import DflyTargetKV
+        config = self.model.config
+        selected = self.selected(view, query_positions, index_layer)
+        # DFly shares the committed target selection across its query block.
+        # Keep exactly that sparse context, never expand the model context length.
+        torch._assert_async((selected == selected[:, :1]).all(),
+                            "DFly query block must share its target index selection")
+        keys = selected[:, 0].long().sort(dim=-1).values
+        unique = torch.ones_like(keys, dtype=torch.bool)
+        unique[:, 1:] = keys[:, 1:] != keys[:, :-1]
+        valid = unique & (keys >= 0) & (keys < view.state.cache_seqlens[:, None])
+        blocked, _, table = self.primary.get_layer_kv_with_page_table(kv_layer)
+        table = table.index_select(0, self._slots(self.primary, keys.shape[0], keys.device).long())
+        safe = torch.where(valid, keys, 0)
+        page_size = self.primary.config.page_size_tokens
+        pages = table.gather(1, safe // page_size).long()
+        torch._assert_async(((pages >= 0) | ~valid).all(), "selected target KV page is not resident")
+        values = blocked[pages.clamp_min(0), safe % page_size, 0]
+        values = torch.where(valid[..., None], values, 0)
+        latent, rope = values.split((config.kv_lora_rank, config.qk_rope_head_dim), -1)
+        mask = valid[:, None] & (keys[:, None] <= query_positions[..., None])
+        return DflyTargetKV(latent, rope, mask)
+
+
+    def _slots(self, manager, batch, device):
+        if batch == 0:
+            return torch.empty((0,), dtype=torch.int32, device=device)
+        slots = manager.page_table_slot_index_tensor
+        if slots is None or slots.shape != (batch,):
+            raise ValueError("verify requires one prepared page-table slot per sequence")
+        return slots
+
+    def metadata(self, view, ids):
+        b = len(view.plan.batch_key)
+        writer = BoundedVerifyWriter(view, self.primary, self.auxiliary, self.capture)
+        name = self.model_name.lower().rsplit("/", 1)[-1]
+        if name == "gpt-oss-120b":
+            return {"verify_context": writer}
+        if name in ("glm-5.3", "glm-5.3-fp8"):
+            return dict(
+                cache_seqlens=view.state.cache_seqlens + ids.shape[1],
+                primary_slot_indices=self._slots(self.primary, b, ids.device),
+                aux_slot_indices=self._slots(self.auxiliary, b, ids.device),
+                primary_manager=self.primary, aux_manager=self.auxiliary,
+                max_seqlen=self.max_seqlen, valid_token_widths=view.write_widths,
+                kv_writer=writer.write, topk_callback=self._save_topk,
+            )
+        if name in ("hy4-a49b", "hy4", "hy4-fp8"):
+            return dict(prefix_lengths=view.state.cache_seqlens,
+                        valid_token_widths=view.write_widths,
+                        attention_contexts=self._hy_contexts(view, writer),
+                        capture_collapse_ihc=self.collapse_ihc)
+        if name in ("kimi-k3.1", "kimi-k3.1-pro"):
+            manager = self.kda_state_manager
+            manager.prepare_decode_step(view.plan.batch_key)
+            slots = manager.get_prepared_state_slots()
+            mla = {}
+            for layer in self.model.model.layers:
+                if layer.is_linear_attn:
+                    continue
+                idx = layer.layer_idx
+                k, _, table = self.primary.get_layer_kv_with_page_table(idx)
+                aux, _, atable = self.auxiliary.get_layer_kv_with_page_table(idx)
+                mla[idx] = dict(
+                    start_positions=view.state.cache_seqlens,
+                    page_table=table.index_select(0, self._slots(self.primary, b, ids.device).long()),
+                    aux_page_table=atable.index_select(0, self._slots(self.auxiliary, b, ids.device).long()),
+                    num_valid_sequences=torch.full((1,), ids.shape[0], dtype=torch.int32, device=ids.device),
+                    page_size_tokens=self.primary.config.page_size_tokens,
+                    blocked_k=k, aux_blocked_k=aux,
+                    aux_page_size=self.auxiliary.config.page_size_tokens,
+                    max_seqlen=self.max_seqlen, valid_token_widths=view.write_widths,
+                    kv_writer=writer.write,
+                )
+            return dict(slot_indices=slots, checkpoint_budget_bytes=0, mla_verify_inputs=mla,
+                        valid_token_widths=view.write_widths)
+        raise ValueError(f"no serving speculative target: {self.model_name}")
+
+    def _save_topk(self, indices):
+        self.last_topk["target"] = indices
+
+    def _hy_contexts(self, view, writer):
+        from batchgen.models.hy.hy_v4.serving_attn import HyV4VerifyAttentionContext
+
+        width = view.draft_k + 1
+        result = []
+        for idx, layer in enumerate(self.model.model.layers):
+            k, _, table = self.primary.get_layer_kv_with_page_table(idx)
+            attn = getattr(layer.self_attn, "module", layer.self_attn)
+            def write(k, positions, layer_idx=idx):
+                # HY MLA exposes compressed KV as [B * W, latent + rope].
+                # The paged writer requires an explicit singleton KV head.
+                writer.write(layer_idx, k.reshape(len(view.plan.batch_key), width, 1, k.shape[-1]))
+            select = None
+            if self.model.config.indexer_types[idx] == "full":
+                def select(q, hidden, cos, sin, lengths, layer_idx=idx, module=attn):
+                    return self._hy_select(view, writer, layer_idx, module, q, hidden, cos, sin, lengths)
+            result.append(HyV4VerifyAttentionContext(
+                k, table.index_select(0, self._slots(self.primary, len(view.plan.batch_key), view.state.cache_seqlens.device).long()).repeat_interleave(width, 0),
+                write, select, getattr(layer.self_attn, "tp_comm", None),
+            ))
+        return result
+
+    def _hy_select(self, view, writer, idx, module, q, hidden, cos, sin, lengths):
+        from batchgen.models.hy.hy_v4.serving_indexer import (
+            ensure_rotary_tables, write_decode_index_keys_fp8, score_decode_long_rows,
+        )
+
+        aux, _, table = self.auxiliary.get_layer_kv_with_page_table(idx)
+        slots = self._slots(self.auxiliary, len(view.plan.batch_key), hidden.device).repeat_interleave(view.draft_k + 1)
+        cos_table, sin_table = ensure_rotary_tables(module.rotary_emb, self.max_seqlen, hidden.device)
+        # Quantize through the released fused operator; -1 slots suppress its
+        # store. The sole actual store below uses the per-sequence width mask.
+        fp8, scales = write_decode_index_keys_fp8(
+            module.indexer, hidden, cos_cache=cos_table, sin_cache=sin_table,
+            positions=(lengths - 1).clamp_min(0), aux_blocked_k=aux,
+            aux_page_table=table, slot_indices=torch.full_like(slots, -1),
+            page_size=self.auxiliary.config.page_size_tokens,
+        )
+        writer.write(idx, fp8.reshape(hidden.shape[0], 1, 1, -1), scales=scales, auxiliary=True)
+        # Preserve HY's per-head dynamic Q quantization and gate scale fold.
+        topk = score_decode_long_rows(
+            module.indexer, hidden, q, cos, sin,
+            aux_blocked_k=aux, aux_page_table=table, aux_slots=slots,
+            cache_seqlens=lengths, index_topk=self.model.config.index_topk,
+            max_seqlen=self.max_seqlen,
+            page_size=self.auxiliary.config.page_size_tokens,
+        ).to(torch.int32)
+        self.last_topk[idx] = topk
+        return topk
+
+
+class NativePagedDraftCache:
+    """Single layer-78 paged owner; cursors make rejected tails unreachable."""
+    def __init__(self, *, model, max_rows, max_tokens, device):
+        self.model, self.max_rows, self.max_tokens = model, max_rows, max_tokens
+        self.device = torch.device(device)
+        self.manager = None
+        self._lengths = {}
+        self._capacities = {}
+
+    def configure_capacity(self, tokens):
+        from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager, GPUPagedKVConfig
+        if self.manager is not None:
+            return
+        page = 64
+        config = GPUPagedKVConfig(
+            num_layers=1, num_pages=(tokens + page - 1) // page, page_size_tokens=page,
+            num_k_heads=1, k_head_dim=self.model.config.kv_lora_rank + self.model.config.qk_rope_head_dim,
+            num_v_heads=0, v_head_dim=0, kv_dtype=torch.bfloat16,
+            logical_to_physical_layer=tuple([-1] * 78 + [0]),
+            cuda_graph_max_pages_per_sequence=(self.max_tokens + page - 1) // page,
+            cuda_graph_max_slots=self.max_rows, max_model_len=self.max_tokens,
+        )
+        self.manager = GPUPagedKVCacheManager(config=config, device=self.device)
+        self.manager.initialize()
+
+    def prepare_rows(self, capacities, *, token_budget=None):
+        if self.manager is None:
+            raise RuntimeError("joint KV capacity must be configured before native admission")
+        if self._lengths:
+            raise RuntimeError("retire native draft rows before reprovisioning")
+        if len(capacities) > self.max_rows:
+            raise ValueError("native draft admission exceeds row capacity")
+        if any(type(n) is not int or not 0 < n <= self.max_tokens for n in capacities.values()):
+            raise ValueError("native draft row capacity must fit the model context")
+        if token_budget is not None and sum((n + 63) // 64 * 64 for n in capacities.values()) > token_budget:
+            raise ValueError("native draft admission exceeds the jointly planned token budget")
+        if capacities:
+            self.manager.allocate_pages_for_sequences(tuple(capacities), list(capacities.values()))
+        self.manager.rebuild_page_table(tuple(capacities))
+        self._capacities = dict(capacities)
+
+    def allocate(self, ids, *geometry):
+        if any(sid in self._lengths for sid in ids):
+            raise ValueError("native draft row is already allocated")
+        if any(sid not in self._capacities for sid in ids):
+            raise ValueError("native draft rows must be provisioned before allocation")
+        self._lengths.update({sid: torch.zeros((), dtype=torch.int64, device=self.device) for sid in ids})
+
+    def lengths(self, ids, layer_idx=0):
+        return (torch.stack([self._lengths[sid] for sid in ids]) if ids else
+                torch.empty(0, dtype=torch.int64, device=self.device))
+
+    def slice_rows(self, ids, layer_idx=0):
+        from types import SimpleNamespace
+        return SimpleNamespace(lengths=self.lengths(ids))
+
+    def validate_append(self, ids, width, counts=None):
+        if counts is not None:
+            if counts.shape != (len(ids),) or counts.dtype not in (torch.int32, torch.int64) or counts.device != self.device:
+                raise ValueError("native draft append counts must be device integer [B]")
+            torch._assert_async(((counts >= 0) & (counts <= width)).all(),
+                                "native draft append counts must lie in [0, width]")
+        result = []
+        for row, sid in enumerate(ids):
+            length = self._lengths[sid] + (width if counts is None else counts[row])
+            torch._assert_async(length <= self._capacities[sid], "native draft row exceeds admitted page capacity")
+            result.append(length)
+        return result
+
+    def append(self, ids, layer_idx, k, v=None, *, counts=None):
+        lengths = self.validate_append(ids, k.shape[1], counts)
+        for sid, length in zip(ids, lengths):
+            self._lengths[sid].copy_(length)
+
+    def rollback(self, ids, accepted_counts):
+        current = self.lengths(ids)
+        torch._assert_async(((accepted_counts >= 0) & (accepted_counts <= current)).all(),
+                            "native rollback must truncate a written tail")
+        for row, sid in enumerate(ids):
+            self._lengths[sid].copy_(accepted_counts[row])
+
+    def evict(self, ids):
+        if ids:
+            self.manager.free_pages_for_sequences(ids)
+        for sid in ids:
+            del self._lengths[sid]
+            del self._capacities[sid]
+
+    @property
+    def reserved_bytes(self):
+        if self.manager is None:
+            return 0
+        tensors = [value for owner in (self.manager, self.manager._gpu_page_table_manager)
+                   for value in vars(owner).values() if isinstance(value, torch.Tensor)]
+        return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}.values())
+
+    def stats(self):
+        return dict(num_sequences=len(self._lengths), allocated_bytes=self.reserved_bytes,
+                    logical_lengths=self.lengths(tuple(self._lengths)))
+
+
+def create_native_spec_resources(*, settings, model, max_rows, max_cache_tokens, device):
+    """Defer page allocation until the target and draft token budget is resolved."""
+    if settings.algorithm != "mtp":
+        return None, 0
+    return NativePagedDraftCache(model=model, max_rows=max_rows,
+                                max_tokens=max_cache_tokens, device=device), 0
+
+
+@contextmanager
+def bind_gpt_verify_context(context):
+    token = _gpt_context.set(context)
+    try:
+        yield
+    finally:
+        _gpt_context.reset(token)
+
+
+@contextmanager
+def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_input_rows=None,
+                           streamed_sp8=False, collapse_ihc=True):
+    """Capture post-layer residuals while the existing prefill forward runs."""
+    class Captures(dict):
+        pass
+    captures = Captures()
+    captures.selections = {}
+    handles = []
+    try:
+        dfly = getattr(model.config, "dfly_config", {})
+        selection_layers = tuple(dfly.get("dfly_target_index_layer", ()))
+        for index in sorted(set(layer_indices) | set(selection_layers)):
+            def capture(module, args, kwargs, output, layer=index):
+                hidden = output[0] if isinstance(output, tuple) else output
+                if layer in layer_indices:
+                    if collapse_ihc and hidden.ndim >= 3 and hidden.shape[-2] == 4 and hasattr(model.model, "hc_head"):
+                        hidden = model.model.hc_head(hidden.reshape(-1, 4, hidden.shape[-1]))
+                    if (streamed_sp8 and hidden.ndim == 3 and hidden.shape[0] == 1
+                            and hidden.shape[1] != num_input_rows):
+                        if gather_hidden is None:
+                            raise ValueError("streamed SP8 capture requires a layer-row gather")
+                        hidden = gather_hidden(hidden, num_input_rows)
+                    captures[layer] = hidden.detach().clone()
+                wrapper = module.self_attn
+                selected = kwargs.get("indexer_selection")
+                if selected is not None:
+                    topk = selected.indices
+                    pool = getattr(selected, "pool_ctx", None)
+                    starts = getattr(selected, "causal_starts", None)
+                else:
+                    topk = getattr(type(wrapper), "_dsa_prefill_prev_topk_indices", None)
+                    pool = getattr(type(wrapper), "_dsa_prefill_pool", None)
+                    starts = getattr(type(wrapper), "_dsa_prefill_causal_starts", None)
+                if topk is not None:
+                    captures.selections[layer] = (
+                        topk.detach().clone(),
+                        None if pool is None else pool.key_slots.detach().clone(),
+                        (pool.causal_starts if pool is not None else starts),
+                    )
+            handles.append(model.model.layers[index].register_forward_hook(capture, with_kwargs=True))
+        yield captures
+        if set(captures) != set(layer_indices):
+            raise RuntimeError("prefill did not execute every requested target layer")
+    finally:
+        for handle in handles:
+            handle.remove()

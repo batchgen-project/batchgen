@@ -37,6 +37,8 @@ MODULE_CONTRACT = {
         "batchgen/contracts/decode_step.py",
         "batchgen/models/composition.py",
         "batchgen/speculative/composition.py",
+        "batchgen/speculative/serving.py",
+        "batchgen/models/spec_verify_contexts.py",
     ],
 }
 
@@ -93,13 +95,30 @@ def create_decode_admission_config(
     )
 
 
-def require_worker_decode_backend(speculative_algorithm) -> None:
-    """Fail before device initialization until multi-token worker execution exists."""
-    if speculative_algorithm is not None:
-        raise ValueError(
-            f"speculative algorithm {speculative_algorithm!r} requires a multi-token "
-            "worker decode backend; this runtime currently provides vanilla execution only"
-        )
+def resolve_serving_spec_settings(**kwargs):
+    from batchgen.speculative.serving import resolve_serving_spec_settings as resolve
+    return resolve(**kwargs)
+
+
+def create_serving_spec_runtime(**kwargs):
+    from batchgen.models.spec_verify_contexts import ServingVerifyContexts, create_native_spec_resources
+    from batchgen.speculative.serving import ServingSpecRuntime
+    return ServingSpecRuntime(contexts_factory=ServingVerifyContexts,
+                              native_resources_factory=create_native_spec_resources, **kwargs)
+
+
+def native_spec_manager_options(settings):
+    return {"load_mtp_layer": True} if settings is not None and settings.algorithm == "mtp" else {}
+
+
+def capture_prefill_hidden(model, layer_indices, **kwargs):
+    from batchgen.models.spec_verify_contexts import capture_prefill_hidden as capture
+    return capture(model, layer_indices, **kwargs)
+
+
+def bind_serving_spec_counts(**kwargs):
+    from batchgen.models.spec_verify_contexts import bind_serving_spec_counts as bind
+    return bind(**kwargs)
 
 
 def create_runtime_decode_step_executor(
@@ -129,7 +148,9 @@ __all__ = [
     "compose_model_decode_executor",
     "create_decode_admission_config",
     "validate_decode_options",
-    "require_worker_decode_backend",
+    "resolve_serving_spec_settings",
+    "create_serving_spec_runtime",
+    "native_spec_manager_options",
     "create_runtime_decode_step_executor",
     "create_decode_step_executor",
     "create_spec_algorithm",

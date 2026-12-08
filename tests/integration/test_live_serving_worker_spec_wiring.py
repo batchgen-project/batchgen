@@ -1,0 +1,766 @@
+"""Live worker method bodies with CPU substitutes at native/CUDA boundaries.
+
+This suite checks serving wiring and state transitions, not GPU performance or
+released-checkpoint numerical parity. No CUDA initialization is permitted.
+"""
+from __future__ import annotations
+
+import ast
+import builtins
+from dataclasses import asdict, replace
+import functools
+import json
+import logging
+import os
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from tests.triton_cpu_stub import install_triton_cpu_stub
+install_triton_cpu_stub()
+from batchgen import composition_root
+from batchgen.models.spec_verify_contexts import ServingVerifyContexts, BoundedVerifyWriter
+from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+from batchgen.worker.spec_serving_stepper import SpecServingStepper, AcceptedHostKVAppend
+from batchgen.worker.step_scheduler import StepScheduler
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+from batchgen.worker.step_control_transport import LocalSingleRankStepControlTransport
+from batchgen.worker.vanilla_stepper import DecodeForwardInputs, VanillaDecodeStepper
+from tests.worker.test_stage3_per_step_decode_loop import sequence, worker_for, ring_for, NativeTask
+from tests.speculative.test_stage5_algorithms import config_for, Eagle3DraftHead, DFlashBlockDrafter
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / 'batchgen/batchgen_worker.py'
+TREE = ast.parse(SOURCE.read_text())
+WORKER = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == 'BatchGenWorker')
+
+
+def worker_method(name, **namespace):
+    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), method], type_ignores=[])
+    values = dict(torch=torch, logging=logging, os=os, functools=functools)
+    values.update(namespace)
+    exec(compile(ast.fix_missing_locations(module), str(SOURCE), 'exec'), values)
+    return values[name]
+
+
+@pytest.fixture(autouse=True)
+def no_cuda(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError('CUDA execution is forbidden in CPU serving tests')
+    monkeypatch.setattr(torch.cuda, '_lazy_init', forbidden)
+    monkeypatch.setattr(torch.cuda, 'init', forbidden)
+    monkeypatch.setattr(torch.cuda, 'synchronize', forbidden)
+    old = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(old)
+
+
+def checkpoint(tmp_path, name):
+    cfg = config_for(name)
+    head = (Eagle3DraftHead if name == 'eagle3' else DFlashBlockDrafter)(cfg).bfloat16()
+    save_file(head.state_dict(), str(tmp_path / 'model.safetensors'))
+    (tmp_path / 'config.json').write_text(json.dumps(asdict(cfg)))
+    return str(tmp_path)
+
+
+def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None):
+    """Execute the complete __init__; replace native registrations, not its spec branch."""
+    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
+    args = {n.attr: None for n in ast.walk(method) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == 'args'}
+    args.update(global_rank=0, local_rank=0, world_size=1, local_world_size=1, device=0,
+                model_name=model, speculative_algorithm=algorithm, speculative_draft_model=path,
+                speculative_num_tokens=None if algorithm is None else (15 if algorithm == 'dflash' else 1),
+                decode_page_crossing_reserve=0, global_host_kv_cache_size_gb=1, host_kv_chunk_size=64,
+                gpu_memory_frac=0.9, input_ids_pool_size_gb=0.1, dist_init_addr='localhost:0',
+                kda_record_map_memfd_pid=-1, kda_record_map_memfd_fd=-1)
+    names = {n.id for n in ast.walk(method) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    namespace = {n: Mock(name=n) for n in names if n not in vars(builtins)}
+    namespace.update(torch=torch, logging=logging, os=os, BATCHGEN_SYNC_KV=False,
+                     DualHostKVCoordinator=NS(from_budget=lambda **kw: None),
+                     build_host_kv_config=lambda **kw: NS(page_size_tokens=64),
+                     DEBUG_KEY_REGISTRY=NS(from_wire=lambda _: NS(to_wire=lambda: {'values': {}})))
+    import batchgen.prefix_reuse.config as prefix
+    monkeypatch.setattr(prefix, 'host_kv_page_bytes_all_layers', lambda *a: 1024)
+    monkeypatch.setattr(torch.cuda, 'set_device', lambda *a: None)
+    worker = NS(_recover_recurrent_record_orphans=lambda: None)
+    worker_method('__init__', **namespace)(worker, NS(**args))
+    return worker
+
+
+@pytest.mark.parametrize('name,model', [('eagle3','gpt-oss-120b'), ('dflash','gpt-oss-120b'), ('mtp','GLM-5.3'), ('dfly','HY4-A49B')])
+def test_actual_startup_accepts_supported_provider(monkeypatch, tmp_path, name, model):
+    path = checkpoint(tmp_path, name) if name in ('eagle3', 'dflash') else None
+    worker = startup(monkeypatch, algorithm=name, model=model, path=path)
+    assert worker._spec_settings.algorithm == name
+    assert worker.spec_tap_store.capture_layer_indices
+    assert worker._spec_runtime is None  # Loads with target decode weights, before pool sizing.
+
+
+@pytest.mark.parametrize('name', ['mtp', 'dfly', 'unknown', 'eagle3', 'dflash'])
+def test_actual_startup_rejects_invalid_pair_or_missing_checkpoint(monkeypatch, name):
+    with pytest.raises(ValueError):
+        startup(monkeypatch, algorithm=name)
+
+
+def test_actual_vanilla_startup_and_stepper(monkeypatch):
+    worker = startup(monkeypatch)
+    assert worker._spec_settings is None
+    assert worker.spec_tap_store.capture_layer_indices == ()
+    factory = worker_method('_create_serving_decode_stepper', execute_decode_step_forward_and_sample=Mock())
+    stepper = factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=None, async_dma=None)
+    assert isinstance(stepper, VanillaDecodeStepper)
+
+
+class CPUModel(torch.nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.config = NS(hidden_size=cfg.hidden_size, dfly_config={})
+        self.model = torch.nn.Module()
+        self.model.embed_tokens = torch.nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16)
+        self.lm_head = torch.nn.Linear(cfg.hidden_size, cfg.vocab_size, dtype=torch.bfloat16)
+        self.cfg = cfg
+        self.calls = []
+
+    def get_spec_target_interface(self):
+        return dict(embed_tokens=self.model.embed_tokens, lm_head=self.lm_head,
+                    has_linear_attention_state=False, verify_forward=self.verify_forward)
+
+    def verify_forward(self, input_ids, capture_layer_indices, verify_context):
+        self.calls.append(input_ids.clone())
+        b, width = input_ids.shape
+        kv = torch.ones(b, width, 1, 4, dtype=torch.bfloat16)
+        verify_context.write(0, kv, kv)
+        logits = torch.zeros(b, width, self.cfg.vocab_size)
+        # Match every proposed token to exercise full acceptance, then a bonus.
+        if width > 1:
+            logits[:, :-1].scatter_(2, input_ids[:, 1:, None], 10)
+        logits[:, -1, 7] = 10
+        taps = {i: torch.ones(b, width, self.cfg.hidden_size, dtype=torch.bfloat16) for i in capture_layer_indices}
+        return logits, taps
+
+
+class DevicePool:
+    def __init__(self, rows):
+        self.page_table_slot_index_tensor = torch.arange(rows - 1, -1, -1, dtype=torch.int32)
+        self.config = NS(page_size_tokens=64, num_pages=max(1, rows * 4))
+        self.calls = []
+
+    def update_layer_decode_tokens(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+
+
+class HostPool:
+    def __init__(self):
+        self.calls, self.tasks = [], []
+
+    def async_append_decode_kv_to_host_variable_count_batched_kernel(self, **kwargs):
+        self.calls.append(kwargs)
+        task = NativeTask(ready=True)
+        self.tasks.append(task)
+        return task
+
+
+def live_runtime(tmp_path, monkeypatch, name='eagle3', rows=2):
+    path = checkpoint(tmp_path, name)
+    settings = composition_root.resolve_serving_spec_settings(model_name='gpt-oss-120b', algorithm=name,
+                        draft_path=path, num_tokens=3 if name == 'eagle3' else 15)
+    store = SpecHiddenTapStore(settings.capture_layer_indices)
+    model = CPUModel(settings.config)
+    runtime = composition_root.create_serving_spec_runtime(settings=settings, model=model, store=store,
+                device='cpu', max_cache_tokens=128, max_rows=rows, eos_token_ids=(2,))
+    seqs = [sequence(i, budget=12) for i in range(rows)]
+    for seq in seqs:
+        seq.ignore_eos = True
+        store.capture(seq.uuid, {i: torch.ones(7, 8, dtype=torch.bfloat16) for i in settings.capture_layer_indices},
+                      torch.ones(7, dtype=torch.int64), 7)
+    host, pool, dma = HostPool(), DevicePool(rows), DecodeRoundAsyncChannel()
+    worker = worker_for(seqs, settings.num_tokens + 1)
+    worker._spec_settings, worker._spec_runtime = settings, runtime
+    worker._ensure_spec_runtime = Mock()
+    worker.world_size = 1
+    worker.torch_device = torch.device('cpu')
+    worker.parallel_manager = NS()
+    worker._weight_passes = NS(begin=Mock(), end=Mock())
+    worker._step_control_transport = LocalSingleRankStepControlTransport()
+    worker._decode_attn_tp_size = lambda: 1
+    worker.host_paged_kv_worker_view, worker.model_context_length = host, 128
+    # Actual worker factory injects its runtime and event channel into the stepper.
+    factory = worker_method('_create_serving_decode_stepper', DualKVCacheCoordinator=type('DualGPU', (), {}),
+                            DualHostKVCoordinator=type('DualHost', (), {}))
+    stepper = factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=pool, async_dma=dma)
+    control = StepScheduler(transport=LocalSingleRankStepControlTransport(), async_dma=dma,
+                           page_size=64, max_step_tokens=settings.num_tokens + 1, executor=stepper)
+    worker._decode_step_scheduler = control
+    control.bind(seqs, model_context_length=128)
+    return worker, control, seqs, store, runtime, pool, host, dma
+
+
+def retire_step(worker, control, seqs, step):
+    plan = control.plan(step)
+    out = control.execute(plan)
+    ring = ring_for(len(seqs), worker.max_step_tokens)
+    slot = ring.launch(out.device_tokens, len(seqs), None, out.device_token_counts)
+    control.launched(plan, ring.event(slot))
+    control.offload(step)
+    pending = worker._begin_deferred_decode_step(list(range(len(seqs))), seqs, slot, len(seqs), step)
+    tokens, counts = ring.read_tokens_and_counts(slot, len(seqs))
+    worker._consume_deferred_decode_tokens(pending, tokens, counts)
+    return counts
+
+
+@pytest.mark.parametrize('name', ['eagle3', 'dflash'])
+def test_live_stepper_retired_counts_host_kv_eviction_resume(tmp_path, monkeypatch, name):
+    worker, control, seqs, store, runtime, pool, host, dma = live_runtime(tmp_path, monkeypatch, name)
+    seqs[1].max_decode_length = 3
+    control.bind(seqs, model_context_length=128)
+    first_epochs = runtime.executor.state.row_epochs
+    first = retire_step(worker, control, seqs, 0)
+    assert first[1] == 2
+    assert first[0] > first[1]
+    assert host.calls[-1]['token_counts'] == tuple(first)
+    assert host.calls[-1]['raw_start_positions'] == (7, 7)
+    assert pool.calls[-1][1]['valid_token_widths'].tolist() == first
+    assert [store.entries[s.uuid].input_ids.numel() for s in seqs] == [7 + n for n in first]
+    dma.poll_retired_offloads()
+    runtime.on_sequences_evicted([seqs[0].global_idx])
+    assert not hasattr(store, 'device_rows')
+    assert all(t.device.type == 'cpu' for t in store.entries[seqs[0].uuid].hidden_taps.values())
+    runtime.on_sequences_resumed([seqs[0].global_idx])
+    assert seqs[0].uuid in store.entries
+    control.bind(seqs, model_context_length=128)
+    assert runtime.executor.state.row_epochs != first_epochs
+    second = retire_step(worker, control, seqs, 1)
+    assert second[1] == 0
+    assert host.calls[-1]['token_counts'] == tuple(second)
+    runtime.on_sequences_finished([s.global_idx for s in seqs])
+    assert store.entries == {} and not hasattr(store, "device_rows")
+
+
+@pytest.mark.parametrize('draft_bytes', [0, 3 * 1024**2])
+def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_bytes):
+    import sys
+    from types import ModuleType
+    from tests.worker.test_kv_capacity_context import runtime as capacity_runtime
+    ns, engine, _ = capacity_runtime(free=8 - draft_bytes / 1024**3, total=10)
+    module = ModuleType('batchgen.worker.kv_capacity_engine')
+    module.__dict__.update(ns)
+    monkeypatch.setitem(sys.modules, 'batchgen.worker.kv_capacity_engine', module)
+    order = []
+    worker = NS(_spec_settings=object(), _spec_runtime=None, model=object(),
+                spec_tap_store=SpecHiddenTapStore((0,)), torch_device=torch.device('cpu'),
+                model_context_length=128, _max_decode_rank_bsz=lambda: 2, eos_token_ids=(),
+                rank=1, local_rank=0, gpu_memory_frac=0.75, gpu_paged_kv_cache_manager=None,
+                _phase='decode', _gpu_kv_cached_pool_gb=None, _kv_capacity_engine=engine)
+    def create(**kw):
+        order.append('draft')
+        return NS(draft_allocation_bytes=draft_bytes)
+    monkeypatch.setattr(composition_root, 'create_serving_spec_runtime', create)
+    worker._ensure_spec_runtime = worker_method('_ensure_spec_runtime').__get__(worker)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *a: None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda *a: (8 * 1024**3 - draft_bytes, 10 * 1024**3))
+    worker._remap_reused_kv_pool = Mock()
+    worker._verify_deployment_max_model_len = Mock()
+    def allocate(**kw):
+        order.append('pool')
+        assert kw['gpu_kv_cache_size_gb'] * 1024**3 == 5.5 * 1024**3 - draft_bytes
+        return object()
+    worker._initialize_gpu_kv_manager_fixed_size = allocate
+    worker_method('_init_gpu_kv_with_actual_size')(worker)
+    assert order == ['draft', 'pool']
+    assert worker.draft_allocation_bytes == draft_bytes
+
+
+def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypatch):
+    """Run the complete worker loop, including its deferred readback and vote fence."""
+    from batchgen.worker import decode_engine as engine
+    from batchgen.worker.gpu_residency import GpuResidencySet
+    worker, _, seqs, store, runtime, pool, host, dma = live_runtime(tmp_path, monkeypatch, rows=1)
+    seq = seqs[0]
+    seq.max_decode_length = 2
+    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == '_run_decoupled_gpu_decode')
+    for node in ast.walk(method):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'self':
+            if not hasattr(worker, node.attr):
+                setattr(worker, node.attr, Mock(name=node.attr))
+    worker.gpu_paged_kv_cache_manager = pool
+    worker.model = runtime.model
+    worker.core_engine = NS(host_paged_kv_worker_view=host)
+    worker.torch_device = torch.device('cpu')
+    worker.rank = worker.local_rank = 0
+    worker.world_size = 1
+    worker._graph = NS(cuda_graph_adapter=None, whole_model_graph=False)
+    worker._cumulative_decode_iterations = worker._cumulative_decode_boundaries = 0
+    worker._cumulative_boundary_ms = worker._cumulative_forward_ms = 0
+    worker._sequences_with_gpu_kv = GpuResidencySet()
+    worker.crossing_reserve_pages = 0
+    worker.page_size = 64
+    worker.enable_decode_preemption = False
+    worker._admission_queue = None
+    worker._step_control_transport = LocalSingleRankStepControlTransport()
+    worker._step_boundary_transport = LocalSingleRankStepControlTransport()
+    worker._completion_delivery = NS(advance=Mock(), drain=Mock())
+    worker._ensure_async_dma = lambda: dma
+    worker._cohort_shutdown_requested = lambda: False
+    worker._whole_model_decode_graphs_requested = lambda: False
+    worker._current_decode_local_batch_size = 1
+    worker._current_decode_max_rank_batch_size = 1
+    worker._debug_sequences_for_decode_uuids = lambda ids: seqs
+    worker._rebind_decode_replay_model_metadata = lambda seqs, lens, maximum, batch, tokens, verified, pool: (tokens, True)
+    worker.global_batch = NS(get_sequence=lambda _: seq, get_sequences_by_status=lambda _: [])
+    worker._local_to_uuid_map = {0: seq.uuid}
+    worker._flush_deferred_kv_to_host = lambda: None
+    worker._create_serving_decode_stepper = worker_method('_create_serving_decode_stepper',
+        DualKVCacheCoordinator=type('DualGPU', (), {}), DualHostKVCoordinator=type('DualHost', (), {})).__get__(worker)
+    deliveries = []
+    @__import__('dataclasses').dataclass
+    class Outlet:
+        response_queue: object = None
+        batch_logprobs: object = None
+        def deliver_completion(self, s):
+            deliveries.append((s.global_idx, worker._cumulative_decode_iterations))
+    worker._completion_outlet = Outlet
+    ring = ring_for(1, worker.max_step_tokens)
+    fwd = NS(begin=lambda *a: 0, end=lambda *a, **kw: None, harvest=lambda: [])
+    obs = {f.name: None for f in __import__('dataclasses').fields(engine.DecodeRoundObservabilityOutcome)}
+    obs.update(local_iteration=0, global_batch_size=1, force_host_boundary=False,
+               page_table_verified_this_batch=False, readback_ring=ring, deferred_readback=True,
+               bad_rows_drain_due=False, heartbeat_last_time=0, heartbeat_tokens=0, hkv_last_time=0,
+               step_split=engine.new_decode_step_split(), forward_event_ring=fwd, probe_mismatch_logged=False)
+    def boundary(*args):
+        assert deliveries == [(seq.global_idx, 2)]
+        assert sum(call['token_counts'][0] for call in host.calls) == 1
+        assert not dma.has_pending_offload_slots()
+        runtime.on_sequences_finished((seq.global_idx,))
+        return [], [], None, [], [], [], NS(total_ms=0), False
+    worker._page_boundary_fast = boundary
+    namespace = dict(vars(engine))
+    namespace.pop('__builtins__', None)
+    namespace.update(initialize_decode_round_observability=lambda **kw: NS(**obs),
+                     record_decode_step_heartbeat=lambda **kw: NS(heartbeat_last_time=0, heartbeat_tokens=0,
+                           step_split=engine.new_decode_step_split(), bad_rows_drain_due=False),
+                     record_host_kv_health=lambda **kw: NS(hkv_last_time=0),
+                     verify_boundary_page_table=lambda **kw: NS(page_table_verified_this_batch=True),
+                     decide_after_page_boundary=lambda **kw: NS(decode_uuids=[], batch=[], pending_async_task=None,
+                           pending_load_uuids=[], pending_load_local=[], pending_load_global=[], force_host_boundary=False,
+                           new_tokens=kw['new_tokens'], control=engine._BOUNDARY_BREAK),
+                     prepare_decode_step_kv_and_profiling=lambda **kw: NS(nsys_forward_idx=None),
+                     finish_decode_round=lambda **kw: None,
+                     BATCHGEN_MULTI_BATCH_DIAG=False, BATCHGEN_DECODE_ASSERT=True, BATCHGEN_CB_DEBUG=False)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda *a: None)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    worker_method('_run_decoupled_gpu_decode', **namespace)(worker, [seq.uuid], [0], torch.tensor([[7]]),
+                                                         profile_capture=NS(log_suffix=''))
+    assert worker._cumulative_decode_iterations == 3
+    assert len(runtime.model.calls) == 2
+    assert not store.entries
+
+
+def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monkeypatch):
+    from tests.models.test_kimi_k31_spec_and_kda_rollback import tiny_model, manager, snapshot, pools
+    cfg = config_for('eagle3', vocab_size=24)
+    save_file(Eagle3DraftHead(cfg).bfloat16().state_dict(), str(tmp_path / 'model.safetensors'))
+    (tmp_path / 'config.json').write_text(json.dumps(asdict(cfg)))
+    settings = composition_root.resolve_serving_spec_settings(model_name='Kimi-K3.1', algorithm='eagle3',
+                        draft_path=str(tmp_path), num_tokens=3)
+    model = tiny_model(93).bfloat16()
+    kda = [i for i, layer in enumerate(model.model.layers) if layer.is_linear_attn]
+    mgr = manager(layers=69, slots=3, mapping=[kda.index(i) if i in kda else -1 for i in range(93)])
+    mgr.allocate_state_items_for_sequences([0, 1, 2])
+    mgr.prepare_decode_step([0, 1, 2])
+    for layer in model.model.layers:
+        if layer.is_linear_attn:
+            layer.self_attn.state_manager = mgr
+    with torch.no_grad():
+        model.lm_head.weight.zero_()
+    # Global-vocabulary callable used by both the target and the draft.
+    class Head(torch.nn.Module):
+        def forward(self, hidden):
+            logits = torch.zeros((*hidden.shape[:-1], 24), dtype=torch.float32)
+            logits[..., 7] = 100
+            rows = logits.reshape(3, -1, 24)
+            rows[2, :, 7] = 0
+            rows[2, :, 9] = 100
+            return logits
+    model.lm_head = Head()
+    store = SpecHiddenTapStore(cfg.hidden_state_layers)
+    seqs = [sequence(i, budget=20) for i in range(3)]
+    seqs[1].max_decode_length = 3
+    seqs[1].ignore_eos = True
+    seqs[2]._rep_last_token, seqs[2]._rep_count = 9, 30
+    for seq in seqs:
+        store.capture(seq.uuid, {l: torch.ones(7, 8, dtype=torch.bfloat16) for l in cfg.hidden_state_layers},
+                      torch.ones(7, dtype=torch.int64), 7)
+    runtime = composition_root.create_serving_spec_runtime(settings=settings, model=model, store=store,
+                    device='cpu', max_cache_tokens=128, max_rows=3, eos_token_ids=(7,))
+    primary, auxiliary = DevicePool(3), DevicePool(3)
+    table = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
+    primary.get_layer_kv_with_page_table = lambda i: (torch.zeros(6, 64, 1, 6, dtype=torch.bfloat16), None, table)
+    auxiliary.get_layer_kv_with_page_table = lambda i: (torch.zeros(6, 64, 1, 4, dtype=torch.float8_e4m3fn), None, table)
+    host, auxhost, dma = HostPool(), HostPool(), DecodeRoundAsyncChannel()
+    class DualHost:
+        def async_append_decode_kv_to_host_variable_count_batched_kernel_dual(self, **kw):
+            args = {k: v for k, v in kw.items() if not k.endswith('_entries')}
+            return NS(primary_task=host.async_append_decode_kv_to_host_variable_count_batched_kernel(entries=kw['primary_entries'], **args),
+                      aux_task=auxhost.async_append_decode_kv_to_host_variable_count_batched_kernel(entries=kw['auxiliary_entries'], **args))
+    runtime.bind_pools(primary=primary, auxiliary=auxiliary, append=AcceptedHostKVAppend(DualHost(), dual=True),
+                       record_events=dma.record_offload_events, max_seqlen=128)
+    real_metadata = runtime.contexts.metadata
+    def metadata(view, ids):
+        args = real_metadata(view, ids)
+        def mla(module, hidden, *, layer_idx, kv_writer, **kwargs):
+            b, w, _ = hidden.shape
+            kv_writer(layer_idx, torch.zeros(b, w, 1, 6, dtype=torch.bfloat16))
+            kv_writer(layer_idx, torch.zeros(b, w, 1, 4, dtype=torch.float8_e4m3fn),
+                      scales=torch.ones(b, w, dtype=torch.float32), auxiliary=True)
+            return NS(attn_output=hidden * 0.01)
+        return dict(args, mla_verify_fn=mla)
+    runtime.contexts.metadata = metadata
+    transactions = []
+    verify = runtime.verify
+    def observed_verify(**kw):
+        result = verify(**kw)
+        transactions.append((result, tuple(result._context.saved_inputs)))
+        return result
+    runtime.verify = observed_verify
+    worker = worker_for(seqs, 4)
+    worker.eos_token_ids = {7}
+    stepper = SpecServingStepper(runtime=runtime, inputs=DecodeForwardInputs(), max_step_tokens=4)
+    control = StepScheduler(transport=LocalSingleRankStepControlTransport(), async_dma=dma,
+                           page_size=64, max_step_tokens=4, executor=stepper)
+    worker._decode_step_scheduler = control
+    control.bind(seqs, model_context_length=128)
+    before = snapshot(mgr)
+    counts = retire_step(worker, control, seqs, 0)
+    assert counts == [1, 2, 4]
+    assert seqs[2]._rep_detected
+    assert runtime.executor.state.row_finished_mask.tolist() == [True, True, True]
+    # Independent sequential recurrence for exactly the retired count, including
+    # the already-committed tail of the chain in which CPU repetition trips.
+    assert len(transactions[0][1]) == 69
+    for layer, inputs in enumerate(transactions[0][1]):
+        for row, count in enumerate(counts):
+            expected = tuple(t[layer, row:row + 1].clone() for t in before)
+            for token in range(count):
+                from batchgen.models.moonshotai.kimi_linear.kda_spec_verify import kda_single_token_step
+                row_inputs = replace(inputs, **{name: getattr(inputs, name)[row:row + 1]
+                                                for name in ('q', 'k', 'v', 'g', 'beta')})
+                _, expected = kda_single_token_step(*expected, row_inputs, token)
+            for actual, wanted in zip(pools(mgr), expected):
+                torch.testing.assert_close(actual[layer, row:row + 1], wanted, rtol=0, atol=0)
+    committed = snapshot(mgr)
+    assert retire_step(worker, control, seqs, 1) == [0, 0, 0]
+    assert all(torch.equal(a, b) for a, b in zip(committed, pools(mgr)))
+    assert host.calls[-1]['token_counts'] == auxhost.calls[-1]['token_counts'] == (0, 0, 0)
+
+
+@pytest.mark.parametrize('layout', ['padded', 'packed', 'shared_pool'])
+def test_worker_prefill_capture_retains_only_sequence_tokens(layout):
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = NS()
+        def forward(self, hidden):
+            return hidden + 1
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = NS(dfly_config={})
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([Layer(), Layer()])
+        def forward(self, ids):
+            hidden = ids[..., None].expand(*ids.shape, 8).to(torch.bfloat16)
+            for layer in self.model.layers:
+                hidden = layer(hidden)
+            return hidden
+    model = Model()
+    store = SpecHiddenTapStore((0, 1))
+    worker = NS(model=model, spec_tap_store=store, parallel_manager=NS(), _spec_settings=NS(algorithm='eagle3'))
+    capture = worker_method('_capture_spec_prefill').__get__(worker)
+    if layout == 'padded':
+        passes = [(torch.tensor([[1, 2, 3, 0], [1, 2, 3, 4]]), [('a', 0, 3, 0), ('b', 4, 8, 0)])]
+    elif layout == 'packed':
+        passes = [(torch.tensor([1, 2, 3, 1, 2, 3, 4]), [('a', 0, 3, 0), ('b', 3, 7, 0)])]
+    else:
+        passes = [(torch.tensor([1, 2, 3]), [('a', 0, 3, 0), ('b', 0, 3, 0)]),
+                  (torch.tensor([4]), [('b', 0, 1, 3)])]
+    for ids, rows in passes:
+        with capture(rows, ids):
+            model(ids)
+    assert store.entries['a'].input_ids.tolist() == [1, 2, 3]
+    assert store.entries['b'].input_ids.tolist() == [1, 2, 3, 4]
+    assert store.entries['b'].hidden_taps[1].tolist() == [6] * 8
+    store.set_last_token('a', 11)
+    store.on_sequences_evicted(['a', 'b'])
+    taps, tokens = store.restore(['b', 'a'], device='cpu')
+    assert taps[1].shape == (2, 4, 8)
+    assert tokens[1].tolist() == [1, 2, 3, 0]
+    assert store.entries['a'].last_token == 11
+    store.on_sequences_finished(['a', 'b'])
+    assert store.entries == {}
+
+
+def test_native_glm_context_reuses_target_layer77_and_writes_layer78():
+    from batchgen.speculative.vanilla_adapter import StepView, DecodeTensorState
+    from batchgen.contracts.decode_step import DecodeStepPlan
+    from batchgen.speculative.algorithms.draft_kv import DraftKVSlice
+    model = NS(config=NS(index_topk=4), mtp_head=object())
+    pool = DevicePool(2)
+    pool.config.max_model_len = 128
+    contexts = ServingVerifyContexts(model=model, model_name='GLM-5.3', primary=pool,
+                                    auxiliary=DevicePool(2), capture=Mock(), max_seqlen=128, native_resources=NS(manager=pool, validate_append=Mock()))
+    entries = [NS(selections={77: torch.tensor([[0,-1,-1,-1], [0,1,-1,-1], [0,1,2,-1]], dtype=torch.int32)}) for _ in range(2)]
+    contexts.bind_rows(entries, [3, 3], 'cpu')
+    state = DecodeTensorState((0,1), (1,2), torch.tensor([3,3],dtype=torch.int32),
+                torch.tensor([1,0],dtype=torch.int32), torch.tensor([False,True]), torch.tensor([7,7]))
+    plan = DecodeStepPlan(0,3,4,4,(0,1),(1,2),(3,3),(4,3),(64,64))
+    view = StepView(state,plan,torch.tensor([1,0],dtype=torch.int32),torch.tensor([[1,0,0,0],[0,0,0,0]],dtype=torch.bool))
+    context = DraftKVSlice(torch.zeros(2,128,1,576,dtype=torch.bfloat16),
+                           torch.zeros(2,128,1,576,dtype=torch.bfloat16), torch.tensor([2,2]))
+    native, read = contexts.mtp_context(positions=torch.tensor([[3,4,5,6],[3,4,5,6]]), context=context,
+                                       metadata=dict(view=view,mtp_layer_idx=78,index_share_for_mtp_iteration=True))
+    assert native.topk_indices.tolist() == [[0,1,2,-1]] * 8
+    native.kv_writer(78, torch.ones(8,1,1,576,dtype=torch.bfloat16))
+    assert read()[0].shape == (2,4,1,576)
+    assert pool.calls[-1][0][2] == 78
+    assert pool.calls[-1][1]['valid_token_widths'].tolist() == [1,0]
+    with pytest.raises(ValueError, match='layer 78'):
+        contexts.mtp_context(positions=torch.tensor([[3],[3]]), context=context,
+                            metadata=dict(view=view,mtp_layer_idx=77,index_share_for_mtp_iteration=True))
+
+
+def test_hy4_dfly_context_gathers_target_pages_and_indexer_selection():
+    layers = (61,65,69,73,77)
+    model = NS(config=NS(dfly_config={'dfly_target_index_layer':layers}, index_topk=4,
+                        kv_lora_rank=512, qk_rope_head_dim=64))
+    pool = DevicePool(2)
+    blocked = torch.arange(4*64, dtype=torch.bfloat16)[:,None,None].expand(-1,1,576).reshape(4,64,1,576)
+    table = torch.tensor([[0,1],[2,3]],dtype=torch.int32)
+    pool.get_layer_kv_with_page_table = lambda i: (blocked,None,table)
+    ctx = ServingVerifyContexts(model=model,model_name='HY4-A49B',primary=pool,auxiliary=DevicePool(2),
+                               capture=Mock(),max_seqlen=128)
+    entries = [NS(selections={i: torch.tensor([[0,-1,-1,-1],[0,1,-1,-1],[0,2,-1,-1]],dtype=torch.int32) for i in layers}) for _ in range(2)]
+    ctx.bind_rows(entries,[3,3],'cpu')
+    view = NS(state=NS(cache_seqlens=torch.tensor([3,3])))
+    for layer in layers:
+        target = ctx.target_kv(view,kv_layer=layer,index_layer=layer,query_positions=torch.tensor([[3,4],[3,4]]))
+        assert target.latent.shape == (2,4,512)
+        assert target.rope.shape == (2,4,64)
+        assert target.mask[0,0,:4].tolist() == [False,False,True,True]
+        assert target.latent[0,2,0] == 128  # Nonidentity slot binding.
+        assert target.latent[1,2,0] == 0
+
+
+@pytest.mark.parametrize('k', [1,3,15])
+def test_hy4_real_context_writes_flat_mla_with_tail_mask(k):
+    primary = DevicePool(3)
+    table = torch.tensor([[0,1], [2,3], [4,5]], dtype=torch.int32)
+    primary.get_layer_kv_with_page_table = lambda layer: (torch.zeros(6,64,1,576), None, table)
+    model = NS(config=NS(indexer_types=['sliding']),
+               model=NS(layers=[NS(self_attn=NS())]))
+    widths = torch.tensor([0,1,k+1], dtype=torch.int32)
+    view = NS(plan=NS(batch_key=(3,2,1)), draft_k=k, write_widths=widths,
+              state=NS(cache_seqlens=torch.tensor([63,64,65], dtype=torch.int32)))
+    contexts = ServingVerifyContexts(model=model, model_name='HY4-A49B', primary=primary,
+                                    auxiliary=None, capture=Mock(), max_seqlen=128)
+    metadata = contexts.metadata(view, torch.zeros(3,k+1,dtype=torch.int64))
+    ctx = metadata['attention_contexts'][0]
+    flat = torch.arange(3*(k+1)*576, dtype=torch.float32).to(torch.bfloat16).reshape(-1,576)
+    ctx.write_kv(flat, torch.zeros(3*(k+1), dtype=torch.int64))
+    args, kwargs = primary.calls[-1]
+    assert args[0].shape == (3,k+1,1,576)
+    assert torch.equal(args[0].flatten(), flat.flatten())
+    assert kwargs['valid_token_widths'] is widths
+
+
+@pytest.mark.parametrize('k', [1,3,15])
+def test_bounded_primary_and_fp8_auxiliary_writer_uses_same_widths(k):
+    primary, aux = DevicePool(3), DevicePool(3)
+    widths = torch.tensor([0,1,k+1],dtype=torch.int32)
+    view = NS(plan=NS(batch_key=(3,2,1)),draft_k=k,write_widths=widths,
+              state=NS(cache_seqlens=torch.tensor([63,64,65],dtype=torch.int32)))
+    captured = []
+    writer = BoundedVerifyWriter(view,primary,aux,lambda *a, **kw: captured.append(kw))
+    writer.write(0,torch.zeros(3,k+1,1,576,dtype=torch.bfloat16))
+    writer.write(0,torch.zeros(3,k+1,1,128,dtype=torch.float8_e4m3fn),
+                 scales=torch.ones(3,k+1,dtype=torch.float32),auxiliary=True)
+    assert primary.calls[0][1]['valid_token_widths'] is widths
+    assert aux.calls[0][1]['valid_token_widths'] is widths
+    assert captured[1]['k'].dtype == torch.float8_e4m3fn
+    assert captured[1]['scales'].dtype == torch.float32
+
+
+def test_prefix_kv_hit_requires_matching_host_tap_artifact():
+    from batchgen.prefix_reuse.prefill import lookup_prefix_cache_for_prefill
+    store = SpecHiddenTapStore((0,), prefix_capacity_bytes=4096)
+    ids = torch.arange(64)
+    store.capture('old', {0: torch.ones(64,8,dtype=torch.bfloat16)}, ids, 63)
+    store.on_sequences_finished(('old',))
+    assert 'old' not in store.entries
+    cap = store.seed_prefix('new', list(range(65)))
+    assert cap == 64
+    assert store.entries['new'].hidden_history[0].device.type == 'cpu'
+    calls = []
+    def lookup(namespace, tokens):
+        calls.append(tokens)
+        cached = len(tokens) // 64 * 64
+        return NS(common_cached_tokens=cached, attachment_handle=int(bool(cached)),
+                  materialization_spans=[] if not cached else [NS(group_id=0, raw_end_token=64,
+                                                                  pages=[NS(page_id=3)])])
+    coordinator = NS(lookup_and_attach=lookup, release_attachment=Mock())
+    result = lookup_prefix_cache_for_prefill(coordinator=coordinator, namespace_digest=(0,0,0,0),
+        prompt_token_ids=[list(range(65)), [99]*65], page_size_tokens=64,
+        max_cached_tokens=[cap, store.seed_prefix('miss', [99]*65)])
+    assert calls == [list(range(64)), []]
+    assert result.compute_cached_tokens == (64,0)
+    store.capture('new', {0: torch.full((1,8),2,dtype=torch.bfloat16)}, torch.tensor([64]),64,start=64)
+    assert store.entries['new'].hidden_history[0].shape == (65,8)
+    # A bounded sidecar eviction is an ordinary composite prefix-cache miss.
+    bounded = SpecHiddenTapStore((0,), prefix_capacity_bytes=1600)
+    for uuid, tokens in [('first', ids), ('second', torch.full((64,),99))]:
+        bounded.capture(uuid, {0: torch.ones(64,8,dtype=torch.bfloat16)}, tokens,99)
+        bounded.on_sequences_finished((uuid,))
+    assert len(bounded.prefixes) == 1
+    assert bounded.seed_prefix('after_eviction', list(range(65))) == 0
+
+
+def test_prefill_group_mirror_carries_host_taps(monkeypatch):
+    import batchgen.decode_dp_group as groups
+    from batchgen.worker.prefill_mirror import mirror_group_host_kv
+    monkeypatch.setattr(groups, 'host_page_table_payload', lambda *a: {'global_ids': [0]})
+    monkeypatch.setattr(groups, 'install_host_page_tables', lambda *a: None)
+    slots = [None,None]
+    def gather(out, payload):
+        if payload is not None:
+            slots[0] = payload
+        out[:] = slots
+    leader, follower = SpecHiddenTapStore((0,)), SpecHiddenTapStore((0,))
+    leader.capture('a', {0: torch.ones(3,8,dtype=torch.bfloat16)}, torch.arange(3),2)
+    common = dict(uuids=['a'], prefix_states={}, trajectory=False, group_size=2, world_size=2,
+                  local_world_size=2, global_batch=NS(get_sequence=lambda _: NS()), host_views={},
+                  wave=None, prefix_state_owner=NS(install_state=Mock()), traj_store=None,
+                  finalize_trajectory_frontiers=None, recurrent_record_mirror_payload=lambda _: {},
+                  adopt_recurrent_record_mirror=lambda _: None, reserve_trajectory_arenas=None,
+                  trajectory_restore_payload=None, trajectory_session_summary=None,
+                  fold_trajectory_session_groups=None, adopt_mirrored_trajectory_arenas=None,
+                  trajectory_group_geometry=None, dist_module=NS(all_gather_object=gather))
+    mirror_group_host_kv(**common, rank=0, owns_host_kv=lambda _: True, tap_store=leader)
+    mirror_group_host_kv(**common, rank=1, owns_host_kv=lambda _: False, tap_store=follower)
+    assert torch.equal(follower.entries['a'].hidden_history[0], leader.entries['a'].hidden_history[0])
+    assert follower.entries['a'].input_ids.device.type == 'cpu'
+
+
+def test_worker_gathers_sharded_prefill_taps_before_host_retention():
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = NS()
+        def forward(self, value):
+            return value + 1
+    layer = Layer()
+    model = NS(config=NS(dfly_config={}), model=NS(layers=[layer]))
+    store = SpecHiddenTapStore((0,))
+    calls = []
+    def gather(hidden, total):
+        calls.append(total)
+        return hidden[0].repeat(2,1)
+    worker = NS(model=model, spec_tap_store=store, _spec_settings=NS(algorithm='eagle3'),
+                parallel_manager=NS(gather_prefill_hidden_rows=gather, prefill_uses_streamed_sp8=lambda: True))
+    with worker_method('_capture_spec_prefill')(worker, [('a',0,4,0)], torch.arange(4)):
+        layer(torch.zeros(1,2,8,dtype=torch.bfloat16))
+    assert calls == [4]
+    assert store.entries['a'].hidden_history[0].shape == (4,8)
+
+
+def test_spec_control_agrees_depth_token_layout_and_tp_random_draws(monkeypatch):
+    from batchgen.worker.spec_serving_stepper import SpecServingControl
+    import torch.distributed as dist
+    gathered = [3,3,1,1]
+    monkeypatch.setattr(dist, 'all_gather_object', lambda out, value, **kw: out.__setitem__(slice(None), gathered))
+    broadcasts = []
+    def broadcast(value, **kwargs):
+        broadcasts.append(kwargs)
+        value.fill_(0.125)
+    monkeypatch.setattr(dist, 'broadcast', broadcast)
+    bindings = []
+    control = SpecServingControl(world_size=4, process_group=object(), tp_size=2,
+        bind_counts=lambda **kw: bindings.append(kw['counts']), begin_forward=Mock(), end_forward=Mock(),
+        max_draft_k=3, rank=1, tp_group=object())
+    assert control.choose_depth(3,2) == 1
+    gathered[:] = [4,4,6,6]
+    control.bind_tokens(4)
+    assert bindings == [(4,4,6,6)]
+    assert torch.equal(control.uniform((2,4),device='cpu'), torch.full((2,4),0.125))
+    assert broadcasts[0]['src'] == 0
+    gathered[:] = [4,3,6,6]
+    with pytest.raises(ValueError, match='TP peers'):
+        control.bind_tokens(4)
+
+
+def test_startup_rejects_config_without_draft_weights(monkeypatch, tmp_path):
+    path = checkpoint(tmp_path, 'eagle3')
+    (tmp_path / 'model.safetensors').unlink()
+    with pytest.raises(ValueError, match='weights must exist'):
+        startup(monkeypatch, algorithm='eagle3', path=path)
+
+
+def test_empty_serving_rows_still_execute_the_target_collective(tmp_path, monkeypatch):
+    worker, control, _, store, runtime, pool, host, dma = live_runtime(tmp_path,monkeypatch,rows=1)
+    pool.page_table_slot_index_tensor = torch.empty(0,dtype=torch.int32)
+    control.bind([],model_context_length=128)
+    counts = retire_step(worker,control,[],0)
+    assert tuple(counts) == ()
+    assert len(runtime.model.calls) == 1
+    runtime.control.begin_forward.assert_called_once_with(carry=True)
+    runtime.control.end_forward.assert_called_once()
+    assert not runtime.pending_taps
+
+
+def test_hy4_selector_preserves_released_fp8_query_scaling(monkeypatch):
+    import sys
+    from types import ModuleType
+    from batchgen.models.hy.hy_v4 import serving_indexer as indexer_ops
+    primary, aux = DevicePool(1), DevicePool(1)
+    carrier = torch.zeros(2,64,1,132,dtype=torch.uint8)
+    table = torch.tensor([[0,1]],dtype=torch.int32)
+    aux.get_layer_kv_with_page_table = lambda _: (carrier,None,table)
+    hidden = torch.zeros(4,8,dtype=torch.bfloat16)
+    query = torch.tensor([1.,2.,4.,8.],dtype=torch.bfloat16)[None,None].expand(4,2,4)
+    gates = torch.full((4,2),3.)
+    monkeypatch.setattr(indexer_ops, 'ensure_rotary_tables', lambda *a: (None,None))
+    writes = []
+    def write(indexer, h, **kw):
+        writes.append(kw)
+        return torch.zeros(4,128,dtype=torch.float8_e4m3fn), torch.ones(4,dtype=torch.float32)
+    monkeypatch.setattr(indexer_ops, 'write_decode_index_keys_fp8', write)
+    monkeypatch.setattr(indexer_ops, 'project_index_q_and_gates', lambda *a: (query,gates))
+    scorer = ModuleType('batchgen_kernels.attention.dsa.paged_mqa_scorer')
+    observed = []
+    def score(**kw):
+        observed.append(kw)
+        kw['top_k_indices'].fill_(-1)
+        kw['top_k_indices'][:,0] = 0
+    scorer.paged_mqa_score_and_topk_out = score
+    monkeypatch.setitem(sys.modules, scorer.__name__, scorer)
+    cfg = NS(index_topk=4)
+    contexts = ServingVerifyContexts(model=NS(config=cfg),model_name='HY4-A49B',primary=primary,
+                                    auxiliary=aux,capture=Mock(),max_seqlen=128)
+    widths = torch.tensor([1],dtype=torch.int32)
+    view = NS(plan=NS(batch_key=(0,)),draft_k=3,write_widths=widths,
+              state=NS(cache_seqlens=torch.tensor([63],dtype=torch.int32)))
+    writer = BoundedVerifyWriter(view,primary,aux,Mock())
+    module = NS(indexer=NS(index_n_heads=2,index_head_dim=4),rotary_emb=NS())
+    selected = contexts._hy_select(view,writer,0,module,query,hidden,None,None,
+                                   torch.full((4,),64,dtype=torch.int32))
+    assert selected.dtype == torch.int32 and selected.shape == (4,4)
+    assert torch.equal(writes[0]['slot_indices'], torch.full((4,),-1,dtype=torch.int32))
+    assert aux.calls[-1][1]['valid_token_widths'] is widths
+    assert observed[0]['q_prequantized'] is True
+    assert observed[0]['q_fp8'].dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(observed[0]['head_gates'], gates * (8 / 448))

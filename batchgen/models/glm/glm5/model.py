@@ -3623,9 +3623,14 @@ class Glm5ForCausalLM(nn.Module):
         return (*self.model.layers, self.mtp_head)
 
     def get_spec_target_interface(self):
+        def lm_head(hidden):
+            shape = hidden.shape[:-1]
+            logits = self.lm_head(hidden.reshape(-1, 1, hidden.shape[-1]))
+            return logits.reshape(*shape, logits.shape[-1])
+
         return {
             "embed_tokens": self.model.embed_tokens,
-            "lm_head": self.lm_head,
+            "lm_head": lm_head,
             "mtp_head": self.mtp_head,
             "index_share_for_mtp_iteration": getattr(self.config, "index_share_for_mtp_iteration", False),
             "has_linear_attention_state": False,
@@ -3636,7 +3641,8 @@ class Glm5ForCausalLM(nn.Module):
     def verify_forward(self, input_ids: torch.Tensor, *, cache_seqlens,
                        primary_slot_indices, aux_slot_indices, primary_manager,
                        aux_manager, max_seqlen: int,
-                       capture_layer_indices: tuple[int, ...] = (), kv_callback=None):
+                       capture_layer_indices: tuple[int, ...] = (), kv_callback=None,
+                       valid_token_widths=None, kv_writer=None, topk_callback=None):
         """Return all [B, K+1, V] logits, taps and final logical top-k.
 
         Pages and MoE capacity for B*(K+1) live rows must be prepared before
@@ -3647,8 +3653,8 @@ class Glm5ForCausalLM(nn.Module):
         if input_ids.device != cache_seqlens.device:
             raise ValueError("verify tokens and metadata must be on the same device")
         batch, width = input_ids.shape
-        if batch == 0 or width < 1:
-            raise ValueError("target verify requires a nonempty batch and K >= 0")
+        if width < 1:
+            raise ValueError("target verify requires K >= 0")
         if getattr(self.config, "phase", "decode") != "decode":
             raise ValueError("verify requires the decode parallel layout")
         context = Glm5VerifyContext.build(
@@ -3656,11 +3662,14 @@ class Glm5ForCausalLM(nn.Module):
             primary_slot_indices=primary_slot_indices, aux_slot_indices=aux_slot_indices,
             primary_manager=primary_manager, aux_manager=aux_manager,
             max_seqlen=max_seqlen, kv_callback=kv_callback,
+            valid_token_widths=valid_token_widths, kv_writer=kv_writer,
         )
         outputs = self.model(
             input_ids=input_ids.reshape(-1, 1), position_ids=context.position_ids,
             capture_layer_indices=capture_layer_indices, verify_context=context,
         )
+        if topk_callback is not None:
+            topk_callback(context.topk_indices)
         from types import SimpleNamespace
         return SimpleNamespace(
             logits=self.lm_head(outputs[0]).reshape(batch, width, self.vocab_size),

@@ -247,7 +247,7 @@ def test_capture_invalid_layers_fail_before_forward(model_ns, indices):
         make_capture_model(model_ns)(input_ids=torch.ones(1, 1, dtype=torch.long), capture_layer_indices=indices)
 
 
-@pytest.mark.parametrize("batch", [1, 8, 32])
+@pytest.mark.parametrize("batch", [0, 1, 8, 32])
 @pytest.mark.parametrize("k", [0, 1, 3, 15])
 def test_interface_and_full_verify_logits(model_ns, batch, k):
     cls = model_ns["Glm5ForCausalLM"]
@@ -260,7 +260,7 @@ def test_interface_and_full_verify_logits(model_ns, batch, k):
     assert len(enabled.weight_layers) == 79 and len(enabled.model.layers) == 78
     api = model.get_spec_target_interface()
     assert set(api) == {"embed_tokens", "lm_head", "mtp_head", "index_share_for_mtp_iteration", "has_linear_attention_state", "verify_forward"}
-    assert api["embed_tokens"] is model.model.embed_tokens and api["lm_head"] is model.lm_head
+    assert api["embed_tokens"] is model.model.embed_tokens and callable(api["lm_head"])
     assert api["mtp_head"] is None and api["index_share_for_mtp_iteration"] is True
     assert api["has_linear_attention_state"] is False
     model.model = make_capture_model(model_ns)
@@ -416,11 +416,17 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
             self.reads.append(idx)
             return self.cache, None, self.table
 
-        def update_layer_decode_new_token(self, **kw):
-            self.writes.append(kw)
-            slots, pos = kw["slot_indices"].long(), kw["sequence_lengths"].long()
-            pages = self.table[slots, pos // 4].long()
-            self.cache[pages, pos % 4] = kw["k_tensor"][:, 0]
+        def update_layer_decode_tokens(self, k, v, layer, slots, starts, *, valid_token_widths, scale_tensor=None):
+            self.writes.append(dict(k_tensor=k, sequence_lengths=starts, slot_indices=slots,
+                                    widths=valid_token_widths, scales=scale_tensor))
+            assert torch.equal(valid_token_widths, torch.ones_like(starts))
+            if scale_tensor is None:
+                pos = starts.long()
+                pages = self.table[slots.long(), pos // 4].long()
+                self.cache[pages, pos % 4] = k[:, 0]
+            else:
+                assert k.dtype == torch.float8_e4m3fn
+                assert scale_tensor.dtype == torch.float32
 
     primary, aux = Manager(), Manager()
     ctx = context(batch, k + 1, primary=primary, aux=aux)

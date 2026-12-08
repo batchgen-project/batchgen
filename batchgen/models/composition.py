@@ -347,6 +347,7 @@ def create_local_parameter_server(
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
             debug_num_layers=request.debug_num_layers,
+            load_mtp_layer=request.speculative_algorithm == "mtp",
         )
 
     if model_lower in _HY_V4_EXACT_ALIASES:
@@ -361,6 +362,7 @@ def create_local_parameter_server(
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
             debug_num_layers=request.debug_num_layers,
+            load_dfly=request.speculative_algorithm == "dfly",
         )
 
     raise NotImplementedError(f"Model type for {model_name} not supported")

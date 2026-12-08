@@ -23,6 +23,7 @@ from batchgen.sequence import SequenceStatus
 
 
 class RecordingWorker(SimpleNamespace):
+    _spec_settings = None
     def __setattr__(self, name, value):
         if name in {field.name for field in fields(GraphSetupOutcome)}:
             self.events.append(("bind", name, value))
@@ -164,7 +165,7 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         events=events, rank=0, world_size=1, model_name="glm5",
         torch_device=torch.device("cpu"),
         args=SimpleNamespace(cuda_graph_max_bucket_size=4, cuda_graph_num_buckets=3),
-        model_config=SimpleNamespace(max_position_embeddings=256),
+        model_config=SimpleNamespace(max_position_embeddings=256, num_hidden_layers=36),
         model=SimpleNamespace(
             model=SimpleNamespace(layers=[SimpleNamespace(self_attn=wrapper, mlp=None)]),
             config=SimpleNamespace(vocab_size=16, hidden_size=4, max_position_embeddings=256),

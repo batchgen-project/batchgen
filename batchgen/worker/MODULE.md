@@ -17,6 +17,8 @@ state across module boundaries.
 
 | Change / Concern | Owning Module | Lifetime | Boundary Notes |
 |------------------|---------------|----------|----------------|
+| Host-authoritative speculative target feature retention | `batchgen/worker/spec_tap_store.py` | `process` | CPU histories survive eviction; device copies are disposable |
+| Composed speculative serving protocol adapter | `batchgen/worker/spec_serving_stepper.py` | `round` | Injected provider; exact retired counts drive host KV append |
 | Installed vanilla forward protocol adapter | `batchgen/worker/vanilla_stepper.py` | `round` | Constructed through the composition root; receives explicit forward arguments |
 | Asynchronous CPU completion and sparse logprob fan-in to rank zero | `batchgen/worker/completion_delivery.py` | `process` | Point 2 delivery precedes physical KV reclamation; dedicated CPU group |
 | Worker process watchdogs, startup-phase reporting, manager hook/phase contract verification, ordered runtime teardown | `batchgen/worker/worker_lifecycle_engine.py` | `process` | CPU-importable; `server_worker_main_loop._shutdown_worker_runtime` delegates here |

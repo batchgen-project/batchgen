@@ -103,6 +103,7 @@ def _worker(
     reuse=True,
 ):
     worker = _Worker()
+    worker._spec_settings = None
     attach_graph_state(worker)
     worker.rank = 1
     worker.model_name = model_name

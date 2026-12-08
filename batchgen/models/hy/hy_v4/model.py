@@ -520,6 +520,7 @@ class HyV4IndexerSelection:
     """Most recent full layer's selection within one forward pass."""
 
     indices: Optional[torch.Tensor] = None
+    causal_starts: Optional[torch.Tensor] = None
     causal_lengths: Optional[torch.Tensor] = None
     physical_indices: Optional[torch.Tensor] = None
     valid_lengths: Optional[torch.Tensor] = None
@@ -742,7 +743,7 @@ class HyV4ForCausalLM(nn.Module):
     def verify_forward(
         self, input_ids: torch.Tensor, *, prefix_lengths: torch.Tensor,
         attention_contexts, capture_layer_indices: tuple[int, ...] = (),
-        capture_collapse_ihc: bool = True,
+        capture_collapse_ihc: bool = True, valid_token_widths=None,
     ):
         """Verify ``[B, K+1]`` tokens in sequence-major order, returning flat rows.
 
@@ -761,21 +762,25 @@ class HyV4ForCausalLM(nn.Module):
         )
 
         validate_capture_layers(capture_layer_indices, len(self.model.layers))
-        if input_ids.ndim != 2 or input_ids.shape[0] == 0 or input_ids.shape[1] < 1:
-            raise ValueError("HY4 verify requires input_ids [B, K+1] with B > 0 and K >= 0")
+        if input_ids.ndim != 2 or input_ids.shape[1] < 1:
+            raise ValueError("HY4 verify requires input_ids [B, K+1] with K >= 0")
         if not self.config.enable_ihc:
             raise NotImplementedError("HY4 verify requires the released iHC configuration")
         batch, width = input_ids.shape
         if prefix_lengths.shape != (batch,) or prefix_lengths.device != input_ids.device:
             raise ValueError("HY4 verify prefix_lengths must be [B] on the input device")
         lengths = verify_causal_lengths(prefix_lengths, width)
+        if valid_token_widths is not None:
+            lengths = torch.minimum(lengths.reshape(batch, width),
+                                    (prefix_lengths + valid_token_widths)[:, None]).reshape(-1)
+            lengths = torch.where(valid_token_widths.repeat_interleave(width) > 0, lengths, 0)
         if len(attention_contexts) != len(self.model.layers):
             raise ValueError("HY4 verify requires one attention context per target layer")
         for i, context in enumerate(attention_contexts):
             context.validate(batch * width, self.config, input_ids.device,
                              full=self.config.indexer_types[i] == "full")
 
-        positions = lengths - 1
+        positions = (lengths - 1).clamp_min(0)
         rotary = self.model.layers[0].self_attn
         rotary = getattr(rotary, "module", rotary).rotary_emb
         cos, sin = rotary(positions)

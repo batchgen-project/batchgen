@@ -47,7 +47,7 @@ def _validate_chain(draft_tokens, targets, row_finished_mask, remaining_budget):
     )
 
 
-def eos_matches(tokens, eos_token_ids):
+def eos_matches(tokens, eos_token_ids, eos_enabled=None):
     """Compare resident IDs or host integer constants without a blocking H2D copy."""
     if isinstance(eos_token_ids, torch.Tensor):
         if (
@@ -56,7 +56,8 @@ def eos_matches(tokens, eos_token_ids):
         ):
             raise ValueError("EOS tensor must be int64 on the token device")
         torch._assert_async((eos_token_ids >= 0).all(), "negative EOS token")
-        return (tokens[..., None] == eos_token_ids.reshape(-1)).any(dim=-1)
+        matches = (tokens[..., None] == eos_token_ids.reshape(-1)).any(dim=-1)
+        return matches if eos_enabled is None else matches & eos_enabled[:, None]
     ids = () if eos_token_ids is None else eos_token_ids
     if type(ids) is int:
         ids = (ids,)
@@ -67,18 +68,18 @@ def eos_matches(tokens, eos_token_ids):
     matches = torch.zeros_like(tokens, dtype=torch.bool)
     for token in ids:
         matches = matches | (tokens == token)
-    return matches
+    return matches if eos_enabled is None else matches & eos_enabled[:, None]
 
 
 def clamp_chain(
-    tokens, counts, *, row_finished_mask, remaining_budget, eos_token_ids=None
+    tokens, counts, *, row_finished_mask, remaining_budget, eos_token_ids=None, eos_enabled=None
 ):
     """Clamp a dense chain; padded tokens are always -1 and counts are int64."""
     positions = torch.arange(tokens.shape[1], device=tokens.device)[None, :]
     counts = torch.minimum(counts, remaining_budget.to(torch.int64))
     counts = torch.where(row_finished_mask, 0, counts)
     if eos_token_ids is not None:
-        matches = eos_matches(tokens, eos_token_ids)
+        matches = eos_matches(tokens, eos_token_ids, eos_enabled)
         first_eos = torch.where(matches, positions + 1, tokens.shape[1]).amin(
             dim=1
         )
@@ -95,6 +96,7 @@ def greedy_chain_accept(
     row_finished_mask,
     remaining_budget,
     eos_token_ids=None,
+    eos_enabled=None,
 ) -> SpecAcceptResult:
     """Accept the matching prefix and one target token, including when K is zero."""
     _validate_chain(
@@ -113,6 +115,7 @@ def greedy_chain_accept(
         row_finished_mask=row_finished_mask,
         remaining_budget=remaining_budget,
         eos_token_ids=eos_token_ids,
+        eos_enabled=eos_enabled,
     )
 
 
@@ -137,6 +140,7 @@ def stochastic_chain_accept(
     row_finished_mask,
     remaining_budget,
     eos_token_ids=None,
+    eos_enabled=None,
 ) -> SpecAcceptResult:
     """Leviathan/Chen rejection sampling with one residual/bonus draw per row.
 
@@ -202,4 +206,5 @@ def stochastic_chain_accept(
         row_finished_mask=row_finished_mask,
         remaining_budget=remaining_budget,
         eos_token_ids=eos_token_ids,
+        eos_enabled=eos_enabled,
     )

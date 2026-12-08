@@ -159,24 +159,44 @@ class GatedMLP(nn.Module):
 
 def attend(q, k, v, mask, *, sink=None):
     """[B,T,heads,D] tensors; True mask entries are visible. Softmax is FP32."""
+    # FP32 SDPA can select the math backend on released hardware. Tile heads
+    # and queries as well so even that backend cannot materialize T x T scores
+    # or a full repeated-GQA FP32 KV tensor at 131K context.
+    # Serving supplies one sequence at a time. Reject an oversized caller tile
+    # before even allocating repeated FP32 KV, rather than violating the bound
+    # when a single query would already exceed it.
+    if q.shape[0] * min(4, q.shape[2]) * (k.shape[1] + int(sink is not None)) > 16 * 1024 * 1024:
+        raise ValueError("attention row tile exceeds the 64 MiB FP32 score budget")
     repeats = q.shape[2] // k.shape[2]
-    k = k.repeat_interleave(repeats, dim=2)
-    v = v.repeat_interleave(repeats, dim=2)
-    scores = (
-        torch.einsum("bthd,bshd->bhts", q.float(), k.float())
-        * q.shape[-1] ** -0.5
-    )
-    scores = scores.masked_fill(~mask[:, None], float("-inf"))
-    if sink is not None:
-        extra = sink.float()[None, :, None, None].expand(
-            scores.shape[:-1] + (1,)
-        )
-        probs = torch.softmax(torch.cat((scores, extra), dim=-1), dim=-1)[
-            ..., :-1
-        ]
-    else:
-        probs = torch.softmax(scores, dim=-1)
-    return torch.einsum("bhts,bshd->bthd", probs, v.float()).to(q.dtype)
+    outputs = []
+    for first_head in range(0, q.shape[2], 4):
+        last_head = min(q.shape[2], first_head + 4)
+        heads = last_head - first_head
+        kv_heads = torch.arange(first_head, last_head, device=k.device) // repeats
+        key = k.index_select(2, kv_heads).float().transpose(1, 2)
+        value = v.index_select(2, kv_heads).float().transpose(1, 2)
+        if sink is not None:
+            key = F.pad(key, (0, 0, 0, 1))
+            value = F.pad(value, (0, 0, 0, 1))
+        # At most 16M FP32 score elements (64 MiB) per SDPA call.
+        chunk = max(1, (16 * 1024 * 1024) // max(1, q.shape[0] * heads * key.shape[2]))
+        chunks = []
+        for start in range(0, q.shape[1], chunk):
+            stop = min(q.shape[1], start + chunk)
+            query = q[:, start:stop, first_head:last_head].float().transpose(1, 2)
+            visible = mask[:, None, start:stop]
+            if sink is not None:
+                # The zero-valued extra key carries the released sink logit.
+                bias = torch.zeros_like(visible, dtype=torch.float32).masked_fill_(~visible, -torch.inf)
+                bias = bias.expand(-1, heads, -1, -1)
+                visible = torch.cat((bias, sink[first_head:last_head].float()[None, :, None, None].expand(
+                    q.shape[0], -1, stop - start, 1)), dim=-1)
+            output = F.scaled_dot_product_attention(query, key, value, attn_mask=visible,
+                                                   dropout_p=0.0, scale=q.shape[-1] ** -0.5)
+            chunks.append(output.transpose(1, 2).to(q.dtype))
+        outputs.append(torch.cat(chunks, dim=1) if chunks else
+                       q.new_empty((q.shape[0], 0, heads, v.shape[-1])))
+    return torch.cat(outputs, dim=2)
 
 
 class Attention(nn.Module):
@@ -213,6 +233,13 @@ class Attention(nn.Module):
         ), self.v_proj(x).reshape(shape)
 
     def forward(self, x, positions, *, context=None, causal=True):
+        if isinstance(context, tuple):
+            rows = [self.forward(x[i:i + 1], positions[i:i + 1], context=row, causal=causal)
+                    for i, row in enumerate(context)]
+            if rows:
+                return tuple(torch.cat(parts, dim=0) for parts in zip(*rows))
+            empty_kv = x.new_empty((0, x.shape[1], self.num_kv_heads, self.head_dim))
+            return x.new_empty((0, x.shape[1], self.o_proj.out_features)), empty_kv, empty_kv
         q = self.rotary(
             self.q_proj(x).reshape(*x.shape[:2], self.num_heads, self.head_dim),
             positions,
@@ -332,6 +359,8 @@ class AlgorithmBase:
             raise ValueError("invalid sampling configuration")
         self.sampling = sampling
         self.temperature = temperature
+        self.sampling_parameters = None
+        self.uniform = torch.rand
         self.cache = DraftKVCacheStore(max_tokens=max_cache_tokens)
         self._rows = {}
         self._pending = {}
@@ -421,9 +450,8 @@ class AlgorithmBase:
 
     def _last_taps(self, ids):
         return {
-            layer: torch.stack([self._rows[i][1][layer] for i in ids], dim=0)[
-                :, None
-            ]
+            layer: torch.stack([self._rows[i][1][layer] for i in ids], dim=0)[:, None]
+            if ids else torch.empty((0, 1, self.cfg.hidden_size), dtype=self.dtype, device=self.device)
             for layer in self.cfg.hidden_state_layers
         }
 
@@ -456,13 +484,13 @@ class AlgorithmBase:
         if any(seq in self._rows for seq in ids):
             raise ValueError("sequence already primed; evict before resume")
         taps = self._taps(hidden_taps, len(ids))
-        width = next(iter(taps.values())).shape[1]
+        width = getattr(view, "history_width", next(iter(taps.values())).shape[1])
         counts = view.state.cache_seqlens.to(torch.int64)
         torch._assert_async(
             ((counts > 0) & (counts <= width)).all(),
             "prefill requires complete context taps",
         )
-        self._save_taps(view, taps, counts, initial=True)
+        self._save_taps(view, taps, torch.ones_like(counts) if hasattr(view, "host_hidden_taps") else counts, initial=True)
         if self.capability.has_draft_kv:
             self.cache.allocate(
                 ids,
@@ -493,18 +521,35 @@ class AlgorithmBase:
             del self._pending[seq]
         return ids
 
+    def _probabilities(self, logits):
+        scores = logits.float()
+        if self.sampling_parameters is None:
+            return torch.softmax(scores / self.temperature, dim=-1)
+        temperature, top_p, top_k = self.sampling_parameters
+        shape = (scores.shape[0],) + (1,) * (scores.ndim - 1)
+        temperature, top_p, top_k = (p.reshape(shape) for p in (temperature, top_p, top_k))
+        scaled = scores / temperature.clamp_min(torch.finfo(torch.float32).tiny)
+        sorted_scores, indices = scaled.sort(dim=-1, descending=True)
+        rank = torch.arange(scores.shape[-1], device=scores.device)
+        masked = sorted_scores.masked_fill((top_k > 0) & (rank >= top_k), -torch.inf)
+        probs = torch.softmax(masked, -1)
+        masked = masked.masked_fill(probs.cumsum(-1) - probs >= top_p, -torch.inf)
+        filtered = torch.zeros_like(scores).scatter(-1, indices, torch.softmax(masked, -1))
+        greedy = torch.zeros_like(scores).scatter(-1, scores.argmax(-1, keepdim=True), 1)
+        return torch.where(temperature > 0, filtered, greedy)
+
     def _sample(self, logits):
         if logits.shape[-1] != self.cfg.vocab_size:
             raise ValueError(
                 "target lm_head must return the complete global vocabulary"
             )
-        probs = torch.softmax(logits.float() / self.temperature, dim=-1)
+        probs = self._probabilities(logits)
         if self.sampling == "greedy":
             return logits.argmax(dim=-1), None
         # Inverse CDF uses resident random draws and handles empty batches.
         cdf = probs.cumsum(-1)
         draws = (
-            torch.rand((*probs.shape[:-1], 1), device=probs.device)
+            self.uniform((*probs.shape[:-1], 1), device=probs.device)
             * cdf[..., -1:]
         )
         tokens = (cdf <= draws).sum(-1).clamp_max(probs.shape[-1] - 1)
@@ -530,6 +575,7 @@ class AlgorithmBase:
                 max=view.plan.step_advance_cap
             ),
             eos_token_ids=view.state.eos_token_ids,
+            eos_enabled=getattr(view.state, "eos_enabled", None),
         )
         if self.sampling == "greedy":
             return greedy_chain_accept(proposal.tokens, verify.logits, **args)
@@ -540,8 +586,8 @@ class AlgorithmBase:
         return stochastic_chain_accept(
             proposal.tokens,
             proposal.draft_probs,
-            torch.softmax(verify.logits.float() / self.temperature, -1),
-            uniform_samples=torch.rand(
+            self._probabilities(verify.logits),
+            uniform_samples=self.uniform(
                 verify.logits.shape[:2], device=self.device
             ),
             **args,
@@ -588,7 +634,7 @@ class AutoregressiveAlgorithm(AlgorithmBase):
     def _step(self, view, hidden, tokens, positions, counts=None):
         ids = view.state.batch_key
         context = (
-            self.cache.slice_active(ids, 0)
+            self.cache.slice_rows(ids, 0)
             if self.capability.has_draft_kv
             else None
         )
@@ -610,29 +656,37 @@ class AutoregressiveAlgorithm(AlgorithmBase):
     @torch.no_grad()
     def on_prefill(self, view, hidden_taps, first_tokens):
         taps, counts = self._prime(view, hidden_taps)
-        if not view.state.batch_key:
-            return
-        width = next(iter(taps.values())).shape[1]
-        if width > 1:
-            inputs = getattr(view, "input_ids", None)
-            if inputs is None or inputs.shape != (
-                len(view.state.batch_key),
-                width,
-            ):
-                raise ValueError(
-                    "autoregressive prefill/resume requires complete input_ids [B,T]"
-                )
-            tokens = inputs[:, 1:]
-            positions = torch.arange(1, width, device=self.device)[
-                None
-            ].expand_as(tokens)
-            self._run(
-                view,
-                {l: x[:, :-1] for l, x in taps.items()},
-                tokens,
-                positions,
-                counts=(counts - 1).clamp_min(0),
-            )
+        source = getattr(view, "host_hidden_taps", taps)
+        width = getattr(view, "history_width", next(iter(taps.values())).shape[1])
+        inputs = getattr(view, "input_ids", None)
+        batch = len(view.state.batch_key)
+        if width > 1 and (inputs is None or inputs.ndim != 2 or inputs.shape[0] != batch):
+            raise ValueError("autoregressive prefill/resume requires complete input_ids [B,T]")
+        # All EP peers use the same window width and number of calls, including
+        # empty ranks. Bound the native MoE's flattened activation rows to 512.
+        rows = getattr(view, "prefill_rows", max(1, batch))
+        if rows > 512:
+            raise ValueError("prefill row count exceeds the 512-token native tile")
+        chunk = max(1, 512 // rows)
+        for start in range(1, width, chunk):
+            end = min(width, start + chunk)
+            count = end - start
+            def tile(value, first, last):
+                part = value[:, first:last]
+                padding = last - first - part.shape[1]
+                # Time is axis 1, including optional carrier axes.
+                pad = (0, 0) * (part.ndim - 2) + (0, padding)
+                return F.pad(part, pad).to(self.device)
+            tokens = tile(inputs, start, end)
+            local_taps = {layer: tile(value, start - 1, end - 1) for layer, value in source.items()}
+            if not source:
+                local_taps = {layer: value.expand(0, count, *value.shape[2:]) for layer, value in taps.items()}
+            positions = torch.arange(start, end, device=self.device)[None].expand(batch, -1)
+            # Model context may read only this host-known sparse-selection tile.
+            from types import SimpleNamespace
+            chunk_view = SimpleNamespace(**vars(view), prefill_start=start, prefill_width=count)
+            self._run(chunk_view, local_taps, tokens, positions,
+                      counts=(counts - start).clamp(min=0, max=count))
 
     @torch.no_grad()
     def propose(self, view, hidden_taps, last_tokens):
@@ -642,7 +696,7 @@ class AutoregressiveAlgorithm(AlgorithmBase):
             self._bases.update(
                 {seq: lengths[row].clone() for row, seq in enumerate(ids)}
             )
-        if not ids or view.draft_k == 0:
+        if view.draft_k == 0:
             return self._empty(len(ids), view.draft_k)
         hidden = self.head.fuse(self._last_taps(ids))
         token = last_tokens[:, None]
@@ -664,15 +718,14 @@ class AutoregressiveAlgorithm(AlgorithmBase):
     @torch.no_grad()
     def on_commit(self, view, acc, verify):
         ids = self._end(view)
-        if not ids:
-            return
         taps = self._taps(verify.hidden_taps, len(ids))
         width = view.draft_k + 1
         if any(x.shape[1] != width for x in taps.values()):
             raise ValueError("verify hidden taps must have K+1 positions")
         if self.capability.has_draft_kv:
             self.cache.rollback(
-                ids, torch.stack([self._bases.pop(seq) for seq in ids])
+                ids, torch.cat([self._bases.pop(seq).reshape(1) for seq in ids]
+                               + [torch.empty(0, dtype=torch.int64, device=self.device)])
             )
         previous = self._last_taps(ids)
         paired = {

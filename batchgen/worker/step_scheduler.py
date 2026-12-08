@@ -69,6 +69,11 @@ class StepScheduler:
             async_dma_channel=self.async_dma, page_size=self.page_size,
         )
 
+        binder = getattr(self.executor, "bind_rows", None)
+        if binder is not None:
+            binder(sequences, batch_key=self.controller.batch_key,
+                   row_epochs=self.controller.row_epochs, model_context_length=model_context_length)
+
     def flags(self, *, sequences, pending_load=False, admission=False, interrupt=False):
         flags = StepActionFlags.NONE
         width = self.max_step_tokens

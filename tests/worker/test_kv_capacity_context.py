@@ -506,7 +506,11 @@ def load_delegators(monkeypatch, ns, extra=()):
     code = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[])
     namespace = {}
     exec(compile(ast.fix_missing_locations(code), str(WORKER_SOURCE), "exec"), namespace)
-    return namespace["BatchGenWorker"]()
+    worker = namespace["BatchGenWorker"]()
+    worker._ensure_spec_runtime = lambda: None
+    worker._spec_runtime = None
+    worker.draft_allocation_bytes = 0
+    return worker
 
 
 @pytest.mark.parametrize("cached", [None, 6.0])

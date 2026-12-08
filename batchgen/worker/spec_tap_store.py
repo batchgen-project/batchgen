@@ -1,0 +1,258 @@
+"""Host-owned target features and tokens, independent of device row membership."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from contextlib import contextmanager
+from collections import OrderedDict
+
+import torch
+
+MODULE_CONTRACT = {
+    "purpose": "Retain committed target features on the host across phase changes and GPU eviction.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("SpecHiddenTapStore.entries", "SpecHiddenTapStore.staging",
+                            "SpecHiddenTapStore.prefixes"),
+    "allowed_collaborators": (),
+}
+
+
+@dataclass
+class SpecTapEntry:
+    # History is necessary to rebuild disposable autoregressive draft KV.
+    hidden_history: dict[int, torch.Tensor]
+    input_ids: torch.Tensor
+    last_token: int
+    selections: dict[int, torch.Tensor] = field(default_factory=dict)
+
+    @property
+    def hidden_taps(self):
+        return {layer: values[-1] for layer, values in self.hidden_history.items()}
+
+
+class SpecHiddenTapStore:
+    def __init__(self, capture_layer_indices=(), *, prefix_capacity_bytes=256 << 20):
+        self.capture_layer_indices = tuple(capture_layer_indices)
+        self.entries: dict[str, SpecTapEntry] = {}
+        self.staging = None
+        self._staging_busy = set()
+        self._staging_leases = {}
+        # A prefix hit is valid only when both KV and target features exist.
+        # This disposable CPU cache has no sequence ownership; its eviction
+        # makes subsequent composite lookups miss, just like KV eviction.
+        self.prefixes = OrderedDict()
+        self.prefix_capacity_bytes = prefix_capacity_bytes
+
+    def remember_prefix(self, seq_uuid):
+        entry = self.entries[seq_uuid]
+        key = tuple(entry.input_ids)
+        # Python integer keys, never device scalars; this is prefill/retirement.
+        key = tuple(int(token) for token in key)
+        size = sum(t.numel() * t.element_size() for t in
+                   (entry.input_ids, *entry.hidden_history.values(), *entry.selections.values()))
+        if size > self.prefix_capacity_bytes:
+            return
+        snapshot = SpecTapEntry(dict(entry.hidden_history), entry.input_ids, entry.last_token,
+                                dict(entry.selections))
+        self.prefixes.pop(key, None)
+        self.prefixes[key] = (snapshot, size)
+        while sum(size for _, size in self.prefixes.values()) > self.prefix_capacity_bytes:
+            self.prefixes.popitem(last=False)
+
+    def seed_prefix(self, seq_uuid, prompt_tokens):
+        """Return the longest host-feature prefix eligible for a KV lookup."""
+        best, best_length = None, 0
+        candidates = [entry for entry, _ in self.prefixes.values()] + list(self.entries.values())
+        prompt = torch.as_tensor(prompt_tokens, dtype=torch.int64, device="cpu")
+        for entry in candidates:
+            length = min(prompt.numel(), entry.input_ids.numel())
+            different = (prompt[:length] != entry.input_ids[:length]).nonzero()
+            common = int(different[0, 0]) if different.numel() else length
+            if common > best_length:
+                best, best_length = entry, common
+        if best_length:
+            self.entries[seq_uuid] = SpecTapEntry(
+                {layer: values[:best_length].clone() for layer, values in best.hidden_history.items()},
+                best.input_ids[:best_length].clone(), int(prompt[best_length - 1]),
+                {layer: values[:best_length].clone() for layer, values in best.selections.items()},
+            )
+        return best_length
+
+    def mirror_payload(self, seq_uuids):
+        return {uuid: self.entries[uuid] for uuid in seq_uuids if uuid in self.entries}
+
+    def adopt_mirror(self, entries):
+        for uuid, entry in entries.items():
+            if any(t.device.type != "cpu" for t in
+                   (entry.input_ids, *entry.hidden_history.values(), *entry.selections.values())):
+                raise ValueError("mirrored speculative histories must be host authoritative")
+            self.entries[uuid] = entry
+
+    def capture(self, seq_uuid, hidden_taps, input_ids, last_token, *, start=0):
+        """Publish a prefill segment at a phase boundary, excluding padding.
+
+        These copies are deliberately synchronous at prefill retirement. Decode
+        uses stage/retire below and never copies device tensors synchronously.
+        """
+        if not self.capture_layer_indices:
+            return
+        if set(hidden_taps) != set(self.capture_layer_indices):
+            raise ValueError("prefill must capture every configured target layer")
+        ids = input_ids.detach().to(device="cpu", dtype=torch.int64).clone().reshape(-1)
+        taps = {layer: tensor.detach().to(device="cpu").clone()
+                for layer, tensor in hidden_taps.items()}
+        if not ids.numel() or any(t.shape[0] != ids.numel() for t in taps.values()):
+            raise ValueError("prefill features and tokens must have matching nonempty lengths")
+        if start:
+            old = self.entries[seq_uuid]
+            if old.input_ids.numel() < start:
+                raise ValueError("prefill capture leaves a gap in host target history")
+            ids = torch.cat((old.input_ids[:start], ids))
+            taps = {layer: torch.cat((old.hidden_history[layer][:start], tensor))
+                    for layer, tensor in taps.items()}
+        self.entries[seq_uuid] = SpecTapEntry(taps, ids, int(last_token))
+
+    def set_last_token(self, seq_uuid, token):
+        self.entries[seq_uuid].last_token = int(token)
+
+    @contextmanager
+    def prefill_capture(self, model, capture_factory, rows, input_ids):
+        """rows = (uuid, flat start, flat end, absolute context start)."""
+        if not self.capture_layer_indices:
+            yield
+            return
+        with capture_factory(model, self.capture_layer_indices) as taps:
+            yield
+        ids = input_ids.detach().to(device="cpu").reshape(-1)
+        n = ids.numel()
+        flat = {}
+        for layer, value in taps.items():
+            # Standard residuals [B,S,H], HY4 carriers [T,4,H].
+            if value.numel() % n:
+                raise ValueError("captured prefill features do not cover the input rows")
+            if value.shape[-2] == 4 and (value.ndim == 4 or (value.ndim == 3 and value.shape[0] == n)):
+                flat[layer] = value.reshape(n, 4, value.shape[-1])
+            else:
+                flat[layer] = value.reshape(n, value.shape[-1])
+        for uuid, first, end, start in rows:
+            old_selections = {} if start == 0 else self.entries[uuid].selections
+            missing = old_selections.keys() - getattr(taps, "selections", {}).keys()
+            if missing:
+                raise ValueError(f"prefill continuation omitted sparse selection layers: {sorted(missing)}")
+            self.capture(uuid, {layer: value[first:end] for layer, value in flat.items()},
+                         ids[first:end], int(ids[end - 1]), start=start)
+            for layer, (selected, key_slots, causal_starts) in getattr(taps, "selections", {}).items():
+                selected = selected.detach().to(device="cpu")[first:end].clone()
+                if causal_starts is not None:
+                    starts = causal_starts.detach().to(device="cpu")[first:end]
+                    if key_slots is None:
+                        selected = torch.where(selected >= 0, selected - starts[:, None], -1)
+                    else:
+                        slots = key_slots.detach().to(device="cpu")
+                        # Physical slots are unique within the pooled allocation.
+                        # One inverse lookup replaces the per-row/per-token Python map.
+                        size = int(slots.max()) + 1 if slots.numel() else 0
+                        inverse = torch.full((size + 1,), -1, dtype=torch.int64)
+                        inverse[slots.long()] = torch.arange(slots.numel())
+                        in_range = (selected >= 0) & (selected < size)
+                        logical = inverse[torch.where(in_range, selected.long(), size)] - starts[:, None]
+                        context = start + torch.arange(end - first) + 1
+                        selected = torch.where(in_range & (logical >= 0) & (logical < context[:, None]),
+                                               logical, -1).to(selected.dtype)
+                topk_width = getattr(model.config, "index_topk", selected.shape[1])
+                if selected.shape[1] > topk_width:
+                    raise ValueError("captured selection exceeds model index_topk")
+                selected = torch.nn.functional.pad(selected, (0, topk_width - selected.shape[1]), value=-1)
+                if start:
+                    prefix = old_selections.get(layer)
+                    if prefix is None:
+                        if start > selected.shape[1]:
+                            raise ValueError("native draft history omitted sparse prefix selections")
+                        keys = torch.arange(selected.shape[1], dtype=selected.dtype)[None]
+                        prefix = torch.where(keys <= torch.arange(start)[:, None], keys, -1)
+                    selected = torch.cat((prefix[:start], selected))
+                self.entries[uuid].selections[layer] = selected
+
+    def restore(self, seq_uuids, *, device):
+        """Rebuild padded history only at a retired membership boundary."""
+        entries = [self.entries[uuid] for uuid in seq_uuids]
+        if not entries:
+            return {}, torch.empty((0, 0), dtype=torch.int64, device=device)
+        width = max(e.input_ids.numel() for e in entries)
+        ids = torch.zeros((len(entries), width), dtype=torch.int64)
+        taps = {layer: torch.zeros((len(entries), width, *entries[0].hidden_history[layer].shape[1:]),
+                                  dtype=entries[0].hidden_history[layer].dtype)
+                for layer in self.capture_layer_indices}
+        for row, (uuid, entry) in enumerate(zip(seq_uuids, entries)):
+            n = entry.input_ids.numel()
+            ids[row, :n] = entry.input_ids
+            for layer in taps:
+                taps[layer][row, :n] = entry.hidden_history[layer]
+        restored = {layer: values.to(device=device) for layer, values in taps.items()}
+        return restored, ids.to(device=device)
+
+    def reserve_staging(self, *, max_rows, max_width, tap_shapes, selection_widths, pin_memory):
+        """Allocate the two in-flight decode slots at a retired membership boundary."""
+        if self.staging is not None:
+            return
+        def allocate():
+            def empty(shape, dtype):
+                return torch.empty((max_rows, max_width, *shape), dtype=dtype,
+                                   device="cpu", pin_memory=pin_memory)
+            return ({layer: empty(shape, dtype) for layer, (shape, dtype) in tap_shapes.items()},
+                    empty((), torch.int64),
+                    {layer: empty((width,), torch.int32) for layer, width in selection_widths.items()})
+        self.staging = (allocate(), allocate())
+
+    def stage(self, hidden_taps, input_ids, selections=None):
+        """Lease preallocated host storage until the token-ring event retires."""
+        if self.staging is None:
+            raise RuntimeError("reserve speculative staging before decode")
+        slot = next((i for i in range(2) if i not in self._staging_busy), None)
+        if slot is None:
+            raise RuntimeError("both speculative staging slots are still in flight")
+        buffers, ids_buffer, selected_buffers = self.staging[slot]
+        def copy(source, destination):
+            if source.dtype != destination.dtype or any(a > b for a, b in zip(source.shape, destination.shape)):
+                raise ValueError("speculative staging capacity or dtype mismatch")
+            target = destination[tuple(slice(0, n) for n in source.shape)]
+            target.copy_(source.detach(), non_blocking=True)
+            return target
+        staged = ({layer: copy(tensor, buffers[layer]) for layer, tensor in hidden_taps.items()},
+                  copy(input_ids, ids_buffer),
+                  {layer: copy(tensor, selected_buffers[layer]) for layer, tensor in (selections or {}).items()})
+        self._staging_busy.add(slot)
+        self._staging_leases[id(staged[1])] = slot
+        return staged
+
+    def retire(self, seq_uuids, staged, token_rows, counts):
+        """Consume only ready host buffers and append precisely accepted inputs."""
+        taps, ids, selections = staged
+        if ids.device.type != "cpu" or any(t.device.type != "cpu" for t in taps.values()):
+            raise ValueError("tap retirement requires host buffers")
+        for row, (uuid, count) in enumerate(zip(seq_uuids, counts)):
+            if not count:
+                continue
+            old = self.entries[uuid]
+            old.hidden_history = {
+                layer: torch.cat((old.hidden_history[layer], tensor[row, :count]))
+                for layer, tensor in taps.items()
+            }
+            old.input_ids = torch.cat((old.input_ids, ids[row, :count]))
+            old.last_token = int(token_rows[row][count - 1])
+            for layer, values in selections.items():
+                prefix = old.selections.get(layer)
+                suffix = values[row, :count]
+                old.selections[layer] = suffix.clone() if prefix is None else torch.cat((prefix, suffix))
+
+        self._staging_busy.remove(self._staging_leases.pop(id(ids)))
+
+    def on_sequences_evicted(self, seq_uuids):
+        # CPU history is authoritative; there is no retained device history.
+        pass
+
+    def on_sequences_finished(self, seq_uuids):
+        self.on_sequences_evicted(seq_uuids)
+        for uuid in seq_uuids:
+            if uuid in self.entries:
+                self.remember_prefix(uuid)
+            self.entries.pop(uuid, None)

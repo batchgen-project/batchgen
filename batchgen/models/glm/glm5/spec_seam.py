@@ -38,11 +38,12 @@ class Glm5VerifyContext:
     max_seqlen: int
     topk_indices: torch.Tensor | None = None
     kv_callback: Callable | None = None
+    kv_writer: Callable | None = None
 
     @classmethod
     def build(cls, *, cache_seqlens, tokens_per_sequence, primary_slot_indices,
               aux_slot_indices, primary_manager, aux_manager, max_seqlen,
-              kv_callback=None):
+              kv_callback=None, valid_token_widths=None, kv_writer=None):
         if cache_seqlens.ndim != 1 or tokens_per_sequence < 1 or max_seqlen < 1:
             raise ValueError("verify requires [B] cache lengths and positive token/context sizes")
         for slots in (primary_slot_indices, aux_slot_indices):
@@ -54,8 +55,12 @@ class Glm5VerifyContext:
             raise ValueError("verify requires a primary KV manager")
         if cache_seqlens.dtype not in (torch.int32, torch.int64):
             raise ValueError("verify cache lengths must be integer tensors")
+        starts = cache_seqlens - tokens_per_sequence
+        widths = (torch.full_like(starts, tokens_per_sequence)
+                  if valid_token_widths is None else valid_token_widths)
         torch._assert_async(
-            ((cache_seqlens >= tokens_per_sequence) & (cache_seqlens <= max_seqlen)).all(),
+            ((starts >= 0) & (widths >= 0) & (widths <= tokens_per_sequence)
+             & (starts + widths <= max_seqlen)).all(),
             "verify cache lengths must contain the block and fit max_seqlen",
         )
         torch._assert_async((primary_slot_indices >= 0).all(), "verify requires live primary slots")
@@ -65,9 +70,13 @@ class Glm5VerifyContext:
                                dtype=torch.int32)
         causal = (cache_seqlens.to(torch.int32)[:, None]
                   - tokens_per_sequence + 1 + offsets).reshape(-1)
+        positions = (causal - 1).clamp(max=max_seqlen - 1)
+        causal = torch.minimum(causal.reshape(-1, tokens_per_sequence),
+                               (starts + widths)[:, None]).reshape(-1)
+        causal = torch.where(widths.repeat_interleave(tokens_per_sequence) > 0, causal, 0)
         return cls(
-            causal, (causal - 1).to(torch.int64).unsqueeze(1),
+            causal, positions.to(torch.int64).unsqueeze(1),
             primary_slot_indices.to(torch.int32).repeat_interleave(tokens_per_sequence),
             aux_slot_indices.to(torch.int32).repeat_interleave(tokens_per_sequence),
-            primary_manager, aux_manager, max_seqlen, kv_callback=kv_callback,
+            primary_manager, aux_manager, max_seqlen, kv_callback=kv_callback, kv_writer=kv_writer,
         )

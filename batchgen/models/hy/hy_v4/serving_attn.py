@@ -100,6 +100,11 @@ def verify_sparse_mla(
     rows = hidden_2d.shape[0]
     if hidden_2d.ndim != 2 or causal_lengths.shape != (rows,) or causal_lengths.dtype != torch.int32:
         raise ValueError("HY4 verify requires flat hidden rows and int32 per-token causal lengths")
+    if rows == 0:
+        if full:
+            indexer_state.topk_indices = torch.empty(
+                (0, module.config.index_topk), dtype=torch.int32, device=hidden_2d.device)
+        return hidden_2d.new_empty((0, hidden_2d.shape[-1]))
     context.validate(rows, module.config, hidden_2d.device, full=full)
     if hidden_2d.dtype != torch.bfloat16 or causal_lengths.device != hidden_2d.device:
         raise ValueError("HY4 verify requires BF16 hidden states and causal lengths on the same device")
@@ -405,6 +410,9 @@ def decode_sparse_mla(
         float(module.softmax_scale),
         return_lse=True,
     )
+    valid = cache_seqlens > 0
+    o_latent = torch.where(valid.reshape(-1, *([1] * (o_latent.ndim - 1))), o_latent, 0)
+    lse = torch.where(valid.reshape(-1, *([1] * (lse.ndim - 1))), lse, 0)
     out = finish_absorbed_with_sink(module, o_latent, lse, hidden_2d, tp_comm=tp_comm)
     if return_physical:
         return out, physical_indices, valid_lengths

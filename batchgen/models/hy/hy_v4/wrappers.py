@@ -393,6 +393,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
             if indexer_selection is not None:
                 indexer_selection.indices = topk
+                indexer_selection.causal_starts = causal_starts
                 indexer_selection.causal_lengths = causal_lengths
         else:
             if use_sparse:

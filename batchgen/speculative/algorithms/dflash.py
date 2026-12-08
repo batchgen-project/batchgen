@@ -123,9 +123,14 @@ class DFlashBlockDrafter(nn.Module):
         hidden = target_embed_tokens(token_ids)
         for index, layer in enumerate(self.layers):
             hidden = layer(
-                hidden, positions, cache.slice_active(seq_ids, index)
+                hidden, positions, cache.slice_rows(seq_ids, index)
             )
-        return target_lm_head(self.norm(hidden))
+        hidden = self.norm(hidden)
+        batch, width, dim = hidden.shape
+        logits = target_lm_head(hidden.reshape(batch * width, 1, dim))
+        if logits.numel() != batch * width * self.cfg.vocab_size:
+            raise ValueError("target lm_head must preserve every block position")
+        return logits.reshape(batch, width, self.cfg.vocab_size)
 
 
 class DFlashAlgorithm(AlgorithmBase):
@@ -159,13 +164,17 @@ class DFlashAlgorithm(AlgorithmBase):
         taps, counts = self._prime(view, hidden_taps)
         if not view.state.batch_key:
             return
-        width = next(iter(taps.values())).shape[1]
-        positions = torch.arange(width, device=self.device)[None].expand(
-            len(view.state.batch_key), -1
-        )
-        self.head.condition(
-            taps, positions, self.cache, view.state.batch_key, counts
-        )
+        source = getattr(view, "host_hidden_taps", taps)
+        width = getattr(view, "history_width", next(iter(taps.values())).shape[1])
+        chunk = max(1, 512 // len(view.state.batch_key))
+        for start in range(0, width, chunk):
+            end = min(width, start + chunk)
+            local = {layer: torch.nn.functional.pad(value[:, start:end],
+                     (0, 0, 0, end - start - value[:, start:end].shape[1])).to(self.device)
+                     for layer, value in source.items()}
+            positions = torch.arange(start, end, device=self.device)[None].expand(len(view.state.batch_key), -1)
+            self.head.condition(local, positions, self.cache, view.state.batch_key,
+                                (counts - start).clamp(min=0, max=end - start))
 
     @torch.no_grad()
     def propose(self, view, hidden_taps, last_tokens):

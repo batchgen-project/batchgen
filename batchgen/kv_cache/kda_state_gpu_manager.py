@@ -398,7 +398,8 @@ class KDAStateGPUManager:
         _spec_size(verify_width, "verify_width", 1)
         _spec_size(checkpoint_budget_bytes, "checkpoint_budget_bytes", 0)
         needed = batch_size * verify_width * self.per_sequence_state_bytes()
-        return "checkpoint" if needed <= checkpoint_budget_bytes else "readonly_recompute"
+        # A zero budget disables checkpointing for every rank, including an empty one.
+        return "checkpoint" if checkpoint_budget_bytes > 0 and needed <= checkpoint_budget_bytes else "readonly_recompute"
 
     def allocate_spec_checkpoint_workspace(
         self, max_batch: int, max_verify_width: int

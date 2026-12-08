@@ -341,7 +341,6 @@ def finish_decode_round(
     wait_pending_kv_append_tasks(sync_distributed_errors=True)
     if pending_async_task is not None:
         pending_async_task.wait()
-        torch.cuda.synchronize(torch_device)
         on_async_load_complete()
     _step_now_s = time.perf_counter()
     step_counters.end_round(_step_now_s)
@@ -1335,11 +1334,12 @@ def prepare_decode_step_kv_and_profiling(
     whole_model_graph_requested: bool,
     install_decode_kv_append_callbacks: Callable[[List[int], list], None],
     nsys_decode_profile_begin_forward: Callable[..., Any],
+    speculative: bool,
 ) -> DecodeStepKvAndProfilingOutcome:
     """Install KV append callbacks, run adapter pre-forward diagnostics, and start forward profiling."""
     install_decode_kv_append_callbacks(batch, batch_sequences)
     adapter = graph_state.cuda_graph_adapter
-    if adapter is not None:
+    if adapter is not None and not speculative:
         adapter.on_decode_step_pre_forward(
             manager=graph_state.cuda_graph_manager,
             local_bsz=len(batch),
@@ -1451,7 +1451,6 @@ def execute_decode_step_forward_and_sample(
             probe_tag = probe.before_replay(local_iteration)
         timing_items = {}
         if dbg.timing:
-            torch.cuda.synchronize(torch_device)
             replay_start = time.perf_counter()
         graph_out = manager.replay(
             wm_seg_name,
@@ -1459,8 +1458,7 @@ def execute_decode_step_forward_and_sample(
             **replay_inputs,
         )
         if dbg.timing:
-            torch.cuda.synchronize(torch_device)
-            timing_items["replay_ms"] = (
+            timing_items["replay_enqueue_ms"] = (
                 time.perf_counter() - replay_start
             ) * 1000.0
         logits = graph_out["logits"][:batch_size]
@@ -1474,7 +1472,6 @@ def execute_decode_step_forward_and_sample(
                 else:
                     graph_cmp[k] = vs
             if dbg.timing:
-                torch.cuda.synchronize(torch_device)
                 eager_start = time.perf_counter()
             report = graph_state.compare_decode_outputs(
                 adapter=adapter,
@@ -1489,8 +1486,7 @@ def execute_decode_step_forward_and_sample(
                 fail_on_mismatch=dbg.fail_on_mismatch,
             )
             if dbg.timing:
-                torch.cuda.synchronize(torch_device)
-                timing_items["eager_ms"] = (
+                timing_items["eager_enqueue_ms"] = (
                     time.perf_counter() - eager_start
                 ) * 1000.0
             log_fn = logging.info if report.passed else logging.error
@@ -1526,13 +1522,13 @@ def execute_decode_step_forward_and_sample(
             ) * 1000.0
             logging.info(
                 "[DECODE_GRAPH_TIMING] segment=%s rank=%s bucket=%s batch=%s "
-                "replay_ms=%.3f eager_ms=%.3f offload_callback_ms=%.3f compare=%s",
+                "replay_enqueue_ms=%.3f eager_enqueue_ms=%.3f offload_callback_ms=%.3f compare=%s",
                 wm_seg_name,
                 rank,
                 adapter_decision.bucket,
                 batch_size,
-                timing_items.get("replay_ms", -1.0),
-                timing_items.get("eager_ms", -1.0),
+                timing_items.get("replay_enqueue_ms", -1.0),
+                timing_items.get("eager_enqueue_ms", -1.0),
                 timing_items.get("offload_callback_ms", -1.0),
                 dbg.compare_against_eager,
             )

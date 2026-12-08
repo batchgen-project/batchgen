@@ -442,9 +442,10 @@ class DflyFusion(nn.Module):
         self.gate = nn.Parameter(torch.ones(cfg.hidden_size))
 
     def forward(self, embed, hidden):
-        return embed + self.gate * self.eh_proj(
-            torch.cat((self.enorm(embed), self.hnorm(hidden)), dim=-1)
+        update = self.eh_proj(
+            torch.cat((self.enorm(embed), self.hnorm(hidden)), dim=-1).to(self.eh_proj.weight.dtype)
         )
+        return (embed.float() + self.gate.float() * update.float()).to(embed.dtype)
 
 
 class DflyHiddenCorrection(nn.Module):
@@ -492,7 +493,14 @@ class HyV4DflyHead(nn.Module):
         anchor = self.mtp_fusion(embeddings[:, :1], target_hidden)
         hidden = torch.cat((anchor, embeddings[:, 1:]), dim=1)
         for layer, context in zip(self.layers, contexts):
-            hidden = layer(hidden, positions, context)
+            # Expand sparse latent KV for one sequence at a time. The released
+            # per-head projection otherwise multiplies B * index_topk by 64 heads.
+            rows = []
+            for row in range(hidden.shape[0]):
+                selected = DflyTargetKV(context.latent[row:row + 1], context.rope[row:row + 1],
+                                        context.mask[row:row + 1])
+                rows.append(layer(hidden[row:row + 1], positions[row:row + 1], selected))
+            hidden = torch.cat(rows, dim=0) if rows else hidden
         return self.final_norm(hidden)
 
 
@@ -551,6 +559,13 @@ class HyV4DflyAlgorithm(AlgorithmBase):
                 else key: value
                 for key, value in state.items()
             }
+        # Native parameters declare their own released precision in the checkpoint.
+        # Preserve it before strict loading instead of coercing all state to BF16.
+        for name, parameter in head.named_parameters():
+            if name in state:
+                if state[name].dtype not in (torch.bfloat16, torch.float32):
+                    raise ValueError(f"checkpoint shape/dtype mismatch for {name}")
+                parameter.data = parameter.data.to(dtype=state[name].dtype)
         strict_load(head, state)
         self.head = head
         self._loaded = True
@@ -631,7 +646,7 @@ class HyV4DflyAlgorithm(AlgorithmBase):
             previous, probs = self._sample(logits)
             tokens.append(previous)
             confidence.append(
-                self.head.confidence_head.proj(corrected).float().sigmoid()
+                self.head.confidence_head.proj(corrected.to(self.head.confidence_head.proj.weight.dtype)).float().sigmoid()
             )
             if probs is not None:
                 probabilities.append(probs)

@@ -1,0 +1,352 @@
+"""Loaded speculative provider bound to serving-owned storage and DMA callbacks."""
+from __future__ import annotations
+
+from dataclasses import dataclass, fields, replace
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+from batchgen.speculative.composition import (
+    AcceptedKVOffload, TargetVerifyAdapter, create_spec_algorithm,
+    create_spec_scheduling_policy, target_engine, validate_target,
+)
+from batchgen.speculative.spec_adapter import SpeculativeDecodeStepExecutor
+from batchgen.speculative.vanilla_adapter import DecodeTensorState
+
+MODULE_CONTRACT = {
+    "purpose": "Load serving draft providers once and bind their target, host-history and retirement lifecycles.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("ServingSpecRuntime.algorithm", "ServingSpecRuntime.executor",
+                            "ServingSpecRuntime.pending_taps", "ServingSpecRuntime.sequences"),
+    "allowed_collaborators": (
+        "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
+        "batchgen.speculative.vanilla_adapter", "batchgen.speculative.algorithms.eagle3",
+        "batchgen.speculative.algorithms.dflash", "batchgen.speculative.algorithms.mtp",
+    ),
+}
+
+_MODELS = {
+    "gpt-oss-120b": ("eagle3", "dflash"),
+    "glm-5.3": ("eagle3", "dflash", "mtp"),
+    "glm-5.3-fp8": ("eagle3", "dflash", "mtp"),
+    "hy4-a49b": ("eagle3", "dflash", "dfly"),
+    "hy4": ("eagle3", "dflash", "dfly"),
+    "hy4-fp8": ("eagle3", "dflash", "dfly"),
+    "kimi-k3.1": ("eagle3", "dflash"),
+    "kimi-k3.1-pro": ("eagle3", "dflash"),
+}
+
+
+@dataclass(frozen=True)
+class ServingSpecSettings:
+    model_name: str
+    algorithm: str
+    draft_path: str | None
+    num_tokens: int
+    config: object | None
+    capture_layer_indices: tuple[int, ...]
+
+
+class ServingSpecPolicy:
+    def __init__(self, control):
+        self.policy = create_spec_scheduling_policy()
+        self.control = control
+
+    def decide_draft_k(self, step_id, active_count, capability):
+        depth = self.policy.decide_draft_k(step_id, active_count, capability)
+        return self.control.choose_depth(depth, active_count)
+
+    def on_step_retired(self, *args):
+        self.policy.on_step_retired(*args)
+
+
+def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_tokens):
+    if algorithm is None:
+        return None
+    name = model_name.lower().rsplit("/", 1)[-1]
+    if name not in _MODELS or algorithm not in _MODELS[name]:
+        raise ValueError(f"unsupported speculative model/algorithm: {model_name}/{algorithm}")
+    if type(num_tokens) is not int or num_tokens < 1:
+        raise ValueError("speculative_num_tokens must be positive")
+    config = None
+    if algorithm in ("eagle3", "dflash"):
+        if draft_path is None:
+            raise ValueError(f"{algorithm} requires a draft checkpoint")
+        path = Path(draft_path)
+        config_path = (path if path.is_dir() else path.parent) / "config.json"
+        if not path.exists() or not config_path.is_file():
+            raise ValueError("draft checkpoint and its config.json must exist before worker startup")
+        weights_path = path / "model.safetensors" if path.is_dir() else path
+        if not weights_path.is_file() or weights_path == config_path:
+            raise ValueError("draft checkpoint weights must exist before worker startup")
+        from batchgen.speculative.algorithms.eagle3 import Eagle3Config
+        from batchgen.speculative.algorithms.dflash import DFlashConfig
+        cls = Eagle3Config if algorithm == "eagle3" else DFlashConfig
+        values = json.loads(config_path.read_text())
+        values = values.get("speculative_config", values)
+        names = {f.name for f in fields(cls)}
+        selected = {k: v for k, v in values.items() if k in names}
+        if "hidden_state_layers" not in selected:
+            raise ValueError("draft config must declare target hidden_state_layers")
+        selected["hidden_state_layers"] = tuple(selected["hidden_state_layers"])
+        config = cls(**selected)
+        layers = config.hidden_state_layers
+    else:
+        if draft_path is not None:
+            raise ValueError("native speculative heads use the target checkpoint")
+        layers = (77,)
+    return ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers)
+
+
+def native_config(settings, target_config):
+    from batchgen.speculative.algorithms.mtp import NativeMtpConfig, HyV4DflyConfig
+    values = dict(
+        hidden_size=target_config.hidden_size,
+        intermediate_size=target_config.intermediate_size,
+        num_attention_heads=target_config.num_attention_heads,
+        num_key_value_heads=1,
+        head_dim=target_config.kv_lora_rank + target_config.qk_rope_head_dim,
+        vocab_size=target_config.vocab_size,
+    )
+    if settings.algorithm == "mtp":
+        return NativeMtpConfig(**values, max_draft_k=settings.num_tokens)
+    declared = target_config.dfly_config
+    names = {f.name for f in fields(HyV4DflyConfig)}
+    values.update({key: value for key, value in declared.items() if key in names})
+    for key in ("dfly_target_kv_layers", "dfly_target_index_layer"):
+        if key in values:
+            values[key] = tuple(values[key])
+    return HyV4DflyConfig(**values)
+
+
+def compact_state(state, permutation, *, batch_key, row_epochs):
+    names = ("cache_seqlens", "remaining_budget", "row_finished_mask", "last_tokens")
+    return replace(state, batch_key=batch_key, row_epochs=row_epochs,
+                   **{name: getattr(state, name).index_select(0, permutation) for name in names},
+                   eos_enabled=None if state.eos_enabled is None else state.eos_enabled.index_select(0, permutation),
+                   hidden_taps={k: v.index_select(0, permutation) for k, v in state.hidden_taps.items()})
+
+
+class ServingSpecRuntime:
+    def __init__(self, *, settings, model, store, device, max_cache_tokens,
+                 contexts_factory, max_rows, native_resources_factory, eos_token_ids=()):
+        self.settings, self.model, self.store = settings, model, store
+        self.device = torch.device(device)
+        self.eos_token_ids = tuple(eos_token_ids)
+        self.max_rows = max_rows
+        self._completion_staging = tuple(torch.empty(max_rows, dtype=torch.bool, device="cpu",
+                                                    pin_memory=self.device.type == "cuda") for _ in range(2))
+        self._completion_slot = 0
+        self.contexts_factory = contexts_factory
+        self.contexts = None
+        self.pending_taps = {}
+        self.sequences = {}
+        self.executor = None
+        self.control = None
+        self.interface = model.get_spec_target_interface()
+        self.linear, self.rollback, self.verify = validate_target(
+            self.interface, settings.algorithm, settings.model_name,
+        )
+        config = settings.config or native_config(settings, model.config)
+        self.algorithm = create_spec_algorithm(settings.algorithm, cfg=config,
+                                               max_cache_tokens=max_cache_tokens + settings.num_tokens)
+        if settings.num_tokens > self.algorithm.capability.max_draft_k:
+            raise ValueError("requested draft depth exceeds checkpoint capability")
+        engine = target_engine(
+            self.interface, model_name=settings.model_name, device=self.device, dtype=torch.bfloat16,
+            bindings=dict(mtp_context_provider=self.mtp_context,
+                          target_kv_provider=self.target_kv,
+                          target_hidden_reduce=getattr(model.model, "hc_head", None)),
+        )
+        self.algorithm.load(engine, settings.draft_path)
+        self.native_resources, native_bytes = native_resources_factory(
+            settings=settings, model=model, max_rows=max_rows,
+            max_cache_tokens=max_cache_tokens + settings.num_tokens, device=self.device)
+        if self.native_resources is not None:
+            self.algorithm.cache = self.native_resources
+        elif self.algorithm.capability.has_draft_kv:
+            self.algorithm.cache.reserve(
+                max_rows, self.algorithm.capability.draft_kv_layers,
+                config.num_key_value_heads, config.head_dim, torch.bfloat16, self.device,
+            )
+        # Count unique allocations, including mixed released dtypes and shared
+        # position buffers. Borrowed target-head storage was already measured.
+        borrowed = {p.untyped_storage().data_ptr() for p in model.parameters()}
+        allocations = {p.untyped_storage().data_ptr(): p.untyped_storage().nbytes()
+                       for p in (*self.algorithm.head.parameters(), *self.algorithm.head.buffers())
+                       if p.untyped_storage().data_ptr() not in borrowed}
+        self.draft_allocation_bytes = sum(allocations.values()) + self.algorithm.cache.reserved_bytes + native_bytes
+        self.resident_draft_allocation_bytes = self.draft_allocation_bytes
+        self.draft_bytes_per_token = (config.head_dim * 2 if self.native_resources is not None else
+            2 * self.algorithm.capability.draft_kv_layers * config.num_key_value_heads * config.head_dim * 2)
+        # At most one target page plus two outstanding verify blocks per row.
+        page = 64
+        self.draft_headroom_tokens = max_rows * ((page + 2 * (settings.num_tokens + 1) + page - 1) // page) * page
+        self.draft_allocation_bytes += self.draft_headroom_tokens * self.draft_bytes_per_token
+
+    def mtp_context(self, **kwargs):
+        if self.control is not None:
+            self.control.bind_tokens(kwargs["positions"].numel())
+        return self.contexts.mtp_context(**kwargs)
+
+    def target_kv(self, *args, **kwargs):
+        return self.contexts.target_kv(*args, **kwargs)
+
+    def bind_pools(self, *, primary, auxiliary, append, record_events, max_seqlen):
+        self.draft_token_budget = primary.config.num_pages * primary.config.page_size_tokens + self.draft_headroom_tokens
+        if self.native_resources is not None:
+            self.native_resources.configure_capacity(self.draft_token_budget)
+        self.offload = AcceptedKVOffload(positions={}, append=append, record_events=record_events)
+        self.contexts = self.contexts_factory(
+            model=self.model, model_name=self.settings.model_name, primary=primary,
+            auxiliary=auxiliary, capture=self.offload.capture, max_seqlen=max_seqlen,
+            native_resources=self.native_resources, interface=self.interface,
+            collapse_ihc=not (self.settings.algorithm == "dfly" and self.algorithm.cfg.dfly_enable_ihc),
+        )
+
+    def bind_rows(self, sequences, *, batch_key, row_epochs, model_context_length):
+        if self.pending_taps:
+            raise RuntimeError("cannot bind before host tap retirement")
+        if self.control is not None:
+            self.algorithm.uniform = self.control.uniform
+        old_ids = tuple(self.algorithm._rows)
+        if old_ids:
+            self.algorithm.on_sequences_evicted(old_ids)
+        self.sequences.update({seq.global_idx: seq for seq in sequences})
+        params = [getattr(seq, "sampling_params", None) or {} for seq in sequences]
+        temperatures = [float(p.get("temperature", 0) or 0) for p in params]
+        top_ps = [float(p.get("top_p", 1) if p.get("top_p") is not None else 1) for p in params]
+        top_ks = [max(0, int(p.get("top_k", 0) or 0)) for p in params]
+        if any(not 0 < p <= 1 for p in top_ps):
+            raise ValueError("invalid per-request speculative sampling parameters")
+        self.algorithm.sampling = "stochastic" if any(t > 0 for t in temperatures) else "greedy"
+        self.algorithm.sampling_parameters = (
+            torch.tensor(temperatures, dtype=torch.float32, device=self.device),
+            torch.tensor(top_ps, dtype=torch.float32, device=self.device),
+            torch.tensor(top_ks, dtype=torch.int64, device=self.device),
+        )
+        uuids = tuple(seq.uuid for seq in sequences)
+        host_taps, host_ids = self.store.restore(uuids, device="cpu")
+        lengths = [self.store.entries[u].input_ids.numel() for u in uuids]
+        taps = {layer: torch.stack([values[row, length - 1] for row, length in enumerate(lengths)])[:, None].to(self.device)
+                for layer, values in host_taps.items()}
+        ids = host_ids
+        if not uuids:
+            taps = {layer: torch.empty((0, 1, *((self.algorithm.cfg.hc_mult,) if
+                                          self.settings.algorithm == "dfly" and self.algorithm.cfg.dfly_enable_ihc else ()),
+                                       self.algorithm.cfg.hidden_size),
+                                      dtype=torch.bfloat16, device=self.device)
+                    for layer in self.settings.capture_layer_indices}
+            ids = torch.empty((0, 1), dtype=torch.int64, device=self.device)
+        history_width = ids.shape[1]
+        prefill_rows = max(1, len(batch_key))
+        if self.control is not None:
+            history_width = self.control.history_width(history_width)
+            prefill_rows = self.control.history_width(prefill_rows)
+        # Host context counts include the sampled anchor; KV prefixes exclude it.
+        for seq, length in zip(sequences, lengths):
+            if seq.current_context_length != length + 1:
+                raise ValueError("host features and serving context are not aligned to the anchor")
+        state = DecodeTensorState(
+            batch_key, row_epochs,
+            torch.tensor(lengths, dtype=torch.int32, device=self.device),
+            torch.tensor([min(seq.max_decode_length - seq.decoded_length,
+                              model_context_length - seq.current_context_length) for seq in sequences],
+                         dtype=torch.int32, device=self.device),
+            torch.tensor([seq.eos_reached or seq._rep_detected for seq in sequences], dtype=torch.bool, device=self.device),
+            torch.tensor([self.store.entries[u].last_token for u in uuids], dtype=torch.int64, device=self.device),
+            taps, self.eos_token_ids,
+            torch.tensor([not seq.ignore_eos for seq in sequences], dtype=torch.bool, device=self.device),
+        )
+        if self.algorithm.capability.has_draft_kv:
+            page = 64
+            capacities = {sid: min(self.algorithm.cache.max_tokens,
+                ((length + page + 2 * (self.settings.num_tokens + 1) + page - 1) // page) * page)
+                for sid, length in zip(batch_key, lengths)}
+            self.algorithm.cache.prepare_rows(capacities, token_budget=self.draft_token_budget)
+        self.contexts.bind_rows([self.store.entries[u] for u in uuids], lengths, self.device)
+        self.store.reserve_staging(
+            max_rows=self.max_rows, max_width=self.settings.num_tokens + 1,
+            tap_shapes={layer: (tuple(t.shape[2:]), t.dtype) for layer, t in taps.items()},
+            selection_widths={layer: values.shape[-1] for layer, values in self.contexts.committed_topk.items()},
+            pin_memory=self.device.type == "cuda",
+        )
+        prefill = SimpleNamespace(state=state, input_ids=ids, host_hidden_taps=host_taps,
+                                  host_lengths=tuple(lengths), history_width=history_width,
+                                  prefill_rows=prefill_rows)
+        self.algorithm.on_prefill(prefill, taps, state.last_tokens)
+        self.offload.positions.update(dict(zip(batch_key, lengths)))
+        target = TargetVerifyAdapter(verify=self.verify, metadata=self.contexts.metadata,
+                                     capture_layer_indices=self.settings.capture_layer_indices,
+                                     require_transaction=self.linear)
+        def forward(view, proposal):
+            self.offload.begin(view)
+            if self.control is None:
+                return target(view, proposal)
+            self.control.bind_tokens(len(view.plan.batch_key) * (view.draft_k + 1))
+            self.control.begin_forward(carry=True)
+            result = target(view, proposal)
+            self.control.end_forward()
+            return result
+        self.executor = SpeculativeDecodeStepExecutor(
+            algorithm=self.algorithm,
+            policy=create_spec_scheduling_policy() if self.control is None else ServingSpecPolicy(self.control), state=state,
+            verify_forward_fn=forward, compact_fn=compact_state,
+            event_factory=lambda accepted, finished: None, external_readback=True,
+            model_name=self.settings.model_name, has_linear_attention_state=self.linear,
+            supports_kda_spec_rollback=self.rollback, retire_fn=self.offload.retire,
+            commit_observer=self.stage_taps,
+        )
+        return self.executor
+
+    def begin_step(self):
+        self.contexts.last_topk.clear()
+        if self.control is not None:
+            self.control.begin_step()
+
+    def stage_taps(self, view, accepted, verify):
+        if self.control is not None:
+            self.control.end_step()
+        # The written inputs are anchor + drafts; the new bonus is not KV yet.
+        inputs = torch.cat((view.state.last_tokens[:, None], accepted.tokens[:, :-1]), 1)
+        self.pending_taps[view.plan.step_id] = (
+            tuple(self.sequences[i].uuid for i in view.plan.batch_key),
+            self.store.stage(verify.hidden_taps, inputs,
+                             self.contexts.accepted_selections(view, accepted.counts)),
+        )
+
+    def retire_tokens(self, step_id, token_rows, counts):
+        uuids, staged = self.pending_taps.pop(step_id)
+        self.store.retire(uuids, staged, token_rows, counts)
+
+    def publish_cpu_completion(self, flags):
+        state = self.executor.state
+        host = self._completion_staging[self._completion_slot][:len(flags)]
+        self._completion_slot = (self._completion_slot + 1) % 2
+        for row, flag in enumerate(flags):
+            host[row] = flag
+        mask = host.to(self.device, non_blocking=True)
+        finished = state.row_finished_mask | mask
+        self.executor.state = replace(state, row_finished_mask=finished,
+                                      remaining_budget=torch.where(finished, 0, state.remaining_budget))
+
+    def on_sequences_evicted(self, ids):
+        owned = tuple(i for i in ids if i in self.algorithm._rows)
+        if owned:
+            self.algorithm.on_sequences_evicted(owned)
+        self.store.on_sequences_evicted([self.sequences[i].uuid for i in ids if i in self.sequences])
+
+    def on_sequences_resumed(self, ids):
+        # New epochs are assigned by StepScheduler.bind after allocator changes.
+        # Existing host entries are retained; bind_rows restores all active rows.
+        return None
+
+    def on_sequences_finished(self, ids):
+        owned = tuple(i for i in ids if i in self.algorithm._rows)
+        if owned:
+            self.algorithm.on_sequences_finished(owned)
+        self.store.on_sequences_finished([self.sequences[i].uuid for i in ids if i in self.sequences])
+        for i in ids:
+            self.sequences.pop(i, None)

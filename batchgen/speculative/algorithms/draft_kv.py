@@ -31,6 +31,8 @@ MODULE_CONTRACT = {
         "DraftKVCacheStore._geometry",
         "DraftKVCacheStore._positions",
         "DraftKVCacheStore._zero",
+        "DraftKVCacheStore._free_records",
+        "DraftKVCacheStore._reserved",
     ),
     "allowed_collaborators": (),
 }
@@ -89,6 +91,11 @@ class DraftKVCacheStore:
             raise ValueError("max_tokens must be a positive integer")
         self._max_tokens = max_tokens
         self._records: dict[int, _SequenceRecord] = {}
+        self._free_records = []
+        self._reserved = False
+        self._row_capacities = {}
+        self._capacity = None
+        self._token_budget = None
         self._geometry: (
             tuple[int, int, int, torch.dtype, torch.device] | None
         ) = None
@@ -98,6 +105,48 @@ class DraftKVCacheStore:
         self._zero: torch.Tensor | None = (
             None  # 0-dim zero in buffer dtype, cached
         )
+
+    def reserve(self, capacity, num_layers, num_kv_heads, head_dim, dtype, device):
+        """Fix geometry/row limits; sequence pages are provisioned at admission.
+
+        No max_rows * max_tokens allocation is made. The serving planner charges
+        private KV per target-pool token and supplies each admitted row's actual
+        page-rounded capacity through prepare_rows.
+        """
+        if self._records or self._reserved or type(capacity) is not int or capacity < 1:
+            raise ValueError("draft capacity can be reserved once before admission")
+        self.allocate((), num_layers, num_kv_heads, head_dim, dtype, device)
+        self._capacity = capacity
+        self._reserved = True
+
+    def prepare_rows(self, capacities, *, token_budget=None):
+        if self._records:
+            raise RuntimeError("retire and evict draft rows before reprovisioning")
+        if self._capacity is not None and len(capacities) > self._capacity:
+            raise ValueError("draft admission exceeds reserved row count")
+        if token_budget is not None and sum(capacities.values()) > token_budget:
+            raise ValueError("draft admission exceeds the jointly planned token budget")
+        if any(type(n) is not int or not 0 < n <= self._max_tokens for n in capacities.values()):
+            raise ValueError("draft row capacity must fit the model context")
+        self._row_capacities = dict(capacities)
+        self._token_budget = token_budget
+
+    def slice_rows(self, seq_ids, layer_idx=0):
+        """Ragged row views avoid a B * longest-context padded GPU copy."""
+        ids = _checked_seq_ids(seq_ids)
+        self._require_known(ids)
+        self._check_layer(layer_idx, self._require_geometry()[0])
+        return tuple(DraftKVSlice(rec.k[layer_idx:layer_idx + 1],
+                                 rec.v[layer_idx:layer_idx + 1],
+                                 rec.lengths[layer_idx:layer_idx + 1])
+                     for rec in (self._records[sid] for sid in ids))
+
+    @property
+    def reserved_bytes(self):
+        records = (*self._records.values(), *self._free_records)
+        tensors = [t for rec in records for t in (rec.k, rec.v, rec.lengths)]
+        tensors.extend(t for t in (self._positions, self._zero) if t is not None)
+        return sum(t.numel() * t.element_size() for t in tensors)
 
     @property
     def max_tokens(self) -> int:
@@ -157,14 +206,15 @@ class DraftKVCacheStore:
                 self._max_tokens, dtype=torch.int64, device=dev
             )
             self._zero = torch.zeros((), dtype=dtype, device=dev)
-        shape = (num_layers, self._max_tokens, num_kv_heads, head_dim)
+        if self._reserved and any(sid not in self._row_capacities for sid in ids):
+            raise ValueError("serving draft rows must be provisioned from admission before allocate")
         for sid in ids:
+            capacity = self._row_capacities.get(sid, self._max_tokens)
+            shape = (num_layers, capacity, num_kv_heads, head_dim)
             self._records[sid] = _SequenceRecord(
                 k=torch.zeros(shape, dtype=dtype, device=dev),
                 v=torch.zeros(shape, dtype=dtype, device=dev),
-                lengths=torch.zeros(
-                    (num_layers,), dtype=torch.int64, device=dev
-                ),
+                lengths=torch.zeros((num_layers,), dtype=torch.int64, device=dev),
             )
 
     def append(
@@ -246,6 +296,8 @@ class DraftKVCacheStore:
         for i, sid in enumerate(ids):
             rec = self._records[sid]
             length = rec.lengths[layer_idx]
+            positions = self._positions[:rec.k.shape[1]]
+            torch._assert_async((new_total[i] <= rec.k.shape[1]), "draft row exceeds admitted page capacity")
             cnt: Any = s if counts is None else counts[i]
             write_mask = (positions >= length) & (positions < length + cnt)
             # Static-shaped masked write: gather with clamped source indices,
@@ -280,8 +332,10 @@ class DraftKVCacheStore:
                 lengths=torch.zeros((0,), dtype=torch.int64, device=dev),
             )
         return DraftKVSlice(
-            k=torch.stack([self._records[sid].k[layer_idx] for sid in ids]),
-            v=torch.stack([self._records[sid].v[layer_idx] for sid in ids]),
+            k=torch.stack([torch.nn.functional.pad(self._records[sid].k[layer_idx],
+                (0, 0, 0, 0, 0, max(self._records[i].k.shape[1] for i in ids) - self._records[sid].k.shape[1])) for sid in ids]),
+            v=torch.stack([torch.nn.functional.pad(self._records[sid].v[layer_idx],
+                (0, 0, 0, 0, 0, max(self._records[i].v.shape[1] for i in ids) - self._records[sid].v.shape[1])) for sid in ids]),
             lengths=torch.stack(
                 [self._records[sid].lengths[layer_idx] for sid in ids]
             ),
@@ -337,7 +391,7 @@ class DraftKVCacheStore:
         for i, sid in enumerate(ids):
             rec = self._records[sid]
             new_len = accepted_counts[i]
-            keep = (positions < new_len)[None, :, None, None]
+            keep = (positions[:rec.k.shape[1]] < new_len)[None, :, None, None]
             # torch.where (not mul by mask) so stale NaN/Inf tails zero cleanly.
             rec.k.copy_(torch.where(keep, rec.k, zero))
             rec.v.copy_(torch.where(keep, rec.v, zero))
@@ -348,7 +402,7 @@ class DraftKVCacheStore:
         ids = _checked_seq_ids(seq_ids)
         self._require_known(ids)
         for sid in ids:
-            del self._records[sid]
+            self._records.pop(sid)
 
     def finish(self, seq_ids: Sequence[int]) -> None:
         """Drop finished sequences; identical lifecycle effect to evict."""

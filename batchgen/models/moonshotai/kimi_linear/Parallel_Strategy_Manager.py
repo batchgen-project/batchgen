@@ -750,6 +750,18 @@ class KimiLinearParallelStrategyManager:
     def prefill_uses_streamed_sp8(self):
         return self._prefill_moe_mode == "streamed_sp8"
 
+    def gather_prefill_hidden_rows(self, hidden_states, num_global_rows):
+        """Gather intermediate residual shards without final-weight waits or host reads."""
+        from .moe_tp_reshard import balanced_row_split
+
+        start, end = balanced_row_split(num_global_rows, self._attn_tp_size)[self._attn_tp_rank]
+        if hidden_states.shape[:2] != (1, end - start):
+            raise ValueError("streamed SP8 layer tap has the wrong shard shape")
+        output = hidden_states.new_zeros((num_global_rows, hidden_states.shape[-1]))
+        output[start:end].copy_(hidden_states[0])
+        torch.distributed.all_reduce(output, group=self._attn_tp_group)
+        return output
+
     def gather_prefill_last_token_hidden(
         self, hidden_states, last_token_indices, num_global_rows, trace=None
     ):

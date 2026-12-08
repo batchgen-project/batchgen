@@ -1798,7 +1798,7 @@ class GptOss(nn.Module):
         input_ids: torch.LongTensor,
         *,
         capture_layer_indices: tuple[int, ...] = (),
-        position_ids: Optional[torch.LongTensor] = None,
+        position_ids: Optional[torch.LongTensor] = None, verify_context=None,
     ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
         """Return all token logits and requested residual taps for [B, K+1].
 
@@ -1810,14 +1810,16 @@ class GptOss(nn.Module):
         """
         if input_ids.ndim != 2 or input_ids.shape[1] < 1:
             raise ValueError("verify_forward expects input_ids with shape [B, K+1]")
-        outputs = self(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            capture_layer_indices=capture_layer_indices,
-            verify=True,
-            use_cache=False,
-            return_dict=True,
-        )
+        from batchgen.models.spec_verify_contexts import bind_gpt_verify_context
+        with bind_gpt_verify_context(verify_context):
+            outputs = self(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                capture_layer_indices=capture_layer_indices,
+                verify=True,
+                use_cache=False,
+                return_dict=True,
+            )
         captured = outputs.captured_hidden_states if capture_layer_indices else {}
         return outputs.logits, captured
 

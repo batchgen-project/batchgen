@@ -50,7 +50,7 @@ class KimiSpecVerifyResult:
 
 
 class _VerifyContext:
-    def __init__(self, owner, manager, slots, batch, width, tier, mla_inputs, mla_fn):
+    def __init__(self, owner, manager, slots, batch, width, tier, mla_inputs, mla_fn, valid_token_widths=None):
         self.owner = owner
         self.manager = manager
         # The runtime may refresh its static slot buffer after verify. Retain
@@ -58,6 +58,7 @@ class _VerifyContext:
         self.slots = slots.clone()
         self.batch = batch
         self.width = width
+        self.valid_token_widths = valid_token_widths
         self.tier = tier
         self.mla_inputs = mla_inputs
         self.mla_fn = mla_fn
@@ -119,6 +120,9 @@ class _VerifyContext:
             out, saved = kda_verify_step_readonly(*pools, self.slots, inputs)
             self.saved_inputs[physical] = saved
         out = attn.o_norm(out.reshape(batch * width, heads, dim), z)
+        if self.valid_token_widths is not None:
+            live = (self.valid_token_widths > 0).repeat_interleave(width)
+            out = torch.where(live[:, None, None], out, 0)
         out = attn.o_proj(out.reshape(batch * width, heads * dim))
         return _reduce_mla_tp_output(attn, out).reshape(batch, width, hidden)
 
@@ -197,9 +201,10 @@ class KimiSpecTargetInterface:
     def embed_tokens(self):
         return self.model.model.embed_tokens
 
-    @property
-    def lm_head(self):
-        return self.model.lm_head
+    def lm_head(self, hidden):
+        shape = hidden.shape[:-1]
+        logits = self.model.lm_head(hidden.reshape(-1, 1, hidden.shape[-1]))
+        return logits.reshape(*shape, logits.shape[-1])
 
     @property
     def kda_state_manager(self):
@@ -216,7 +221,7 @@ class KimiSpecTargetInterface:
         self, *, slot_indices: torch.Tensor, checkpoint_budget_bytes: int,
         mla_verify_inputs: dict, input_ids=None, inputs_embeds=None,
         capture_layer_indices: tuple[int, ...] = (), capture_buffers=None,
-        mla_verify_fn=None,
+        mla_verify_fn=None, valid_token_widths=None,
     ) -> KimiSpecVerifyResult:
         """Verify [B,S] token ids or [B,S,H] embeddings without changing live KDA.
 
@@ -245,7 +250,7 @@ class KimiSpecTargetInterface:
 
             mla_verify_fn = dsa_verify_multi_token
         context = _VerifyContext(
-            self, manager, slot_indices, batch, width, tier, mla_verify_inputs, mla_verify_fn
+            self, manager, slot_indices, batch, width, tier, mla_verify_inputs, mla_verify_fn, valid_token_widths
         )
         self._pending = context
         try:

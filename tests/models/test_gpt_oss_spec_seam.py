@@ -172,7 +172,17 @@ def phase(monkeypatch, batch, seq_len, *, kv_heads=2, head_dim=4):
         max(batch * 4, 1), 64, kv_heads, head_dim, dtype=torch.bfloat16
     )
     v = torch.zeros_like(k)
+    def write_tokens(key, value, layer, slots, starts=None, *, token_indices=None, valid_token_widths=None):
+        from batchgen.kv_cache.gpu_kv_kernels import run_paged_kv_token_update_fused
+        width = key.shape[1]
+        assert torch.equal(valid_token_widths, torch.full((key.shape[0],), width, dtype=torch.int32))
+        run_paged_kv_token_update_fused(
+            k_tokens=key.flatten(0, 1).flatten(1), v_tokens=value.flatten(0, 1).flatten(1),
+            slot_indices=slots.repeat_interleave(width), token_indices=token_indices,
+            page_table=pages, page_size_tokens=64,
+        )
     manager = SimpleNamespace(
+        update_layer_decode_tokens=write_tokens,
         config=SimpleNamespace(page_size_tokens=64),
         page_table_slot_index_tensor=slots,
         get_layer_kv_with_page_table=lambda idx: (k, v, pages),
@@ -313,15 +323,16 @@ def test_verify_attention_contract(monkeypatch, cpu_ops, batch, k, layer_idx):
     fa = cpu_ops.flash[0]
     assert fa["q"].shape == (batch * seq_len, 64, 64)
     torch.testing.assert_close(
-        fa["cu_seqlens_q"], torch.arange(batch + 1, dtype=torch.int32) * seq_len
+        fa["cu_seqlens_q"], torch.arange(batch * seq_len + 1, dtype=torch.int32)
     )
-    assert fa["max_seqlen_q"] == seq_len
+    assert fa["max_seqlen_q"] == 1
     assert fa["causal"] is True
     assert fa["window_size"] == ((127, 0) if layer_idx % 2 == 0 else (-1, -1))
     assert fa["return_softmax_lse"] is True
-    torch.testing.assert_close(fa["cache_seqlens"], state.cache_seqlens)
+    torch.testing.assert_close(fa["cache_seqlens"],
+        (state.cache_seqlens[:, None] - seq_len + torch.arange(1, seq_len + 1, dtype=torch.int32)).flatten())
     slots = state.gpu_paged_kv_manager.page_table_slot_index_tensor
-    torch.testing.assert_close(fa["page_table"], pages[slots.long()])
+    torch.testing.assert_close(fa["page_table"], pages[slots.long()].repeat_interleave(seq_len, 0))
     write = cpu_ops.writes[0]
     assert write["k_tokens"].shape == (batch * seq_len, 8 * 64)
     assert write["v_tokens"].shape == (batch * seq_len, 8 * 64)
@@ -420,7 +431,7 @@ def test_microbatch_slots_and_empty_verify(monkeypatch, cpu_ops):
         cpu_ops.writes[0]["slot_indices"], slots.repeat_interleave(4)
     )
     torch.testing.assert_close(
-        cpu_ops.flash[0]["page_table"], pages[slots.long()]
+        cpu_ops.flash[0]["page_table"], pages[slots.long()].repeat_interleave(4, 0)
     )
     empty = torch.empty(0, 4, 16, dtype=torch.bfloat16)
     assert obj._forward_decode(empty, verify=True)[0] is empty

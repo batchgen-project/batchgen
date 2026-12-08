@@ -2710,6 +2710,7 @@ class WorkerManager:
                 enable_hugetlbfs=getattr(self.args, "enable_hugetlbfs", False),
                 enable_thp=getattr(self.args, "fast_init", False),
                 debug_num_layers=getattr(self.args, "debug_num_layers", None),
+                speculative_algorithm=getattr(self.args, "speculative_algorithm", None),
             )
         )
         logger.info("Calling parameter_server.Init() for %s", self.args.model)
