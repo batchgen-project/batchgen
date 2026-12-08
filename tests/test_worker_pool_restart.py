@@ -2093,6 +2093,55 @@ def test_hanging_handler_flush_and_self_exit_diagnostics_stay_bounded(monkeypatc
     release.set()
 
 
+def test_shutdown_abort_watchdog_dispatches_aborts_and_exits_when_warning_blocks(monkeypatch):
+    """A blocking logging.warning must never delay abort dispatch or prevent self-exit."""
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.02)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S", 0.05)
+
+    release = threading.Event()
+    monkeypatch.setattr(logging, "warning", lambda *a, **kw: release.wait(timeout=10.0))
+    monkeypatch.setattr(logging, "error", lambda *a, **kw: release.wait(timeout=10.0))
+
+    aborted_groups = []
+    aborted_ev = threading.Event()
+    exits = []
+    exited_ev = threading.Event()
+
+    def on_abort(g):
+        aborted_groups.append(g)
+        aborted_ev.set()
+
+    def on_exit(code):
+        exits.append(code)
+        exited_ev.set()
+
+    aborted = threading.Event()
+    t0 = time.perf_counter()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=2,
+        shutdown_flag=_Flag(1),
+        loop_exited=threading.Event(),
+        aborted=aborted,
+        live_process_groups=lambda: ["pg0"],
+        abort_one_group=on_abort,
+        exit_process=on_exit,
+    )
+    try:
+        assert aborted_ev.wait(timeout=1.5), "blocking warning delayed abort dispatch"
+        assert exited_ev.wait(timeout=1.5), "blocking warning prevented self-exit"
+        t.join(timeout=1.5)
+        assert not t.is_alive()
+        assert aborted.is_set()
+        assert aborted_groups == ["pg0"]
+        assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+        assert time.perf_counter() - t0 < 1.5
+    finally:
+        release.set()
+
+
 def test_main_loop_has_exactly_one_abort_guard_at_its_boundary():
     """The guard belongs at the main-loop boundary, not sprinkled over the
     collective call sites, and the ordered teardown must run after it rather
@@ -3572,6 +3621,7 @@ def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
         "logging": logging,
         "os": _GuardOs,
         "property": property,
+        "sys": sys,
         "threading": threading,
     }
     load_rank_sync(namespace)
