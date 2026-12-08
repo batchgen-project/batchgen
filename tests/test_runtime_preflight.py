@@ -307,7 +307,7 @@ def test_wgmma_decode_selected_only_on_h20(monkeypatch, capability, sm_count, ex
             return SimpleNamespace(load_library=lambda: None)
         if name == "batchgen_kernels.attention.decode":
             return SimpleNamespace(attention_decode_bf16=lambda: None)
-        return SimpleNamespace(__file__=str(SITE / "module.py"))
+        return SimpleNamespace(__file__=str(SITE / "module.py"), __version__="0.7.1")
 
     monkeypatch.setattr(preflight, "_import_required", fake_import)
 

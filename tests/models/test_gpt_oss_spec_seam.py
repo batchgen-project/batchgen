@@ -709,7 +709,9 @@ def test_blackwell_verify_wrapper_consumes_prepared_plan(monkeypatch, cpu_ops, w
             self.run_calls += 1
             return torch.ones_like(q), torch.zeros(q.shape[:2], dtype=torch.float32)
 
-    monkeypatch.setitem(sys.modules, 'flashinfer', SimpleNamespace(BatchPrefillWithPagedKVCacheWrapper=PagedWrapper))
+    monkeypatch.setitem(sys.modules, 'flashinfer', SimpleNamespace(
+        __version__='0.7.1', BatchPrefillWithPagedKVCacheWrapper=PagedWrapper,
+    ))
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda: (10, 3))
     obj = wrapper()

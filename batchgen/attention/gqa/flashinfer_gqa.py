@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 import torch
 
+from batchgen.kernel_compat import check_flashinfer_version
+
 from .sink_correction import apply_sink_correction
 
 
@@ -19,7 +21,9 @@ MODULE_CONTRACT = {
     "purpose": "Adapt ragged and paged FlashInfer attention to the GQA tensor and sink contracts.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
-    "allowed_collaborators": ("batchgen.attention.gqa.sink_correction",),
+    "allowed_collaborators": (
+        "batchgen.attention.gqa.sink_correction", "batchgen.kernel_compat",
+    ),
 }
 
 _WORKSPACE_BYTES = 128 * 1024 * 1024
@@ -165,6 +169,7 @@ def prepare_paged(
     """
     import flashinfer
 
+    check_flashinfer_version(flashinfer)
     qo = _cpu_indices(qo_indptr, "qo_indptr")
     table = _cpu_indices(page_table, "page_table")
     lengths = _cpu_indices(cache_seqlens, "cache_seqlens")
@@ -174,14 +179,14 @@ def prepare_paged(
         raise RuntimeError("FlashInfer planning must precede CUDA graph capture")
     if len(qo) != len(lengths) + 1 or table.shape[0] != len(lengths):
         raise ValueError("query, KV lengths and page table must share the same row order")
-    if bool((lengths < 0).any()) or bool((lengths > table.shape[1] * page_size).any()):
+    if bool((lengths < 0).any()) or bool((lengths > table.shape[1] * page_size).any()):  # gpu-sync: allow CPU metadata validated by _cpu_indices
         raise ValueError("cache lengths exceed the prepared page-table capacity")
-    if fixed_schedule and not bool((qo.diff() == 1).all()):
+    if fixed_schedule and not bool((qo.diff() == 1).all()):  # gpu-sync: allow CPU metadata validated by _cpu_indices
         raise ValueError("a fixed paged schedule requires one query per row")
     planned_lengths = torch.full_like(lengths, table.shape[1] * page_size) if fixed_schedule else lengths
     indptr, indices, last_len = _paged_kv_metadata(table, planned_lengths, page_size)
     scale = head_dim ** -0.5 if softmax_scale is None else softmax_scale
-    signature = (int(qo[-1]), len(qo), num_q_heads, num_kv_heads, head_dim,
+    signature = (int(qo[-1]), len(qo), num_q_heads, num_kv_heads, head_dim,  # gpu-sync: allow CPU metadata validated by _cpu_indices
                  head_dim, dtype, device, _window_left(sliding_window), scale,
                  table.shape[1], page_size)
     reuse = (previous is not None and previous.signature == signature
