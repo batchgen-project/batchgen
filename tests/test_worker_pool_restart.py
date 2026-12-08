@@ -1153,6 +1153,7 @@ _WORKER_LOOP_CONSTANTS = (
     "_SHUTDOWN_ABORT_GRACE_S",
     "_SHUTDOWN_FLAG_POLL_S",
     "_SHUTDOWN_SELF_EXIT_GRACE_S",
+    "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S",
 )
 # The worker exit protocol the supervisor uses lives in eventlog.process
 # (shared with the worker's quiesce self-exit); lifted from that source.
@@ -2020,6 +2021,76 @@ def test_shutdown_abort_watchdog_reaches_self_exit_despite_broken_logging(monkey
     assert aborted.is_set()
     assert aborted_groups == ["pg0"]
     assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+
+
+def test_fatal_logging_base_exception_still_quiesces_and_preserves_original_error(monkeypatch):
+    """Even a BaseException (e.g. SystemExit) from logging/flush must not skip quiesce."""
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    worker._ensure_async_dma().record_kv_append(object(), "source")
+    quiesced = []
+    worker._quiesce_decode_for_cohort_shutdown = lambda: quiesced.append("quiesced")
+
+    def exit_error(*args, **kwargs):
+        raise SystemExit(77)
+
+    monkeypatch.setattr(logging, "error", exit_error)
+    original = RuntimeError("original fatal error")
+    with pytest.raises(RuntimeError, match="original fatal error") as caught:
+        _load_worker_loop_helpers()["_resolve_main_loop_exit"](2, _Flag(0), original, worker)
+    assert caught.value is original
+    assert quiesced == ["quiesced"]
+
+
+def test_hanging_handler_flush_and_self_exit_diagnostics_stay_bounded(monkeypatch):
+    """An indefinitely blocking handler.flush() or logging.error() must never wedge forced exit."""
+    from batchgen.eventlog.process import WORKER_SELF_EXIT_CODE, flush_logs_before_exit
+    from batchgen.worker import rank_sync_engine as rse
+
+    release = threading.Event()
+
+    class _HangingHandler(logging.Handler):
+        def emit(self, record):
+            pass
+
+        def flush(self):
+            release.wait(timeout=10.0)
+
+    monkeypatch.setattr(logging.getLogger(), "handlers", [_HangingHandler()])
+    t0 = time.perf_counter()
+    flush_logs_before_exit(timeout_s=0.05)
+    assert time.perf_counter() - t0 < 1.0
+
+    # Even a blocking logging.error during quiesce deadline self-exit stays bounded.
+    monkeypatch.setattr(rse, "_COHORT_SELF_EXIT_DIAG_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(logging, "error", lambda *a, **kw: release.wait(timeout=10.0))
+    t1 = time.perf_counter()
+    outcome = rse.RankSyncEngine()._self_exit_on_quiesce_deadline(rank=2)
+    assert outcome.exit_code == WORKER_SELF_EXIT_CODE
+    assert time.perf_counter() - t1 < 1.0
+
+    # Shutdown-abort watchdog pre-exit diagnostics also stay bounded before self_exit(86).
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S", 0.05)
+    exits = []
+    done = threading.Event()
+    t2 = time.perf_counter()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=2,
+        shutdown_flag=_Flag(1),
+        loop_exited=threading.Event(),
+        aborted=threading.Event(),
+        live_process_groups=lambda: ["pg0"],
+        abort_one_group=lambda g: None,
+        exit_process=lambda code: (exits.append(code), done.set()),
+    )
+    assert done.wait(timeout=2.0)
+    t.join(timeout=2.0)
+    assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+    assert time.perf_counter() - t2 < 1.5
+    release.set()
 
 
 def test_main_loop_has_exactly_one_abort_guard_at_its_boundary():
@@ -3404,6 +3475,7 @@ _RANK_SYNC_DECODE_WAIT_CONSTANTS = (
     "_COHORT_QUIESCE_DEADLINE_S",
     "_COHORT_QUIESCE_POLL_INTERVAL_S",
     "_COHORT_QUIESCE_DEADLINE_REASON",
+    "_COHORT_SELF_EXIT_DIAG_TIMEOUT_S",
 )
 # The wait's two outcomes have one owner, decode_engine (S6 F6); the worker
 # imports them, so they are lifted from the engine module.
@@ -3500,6 +3572,7 @@ def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
         "logging": logging,
         "os": _GuardOs,
         "property": property,
+        "threading": threading,
     }
     load_rank_sync(namespace)
     exec(compile(module, str(BATCHGEN_WORKER_PATH), "exec"), namespace)
@@ -4329,14 +4402,20 @@ def test_the_quiesce_self_exit_reuses_the_supervisor_s_status_and_path():
     ]
     assert ast.unparse(exit_call.args[0]) == "outcome.exit_code"
     assert ast.unparse(fn.body[-1]) == "return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)"
-    # Log, then flush, then record_exit -- each guarded so a failing logger
-    # never prevents reaching os._exit(outcome.exit_code).
+    # Log, then flush, then record_exit -- each guarded inside a bounded
+    # diagnostic helper so a failing or hanging logger never blocks os._exit(86).
     order = []
-    for node in fn.body:
-        stmts = node.body if isinstance(node, ast.Try) else [node]
-        for stmt in stmts:
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-                order.append(ast.unparse(stmt.value.func))
+    def _collect_calls(stmts):
+        for node in stmts:
+            if isinstance(node, ast.FunctionDef):
+                _collect_calls(node.body)
+            elif isinstance(node, ast.Try):
+                _collect_calls(node.body)
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                name = ast.unparse(node.value.func)
+                if name in ("logging.error", "flush_logs_before_exit", "record_exit"):
+                    order.append(name)
+    _collect_calls(fn.body)
     assert order == [
         "logging.error", "flush_logs_before_exit", "record_exit",
     ]
