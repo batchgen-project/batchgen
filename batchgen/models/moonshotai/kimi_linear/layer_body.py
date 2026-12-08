@@ -59,6 +59,53 @@ import torch
 from .block_residual import apply_attn_res
 
 
+def validate_hidden_capture(num_layers, indices, mode):
+    """A tap is the post-FFN partial sum, BEFORE the final depth mix/norm.
+
+    With Block AttnRes this is not the sum of the residual bank. Capturing
+    it never reduces, resets, or otherwise changes that bank.
+    """
+    if mode != "post_layer_partial_sum":
+        raise ValueError("capture_mode must be 'post_layer_partial_sum'")
+    if (len(set(indices)) != len(indices)
+            or any(type(i) is not int or not 0 <= i < num_layers for i in indices)):
+        raise ValueError("capture_layer_indices must contain unique in-range layer indices")
+
+
+def capture_layer_hidden(hidden, buffer=None):
+    """Snapshot a tap so later in-place Block AttnRes merges cannot alias it."""
+    if buffer is None:
+        return hidden.clone()
+    if (buffer.shape != hidden.shape or buffer.dtype != hidden.dtype
+            or buffer.device != hidden.device):
+        raise ValueError("hidden capture buffer must match shape, dtype and device")
+    if torch._C._overlaps(buffer, hidden):
+        raise ValueError("hidden capture buffer must not share hidden-state storage")
+    buffer.copy_(hidden)
+    return buffer
+
+
+def validate_capture_buffers(buffers, hidden, block_residual):
+    """Storage metadata checks only; destinations cannot alias each other or carry."""
+    if buffers is None:
+        return
+    destinations = tuple(buffers.values())
+    sources = (hidden,) if block_residual is None else (hidden, block_residual)
+    for i, buffer in enumerate(destinations):
+        if (buffer.shape != hidden.shape or buffer.dtype != hidden.dtype
+                or buffer.device != hidden.device):
+            raise ValueError("hidden capture buffer must match shape, dtype and device")
+        if any(torch._C._overlaps(buffer, t) for t in (*sources, *destinations[:i])):
+            raise ValueError("capture buffers must have independent storage")
+
+
+def bind_kimi_layer_ffn(layer, spec_verify_context):
+    """Bind the phase's FFN operator without mutating the layer/module."""
+    if spec_verify_context is None:
+        return layer._run_ffn
+    return lambda hidden: spec_verify_context.ffn(layer, hidden)
+
+
 def view_rows_as_bsh(t: torch.Tensor, batch_size: int, seq_len: int,
                      hidden_size: int) -> torch.Tensor:
     """``(rows, H)`` -> ``(B, rows // B, H)``, valid when the batch is EMPTY.

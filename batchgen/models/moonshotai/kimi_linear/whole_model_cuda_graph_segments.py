@@ -46,6 +46,7 @@ from .row_gather_triton import (
 from batchgen.attention.mla.paged_decode import DecodeSchedule, decode_schedule
 from batchgen.cuda_graph.graph_manager import TensorSpec
 from .moe_tp_reshard import balanced_row_split
+from .layer_body import capture_layer_hidden, validate_hidden_capture
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,8 @@ class KimiLinearWholeModelSegment:
         hidden_size: int,
         dtype: torch.dtype,
         max_bucket_size: int,
+        capture_layer_indices: tuple[int, ...] = (),
+        capture_mode: str = "post_layer_partial_sum",
     ) -> None:
         if tp_size <= 0 or not 0 <= tp_rank < tp_size:
             raise ValueError(
@@ -100,6 +103,10 @@ class KimiLinearWholeModelSegment:
         self.dtype = dtype
         self.max_bucket_size = int(max_bucket_size)
         self.num_layers = len(self.layer_segments)
+        validate_hidden_capture(self.num_layers, capture_layer_indices, capture_mode)
+        self.capture_layer_indices = capture_layer_indices
+        self.capture_mode = capture_mode
+        self._capture_buffers: Dict[int, Dict[int, torch.Tensor]] = {}
 
         layers = getattr(getattr(model, "model", None), "layers", None)
         if layers is None or len(layers) != self.num_layers:
@@ -173,11 +180,16 @@ class KimiLinearWholeModelSegment:
         }
 
     def get_static_output_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
-        return {
+        outputs = {
             "hidden_states": TensorSpec(
                 ("batch_size", 1, self.hidden_size), self.dtype
             )
         }
+        for layer_idx in self.capture_layer_indices:
+            outputs[f"hidden_layer_{layer_idx}"] = TensorSpec(
+                ("batch_size", 1, self.hidden_size), self.dtype
+            )
+        return outputs
 
     def setup_static_buffers(self, bucket_size: int) -> None:
         bucket = int(bucket_size)
@@ -188,6 +200,11 @@ class KimiLinearWholeModelSegment:
         if bucket not in self._bucket_maps:
             self._bucket_maps[bucket] = self._make_bucket_maps(bucket)
         self._get_kda_cu_seqlens(bucket)
+        if self.capture_layer_indices and bucket not in self._capture_buffers:
+            self._capture_buffers[bucket] = {
+                i: torch.empty((bucket, 1, self.hidden_size), dtype=self.dtype, device=self.device)
+                for i in self.capture_layer_indices
+            }
 
         # Child attention spans bind the bucket-owned KV/KDA/block-residual
         # statics.  The same objects are then called directly from this outer
@@ -269,6 +286,7 @@ class KimiLinearWholeModelSegment:
         self._mla_schedules.pop(int(bucket_size), None)
         self._kda_cu_seqlens.pop(int(bucket_size), None)
         self._bucket_maps.pop(int(bucket_size), None)
+        self._capture_buffers.pop(int(bucket_size), None)
 
     # ------------------------------------------------------------------ #
     # Forward                                                             #
@@ -341,6 +359,8 @@ class KimiLinearWholeModelSegment:
 
             if bool(getattr(layer_segment, "fold_ffn", False)):
                 hidden_states = outputs["hidden"]
+                if layer_idx in self.capture_layer_indices:
+                    capture_layer_hidden(hidden_states, self._capture_buffers[bucket][layer_idx])
                 continue
 
             moe = self.moe_segments.get(layer_idx)
@@ -383,6 +403,9 @@ class KimiLinearWholeModelSegment:
                 reassembled = reassembled * original_valid_col
                 hidden_states = residual + reassembled.view_as(residual)
 
+            if layer_idx in self.capture_layer_indices:
+                capture_layer_hidden(hidden_states, self._capture_buffers[bucket][layer_idx])
+
         if bool(getattr(self.model.model, "use_attn_residuals", False)):
             statics = self.statics[bucket]
             mixed = self.model.model._apply_output_attn_res(
@@ -394,7 +417,12 @@ class KimiLinearWholeModelSegment:
         hidden_states = hidden_states * valid.view(bucket, 1, 1).to(
             hidden_states.dtype
         )
-        return {"hidden_states": hidden_states}
+        result = {"hidden_states": hidden_states}
+        for layer_idx in self.capture_layer_indices:
+            captured = self._capture_buffers[bucket][layer_idx]
+            captured.mul_(valid.view(bucket, 1, 1).to(captured.dtype))
+            result[f"hidden_layer_{layer_idx}"] = captured
+        return result
 
     def _get_mla_schedule(self, bucket: int) -> DecodeSchedule:
         """Return the one dense MLA decode schedule for this graph bucket.
@@ -540,4 +568,6 @@ class KimiLinearWholeModelSegment:
         )
 
 
-__all__ = ["KimiLinearWholeModelSegment"]
+KimiK3WholeModelSegment = KimiLinearWholeModelSegment
+
+__all__ = ["KimiLinearWholeModelSegment", "KimiK3WholeModelSegment"]
