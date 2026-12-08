@@ -709,22 +709,13 @@ def validate_glm52_sparse_prefill_runtime() -> None:
     kv = torch.zeros(32, 1, 576, dtype=torch.bfloat16, device=device)
     indices = torch.full((1, 1, 2048), -1, dtype=torch.int32, device=device)
     indices[0, 0, 0] = 0
-    result = flash_mla_sparse_fwd(
-        q,
-        kv,
-        indices,
-        sm_scale=256**-0.5,
-        d_v=512,
+    from batchgen.attention.mla.sparse_dispatch import sparse_mla_prefill
+    output = sparse_mla_prefill(
+        q[:, None, :, 512:], q[:, None, :, :512], kv.view(-1, 576),
+        indices[:, 0], torch.ones(1, dtype=torch.int32, device=device), 256**-0.5,
     )
-    if not isinstance(result, (tuple, list)) or len(result) != 3:
-        raise RuntimeError(
-            "flash_mla_sparse_fwd must return (output, max_logits, lse)"
-        )
-    if result[0].shape != (1, 64, 512):
-        raise RuntimeError(
-            "flash_mla_sparse_fwd returned incompatible output shape "
-            f"{tuple(result[0].shape)}"
-        )
+    if output.shape != (1, 1, 64, 512):
+        raise RuntimeError(f"sparse MLA prefill returned incompatible output shape {tuple(output.shape)}")
     torch.cuda.current_stream(device).synchronize()
     _VALIDATED_RUNTIME_DEVICES.add(device_index)
 
@@ -746,6 +737,7 @@ def glm52_sparse_prefill_prepacked(
     pool: Glm52PoolPrefill | None = None,
     latent_pool: torch.Tensor | None = None,
     indexer_pool: torch.Tensor | None = None,
+    absorb_weights=None,
 ) -> Glm52SparsePrefillResult:
     """Execute one GLM-5.2 packed sparse-attention prefill layer.
 
@@ -761,21 +753,16 @@ def glm52_sparse_prefill_prepacked(
     cache decode reads back.
     """
 
-    try:
-        from flash_mla import flash_mla_sparse_fwd
-    except (ImportError, AttributeError) as exc:
-        raise RuntimeError(
-            "GLM-5.2 sparse prefill requires FlashMLA "
-            "flash_mla_sparse_fwd from the pinned dependency"
-        ) from exc
+    from batchgen.attention.mla.sparse_dispatch import sparse_mla_prefill
 
     from batchgen.attention.mla.fa3_backend import act_quant, w8a16_gemm
-    from batchgen.attention.mla.flashmla_backend import deepseek_v3_dequantization
     from batchgen.attention.mla.rotary_embedding import (
         rotary_pos_emb_interleaved_native,
     )
 
     total_tokens = hidden_states.shape[0]
+    if absorb_weights is None:
+        raise RuntimeError("sparse prefill requires startup-built MLA absorb weights")
     if pool is not None and latent_pool is None:
         raise RuntimeError("GLM-5.2 pool prefill needs this layer's latent pool")
     # RoPE tables must cover absolute positions, which run past the query
@@ -888,17 +875,8 @@ def glm52_sparse_prefill_prepacked(
         )
     del hidden_fp8, hidden_scale
 
-    with timed("attn_kv_b_dequant"):
-        kv_b = deepseek_v3_dequantization(
-            attn.kv_b_proj.weight.data,
-            weight_scale["kv_b_proj.weight_scale_inv"],
-        ).view(
-            attn.num_heads,
-            attn.qk_nope_head_dim + attn.v_head_dim,
-            attn.kv_lora_rank,
-        )
-    q_absorb = kv_b[:, : attn.qk_nope_head_dim, :]
-    out_absorb = kv_b[:, attn.qk_nope_head_dim :, :].transpose(1, 2)
+    q_absorb = absorb_weights.q_absorb_knn
+    out_absorb = absorb_weights.out_absorb_knn
     kv_sparse = (
         primary_kv.unsqueeze(1) if pool is None
         else latent_pool.view(-1, 1, primary_kv.shape[-1])
@@ -937,15 +915,14 @@ def glm52_sparse_prefill_prepacked(
                 q_nope.transpose(0, 1),
                 q_absorb,
             ).transpose(0, 1)
-            q_sparse = torch.cat([q_latent, q_pe], dim=-1).contiguous()
         with timed("attn_sparse_flashmla"):
-            attn_latent, _, _ = flash_mla_sparse_fwd(
-                q_sparse,
-                kv_sparse,
-                topk_indices[start:end].unsqueeze(1),
-                sm_scale=attn.softmax_scale,
-                d_v=attn.kv_lora_rank,
-            )
+            indices = topk_indices[start:end]
+            lengths = (indices >= 0).sum(-1, dtype=torch.int32)
+            attn_latent = sparse_mla_prefill(
+                q_pe.unsqueeze(1), q_latent.unsqueeze(1),
+                kv_sparse.view(-1, kv_sparse.shape[-1]), indices, lengths,
+                attn.softmax_scale,
+            ).squeeze(1)
         with timed("attn_sparse_out_absorb"):
             attn_heads = torch.bmm(
                 attn_latent.transpose(0, 1),
@@ -960,8 +937,8 @@ def glm52_sparse_prefill_prepacked(
                     attn.num_heads * attn.v_head_dim,
                 ).contiguous(),
             )
-        del q, q_nope, q_pe, q_latent, q_sparse, attn_latent, attn_heads
-    del q_a_fp8, q_a_scale, q_absorb, out_absorb, kv_b, kv_sparse
+        del q, q_nope, q_pe, q_latent, attn_latent, attn_heads
+    del q_a_fp8, q_a_scale, q_absorb, out_absorb, kv_sparse
 
     return Glm52SparsePrefillResult(
         attn_output=attn_output,

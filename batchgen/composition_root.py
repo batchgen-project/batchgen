@@ -109,7 +109,12 @@ def create_serving_spec_runtime(**kwargs):
 
 
 def native_spec_manager_options(settings):
-    return {"load_mtp_layer": True} if settings is not None and settings.algorithm == "mtp" else {}
+    """Use one native-weight contract for initializer and manager construction."""
+    if settings is None:
+        return {}
+    return {"mtp": {"load_mtp_layer": True}, "dfly": {"load_dfly": True}}.get(
+        settings.algorithm, {}
+    )
 
 
 def capture_prefill_hidden(model, layer_indices, **kwargs):

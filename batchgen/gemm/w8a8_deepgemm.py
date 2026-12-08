@@ -66,7 +66,7 @@ def w8a8_deepgemm(
     w: torch.Tensor,
     w_scale: torch.Tensor,
     c: torch.Tensor = None,  # Optional accumulation tensor
-    disable_ue8m0_cast: bool = True,  # UE8M0 optimization control
+    disable_ue8m0_cast: bool | None = None,  # UE8M0 optimization control
     recipe: tuple = None,  # Optional recipe for kernel config
     out: torch.Tensor = None,  # Optional output tensor
     num_valid_tokens: torch.Tensor = None,  # Optional masked-M device scalar
@@ -121,6 +121,10 @@ def w8a8_deepgemm(
 
     lhs = (a, a_scale)
     rhs = (w, w_scale)
+
+    # Native Blackwell block scaling requires the library's UE8M0 conversion.
+    if disable_ue8m0_cast is None:
+        disable_ue8m0_cast = a.device.type != "cuda" or torch.cuda.get_device_capability(a.device)[0] == 9
 
     # Call with optional parameters
     deep_gemm.fp8_gemm_nt(

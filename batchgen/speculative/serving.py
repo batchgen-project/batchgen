@@ -164,11 +164,18 @@ def native_config(settings, target_config):
         num_key_value_heads=1,
         head_dim=target_config.kv_lora_rank + target_config.qk_rope_head_dim,
         vocab_size=target_config.vocab_size,
+        rms_norm_eps=target_config.rms_norm_eps,
+        rope_theta=target_config.rope_theta,
     )
     if settings.algorithm == "mtp":
         return NativeMtpConfig(**values, max_draft_k=settings.num_tokens)
     declared = target_config.dfly_config
     names = {f.name for f in fields(HyV4DflyConfig)}
+    for name in ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim",
+                 "qk_rope_head_dim", "v_head_dim", "hc_mult"):
+        values[name] = getattr(target_config, name)
+    # The released correction MLP has the target hidden width.
+    values["hidden_correction_intermediate_size"] = target_config.hidden_size
     values.update({key: value for key, value in declared.items() if key in names})
     for key in ("dfly_target_kv_layers", "dfly_target_index_layer"):
         if key in values:

@@ -1254,8 +1254,8 @@ class GptOssParallelStrategyManager:
                     if gb is not None:
                         has_biases = True
                         gate_biases.append(gb.to(device=device, dtype=torch.bfloat16).contiguous())
-                        up_biases.append(getattr(wrapper, 'mxfp4_up_bias').to(device=device, dtype=torch.bfloat16).contiguous())
-                        down_biases.append(getattr(wrapper, 'mxfp4_down_bias').to(device=device, dtype=torch.bfloat16).contiguous())
+                        up_biases.append(wrapper.mxfp4_up_bias.to(device=device, dtype=torch.bfloat16).contiguous())
+                        down_biases.append(wrapper.mxfp4_down_bias.to(device=device, dtype=torch.bfloat16).contiguous())
 
                 decode_moe._bf16_gate_w_t = gate_t
                 decode_moe._bf16_up_w_t = up_t

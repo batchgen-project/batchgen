@@ -5,7 +5,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from flash_attn_interface import flash_attn_varlen_func 
+from batchgen.attention.varlen_dispatch import varlen_attention_func as flash_attn_varlen_func
 from .padding import _upad_input, pad_input
 from .rotary_embedding import mla_rotary_pos_emb, rotary_pos_emb, apply_rotary_pos_emb
 import deep_gemm

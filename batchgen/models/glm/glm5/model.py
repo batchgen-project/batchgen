@@ -809,6 +809,11 @@ class Glm5Indexer(nn.Module):
             gathered_k[:1, :1, :self.rope_head_dim],  # dummy for dtype/device
             seq_len,
         )
+        if q_index_raw is None:
+            from batchgen_kernels.attention.dsa.indexer_projection import project
+            q_index_raw = project(q_a.squeeze(1), self._fused_score_weights,
+                                  self._fused_score_module).view(
+                batch_size, self.index_n_heads, self.index_head_dim)
         top_k_indices, _ = fused_score_pipeline(
             q_a=q_a.squeeze(1),                      # [B, q_lora_rank]
             hidden_states=hidden_states.squeeze(1),   # [B, hidden_size]
@@ -858,7 +863,6 @@ class Glm5Indexer(nn.Module):
 
         from batchgen_kernels.attention.dsa.fused_indexer_score import (
             compute_head_gates,
-            cuda_wq_b_proj,
             rope_hadamard_q,
         )
         from batchgen_kernels.attention.dsa.indexer_k_quant import (
@@ -867,6 +871,8 @@ class Glm5Indexer(nn.Module):
         from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
             paged_mqa_score_and_topk,
         )
+
+        from batchgen_kernels.attention.dsa.indexer_projection import project as cuda_wq_b_proj
 
         batch_size = q_a.shape[0]
         if positions is None:
@@ -1292,7 +1298,9 @@ class Glm5MoE3DBuffers:
         self.num_tokens_per_rank = num_tokens_per_rank
         self.device = device
 
-        self.capacity = _glm5_ragged_row_capacity(max_global_bsz, topk, E_local)
+        from batchgen.models.glm.glm5.moe_backend import decode_row_alignment
+        self.row_align = decode_row_alignment(device)
+        self.capacity = _glm5_ragged_row_capacity(max_global_bsz, topk, E_local, self.row_align)
         # True between release() and the next ensure_resident(): every tensor
         # attribute is None and only the scalars above remain, which is exactly
         # what ensure_resident() re-allocates from.
@@ -1422,7 +1430,7 @@ class Glm5MoE3DBuffers:
         if not grew_comm:
             return
 
-        needed = _glm5_ragged_row_capacity(global_bsz, self.topk, self.E_local)
+        needed = _glm5_ragged_row_capacity(global_bsz, self.topk, self.E_local, self.row_align)
         logging.info(
             f"[Glm5MoE3DBuffers] Resizing comm buffers: {self.max_global_bsz} -> {global_bsz}")
         self.max_global_bsz = global_bsz
@@ -1728,7 +1736,11 @@ class Glm5MoE(nn.Module):
         device: torch.device,
     ) -> None:
         """Allocate and compile the fixed-window grouped prefill workspace."""
-        require_grouped_fp8_blockwise_ptr_kernels()
+        if _glm5_prefill_grouped_gemm_backend() == "deepgemm":
+            from batchgen.moe.grouped_fp8_deepgemm_moe import deepgemm_m_alignment
+            deepgemm_m_alignment()
+        else:
+            require_grouped_fp8_blockwise_ptr_kernels()
         _glm5_require_ragged_kernels()
         cls._prefill_buf = Glm5PrefillMoEBuffers(
             num_experts=config.n_routed_experts,
@@ -2486,6 +2498,7 @@ class Glm5MoE(nn.Module):
             buf.expert_counts, buf.expert_counters,
             buf.cu_seqlens,
             buf.topk_pos[:num_global * topk],
+            row_align=buf.row_align,
         )
 
         # 4) FP8 blockwise GEMM on the compact buffer
@@ -2534,6 +2547,10 @@ class Glm5MoE(nn.Module):
         dispatch/quant kernels, and `use_3d_moe` already falls back to
         `_triton_compute` wholesale when they are unavailable.
         """
+        from batchgen.models.glm.glm5.moe_backend import native_grouped_decode, uses_native_grouped
+        if uses_native_grouped(buf.dispatched_x.device):
+            native_grouped_decode(self, buf, expert_counts[:self.experts_per_rank], cu_seqlens)
+            return
         if not getattr(Glm5MoE, '_warned_gemm_3d', False):
             logging.info(
                 "[Glm5MoE] HOT PATH: _fp8_blockwise_gemm_3d (compact ragged, "

@@ -1953,11 +1953,6 @@ class GLM5ParallelStrategyManager:
         for layer_idx in range(len(self.model.weight_layers)):
             attn_module = self.model.weight_layers[layer_idx].self_attn
             if self.engine_config.Basic_Config.gpu_arch in ("hopper", "blackwell"):
-                if self.engine_config.Basic_Config.gpu_arch == "blackwell":
-                    raise NotImplementedError(
-                        "GLM-5 attention on Blackwell is unsupported pending "
-                        "sub-project work"
-                    )
                 from batchgen.attention.mla.fa3_backend import (
                     mla_prefill_flashattention3,
                     mla_prefill_flashattention3_w8a16_deepgemm,
@@ -2027,6 +2022,12 @@ class GLM5ParallelStrategyManager:
                     # kv_b_proj; the FP8 weight is dead residency competing
                     # with the GPU KV pool. See release_decode_kv_b_proj.
                     kv_b_released += wrapper.release_decode_kv_b_proj()
+            else:
+                # Streamed prefill reuses a startup-built absorb pair; do not
+                # dequantize this static FP8 projection in each layer forward.
+                source = self.core_engine.get_tensor(f"attn_{layer_idx}")["kv_b_proj.weight"]
+                wrapper.initialize_decode_absorb(
+                    kv_b_weight=source.to(self.engine_config.Basic_Config.device_torch))
 
         if kv_b_released and self.rank == 0:
             logging.info(

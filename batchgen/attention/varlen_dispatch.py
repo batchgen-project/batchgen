@@ -13,7 +13,6 @@ logger = logging.getLogger(__name__)
 
 _BACKEND_CACHE: Optional[Callable[..., torch.Tensor]] = None
 _BACKEND_CAPABILITY: Optional[tuple[int, int]] = None
-_SDPA_FALLBACK_WARNED = False
 
 
 def _detect_capability() -> tuple[int, int]:
@@ -26,16 +25,6 @@ def _detect_capability() -> tuple[int, int]:
     if not torch.cuda.is_available():
         return (9, 0)
     return tuple(torch.cuda.get_device_capability())
-
-
-def _warn_sdpa_fallback() -> None:
-    global _SDPA_FALLBACK_WARNED
-    if not _SDPA_FALLBACK_WARNED:
-        logger.warning(
-            "Variable-length prefill backend unavailable; using the SDPA "
-            "reference fallback"
-        )
-        _SDPA_FALLBACK_WARNED = True
 
 
 def _sdpa_varlen_prefill(
@@ -136,15 +125,12 @@ def _select_backend(capability: tuple[int, int]) -> Callable[..., torch.Tensor]:
     if capability[0] == 9:
         try:
             from flash_attn_interface import flash_attn_varlen_func
-
-            return flash_attn_varlen_func
-        except (ImportError, AttributeError):
-            _warn_sdpa_fallback()
-            return _sdpa_varlen_prefill
+        except (ImportError, AttributeError) as exc:
+            raise RuntimeError("Hopper varlen prefill requires FlashAttention-3") from exc
+        return flash_attn_varlen_func
     if capability[0] == 10:
         return _flashinfer_varlen_prefill
-    _warn_sdpa_fallback()
-    return _sdpa_varlen_prefill
+    raise RuntimeError(f"varlen prefill unsupported on capability {capability}")
 
 
 def _backend_for_capability(
@@ -169,37 +155,13 @@ def varlen_attention_func(
     softmax_scale: Optional[float] = None,
     causal: bool = False,
 ) -> torch.Tensor:
-    """Run the K3 prepacked varlen attention operation."""
+    """Run prepacked attention with the required architecture backend."""
     global _BACKEND_CACHE, _BACKEND_CAPABILITY
     capability = _detect_capability()
     backend = _backend_for_capability(capability)
-    try:
-        output = backend(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            softmax_scale=softmax_scale,
-            causal=causal,
-        )
-    except ImportError:
-        if capability[0] != 10 or backend is not _flashinfer_varlen_prefill:
-            raise
-        _warn_sdpa_fallback()
-        _BACKEND_CACHE = _sdpa_varlen_prefill
-        _BACKEND_CAPABILITY = capability
-        output = _BACKEND_CACHE(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            softmax_scale=softmax_scale,
-            causal=causal,
-        )
+    output = backend(
+        q, k, v, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+        softmax_scale=softmax_scale, causal=causal,
+    )
     return output[0] if isinstance(output, tuple) else output

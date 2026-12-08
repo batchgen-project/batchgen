@@ -233,7 +233,7 @@ def _run_with_device(monkeypatch, model_type, capability):
     monkeypatch.setattr(preflight, "_resolve_model_type", lambda _: model_type)
     monkeypatch.setattr(preflight, "_check_tokenizer", lambda _: None)
     monkeypatch.setattr(preflight, "_check_core_engine", lambda: None)
-    monkeypatch.setattr(preflight, "_check_deepgemm", lambda: None)
+    monkeypatch.setattr(preflight, "_check_deepgemm", lambda required_symbols: None)
     monkeypatch.setattr(preflight, "_check_ucx", lambda _: None)
     monkeypatch.setattr(preflight, "_batchgen_root", lambda: site)
     monkeypatch.setattr(preflight.torch.cuda, "is_available", lambda: capability is not None)
@@ -281,9 +281,9 @@ def test_blackwell_imports_selected_extensions(monkeypatch, model_type, capabili
 def test_blackwell_checks_deepgemm(monkeypatch, model_type):
     _run_with_device(monkeypatch, model_type, (10, 3))
     calls = []
-    monkeypatch.setattr(preflight, "_check_deepgemm", lambda: calls.append("deepgemm"))
+    monkeypatch.setattr(preflight, "_check_deepgemm", lambda symbols: calls.append(symbols))
     preflight.run_runtime_preflight(SimpleNamespace(model="m"))
-    assert calls == ["deepgemm"]
+    assert calls == [preflight._BLACKWELL_CONTRACTS[model_type].deepgemm_symbols]
 
 
 def test_missing_moe_extension_fails_preflight(monkeypatch):

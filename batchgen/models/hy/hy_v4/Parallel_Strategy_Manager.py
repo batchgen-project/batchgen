@@ -474,6 +474,8 @@ class HyV4ParallelStrategyManager:
         local_rank,
         global_rank,
         world_size,
+        *,
+        load_dfly=False,
     ):
         basic = engine_config.Basic_Config
         layout = basic.server_layout
@@ -512,6 +514,8 @@ class HyV4ParallelStrategyManager:
             )
 
         self.server_layout = layout
+        if load_dfly and not parameter_server.load_dfly:
+            raise ValueError("native DFly requires initializer-published draft weights")
         self.parameter_server = parameter_server
         self._decode_shard_size = shard_size
         self._decode_resident_count = resident

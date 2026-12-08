@@ -401,8 +401,8 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
             fused_rmsnorm_rope_with_q_native=lambda compressed, *a, **kw: compressed)
     install(monkeypatch, "batchgen_kernels.attention.dsa.indexer_k_quant",
             cache_is_page_split=lambda *a: True)
-    install(monkeypatch, "batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda",
-            cuda_wk_proj_gemm_only=lambda x, *a: torch.zeros(x.shape[0], 4))
+    install(monkeypatch, "batchgen_kernels.attention.dsa.indexer_projection",
+            project=lambda x, *a: torch.zeros(x.shape[0], 4))
 
     class Manager:
         config = NS(page_size_tokens=4)

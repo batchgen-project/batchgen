@@ -439,10 +439,21 @@ def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_inpu
     captures = Captures()
     captures.selections = {}
     handles = []
+    selection_callbacks = []
     try:
         dfly = getattr(model.config, "dfly_config", {})
         selection_layers = tuple(dfly.get("dfly_target_index_layer", ()))
         for index in sorted(set(layer_indices) | set(selection_layers)):
+            wrapper = model.model.layers[index].self_attn
+            previous = getattr(wrapper, "_prefill_selection_callback", None)
+            selection_callbacks.append((wrapper, previous))
+            def capture_selection(topk, pool, starts, layer=index):
+                captures.selections[layer] = (
+                    topk.detach().clone(),
+                    None if pool is None else pool.key_slots.detach().clone(),
+                    (pool.causal_starts if pool is not None else starts),
+                )
+            wrapper._prefill_selection_callback = capture_selection
             def capture(module, args, kwargs, output, layer=index):
                 hidden = output[0] if isinstance(output, tuple) else output
                 if layer in layer_indices:
@@ -475,5 +486,10 @@ def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_inpu
         if set(captures) != set(layer_indices):
             raise RuntimeError("prefill did not execute every requested target layer")
     finally:
+        for wrapper, previous in selection_callbacks:
+            if previous is None:
+                del wrapper._prefill_selection_callback
+            else:
+                wrapper._prefill_selection_callback = previous
         for handle in handles:
             handle.remove()

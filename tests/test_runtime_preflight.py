@@ -19,7 +19,8 @@ def test_blackwell_attention_contracts(model_type, capability):
     )
     expected = {
         "gpt_oss": common + preflight._ext("moe._C_mxfp4_dequant_cute"),
-        "hy_v4_vl": common,
+        "hy_v4_vl": common + preflight._DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+        + preflight._ext("common._C_mgn_ops", "attention._C_fused_rope_hadamard"),
         "glm_moe_dsa_5_3": preflight._SM103A_EXTENSIONS,
     }
     assert contract.modules == ("flashinfer", "flash_mla", "libucx")
@@ -290,7 +291,7 @@ def test_wgmma_decode_selected_only_on_h20(monkeypatch, capability, sm_count, ex
     monkeypatch.setattr(preflight, "_resolve_model_type", lambda _: "gpt_oss")
     monkeypatch.setattr(preflight, "_check_tokenizer", lambda _: None)
     monkeypatch.setattr(preflight, "_check_core_engine", lambda: None)
-    monkeypatch.setattr(preflight, "_check_deepgemm", lambda: None)
+    monkeypatch.setattr(preflight, "_check_deepgemm", lambda *args: None)
     monkeypatch.setattr(preflight.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(preflight.torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(preflight.torch.cuda, "get_device_capability", lambda *_: capability)
@@ -438,3 +439,20 @@ def test_the_identifier_table_has_no_shadowed_or_dead_entry():
             later, later_type = contained[0]
             assert later_type != model_type, (
                 f"{pattern!r} is dead: the later {later!r} resolves it the same way")
+
+
+@pytest.mark.parametrize('model_type',['glm_moe_dsa_5_3','hy_v4_vl'])
+def test_sm103_missing_deepgemm_entrypoint_fails_before_serving(monkeypatch,model_type):
+    required=preflight._contract_for_capability(model_type,(10,3)).deepgemm_symbols
+    assert 'fp8_paged_mqa_logits' in required
+    monkeypatch.setattr(preflight.importlib.metadata,'version',lambda _: '0.1.5.post3')
+    module=SimpleNamespace(fp8_mqa_logits=lambda max_seqlen_k: None,
+                           **{name: lambda: None for name in required})
+    monkeypatch.setattr(preflight,'_import_required',lambda _: module)
+    preflight._check_deepgemm(required)
+    for missing in required:
+        value=getattr(module,missing)
+        delattr(module,missing)
+        with pytest.raises(preflight.RuntimePreflightError,match=missing):
+            preflight._check_deepgemm(required)
+        setattr(module,missing,value)

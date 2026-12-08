@@ -130,6 +130,7 @@ def indexer_wk_proj_deepgemm_out(
         (hidden_fp8, hidden_scale),
         (weights.w_fp8, weights.w_scale),
         out,
-        disable_ue8m0_cast=_DISABLE_UE8M0_CAST,
+        disable_ue8m0_cast=(hidden_fp8.device.type != "cuda" or
+                            torch.cuda.get_device_capability(hidden_fp8.device)[0] == 9),
     )
     return out

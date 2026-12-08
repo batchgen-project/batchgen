@@ -69,10 +69,7 @@ except Exception as _e:
 
 # Try importing fused indexer KV proj (WP2)
 try:
-    from batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda import (
-        build_module as _build_indexer_module,
-        FP8IndexerWeightsCUDA,
-    )
+    from batchgen_kernels.attention.dsa.indexer_projection import build_backend
     _HAS_FUSED_INDEXER_KV = True
     _FUSED_INDEXER_KV_IMPORT_ERROR = None
 except Exception as _e:
@@ -89,7 +86,6 @@ from batchgen.models.glm.glm5.indexer_wk_backend import glm5_indexer_wk_is_deepg
 # Try importing fused scoring pipeline (WP4)
 try:
     from batchgen_kernels.attention.dsa.fused_indexer_score import (
-        FP8WqbWeightsCUDA,
         fused_score_pipeline,
     )
     _HAS_FUSED_SCORE = True
@@ -637,7 +633,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         self._fp8_q_b_wq_b_proj = None
         self._fp8_q_b_wq_b_scale = None
 
-    def initialize_decode_absorb(self):
+    def initialize_decode_absorb(self, *, kv_b_weight=None):
         """Pre-compute absorbed projections from FP8 kv_b_proj weight.
 
         Dequantizes the static FP8 weight once and caches the BF16
@@ -658,7 +654,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         if weight_scale is None or "kv_b_proj.weight_scale_inv" not in weight_scale:
             return
         kv_b_proj = deepseek_v3_dequantization(
-            attn.kv_b_proj.weight.data,
+            attn.kv_b_proj.weight.data if kv_b_weight is None else kv_b_weight,
             weight_scale["kv_b_proj.weight_scale_inv"],
         ).view(attn.num_heads, -1, attn.kv_lora_rank)
         # Slice 2c-2: these BF16 matrices are now the ONES WE KEEP. They used
@@ -770,26 +766,10 @@ class GLM5AttnWrapper(AttnWrapperBase):
             "_setup_fp8_scales attached indexer.wk_scale"
         )
 
-        # WP2: Fused indexer KV proj (GEMM-only path, LayerNorm stays in PyTorch)
-        if _HAS_FUSED_INDEXER_KV:
-            try:
-                self._indexer_cuda_module = _build_indexer_module()
-                # Dequantize FP8 wk weight to BF16 (kernel re-quantizes internally for TMA)
-                wk_bf16 = glm5_fp8_dequantization(
-                    indexer.wk.weight.data, indexer.wk_scale,
-                )
-                self._indexer_cuda_weights = FP8IndexerWeightsCUDA(
-                    wk_bf16, self._indexer_cuda_module,
-                )
-                logging.debug(
-                    f"[layer {self.layer_idx}] WP2 fused indexer KV proj initialized"
-                )
-            except Exception as e:
-                logging.warning(
-                    f"[layer {self.layer_idx}] WP2 init failed: {e}"
-                )
-                self._indexer_cuda_module = None
-                self._indexer_cuda_weights = None
+        self._indexer_cuda_module = build_backend(indexer.wk.weight.device)
+        self._indexer_cuda_weights = self._indexer_cuda_module.weights(
+            indexer.wk.weight.data, indexer.wk_scale,
+        )
 
         # WP2, DeepGEMM version: the SAME wk projection, run as a dense FP8
         # GEMM over the blocked-FP8 hidden the layer's qkv_a projection already
@@ -815,27 +795,11 @@ class GLM5AttnWrapper(AttnWrapperBase):
                 f"initialized ({tuple(indexer.wk.weight.data.shape)})"
             )
 
-        # WP4: Fused scoring pipeline (CUDA WGMMA wq_b + RoPE + Hadamard + scoring + topk)
-        if _HAS_FUSED_SCORE and self._indexer_cuda_module is not None and hasattr(indexer, 'wq_b_scale'):
-            try:
-                wq_b_bf16 = glm5_fp8_dequantization(
-                    indexer.wq_b.weight.data, indexer.wq_b_scale,
-                )
-                self._fused_wqb_weights = FP8WqbWeightsCUDA(
-                    wq_b_bf16, self._indexer_cuda_module,
-                )
-                # Attach to indexer so score_and_select_paged can use it
-                indexer._fused_score_weights = self._fused_wqb_weights
-                indexer._fused_score_module = self._indexer_cuda_module
-                indexer._warned_fused_score_fallback = False
-                logging.debug(
-                    f"[layer {self.layer_idx}] WP4 fused scoring pipeline initialized"
-                )
-            except Exception as e:
-                logging.warning(
-                    f"[layer {self.layer_idx}] WP4 init failed: {e}"
-                )
-                self._fused_wqb_weights = None
+        self._fused_wqb_weights = self._indexer_cuda_module.weights(
+            indexer.wq_b.weight.data, indexer.wq_b_scale, query=True,
+        )
+        indexer._fused_score_weights = self._fused_wqb_weights
+        indexer._fused_score_module = self._indexer_cuda_module
 
         # Merged [q_b | wq_b] decode GEMM. Built here, and only on layers that
         # reach this line -- the ones WITH an indexer -- because wq_b exists
@@ -1181,8 +1145,12 @@ class GLM5AttnWrapper(AttnWrapperBase):
             pool=pool_ctx,
             latent_pool=latent_pool,
             indexer_pool=indexer_pool,
+            absorb_weights=self._fp8_absorb_weights,
         )
         GLM5AttnWrapper._dsa_prefill_prev_topk_indices = result.topk_indices
+        capture = getattr(self, "_prefill_selection_callback", None)
+        if capture is not None:
+            capture(result.topk_indices, pool_ctx, GLM5AttnWrapper._dsa_prefill_causal_starts)
         self._record_glm52_prefill_path("sparse", self.layer_idx)
         self._record_glm52_prefill_path(
             "indexer_compute" if indexer is not None else "indexer_reuse",
@@ -1645,8 +1613,8 @@ class GLM5AttnWrapper(AttnWrapperBase):
             context.kv_writer(self.layer_idx, primary_k)
         aux_k = aux_scales = None
         if indexer is not None:
-            from batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda import (
-                cuda_wk_proj_gemm_only,
+            from batchgen_kernels.attention.dsa.indexer_projection import (
+                project as cuda_wk_proj_gemm_only,
             )
             from batchgen_kernels.attention.dsa.indexer_k_quant import cache_is_page_split
 

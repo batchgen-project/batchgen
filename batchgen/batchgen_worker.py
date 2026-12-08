@@ -974,6 +974,8 @@ class InputArguments:
 	hf_cache_dir: Optional[str] = None
 	cache_dir: Optional[str] = None
 	converted_ckpt_dir: Optional[str] = None
+	load_mtp_layer: bool = False
+	load_dfly: bool = False
 	queries: Optional[List[str]] = None
 	max_prompt_length: Optional[int] = None
 	padding_length: Optional[int] = None  # Deprecated alias for older initializers.
@@ -3685,6 +3687,7 @@ class BatchGenWorker:
 		self.token_k_cache_byte_size = 2048
 		self.num_k_storage_tokens = math.floor(50 * (1024**3) / 32 / 2048)
 
+		from batchgen.composition_root import native_spec_manager_options
 		input_arguments = {
 			"huggingface_ckpt_name": self.huggingface_ckpt_name,
 			"hf_cache_dir": self.hf_cache_dir,
@@ -3718,6 +3721,7 @@ class BatchGenWorker:
 			"decode_attention_tp": self.args.decode_attention_tp,
 			"decode_moe_ep": self.args.decode_moe_ep,
 			"debug_num_layers": getattr(self.args, "debug_num_layers", None),
+			**native_spec_manager_options(self._spec_settings),
 		}
 		logging.info(f"kv_dtype: {input_arguments['kv_dtype']}")
 			
@@ -3795,7 +3799,6 @@ class BatchGenWorker:
 
 		manager_class = get_parallel_strategy_manager(self.huggingface_ckpt_name)
 		self._check_planned_server_layout(manager_class)
-		from batchgen.composition_root import native_spec_manager_options
 		self.parallel_manager = manager_class(
 			self.loaded_model_config,
 			self.engine_config,

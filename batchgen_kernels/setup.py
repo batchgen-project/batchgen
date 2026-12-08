@@ -589,6 +589,7 @@ _sm80_extensions = [
 # also valid for Blackwell. Clone their declarations so the sm103a lane can
 # retarget only their gencode without changing the Hopper build.
 _SM103A_GENERIC_NAMES = frozenset({
+    "batchgen_kernels.moe._C_fp8_blockwise_ops",
     "batchgen_kernels.moe._C_marlin_grouped_gemm",
     "batchgen_kernels.moe._C_routing",
     "batchgen_kernels.moe._C_dispatch_scatter_3d",

@@ -297,6 +297,8 @@ def quant_combos(shapes: Glm5PrewarmShapes, phase: str) -> List[QuantCombo]:
     # The fused shared expert's x cast: TMA-aligned scales, no valid count.
     combos.append(QuantCombo(shapes.hidden_size, False, True))
     if phase == PHASE_DECODE:
+        combos.append(QuantCombo(shapes.q_lora_rank, False, True))
+    if phase == PHASE_DECODE:
         # The decode graph's casts: qkv_a input, q_a, o_proj input.
         combos.extend(
             QuantCombo(dim, True, True)

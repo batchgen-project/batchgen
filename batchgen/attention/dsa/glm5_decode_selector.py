@@ -271,8 +271,8 @@ def build_glm5_dsa_graph_segment_inputs(
                 f"[layer {wrapper.layer_idx}] GLM-5 DSA graph route requires WP2 "
                 "fused indexer KV projection; PyTorch fallback is disabled"
             )
-        from batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda import (
-            cuda_wk_proj_gemm_only,
+        from batchgen_kernels.attention.dsa.indexer_projection import (
+            project as cuda_wk_proj_gemm_only,
         )
 
         k_raw = cuda_wk_proj_gemm_only(
@@ -507,8 +507,8 @@ def build_glm5_dsa_flashmla_inputs(
     if wrapper.module.indexer is not None:
         with (dt.timed("indexer_k", li) if dt else nullcontext()):
             if wrapper._indexer_cuda_weights is not None:
-                from batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda import (
-                    cuda_wk_proj_gemm_only,
+                from batchgen_kernels.attention.dsa.indexer_projection import (
+                    project as cuda_wk_proj_gemm_only,
                 )
 
                 k_raw = cuda_wk_proj_gemm_only(

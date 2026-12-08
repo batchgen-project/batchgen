@@ -22,7 +22,6 @@ from batchgen.attention import varlen_dispatch
 def _reset_backend_cache(monkeypatch):
     monkeypatch.setattr(varlen_dispatch, "_BACKEND_CACHE", None)
     monkeypatch.setattr(varlen_dispatch, "_BACKEND_CAPABILITY", None)
-    monkeypatch.setattr(varlen_dispatch, "_SDPA_FALLBACK_WARNED", False)
 
 
 def _naive_varlen(q, k, v, cu_q, cu_k, scale, causal):
@@ -77,28 +76,27 @@ def test_dispatch_blackwell_selects_flashinfer():
     assert backend is varlen_dispatch._flashinfer_varlen_prefill
 
 
-def test_dispatch_unknown_capability_falls_back_to_sdpa():
-    backend = varlen_dispatch._select_backend((8, 0))
-    assert backend is varlen_dispatch._sdpa_varlen_prefill
+def test_dispatch_unknown_capability_fails_fast():
+    with pytest.raises(RuntimeError, match="unsupported"):
+        varlen_dispatch._select_backend((8, 0))
 
 
-def test_blackwell_flashinfer_import_failure_degrades_to_sdpa(monkeypatch):
-    monkeypatch.setattr(
-        varlen_dispatch, "_detect_capability", lambda: (10, 3)
-    )
-    monkeypatch.setitem(sys.modules, "flashinfer", None)  # forces ImportError
+def test_hopper_missing_fa3_fails_fast(monkeypatch):
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", None)
+    with pytest.raises(RuntimeError, match="requires FlashAttention-3"):
+        varlen_dispatch._select_backend((9, 0))
 
-    torch.manual_seed(1)
+
+def test_blackwell_missing_flashinfer_fails_fast(monkeypatch):
+    monkeypatch.setattr(varlen_dispatch, "_detect_capability", lambda: (10, 3))
+    monkeypatch.setitem(sys.modules, "flashinfer", None)
     q = torch.randn(4, 2, 16)
     cu = torch.tensor([0, 4], dtype=torch.int32)
-    out = varlen_dispatch.varlen_attention_func(
-        q, q, q,
-        cu_seqlens_q=cu, cu_seqlens_k=cu,
-        max_seqlen_q=4, max_seqlen_k=4,
-        softmax_scale=0.25, causal=True,
-    )
-    assert out.shape == q.shape
-    assert varlen_dispatch._BACKEND_CACHE is varlen_dispatch._sdpa_varlen_prefill
+    with pytest.raises(ImportError):
+        varlen_dispatch.varlen_attention_func(
+            q, q, q, cu_seqlens_q=cu, cu_seqlens_k=cu,
+            max_seqlen_q=4, max_seqlen_k=4, causal=True)
+    assert varlen_dispatch._BACKEND_CACHE is varlen_dispatch._flashinfer_varlen_prefill
 
 
 @pytest.mark.parametrize(
@@ -106,7 +104,6 @@ def test_blackwell_flashinfer_import_failure_degrades_to_sdpa(monkeypatch):
     [
         "batchgen/models/deepseek/deepseekv3/Parallel_Strategy_Manager.py",
         "batchgen/models/moonshotai/kimi_k25/Parallel_Strategy_Manager.py",
-        "batchgen/models/glm/glm5/Parallel_Strategy_Manager.py",
     ],
 )
 def test_non_k3_psms_fail_loud_on_blackwell(psm_path):

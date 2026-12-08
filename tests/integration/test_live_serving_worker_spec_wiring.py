@@ -766,3 +766,53 @@ def test_hy4_selector_preserves_released_fp8_query_scaling(monkeypatch):
     assert observed[0]['q_prequantized'] is True
     assert observed[0]['q_fp8'].dtype == torch.float8_e4m3fn
     torch.testing.assert_close(observed[0]['head_gates'], gates * (8 / 448))
+
+
+def test_last_sparse_prefill_layer_captures_topk_before_carry_reset(monkeypatch):
+    """Execute the real final-layer wrapper method inside the serving tap scope."""
+    from batchgen.models.spec_verify_contexts import capture_prefill_hidden
+    from batchgen.models.glm.glm5 import sparse_prefill
+    source = ROOT / 'batchgen/models/glm/glm5/wrappers.py'
+    tree = ast.parse(source.read_text())
+    cls = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='GLM5AttnWrapper')
+    methods = [n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in (
+        '_forward_prefill_glm52_sparse','_reset_glm52_prefill_carry')]
+    namespace=dict(torch=torch, __package__='batchgen.models.glm.glm5')
+    code=ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),*methods],type_ignores=[])
+    exec(compile(ast.fix_missing_locations(code),str(source),'exec'),namespace)
+    topk=torch.arange(4097*4,dtype=torch.int32).reshape(4097,4)
+    class Wrapper(torch.nn.Module):
+        _dsa_prefill_prev_topk_indices=topk
+        _dsa_prefill_pool=None
+        _dsa_prefill_causal_starts=torch.zeros(4097,dtype=torch.int32)
+        _dsa_prefill_causal_ends=torch.arange(1,4098,dtype=torch.int32)
+        _reset_glm52_prefill_carry=namespace['_reset_glm52_prefill_carry']
+        _forward_prefill_glm52_sparse=namespace['_forward_prefill_glm52_sparse']
+        def __init__(self):
+            super().__init__()
+            self.layer_idx=77
+            self.module=NS(config=NS(num_hidden_layers=78),indexer=None)
+            self.phase_state=NS(position_ids=torch.arange(4097),prepack_max_seqlen=4097)
+            self.weight_dequant_scale={}
+            self._fp8_absorb_weights=object()
+        def _indexer_applies_hadamard(self): return False
+        def _record_glm52_prefill_path(self,*a): pass
+        def _offload_prepacked_kv(self,*a): pass
+        def _finish_glm52_prefill_path_counts(self): pass
+        def forward(self,x): return self._forward_prefill_glm52_sparse(x)[0]
+    namespace['GLM5AttnWrapper']=Wrapper
+    monkeypatch.setattr(sparse_prefill,'glm52_sparse_prefill_prepacked',lambda **kw:
+                        NS(topk_indices=topk,attn_output=kw['hidden_states'],primary_kv=None))
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn=Wrapper()
+        def forward(self,x): return self.self_attn(x)
+    last=Layer()
+    model=NS(config=NS(),model=NS(layers=[None]*77+[last]))
+    with capture_prefill_hidden(model,(77,)) as captures:
+        last(torch.ones(4097,8))
+    assert Wrapper._dsa_prefill_prev_topk_indices is None
+    assert not hasattr(last.self_attn,'_prefill_selection_callback')
+    torch.testing.assert_close(captures.selections[77][0],topk)
+    assert captures[77].shape==(1,4097,8)

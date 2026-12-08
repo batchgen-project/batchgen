@@ -63,8 +63,9 @@ from batchgen_kernels.attention.dsa.bf16_absorb import (
     absorb_out_out,
     absorb_q_out,
 )
-from batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda import (
-    cuda_wk_proj_gemm_only_out,
+from batchgen_kernels.attention.dsa.indexer_projection import (
+    project_out as cuda_wk_proj_gemm_only_out,
+    project_out as cuda_wq_b_proj_out,
     make_fp8_activation_scratch,
 )
 from batchgen_kernels.attention.dsa.indexer_wk_proj_deepgemm import (
@@ -76,7 +77,6 @@ from batchgen.models.glm.glm5.norm_quant_fuse_policy import (
 )
 from batchgen_kernels.attention.dsa.fused_indexer_score import (
     FP8WqbWeightsCUDA,
-    cuda_wq_b_proj_out,
     fused_paged_score_and_topk_with_slots_out,
     rope_hadamard_q_out,
 )

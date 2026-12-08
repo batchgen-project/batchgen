@@ -97,6 +97,7 @@ class RuntimeContract:
     # non-WGMMA kernels there.
     hopper_extensions: tuple[str, ...] = ()
     require_deepgemm: bool = False
+    deepgemm_symbols: tuple[str, ...] = ()
     blackwell: RuntimeContract | None = None
 
 
@@ -198,6 +199,7 @@ _SM103A_EXTENSIONS = (
         "batchgen_kernels.attention._C_fused_rope_hadamard",
         "batchgen_kernels.moe._C_marlin_grouped_gemm",
         "batchgen_kernels.moe._C_routing",
+        "batchgen_kernels.moe._C_fp8_blockwise_ops",
         "batchgen_kernels.moe._C_dispatch_scatter_3d",
         "batchgen_kernels.attention._C_fused_kv_norm_rope",
         "batchgen_kernels.attention._C_fused_q_absorb",
@@ -248,10 +250,16 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                     + _DSA_MOE_WGMMA_EXTENSIONS),
         hopper_extensions=_DSA_FP8_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
         blackwell=RuntimeContract(
             modules=("flashinfer", "flash_mla", "libucx"),
             extensions=_SM103A_EXTENSIONS,
             require_deepgemm=True,
+            deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
         ),
     ),
     "deepseek_v2": RuntimeContract(
@@ -328,10 +336,13 @@ _CONTRACTS: dict[str, RuntimeContract] = {
         extensions=(_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
                     + _ext("common._C_mgn_ops")),
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata"),
         blackwell=RuntimeContract(
             modules=("flashinfer", "flash_mla", "libucx"),
-            extensions=_BLACKWELL_COMMON_EXTENSIONS,
+            extensions=(_BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                        + _ext("common._C_mgn_ops", "attention._C_fused_rope_hadamard")),
             require_deepgemm=True,
+            deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata"),
         ),
     ),
 }
@@ -579,7 +590,7 @@ def _check_ucx(module: object) -> None:
         raise RuntimePreflightError(f"libucx.load_library() failed: {exc}") from exc
 
 
-def _check_deepgemm() -> None:
+def _check_deepgemm(required_symbols=()) -> None:
     module = _import_required("deep_gemm")
     try:
         version = importlib.metadata.version("sgl-deep-gemm")
@@ -592,6 +603,9 @@ def _check_deepgemm() -> None:
         raise RuntimePreflightError(
             "DeepGEMM fp8_mqa_logits() lacks required max_seqlen_k parameter"
         )
+    missing = [name for name in required_symbols if not callable(getattr(module, name, None))]
+    if missing:
+        raise RuntimePreflightError(f"DeepGEMM runtime symbols missing: {', '.join(missing)}")
     logger.info("[runtime-preflight] sgl-deep-gemm=%s", version)
 
 
@@ -704,7 +718,7 @@ def run_runtime_preflight(server_args: object) -> str:
     _check_core_engine()
 
     if contract.require_deepgemm:
-        _check_deepgemm()
+        _check_deepgemm(contract.deepgemm_symbols)
 
     # JIT coverage: every operator slot the model family declares must
     # resolve to a validated backend whose key-space inventory is registered,

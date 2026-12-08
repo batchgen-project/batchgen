@@ -188,7 +188,7 @@ def test_quant_combos_per_phase():
     assert dims(dense, False, False) == [512, 2048, 6144, 12288, 16384]
     decode = TP.quant_combos(_shapes(), TP.PHASE_DECODE)
     assert dims(decode, False, False) == [2048, 6144, 12288, 16384]
-    assert dims(decode, False, True) == [6144]
+    assert dims(decode, False, True) == [2048, 6144]
     assert dims(decode, True, True) == [2048, 6144, 16384]
     assert len({c.name for c in decode}) == len(decode)
 
