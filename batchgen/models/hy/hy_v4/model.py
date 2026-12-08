@@ -740,8 +740,6 @@ class HyV4ForCausalLM(nn.Module):
         for name, tensor in state_dict.items():
             if not torch.is_tensor(tensor) or tensor.dtype not in (torch.bfloat16, torch.float32):
                 raise ValueError(f"HY4 DFly tensor {name!r} must retain BF16 or FP32 checkpoint precision")
-            if name.endswith(".learnable_sink_param") and tensor.dtype != torch.float32:
-                raise ValueError(f"HY4 DFly sink {name!r} must remain FP32")
         self.dfly_state_dict = dict(state_dict)
 
     def get_spec_target_interface(self):

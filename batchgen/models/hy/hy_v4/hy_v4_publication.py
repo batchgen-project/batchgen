@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from functools import partial
 from math import prod
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 
@@ -19,10 +18,13 @@ from .hy_v4_parameter_server import (
     _partition_weights,
     _read_index,
     _require_bf16,
-    _true_module_shapes,
+    _dfly_parameters,
     _unique_json_members,
 )
-from .weight_map import GROUP_DFLY, GROUP_IHC, GROUP_VIT, refuse_deferred_key
+from .weight_map import (
+    GROUP_DFLY, GROUP_VIT, expected_header_dtype as _expected_header_dtype,
+    refuse_deferred_key,
+)
 
 _SHARD_ALIGNMENT = 4096
 _RESERVATION_ALIGNMENT = 2 * 1024 * 1024
@@ -160,23 +162,6 @@ class PublicationManifest:
                 )
 
 
-def _expected_header_dtype(name, group):
-    if group == GROUP_IHC or name.endswith(".learnable_sink_param") or name.endswith(
-        ".mlp.gate.e_score_correction_bias"
-    ):
-        # Released-FP32 tensors stay FP32 (K7): the iHC carriers, the softmax
-        # sinks, and the router's selection-bias vector (77 sparse layers in
-        # the real checkpoint; the dense layer 0 has no gate).
-        return ("F32",)
-    if group == GROUP_DFLY:
-        # Keep the checkpoint's released precision, including scalar gates.
-        return ("BF16", "F32")
-    if ".self_attn.indexer.k_norm." in name:
-        # The indexer binds normalization weights at their checkpoint dtype.
-        return ("BF16", "F32")
-    return ("BF16",)
-
-
 def _view_range(extent, view, name):
     source = extent.tensor
     tensor = TensorRange(
@@ -216,6 +201,7 @@ def build_publication_manifest(checkpoint_dir, config, load_dfly: bool = False,
             by_shard, classified, load_dfly,
         )
     params = dict(skeleton.named_parameters())
+    dfly = _dfly_parameters(config) if load_dfly else {}
     state_dict = {}
     sources = defaultdict(list)
     deferred = Counter({GROUP_DFLY: 0, GROUP_VIT: 0})
@@ -227,8 +213,8 @@ def build_publication_manifest(checkpoint_dir, config, load_dfly: bool = False,
         target = name if group == GROUP_DFLY else _checked_target(name, shard, params, state_dict)
         header = reader.get_slice(name)
         shape = tuple(header.get_shape())
-        if group != GROUP_DFLY:
-            _check_shape(name, shard, tuple(params[target].shape), shape)
+        expected_params = dfly if group == GROUP_DFLY else params
+        _check_shape(name, shard, tuple(expected_params[target].shape), shape)
         dtype = header.get_dtype()
         expected = _expected_header_dtype(name, group)
         if dtype not in expected:
@@ -290,24 +276,6 @@ def _read_converted_metadata(path):
         return json.load(stream, object_pairs_hook=partial(
             _unique_json_members, source=f"HY4 converted publication shard {path}",
         ))
-
-
-def _dfly_parameters(config):
-    """Derive checkpoint shapes from the consuming head, including fixed bundles."""
-    from batchgen.speculative.algorithms.mtp import HyV4DflyConfig, HyV4DflyHead
-
-    head_config = SimpleNamespace(
-        **vars(config),
-        dfly_num_hidden_layers=config.dfly_config["dfly_num_hidden_layers"],
-        # This released dimension belongs to the head, not the target config.
-        hidden_correction_intermediate_size=HyV4DflyConfig.hidden_correction_intermediate_size,
-    )
-    with _true_module_shapes(), torch.device("meta"):
-        head = HyV4DflyHead(head_config)
-    return {
-        "model.dfly_layers." + name.removeprefix("layers."): tensor
-        for name, tensor in head.named_parameters()
-    }
 
 
 def _manifest_from_converted(checkpoint_dir, converted_dir, config, skeleton,

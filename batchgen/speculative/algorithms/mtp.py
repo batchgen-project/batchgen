@@ -539,14 +539,6 @@ class HyV4DflyAlgorithm(AlgorithmBase):
                 "iHC carrier requires the target's learned target_hidden_reduce callable"
             )
         head = HyV4DflyHead(self.cfg).to(device=self.device, dtype=self.dtype)
-        for layer in head.layers:
-            layer.self_attn.learnable_sink_param = nn.Parameter(
-                torch.zeros(
-                    self.cfg.num_attention_heads,
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-            )
         if supplied is None and draft_path is None:
             supplied = engine.dfly_state_dict
         state = checkpoint_state(draft_path, supplied)

@@ -4,6 +4,7 @@ import json
 import logging
 from contextlib import contextmanager
 from threading import Lock
+from types import SimpleNamespace
 from uuid import uuid4
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -18,6 +19,7 @@ from .weight_map import (
     GROUP_VIT,
     classify,
     expected_tensor_names,
+    expected_header_dtype,
     refuse_deferred_key,
     refuse_deferred_requests,
 )
@@ -158,8 +160,30 @@ def _check_coverage(params, seen):
         raise ValueError(f"HY4 checkpoint misses skeleton parameters (first: {missing[:5]})")
 
 
+def _dfly_parameters(config):
+    """Derive checkpoint shapes from the consuming head, including fixed bundles."""
+    from batchgen.speculative.algorithms.mtp import HyV4DflyHead
+
+    head_config = SimpleNamespace(
+        **vars(config),
+        dfly_num_hidden_layers=config.dfly_config["dfly_num_hidden_layers"],
+        # Match native_config: correction consumes two hidden vectors and
+        # projects through one hidden-width intermediate, replicated per rank.
+        hidden_correction_intermediate_size=config.hidden_size,
+    )
+    with _true_module_shapes(), torch.device("meta"):
+        head = HyV4DflyHead(head_config)
+    return {
+        "model.dfly_layers." + name.removeprefix("layers."): tensor
+        for name, tensor in head.named_parameters()
+    }
+
+
 def _load_text_weights(by_shard, classified, skeleton):
     params = dict(skeleton.named_parameters())
+    dfly = (_dfly_parameters(skeleton.config)
+            if any(group == GROUP_DFLY and not deferred for group, deferred in classified.values())
+            else {})
     state_dict = {}
     loaded = Counter()
     deferred = Counter({GROUP_DFLY: 0, GROUP_VIT: 0})
@@ -171,13 +195,16 @@ def _load_text_weights(by_shard, classified, skeleton):
         # DFly is a checkpoint-named resident bundle, not target-layer modules.
         target = name if group == GROUP_DFLY else _checked_target(name, shard, params, state_dict)
         tensor = reader.get_tensor(name)
-        if group == GROUP_DFLY:
-            if tensor.dtype not in (torch.bfloat16, torch.float32):
-                raise ValueError(f"HY4 DFly tensor {name!r} has unsupported dtype {tensor.dtype}")
-            if name.endswith(".learnable_sink_param") and tensor.dtype != torch.float32:
-                raise ValueError(f"HY4 DFly sink {name!r} must remain FP32")
-        else:
-            _check_shape(name, shard, params[target].shape, tensor.shape)
+        expected_params = dfly if group == GROUP_DFLY else params
+        _check_shape(name, shard, expected_params[target].shape, tensor.shape)
+        if group == GROUP_DFLY or name.endswith(".learnable_sink_param"):
+            allowed = expected_header_dtype(name, group)
+            dtype = {torch.bfloat16: "BF16", torch.float32: "F32"}.get(tensor.dtype)
+            if dtype not in allowed:
+                raise ValueError(
+                    f"HY4 dtype mismatch for {name!r} in shard {shard}: "
+                    f"expected {' or '.join(allowed)}, got {tensor.dtype}"
+                )
         state_dict[target] = tensor
         loaded[group] += 1
 

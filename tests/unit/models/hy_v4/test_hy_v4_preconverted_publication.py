@@ -12,7 +12,7 @@ from batchgen.models.hy.hy_v4 import hy_v4_parameter_server as ps
 from batchgen.models.hy.hy_v4.convert_checkpoint import convert_checkpoint
 from batchgen.models.hy.hy_v4.hy_v4_native import PublishedWeights
 from batchgen.models.hy.hy_v4.hy_v4_publication import build_publication_manifest
-from batchgen.models.hy.hy_v4.weight_map import GROUP_DFLY, classify
+from batchgen.models.hy.hy_v4.weight_map import GROUP_DFLY, _DFLY_FIXED, _DFLY_PER_LAYER, classify
 from batchgen.speculative.algorithms.mtp import HyV4DflyConfig, HyV4DflyHead
 
 from .test_hy_v4_native_publication import _emit_fixture
@@ -29,7 +29,7 @@ def forbid_cuda(monkeypatch):
     monkeypatch.setattr(torch.cuda, "_lazy_init", unexpected_cuda)
 
 
-def _add_dfly(checkpoint, *, split=False):
+def _add_dfly(checkpoint, *, split=False, sink_dtype=torch.bfloat16):
     directory, config, index = checkpoint
     config.dfly_config["dfly_num_hidden_layers"] = 5
     hf = json.loads((directory / "config.json").read_text())
@@ -45,13 +45,14 @@ def _add_dfly(checkpoint, *, split=False):
     head_config = HyV4DflyConfig(
         **{name: getattr(config, name) for name in dimensions},
         head_dim=config.qk_head_dim, dfly_mask_token_id=0,
+        hidden_correction_intermediate_size=config.hidden_size,
     )
     with torch.device("meta"):
         head = HyV4DflyHead(head_config)
     dfly = {}
     for i, (key, param) in enumerate(head.named_parameters()):
         name = "model.dfly_layers." + key.removeprefix("layers.")
-        dtype = torch.float32 if i % 2 or name.endswith("learnable_sink_param") else torch.bfloat16
+        dtype = sink_dtype if name.endswith("learnable_sink_param") else torch.bfloat16
         dfly[name] = torch.full(param.shape, (i % 11) / 16, dtype=dtype)
     assert len(dfly) == 82
 
@@ -79,9 +80,9 @@ def _remove_raw(checkpoint):
         (directory / name).unlink()
 
 
-@pytest.fixture
-def preconverted(tiny_publication, tmp_path):
-    _add_dfly(tiny_publication)
+@pytest.fixture(params=[torch.bfloat16, torch.float32], ids=["bf16-sinks", "fp32-sinks"])
+def preconverted(tiny_publication, tmp_path, request):
+    _add_dfly(tiny_publication, sink_dtype=request.param)
     directory, config, _ = tiny_publication
     expected = {
         load: build_publication_manifest(directory, config, load_dfly=load)
@@ -220,9 +221,9 @@ def test_preconverted_requires_every_dfly_index_entry(preconverted):
         build_publication_manifest(directory, config, True, converted)
 
 
-def test_preconverted_dfly_sink_requires_fp32(preconverted):
+def test_preconverted_main_sink_requires_fp32(preconverted):
     directory, config, converted, expected = preconverted
-    _edit_record(converted, expected[True], "model.dfly_layers.0.self_attn.learnable_sink_param",
+    _edit_record(converted, expected[True], "attn_0.learnable_sink_param",
                  lambda data, name: data["state_dict"][name].update(dtype="bfloat16"))
     with pytest.raises(ValueError, match="expected float32"):
         build_publication_manifest(directory, config, True, converted)
@@ -370,3 +371,16 @@ def test_preconverted_init_validates_before_native_allocation(full_publication, 
     with pytest.raises((FileNotFoundError, ValueError), match="missing"):
         server.Init()
     assert server.parameter_server is None and server._labels is None
+
+
+@pytest.mark.parametrize("name", [
+    *[f"model.dfly_layers.{i}.{suffix}" for i in range(5)
+      for suffix in _DFLY_PER_LAYER],
+    *_DFLY_FIXED,
+])
+def test_preconverted_rejects_every_wrong_dfly_shape(preconverted, name):
+    directory, config, converted, expected = preconverted
+    _edit_record(converted, expected[True], name,
+                 lambda data, key: data["state_dict"][key].update(shape=[1, 1, 1]))
+    with pytest.raises(ValueError, match="converted publication record"):
+        build_publication_manifest(directory, config, True, converted)

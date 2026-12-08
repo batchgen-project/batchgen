@@ -74,16 +74,19 @@ def checkpoint(tmp_path):
     hf.update(cfg.dfly_config)
     (tmp_path / "config.json").write_text(json.dumps(hf))
     params = dict(ps._build_skeleton(cfg).named_parameters())
+    from batchgen.models.hy.hy_v4.hy_v4_publication import _dfly_parameters
+    dfly_params = _dfly_parameters(cfg)
     shards = [{}, {}]
     for i, name in enumerate(sorted(expected_tensor_names(cfg))):
         group, deferred = classify(name)
         if group == GROUP_VIT:
             continue
-        fp32 = (group == GROUP_IHC or name.endswith("learnable_sink_param")
-                or name.endswith("e_score_correction_bias") or name.endswith("mtp_fusion.gate"))
+        fp32 = group != GROUP_DFLY and (
+            group == GROUP_IHC or name.endswith("learnable_sink_param")
+            or name.endswith("e_score_correction_bias"))
         dtype = torch.float32 if fp32 else torch.bfloat16
-        # DFly is opaque to the target model; its algorithm binds checkpoint shapes.
-        shape = (2, 3) if deferred else tuple(params[_target_name(name)].shape)
+        # Publication and the head must agree on every checkpoint shape.
+        shape = tuple(dfly_params[name].shape if deferred else params[_target_name(name)].shape)
         shards[i % 2][name] = torch.full(shape, (i % 13) / 16, dtype=dtype)
     index = {}
     for i, shard in enumerate(shards):
@@ -183,15 +186,54 @@ def test_dfly_missing_key_and_wrong_precision_fail(checkpoint):
     name = "model.dfly_layers.0.self_attn.learnable_sink_param"
     shard = directory / index[name]
     tensors = load_file(shard)
-    tensors[name] = tensors[name].bfloat16()
+    tensors[name] = tensors[name].half()
     save_file(tensors, shard)
     for load in (ps.HyV4ParameterServer, build_publication_manifest):
-        with pytest.raises(ValueError, match="FP32|F32"):
+        with pytest.raises(ValueError, match="BF16|F32"):
             load(directory, cfg, load_dfly=True)
     with pytest.raises(ValueError, match="every configured"):
         HyV4ForCausalLM(cfg, dfly_state_dict={})
     with pytest.raises(ValueError, match="missing"):
         PublishedWeights(None, {}, load_dfly=True)
+
+
+@pytest.mark.parametrize("sink_dtype", [torch.bfloat16, torch.float32])
+def test_dfly_sink_checkpoint_precision_is_preserved(checkpoint, sink_dtype):
+    directory, cfg, index = checkpoint
+    for filename in set(index.values()):
+        tensors = load_file(directory / filename)
+        for name in tensors:
+            if name.startswith("model.dfly_layers.") and name.endswith(".learnable_sink_param"):
+                tensors[name] = tensors[name].to(sink_dtype)
+        save_file(tensors, directory / filename)
+    server = ps.HyV4ParameterServer(directory, cfg, load_dfly=True)
+    model = HyV4ForCausalLM(cfg, dfly_state_dict=server.dfly_state_dict)
+    assert all(t.dtype == sink_dtype for n, t in model.get_spec_target_interface()["dfly_state_dict"].items()
+               if n.endswith(".learnable_sink_param"))
+
+
+def test_main_sink_rejects_bf16_in_both_raw_loaders(checkpoint):
+    directory, cfg, index = checkpoint
+    name = "model.layers.0.self_attn.learnable_sink_param"
+    tensors = load_file(directory / index[name])
+    tensors[name] = tensors[name].bfloat16()
+    save_file(tensors, directory / index[name])
+    for load in (ps.HyV4ParameterServer, build_publication_manifest):
+        with pytest.raises(ValueError, match="dtype mismatch.*expected F32"):
+            load(directory, cfg, load_dfly=True)
+
+
+@pytest.mark.parametrize("name", sorted(dfly_names(tiny_config())))
+def test_every_dfly_shape_is_checked_by_both_raw_loaders(checkpoint, name):
+    directory, cfg, index = checkpoint
+    tensors = load_file(directory / index[name])
+    tensors[name] = tensors[name].reshape(-1)[:1]
+    # Confidence bias is already [1]; make even that shape invalid.
+    tensors[name] = tensors[name].reshape(1, 1, 1)
+    save_file(tensors, directory / index[name])
+    for load in (ps.HyV4ParameterServer, build_publication_manifest):
+        with pytest.raises(ValueError, match="shape mismatch"):
+            load(directory, cfg, load_dfly=True)
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])

@@ -184,6 +184,23 @@ def classify(name: str, load_dfly: bool = False) -> Tuple[str, bool]:
         f"load a checkpoint with unmapped tensors (e2/e6 gate).")
 
 
+def expected_header_dtype(name, group):
+    """Allowed on-disk precision shared by raw and converted loaders."""
+    if group == GROUP_DFLY:
+        # All draft tensors, including sinks, retain their released precision.
+        return ("BF16", "F32")
+    if group == GROUP_IHC or name.endswith(".learnable_sink_param") or name.endswith(
+        ".mlp.gate.e_score_correction_bias"
+    ):
+        # Released-FP32 tensors stay FP32 (K7): iHC carriers, main-model
+        # softmax sinks, and the router's selection-bias vector.
+        return ("F32",)
+    if ".self_attn.indexer.k_norm." in name:
+        # The indexer binds normalization weights at their checkpoint dtype.
+        return ("BF16", "F32")
+    return ("BF16",)
+
+
 def refuse_deferred_key(key: str, load_dfly: bool = False) -> None:
     if key in ("vit", GROUP_VIT) or key.startswith("vit."):
         group = "vit"
