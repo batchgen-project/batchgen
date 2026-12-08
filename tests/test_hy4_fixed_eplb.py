@@ -513,30 +513,39 @@ def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
 
     ls0, rc0, rr0 = build_rank_eplb_tables(plan, 0, torch.device("cuda"))
     tables0 = (ls0[0], rc0[0], rr0[0])
-    # Small hidden/inter dims (64/64) to exercise real fused_moe_bf16 with 10-slot EPLB shards
-    # across all 4 ranks of a compact EP4 world and inside torch.cuda.CUDAGraph replay.
+    # Production-shape dual-tile (M=384, H=6144, I=2048, m>=257 hot expert) + negative controls:
+    # exercise the real _fused_moe_bf16_dual_tile_tma branch across 4 simulated EP ranks (E=32, base=8, S=10)
+    # and verify that zeroing output or dropping a single rank's expert contribution FAILS the assertion.
     ep4_hists = _skewed_histograms(num_layers=2, num_experts=32)
     ep4_plan = build_fixed_eplb_plan(ep4_hists, world_size=4, extra_slots_per_rank=2, tp_size=2)
-    h_small, i_small, m_small = 128, 128, 36
-    x_s = torch.randn(m_small, h_small, device="cuda", dtype=torch.bfloat16) * 0.2
-    w_s = torch.randn(32, h_small, device="cuda", dtype=torch.bfloat16) * 0.05
+    h_prod, i_prod, m_prod = 6144, 2048, 384
+    x_s = torch.randn(m_prod, h_prod, device="cuda", dtype=torch.bfloat16) * 0.5
+    # Bias expert 0 strongly so it receives >= 280 tokens (triggering dual-tile hot64 m >= 257).
+    w_s = torch.randn(32, h_prod, device="cuda", dtype=torch.bfloat16) * 0.02
     b_s = torch.randn(32, device="cuda", dtype=torch.float32) * 0.01
-    vm_s = torch.ones(m_small, device="cuda", dtype=torch.int32)
-    vm_s[-4:] = 0
-    all_w13 = torch.randn(32, 2 * i_small, h_small, device="cuda", dtype=torch.bfloat16) * 0.02
-    all_w2 = torch.randn(32, h_small, i_small, device="cuda", dtype=torch.bfloat16) * 0.02
+    b_s[0] = 6.0
+    b_s[1] = 3.0
+    vm_s = torch.ones(m_prod, device="cuda", dtype=torch.int32)
+    vm_s[-8:] = 0
+    # Deterministic per-expert weights scaled for O(1) outputs so negative controls are unmistakable.
+    all_w13 = torch.randn(32, 2 * i_prod, h_prod, device="cuda", dtype=torch.bfloat16) * 0.02
+    all_w2 = torch.randn(32, h_prod, i_prod, device="cuda", dtype=torch.bfloat16) * 0.02
 
-    ref_moe = torch.zeros(m_small, h_small, device="cuda", dtype=torch.float32)
-    eplb_moe = torch.zeros(m_small, h_small, device="cuda", dtype=torch.float32)
+    ref_moe = torch.zeros(m_prod, h_prod, device="cuda", dtype=torch.float32)
+    eplb_moe = torch.zeros(m_prod, h_prod, device="cuda", dtype=torch.float32)
+    rank0_eplb_part = None
     rank0_w13 = None
     rank0_w2 = None
     rank0_tables = None
+    hot_e0_count = 0
     for r in range(4):
         rw, ri = fused_ops.fused_hy4_router_gemm_topk(
             x_s, w_s, b_s, top_k=top_k, norm_topk_prob=True,
             routed_scaling_factor=1.0, expert_start=r * 8, num_local_experts=8,
             valid_mask=vm_s,
         )
+        if r == 0:
+            hot_e0_count = int((ri == 0).sum().item())
         ref_moe += fused_moe_bf16(
             x_s, all_w13[r * 8:(r + 1) * 8], all_w2[r * 8:(r + 1) * 8], rw, ri, swiglu_limit=10.0,
         ).float()
@@ -546,19 +555,29 @@ def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
         slots_r = list(ep4_plan.layers[0][r])
         w13_r = all_w13[slots_r].contiguous()
         w2_r = all_w2[slots_r].contiguous()
-        if r == 0:
-            rank0_w13, rank0_w2, rank0_tables = w13_r, w2_r, t_r
         ew, ei = fused_ops.fused_hy4_router_gemm_topk(
             x_s, w_s, b_s, top_k=top_k, norm_topk_prob=True,
             routed_scaling_factor=1.0, expert_start=r * 8, num_local_experts=8,
             valid_mask=vm_s, eplb_tables=t_r,
         )
-        eplb_moe += fused_moe_bf16(x_s, w13_r, w2_r, ew, ei, swiglu_limit=10.0).float()
+        part_r = fused_moe_bf16(x_s, w13_r, w2_r, ew, ei, swiglu_limit=10.0).float()
+        if r == 0:
+            rank0_w13, rank0_w2, rank0_tables, rank0_eplb_part = w13_r, w2_r, t_r, part_r
+        eplb_moe += part_r
 
-    assert torch.allclose(eplb_moe, ref_moe, rtol=2e-2, atol=2e-2)
-    assert torch.equal(eplb_moe[-4:], torch.zeros_like(eplb_moe[-4:]))
+    # Confirm dual-tile hot-expert threshold (m >= 257) was exercised and outputs are non-trivial.
+    assert hot_e0_count >= 257, f"expected hot expert >= 257 tokens, got {hot_e0_count}"
+    valid_ref = ref_moe[:-8]
+    valid_eplb = eplb_moe[:-8]
+    assert valid_ref.norm().item() > 10.0
+    # Negative controls: zero output and dropping rank 0's contribution MUST fail the tolerance.
+    tol_kw = dict(rtol=2e-2, atol=2e-2)
+    assert not torch.allclose(torch.zeros_like(valid_ref), valid_ref, **tol_kw)
+    assert not torch.allclose(valid_eplb - rank0_eplb_part[:-8], valid_ref, **tol_kw)
+    assert torch.allclose(valid_eplb, valid_ref, **tol_kw)
+    assert torch.equal(eplb_moe[-8:], torch.zeros_like(eplb_moe[-8:]))
 
-    # Real CUDA graph capture + dynamic input replay of BOTH router and fused_moe_bf16 on S=10 EPLB shards.
+    # Real CUDA graph capture + dynamic input replay of BOTH router and dual-tile fused_moe_bf16 on S=10 EPLB shards.
     static_x = x_s.clone()
     ref_w0, ref_i0 = fused_ops.fused_hy4_router_gemm_topk(
         static_x, w_s, b_s, top_k=top_k, norm_topk_prob=True,
@@ -566,7 +585,6 @@ def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
         valid_mask=vm_s, eplb_tables=rank0_tables,
     )
     ref_y0 = fused_moe_bf16(static_x, rank0_w13, rank0_w2, ref_w0, ref_i0, swiglu_limit=10.0)
-    # Warmup once outside capture
     _ = fused_moe_bf16(static_x, rank0_w13, rank0_w2, ref_w0, ref_i0, swiglu_limit=10.0)
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
@@ -580,7 +598,7 @@ def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
     assert torch.equal(g_w, ref_w0)
     assert torch.equal(g_i, ref_i0)
     assert torch.allclose(g_y, ref_y0, rtol=1e-3, atol=1e-3)
-    new_x = torch.randn_like(static_x) * 0.2
+    new_x = torch.randn_like(static_x) * 0.5
     static_x.copy_(new_x)
     g.replay()
     exp_w, exp_i = fused_ops.fused_hy4_router_gemm_topk(
@@ -592,6 +610,7 @@ def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
     assert torch.equal(g_w, exp_w)
     assert torch.equal(g_i, exp_i)
     assert torch.allclose(g_y, exp_y, rtol=1e-3, atol=1e-3)
+    assert not torch.allclose(g_y, ref_y0, rtol=1e-2, atol=1e-2)
 
 
 def test_validate_rank_eplb_tables_full_invariants():
@@ -657,6 +676,27 @@ def test_validate_rank_eplb_tables_full_invariants():
     }
     with pytest.raises(ValueError, match="references slot 4 >= shard slots 4"):
         validate_rank_eplb_tables((ls, rc, rr), small_shards, **kw)
+
+    # All -1 empty ownership table (would silently zero all routed-expert outputs)
+    empty_ls = torch.full_like(ls, -1)
+    empty_rr = torch.full_like(rr, -1)
+    empty_rc = torch.ones_like(rc)
+    with pytest.raises(ValueError, match="must cover physical slots 0..4 exactly once"):
+        validate_rank_eplb_tables((empty_ls, empty_rc, empty_rr), shards, **kw)
+
+    # Duplicate physical slot assignment (maps two logical experts to slot 0, leaves slot 4 unassigned)
+    dup_ls = ls.clone()
+    dup_slot4_idx = int((dup_ls[0] == 4).nonzero(as_tuple=True)[0][0].item())
+    dup_ls[0, dup_slot4_idx] = 0
+    with pytest.raises(ValueError, match="must cover physical slots 0..4 exactly once"):
+        validate_rank_eplb_tables((dup_ls, rc, rr), shards, **kw)
+
+    # Exact cross-check against validated plan
+    validate_rank_eplb_tables((ls, rc, rr), shards, plan=plan, rank=0, **kw)
+    tampered_rc = rc.clone()
+    tampered_rc[0, 15] = 99
+    with pytest.raises(ValueError, match="disagree with validated plan"):
+        validate_rank_eplb_tables((ls, tampered_rc, rr), shards, plan=plan, rank=0, **kw)
 
 
 def test_eager_decode_fallback_preserves_fixed_eplb_over_bucket_and_empty_dp(monkeypatch):

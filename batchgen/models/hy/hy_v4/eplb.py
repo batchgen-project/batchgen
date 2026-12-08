@@ -454,18 +454,25 @@ def validate_rank_eplb_tables(
     num_hidden_layers: int,
     num_logical_experts: int,
     device: torch.device,
+    plan: HyV4FixedEPLBPlan | None = None,
+    rank: int | None = None,
     context: str = "HY4 fixed EPLB",
 ) -> None:
     """Fail-closed invariant check for per-rank device EPLB tables and shards.
 
     Verifies all three lookup tables ``(local_slot, replica_count, replica_rank)``
     match ``(num_moe_layers, num_logical_experts)``, ``torch.int32``, ``device``,
-    and contiguity, and guarantees kernel safety invariants:
+    and contiguity, and guarantees kernel safety and slot-assignment invariants:
       - ``replica_count >= 1`` everywhere (no modulo-by-zero in Triton kernels)
       - ``-1 <= local_slot < slots_per_rank`` per MoE layer
+      - Bijective local slot coverage: on every MoE layer, the assigned non-negative
+        ``local_slot`` entries cover ``0 .. slots_per_rank - 1`` exactly once (rejects
+        empty/all-``-1`` tables and duplicate physical slot assignments)
       - ``(local_slot >= 0) == (replica_rank >= 0)`` and ``replica_rank < replica_count``
       - ``eplb_shards`` covers every MoE layer with matching ``(w13, w2)`` slot counts
-        on ``device``.
+        on ``device``
+      - When ``plan`` and ``rank`` are provided, verifies exact equality against
+        ``build_rank_eplb_tables(plan, rank, device)``.
     """
     if not (isinstance(eplb_tables, tuple) and len(eplb_tables) == 3):
         raise ValueError(
@@ -537,11 +544,32 @@ def validate_rank_eplb_tables(
                 f"{context}: layer {l_idx} EPLB w13 slots ({w13_e.shape[0]}) != "
                 f"w2 slots ({w2_e.shape[0]}) or non-positive"
             )
-        max_slot = int(local_slot_tbl[l_idx - first_moe].max().item())
-        if max_slot >= w13_e.shape[0]:
+        slots = int(w13_e.shape[0])
+        row_slots = local_slot_tbl[l_idx - first_moe]
+        max_slot = int(row_slots.max().item())
+        if max_slot >= slots:
             raise ValueError(
                 f"{context}: layer {l_idx} EPLB table references slot {max_slot} >= "
-                f"shard slots {w13_e.shape[0]}"
+                f"shard slots {slots}"
+            )
+        assigned = sorted(int(v) for v in row_slots[row_slots >= 0].cpu().tolist())
+        if assigned != list(range(slots)):
+            raise ValueError(
+                f"{context}: layer {l_idx} local_slot assignments {assigned} must cover "
+                f"physical slots 0..{slots - 1} exactly once"
+            )
+
+    if plan is not None:
+        if rank is None:
+            raise ValueError(f"{context}: rank must be provided when validating against plan")
+        exp_ls, exp_rc, exp_rr = build_rank_eplb_tables(plan, rank, expected_device)
+        if not (
+            torch.equal(local_slot_tbl, exp_ls)
+            and torch.equal(replica_count_tbl, exp_rc)
+            and torch.equal(replica_rank_tbl, exp_rr)
+        ):
+            raise ValueError(
+                f"{context}: device EPLB tables for rank {rank} disagree with validated plan"
             )
 
 

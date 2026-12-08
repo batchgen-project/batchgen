@@ -1341,6 +1341,8 @@ class HyV4ParallelStrategyManager:
                     num_hidden_layers=len(model.model.layers),
                     num_logical_experts=rich.n_routed_experts,
                     device=device,
+                    plan=self._decode_eplb_plan,
+                    rank=self.global_rank,
                     context="HyV4ParallelStrategyManager",
                 )
             bind_eager_eplb = (
