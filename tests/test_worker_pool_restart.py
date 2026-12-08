@@ -1879,6 +1879,39 @@ def test_fatal_traceback_and_all_handlers_flush_before_quiesce_self_exit(pending
     assert caught.value.code == 86
 
 
+def test_fatal_logging_failure_still_quiesces_and_preserves_original_error(monkeypatch):
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    worker._ensure_async_dma().record_kv_append(object(), "source")
+    quiesced = []
+    worker._quiesce_decode_for_cohort_shutdown = lambda: quiesced.append("quiesced")
+
+    def broken_error(*args, **kwargs):
+        raise OSError("broken logging handler")
+
+    monkeypatch.setattr(logging, "error", broken_error)
+    original = RuntimeError("original fatal error")
+    with pytest.raises(RuntimeError, match="original fatal error") as caught:
+        _load_worker_loop_helpers()["_resolve_main_loop_exit"](2, _Flag(0), original, worker)
+    assert caught.value is original
+    assert quiesced == ["quiesced"]
+
+
+def test_shutdown_abort_logging_failure_still_returns_abort_exit_path(monkeypatch):
+    helpers = _load_worker_loop_helpers()
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    worker._ensure_async_dma().record_kv_append(object(), "source")
+    quiesced = []
+    worker._quiesce_decode_for_cohort_shutdown = lambda: quiesced.append("quiesced")
+
+    def broken_warning(*args, **kwargs):
+        raise OSError("broken logging handler")
+
+    monkeypatch.setattr(logging, "warning", broken_warning)
+    exit_path = helpers["_resolve_main_loop_exit"](2, _Flag(1), RuntimeError("aborted"), worker)
+    assert exit_path == helpers["EXIT_PATH_ABORT"]
+    assert quiesced == ["quiesced"]
+
+
 def test_main_loop_has_exactly_one_abort_guard_at_its_boundary():
     """The guard belongs at the main-loop boundary, not sprinkled over the
     collective call sites, and the ordered teardown must run after it rather
