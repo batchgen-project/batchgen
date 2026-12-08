@@ -389,7 +389,7 @@ class DflyMLA(nn.Module):
         ):
             raise ValueError("DFly context dtype/device mismatch")
         q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x))).reshape(
-            b, width, cfg.num_attention_heads, -1
+            b, width, cfg.num_attention_heads, cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
         )
         q_nope, q_rope = q.split(
             (cfg.qk_nope_head_dim, cfg.qk_rope_head_dim), dim=-1
@@ -403,27 +403,26 @@ class DflyMLA(nn.Module):
             (context.rope, self.rotary(rope[:, :, None], positions).squeeze(2)),
             dim=1,
         )
-        expanded = self.kv_b_proj(latent).reshape(
-            b, c + width, cfg.num_attention_heads, -1
-        )
-        k_nope, v = expanded.split(
-            (cfg.qk_nope_head_dim, cfg.v_head_dim), dim=-1
-        )
-        k = torch.cat(
-            (
-                k_nope,
-                rope[:, :, None].expand(-1, -1, cfg.num_attention_heads, -1),
-            ),
-            dim=-1,
-        )
         local = torch.ones((b, width, width), dtype=torch.bool, device=x.device)
         if cfg.dfly_attn_causal:
             p = torch.arange(width, device=x.device)
             local = local & (p[None] <= p[:, None])[None]
         mask = torch.cat((context.mask, local), dim=-1)
-        output = attend(q, k, v, mask, sink=self.learnable_sink_param).flatten(
-            -2
-        )
+        # Only expanded sparse KV and attention are row-local. Keep the large
+        # target-context projection bounded while batching all query-block
+        # norms, projections, gating and decoder operations.
+        rows = []
+        for row in range(b):
+            expanded = self.kv_b_proj(latent[row:row + 1]).reshape(
+                1, c + width, cfg.num_attention_heads, cfg.qk_nope_head_dim + cfg.v_head_dim
+            )
+            k_nope, v = expanded.split((cfg.qk_nope_head_dim, cfg.v_head_dim), dim=-1)
+            k = torch.cat((k_nope, rope[row:row + 1, :, None].expand(
+                -1, -1, cfg.num_attention_heads, -1)), dim=-1)
+            rows.append(attend(q[row:row + 1], k, v, mask[row:row + 1],
+                               sink=self.learnable_sink_param).flatten(-2))
+        output = (torch.cat(rows, dim=0) if rows else
+                  x.new_empty((0, width, cfg.num_attention_heads * cfg.v_head_dim)))
         output = (
             output.float() * torch.sigmoid(self.linear_gate(x).float())
         ).to(x.dtype)
@@ -508,14 +507,7 @@ class HyV4DflyHead(nn.Module):
         anchor = self.mtp_fusion(embeddings[:, :1], target_hidden)
         hidden = torch.cat((anchor, embeddings[:, 1:]), dim=1)
         for layer, context in zip(self.layers, contexts):
-            # Expand sparse latent KV for one sequence at a time. The released
-            # per-head projection otherwise multiplies B * index_topk by 64 heads.
-            rows = []
-            for row in range(hidden.shape[0]):
-                selected = DflyTargetKV(context.latent[row:row + 1], context.rope[row:row + 1],
-                                        context.mask[row:row + 1])
-                rows.append(layer(hidden[row:row + 1], positions[row:row + 1], selected))
-            hidden = torch.cat(rows, dim=0) if rows else hidden
+            hidden = layer(hidden, positions, context)
         return self.final_norm(hidden)
 
 

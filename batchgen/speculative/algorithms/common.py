@@ -136,13 +136,20 @@ class Rotary(nn.Module):
                 self.attention_factor = yarn_mscale(factor, mscale) / yarn_mscale(factor, mscale_all_dim)
             if self.attention_factor <= 0:
                 raise ValueError("YARN attention_factor must be positive")
+        # Not a buffer: Module.to(dtype) must never round these FP32 values.
+        self._frequency_cache = {}
 
-    def forward(self, x, positions):
+    def _inv_freq(self, device):
+        key = (device, self.dim, self.theta, self.factor, self.rope_type,
+               self.original_context, self.low_freq_factor, self.high_freq_factor,
+               getattr(self, "yarn_low", None), getattr(self, "yarn_high", None))
+        if key in self._frequency_cache:
+            return self._frequency_cache[key]
         # Construct in FP32: Module.to(bfloat16) must not round RoPE frequencies.
         # Use the released reciprocal construction. Negative powers differ by
         # an FP32 ULP, which becomes a visible phase error at long positions.
         pos_freqs = self.theta ** (
-            torch.arange(0, self.dim, 2, dtype=torch.float32, device=x.device) / self.dim
+            torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim
         )
         frequency = 1.0 / pos_freqs
         if self.rope_type == "linear":
@@ -152,7 +159,7 @@ class Rotary(nn.Module):
             low, high = self.yarn_low, self.yarn_high
             if low == high:
                 high += 0.001
-            ramp = ((torch.arange(self.dim // 2, dtype=torch.float32, device=x.device)
+            ramp = ((torch.arange(self.dim // 2, dtype=torch.float32, device=device)
                      - low) / (high - low)).clamp(0, 1)
             extrapolation = 1 - ramp
             frequency = (1 / (self.factor * pos_freqs) * (1 - extrapolation)
@@ -172,7 +179,16 @@ class Rotary(nn.Module):
                     mixed,
                 ),
             )
-        angles = positions.float()[..., None, None] * frequency
+        self._frequency_cache[key] = frequency
+        return frequency
+
+    def _apply(self, fn, recurse=True):
+        # Drop old-device allocations on module moves; reconstruct in FP32.
+        self._frequency_cache.clear()
+        return super()._apply(fn, recurse=recurse)
+
+    def forward(self, x, positions):
+        angles = positions.float()[..., None, None] * self._inv_freq(x.device)
         cos, sin = angles.cos() * self.attention_factor, angles.sin() * self.attention_factor
         a, b = (
             (x[..., ::2], x[..., 1::2])
@@ -876,10 +892,9 @@ class AutoregressiveAlgorithm(AlgorithmBase):
     def propose(self, view, hidden_taps, last_tokens):
         ids = self._begin(view)
         if self.capability.has_draft_kv:
-            lengths = self.cache.lengths(ids)
-            self._bases.update(
-                {seq: lengths[row].clone() for row, seq in enumerate(ids)}
-            )
+            # One batch snapshot; row views retain identity-based commit/evict.
+            bases = self.cache.lengths(ids).clone()
+            self._bases.update(zip(ids, bases.unbind()))
         if view.draft_k == 0:
             return self._empty(len(ids), view.draft_k)
         hidden = self.head.fuse(self._last_taps(ids))

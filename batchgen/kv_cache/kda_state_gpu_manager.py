@@ -373,6 +373,7 @@ class KDAStateGPUManager:
                 reclaimed.append(state_item_id)
         if reclaimed:
             self._free_state_items.push(reclaimed)
+            self._state_slot_epoch += 1
 
     def reset_state_items(self, state_item_ids: Sequence[int]) -> None:
         """Zero recurrent + conv (+ aux, if present) state for the slots."""
@@ -584,16 +585,23 @@ class KDAStateGPUManager:
         Returns the (view onto the) prepared slot buffer for the batch.
         """
         self._ensure_initialized()
-        slots = [
+        ids = tuple(int(seq_id) for seq_id in sequence_ids)
+        slots = tuple(
             self._get_sequence_state_item(int(seq_id))
-            for seq_id in sequence_ids
-        ]
-        self._write_prepared_state_slots(slots)
-        return self._prepared_state_slots[: len(slots)]
+            for seq_id in ids
+        )
+        # Bindings are host-owned. Comparing both identities and slots catches
+        # reorder, retirement and slot reuse without inspecting device tensors.
+        binding = (ids, slots, self._state_slot_epoch)
+        if binding != self._prepared_binding:
+            self._write_prepared_state_slots(slots)
+            self._prepared_binding = binding
+            self._prepared_state_slot_view = self._prepared_state_slots[:len(slots)]
+        return self._prepared_state_slot_view
 
     def get_prepared_state_slots(self) -> torch.Tensor:
         self._ensure_initialized()
-        return self._prepared_state_slots[: self._prepared_state_slot_count]
+        return self._prepared_state_slot_view
 
     # ------------------------------------------------------------------
     # sequence -> slot lookup
@@ -657,6 +665,9 @@ class KDAStateGPUManager:
         self._sequence_state_items: dict[int, int] = {}
         self._prepared_state_slots: Optional[torch.Tensor] = None
         self._prepared_state_slot_count = 0
+        self._prepared_binding = None
+        self._prepared_state_slot_view = None
+        self._state_slot_epoch = 0
         self._spec_checkpoint_workspace: Optional[KDASpecCheckpointWorkspace] = None
         self._spec_verify_owner: Optional[object] = None
 
@@ -682,6 +693,7 @@ class KDAStateGPUManager:
         # above and never re-zero live state.
         self.reset_state_items([state_item_id])
         self._sequence_state_items[sequence_id] = state_item_id
+        self._state_slot_epoch += 1
         return state_item_id
 
     def _get_sequence_state_item(self, sequence_id: int) -> int:
@@ -700,6 +712,7 @@ class KDAStateGPUManager:
             self._prepared_state_slots = torch.full(
                 (int(max_slots),), -1, dtype=torch.int32, device=self.device
             )
+            self._prepared_state_slot_view = self._prepared_state_slots[:0]
         return self._prepared_state_slots
 
     def _write_prepared_state_slots(self, slots: Sequence[int]) -> None:

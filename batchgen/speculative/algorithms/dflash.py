@@ -380,7 +380,12 @@ class DFlash2CandidateSelector(nn.Module):
         self.predecessor_codebook = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.selector_rank))
         self.successor_codebook = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.selector_rank))
 
-    def forward(self, hidden, logits, anchors, *, temperature, uniform, greedy):
+    def forward(self, hidden, logits, anchors, *, temperature, uniform, greedy,
+                sampling="stochastic"):
+        # The host admission mode is shared with sampling and acceptance. A
+        # mixed batch must retain the original distributions and uniform draws.
+        if sampling not in ("greedy", "stochastic"):
+            raise ValueError("invalid selector sampling mode")
         batch, width = logits.shape[:2]
         if logits.shape != (batch, width, self.vocab_size) or hidden.shape[:2] != (batch, width):
             raise ValueError("selector requires global logits and one hidden vector per position")
@@ -392,17 +397,21 @@ class DFlash2CandidateSelector(nn.Module):
             successor = self.successor_codebook[candidates[:, step]]
             predecessor = self.predecessor_codebook[previous] * projected[:, step]
             scores = unary[:, step] + torch.einsum("br,bcr->bc", predecessor, successor).float()
-            probabilities = (scores / temperature.clamp_min(torch.finfo(torch.float32).tiny)[:, None]).softmax(-1)
-            draws = uniform((batch, 1), device=logits.device)
-            index = (draws >= probabilities.cumsum(-1)).sum(-1).clamp_max(self.top_k - 1)
-            index = torch.where(greedy, scores.argmax(-1), index)
-            probabilities = torch.where(greedy[:, None], torch.nn.functional.one_hot(index, self.top_k).float(), probabilities)
+            if sampling == "greedy":
+                index = scores.argmax(-1)
+            else:
+                probabilities = (scores / temperature.clamp_min(torch.finfo(torch.float32).tiny)[:, None]).softmax(-1)
+                draws = uniform((batch, 1), device=logits.device)
+                index = (draws >= probabilities.cumsum(-1)).sum(-1).clamp_max(self.top_k - 1)
+                index = torch.where(greedy, scores.argmax(-1), index)
+                probabilities = torch.where(greedy[:, None], torch.nn.functional.one_hot(index, self.top_k).float(), probabilities)
+                distributions.append(torch.zeros_like(logits[:, step], dtype=torch.float32).scatter(-1, candidates[:, step], probabilities))
             previous = candidates[:, step].gather(-1, index[:, None]).squeeze(-1)
             tokens.append(previous)
-            distributions.append(torch.zeros_like(logits[:, step], dtype=torch.float32).scatter(-1, candidates[:, step], probabilities))
         if not width:
-            return anchors.new_empty((batch, 0)), logits.new_empty((batch, 0, self.vocab_size), dtype=torch.float32)
-        return torch.stack(tokens, 1), torch.stack(distributions, 1)
+            return anchors.new_empty((batch, 0)), (None if sampling == "greedy" else
+                    logits.new_empty((batch, 0, self.vocab_size), dtype=torch.float32))
+        return torch.stack(tokens, 1), (torch.stack(distributions, 1) if distributions else None)
 
 
 _SINGLE_RANK_DRAFT_LAYOUT = DraftParallelLayout(1, 0)
@@ -531,5 +540,6 @@ class DFlash2Algorithm(DFlashAlgorithm):
         tokens, probabilities = self.head.candidate_selector(
             hidden[:, 1:view.draft_k + 1], logits[:, 1:view.draft_k + 1], last_tokens,
             temperature=temperatures, uniform=self.uniform, greedy=greedy,
+            sampling=self.sampling,
         )
-        return SpecDraftPlan(view.draft_k, tokens, probabilities if self.sampling == "stochastic" else None)
+        return SpecDraftPlan(view.draft_k, tokens, probabilities)

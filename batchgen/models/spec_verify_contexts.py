@@ -240,8 +240,7 @@ class ServingVerifyContexts:
                         capture_collapse_ihc=self.collapse_ihc)
         if name in ("kimi-k3.1", "kimi-k3.1-pro"):
             manager = self.kda_state_manager
-            manager.prepare_decode_step(view.plan.batch_key)
-            slots = manager.get_prepared_state_slots()
+            slots = manager.prepare_decode_step(view.plan.batch_key)
             mla = {}
             for layer in self.model.model.layers:
                 if layer.is_linear_attn:
@@ -326,8 +325,10 @@ class NativePagedDraftCache:
         self.model, self.max_rows, self.max_tokens = model, max_rows, max_tokens
         self.device = torch.device(device)
         self.manager = None
-        self._lengths = {}
+        self._lengths = torch.zeros(max_rows, dtype=torch.int64, device=self.device)
+        self._rows = {}
         self._capacities = {}
+        self._cursor_metadata = {}
 
     def configure_capacity(self, tokens):
         from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager, GPUPagedKVConfig
@@ -348,7 +349,7 @@ class NativePagedDraftCache:
     def prepare_rows(self, capacities, *, token_budget=None):
         if self.manager is None:
             raise RuntimeError("joint KV capacity must be configured before native admission")
-        if not self._lengths.keys() <= capacities.keys():
+        if not self._rows.keys() <= capacities.keys():
             raise RuntimeError("retire departing native draft rows before admission")
         if len(capacities) > self.max_rows:
             raise ValueError("native draft admission exceeds row capacity")
@@ -363,6 +364,7 @@ class NativePagedDraftCache:
         else:
             self.manager.clear_page_table()
         self._capacities = dict(capacities)
+        self._cursor_metadata.clear()
         self.bind_slots(tuple(capacities))
 
     def bind_slots(self, ids):
@@ -377,15 +379,29 @@ class NativePagedDraftCache:
         return self._bound_slots
 
     def allocate(self, ids, *geometry):
-        if any(sid in self._lengths for sid in ids):
+        if len(set(ids)) != len(ids) or any(sid in self._rows for sid in ids):
             raise ValueError("native draft row is already allocated")
         if any(sid not in self._capacities for sid in ids):
             raise ValueError("native draft rows must be provisioned before allocation")
-        self._lengths.update({sid: torch.zeros((), dtype=torch.int64, device=self.device) for sid in ids})
+        free = [row for row in range(self.max_rows) if row not in self._rows.values()]
+        self._rows.update(zip(ids, free))
+        self._cursor_metadata.clear()
+        indices, _ = self._cursors(ids)
+        self._lengths.index_fill_(0, indices, 0)
+
+    def _cursors(self, ids):
+        """Cache host-owned row mapping and capacity at membership boundaries."""
+        key = tuple(ids)
+        if key not in self._cursor_metadata:
+            self._cursor_metadata[key] = (
+                torch.tensor([self._rows[sid] for sid in ids], dtype=torch.int64, device=self.device),
+                torch.tensor([self._capacities[sid] for sid in ids], dtype=torch.int64, device=self.device),
+            )
+        return self._cursor_metadata[key]
 
     def lengths(self, ids, layer_idx=0):
-        return (torch.stack([self._lengths[sid] for sid in ids]) if ids else
-                torch.empty(0, dtype=torch.int64, device=self.device))
+        indices, _ = self._cursors(ids)
+        return self._lengths.index_select(0, indices)
 
     def slice_rows(self, ids, layer_idx=0):
         from types import SimpleNamespace
@@ -397,31 +413,32 @@ class NativePagedDraftCache:
                 raise ValueError("native draft append counts must be device integer [B]")
             torch._assert_async(((counts >= 0) & (counts <= width)).all(),
                                 "native draft append counts must lie in [0, width]")
-        result = []
-        for row, sid in enumerate(ids):
-            length = self._lengths[sid] + (width if counts is None else counts[row])
-            torch._assert_async(length <= self._capacities[sid], "native draft row exceeds admitted page capacity")
-            result.append(length)
-        return result
+        indices, capacities = self._cursors(ids)
+        lengths = self._lengths.index_select(0, indices) + (width if counts is None else counts)
+        torch._assert_async((lengths <= capacities).all(), "native draft row exceeds admitted page capacity")
+        return lengths
 
     def append(self, ids, layer_idx, k, v=None, *, counts=None):
         lengths = self.validate_append(ids, k.shape[1], counts)
-        for sid, length in zip(ids, lengths):
-            self._lengths[sid].copy_(length)
+        indices, _ = self._cursors(ids)
+        self._lengths.index_copy_(0, indices, lengths)
 
     def rollback(self, ids, accepted_counts):
+        if accepted_counts.shape != (len(ids),) or accepted_counts.dtype not in (torch.int32, torch.int64) or accepted_counts.device != self.device:
+            raise ValueError("native rollback counts must be device integer [B]")
         current = self.lengths(ids)
         torch._assert_async(((accepted_counts >= 0) & (accepted_counts <= current)).all(),
                             "native rollback must truncate a written tail")
-        for row, sid in enumerate(ids):
-            self._lengths[sid].copy_(accepted_counts[row])
+        indices, _ = self._cursors(ids)
+        self._lengths.index_copy_(0, indices, accepted_counts.to(torch.int64))
 
     def evict(self, ids):
         if ids:
             self.manager.free_pages_for_sequences(ids)
         for sid in ids:
-            del self._lengths[sid]
+            del self._rows[sid]
             del self._capacities[sid]
+        self._cursor_metadata.clear()
 
     @property
     def reserved_bytes(self):
@@ -432,8 +449,8 @@ class NativePagedDraftCache:
         return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}.values())
 
     def stats(self):
-        return dict(num_sequences=len(self._lengths), allocated_bytes=self.reserved_bytes,
-                    logical_lengths=self.lengths(tuple(self._lengths)))
+        return dict(num_sequences=len(self._rows), allocated_bytes=self.reserved_bytes,
+                    logical_lengths=self.lengths(tuple(self._rows)))
 
 
 def create_native_spec_resources(*, settings, model, max_rows, max_cache_tokens, device):
