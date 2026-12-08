@@ -15,8 +15,10 @@ from batchgen.models.hy.hy_v4.eplb import (
     build_fixed_eplb_plan,
     build_rank_eplb_tables,
     load_fixed_eplb_plan,
+    replicate_extra_expert_slots,
     simulate_plan_max_load,
     validate_fixed_eplb_plan,
+    verify_fixed_eplb_plan_consistent,
 )
 
 
@@ -116,6 +118,282 @@ def test_fixed_eplb_plan_validation_fails_closed(tmp_path):
         )
 
 
+    # Non-integer JSON values (float, bool, str) must fail closed before int coercion.
+    for bad_val in (0.9, False, "0"):
+        bad_raw = plan.to_dict()
+        bad_raw["layers"][0][0][0] = bad_val
+        p_bad = tmp_path / f"bad_type_{type(bad_val).__name__}.json"
+        p_bad.write_text(json.dumps(bad_raw), encoding="utf-8")
+        with pytest.raises(ValueError, match="JSON integer"):
+            load_fixed_eplb_plan(
+                p_bad,
+                num_hidden_layers=3,
+                first_k_dense_replace=1,
+                num_logical_experts=16,
+                world_size=4,
+            )
+
+    # Top-level bool/float/str metadata fields must also fail closed.
+    for bad_field, bad_val in (("slots_per_rank", 5.0), ("world_size", "4"), ("schema_version", True)):
+        bad_raw = plan.to_dict()
+        bad_raw[bad_field] = bad_val
+        p_meta = tmp_path / f"bad_meta_{bad_field}.json"
+        p_meta.write_text(json.dumps(bad_raw), encoding="utf-8")
+        with pytest.raises(ValueError, match="JSON integer"):
+            load_fixed_eplb_plan(
+                p_meta,
+                num_hidden_layers=3,
+                first_k_dense_replace=1,
+                num_logical_experts=16,
+                world_size=4,
+            )
+
+
+def test_cross_rank_digest_mismatch_rejected_before_p2p(monkeypatch):
+    """Mismatched map across ranks (even with identical src_r) must fail uniformly."""
+    hists = _skewed_histograms(num_layers=2, num_experts=32)
+    plan_a = build_fixed_eplb_plan(hists, world_size=4, extra_slots_per_rank=2, tp_size=4)
+    raw_b = plan_a.to_dict()
+    orig_e = raw_b["layers"][0][0][8]
+    same_src_base = (orig_e // 8) * 8
+    alt_e = next(e for e in range(same_src_base, same_src_base + 8) if e not in raw_b["layers"][0][0])
+    raw_b["layers"][0][0][8] = alt_e
+    plan_b = HyV4FixedEPLBPlan(
+        schema_version=raw_b["schema_version"],
+        model_type=raw_b["model_type"],
+        first_k_dense_replace=raw_b["first_k_dense_replace"],
+        num_moe_layers=raw_b["num_moe_layers"],
+        num_logical_experts=raw_b["num_logical_experts"],
+        world_size=raw_b["world_size"],
+        base_experts_per_rank=raw_b["base_experts_per_rank"],
+        slots_per_rank=raw_b["slots_per_rank"],
+        layers=tuple(tuple(tuple(s) for s in rt) for rt in raw_b["layers"]),
+        source="plan_b.json",
+    )
+    validate_fixed_eplb_plan(
+        plan_b, num_hidden_layers=3, first_k_dense_replace=1, num_logical_experts=32, world_size=4
+    )
+    assert plan_a.canonical_digest() != plan_b.canonical_digest()
+
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+
+    def _gather_same(out_list, local_t, group=None):
+        for dst in out_list:
+            dst.copy_(local_t)
+
+    monkeypatch.setattr(dist, "all_gather", _gather_same)
+    verify_fixed_eplb_plan_consistent(plan_a, rank=0, device=torch.device("cpu"))
+
+    digests = [plan_b.canonical_digest()] + [plan_a.canonical_digest()] * 3
+
+    def _gather_mismatch(out_list, local_t, group=None):
+        for r, dst in enumerate(out_list):
+            dst.copy_(torch.tensor(list(digests[r]), dtype=torch.uint8))
+
+    monkeypatch.setattr(dist, "all_gather", _gather_mismatch)
+    for r in range(4):
+        p = plan_b if r == 0 else plan_a
+        with pytest.raises(ValueError, match="map mismatch across ranks"):
+            verify_fixed_eplb_plan_consistent(p, rank=r, device=torch.device("cpu"))
+
+
+def test_replicate_extra_expert_slots_p2p_weight_identity(monkeypatch):
+    """Verify P2P extra-slot replication copies the exact logical expert weights across ranks."""
+    import torch.distributed as dist
+
+    hists = _skewed_histograms(num_layers=1, num_experts=32)
+    plan = build_fixed_eplb_plan(hists, world_size=4, extra_slots_per_rank=2, tp_size=4)
+    w13_bases = [
+        torch.stack([torch.full((4, 8), float(r * 8 + j + 1)) for j in range(8)])
+        for r in range(4)
+    ]
+    w2_bases = [
+        torch.stack([torch.full((8, 2), float(-(r * 8 + j + 1))) for j in range(8)])
+        for r in range(4)
+    ]
+    rank_ops = {}
+
+    class _FakeP2POp:
+        def __init__(self, op, tensor, peer, group=None):
+            self.op = op
+            self.tensor = tensor
+            self.peer = peer
+
+    class _FakeReq:
+        def wait(self):
+            pass
+
+    recorded = []
+
+    def _fake_batch(ops):
+        recorded.extend(ops)
+        return [_FakeReq()]
+
+    monkeypatch.setattr(dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(dist, "batch_isend_irecv", _fake_batch)
+    outputs = {}
+    for r in range(4):
+        recorded.clear()
+        outputs[r] = replicate_extra_expert_slots(
+            w13_bases[r], w2_bases[r], plan, 0, rank=r
+        )
+        rank_ops[r] = list(recorded)
+
+    sends = {}
+    recvs = {}
+    for r, ops in rank_ops.items():
+        for op in ops:
+            if op.op is dist.isend:
+                sends.setdefault((r, op.peer), []).append(op.tensor)
+            elif op.op is dist.irecv:
+                recvs.setdefault((op.peer, r), []).append(op.tensor)
+    assert set(sends.keys()) == set(recvs.keys())
+    for key, send_list in sends.items():
+        recv_list = recvs[key]
+        assert len(send_list) == len(recv_list)
+        for src_t, dst_t in zip(send_list, recv_list):
+            dst_t.copy_(src_t)
+
+    for r in range(4):
+        w13_full, w2_full = outputs[r]
+        assert w13_full.shape[0] == 10
+        for slot_idx, logical_e in enumerate(plan.layers[0][r]):
+            assert torch.all(w13_full[slot_idx] == float(logical_e + 1))
+            assert torch.all(w2_full[slot_idx] == float(-(logical_e + 1)))
+
+
+def test_decode_step_graph_eplb_pairing_invariant():
+    """HyV4DecodeStepGraph.__init__ must fail fast on mismatched or incomplete EPLB state."""
+    from batchgen.models.hy.hy_v4.decode_cuda_graph import HyV4DecodeStepGraph
+
+    cfg = SimpleNamespace(
+        hidden_size=64,
+        num_experts_per_tok=2,
+        num_hidden_layers=3,
+        first_k_dense_replace=1,
+        index_topk=4,
+        index_n_heads=2,
+        index_head_dim=8,
+        kv_lora_rank=16,
+        qk_rope_head_dim=8,
+        indexer_types=("full", "full", "full"),
+    )
+    dummy_tables = (
+        torch.full((2, 16), -1, dtype=torch.int32),
+        torch.ones((2, 16), dtype=torch.int32),
+        torch.full((2, 16), -1, dtype=torch.int32),
+    )
+    dummy_tables[0][0, 0] = 9
+    dummy_shards = {
+        1: (torch.zeros(10, 4, 4), torch.zeros(10, 4, 4)),
+        2: (torch.zeros(10, 4, 4), torch.zeros(10, 4, 4)),
+    }
+
+    def _make(shards, tables):
+        return HyV4DecodeStepGraph(
+            model=SimpleNamespace(),
+            model_config=cfg,
+            device=torch.device("cpu"),
+            rank=0,
+            world_size=1,
+            tp_size=1,
+            tp_rank=0,
+            tp_group=None,
+            max_context_length=64,
+            shared_expert_weights={},
+            eplb_shards=shards,
+            eplb_tables=tables,
+        )
+
+    with pytest.raises(ValueError, match="both be set or both be None"):
+        _make(None, dummy_tables)
+    with pytest.raises(ValueError, match="both be set or both be None"):
+        _make(dummy_shards, None)
+    with pytest.raises(ValueError, match="missing MoE layers"):
+        _make({1: dummy_shards[1]}, dummy_tables)
+    small_shards = {
+        1: (torch.zeros(8, 4, 4), torch.zeros(8, 4, 4)),
+        2: (torch.zeros(10, 4, 4), torch.zeros(10, 4, 4)),
+    }
+    with pytest.raises(ValueError, match="references slot 9 >= shard slots 8"):
+        _make(small_shards, dummy_tables)
+
+
+def test_fixed_eplb_refuses_non_persistent_layout(tmp_path):
+    """--decode-eplb-mode fixed must fail fast in __init__ for non-persistent layouts."""
+    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import (
+        HyV4ParallelStrategyManager,
+    )
+    from batchgen.models.hy.hy_v4.hy_v4_native import PublishedWeights
+    from batchgen.parallel_declaration import (
+        ModuleParallelism,
+        PHASE_DECODE,
+        PHASE_PREFILL,
+        PhaseLayout,
+        RESIDENCY_RESIDENT,
+        RESIDENCY_STREAMED,
+        SCHEME_DP,
+        SCHEME_EP,
+        ServerLayout,
+        UnsupportedLayoutError,
+    )
+
+    hists = _skewed_histograms(num_layers=2, num_experts=16)
+    plan = build_fixed_eplb_plan(hists, world_size=4, extra_slots_per_rank=1, tp_size=4)
+    map_p = tmp_path / "m.json"
+    plan.save_json(map_p)
+
+    loaded_cfg = SimpleNamespace(
+        num_hidden_layers=3,
+        first_k_dense_replace=1,
+        n_routed_experts=16,
+        parameter_server=PublishedWeights.__new__(PublishedWeights),
+    )
+    non_persistent = ServerLayout(
+        prefill=PhaseLayout(
+            phase=PHASE_PREFILL,
+            world_size=4,
+            attention=ModuleParallelism(SCHEME_DP, RESIDENCY_STREAMED, 1),
+            moe=ModuleParallelism(SCHEME_DP, RESIDENCY_STREAMED, 1),
+        ),
+        decode=PhaseLayout(
+            phase=PHASE_DECODE,
+            world_size=4,
+            attention=ModuleParallelism(SCHEME_DP, RESIDENCY_RESIDENT, 1),
+            moe=ModuleParallelism(SCHEME_EP, RESIDENCY_RESIDENT, 4),
+        ),
+    )
+    engine_cfg = SimpleNamespace(
+        Basic_Config=SimpleNamespace(
+            world_size=4,
+            rank=0,
+            enable_cuda_graphs=False,
+            server_layout=non_persistent,
+            decode_eplb_mode="fixed",
+            decode_eplb_map=str(map_p),
+        ),
+        EP_Config=SimpleNamespace(
+            offloading_ratio=0.0,
+            enable_offloading=False,
+            num_local_expert_per_layer=4,
+        ),
+    )
+    with pytest.raises(UnsupportedLayoutError, match="persistent resident"):
+        HyV4ParallelStrategyManager(
+            loaded_cfg,
+            engine_cfg,
+            model_config=SimpleNamespace(),
+            core_engine=None,
+            skeleton_state_dict=None,
+            local_rank=0,
+            global_rank=0,
+            world_size=4,
+        )
+
+
 def test_fixed_eplb_exact_partition_and_routing_equivalence_cpu():
     """Every (token, topk_slot) is owned by exactly one rank and matches canonical sum."""
     torch.manual_seed(17)
@@ -184,7 +462,7 @@ def test_fixed_eplb_exact_partition_and_routing_equivalence_cpu():
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not fused_ops.HAS_TRITON, reason="CUDA Triton required")
 def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
-    """CUDA Triton unpack + fused_hy4_router_gemm_topk with EPLB match CPU reference bit-for-bit."""
+    """CUDA Triton unpack + fused_hy4_router_gemm_topk + CUDA graph replay with EPLB."""
     torch.manual_seed(23)
     world_size, num_experts, k_dim, top_k, m = 32, 256, 6144, 8, 96
     hists = _skewed_histograms(num_layers=2, num_experts=num_experts)
@@ -226,6 +504,36 @@ def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
     assert torch.equal(hits_unpack[:m - 7], torch.ones(m - 7, top_k, device="cuda", dtype=torch.int32))
     assert torch.equal(hits_unpack[m - 7:], torch.zeros(7, top_k, device="cuda", dtype=torch.int32))
     assert torch.equal(hits_topk, hits_unpack)
+
+    # Real CUDA graph capture + dynamic input replay on rank 0 EPLB routing path.
+    ls0, rc0, rr0 = build_rank_eplb_tables(plan, 0, torch.device("cuda"))
+    tables0 = (ls0[0], rc0[0], rr0[0])
+    static_x = x.clone()
+    ref_w0, ref_i0 = fused_ops.fused_hy4_router_gemm_topk(
+        static_x, w, bias, top_k=top_k, norm_topk_prob=True,
+        routed_scaling_factor=1.0, expert_start=0, num_local_experts=8,
+        valid_mask=valid_mask, eplb_tables=tables0,
+    )
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        g_w, g_i = fused_ops.fused_hy4_router_gemm_topk(
+            static_x, w, bias, top_k=top_k, norm_topk_prob=True,
+            routed_scaling_factor=1.0, expert_start=0, num_local_experts=8,
+            valid_mask=valid_mask, eplb_tables=tables0,
+        )
+    g.replay()
+    assert torch.equal(g_w, ref_w0)
+    assert torch.equal(g_i, ref_i0)
+    new_x = torch.randn_like(static_x)
+    static_x.copy_(new_x)
+    g.replay()
+    exp_w, exp_i = fused_ops.fused_hy4_router_gemm_topk(
+        new_x, w, bias, top_k=top_k, norm_topk_prob=True,
+        routed_scaling_factor=1.0, expert_start=0, num_local_experts=8,
+        valid_mask=valid_mask, eplb_tables=tables0,
+    )
+    assert torch.equal(g_w, exp_w)
+    assert torch.equal(g_i, exp_i)
 
 
 def test_hy4_manager_declares_decode_eplb_support():

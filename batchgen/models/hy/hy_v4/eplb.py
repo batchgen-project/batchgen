@@ -9,12 +9,14 @@ prefill changes) and adds optional redundant hot-expert replicas in slots
 At decode time, every token routed to a replicated logical expert ``e`` with
 ``R_e`` replicas across the EP world is deterministically owned by the single
 rank whose ``replica_rank[e] == token_idx % R_e``. This requires zero host
-synchronization, is 100% CUDA-graph safe, and preserves exact BF16/FP32 output
-equivalence with canonical EP.
+synchronization, is 100% CUDA-graph safe, and preserves exact token-expert
+ownership equivalence with canonical EP (decode outputs match canonical EP up
+to BF16 collective summation order).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +61,13 @@ class HyV4FixedEPLBPlan:
             "slots_per_rank": self.slots_per_rank,
             "layers": [[list(slots) for slots in ranks] for ranks in self.layers],
         }
+
+    def canonical_digest(self) -> bytes:
+        """Return a deterministic 32-byte SHA-256 digest of the plan contents."""
+        payload = json.dumps(
+            self.to_dict(), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(payload).digest()
 
     def save_json(self, path: str | Path) -> None:
         Path(path).write_text(
@@ -206,19 +215,61 @@ def load_fixed_eplb_plan(
     missing = [k for k in required if k not in raw]
     if missing:
         raise ValueError(f"HY4 fixed EPLB map {resolved} missing keys: {missing}")
-    layers = tuple(
-        tuple(tuple(int(e) for e in slots) for slots in rank_table)
-        for rank_table in raw["layers"]
-    )
+    def _require_strict_int(val: object, field: str) -> int:
+        if type(val) is not int:
+            raise ValueError(
+                f"HY4 fixed EPLB map {resolved}: {field} must be a JSON integer, "
+                f"got {type(val).__name__} ({val!r})"
+            )
+        return val
+
+    raw_layers = raw["layers"]
+    if not isinstance(raw_layers, list):
+        raise ValueError(
+            f"HY4 fixed EPLB map {resolved}: layers must be a JSON array"
+        )
+    parsed_layers = []
+    for l_idx, rank_table in enumerate(raw_layers):
+        if not isinstance(rank_table, list):
+            raise ValueError(
+                f"HY4 fixed EPLB map {resolved} layer {l_idx}: must be a JSON array"
+            )
+        parsed_ranks = []
+        for r_idx, slots in enumerate(rank_table):
+            if not isinstance(slots, list):
+                raise ValueError(
+                    f"HY4 fixed EPLB map {resolved} layer {l_idx} rank {r_idx}: "
+                    "must be a JSON array"
+                )
+            parsed_ranks.append(
+                tuple(
+                    _require_strict_int(e, f"layers[{l_idx}][{r_idx}][{s_idx}]")
+                    for s_idx, e in enumerate(slots)
+                )
+            )
+        parsed_layers.append(tuple(parsed_ranks))
+    layers = tuple(parsed_layers)
+    model_type = raw["model_type"]
+    if not isinstance(model_type, str):
+        raise ValueError(
+            f"HY4 fixed EPLB map {resolved}: model_type must be a string, "
+            f"got {type(model_type).__name__}"
+        )
     plan = HyV4FixedEPLBPlan(
-        schema_version=int(raw["schema_version"]),
-        model_type=str(raw["model_type"]),
-        first_k_dense_replace=int(raw["first_k_dense_replace"]),
-        num_moe_layers=int(raw["num_moe_layers"]),
-        num_logical_experts=int(raw["num_logical_experts"]),
-        world_size=int(raw["world_size"]),
-        base_experts_per_rank=int(raw["base_experts_per_rank"]),
-        slots_per_rank=int(raw["slots_per_rank"]),
+        schema_version=_require_strict_int(raw["schema_version"], "schema_version"),
+        model_type=model_type,
+        first_k_dense_replace=_require_strict_int(
+            raw["first_k_dense_replace"], "first_k_dense_replace"
+        ),
+        num_moe_layers=_require_strict_int(raw["num_moe_layers"], "num_moe_layers"),
+        num_logical_experts=_require_strict_int(
+            raw["num_logical_experts"], "num_logical_experts"
+        ),
+        world_size=_require_strict_int(raw["world_size"], "world_size"),
+        base_experts_per_rank=_require_strict_int(
+            raw["base_experts_per_rank"], "base_experts_per_rank"
+        ),
+        slots_per_rank=_require_strict_int(raw["slots_per_rank"], "slots_per_rank"),
         layers=layers,
         source=str(resolved),
     )
@@ -387,6 +438,44 @@ def build_rank_eplb_tables(
     )
 
 
+def verify_fixed_eplb_plan_consistent(
+    plan: HyV4FixedEPLBPlan,
+    *,
+    rank: int,
+    device: torch.device,
+    group=None,
+) -> None:
+    """Verify every rank loaded the identical fixed EPLB map before any P2P transfer.
+
+    Exchanges each rank's 32-byte canonical SHA-256 digest via ``all_gather``
+    so mismatched map files across nodes fail closed uniformly on all ranks
+    instead of silently transferring weights for a different logical expert.
+    """
+    if plan.world_size <= 1:
+        return
+    if not (dist.is_available() and dist.is_initialized()):
+        raise RuntimeError(
+            "HY4 fixed EPLB cross-rank consistency check requires an initialized "
+            f"torch.distributed process group for world_size={plan.world_size}"
+        )
+    local_bytes = list(plan.canonical_digest())
+    local_t = torch.tensor(local_bytes, dtype=torch.uint8, device=device)
+    gathered = [
+        torch.empty_like(local_t) for _ in range(plan.world_size)
+    ]
+    dist.all_gather(gathered, local_t, group=group)
+    ref = bytes(gathered[0].cpu().tolist())
+    mismatched = [
+        r for r, t in enumerate(gathered) if bytes(t.cpu().tolist()) != ref
+    ]
+    if mismatched:
+        raise ValueError(
+            f"HY4 fixed EPLB map mismatch across ranks before P2P replication "
+            f"(rank={rank}, source={plan.source}, mismatched_ranks={mismatched}, "
+            f"rank0_sha256={ref.hex()[:16]}). Ensure every node loads the exact same map file."
+        )
+
+
 def replicate_extra_expert_slots(
     w13_base: torch.Tensor,
     w2_base: torch.Tensor,
@@ -507,4 +596,5 @@ __all__ = [
     "replicate_extra_expert_slots",
     "simulate_plan_max_load",
     "validate_fixed_eplb_plan",
+    "verify_fixed_eplb_plan_consistent",
 ]

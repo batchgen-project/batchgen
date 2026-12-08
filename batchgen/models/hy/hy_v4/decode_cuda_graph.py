@@ -246,6 +246,45 @@ class HyV4DecodeStepGraph:
         self.dp_gloo_group = dp_gloo_group
         self._eplb_shards = dict(eplb_shards) if eplb_shards is not None else None
         self._eplb_tables = eplb_tables
+        if (self._eplb_shards is None) != (self._eplb_tables is None):
+            raise ValueError(
+                "HyV4DecodeStepGraph: eplb_shards and eplb_tables must both be set "
+                "or both be None"
+            )
+        if self._eplb_shards is not None:
+            if not (isinstance(self._eplb_tables, tuple) and len(self._eplb_tables) == 3):
+                raise ValueError(
+                    "HyV4DecodeStepGraph: eplb_tables must be a 3-tuple "
+                    "(local_slot, replica_count, replica_rank)"
+                )
+            first_moe = int(model_config.first_k_dense_replace)
+            num_moe = int(model_config.num_hidden_layers) - first_moe
+            local_slot_tbl = self._eplb_tables[0]
+            if local_slot_tbl.shape[0] != num_moe:
+                raise ValueError(
+                    f"HyV4DecodeStepGraph: eplb_tables has {local_slot_tbl.shape[0]} "
+                    f"MoE layers, expected {num_moe}"
+                )
+            expected_layers = set(range(first_moe, int(model_config.num_hidden_layers)))
+            missing_layers = sorted(expected_layers - set(self._eplb_shards.keys()))
+            if missing_layers:
+                raise ValueError(
+                    "HyV4DecodeStepGraph: eplb_shards missing MoE layers "
+                    f"{missing_layers[:5]} (total missing={len(missing_layers)})"
+                )
+            for l_idx in sorted(expected_layers):
+                w13_e, w2_e = self._eplb_shards[l_idx]
+                if w13_e.shape[0] != w2_e.shape[0]:
+                    raise ValueError(
+                        f"HyV4DecodeStepGraph: layer {l_idx} EPLB w13 slots "
+                        f"({w13_e.shape[0]}) != w2 slots ({w2_e.shape[0]})"
+                    )
+                max_slot = int(local_slot_tbl[l_idx - first_moe].max().item())
+                if max_slot >= w13_e.shape[0]:
+                    raise ValueError(
+                        f"HyV4DecodeStepGraph: layer {l_idx} EPLB table references "
+                        f"slot {max_slot} >= shard slots {w13_e.shape[0]}"
+                    )
         self._dp_comm = None
         self._tp_comm = None
         self._shared_stream = (
@@ -705,11 +744,16 @@ class HyV4DecodeStepGraph:
         guw, dw = self._shared_expert_packed[layer_idx]
         eplb_shards = getattr(self, "_eplb_shards", None)
         eplb_tables = getattr(self, "_eplb_tables", None)
-        if eplb_shards is not None and layer_idx in eplb_shards:
-            w13, w2 = eplb_shards[layer_idx]
-        else:
-            w13, w2 = resident.w13, resident.w2
+        if (eplb_shards is None) != (eplb_tables is None):
+            raise RuntimeError(
+                "HyV4DecodeStepGraph: inconsistent EPLB state (eplb_shards vs eplb_tables)"
+            )
         if eplb_tables is not None:
+            if layer_idx not in eplb_shards:
+                raise KeyError(
+                    f"HyV4DecodeStepGraph: missing EPLB shard for MoE layer {layer_idx}"
+                )
+            w13, w2 = eplb_shards[layer_idx]
             moe_l = layer_idx - int(self.model_config.first_k_dense_replace)
             layer_eplb: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
                 eplb_tables[0][moe_l],
@@ -717,6 +761,7 @@ class HyV4DecodeStepGraph:
                 eplb_tables[2][moe_l],
             )
         else:
+            w13, w2 = resident.w13, resident.w2
             layer_eplb = None
 
         route_eplb_kw = {"eplb_tables": layer_eplb} if layer_eplb is not None else {}

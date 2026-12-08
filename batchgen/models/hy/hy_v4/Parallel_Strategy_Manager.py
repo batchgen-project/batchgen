@@ -40,6 +40,7 @@ from .eplb import (
     build_rank_eplb_tables,
     load_fixed_eplb_plan,
     replicate_extra_expert_slots,
+    verify_fixed_eplb_plan_consistent,
 )
 from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
@@ -541,10 +542,11 @@ class HyV4ParallelStrategyManager:
         self._decode_eplb_shards = {}
         self._decode_eplb_tables = None
         if self._decode_eplb_mode == "fixed":
-            if layout.decode.moe.residency != RESIDENCY_RESIDENT:
+            if not self._can_persist_phase_instances():
                 raise UnsupportedLayoutError(
                     "HyV4ParallelStrategyManager.__init__: --decode-eplb-mode fixed "
-                    f"requires resident decode MoE, got {layout.decode.moe.residency!r}"
+                    "requires the persistent resident attention+MoE decode-graph layout "
+                    f"(prefill={layout.prefill}, decode={layout.decode})"
                 )
             self._decode_eplb_plan = load_fixed_eplb_plan(
                 self._decode_eplb_map,
@@ -1157,6 +1159,13 @@ class HyV4ParallelStrategyManager:
                     return weights.host[key]
                 alt = key.replace("routed_expert_", "expert_", 1)
                 return weights.host[alt]
+
+            if self._decode_eplb_plan is not None and not self._decode_eplb_shards:
+                verify_fixed_eplb_plan_consistent(
+                    self._decode_eplb_plan,
+                    rank=self.global_rank,
+                    device=device,
+                )
 
             for i in range(config.first_k_dense_replace, len(model.model.layers)):
                 if i in self._resident_ep_shards:
