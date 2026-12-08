@@ -13,7 +13,7 @@ MODULE_CONTRACT = {
     "purpose": "Retain committed target features on the host across phase changes and GPU eviction.",
     "state_lifetime": "process",
     "owned_mutable_state": ("SpecHiddenTapStore.entries", "SpecHiddenTapStore.staging",
-                            "SpecHiddenTapStore.prefixes"),
+                            "SpecHiddenTapStore.prefixes", "SpecTapEntry._buffers"),
     "allowed_collaborators": ("batchgen.contracts.spec_algorithm",),
 }
 
@@ -26,6 +26,28 @@ class SpecTapEntry:
     last_token: int
     selections: dict[int, torch.Tensor] = field(default_factory=dict)
     capture_spec: CaptureSpec | None = None
+    _buffers: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    @torch.inference_mode()
+    def append(self, key, prefix, suffix):
+        """Append at a host cursor; geometric growth amortizes history copies.
+
+        Public histories remain logical-length views. Prefix snapshots own
+        their storage, and no append overwrites a previously committed token.
+        """
+        if prefix.dtype != suffix.dtype or prefix.shape[1:] != suffix.shape[1:]:
+            raise ValueError("appended target history must preserve dtype and shape")
+        start, end = prefix.shape[0], prefix.shape[0] + suffix.shape[0]
+        buffer = self._buffers.get(key)
+        if buffer is None or buffer.shape[0] < end:
+            capacity = max(1, start)
+            while capacity < end:
+                capacity *= 2
+            buffer = prefix.new_empty((capacity, *prefix.shape[1:]))
+            buffer[:start].copy_(prefix)
+            self._buffers[key] = buffer
+        buffer[start:end].copy_(suffix)
+        return buffer[:end]
 
     @property
     def hidden_taps(self):
@@ -79,8 +101,11 @@ class SpecHiddenTapStore:
                    (entry.input_ids, *entry.hidden_history.values(), *entry.selections.values()))
         if size > self.prefix_capacity_bytes:
             return
-        snapshot = SpecTapEntry(dict(entry.hidden_history), entry.input_ids, entry.last_token,
-                                dict(entry.selections), entry.capture_spec)
+        # Store only logical bytes: retaining cursor-buffer views would charge
+        # their lengths while keeping the larger backing allocations alive.
+        snapshot = SpecTapEntry({layer: value.clone() for layer, value in entry.hidden_history.items()},
+                                entry.input_ids.clone(), entry.last_token,
+                                {layer: value.clone() for layer, value in entry.selections.items()}, entry.capture_spec)
         self.prefixes.pop(key, None)
         self.prefixes[key] = (snapshot, size)
         while sum(size for _, size in self.prefixes.values()) > self.prefix_capacity_bytes:
@@ -294,15 +319,17 @@ class SpecHiddenTapStore:
                 continue
             old = self.entries[uuid]
             old.hidden_history = {
-                layer: torch.cat((old.hidden_history[layer], tensor[row, :count]))
+                layer: old.append(("tap", layer), old.hidden_history[layer], tensor[row, :count])
                 for layer, tensor in taps.items()
             }
-            old.input_ids = torch.cat((old.input_ids, ids[row, :count]))
+            old.input_ids = old.append("ids", old.input_ids, ids[row, :count])
             old.last_token = int(token_rows[row][count - 1])
             for layer, values in selections.items():
                 prefix = old.selections.get(layer)
                 suffix = values[row, :count]
-                old.selections[layer] = suffix.clone() if prefix is None else torch.cat((prefix, suffix))
+                if prefix is None:
+                    prefix = suffix[:0]
+                old.selections[layer] = old.append(("selection", layer), prefix, suffix)
 
         self._staging_busy.remove(self._staging_leases.pop(id(ids))[0])
 

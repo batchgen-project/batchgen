@@ -153,8 +153,8 @@ class ServingVerifyContexts:
             raise ValueError("native GLM MTP must use layer 78 and target index sharing")
         manager = self.native_resources.manager
         batch, width = positions.shape
-        slots = self._slots(manager, batch, positions.device)
         view = metadata["view"]
+        slots = self.native_resources.slot_indices(view.state.batch_key)
         widths = (view.state.cache_seqlens - positions[:, 0]).clamp(min=0, max=width)
         if hasattr(view, "write_widths"):
             widths = torch.minimum(torch.full_like(widths, width),
@@ -248,7 +248,7 @@ class ServingVerifyContexts:
                     continue
                 idx = layer.layer_idx
                 k, _, table = self.primary.get_layer_kv_with_page_table(idx)
-                aux, _, atable = self.auxiliary.get_layer_kv_with_page_table(idx)
+                aux, _, atable = self.auxiliary.get_layer_kv_with_scoring_page_table(idx)
                 mla[idx] = dict(
                     start_positions=view.state.cache_seqlens,
                     page_table=table.index_select(0, self._slots(self.primary, b, ids.device).long()),
@@ -296,7 +296,7 @@ class ServingVerifyContexts:
             ensure_rotary_tables, write_decode_index_keys_fp8, score_decode_long_rows,
         )
 
-        aux, _, table = self.auxiliary.get_layer_kv_with_page_table(idx)
+        aux, _, table = self.auxiliary.get_layer_kv_with_scoring_page_table(idx)
         slots = self._slots(self.auxiliary, len(view.plan.batch_key), hidden.device).repeat_interleave(view.draft_k + 1)
         cos_table, sin_table = ensure_rotary_tables(module.rotary_emb, self.max_seqlen, hidden.device)
         # Quantize through the released fused operator; -1 slots suppress its
@@ -348,18 +348,33 @@ class NativePagedDraftCache:
     def prepare_rows(self, capacities, *, token_budget=None):
         if self.manager is None:
             raise RuntimeError("joint KV capacity must be configured before native admission")
-        if self._lengths:
-            raise RuntimeError("retire native draft rows before reprovisioning")
+        if not self._lengths.keys() <= capacities.keys():
+            raise RuntimeError("retire departing native draft rows before admission")
         if len(capacities) > self.max_rows:
             raise ValueError("native draft admission exceeds row capacity")
         if any(type(n) is not int or not 0 < n <= self.max_tokens for n in capacities.values()):
             raise ValueError("native draft row capacity must fit the model context")
+        capacities = {sid: max(n, self._capacities.get(sid, 0)) for sid, n in capacities.items()}
         if token_budget is not None and sum((n + 63) // 64 * 64 for n in capacities.values()) > token_budget:
             raise ValueError("native draft admission exceeds the jointly planned token budget")
         if capacities:
             self.manager.allocate_pages_for_sequences(tuple(capacities), list(capacities.values()))
-        self.manager.rebuild_page_table(tuple(capacities))
+            self.manager.rebuild_page_table(tuple(capacities))
+        else:
+            self.manager.clear_page_table()
         self._capacities = dict(capacities)
+        self.bind_slots(tuple(capacities))
+
+    def bind_slots(self, ids):
+        """Stage identity-based slots at the retired membership boundary."""
+        slots = {sid: slot for slot, sid in enumerate(self._capacities)}
+        self._bound_ids = tuple(ids)
+        self._bound_slots = torch.tensor([slots[sid] for sid in ids], dtype=torch.int32, device=self.device)
+
+    def slot_indices(self, ids):
+        if tuple(ids) != self._bound_ids:
+            raise ValueError("bind native draft slots before forwarding a different row order")
+        return self._bound_slots
 
     def allocate(self, ids, *geometry):
         if any(sid in self._lengths for sid in ids):

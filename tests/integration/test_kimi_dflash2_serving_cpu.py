@@ -33,7 +33,7 @@ def cpu_only(monkeypatch):
     torch.set_num_threads(previous)
 
 
-def setup(tmp_path, checkpoint_tokens):
+def setup(tmp_path, checkpoint_tokens, *, cli_budget=None, monkeypatch=None):
     cfg = replace(tiny(), hidden_size=8, hidden_state_layers=(7, 23, 51, 67, 83, 91))
     save_file(independent_state(cfg, torch.bfloat16), str(tmp_path / 'model.safetensors'))
     (tmp_path / 'config.json').write_text(json.dumps(asdict(cfg)))
@@ -52,6 +52,22 @@ def setup(tmp_path, checkpoint_tokens):
         if layer.is_linear_attn:
             layer.self_attn.state_manager = manager
     settings = replace(settings, kda_checkpoint_budget_bytes=checkpoint_tokens * manager.per_sequence_state_bytes())
+    if cli_budget is not None:
+        from tests.test_server_args import server_args_module
+        from tests.server.test_speculative_cli import capture_worker_args
+        monkeypatch.setattr(server_args_module, '_ensure_local_port_free', lambda *a: None)
+        args = server_args_module.prepare_server_args([
+            '--model', 'moonshotai/Kimi-K3.1-Pro', '--world-size', '1',
+            '--host-kv-cache-size', '1', '--storage-path', str(tmp_path / 'storage'),
+            '--speculative-algorithm', 'dflash', '--speculative-draft-model', str(tmp_path),
+            '--speculative-num-tokens', '4',
+            '--speculative-kda-checkpoint-budget-bytes', str(cli_budget)])
+        worker_args = capture_worker_args(args)
+        worker_args.local_rank = worker_args.global_rank = worker_args.device = 0
+        worker = startup(monkeypatch, worker_args=worker_args)
+        settings = worker._spec_settings
+        assert settings.kda_checkpoint_budget_bytes == cli_budget
+
     store = SpecHiddenTapStore(capture_spec=settings.capture_spec)
     seqs = [sequence(i, budget=20) for i in range(2)]
     for seq in seqs:
@@ -83,9 +99,21 @@ def setup(tmp_path, checkpoint_tokens):
         def accepted_selections(self, view, counts):
             return {}
 
-    runtime = ServingSpecRuntime(settings=settings, model=model, store=store, device='cpu',
-        max_cache_tokens=131072, max_rows=2, contexts_factory=Contexts,
-        native_resources_factory=lambda **kwargs: (None, 0))
+    if cli_budget is None:
+        runtime = ServingSpecRuntime(settings=settings, model=model, store=store, device='cpu',
+            max_cache_tokens=131072, max_rows=2, contexts_factory=Contexts,
+            native_resources_factory=lambda **kwargs: (None, 0))
+    else:
+        from batchgen.models import spec_verify_contexts
+        from tests.integration.test_live_serving_worker_spec_wiring import worker_method
+        monkeypatch.setattr(spec_verify_contexts, 'ServingVerifyContexts', Contexts)
+        worker.model, worker.spec_tap_store = model, store
+        worker.torch_device = torch.device('cpu')
+        worker.model_context_length = 131072
+        worker._max_decode_rank_bsz = lambda: 2
+        worker.eos_token_ids = ()
+        worker_method('_ensure_spec_runtime')(worker)
+        runtime = worker._spec_runtime
     records = []
     runtime.bind_pools(primary=DevicePool(2), auxiliary=None, max_seqlen=131072,
         append=lambda **kw: records.append(kw) or {}, record_events=lambda **kw: None)
@@ -161,3 +189,24 @@ def test_cli_worker_autodetects_dflash2_and_binds_capture_spec(tmp_path, monkeyp
     assert worker.max_step_tokens == 5
     assert worker._spec_settings.config.architecture == 'DFlash2DraftModel'
     assert worker.spec_tap_store.capture_spec == worker._spec_settings.capture_spec
+
+
+def test_cli_positive_budget_activates_checkpoint_tier_through_worker_runtime(tmp_path, monkeypatch):
+    settings, _, manager, runtime, _, seqs, _, transactions = setup(
+        tmp_path, 0, cli_budget=2 * 1024**3, monkeypatch=monkeypatch)
+    assert settings.kda_checkpoint_budget_bytes == 2 * 1024**3
+    assert runtime.interface.checkpoint_budget_bytes == manager.get_spec_checkpoint_workspace().allocated_bytes
+    assert runtime.target_state_allocation_bytes == 10 * manager.per_sequence_state_bytes()
+    from batchgen.models.moonshotai.kimi_linear import spec_target
+    def no_recompute(*args, **kwargs):
+        raise AssertionError('checkpoint commit must not repeat the KDA recurrence')
+    monkeypatch.setattr(spec_target, 'kda_advance_accepted_only', no_recompute)
+    stepper = SpecServingStepper(runtime=runtime, inputs=DecodeForwardInputs(), max_step_tokens=5)
+    stepper.bind_rows(seqs, batch_key=(0, 1), row_epochs=(1, 1), model_context_length=131072)
+    plan = DecodeStepPlan(0, 4, 5, 5, (0, 1), (1, 1), (7, 7), (27, 27), (64, 64))
+    outcome = stepper.launch_step(plan, stepper.prepare_step(plan))
+    assert transactions[-1].tier == 'checkpoint'
+    counts = tuple(outcome.device_token_counts.tolist())
+    stepper.retire_tokens(0, outcome.device_tokens.tolist(), counts)
+    stepper.harvest_retired_step(replace(outcome, retired_token_counts=counts, completion_flags=(False, False)))
+    assert runtime.interface._pending is None

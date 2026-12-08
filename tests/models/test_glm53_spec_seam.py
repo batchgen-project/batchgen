@@ -383,7 +383,8 @@ def test_no_new_hot_path_host_syncs():
 
 @pytest.mark.parametrize("batch", [1, 8, 32])
 @pytest.mark.parametrize("k", [1, 3, 15])
-def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch, k):
+@pytest.mark.parametrize("deployment_length", [128, 32768])
+def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch, k, deployment_length):
     ns = dict(torch=torch, nn=nn, AttnWrapperBase=nn.Module)
     load_classes("wrappers.py", {"GLM5AttnWrapper"}, ns,
                  {"forward_verify", "_project_dsa_attn_heads"})
@@ -405,10 +406,10 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
             project=lambda x, *a: torch.zeros(x.shape[0], 4))
 
     class Manager:
-        config = NS(page_size_tokens=4)
+        config = NS(page_size_tokens=64)
         def __init__(self):
             self.table = torch.arange(batch * 32, dtype=torch.int32).reshape(batch, 32)
-            self.cache = torch.zeros(batch * 32, 4, 1, 5)
+            self.cache = torch.zeros(batch * 32, 64, 1, 5)
             self.writes = []
             self.reads = []
 
@@ -416,25 +417,39 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
             self.reads.append(idx)
             return self.cache, None, self.table
 
+        def get_layer_kv_with_scoring_page_table(self, idx):
+            self.reads.append(idx)
+            width = (deployment_length + 63) // 64
+            fixed = torch.full((batch, width), -1, dtype=torch.int32)
+            count = min(width, self.table.shape[1])
+            fixed[:, :count] = self.table[:, :count]
+            return self.cache, None, fixed
+
         def update_layer_decode_tokens(self, k, v, layer, slots, starts, *, valid_token_widths, scale_tensor=None):
             self.writes.append(dict(k_tensor=k, sequence_lengths=starts, slot_indices=slots,
                                     widths=valid_token_widths, scales=scale_tensor))
             assert torch.equal(valid_token_widths, torch.ones_like(starts))
             if scale_tensor is None:
                 pos = starts.long()
-                pages = self.table[slots.long(), pos // 4].long()
-                self.cache[pages, pos % 4] = k[:, 0]
+                pages = self.table[slots.long(), pos // 64].long()
+                self.cache[pages, pos % 64] = k[:, 0]
             else:
                 assert k.dtype == torch.float8_e4m3fn
                 assert scale_tensor.dtype == torch.float32
 
     primary, aux = Manager(), Manager()
-    ctx = context(batch, k + 1, primary=primary, aux=aux)
+    ctx = Glm5VerifyContext.build(
+        cache_seqlens=torch.full((batch,), (1150 if deployment_length == 32768 else 2) + k + 1,
+                                 dtype=torch.int32), tokens_per_sequence=k + 1,
+        primary_slot_indices=torch.arange(batch), aux_slot_indices=torch.arange(batch),
+        primary_manager=primary, aux_manager=aux, max_seqlen=deployment_length,
+    )
     rows = batch * (k + 1)
     observed_lengths, aux_writes, sparse_calls = [], [], []
     def score(**kw):
         observed_lengths.append(kw["cache_seqlens"].clone())
-        assert kw["block_table"].shape[0] == rows
+        assert kw["block_table"].shape == (rows, (deployment_length + 63) // 64)
+        assert kw["max_seqlen"] == deployment_length
         return (kw["cache_seqlens"][:, None] - 1 - torch.arange(4)).clamp(min=0).long()
     attn.indexer = nn.Module()
     attn.indexer.k_norm = nn.Identity()
@@ -452,7 +467,7 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
         for row in range(rows):
             n = int(lengths[row])
             physical = token_rows[row, :n].long()
-            logical = physical - (row // (k + 1)) * 128
+            logical = physical - (row // (k + 1)) * (32 * 64)
             assert torch.all(logical >= 0)
             assert torch.all(logical < ctx.cache_seqlens[row])
             assert len(torch.unique(logical)) == n

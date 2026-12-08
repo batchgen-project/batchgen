@@ -1,0 +1,106 @@
+"""Host history cursor writes, including provenance and snapshot ownership."""
+from dataclasses import replace
+
+import pytest
+import torch
+
+from batchgen.contracts.spec_algorithm import CaptureSpec, CapturedHiddenStates
+from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+
+
+def make_store(length=32768):
+    spec = CaptureSpec((7, 23, 51, 67, 83, 91), hidden_width=4)
+    store = SpecHiddenTapStore(capture_spec=spec)
+    taps = CapturedHiddenStates(
+        {layer: torch.full((length, 4), float(layer)) for layer in spec.target_layer_ids},
+        capture_spec=spec,
+    )
+    store.capture("row", taps, torch.arange(length), length)
+    store.entries["row"].selections[77] = torch.zeros(length, 2, dtype=torch.int32)
+    store.reserve_staging(
+        max_rows=1, max_width=5,
+        tap_shapes={layer: ((4,), torch.float32) for layer in spec.target_layer_ids},
+        selection_widths={77: 2}, pin_memory=False,
+    )
+    return store
+
+
+def append(store, start, count=3):
+    ids = torch.arange(start, start + 5)[None]
+    taps = CapturedHiddenStates(
+        {layer: ids[..., None].expand(1, 5, 4).float() + layer
+         for layer in store.capture_layer_indices}, capture_spec=store.capture_spec,
+    )
+    staged = store.stage(taps, ids, {77: ids[..., None].expand(1, 5, 2).int()})
+    store.retire(("row",), staged, [list(range(start + 1, start + 6))], [count])
+
+
+def pointers(entry):
+    return [v.untyped_storage().data_ptr() for v in
+            (entry.input_ids, *entry.hidden_history.values(), *entry.selections.values())]
+
+
+def test_long_six_tap_history_appends_without_cat_or_steady_reallocation(monkeypatch):
+    store = make_store()
+    monkeypatch.setattr(torch, "cat", lambda *a, **kw: pytest.fail("history concatenation"))
+    append(store, 32768)
+    ptrs = pointers(store.entries["row"])
+    for start in range(32771, 32831, 3):
+        append(store, start)
+        assert pointers(store.entries["row"]) == ptrs
+    entry = store.entries["row"]
+    assert entry.input_ids.tolist() == list(range(32831))
+    for layer, values in entry.hidden_history.items():
+        torch.testing.assert_close(values[:32768], torch.full((32768, 4), float(layer)))
+        expected = torch.arange(32768, 32831)[:, None].expand(-1, 4).float() + layer
+        torch.testing.assert_close(values[32768:], expected)
+    assert entry.last_token == 32831
+    restored, ids = store.restore(("row",), device="cpu")
+    assert restored.capture_spec == store.capture_spec
+    torch.testing.assert_close(ids[0], entry.input_ids)
+    for layer, values in restored.items():
+        torch.testing.assert_close(values[0], entry.hidden_history[layer])
+
+
+def test_growth_prefix_snapshot_mirror_and_zero_accept():
+    store = make_store(3)
+    append(store, 3, 2)
+    store.remember_prefix("row")
+    snapshot, charged = next(iter(store.prefixes.values()))
+    snapshot_ids = snapshot.input_ids.clone()
+    assert charged == sum(v.untyped_storage().nbytes() for v in
+                          (snapshot.input_ids, *snapshot.hidden_history.values(), *snapshot.selections.values()))
+    ptrs = pointers(store.entries["row"])
+    append(store, 5, 0)
+    assert pointers(store.entries["row"]) == ptrs
+    append(store, 5, 3)  # Grow through the old capacity.
+    assert pointers(store.entries["row"]) != ptrs
+    torch.testing.assert_close(snapshot.input_ids, snapshot_ids)
+    assert store.seed_prefix("resumed", list(range(6))) == 6
+    mirror = SpecHiddenTapStore(capture_spec=store.capture_spec)
+    mirror.adopt_mirror(store.mirror_payload(("row",)))
+    assert mirror.restore(("row",), device="cpu")[1].tolist() == [list(range(8))]
+    store.on_sequences_evicted(("row",))
+    assert store.entries["row"].input_ids.numel() == 8
+    store.on_sequences_finished(("row",))
+    assert "row" not in store.entries
+
+
+def test_provenance_failure_does_not_move_cursor():
+    store = make_store(3)
+    taps = CapturedHiddenStates(
+        {layer: torch.ones(1, 1, 4) for layer in store.capture_layer_indices},
+        capture_spec=replace(store.capture_spec, hidden_width=5),
+    )
+    with pytest.raises(ValueError, match="capture spec mismatch"):
+        store.stage(taps, torch.ones(1, 1, dtype=torch.int64))
+    assert store.entries["row"].input_ids.numel() == 3
+    assert not store._staging_busy
+
+
+def test_inference_created_history_can_retire_outside_inference_mode():
+    store = make_store(3)
+    with torch.inference_mode():
+        append(store, 3, 2)
+    append(store, 5, 1)
+    assert store.entries["row"].input_ids.tolist() == list(range(6))
