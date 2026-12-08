@@ -1211,9 +1211,13 @@ class GptOssAttnWrapper(AttnWrapperBase):
         output_attentions: bool = False,
         use_cache: bool = False,
         batch_slice: Optional[Tuple[int, int]] = None,
+        verify: bool = False,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        """Decode forward for single token generation using gpu_paged_kv_manager.
+        """Decode or verify a contiguous suffix using paged GPU KV.
+
+        cache_seqlens includes the entire suffix. Multiple tokens imply verify;
+        explicit verify also supports K=0 without committing candidate host KV.
 
         For BatchGen decode, KV cache is managed by gpu_paged_kv_manager (set as
         class attribute on AttnWrapperBase). This method:
@@ -1224,7 +1228,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         5. Runs GQA attention with sinks
 
         Args:
-            hidden_states: Input tensor [batch, 1, hidden_size]
+            hidden_states: Input tensor [batch, seq_len, hidden_size]
             attention_mask: Optional attention mask
             position_ids: Position IDs for the current token
             past_key_value: Ignored - using gpu_paged_kv_manager instead
@@ -1235,14 +1239,15 @@ class GptOssAttnWrapper(AttnWrapperBase):
         Returns:
             Tuple of (output, None, None) - KV cache managed externally
         """
-        # Decode timing instrumentation
-        do_timing = DecodeTimingStats.enabled
+        batch, seq_len, _ = hidden_states.shape
+        if seq_len < 1:
+            raise ValueError("Decode requires at least one token per sequence")
+        verify = verify or seq_len > 1
+        # Verify must not inherit diagnostic synchronization from vanilla decode.
+        do_timing = DecodeTimingStats.enabled and not verify
         if do_timing:
             torch.cuda.synchronize()
             start_time = time.perf_counter()
-
-        batch, seq_len, _ = hidden_states.shape
-        assert seq_len == 1, "Decode expects single token"
 
         # Handle empty batch (happens when batch < world_size in EP mode)
         if batch == 0 or hidden_states.numel() == 0:
@@ -1251,6 +1256,9 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # Get gpu_paged_kv_manager and cache_seqlens from class-level state
         gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
         cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
+
+        if verify and (gpu_kv_manager is None or cache_seqlens is None):
+            raise ValueError("Verify requires paged KV and total cache_seqlens")
 
         if gpu_kv_manager is None:
             # Fallback to legacy tuple-based cache if paged manager not set
@@ -1275,12 +1283,17 @@ class GptOssAttnWrapper(AttnWrapperBase):
 
             if micro_cache_seqlens.numel() == 0:
                 return (
-                    torch.empty((0, 1, hidden_states.shape[-1]), device=hidden_states.device, dtype=hidden_states.dtype),
+                    torch.empty((0, seq_len, hidden_states.shape[-1]), device=hidden_states.device, dtype=hidden_states.dtype),
                     None,
                     None
                 )
 
-            current_token_position = micro_cache_seqlens - 1
+            if micro_cache_seqlens.shape != (batch,):
+                raise ValueError("cache_seqlens must contain one total length per sequence")
+            current_token_position = (
+                micro_cache_seqlens[:, None] - seq_len
+                + torch.arange(seq_len, device=hidden_states.device, dtype=torch.int32)
+            ).reshape(-1)
 
         # === Stage 1+2: Project Q, K, V + RoPE ===
         if do_timing:
@@ -1293,10 +1306,10 @@ class GptOssAttnWrapper(AttnWrapperBase):
             max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
             cos_table = self.module.rotary_emb.cos_cached[:max_seqlen].to(hidden_states.dtype)
             sin_table = self.module.rotary_emb.sin_cached[:max_seqlen].to(hidden_states.dtype)
-            rope_cos = cos_table[current_token_position]  # [batch, head_dim]
-            rope_sin = sin_table[current_token_position]  # [batch, head_dim]
+            rope_cos = cos_table[current_token_position]  # [batch * seq_len, head_dim]
+            rope_sin = sin_table[current_token_position]  # [batch * seq_len, head_dim]
 
-            hidden_2d = hidden_states.view(batch, -1)
+            hidden_2d = hidden_states.reshape(batch * seq_len, -1)
             query, key, value = cuda_qkv_wgmma(
                 hidden_2d, self.module.qkv_proj.weight, self.module.qkv_proj.bias,
                 self.q_size, self.kv_size, None,
@@ -1317,8 +1330,8 @@ class GptOssAttnWrapper(AttnWrapperBase):
             if cache_seqlens is not None:
                 max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
                 cos, sin = self.module.rotary_emb(value.transpose(1, 2), seq_len=max_seqlen)
-                cos = cos[current_token_position].unsqueeze(1)
-                sin = sin[current_token_position].unsqueeze(1)
+                cos = cos[current_token_position].view(batch, seq_len, self.head_dim)
+                sin = sin[current_token_position].view(batch, seq_len, self.head_dim)
             else:
                 cos, sin = self.module.rotary_emb(value.transpose(1, 2), seq_len=1)
                 cos = cos[:1]
@@ -1346,25 +1359,35 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 print(f"[DECODE ATTN L0] current_token_position[:5]={current_token_position[:5].tolist()} (KV write position)")
             print(f"[DECODE ATTN L0] Expected: write_pos = cache_seqlens - 1")
 
-        # Write KV at position current_token_position (cache_seqlens - 1)
-        # This matches DeepSeek which uses position_ids = cache_seqlens - 1 for KV write
-        gpu_kv_manager.update_layer_decode_new_token(
-            k_tensor=key,
-            v_tensor=value,  # GQA needs V cache (unlike MLA)
-            sequence_lengths=current_token_position if cache_seqlens is not None else torch.zeros(batch, dtype=torch.int32, device=hidden_states.device),
-            layer_idx=self.layer_idx,
-            batch_slice=batch_slice,
-        )
+        # Write every suffix position, including positions crossing page boundaries.
+        from batchgen.kv_cache.gpu_kv_kernels import run_paged_kv_token_update_fused
 
-        # Retrieve paged K, V cache and page table for FlashAttention
         k_cache_layer, v_cache_layer, page_table = gpu_kv_manager.get_layer_kv_with_page_table(
             self.layer_idx
         )
-
-        # Apply batch slice to page_table for micro-batching
-        if batch_slice is not None:
-            start_idx, end_idx = batch_slice
-            page_table = page_table[start_idx:end_idx]
+        slots = gpu_kv_manager.page_table_slot_index_tensor
+        if slots is None:
+            raise ValueError("Decode requires page-table slot indices")
+        if batch_slice is not None and slots.shape[0] != batch:
+            slots = slots[batch_slice[0]:batch_slice[1]]
+        if slots.shape != (batch,):
+            raise ValueError("Page-table slot indices must align with the decode batch")
+        token_positions = current_token_position
+        if token_positions is None:
+            token_positions = torch.zeros(batch, dtype=torch.int32, device=hidden_states.device)
+        run_paged_kv_token_update_fused(
+            k_cache=k_cache_layer,
+            v_cache=v_cache_layer,
+            k_tokens=key.reshape(batch * seq_len, -1),
+            v_tokens=value.reshape(batch * seq_len, -1),
+            page_table=page_table,
+            slot_indices=slots.repeat_interleave(seq_len),
+            token_indices=token_positions,
+            page_size_tokens=gpu_kv_manager.config.page_size_tokens,
+        )
+        # FlashAttention consumes page rows in query order, while the KV writer
+        # indexes the full table through slots (including micro-batch offsets).
+        page_table = page_table.index_select(0, slots.long())
 
         if do_timing:
             torch.cuda.synchronize()
@@ -1424,16 +1447,37 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 q_sample = query[i, 0, 0, :4].cpu().tolist()  # batch i, seq 0, head 0, first 4 dims
                 print(f"[DECODE ATTN L0] seq{i}: Q[:4]={q_sample}")
 
-        attn_output, _ = batchgen_gqa_decode_bf16(
-            q=query,  # [batch, 1, num_heads, head_dim]
-            k_cache=k_cache_layer,  # [num_pages, page_size, num_kv_heads, head_dim]
-            v_cache=v_cache_layer,  # [num_pages, page_size, num_kv_heads, head_dim]
-            cache_seqlens=cache_seqlens_for_attn,
-            block_table=page_table,
-            sinks=self.sinks,
-            softmax_scale=self.scale,
-            sliding_window=self.sliding_window,
-        )
+        if seq_len == 1:
+            attn_output, _ = batchgen_gqa_decode_bf16(
+                q=query,  # [batch, 1, num_heads, head_dim]
+                k_cache=k_cache_layer,  # [num_pages, page_size, num_kv_heads, head_dim]
+                v_cache=v_cache_layer,  # [num_pages, page_size, num_kv_heads, head_dim]
+                cache_seqlens=cache_seqlens_for_attn,
+                block_table=page_table,
+                sinks=self.sinks,
+                softmax_scale=self.scale,
+                sliding_window=self.sliding_window,
+            )
+        else:
+            from batchgen.attention.gqa.fa_extend import gqa_extend_fa
+
+            cu_seqlens_q = torch.arange(
+                batch + 1, device=query.device, dtype=torch.int32
+            ) * seq_len
+            attn_output, lse = gqa_extend_fa(
+                q=query.reshape(batch * seq_len, self.num_heads, self.head_dim),
+                k_cache=k_cache_layer,
+                v_cache=v_cache_layer,
+                cache_seqlens=cache_seqlens_for_attn,
+                page_table=page_table,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=seq_len,
+                sinks=self.sinks,
+                softmax_scale=self.scale,
+                sliding_window=self.sliding_window,
+            )
+            if self.sinks is not None and lse is None:
+                raise RuntimeError("Verify attention requires LSE for sink correction")
 
         if do_timing:
             torch.cuda.synchronize()
@@ -1443,8 +1487,8 @@ class GptOssAttnWrapper(AttnWrapperBase):
         if do_timing:
             t0 = time.perf_counter()
 
-        # Reshape output: [batch, 1, num_heads, head_dim] -> [batch, 1, hidden_size]
-        attn_output = attn_output.view(batch, 1, self.num_heads * self.head_dim)
+        # Restore sequence axes before the output projection.
+        attn_output = attn_output.reshape(batch, seq_len, self.num_heads * self.head_dim)
 
         # Output projection
         attn_output = self.module.o_proj(attn_output)
@@ -1462,7 +1506,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # This ensures host KV is updated when sequences go ON_HOLD
         # CRITICAL: GPT-OSS uses GQA with separate K and V caches, so we MUST pass both!
         kv_append_callback = AttnWrapperBase.current_phase_state().kv_append_callback
-        if kv_append_callback is not None:
+        if kv_append_callback is not None and not verify:
             # Host KV manager expects [B, T, H, D] shape (4D tensor)
             # key/value are already [batch, 1, num_kv_heads, head_dim] - pass directly
             k_for_host = key    # [batch, 1, num_kv_heads, head_dim]
@@ -2059,6 +2103,14 @@ class GptOssAttnWrapper(AttnWrapperBase):
         Returns:
             Tuple of (output, attn_weights, kv_cache)
         """
+        verify = kwargs.get("verify", False) or (
+            self.phase_state.phase == "decode" and hidden_states.shape[1] > 1
+        )
+        if verify and self.phase_state.phase != "decode":
+            raise ValueError("Verify requires decode phase state")
+        if verify and not self.persistent:
+            raise ValueError("Verify requires resident attention weights")
+
         # Start timing if enabled
         if PrefillTimingStats.enabled and self.phase_state.phase == "prefill":
             torch.cuda.synchronize()
@@ -2124,6 +2176,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 past_key_value=past_key_value,
                 output_attentions=output_attentions,
                 use_cache=use_cache,
+                verify=verify,
             )
 
         # Cleanup: release weight buffer after forward pass

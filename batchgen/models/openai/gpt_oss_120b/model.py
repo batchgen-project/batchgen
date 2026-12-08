@@ -49,6 +49,7 @@ from transformers.modeling_outputs import (
 from batchgen.models.wrappers.expert import skip_idle_streamed_experts
 
 from .configuration_gpt_oss import GptOssConfig
+from .speculative import GptOssCapturedOutput, validate_capture_layer_indices
 
 # CUDA routing kernels (fused gate + dispatch + reduce)
 try:
@@ -1318,6 +1319,7 @@ class GptOssDecoderLayer(nn.Module):
         past_key_value: Optional[Tuple[torch.Tensor]] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        verify: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         debug_layer = os.environ.get("BATCHGEN_DEBUG_LAYER", "0") == "1"
         timing_enabled = DecodeLayerTiming.enabled
@@ -1330,7 +1332,8 @@ class GptOssDecoderLayer(nn.Module):
         # For CUDA graph path: post_attn segment does residual add, so attn_residual=None
         attn_residual = None
         use_graph = (self.cuda_graph_manager is not None
-                     and self._full_attn_segment_name is not None)
+                     and self._full_attn_segment_name is not None
+                     and hidden_states.shape[1] == 1 and not verify)
 
         if use_graph:
             batch_size = hidden_states.shape[0]
@@ -1372,19 +1375,19 @@ class GptOssDecoderLayer(nn.Module):
                     hidden_states, attn_residual = self._forward_attn_eager(
                         hidden_states, attention_mask, position_ids,
                         past_key_value, output_attentions, use_cache,
-                        debug_layer, timing_enabled,
+                        debug_layer, timing_enabled, verify,
                     )
             else:
                 hidden_states, attn_residual = self._forward_attn_eager(
                     hidden_states, attention_mask, position_ids,
                     past_key_value, output_attentions, use_cache,
-                    debug_layer, timing_enabled,
+                    debug_layer, timing_enabled, verify,
                 )
         else:
             hidden_states, attn_residual = self._forward_attn_eager(
                 hidden_states, attention_mask, position_ids,
                 past_key_value, output_attentions, use_cache,
-                debug_layer, timing_enabled,
+                debug_layer, timing_enabled, verify,
             )
 
         # ========== MoE BLOCK ==========
@@ -1494,6 +1497,7 @@ class GptOssDecoderLayer(nn.Module):
         use_cache: bool,
         debug_layer: bool = False,
         timing_enabled: bool = False,
+        verify: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Eager attention forward (original path).
 
@@ -1519,6 +1523,7 @@ class GptOssDecoderLayer(nn.Module):
             past_key_value=past_key_value,
             output_attentions=output_attentions,
             use_cache=use_cache,
+            **({"verify": True} if verify else {}),
         )
 
         if timing_enabled:
@@ -1586,7 +1591,11 @@ class GptOssModel(nn.Module):
         use_cache: Optional[bool] = None,
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
+        capture_layer_indices: tuple[int, ...] = (),
+        verify: bool = False,
     ) -> Tuple[torch.Tensor, ...]:
+        validate_capture_layer_indices(capture_layer_indices, len(self.layers))
+        captured_hidden_states = {}
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("Cannot specify both input_ids and inputs_embeds")
         elif input_ids is not None:
@@ -1629,9 +1638,13 @@ class GptOssModel(nn.Module):
                 past_key_value=past_key_value,
                 output_attentions=output_attentions,
                 use_cache=use_cache,
+                **({"verify": True} if verify else {}),
             )
 
             hidden_states = layer_outputs[0]
+            if idx in capture_layer_indices:
+                # Own the snapshot even when a later graph reuses its output storage.
+                captured_hidden_states[idx] = hidden_states.clone()
 
             # Debug: Track hidden state statistics per layer
             if os.environ.get("BATCHGEN_DEBUG_HIDDEN", "0") == "1":
@@ -1689,7 +1702,8 @@ class GptOssModel(nn.Module):
         # Print timing summary if enabled
         DecodeLayerTiming.print_summary()
 
-        return (hidden_states, next_cache, all_hidden_states, all_self_attns)
+        outputs = (hidden_states, next_cache, all_hidden_states, all_self_attns)
+        return outputs + (captured_hidden_states,) if capture_layer_indices else outputs
 
 
 class GptOss(nn.Module):
@@ -1722,6 +1736,8 @@ class GptOss(nn.Module):
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = True,
+        capture_layer_indices: tuple[int, ...] = (),
+        verify: bool = False,
     ) -> Union[Tuple[torch.Tensor, ...], CausalLMOutputWithPast]:
         outputs = self.model(
             input_ids=input_ids,
@@ -1732,6 +1748,8 @@ class GptOss(nn.Module):
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
+            capture_layer_indices=capture_layer_indices,
+            verify=verify,
         )
 
         hidden_states = outputs[0]
@@ -1765,13 +1783,55 @@ class GptOss(nn.Module):
             output = (logits,) + outputs[1:]
             return (loss,) + output if loss is not None else output
 
-        return CausalLMOutputWithPast(
+        output_type = GptOssCapturedOutput if capture_layer_indices else CausalLMOutputWithPast
+        return output_type(
             loss=loss,
             logits=logits,
             past_key_values=outputs[1],
             hidden_states=outputs[2],
             attentions=outputs[3],
+            **({"captured_hidden_states": outputs[4]} if capture_layer_indices else {}),
         )
+
+    def verify_forward(
+        self,
+        input_ids: torch.LongTensor,
+        *,
+        capture_layer_indices: tuple[int, ...] = (),
+        position_ids: Optional[torch.LongTensor] = None,
+    ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        """Return all token logits and requested residual taps for [B, K+1].
+
+        The caller binds decode phase state with preallocated paged KV and
+        cache_seqlens INCLUDING all K+1 candidates. This writes candidate GPU
+        KV without advancing lengths or appending unaccepted KV to host memory.
+        The caller owns accept/rollback and any distributed MoE token capacity.
+        Per-layer single-token graphs are ineligible for verification.
+        """
+        if input_ids.ndim != 2 or input_ids.shape[1] < 1:
+            raise ValueError("verify_forward expects input_ids with shape [B, K+1]")
+        outputs = self(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            capture_layer_indices=capture_layer_indices,
+            verify=True,
+            use_cache=False,
+            return_dict=True,
+        )
+        captured = outputs.captured_hidden_states if capture_layer_indices else {}
+        return outputs.logits, captured
+
+    def get_spec_target_interface(self) -> dict:
+        """Expose callable embedding/head modules, dimensions, and verification."""
+        return {
+            "embed_tokens": self.model.embed_tokens,
+            "lm_head": self.lm_head,
+            "hidden_size": self.config.hidden_size,
+            "num_layers": self.config.num_hidden_layers,
+            "vocab_size": self.config.vocab_size,
+            "has_linear_attention_state": False,
+            "verify_forward": self.verify_forward,
+        }
 
     def prepare_inputs_for_generation(
         self,

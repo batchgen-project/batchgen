@@ -23,6 +23,7 @@ import torch
 
 from batchgen.cuda_graph.graph_manager import TensorSpec
 from batchgen.models.wrappers.attention import AttnWrapperBase
+from .speculative import validate_capture_layer_indices
 
 logger = logging.getLogger(__name__)
 
@@ -691,6 +692,7 @@ class WholeModelSegment:
         vocab_size: int,
         hidden_size: int,
         max_bucket_size: int = 128,
+        capture_layer_indices: tuple[int, ...] = (),
     ):
         self.model = model
         self.max_bucket_size = max_bucket_size
@@ -704,6 +706,10 @@ class WholeModelSegment:
         # KV dimensions for offload buffers
         layers = model.model.layers
         self.num_layers = len(layers)
+        self.capture_layer_indices = validate_capture_layer_indices(
+            capture_layer_indices, self.num_layers
+        )
+        self._capture_buffers = {}
         attn0 = layers[0].self_attn
         self.num_kv_heads = attn0.num_kv_heads
         self.head_dim = attn0.head_dim
@@ -740,6 +746,15 @@ class WholeModelSegment:
                         dtype=torch.bfloat16, device=self.device,
                     ),
                 })
+
+        if not self._capture_buffers:
+            self._capture_buffers = {
+                idx: torch.empty(
+                    self.max_bucket_size, 1, self.hidden_size,
+                    dtype=torch.bfloat16, device=self.device,
+                )
+                for idx in self.capture_layer_indices
+            }
 
         # Pre-allocate WGMMA scratch buffers + TMA descriptors (must happen before capture)
         if self.use_wgmma and not hasattr(self, '_normed_scratch'):
@@ -798,9 +813,14 @@ class WholeModelSegment:
         }
 
     def get_static_output_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
-        return {
+        specs = {
             "logits": TensorSpec(("batch_size", self.vocab_size), torch.bfloat16),
         }
+        for idx in self.capture_layer_indices:
+            specs[f"capture_layer_{idx:03d}_hidden"] = TensorSpec(
+                ("batch_size", 1, self.hidden_size), torch.bfloat16
+            )
+        return specs
 
     def forward(
         self,
@@ -924,9 +944,15 @@ class WholeModelSegment:
             else:
                 hidden_states = residual + decoder_layer.mlp(normed)
 
+            if layer_idx in self.capture_layer_indices:
+                self._capture_buffers[layer_idx][:B].copy_(hidden_states)
+
         # === Final norm + lm_head ===
         hidden_states = model.norm(hidden_states)
         logits = self.model.lm_head(hidden_states)  # [B, 1, vocab]
         logits = logits.squeeze(1)  # [B, vocab]
 
-        return {"logits": logits}
+        outputs = {"logits": logits}
+        for idx in self.capture_layer_indices:
+            outputs[f"capture_layer_{idx:03d}_hidden"] = self._capture_buffers[idx][:B]
+        return outputs

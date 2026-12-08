@@ -26,6 +26,8 @@ import pytest
 import torch
 from torch import nn
 
+from batchgen_kernels import post_readiness
+
 import batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager as psm_module
 from batchgen.models.glm.glm5.cuda_graph_policy import (
     should_warmup_cuda_graphs_before_decode,
@@ -425,7 +427,7 @@ def _isolated_worker_class():
         "ExitMode": ExitMode, "PhaseEnterContext": PhaseEnterContext,
         "PhaseKey": PhaseKey, "PHASES": PHASES, "Optional": Optional,
         "torch": torch, "sys": sys, "time": time,
-        "gc": gc, "logging": logging,
+        "gc": gc, "logging": logging, "post_readiness": post_readiness,
         # D5: the worker's release binds the plain engine function's outcome.
         "release_decode_graph_state": release_decode_graph_state,
     }
