@@ -4,8 +4,8 @@ Captures the full 78-layer HY4 transformer body (embedding -> 78x [iHC + MLA
 attention + iHC + dense/resident-EP MoE + shared expert] -> hc_head -> norm)
 into one CUDA graph per ``(bucket, regime)`` pair:
 
-  - ``dense`` regime (``max_seqlen <= index_topk``): one hoisted FlashMLA
-    ``decode_schedule`` across all 78 layers + ``mla_paged_decode`` + FP32
+  - ``dense`` regime (``max_seqlen <= index_topk``): split-KV Triton MLA for
+    small local head counts, otherwise a hoisted FlashMLA schedule, plus FP32
     learnable sink + pre-``o_proj`` sigmoid gate; writes new FP8 index keys
     on the 21 ``full`` layers without running DeepGEMM scoring.
   - ``sparse`` regime (``max_seqlen > index_topk``): one hoisted
@@ -14,10 +14,9 @@ into one CUDA graph per ``(bucket, regime)`` pair:
     on the 21 ``full`` layers only, reused ``(physical, lengths)`` on all 57
     ``shared`` layers into ``sparse_mla_decode``.
 
-Resident-EP collective optimization: after the world EP ``all_reduce(SUM)``
-over ``[world_size * local_bucket, hidden]``, each rank already holds the
-complete TP-group output slice ``partial[tp_group_start : tp_group_end]``,
-eliminating 77 intra-group ``all_gather_rows`` collectives per decode step.
+Resident EP uses full DP token groups for small buckets and hierarchical
+DP/TP gathers and TP/DP reduce-scatters for larger buckets. Shared-expert
+partials join the routed-expert reduction exactly once per TP shard.
 
 Lifecycle:
   - Installed on the kept decode instance by ``HyV4ParallelStrategyManager``.
@@ -53,11 +52,13 @@ from batchgen.models.hy.hy_v4.model import (
     project_lm_head,
 )
 from batchgen.models.hy.hy_v4.moe_tp_reshard import balanced_row_split
+from batchgen.models.hy.hy_v4.fused_ops import fused_ihc_pre_rmsnorm
 from batchgen.models.hy.hy_v4.serving_attn import (
     absorb_q,
     bind_absorbed_kv_weights,
+    bind_packed_qkv_gate_weight,
     finish_absorbed_with_sink,
-    project_mla_2d,
+    project_mla_2d_with_gate,
 )
 from batchgen.models.hy.hy_v4.serving_indexer import (
     ensure_rotary_tables,
@@ -70,15 +71,14 @@ from batchgen.models.wrappers import AttnWrapperBase
 logger = logging.getLogger(__name__)
 
 # Per-DP-group decode graph buckets. Under DP=4 x TP=8 x EP=32:
-# - bucket <= _DP_FULL_MAX_BUCKET (1..32, global B=1..128) runs 2D DP-full EP
+# - bucket <= _DP_FULL_MAX_BUCKET runs 2D DP-full EP
 #   (dp4 all_gather -> dp4 reduce_scatter -> tp8 all_reduce: 3 collectives) and
 #   FA3 auto-split (num_splits=0) to saturate all SMs at low batch size.
-# - bucket > _DP_FULL_MAX_BUCKET (48..128, global B=192..512) runs world-EP
-#   sharded collectives (world32 all_gather -> world32 reduce_scatter -> tp8
-#   all_gather: 3 collectives, 1/8 inter-node payload) and FA3 num_splits=1.
+# - larger buckets shard rows across TP and use DP AG -> TP AG -> TP RS ->
+#   DP RS -> TP AG, with the validity mask gathered in that same token order.
 DEFAULT_HY4_TP8_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_HY4_TP1_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
-_DP_FULL_MAX_BUCKET = 48
+_DP_FULL_MAX_BUCKET = 8
 _FA3_AUTOSPLIT_MAX_BUCKET = 32
 _WARMUP_ITERS = 3
 
@@ -291,7 +291,9 @@ class HyV4DecodeStepGraph:
         else:
             bucket_list = sorted(int(b) for b in buckets)
         if self.tp_size > 1:
-            bad = [b for b in bucket_list if b > self.tp_size and b % self.tp_size != 0]
+            bad = [b for b in bucket_list
+                   if (b > self.tp_size or (self.dp_size > 1 and b > _DP_FULL_MAX_BUCKET))
+                   and b % self.tp_size != 0]
             if bad:
                 raise ValueError(
                     f"HyV4DecodeStepGraph: buckets {bad} above tp_size={self.tp_size} "
@@ -299,6 +301,30 @@ class HyV4DecodeStepGraph:
                 )
         self.bucketing = BatchSizeBucketing(bucket_list)
         self.max_bucket = int(self.bucketing.bucket_sizes[-1])
+
+        self._symm_ar_buf = None
+        self._symm_ar_handle = None
+        if self.tp_size > 1 and self.tp_group is not None and self.device.type == "cuda":
+            try:
+                import torch.distributed._symmetric_memory as symm_mem
+
+                buf = symm_mem.empty(
+                    (self.max_bucket, self.hidden_size),
+                    dtype=torch.bfloat16, device=self.device,
+                )
+                self._symm_ar_handle = symm_mem.rendezvous(buf, self.tp_group)
+                buf[:1].zero_()
+                torch.ops.symm_mem.multimem_all_reduce_(
+                    buf[:1], "sum", self.tp_group.group_name,
+                )
+                self._symm_ar_buf = buf
+            except Exception as exc:
+                self._symm_ar_buf = None
+                self._symm_ar_handle = None
+                logger.warning(
+                    "HY4 symmetric-memory TP all-reduce unavailable; using existing TP collective: %s",
+                    exc,
+                )
 
         self._ladder_captured = False
         self._kv_signature: Optional[Tuple[int, ...]] = None
@@ -402,6 +428,7 @@ class HyV4DecodeStepGraph:
             attn_mod = layer.self_attn.module
             if getattr(attn_mod, "_w_uk", None) is None:
                 bind_absorbed_kv_weights(attn_mod)
+            bind_packed_qkv_gate_weight(attn_mod)
 
         # Allocate shared post-replay host-KV staging buffers once.
         self._kv_key_buffer = torch.zeros(
@@ -453,6 +480,72 @@ class HyV4DecodeStepGraph:
     # ------------------------------------------------------------------ #
     #  Graph-capturable 78-layer transformer body                        #
     # ------------------------------------------------------------------ #
+
+    def _tp_allreduce_symm(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Reduce an output written directly into the registered symmetric buffer."""
+        if self._symm_ar_buf is None or (
+            tensor is not self._symm_ar_buf
+            and (tensor._base is not self._symm_ar_buf or tensor.storage_offset() != 0)
+        ):
+            raise ValueError("Symmetric TP reduction requires the registered output buffer")
+        torch.ops.symm_mem.multimem_all_reduce_(tensor, "sum", self.tp_group.group_name)
+        return tensor
+
+    def _h2d_gather(self, local: torch.Tensor) -> torch.Tensor:
+        """Gather tokens or validity in ``[tp, dp, local_row, ...]`` order."""
+        dp_gathered = torch.empty(
+            (self.dp_size * local.shape[0], *local.shape[1:]),
+            dtype=local.dtype, device=local.device,
+        )
+        if self._dp_comm is not None:
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.all_gather(dp_gathered, local)
+        else:
+            dist.all_gather_into_tensor(dp_gathered, local, group=self.dp_group)
+        gathered = torch.empty(
+            (self.tp_size * dp_gathered.shape[0], *local.shape[1:]),
+            dtype=local.dtype, device=local.device,
+        )
+        if self._tp_comm is not None:
+            with self._tp_comm.change_state(enable=True):
+                self._tp_comm.all_gather(gathered, dp_gathered)
+        else:
+            dist.all_gather_into_tensor(gathered, dp_gathered, group=self.tp_group)
+        return gathered
+
+    def _h2d_reduce(self, partial: torch.Tensor, shared_part: torch.Tensor) -> torch.Tensor:
+        """Fold local shared shards, TP RS, DP RS, then rebuild this DP group's rows."""
+        bucket = shared_part.shape[0]
+        if bucket % self.tp_size:
+            raise ValueError("Hierarchical EP bucket must be divisible by tp_size")
+        local_bucket = bucket // self.tp_size
+        partial.view(self.tp_size, self.dp_size, local_bucket, self.hidden_size)[
+            :, self.dp_rank
+        ].add_(shared_part.view(self.tp_size, local_bucket, self.hidden_size))
+        tp_reduced = torch.empty(
+            (self.dp_size * local_bucket, self.hidden_size),
+            dtype=partial.dtype, device=partial.device,
+        )
+        if self._tp_comm is not None:
+            with self._tp_comm.change_state(enable=True):
+                self._tp_comm.reduce_scatter(tp_reduced, partial, op=ReduceOp.SUM)
+        else:
+            dist.reduce_scatter_tensor(tp_reduced, partial, op=ReduceOp.SUM, group=self.tp_group)
+        my_slice = torch.empty(
+            (local_bucket, self.hidden_size), dtype=partial.dtype, device=partial.device,
+        )
+        if self._dp_comm is not None:
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.reduce_scatter(my_slice, tp_reduced, op=ReduceOp.SUM)
+        else:
+            dist.reduce_scatter_tensor(my_slice, tp_reduced, op=ReduceOp.SUM, group=self.dp_group)
+        out = torch.empty_like(shared_part)
+        if self._tp_comm is not None:
+            with self._tp_comm.change_state(enable=True):
+                self._tp_comm.all_gather(out, my_slice)
+        else:
+            dist.all_gather_into_tensor(out, my_slice, group=self.tp_group)
+        return out
 
     def _run_resident_ep_moe_graph(
         self,
@@ -524,22 +617,16 @@ class HyV4DecodeStepGraph:
         if main_stream is not None:
             self._ev_moe_in.record(main_stream)
 
-        # Case 3: large-batch world-EP sharded collectives (dp_size > 1, tp_size > 1,
-        # bucket > _DP_FULL_MAX_BUCKET). Uses 3 direct PyNccl collectives per layer:
-        # world all_gather(local_bucket) -> world reduce_scatter(SUM) -> tp all_gather,
-        # folding the TP-sharded shared expert into this DP group's contiguous world slice.
+        # Case 3: hierarchical sharded EP. Both tokens and masks use
+        # [tp_rank, dp_rank, local_bucket] order throughout the collectives.
         if self.tp_size > 1 and bucket > _DP_FULL_MAX_BUCKET:
+            if bucket % self.tp_size:
+                raise ValueError("Hierarchical EP bucket must be divisible by tp_size")
             local_bucket = bucket // self.tp_size
             x_local = h2d.narrow(
                 0, self.tp_rank * local_bucket, local_bucket
             ).contiguous()
-            all_tokens = torch.empty(
-                (self.world_size * local_bucket, self.hidden_size),
-                dtype=h2d.dtype,
-                device=self.device,
-            )
-            with resident.comm.change_state(enable=True):
-                resident.comm.all_gather(all_tokens, x_local)
+            all_tokens = self._h2d_gather(x_local)
 
             if main_stream is not None:
                 self._shared_stream.wait_event(self._ev_moe_in)
@@ -567,27 +654,7 @@ class HyV4DecodeStepGraph:
             )
             if main_stream is not None:
                 main_stream.wait_event(self._ev_shared_done)
-            # World layout is [dp_rank, tp_rank, local_bucket, H], so
-            # [dp_rank * bucket : (dp_rank + 1) * bucket] matches h2d row order.
-            partial.narrow(0, self.dp_rank * bucket, bucket).add_(shared_part)
-            my_slice = torch.empty(
-                (local_bucket, self.hidden_size),
-                dtype=partial.dtype,
-                device=self.device,
-            )
-            with resident.comm.change_state(enable=True):
-                resident.comm.reduce_scatter(my_slice, partial, op=ReduceOp.SUM)
-            out = torch.empty(
-                (bucket, self.hidden_size),
-                dtype=partial.dtype,
-                device=self.device,
-            )
-            if self._tp_comm is not None:
-                with self._tp_comm.change_state(enable=True):
-                    self._tp_comm.all_gather(out, my_slice)
-            else:
-                dist.all_gather_into_tensor(out, my_slice, group=self.tp_group)
-            return out
+            return self._h2d_reduce(partial, shared_part)
 
         # Case 4: 2D DP-full EP (dp_size > 1, bucket <= _DP_FULL_MAX_BUCKET or tp_size == 1).
         # Runs 4-rank DP PyNccl all_gather / reduce_scatter directly on [bucket, H],
@@ -631,8 +698,9 @@ class HyV4DecodeStepGraph:
         if main_stream is not None:
             main_stream.wait_event(self._ev_shared_done)
         partial.narrow(0, self.dp_rank * bucket, bucket).add_(shared_part)
-        dp_slice = torch.empty(
-            (bucket, self.hidden_size), dtype=partial.dtype, device=self.device
+        dp_slice = (
+            self._symm_ar_buf[:bucket] if self._symm_ar_buf is not None
+            else torch.empty((bucket, self.hidden_size), dtype=partial.dtype, device=self.device)
         )
         if self._dp_comm is not None:
             with self._dp_comm.change_state(enable=True):
@@ -642,7 +710,9 @@ class HyV4DecodeStepGraph:
                 dp_slice, partial, op=ReduceOp.SUM, group=self.dp_group
             )
         if self.tp_size > 1:
-            if self._tp_comm is not None:
+            if self._symm_ar_buf is not None:
+                self._tp_allreduce_symm(dp_slice)
+            elif self._tp_comm is not None:
                 with self._tp_comm.change_state(enable=True):
                     self._tp_comm.all_reduce(dp_slice, op=ReduceOp.SUM)
             else:
@@ -698,17 +768,7 @@ class HyV4DecodeStepGraph:
                 v_local = valid_i32.narrow(
                     0, self.tp_rank * local_bucket, local_bucket
                 ).contiguous()
-                all_valid_mask = torch.empty(
-                    (self.world_size * local_bucket,),
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-                first_res = layers[self.model_config.first_k_dense_replace].mlp._resident_ep_moe
-                if first_res is not None and first_res.comm is not None:
-                    with first_res.comm.change_state(enable=True):
-                        first_res.comm.all_gather(all_valid_mask, v_local)
-                else:
-                    dist.all_gather_into_tensor(all_valid_mask, v_local)
+                all_valid_mask = self._h2d_gather(v_local)
             else:
                 all_valid_mask = torch.empty(
                     (self.dp_size * bucket,),
@@ -725,9 +785,15 @@ class HyV4DecodeStepGraph:
 
         mla_schedule = None
         mqa_schedule_meta = None
-        if not sparse:
+        use_triton_mla = (
+            first_attn.num_heads <= 16
+            and self.model_config.kv_lora_rank == 512
+            and self.model_config.qk_rope_head_dim == 64
+            and self.device.type == "cuda"
+        )
+        if not sparse and not use_triton_mla:
             mla_schedule = decode_schedule(st.cache_seqlens, int(first_attn.num_heads))
-        else:
+        elif sparse:
             mqa_schedule_meta = paged_mqa_step_prologue_out(
                 aux_page_table=st.aux_page_table,
                 aux_slot_indices=st.slot_indices,
@@ -743,11 +809,18 @@ class HyV4DecodeStepGraph:
 
         for layer_idx, layer in enumerate(layers):
             # --- Attention sub-block ---
-            reduced, post_gates = layer.hc_attn_layer(x)
-            normed = layer.input_layernorm(reduced)
+            hc = layer.hc_attn_layer
+            norm = layer.input_layernorm
+            normed, post_gates = fused_ihc_pre_rmsnorm(
+                x, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
+                magnitude=hc.magnitude, hc_eps=hc.hc_eps,
+                ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
+            )
 
             attn = layer.self_attn.module
-            q_a_norm, q_nope, q_rope, new_kv = project_mla_2d(attn, normed, cos, sin)
+            q_a_norm, q_nope, q_rope, new_kv, gate_logits = project_mla_2d_with_gate(
+                attn, normed, cos, sin
+            )
             blocked_k = self._primary_k_caches[layer_idx]
             run_paged_kv_token_update_fused(
                 k_cache=blocked_k,
@@ -815,7 +888,21 @@ class HyV4DecodeStepGraph:
                         num_valid_tokens=num_valid_tokens,
                     )
 
-            if sparse:
+            if sparse and use_triton_mla:
+                from batchgen_kernels.triton.mla_h8_decode import (
+                    triton_mla_h8_sparse_decode,
+                )
+
+                q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
+                o_latent, lse = triton_mla_h8_sparse_decode(
+                    q_abs,
+                    q_rope,
+                    blocked_k,
+                    st.physical,
+                    st.valid_lengths,
+                    float(attn.softmax_scale),
+                )
+            elif sparse:
                 q_abs = absorb_q(attn, q_nope)
                 fa3_splits = 0 if bucket <= _FA3_AUTOSPLIT_MAX_BUCKET else 1
                 o_latent, lse = sparse_mla_decode(
@@ -828,8 +915,13 @@ class HyV4DecodeStepGraph:
                     return_lse=True,
                     num_splits=fa3_splits,
                 )
-                attn_out = finish_absorbed_with_sink(
-                    attn, o_latent, lse, normed, tp_comm=self._tp_comm
+            elif use_triton_mla:
+                from batchgen_kernels.triton.mla_h8_decode import triton_mla_h8_decode
+
+                q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
+                o_latent, lse = triton_mla_h8_decode(
+                    q_abs, q_rope, blocked_k, st.page_table, st.cache_seqlens,
+                    float(attn.softmax_scale),
                 )
             else:
                 q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
@@ -849,9 +941,12 @@ class HyV4DecodeStepGraph:
                     schedule=mla_schedule,
                     return_lse=True,
                 )
-                attn_out = finish_absorbed_with_sink(
-                    attn, o_latent, lse, normed, tp_comm=self._tp_comm
-                )
+            attn_out = finish_absorbed_with_sink(
+                attn, o_latent, lse, normed, gate_logits=gate_logits,
+                tp_comm=self._tp_comm,
+                tp_allreduce_fn=self._tp_allreduce_symm if self._symm_ar_buf is not None else None,
+                out_buf=self._symm_ar_buf[:bucket] if self._symm_ar_buf is not None else None,
+            )
 
             # Padded rows (tok >= num_valid_tokens) are skipped inside in-place
             # triton_ihc_post so x stays zero without a separate torch.where launch.
@@ -860,8 +955,13 @@ class HyV4DecodeStepGraph:
             )
 
             # --- MLP / MoE sub-block ---
-            reduced, post_gates = layer.hc_mlp_layer(x)
-            normed = layer.post_attention_layernorm(reduced)
+            hc = layer.hc_mlp_layer
+            norm = layer.post_attention_layernorm
+            normed, post_gates = fused_ihc_pre_rmsnorm(
+                x, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
+                magnitude=hc.magnitude, hc_eps=hc.hc_eps,
+                ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
+            )
             if layer_idx < self.model_config.first_k_dense_replace:
                 mlp_out = layer.mlp(normed)
             else:
@@ -1131,6 +1231,8 @@ class HyV4DecodeStepGraph:
         self._kv_key_buffer = None
         self._index_key_buffer = None
         self._index_scale_buffer = None
+        self._symm_ar_buf = None
+        self._symm_ar_handle = None
         self._ladder_captured = False
         self._kv_signature = None
         self._step_active = False
