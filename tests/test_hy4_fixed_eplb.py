@@ -949,6 +949,23 @@ def test_decode_step_graph_rank_local_metadata_corruption_fails_closed(monkeypat
     with pytest.raises(RuntimeError, match="unexpected decode input_ids"):
         graph.begin_decode_step(torch.zeros(3, 1, dtype=torch.long))
 
+    # 4. Single-row broadcastable position_ids / cache_seqlens for bsz=2 -> RuntimeError (no silent broadcast)
+    ps_bcast_pos = SimpleNamespace(
+        phase="decode", gpu_paged_kv_manager=object(), gpu_paged_kv_manager_aux=object(),
+        cur_batch=[1, 2], max_seqlen=16, position_ids=torch.zeros(1, 1), cache_seqlens=torch.ones(2),
+    )
+    monkeypatch.setattr(AttnWrapperBase, "current_phase_state", staticmethod(lambda: ps_bcast_pos))
+    with pytest.raises(RuntimeError, match="refusing silent broadcast"):
+        graph.begin_decode_step(torch.zeros(2, 1, dtype=torch.long))
+
+    ps_bcast_seq = SimpleNamespace(
+        phase="decode", gpu_paged_kv_manager=object(), gpu_paged_kv_manager_aux=object(),
+        cur_batch=[1, 2], max_seqlen=16, position_ids=torch.zeros(2, 1), cache_seqlens=torch.ones(1),
+    )
+    monkeypatch.setattr(AttnWrapperBase, "current_phase_state", staticmethod(lambda: ps_bcast_seq))
+    with pytest.raises(RuntimeError, match="refusing silent broadcast"):
+        graph.begin_decode_step(torch.zeros(2, 1, dtype=torch.long))
+
 
 @pytest.mark.skipif(
     int(__import__("os").environ.get("WORLD_SIZE", "1")) < 2 or not torch.cuda.is_available(),
@@ -975,8 +992,9 @@ def test_fixed_eplb_distributed_nccl_e2e():
         rank = dist.get_rank()
         world_size = dist.get_world_size()
         assert world_size >= 2 and world_size % 2 == 0
-        torch.cuda.set_device(rank)
-        device = torch.device(f"cuda:{rank}")
+        local_rank = int(__import__("os").environ.get("LOCAL_RANK", str(rank % torch.cuda.device_count())))
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
 
         h_dim, i_dim, base, extra, top_k = 6144, 2048, 8, 2, 8
         num_experts = world_size * base
@@ -1054,7 +1072,7 @@ def test_fixed_eplb_distributed_nccl_e2e():
 
         class _ScaleShared(torch.nn.Module):
             def forward(self, x):
-                return x * 0.25
+                return x * (0.25 / tp_size)
 
         experts = {str(e): torch.nn.Identity() for e in range(rank * base, (rank + 1) * base)}
         moe_canon = _PhaseMoE(gate, _ScaleShared(), experts, phase=PHASE_DECODE, expert_range=range(rank * base, (rank + 1) * base), comm=None)
@@ -1063,6 +1081,7 @@ def test_fixed_eplb_distributed_nccl_e2e():
             comm=world_comm, world_size=world_size, rank=rank, expert_start=rank * base, swiglu_limit=10.0,
         )
         moe_canon.attn_tp_size, moe_canon.attn_tp_rank, moe_canon.attn_tp_group = tp_size, tp_rank, tp_group
+        moe_canon._shared_tp_sharded = tp_size > 1
 
         moe_eplb = _PhaseMoE(gate, _ScaleShared(), experts, phase=PHASE_DECODE, expert_range=range(rank * base, (rank + 1) * base), comm=None)
         res_eplb = res_mod.ResidentEPMoELayer(
@@ -1072,6 +1091,7 @@ def test_fixed_eplb_distributed_nccl_e2e():
         res_eplb.forward = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("canonical resident.forward called!"))
         moe_eplb._resident_ep_moe = res_eplb
         moe_eplb.attn_tp_size, moe_eplb.attn_tp_rank, moe_eplb.attn_tp_group = tp_size, tp_rank, tp_group
+        moe_eplb._shared_tp_sharded = tp_size > 1
         moe_eplb._eplb_shards = (w13_full, w2_full)
         moe_eplb._eplb_layer_tables = (ls[0], rc[0], rr[0])
 

@@ -1335,6 +1335,27 @@ class HyV4DecodeStepGraph:
                     f"(positions={positions is not None}, cache_seqlens={seqlens is not None}); "
                     "refusing asymmetric fallback"
                 )
+            if (
+                not isinstance(positions, torch.Tensor)
+                or positions.ndim != 2
+                or positions.shape[0] != bsz
+                or positions.shape[1] < 1
+            ):
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: unexpected position_ids "
+                    f"shape {tuple(positions.shape) if isinstance(positions, torch.Tensor) else type(positions).__name__}, "
+                    f"expected ({bsz}, >=1); refusing silent broadcast"
+                )
+            if (
+                not isinstance(seqlens, torch.Tensor)
+                or seqlens.ndim != 1
+                or seqlens.shape[0] != bsz
+            ):
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: unexpected cache_seqlens "
+                    f"shape {tuple(seqlens.shape) if isinstance(seqlens, torch.Tensor) else type(seqlens).__name__}, "
+                    f"expected ({bsz},); refusing silent broadcast"
+                )
 
             st.input_ids[:bsz].copy_(input_ids, non_blocking=True)
             if bsz < bucket:
