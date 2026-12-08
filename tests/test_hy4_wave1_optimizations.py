@@ -1007,7 +1007,7 @@ def test_aligned_page_table_slice_cpu(dtype, reordered, monkeypatch):
 @pytest.mark.parametrize("case", ["small", "boundary", "hopper", "blackwell", "pre_hopper", "w13", "w2", "n", "k", "h", "descriptor"])
 def test_dual_tile_dispatch_cpu(case, cpu_triton_loader, monkeypatch):
     kernel, _ = cpu_triton_loader("fused_moe_bf16")
-    m = 1 if case == "small" else 32 if case == "boundary" else 33
+    m = 1 if case == "small" else 256 if case == "boundary" else 257
     e, n, k, h = 8, 64 if case == "n" else 128, 65 if case == "k" else 64, 129 if case == "h" else 128
     x = torch.empty(m, k, dtype=torch.bfloat16)
     w13 = torch.empty(e, 2 * n, k, dtype=x.dtype)
@@ -1164,6 +1164,7 @@ def test_dual_tile_math_streams_and_out_cpu(routing, limit, cpu_triton_loader, m
     weights = torch.rand(m, top_k).masked_fill((ids < 0) | (ids >= e), 0)
     storage = torch.full((m + 1, h), -19.0, dtype=x.dtype)
     out = storage[:m]
+    monkeypatch.setattr(kernel, "_DUAL_TILE_MIN_TOKENS", 33)
     result = kernel.fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=limit, out=out)
     assert result is out
     reference = _moe_reference(x, w13, w2, weights, ids, limit)

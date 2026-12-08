@@ -34,6 +34,7 @@ _CONFIG_SMALL = (16, 128, 128, 8, 8, 3)
 _ALIGN_TRITON_MAX_EXPERTS = 32
 _ALIGN_TRITON_MAX_SLOTS = 8192
 _DUAL_TILE_HOT_THRESH = 33
+_DUAL_TILE_MIN_TOKENS = 257
 _MOE_AUX_RESOURCES: dict[int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]] = {}
 logger = logging.getLogger(__name__)
 
@@ -864,9 +865,10 @@ def _fused_moe_bf16_persistent(
         _validate_moe_out(out, x, h)
     else:
         out = torch.empty((m, h), dtype=x.dtype, device=x.device)
-    # Top-k has distinct experts per token: below 33 rows no expert can be hot.
-    # Shape/layout selection is intentional; launch failures are never caught.
-    if (m >= _DUAL_TILE_HOT_THRESH and n % 128 == 0 and k % 64 == 0 and h % 128 == 0
+    # Below 257 tokens (B<=256), hot experts are rare and single-stream BM=16
+    # avoids the dual-stream fork/join cost; above 256 (B>=384), hot-expert
+    # skew dominates and concurrent dual-tile TMA wins end-to-end.
+    if (m >= _DUAL_TILE_MIN_TOKENS and n % 128 == 0 and k % 64 == 0 and h % 128 == 0
             and w13.is_contiguous() and w2.is_contiguous()
             and _has_hopper_tma(x.device) and _get_tensor_descriptor_cls() is not None):
         return _fused_moe_bf16_dual_tile_tma(
