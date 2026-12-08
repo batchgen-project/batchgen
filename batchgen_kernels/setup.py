@@ -436,6 +436,16 @@ _sm80_extensions = [
                      "--threads", _nvcc_threads] + _sm80_gencode,
         },
     ),
+    CUDAExtension(
+        name="batchgen_kernels.attention._C_add_rmsnorm_fp8_quant_ue8m0",
+        sources=["src/attention/csrc/add_rmsnorm_fp8_quant_ue8m0.cu"],
+        extra_compile_args={
+            "cxx": ["-O3"],
+            "nvcc": ["-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                     "--threads", _nvcc_threads] + _sm80_gencode,
+        },
+    ),
     # CuTe MXFP4 dequantization
     CUDAExtension(
         name="batchgen_kernels.moe._C_mxfp4_dequant_cute",

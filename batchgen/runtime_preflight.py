@@ -255,7 +255,7 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                          "get_m_alignment_for_contiguous_layout"),
         blackwell=RuntimeContract(
             modules=("flashinfer", "flash_mla", "libucx"),
-            extensions=_SM103A_EXTENSIONS,
+            extensions=_SM103A_EXTENSIONS + _ext("attention._C_add_rmsnorm_fp8_quant_ue8m0"),
             require_deepgemm=True,
             deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
                          "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",

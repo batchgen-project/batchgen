@@ -198,7 +198,7 @@ def _score_and_select_prefill(
     from batchgen_kernels.attention.dsa.fast_topk_cuda import fast_topk_2048_out
 
     total = q_idx.shape[0]
-    k_fp8, k_scale = act_quant(index_keys.contiguous())
+    k_fp8, k_scale = act_quant(index_keys.contiguous(), use_ue8m0=False)
     k_fp8_with_scale = (k_fp8, k_scale.squeeze(-1).contiguous())
     lengths = (causal_ends - causal_starts).contiguous()
     output = torch.empty(total, PREFILL_TOPK, dtype=torch.int32, device=q_idx.device)
@@ -206,7 +206,7 @@ def _score_and_select_prefill(
     rows = max(4, min(8192, (2 * 1024 ** 3) // max(score_width * 4, 1)) // 4 * 4)
     for start in range(0, total, rows):
         end = min(start + rows, total)
-        q_fp8, q_scale = act_quant(q_idx[start:end].contiguous())
+        q_fp8, q_scale = act_quant(q_idx[start:end].contiguous(), use_ue8m0=False)
         weights = (head_gates[start:end].unsqueeze(-1) * q_scale).squeeze(-1).contiguous()
         logits = deep_gemm.fp8_mqa_logits(
             q_fp8,

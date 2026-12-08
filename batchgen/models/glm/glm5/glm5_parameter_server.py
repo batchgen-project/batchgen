@@ -92,6 +92,11 @@ class GLM5_Parameter_Server:
             f"{total_memory / 1024**3:.1f} GB"
         )
 
+        from .weight_ue8m0 import (
+            prepare_parameter_server_weights, require_parameter_server_ue8m0,
+        )
+        arch_major = torch.cuda.get_device_capability()[0]
+        require_parameter_server_ue8m0(Parameter_Server, arch_major=arch_major)
         self._parse_state_dict(load_mtp_layer=self.load_mtp_layer)
 
         self.parameter_server = Parameter_Server(
@@ -129,6 +134,10 @@ class GLM5_Parameter_Server:
             self.state_dict_name_map,
             weight_files,
             unserved_tensors,
+        )
+        prepare_parameter_server_weights(
+            self.parameter_server, self.state_dict_name_map,
+            arch_major=arch_major,
         )
         return self.shm_name, self.tensor_meta_shm_name
 

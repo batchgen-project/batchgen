@@ -444,6 +444,9 @@ def act_module(monkeypatch):
     triton.language = language
     monkeypatch.setitem(sys.modules, "triton", triton)
     monkeypatch.setitem(sys.modules, "triton.language", language)
+    ue8m0 = ModuleType("batchgen_kernels.triton.ue8m0")
+    ue8m0.ue8m0_scale = object()  # kernel bodies are not executed by this fixture
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.ue8m0", ue8m0)
     # Loaded from its file, not through ``batchgen_kernels.triton``: that
     # package's __init__ eagerly imports every kernel module, which is exactly
     # the Triton import the runtime defers.
