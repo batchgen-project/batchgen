@@ -18,6 +18,7 @@ from batchgen.models.hy.hy_v4.eplb import (
     replicate_extra_expert_slots,
     simulate_plan_max_load,
     validate_fixed_eplb_plan,
+    validate_rank_eplb_tables,
     verify_fixed_eplb_plan_consistent,
 )
 
@@ -274,6 +275,7 @@ def test_decode_step_graph_eplb_pairing_invariant():
         num_experts_per_tok=2,
         num_hidden_layers=3,
         first_k_dense_replace=1,
+        n_routed_experts=16,
         index_topk=4,
         index_n_heads=2,
         index_head_dim=8,
@@ -287,6 +289,7 @@ def test_decode_step_graph_eplb_pairing_invariant():
         torch.full((2, 16), -1, dtype=torch.int32),
     )
     dummy_tables[0][0, 0] = 9
+    dummy_tables[2][0, 0] = 0
     dummy_shards = {
         1: (torch.zeros(10, 4, 4), torch.zeros(10, 4, 4)),
         2: (torch.zeros(10, 4, 4), torch.zeros(10, 4, 4)),
@@ -505,35 +508,329 @@ def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
     assert torch.equal(hits_unpack[m - 7:], torch.zeros(7, top_k, device="cuda", dtype=torch.int32))
     assert torch.equal(hits_topk, hits_unpack)
 
-    # Real CUDA graph capture + dynamic input replay on rank 0 EPLB routing path.
+    # Real CUDA graph capture + dynamic input replay on rank 0 EPLB routing + fused_moe_bf16 path.
+    from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
+
     ls0, rc0, rr0 = build_rank_eplb_tables(plan, 0, torch.device("cuda"))
     tables0 = (ls0[0], rc0[0], rr0[0])
-    static_x = x.clone()
+    # Small hidden/inter dims (64/64) to exercise real fused_moe_bf16 with 10-slot EPLB shards
+    # across all 4 ranks of a compact EP4 world and inside torch.cuda.CUDAGraph replay.
+    ep4_hists = _skewed_histograms(num_layers=2, num_experts=32)
+    ep4_plan = build_fixed_eplb_plan(ep4_hists, world_size=4, extra_slots_per_rank=2, tp_size=2)
+    h_small, i_small, m_small = 128, 128, 36
+    x_s = torch.randn(m_small, h_small, device="cuda", dtype=torch.bfloat16) * 0.2
+    w_s = torch.randn(32, h_small, device="cuda", dtype=torch.bfloat16) * 0.05
+    b_s = torch.randn(32, device="cuda", dtype=torch.float32) * 0.01
+    vm_s = torch.ones(m_small, device="cuda", dtype=torch.int32)
+    vm_s[-4:] = 0
+    all_w13 = torch.randn(32, 2 * i_small, h_small, device="cuda", dtype=torch.bfloat16) * 0.02
+    all_w2 = torch.randn(32, h_small, i_small, device="cuda", dtype=torch.bfloat16) * 0.02
+
+    ref_moe = torch.zeros(m_small, h_small, device="cuda", dtype=torch.float32)
+    eplb_moe = torch.zeros(m_small, h_small, device="cuda", dtype=torch.float32)
+    rank0_w13 = None
+    rank0_w2 = None
+    rank0_tables = None
+    for r in range(4):
+        rw, ri = fused_ops.fused_hy4_router_gemm_topk(
+            x_s, w_s, b_s, top_k=top_k, norm_topk_prob=True,
+            routed_scaling_factor=1.0, expert_start=r * 8, num_local_experts=8,
+            valid_mask=vm_s,
+        )
+        ref_moe += fused_moe_bf16(
+            x_s, all_w13[r * 8:(r + 1) * 8], all_w2[r * 8:(r + 1) * 8], rw, ri, swiglu_limit=10.0,
+        ).float()
+
+        ls_r, rc_r, rr_r = build_rank_eplb_tables(ep4_plan, r, torch.device("cuda"))
+        t_r = (ls_r[0], rc_r[0], rr_r[0])
+        slots_r = list(ep4_plan.layers[0][r])
+        w13_r = all_w13[slots_r].contiguous()
+        w2_r = all_w2[slots_r].contiguous()
+        if r == 0:
+            rank0_w13, rank0_w2, rank0_tables = w13_r, w2_r, t_r
+        ew, ei = fused_ops.fused_hy4_router_gemm_topk(
+            x_s, w_s, b_s, top_k=top_k, norm_topk_prob=True,
+            routed_scaling_factor=1.0, expert_start=r * 8, num_local_experts=8,
+            valid_mask=vm_s, eplb_tables=t_r,
+        )
+        eplb_moe += fused_moe_bf16(x_s, w13_r, w2_r, ew, ei, swiglu_limit=10.0).float()
+
+    assert torch.allclose(eplb_moe, ref_moe, rtol=2e-2, atol=2e-2)
+    assert torch.equal(eplb_moe[-4:], torch.zeros_like(eplb_moe[-4:]))
+
+    # Real CUDA graph capture + dynamic input replay of BOTH router and fused_moe_bf16 on S=10 EPLB shards.
+    static_x = x_s.clone()
     ref_w0, ref_i0 = fused_ops.fused_hy4_router_gemm_topk(
-        static_x, w, bias, top_k=top_k, norm_topk_prob=True,
+        static_x, w_s, b_s, top_k=top_k, norm_topk_prob=True,
         routed_scaling_factor=1.0, expert_start=0, num_local_experts=8,
-        valid_mask=valid_mask, eplb_tables=tables0,
+        valid_mask=vm_s, eplb_tables=rank0_tables,
     )
+    ref_y0 = fused_moe_bf16(static_x, rank0_w13, rank0_w2, ref_w0, ref_i0, swiglu_limit=10.0)
+    # Warmup once outside capture
+    _ = fused_moe_bf16(static_x, rank0_w13, rank0_w2, ref_w0, ref_i0, swiglu_limit=10.0)
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         g_w, g_i = fused_ops.fused_hy4_router_gemm_topk(
-            static_x, w, bias, top_k=top_k, norm_topk_prob=True,
+            static_x, w_s, b_s, top_k=top_k, norm_topk_prob=True,
             routed_scaling_factor=1.0, expert_start=0, num_local_experts=8,
-            valid_mask=valid_mask, eplb_tables=tables0,
+            valid_mask=vm_s, eplb_tables=rank0_tables,
         )
+        g_y = fused_moe_bf16(static_x, rank0_w13, rank0_w2, g_w, g_i, swiglu_limit=10.0)
     g.replay()
     assert torch.equal(g_w, ref_w0)
     assert torch.equal(g_i, ref_i0)
-    new_x = torch.randn_like(static_x)
+    assert torch.allclose(g_y, ref_y0, rtol=1e-3, atol=1e-3)
+    new_x = torch.randn_like(static_x) * 0.2
     static_x.copy_(new_x)
     g.replay()
     exp_w, exp_i = fused_ops.fused_hy4_router_gemm_topk(
-        new_x, w, bias, top_k=top_k, norm_topk_prob=True,
+        new_x, w_s, b_s, top_k=top_k, norm_topk_prob=True,
         routed_scaling_factor=1.0, expert_start=0, num_local_experts=8,
-        valid_mask=valid_mask, eplb_tables=tables0,
+        valid_mask=vm_s, eplb_tables=rank0_tables,
     )
+    exp_y = fused_moe_bf16(new_x, rank0_w13, rank0_w2, exp_w, exp_i, swiglu_limit=10.0)
     assert torch.equal(g_w, exp_w)
     assert torch.equal(g_i, exp_i)
+    assert torch.allclose(g_y, exp_y, rtol=1e-3, atol=1e-3)
+
+
+def test_validate_rank_eplb_tables_full_invariants():
+    """All three EPLB tables must satisfy shape/dtype/device/contiguity/bounds invariants."""
+    dev = torch.device("cpu")
+    hists = _skewed_histograms(num_layers=2, num_experts=16)
+    plan = build_fixed_eplb_plan(hists, world_size=4, extra_slots_per_rank=1, tp_size=2)
+    ls, rc, rr = build_rank_eplb_tables(plan, 0, dev)
+    shards = {
+        1: (torch.zeros(5, 4, 2), torch.zeros(5, 2, 2)),
+        2: (torch.zeros(5, 4, 2), torch.zeros(5, 2, 2)),
+    }
+    kw = dict(
+        first_k_dense_replace=1,
+        num_hidden_layers=3,
+        num_logical_experts=16,
+        device=dev,
+    )
+    validate_rank_eplb_tables((ls, rc, rr), shards, **kw)
+
+    # Wrong shape on replica_count / replica_rank
+    with pytest.raises(ValueError, match="replica_count has shape"):
+        validate_rank_eplb_tables((ls, rc[:, :8], rr), shards, **kw)
+    with pytest.raises(ValueError, match="replica_rank has shape"):
+        validate_rank_eplb_tables((ls, rc, rr[:1]), shards, **kw)
+
+    # Wrong dtype
+    with pytest.raises(ValueError, match="dtype"):
+        validate_rank_eplb_tables((ls, rc.to(torch.int64), rr), shards, **kw)
+
+    # Non-contiguous table
+    with pytest.raises(ValueError, match="contiguous"):
+        validate_rank_eplb_tables((ls, rc, rr.t().contiguous().t()), shards, **kw)
+
+    # replica_count == 0 (would divide/modulo by zero in Triton kernel)
+    bad_rc = rc.clone()
+    bad_rc[0, 0] = 0
+    with pytest.raises(ValueError, match="replica_count must be >= 1"):
+        validate_rank_eplb_tables((ls, bad_rc, rr), shards, **kw)
+
+    # replica_rank >= replica_count
+    bad_rr = rr.clone()
+    bad_rr[0, 0] = rc[0, 0]
+    with pytest.raises(ValueError, match="replica_rank must satisfy"):
+        validate_rank_eplb_tables((ls, rc, bad_rr), shards, **kw)
+
+    # local_slot >= 0 disagrees with replica_rank >= 0
+    bad_rr_neg = rr.clone()
+    bad_rr_neg[0, 0] = -1
+    with pytest.raises(ValueError, match="agree with replica_rank"):
+        validate_rank_eplb_tables((ls, rc, bad_rr_neg), shards, **kw)
+
+    # local_slot < -1
+    bad_ls_neg = ls.clone()
+    bad_ls_neg[0, 15] = -2
+    with pytest.raises(ValueError, match="local_slot must be >= -1"):
+        validate_rank_eplb_tables((bad_ls_neg, rc, rr), shards, **kw)
+
+    # local_slot >= shard slots
+    small_shards = {
+        1: (torch.zeros(4, 4, 2), torch.zeros(4, 2, 2)),
+        2: (torch.zeros(4, 4, 2), torch.zeros(4, 2, 2)),
+    }
+    with pytest.raises(ValueError, match="references slot 4 >= shard slots 4"):
+        validate_rank_eplb_tables((ls, rc, rr), small_shards, **kw)
+
+
+def test_eager_decode_fallback_preserves_fixed_eplb_over_bucket_and_empty_dp(monkeypatch):
+    """When decode overflows max_bucket (or runs eager), _PhaseMoE executes fixed EPLB (never canonical)."""
+    import sys
+    import types
+    from batchgen.cuda_graph.graph_manager import BatchSizeBucketing
+    from batchgen.models.hy.hy_v4.decode_cuda_graph import HyV4DecodeStepGraph
+    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import _PhaseMoE
+    from batchgen.parallel_declaration import PHASE_DECODE
+
+    captured_slot_counts = []
+
+    def _mock_fused_moe(all_tokens, w13, w2, masked_weight, local_ids, swiglu_limit=None):
+        captured_slot_counts.append(int(w13.shape[0]))
+        out = torch.zeros_like(all_tokens, dtype=torch.float32)
+        for tok in range(all_tokens.shape[0]):
+            for k in range(local_ids.shape[1]):
+                s = int(local_ids[tok, k].item())
+                if s >= 0:
+                    out[tok] += masked_weight[tok, k] * (all_tokens[tok].float() * w13[s, 0, :])
+        return out.to(all_tokens.dtype)
+
+    class _StubResidentEPMoELayer:
+        num_tokens_per_rank = None
+
+        def __init__(self, layer_idx, w13, w2, comm, world_size, rank, expert_start, swiglu_limit=None):
+            self.layer_idx = layer_idx
+            self.w13 = w13
+            self.w2 = w2
+            self.comm = comm
+            self.world_size = world_size
+            self.rank = rank
+            self.expert_start = expert_start
+            self.num_local_experts = w13.shape[0]
+            self.swiglu_limit = swiglu_limit
+
+        def require_resident(self, _ctx):
+            return None
+
+        def forward(self, *_a, **_kw):
+            raise AssertionError("canonical resident.forward must not run when fixed EPLB is active")
+
+    stub_res_mod = types.ModuleType("batchgen.moe.fused_moe_bf16_resident")
+    stub_res_mod.ResidentEPMoELayer = _StubResidentEPMoELayer
+    stub_res_mod._MAX_GLOBAL_TOKENS = 4096
+    stub_moe_mod = types.ModuleType("batchgen_kernels.triton.fused_moe_bf16")
+    stub_moe_mod.fused_moe_bf16 = _mock_fused_moe
+    monkeypatch.setitem(sys.modules, "batchgen.moe.fused_moe_bf16_resident", stub_res_mod)
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.fused_moe_bf16", stub_moe_mod)
+
+    # 1. Verify HyV4DecodeStepGraph._synced_bucket returns None when rows exceed max_bucket (129 > 128).
+    graph = HyV4DecodeStepGraph.__new__(HyV4DecodeStepGraph)
+    graph.dp_gloo_group = None
+    graph.tp_size = 1
+    graph.bucketing = BatchSizeBucketing([1, 4, 8, 16, 32, 64, 128])
+    graph.max_bucket = 128
+    graph._fallback_warned = set()
+    graph._warn_fallback = lambda msg: graph._fallback_warned.add(msg)
+    _StubResidentEPMoELayer.num_tokens_per_rank = 129
+    assert graph._synced_bucket(129) is None
+    assert any("exceeds top bucket 128" in m for m in graph._fallback_warned)
+
+    # 2. Verify eager _PhaseMoE._forward_resident_ep runs fixed EPLB (w13_full, w2_full + tables)
+    #    for BOTH over-bucket (129 rows) and empty DP group (0 rows with ntp=16), matching canonical EP.
+    torch.manual_seed(99)
+    world_size, num_experts, base, extra, top_k, hidden = 4, 16, 4, 1, 4, 8
+    hists = _skewed_histograms(num_layers=1, num_experts=num_experts)
+    plan = build_fixed_eplb_plan(hists, world_size=world_size, extra_slots_per_rank=extra, tp_size=2)
+
+    gate_w = torch.randn(num_experts, hidden, dtype=torch.float32) * 0.2
+    gate_bias = torch.randn(num_experts, dtype=torch.float32) * 0.05
+    # Distinct per-expert linear transform stored in w13[:, 0, :] (mocked fused_moe_bf16).
+    expert_scales = torch.randn(num_experts, hidden, dtype=torch.float32)
+
+    class _MockGate(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(gate_w)
+            self.e_score_correction_bias = gate_bias
+            self.num_experts_per_tok = top_k
+            self.norm_topk_prob = True
+            self.routed_scaling_factor = 1.0
+
+        def route_local_ep(self, hidden_states, *, expert_start, num_local_experts, valid_mask=None, eplb_tables=None):
+            logits = hidden_states.float() @ self.weight.t()
+            return fused_ops.fused_hy4_router_topk(
+                logits, self.e_score_correction_bias,
+                top_k=self.num_experts_per_tok, norm_topk_prob=True,
+                routed_scaling_factor=1.0, expert_start=expert_start,
+                num_local_experts=num_local_experts, valid_mask=valid_mask,
+                eplb_tables=eplb_tables,
+            )
+
+    class _ZeroShared(torch.nn.Module):
+        def forward(self, x):
+            return torch.zeros_like(x)
+
+    def _run_world_case(per_rank_rows: list[int]):
+        ntp = max(per_rank_rows)
+        xs = [torch.randn(n, hidden, dtype=torch.bfloat16) for n in per_rank_rows]
+        padded_all = torch.cat(
+            [
+                torch.cat([x, torch.zeros(ntp - x.shape[0], hidden, dtype=torch.bfloat16)], dim=0)
+                for x in xs
+            ],
+            dim=0,
+        )
+
+        # Canonical dense reference on padded_all
+        ref_logits = padded_all.float() @ gate_w.t()
+        gw, gi = fused_ops.fused_hy4_router_topk(
+            ref_logits, gate_bias, top_k=top_k, norm_topk_prob=True,
+            routed_scaling_factor=1.0, expert_start=0, num_local_experts=num_experts,
+        )
+        ref_all = torch.zeros_like(padded_all, dtype=torch.float32)
+        for tok in range(padded_all.shape[0]):
+            for k in range(top_k):
+                e = int(gi[tok, k].item())
+                ref_all[tok] += gw[tok, k] * (padded_all[tok].float() * expert_scales[e])
+
+        # Run each rank's eager _PhaseMoE._forward_resident_ep with EPLB active
+        rank_partials = []
+
+        class _SingleRankCollectComm:
+            def __init__(self, r):
+                self._r = r
+
+            def change_state(self, enable=True):
+                from contextlib import nullcontext
+                return nullcontext()
+
+            def all_gather(self, out_t, in_t):
+                out_t.copy_(padded_all)
+
+            def reduce_scatter(self, out_t, in_t, op=None):
+                rank_partials.append(in_t.float().clone())
+                out_t.copy_(in_t[self._r * ntp:(self._r + 1) * ntp])
+
+        _StubResidentEPMoELayer.num_tokens_per_rank = ntp
+        gate = _MockGate()
+        for r in range(world_size):
+            experts = {str(e): torch.nn.Identity() for e in range(r * base, (r + 1) * base)}
+            moe = _PhaseMoE(
+                gate, _ZeroShared(), experts,
+                phase=PHASE_DECODE, expert_range=range(r * base, (r + 1) * base), comm=None,
+            )
+            slots = list(plan.layers[0][r])
+            w13_full = expert_scales[slots].unsqueeze(1).contiguous()
+            w2_full = torch.zeros_like(w13_full)
+            resident = _StubResidentEPMoELayer(
+                layer_idx=1, w13=w13_full[:base], w2=w2_full[:base],
+                comm=_SingleRankCollectComm(r), world_size=world_size,
+                rank=r, expert_start=r * base, swiglu_limit=10.0,
+            )
+            moe._resident_ep_moe = resident
+            ls, rc, rr = build_rank_eplb_tables(plan, r, torch.device("cpu"))
+            moe._eplb_shards = (w13_full, w2_full)
+            moe._eplb_layer_tables = (ls[0], rc[0], rr[0])
+            out_r = moe._forward_resident_ep(xs[r])
+            assert out_r.shape == (per_rank_rows[r], hidden)
+
+        # Sum partials across all EP ranks and compare valid rows against canonical dense reference.
+        eplb_sum = sum(rank_partials)
+        for r, n in enumerate(per_rank_rows):
+            if n > 0:
+                s = r * ntp
+                assert torch.allclose(eplb_sum[s:s + n], ref_all[s:s + n], rtol=1e-2, atol=2e-2)
+
+    captured_slot_counts.clear()
+    # Over-bucket case (129 > 128) + empty DP group (0 rows alongside 16 rows)
+    _run_world_case([129, 129, 129, 129])
+    _run_world_case([0, 16, 8, 0])
+    assert captured_slot_counts and all(s == base + extra for s in captured_slot_counts)
 
 
 def test_hy4_manager_declares_decode_eplb_support():

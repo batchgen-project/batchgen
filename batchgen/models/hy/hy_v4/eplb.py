@@ -438,6 +438,113 @@ def build_rank_eplb_tables(
     )
 
 
+def _same_torch_device(actual: torch.device, expected: torch.device) -> bool:
+    if actual == expected:
+        return True
+    return actual.type == expected.type and (
+        actual.index is None or expected.index is None
+    )
+
+
+def validate_rank_eplb_tables(
+    eplb_tables: object,
+    eplb_shards: object,
+    *,
+    first_k_dense_replace: int,
+    num_hidden_layers: int,
+    num_logical_experts: int,
+    device: torch.device,
+    context: str = "HY4 fixed EPLB",
+) -> None:
+    """Fail-closed invariant check for per-rank device EPLB tables and shards.
+
+    Verifies all three lookup tables ``(local_slot, replica_count, replica_rank)``
+    match ``(num_moe_layers, num_logical_experts)``, ``torch.int32``, ``device``,
+    and contiguity, and guarantees kernel safety invariants:
+      - ``replica_count >= 1`` everywhere (no modulo-by-zero in Triton kernels)
+      - ``-1 <= local_slot < slots_per_rank`` per MoE layer
+      - ``(local_slot >= 0) == (replica_rank >= 0)`` and ``replica_rank < replica_count``
+      - ``eplb_shards`` covers every MoE layer with matching ``(w13, w2)`` slot counts
+        on ``device``.
+    """
+    if not (isinstance(eplb_tables, tuple) and len(eplb_tables) == 3):
+        raise ValueError(
+            f"{context}: eplb_tables must be a 3-tuple "
+            "(local_slot, replica_count, replica_rank)"
+        )
+    if not isinstance(eplb_shards, dict):
+        raise ValueError(f"{context}: eplb_shards must be a dict mapping layer_idx -> (w13, w2)")
+
+    first_moe = int(first_k_dense_replace)
+    num_layers = int(num_hidden_layers)
+    num_moe = num_layers - first_moe
+    num_e = int(num_logical_experts)
+    expected_device = torch.device(device)
+    expected_shape = (num_moe, num_e)
+
+    table_names = ("local_slot", "replica_count", "replica_rank")
+    for name, tbl in zip(table_names, eplb_tables, strict=True):
+        if not isinstance(tbl, torch.Tensor):
+            raise TypeError(f"{context}: {name} must be a torch.Tensor, got {type(tbl).__name__}")
+        if tuple(tbl.shape) != expected_shape:
+            raise ValueError(
+                f"{context}: {name} has shape {tuple(tbl.shape)}, expected {expected_shape}"
+            )
+        if tbl.dtype != torch.int32:
+            raise ValueError(f"{context}: {name} has dtype {tbl.dtype}, expected torch.int32")
+        if not _same_torch_device(tbl.device, expected_device):
+            raise ValueError(
+                f"{context}: {name} is on device {tbl.device}, expected {expected_device}"
+            )
+        if not tbl.is_contiguous():
+            raise ValueError(f"{context}: {name} must be contiguous")
+
+    local_slot_tbl, replica_count_tbl, replica_rank_tbl = eplb_tables
+    if not bool((replica_count_tbl >= 1).all().item()):
+        raise ValueError(f"{context}: replica_count must be >= 1 for every layer and expert")
+    if not bool(((local_slot_tbl >= 0) == (replica_rank_tbl >= 0)).all().item()):
+        raise ValueError(
+            f"{context}: local_slot >= 0 must agree with replica_rank >= 0 for every entry"
+        )
+    if not bool(((replica_rank_tbl >= -1) & (replica_rank_tbl < replica_count_tbl)).all().item()):
+        raise ValueError(
+            f"{context}: replica_rank must satisfy -1 <= replica_rank < replica_count"
+        )
+    if not bool((local_slot_tbl >= -1).all().item()):
+        raise ValueError(f"{context}: local_slot must be >= -1 for every entry")
+
+    expected_layers = set(range(first_moe, num_layers))
+    missing_layers = sorted(expected_layers - set(eplb_shards.keys()))
+    if missing_layers:
+        raise ValueError(
+            f"{context}: eplb_shards missing MoE layers "
+            f"{missing_layers[:5]} (total missing={len(missing_layers)})"
+        )
+    for l_idx in sorted(expected_layers):
+        pair = eplb_shards[l_idx]
+        if not (isinstance(pair, tuple) and len(pair) == 2):
+            raise ValueError(f"{context}: layer {l_idx} eplb_shards entry must be (w13, w2)")
+        w13_e, w2_e = pair
+        if not (isinstance(w13_e, torch.Tensor) and isinstance(w2_e, torch.Tensor)):
+            raise TypeError(f"{context}: layer {l_idx} eplb_shards must contain torch.Tensors")
+        if not (_same_torch_device(w13_e.device, expected_device) and _same_torch_device(w2_e.device, expected_device)):
+            raise ValueError(
+                f"{context}: layer {l_idx} EPLB shards on ({w13_e.device}, {w2_e.device}), "
+                f"expected {expected_device}"
+            )
+        if w13_e.shape[0] != w2_e.shape[0] or w13_e.shape[0] <= 0:
+            raise ValueError(
+                f"{context}: layer {l_idx} EPLB w13 slots ({w13_e.shape[0]}) != "
+                f"w2 slots ({w2_e.shape[0]}) or non-positive"
+            )
+        max_slot = int(local_slot_tbl[l_idx - first_moe].max().item())
+        if max_slot >= w13_e.shape[0]:
+            raise ValueError(
+                f"{context}: layer {l_idx} EPLB table references slot {max_slot} >= "
+                f"shard slots {w13_e.shape[0]}"
+            )
+
+
 def verify_fixed_eplb_plan_consistent(
     plan: HyV4FixedEPLBPlan,
     *,
@@ -448,8 +555,10 @@ def verify_fixed_eplb_plan_consistent(
     """Verify every rank loaded the identical fixed EPLB map before any P2P transfer.
 
     Exchanges each rank's 32-byte canonical SHA-256 digest via ``all_gather``
-    so mismatched map files across nodes fail closed uniformly on all ranks
+    so mismatched valid map files across nodes fail closed uniformly on all ranks
     instead of silently transferring weights for a different logical expert.
+    (A single rank failing local JSON parse before reaching the collective raises
+    locally during worker startup and relies on distributed supervisor teardown.)
     """
     if plan.world_size <= 1:
         return
@@ -596,5 +705,6 @@ __all__ = [
     "replicate_extra_expert_slots",
     "simulate_plan_max_load",
     "validate_fixed_eplb_plan",
+    "validate_rank_eplb_tables",
     "verify_fixed_eplb_plan_consistent",
 ]

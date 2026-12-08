@@ -252,39 +252,17 @@ class HyV4DecodeStepGraph:
                 "or both be None"
             )
         if self._eplb_shards is not None:
-            if not (isinstance(self._eplb_tables, tuple) and len(self._eplb_tables) == 3):
-                raise ValueError(
-                    "HyV4DecodeStepGraph: eplb_tables must be a 3-tuple "
-                    "(local_slot, replica_count, replica_rank)"
-                )
-            first_moe = int(model_config.first_k_dense_replace)
-            num_moe = int(model_config.num_hidden_layers) - first_moe
-            local_slot_tbl = self._eplb_tables[0]
-            if local_slot_tbl.shape[0] != num_moe:
-                raise ValueError(
-                    f"HyV4DecodeStepGraph: eplb_tables has {local_slot_tbl.shape[0]} "
-                    f"MoE layers, expected {num_moe}"
-                )
-            expected_layers = set(range(first_moe, int(model_config.num_hidden_layers)))
-            missing_layers = sorted(expected_layers - set(self._eplb_shards.keys()))
-            if missing_layers:
-                raise ValueError(
-                    "HyV4DecodeStepGraph: eplb_shards missing MoE layers "
-                    f"{missing_layers[:5]} (total missing={len(missing_layers)})"
-                )
-            for l_idx in sorted(expected_layers):
-                w13_e, w2_e = self._eplb_shards[l_idx]
-                if w13_e.shape[0] != w2_e.shape[0]:
-                    raise ValueError(
-                        f"HyV4DecodeStepGraph: layer {l_idx} EPLB w13 slots "
-                        f"({w13_e.shape[0]}) != w2 slots ({w2_e.shape[0]})"
-                    )
-                max_slot = int(local_slot_tbl[l_idx - first_moe].max().item())
-                if max_slot >= w13_e.shape[0]:
-                    raise ValueError(
-                        f"HyV4DecodeStepGraph: layer {l_idx} EPLB table references "
-                        f"slot {max_slot} >= shard slots {w13_e.shape[0]}"
-                    )
+            from .eplb import validate_rank_eplb_tables
+
+            validate_rank_eplb_tables(
+                self._eplb_tables,
+                self._eplb_shards,
+                first_k_dense_replace=int(model_config.first_k_dense_replace),
+                num_hidden_layers=int(model_config.num_hidden_layers),
+                num_logical_experts=int(model_config.n_routed_experts),
+                device=self.device,
+                context="HyV4DecodeStepGraph",
+            )
         self._dp_comm = None
         self._tp_comm = None
         self._shared_stream = (
