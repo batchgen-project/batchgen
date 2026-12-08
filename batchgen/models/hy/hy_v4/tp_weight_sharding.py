@@ -2,7 +2,29 @@
 
 from __future__ import annotations
 
+from typing import Tuple
+
 import torch
+
+
+def shard_hy4_vocab_tensor(
+    weight: torch.Tensor, tp_size: int, tp_rank: int, align: int = 64
+) -> Tuple[torch.Tensor, int]:
+    """Return one equally sized, aligned vocabulary shard and the unpadded size."""
+    if tp_size < 1 or not 0 <= tp_rank < tp_size:
+        raise ValueError(f"HY4 vocab TP: invalid rank {tp_rank}/{tp_size}")
+    if weight.ndim != 2 or align < 1:
+        raise ValueError("HY4 vocab TP requires a 2D weight and positive alignment")
+    vocab, hidden = weight.shape
+    if tp_size == 1:
+        return weight, vocab
+    chunk = ((vocab + tp_size * align - 1) // (tp_size * align)) * align
+    # Pad only this rank's shard, avoiding a transient padded full-vocab weight.
+    shard = weight.new_zeros((chunk, hidden))
+    start = tp_rank * chunk
+    count = max(0, min(chunk, vocab - start))
+    shard[:count].copy_(weight[start:start + count])
+    return shard, vocab
 
 
 def _slice(tensor: torch.Tensor, name: str, dim: int, tp_size: int, tp_rank: int) -> torch.Tensor:

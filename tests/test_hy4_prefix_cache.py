@@ -7,6 +7,7 @@ import types
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from batchgen.models.hy.hy_v4.config import HyV4Config
@@ -218,14 +219,12 @@ def test_pooled_prefix_suffix_matches_unpooled_full_prompt_and_offloads_ranges()
 
     with (
         patch("batchgen.models.hy.hy_v4.serving_attn.sparse_mla_prefill", _cpu_sparse_mla_ref),
-        patch.dict(
-            sys.modules,
-            {
-                "batchgen_kernels.attention.dsa": dsa_pkg,
-                "batchgen_kernels.attention.dsa.indexer_k_quant": quant_mod,
-            },
-        ),
+        pytest.MonkeyPatch.context() as modules,
     ):
+        # Restore only these stubs, keeping any lazily imported PyTorch modules.
+        # patch.dict(sys.modules) unloads them but leaves native op registrations.
+        modules.setitem(sys.modules, "batchgen_kernels.attention.dsa", dsa_pkg)
+        modules.setitem(sys.modules, "batchgen_kernels.attention.dsa.indexer_k_quant", quant_mod)
         ref_a_l0, ref_a_l1 = _run_unpooled(full_a)
         ref_b_l0, ref_b_l1 = _run_unpooled(full_b)
 

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
@@ -656,20 +657,39 @@ def project_lm_head(
     hidden: torch.Tensor,
     *,
     enable_fp32: bool,
+    tp_comm=None,
 ) -> torch.Tensor:
-    """Project final hidden states to logits, preserving FP32 output without a full-weight FP32 copy."""
-    if not enable_fp32:
-        return lm_head(hidden)
+    """Project logits and reassemble a TP-sharded vocabulary, preserving FP32 output."""
+    flat_hidden = hidden.reshape(-1, hidden.shape[-1])
     weight = lm_head.weight
-    if (
+    if not enable_fp32:
+        local_logits = lm_head(flat_hidden)
+    elif (
         hidden.is_cuda
         and hidden.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
     ):
         # BF16 Tensor Core GEMM accumulates in FP32 and writes FP32 directly,
         # avoiding materializing a full-vocabulary FP32 copy of lm_head.weight.
-        return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
-    return torch.mm(hidden.float(), weight.t().float())
+        local_logits = torch.mm(flat_hidden, weight.t(), out_dtype=torch.float32)
+    else:
+        local_logits = torch.mm(flat_hidden.float(), weight.t().float())
+    tp_size = getattr(lm_head, "_tp_size", 1)
+    if tp_size == 1:
+        return local_logits.reshape(*hidden.shape[:-1], weight.shape[0])
+    rows, local_vocab = local_logits.shape
+    if rows == 0:
+        return local_logits.new_empty((*hidden.shape[:-1], lm_head._tp_vocab_size))
+    gathered = local_logits.new_empty((tp_size * rows, local_vocab))
+    if tp_comm is not None:
+        with tp_comm.change_state(enable=True):
+            tp_comm.all_gather(gathered, local_logits)
+    else:
+        dist.all_gather_into_tensor(gathered, local_logits, group=lm_head._tp_group)
+    logits = gathered.view(tp_size, rows, local_vocab).transpose(0, 1).reshape(
+        *hidden.shape[:-1], tp_size * local_vocab,
+    )
+    return logits[..., :lm_head._tp_vocab_size].contiguous()
 
 
 class HyV4ForCausalLM(nn.Module):

@@ -18,6 +18,8 @@ reference:
 
 from __future__ import annotations
 
+import logging
+from functools import lru_cache
 from typing import Optional, Tuple
 
 import torch
@@ -33,7 +35,115 @@ except ImportError:  # pragma: no cover - CPU-only test environments
     tl = None
 
 
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=None)
+def _warn_ihc_eager(reason: str) -> None:
+    logger.warning("fused_ihc_pre_rmsnorm uses eager execution: %s", reason)
+
+
 if HAS_TRITON:
+
+    @triton.jit
+    def _ihc_pre_stage1_tiled(
+        x_ptr,
+        w_ptr,
+        partial_ptr,
+        M,
+        K_TOTAL: tl.constexpr,
+        HC_MULT: tl.constexpr,
+        HC_POW2: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        PARTIAL_STRIDE: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        split_idx = tl.program_id(1)
+        m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = m_offs < M
+        k_offs = split_idx * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_mask = k_offs < K_TOTAL
+
+        x = tl.load(
+            x_ptr + m_offs[:, None].to(tl.int64) * K_TOTAL + k_offs[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        sum_sq = tl.sum(x * x, axis=1)
+
+        out_base = partial_ptr + (m_offs.to(tl.int64) * NUM_SPLITS + split_idx) * PARTIAL_STRIDE
+        tl.store(out_base, sum_sq, mask=m_mask)
+        for c in tl.static_range(HC_MULT):
+            wp = tl.load(w_ptr + c * K_TOTAL + k_offs, mask=k_mask, other=0.0)
+            pm = tl.sum(x * wp[None, :], axis=1)
+            tl.store(out_base + 1 + c, pm, mask=m_mask)
+        for c in tl.static_range(HC_MULT):
+            wq = tl.load(w_ptr + (HC_MULT + c) * K_TOTAL + k_offs, mask=k_mask, other=0.0)
+            qm = tl.sum(x * wq[None, :], axis=1)
+            tl.store(out_base + 1 + HC_POW2 + c, qm, mask=m_mask)
+
+
+    @triton.jit
+    def _ihc_pre_stage2_rmsnorm(
+        x_ptr,
+        partial_ptr,
+        scale_ptr,
+        base_ptr,
+        norm_w_ptr,
+        out_ptr,
+        post_ptr,
+        HIDDEN_SIZE: tl.constexpr,
+        K_TOTAL: tl.constexpr,
+        HC_MULT: tl.constexpr,
+        HC_POW2: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        PARTIAL_STRIDE: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        MAGNITUDE: tl.constexpr,
+        NORM_EPS: tl.constexpr,
+        HC_EPS: tl.constexpr,
+        RMS_EPS: tl.constexpr,
+    ):
+        tok = tl.program_id(0).to(tl.int64)
+        hc_idx = tl.arange(0, HC_POW2)
+        hc_mask = hc_idx < HC_MULT
+
+        partial_row = partial_ptr + tok * NUM_SPLITS * PARTIAL_STRIDE
+        sum_sq = tl.zeros((), dtype=tl.float32)
+        pre_mix = tl.zeros((HC_POW2,), dtype=tl.float32)
+        post_mix = tl.zeros((HC_POW2,), dtype=tl.float32)
+        for s in tl.static_range(NUM_SPLITS):
+            p = partial_row + s * PARTIAL_STRIDE
+            sum_sq += tl.load(p)
+            pre_mix += tl.load(p + 1 + hc_idx, mask=hc_mask, other=0.0)
+            post_mix += tl.load(p + 1 + HC_POW2 + hc_idx, mask=hc_mask, other=0.0)
+
+        inv_rms_hc = tl.rsqrt(sum_sq / K_TOTAL + NORM_EPS)
+        pre_scale = tl.load(scale_ptr)
+        post_scale = tl.load(scale_ptr + 1)
+        pre_base = tl.load(base_ptr + hc_idx, mask=hc_mask, other=0.0)
+        post_base = tl.load(base_ptr + HC_MULT + hc_idx, mask=hc_mask, other=0.0)
+        pre = tl.sigmoid(pre_mix * inv_rms_hc * pre_scale + pre_base) + HC_EPS
+        post = MAGNITUDE * tl.sigmoid(post_mix * inv_rms_hc * post_scale + post_base) + HC_EPS
+        tl.store(post_ptr + tok * HC_MULT + hc_idx, post, mask=hc_mask)
+
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < HIDDEN_SIZE
+        x_row = x_ptr + tok * K_TOTAL
+        red = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for c in tl.static_range(HC_MULT):
+            ch = tl.load(x_row + c * HIDDEN_SIZE + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            g = tl.sum(tl.where(hc_idx == c, pre, 0.0), axis=0)
+            red += g * ch
+        red_bf16 = red.to(out_ptr.dtype.element_ty).to(tl.float32)
+        var = tl.sum(red_bf16 * red_bf16, axis=0) / HIDDEN_SIZE
+        inv_rms = tl.rsqrt(var + RMS_EPS)
+        nw = tl.load(norm_w_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        out = (red_bf16 * inv_rms * nw).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + tok * HIDDEN_SIZE + d_offs, out, mask=d_mask)
+
 
     @triton.jit
     def _hy4_router_topk_kernel(
@@ -245,6 +355,78 @@ if HAS_TRITON:
         u = tl.load(row + I_DIM + offs, mask=mask, other=0.0).to(tl.float32)
         y = (g * tl.sigmoid(g) * u).to(out_ptr.dtype.element_ty)
         tl.store(out_ptr + n * stride_outn + offs, y, mask=mask)
+
+
+def fused_ihc_pre_rmsnorm(
+    x: torch.Tensor,
+    hc_weight: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    magnitude: float,
+    hc_eps: float,
+    ihc_norm_eps: float,
+    rms_eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Reduce ``[tokens, hc, hidden]`` and normalize, preserving the BF16 boundary.
+
+    iHC mixes, gates, variance and RMS scaling stay FP32. The channel sum
+    rounds to the carrier dtype *before* computing the second RMS variance,
+    exactly as separate ``HyV4HCPre`` and ``HyV4RMSNorm`` calls do.
+    """
+    if x.ndim != 3:
+        raise ValueError("iHC expects [tokens, hc, hidden]")
+    m, hc, hidden = x.shape
+    k_total = hc * hidden
+    if (hc_weight.shape != (2 * hc, k_total)
+            or hc_scale.shape != (2,) or hc_base.shape != (2 * hc,)
+            or norm_weight.shape != (hidden,)):
+        raise ValueError("iHC/RMSNorm weight shapes do not match the carrier")
+    if any(t.dtype != torch.float32 for t in (hc_weight, hc_scale, hc_base)):
+        raise ValueError("iHC weights, scale and base must be FP32")
+    if any(t.device != x.device for t in (hc_weight, hc_scale, hc_base, norm_weight)):
+        raise ValueError("iHC/RMSNorm tensors must share a device")
+    if not HAS_TRITON or not x.is_cuda:
+        _warn_ihc_eager("Triton unavailable" if not HAS_TRITON else "non-CUDA input")
+        flat = x.flatten(1).float()
+        inv_rms = torch.rsqrt(flat.square().mean(-1, keepdim=True) + ihc_norm_eps)
+        mixes = torch.nn.functional.linear(flat, hc_weight) * inv_rms
+        pre = torch.sigmoid(mixes[:, :hc] * hc_scale[0] + hc_base[:hc]) + hc_eps
+        post = magnitude * torch.sigmoid(
+            mixes[:, hc:] * hc_scale[1] + hc_base[hc:]
+        ) + hc_eps
+        reduced = torch.sum(pre.unsqueeze(-1) * x.float(), dim=1).to(x.dtype).float()
+        variance = reduced.pow(2).mean(-1, keepdim=True)
+        normalized = reduced * torch.rsqrt(variance + rms_eps)
+        return (norm_weight.float() * normalized).to(x.dtype), post
+
+    hc_pow2 = triton.next_power_of_2(hc)
+    num_splits = triton.cdiv(k_total, 1024)
+    partial_stride = 1 + 2 * hc_pow2
+    partial = torch.empty((m, num_splits, partial_stride), dtype=torch.float32, device=x.device)
+    out = torch.empty((m, hidden), dtype=x.dtype, device=x.device)
+    post = torch.empty((m, hc), dtype=torch.float32, device=x.device)
+    if m == 0:
+        return out, post
+    x = x.contiguous()
+    block_m = 8 if m <= 8 else 16
+    _ihc_pre_stage1_tiled[(triton.cdiv(m, block_m), num_splits)](
+        x, hc_weight.contiguous(), partial, m,
+        K_TOTAL=k_total, HC_MULT=hc, HC_POW2=hc_pow2,
+        NUM_SPLITS=num_splits, BLOCK_M=block_m, BLOCK_K=1024,
+        PARTIAL_STRIDE=partial_stride, num_warps=8, enable_fp_fusion=False,
+    )
+    _ihc_pre_stage2_rmsnorm[(m,)](
+        x, partial, hc_scale.contiguous(), hc_base.contiguous(),
+        norm_weight.contiguous(), out, post,
+        HIDDEN_SIZE=hidden, K_TOTAL=k_total, HC_MULT=hc, HC_POW2=hc_pow2,
+        NUM_SPLITS=num_splits, PARTIAL_STRIDE=partial_stride,
+        BLOCK_D=triton.next_power_of_2(hidden), MAGNITUDE=float(magnitude),
+        NORM_EPS=float(ihc_norm_eps), HC_EPS=float(hc_eps), RMS_EPS=float(rms_eps),
+        num_warps=8, enable_fp_fusion=False,
+    )
+    return out, post
 
 
 def fused_hy4_router_topk(
