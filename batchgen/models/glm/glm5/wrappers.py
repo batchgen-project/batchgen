@@ -1627,7 +1627,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
             if self._indexer_cuda_weights is None:
                 raise RuntimeError("verify requires initialized fused indexer projection weights")
             aux = context.aux_manager
-            aux_cache, _, aux_table = aux.get_layer_kv_with_page_table(self.layer_idx)
+            aux_cache, _, aux_table = aux.get_layer_kv_with_scoring_page_table(self.layer_idx)
             if not cache_is_page_split(aux_cache, indexer.index_head_dim):
                 raise ValueError("GLM-5.3 verify requires FP8 page-split indexer KV")
             k = indexer.k_norm(cuda_wk_proj_gemm_only(

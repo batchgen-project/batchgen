@@ -19,8 +19,8 @@ MODULE_CONTRACT = {
 class SpecServingControl:
     """Agree on host-known launch geometry before model collectives execute.
 
-    Only Python counts cross the CPU control group. No GPU tensor is read back
-    to select a depth or to size the MoE communication buffers.
+    Row counts cross the CPU control group only at membership boundaries.
+    Each forward derives its token counts from those rows and a shared width.
     """
     def __init__(self, *, world_size, process_group, tp_size, bind_counts,
                  begin_forward, end_forward, max_draft_k, rank=0, tp_group=None, device="cpu"):
@@ -35,15 +35,27 @@ class SpecServingControl:
         self._count_slot = -1
         self._count_call = 0
         self._decode_active = False
+        self._row_counts = None
         if tp_size > 1 and tp_group is None:
             raise ValueError("speculative sampling requires the attention TP group")
 
     def _gather(self, value):
-        values = [value]
-        if self.world_size > 1:
-            values = [None] * self.world_size
-            dist.all_gather_object(values, value, group=self.process_group)
-        return values
+        if self.world_size == 1:
+            return [value]
+        local = torch.tensor([value], dtype=torch.int64, device="cpu")
+        gathered = [torch.empty_like(local) for _ in range(self.world_size)]
+        dist.all_gather(gathered, local, group=self.process_group)
+        return [int(count[0]) for count in gathered]
+
+    def bind_rows(self, count):
+        """Exchange host-known membership before any native forward calls."""
+        if self._decode_active:
+            raise RuntimeError("cannot change speculative rows during a step")
+        counts = tuple(self._gather(count))
+        for start in range(0, len(counts), self.tp_size):
+            if len(set(counts[start:start + self.tp_size])) != 1:
+                raise ValueError("speculative TP peers disagree on model input rows")
+        self._row_counts = counts
 
     def choose_depth(self, depth, active_count):
         # Empty ranks still execute the cohort's target and native collectives.
@@ -60,11 +72,14 @@ class SpecServingControl:
     def end_step(self):
         self._decode_active = False
 
-    def bind_tokens(self, count):
-        counts = self._gather(count)
-        for start in range(0, len(counts), self.tp_size):
-            if len(set(counts[start:start + self.tp_size])) != 1:
-                raise ValueError("speculative TP peers disagree on model input rows")
+    def bind_tokens(self, count, *, width):
+        if self._row_counts is None:
+            raise RuntimeError("bind speculative rows before binding model tokens")
+        if type(width) is not int or width < 1:
+            raise ValueError("speculative forward width must be positive")
+        counts = tuple(rows * width for rows in self._row_counts)
+        if counts[self.rank] != count:
+            raise ValueError("speculative input tokens disagree with bound rows and width")
         host = None
         if self._decode_active:
             if self._count_call == self._count_staging.shape[1]:

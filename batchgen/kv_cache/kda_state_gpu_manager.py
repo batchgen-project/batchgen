@@ -19,6 +19,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         'batchgen.kv_cache.coordinator_utils',
         'batchgen.kv_cache.gpu_paged_kv_manager',
+        'batchgen.kv_cache.gpu_kv_kernels',
     ),
 }
 
@@ -163,19 +164,32 @@ def validate_speculative_rows(slot_indices, accepted_counts, pool, width):
 
 
 def commit_speculative_state_rows(pool, slot_indices, active, values):
-    """Copy accepted rows without a dynamic-size mask or duplicate writes.
+    """Write only active, unique slots; inactive aliases never write back.
 
-    The loop bound is static batch metadata. Read the old value immediately
-    before each write: a zero-accept duplicate must not restore a stale value
-    over an earlier active row. Padding is mapped to a valid read and masked.
-    This also preserves NaN payloads and signed zeros on unchanged rows.
+    The CPU implementation is a tensor oracle. CUDA uses the existing masked
+    paged-copy operator with one state row per page, so there is no dynamic
+    mask compaction, host readback or launch per sequence.
     """
-    slots = slot_indices.to(torch.long).clamp(0, pool.shape[0] - 1)
-    for row in range(slot_indices.shape[0]):
-        index = slots[row:row + 1]
-        old = pool.index_select(0, index)
-        mask = active[row:row + 1].reshape((1,) * pool.ndim)
-        pool.index_copy_(0, index, torch.where(mask, values[row:row + 1], old))
+    if pool.device.type == "cpu":
+        pool.index_copy_(0, slot_indices[active].long(), values[active])
+    elif pool.device.type == "cuda":
+        _commit_speculative_state_rows_paged(pool, slot_indices, active, values)
+    else:
+        raise ValueError("speculative state commit supports only CPU or CUDA")
+
+
+def _commit_speculative_state_rows_paged(pool, slot_indices, active, values):
+    from batchgen.kv_cache.gpu_kv_kernels import run_paged_kv_token_update_fused
+
+    batch = slot_indices.shape[0]
+    rows = torch.arange(batch, dtype=torch.int32, device=pool.device)
+    run_paged_kv_token_update_fused(
+        k_cache=pool.unsqueeze(1),
+        k_tokens=values.flatten(1).contiguous(),
+        page_table=slot_indices.to(torch.int64).reshape(batch, 1),
+        slot_indices=torch.where(active, rows, -1),
+        token_indices=torch.zeros_like(rows), page_size_tokens=1,
+    )
 
 
 @dataclass(frozen=True)
@@ -453,7 +467,24 @@ class KDAStateGPUManager:
         conv = tuple(torch.empty(conv_shape, dtype=cfg.conv_dtype, device=self.device)
                      for _ in range(3))
         self._spec_checkpoint_workspace = KDASpecCheckpointWorkspace(rec, *conv)
+        self._prewarm_speculative_commit()
         return self._spec_checkpoint_workspace
+
+    def _prewarm_speculative_commit(self) -> None:
+        """Compile the masked copy before readiness, with no live-state writes.
+
+        Triton specializes integer arguments on one and divisibility by 16.
+        Cover those launch-size classes; state strides and dtypes are fixed.
+        """
+        if self.device.type != "cuda":
+            return
+        for pool in (self._recurrent_state, self._conv_q):
+            flat = pool.flatten(0, 1)
+            for batch in (1, 2, 16):
+                slots = torch.zeros(batch, dtype=torch.int64, device=self.device)
+                active = torch.zeros(batch, dtype=torch.bool, device=self.device)
+                values = flat[:1].expand(batch, *flat.shape[1:]).contiguous()
+                _commit_speculative_state_rows_paged(flat, slots, active, values)
 
     def get_spec_checkpoint_workspace(self) -> KDASpecCheckpointWorkspace:
         self._ensure_initialized()
@@ -509,10 +540,12 @@ class KDAStateGPUManager:
         rows = torch.arange(batch, device=self.device)
         for pool, ckpt in zip(pools, checkpoints):
             selected = ckpt[:, rows, positions]
-            for layer in range(pool.shape[0]):
-                commit_speculative_state_rows(
-                    pool[layer], slot_indices, accepted_counts > 0, selected[layer]
-                )
+            layers = torch.arange(pool.shape[0], device=self.device)[:, None]
+            slots = slot_indices[None, :] + layers * pool.shape[1]
+            active = (accepted_counts > 0).expand(pool.shape[0], batch)
+            commit_speculative_state_rows(
+                pool.flatten(0, 1), slots.flatten(), active.flatten(), selected.flatten(0, 1)
+            )
 
     @torch.no_grad()
     def commit_readonly_advance(

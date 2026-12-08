@@ -7,6 +7,7 @@ MODULE_CONTRACT = {
         'GPUPagedKVCacheManager._sequences',
         'GPUPagedKVCacheManager._free_pages',
         'GPUPagedKVCacheManager._gpu_page_table_manager',
+        'GPUPagedKVCacheManager._scoring_page_table_dirty',
     ),
     "allowed_collaborators": (
         'batchgen.cuda_graph.vmm_arena',
@@ -1664,6 +1665,7 @@ class GPUPagedKVCacheManager:
 		
 		# Clear active page pointer tables
 		self._clear_active_page_pointer_tables()
+		self._scoring_page_table_dirty = False
 
 	def reset_allocations(self) -> None:
 		"""Free every sequence and restore the fresh-allocator state in place.
@@ -1738,6 +1740,7 @@ class GPUPagedKVCacheManager:
 		)
 		
 		self._update_active_page_pointer_tables()
+		self._scoring_page_table_dirty = False
 		return table
 
 	def free_pages_for_sequences(self, sequence_ids: Sequence[int]) -> None:
@@ -2170,6 +2173,24 @@ class GPUPagedKVCacheManager:
 				"get_layer_kv_with_page_table: GPU page table is not initialized; "
 				"call allocate_pages_for_sequences and build_page_table before using this method"
 			)
+
+	def get_layer_kv_with_scoring_page_table(
+		self, layer_idx: int
+	) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+		"""Return deployment-capacity rows in the current active slot order.
+
+		DSA allocates logits for the deployment context length even for short
+		prefixes. Its block table must therefore expose that full capacity.
+		The fixed backing is shared with graphs and refreshed by every rebuild;
+		cache_seqlens, not the table width, bounds the visible token prefix.
+		"""
+		self._ensure_initialized()
+		mgr = self._gpu_page_table_manager
+		if self._scoring_page_table_dirty:
+			raise RuntimeError("rebuild or clear the scoring page table after allocation changes")
+		table = mgr.get_cuda_graph_table()
+		k_cache, v_cache = self.get_layer_kv_cache(layer_idx)
+		return k_cache, v_cache, table[:len(mgr.slot_to_seq_id)]
 
 	def get_page_table_version(self) -> int:
 		"""Return a monotonic version for the active page-table contents."""
@@ -2767,6 +2788,7 @@ class GPUPagedKVCacheManager:
 		return pointer_table
 
 	def _reset_runtime_state(self) -> None:
+		self._scoring_page_table_dirty = True
 		self._k_cache = None
 		self._v_cache = None
 		self._k_page_ptr_table = None
@@ -2862,6 +2884,7 @@ class GPUPagedKVCacheManager:
 			self._v_active_page_ptr_table = None
 
 	def _clear_active_page_pointer_tables(self) -> None:
+		self._scoring_page_table_dirty = True
 		self._active_page_indices = None
 		self._k_active_page_ptr_table = None
 		self._v_active_page_ptr_table = None

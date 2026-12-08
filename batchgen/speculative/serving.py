@@ -17,6 +17,7 @@ from batchgen.speculative.composition import (
 )
 from batchgen.speculative.spec_adapter import SpeculativeDecodeStepExecutor
 from batchgen.speculative.vanilla_adapter import DecodeTensorState
+from batchgen.speculative.serving_cache import serving_draft_cache
 
 MODULE_CONTRACT = {
     "purpose": "Load serving draft providers once and bind their target, host-history and retirement lifecycles.",
@@ -27,6 +28,7 @@ MODULE_CONTRACT = {
         "batchgen.contracts.spec_algorithm", "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
         "batchgen.speculative.vanilla_adapter", "batchgen.speculative.algorithms.eagle3",
         "batchgen.speculative.algorithms.dflash", "batchgen.speculative.algorithms.mtp",
+        "batchgen.speculative.serving_cache",
     ),
 }
 
@@ -304,6 +306,7 @@ class ServingSpecRuntime:
         if self.native_resources is not None:
             self.algorithm.cache = self.native_resources
         elif self.algorithm.capability.has_draft_kv:
+            self.algorithm.cache = serving_draft_cache(self.algorithm.cache)
             self.algorithm.cache.reserve(
                 max_rows, self.algorithm.capability.draft_kv_layers,
                 *self.algorithm.cache_geometry, torch.bfloat16, self.device,
@@ -334,7 +337,7 @@ class ServingSpecRuntime:
 
     def mtp_context(self, **kwargs):
         if self.control is not None:
-            self.control.bind_tokens(kwargs["positions"].numel())
+            self.control.bind_tokens(kwargs["positions"].numel(), width=kwargs["positions"].shape[1])
         return self.contexts.mtp_context(**kwargs)
 
     def target_kv(self, *args, **kwargs):
@@ -353,20 +356,25 @@ class ServingSpecRuntime:
         )
 
     def bind_rows(self, sequences, *, batch_key, row_epochs, model_context_length):
-        if self.pending_taps:
-            raise RuntimeError("cannot bind before host tap retirement")
+        if self.pending_taps or self.algorithm._pending:
+            raise RuntimeError("cannot bind before speculative retirement")
+        if (tuple(seq.global_idx for seq in sequences) != tuple(batch_key)
+                or len(row_epochs) != len(batch_key) or len(set(batch_key)) != len(batch_key)):
+            raise ValueError("serving sequence identities and row metadata disagree")
         if self.control is not None:
             self.algorithm.uniform = self.control.uniform
-        if self.algorithm._pending:
-            raise RuntimeError("cannot rebind a pending draft proposal")
-        removed = tuple(sid for sid in self.algorithm._rows if sid not in batch_key)
-        if removed:
-            self.algorithm.on_sequences_evicted(removed)
+        # Page-table slots and row epochs can change without evicting sequence
+        # state. Only a departed/replaced identity loses its draft KV.
+        incoming = {seq.global_idx: seq for seq in sequences}
+        departed = tuple(sid for sid in self.algorithm._rows
+                         if sid not in incoming or self.sequences[sid].uuid != incoming[sid].uuid)
+        if departed:
+            self.algorithm.on_sequences_evicted(departed)
         new_rows = [row for row, sid in enumerate(batch_key) if sid not in self.algorithm._rows]
         for sid, epoch in zip(batch_key, row_epochs):
             if sid in self.algorithm._rows:
                 self.algorithm._rows[sid] = (epoch, self.algorithm._rows[sid][1])
-        self.sequences.update({seq.global_idx: seq for seq in sequences})
+        self.sequences.update(incoming)
         params = [getattr(seq, "sampling_params", None) or {} for seq in sequences]
         temperatures = [float(p.get("temperature", 0) or 0) for p in params]
         top_ps = [float(p.get("top_p", 1) if p.get("top_p") is not None else 1) for p in params]
@@ -380,25 +388,19 @@ class ServingSpecRuntime:
             torch.tensor(top_ks, dtype=torch.int64, device=self.device),
         )
         uuids = tuple(seq.uuid for seq in sequences)
-        lengths = [self.store.entries[u].input_ids.numel() for u in uuids]
-        taps = {layer: torch.stack([self.store.entries[u].hidden_taps[layer] for u in uuids])[:, None].to(self.device)
-                for layer in self.settings.capture_layer_indices} if uuids else {}
-        if not uuids:
-            taps = {layer: torch.empty((0, 1, *((self.algorithm.cfg.hc_mult,) if
-                                          self.settings.algorithm == "dfly" and self.algorithm.cfg.dfly_enable_ihc else ()),
-                                       self.algorithm.cfg.hidden_size),
-                                      dtype=torch.bfloat16, device=self.device)
-                    for layer in self.settings.capture_layer_indices}
-        # Page growth and row permutation do not invalidate draft KV. Restore
-        # full host history only for newly admitted/resumed rows; survivors
-        # retain their committed cache, including recurrent/sliding state.
-        new_uuids = tuple(uuids[row] for row in new_rows)
-        host_taps, ids = self.store.restore(new_uuids, device="cpu")
-        history_width = max((lengths[row] for row in new_rows), default=0)
-        prefill_rows = max(1, len(new_rows))
-        if self.control is not None:
-            history_width = self.control.history_width(history_width)
-            prefill_rows = self.control.history_width(prefill_rows)
+        entries = [self.store.entries[u] for u in uuids]
+        lengths = [entry.input_ids.numel() for entry in entries]
+        for entry in entries:
+            self.store._validate_entry(entry)
+        taps = {
+            layer: torch.stack([entry.hidden_taps[layer] for entry in entries])[:, None].to(self.device)
+            for layer in self.settings.capture_layer_indices
+        } if entries else {
+            layer: torch.empty((0, 1, *((self.algorithm.cfg.hc_mult,) if
+                               self.settings.algorithm == "dfly" and self.algorithm.cfg.dfly_enable_ihc else ()),
+                                self.algorithm.cfg.hidden_size), dtype=torch.bfloat16, device=self.device)
+            for layer in self.settings.capture_layer_indices
+        }
         # Host context counts include the sampled anchor; KV prefixes exclude it.
         for seq, length in zip(sequences, lengths):
             if seq.current_context_length != length + 1:
@@ -410,7 +412,7 @@ class ServingSpecRuntime:
                               model_context_length - seq.current_context_length) for seq in sequences],
                          dtype=torch.int32, device=self.device),
             torch.tensor([seq.eos_reached or seq._rep_detected for seq in sequences], dtype=torch.bool, device=self.device),
-            torch.tensor([self.store.entries[u].last_token for u in uuids], dtype=torch.int64, device=self.device),
+            torch.tensor([entry.last_token for entry in entries], dtype=torch.int64, device=self.device),
             taps, self.eos_token_ids,
             torch.tensor([not seq.ignore_eos for seq in sequences], dtype=torch.bool, device=self.device),
         )
@@ -420,23 +422,36 @@ class ServingSpecRuntime:
                 ((length + page + 2 * (self.settings.num_tokens + 1) + page - 1) // page) * page)
                 for sid, length in zip(batch_key, lengths)}
             self.algorithm.cache.prepare_rows(capacities, token_budget=self.draft_token_budget)
-        new_state = compact_state(state, torch.tensor(new_rows, dtype=torch.int64, device=self.device),
-                                  batch_key=tuple(batch_key[row] for row in new_rows),
-                                  row_epochs=tuple(row_epochs[row] for row in new_rows))
-        self.contexts.bind_rows([self.store.entries[u] for u in new_uuids],
-                                [lengths[row] for row in new_rows], self.device)
-        prefill = SimpleNamespace(state=new_state, input_ids=ids, host_hidden_taps=host_taps,
-                                  host_lengths=tuple(lengths[row] for row in new_rows),
-                                  history_width=history_width, prefill_rows=prefill_rows)
-        # This host-agreed width is zero only when the whole cohort retains
-        # all rows. Empty peers otherwise participate in native collectives.
+
+        # Restore/prime only newly admitted rows. Every rank agrees on this
+        # cohort's width so an empty local subset still enters native MoE calls.
+        new_uuids = tuple(uuids[row] for row in new_rows)
+        host_taps, ids = self.store.restore(new_uuids, device="cpu")
+        history_width = ids.shape[1]
+        prefill_rows = max(1, len(new_rows))
+        if self.control is not None:
+            self.control.bind_rows(len(new_rows))
+            history_width = self.control.history_width(history_width)
+            prefill_rows = self.control.history_width(prefill_rows)
         if history_width:
+            permutation = torch.tensor(new_rows, dtype=torch.int64, device=self.device)
+            prefill_state = compact_state(
+                state, permutation, batch_key=tuple(batch_key[row] for row in new_rows),
+                row_epochs=tuple(row_epochs[row] for row in new_rows),
+            )
+            self.contexts.bind_rows([entries[row] for row in new_rows],
+                                    [lengths[row] for row in new_rows], self.device)
             if self.native_resources is not None:
-                self.native_resources.bind_active_rows(new_state.batch_key)
-            self.algorithm.on_prefill(prefill, new_state.hidden_taps, new_state.last_tokens)
-            if self.native_resources is not None:
-                self.native_resources.bind_active_rows(batch_key)
-        self.contexts.bind_rows([self.store.entries[u] for u in uuids], lengths, self.device)
+                self.native_resources.bind_slots(prefill_state.batch_key)
+            prefill = SimpleNamespace(state=prefill_state, input_ids=ids, host_hidden_taps=host_taps,
+                host_lengths=tuple(lengths[row] for row in new_rows),
+                history_width=history_width, prefill_rows=prefill_rows)
+            self.algorithm.on_prefill(prefill, prefill_state.hidden_taps, prefill_state.last_tokens)
+        self.contexts.bind_rows(entries, lengths, self.device)
+        if self.native_resources is not None:
+            self.native_resources.bind_slots(batch_key)
+        if self.control is not None:
+            self.control.bind_rows(len(batch_key))
         self.store.reserve_staging(
             max_rows=self.max_rows, max_width=self.settings.num_tokens + 1,
             tap_shapes={layer: (tuple(t.shape[2:]), t.dtype) for layer, t in taps.items()},
@@ -452,7 +467,7 @@ class ServingSpecRuntime:
             self.offload.begin(view)
             if self.control is None:
                 return target(view, proposal)
-            self.control.bind_tokens(len(view.plan.batch_key) * (view.draft_k + 1))
+            self.control.bind_tokens(len(view.plan.batch_key) * (view.draft_k + 1), width=view.draft_k + 1)
             self.control.begin_forward(carry=True)
             result = target(view, proposal)
             self.control.end_forward()
@@ -507,8 +522,11 @@ class ServingSpecRuntime:
 
     def on_sequences_resumed(self, ids):
         # New epochs are assigned by StepScheduler.bind after allocator changes.
-        # Existing host entries are retained; bind_rows restores all active rows.
-        return None
+        # A restored target may have advanced while its draft copy was absent.
+        # Invalidate only these identities; page extensions do not call resume.
+        owned = tuple(i for i in ids if i in self.algorithm._rows)
+        if owned:
+            self.algorithm.on_sequences_evicted(owned)
 
     def on_sequences_finished(self, ids):
         owned = tuple(i for i in ids if i in self.algorithm._rows)

@@ -281,7 +281,7 @@ def test_live_boundary_preserves_survivors_and_primes_only_resumed_rows(tmp_path
 
 def test_native_mtp_boundary_grows_pages_without_resetting_cursors():
     from batchgen.models.spec_verify_contexts import NativePagedDraftCache
-    pool = NS(allocate_pages_for_sequences=Mock(), rebuild_page_table=Mock())
+    pool = NS(allocate_pages_for_sequences=Mock(), rebuild_page_table=Mock(), clear_page_table=Mock())
     cache = NativePagedDraftCache(model=NS(), max_rows=3, max_tokens=256, device='cpu')
     cache.manager = pool
     cache.prepare_rows({1: 64, 2: 64}, token_budget=128)
@@ -293,12 +293,12 @@ def test_native_mtp_boundary_grows_pages_without_resetting_cursors():
     assert all(cache._lengths[sid] is value for sid, value in cursors.items())
     assert cache.lengths((2, 1, 3)).tolist() == [63, 63, 0]
     pool.allocate_pages_for_sequences.assert_called_with((2, 1, 3), [64, 128, 64])
-    cache.bind_active_rows((3,))
-    pool.rebuild_page_table.assert_called_with((3,))
-    cache.bind_active_rows((2, 1, 3))
-    pool.rebuild_page_table.assert_called_with((2, 1, 3))
-    with pytest.raises(ValueError, match='shrink'):
-        cache.prepare_rows({1: 64, 2: 64, 3: 64}, token_budget=192)
+    cache.bind_slots((3,))
+    assert cache.slot_indices((3,)).tolist() == [2]
+    cache.bind_slots((2, 1, 3))
+    assert cache.slot_indices((2, 1, 3)).tolist() == [0, 1, 2]
+    cache.prepare_rows({1: 64, 2: 64, 3: 64}, token_budget=256)
+    assert cache._capacities[1] == 128
 
 
 def test_surviving_rank_joins_remote_prefill_without_replaying_local_rows(tmp_path, monkeypatch):
@@ -309,16 +309,16 @@ def test_surviving_rank_joins_remote_prefill_without_replaying_local_rows(tmp_pa
     before = {sid: record.lengths.clone() for sid, record in records.items()}
     # A peer admits four rows with a 600-token history. This rank retains all
     # local rows and must join the same tiled native collective schedule.
-    runtime.control = NS(uniform=torch.rand, history_width=Mock(side_effect=[600, 4]))
+    runtime.control = NS(uniform=torch.rand, history_width=Mock(side_effect=[600, 4]), bind_rows=Mock())
     run = Mock(wraps=runtime.algorithm._run)
     monkeypatch.setattr(runtime.algorithm, '_run', run)
-    native = NS(bind_active_rows=Mock())
+    native = NS(bind_slots=Mock())
     runtime.native_resources = native
     control.bind(seqs, model_context_length=128)
     assert run.call_count == 5  # ceil((600 - 1) / (512 / 4))
     assert [call.args[2].shape for call in run.call_args_list] == [(0, 128)] * 4 + [(0, 87)]
     assert all(call.args[0].state.batch_key == () for call in run.call_args_list)
-    assert [call.args[0] for call in native.bind_active_rows.call_args_list] == [(), tuple(records)]
+    assert [call.args[0] for call in native.bind_slots.call_args_list] == [(), tuple(records)]
     assert all(runtime.algorithm.cache._records[sid] is record for sid, record in records.items())
     for sid, record in records.items():
         torch.testing.assert_close(record.lengths, before[sid], atol=0, rtol=0)
@@ -524,7 +524,7 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
     primary, auxiliary = DevicePool(3), DevicePool(3)
     table = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
     primary.get_layer_kv_with_page_table = lambda i: (torch.zeros(6, 64, 1, 6, dtype=torch.bfloat16), None, table)
-    auxiliary.get_layer_kv_with_page_table = lambda i: (torch.zeros(6, 64, 1, 4, dtype=torch.float8_e4m3fn), None, table)
+    auxiliary.get_layer_kv_with_scoring_page_table = lambda i: (torch.zeros(6, 64, 1, 4, dtype=torch.float8_e4m3fn), None, table)
     host, auxhost, dma = HostPool(), HostPool(), DecodeRoundAsyncChannel()
     class DualHost:
         def async_append_decode_kv_to_host_variable_count_batched_kernel_dual(self, **kw):
@@ -639,7 +639,8 @@ def test_native_glm_context_reuses_target_layer77_and_writes_layer78():
     pool = DevicePool(2)
     pool.config.max_model_len = 128
     contexts = ServingVerifyContexts(model=model, model_name='GLM-5.3', primary=pool,
-                                    auxiliary=DevicePool(2), capture=Mock(), max_seqlen=128, native_resources=NS(manager=pool, validate_append=Mock()))
+                                    auxiliary=DevicePool(2), capture=Mock(), max_seqlen=128, native_resources=NS(manager=pool, validate_append=Mock(),
+                                            slot_indices=lambda ids: pool.page_table_slot_index_tensor))
     entries = [NS(selections={77: torch.tensor([[0,-1,-1,-1], [0,1,-1,-1], [0,1,2,-1]], dtype=torch.int32)}) for _ in range(2)]
     contexts.bind_rows(entries, [3, 3], 'cpu')
     state = DecodeTensorState((0,1), (1,2), torch.tensor([3,3],dtype=torch.int32),
@@ -807,7 +808,11 @@ def test_spec_control_agrees_depth_token_layout_and_tp_random_draws(monkeypatch)
     from batchgen.worker.spec_serving_stepper import SpecServingControl
     import torch.distributed as dist
     gathered = [3,3,1,1]
-    monkeypatch.setattr(dist, 'all_gather_object', lambda out, value, **kw: out.__setitem__(slice(None), gathered))
+    def gather(out, value, **kw):
+        for result, count in zip(out, gathered):
+            result.fill_(count)
+    monkeypatch.setattr(dist, 'all_gather', gather)
+    monkeypatch.setattr(dist, 'all_gather_object', Mock(side_effect=AssertionError('object collective')))
     broadcasts = []
     def broadcast(value, **kwargs):
         broadcasts.append(kwargs)
@@ -819,13 +824,14 @@ def test_spec_control_agrees_depth_token_layout_and_tp_random_draws(monkeypatch)
         max_draft_k=3, rank=1, tp_group=object())
     assert control.choose_depth(3,2) == 1
     gathered[:] = [4,4,6,6]
-    control.bind_tokens(4)
+    control.bind_rows(4)
+    control.bind_tokens(4, width=1)
     assert bindings == [(4,4,6,6)]
     assert torch.equal(control.uniform((2,4),device='cpu'), torch.full((2,4),0.125))
     assert broadcasts[0]['src'] == 0
     gathered[:] = [4,3,6,6]
     with pytest.raises(ValueError, match='TP peers'):
-        control.bind_tokens(4)
+        control.bind_rows(4)
 
 
 def test_startup_rejects_config_without_draft_weights(monkeypatch, tmp_path):
@@ -847,14 +853,21 @@ def test_empty_serving_rows_still_execute_the_target_collective(tmp_path, monkey
     assert not runtime.pending_taps
 
 
-def test_hy4_selector_preserves_released_fp8_query_scaling(monkeypatch):
+@pytest.mark.parametrize("prefix,max_seqlen", [(63, 128), (1150, 32768)])
+def test_hy4_selector_preserves_released_fp8_query_scaling(monkeypatch, prefix, max_seqlen):
     import sys
     from types import ModuleType
     from batchgen.models.hy.hy_v4 import serving_indexer as indexer_ops
     primary, aux = DevicePool(1), DevicePool(1)
-    carrier = torch.zeros(2,64,1,132,dtype=torch.uint8)
-    table = torch.tensor([[0,1]],dtype=torch.int32)
-    aux.get_layer_kv_with_page_table = lambda _: (carrier,None,table)
+    from tests.test_gpu_page_table_stability import GPUPagedKVCacheManager, GPUPagedKVConfig
+    scoring = GPUPagedKVCacheManager(config=GPUPagedKVConfig(
+        num_layers=1, num_pages=32, page_size_tokens=64, num_k_heads=1, k_head_dim=132,
+        num_v_heads=0, v_head_dim=0, kv_dtype=torch.uint8, max_model_len=max_seqlen,
+        cuda_graph_max_slots=1), device="cpu")
+    scoring.initialize()
+    scoring.allocate_pages_for_sequences([0], [prefix + 4])
+    scoring.rebuild_page_table([0])
+    aux.get_layer_kv_with_scoring_page_table = scoring.get_layer_kv_with_scoring_page_table
     hidden = torch.zeros(4,8,dtype=torch.bfloat16)
     query = torch.tensor([1.,2.,4.,8.],dtype=torch.bfloat16)[None,None].expand(4,2,4)
     gates = torch.full((4,2),3.)
@@ -869,20 +882,23 @@ def test_hy4_selector_preserves_released_fp8_query_scaling(monkeypatch):
     observed = []
     def score(**kw):
         observed.append(kw)
+        assert kw["aux_page_table"].shape[1] == (max_seqlen + 63) // 64
+        assert kw["block_table"].shape[1] == (max_seqlen + 63) // 64
+        assert kw["max_seqlen"] == max_seqlen
         kw['top_k_indices'].fill_(-1)
         kw['top_k_indices'][:,0] = 0
     scorer.paged_mqa_score_and_topk_out = score
     monkeypatch.setitem(sys.modules, scorer.__name__, scorer)
     cfg = NS(index_topk=4)
     contexts = ServingVerifyContexts(model=NS(config=cfg),model_name='HY4-A49B',primary=primary,
-                                    auxiliary=aux,capture=Mock(),max_seqlen=128)
+                                    auxiliary=aux,capture=Mock(),max_seqlen=max_seqlen)
     widths = torch.tensor([1],dtype=torch.int32)
     view = NS(plan=NS(batch_key=(0,)),draft_k=3,write_widths=widths,
-              state=NS(cache_seqlens=torch.tensor([63],dtype=torch.int32)))
+              state=NS(cache_seqlens=torch.tensor([prefix],dtype=torch.int32)))
     writer = BoundedVerifyWriter(view,primary,aux,Mock())
     module = NS(indexer=NS(index_n_heads=2,index_head_dim=4),rotary_emb=NS())
     selected = contexts._hy_select(view,writer,0,module,query,hidden,None,None,
-                                   torch.full((4,),64,dtype=torch.int32))
+                                   torch.full((4,),prefix + 1,dtype=torch.int32))
     assert selected.dtype == torch.int32 and selected.shape == (4,4)
     assert torch.equal(writes[0]['slot_indices'], torch.full((4,),-1,dtype=torch.int32))
     assert aux.calls[-1][1]['valid_token_widths'] is widths

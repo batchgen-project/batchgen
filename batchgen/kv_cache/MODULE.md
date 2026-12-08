@@ -10,6 +10,13 @@ Standalone managers can still supply an explicit
 and does not change with batch hints. The serving path always supplies
 `max_model_len`, including eager decode.
 
+Speculative DSA reads `get_layer_kv_with_scoring_page_table`: active slots
+over the same fixed-capacity backing used by graphs. It never sizes the
+scoring table from the allocated prefix. Allocation changes invalidate this
+view until `rebuild_page_table` publishes the new slot order and page IDs;
+`clear_page_table` publishes an empty batch. Per-row cache lengths continue
+to bound visibility, and missing fixed capacity fails before scoring.
+
 GLM graph scoring and its kernel prewarm consume this same deployment length.
 The existing graph-static-memory policy can cap the captured span; longer
 legal sequences use the existing eager fallback without changing the advertised
