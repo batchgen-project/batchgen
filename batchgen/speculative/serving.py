@@ -263,8 +263,9 @@ class ServingSpecRuntime:
         self.device = torch.device(device)
         self.eos_token_ids = tuple(eos_token_ids)
         self.max_rows = max_rows
-        self._completion_staging = tuple(torch.empty(max_rows, dtype=torch.bool, device="cpu",
-                                                    pin_memory=self.device.type == "cuda") for _ in range(2))
+        with torch.inference_mode(False):
+            self._completion_staging = tuple(torch.empty(max_rows, dtype=torch.bool, device="cpu",
+                                                         pin_memory=self.device.type == "cuda") for _ in range(2))
         self._completion_slot = 0
         self.contexts_factory = contexts_factory
         self.contexts = None

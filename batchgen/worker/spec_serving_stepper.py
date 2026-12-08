@@ -28,7 +28,8 @@ class SpecServingControl:
 
         self.world_size, self.process_group, self.tp_size = world_size, process_group, tp_size
         self.device = torch.device(device)
-        self._gather_host = torch.empty((world_size,), dtype=torch.int64, device="cpu")
+        with torch.inference_mode(False):
+            self._gather_host = torch.empty((world_size,), dtype=torch.int64, device="cpu")
         self._gather_stream = None
         self._gather_pinned = None
         self._gather_local_pinned = None
@@ -38,8 +39,9 @@ class SpecServingControl:
         self.begin_forward, self.end_forward = begin_forward, end_forward
         self.max_draft_k = max_draft_k
         self.rank, self.tp_group = rank, tp_group
-        self._count_staging = torch.empty((2, 2 * max_draft_k + 4, world_size), dtype=torch.int64,
-                                          device="cpu", pin_memory=self.device.type == "cuda")
+        with torch.inference_mode(False):
+            self._count_staging = torch.empty((2, 2 * max_draft_k + 4, world_size), dtype=torch.int64,
+                                              device="cpu", pin_memory=self.device.type == "cuda")
         self._count_slot = -1
         self._count_call = 0
         self._decode_active = False
@@ -59,19 +61,20 @@ class SpecServingControl:
         if gather_device != "cpu" and cuda_mod is not None and cuda_mod.is_available():
             if self._gather_stream is None:
                 self._gather_stream = cuda_mod.Stream(device=self.device)
-                self._gather_pinned = torch.empty(
-                    (self.world_size,), dtype=torch.int64, device="cpu", pin_memory=True
-                )
-                self._gather_local_pinned = torch.empty(
-                    (1,), dtype=torch.int64, device="cpu", pin_memory=True
-                )
-                self._gather_local_dev = torch.empty(
-                    (1,), dtype=torch.int64, device=gather_device
-                )
-                self._gather_dev_list = [
-                    torch.empty((1,), dtype=torch.int64, device=gather_device)
-                    for _ in range(self.world_size)
-                ]
+                with torch.inference_mode(False):
+                    self._gather_pinned = torch.empty(
+                        (self.world_size,), dtype=torch.int64, device="cpu", pin_memory=True
+                    )
+                    self._gather_local_pinned = torch.empty(
+                        (1,), dtype=torch.int64, device="cpu", pin_memory=True
+                    )
+                    self._gather_local_dev = torch.empty(
+                        (1,), dtype=torch.int64, device=gather_device
+                    )
+                    self._gather_dev_list = [
+                        torch.empty((1,), dtype=torch.int64, device=gather_device)
+                        for _ in range(self.world_size)
+                    ]
             self._gather_local_pinned[0] = value
             with cuda_mod.stream(self._gather_stream):
                 self._gather_local_dev.copy_(self._gather_local_pinned, non_blocking=True)

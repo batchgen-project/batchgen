@@ -277,7 +277,8 @@ class SpecHiddenTapStore:
             return ({layer: empty(shape, dtype) for layer, (shape, dtype) in tap_shapes.items()},
                     empty((), torch.int64),
                     {layer: empty((width,), torch.int32) for layer, width in selection_widths.items()})
-        self.staging = (allocate(), allocate())
+        with torch.inference_mode(False):
+            self.staging = (allocate(), allocate())
 
     def stage(self, hidden_taps, input_ids, selections=None):
         """Lease preallocated host storage until the token-ring event retires."""
