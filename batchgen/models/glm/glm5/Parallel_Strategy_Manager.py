@@ -179,7 +179,9 @@ class GLM5ParallelStrategyManager:
         local_rank,
         global_rank,
         world_size,
+        load_mtp_layer: bool = False,
     ):
+        self.load_mtp_layer = load_mtp_layer
         self.loaded_model_config = loaded_model_config
         self.engine_config = engine_config
         self.model_config = model_config
@@ -258,7 +260,9 @@ class GLM5ParallelStrategyManager:
         Glm5MoE.reset_prefill_grouped_state()
 
         step_start = time.perf_counter()
-        self.model = Glm5ForCausalLM(self.loaded_model_config)
+        self.model = Glm5ForCausalLM(
+            self.loaded_model_config, load_mtp_layer=self.load_mtp_layer
+        )
         timings['model_init'] = time.perf_counter() - step_start
 
         self.state_dict_name_map = {}
@@ -269,13 +273,13 @@ class GLM5ParallelStrategyManager:
         }
 
         step_start = time.perf_counter()
-        for layer_idx in range(self.model_config.num_hidden_layers):
+        for layer_idx in range(len(self.model.weight_layers)):
             # Attention (EXCLUDING indexer → skeleton; EXCLUDING q_a_layernorm /
             # kv_a_layernorm → skeleton too. Both are tiny BF16 RMSNorm weights
             # that don't need the copy-task machinery, and routing them through
             # state_dict_name_map makes _load_model_skeleton skip them, leaving
             # the live module at its ones_() init → silently-wrong Q/K RMSNorm.)
-            for name, _ in self.model.model.layers[layer_idx].self_attn.named_parameters():
+            for name, _ in self.model.weight_layers[layer_idx].self_attn.named_parameters():
                 if name.startswith("indexer."):
                     continue
                 if name in ("q_a_layernorm.weight", "kv_a_layernorm.weight"):
@@ -360,12 +364,12 @@ class GLM5ParallelStrategyManager:
             preload_fused_attention_kernels()
             grouped_layers = [
                 layer.mlp
-                for layer in self.model.model.layers[self.FIRST_K_DENSE :]
+                for layer in self.model.weight_layers[self.FIRST_K_DENSE :]
                 if isinstance(layer.mlp, Glm5MoE)
                 and layer.mlp._prefill_grouped_enabled
             ]
             expected_layers = (
-                self.model_config.num_hidden_layers - self.FIRST_K_DENSE
+                len(self.model.weight_layers) - self.FIRST_K_DENSE
             )
             if len(grouped_layers) != expected_layers:
                 raise RuntimeError(
@@ -405,7 +409,9 @@ class GLM5ParallelStrategyManager:
         self.model = None
         torch.cuda.empty_cache()
 
-        self.model = Glm5ForCausalLM(self.loaded_model_config)
+        self.model = Glm5ForCausalLM(
+            self.loaded_model_config, load_mtp_layer=self.load_mtp_layer
+        )
 
         self.weight_copy_task = {
             "attn": [],
@@ -430,7 +436,7 @@ class GLM5ParallelStrategyManager:
         routed_expert_gpu_end_idx = routed_expert_gpu_start_idx + NUM_LOCAL_EXPERT_PER_LAYER
         routed_expert_host_end_idx = (self.global_rank + 1) * NUM_EXPERT_PER_RANK
 
-        for layer_idx in range(self.FIRST_K_DENSE, self.model_config.num_hidden_layers):
+        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.weight_layers)):
             for expert_idx in range(routed_expert_gpu_start_idx, routed_expert_gpu_end_idx):
                 self.local_routed_experts.append(f"routed_expert_{layer_idx}_{expert_idx}")
             for expert_idx in range(routed_expert_gpu_end_idx, routed_expert_host_end_idx):
@@ -441,8 +447,8 @@ class GLM5ParallelStrategyManager:
         # Build state_dict_name_map for all modules (skip indexer and
         # q_a/kv_a_layernorm — those route through skeleton, see
         # configure_prefill for rationale).
-        for layer_idx in range(self.model_config.num_hidden_layers):
-            for name, _ in self.model.model.layers[layer_idx].self_attn.named_parameters():
+        for layer_idx in range(len(self.model.weight_layers)):
+            for name, _ in self.model.weight_layers[layer_idx].self_attn.named_parameters():
                 if name.startswith("indexer."):
                     continue
                 if name in ("q_a_layernorm.weight", "kv_a_layernorm.weight"):
@@ -887,6 +893,7 @@ class GLM5ParallelStrategyManager:
         """
         keys = set()
         for key, _ in self.model.named_parameters():
+            key = self._checkpoint_parameter_key(key)
             if key in self.state_dict_name_map:
                 continue
             ckpt_key = key
@@ -1020,8 +1027,8 @@ class GLM5ParallelStrategyManager:
             )
 
     def set_num_tokens_per_rank(self, num_tokens_per_rank: int):
-        for layer_idx in range(self.FIRST_K_DENSE, self.model_config.num_hidden_layers):
-            layer = self.model.model.layers[layer_idx].mlp
+        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.weight_layers)):
+            layer = self.model.weight_layers[layer_idx].mlp
             if hasattr(layer, "set_num_tokens_per_rank"):
                 layer.set_num_tokens_per_rank(num_tokens_per_rank)
 
@@ -1575,8 +1582,8 @@ class GLM5ParallelStrategyManager:
         if self.rank == 0:
             logging.info(f"[DECODE] Padding batch size: {max_rank_bsz}")
 
-        for layer_idx in range(self.FIRST_K_DENSE, self.model_config.num_hidden_layers):
-            layer = self.model.model.layers[layer_idx].mlp
+        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.weight_layers)):
+            layer = self.model.weight_layers[layer_idx].mlp
             if hasattr(layer, "init_num_tokens"):
                 layer.init_num_tokens(max_rank_bsz)
 
@@ -1592,8 +1599,8 @@ class GLM5ParallelStrategyManager:
             if self.rank == 0:
                 logging.info("EP offloading: no persistent experts, skipping grouped GEMM init")
             return
-        for layer_idx in range(self.FIRST_K_DENSE, self.model_config.num_hidden_layers):
-            layer = self.model.model.layers[layer_idx].mlp
+        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.weight_layers)):
+            layer = self.model.weight_layers[layer_idx].mlp
             if hasattr(layer, "init"):
                 layer.init(self.engine_config.Module_Batching_Config.MoE_decoding_micro_batch_size)
 
@@ -1658,8 +1665,8 @@ class GLM5ParallelStrategyManager:
                 hidden_dim_scale_bytes=(hidden_size + block_size - 1) // block_size * 4,
             )
 
-        for layer_idx in range(self.FIRST_K_DENSE, self.model_config.num_hidden_layers):
-            layer = self.model.model.layers[layer_idx].mlp
+        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.weight_layers)):
+            layer = self.model.weight_layers[layer_idx].mlp
             if hasattr(layer, "init_ata_comm"):
                 layer.init_ata_comm(
                     padding_bsz, self.expert_num_tokens, self.expert_x,
@@ -1675,8 +1682,8 @@ class GLM5ParallelStrategyManager:
         the 5 FP8 projections onto device.
         """
         device = self.engine_config.Basic_Config.device_torch
-        for layer_idx in range(len(self.model.model.layers)):
-            attn = self.model.model.layers[layer_idx].self_attn
+        for layer_idx in range(len(self.model.weight_layers)):
+            attn = self.model.weight_layers[layer_idx].self_attn
             tensors = self.core_engine.get_tensor(f"attn_{layer_idx}")
             attn.q_a_proj.weight.data = tensors["q_a_proj.weight"].to(device)
             attn.q_b_proj.weight.data = tensors["q_b_proj.weight"].to(device)
@@ -1695,9 +1702,9 @@ class GLM5ParallelStrategyManager:
         two separate allocations it replaces.
         """
         device = self.engine_config.Basic_Config.device_torch
-        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.model.layers)):
+        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.weight_layers)):
             tensors = self.core_engine.get_tensor(f"shared_expert_{layer_idx}")
-            shared = self.model.model.layers[layer_idx].mlp.shared_experts
+            shared = self.model.weight_layers[layer_idx].mlp.shared_experts
             gate, up = tensors["gate_proj.weight"], tensors["up_proj.weight"]
             if gate.shape != up.shape or gate.dtype != up.dtype or gate.dim() != 2:
                 raise RuntimeError(
@@ -1726,7 +1733,7 @@ class GLM5ParallelStrategyManager:
             parts = routed_expert_idx.split("_")
             layer_idx = int(parts[2])
             expert_idx = int(parts[3])
-            expert = self.model.model.layers[layer_idx].mlp.experts[expert_idx]
+            expert = self.model.weight_layers[layer_idx].mlp.experts[expert_idx]
             # Store as flat attrs on placeholder (no nn.Module needed)
             expert.fp8_gate = tensors["gate_proj.weight"].to(device)
             expert.fp8_up = tensors["up_proj.weight"].to(device)
@@ -1808,10 +1815,10 @@ class GLM5ParallelStrategyManager:
         names = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
         start = self.global_rank * experts_per_rank
         first = self.core_engine.get_tensor(self.local_routed_experts[0])
-        moe_layers = range(self.FIRST_K_DENSE, self.model_config.num_hidden_layers)
+        moe_layers = range(self.FIRST_K_DENSE, len(self.model.weight_layers))
         pairs = []
         for layer_idx in moe_layers:
-            moe = self.model.model.layers[layer_idx].mlp
+            moe = self.model.weight_layers[layer_idx].mlp
             # A1: on the DeepEP decode configuration gate and up share ONE
             # [E, 2I, H] carve so the masked m-grouped GEMM runs them in a
             # single launch. The carve is the same total bytes as the two
@@ -1917,7 +1924,7 @@ class GLM5ParallelStrategyManager:
             )
         names = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
         first = self.core_engine.get_tensor(self.local_routed_experts[0])
-        moe_layers = range(self.FIRST_K_DENSE, self.model_config.num_hidden_layers)
+        moe_layers = range(self.FIRST_K_DENSE, len(self.model.weight_layers))
         layer_bytes = self._expert_stack_layer_bytes(
             first, names, experts_per_rank
         )
@@ -1943,8 +1950,8 @@ class GLM5ParallelStrategyManager:
         # correct for the instance that owns the BF16 absorb pair.
         decode_phase = getattr(self.loaded_model_config, "phase", None) == "decode"
         kv_b_released = 0
-        for layer_idx in range(len(self.model.model.layers)):
-            attn_module = self.model.model.layers[layer_idx].self_attn
+        for layer_idx in range(len(self.model.weight_layers)):
+            attn_module = self.model.weight_layers[layer_idx].self_attn
             if self.engine_config.Basic_Config.gpu_arch in ("hopper", "blackwell"):
                 if self.engine_config.Basic_Config.gpu_arch == "blackwell":
                     raise NotImplementedError(
@@ -2011,7 +2018,7 @@ class GLM5ParallelStrategyManager:
                 self.engine_config, self.model_config,
                 persistent, weight_dequant_scales,
             )
-            self.model.model.layers[layer_idx].self_attn = wrapper
+            self.model.weight_layers[layer_idx].self_attn = wrapper
             if persistent:
                 wrapper._register_fp8_weights()
                 wrapper.initialize_decode_absorb()
@@ -2025,7 +2032,7 @@ class GLM5ParallelStrategyManager:
             logging.info(
                 "[ATTN] released decode FP8 kv_b_proj on %d layers: %.3f GiB "
                 "(BF16 absorb pair is the decode authority)",
-                len(self.model.model.layers),
+                len(self.model.weight_layers),
                 kv_b_released / (1024 ** 3),
             )
 
@@ -2038,8 +2045,8 @@ class GLM5ParallelStrategyManager:
         mlp_names = ["gate_proj", "up_proj", "down_proj"]
         postfix = ".weight_scale_inv"
 
-        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.model.layers)):
-            layer = self.model.model.layers[layer_idx]
+        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.weight_layers)):
+            layer = self.model.weight_layers[layer_idx]
 
             # Shared expert
             shared_persistent = f"shared_expert_{layer_idx}" not in self.weight_copy_task.get("shared_expert", [])
@@ -2096,8 +2103,8 @@ class GLM5ParallelStrategyManager:
         """
         NUM_EXPERT_PER_RANK = self.NUM_TOTAL_EXPERTS // self.world_size
 
-        for layer_idx in range(self.FIRST_K_DENSE, self.model_config.num_hidden_layers):
-            moe = self.model.model.layers[layer_idx].mlp
+        for layer_idx in range(self.FIRST_K_DENSE, len(self.model.weight_layers)):
+            moe = self.model.weight_layers[layer_idx].mlp
             moe.comm = comm
             moe.device = self.engine_config.Basic_Config.device_torch
             moe.routed_expert_start_idx = self.global_rank * NUM_EXPERT_PER_RANK
@@ -2108,10 +2115,16 @@ class GLM5ParallelStrategyManager:
 
         if self.rank == 0:
             logging.info(
-                f"[DECODE] Configured Glm5MoE for {self.model_config.num_hidden_layers - self.FIRST_K_DENSE} "
+                f"[DECODE] Configured Glm5MoE for {len(self.model.weight_layers) - self.FIRST_K_DENSE} "
                 f"MoE layers (experts_per_rank={NUM_EXPERT_PER_RANK}, "
                 f"offloading={self.enable_ep_offloading})"
             )
+
+    @staticmethod
+    def _checkpoint_parameter_key(key):
+        if key.startswith("mtp_head."):
+            return "model.layers.78." + key[len("mtp_head."):]
+        return key
 
     _SKELETON_KEY_REMAP = {}
 
@@ -2146,6 +2159,7 @@ class GLM5ParallelStrategyManager:
 
         bound = {}
         for key, param in self.model.named_parameters():
+            key = self._checkpoint_parameter_key(key)
             if key in self.state_dict_name_map:
                 skipped += 1
                 if self.rank == 0 and ("q_a_layernorm" in key or "kv_a_layernorm" in key):
@@ -2174,6 +2188,8 @@ class GLM5ParallelStrategyManager:
                 if self.rank == 0 and ("q_a_layernorm" in key or "kv_a_layernorm" in key):
                     qa_trace.append(f"LOADED (fallback): {key}")
             else:
+                if key.startswith("model.layers.78."):
+                    raise KeyError(f"missing MTP skeleton tensor: {key}")
                 missing_bucket[_bucket_for(key)] += 1
                 if self.rank == 0 and ("q_a_layernorm" in key or "kv_a_layernorm" in key):
                     qa_trace.append(f"MISSING from skeleton: {key} (tried ckpt_key={ckpt_key})")
@@ -2218,8 +2234,8 @@ class GLM5ParallelStrategyManager:
 
     def _setup_fp8_scales(self):
         """Attach FP8 scale tensors to indexer and dense MLP for on-the-fly dequant."""
-        for layer_idx in range(self.model_config.num_hidden_layers):
-            attn = self.model.model.layers[layer_idx].self_attn
+        for layer_idx in range(len(self.model.weight_layers)):
+            attn = self.model.weight_layers[layer_idx].self_attn
             # After wrapping, self_attn is GLM5AttnWrapper; original Glm5MLA is at .module
             inner = attn.module if hasattr(attn, 'module') else attn
             # When use_dense_mla is set, Glm5MLA skips indexer construction;
@@ -2233,7 +2249,7 @@ class GLM5ParallelStrategyManager:
                     if scale is not None:
                         setattr(indexer, attr, scale)
         for layer_idx in range(self.FIRST_K_DENSE):
-            mlp = self.model.model.layers[layer_idx].mlp
+            mlp = self.model.weight_layers[layer_idx].mlp
             for proj in ["gate_proj", "up_proj", "down_proj"]:
                 key = f"model.layers.{layer_idx}.mlp.{proj}.weight_scale_inv"
                 scale = self._device_scale(key)
@@ -2243,7 +2259,7 @@ class GLM5ParallelStrategyManager:
     def _init_fused_kernels(self):
         """Initialize and require the production DSA kernels before serving."""
         dsa_wrappers = []
-        for layer_idx, layer in enumerate(self.model.model.layers):
+        for layer_idx, layer in enumerate(self.model.weight_layers):
             wrapper = layer.self_attn
             inner = wrapper.module if hasattr(wrapper, "module") else wrapper
             if getattr(inner, "indexer", None) is not None:
