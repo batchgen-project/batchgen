@@ -214,6 +214,15 @@ all rings before target-pool sizing and charges their measured fixed bytes once,
 including absolute-length metadata. Target pages have zero marginal draft cost.
 Eviction releases a row lease; resume rebuilds the ring from host target history.
 
+MLA attention batches cache rows, padding unequal cache widths with invisible
+lanes. Batch tiles bound FP32 Q/K/V, output and score/probability storage to
+128 MiB; compressed inputs and released-dtype projections are separate storage.
+A single row exceeding that budget is rejected before expanding its KV.
+Attention keeps FP32 SDPA and rounds its output back to the activation dtype.
+Ring append scatters at most the supplied block width or ring capacity, using
+unique slots and preserving masked lanes. Overlong valid prefixes retain their
+last ring-sized suffix; padding beyond each row's valid count is never appended.
+
 The explicit TP1/TP8 draft layout replicates low-rank down projections, latent KV,
 context fusion, norms, convolutions and selector tables. Attention up projections
 split heads, MLP gate/up split intermediate rows, and output/down projections

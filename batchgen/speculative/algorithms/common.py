@@ -40,6 +40,9 @@ MODULE_CONTRACT = {
 }
 
 
+_MLA_ATTENTION_WORKSPACE_BYTES = 128 * 1024 * 1024
+
+
 def validate_dimensions(cfg):
     for name in (
         "hidden_size",
@@ -235,26 +238,58 @@ class DraftMLAAttention(nn.Module):
         q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
         query = torch.cat((q_nope, self.rotary(q_rope, positions)), -1)
         latent, rope_key = self.project_kv(hidden, positions)
+        cache_width = max((cached.latent.shape[1] for cached in context), default=0)
+        key_width = cache_width + width
+        # Budget FP32 Q/K/V, output and both score/probability matrices even
+        # when SDPA selects its math backend. Compressed inputs and released-
+        # dtype projections are separate from this attention workspace.
+        row_bytes = 4 * self.num_heads * (
+            (key_width + width) * (self.nope_dim + self.rope_dim + self.v_dim)
+            + 2 * width * key_width
+        )
+        if batch and row_bytes > _MLA_ATTENTION_WORKSPACE_BYTES:
+            raise ValueError("MLA attention row exceeds the FP32 KV/score budget")
+        batch_tile = max(1, _MLA_ATTENTION_WORKSPACE_BYTES // max(1, row_bytes))
         outputs = []
-        for row, cached in enumerate(context):
-            combined = torch.cat((cached.latent, latent[row:row + 1]), 1)
-            key_rope = torch.cat((cached.rope_key, rope_key[row:row + 1]), 1)
-            projected = self.kv_b_proj(combined).reshape(1, -1, self.num_heads, self.nope_dim + self.v_dim)
-            key_nope, value = projected.split((self.nope_dim, self.v_dim), -1)
-            key = torch.cat((key_nope, key_rope.unsqueeze(2).expand(-1, -1, self.num_heads, -1)), -1)
-            key_positions = torch.cat((cached.positions, positions[row:row + 1]), 1)
-            valid = torch.cat((cached.mask, torch.ones_like(positions[row:row + 1], dtype=torch.bool)), 1)
-            distance = positions[row:row + 1, :, None] - key_positions[:, None]
-            mask = valid[:, None] & (distance >= 0) & (distance < self.window)
-            attended = F.scaled_dot_product_attention(
-                query[row:row + 1].float().transpose(1, 2), key.float().transpose(1, 2),
-                value.float().transpose(1, 2), attn_mask=mask[:, None],
-                dropout_p=0.0, scale=self.softmax_scale,
-            ).transpose(1, 2).to(hidden.dtype)
-            outputs.append(attended.flatten(-2))
+        for start in range(0, batch, batch_tile):
+            stop = min(batch, start + batch_tile)
+            outputs.append(self._attend_tile(
+                query[start:stop], positions[start:stop], latent[start:stop],
+                rope_key[start:stop], context[start:stop], cache_width,
+            ))
         attended = torch.cat(outputs) if outputs else hidden.new_empty((0, width, self.num_heads * self.v_dim))
         output = self.o_proj(attended)
         return self.reduce(output) if self.layout.tp_size > 1 else output
+
+    def _attend_tile(self, query, positions, latent, rope_key, context, cache_width):
+        # Pad only the cache, with invisible zero lanes. Current-block keys
+        # retain their absolute positions regardless of a row's cache width.
+        def stack_cache(name):
+            rows = []
+            for cached in context:
+                value = getattr(cached, name)
+                padding = cache_width - value.shape[1]
+                if padding:
+                    value = F.pad(value, (0, 0, 0, padding) if value.ndim == 3 else (0, padding))
+                rows.append(value)
+            return torch.cat(rows, dim=0)
+
+        combined = torch.cat((stack_cache("latent"), latent), 1)
+        key_rope = torch.cat((stack_cache("rope_key"), rope_key), 1)
+        projected = self.kv_b_proj(combined).reshape(
+            query.shape[0], combined.shape[1], self.num_heads, self.nope_dim + self.v_dim)
+        key_nope, value = projected.split((self.nope_dim, self.v_dim), -1)
+        key = torch.cat((key_nope, key_rope.unsqueeze(2).expand(-1, -1, self.num_heads, -1)), -1)
+        key_positions = torch.cat((stack_cache("positions"), positions), 1)
+        valid = torch.cat((stack_cache("mask"), torch.ones_like(positions, dtype=torch.bool)), 1)
+        distance = positions[:, :, None] - key_positions[:, None]
+        mask = valid[:, None] & (distance >= 0) & (distance < self.window)
+        attended = F.scaled_dot_product_attention(
+            query.float().transpose(1, 2), key.float().transpose(1, 2),
+            value.float().transpose(1, 2), attn_mask=mask[:, None],
+            dropout_p=0.0, scale=self.softmax_scale,
+        ).transpose(1, 2).to(query.dtype)
+        return attended.flatten(-2)
 
 
 class GatedMLP(nn.Module):

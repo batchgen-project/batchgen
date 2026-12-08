@@ -603,14 +603,21 @@ class MLADraftKVCacheStore:
                 raise ValueError("MLA positions must be device int64 [B,S]")
             valid = torch.arange(width, device=device)[None] < counts[:, None]
             torch._assert_async(((positions == expected) | ~valid).all(), "MLA append positions must be contiguous absolute positions")
+        offsets = self._positions[:min(width, self.max_tokens)]
         for row, sid in enumerate(ids):
             record = self._records[sid]
             end = ends[row] + counts[row]
-            absolute = end - 1 - (end - 1 - self._positions).remainder(self.max_tokens)
-            source = (absolute - ends[row]).clamp(0, width - 1)
-            write = ((absolute >= ends[row]) & (absolute < end))[:, None]
-            record.latent[layer_idx].copy_(torch.where(write, latent[row].index_select(0, source), record.latent[layer_idx]))
-            record.rope_key[layer_idx].copy_(torch.where(write, rope_key[row].index_select(0, source), record.rope_key[layer_idx]))
+            # Retain the last ring-sized suffix of the valid prefix, not of
+            # the supplied width. Destinations stay unique even for a block
+            # spanning multiple wraps; masked lanes preserve existing slots.
+            source = (counts[row] - self.max_tokens).clamp_min(0) + offsets
+            slots = (ends[row] + source).remainder(self.max_tokens)
+            write = (source < counts[row])[:, None]
+            buf_latent, buf_rope = record.latent[layer_idx], record.rope_key[layer_idx]
+            buf_latent.index_copy_(0, slots, torch.where(
+                write, latent[row].index_select(0, source), buf_latent.index_select(0, slots)))
+            buf_rope.index_copy_(0, slots, torch.where(
+                write, rope_key[row].index_select(0, source), buf_rope.index_select(0, slots)))
             record.ends[layer_idx].copy_(end)
             record.floors[layer_idx].copy_(torch.maximum(record.floors[layer_idx], (end - self.max_tokens).clamp_min(0)))
 
