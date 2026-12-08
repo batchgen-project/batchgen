@@ -117,6 +117,14 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
                     with safe_open(str(weights_path), framework="pt", device="cpu") as weights:
                         fused = bool({"fc.weight", "hidden_norm.weight"} & set(weights.keys()))
                 selected["fused_context"] = fused
+            if "use_qk_norm" not in selected:
+                qk_norm = values.get("model_type") == "qwen3"
+                if not qk_norm and weights_path.suffix == ".safetensors":
+                    from safetensors import safe_open
+
+                    with safe_open(str(weights_path), framework="pt", device="cpu") as weights:
+                        qk_norm = any(k.endswith((".q_norm.weight", ".k_norm.weight")) for k in weights.keys())
+                selected["use_qk_norm"] = qk_norm
             # Released DFlash predicts tokens from mask positions, after the anchor.
             selected.setdefault("sample_from_anchor", False)
         if taps is not None:
