@@ -1,0 +1,82 @@
+{
+  "fc.weight": {
+    "shape": [
+      2880,
+      8640
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.hidden_norm.weight": {
+    "shape": [
+      2880
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.input_layernorm.weight": {
+    "shape": [
+      2880
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.mlp.down_proj.weight": {
+    "shape": [
+      2880,
+      17280
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.mlp.gate_proj.weight": {
+    "shape": [
+      17280,
+      2880
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.mlp.up_proj.weight": {
+    "shape": [
+      17280,
+      2880
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.post_attention_layernorm.weight": {
+    "shape": [
+      2880
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.self_attn.k_proj.weight": {
+    "shape": [
+      512,
+      5760
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.self_attn.o_proj.weight": {
+    "shape": [
+      2880,
+      4096
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.self_attn.q_proj.weight": {
+    "shape": [
+      4096,
+      5760
+    ],
+    "dtype": "BF16"
+  },
+  "midlayer.self_attn.v_proj.weight": {
+    "shape": [
+      512,
+      5760
+    ],
+    "dtype": "BF16"
+  },
+  "norm.weight": {
+    "shape": [
+      2880
+    ],
+    "dtype": "BF16"
+  }
+}

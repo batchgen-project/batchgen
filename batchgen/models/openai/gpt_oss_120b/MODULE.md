@@ -12,6 +12,14 @@ layer IDs. Each tap is the residual after that layer's attention and MoE,
 before the next layer's normalization (and before the final normalization).
 Invalid types, duplicates, and out-of-range indices fail before execution.
 
+The released NVIDIA EAGLE-3 IDs `(1, 17, 32)` already use this convention:
+[ModelOpt 0.35.0](https://github.com/NVIDIA/Model-Optimizer/blob/0.35.0/modelopt/torch/speculative/plugins/transformers.py)
+registers forward hooks on those decoder layers. The released DFlash IDs
+`(1, 9, 17, 25, 33)` also name decoder outputs:
+[its feature extractor](https://huggingface.co/z-lab/gpt-oss-120b-DFlash/blob/1278df34f0a7bd2c8588a27f49048aaa05c7db00/utils.py)
+selects HF `hidden_states[layer_id + 1]`, since HF index zero is the embedding.
+Neither checkpoint's IDs should be decremented before capture.
+
 An empty tuple preserves the existing return type and tuple length. With taps,
 `GptOssModel` appends a `dict[int, Tensor]` to its output tuple. `GptOss` exposes
 that dictionary as `captured_hidden_states` in its dictionary-style output or
@@ -30,6 +38,9 @@ remain unchanged; whole-model graphs still execute one token per sequence.
 `GptOss.get_spec_target_interface()` returns a dictionary containing callable
 `embed_tokens`, `lm_head`, and `verify_forward`, model dimensions `hidden_size`,
 `num_layers`, `vocab_size`, and `has_linear_attention_state=False`.
+The strategy manager binds the full BF16 embedding and output-head skeleton
+tensors on each rank. Expert parallelism does not shard this vocabulary, so
+the borrowed head produces all 201088 logits without a vocabulary collective.
 
 `verify_forward(input_ids, *, capture_layer_indices=(), position_ids=None)`
 accepts `[B, K+1]` and returns `(logits, captured_hidden_states)`, with FP32 logits

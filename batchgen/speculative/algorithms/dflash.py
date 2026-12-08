@@ -12,6 +12,7 @@ from batchgen.speculative.algorithms.common import (
     GatedMLP,
     RMSNorm,
     checkpoint_state,
+    project_target_logits,
     strict_load,
     validate_dimensions,
 )
@@ -149,11 +150,7 @@ class DFlashBlockDrafter(nn.Module):
                 hidden, positions, cache.slice_rows(seq_ids, index)
             )
         hidden = self.norm(hidden)
-        batch, width, dim = hidden.shape
-        logits = target_lm_head(hidden.reshape(batch * width, 1, dim))
-        if logits.numel() != batch * width * self.cfg.vocab_size:
-            raise ValueError("target lm_head must preserve every block position")
-        return logits.reshape(batch, width, self.cfg.vocab_size)
+        return project_target_logits(hidden, target_lm_head, self.cfg.vocab_size)
 
 
 class DFlashAlgorithm(AlgorithmBase):

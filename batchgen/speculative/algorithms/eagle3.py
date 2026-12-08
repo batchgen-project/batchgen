@@ -12,6 +12,7 @@ from batchgen.speculative.algorithms.common import (
     GatedMLP,
     RMSNorm,
     checkpoint_state,
+    project_target_logits,
     strict_load,
     validate_dimensions,
 )
@@ -49,9 +50,27 @@ class Eagle3Config:
     rope_original_context: int = 8192
     rope_low_freq_factor: float = 1.0
     rope_high_freq_factor: float = 4.0
+    num_hidden_layers: int = 1
+    attention_bias: bool = False
+    use_aux_hidden_state: bool = True
+    use_input_layernorm_in_first_layer: bool = True
+    use_last_layernorm: bool = True
+    use_mtp_layernorm: bool = False
 
     def __post_init__(self):
         validate_dimensions(self)
+        if type(self.num_hidden_layers) is not int or self.num_hidden_layers != 1:
+            raise ValueError("EAGLE-3 requires exactly one draft decoder layer")
+        for name, supported in (
+            ("use_aux_hidden_state", True),
+            ("use_input_layernorm_in_first_layer", True),
+            ("use_last_layernorm", True),
+            ("use_mtp_layernorm", False),
+        ):
+            if getattr(self, name) is not supported:
+                raise ValueError(f"unsupported EAGLE-3 {name}: expected {supported}")
+        if type(self.attention_bias) is not bool:
+            raise ValueError("attention_bias must be boolean")
         if type(self.vocab_size) is not int or self.vocab_size <= 0:
             raise ValueError("vocab_size must be positive")
         if (
@@ -120,7 +139,7 @@ class Eagle3DraftHead(nn.Module):
     def project(self, hidden, target_lm_head):
         hidden = self.norm(hidden)
         if self.lm_head is None:
-            return target_lm_head(hidden)
+            return project_target_logits(hidden, target_lm_head, self.cfg.vocab_size)
         logits = self.lm_head(hidden)
         # Scatter logits before normalization so absent target tokens have zero mass.
         global_logits = torch.full(

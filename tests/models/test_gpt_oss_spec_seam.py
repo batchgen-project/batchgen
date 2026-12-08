@@ -6,6 +6,8 @@ boundaries. FlashAttention's adapter and FP32 sink correction remain real.
 
 from contextlib import contextmanager
 import importlib
+import json
+from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -32,6 +34,14 @@ from batchgen.models.wrappers.attention import AttnWrapperBase
 
 EAGLE_LAYERS = (1, 17, 32)
 DFLASH_LAYERS = (1, 9, 17, 25, 33)
+
+
+def released_taps(name):
+    fixtures = Path(__file__).resolve().parents[1] / "speculative/fixtures"
+    values = json.loads((fixtures / f"gpt_oss_{name}_config.json").read_text())
+    if name == "eagle3":
+        return tuple(values["eagle_config"]["eagle_aux_hidden_state_layer_ids"])
+    return tuple(values["dflash_config"]["target_layer_ids"])
 
 
 @contextmanager
@@ -261,6 +271,46 @@ def test_layer_outputs_are_stable_pre_norm_residuals(
     torch.testing.assert_close(
         outputs[0], torch.full_like(outputs[0], len(model.model.layers) * 2)
     )
+
+
+@pytest.mark.parametrize("name", ["eagle3", "dflash"])
+@pytest.mark.parametrize("k", [3, 9])
+def test_released_taps_mean_decoder_outputs_not_hf_tuple_indices(monkeypatch, name, k):
+    # ModelOpt 0.35.0 HFEagleModel registers forward hooks on model.layers[id].
+    # DFlash's released utils.extract_context_feature selects hidden_states[id+1].
+    # Both therefore name the decoder output, not the embedding-inclusive index.
+    from batchgen.models.openai.gpt_oss_120b.configuration_gpt_oss import GptOssConfig
+    assert GptOssConfig().num_hidden_layers == GptOss120BConfig().num_hidden_layers == 36
+    model = target(hidden=2880, vocab=1)
+    taps = released_taps(name)
+    with no_host_sync(monkeypatch):
+        _, captured = model.verify_forward(torch.zeros(2, k + 1, dtype=torch.int64),
+                                          capture_layer_indices=taps)
+    for layer in taps:
+        assert captured[layer].shape == (2, k + 1, 2880)
+        torch.testing.assert_close(captured[layer], torch.full_like(captured[layer], layer + 1))
+
+
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_strategy_manager_borrows_replicated_embedding_and_global_head(rank):
+    from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import GptOssParallelStrategyManager
+    model = target(layers=1, hidden=16, vocab=31)
+    manager = object.__new__(GptOssParallelStrategyManager)
+    manager.model = model
+    manager.rank, manager.world_size = rank, 8
+    manager.engine_config = SimpleNamespace(Basic_Config=SimpleNamespace(device_torch="cpu"))
+    manager.state_dict_name_map = {}
+    manager._skeleton_uploaded_keys = set()
+    manager.skeleton_state_dict = {key: torch.randn_like(value) for key, value in model.named_parameters()}
+    manager._load_model_skeleton()
+    interface = model.get_spec_target_interface()
+    for key, module in (("model.embed_tokens.weight", interface["embed_tokens"]),
+                        ("lm_head.weight", interface["lm_head"])):
+        assert module.weight.data_ptr() == manager.skeleton_state_dict[key].data_ptr()
+    assert interface["lm_head"].weight.shape == (31, 16)
+    hidden = torch.randn(2, 10, 16, dtype=torch.bfloat16)
+    expected = torch.nn.functional.linear(hidden, manager.skeleton_state_dict["lm_head.weight"])
+    torch.testing.assert_close(interface["lm_head"](hidden), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -540,7 +590,7 @@ def graph_target(layers=36):
     return model
 
 
-@pytest.mark.parametrize("taps", [(), EAGLE_LAYERS, DFLASH_LAYERS])
+@pytest.mark.parametrize("taps", [(), released_taps("eagle3"), released_taps("dflash")])
 def test_graph_specs_and_static_residual_copies(monkeypatch, cpu_ops, taps):
     model = graph_target()
     phase(monkeypatch, 8, 1)
