@@ -491,26 +491,46 @@ def _start_shutdown_abort_watchdog(
 			return
 		# Published before the threads start: the main loop reads this to name
 		# the exit path it ends up taking. Never block abort dispatch or the
-		# self-exit deadline on logging.
+		# self-exit deadline on logging, and never let thread-start exhaustion
+		# kill the watchdog before its self-exit deadline.
 		aborted.set()
+		started_aborts = 0
 		for index, group in enumerate(groups):
-			threading.Thread(
-				target=_abort_entry,
-				args=(group, str(index)),
-				name=f"worker-shutdown-abort-{global_rank}-{index}",
-				daemon=True,
-			).start()
-		_log_nonblocking(
-			lambda: logging.warning(
-				"[shutdown] rank %s main loop still running %.1fs after shutdown "
-				"was requested; aborting %d process group(s) so the blocked "
-				"collective returns",
-				global_rank,
-				_SHUTDOWN_ABORT_GRACE_S,
-				len(groups),
-			),
-			"abort-start",
-		)
+			try:
+				threading.Thread(
+					target=_abort_entry,
+					args=(group, str(index)),
+					name=f"worker-shutdown-abort-{global_rank}-{index}",
+					daemon=True,
+				).start()
+				started_aborts += 1
+			except BaseException:
+				exc = sys.exc_info()
+				_log_nonblocking(
+					lambda idx=index, err=exc: logging.warning(
+						"[shutdown] rank %s failed to start abort thread for process group %s",
+						global_rank,
+						idx,
+						exc_info=err,
+					),
+					f"abort-start-err-{index}",
+				)
+		if started_aborts == 0:
+			# No abort thread actually started; keep the exit-path marker honest
+			# while still falling through to the bounded self-exit deadline.
+			aborted.clear()
+		else:
+			_log_nonblocking(
+				lambda count=started_aborts: logging.warning(
+					"[shutdown] rank %s main loop still running %.1fs after shutdown "
+					"was requested; aborting %d process group(s) so the blocked "
+					"collective returns",
+					global_rank,
+					_SHUTDOWN_ABORT_GRACE_S,
+					count,
+				),
+				"abort-start",
+			)
 		# The aborts are away.  A rank they freed leaves through the decode-step
 		# boundary check or the loop boundary within its working window; a rank
 		# they did not free never will, and holding the teardown open for it

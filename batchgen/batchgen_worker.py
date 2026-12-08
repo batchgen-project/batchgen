@@ -3334,8 +3334,10 @@ class BatchGenWorker:
 			QuiesceContext(rank=self.rank, torch_device=self.torch_device),
 		)
 
-	def _self_exit_on_quiesce_deadline(self) -> None:
-		outcome = self._rank_sync_engine._self_exit_on_quiesce_deadline(rank=self.rank)
+	def _self_exit_on_quiesce_deadline(self, diagnostics: tuple = ()) -> None:
+		outcome = self._rank_sync_engine._self_exit_on_quiesce_deadline(
+			rank=self.rank, diagnostics=diagnostics,
+		)
 		os._exit(outcome.exit_code)
 
 	def _quiesce_decode_for_cohort_shutdown(self, pending_async_task=None) -> None:
@@ -3357,7 +3359,7 @@ class BatchGenWorker:
 			take_deferred_wait_errors=async_dma.take_deferred_wait_errors,
 		)
 		if outcome.self_exit_required:
-			self._self_exit_on_quiesce_deadline()
+			self._self_exit_on_quiesce_deadline(outcome.diagnostics)
 
 	@property
 	def cohort_shutdown_observed(self) -> bool:

@@ -2142,6 +2142,98 @@ def test_shutdown_abort_watchdog_dispatches_aborts_and_exits_when_warning_blocks
         release.set()
 
 
+def test_quiesce_probes_and_drains_never_call_synchronous_logging(monkeypatch):
+    """W13 + bounded quiesce: probes and drains emit zero synchronous logs."""
+    from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
+    from batchgen.worker.rank_sync_engine import QuiesceContext, RankSyncEngine
+
+    release = threading.Event()
+    monkeypatch.setattr(logging, "warning", lambda *a, **kw: release.wait(timeout=10.0))
+    monkeypatch.setattr(logging, "error", lambda *a, **kw: release.wait(timeout=10.0))
+
+    try:
+        engine = RankSyncEngine()
+        t0 = time.perf_counter()
+        assert engine.poll_until(
+            rank=2,
+            ready=lambda: (_ for _ in ()).throw(RuntimeError("probe boom")),
+            deadline=time.perf_counter() - 1.0,
+        ) is False
+        assert engine.record_quiesce_device_event(
+            QuiesceContext(rank=2, torch_device=object())
+        ) is None
+
+        class _DoneTask:
+            def done(self):
+                return True
+
+            def wait(self):
+                raise RuntimeError("load boom")
+
+        class _ReadyEvent:
+            def query(self):
+                return True
+
+        class _FakeSync:
+            def record_quiesce_device_event(self, ctx):
+                return _ReadyEvent()
+
+            def poll_until(self, *, rank, ready, deadline):
+                return bool(ready())
+
+            def pending_kv_appends_done(self, *, pending_tasks):
+                return True
+
+        outcome = quiesce_decode_for_cohort_shutdown(
+            _FakeSync(),
+            QuiesceContext(rank=2, torch_device=None, pending_kv_append_tasks=[_DoneTask()]),
+            pending_async_task=_DoneTask(),
+            wait_pending_kv_append_tasks=lambda **kw: (_ for _ in ()).throw(RuntimeError("append boom")),
+            disable_decode_watchdog=lambda: None,
+            take_deferred_wait_errors=lambda: ["deferred boom"],
+        )
+        assert outcome.self_exit_required is True
+        assert len(outcome.diagnostics) >= 2
+        assert time.perf_counter() - t0 < 0.5
+    finally:
+        release.set()
+
+
+def test_shutdown_abort_watchdog_survives_thread_start_failure(monkeypatch):
+    """Thread exhaustion on abort dispatch must neither falsify aborted nor skip self-exit."""
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S", 0.05)
+
+    real_start = threading.Thread.start
+
+    def fail_abort_threads(self):
+        if self.name.startswith("worker-shutdown-abort-2-"):
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_abort_threads)
+
+    exits = []
+    done = threading.Event()
+    aborted = threading.Event()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=2,
+        shutdown_flag=_Flag(1),
+        loop_exited=threading.Event(),
+        aborted=aborted,
+        live_process_groups=lambda: ["pg0", "pg1"],
+        abort_one_group=lambda g: None,
+        exit_process=lambda code: (exits.append(code), done.set()),
+    )
+    assert done.wait(timeout=2.0)
+    t.join(timeout=2.0)
+    assert not aborted.is_set()
+    assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+
+
 def test_main_loop_has_exactly_one_abort_guard_at_its_boundary():
     """The guard belongs at the main-loop boundary, not sprinkled over the
     collective call sites, and the ordered teardown must run after it rather
