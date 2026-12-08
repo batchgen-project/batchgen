@@ -540,3 +540,69 @@ def test_verify_rejects_invalid_causal_extent(length):
             primary_slot_indices=torch.tensor([0]), aux_slot_indices=torch.tensor([0]),
             primary_manager=object(), aux_manager=object(), max_seqlen=128,
         )
+
+
+def test_prefill_excludes_mtp_layer_from_weight_copy_tasks_and_wrappers(model_ns):
+    ns = dict(
+        model_ns,
+        torch=torch,
+        logging=logging,
+        time=time,
+        PHASE_PREFILL="prefill",
+        SPARSE_PREFILL_MODEL_TYPES=(),
+        _synchronize_prefill_preloads=lambda: None,
+    )
+    load_classes(
+        "Parallel_Strategy_Manager.py",
+        {"GLM5ParallelStrategyManager"},
+        ns,
+        {
+            "configure_prefill",
+            "_active_weight_layers",
+            "_checkpoint_parameter_key",
+            "_skeleton_bind_keys",
+        },
+    )
+    psm = ns["GLM5ParallelStrategyManager"]()
+    psm.NUM_TOTAL_EXPERTS, psm.FIRST_K_DENSE = 256, 3
+    psm.model_config = psm.loaded_model_config = tiny_config()
+    psm.load_mtp_layer = True
+    psm.rank = 1
+    psm.is_fp8_experts = False
+    psm._instances_are_reused = False
+    psm._SKELETON_KEY_REMAP = {}
+    psm.skeleton_state_dict = {}
+    psm.engine_config = NS(Basic_Config=NS(device_torch="cpu"))
+    wrapped_counts = {}
+    for name in (
+        "_check_late_deepgemm_compiles",
+        "_extract_dequantize_scale",
+        "_load_model_skeleton",
+        "_config_lm_head_hook",
+        "_setup_fp8_scales",
+        "_init_fused_kernels",
+        "_assert_skeleton_still_shared",
+        "_prewarm_triton_kernels",
+    ):
+        setattr(psm, name, (lambda *_a, **_kw: 0.0) if name == "_prewarm_triton_kernels" else (lambda *_a, **_kw: None))
+    psm._config_attn_module = lambda: wrapped_counts.__setitem__("attn", len(psm._active_weight_layers()))
+    psm._config_expert_module = lambda: wrapped_counts.__setitem__("expert", len(psm._active_weight_layers()))
+
+    model, tasks = psm.configure_prefill()
+
+    assert len(model.weight_layers) == 79
+    assert len(model.model.layers) == 78
+    assert wrapped_counts == {"attn": 78, "expert": 78}
+    assert tasks["attn"] == [f"attn_{i}" for i in range(78)]
+    assert tasks["shared_expert"] == [f"shared_expert_{i}" for i in range(3, 78)]
+    assert all(not key.startswith("routed_expert_78_") for key in tasks["routed_expert"])
+    assert len(tasks["routed_expert"]) == 75 * 256
+    assert "model.layers.78.self_attn.q_b_proj.weight" in psm.state_dict_name_map
+    assert "model.layers.78.mlp.shared_experts.gate_proj.weight" in psm.state_dict_name_map
+    assert "model.layers.78.mlp.experts.0.gate_proj.weight" in psm.state_dict_name_map
+    for key, param in model.mtp_head.named_parameters():
+        ckpt_key = psm._checkpoint_parameter_key(f"mtp_head.{key}")
+        if ckpt_key in psm.state_dict_name_map:
+            assert param.numel() == 0
+    psm.loaded_model_config.phase = "decode"
+    assert len(psm._active_weight_layers()) == 79
