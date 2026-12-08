@@ -497,6 +497,7 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
 
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda grp: list(grp.ranks))
     monkeypatch.setattr(dist, "all_reduce", lambda buf, *, group=None, op=None:
                         group.collective.reduce(group.rank, buf))
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
@@ -513,8 +514,14 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
             HyV4DecodeStepGraph(
                 torch.nn.Module(), _small_config(), device=torch.device("cuda"),
                 rank=r, world_size=32, tp_size=8, tp_rank=t,
-                tp_group=SimpleNamespace(collective=tp_groups[d], rank=t, group_name=f"tp{d}"),
-                dp_group=SimpleNamespace(collective=dp_groups[t], rank=d, group_name=f"dp{t}"),
+                tp_group=SimpleNamespace(
+                    collective=tp_groups[d], rank=t, group_name=f"tp{d}",
+                    ranks=[d * 8 + i for i in range(8)],
+                ),
+                dp_group=SimpleNamespace(
+                    collective=dp_groups[t], rank=d, group_name=f"dp{t}",
+                    ranks=[i * 8 + t for i in range(4)],
+                ),
                 max_context_length=32, shared_expert_weights={}, buckets=(8, 16),
             )
             return None
