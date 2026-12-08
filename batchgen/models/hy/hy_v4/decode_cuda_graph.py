@@ -1455,6 +1455,12 @@ class HyV4DecodeStepGraph:
             or (need_tp and isinstance(self.tp_group, dist.ProcessGroup))
         )
         if real_pg:
+            expected_world = self.dp_size * self.tp_size
+            if self.world_size != expected_world:
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: world-wide PyNccl init "
+                    f"requires world_size ({self.world_size}) == dp_size * tp_size ({expected_world})"
+                )
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
         else:
             if need_dp:
@@ -1464,27 +1470,37 @@ class HyV4DecodeStepGraph:
         return int(flag.item()) == 1
 
     def _init_pynccl_comms(self) -> None:
-        """Coordinate NCCL load and PyNccl init globally across all DP x TP ranks."""
+        """Coordinate pre-bootstrap NCCL readiness and DP/TP PyNccl init across all ranks.
+
+        Phase 1 probes NCCLLibrary(), ncclGetUniqueId(), and CUDA unique-id buffer allocation
+        world-wide BEFORE any subgroup bootstrap; Phases 2a/2b coordinate returned DP and TP
+        PyNcclCommunicator readiness across orthogonal groups. Faults raised mid-handshake
+        inside core PyNcclCommunicator.__init__ remain governed by core pynccl / NCCL watchdog.
+        """
         need_dp = self.dp_size > 1 and self.dp_group is not None
         need_tp = self.tp_size > 1 and self.tp_group is not None
         if not need_dp and not need_tp:
             return
         import batchgen.distributed.device_communicators.pynccl as pynccl_mod
 
-        # Phase 1: Global NCCL library load consensus BEFORE any subgroup bootstrap.
+        # Phase 1: Global NCCL library, ncclGetUniqueId, and device buffer probe BEFORE subgroup bootstrap.
         load_exc: Optional[Exception] = None
         try:
-            pynccl_mod.NCCLLibrary()
+            nccl_lib = pynccl_mod.NCCLLibrary()
+            if hasattr(nccl_lib, "ncclGetUniqueId"):
+                nccl_lib.ncclGetUniqueId()
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.empty(128, dtype=torch.uint8, device=self.device)
         except Exception as exc:
             load_exc = exc
             logger.error(
-                "HyV4DecodeStepGraph rank %d: NCCL library load failed: %s",
+                "HyV4DecodeStepGraph rank %d: NCCL pre-bootstrap probe failed: %s",
                 self.rank,
                 exc,
             )
         if not self._world_all_ok(load_exc is None):
             raise RuntimeError(
-                f"HyV4DecodeStepGraph rank {self.rank}: NCCL library unavailable "
+                f"HyV4DecodeStepGraph rank {self.rank}: NCCL pre-bootstrap probe failed "
                 "on one or more ranks; refusing uncoordinated DP/TP PyNccl bootstrap "
                 "or silent ProcessGroup fallback"
             ) from load_exc

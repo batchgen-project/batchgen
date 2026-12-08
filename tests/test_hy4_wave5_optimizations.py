@@ -430,7 +430,7 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
     seen_min = []
     monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: seen_min.append((int(t.item()), group)))
-    with pytest.raises(RuntimeError, match="NCCL library unavailable") as exc_info:
+    with pytest.raises(RuntimeError, match="NCCL pre-bootstrap probe failed") as exc_info:
         _graph(dp=2, tp=1, device="cuda", group=group)
     assert exc_info.value.__cause__ is root_err
     assert seen_min == [(0, None)]
@@ -439,7 +439,7 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
     # Case 2: Remote peer failed NCCLLibrary() (MIN reduces 1 -> 0) -> healthy rank fails before bootstrap.
     monkeypatch.setattr(pynccl, "NCCLLibrary", lambda *a, **kw: object())
     monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: t.fill_(0))
-    with pytest.raises(RuntimeError, match="NCCL library unavailable"):
+    with pytest.raises(RuntimeError, match="NCCL pre-bootstrap probe failed"):
         _graph(dp=2, tp=1, device="cuda", group=group)
     allocate.assert_not_called()
 
@@ -450,7 +450,10 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
         _graph(dp=2, tp=1, device="cuda", group=group)
 
 
-@pytest.mark.parametrize("fail_phase", ["nccl_load", "dp_comm_unavailable", "tp_comm_unavailable"])
+@pytest.mark.parametrize(
+    "fail_phase",
+    ["nccl_load", "nccl_unique_id", "dp_comm_unavailable", "tp_comm_unavailable"],
+)
 def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeypatch, fail_phase):
     """Single-rank failure on rank 0 aborts ALL 32 ranks across orthogonal DP4 x TP8 groups."""
     import threading
@@ -476,13 +479,18 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
     dp_groups = [MinGroup(4) for _ in range(8)]
     ctx = threading.local()
     root_err = OSError("rank0 libnccl missing")
+    uid_err = RuntimeError("rank0 ncclGetUniqueId failed")
     destroyed = []
     orig_tensor = torch.tensor
 
     def fake_nccl_lib(*a, **kw):
         if fail_phase == "nccl_load" and ctx.rank == 0:
             raise root_err
-        return object()
+        def fake_uid():
+            if fail_phase == "nccl_unique_id" and ctx.rank == 0:
+                raise uid_err
+            return b"\x00" * 128
+        return SimpleNamespace(ncclGetUniqueId=fake_uid)
 
     def fake_pynccl(grp, device=None):
         is_dp = getattr(grp, "group_name", "").startswith("dp")
@@ -534,6 +542,9 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
     assert all(isinstance(exc, RuntimeError) for exc in results)
     if fail_phase == "nccl_load":
         assert results[0].__cause__ is root_err
+        assert destroyed == []
+    elif fail_phase == "nccl_unique_id":
+        assert results[0].__cause__ is uid_err
         assert destroyed == []
     elif fail_phase == "dp_comm_unavailable":
         assert len(destroyed) == 32  # all 32 ranks cleaned up dp_comm and never entered tp_comm
@@ -763,9 +774,9 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
         tp_group = tp_groups[dp_rank]
         dp_group = dp_groups[tp_rank]
 
-        # 0. Live 8-GPU TP2xDP4 single-rank NCCL load fault injection: rank 0 fails
-        #    NCCLLibrary(); ALL 8 ranks across both DP groups and all 4 TP groups must
-        #    abort with RuntimeError immediately (no watchdog hang), rank 0 keeping __cause__.
+        # 0. Live 8-GPU TP2xDP4 single-rank NCCL pre-bootstrap fault injection: rank 0 fails
+        #    (a) NCCLLibrary() and (b) ncclGetUniqueId(); ALL 8 ranks across both DP groups and
+        #    all 4 TP groups must abort with RuntimeError immediately (no watchdog hang), rank 0 keeping __cause__.
         import batchgen.distributed.device_communicators.pynccl as pynccl_mod
 
         orig_nccl_lib = pynccl_mod.NCCLLibrary
@@ -773,7 +784,7 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
         if rank == 0:
             pynccl_mod.NCCLLibrary = Mock(side_effect=injected_err)
         try:
-            with pytest.raises(RuntimeError, match="NCCL library unavailable") as exc_info:
+            with pytest.raises(RuntimeError, match="NCCL pre-bootstrap probe failed") as exc_info:
                 HyV4DecodeStepGraph(
                     torch.nn.Module(),
                     _small_config(),
@@ -790,6 +801,34 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
                 )
             if rank == 0:
                 assert exc_info.value.__cause__ is injected_err
+        finally:
+            pynccl_mod.NCCLLibrary = orig_nccl_lib
+        dist.barrier()
+
+        uid_err = RuntimeError("injected rank-0 ncclGetUniqueId failure")
+        if rank == 0:
+            class _FailingUidLib:
+                def ncclGetUniqueId(self):
+                    raise uid_err
+            pynccl_mod.NCCLLibrary = _FailingUidLib
+        try:
+            with pytest.raises(RuntimeError, match="NCCL pre-bootstrap probe failed") as exc_info:
+                HyV4DecodeStepGraph(
+                    torch.nn.Module(),
+                    _small_config(),
+                    device=device,
+                    rank=rank,
+                    world_size=world_size,
+                    tp_size=tp_size,
+                    tp_rank=tp_rank,
+                    tp_group=tp_group,
+                    dp_group=dp_group,
+                    max_context_length=32,
+                    shared_expert_weights={},
+                    buckets=(4, 8, 16, 32, 64),
+                )
+            if rank == 0:
+                assert exc_info.value.__cause__ is uid_err
         finally:
             pynccl_mod.NCCLLibrary = orig_nccl_lib
         dist.barrier()
