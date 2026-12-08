@@ -2208,9 +2208,11 @@ def test_shutdown_abort_watchdog_survives_thread_start_failure(monkeypatch):
     monkeypatch.setitem(helpers, "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S", 0.05)
 
     real_start = threading.Thread.start
+    observed_aborted_during_start = []
 
     def fail_abort_threads(self):
         if self.name.startswith("worker-shutdown-abort-2-"):
+            observed_aborted_during_start.append(aborted.is_set())
             raise RuntimeError("can't start new thread")
         return real_start(self)
 
@@ -2230,6 +2232,7 @@ def test_shutdown_abort_watchdog_survives_thread_start_failure(monkeypatch):
     )
     assert done.wait(timeout=2.0)
     t.join(timeout=2.0)
+    assert observed_aborted_during_start == [False, False]
     assert not aborted.is_set()
     assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
 

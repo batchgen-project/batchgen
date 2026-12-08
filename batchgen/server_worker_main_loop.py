@@ -418,6 +418,10 @@ def _start_shutdown_abort_watchdog(
 			pass
 
 	def _abort_entry(group: Any, label: str) -> None:
+		# Publish abort before abort_group runs so a freed main loop always
+		# observes aborted.is_set() == True, while a failed Thread.start()
+		# never publishes a false abort.
+		aborted.set()
 		started = time.monotonic()
 		_log_nonblocking(
 			lambda: logging.warning(
@@ -489,11 +493,9 @@ def _start_shutdown_abort_watchdog(
 				"no-groups",
 			)
 			return
-		# Published before the threads start: the main loop reads this to name
-		# the exit path it ends up taking. Never block abort dispatch or the
-		# self-exit deadline on logging, and never let thread-start exhaustion
-		# kill the watchdog before its self-exit deadline.
-		aborted.set()
+		# Publish aborted only once a thread actually starts (and inside
+		# _abort_entry before abort_group runs) so a failed Thread.start()
+		# can never expose a transient false-positive aborted window.
 		started_aborts = 0
 		for index, group in enumerate(groups):
 			try:
@@ -503,6 +505,7 @@ def _start_shutdown_abort_watchdog(
 					name=f"worker-shutdown-abort-{global_rank}-{index}",
 					daemon=True,
 				).start()
+				aborted.set()
 				started_aborts += 1
 			except BaseException:
 				exc = sys.exc_info()
@@ -515,11 +518,7 @@ def _start_shutdown_abort_watchdog(
 					),
 					f"abort-start-err-{index}",
 				)
-		if started_aborts == 0:
-			# No abort thread actually started; keep the exit-path marker honest
-			# while still falling through to the bounded self-exit deadline.
-			aborted.clear()
-		else:
+		if started_aborts > 0:
 			_log_nonblocking(
 				lambda count=started_aborts: logging.warning(
 					"[shutdown] rank %s main loop still running %.1fs after shutdown "
