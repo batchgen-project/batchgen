@@ -92,11 +92,22 @@ explicitly supports checkpoint/rollback.
   hot-vocabulary logits scatter through absolute `d2t` token IDs before FP32
   normalization; `t2d` must be its exact inverse, with -1 outside the hot set.
   RoPE supports explicit linear and Llama-3 frequency scaling. Frequency math
-  stays FP32 even when the drafter weights and activations are BF16.
+  stays FP32 even when the drafter weights and activations are BF16, using the
+  released reciprocal-of-positive-power construction. RMSNorm rounds normalized
+  values back to the activation dtype before applying its learned scale.
+  Nested EAGLE architecture flags are validated: this provider implements one
+  decoder with auxiliary fusion, separate embedding/hidden input norms and a
+  final norm, without an MTP norm. Other declared layouts fail at startup.
 - DFlash caches each target tap's projected conditioning K/V. One non-causal
   forward processes the full configured block, even for a shorter selected
   draft depth. `sample_from_anchor` selects output positions starting at zero
   or one. Query-block K/V never become durable conditioning.
+  Qwen3 checkpoints retain per-head Q/K norms and all declared attention biases,
+  including the output projection. YaRN honors unrounded correction ranges when
+  `truncate=false`. Both external providers borrow the target embedding and
+  global-vocabulary projection without copying weights; position and vocabulary
+  shape mismatches are errors.
+
 - Native MTP applies `enorm(embed) || hnorm(previous_hidden)`, `eh_proj`, an
   injected `engine.mtp_decoder`, and `shared_head.norm` before target projection.
   The decoder remains a shared module: no dense substitute for native MLA/MoE
@@ -118,6 +129,13 @@ explicitly supports checkpoint/rollback.
   for one position). `engine.target_hidden_reduce` applies the target's learned
   carrier reduction; missing reducers fail loudly. This flag enables carrier
   input handling, not iHC inside the released dense draft blocks.
+
+Released GPT-OSS checkpoint contracts are covered by the exact config and BF16
+tensor inventories in `tests/speculative/fixtures/`. Full-size sparse safetensors
+are parsed by the real reader, then exercised with FakeTensor CPU execution;
+separate CPU numerical tests cover norm/RoPE math and target attention seams.
+These checks establish schema and execution contracts, not trained-weight
+generation quality or GPU kernel parity.
 
 ## Draft state and alignment
 

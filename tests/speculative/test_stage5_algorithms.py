@@ -1006,7 +1006,7 @@ def test_rotary_preserves_fp32_frequencies_after_bf16_conversion():
     x = torch.ones(1, 2, 1, 8, dtype=torch.bfloat16)
     positions = torch.tensor([[10000, 20000]])
     result = rope(x, positions)
-    frequency = 500000 ** (-torch.arange(0, 8, 2).float() / 8)
+    frequency = 1.0 / (500000 ** (torch.arange(0, 8, 2).float() / 8))
     expected_freq = []
     for f in frequency:
         wavelength = 2 * torch.pi / f

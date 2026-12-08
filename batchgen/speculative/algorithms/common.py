@@ -77,7 +77,8 @@ class RMSNorm(nn.Module):
         normalized = x.float() * torch.rsqrt(
             x.float().square().mean(-1, keepdim=True) + self.eps
         )
-        return (normalized * self.weight.float()).to(x.dtype)
+        # Llama/Qwen normalize in FP32, then round before the learned scale.
+        return self.weight * normalized.to(x.dtype)
 
 
 class Rotary(nn.Module):
@@ -133,17 +134,16 @@ class Rotary(nn.Module):
 
     def forward(self, x, positions):
         # Construct in FP32: Module.to(bfloat16) must not round RoPE frequencies.
-        frequency = self.theta ** (
-            -torch.arange(0, self.dim, 2, dtype=torch.float32, device=x.device)
-            / self.dim
+        # Use the released reciprocal construction. Negative powers differ by
+        # an FP32 ULP, which becomes a visible phase error at long positions.
+        pos_freqs = self.theta ** (
+            torch.arange(0, self.dim, 2, dtype=torch.float32, device=x.device) / self.dim
         )
+        frequency = 1.0 / pos_freqs
         if self.rope_type == "linear":
             frequency = frequency / self.factor
         elif self.rope_type == "yarn":
             # Match HF's reciprocal construction and unrounded correction range.
-            pos_freqs = self.theta ** (
-                torch.arange(0, self.dim, 2, dtype=torch.float32, device=x.device) / self.dim
-            )
             low, high = self.yarn_low, self.yarn_high
             if low == high:
                 high += 0.001
@@ -404,6 +404,15 @@ class DecoderLayer(nn.Module):
         )
         hidden = hidden + update
         return hidden + self.mlp(self.post_attention_layernorm(hidden)), k, v
+
+
+def project_target_logits(hidden, target_lm_head, vocab_size):
+    """Borrow a global-vocabulary head while preserving every token position."""
+    batch, width, dim = hidden.shape
+    logits = target_lm_head(hidden.reshape(batch * width, 1, dim))
+    if logits.shape != (batch * width, 1, vocab_size):
+        raise ValueError("target lm_head must preserve every position and return the complete global vocabulary")
+    return logits.reshape(batch, width, vocab_size)
 
 
 def checkpoint_state(path, state):

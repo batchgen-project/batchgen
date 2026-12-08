@@ -110,7 +110,10 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
         values = json.loads(config_path.read_text())
         values = values.get("speculative_config", values)
         cls = Eagle3Config
-        if algorithm == "dflash":
+        if algorithm == "eagle3":
+            if "architectures" in values and values["architectures"] != ["LlamaForCausalLMEagle3"]:
+                raise ValueError("eagle3 requires checkpoint architecture LlamaForCausalLMEagle3")
+        else:
             architectures = values.get("architectures")
             if architectures is None and "architecture" in values:
                 architectures = [values["architecture"]]
@@ -121,8 +124,17 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
             cls = declared[architectures[0]]
         names = {f.name for f in fields(cls)}
         selected = {k: v for k, v in values.items() if k in names}
+        def declared(name, value):
+            if name in selected and selected[name] != value:
+                raise ValueError(f"conflicting checkpoint declarations for {name}")
+            selected[name] = value
         if algorithm == "eagle3":
-            taps = values.get("eagle_config", {}).get("eagle_aux_hidden_state_layer_ids")
+            eagle = values.get("eagle_config", {})
+            taps = eagle.get("eagle_aux_hidden_state_layer_ids")
+            for flag in ("use_aux_hidden_state", "use_input_layernorm_in_first_layer",
+                         "use_last_layernorm", "use_mtp_layernorm"):
+                if flag in eagle:
+                    declared(flag, eagle[flag])
             if selected.get("draft_vocab_size") is None:
                 selected["draft_vocab_size"] = 0
             selected.setdefault("max_draft_k", max(8, num_tokens))
@@ -130,9 +142,9 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
             dflash = values.get("dflash_config", {})
             taps = dflash.get("target_layer_ids")
             if "mask_token_id" in dflash:
-                selected.setdefault("mask_token_id", dflash["mask_token_id"])
+                declared("mask_token_id", dflash["mask_token_id"])
             if "num_hidden_layers" in values:
-                selected.setdefault("num_layers", values["num_hidden_layers"])
+                declared("num_layers", values["num_hidden_layers"])
             if cls is DFlashConfig and "fused_context" not in selected:
                 fused = "dflash_config" in values
                 if not fused and weights_path.suffix == ".safetensors":
@@ -172,7 +184,9 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
                         raise ValueError("DFlash2 checkpoint base_model differs from the target")
                     selected["capture_provenance"] = ":".join((values["base_model"], values.get("base_model_revision", "unversioned"), "DFlash2DraftModel"))
         if taps is not None:
-            selected.setdefault("hidden_state_layers", taps)
+            # Both released exporters name zero-based decoder outputs, i.e.
+            # HF hidden_states[layer_id + 1], not hidden_states[layer_id].
+            declared("hidden_state_layers", taps)
         rope = values.get("rope_parameters") or values.get("rope_scaling") or {}
         for source, dest in (
             ("factor", "rope_scaling_factor"), ("rope_type", "rope_type"),
@@ -185,7 +199,7 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
             ("rope_theta", "rope_theta"),
         ):
             if source in rope and dest in names:
-                selected.setdefault(dest, rope[source])
+                declared(dest, rope[source])
         if "hidden_state_layers" not in selected:
             raise ValueError("draft config must declare target hidden_state_layers")
         selected["hidden_state_layers"] = tuple(selected["hidden_state_layers"])
