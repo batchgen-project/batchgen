@@ -354,8 +354,10 @@ class HyV4DecodeStepGraph:
                     (1, self.hidden_size), dtype=torch.bfloat16, device=self.device,
                 )
                 torch.ops.symm_mem.reduce_scatter_out(
-                    self._symm_rs_buf[:self.tp_size], self.tp_group.group_name,
-                    False, probe_rs_out,
+                    self._symm_rs_buf[:self.tp_size].view(-1),
+                    self.tp_group.group_name,
+                    False,
+                    probe_rs_out.view(-1),
                 )
                 got_rs = float(probe_rs_out[0, 0].item())
                 if got_rs != float(self.tp_size):
@@ -585,7 +587,7 @@ class HyV4DecodeStepGraph:
             or (partial._base is self._symm_rs_buf and partial.storage_offset() == 0)
         ):
             torch.ops.symm_mem.reduce_scatter_out(
-                partial, self.tp_group.group_name, False, tp_reduced,
+                partial.view(-1), self.tp_group.group_name, False, tp_reduced.view(-1),
             )
         elif self._tp_comm is not None:
             with self._tp_comm.change_state(enable=True):
@@ -1311,6 +1313,11 @@ class HyV4DecodeStepGraph:
         self._ladder_captured = False
         self._kv_signature = None
         self._step_active = False
+        import gc
+
+        gc.collect()
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
         for comm_attr in ("_dp_comm", "_tp_comm"):
             comm = getattr(self, comm_attr, None)
             if comm is not None:

@@ -516,11 +516,12 @@ def test_symmetric_h2d_init_failure_cleanup(failure, monkeypatch, caplog):
     def rs(inp, name, split_last_dim, out):
         smoke.append("rs")
         assert name == "tp8" and split_last_dim is False
-        assert inp.shape == (8, 32) and out.shape == (1, 32)
+        assert inp.ndim == 1 and out.ndim == 1
+        assert inp.shape == (8 * 32,) and out.shape == (32,)
         assert torch.equal(inp, torch.ones_like(inp))
         if failure == "rs_smoke":
             raise RuntimeError(failure)
-        out.copy_(inp.sum(0, keepdim=True))
+        out.copy_(inp.view(8, 32).sum(0))
 
     symm.empty, symm.rendezvous = empty, rendezvous
     monkeypatch.setitem(sys.modules, "torch.distributed._symmetric_memory", symm)
@@ -592,6 +593,7 @@ def test_h2d_symmetric_collectives_exact(bucket, backend, monkeypatch):
 
     def rs(inp, name, split, out):
         assert split is False
+        assert inp.ndim == 1 and out.ndim == 1
         group, t, rank = groups[name]
         calls[rank].append("symm_rs")
         group.run(t, "RS", out, inp)
