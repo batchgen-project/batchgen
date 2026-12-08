@@ -1192,13 +1192,19 @@ class GLM5AttnWrapper(AttnWrapperBase):
             hidden_states_2d = hidden_states.squeeze(0)
             if self._glm52_sparse_prefill_active():
                 return self._forward_prefill_glm52_sparse(hidden_states_2d)
+            seq_lengths = (
+                None
+                if self.phase_state.prepack_seq_lengths is None
+                else list(self.phase_state.prepack_seq_lengths)
+            )
             attn_output, offload_kv = self.module.prefill_attn_w8a16_prepacked(
                 hidden_states_2d,
                 self.phase_state.position_ids.to(hidden_states_2d.device),
                 self.phase_state.prepack_cu_seqlens.to(hidden_states_2d.device),
                 self.phase_state.prepack_max_seqlen,
                 self.phase_state.prepack_num_sequences,
-                self.weight_dequant_scale
+                self.weight_dequant_scale,
+                sequence_lengths=seq_lengths,
             )
 
             # DSA: compute indexer K and offload to auxiliary host cache.

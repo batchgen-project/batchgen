@@ -991,6 +991,7 @@ def mla_prefill_flashattention3_prepacked(
 	cu_seqlens: torch.Tensor,
 	max_seqlen: int,
 	num_sequences: int,
+	sequence_lengths=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 	"""
 	MLA prefill on Hopper device for PREPACKED sequences.
@@ -1070,7 +1071,9 @@ def mla_prefill_flashattention3_prepacked(
 		max_seqlen_q=max_seqlen,
 		max_seqlen_k=max_seqlen,
 		softmax_scale=self.softmax_scale,
-		causal=True
+		causal=True,
+		sequence_lengths_q=sequence_lengths,
+		sequence_lengths_k=sequence_lengths,
 	)
 	del query_states, key_states, value_states
 
@@ -1093,6 +1096,7 @@ def mla_prefill_flashattention3_w8a16_deepgemm_prepacked(
 	max_seqlen: int,
 	num_sequences: int,
 	weight_scale: dict,
+	sequence_lengths=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 	"""
 	MLA prefill with W8A16 quantization for PREPACKED sequences.
@@ -1201,7 +1205,9 @@ def mla_prefill_flashattention3_w8a16_deepgemm_prepacked(
 		max_seqlen_q=max_seqlen,
 		max_seqlen_k=max_seqlen,
 		softmax_scale=self.softmax_scale,
-		causal=True
+		causal=True,
+		sequence_lengths_q=sequence_lengths,
+		sequence_lengths_k=sequence_lengths,
 	)
 
 	del query_states, key_states, value_states
@@ -1295,6 +1301,8 @@ def _mla_prefill_single_sequence_chunked(
 			cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
 			max_seqlen_q=end - start, max_seqlen_k=end,
 			softmax_scale=self.softmax_scale, causal=True,
+			sequence_lengths_q=(end - start,),
+			sequence_lengths_k=(end,),
 		)
 		if isinstance(attn, tuple):
 			attn = attn[0]
