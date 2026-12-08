@@ -724,6 +724,7 @@ class GptOssMoEDecode(nn.Module):
         self.config = config
         self.num_experts_per_tok = config.num_experts_per_tok
         self.hidden_size = config.hidden_size
+        self.swiglu_limit = config.swiglu_limit
 
         # EP configuration
         self.ep_enabled = ep_enabled
@@ -779,6 +780,14 @@ class GptOssMoEDecode(nn.Module):
         self.bf16_gate_ptrs = None
         self.bf16_up_ptrs = None
         self.bf16_down_ptrs = None
+
+        # ---- Blackwell pre-dequantized grouped BF16 tensors (SM10x) ----
+        self._bf16_gate_w_t = None
+        self._bf16_up_w_t = None
+        self._bf16_down_w_t = None
+        self._bf16_gate_b = None
+        self._bf16_up_b = None
+        self._bf16_down_b = None
 
         # ---- EP buffers (allocated lazily via init_num_tokens) ----
         self.num_tokens_per_rank = None
@@ -933,6 +942,66 @@ class GptOssMoEDecode(nn.Module):
         start = self.rank * self.num_tokens_per_rank
         return global_results[start:start + num_tokens].to(x.dtype)
 
+    def _grouped_forward_bf16(
+        self,
+        hidden_flat: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_weights: torch.Tensor,
+        expert_start: int,
+        num_local_experts: int,
+    ) -> torch.Tensor:
+        """Zero-sync grouped BF16 MoE using native Blackwell torch._grouped_mm."""
+        num_tokens, hidden_size = hidden_flat.shape
+        k_top = topk_indices.shape[1]
+        if num_tokens == 0:
+            return torch.zeros_like(hidden_flat)
+
+        flat_experts = topk_indices.reshape(-1)
+        flat_weights = topk_weights.reshape(-1)
+        token_ids = torch.arange(
+            num_tokens, device=hidden_flat.device, dtype=torch.int64
+        ).repeat_interleave(k_top)
+        local_id = flat_experts - expert_start
+        in_range = (local_id >= 0) & (local_id < num_local_experts)
+        bucket = torch.where(in_range, local_id, num_local_experts)
+
+        order = torch.argsort(bucket, stable=False)
+        sorted_bucket = bucket.index_select(0, order)
+        sorted_tokens = token_ids.index_select(0, order)
+        sorted_weights = flat_weights.index_select(0, order)
+
+        counts = torch.bincount(
+            bucket, minlength=num_local_experts + 1
+        )[:num_local_experts]
+        offs = counts.cumsum(0, dtype=torch.int32)
+
+        permuted_x = hidden_flat.index_select(0, sorted_tokens)
+        if permuted_x.dtype != self._bf16_gate_w_t.dtype:
+            permuted_x = permuted_x.to(self._bf16_gate_w_t.dtype)
+
+        gate = torch._grouped_mm(permuted_x, self._bf16_gate_w_t, offs=offs)
+        up = torch._grouped_mm(permuted_x, self._bf16_up_w_t, offs=offs)
+        clamped_bucket = sorted_bucket.clamp_max(num_local_experts - 1)
+        if self._bf16_gate_b is not None:
+            gate = gate + self._bf16_gate_b.index_select(0, clamped_bucket)
+            up = up + self._bf16_up_b.index_select(0, clamped_bucket)
+
+        interleaved = torch.stack((gate, up), dim=-1).view(num_tokens * k_top, -1)
+        intermediate = swiglu(interleaved, alpha=1.702, limit=self.swiglu_limit)
+
+        down = torch._grouped_mm(intermediate, self._bf16_down_w_t, offs=offs)
+        if self._bf16_down_b is not None:
+            down = down + self._bf16_down_b.index_select(0, clamped_bucket)
+
+        valid = (sorted_bucket < num_local_experts).to(down.dtype)
+        weighted = down * (sorted_weights.to(down.dtype) * valid).unsqueeze(-1)
+
+        output = torch.zeros(
+            (num_tokens, hidden_size), device=hidden_flat.device, dtype=down.dtype
+        )
+        output.index_add_(0, sorted_tokens, weighted)
+        return output.to(hidden_flat.dtype)
+
     def _grouped_forward(
         self,
         hidden_flat: torch.Tensor,
@@ -943,24 +1012,30 @@ class GptOssMoEDecode(nn.Module):
     ) -> torch.Tensor:
         """Grouped kernel for persistent experts."""
         if self.weight_format == "mxfp4":
-            if not (_HAS_WGMMA_GROUPED and _HAS_CUDA_ROUTING):
-                raise RuntimeError(
-                    "Grouped WGMMA MXFP4 kernel not available. "
-                    "Requires SM90 (Hopper) and CUDA routing."
+            if _HAS_WGMMA_GROUPED and _HAS_CUDA_ROUTING:
+                return fused_mxfp4_grouped_moe_forward_cuda_routing(
+                    hidden_flat, topk_indices, topk_weights,
+                    self.gate_ptrs, self.gate_scale_ptrs,
+                    self.up_ptrs, self.up_scale_ptrs,
+                    self.down_ptrs, self.down_scale_ptrs,
+                    self.gate_weight_ref, self.gate_scale_ref,
+                    self.down_weight_ref, self.down_scale_ref,
+                    num_experts=self.total_experts,
+                    expert_start=expert_start,
+                    num_local_experts=num_local_experts,
+                    gate_bias_ptrs=self.gate_bias_ptrs,
+                    up_bias_ptrs=self.up_bias_ptrs,
+                    down_bias_ptrs=self.down_bias_ptrs,
                 )
-            return fused_mxfp4_grouped_moe_forward_cuda_routing(
-                hidden_flat, topk_indices, topk_weights,
-                self.gate_ptrs, self.gate_scale_ptrs,
-                self.up_ptrs, self.up_scale_ptrs,
-                self.down_ptrs, self.down_scale_ptrs,
-                self.gate_weight_ref, self.gate_scale_ref,
-                self.down_weight_ref, self.down_scale_ref,
-                num_experts=self.total_experts,
-                expert_start=expert_start,
-                num_local_experts=num_local_experts,
-                gate_bias_ptrs=self.gate_bias_ptrs,
-                up_bias_ptrs=self.up_bias_ptrs,
-                down_bias_ptrs=self.down_bias_ptrs,
+            if self._bf16_gate_w_t is not None:
+                return self._grouped_forward_bf16(
+                    hidden_flat, topk_indices, topk_weights,
+                    expert_start=expert_start,
+                    num_local_experts=num_local_experts,
+                )
+            raise RuntimeError(
+                "Grouped WGMMA MXFP4 kernel not available and no Blackwell "
+                "pre-dequantized grouped BF16 weights were prepared."
             )
         elif self.weight_format == "bf16":
             # Placeholder: grouped BF16 kernel to be ported from

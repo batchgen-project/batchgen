@@ -1208,6 +1208,63 @@ class GptOssParallelStrategyManager:
                     decode_moe._persistent_gate_biases = gate_biases
                     decode_moe._persistent_up_biases = up_biases
                     decode_moe._persistent_down_biases = down_biases
+            elif (
+                num_persistent > 0
+                and weight_format == "mxfp4"
+                and not _HAS_WGMMA_GROUPED
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability(device)[0] >= 10
+            ):
+                # Blackwell (SM10x): SM90 WGMMA MXFP4 is unavailable; dequantize
+                # persistent local experts once via CuTe into stacked [E, K, N] BF16
+                # tensors for zero-sync torch._grouped_mm decode.
+                from batchgen.moe.cute_mxfp4_dequant import mxfp4_dequant_single_expert_cute
+
+                h_dim = self.model_config.hidden_size
+                i_dim = self.model_config.intermediate_size
+                gate_t = torch.empty((num_persistent, h_dim, i_dim), dtype=torch.bfloat16, device=device)
+                up_t = torch.empty((num_persistent, h_dim, i_dim), dtype=torch.bfloat16, device=device)
+                down_t = torch.empty((num_persistent, i_dim, h_dim), dtype=torch.bfloat16, device=device)
+                tmp_ih = torch.empty((i_dim, h_dim), dtype=torch.bfloat16, device=device)
+                tmp_hi = torch.empty((h_dim, i_dim), dtype=torch.bfloat16, device=device)
+                gate_biases, up_biases, down_biases = [], [], []
+                has_biases = False
+
+                for local_idx, idx in enumerate(persistent_indices):
+                    wrapper = old_moe.experts[idx]
+                    mxfp4_dequant_single_expert_cute(
+                        wrapper.mxfp4_gate_packed.contiguous(),
+                        wrapper.mxfp4_gate_scales.T.contiguous(),
+                        tmp_ih,
+                    )
+                    gate_t[local_idx].copy_(tmp_ih.T)
+                    mxfp4_dequant_single_expert_cute(
+                        wrapper.mxfp4_up_packed.contiguous(),
+                        wrapper.mxfp4_up_scales.T.contiguous(),
+                        tmp_ih,
+                    )
+                    up_t[local_idx].copy_(tmp_ih.T)
+                    mxfp4_dequant_single_expert_cute(
+                        wrapper.mxfp4_down_packed.contiguous(),
+                        wrapper.mxfp4_down_scales.T.contiguous(),
+                        tmp_hi,
+                    )
+                    down_t[local_idx].copy_(tmp_hi.T)
+                    gb = getattr(wrapper, 'mxfp4_gate_bias', None)
+                    if gb is not None:
+                        has_biases = True
+                        gate_biases.append(gb.to(device=device, dtype=torch.bfloat16).contiguous())
+                        up_biases.append(getattr(wrapper, 'mxfp4_up_bias').to(device=device, dtype=torch.bfloat16).contiguous())
+                        down_biases.append(getattr(wrapper, 'mxfp4_down_bias').to(device=device, dtype=torch.bfloat16).contiguous())
+
+                decode_moe._bf16_gate_w_t = gate_t
+                decode_moe._bf16_up_w_t = up_t
+                decode_moe._bf16_down_w_t = down_t
+                if has_biases:
+                    decode_moe._bf16_gate_b = torch.stack(gate_biases, dim=0)
+                    decode_moe._bf16_up_b = torch.stack(up_biases, dim=0)
+                    decode_moe._bf16_down_b = torch.stack(down_biases, dim=0)
+                del tmp_ih, tmp_hi
 
             decode_moe.to(device)
 
