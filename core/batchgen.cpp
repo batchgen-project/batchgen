@@ -198,7 +198,9 @@ void BatchGen::Init()
     this->d2h_engine_.Init();
 
     // this->hetero_attn_.Init();
-    this->register_signal_handler();
+    // Worker SIGINT/SIGTERM ownership belongs to Python's
+    // install_worker_signal_handlers (batchgen/server/process_utils.py);
+    // BatchGen::Init must not overwrite those handlers.
     this->logger->info("BatchGen Initialized.");
 };
 
@@ -604,9 +606,9 @@ py::object BatchGen::gpu_paged_kv_manager() const {
 
 
 
+#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
-static BatchGen* engine_instance = nullptr;
 
 namespace {
 
@@ -656,23 +658,27 @@ void write_signal_record(int signum, siginfo_t* info) {
     cursor += sizeof(target) - 1;
     cursor = append_unsigned(cursor, static_cast<unsigned>(getpid()));
     *cursor++ = '\n';
+    const int flags = fcntl(STDERR_FILENO, F_GETFL);
+    const bool set_nonblock = flags >= 0 && (flags & O_NONBLOCK) == 0;
+    if (set_nonblock) {
+        (void)fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK);
+    }
     const ssize_t ignored =
         write(STDERR_FILENO, message, static_cast<size_t>(cursor - message));
     (void)ignored;
+    if (set_nonblock) {
+        (void)fcntl(STDERR_FILENO, F_SETFL, flags);
+    }
 }
 
 void signalHandler(int signum, siginfo_t* info, void*) {
     write_signal_record(signum, info);
-    if (engine_instance) {
-        engine_instance->Terminate();
-    }
     _exit(128 + signum);
 }
 
 }  // namespace
 
 void BatchGen::register_signal_handler() {
-    engine_instance = this;
     struct sigaction action {};
     action.sa_sigaction = signalHandler;
     action.sa_flags = SA_SIGINFO;

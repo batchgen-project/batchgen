@@ -1397,8 +1397,12 @@ def _server_worker_main_impl(
 		# Tell the watchdog the loop is done BEFORE the ordered teardown below:
 		# that teardown releases a large registered mapping and can take
 		# minutes, and it must never be mistaken for a loop still running and
-		# aborted underneath.  Coordinate under teardown_lock so normal process
-		# group destruction and per-group abort dispatch are mutually exclusive.
+		# aborted underneath.  teardown_lock serializes publishing loop_exited
+		# against the watchdog's aborted/abort_dispatching check; normal
+		# process-group destruction below coordinates lock-free with the
+		# signal callback via teardown_state["destroy_started"] and aborted
+		# (the rare both-yield overlap proceeds straight to _exit_process ->
+		# os._exit, with manager SIGKILL fallback if wedged in a native call).
 		with teardown_lock:
 			loop_exited.set()
 
