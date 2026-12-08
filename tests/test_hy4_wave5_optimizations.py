@@ -76,26 +76,35 @@ def test_one_hop_all_gather_peers_self_copy_and_waits(monkeypatch, dp, ndim, dty
         monkeypatch.setattr(dist, "P2POp", lambda op, tensor, peer, group:
                             SimpleNamespace(op=op, tensor=tensor, peer=peer, group=group))
 
-        def exchange(ops):
-            peers = [p for p in range(dp) if p != rank]
+        def exchange(
+            ops,
+            *,
+            _rank=rank,
+            _graph=graph,
+            _output=output,
+            _local=local,
+            _waits=waits,
+            _inputs=inputs,
+        ):
+            peers = [p for p in range(dp) if p != _rank]
             assert [(op.op, op.peer) for op in ops] == [
                 pair for p in peers for pair in ((dist.isend, p * 8), (dist.irecv, p * 8))
             ]
-            assert all(op.group is graph.dp_group for op in ops)
-            assert torch.equal(output[rank * 3:(rank + 1) * 3].view(torch.int16),
-                               local.contiguous().view(torch.int16))
+            assert all(op.group is _graph.dp_group for op in ops)
+            assert torch.equal(_output[_rank * 3:(_rank + 1) * 3].view(torch.int16),
+                               _local.contiguous().view(torch.int16))
             requests = []
             for i, op in enumerate(ops):
                 if op.op is dist.isend:
                     assert op.tensor.is_contiguous()
-                    assert torch.equal(op.tensor.view(torch.int16), local.contiguous().view(torch.int16))
+                    assert torch.equal(op.tensor.view(torch.int16), _local.contiguous().view(torch.int16))
                 else:
-                    assert op.tensor.storage_offset() == (op.peer // 8) * local.numel()
+                    assert op.tensor.storage_offset() == (op.peer // 8) * _local.numel()
 
-                def wait(i=i, op=op):
-                    waits.append(i)
+                def wait(i=i, op=op, _w=_waits, _inp=_inputs):
+                    _w.append(i)
                     if op.op is dist.irecv:
-                        op.tensor.copy_(inputs[op.peer // 8])
+                        op.tensor.copy_(_inp[op.peer // 8])
 
                 requests.append(SimpleNamespace(wait=wait))
             return requests
@@ -124,7 +133,7 @@ def _cpu_sum_kernel(monkeypatch):
         assert grid == ((n + block - 1) // block,)
         calls.append((recv.dtype, out.dtype, n, dp))
         for program in range(grid[0]):
-            tl.program_id = lambda axis: program
+            tl.program_id = lambda axis, _p=program: _p
             namespace[fn.name](_CpuPointer(recv, reads=reads), _CpuPointer(out), n, dp, block)
 
     monkeypatch.setattr(graph_module, "triton", SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b))
@@ -156,12 +165,12 @@ def test_one_hop_reduce_scatter_exchange_and_fp32_sum(monkeypatch, dp, shape, dt
         output = output_storage[:shape[0]]
         exchanges = []
 
-        def exchange(recv, inp, *, group):
+        def exchange(recv, inp, *, group, _rank=rank, _exchanges=exchanges, _chunks=chunks):
             assert group is graph.dp_group
             assert inp.is_contiguous() and recv.is_contiguous()
-            assert torch.equal(inp, peer_inputs[rank])
-            exchanges.append(recv)
-            recv.copy_(torch.cat(chunks))
+            assert torch.equal(inp, peer_inputs[_rank])
+            _exchanges.append(recv)
+            recv.copy_(torch.cat(_chunks))
 
         monkeypatch.setattr(dist, "all_to_all_single", exchange)
         graph._dp_reduce_scatter(output, source)
