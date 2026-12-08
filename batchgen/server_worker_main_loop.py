@@ -380,36 +380,76 @@ def _start_shutdown_abort_watchdog(
 
 	self_exit = exit_process or _record_and_exit
 
-	def _abort_entry(group: Any, label: str) -> None:
-		started = time.monotonic()
+	def _log_nonblocking(fn: Any, label: str) -> None:
+		def _run() -> None:
+			try:
+				fn()
+			except BaseException:
+				pass
+
 		try:
-			logging.warning(
-				"[shutdown] rank %s aborting process group %s", global_rank, label
-			)
+			threading.Thread(
+				target=_run,
+				name=f"worker-shutdown-log-{global_rank}-{label}",
+				daemon=True,
+			).start()
 		except BaseException:
 			pass
+
+	def _log_bounded(fn: Any, label: str) -> None:
+		done = threading.Event()
+
+		def _run() -> None:
+			try:
+				fn()
+			except BaseException:
+				pass
+			finally:
+				done.set()
+
+		try:
+			threading.Thread(
+				target=_run,
+				name=f"worker-shutdown-log-{global_rank}-{label}",
+				daemon=True,
+			).start()
+			done.wait(timeout=_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S)
+		except BaseException:
+			pass
+
+	def _abort_entry(group: Any, label: str) -> None:
+		started = time.monotonic()
+		_log_nonblocking(
+			lambda: logging.warning(
+				"[shutdown] rank %s aborting process group %s", global_rank, label
+			),
+			f"abort-begin-{label}",
+		)
 		try:
 			abort_group(group)
 		except BaseException:
-			try:
-				logging.exception(
+			exc = sys.exc_info()
+			_log_nonblocking(
+				lambda: logging.exception(
 					"[shutdown] rank %s abort of process group %s raised",
 					global_rank,
 					label,
-				)
-			except BaseException:
-				pass
+					exc_info=exc,
+				),
+				f"abort-err-{label}",
+			)
 			return
-		try:
-			logging.warning(
+		elapsed = time.monotonic() - started
+		_log_nonblocking(
+			lambda: logging.warning(
 				"[shutdown] rank %s abort of process group %s returned "
 				"elapsed=%.3fs",
 				global_rank,
 				label,
-				time.monotonic() - started,
-			)
-		except BaseException:
-			pass
+				elapsed,
+			),
+			f"abort-end-{label}",
+		)
 
 	def _watch() -> None:
 		# Poll the flag; the same timed wait notices a loop that left on its
@@ -424,42 +464,34 @@ def _start_shutdown_abort_watchdog(
 		try:
 			groups = list(enumerate_groups())
 		except BaseException:
-			try:
-				logging.exception(
+			exc = sys.exc_info()
+			_log_bounded(
+				lambda: logging.exception(
 					"[shutdown] rank %s could not enumerate its process groups; "
 					"the manager's signal fallback still covers this worker",
 					global_rank,
-				)
-			except BaseException:
-				pass
+					exc_info=exc,
+				),
+				"enum-err",
+			)
 			return
 		if not groups:
 			# Nothing to abort, so claim nothing: the exit-path marker must not
 			# say an abort freed this rank when none was issued.
-			try:
-				logging.warning(
+			_log_bounded(
+				lambda: logging.warning(
 					"[shutdown] rank %s main loop still running %.1fs after "
 					"shutdown was requested, but it holds no live process group; "
 					"the manager's signal fallback still covers this worker",
 					global_rank,
 					_SHUTDOWN_ABORT_GRACE_S,
-				)
-			except BaseException:
-				pass
-			return
-		try:
-			logging.warning(
-				"[shutdown] rank %s main loop still running %.1fs after shutdown "
-				"was requested; aborting %d process group(s) so the blocked "
-				"collective returns",
-				global_rank,
-				_SHUTDOWN_ABORT_GRACE_S,
-				len(groups),
+				),
+				"no-groups",
 			)
-		except BaseException:
-			pass
+			return
 		# Published before the threads start: the main loop reads this to name
-		# the exit path it ends up taking.
+		# the exit path it ends up taking. Never block abort dispatch or the
+		# self-exit deadline on logging.
 		aborted.set()
 		for index, group in enumerate(groups):
 			threading.Thread(
@@ -468,6 +500,17 @@ def _start_shutdown_abort_watchdog(
 				name=f"worker-shutdown-abort-{global_rank}-{index}",
 				daemon=True,
 			).start()
+		_log_nonblocking(
+			lambda: logging.warning(
+				"[shutdown] rank %s main loop still running %.1fs after shutdown "
+				"was requested; aborting %d process group(s) so the blocked "
+				"collective returns",
+				global_rank,
+				_SHUTDOWN_ABORT_GRACE_S,
+				len(groups),
+			),
+			"abort-start",
+		)
 		# The aborts are away.  A rank they freed leaves through the decode-step
 		# boundary check or the loop boundary within its working window; a rank
 		# they did not free never will, and holding the teardown open for it
@@ -581,13 +624,28 @@ def _resolve_main_loop_exit(
 		worker._quiesce_decode_for_cohort_shutdown()
 	if not _shutdown_requested(shutdown_flag):
 		raise error
+	abort_warn_done = threading.Event()
+
+	def _emit_abort_warning() -> None:
+		try:
+			logging.warning(
+				"Rank %s: main loop left through the shutdown abort; running the "
+				"ordered teardown",
+				global_rank,
+				exc_info=error,
+			)
+		except BaseException:
+			pass
+		finally:
+			abort_warn_done.set()
+
 	try:
-		logging.warning(
-			"Rank %s: main loop left through the shutdown abort; running the "
-			"ordered teardown",
-			global_rank,
-			exc_info=error,
-		)
+		threading.Thread(
+			target=_emit_abort_warning,
+			name=f"worker-abort-warn-{global_rank}",
+			daemon=True,
+		).start()
+		abort_warn_done.wait(timeout=_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S)
 	except BaseException:
 		pass
 	return EXIT_PATH_ABORT
