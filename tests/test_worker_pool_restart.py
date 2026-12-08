@@ -1148,6 +1148,7 @@ _WORKER_LOOP_HELPERS = (
     "_abort_one_process_group",
     "_start_shutdown_abort_watchdog",
     "_resolve_main_loop_exit",
+    "_worker_shutdown_callback_impl",
 )
 _WORKER_LOOP_CONSTANTS = (
     "_SHUTDOWN_ABORT_GRACE_S",
@@ -2316,6 +2317,117 @@ def test_main_loop_coordinates_loop_exited_with_watchdog_teardown_lock():
             for node in ast.walk(stmt)
         )
         for stmt in loop_try.finalbody
+    )
+
+
+def test_signal_shutdown_callback_respects_abort_and_teardown_exclusion(monkeypatch):
+    """Signal-triggered teardown must never race active/completed aborts,
+    active cohort shutdown, or an already-started process-group destruction,
+    without acquiring any non-reentrant lock."""
+    helpers = _load_worker_loop_helpers()
+    destroy_calls = []
+    fake_dist = SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+    )
+    monkeypatch.setitem(helpers, "dist", fake_dist)
+    monkeypatch.setitem(
+        helpers,
+        "_destroy_process_groups_in_creation_order",
+        lambda: destroy_calls.append("destroy"),
+    )
+    callback = helpers["_worker_shutdown_callback_impl"]
+
+    # 1. Aborted event set -> skip destroy.
+    aborted = threading.Event()
+    aborted.set()
+    callback(
+        aborted=aborted,
+        shutdown_flag=_Flag(0),
+        teardown_state={"abort_dispatching": False, "destroy_started": False},
+    )
+    assert destroy_calls == []
+
+    # 2. Cohort shutdown active (watchdog armed) -> skip destroy.
+    callback(
+        aborted=threading.Event(),
+        shutdown_flag=_Flag(1),
+        teardown_state={"abort_dispatching": False, "destroy_started": False},
+    )
+    assert destroy_calls == []
+
+    # 3. Abort dispatch in progress -> skip destroy.
+    callback(
+        aborted=threading.Event(),
+        shutdown_flag=_Flag(0),
+        teardown_state={"abort_dispatching": True, "destroy_started": False},
+    )
+    assert destroy_calls == []
+
+    # 4. Out-of-band signal outside cohort shutdown destroys once, marks
+    #    destroy_started (blocking re-entry and later watchdog aborts).
+    state = {"abort_dispatching": False, "destroy_started": False}
+    callback(aborted=threading.Event(), shutdown_flag=_Flag(0), teardown_state=state)
+    assert destroy_calls == ["destroy"]
+    assert state["destroy_started"] is True
+    callback(aborted=threading.Event(), shutdown_flag=_Flag(0), teardown_state=state)
+    assert destroy_calls == ["destroy"]
+
+    # 5. Watchdog skips abort dispatch when signal teardown already started.
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    aborted_groups = []
+    aborted2 = threading.Event()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=4,
+        shutdown_flag=_Flag(1),
+        loop_exited=threading.Event(),
+        aborted=aborted2,
+        live_process_groups=lambda: ["pg0"],
+        abort_one_group=lambda g: aborted_groups.append(g),
+        exit_process=lambda code: None,
+        teardown_state=state,
+    )
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert aborted_groups == []
+    assert not aborted2.is_set()
+
+
+def test_main_loop_wires_signal_callback_to_shared_teardown_state():
+    """_server_worker_main_impl must pass aborted, shutdown_flag, and
+    teardown_state to _worker_shutdown_callback_impl and teardown_state to
+    _start_shutdown_abort_watchdog."""
+    impl = _worker_loop_function("_server_worker_main_impl")
+    cb_calls = [
+        node for node in ast.walk(impl)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_worker_shutdown_callback_impl"
+    ]
+    assert len(cb_calls) == 1
+    cb_kw = {
+        kw.arg: kw.value.id
+        for kw in cb_calls[0].keywords
+        if isinstance(kw.value, ast.Name)
+    }
+    assert cb_kw == {
+        "aborted": "aborted",
+        "shutdown_flag": "shutdown_flag",
+        "teardown_state": "teardown_state",
+    }
+    watchdog_calls = [
+        node for node in ast.walk(impl)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_start_shutdown_abort_watchdog"
+    ]
+    assert len(watchdog_calls) == 1
+    assert any(
+        kw.arg == "teardown_state"
+        and isinstance(kw.value, ast.Name)
+        and kw.value.id == "teardown_state"
+        for kw in watchdog_calls[0].keywords
     )
 
 
