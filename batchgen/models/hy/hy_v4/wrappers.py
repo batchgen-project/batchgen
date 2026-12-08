@@ -501,7 +501,9 @@ class HyV4AttnWrapper(AttnWrapperBase):
             )
             if indexer_selection is not None:
                 indexer_selection.indices = topk
+                indexer_selection.causal_starts = pool_ctx.causal_starts
                 indexer_selection.causal_lengths = pool_ctx.causal_lengths
+                indexer_selection.pool_ctx = pool_ctx
         else:
             if (
                 indexer_selection is None

@@ -323,6 +323,7 @@ class SpecHiddenTapStore:
             if not count:
                 continue
             old = self.entries[uuid]
+            prev_len = old.input_ids.numel()
             old.hidden_history = {
                 layer: old.append(("tap", layer), old.hidden_history[layer], tensor[row, :count])
                 for layer, tensor in taps.items()
@@ -333,7 +334,15 @@ class SpecHiddenTapStore:
                 prefix = old.selections.get(layer)
                 suffix = values[row, :count]
                 if prefix is None:
-                    prefix = suffix[:0]
+                    if prev_len == 0:
+                        prefix = suffix[:0]
+                    elif prev_len <= suffix.shape[-1]:
+                        keys = torch.arange(suffix.shape[-1], dtype=suffix.dtype)[None]
+                        prefix = torch.where(keys <= torch.arange(prev_len)[:, None], keys, -1)
+                    else:
+                        raise ValueError(
+                            f"retired selection missing sparse prefix of length {prev_len} > topk {suffix.shape[-1]}"
+                        )
                 old.selections[layer] = old.append(("selection", layer), prefix, suffix)
 
         self._staging_busy.remove(self._staging_leases.pop(id(ids))[0])

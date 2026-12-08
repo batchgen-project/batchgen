@@ -104,3 +104,50 @@ def test_inference_created_history_can_retire_outside_inference_mode():
         append(store, 3, 2)
     append(store, 5, 1)
     assert store.entries["row"].input_ids.tolist() == list(range(6))
+
+
+def test_retire_synthesizes_dense_selection_prefix_when_prefill_was_dense():
+    spec = CaptureSpec((7,), hidden_width=4)
+    store = SpecHiddenTapStore(capture_spec=spec)
+    taps = CapturedHiddenStates({7: torch.zeros(4, 4)}, capture_spec=spec)
+    store.capture("row", taps, torch.arange(4), 4)
+    # Dense short prefill leaves selections empty; first decode retire supplies topk=8.
+    assert 77 not in store.entries["row"].selections
+    store.reserve_staging(
+        max_rows=1, max_width=5,
+        tap_shapes={7: ((4,), torch.float32)},
+        selection_widths={77: 8}, pin_memory=False,
+    )
+    ids = torch.arange(4, 9)[None]
+    staged = store.stage(
+        CapturedHiddenStates({7: torch.ones(1, 5, 4)}, capture_spec=spec),
+        ids,
+        {77: torch.full((1, 5, 8), 99, dtype=torch.int32)},
+    )
+    store.retire(("row",), staged, [list(range(5, 10))], [3])
+    sel = store.entries["row"].selections[77]
+    assert sel.shape == (7, 8)
+    assert sel[0].tolist() == [0, -1, -1, -1, -1, -1, -1, -1]
+    assert sel[3].tolist() == [0, 1, 2, 3, -1, -1, -1, -1]
+    assert sel[4].tolist() == [99] * 8
+    assert sel[6].tolist() == [99] * 8
+
+
+def test_retire_rejects_missing_sparse_selection_prefix_exceeding_topk():
+    spec = CaptureSpec((7,), hidden_width=4)
+    store = SpecHiddenTapStore(capture_spec=spec)
+    taps = CapturedHiddenStates({7: torch.zeros(10, 4)}, capture_spec=spec)
+    store.capture("row", taps, torch.arange(10), 10)
+    store.reserve_staging(
+        max_rows=1, max_width=5,
+        tap_shapes={7: ((4,), torch.float32)},
+        selection_widths={77: 8}, pin_memory=False,
+    )
+    ids = torch.arange(10, 15)[None]
+    staged = store.stage(
+        CapturedHiddenStates({7: torch.ones(1, 5, 4)}, capture_spec=spec),
+        ids,
+        {77: torch.zeros((1, 5, 8), dtype=torch.int32)},
+    )
+    with pytest.raises(ValueError, match="missing sparse prefix"):
+        store.retire(("row",), staged, [list(range(11, 16))], [2])
