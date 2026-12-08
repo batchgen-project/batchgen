@@ -214,11 +214,12 @@ def test_quiesce_requests_self_exit_after_a_ready_drain_raises(failed_drain):
     assert events == [*expected, "watchdog off"]
 
 
-def _engine_wait(channel, synchronize):
+def _engine_wait(channel, synchronize, sleep=None):
     # Exercise the production wait with a CPU stand-in for the CUDA device.
     node = method_node("_wait_pending_kv_append_tasks")
     ns = {"WaitOutcome": WaitOutcome,
-          "torch": SimpleNamespace(cuda=SimpleNamespace(synchronize=synchronize))}
+          "torch": SimpleNamespace(cuda=SimpleNamespace(synchronize=synchronize)),
+          "time": SimpleNamespace(sleep=sleep or (lambda _: pytest.fail("unexpected sleep")))}
     exec(compile(ast.Module(body=[node], type_ignores=[]), node.name, "exec"), ns)
     ctx = SimpleNamespace(facts=SimpleNamespace(rank=0, device="cpu"))
     return lambda **kw: ns[node.name](None, ctx, async_dma=channel, **kw)
@@ -268,5 +269,200 @@ def test_shutdown_reports_an_error_deferred_by_the_real_append_drain(caplog):
         take_deferred_wait_errors=channel.take_deferred_wait_errors,
     )
     assert outcome.self_exit_required
-    assert "DMA failed" in caplog.text
+    assert any("DMA failed" in message for message in outcome.diagnostics)
+    assert not caplog.records  # Diagnostics are emitted only by the bounded exit path.
     assert channel.deferred_kv_append_wait_errors == ()
+
+
+def test_quiesce_predicate_includes_deferred_errors_without_pending_tasks():
+    channel = DecodeRoundAsyncChannel()
+    assert not channel.needs_shutdown_quiesce()
+    channel.record_deferred_wait_errors(["failed append"])
+    assert channel.has_deferred_kv_append_wait_errors()
+    assert not channel.has_pending_kv_appends()
+    assert channel.needs_shutdown_quiesce()
+    channel.take_deferred_wait_errors()
+    assert not channel.needs_shutdown_quiesce()
+
+
+@pytest.mark.parametrize("task", [None, object()])
+def test_upgrade_load_keeps_pointers_and_requires_registration(task):
+    channel = DecodeRoundAsyncChannel()
+    composite, bundle = object(), object()
+    with pytest.raises(RuntimeError, match="before registering"):
+        channel.update_async_load_task(composite)
+    channel.register_async_load(task, bundle)
+    channel.update_async_load_task(composite)
+    assert channel.pending_async_load_task is composite
+    assert channel.async_load_tensors == (bundle,)
+    channel.clear_async_load()
+    with pytest.raises(RuntimeError, match="before registering"):
+        channel.update_async_load_task(composite)
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_quiesce_pointer_only_load_clears_only_after_successful_probes(ready):
+    channel = DecodeRoundAsyncChannel()
+    bundle = object()
+    channel.register_async_load(None, bundle)
+    outcome = quiesce_decode_for_cohort_shutdown(
+        SimpleNamespace(
+            record_quiesce_device_event=lambda ctx: SimpleNamespace(query=lambda: ready),
+            pending_kv_appends_done=lambda **kw: ready,
+            poll_until=lambda **kw: kw["ready"](),
+        ),
+        QuiesceContext(rank=0, torch_device="cpu", pending_kv_append_tasks=()),
+        pending_async_task=channel.pending_async_load_task,
+        on_async_load_drained=channel.clear_async_load,
+        wait_pending_kv_append_tasks=lambda **kw: pytest.fail("no append task"),
+        disable_decode_watchdog=lambda: None,
+        take_deferred_wait_errors=channel.take_deferred_wait_errors,
+    )
+    assert outcome.self_exit_required is not ready
+    assert channel.has_pending_async_load() is not ready
+
+
+def test_wait_outcome_preserves_positional_construction():
+    assert WaitOutcome(1).aborted_for_shutdown is False
+    outcome = WaitOutcome(2, ("error",))
+    assert outcome.num_tasks == 2
+    assert outcome.new_deferred_errors == ("error",)
+    assert outcome.aborted_for_shutdown is False
+
+
+@pytest.mark.parametrize("shutdown_at_entry", [True, False])
+def test_shutdown_drain_retains_all_tasks_and_keepalives(shutdown_at_entry):
+    channel = DecodeRoundAsyncChannel()
+    source = SimpleNamespace()
+    sleeps = []
+    task = SimpleNamespace(done=lambda: False, wait=lambda: pytest.fail("unfinished wait"))
+    channel.record_kv_append(task, source)
+    wait = _engine_wait(channel, lambda _: pytest.fail("device sync"), sleep=sleeps.append)
+    outcome = wait(
+        defer_errors=True,
+        cohort_shutdown_probe=lambda: shutdown_at_entry or bool(sleeps),
+    )
+    assert outcome == WaitOutcome(0, None, aborted_for_shutdown=True)
+    assert sleeps == ([] if shutdown_at_entry else [0.0005])
+    assert channel.pending_kv_append_tasks == (task,)
+    assert channel.pending_kv_append_tensors == (source,)
+
+
+def test_partial_drain_records_wait_errors_before_shutdown_aborts():
+    channel = DecodeRoundAsyncChannel()
+    channel.record_deferred_wait_errors(["prior error"])
+    sleeps = []
+
+    def fail():
+        raise RuntimeError("first append failed")
+
+    first = SimpleNamespace(done=lambda: True, wait=fail)
+    second = SimpleNamespace(done=lambda: False, wait=lambda: pytest.fail("unfinished wait"))
+    source = object()
+    channel.record_kv_append(first, source)
+    channel.record_kv_append(second)
+    wait = _engine_wait(channel, lambda _: pytest.fail("device sync"), sleep=sleeps.append)
+    outcome = wait(defer_errors=True, cohort_shutdown_probe=lambda: bool(sleeps))
+    assert outcome == WaitOutcome(
+        1, ("prior error", "RuntimeError: first append failed"), aborted_for_shutdown=True,
+    )
+    assert channel.deferred_kv_append_wait_errors == outcome.new_deferred_errors
+    assert channel.pending_kv_append_tasks == (first, second)
+    assert channel.pending_kv_append_tensors == (source,)
+
+
+@pytest.mark.parametrize("with_probe", [False, True])
+def test_ready_or_unprobed_append_drain_has_no_sleep(with_probe):
+    channel = DecodeRoundAsyncChannel()
+    events = []
+    task = SimpleNamespace(wait=lambda: events.append("wait"))
+    if with_probe:
+        task.done = lambda: True
+    else:
+        task.done = lambda: pytest.fail("unprobed path must not poll")
+    channel.record_kv_append(task, "source")
+    wait = _engine_wait(channel, lambda _: events.append("sync"))
+    outcome = wait(defer_errors=True, cohort_shutdown_probe=(lambda: False) if with_probe else None)
+    assert outcome == WaitOutcome(1)
+    assert events == ["wait", "sync"]
+    assert not channel.has_pending_kv_appends()
+
+
+def test_shutdown_drain_polls_until_completion_then_waits():
+    channel = DecodeRoundAsyncChannel()
+    events = []
+    task = SimpleNamespace(
+        done=lambda: bool(events), wait=lambda: events.append("wait"),
+    )
+    channel.record_kv_append(task, "source")
+    wait = _engine_wait(channel, lambda _: events.append("sync"), sleep=events.append)
+    assert wait(defer_errors=True, cohort_shutdown_probe=lambda: False) == WaitOutcome(1)
+    assert events == [0.0005, "wait", "sync"]
+    assert not channel.has_pending_kv_appends()
+
+
+def test_shutdown_after_last_wait_skips_device_sync_and_preserves_channel():
+    channel = DecodeRoundAsyncChannel()
+    events = []
+    task = SimpleNamespace(done=lambda: True, wait=lambda: events.append("wait"))
+    channel.record_kv_append(task, "source")
+    wait = _engine_wait(channel, lambda _: pytest.fail("device sync"))
+    outcome = wait(defer_errors=True, cohort_shutdown_probe=lambda: bool(events))
+    assert outcome == WaitOutcome(1, None, aborted_for_shutdown=True)
+    assert channel.pending_kv_append_tasks == (task,)
+    assert channel.pending_kv_append_tensors == ("source",)
+
+
+def test_worker_wait_wrapper_preserves_shutdown_outcome_and_legacy_count():
+    from tests.worker_method_source import load_worker_methods
+
+    channel = DecodeRoundAsyncChannel()
+    context = object()
+    probe = lambda: True
+    expected = WaitOutcome(1, ("error",), aborted_for_shutdown=True)
+    calls = []
+
+    def engine_wait(ctx, **kwargs):
+        assert ctx is context and kwargs["async_dma"] is channel
+        calls.append(kwargs)
+        return expected
+
+    worker = SimpleNamespace(
+        _ensure_async_dma=lambda: channel,
+        _decode_phase_context=lambda: context,
+        _kv_capacity_engine=SimpleNamespace(_wait_pending_kv_append_tasks=engine_wait),
+    )
+    method = load_worker_methods(["_wait_pending_kv_append_tasks"], {})["_wait_pending_kv_append_tasks"]
+    assert method(worker, defer_errors=True, cohort_shutdown_probe=probe) is expected
+    assert calls[-1]["cohort_shutdown_probe"] is probe
+    assert method(worker, defer_errors=True) == 1
+    assert method(worker, sync_distributed_errors=True) == 1
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_offload_only_channel_requires_quiesce_until_both_pool_events_retire(ready):
+    channel = DecodeRoundAsyncChannel()
+    channel.record_offload_events(
+        step_id=0, batch_key=(0,), row_epochs=(0,),
+        primary_event=SimpleNamespace(query=lambda: True),
+        aux_event=SimpleNamespace(query=lambda: ready),
+        keepalive_tensors=("source",),
+    )
+    assert not channel.has_pending_kv_appends()
+    assert not channel.has_pending_async_load()
+    assert channel.needs_shutdown_quiesce()
+    outcome = quiesce_decode_for_cohort_shutdown(
+        SimpleNamespace(
+            record_quiesce_device_event=lambda ctx: SimpleNamespace(query=lambda: True),
+            pending_kv_appends_done=lambda **kw: all(task.done() for task in kw["pending_tasks"]),
+            poll_until=lambda **kw: kw["ready"](),
+        ),
+        QuiesceContext(rank=0, torch_device="cpu", pending_kv_append_tasks=channel.pending_offload_tasks),
+        wait_pending_kv_append_tasks=lambda **kw: None,
+        disable_decode_watchdog=lambda: None,
+        take_deferred_wait_errors=channel.take_deferred_wait_errors,
+        poll_retired_offloads=channel.poll_retired_offloads,
+    )
+    assert outcome.self_exit_required is not ready
+    assert channel.has_pending_offload_slots() is not ready
+    assert channel.needs_shutdown_quiesce() is not ready

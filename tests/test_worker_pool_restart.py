@@ -162,7 +162,7 @@ def test_local_dispatch_constructs_the_hy4_native_parameter_server(name, tmp_pat
     manager._load_model_locally(tmp_path, converted)
 
     assert calls == [
-        ((name, checkpoint, converted, True), {"enable_thp": True, "debug_num_layers": None}),
+        ((name, checkpoint, converted, True), {"enable_thp": True, "debug_num_layers": None, "load_dfly": False}),
         "Init",
         skeleton,
     ]
@@ -1153,6 +1153,7 @@ _WORKER_LOOP_CONSTANTS = (
     "_SHUTDOWN_ABORT_GRACE_S",
     "_SHUTDOWN_FLAG_POLL_S",
     "_SHUTDOWN_SELF_EXIT_GRACE_S",
+    "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S",
 )
 # The worker exit protocol the supervisor uses lives in eventlog.process
 # (shared with the worker's quiesce self-exit); lifted from that source.
@@ -1800,6 +1801,524 @@ def test_main_loop_guard_reraises_a_real_collective_failure(shutdown_flag):
     assert excinfo.value is error
 
 
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_main_loop_deferred_error_alone_requires_quiesce(shutdown):
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    channel = worker._ensure_async_dma()
+    channel.record_deferred_wait_errors(["append wait failed"])
+    calls = []
+    worker._quiesce_decode_for_cohort_shutdown = lambda: calls.append("quiesce")
+    resolve = _load_worker_loop_helpers()["_resolve_main_loop_exit"]
+    error = RuntimeError("main-loop failed")
+
+    if shutdown:
+        assert resolve(2, _Flag(1), error, worker) == "ordered-via-abort"
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            resolve(2, _Flag(0), error, worker)
+        assert caught.value is error
+    assert calls == ["quiesce"]
+    assert not channel.has_pending_kv_appends()
+    assert not channel.has_pending_async_load()
+
+
+@pytest.mark.parametrize("pending", ["append", "load", "deferred_error"])
+def test_fatal_traceback_and_all_handlers_flush_before_quiesce_self_exit(pending, monkeypatch):
+    import io
+
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    channel = worker._ensure_async_dma()
+    if pending == "append":
+        channel.record_kv_append(object(), "source")
+    elif pending == "load":
+        channel.register_async_load(object(), "pointers")
+    else:
+        channel.record_deferred_wait_errors(["append wait failed"])
+
+    def original_failure():
+        raise RuntimeError("original fatal failure")
+
+    try:
+        original_failure()
+    except RuntimeError as exc:
+        error = exc
+    original_tb = error.__traceback__
+    records, events = [], []
+    stream = io.StringIO()
+
+    class BufferedHandler(logging.Handler):
+        def __init__(self, name):
+            super().__init__()
+            self.label = name
+            self.pending = []
+
+        def emit(self, record):
+            records.append(record)
+            self.pending.append(self.format(record))
+
+        def flush(self):
+            for message in self.pending:
+                stream.write(message)
+            self.pending.clear()
+            events.append(self.label)
+
+    handlers = [BufferedHandler("first flush"), BufferedHandler("second flush")]
+    monkeypatch.setattr(logging.getLogger(), "handlers", handlers)
+
+    def quiesce():
+        assert events == ["first flush", "second flush"]
+        assert "Traceback (most recent call last)" in stream.getvalue()
+        assert "original_failure" in stream.getvalue()
+        assert "original fatal failure" in stream.getvalue()
+        assert records[0].exc_info == (RuntimeError, error, original_tb)
+        assert records[0].getMessage().startswith("Rank 2: fatal main-loop error before DMA quiesce:")
+        raise SystemExit(86)  # Model bounded quiesce's process self-exit.
+
+    worker._quiesce_decode_for_cohort_shutdown = quiesce
+    with pytest.raises(SystemExit) as caught:
+        _load_worker_loop_helpers()["_resolve_main_loop_exit"](2, _Flag(0), error, worker)
+    assert caught.value.code == 86
+
+
+def test_fatal_logging_failure_still_quiesces_and_preserves_original_error(monkeypatch):
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    worker._ensure_async_dma().record_kv_append(object(), "source")
+    quiesced = []
+    worker._quiesce_decode_for_cohort_shutdown = lambda: quiesced.append("quiesced")
+
+    def broken_error(*args, **kwargs):
+        raise OSError("broken logging handler")
+
+    monkeypatch.setattr(logging, "error", broken_error)
+    original = RuntimeError("original fatal error")
+    with pytest.raises(RuntimeError, match="original fatal error") as caught:
+        _load_worker_loop_helpers()["_resolve_main_loop_exit"](2, _Flag(0), original, worker)
+    assert caught.value is original
+    assert quiesced == ["quiesced"]
+
+
+def test_shutdown_abort_logging_failure_still_returns_abort_exit_path(monkeypatch):
+    helpers = _load_worker_loop_helpers()
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    worker._ensure_async_dma().record_kv_append(object(), "source")
+    quiesced = []
+    worker._quiesce_decode_for_cohort_shutdown = lambda: quiesced.append("quiesced")
+
+    def broken_warning(*args, **kwargs):
+        raise OSError("broken logging handler")
+
+    monkeypatch.setattr(logging, "warning", broken_warning)
+    exit_path = helpers["_resolve_main_loop_exit"](2, _Flag(1), RuntimeError("aborted"), worker)
+    assert exit_path == helpers["EXIT_PATH_ABORT"]
+    assert quiesced == ["quiesced"]
+
+
+def test_quiesce_probe_drain_and_self_exit_survive_broken_logging(monkeypatch):
+    """Broken logging handlers must never escape quiesce or block os._exit(86)."""
+    from batchgen.eventlog.process import WORKER_SELF_EXIT_CODE
+    from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
+    from batchgen.worker.rank_sync_engine import QuiesceContext, RankSyncEngine
+
+    def broken_log(*args, **kwargs):
+        raise OSError("broken logging handler")
+
+    monkeypatch.setattr(logging, "warning", broken_log)
+    monkeypatch.setattr(logging, "error", broken_log)
+
+    engine = RankSyncEngine()
+    # 1. poll_until probe failure must return False, never raise OSError.
+    assert engine.poll_until(
+        rank=2,
+        ready=lambda: (_ for _ in ()).throw(RuntimeError("probe failed")),
+        deadline=time.perf_counter() + 1.0,
+    ) is False
+
+    # 2. record_quiesce_device_event failure must return None, never raise OSError.
+    assert engine.record_quiesce_device_event(
+        QuiesceContext(rank=2, torch_device=object())
+    ) is None
+
+    # 3. quiesce_decode_for_cohort_shutdown drain & deferred-error logging failures
+    #    must return QuiesceOutcome(self_exit_required=True), never raise OSError.
+    class _DoneTask:
+        def done(self):
+            return True
+
+        def wait(self):
+            raise RuntimeError("async load wait failed")
+
+    class _ReadyEvent:
+        def query(self):
+            return True
+
+    class _FakeSync:
+        def record_quiesce_device_event(self, ctx):
+            return _ReadyEvent()
+
+        def poll_until(self, *, rank, ready, deadline):
+            return bool(ready())
+
+        def pending_kv_appends_done(self, *, pending_tasks):
+            return True
+
+    outcome = quiesce_decode_for_cohort_shutdown(
+        _FakeSync(),
+        QuiesceContext(rank=2, torch_device=None, pending_kv_append_tasks=[_DoneTask()]),
+        pending_async_task=_DoneTask(),
+        wait_pending_kv_append_tasks=lambda **kw: (_ for _ in ()).throw(RuntimeError("append drain failed")),
+        disable_decode_watchdog=lambda: None,
+        take_deferred_wait_errors=lambda: ["deferred wait failure"],
+    )
+    assert outcome.self_exit_required is True
+
+    # 4. Deadline self-exit must still return WORKER_SELF_EXIT_CODE and reach os._exit(86).
+    self_exit_outcome = engine._self_exit_on_quiesce_deadline(rank=2)
+    assert self_exit_outcome.exit_code == WORKER_SELF_EXIT_CODE
+
+    exits = []
+    worker_ns = _load_worker_decode_wait()
+    worker = _decode_wait_worker(worker_ns)
+    monkeypatch.setattr(worker_ns["os"], "_exit", lambda code: exits.append(code))
+    worker._self_exit_on_quiesce_deadline()
+    assert exits == [WORKER_SELF_EXIT_CODE]
+
+
+def test_shutdown_abort_watchdog_reaches_self_exit_despite_broken_logging(monkeypatch):
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.01)
+
+    def broken_log(*args, **kwargs):
+        raise OSError("broken logging handler")
+
+    monkeypatch.setattr(logging, "warning", broken_log)
+    monkeypatch.setattr(logging, "error", broken_log)
+    monkeypatch.setattr(logging, "exception", broken_log)
+
+    aborted_groups = []
+    exits = []
+    done = threading.Event()
+
+    def fake_exit(code):
+        exits.append(code)
+        done.set()
+
+    flag = _Flag(1)
+    loop_exited = threading.Event()
+    aborted = threading.Event()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=2,
+        shutdown_flag=flag,
+        loop_exited=loop_exited,
+        aborted=aborted,
+        live_process_groups=lambda: ["pg0"],
+        abort_one_group=lambda g: aborted_groups.append(g),
+        exit_process=fake_exit,
+    )
+    assert done.wait(timeout=5.0)
+    t.join(timeout=5.0)
+    assert aborted.is_set()
+    assert aborted_groups == ["pg0"]
+    assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+
+
+def test_fatal_logging_base_exception_still_quiesces_and_preserves_original_error(monkeypatch):
+    """Even a BaseException (e.g. SystemExit) from logging/flush must not skip quiesce."""
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    worker._ensure_async_dma().record_kv_append(object(), "source")
+    quiesced = []
+    worker._quiesce_decode_for_cohort_shutdown = lambda: quiesced.append("quiesced")
+
+    def exit_error(*args, **kwargs):
+        raise SystemExit(77)
+
+    monkeypatch.setattr(logging, "error", exit_error)
+    original = RuntimeError("original fatal error")
+    with pytest.raises(RuntimeError, match="original fatal error") as caught:
+        _load_worker_loop_helpers()["_resolve_main_loop_exit"](2, _Flag(0), original, worker)
+    assert caught.value is original
+    assert quiesced == ["quiesced"]
+
+
+def test_hanging_handler_flush_and_self_exit_diagnostics_stay_bounded(monkeypatch):
+    """An indefinitely blocking handler.flush() or logging.error() must never wedge forced exit."""
+    from batchgen.eventlog.process import WORKER_SELF_EXIT_CODE, flush_logs_before_exit
+    from batchgen.worker import rank_sync_engine as rse
+
+    release = threading.Event()
+
+    class _HangingHandler(logging.Handler):
+        def emit(self, record):
+            pass
+
+        def flush(self):
+            release.wait(timeout=10.0)
+
+    monkeypatch.setattr(logging.getLogger(), "handlers", [_HangingHandler()])
+    t0 = time.perf_counter()
+    flush_logs_before_exit(timeout_s=0.05)
+    assert time.perf_counter() - t0 < 1.0
+
+    # Even a blocking logging.error during quiesce deadline self-exit stays bounded.
+    monkeypatch.setattr(rse, "_COHORT_SELF_EXIT_DIAG_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(logging, "error", lambda *a, **kw: release.wait(timeout=10.0))
+    t1 = time.perf_counter()
+    outcome = rse.RankSyncEngine()._self_exit_on_quiesce_deadline(rank=2)
+    assert outcome.exit_code == WORKER_SELF_EXIT_CODE
+    assert time.perf_counter() - t1 < 1.0
+
+    # Shutdown-abort watchdog pre-exit diagnostics also stay bounded before self_exit(86).
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S", 0.05)
+    exits = []
+    done = threading.Event()
+    t2 = time.perf_counter()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=2,
+        shutdown_flag=_Flag(1),
+        loop_exited=threading.Event(),
+        aborted=threading.Event(),
+        live_process_groups=lambda: ["pg0"],
+        abort_one_group=lambda g: None,
+        exit_process=lambda code: (exits.append(code), done.set()),
+    )
+    assert done.wait(timeout=2.0)
+    t.join(timeout=2.0)
+    assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+    assert time.perf_counter() - t2 < 1.5
+    release.set()
+
+
+def test_shutdown_abort_watchdog_dispatches_aborts_and_exits_when_warning_blocks(monkeypatch):
+    """A blocking logging.warning must never delay abort dispatch or prevent self-exit."""
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.02)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S", 0.05)
+
+    release = threading.Event()
+    monkeypatch.setattr(logging, "warning", lambda *a, **kw: release.wait(timeout=10.0))
+    monkeypatch.setattr(logging, "error", lambda *a, **kw: release.wait(timeout=10.0))
+
+    aborted_groups = []
+    aborted_ev = threading.Event()
+    exits = []
+    exited_ev = threading.Event()
+
+    def on_abort(g):
+        aborted_groups.append(g)
+        aborted_ev.set()
+
+    def on_exit(code):
+        exits.append(code)
+        exited_ev.set()
+
+    aborted = threading.Event()
+    t0 = time.perf_counter()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=2,
+        shutdown_flag=_Flag(1),
+        loop_exited=threading.Event(),
+        aborted=aborted,
+        live_process_groups=lambda: ["pg0"],
+        abort_one_group=on_abort,
+        exit_process=on_exit,
+    )
+    try:
+        assert aborted_ev.wait(timeout=1.5), "blocking warning delayed abort dispatch"
+        assert exited_ev.wait(timeout=1.5), "blocking warning prevented self-exit"
+        t.join(timeout=1.5)
+        assert not t.is_alive()
+        assert aborted.is_set()
+        assert aborted_groups == ["pg0"]
+        assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+        assert time.perf_counter() - t0 < 1.5
+    finally:
+        release.set()
+
+
+def test_quiesce_probes_and_drains_never_call_synchronous_logging(monkeypatch):
+    """W13 + bounded quiesce: probes and drains emit zero synchronous logs."""
+    from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
+    from batchgen.worker.rank_sync_engine import QuiesceContext, RankSyncEngine
+
+    release = threading.Event()
+    monkeypatch.setattr(logging, "warning", lambda *a, **kw: release.wait(timeout=10.0))
+    monkeypatch.setattr(logging, "error", lambda *a, **kw: release.wait(timeout=10.0))
+
+    try:
+        engine = RankSyncEngine()
+        t0 = time.perf_counter()
+        assert engine.poll_until(
+            rank=2,
+            ready=lambda: (_ for _ in ()).throw(RuntimeError("probe boom")),
+            deadline=time.perf_counter() - 1.0,
+        ) is False
+        assert engine.record_quiesce_device_event(
+            QuiesceContext(rank=2, torch_device=object())
+        ) is None
+
+        class _DoneTask:
+            def done(self):
+                return True
+
+            def wait(self):
+                raise RuntimeError("load boom")
+
+        class _ReadyEvent:
+            def query(self):
+                return True
+
+        class _FakeSync:
+            def record_quiesce_device_event(self, ctx):
+                return _ReadyEvent()
+
+            def poll_until(self, *, rank, ready, deadline):
+                return bool(ready())
+
+            def pending_kv_appends_done(self, *, pending_tasks):
+                return True
+
+        outcome = quiesce_decode_for_cohort_shutdown(
+            _FakeSync(),
+            QuiesceContext(rank=2, torch_device=None, pending_kv_append_tasks=[_DoneTask()]),
+            pending_async_task=_DoneTask(),
+            wait_pending_kv_append_tasks=lambda **kw: (_ for _ in ()).throw(RuntimeError("append boom")),
+            disable_decode_watchdog=lambda: None,
+            take_deferred_wait_errors=lambda: ["deferred boom"],
+        )
+        assert outcome.self_exit_required is True
+        assert len(outcome.diagnostics) >= 2
+        assert time.perf_counter() - t0 < 0.5
+    finally:
+        release.set()
+
+
+def test_shutdown_abort_watchdog_survives_thread_start_failure(monkeypatch):
+    """Thread exhaustion on abort dispatch must neither falsify aborted nor skip self-exit."""
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S", 0.05)
+
+    real_start = threading.Thread.start
+    observed_aborted_during_start = []
+
+    def fail_abort_threads(self):
+        if self.name.startswith("worker-shutdown-abort-2-"):
+            observed_aborted_during_start.append(aborted.is_set())
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_abort_threads)
+
+    exits = []
+    done = threading.Event()
+    aborted = threading.Event()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=2,
+        shutdown_flag=_Flag(1),
+        loop_exited=threading.Event(),
+        aborted=aborted,
+        live_process_groups=lambda: ["pg0", "pg1"],
+        abort_one_group=lambda g: None,
+        exit_process=lambda code: (exits.append(code), done.set()),
+    )
+    assert done.wait(timeout=2.0)
+    t.join(timeout=2.0)
+    assert observed_aborted_during_start == [False, False]
+    assert not aborted.is_set()
+    assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+
+
+def test_shutdown_abort_watchdog_atomic_handoff_prevents_late_abort(monkeypatch):
+    """If the main loop claims teardown under teardown_lock after grace expiry,
+    the watchdog must skip abort dispatch completely instead of racing normal
+    process-group destruction."""
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.05)
+
+    loop_exited = threading.Event()
+    aborted = threading.Event()
+    teardown_lock = threading.Lock()
+    aborted_groups = []
+    exits = []
+
+    def enumerate_while_main_exits():
+        # Simulate the main loop retiring in the exact window between grace
+        # expiry and abort dispatch.
+        with teardown_lock:
+            loop_exited.set()
+            assert not aborted.is_set()
+        return ["pg0", "pg1"]
+
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=3,
+        shutdown_flag=_Flag(1),
+        loop_exited=loop_exited,
+        aborted=aborted,
+        live_process_groups=enumerate_while_main_exits,
+        abort_one_group=lambda g: aborted_groups.append(g),
+        exit_process=lambda code: exits.append(code),
+        teardown_lock=teardown_lock,
+    )
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert aborted_groups == []
+    assert not aborted.is_set()
+    assert exits == []
+
+
+def test_main_loop_coordinates_loop_exited_with_watchdog_teardown_lock():
+    """_server_worker_main_impl must share teardown_lock between the abort
+    watchdog and its finally-block loop_exited.set() so normal process-group
+    destruction and abort dispatch are mutually exclusive."""
+    impl = _worker_loop_function("_server_worker_main_impl")
+    watchdog_calls = [
+        node for node in ast.walk(impl)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_start_shutdown_abort_watchdog"
+    ]
+    assert len(watchdog_calls) == 1
+    assert any(
+        kw.arg == "teardown_lock"
+        and isinstance(kw.value, ast.Name)
+        and kw.value.id == "teardown_lock"
+        for kw in watchdog_calls[0].keywords
+    )
+    loop_try = next(
+        stmt for stmt in impl.body
+        if isinstance(stmt, ast.Try)
+        and any(isinstance(inner, ast.While) for inner in stmt.body)
+    )
+    assert any(
+        isinstance(stmt, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Name)
+            and item.context_expr.id == "teardown_lock"
+            for item in stmt.items
+        )
+        and any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "loop_exited"
+            and node.func.attr == "set"
+            for node in ast.walk(stmt)
+        )
+        for stmt in loop_try.finalbody
+    )
+
+
 def test_main_loop_has_exactly_one_abort_guard_at_its_boundary():
     """The guard belongs at the main-loop boundary, not sprinkled over the
     collective call sites, and the ordered teardown must run after it rather
@@ -2391,7 +2910,7 @@ def _decode_token_wait_index(rb: ast.FunctionDef) -> int:
         rb.body,
         lambda node: isinstance(node, ast.Assign)
         and isinstance(node.value, ast.Call)
-        and ast.unparse(node.value.func) == "wait_decode_tokens",
+        and ast.unparse(node.value.func) == "self._wait_decode_tokens",
         "per-step token wait",
     )
 
@@ -2408,7 +2927,7 @@ def _decode_abandoned_exit(rb: ast.FunctionDef) -> ast.If:
         _single_index(
             rb.body,
             lambda node: isinstance(node, ast.If)
-            and ast.unparse(node.test) == "decode_wait == _DECODE_WAIT_ABANDONED",
+            and ast.unparse(node.test) == "status == _DECODE_WAIT_ABANDONED",
             "abandoned-wait teardown exit",
         )
     ]
@@ -2416,14 +2935,14 @@ def _decode_abandoned_exit(rb: ast.FunctionDef) -> ast.If:
 
 def test_the_abandoned_wait_exit_is_the_first_thing_after_the_token_wait():
     """The ABANDONED exit must not be made to wait for anything."""
-    rb = _decode_readback_helper()
+    rb = _worker_method("_finish_deferred_decode_step")
     wait_index = _decode_token_wait_index(rb)
     exit_index = rb.body.index(_decode_abandoned_exit(rb))
     assert exit_index > wait_index
     for node in rb.body[wait_index + 1:exit_index]:
         for call in ast.walk(node):
             if isinstance(call, ast.Call):
-                assert ast.unparse(call.func) == "time.perf_counter", (
+                assert ast.unparse(call.func) in {"time.perf_counter", "marks.append"}, (
                     f"{ast.unparse(call.func)} runs between the abandoned "
                     "token wait and its exit"
                 )
@@ -2432,23 +2951,18 @@ def test_the_abandoned_wait_exit_is_the_first_thing_after_the_token_wait():
 def test_decode_loop_tests_the_cohort_flag_right_after_the_token_sync():
     """B3/B4. The post-wait flag test retires a rank whose wait COMPLETED
     while teardown was already requested."""
-    rb = _decode_readback_helper()
+    rb = _worker_method("_finish_deferred_decode_step")
     sync_index = _decode_token_wait_index(rb)
     checks = [
         index for index, node in enumerate(rb.body)
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "cohort_shutdown_requested()"
+        and ast.unparse(node.test) == "self._cohort_shutdown_requested()"
     ]
     after_sync = [index for index in checks if index > sync_index]
     assert after_sync, "no cohort-flag test follows the per-step token sync"
     check_index = min(after_sync)
 
-    allowed = {
-        "time.perf_counter",
-        "has_pending_kv_appends",
-        "wait_pending_kv_append_tasks",
-        "DecodeStepReadbackOutcome",
-    }
+    allowed = {"time.perf_counter", "marks.append", "ring.abandon"}
     between = rb.body[sync_index + 1:check_index]
     for node in between:
         for call in ast.walk(node):
@@ -2512,11 +3026,11 @@ def test_the_decode_exit_never_strands_in_flight_local_work():
     ]
 
     # And it cannot raise: this runs on a path whose purpose is to unwind
-    # normally, so a failed quiesce must not become an escaping exception.
+    # normally, so a failed quiesce or broken logger must not escape.
     handlers = [
         node for node in ast.walk(helper) if isinstance(node, ast.ExceptHandler)
     ]
-    assert len(handlers) == 2
+    assert len(handlers) >= 2
     for handler in handlers:
         assert isinstance(handler.type, ast.Name)
         assert handler.type.id == "BaseException"
@@ -2576,6 +3090,7 @@ def test_the_post_loop_drain_a_break_would_hit_is_really_a_collective():
     ]
     wired = {kw.arg: ast.unparse(kw.value) for kw in finish_call.keywords}
     assert wired["wait_pending_kv_append_tasks"] == "self._wait_pending_kv_append_tasks"
+    _decode_readback_helper()  # Initialize the source cache independently of test order.
     finish = next(
         node for node in ast.walk(_decode_engine_tree_cache["run"])
         if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"
@@ -3182,6 +3697,7 @@ _RANK_SYNC_DECODE_WAIT_CONSTANTS = (
     "_COHORT_QUIESCE_DEADLINE_S",
     "_COHORT_QUIESCE_POLL_INTERVAL_S",
     "_COHORT_QUIESCE_DEADLINE_REASON",
+    "_COHORT_SELF_EXIT_DIAG_TIMEOUT_S",
 )
 # The wait's two outcomes have one owner, decode_engine (S6 F6); the worker
 # imports them, so they are lifted from the engine module.
@@ -3278,6 +3794,8 @@ def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
         "logging": logging,
         "os": _GuardOs,
         "property": property,
+        "sys": sys,
+        "threading": threading,
     }
     load_rank_sync(namespace)
     exec(compile(module, str(BATCHGEN_WORKER_PATH), "exec"), namespace)
@@ -3459,32 +3977,23 @@ class _CountingProbe:
         return self.value
 
 
-# ---- W1: the unarmed wait is the legacy call, byte for byte --------------
+# ---- W1: unarmed and armed waits use the same nonblocking query ----------
 
-def test_the_unarmed_token_wait_is_the_legacy_blocking_sync():
-    """Every path that never serves a worker pool keeps the old behavior.
-
-    Structural, because the point is that there is no poll, no clock read and
-    no probe on that path -- only the call this change replaced.
-    """
+def test_the_unarmed_token_wait_uses_the_same_query_path():
     fn = _worker_method("_wait_decode_tokens")
     guard = next(node for node in fn.body if isinstance(node, ast.If))
-    assert ast.unparse(guard.test) == "probe is None"
-    assert [ast.unparse(stmt) for stmt in guard.body] == [
-        "event.synchronize()",
-        "return _DECODE_WAIT_COMPLETED",
-    ]
-    assert not guard.orelse
+    assert ast.unparse(guard.test) == "event.query()"
+    assert [ast.unparse(stmt) for stmt in guard.body] == ["return _DECODE_WAIT_COMPLETED"]
+    assert "event.synchronize" not in _called_funcs(fn)
 
 
-def test_the_unarmed_token_wait_never_polls_the_event():
+def test_the_unarmed_token_wait_polls_without_synchronizing():
     ns = _load_worker_decode_wait()
     worker = _decode_wait_worker(ns)
     event = _FakeEvent(fires_after=0)
-
     assert worker._wait_decode_tokens(event) == ns["_DECODE_WAIT_COMPLETED"]
-    assert event.synchronized == 1
-    assert event.queries == 0, "the unarmed path must not change shape at all"
+    assert event.synchronized == 0
+    assert event.queries == 1
 
 
 # ---- the armed fast path: a healthy step pays a spin and nothing else ----
@@ -3633,14 +4142,23 @@ def test_the_abandoned_exit_latches_returns_and_issues_nothing():
     returns _READBACK_SHUTDOWN with no collective/GPU work, and the decode
     loop's _rb_control == _READBACK_SHUTDOWN handler latches, quiesces, and
     returns (decode_uuids, batch) without issuing any GPU or collective work."""
-    rb = _decode_readback_helper()
+    rb = _worker_method("_finish_deferred_decode_step")
     rb_check = _decode_abandoned_exit(rb)
     rb_kinds = [type(node) for node in ast.walk(rb_check)]
     assert ast.Return in rb_kinds
     assert ast.Break not in rb_kinds
     assert ast.Raise not in rb_kinds
     assert _collective_calls(rb_check) == []
-    assert "_READBACK_SHUTDOWN" in ast.unparse(rb_check)
+    assert [ast.unparse(stmt) for stmt in rb_check.body] == [
+        "ring.abandon(step.slot)", "return _DECODE_WAIT_ABANDONED",
+    ]
+    dispatch = _decode_readback_helper()
+    handlers = [node for node in ast.walk(dispatch) if isinstance(node, ast.If)
+                and ast.unparse(node.test) == "finish != _DECODE_WAIT_COMPLETED"]
+    assert len(handlers) == 2
+    for handler in handlers:
+        assert _called_funcs(handler) == ["DecodeStepReadbackOutcome"]
+        assert "control=_READBACK_SHUTDOWN" in ast.unparse(handler)
 
     shutdown_checks = _decode_shutdown_checks()
     (check,) = [
@@ -3676,9 +4194,9 @@ def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
     sequence's output.  Everything that touches the step's results must
     therefore sit after this exit.
     """
-    rb = _decode_readback_helper()
+    rb = _worker_method("_finish_deferred_decode_step")
     exit_index = rb.body.index(_decode_abandoned_exit(rb))
-    outputs = ("new_tokens_pinned[", "new_token_ids", "new_tokens_out")
+    outputs = ("ring.read_tokens_and_counts", "self._consume_deferred_decode_tokens")
 
     for name in outputs:
         assert name not in ast.unparse(rb.body[exit_index]), (
@@ -3688,31 +4206,38 @@ def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
     # And every statement that does read them is downstream of the exit.
     for index, node in enumerate(rb.body):
         source = ast.unparse(node)
-        for name in ("new_tokens_pinned[", "new_token_ids"):
-            if name in source and "new_tokens_pinned[:bs].copy_" not in source:
+        for name in outputs:
+            if name in source:
                 assert index > exit_index, (
                     f"{name} is read at readback statement {index}, before the "
                     f"abandoned exit at {exit_index}"
                 )
 
 
+    for name in outputs:
+        assert sum(name in ast.unparse(node) for node in rb.body) == 1
+
 def test_every_decode_teardown_exit_takes_the_same_ordered_route():
     """The top-of-step flag, abandoned wait and flags on either side of
     the append drain converge onto the decode loop's two identical ordered
     exits (top-of-step flag and _rb_control == _READBACK_SHUTDOWN), so marker
     accounting and D3 clean-restart behavior cannot diverge."""
-    rb = _decode_readback_helper()
+    rb = _worker_method("_finish_deferred_decode_step")
     rb_exits = [
         node for node in rb.body
         if isinstance(node, ast.If)
         and ast.unparse(node.test) in (
-            "decode_wait == _DECODE_WAIT_ABANDONED",
-            "cohort_shutdown_requested()",
+            "status == _DECODE_WAIT_ABANDONED",
+            "self._cohort_shutdown_requested()",
         )
     ]
     assert len(rb_exits) == 3
     for rb_exit in rb_exits:
-        assert "_READBACK_SHUTDOWN" in ast.unparse(rb_exit)
+        expected = ("_DECODE_WAIT_ABANDONED" if rb_exit is rb_exits[0]
+                    else "_DECODE_STEP_SHUTDOWN")
+        assert [ast.unparse(stmt) for stmt in rb_exit.body] == [
+            "ring.abandon(step.slot)", f"return {expected}",
+        ]
 
     exits = _decode_shutdown_checks()
     assert len(exits) == 2
@@ -4107,11 +4632,20 @@ def test_the_quiesce_self_exit_reuses_the_supervisor_s_status_and_path():
     ]
     assert ast.unparse(exit_call.args[0]) == "outcome.exit_code"
     assert ast.unparse(fn.body[-1]) == "return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)"
-    # Log, then flush, then exit -- os._exit runs no handler and no flush.
-    order = [
-        ast.unparse(node.value.func) for node in fn.body
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-    ]
+    # Log, then flush, then record_exit -- each guarded inside a bounded
+    # diagnostic helper so a failing or hanging logger never blocks os._exit(86).
+    order = []
+    def _collect_calls(stmts):
+        for node in stmts:
+            if isinstance(node, ast.FunctionDef):
+                _collect_calls(node.body)
+            elif isinstance(node, ast.Try):
+                _collect_calls(node.body)
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                name = ast.unparse(node.value.func)
+                if name in ("logging.error", "flush_logs_before_exit", "record_exit"):
+                    order.append(name)
+    _collect_calls(fn.body)
     assert order == [
         "logging.error", "flush_logs_before_exit", "record_exit",
     ]

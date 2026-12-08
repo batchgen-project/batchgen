@@ -341,7 +341,7 @@ def finish_decode_round(
     wait_pending_kv_append_tasks(sync_distributed_errors=True)
     if pending_async_task is not None:
         pending_async_task.wait()
-        on_async_load_complete()
+    on_async_load_complete()
     _step_now_s = time.perf_counter()
     step_counters.end_round(_step_now_s)
     step_counters.maybe_emit(_step_now_s, step_counters_interval_s)

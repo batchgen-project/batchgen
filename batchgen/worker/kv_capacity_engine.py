@@ -96,6 +96,7 @@ MODULE_CONTRACT = {
         "async_dma.clear_pending_kv_appends",
         "async_dma.deferred_kv_append_wait_errors",
         "async_dma.pending_kv_append_tasks",
+        "async_dma.pending_kv_append_tasks[].done",
         "async_dma.pending_kv_append_tasks[].wait",
         "async_dma.record_deferred_wait_errors",
         "async_dma.record_kv_append",
@@ -3184,10 +3185,11 @@ class KVCapacityEngine:
         defer_errors: bool = False,
         device_sync: bool = True,
         async_dma: DecodeRoundAsyncChannel,
+        cohort_shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> WaitOutcome:
         """
         Wait for all pending KV append tasks at page boundary.
-        Returns the number of tasks that were waited for.
+        Returns the count, deferred errors, and whether shutdown aborted the drain.
     
         CRITICAL: Also syncs CUDA to ensure all D2H DMA operations complete.
         Without this, KV data may not be fully written to host memory when
@@ -3195,15 +3197,40 @@ class KVCapacityEngine:
 
         Deferred readback and bounded shutdown use each task's completion
         event without waiting for unrelated work on the device.
+        With a shutdown probe and deferred errors, poll unfinished tasks before
+        waiting. An aborted drain retains the entire channel for bounded quiesce.
         """
         pending_tasks = async_dma.pending_kv_append_tasks
         num_tasks = len(pending_tasks)
         local_errors = []
+        waited_count = 0
+
+        def aborted_outcome():
+            async_dma.record_deferred_wait_errors(local_errors)
+            return WaitOutcome(
+                waited_count, async_dma.deferred_kv_append_wait_errors or None,
+                aborted_for_shutdown=True,
+            )
+
         for task in pending_tasks:
+            if cohort_shutdown_probe is not None and defer_errors:
+                if cohort_shutdown_probe():
+                    return aborted_outcome()
+                if callable(getattr(task, "done", None)):
+                    while not task.done():
+                        if cohort_shutdown_probe():
+                            return aborted_outcome()
+                        time.sleep(0.0005)
             try:
                 task.wait()
             except Exception as e:
                 local_errors.append(f"{type(e).__name__}: {e}")
+            waited_count += 1
+
+        # Shutdown may also arrive during the final completed task's wait.
+        # Do not enter the device-wide sync or release keepalives in that case.
+        if cohort_shutdown_probe is not None and defer_errors and cohort_shutdown_probe():
+            return aborted_outcome()
     
         # CRITICAL FIX: Sync CUDA after waiting for tasks
         # The async tasks use a separate CUDA stream for D2H copies.
@@ -3293,7 +3320,11 @@ class KVCapacityEngine:
             else:
                 gpu_manager.clear_page_table()
 
-    def _launch_dual_host_kv_load(self, ctx, pointers: _DualKVLoadPointers) -> DualAsyncKVTask:
+    def _launch_dual_host_kv_load(
+        self, ctx, pointers: _DualKVLoadPointers,
+        *,
+        on_primary_launched: Optional[Callable[[object], None]] = None,
+    ) -> DualAsyncKVTask:
         host_view = ctx.host_view
         if not isinstance(host_view, DualHostKVCoordinator):
             raise RuntimeError("DSA dual KV load requires DualHostKVCoordinator")
@@ -3306,6 +3337,7 @@ class KVCapacityEngine:
             aux_k_device_ptrs=pointers.aux_k_ptrs,
             aux_v_device_ptrs=pointers.aux_v_ptrs,
             tensors=pointers,
+            on_primary_launched=on_primary_launched,
         )
 
     def _load_host_kv_to_gpu(

@@ -770,6 +770,7 @@ def test_the_carry_out_is_one_method_with_a_declared_result():
     }
     kwargs = {kw.arg: ast.unparse(kw.value) for kw in applies[0].keywords}
     assert kwargs["register_async_load"] == "async_dma.register_async_load"
+    assert kwargs["upgrade_async_load"] == "async_dma.update_async_load_task"
 
     assert [ast.unparse(call.func) for call in _calls(
         _dispatch_function(), "apply_boundary_decisions"

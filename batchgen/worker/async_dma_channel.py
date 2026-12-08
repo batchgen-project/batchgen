@@ -36,11 +36,10 @@ MODULE_CONTRACT = {
     ),
 }
 
-import logging
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, List, Sequence
 
 from batchgen.worker.rank_sync_engine import (
     COHORT_QUIESCE_DEADLINE_S,
@@ -257,6 +256,17 @@ class DecodeRoundAsyncChannel:
     def has_pending_kv_appends(self) -> bool:
         return bool(self._pending_kv_append_tasks or self._pending_kv_append_tensors)
 
+    def has_deferred_kv_append_wait_errors(self) -> bool:
+        return bool(self._deferred_kv_append_wait_errors)
+
+    def needs_shutdown_quiesce(self) -> bool:
+        return (
+            self.has_pending_kv_appends()
+            or self.has_pending_offload_slots()
+            or self.has_pending_async_load()
+            or self.has_deferred_kv_append_wait_errors()
+        )
+
     def record_kv_append(self, task: Any, *tensors: Any) -> int:
         self._pending_kv_append_tensors.extend(t for t in tensors if t is not None)
         if task is not None:
@@ -308,6 +318,12 @@ class DecodeRoundAsyncChannel:
         if pointer_bundle is not None:
             self._set_async_load_tensors(pointer_bundle)
 
+    def update_async_load_task(self, task: Any) -> None:
+        """Upgrade a registered partial load without releasing its pointers."""
+        if not self.has_pending_async_load():
+            raise RuntimeError("Cannot update an async KV load before registering it")
+        self._pending_async_load_task = task
+
     def hold_async_load_tensors(self, pointer_bundle: Any) -> None:
         """Retain the pointers used by a launched async host-to-GPU load."""
         if self._async_load_tensors is not None:
@@ -348,8 +364,14 @@ def quiesce_decode_for_cohort_shutdown(
     blocking wait. If any probe expires, skips all blocking waits and returns
     ``QuiesceOutcome(self_exit_required=True)``.
     """
+    diagnostics: List[str] = []
     deadline = time.perf_counter() + COHORT_QUIESCE_DEADLINE_S
     device_event = rank_sync.record_quiesce_device_event(context)
+    if device_event is None:
+        diagnostics.append(
+            f"Rank {context.rank}: recording the decode teardown quiesce device "
+            "probe failed; treating it as not quiesced"
+        )
 
     quiesced = rank_sync.poll_until(
         rank=context.rank,
@@ -358,18 +380,33 @@ def quiesce_decode_for_cohort_shutdown(
         ),
         deadline=deadline,
     )
+    if not quiesced:
+        diagnostics.append(
+            f"Rank {context.rank}: decode teardown host-KV append probe did not "
+            "complete before deadline; worker self-exit required"
+        )
     if quiesced and pending_async_task is not None:
         quiesced = rank_sync.poll_until(
             rank=context.rank,
             ready=lambda: pending_async_task.done(),
             deadline=deadline,
         )
+        if not quiesced:
+            diagnostics.append(
+                f"Rank {context.rank}: decode teardown async KV load probe did not "
+                "complete before deadline; worker self-exit required"
+            )
     if quiesced:
         quiesced = device_event is not None and rank_sync.poll_until(
             rank=context.rank,
             ready=device_event.query,
             deadline=deadline,
         )
+        if not quiesced and device_event is not None:
+            diagnostics.append(
+                f"Rank {context.rank}: decode teardown device event probe did not "
+                "complete before deadline; worker self-exit required"
+            )
 
     if quiesced:
         try:
@@ -377,34 +414,40 @@ def quiesce_decode_for_cohort_shutdown(
                 poll_retired_offloads()
             if context.pending_kv_append_tasks:
                 wait_pending_kv_append_tasks(defer_errors=True, device_sync=False)
-        except BaseException:
+            # The normal append drain defers task.wait() errors for a collective.
+            # Shutdown has no later collective, so report them here before exiting.
+            errors = take_deferred_wait_errors()
+            if errors:
+                quiesced = False
+                diagnostics.append(
+                    f"Rank {context.rank}: host-KV append drain failed: {errors}"
+                )
+        except BaseException as exc:
             quiesced = False
-            logging.warning(
-                "Rank %s: draining host-KV appends at the decode teardown "
-                "boundary failed; worker self-exit required",
-                context.rank,
-                exc_info=True,
+            diagnostics.append(
+                f"Rank {context.rank}: draining host-KV appends at the decode "
+                f"teardown boundary failed ({type(exc).__name__}: {exc}); "
+                "worker self-exit required"
             )
         try:
             if pending_async_task is not None:
                 pending_async_task.wait()
-                if on_async_load_drained is not None:
-                    on_async_load_drained()
-        except BaseException:
+            if on_async_load_drained is not None:
+                on_async_load_drained()
+        except BaseException as exc:
             quiesced = False
-            logging.warning(
-                "Rank %s: draining the pending async KV load at the decode "
-                "teardown boundary failed; worker self-exit required",
-                context.rank,
-                exc_info=True,
+            diagnostics.append(
+                f"Rank {context.rank}: draining the pending async KV load at the "
+                f"decode teardown boundary failed ({type(exc).__name__}: {exc}); "
+                "worker self-exit required"
             )
 
-        # The normal append drain defers task.wait() errors for a collective.
-        # Shutdown has no later collective, so report them here before exiting.
-        errors = take_deferred_wait_errors()
-        if errors:
-            quiesced = False
-            logging.warning("Rank %s: host-KV append drain failed: %s", context.rank, errors)
-
-    disable_decode_watchdog()
-    return QuiesceOutcome(self_exit_required=not quiesced)
+    try:
+        disable_decode_watchdog()
+    except BaseException as exc:
+        quiesced = False
+        diagnostics.append(
+            f"Rank {context.rank}: disabling decode watchdog at teardown failed "
+            f"({type(exc).__name__}: {exc}); worker self-exit required"
+        )
+    return QuiesceOutcome(self_exit_required=not quiesced, diagnostics=tuple(diagnostics))

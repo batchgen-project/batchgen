@@ -287,8 +287,18 @@ def test_graph_copies_taps_in_layer_loop_and_exports_static_outputs(monkeypatch,
     inner.hc_head, inner.norm = HyV4HCHead(cfg), nn.Identity()
 
     class Pre(nn.Module):
-        def forward(self, x):
-            return x[:, 0], torch.ones(x.shape[:2])
+        def __init__(self):
+            super().__init__()
+            self.hc_fn = SimpleNamespace(weight=None)
+            self.hc_scale = self.hc_base = None
+            self.magnitude = 1.0
+            self.hc_eps = self.layernorm_epsilon = 1e-6
+
+    # The capture loop now calls the fused pre/norm seam directly. Keep the
+    # same deterministic carrier transform while exercising the real loop.
+    monkeypatch.setattr(graphs, "fused_ihc_pre_rmsnorm",
+                        lambda x, *a, **kw: (x[:, 0], torch.ones(x.shape[:2])))
+    norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
 
     class MLP(nn.Module):
         def forward(self, x):
@@ -297,8 +307,8 @@ def test_graph_copies_taps_in_layer_loop_and_exports_static_outputs(monkeypatch,
     rotary = SimpleNamespace(_cos_cache=torch.ones(128, 2), _sin_cache=torch.zeros(128, 2))
     attn = SimpleNamespace(rotary_emb=rotary, num_heads=2, softmax_scale=1.0, indexer=object())
     inner.layers = [SimpleNamespace(
-        hc_attn_layer=Pre(), hc_mlp_layer=Pre(), input_layernorm=nn.Identity(),
-        post_attention_layernorm=nn.Identity(), mlp=MLP(), self_attn=SimpleNamespace(module=attn),
+        hc_attn_layer=Pre(), hc_mlp_layer=Pre(), input_layernorm=norm,
+        post_attention_layernorm=norm, mlp=MLP(), self_attn=SimpleNamespace(module=attn),
     ) for _ in range(78)]
     owner = graph_owner(cfg, (0, 77), collapse, model=SimpleNamespace(model=inner))
     owner._max_pages = owner._max_aux_pages = 2
@@ -317,7 +327,8 @@ def test_graph_copies_taps_in_layer_loop_and_exports_static_outputs(monkeypatch,
     install_page_transform(monkeypatch)
     stub_module(monkeypatch, "batchgen_kernels.triton.kv_cache",
                 run_paged_kv_token_update_fused=lambda **kw: None)
-    monkeypatch.setattr(graphs, "project_mla_2d", lambda m, h, c, s: (None, h, h, h[:, :12]))
+    monkeypatch.setattr(graphs, "project_mla_2d_with_gate",
+                        lambda m, h, c, s: (None, h, h, h[:, :12], None))
     monkeypatch.setattr(graphs, "absorb_q", lambda m, q: q)
     monkeypatch.setattr(graphs, "sparse_mla_decode", lambda *a, **kw: (None, None))
     monkeypatch.setattr(graphs, "finish_absorbed_with_sink", lambda m, o, l, h, **kw: torch.ones_like(h))

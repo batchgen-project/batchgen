@@ -630,6 +630,7 @@ from batchgen.worker.admission.context import (
 	PrefillPhaseContext,
 	RankFacts,
 	SchedulingState,
+	WaitOutcome,
 )
 from batchgen.models.wrappers.phase_state import (
 	claim_process_phase_state,
@@ -3342,8 +3343,10 @@ class BatchGenWorker:
 			QuiesceContext(rank=self.rank, torch_device=self.torch_device),
 		)
 
-	def _self_exit_on_quiesce_deadline(self) -> None:
-		outcome = self._rank_sync_engine._self_exit_on_quiesce_deadline(rank=self.rank)
+	def _self_exit_on_quiesce_deadline(self, diagnostics: tuple = ()) -> None:
+		outcome = self._rank_sync_engine._self_exit_on_quiesce_deadline(
+			rank=self.rank, diagnostics=diagnostics,
+		)
 		os._exit(outcome.exit_code)
 
 	def _quiesce_decode_for_cohort_shutdown(self, pending_async_task=None) -> None:
@@ -3366,7 +3369,7 @@ class BatchGenWorker:
 			poll_retired_offloads=async_dma.poll_retired_offloads,
 		)
 		if outcome.self_exit_required:
-			self._self_exit_on_quiesce_deadline()
+			self._self_exit_on_quiesce_deadline(outcome.diagnostics)
 
 	@property
 	def cohort_shutdown_observed(self) -> bool:
@@ -4077,7 +4080,11 @@ class BatchGenWorker:
 			existing_global_ids,
 		)
 
-	def _launch_dual_host_kv_load(self, pointers: _DualKVLoadPointers) -> DualAsyncKVTask:
+	def _launch_dual_host_kv_load(
+		self, pointers: _DualKVLoadPointers,
+		*,
+		on_primary_launched: Optional[Callable[[object], None]] = None,
+	) -> DualAsyncKVTask:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -4087,6 +4094,7 @@ class BatchGenWorker:
 		return engine._launch_dual_host_kv_load(
 			self._decode_phase_context(),
 			pointers,
+			on_primary_launched=on_primary_launched,
 		)
 
 		# Option 1 (unified resident TP): NO prefill->decode KDA reshard. Under
@@ -11098,6 +11106,7 @@ class BatchGenWorker:
 			decisions, decode_uuids, batch, gpu_manager, worker_view,
 			global_seq_state, chunk_size, timing, boundary_start, t0,
 			register_async_load=async_dma.register_async_load,
+			upgrade_async_load=async_dma.update_async_load_task,
 			kv_capacity_engine=getattr(self, "_kv_capacity_engine", None),
 			lifecycle_observer=decode_ctx.lifecycle_observer,
 		)
@@ -12606,7 +12615,9 @@ class BatchGenWorker:
 		sync_distributed_errors: bool = False,
 		defer_errors: bool = False,
 		device_sync: bool = True,
-	) -> int:
+		cohort_shutdown_probe: Optional[Callable[[], bool]] = None,
+	) -> "int | WaitOutcome":
+		"""Return a drain outcome to shutdown-aware callers, otherwise a count."""
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -12620,7 +12631,10 @@ class BatchGenWorker:
 			defer_errors=defer_errors,
 			device_sync=device_sync,
 			async_dma=async_dma,
+			cohort_shutdown_probe=cohort_shutdown_probe,
 		)
+		if defer_errors and cohort_shutdown_probe is not None:
+			return outcome
 		return outcome.num_tasks
 
 	def _rebuild_page_table_for_batch(

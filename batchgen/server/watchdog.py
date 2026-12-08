@@ -44,6 +44,8 @@ def pyspy_dump_schedulers() -> None:
 class Watchdog:
     """Base watchdog interface."""
 
+    __slots__ = ()
+
     @staticmethod
     def create(
         debug_name: str,
@@ -81,6 +83,8 @@ class Watchdog:
 
 
 class _WatchdogReal(Watchdog):
+    __slots__ = ("_counter", "_watchdog_active", "_test_stuck_time", "_raw")
+
     def __init__(
         self,
         debug_name: str,
@@ -134,16 +138,26 @@ class _WatchdogReal(Watchdog):
 
     @contextmanager
     def disable(self):
-        assert self._watchdog_active
+        if not self._watchdog_active:
+            raise RuntimeError(
+                f"Watchdog {self._raw.debug_name}: disable() entered while "
+                "already inactive; disable() requires an active watchdog."
+            )
         self._watchdog_active = False
         try:
             yield
         finally:
-            assert not self._watchdog_active
+            if self._watchdog_active:
+                raise RuntimeError(
+                    f"Watchdog {self._raw.debug_name}: reactivated inside a "
+                    "disable() context; only disable() may restore it."
+                )
             self._watchdog_active = True
 
 
 class _WatchdogNoop(Watchdog):
+    __slots__ = ()
+
     def set_active(self, active: bool) -> None:
         pass
 

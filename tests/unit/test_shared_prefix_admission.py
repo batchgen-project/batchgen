@@ -210,6 +210,25 @@ def test_rollback_undoes_every_charge_a_failed_second_phase_took():
     ).marginal_pages == 100
 
 
+def test_savepoint_is_charge_only_and_rejects_released_pages_atomically():
+    ledger = SharedPrefixLedger(resident={9: 3})
+    segment = SharedSegment(1, 2)
+    ledger.charge(total_pages=3, segments=[segment])
+    saved = ledger.savepoint()
+    assert saved == ((1, 1), (9, 1))  # Keep the refcount-only tuple API.
+    assert ledger.release([segment]) == 2
+    ledger.charge(total_pages=5, segments=[SharedSegment(2, 4)])
+    after_release = ledger.savepoint()
+
+    # A release invalidates this charge-only snapshot: it cannot resurrect
+    # page geometry (or physical allocations) that no longer belongs to it.
+    with pytest.raises(SharedPrefixRefcountError, match="unknown shared segment 1"):
+        ledger.rollback(saved)
+    assert ledger.savepoint() == after_release
+    assert ledger.charged_pages() == 7
+    assert ledger.release([SharedSegment(2, 4)]) == 4
+
+
 def test_a_fully_shared_row_still_pays_one_private_page():
     """No row is ever free: the last page holds the token it produces."""
     ledger = SharedPrefixLedger()

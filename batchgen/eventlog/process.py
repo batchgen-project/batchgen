@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Iterator, NoReturn, Optional, Tuple
@@ -234,8 +235,11 @@ def ensure_run_bound(fallback_run_id: Optional[str] = None) -> None:
         return
     try:
         bind_run(new_run_identity(run_id))
-    except Exception:
-        _logger.exception("Binding a fallback log run failed")
+    except BaseException:
+        try:
+            _logger.exception("Binding a fallback log run failed")
+        except BaseException:
+            pass
 
 
 def current_run() -> Optional[RunIdentity]:
@@ -247,7 +251,7 @@ def current_settings() -> Optional[Tuple[str, str]]:
     return _settings
 
 
-def flush_logs_before_exit() -> None:
+def flush_logs_before_exit(timeout_s: float = 2.0) -> None:
     """Push buffered log records out before an exit that runs no handlers.
 
     ``os._exit`` is the only way out of a process whose main thread is stuck
@@ -255,27 +259,45 @@ def flush_logs_before_exit() -> None:
     hooks, no ``logging.shutdown()``, no stream flush.  Anything still sitting
     in a handler's buffer at that moment is lost, which would make the
     self-exit marker -- the one line that attributes the exit -- the most likely
-    record to disappear.  Every flush is individually guarded: this runs on the
-    way out of a failing teardown and must not raise there.
+    record to disappear.  Every flush is individually guarded and bounded by
+    ``timeout_s`` on a daemon thread: this runs on the way out of a failing
+    teardown and must never raise or block indefinitely there.
 
     The event log's root handler only queues records, so its ``flush()`` is a
     no-op; ``eventlog.flush`` waits until the listener thread has written
     everything queued so far.
     """
     try:
-        eventlog.flush()
-    except Exception:
+        eventlog.flush(timeout_s)
+    except BaseException:
         pass
-    for handler in list(logging.getLogger().handlers):
+
+    def _flush_handlers_and_streams() -> None:
         try:
-            handler.flush()
-        except Exception:
-            pass
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.flush()
-        except Exception:
-            pass
+            handlers = list(logging.getLogger().handlers)
+        except BaseException:
+            handlers = []
+        for handler in handlers:
+            try:
+                handler.flush()
+            except BaseException:
+                pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except BaseException:
+                pass
+
+    try:
+        flusher = threading.Thread(
+            target=_flush_handlers_and_streams,
+            name="flush-logs-before-exit",
+            daemon=True,
+        )
+        flusher.start()
+        flusher.join(timeout=timeout_s)
+    except BaseException:
+        pass
 
 
 def record_exit(
@@ -293,29 +315,43 @@ def record_exit(
     nothing. Never raises. Unconfigured, the record reaches stderr through
     ``logging.lastResort``.
     """
-    try:
-        target = logger if logger is not None else _logger
-        target.critical(
-            "%s code=%s reason=%s",
-            EXIT_EVENT,
-            code,
-            reason,
-            exc_info=exc_info,
-            extra={
-                schema.ATTR_EVENT: EXIT_EVENT,
-                schema.ATTR_DATA: {"code": code, "reason": reason},
-            },
-            stacklevel=stacklevel,
-        )
-        ensure_run_bound()
-        eventlog.flush(flush_timeout_s)
-    except BaseException:
-        pass
-    for stream in (sys.stdout, sys.stderr):
+    resolved_exc_info = sys.exc_info() if exc_info is True else exc_info
+
+    def _emit_and_flush() -> None:
         try:
-            stream.flush()
+            target = logger if logger is not None else _logger
+            target.critical(
+                "%s code=%s reason=%s",
+                EXIT_EVENT,
+                code,
+                reason,
+                exc_info=resolved_exc_info,
+                extra={
+                    schema.ATTR_EVENT: EXIT_EVENT,
+                    schema.ATTR_DATA: {"code": code, "reason": reason},
+                },
+                stacklevel=stacklevel,
+            )
+            ensure_run_bound()
+            eventlog.flush(flush_timeout_s)
         except BaseException:
             pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except BaseException:
+                pass
+
+    try:
+        worker = threading.Thread(
+            target=_emit_and_flush,
+            name="record-exit-flush",
+            daemon=True,
+        )
+        worker.start()
+        worker.join(timeout=flush_timeout_s)
+    except BaseException:
+        pass
 
 
 def exit_process(

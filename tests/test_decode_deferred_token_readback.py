@@ -647,6 +647,52 @@ def test_abandoned_wait_neither_drains_nor_reads():
     assert ring.in_flight() == 0
 
 
+@pytest.mark.parametrize("overlapped", [False, True])
+def test_shutdown_during_offload_poll_abandons_ring_without_reading(overlapped):
+    ns = _namespace()
+    stream = FakeStream()
+    polls = []
+    worker, ring, step, _ = _one_pending(ns, stream, probe=lambda: bool(polls))
+    ring.event(step.slot).synchronize()
+    channel = worker._ensure_async_dma()
+    task = SimpleNamespace(
+        done=lambda: False,
+        exception=lambda **kw: pytest.fail("unfinished result"),
+    )
+    channel.record_offload_events(
+        step_id=1, batch_key=(0,), row_epochs=(0,),
+        primary_event=SimpleNamespace(query=lambda: polls.append(True) or False),
+        tasks=(task,), keepalive_tensors=("source",),
+    )
+    worker._wait_pending_kv_append_tasks = lambda **kw: pytest.fail("blocking drain")
+
+    assert worker._finish_deferred_decode_step(step, ring, overlapped=overlapped) == ns["_DECODE_STEP_SHUTDOWN"]
+    assert channel.has_pending_offload_slots()
+    assert channel.needs_shutdown_quiesce()
+    assert worker._traj.trajectory_book.tokens["u0"] == [3]
+    assert ring.in_flight() == 0
+    assert worker._decode_tokens_unread
+
+
+@pytest.mark.parametrize("overlapped", [False, True])
+def test_readback_with_unfinished_offload_never_waits(overlapped):
+    ns = _namespace()
+    stream = FakeStream()
+    worker, ring, step, _ = _one_pending(ns, stream)
+    channel = worker._ensure_async_dma()
+    channel.record_offload_events(
+        step_id=1, batch_key=(0,), row_epochs=(0,),
+        primary_event=SimpleNamespace(query=lambda: False),
+        keepalive_tensors=("source",),
+    )
+    worker._wait_pending_kv_append_tasks = lambda **kw: pytest.fail("blocking drain")
+    assert worker._finish_deferred_decode_step(step, ring, overlapped=overlapped) == ns["_DECODE_WAIT_COMPLETED"]
+    assert channel.has_pending_offload_slots()
+    assert worker._traj.trajectory_book.tokens["u0"] == [3, 7]
+    assert ring.in_flight() == 0
+    assert not worker._decode_tokens_unread
+
+
 def test_finish_reports_marks_and_completes():
     ns = _namespace()
     stream = FakeStream()

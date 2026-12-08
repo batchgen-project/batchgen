@@ -45,11 +45,12 @@ from .model import (
     project_lm_head,
 )
 from .moe_tp_reshard import all_gather_rows, scatter_rows
-from .serving_attn import bind_absorbed_kv_weights
+from .serving_attn import bind_absorbed_kv_weights, bind_packed_qkv_gate_weight
 from .tp_weight_sharding import (
     permute_indexer_tail_rope_to_front,
     shard_hy4_attn_tensor,
     shard_hy4_mlp_tensor,
+    shard_hy4_vocab_tensor,
 )
 from .wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
 
@@ -533,6 +534,7 @@ class HyV4ParallelStrategyManager:
         self._shared_attn_gpu = {}
         self._shared_expert_gpu = {}
         self._shared_dense_mlp_gpu = {}
+        self._shared_lm_head_gpu = {}
         self._shared_indexer_gpu = None
         self._active_phase = None
         self._decode_graph = None
@@ -1024,6 +1026,21 @@ class HyV4ParallelStrategyManager:
                     raise ValueError("HY4 resident DFly weights require load_dfly=True")
                 dfly_weights[name] = tensor
                 continue
+            if name == "lm_head.weight":
+                weight_vocab = int(tensor.shape[0])
+                if weight_vocab != rich.vocab_size:
+                    raise ValueError(
+                        f"lm_head.weight vocab rows ({weight_vocab}) != config.vocab_size ({rich.vocab_size})"
+                    )
+                if tp_size > 1:
+                    if tp_key not in self._shared_lm_head_gpu:
+                        shard, _ = shard_hy4_vocab_tensor(tensor, tp_size, tp_rank)
+                        self._shared_lm_head_gpu[tp_key] = shard
+                    tensor = self._shared_lm_head_gpu[tp_key]
+                model.lm_head._tp_vocab_size = weight_vocab
+                model.lm_head._tp_size = tp_size
+                model.lm_head._tp_group = tp_group
+                model.lm_head.out_features = tensor.shape[0]
             # TP-shard layer-0 dense MLP on device when attn_tp_size > 1.
             if tp_size > 1 and name.startswith("model.layers.0.mlp."):
                 if name in dense_mlp_cache:
@@ -1089,8 +1106,15 @@ class HyV4ParallelStrategyManager:
                 _bind_parameter(model, f"model.layers.{i}.self_attn.module.{name}", tensor)
             if attn.persistent and use_serving_fast_path:
                 bind_absorbed_kv_weights(attn.module)
+                bind_packed_qkv_gate_weight(attn.module)
+                if build_attn_cache:
+                    parameters["q_a_proj.weight"] = attn.module.q_a_proj.weight.data
+                    parameters["kv_a_proj_with_mqa.weight"] = attn.module.kv_a_proj_with_mqa.weight.data
+                    parameters["linear_gate.weight"] = attn.module.linear_gate.weight.data
         if build_attn_cache:
             self._shared_attn_gpu[tp_key] = cached_attn
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
         if use_resident_ep:
             from batchgen.moe.fused_moe_bf16_resident import (

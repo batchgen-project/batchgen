@@ -106,6 +106,7 @@ _SHUTDOWN_FLAG_POLL_S = 0.25
 # this window rather than that grace, and is the only mechanism proven to end a
 # rank in that state.
 _SHUTDOWN_SELF_EXIT_GRACE_S = 20.0
+_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S = 2.0
 
 # The worker exit protocol -- the self-exit status, the exit-path markers and
 # the pre-exit log flush -- is defined in batchgen.eventlog.process, shared
@@ -342,6 +343,7 @@ def _start_shutdown_abort_watchdog(
 	live_process_groups: Optional[Any] = None,
 	abort_one_group: Optional[Any] = None,
 	exit_process: Optional[Any] = None,
+	teardown_lock: Optional[Any] = None,
 ) -> Optional[threading.Thread]:
 	"""Let a collective blocked at teardown return instead of hanging.
 
@@ -368,34 +370,91 @@ def _start_shutdown_abort_watchdog(
 	"""
 	if shutdown_flag is None:
 		return None
+	handoff_lock = teardown_lock if teardown_lock is not None else threading.Lock()
 	enumerate_groups = live_process_groups or _live_process_groups
 	abort_group = abort_one_group or _abort_one_process_group
 	def _record_and_exit(code: int) -> None:
-		eventlog_process.record_exit(code, EXIT_PATH_SELF_EXIT)
+		try:
+			eventlog_process.record_exit(code, EXIT_PATH_SELF_EXIT)
+		except BaseException:
+			pass
 		os._exit(code)
 
 	self_exit = exit_process or _record_and_exit
 
+	def _log_nonblocking(fn: Any, label: str) -> None:
+		def _run() -> None:
+			try:
+				fn()
+			except BaseException:
+				pass
+
+		try:
+			threading.Thread(
+				target=_run,
+				name=f"worker-shutdown-log-{global_rank}-{label}",
+				daemon=True,
+			).start()
+		except BaseException:
+			pass
+
+	def _log_bounded(fn: Any, label: str) -> None:
+		done = threading.Event()
+
+		def _run() -> None:
+			try:
+				fn()
+			except BaseException:
+				pass
+			finally:
+				done.set()
+
+		try:
+			threading.Thread(
+				target=_run,
+				name=f"worker-shutdown-log-{global_rank}-{label}",
+				daemon=True,
+			).start()
+			done.wait(timeout=_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S)
+		except BaseException:
+			pass
+
 	def _abort_entry(group: Any, label: str) -> None:
+		# Publish abort before abort_group runs so a freed main loop always
+		# observes aborted.is_set() == True, while a failed Thread.start()
+		# never publishes a false abort.
+		aborted.set()
 		started = time.monotonic()
-		logging.warning(
-			"[shutdown] rank %s aborting process group %s", global_rank, label
+		_log_nonblocking(
+			lambda: logging.warning(
+				"[shutdown] rank %s aborting process group %s", global_rank, label
+			),
+			f"abort-begin-{label}",
 		)
 		try:
 			abort_group(group)
 		except BaseException:
-			logging.exception(
-				"[shutdown] rank %s abort of process group %s raised",
-				global_rank,
-				label,
+			exc = sys.exc_info()
+			_log_nonblocking(
+				lambda: logging.exception(
+					"[shutdown] rank %s abort of process group %s raised",
+					global_rank,
+					label,
+					exc_info=exc,
+				),
+				f"abort-err-{label}",
 			)
 			return
-		logging.warning(
-			"[shutdown] rank %s abort of process group %s returned "
-			"elapsed=%.3fs",
-			global_rank,
-			label,
-			time.monotonic() - started,
+		elapsed = time.monotonic() - started
+		_log_nonblocking(
+			lambda: logging.warning(
+				"[shutdown] rank %s abort of process group %s returned "
+				"elapsed=%.3fs",
+				global_rank,
+				label,
+				elapsed,
+			),
+			f"abort-end-{label}",
 		)
 
 	def _watch() -> None:
@@ -411,41 +470,77 @@ def _start_shutdown_abort_watchdog(
 		try:
 			groups = list(enumerate_groups())
 		except BaseException:
-			logging.exception(
-				"[shutdown] rank %s could not enumerate its process groups; "
-				"the manager's signal fallback still covers this worker",
-				global_rank,
+			exc = sys.exc_info()
+			_log_bounded(
+				lambda: logging.exception(
+					"[shutdown] rank %s could not enumerate its process groups; "
+					"the manager's signal fallback still covers this worker",
+					global_rank,
+					exc_info=exc,
+				),
+				"enum-err",
 			)
 			return
 		if not groups:
 			# Nothing to abort, so claim nothing: the exit-path marker must not
 			# say an abort freed this rank when none was issued.
-			logging.warning(
-				"[shutdown] rank %s main loop still running %.1fs after "
-				"shutdown was requested, but it holds no live process group; "
-				"the manager's signal fallback still covers this worker",
-				global_rank,
-				_SHUTDOWN_ABORT_GRACE_S,
+			_log_bounded(
+				lambda: logging.warning(
+					"[shutdown] rank %s main loop still running %.1fs after "
+					"shutdown was requested, but it holds no live process group; "
+					"the manager's signal fallback still covers this worker",
+					global_rank,
+					_SHUTDOWN_ABORT_GRACE_S,
+				),
+				"no-groups",
 			)
 			return
-		logging.warning(
-			"[shutdown] rank %s main loop still running %.1fs after shutdown "
-			"was requested; aborting %d process group(s) so the blocked "
-			"collective returns",
-			global_rank,
-			_SHUTDOWN_ABORT_GRACE_S,
-			len(groups),
-		)
-		# Published before the threads start: the main loop reads this to name
-		# the exit path it ends up taking.
-		aborted.set()
-		for index, group in enumerate(groups):
-			threading.Thread(
-				target=_abort_entry,
-				args=(group, str(index)),
-				name=f"worker-shutdown-abort-{global_rank}-{index}",
-				daemon=True,
-			).start()
+		# Atomically claim abort dispatch against normal teardown: if the main
+		# loop already retired under handoff_lock, skip abort dispatch so normal
+		# _destroy_process_groups_in_creation_order never races an abort thread.
+		# Publish aborted only once a thread actually starts (and inside
+		# _abort_entry before abort_group runs) so a failed Thread.start()
+		# can never expose a transient false-positive aborted window. Never log
+		# or perform blocking I/O while holding handoff_lock.
+		started_aborts = 0
+		start_errors = []
+		with handoff_lock:
+			if loop_exited.is_set():
+				return
+			for index, group in enumerate(groups):
+				try:
+					threading.Thread(
+						target=_abort_entry,
+						args=(group, str(index)),
+						name=f"worker-shutdown-abort-{global_rank}-{index}",
+						daemon=True,
+					).start()
+					aborted.set()
+					started_aborts += 1
+				except BaseException:
+					start_errors.append((index, sys.exc_info()))
+		for index, exc in start_errors:
+			_log_nonblocking(
+				lambda idx=index, err=exc: logging.warning(
+					"[shutdown] rank %s failed to start abort thread for process group %s",
+					global_rank,
+					idx,
+					exc_info=err,
+				),
+				f"abort-start-err-{index}",
+			)
+		if started_aborts > 0:
+			_log_nonblocking(
+				lambda count=started_aborts: logging.warning(
+					"[shutdown] rank %s main loop still running %.1fs after shutdown "
+					"was requested; aborting %d process group(s) so the blocked "
+					"collective returns",
+					global_rank,
+					_SHUTDOWN_ABORT_GRACE_S,
+					count,
+				),
+				"abort-start",
+			)
 		# The aborts are away.  A rank they freed leaves through the decode-step
 		# boundary check or the loop boundary within its working window; a rank
 		# they did not free never will, and holding the teardown open for it
@@ -453,21 +548,46 @@ def _start_shutdown_abort_watchdog(
 		# SIGKILL.  So give the loop that window and then end this process.
 		if loop_exited.wait(timeout=_SHUTDOWN_SELF_EXIT_GRACE_S):
 			return
-		logging.error(
-			"[shutdown] worker exit path=%s rank=%s pid=%s",
-			EXIT_PATH_SELF_EXIT,
-			global_rank,
-			os.getpid(),
-		)
-		# The main loop is wedged: keep its stack and the last events before
-		# this process ends itself.  Bounded, and never raises.
-		flight_recorder.dump(
-			flight_recorder.TRIGGER_HANG,
-			"main loop did not retire after the shutdown abort",
-		)
-		# os._exit runs no handler and flushes nothing, so the marker above has
-		# to reach the log first or the exit is unattributable.
-		flush_logs_before_exit()
+		diag_done = threading.Event()
+
+		def _emit_self_exit_diagnostics() -> None:
+			try:
+				try:
+					logging.error(
+						"[shutdown] worker exit path=%s rank=%s pid=%s",
+						EXIT_PATH_SELF_EXIT,
+						global_rank,
+						os.getpid(),
+					)
+				except BaseException:
+					pass
+				# The main loop is wedged: keep its stack and the last events before
+				# this process ends itself.  Bounded, and never raises.
+				try:
+					flight_recorder.dump(
+						flight_recorder.TRIGGER_HANG,
+						"main loop did not retire after the shutdown abort",
+					)
+				except BaseException:
+					pass
+				# os._exit runs no handler and flushes nothing, so the marker above has
+				# to reach the log first or the exit is unattributable.
+				try:
+					flush_logs_before_exit()
+				except BaseException:
+					pass
+			finally:
+				diag_done.set()
+
+		try:
+			threading.Thread(
+				target=_emit_self_exit_diagnostics,
+				name=f"worker-self-exit-diag-{global_rank}",
+				daemon=True,
+			).start()
+			diag_done.wait(timeout=_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S)
+		except BaseException:
+			pass
 		self_exit(WORKER_SELF_EXIT_CODE)
 
 	thread = threading.Thread(
@@ -496,23 +616,68 @@ def _resolve_main_loop_exit(
 
 	An abort cannot be told from a real communicator failure by exception type:
 	both arrive as an error from a collective.  The cohort shutdown flag is the
-	only thing that separates them, and nothing but teardown sets it, so an
-	error that arrives with the flag unset is re-raised untouched and keeps
-	today's fatal behavior.
+	only thing that separates them, and nothing but teardown sets it. Fatal
+	errors with in-flight DMA or deferred DMA wait errors log their full
+	traceback and flush handlers first, then run bounded quiesce before
+	teardown (self-exiting only if DMA cannot drain). Otherwise the original
+	error is re-raised untouched, including after a successful quiesce.
 	"""
 	# A boundary collective may fail after the local KV load was
 	# launched but before its handle returns to the decode loop.
 	async_dma = worker._ensure_async_dma()
-	if async_dma.has_pending_kv_appends() or async_dma.has_pending_async_load():
+	if async_dma.needs_shutdown_quiesce():
+		if not _shutdown_requested(shutdown_flag):
+			def _emit_fatal_before_quiesce() -> None:
+				try:
+					logging.error(
+						"Rank %d: fatal main-loop error before DMA quiesce: %s",
+						global_rank, error,
+						exc_info=(type(error), error, error.__traceback__),
+					)
+				except BaseException:
+					pass
+				try:
+					flush_logs_before_exit()
+				except BaseException:
+					pass
+
+			try:
+				diag = threading.Thread(
+					target=_emit_fatal_before_quiesce,
+					name=f"worker-fatal-diag-{global_rank}",
+					daemon=True,
+				)
+				diag.start()
+				diag.join(timeout=_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S)
+			except BaseException:
+				pass
 		worker._quiesce_decode_for_cohort_shutdown()
 	if not _shutdown_requested(shutdown_flag):
 		raise error
-	logging.warning(
-		"Rank %s: main loop left through the shutdown abort; running the "
-		"ordered teardown",
-		global_rank,
-		exc_info=error,
-	)
+	abort_warn_done = threading.Event()
+
+	def _emit_abort_warning() -> None:
+		try:
+			logging.warning(
+				"Rank %s: main loop left through the shutdown abort; running the "
+				"ordered teardown",
+				global_rank,
+				exc_info=error,
+			)
+		except BaseException:
+			pass
+		finally:
+			abort_warn_done.set()
+
+	try:
+		threading.Thread(
+			target=_emit_abort_warning,
+			name=f"worker-abort-warn-{global_rank}",
+			daemon=True,
+		).start()
+		abort_warn_done.wait(timeout=_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S)
+	except BaseException:
+		pass
 	return EXIT_PATH_ABORT
 
 
@@ -1019,7 +1184,14 @@ def _server_worker_main_impl(
 	# shutdown flag alone, so arming it here cannot affect serving.
 	loop_exited = threading.Event()
 	aborted = threading.Event()
-	_start_shutdown_abort_watchdog(global_rank, shutdown_flag, loop_exited, aborted)
+	teardown_lock = threading.Lock()
+	_start_shutdown_abort_watchdog(
+		global_rank,
+		shutdown_flag,
+		loop_exited,
+		aborted,
+		teardown_lock=teardown_lock,
+	)
 	exit_path = EXIT_PATH_SENTINEL
 	try:
 		while True:
@@ -1169,8 +1341,10 @@ def _server_worker_main_impl(
 		# Tell the watchdog the loop is done BEFORE the ordered teardown below:
 		# that teardown releases a large registered mapping and can take
 		# minutes, and it must never be mistaken for a loop still running and
-		# aborted underneath.
-		loop_exited.set()
+		# aborted underneath.  Coordinate under teardown_lock so normal process
+		# group destruction and per-group abort dispatch are mutually exclusive.
+		with teardown_lock:
+			loop_exited.set()
 
 	# Cleanup.  Keep the engine alive until its worker threads stop, then drop
 	# the storage mapping only after all non-owning references are gone.  The

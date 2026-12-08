@@ -55,7 +55,10 @@ def test_phase_runtime_enter_exit_and_rebind_guards() -> None:
     with pytest.raises(RuntimeError, match="no held decode-phase context"):
         assert_decode_phase_active(None, rank=1)
 
-    # Single-writer enforcement: direct attribute writes and entering None both fail loud.
+    # Single-writer enforcement: direct attribute writes, instance __dict__, and None entry fail loud.
+    assert not hasattr(rt, "__dict__")
+    with pytest.raises(TypeError):
+        vars(rt)
     with pytest.raises(AttributeError):
         rt.held_decode_phase_context = object()  # type: ignore[misc]
     with pytest.raises(ValueError, match="non-None"):

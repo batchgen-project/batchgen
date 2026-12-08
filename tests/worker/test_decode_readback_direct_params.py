@@ -3,6 +3,7 @@
 import inspect
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
@@ -142,3 +143,34 @@ def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
     )
     assert out_sd.control == _READBACK_SHUTDOWN
     assert out_sd.pending_step is None
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("status", [_DECODE_WAIT_ABANDONED, "shutdown"])
+def test_shared_consumer_shutdown_is_not_retried_or_followed_by_retirement(monkeypatch, deferred, status):
+    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
+    channel = DecodeRoundAsyncChannel()
+    channel.record_offload_events(
+        step_id=0, batch_key=(0,), row_epochs=(0,),
+        primary_event=SimpleNamespace(query=lambda: False),
+        keepalive_tensors=("source",),
+    )
+    events = []
+
+    def finish(*args, **kwargs):
+        events.append("finish")
+        return status
+
+    out = complete_decode_step_readback(**_base_kwargs(
+        deferred_readback=deferred,
+        pending_step="previous" if deferred else None,
+        finish_deferred_decode_step=finish,
+        flush_deferred_kv_to_host=lambda: events.append("flush"),
+        poll_retired_offloads=lambda: events.append("poll"),
+    ))
+    assert out.control == _READBACK_SHUTDOWN
+    assert out.pending_step is None
+    assert out.forward_ms_delta == 0.0
+    assert events == (["finish"] if deferred else ["flush", "poll", "finish"])
+    assert channel.has_pending_offload_slots()
+    assert channel.needs_shutdown_quiesce()

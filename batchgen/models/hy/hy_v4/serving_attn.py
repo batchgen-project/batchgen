@@ -21,6 +21,7 @@ Exact sink identity (no custom attention kernel required):
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
@@ -30,6 +31,8 @@ import torch.nn.functional as F
 from batchgen.attention.mla.paged_decode import DecodeSchedule, mla_paged_decode
 from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
 from batchgen.models.hy.hy_v4.rotary import apply_rope_interleaved
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -140,6 +143,42 @@ def bind_absorbed_kv_weights(module) -> None:
     module._w_uv_t = view[:, nope:, :].transpose(1, 2).contiguous()  # [H_local, lora, v_dim]
 
 
+@torch.no_grad()
+def bind_packed_qkv_gate_weight(module) -> None:
+    """Pack Q/KV/gate projections into one contiguous buffer and re-alias views (zero extra HBM)."""
+    if getattr(module, "linear_gate", None) is None:
+        raise ValueError("HY4 attention requires linear_gate")
+    wq = module.q_a_proj.weight.data
+    wkv = module.kv_a_proj_with_mqa.weight.data
+    wg = module.linear_gate.weight.data
+    q_rows, kv_rows, g_rows = wq.shape[0], wkv.shape[0], wg.shape[0]
+    in_dim = wq.shape[1]
+    total_rows = q_rows + kv_rows + g_rows
+    s_q = wq.untyped_storage()
+    if (
+        wq.is_contiguous()
+        and wkv.is_contiguous()
+        and wg.is_contiguous()
+        and wkv.shape[1] == in_dim
+        and wg.shape[1] == in_dim
+        and wq.dtype == wkv.dtype == wg.dtype
+        and s_q._cdata == wkv.untyped_storage()._cdata == wg.untyped_storage()._cdata
+        and wq.storage_offset() == 0
+        and wkv.storage_offset() == q_rows * in_dim
+        and wg.storage_offset() == (q_rows + kv_rows) * in_dim
+        and s_q.nbytes() >= total_rows * in_dim * wq.element_size()
+    ):
+        module._w_qkv_gate = torch.empty(
+            0, dtype=wq.dtype, device=wq.device
+        ).set_(s_q, 0, (total_rows, in_dim), (in_dim, 1))
+        return
+    packed = torch.cat((wq, wkv, wg), dim=0).contiguous()
+    module._w_qkv_gate = packed
+    module.q_a_proj.weight.data = packed[:q_rows]
+    module.kv_a_proj_with_mqa.weight.data = packed[q_rows : q_rows + kv_rows]
+    module.linear_gate.weight.data = packed[q_rows + kv_rows :]
+
+
 def _reduce_tp(module, tensor: torch.Tensor, tp_comm=None) -> torch.Tensor:
     tp_size = int(getattr(module, "attn_tp_size", 1))
     if tp_size > 1:
@@ -162,14 +201,45 @@ def project_mla_2d(
     sin: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Project 2-D ``[N, H]`` tokens to ``(q_a_norm, q_nope, q_rope, new_kv_576)``."""
+    return _project_mla_from_raw(
+        module, hidden_2d, F.linear(hidden_2d, module.q_a_proj.weight),
+        F.linear(hidden_2d, module.kv_a_proj_with_mqa.weight), cos, sin,
+    )
+
+
+def project_mla_2d_with_gate(
+    module,
+    hidden_2d: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project Q, KV and the mandatory attention gate in one bound GEMM."""
+    if getattr(module, "linear_gate", None) is None:
+        raise ValueError("HY4 attention requires linear_gate")
+    packed = getattr(module, "_w_qkv_gate", None)
+    if packed is None:
+        if not getattr(module, "_unbound_qkv_gate_warned", False):
+            logger.warning("HY4 Q/KV/gate weight is not bound; using separate projections")
+            module._unbound_qkv_gate_warned = True
+        return (*project_mla_2d(module, hidden_2d, cos, sin),
+                F.linear(hidden_2d, module.linear_gate.weight))
+    raw = F.linear(hidden_2d, packed)
+    q_a_raw, kv_a_raw, gate_logits = raw.split(
+        [module.q_a_proj.weight.shape[0], module.kv_a_proj_with_mqa.weight.shape[0],
+         module.linear_gate.weight.shape[0]], dim=-1,
+    )
+    return (*_project_mla_from_raw(module, hidden_2d, q_a_raw, kv_a_raw, cos, sin),
+            gate_logits)
+
+
+def _project_mla_from_raw(module, hidden_2d, q_a_raw, kv_a_raw, cos, sin):
     n = hidden_2d.shape[0]
-    q_a_norm = module.q_a_layernorm(F.linear(hidden_2d, module.q_a_proj.weight))
+    q_a_norm = module.q_a_layernorm(q_a_raw)
     q = F.linear(q_a_norm, module.q_b_proj.weight).view(
         n, module.num_heads, module.q_head_dim
     )
     q_nope = q[:, :, : module.qk_nope_head_dim]
     q_rope_in = q[:, :, module.qk_nope_head_dim :]
-    kv_a_raw = F.linear(hidden_2d, module.kv_a_proj_with_mqa.weight)
 
     kv_lora = module.config.kv_lora_rank
     half_rope = module.qk_rope_head_dim // 2
@@ -223,7 +293,10 @@ def finish_absorbed_with_sink(
     lse: torch.Tensor,
     hidden_2d: torch.Tensor,
     *,
+    gate_logits=None,
     tp_comm=None,
+    tp_allreduce_fn=None,
+    out_buf=None,
 ) -> torch.Tensor:
     """Out-absorb ``o_latent``, apply FP32 learnable sink + sigmoid gate, ``o_proj``, TP reduce.
 
@@ -232,6 +305,9 @@ def finish_absorbed_with_sink(
         lse: natural-log softmax LSE from FlashMLA or FA3, shaped ``[N, H_local, 1]``,
             ``[N, H_local]``, or ``[H_local, N]`` (caller normalizes to ``[N, H_local]``).
         hidden_2d: ``[N, hidden]`` pre-attention normalized hidden states.
+        gate_logits: optional precomputed linear-gate projection, before sigmoid.
+        tp_allreduce_fn: optional callable reducing and returning the output tensor.
+        out_buf: optional ``[N, hidden]`` projection destination, used without a copy.
     """
     n = hidden_2d.shape[0]
     h_local = module.num_heads
@@ -247,7 +323,10 @@ def finish_absorbed_with_sink(
     del o_latent
 
     lse_nh = _normalize_lse_nh(lse, n, h_local)
-    gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
+    if gate_logits is None:
+        if getattr(module, "linear_gate", None) is None:
+            raise ValueError("HY4 attention requires linear_gate or precomputed gate_logits")
+        gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
     if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
         from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
 
@@ -264,8 +343,17 @@ def finish_absorbed_with_sink(
             n, h_local * module.v_head_dim
         )
     del o_v, gate_logits, lse_nh
-    out = F.linear(gated, module.o_proj.weight)
+    if out_buf is None:
+        out = F.linear(gated, module.o_proj.weight)
+    else:
+        expected = (n, module.o_proj.weight.shape[0])
+        if (out_buf.shape != expected or out_buf.dtype != gated.dtype
+                or out_buf.device != gated.device):
+            raise ValueError("HY4 attention out_buf has incompatible shape, dtype or device")
+        out = torch.matmul(gated, module.o_proj.weight.t(), out=out_buf)
     del gated
+    if tp_allreduce_fn is not None:
+        return tp_allreduce_fn(out)
     return _reduce_tp(module, out, tp_comm=tp_comm)
 
 

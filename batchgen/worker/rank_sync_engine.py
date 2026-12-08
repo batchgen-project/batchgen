@@ -70,6 +70,7 @@ import gc
 import logging
 import os
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, List, Protocol, Set, Tuple
@@ -120,6 +121,7 @@ COHORT_QUIESCE_DEADLINE_S = 5.0
 _COHORT_QUIESCE_DEADLINE_S = COHORT_QUIESCE_DEADLINE_S
 _COHORT_QUIESCE_POLL_INTERVAL_S = 1e-3
 _COHORT_QUIESCE_DEADLINE_REASON = "quiesce-deadline"
+_COHORT_SELF_EXIT_DIAG_TIMEOUT_S = 2.0
 
 
 class QuiesceProbeProtocol(Protocol):
@@ -204,6 +206,7 @@ class CommunicatorOutcome:
 @dataclass(frozen=True)
 class QuiesceOutcome:
     self_exit_required: bool
+    diagnostics: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -279,12 +282,9 @@ class RankSyncEngine:
                     return False
                 time.sleep(_COHORT_QUIESCE_POLL_INTERVAL_S)
         except BaseException:
-            logging.warning(
-                "Rank %s: probing a decode teardown quiesce wait failed; "
-                "treating it as not quiesced",
-                rank,
-                exc_info=True,
-            )
+            # Never perform synchronous logging on the deadline-critical quiesce
+            # path: a blocked handler would defeat the shared budget. The caller
+            # routes failure diagnostics through the bounded self-exit path.
             return False
 
     def pending_kv_appends_done(self, *, pending_tasks) -> bool:
@@ -321,15 +321,16 @@ class RankSyncEngine:
             event.record(torch.cuda.current_stream(context.torch_device))
             return event
         except BaseException:
-            logging.warning(
-                "Rank %s: recording the decode teardown quiesce device probe "
-                "failed; treating it as not quiesced",
-                context.rank,
-                exc_info=True,
-            )
+            # Never perform synchronous logging on the deadline-critical quiesce
+            # path; diagnostics are emitted on the bounded self-exit path.
             return None
 
-    def _self_exit_on_quiesce_deadline(self, *, rank: int) -> SelfExitOutcome:
+    def _self_exit_on_quiesce_deadline(
+        self,
+        *,
+        rank: int,
+        diagnostics: Tuple[str, ...] = (),
+    ) -> SelfExitOutcome:
         """End this process instead of unwinding past a quiesce that did not land.
 
         The ordered teardown releases the very mappings the parked waits hold
@@ -355,15 +356,41 @@ class RankSyncEngine:
             record_exit,
         )
 
-        logging.error(
-            "[shutdown] worker exit path=%s rank=%s pid=%s reason=%s",
-            EXIT_PATH_SELF_EXIT,
-            rank,
-            os.getpid(),
-            _COHORT_QUIESCE_DEADLINE_REASON,
-        )
-        flush_logs_before_exit()
-        record_exit(WORKER_SELF_EXIT_CODE, _COHORT_QUIESCE_DEADLINE_REASON)
+        def _emit_self_exit_diagnostics() -> None:
+            for msg in diagnostics:
+                try:
+                    logging.warning("%s", msg)
+                except BaseException:
+                    pass
+            try:
+                logging.error(
+                    "[shutdown] worker exit path=%s rank=%s pid=%s reason=%s",
+                    EXIT_PATH_SELF_EXIT,
+                    rank,
+                    os.getpid(),
+                    _COHORT_QUIESCE_DEADLINE_REASON,
+                )
+            except BaseException:
+                pass
+            try:
+                flush_logs_before_exit()
+            except BaseException:
+                pass
+            try:
+                record_exit(WORKER_SELF_EXIT_CODE, _COHORT_QUIESCE_DEADLINE_REASON)
+            except BaseException:
+                pass
+
+        try:
+            diag = threading.Thread(
+                target=_emit_self_exit_diagnostics,
+                name=f"worker-quiesce-self-exit-diag-{rank}",
+                daemon=True,
+            )
+            diag.start()
+            diag.join(timeout=_COHORT_SELF_EXIT_DIAG_TIMEOUT_S)
+        except BaseException:
+            pass
         return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)
 
     # ---- Communicator handles ----------------------------------------------
