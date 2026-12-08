@@ -38,6 +38,7 @@ MODULE_CONTRACT = {
         "ctx.gpu_kv.is_initialized",
         "ctx.sched",
         "ctx.sched.pool.get_sequence().assigned_rank",
+        "ctx.sched.pool.get_sequence().current_context_length",
         "ctx.sched.pool.get_sequence().decode_dp_group",
         "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
         "ctx.sched.pool.get_sequence().global_idx",
@@ -124,7 +125,10 @@ def _local_decode_shared_prefix_runs(
         if uuid not in ctx.sched.seq_table.uuid_to_local:
             continue
         seq = ctx.sched.pool.get_sequence(uuid)
-        req_pages = int(seq.get_gpu_pages_for_two_page_buffer())
+        req_pages = int(seq.get_gpu_pages_for_two_page_buffer(
+            max_step_tokens=ctx.facts.max_step_tokens,
+            crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+        ))
         if req_pages <= 1:
             continue
         mine.append((uuid, seq, req_pages))
@@ -140,7 +144,10 @@ def _local_decode_shared_prefix_runs(
         # A Host table shorter than the reservation is named loudly by
         # _host_identity_page_keys at allocation time; admission must not
         # credit pages it cannot see.
-        usable = min(req_pages - 1, len(host_pages))
+        usable = max(0, min(
+            seq.current_context_length // ctx.facts.page_size,
+            req_pages - 1, len(host_pages),
+        ))
         if usable <= 0:
             continue
         tables[int(seq.global_idx)] = [
@@ -225,7 +232,10 @@ def _make_decode_batch_request(
             uuid=uuid,
             assigned_rank=seq.assigned_rank,
             global_idx=seq.global_idx,
-            req_pages=seq.get_gpu_pages_for_two_page_buffer(),
+            req_pages=seq.get_gpu_pages_for_two_page_buffer(
+                max_step_tokens=ctx.facts.max_step_tokens,
+                crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+            ) + ctx.facts.draft_kv_pages_per_seq,
             decode_dp_group=seq.decode_dp_group,
             shared_prefix_segments=shared_segments.get(uuid, ()),
         ))

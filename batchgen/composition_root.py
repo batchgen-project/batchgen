@@ -7,7 +7,7 @@ module rather than importing concrete model packages directly.
 
 from __future__ import annotations
 
-from batchgen.contracts.decode_step import DecodeStepExecutor
+from batchgen.contracts.decode_step import DecodeAdmissionConfig, DecodeStepExecutor
 
 from batchgen.models.composition import (
     UnknownModelByteSizeError,
@@ -24,7 +24,7 @@ from batchgen.models.composition import (
 from batchgen.speculative.composition import (
     create_decode_step_executor,
     create_spec_scheduling_policy,
-    list_spec_algorithms,
+    list_spec_algorithms as _list_registered_spec_algorithms,
 )
 
 MODULE_CONTRACT = {
@@ -38,6 +38,73 @@ MODULE_CONTRACT = {
     ],
 }
 
+def list_spec_algorithms() -> tuple[str, ...]:
+    """CLI algorithm vocabulary, including externally registered providers."""
+    return tuple(sorted({"eagle3", "dflash", "mtp", "dfly"} | set(_list_registered_spec_algorithms())))
+
+
+def validate_decode_options(
+    *, speculative_algorithm=None, speculative_draft_model=None,
+    speculative_num_tokens=None, decode_page_crossing_reserve=0,
+) -> None:
+    if speculative_algorithm is not None and speculative_algorithm not in list_spec_algorithms():
+        raise ValueError(f"unknown speculative algorithm: {speculative_algorithm}")
+    if speculative_num_tokens is not None and (
+        type(speculative_num_tokens) is not int or speculative_num_tokens < 1
+    ):
+        raise ValueError("speculative_num_tokens must be a positive integer")
+    if type(decode_page_crossing_reserve) is not int or decode_page_crossing_reserve not in (0, 1):
+        raise ValueError("decode_page_crossing_reserve must be 0 or 1")
+    if speculative_algorithm is None and (
+        speculative_draft_model is not None or speculative_num_tokens is not None
+    ):
+        raise ValueError("speculative draft model/num tokens require speculative_algorithm")
+
+
+def create_decode_admission_config(
+    *, page_size, speculative_algorithm=None, speculative_draft_model=None,
+    speculative_num_tokens=None, decode_page_crossing_reserve=0,
+    algorithm=None, draft_kv_pages_per_seq=0,
+) -> DecodeAdmissionConfig:
+    """Resolve admission inputs at composition time, never inside a worker.
+
+    Draft KV is charged in target-pool page units by the provider's exact
+    allocation plan. It is never inferred from an algorithm name or ratio.
+    """
+    validate_decode_options(
+        speculative_algorithm=speculative_algorithm,
+        speculative_draft_model=speculative_draft_model,
+        speculative_num_tokens=speculative_num_tokens,
+        decode_page_crossing_reserve=decode_page_crossing_reserve,
+    )
+    if speculative_algorithm is not None and speculative_num_tokens is None:
+        raise ValueError("speculative_num_tokens is required for speculative admission")
+    if algorithm is not None:
+        if algorithm.name != speculative_algorithm:
+            raise ValueError("speculative algorithm does not match the requested provider")
+        if speculative_num_tokens > algorithm.capability.max_draft_k:
+            raise ValueError("speculative_num_tokens exceeds the provider capability")
+        if algorithm.capability.has_draft_kv != (draft_kv_pages_per_seq > 0):
+            raise ValueError("draft KV capability requires an exact positive page charge")
+    elif draft_kv_pages_per_seq:
+        raise ValueError("draft KV page charge requires an active provider")
+    return DecodeAdmissionConfig(
+        page_size=page_size,
+        max_step_tokens=1 if speculative_algorithm is None else speculative_num_tokens + 1,
+        crossing_reserve_pages=decode_page_crossing_reserve,
+        draft_kv_pages_per_seq=draft_kv_pages_per_seq,
+    )
+
+
+def require_worker_decode_backend(speculative_algorithm) -> None:
+    """Fail before device initialization until multi-token worker execution exists."""
+    if speculative_algorithm is not None:
+        raise ValueError(
+            f"speculative algorithm {speculative_algorithm!r} requires a multi-token "
+            "worker decode backend; this runtime currently provides vanilla execution only"
+        )
+
+
 def create_runtime_decode_step_executor(*, backend_factory, **kwargs) -> DecodeStepExecutor:
     """Construct an installed backend without importing its owning runtime layer."""
     executor = backend_factory(**kwargs)
@@ -47,6 +114,9 @@ def create_runtime_decode_step_executor(*, backend_factory, **kwargs) -> DecodeS
 
 
 __all__ = [
+    "create_decode_admission_config",
+    "validate_decode_options",
+    "require_worker_decode_backend",
     "create_runtime_decode_step_executor",
     "create_decode_step_executor",
     "create_spec_scheduling_policy",

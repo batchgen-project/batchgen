@@ -113,3 +113,23 @@ Core worker modules are directly testable on CPU without CUDA or `triton`:
 - `tests/worker/test_engine_methods_take_no_worker.py`
 - `tests/worker/test_worker_capturing_closures.py`
 - `tests/worker/test_engine_closures_over_the_worker.py`
+
+## Exact decode admission
+
+Decode admission uses the model profile's page size and the maximum per-step
+write width. Initial and resumed rows reserve the pages covering
+`min(context + width, token_budget)`, plus the configured crossing reserve
+(0 or 1 page), capped at the pages covering the token budget. Extensions cover
+that endpoint and, when requested, at most one page crossed by the next step.
+The old initial/extension buffer sizes no longer control allocation or prefill
+host reservations.
+
+Boundary planning reads CPU free-page metadata. Eviction credits only pages
+whose reference count is one and removes each victim's own extension demand.
+Host growth needed for a later exact resume remains scheduled after GPU
+`ON_HOLD`. Speculative draft-page charges use the provider's exact target-pool
+page units and are never discounted as shared target prefixes.
+
+An optional sequence lifecycle observer receives stable global sequence ids
+on the owning ranks, after completion/eviction releases or load integration.
+Launching an asynchronous copy does not emit a resume notification.

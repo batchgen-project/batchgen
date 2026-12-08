@@ -298,7 +298,8 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     pointer_bundle = object()
     pending_seq = Mock(assigned_rank=0, global_idx=17)
     context = SimpleNamespace(
-        facts=SimpleNamespace(rank=0, attn_tp_size=1),
+        lifecycle_observer=None,
+        facts=SimpleNamespace(rank=0, attn_tp_size=1, max_step_tokens=1, crossing_reserve_pages=0),
         sched=SimpleNamespace(
             seq_table=SimpleNamespace(local_to_uuid=worker._local_to_uuid_map),
             pool=SimpleNamespace(get_sequence={"live": SimpleNamespace(global_idx=11),

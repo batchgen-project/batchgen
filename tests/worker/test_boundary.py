@@ -44,6 +44,7 @@ def _state(
         "decoded_length": decoded_length,
         "additional_pages_needed": additional_pages_needed,
         "gpu_pages_allocated": gpu_pages_allocated,
+        "exclusive_gpu_pages": gpu_pages_allocated,  # prefix-free fixture
         "host_pages_allocated": host_pages_allocated,
         "host_owned_pages": host_pages_allocated,  # prefix-free row
         "kda_record_pages": kda_record_pages,
@@ -496,7 +497,7 @@ def test_loading_cap_counts_rows_after_completion_and_onhold():
     # (no GPU pages for its extension), so exactly two slots open this boundary.
     state = {
         "done": _state(assigned_rank=1, completed=True),
-        "held": _state(assigned_rank=1, additional_pages_needed=5),
+        "held": _state(assigned_rank=1, additional_pages_needed=10),
         "keep": _state(assigned_rank=1),
     }
     candidates = {
@@ -505,7 +506,7 @@ def test_loading_cap_counts_rows_after_completion_and_onhold():
     }
     seq_meta = {u: _meta(i) for i, u in enumerate([*state, *candidates])}
     per_rank_free = [100] * 8
-    per_rank_free[1] = 4  # "held" needs 5 pages -> on hold; loads use the 4 left
+    per_rank_free[1] = 4  # Completion credit still cannot cover the 10-page debt.
     plan = BoundaryHandler.compute_decisions(
         _req(decode_uuids=list(state), global_seq_state=state, per_rank_free=per_rank_free,
              world_size=8, global_candidate_info=candidates, seq_meta=seq_meta, max_rank_bsz=3)

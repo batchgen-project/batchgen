@@ -94,7 +94,6 @@ import torch
 import torch.distributed as dist
 
 from batchgen.sequence import SequenceStatus
-import batchgen.sequence as _sequence_module
 from batchgen.worker.prefill import (
     PrefillCandidate,
     PrefillSelectionRequest,
@@ -175,7 +174,8 @@ def _make_prefill_selection_request(
         chunk_size=chunk_size,
         num_nodes=num_nodes,
         gpus_per_node=ctx.facts.local_world_size,
-        initial_gpu_page_buffer=_sequence_module.INITIAL_GPU_PAGE_BUFFER,
+        max_step_tokens=ctx.facts.max_step_tokens,
+        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
         per_rank_sequence_free=(
             tuple(per_rank_sequence_free)
             if per_rank_sequence_free is not None else None

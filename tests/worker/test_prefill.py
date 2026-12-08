@@ -1,14 +1,7 @@
-"""Unit tests for `batchgen.worker.prefill.PrefillScheduler`.
+"""Pure CPU prefill selection under exact page admission.
 
-Pure CPU tests — the scheduler reads only frozen snapshots, no torch /
-NCCL / global_batch. Capacity math constants used below (page_size=64,
-initial_gpu_page_buffer=32):
-
-    a prompt_length=100 candidate needs:
-      post = 101; gpu_pages = ceil(101/64)+32 = 2+32 = 34
-      gpu_tokens = 34*64 = 2176
-      capacity  = max(100+chunk, 2176) capped at kv_token_budget
-      → with chunk=128, budget>=2176: capacity=2176, req_pages=34
+For a 100-token prompt, 128-token host chunk and page size 64, the
+reservation is ceil((100 + 128) / 64) = 4 pages.
 """
 
 from __future__ import annotations
@@ -101,7 +94,7 @@ def test_selection_reservation_formula_is_shared_with_worker_allocator():
         chunk_size=128,
         initial_gpu_page_buffer=_BUF,
     )
-    assert (pages, tokens) == (34, 34 * _PAGE)
+    assert (pages, tokens) == (4, 4 * _PAGE)
     assert PrefillScheduler.select_prefill_batch(
         _req([_cand("a", prompt=100)], [pages], chunk=128)
     ) == ["a"]
@@ -119,25 +112,25 @@ def test_reservation_formula_caps_at_budget_before_rounding():
 
 
 def test_single_candidate_fits_exactly():
-    # prompt 100 → 34 pages; node free 34 → fits
-    plan = PrefillScheduler.select_prefill_batch(_req([_cand("a", prompt=100)], [34]))
+    # prompt 100 → 4 pages; node free 4 → fits
+    plan = PrefillScheduler.select_prefill_batch(_req([_cand("a", prompt=100)], [4]))
     assert plan == ["a"]
 
 
 def test_single_candidate_one_page_short():
-    # 34 pages needed, only 33 free → not selected
-    plan = PrefillScheduler.select_prefill_batch(_req([_cand("a", prompt=100)], [33]))
+    # 4 pages needed, only 3 free → not selected
+    plan = PrefillScheduler.select_prefill_batch(_req([_cand("a", prompt=100)], [3]))
     assert plan == []
 
 
 def test_admission_reclaim_target_uses_exact_scheduler_reservation():
     candidate = _cand("a", prompt=100)
-    request = _req([candidate], [33])
+    request = _req([candidate], [3])
     required = PrefillScheduler.required_host_pages(candidate, request)
-    assert required == 34
+    assert required == 4
     assert PrefillScheduler.select_prefill_batch(request) == []
     assert PrefillScheduler.select_prefill_batch(
-        _req([candidate], [33 + (required - 33)])
+        _req([candidate], [3 + (required - 3)])
     ) == ["a"]
 
 
@@ -173,7 +166,7 @@ def test_cached_pages_cannot_exceed_initial_reservation():
 
 
 def test_kv_token_budget_caps_capacity():
-    # budget 200 → initial_capacity = min(2176, 200) = 200 → req_pages = ceil(200/64)=4
+    # budget 200 → initial_capacity = min(228, 200) = 200 → req_pages = ceil(200/64)=4
     plan = PrefillScheduler.select_prefill_batch(
         _req([_cand("a", prompt=100, budget=200)], [4])
     )
@@ -186,7 +179,7 @@ def test_kv_token_budget_caps_capacity():
 
 
 def test_chunk_size_dominates_when_large():
-    # chunk 4096 → prompt+chunk = 4196 > gpu_tokens 2176 → capacity 4196
+    # chunk 4096 → prompt+chunk = 4196 > gpu_tokens 128 → capacity 4196
     # req_pages = ceil(4196/64) = 66
     plan = PrefillScheduler.select_prefill_batch(
         _req([_cand("a", prompt=100)], [66], chunk=4096)
@@ -199,10 +192,10 @@ def test_chunk_size_dominates_when_large():
 
 
 def test_evicted_admitted_before_queueing():
-    # node free fits exactly one 34-page candidate
+    # node free fits exactly one 4-page candidate
     q = _cand("q", evicted=False, gidx=0, prompt=100)
     e = _cand("e", evicted=True, gidx=1, decoded=50, prompt=100)
-    plan = PrefillScheduler.select_prefill_batch(_req([q, e], [34]))
+    plan = PrefillScheduler.select_prefill_batch(_req([q, e], [4]))
     assert plan == ["e"]  # evicted wins the single slot
 
 
@@ -210,27 +203,27 @@ def test_chunked_host_kv_reentry_selects_evicted_without_cli_switch():
     """Bounded chunking owns eviction; the deprecated switch is irrelevant."""
     assert host_kv_eviction_enabled(8192)
     e = _cand("e", evicted=True, gidx=1, decoded=50, prompt=100)
-    assert PrefillScheduler.select_prefill_batch(_req([e], [34])) == ["e"]
+    assert PrefillScheduler.select_prefill_batch(_req([e], [4])) == ["e"]
 
 
 def test_evicted_ordered_most_decoded_first():
     e1 = _cand("e1", evicted=True, gidx=0, decoded=10, prompt=100)
     e2 = _cand("e2", evicted=True, gidx=1, decoded=50, prompt=100)
-    plan = PrefillScheduler.select_prefill_batch(_req([e1, e2], [34]))
+    plan = PrefillScheduler.select_prefill_batch(_req([e1, e2], [4]))
     assert plan == ["e2"]  # 50 > 10 decoded → higher priority
 
 
 def test_evicted_tiebreak_global_idx():
     e1 = _cand("e1", evicted=True, gidx=5, decoded=50, prompt=100)
     e2 = _cand("e2", evicted=True, gidx=2, decoded=50, prompt=100)
-    plan = PrefillScheduler.select_prefill_batch(_req([e1, e2], [34]))
+    plan = PrefillScheduler.select_prefill_batch(_req([e1, e2], [4]))
     assert plan == ["e2"]  # equal decoded → lower global_idx
 
 
 def test_queueing_ordered_by_global_idx():
     q1 = _cand("q1", gidx=5, prompt=100)
     q2 = _cand("q2", gidx=2, prompt=100)
-    plan = PrefillScheduler.select_prefill_batch(_req([q1, q2], [34]))
+    plan = PrefillScheduler.select_prefill_batch(_req([q1, q2], [4]))
     assert plan == ["q2"]
 
 
@@ -238,27 +231,27 @@ def test_per_node_capacity_independent():
     # node0 (rank 0) and node1 (rank 8) each have room for one
     c0 = _cand("c0", rank=0, prompt=100)
     c1 = _cand("c1", rank=8, prompt=100)
-    plan = PrefillScheduler.select_prefill_batch(_req([c0, c1], [34, 34]))
+    plan = PrefillScheduler.select_prefill_batch(_req([c0, c1], [4, 4]))
     assert set(plan) == {"c0", "c1"}
 
 
 def test_full_node_blocks_only_its_sequences():
     c0 = _cand("c0", rank=0, prompt=100)   # node 0
     c1 = _cand("c1", rank=8, prompt=100)   # node 1, no free pages
-    plan = PrefillScheduler.select_prefill_batch(_req([c0, c1], [34, 0]))
+    plan = PrefillScheduler.select_prefill_batch(_req([c0, c1], [4, 0]))
     assert plan == ["c0"]
 
 
 def test_greedy_fill_until_node_exhausted():
-    # node free for two 34-page candidates = 68; third is dropped
+    # node free for two 4-page candidates = 8; third is dropped
     cands = [_cand(f"q{i}", gidx=i, prompt=100) for i in range(3)]
-    plan = PrefillScheduler.select_prefill_batch(_req(cands, [68]))
+    plan = PrefillScheduler.select_prefill_batch(_req(cands, [8]))
     assert plan == ["q0", "q1"]
 
 
 def test_tp8_host_kv_replication_is_charged_to_node_capacity():
-    # Each candidate needs 34 pages per rank.  A TP8 serve group consumes
-    # 8 * 34 = 272 pages from the node-level host KV allocator.
+    # Each candidate needs 4 pages per rank.  A TP8 serve group consumes
+    # 8 * 4 = 32 pages from the node-level host KV allocator.
     cands = [
         _cand(
             f"q{i}",
@@ -268,9 +261,9 @@ def test_tp8_host_kv_replication_is_charged_to_node_capacity():
         )
         for i in range(2)
     ]
-    assert PrefillScheduler.select_prefill_batch(_req(cands, [271])) == []
-    assert PrefillScheduler.select_prefill_batch(_req(cands, [272])) == ["q0"]
-    assert PrefillScheduler.select_prefill_batch(_req(cands, [544])) == [
+    assert PrefillScheduler.select_prefill_batch(_req(cands, [31])) == []
+    assert PrefillScheduler.select_prefill_batch(_req(cands, [32])) == ["q0"]
+    assert PrefillScheduler.select_prefill_batch(_req(cands, [64])) == [
         "q0",
         "q1",
     ]
@@ -289,7 +282,7 @@ def test_host_kv_replication_factor_must_be_positive():
 def test_no_eviction_candidates_pure_queueing_order():
     cands = [_cand(f"q{i}", gidx=2 - i, prompt=100) for i in range(3)]  # gidx 2,1,0
     plan = PrefillScheduler.select_prefill_batch(_req(cands, [200]))
-    # all fit (200 >= 3*34=102), order by global_idx ascending
+    # all fit (200 >= 3*4=12), order by global_idx ascending
     assert plan == ["q2", "q1", "q0"]  # uuids q2(gidx0), q1(gidx1), q0(gidx2)
 
 
@@ -358,7 +351,7 @@ def test_persistent_kda_limits_cannot_have_two_scopes():
         PrefillScheduler.select_prefill_batch(
             _req(
                 [_cand("a")],
-                [34],
+                [4],
                 per_rank_sequence_free=[1],
                 per_node_sequence_free=[1],
             )
@@ -371,29 +364,29 @@ def test_persistent_kda_limits_cannot_have_two_scopes():
 
 
 def test_reclaimable_pages_admit_beyond_physical_free():
-    # 34 pages needed, 10 physically free, 24 retained but evictable.
+    # 4 pages needed, 1 physically free, 3 retained but evictable.
     candidate = _cand("a", prompt=100)
     assert PrefillScheduler.select_prefill_batch(
-        _req([candidate], [10])
+        _req([candidate], [1])
     ) == []
     assert PrefillScheduler.select_prefill_batch(
-        _req([candidate], [10], per_node_host_reclaimable=[24])
+        _req([candidate], [1], per_node_host_reclaimable=[3])
     ) == ["a"]
 
 
 def test_reclaimable_pages_are_still_a_bound_not_a_bypass():
     # One page short of the reservation stays one page short.
     assert PrefillScheduler.select_prefill_batch(
-        _req([_cand("a", prompt=100)], [10], per_node_host_reclaimable=[23])
+        _req([_cand("a", prompt=100)], [1], per_node_host_reclaimable=[2])
     ) == []
 
 
 def test_reclaimable_none_reproduces_the_free_only_selection():
     cands = [_cand(f"q{i}", gidx=i) for i in range(3)]
-    free_only = PrefillScheduler.select_prefill_batch(_req(cands, [70]))
+    free_only = PrefillScheduler.select_prefill_batch(_req(cands, [10]))
     assert free_only == ["q0", "q1"]
     assert PrefillScheduler.select_prefill_batch(
-        _req(cands, [70], per_node_host_reclaimable=[0])
+        _req(cands, [10], per_node_host_reclaimable=[0])
     ) == free_only
 
 
@@ -403,7 +396,7 @@ def test_reclaimable_budget_is_charged_per_node():
         _cand("n1", rank=0, node=1, gidx=1),
     ]
     plan = PrefillScheduler.select_prefill_batch(
-        _req(cands, [0, 0], per_node_host_reclaimable=[34, 0])
+        _req(cands, [0, 0], per_node_host_reclaimable=[4, 0])
     )
     assert plan == ["n0"]
 
@@ -414,7 +407,7 @@ def test_reclaimable_budget_does_not_lift_sequence_slot_limits():
         _req(
             cands, [0],
             per_node_sequence_free=[1],
-            per_node_host_reclaimable=[10 * 34],
+            per_node_host_reclaimable=[10 * 4],
         )
     )
     assert plan == ["q0"]
@@ -432,7 +425,7 @@ def test_reclaimable_budget_leaves_the_slot_admissible_walk_unbounded():
     ] == expected
     assert [
         c.uuid for c in PrefillScheduler.slot_admissible_candidates(
-            _req(cands, [0], per_node_host_reclaimable=[34])
+            _req(cands, [0], per_node_host_reclaimable=[4])
         )
     ] == expected
 
@@ -441,21 +434,21 @@ def test_reclaimable_pages_do_not_discount_the_reservation():
     # Full-charge stays: the budget grows, the per-candidate demand does not.
     candidate = _cand("a", prompt=100)
     assert PrefillScheduler.required_host_pages(
-        candidate, _req([candidate], [10], per_node_host_reclaimable=[24])
-    ) == 34
+        candidate, _req([candidate], [1], per_node_host_reclaimable=[3])
+    ) == 4
 
 
 def test_reclaimable_vector_must_have_one_value_per_node():
     with pytest.raises(ValueError, match="one value per node"):
         PrefillScheduler.select_prefill_batch(
-            _req([_cand("a")], [34, 34], per_node_host_reclaimable=[0])
+            _req([_cand("a")], [4, 4], per_node_host_reclaimable=[0])
         )
 
 
 def test_reclaimable_values_must_be_non_negative():
     with pytest.raises(ValueError, match="per_node_host_reclaimable values"):
         PrefillScheduler.select_prefill_batch(
-            _req([_cand("a")], [34], per_node_host_reclaimable=[-1])
+            _req([_cand("a")], [4], per_node_host_reclaimable=[-1])
         )
 
 
@@ -482,7 +475,7 @@ def test_reserve_deficit_names_a_broken_snapshot():
 
 
 def test_request_and_candidate_are_frozen():
-    req = _req([_cand("a")], [34])
+    req = _req([_cand("a")], [4])
     with pytest.raises((AttributeError, Exception)):
         req.chunk_size = 1  # type: ignore[misc]
     c = _cand("a")
@@ -505,10 +498,10 @@ from batchgen.worker.prefill import (  # noqa: E402 (grouped with its tests)
 
 
 def test_wave_record_all_candidates_admitted():
-    # Two prompt=100 candidates (34 pages each) into 68 free pages: everything
+    # Two prompt=100 candidates (4 pages each) into 8 free pages: everything
     # offered is taken, which is not a cap and must be named as such.
     wave = PrefillScheduler.select_prefill_wave(
-        _req([_cand("a", gidx=0), _cand("b", gidx=1)], [68])
+        _req([_cand("a", gidx=0), _cand("b", gidx=1)], [8])
     )
     assert wave.admitted_uuids == ("a", "b")
     record = wave.cap_record
@@ -531,9 +524,9 @@ def test_wave_record_scheduling_pool_empty():
 
 
 def test_wave_record_host_kv_pages_binding():
-    # 40 free pages: "a" takes 34, "b" needs 34 but only 6 remain.
+    # 6 free pages: "a" takes 4, "b" needs 4 but only 2 remain.
     wave = PrefillScheduler.select_prefill_wave(
-        _req([_cand("a", gidx=0), _cand("b", gidx=1)], [40])
+        _req([_cand("a", gidx=0), _cand("b", gidx=1)], [6])
     )
     assert wave.admitted_uuids == ("a",)
     record = wave.cap_record
@@ -543,8 +536,8 @@ def test_wave_record_host_kv_pages_binding():
     assert record.admitted_prompt_tokens == 100
     assert record.first_blocked_uuid == "b"
     assert record.first_blocked_node == 0
-    assert record.first_blocked_needed == 34
-    assert record.first_blocked_available == 6
+    assert record.first_blocked_needed == 4
+    assert record.first_blocked_available == 2
 
 
 def test_wave_record_sequence_slots_per_rank_binding():
@@ -601,14 +594,14 @@ def test_wave_record_names_the_first_refusal_in_priority_order():
     assert record.cap == PREFILL_CAP_HOST_KV_PAGES
     assert record.first_blocked_uuid == "a"
     assert record.first_blocked_node == 0
-    assert record.first_blocked_needed == 34
+    assert record.first_blocked_needed == 4
     assert record.first_blocked_available == 0
 
 
 def test_select_prefill_batch_is_the_wave_selection_uuid_list():
     # Behaviour preservation: the legacy entry returns exactly the wave
     # selection's uuids, in order, for a capacity-cut and an all-admitted wave.
-    for free in ([40], [68], [0]):
+    for free in ([40], [8], [0]):
         req = _req([_cand("a", gidx=0), _cand("b", gidx=1)], free)
         assert PrefillScheduler.select_prefill_batch(req) == list(
             PrefillScheduler.select_prefill_wave(req).admitted_uuids
@@ -623,13 +616,13 @@ def test_wave_record_describe_names_cap_and_counts():
         admitted_prompt_tokens=200,
         first_blocked_uuid="abcdef0123456789",
         first_blocked_node=1,
-        first_blocked_needed=34,
+        first_blocked_needed=4,
         first_blocked_available=6,
     )
     text = record.describe()
     assert text == (
         "host_kv_pages (admitted=2/5, admitted_prompt_tokens=200); "
-        "first blocked seq abcdef01 on node 1: needed=34, available=6"
+        "first blocked seq abcdef01 on node 1: needed=4, available=6"
     )
     exhausted = PrefillWaveCapRecord(
         cap=PREFILL_CAP_ALL_CANDIDATES_ADMITTED,
@@ -659,7 +652,7 @@ def _host_record():
         admitted_prompt_tokens=100,
         first_blocked_uuid="b" * 32,
         first_blocked_node=0,
-        first_blocked_needed=34,
+        first_blocked_needed=4,
         first_blocked_available=6,
     )
 
@@ -687,7 +680,7 @@ def test_binding_cap_recorder_counts_and_logs_one_line(caplog):
     assert lines[0] == (
         "[PREFILL] Wave 1 binding cap: host_kv_pages (admitted=1/2, "
         "admitted_prompt_tokens=100); first blocked seq bbbbbbbb on node 0: "
-        "needed=34, available=6"
+        "needed=4, available=6"
     )
 
 

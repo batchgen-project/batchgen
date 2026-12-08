@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from batchgen.contracts.decode_step import DecodeStepOutcome, StepActionFlags, StepControlVote, DecodeStepExecutor, StepSchedulingPolicy
+from batchgen.contracts.decode_step import DecodeAdmissionConfig, DecodeStepOutcome, StepActionFlags, StepControlVote, DecodeStepExecutor, StepSchedulingPolicy
 from batchgen.worker.async_dma_channel import NativeTaskResult, TaskCompletionEvent
 from batchgen.worker.per_step_overlap_controller import PerStepOverlapController, RowTrackingState, StepControlAbortError
 
@@ -28,9 +28,10 @@ MODULE_CONTRACT = {
 class StepScheduler:
     def __init__(self, *, transport, async_dma, page_size, max_step_tokens=1, boundary_transport=None, completions=None,
                  executor: DecodeStepExecutor | None = None,
-                 policy: StepSchedulingPolicy | None = None):
+                 policy: StepSchedulingPolicy | None = None, crossing_reserve_pages=0):
         if type(max_step_tokens) is not int or max_step_tokens < 1:
             raise ValueError("max_step_tokens must be positive")
+        self.admission = DecodeAdmissionConfig(page_size, max_step_tokens, crossing_reserve_pages)
         self.executor = executor
         self.policy = policy
         self.boundary_transport = boundary_transport
@@ -79,7 +80,7 @@ class StepScheduler:
             endpoint = seq.current_context_length + 2 * width
             if endpoint > seq.gpu_pages_allocated * self.page_size:
                 flags |= StepActionFlags.ANY_GPU_SHORTFALL
-            if seq.needs_host_kv_growth(0, max_step_tokens=width):
+            if seq.needs_host_kv_growth(0, max_step_tokens=width, crossing_reserve_pages=self.admission.crossing_reserve_pages):
                 flags |= StepActionFlags.ANY_HOST_GROWTH_DUE
         if pending_load:
             flags |= StepActionFlags.ANY_COMPACT_OR_LOAD_READY

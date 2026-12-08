@@ -239,3 +239,19 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 | Distributed weight store staging, NUMA interleave, `use.lock`, `COMPLETE` publication, and run/resident lifecycle via `DistributedWeightStoreAdapter` | `batchgen/server/weight_store_staging.py` | `process` |
 | Worker supervision, parameter-server and host-KV bootstrap, rollback, restart, and teardown. Parameter server construction lives in `batchgen/models/composition.py` | `batchgen/server/worker_manager.py` | `process` |
 | Node-local worker readiness signaling helpers | `batchgen/server/worker_readiness.py` | `stateless` |
+
+## Decode admission options
+
+`--decode-page-crossing-reserve` accepts 0 (default) or 1. The retired
+`--initial-gpu-page-buffer`, `--extension-gpu-page-buffer` and
+`--decision-frequency-pages` options are accepted with a deprecation warning
+and do not change exact per-step admission.
+
+Speculative configuration uses `--speculative-algorithm`,
+`--speculative-draft-model` and `--speculative-num-tokens`. Algorithm names and
+integer ranges are validated through the composition root. The declared names
+are `eagle3`, `dflash`, `mtp` and `dfly`; the token count, when supplied, must be
+positive and describes draft tokens (the verify width includes one bonus token).
+This runtime has admission and lifecycle seams but only a vanilla worker
+backend. A speculative execution request therefore fails before device
+initialization; accepting its configuration never selects vanilla implicitly.

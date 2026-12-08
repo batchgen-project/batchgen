@@ -137,6 +137,7 @@ MODULE_CONTRACT = {
         "ctx.gpu_kv.capacity_snapshot",
         "ctx.gpu_kv.count_new_shared_pages",
         "ctx.gpu_kv.extend_pages_for_sequence",
+        "ctx.gpu_kv.free_page_count_fast",
         "ctx.gpu_kv.free_pages_for_sequences",
         "ctx.gpu_kv.get_stats",
         "ctx.gpu_kv.is_initialized",
@@ -175,6 +176,7 @@ MODULE_CONTRACT = {
         "ctx.host_view_aux.unregister_sequences",
         "ctx.host_view_aux.write_sequence_kv_from_cpu",
         "ctx.huggingface_ckpt_name",
+        "ctx.lifecycle_observer",
         "ctx.local_rank",
         "ctx.local_world_size",
         "ctx.model_context_length",
@@ -339,7 +341,6 @@ from batchgen.worker.prefill import (
 )
 from batchgen.worker.rank_context import node_of_rank
 from batchgen.sequence import SequenceEntry, SequenceStatus
-import batchgen.sequence as _sequence_module
 
 
 # Max per-rank in-decode batch. Bounds the K2.5 MoE padded buffer (mtp = round_up(world_size *
@@ -2375,7 +2376,7 @@ class KVCapacityEngine:
         if not local_sequence_ids:
             if collective_preflight:
                 return self._collective_gpu_kv_allocation_preflight(
-                    ctx, 0, manager.get_stats().num_free_pages
+                    ctx, 0, manager.free_page_count_fast()
                 )
             return True
 
@@ -2397,7 +2398,10 @@ class KVCapacityEngine:
         for local_idx in local_sequence_ids:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
-            pages = seq.get_gpu_pages_for_two_page_buffer()
+            pages = seq.get_gpu_pages_for_two_page_buffer(
+                max_step_tokens=ctx.facts.max_step_tokens,
+                crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+            )
             pages_per_seq.append(pages * ctx.facts.page_size)  # tokens for API
             total_pages += pages
         
@@ -2417,7 +2421,7 @@ class KVCapacityEngine:
                 f"Rank {ctx.facts.rank}: _allocate_gpu_kv_two_page_buffer: Allocating GPU KV for {len(alloc_details)} RESUMING sequences. First 5: {alloc_details[:5]}"
             )
 
-        free_pages = manager.get_stats().num_free_pages
+        free_pages = manager.free_page_count_fast()
         # With prefix sharing the physical demand is lower than the logical
         # page sum: a Host page already mapped (or repeated in this batch)
         # costs nothing. The preview runs the allocator's own validation, so
@@ -2476,7 +2480,10 @@ class KVCapacityEngine:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
             seq.grant_gpu_pages(
-                seq.get_gpu_pages_for_two_page_buffer(), initial=True
+                seq.get_gpu_pages_for_two_page_buffer(
+                    max_step_tokens=ctx.facts.max_step_tokens,
+                    crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                ), initial=True
             )
     
         manager.rebuild_page_table(global_ids)
@@ -2526,7 +2533,7 @@ class KVCapacityEngine:
         if manager is None:
             return False
     
-        free_pages = manager.get_stats().num_free_pages
+        free_pages = manager.free_page_count_fast()
     
         extensions_needed = []
         total_additional = 0
@@ -2535,7 +2542,10 @@ class KVCapacityEngine:
             if uuid not in ctx.sched.seq_table.uuid_to_local:
                 continue
             seq = ctx.sched.pool.get_sequence(uuid)
-            additional = seq.get_additional_gpu_pages_needed()
+            additional = seq.get_additional_gpu_pages_needed(
+                max_step_tokens=ctx.facts.max_step_tokens,
+                crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+            )
             if additional > 0:
                 extensions_needed.append((uuid, additional))
                 total_additional += additional
@@ -3430,6 +3440,7 @@ class KVCapacityEngine:
             world_size=ctx.facts.world_size,
             num_gpus_per_node=ctx.facts.local_world_size,
             max_rank_bsz=max_rank_bsz,
+            draft_kv_pages_per_seq=ctx.facts.draft_kv_pages_per_seq,
             enable_host_kv_eviction=ctx.facts.enable_host_kv_eviction,
             attn_tp_size=ctx.facts.attn_tp_size,
         )
@@ -3776,7 +3787,8 @@ class KVCapacityEngine:
                 kv_token_budget=seq.kv_token_budget,
                 page_size=seq.PAGE_SIZE,
                 chunk_size=chunk_size,
-                initial_gpu_page_buffer=_sequence_module.INITIAL_GPU_PAGE_BUFFER,
+                max_step_tokens=ctx.facts.max_step_tokens,
+                crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
             )
             reservations[uuid] = (pages, tokens)
             if _owns_host_kv(seq):
@@ -4412,9 +4424,8 @@ class KVCapacityEngine:
                         ctx.gpu_resident.drop(uuid)
 
         # Update sequence status and reset GPU allocation
-        # NOTE: Only reset gpu_pages_allocated, NOT had_initial_gpu_reservation.
-        # ON_HOLD sequences are continuing decode when resumed, so they should
-        # get EXTENSION_GPU_PAGE_BUFFER (smaller), not INITIAL_GPU_PAGE_BUFFER.
+        # Resume demand is computed from the current context and step width;
+        # the initial-reservation marker no longer selects a buffer size.
         for uuid in uuids:
             seq = ctx.sched.pool.get_sequence(uuid)
             seq.release_gpu_pages()
@@ -4426,6 +4437,11 @@ class KVCapacityEngine:
             tuple(Transition(uuid, SequenceStatus.ON_HOLD) for uuid in uuids),
         ))
 
+        if ctx.lifecycle_observer is not None:
+            ids = [ctx.sched.pool.get_sequence(u).global_idx for u in uuids
+                   if u in ctx.sched.seq_table.uuid_to_local]
+            if ids:
+                ctx.lifecycle_observer.on_sequences_evicted(ids)
         # Synchronize state across all ranks
         dist.barrier()
 
@@ -4525,6 +4541,11 @@ class KVCapacityEngine:
             f"total decode batch now {len(updated_uuids)}"
         )
 
+        if ctx.lifecycle_observer is not None and new_local_indices:
+            ctx.lifecycle_observer.on_sequences_resumed(
+                [ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[i]).global_idx
+                 for i in new_local_indices]
+            )
         return updated_uuids, updated_batch
 
     def _finalize_async_load_minimal(
@@ -4601,7 +4622,10 @@ class KVCapacityEngine:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
             seq.grant_gpu_pages(
-                seq.get_gpu_pages_for_two_page_buffer(), initial=True
+                seq.get_gpu_pages_for_two_page_buffer(
+                    max_step_tokens=ctx.facts.max_step_tokens,
+                    crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                ), initial=True
             )
             ctx.gpu_resident.mark_resident(uuid)
             seq.validate_metadata(f"rank {ctx.facts.rank} _finalize_async_load_minimal")
@@ -4637,4 +4661,9 @@ class KVCapacityEngine:
     
         updated_batch = [uuid_to_local[u] for u in updated_uuids if u in uuid_to_local]
 
+        if ctx.lifecycle_observer is not None and pending_local_indices:
+            ctx.lifecycle_observer.on_sequences_resumed(
+                [ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[i]).global_idx
+                 for i in pending_local_indices]
+            )
         return updated_uuids, updated_batch

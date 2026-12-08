@@ -617,7 +617,7 @@ from batchgen.kv_cache.dual_kv_cache_coordinator import (
 )
 from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask, DualHostKVCoordinator
 from batchgen.server_debug_state import DebugState, format_log_line as format_debug_state_log_line
-from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus, configure_page_buffers
+from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen_kernels import post_readiness
 from batchgen.worker.admission.plan import (
 	StatusEdge,
@@ -633,10 +633,6 @@ from batchgen.models.wrappers.phase_state import (
 	claim_process_phase_state,
 	release_process_phase_state,
 )
-# The page-buffer sizes are module globals that configure_page_buffers()
-# rebinds at worker init; read them through the module at use time, never
-# import them by value (that binds the import-time defaults).
-import batchgen.sequence as _sequence_module
 from batchgen.kv_cache.host_kv_health import format_host_kv_health
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine, _DualKVLoadPointers
 from batchgen.prefill.prepack import (
@@ -1086,10 +1082,14 @@ class BatchGenWorkerArgs:
 	# GPU memory fraction for KV cache calculation (default: 0.9)
 	gpu_memory_frac: float = 0.9
 	max_model_len: Optional[int] = None
-	# GPU page buffer settings for decode scheduling
-	initial_gpu_page_buffer: int = 32  # Pages to reserve on first GPU load
-	extension_gpu_page_buffer: int = 4  # Pages to add at boundaries
-	decision_frequency_pages: int = 2  # How often to make scheduling decisions (in pages)
+	speculative_algorithm: Optional[str] = None
+	speculative_draft_model: Optional[str] = None
+	speculative_num_tokens: Optional[int] = None
+	decode_page_crossing_reserve: int = 0
+	# Deprecated compatibility options; ignored by exact admission
+	initial_gpu_page_buffer: Optional[int] = None
+	extension_gpu_page_buffer: Optional[int] = None
+	decision_frequency_pages: Optional[int] = None
 
 	# EP with offloading settings
 	enable_ep_with_offloading: bool = False  # Enable Expert Parallelism with offloading
@@ -1178,8 +1178,11 @@ class BatchGenWorker:
 	"""
 	REPETITION_NGRAM_CHECK_INTERVAL = 64
 	_batch_logprobs = None  # Per-worker histories, allocated on the first opt-in.
-	# Scheduling runs every step; GPU reservation buffers retain their sizes.
+	# Default vanilla configuration, resolved per worker by the composition root.
 	max_step_tokens = 1
+	crossing_reserve_pages = 0
+	draft_kv_pages_per_seq = 0
+	decode_lifecycle_observer = None
 
 
 	def __init__(self, args: BatchGenWorkerArgs):
@@ -1193,15 +1196,22 @@ class BatchGenWorker:
 		kv_catalog = ensure_kv_catalog_initialized()
 		self.page_size = kv_catalog.resolve_primary(args.model_name).page_size
 
-		# Configure page buffer settings from args (must be done before using the globals)
-		configure_page_buffers(
-			initial_gpu_page_buffer=args.initial_gpu_page_buffer,
-			extension_gpu_page_buffer=args.extension_gpu_page_buffer,
-			decision_frequency_pages=args.decision_frequency_pages,
+		from batchgen.composition_root import (
+			create_decode_admission_config, require_worker_decode_backend,
 		)
+		admission = create_decode_admission_config(
+			page_size=self.page_size,
+			speculative_algorithm=args.speculative_algorithm,
+			speculative_draft_model=args.speculative_draft_model,
+			speculative_num_tokens=args.speculative_num_tokens,
+			decode_page_crossing_reserve=args.decode_page_crossing_reserve,
+		)
+		require_worker_decode_backend(args.speculative_algorithm)
+		self.max_step_tokens = admission.max_step_tokens
+		self.crossing_reserve_pages = admission.crossing_reserve_pages
+		self.draft_kv_pages_per_seq = admission.draft_kv_pages_per_seq
 		if BATCHGEN_SYNC_KV:
 			logging.warning("Synchronous decode KV offload is retired; using the event ring")
-		logging.warning("--decision-frequency-pages is deprecated and has no effect; decode scheduling runs every step")
 
 		# Dynamic host KV reservation
 		self.host_kv_chunk_size = args.host_kv_chunk_size
@@ -1250,10 +1260,9 @@ class BatchGenWorker:
 		# Log page buffer configuration (only on rank 0 to avoid spam)
 		if args.global_rank == 0:
 			logging.info(
-				f"GPU Page Buffer Configuration: "
-				f"initial_gpu_page_buffer={args.initial_gpu_page_buffer} pages ({args.initial_gpu_page_buffer * 64} tokens), "
-				f"extension_gpu_page_buffer={args.extension_gpu_page_buffer} pages ({args.extension_gpu_page_buffer * 64} tokens), "
-				f"decision_frequency_pages={args.decision_frequency_pages} pages ({args.decision_frequency_pages * 64} tokens)"
+				f"Exact decode admission: page_size={self.page_size} "
+				f"max_step_tokens={self.max_step_tokens} "
+				f"crossing_reserve_pages={self.crossing_reserve_pages}"
 			)
 		
 		# 1. Store Arguments & Rank Information
@@ -2198,6 +2207,8 @@ class BatchGenWorker:
 				device=self.torch_device,
 				page_size=self.page_size,
 				max_step_tokens=self.max_step_tokens,
+				crossing_reserve_pages=self.crossing_reserve_pages,
+				draft_kv_pages_per_seq=self.draft_kv_pages_per_seq,
 				decision_interval=1,
 				enable_prefix_cache=self.enable_prefix_cache,
 				enable_host_kv_eviction=self.enable_host_kv_eviction,
@@ -2220,6 +2231,7 @@ class BatchGenWorker:
 			prefix_runtime=getattr(self, "prefix_cache_runtime_config", None),
 			chunk_sizer=getattr(self, "adaptive_chunk_sizer", None),
 			parallel_manager=getattr(self, "parallel_manager", None),
+			lifecycle_observer=self.decode_lifecycle_observer,
 		)
 
 	def _ensure_phase_runtime(self):
@@ -8403,7 +8415,12 @@ class BatchGenWorker:
 			for local_idx in local_decode_indices:
 				uuid = self._local_to_uuid_map[local_idx]
 				seq = self.global_batch.get_sequence(uuid)
-				seq.grant_gpu_pages(seq.get_gpu_pages_for_two_page_buffer(), initial=True)
+				seq.grant_gpu_pages(
+					seq.get_gpu_pages_for_two_page_buffer(
+						max_step_tokens=self.max_step_tokens,
+						crossing_reserve_pages=self.crossing_reserve_pages,
+					), initial=True,
+				)
 				self._sequences_with_gpu_kv.mark_resident(uuid)
 		else:
 			raise RuntimeError(
@@ -8412,6 +8429,11 @@ class BatchGenWorker:
 				"decode admission exceeded the available replica capacity"
 			)
 		
+		if self.decode_lifecycle_observer is not None and local_decode_indices:
+			self.decode_lifecycle_observer.on_sequences_resumed(
+				[self.global_batch.get_sequence(self._local_to_uuid_map[i]).global_idx
+				 for i in local_decode_indices]
+			)
 		if self.rank == 0:
 			logging.info(f"[DECODE] Config completed: {(time.perf_counter() - start_time)*1000:.1f}ms, {len(decode_uuids)} sequences")
 
@@ -10958,6 +10980,7 @@ class BatchGenWorker:
 			global_seq_state, chunk_size, timing, boundary_start, t0,
 			register_async_load=async_dma.register_async_load,
 			kv_capacity_engine=getattr(self, "_kv_capacity_engine", None),
+			lifecycle_observer=decode_ctx.lifecycle_observer,
 		)
 		return tuple(outcome)
 
@@ -12066,6 +12089,7 @@ class BatchGenWorker:
 		step_control = StepScheduler(
 			transport=self._step_control_transport, async_dma=async_dma,
 			page_size=self.page_size, max_step_tokens=self.max_step_tokens,
+			crossing_reserve_pages=self.crossing_reserve_pages,
 			boundary_transport=self._step_boundary_transport, completions=self._completion_delivery,
 			executor=_executor,
 		)

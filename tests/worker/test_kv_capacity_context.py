@@ -2671,7 +2671,7 @@ def alloc_row(global_idx, *, pages=2, decoded=0):
         global_idx=global_idx, decoded_length=decoded,
         current_context_length=64, had_initial_gpu_reservation=False,
         granted=granted,
-        get_gpu_pages_for_two_page_buffer=lambda: pages,
+        get_gpu_pages_for_two_page_buffer=lambda **kwargs: pages,
         grant_gpu_pages=(
             lambda count, initial: granted.append((count, initial))
         ),
@@ -2698,6 +2698,7 @@ def test_two_page_allocation_early_exits_without_the_collective(
         "ready": SimpleNamespace(
             is_initialized=True,
             get_stats=lambda: SimpleNamespace(num_free_pages=9),
+            free_page_count_fast=lambda: 9,
         ),
     }[manager]
     ctx = allocate_context(ns, manager=pool)
@@ -2723,6 +2724,7 @@ def test_two_page_allocation_early_exits_still_join_the_collective(
         "ready": SimpleNamespace(
             is_initialized=True,
             get_stats=lambda: SimpleNamespace(num_free_pages=9),
+            free_page_count_fast=lambda: 9,
         ),
     }[manager]
     ctx = allocate_context(ns, manager=pool)
@@ -2739,7 +2741,7 @@ def test_two_page_allocation_early_exits_still_join_the_collective(
 
 def ready_pool(events, *, free=10):
     return SimpleNamespace(
-        is_initialized=True,
+        is_initialized=True, free_page_count_fast=lambda: free,
         get_stats=lambda: SimpleNamespace(num_free_pages=free),
         count_new_shared_pages=(
             lambda ids, tokens, keys: events.append(("count", tuple(ids))) or 3

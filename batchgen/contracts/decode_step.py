@@ -52,6 +52,67 @@ def clamped_verify_write_width(
     return max(0, min(draft_k + 1, kv_token_budget - ctx_len))
 
 
+@dataclass(frozen=True)
+class DecodeAdmissionConfig:
+    """Exact target-pool page units; draft charge is supplied by its provider.
+
+    Initial loads reserve H extra pages. Extensions cover H additional steps;
+    with step width <= page size this reserves at most one crossing page.
+    Both reservations stop at the sequence's token budget.
+    """
+
+    page_size: int
+    max_step_tokens: int = 1
+    crossing_reserve_pages: int = 0
+    draft_kv_pages_per_seq: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("page_size", "max_step_tokens", "crossing_reserve_pages", "draft_kv_pages_per_seq"):
+            _nonnegative(name, getattr(self, name))
+        if self.page_size == 0 or self.max_step_tokens == 0:
+            raise ValueError("page_size and max_step_tokens must be positive")
+        if self.crossing_reserve_pages not in (0, 1):
+            raise ValueError("crossing_reserve_pages must be 0 or 1")
+
+    def initial_pages(self, ctx: int, kv_token_budget: int) -> int:
+        _nonnegative("ctx", ctx)
+        _nonnegative("kv_token_budget", kv_token_budget)
+        required = required_new_logical_pages(
+            min(ctx + self.max_step_tokens, kv_token_budget), 0, self.page_size
+        )
+        return min(
+            required + self.crossing_reserve_pages,
+            required_new_logical_pages(kv_token_budget, 0, self.page_size),
+        )
+
+    def additional_pages(self, ctx_upper: int, mapped: int, kv_token_budget: int) -> int:
+        _nonnegative("ctx_upper", ctx_upper)
+        _nonnegative("kv_token_budget", kv_token_budget)
+        endpoint = min(ctx_upper + self.max_step_tokens, kv_token_budget)
+        required = required_new_logical_pages(endpoint, 0, self.page_size)
+        # Only reserve a crossing reached by the next step, at most H pages.
+        horizon = min(endpoint + self.max_step_tokens, kv_token_budget)
+        crossing = min(
+            self.crossing_reserve_pages,
+            required_new_logical_pages(horizon, required, self.page_size),
+        )
+        return required_new_logical_pages(
+            (required + crossing) * self.page_size, mapped, self.page_size
+        )
+
+
+class SequenceLifecycleObserver(Protocol):
+    """Allocator lifecycle notifications, using stable global sequence ids.
+
+    Resumed means host-to-device integration has committed, not copy launch.
+    The composition root adapts these ids to any algorithm-specific views.
+    """
+
+    def on_sequences_finished(self, ids: Sequence[int]) -> None: ...
+    def on_sequences_evicted(self, ids: Sequence[int]) -> None: ...
+    def on_sequences_resumed(self, ids: Sequence[int]) -> None: ...
+
+
 def _validate_rows(
     batch_key: tuple[int, ...], row_epochs: tuple[int, ...]
 ) -> None:

@@ -40,7 +40,6 @@ while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
         return decode_uuids, batch
 async_dma.require_retired_offloads()
-last_boundary = local_iteration
 force_host_boundary = False
 """
 

@@ -26,6 +26,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.contracts.decode_step",
         "batchgen.decode_dp_group",
         "batchgen.kv_cache.dual_kv_cache_coordinator",
         "batchgen.lifespan",
@@ -69,11 +70,13 @@ MODULE_CONTRACT = {
         "decisions.seqs_needing_extension",
         "global_seq_state.get",
         "gpu_manager.export_active_sequence_page_counts",
+        "gpu_manager.free_page_count_fast",
         "gpu_manager.free_pages_for_sequences",
         "gpu_manager.get_padded_3d_page_pointers",
-        "gpu_manager.get_stats",
         "gpu_manager.is_initialized",
         "gpu_manager.rebuild_page_table",
+        "lifecycle_observer.on_sequences_evicted",
+        "lifecycle_observer.on_sequences_finished",
         "worker_view.async_load_layer_paged_kv_to_device",
         "worker_view.grow_pages_for_sequences",
         "worker_view.release_sequence_pages",
@@ -89,7 +92,7 @@ MODULE_CONTRACT = {
         "timing.total_ms",
     ),
     "writes_via_local": (
-        'ctx.sched.pool.get_sequence().completion_delivered',
+        "ctx.sched.pool.get_sequence().completion_delivered",
     ),
     "mutates": (),
     "orderings": (
@@ -108,6 +111,7 @@ import torch
 import torch.distributed as dist
 
 from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+from batchgen.contracts.decode_step import SequenceLifecycleObserver
 from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
 from batchgen.worker.admission.boundary_planner import _trajectory_slot
@@ -166,6 +170,7 @@ class BoundaryExecutor:
         *,
         register_async_load: Callable[[object, object], None],
         kv_capacity_engine: KVCapacityEngine | None = None,
+        lifecycle_observer: SequenceLifecycleObserver | None = None,
     ):
         """Carry out the broadcast boundary decisions on this rank.
 
@@ -285,6 +290,11 @@ class BoundaryExecutor:
                     seq.completion_delivered = bool(global_seq_state.get(uuid, {}).get("completion_delivered", False))
                     seq.finish_and_release()
                     ctx.gpu_resident.drop(uuid)
+
+            if lifecycle_observer is not None and my_completed:
+                lifecycle_observer.on_sequences_finished(
+                    [ctx.sched.pool.get_sequence(u).global_idx for u in my_completed]
+                )
 
             # Report completions (this is what pops local_map on the owner).
             # Must run LAST so the _release_*_pages calls above see the
@@ -446,6 +456,10 @@ class BoundaryExecutor:
             # None of the per-sequence steps above reads a status; the rows'
             # EVICTED transition was applied at the single planned point above.
 
+            if lifecycle_observer is not None and my_evicted:
+                lifecycle_observer.on_sequences_evicted(
+                    [ctx.sched.pool.get_sequence(u).global_idx for u in my_evicted]
+                )
             evicted_set = set(host_evicted_uuids)
             decode_uuids = [u for u in decode_uuids if u not in evicted_set]
             batch = IndexManager.get_local_indices_for_uuids(_index_request(ctx), decode_uuids)
@@ -609,6 +623,10 @@ class BoundaryExecutor:
             # The rows' ON_HOLD transition was applied at the single planned
             # point above; only their resources are released here.
 
+            if lifecycle_observer is not None and my_onhold:
+                lifecycle_observer.on_sequences_evicted(
+                    [ctx.sched.pool.get_sequence(u).global_idx for u in my_onhold]
+                )
             decode_uuids = [u for u in decode_uuids if u not in onhold_set]
             batch = IndexManager.get_local_indices_for_uuids(_index_request(ctx), decode_uuids)
 
@@ -626,11 +644,14 @@ class BoundaryExecutor:
         if remaining_needing_ext:
             try:
                 local_extension_pages = sum(
-                    ctx.sched.pool.get_sequence(uuid).get_additional_gpu_pages_needed()
+                    ctx.sched.pool.get_sequence(uuid).get_additional_gpu_pages_needed(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    )
                     for uuid in my_remaining_ext
                 )
                 local_extension_free = (
-                    gpu_manager.get_stats().num_free_pages
+                    gpu_manager.free_page_count_fast()
                     if gpu_manager is not None and gpu_manager.is_initialized else 0
                 )
             except Exception as exc:
@@ -704,6 +725,10 @@ class BoundaryExecutor:
                 ),
             ))
 
+            if lifecycle_observer is not None and my_remaining_ext:
+                lifecycle_observer.on_sequences_evicted(
+                    [ctx.sched.pool.get_sequence(u).global_idx for u in my_remaining_ext]
+                )
             decode_uuids = [u for u in decode_uuids if u not in ext_failed_set]
             batch = IndexManager.get_local_indices_for_uuids(_index_request(ctx), decode_uuids)
 
@@ -728,11 +753,14 @@ class BoundaryExecutor:
                 new_load_local = IndexManager.get_local_indices_for_uuids(_index_request(ctx), my_new_uuids)
                 local_load_pages = sum(
                     ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[local_idx])
-                    .get_gpu_pages_for_two_page_buffer()
+                    .get_gpu_pages_for_two_page_buffer(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    )
                     for local_idx in new_load_local
                 )
                 local_load_free = (
-                    gpu_manager.get_stats().num_free_pages
+                    gpu_manager.free_page_count_fast()
                     if gpu_manager is not None and gpu_manager.is_initialized else 0
                 )
             except Exception as exc:
@@ -760,7 +788,10 @@ class BoundaryExecutor:
                 new_load_global = IndexManager.local_indices_to_global_seq_ids(_index_request(ctx), new_load_local)
                 tokens = [
                     ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[local_idx])
-                    .get_gpu_pages_for_two_page_buffer() * ctx.facts.page_size
+                    .get_gpu_pages_for_two_page_buffer(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    ) * ctx.facts.page_size
                     for local_idx in new_load_local
                 ]
 

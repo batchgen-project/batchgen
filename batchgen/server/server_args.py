@@ -13,12 +13,14 @@ MODULE_CONTRACT = {
 
 import argparse
 import socket
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 from batchgen.composition_root import (
     get_model_launch_capabilities,
+    validate_decode_options,
     require_cuda_graph_flag_supported,
     verify_published_distributed_weight_store,
 )
@@ -232,10 +234,14 @@ class ServerArgs:
     # GPU memory fraction for KV cache: gpu_kv_size = GPU_mem * frac - model_size (default: 0.9)
     gpu_memory_frac: float = 0.9
     max_model_len: Optional[int] = None
-    # GPU page buffer settings for decode scheduling
-    initial_gpu_page_buffer: int = 32  # Pages to reserve on first GPU load
-    extension_gpu_page_buffer: int = 4  # Pages to add at boundaries
-    decision_frequency_pages: int = 2  # Deprecated compatibility option; no effect
+    speculative_algorithm: Optional[str] = None
+    speculative_draft_model: Optional[str] = None
+    speculative_num_tokens: Optional[int] = None
+    decode_page_crossing_reserve: int = 0
+    # Deprecated compatibility options; exact admission ignores these values.
+    initial_gpu_page_buffer: Optional[int] = None
+    extension_gpu_page_buffer: Optional[int] = None
+    decision_frequency_pages: Optional[int] = None
     # EP with offloading settings
     enable_ep_with_offloading: bool = False  # Enable EP with partial expert offloading
     ep_offloading_ratio: float = 0.0  # Ratio of experts to offload (0.0-1.0)
@@ -680,24 +686,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0.9,
         help="Fraction of GPU memory to use for KV cache. GPU KV cache size = GPU_mem * frac - model_size (default: 0.9)",
     )
+    parser.add_argument("--speculative-algorithm", type=str, default=None)
+    parser.add_argument("--speculative-draft-model", type=str, default=None)
+    parser.add_argument("--speculative-num-tokens", type=int, default=None)
     parser.add_argument(
-        "--initial-gpu-page-buffer",
-        type=int,
-        default=32,
-        help="Pages to reserve on first GPU load (default: 32, each page = 64 tokens)",
+        "--decode-page-crossing-reserve", type=int, default=0,
+        help="Exact decode admission crossing reserve (0 or 1 page)",
     )
-    parser.add_argument(
-        "--extension-gpu-page-buffer",
-        type=int,
-        default=4,
-        help="Pages to add at page boundaries during decode (default: 4)",
-    )
-    parser.add_argument(
-        "--decision-frequency-pages",
-        type=int,
-        default=2,
-        help="Deprecated; accepted for compatibility but decode scheduling runs every step",
-    )
+    for flag in ("--initial-gpu-page-buffer", "--extension-gpu-page-buffer", "--decision-frequency-pages"):
+        parser.add_argument(
+            flag, type=int, default=None,
+            help="Deprecated and ignored; exact per-step admission is always active",
+        )
     parser.add_argument(
         "--enable-ep-with-offloading",
         action="store_true",
@@ -1048,12 +1048,18 @@ def validate_server_args(args: ServerArgs) -> None:
         raise ValueError("max_model_len must be at least 2, or -1 for auto-fit")
     if args.gpu_memory_frac <= 0 or args.gpu_memory_frac > 1.0:
         raise ValueError("gpu_memory_frac must be between 0 and 1.0")
-    if args.initial_gpu_page_buffer <= 0:
-        raise ValueError("initial_gpu_page_buffer must be positive")
-    if args.extension_gpu_page_buffer <= 0:
-        raise ValueError("extension_gpu_page_buffer must be positive")
-    if args.decision_frequency_pages <= 0:
-        raise ValueError("decision_frequency_pages must be positive")
+    validate_decode_options(
+        speculative_algorithm=args.speculative_algorithm,
+        speculative_draft_model=args.speculative_draft_model,
+        speculative_num_tokens=args.speculative_num_tokens,
+        decode_page_crossing_reserve=args.decode_page_crossing_reserve,
+    )
+    for name in ("initial_gpu_page_buffer", "extension_gpu_page_buffer", "decision_frequency_pages"):
+        if getattr(args, name) is not None:
+            warnings.warn(
+                f"--{name.replace('_', '-')} is deprecated and ignored; exact decode admission is active",
+                FutureWarning, stacklevel=2,
+            )
     if args.ep_offloading_ratio < 0.0 or args.ep_offloading_ratio > 1.0:
         raise ValueError("ep_offloading_ratio must be between 0.0 and 1.0")
     if args.ep_offloading_ratio > 0.0 and not args.enable_ep_with_offloading:
@@ -1181,6 +1187,10 @@ def prepare_server_args(argv: Optional[list[str]] = None) -> ServerArgs:
         enable_decode_preemption=True,  # Always enabled, recommended for all use cases
         gpu_memory_frac=parsed.gpu_memory_frac,
         max_model_len=parsed.max_model_len,
+        speculative_algorithm=parsed.speculative_algorithm,
+        speculative_draft_model=parsed.speculative_draft_model,
+        speculative_num_tokens=parsed.speculative_num_tokens,
+        decode_page_crossing_reserve=parsed.decode_page_crossing_reserve,
         initial_gpu_page_buffer=parsed.initial_gpu_page_buffer,
         extension_gpu_page_buffer=parsed.extension_gpu_page_buffer,
         decision_frequency_pages=parsed.decision_frequency_pages,

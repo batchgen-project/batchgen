@@ -425,6 +425,13 @@ class DualKVCacheCoordinator:
 			self.auxiliary.free_page_count_fast(),
 		)
 
+	def count_exclusive_gpu_pages(self, seq_id: int) -> int:
+		"""Paired eviction credit is bounded by the tighter physical pool."""
+		return min(
+			self.primary.count_exclusive_gpu_pages(seq_id),
+			self.auxiliary.count_exclusive_gpu_pages(seq_id),
+		)
+
 	def get_stats(self) -> GPUPagedKVStats:
 		self.assert_mirrored_state("get_stats")
 		return self.primary.get_stats()

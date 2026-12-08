@@ -44,6 +44,7 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().get_additional_gpu_pages_needed",
         "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
         "ctx.sched.pool.get_sequence().get_host_growth_pages",
+        "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
         "ctx.sched.pool.get_sequence().host_owned_pages",
         "ctx.sched.pool.get_sequence().host_pages_allocated",
@@ -63,7 +64,9 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().status",
         "ctx.sched.pool.get_sequence().total_decoded_before_eviction",
         "ctx.sched.pool.get_sequence().validate_metadata",
-        "gpu_manager.get_stats",
+        "gpu_manager.config",
+        "gpu_manager.count_exclusive_gpu_pages",
+        "gpu_manager.free_page_count_fast",
         "gpu_manager.is_initialized",
         "kv._make_boundary_decision_request",
         "seq.uuid",
@@ -179,9 +182,8 @@ class BoundaryPlanner:
         local_payload_error = None
         try:
             if gpu_manager is not None and gpu_manager.is_initialized:
-                gpu_stats = gpu_manager.get_stats()
-                local_free_pages = int(gpu_stats.num_free_pages)
-                local_total_pages = int(gpu_stats.num_total_pages)
+                local_free_pages = gpu_manager.free_page_count_fast()
+                local_total_pages = gpu_manager.config.num_pages
             else:
                 local_free_pages = 0
                 local_total_pages = 0
@@ -220,6 +222,11 @@ class BoundaryPlanner:
                         f"rank {ctx.facts.rank} _page_boundary_fast/decode_state",
                         allow_terminal_capacity_gap=is_completed,
                     )
+                    exclusive_pages = gpu_manager.count_exclusive_gpu_pages(seq.global_idx)
+                    additional_pages = seq.get_additional_gpu_pages_needed(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    )
                 except Exception as exc:
                     local_payload_error = (
                         f"decode {uuid}: {type(exc).__name__}: {exc}"
@@ -229,18 +236,23 @@ class BoundaryPlanner:
                     'decoded_length': seq.decoded_length,
                     'current_context_length': seq.current_context_length,
                     'gpu_pages_allocated': seq.gpu_pages_allocated,
+                    'exclusive_gpu_pages': exclusive_pages,
                     'eos_reached': seq.eos_reached,
                     'rep_detected': getattr(seq, '_rep_detected', False),
                     'completed': is_completed,
                     'completion_delivered': seq.completion_delivered,
-                    'additional_pages_needed': seq.get_additional_gpu_pages_needed(),
+                    'additional_pages_needed': additional_pages,
                     'assigned_rank': seq.assigned_rank,  # Include for consistency
                     # Option 1 (G>1): the serve-group id. The boundary validator keys
                     # group ownership on this (a uuid is reported by exactly its G
                     # contiguous ranks [g*G,(g+1)*G)), not on a single assigned_rank.
                     'decode_dp_group': seq.decode_dp_group,
                     # Host KV growth fields
-                    'needs_host_growth': seq.needs_host_kv_growth(chunk_size, max_step_tokens=ctx.facts.max_step_tokens),
+                    'needs_host_growth': seq.needs_host_kv_growth(
+                        chunk_size,
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    ),
                     'host_growth_pages': seq.get_host_growth_pages(chunk_size),
                     'host_pages_allocated': seq.host_pages_allocated,
                     'host_owned_pages': seq.host_owned_pages,
@@ -306,7 +318,10 @@ class BoundaryPlanner:
                 )
                 continue
             try:
-                pages_needed = seq.get_gpu_pages_for_two_page_buffer()
+                pages_needed = seq.get_gpu_pages_for_two_page_buffer(
+                    max_step_tokens=ctx.facts.max_step_tokens,
+                    crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                )
             except Exception as exc:
                 local_payload_error = (
                     f"load candidate {uuid} page count: {type(exc).__name__}: {exc}"
@@ -387,6 +402,15 @@ class BoundaryPlanner:
                         merged = dict(state)
                         merged['owning_rank'] = rank_idx
                         global_seq_state[uuid] = merged
+
+        # Physical sharing can differ across replicas. Only the smallest
+        # exclusive release is guaranteed usable by the entire TP group.
+        if _G_merge > 1:
+            for uuid, state in global_seq_state.items():
+                state['exclusive_gpu_pages'] = min(
+                    payload['seq_state'][uuid]['exclusive_gpu_pages']
+                    for payload in all_payloads if uuid in payload['seq_state']
+                )
 
         # Merge candidate state
         global_candidate_info = {}
