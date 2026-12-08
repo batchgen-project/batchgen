@@ -2237,6 +2237,88 @@ def test_shutdown_abort_watchdog_survives_thread_start_failure(monkeypatch):
     assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
 
 
+def test_shutdown_abort_watchdog_atomic_handoff_prevents_late_abort(monkeypatch):
+    """If the main loop claims teardown under teardown_lock after grace expiry,
+    the watchdog must skip abort dispatch completely instead of racing normal
+    process-group destruction."""
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.05)
+
+    loop_exited = threading.Event()
+    aborted = threading.Event()
+    teardown_lock = threading.Lock()
+    aborted_groups = []
+    exits = []
+
+    def enumerate_while_main_exits():
+        # Simulate the main loop retiring in the exact window between grace
+        # expiry and abort dispatch.
+        with teardown_lock:
+            loop_exited.set()
+            assert not aborted.is_set()
+        return ["pg0", "pg1"]
+
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=3,
+        shutdown_flag=_Flag(1),
+        loop_exited=loop_exited,
+        aborted=aborted,
+        live_process_groups=enumerate_while_main_exits,
+        abort_one_group=lambda g: aborted_groups.append(g),
+        exit_process=lambda code: exits.append(code),
+        teardown_lock=teardown_lock,
+    )
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert aborted_groups == []
+    assert not aborted.is_set()
+    assert exits == []
+
+
+def test_main_loop_coordinates_loop_exited_with_watchdog_teardown_lock():
+    """_server_worker_main_impl must share teardown_lock between the abort
+    watchdog and its finally-block loop_exited.set() so normal process-group
+    destruction and abort dispatch are mutually exclusive."""
+    impl = _worker_loop_function("_server_worker_main_impl")
+    watchdog_calls = [
+        node for node in ast.walk(impl)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_start_shutdown_abort_watchdog"
+    ]
+    assert len(watchdog_calls) == 1
+    assert any(
+        kw.arg == "teardown_lock"
+        and isinstance(kw.value, ast.Name)
+        and kw.value.id == "teardown_lock"
+        for kw in watchdog_calls[0].keywords
+    )
+    loop_try = next(
+        stmt for stmt in impl.body
+        if isinstance(stmt, ast.Try)
+        and any(isinstance(inner, ast.While) for inner in stmt.body)
+    )
+    assert any(
+        isinstance(stmt, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Name)
+            and item.context_expr.id == "teardown_lock"
+            for item in stmt.items
+        )
+        and any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "loop_exited"
+            and node.func.attr == "set"
+            for node in ast.walk(stmt)
+        )
+        for stmt in loop_try.finalbody
+    )
+
+
 def test_main_loop_has_exactly_one_abort_guard_at_its_boundary():
     """The guard belongs at the main-loop boundary, not sprinkled over the
     collective call sites, and the ordered teardown must run after it rather
