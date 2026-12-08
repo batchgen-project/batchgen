@@ -1003,10 +1003,10 @@ def _fused_moe_bf16_dual_tile_tma(
         BLOCK_M=64, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, NUM_CTAS=hot2_ctas,
         USE_BASE_OFFSET=False, num_warps=4, num_stages=3,
     )
+    # ms.wait_event(ev_cold) already joins aux_stream back onto ms before any
+    # local scratch tensor is freed; calling record_stream(aux_stream) here
+    # prevents CUDA-graph pool recycling across layers (+6 GiB across 77 layers).
     ms.wait_event(ev_cold)
-    for tensor in (x, c2, c3, s16, e16, n16, n64):
-        if hasattr(tensor, "record_stream"):
-            tensor.record_stream(aux_stream)
     _compact_weighted_sum_kernel[(m, triton.cdiv(h, 512))](
         c3, dst_pos, topk_weights.float().contiguous(), out,
         m, H=h, TOP_K=top_k, BLOCK_H=512, num_warps=4,

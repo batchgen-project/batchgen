@@ -1216,10 +1216,9 @@ def test_dual_tile_math_streams_and_out_cpu(routing, limit, cpu_triton_loader, m
             assert kw["CLAMP_SWIGLU"] == (limit is not None)
         if "USE_BASE_OFFSET" in kw:
             assert kw["USE_BASE_OFFSET"] == (kw["BLOCK_M"] == 16)
-    cold1, cold2 = state.launches[1][2], state.launches[2][2]
-    expected_recorded = (x, cold1[2], cold2[2], s16, e16, n16, n64)
-    assert [id(tensor) for tensor, stream in state.recorded] == [id(tensor) for tensor in expected_recorded]
-    assert all(stream is state.aux for tensor, stream in state.recorded)
+    # ms.wait_event(ev_cold) already joins aux_stream before scratch frees;
+    # record_stream(aux_stream) must NOT be called (breaks graph-pool reuse).
+    assert not state.recorded
     # Repeated invocation reuses events/stream and recomputes counts after routing changes.
     ids.fill_(-1)
     result = kernel.fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=limit)
