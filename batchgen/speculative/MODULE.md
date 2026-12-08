@@ -3,8 +3,8 @@
 This package supplies CPU policy decisions, tensor chain acceptance and injected
 decode-step adapters. Runtime entrypoints construct executors through the process
 composition root. No worker, scheduler or server implementations are imported.
-This stage supplies scaffolding; it does not enable a serving decode loop or ship
-a production drafter, GPU KV writer, CUDA graph or pinned readback implementation.
+The registered algorithms are eager PyTorch implementations. They do not enable
+a serving decode loop, GPU KV writer, CUDA graph or pinned readback backend.
 
 `AdaptiveSpecSchedulingPolicy` makes constant-time decisions from concurrency and
 an acceptance EMA. Retirement consumes the contract's B counts in O(B); EMA state
@@ -58,3 +58,95 @@ wait-only tasks need a non-blocking error adapter before they can be registered.
 Both pool events and task results must retire before source references are
 released. Failed offloads latch an error and prevent row reclamation/reset;
 they never advance a successful durability watermark.
+
+
+## Algorithm providers
+
+The composition root exposes `create_spec_algorithm(name, cfg=...)` for `eagle3`,
+`dflash`, `mtp` and `dfly`. Registry discovery remains independent of PyTorch;
+providers import lazily when constructed. Unknown names fail immediately. Pass
+an already loaded algorithm to `create_decode_step_executor`. Each algorithm
+honors the selected depth, including zero and empty batches. CPU tests use small
+hidden dimensions with the complete proposal widths; they do not establish
+released-checkpoint parity or serving performance.
+
+`load(engine, draft_path, cfg)` requires an explicit frozen algorithm config
+at construction or load. A mapping can contain config fields and `state_dict`.
+External heads require exactly one state dict or checkpoint path; directories
+resolve `model.safetensors`, and tensor-only PyTorch checkpoints are supported.
+Keys, tensor shapes and dtypes must match exactly. There is no random-weight
+fallback. Native providers may obtain `mtp_state_dict` or `dfly_state_dict` from
+the engine. They also accept the corresponding native checkpoint prefixes.
+Supply only the drafter's state, not an entire target checkpoint.
+
+Engine handles declare `model_name`, `has_linear_attention_state`, `device` and
+`dtype` (BF16 or FP32). They expose callable `target_embed_tokens(ids)` and
+`target_lm_head(hidden)`. The head must return the complete global vocabulary;
+the callable owns any TP communication. Algorithms never inspect target weight
+storage. HY4's callable must preserve FP32-output projection. Recurrent target
+state is rejected at load and executor construction until the capability
+explicitly supports checkpoint/rollback.
+
+- EAGLE-3 fuses its ordered target taps, concatenates normalized embeddings and
+  features for a single decoder's Q/K/V projections, and autoregresses. Optional
+  hot-vocabulary logits scatter through absolute `d2t` token IDs before FP32
+  normalization; `t2d` must be its exact inverse, with -1 outside the hot set.
+  RoPE supports explicit linear and Llama-3 frequency scaling. Frequency math
+  stays FP32 even when the drafter weights and activations are BF16.
+- DFlash caches each target tap's projected conditioning K/V. One non-causal
+  forward processes the full configured block, even for a shorter selected
+  draft depth. `sample_from_anchor` selects output positions starting at zero
+  or one. Query-block K/V never become durable conditioning.
+- Native MTP applies `enorm(embed) || hnorm(previous_hidden)`, `eh_proj`, an
+  injected `engine.mtp_decoder`, and `shared_head.norm` before target projection.
+  The decoder remains a shared module: no dense substitute for native MLA/MoE
+  is constructed. Its signature is `(hidden, positions, *, context, metadata)`
+  returning `(hidden, k, v)`. Metadata carries the view, `mtp_layer_idx` and
+  `index_share_for_mtp_iteration`. When private KV is enabled, K/V must use the
+  configured `[B,T,num_key_value_heads,head_dim]` representation. A model adapter
+  owns any translation of native compressed storage and index-sharing metadata.
+- HY4 DFly retains the fixed fusion/correction/confidence/final-norm keys and
+  every per-layer MLA key from the model weight map. It performs one block
+  forward followed by sequential hidden correction using the preceding sampled
+  token. Fusion uses the learned gate directly. Confidence is diagnostic device
+  state; it does not truncate the selected proposal. DFly reads target latent
+  KV through `engine.target_kv_provider(view, *, kv_layer, index_layer,
+  query_positions) -> DflyTargetKV`. The provider returns normalized latent KV,
+  rotated keys and the exact per-query context mask after target sparse index
+  selection. Query KV is ephemeral, so DFly declares no private draft KV.
+  With `dfly_enable_ihc`, target taps are `[B,T,hc_mult,H]` (or `[B,hc_mult,H]`
+  for one position). `engine.target_hidden_reduce` applies the target's learned
+  carrier reduction; missing reducers fail loudly. This flag enables carrier
+  input handling, not iHC inside the released dense draft blocks.
+
+## Draft state and alignment
+
+Prefill/resume requires complete, right-padded target taps `[B,T,H]` and device
+context lengths in `view.state.cache_seqlens`. EAGLE-3 and native MTP also need
+`view.input_ids [B,T]`. The target's first sampled output is the next proposal's
+anchor, provided through `last_tokens`; it is not pre-committed to draft KV.
+The caller supplies identical row epochs to prefill, proposal and commit.
+
+An autoregressive cache entry pairs target feature h[t-1] with token[t]'s
+embedding, so prompt prefill creates T-1 entries. After verify accepts n outputs
+(including the replacement/bonus), commit discards all speculative entries and
+replays the anchor plus n-1 accepted drafts with verified target features. It
+adds n entries; the new bonus remains the next anchor. This also handles K=0.
+The next proposal uses the final accepted target tap, never a rejected suffix.
+DFlash instead appends the n verified target conditioning entries. Neither
+algorithm mutates the adapter's shared cache lengths or token state.
+
+`DraftKVCacheStore(max_tokens=...)` reserves a fixed per-sequence capacity. Its
+`rollback(ids, accepted_counts)` argument is an **absolute new logical length**,
+not an increment or the adapter's acceptance count. Lengths stay on device;
+`slice_active` returns padded K/V plus device lengths and a mask. Stats expose
+allocation sizes from tensor metadata and logical lengths as tensors. Overflow
+fails; no capacity growth or host length mirror is hidden in the hot path.
+The eager reference gathers padded buffers and is not a serving memory planner.
+
+Finish and eviction drop private state. Resume rebuilds it from the complete
+restored context. Private draft KV has no host mirror: it is disposable derived
+state, and reconstruction is mandatory before reuse. Target KV remains owned
+by the injected backend. Native decoder binding, HY4 sparse-context selection
+and learned carrier reduction must be supplied by model integration; these
+algorithm modules do not modify model loading or worker execution.

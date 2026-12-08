@@ -14,12 +14,45 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
         "batchgen.speculative.policy",
+        "batchgen.speculative.algorithms.dflash",
+        "batchgen.speculative.algorithms.eagle3",
+        "batchgen.speculative.algorithms.mtp",
         "batchgen.speculative.spec_adapter",
         "batchgen.speculative.vanilla_adapter",
     ),
 }
 
-_ALGORITHMS: dict[str, Callable[..., SpecAlgorithm]] = {}
+
+def _eagle3(**kwargs):
+    from batchgen.speculative.algorithms.eagle3 import Eagle3Algorithm
+
+    return Eagle3Algorithm(**kwargs)
+
+
+def _dflash(**kwargs):
+    from batchgen.speculative.algorithms.dflash import DFlashAlgorithm
+
+    return DFlashAlgorithm(**kwargs)
+
+
+def _mtp(**kwargs):
+    from batchgen.speculative.algorithms.mtp import NativeMtpAlgorithm
+
+    return NativeMtpAlgorithm(**kwargs)
+
+
+def _dfly(**kwargs):
+    from batchgen.speculative.algorithms.mtp import HyV4DflyAlgorithm
+
+    return HyV4DflyAlgorithm(**kwargs)
+
+
+_ALGORITHMS: dict[str, Callable[..., SpecAlgorithm]] = {
+    "eagle3": _eagle3,
+    "dflash": _dflash,
+    "mtp": _mtp,
+    "dfly": _dfly,
+}
 
 
 def register_spec_algorithm(

@@ -21,6 +21,7 @@ from batchgen.models.composition import (
 )
 from batchgen.speculative.composition import (
     create_decode_step_executor,
+    create_spec_algorithm,
     create_spec_scheduling_policy,
     list_spec_algorithms,
 )
@@ -37,6 +38,7 @@ MODULE_CONTRACT = {
 
 __all__ = [
     "create_decode_step_executor",
+    "create_spec_algorithm",
     "create_spec_scheduling_policy",
     "list_spec_algorithms",
     "UnknownModelByteSizeError",

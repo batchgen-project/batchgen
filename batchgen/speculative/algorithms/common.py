@@ -1,0 +1,694 @@
+"""Pure tensor building blocks and lifecycle shared by speculative providers."""
+
+from __future__ import annotations
+
+from dataclasses import fields
+from pathlib import Path
+from typing import Mapping
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from batchgen.contracts.spec_algorithm import SpecDraftPlan
+from batchgen.speculative.accept import (
+    greedy_chain_accept,
+    stochastic_chain_accept,
+)
+from batchgen.speculative.algorithms.draft_kv import DraftKVCacheStore
+
+MODULE_CONTRACT = {
+    "purpose": "Supply tensor reference layers, strict loading and private sequence lifecycle.",
+    "state_lifetime": "round",
+    "owned_mutable_state": (
+        "AlgorithmBase.head",
+        "AlgorithmBase.cache",
+        "AlgorithmBase._rows",
+        "AlgorithmBase._pending",
+        "AlgorithmBase._proposals",
+        "AlgorithmBase._loaded",
+        "AutoregressiveAlgorithm._bases",
+    ),
+    "allowed_collaborators": (
+        "batchgen.contracts.spec_algorithm",
+        "batchgen.speculative.accept",
+        "batchgen.speculative.algorithms.draft_kv",
+    ),
+}
+
+
+def validate_dimensions(cfg):
+    for name in (
+        "hidden_size",
+        "intermediate_size",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "head_dim",
+    ):
+        value = getattr(cfg, name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if cfg.num_attention_heads % cfg.num_key_value_heads:
+        raise ValueError("query heads must be divisible by KV heads")
+    if cfg.head_dim % 2:
+        raise ValueError("RoPE head_dim must be even")
+    if not cfg.rms_norm_eps > 0:
+        raise ValueError("rms_norm_eps must be positive")
+    layers = cfg.hidden_state_layers
+    if (
+        not isinstance(layers, tuple)
+        or not layers
+        or any(type(i) is not int or i < 0 for i in layers)
+        or len(set(layers)) != len(layers)
+    ):
+        raise ValueError(
+            "hidden_state_layers must be unique nonnegative layer ids"
+        )
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, width, eps):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(width))
+        self.eps = eps
+
+    def forward(self, x):
+        normalized = x.float() * torch.rsqrt(
+            x.float().square().mean(-1, keepdim=True) + self.eps
+        )
+        return (normalized * self.weight.float()).to(x.dtype)
+
+
+class Rotary(nn.Module):
+    def __init__(
+        self,
+        dim,
+        theta=10000.0,
+        factor=1.0,
+        *,
+        interleaved=False,
+        rope_type="linear",
+        original_context=8192,
+        low_freq_factor=1.0,
+        high_freq_factor=4.0,
+    ):
+        super().__init__()
+        if theta <= 0 or factor <= 0 or dim % 2:
+            raise ValueError("invalid rotary configuration")
+        if rope_type not in ("linear", "llama3"):
+            raise ValueError("unsupported rotary scaling type")
+        if original_context <= 0 or not 0 < low_freq_factor < high_freq_factor:
+            raise ValueError("invalid frequency scaling configuration")
+        self.dim, self.theta = dim, theta
+        self.rope_type = rope_type
+        self.original_context = original_context
+        self.low_freq_factor = low_freq_factor
+        self.high_freq_factor = high_freq_factor
+        self.factor = factor
+        self.interleaved = interleaved
+
+    def forward(self, x, positions):
+        # Construct in FP32: Module.to(bfloat16) must not round RoPE frequencies.
+        frequency = self.theta ** (
+            -torch.arange(0, self.dim, 2, dtype=torch.float32, device=x.device)
+            / self.dim
+        )
+        if self.rope_type == "linear":
+            frequency = frequency / self.factor
+        else:
+            wavelength = 2 * torch.pi / frequency
+            smooth = (
+                self.original_context / wavelength - self.low_freq_factor
+            ) / (self.high_freq_factor - self.low_freq_factor)
+            mixed = (1 - smooth) * frequency / self.factor + smooth * frequency
+            frequency = torch.where(
+                wavelength > self.original_context / self.low_freq_factor,
+                frequency / self.factor,
+                torch.where(
+                    wavelength < self.original_context / self.high_freq_factor,
+                    frequency,
+                    mixed,
+                ),
+            )
+        angles = positions.float()[..., None, None] * frequency
+        cos, sin = angles.cos(), angles.sin()
+        a, b = (
+            (x[..., ::2], x[..., 1::2])
+            if self.interleaved
+            else x.chunk(2, dim=-1)
+        )
+        left, right = (
+            a.float() * cos - b.float() * sin,
+            b.float() * cos + a.float() * sin,
+        )
+        if self.interleaved:
+            return torch.stack((left, right), dim=-1).flatten(-2).to(x.dtype)
+        return torch.cat((left, right), dim=-1).to(x.dtype)
+
+
+class GatedMLP(nn.Module):
+    def __init__(self, hidden_size, intermediate_size):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+def attend(q, k, v, mask, *, sink=None):
+    """[B,T,heads,D] tensors; True mask entries are visible. Softmax is FP32."""
+    repeats = q.shape[2] // k.shape[2]
+    k = k.repeat_interleave(repeats, dim=2)
+    v = v.repeat_interleave(repeats, dim=2)
+    scores = (
+        torch.einsum("bthd,bshd->bhts", q.float(), k.float())
+        * q.shape[-1] ** -0.5
+    )
+    scores = scores.masked_fill(~mask[:, None], float("-inf"))
+    if sink is not None:
+        extra = sink.float()[None, :, None, None].expand(
+            scores.shape[:-1] + (1,)
+        )
+        probs = torch.softmax(torch.cat((scores, extra), dim=-1), dim=-1)[
+            ..., :-1
+        ]
+    else:
+        probs = torch.softmax(scores, dim=-1)
+    return torch.einsum("bhts,bshd->bthd", probs, v.float()).to(q.dtype)
+
+
+class Attention(nn.Module):
+    def __init__(self, cfg, input_size=None):
+        super().__init__()
+        h = cfg.hidden_size if input_size is None else input_size
+        self.num_heads = cfg.num_attention_heads
+        self.num_kv_heads = cfg.num_key_value_heads
+        self.head_dim = cfg.head_dim
+        self.q_proj = nn.Linear(h, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(
+            h, self.num_kv_heads * self.head_dim, bias=False
+        )
+        self.v_proj = nn.Linear(
+            h, self.num_kv_heads * self.head_dim, bias=False
+        )
+        self.o_proj = nn.Linear(
+            self.num_heads * self.head_dim, cfg.hidden_size, bias=False
+        )
+        self.rotary = Rotary(
+            self.head_dim,
+            getattr(cfg, "rope_theta", 10000.0),
+            getattr(cfg, "rope_scaling_factor", 1.0),
+            rope_type=getattr(cfg, "rope_type", "linear"),
+            original_context=getattr(cfg, "rope_original_context", 8192),
+            low_freq_factor=getattr(cfg, "rope_low_freq_factor", 1.0),
+            high_freq_factor=getattr(cfg, "rope_high_freq_factor", 4.0),
+        )
+
+    def project_kv(self, x, positions):
+        shape = (*x.shape[:2], self.num_kv_heads, self.head_dim)
+        return self.rotary(
+            self.k_proj(x).reshape(shape), positions
+        ), self.v_proj(x).reshape(shape)
+
+    def forward(self, x, positions, *, context=None, causal=True):
+        q = self.rotary(
+            self.q_proj(x).reshape(*x.shape[:2], self.num_heads, self.head_dim),
+            positions,
+        )
+        k, v = self.project_kv(x, positions)
+        local_mask = torch.ones(
+            (*x.shape[:2], x.shape[1]), dtype=torch.bool, device=x.device
+        )
+        if causal:
+            p = torch.arange(x.shape[1], device=x.device)
+            local_mask = local_mask & (p[None, :] <= p[:, None])[None]
+        if context is None:
+            all_k, all_v, mask = k, v, local_mask
+        else:
+            all_k, all_v = (
+                torch.cat((context.k, k), dim=1),
+                torch.cat((context.v, v), dim=1),
+            )
+            visible = (
+                torch.arange(context.k.shape[1], device=x.device)[None]
+                < context.lengths[:, None]
+            )
+            mask = torch.cat(
+                (visible[:, None].expand(-1, x.shape[1], -1), local_mask),
+                dim=-1,
+            )
+        output = attend(q, all_k, all_v, mask).flatten(-2)
+        return self.o_proj(output), k, v
+
+
+class DecoderLayer(nn.Module):
+    """Dense Llama decoder; also an explicit injectable native-block test backend."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.self_attn = Attention(cfg)
+        self.post_attention_layernorm = RMSNorm(
+            cfg.hidden_size, cfg.rms_norm_eps
+        )
+        self.mlp = GatedMLP(cfg.hidden_size, cfg.intermediate_size)
+
+    def forward(self, hidden, positions, *, context=None, metadata=None):
+        update, k, v = self.self_attn(
+            self.input_layernorm(hidden), positions, context=context
+        )
+        hidden = hidden + update
+        return hidden + self.mlp(self.post_attention_layernorm(hidden)), k, v
+
+
+def checkpoint_state(path, state):
+    if (path is None) == (state is None):
+        raise ValueError("supply exactly one checkpoint path or state_dict")
+    if path is not None:
+        path = Path(path)
+        if path.is_dir():
+            path = path / "model.safetensors"
+        if path.suffix == ".safetensors":
+            from safetensors.torch import load_file
+
+            state = load_file(str(path), device="cpu")
+        else:
+            state = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(state, Mapping):
+        raise TypeError("checkpoint must contain a state_dict mapping")
+    if "state_dict" in state:
+        if len(state) != 1:
+            raise ValueError("wrapped checkpoint must contain only state_dict")
+        state = state["state_dict"]
+    if not isinstance(state, Mapping) or any(
+        not isinstance(v, torch.Tensor) for v in state.values()
+    ):
+        raise TypeError("state_dict values must be tensors")
+    return dict(state)
+
+
+def strict_load(module, state):
+    expected = module.state_dict()
+    if set(state) != set(expected):
+        raise ValueError(
+            f"checkpoint keys mismatch: missing={sorted(set(expected) - set(state))}, unexpected={sorted(set(state) - set(expected))}"
+        )
+    for name, tensor in state.items():
+        if (
+            tensor.shape != expected[name].shape
+            or tensor.dtype != expected[name].dtype
+        ):
+            raise ValueError(f"checkpoint shape/dtype mismatch for {name}")
+    module.load_state_dict(state, strict=True)
+    module.eval().requires_grad_(False)
+
+
+class AlgorithmBase:
+    """Borrow model callables, own row features; shared row state remains immutable.
+
+    The engine declares model_name, has_linear_attention_state, dtype and device.
+    Lifecycle views carry state.batch_key/row_epochs/cache_seqlens. Full-context
+    prefill/resume uses [B,T,H] taps and, for recurrent drafters, view.input_ids.
+    Prefill lengths are state.cache_seqlens; padding is always a right suffix.
+    """
+
+    config_type = None
+    name = ""
+
+    def __init__(
+        self,
+        cfg=None,
+        *,
+        max_cache_tokens=4096,
+        sampling="greedy",
+        temperature=1.0,
+    ):
+        self.cfg = self.config_type(**cfg) if isinstance(cfg, Mapping) else cfg
+        if self.cfg is not None and not isinstance(self.cfg, self.config_type):
+            raise TypeError("invalid algorithm config")
+        if sampling not in ("greedy", "stochastic") or not temperature > 0:
+            raise ValueError("invalid sampling configuration")
+        self.sampling = sampling
+        self.temperature = temperature
+        self.cache = DraftKVCacheStore(max_tokens=max_cache_tokens)
+        self._rows = {}
+        self._pending = {}
+        self._proposals = 0
+        self._loaded = False
+        self.head = None
+
+    def _configure(self, engine, cfg):
+        if self._loaded or self._rows:
+            raise RuntimeError("algorithm already loaded")
+        options = dict(cfg) if isinstance(cfg, Mapping) else {}
+        if isinstance(cfg, self.config_type):
+            configured = cfg
+        else:
+            values = {
+                f.name: options.pop(f.name)
+                for f in fields(self.config_type)
+                if f.name in options
+            }
+            configured = self.config_type(**values) if values else self.cfg
+        if configured is None:
+            raise ValueError("algorithm config is required")
+        if self.cfg is not None and self.cfg != configured:
+            raise ValueError("load config differs from constructor config")
+        self.cfg = configured
+        if set(options) - {"state_dict"}:
+            raise ValueError(
+                f"unknown load options: {sorted(set(options) - {'state_dict'})}"
+            )
+        if type(engine.has_linear_attention_state) is not bool:
+            raise TypeError(
+                "engine must declare linear attention state explicitly"
+            )
+        self.capability.validate_model(
+            engine.model_name,
+            has_linear_attention_state=engine.has_linear_attention_state,
+        )
+        if engine.dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(
+                "draft activations must use released BF16 or FP32 precision"
+            )
+        self.device, self.dtype = torch.device(engine.device), engine.dtype
+        self.target_embed_tokens = engine.target_embed_tokens
+        if not callable(self.target_embed_tokens):
+            raise TypeError("target_embed_tokens must be callable")
+        self.target_lm_head = getattr(engine, "target_lm_head", None)
+        if self.capability.requires_target_lm_head_ref and not callable(
+            self.target_lm_head
+        ):
+            raise TypeError("target_lm_head must be callable")
+        return options.get("state_dict")
+
+    def _require(self, view):
+        if not self._loaded:
+            raise RuntimeError("algorithm must be loaded before use")
+        ids = view.state.batch_key
+        for seq, epoch in zip(ids, view.state.row_epochs):
+            if seq not in self._rows or self._rows[seq][0] != epoch:
+                raise ValueError(
+                    "sequence must be primed with the current row epoch"
+                )
+        return ids
+
+    def _taps(self, taps, batch):
+        result = {}
+        for layer in self.cfg.hidden_state_layers:
+            if layer not in taps:
+                raise ValueError(f"missing hidden tap {layer}")
+            x = taps[layer]
+            if x.ndim == 2:
+                x = x[:, None]
+            if (
+                x.ndim != 3
+                or x.shape[0] != batch
+                or x.shape[-1] != self.cfg.hidden_size
+            ):
+                raise ValueError("hidden taps must be [B,T,H]")
+            if x.device != self.device or x.dtype != self.dtype:
+                raise ValueError(
+                    "hidden taps must match the released device and dtype"
+                )
+            result[layer] = x
+        if len({x.shape[1] for x in result.values()}) != 1:
+            raise ValueError("tap widths must agree")
+        return result
+
+    def _last_taps(self, ids):
+        return {
+            layer: torch.stack([self._rows[i][1][layer] for i in ids], dim=0)[
+                :, None
+            ]
+            for layer in self.cfg.hidden_state_layers
+        }
+
+    def _save_taps(self, view, taps, counts, *, initial=False):
+        for row, (seq, epoch) in enumerate(
+            zip(view.state.batch_key, view.state.row_epochs)
+        ):
+            values = {}
+            for layer, x in taps.items():
+                chosen = (
+                    x[row]
+                    .gather(
+                        0, (counts[row] - 1).clamp_min(0).expand(1, x.shape[-1])
+                    )
+                    .squeeze(0)
+                )
+                values[layer] = (
+                    chosen
+                    if initial
+                    else torch.where(
+                        counts[row] > 0, chosen, self._rows[seq][1][layer]
+                    )
+                )
+            self._rows[seq] = (epoch, values)
+
+    def _prime(self, view, hidden_taps):
+        if not self._loaded:
+            raise RuntimeError("algorithm must be loaded before prefill")
+        ids = view.state.batch_key
+        if any(seq in self._rows for seq in ids):
+            raise ValueError("sequence already primed; evict before resume")
+        taps = self._taps(hidden_taps, len(ids))
+        width = next(iter(taps.values())).shape[1]
+        counts = view.state.cache_seqlens.to(torch.int64)
+        torch._assert_async(
+            ((counts > 0) & (counts <= width)).all(),
+            "prefill requires complete context taps",
+        )
+        self._save_taps(view, taps, counts, initial=True)
+        if self.capability.has_draft_kv:
+            self.cache.allocate(
+                ids,
+                self.capability.draft_kv_layers,
+                self.cfg.num_key_value_heads,
+                self.cfg.head_dim,
+                self.dtype,
+                self.device,
+            )
+        return taps, counts
+
+    def _begin(self, view):
+        ids = self._require(view)
+        if not 0 <= view.draft_k <= self.capability.max_draft_k:
+            raise ValueError("draft depth exceeds capability")
+        if any(seq in self._pending for seq in ids):
+            raise RuntimeError("proposal is already pending")
+        for seq in ids:
+            self._pending[seq] = True
+        self._proposals += 1
+        return ids
+
+    def _end(self, view):
+        ids = self._require(view)
+        if any(seq not in self._pending for seq in ids):
+            raise RuntimeError("commit requires a pending proposal")
+        for seq in ids:
+            del self._pending[seq]
+        return ids
+
+    def _sample(self, logits):
+        if logits.shape[-1] != self.cfg.vocab_size:
+            raise ValueError(
+                "target lm_head must return the complete global vocabulary"
+            )
+        probs = torch.softmax(logits.float() / self.temperature, dim=-1)
+        if self.sampling == "greedy":
+            return logits.argmax(dim=-1), None
+        # Inverse CDF uses resident random draws and handles empty batches.
+        cdf = probs.cumsum(-1)
+        draws = (
+            torch.rand((*probs.shape[:-1], 1), device=probs.device)
+            * cdf[..., -1:]
+        )
+        tokens = (cdf <= draws).sum(-1).clamp_max(probs.shape[-1] - 1)
+        return tokens, probs
+
+    def _empty(self, batch, k=0):
+        tokens = torch.empty((batch, k), dtype=torch.int64, device=self.device)
+        probs = (
+            torch.empty(
+                (batch, k, self.cfg.vocab_size),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            if self.sampling == "stochastic"
+            else None
+        )
+        return SpecDraftPlan(k, tokens, probs)
+
+    def accept(self, proposal, verify, view):
+        args = dict(
+            row_finished_mask=view.state.row_finished_mask,
+            remaining_budget=view.write_widths.clamp(
+                max=view.plan.step_advance_cap
+            ),
+            eos_token_ids=view.state.eos_token_ids,
+        )
+        if self.sampling == "greedy":
+            return greedy_chain_accept(proposal.tokens, verify.logits, **args)
+        if proposal.draft_probs is None:
+            raise ValueError(
+                "stochastic acceptance requires sampled draft probabilities"
+            )
+        return stochastic_chain_accept(
+            proposal.tokens,
+            proposal.draft_probs,
+            torch.softmax(verify.logits.float() / self.temperature, -1),
+            uniform_samples=torch.rand(
+                verify.logits.shape[:2], device=self.device
+            ),
+            **args,
+        )
+
+    def on_sequences_finished(self, ids):
+        self.on_sequences_evicted(ids)
+
+    def on_sequences_evicted(self, ids):
+        if self.capability.has_draft_kv:
+            self.cache.evict(ids)
+        for seq in ids:
+            self._rows.pop(seq, None)
+            self._pending.pop(seq, None)
+
+    def on_sequences_resumed(self, view, hidden_taps):
+        self.on_prefill(view, hidden_taps, view.state.last_tokens)
+
+    def stats(self):
+        return {
+            "name": self.name,
+            "proposals": self._proposals,
+            "active_sequences": len(self._rows),
+            "draft_kv": self.cache.stats(),
+        }
+
+
+class AutoregressiveAlgorithm(AlgorithmBase):
+    """Replay committed inputs with target features, never retain speculative features.
+
+    A cache entry pairs target h[t-1] with embed(token[t]). Prefill therefore
+    primes T-1 entries. Verify accepts n outputs but processes the anchor and
+    n-1 drafts; replay adds n entries. The new bonus remains the next anchor.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bases = {}
+
+    def _run(self, view, taps, tokens, positions, counts=None):
+        hidden = self.head.fuse(taps)
+        return self._step(view, hidden, tokens, positions, counts)
+
+    def _step(self, view, hidden, tokens, positions, counts=None):
+        ids = view.state.batch_key
+        context = (
+            self.cache.slice_active(ids, 0)
+            if self.capability.has_draft_kv
+            else None
+        )
+        embedded = self.target_embed_tokens(tokens)
+        hidden, k, v = self.head.step(
+            hidden,
+            embedded,
+            positions,
+            context=context,
+            metadata=self._metadata(view),
+        )
+        if self.capability.has_draft_kv:
+            self.cache.append(ids, 0, k, v, counts=counts)
+        return hidden
+
+    def _metadata(self, view):
+        return {"view": view}
+
+    @torch.no_grad()
+    def on_prefill(self, view, hidden_taps, first_tokens):
+        taps, counts = self._prime(view, hidden_taps)
+        if not view.state.batch_key:
+            return
+        width = next(iter(taps.values())).shape[1]
+        if width > 1:
+            inputs = getattr(view, "input_ids", None)
+            if inputs is None or inputs.shape != (
+                len(view.state.batch_key),
+                width,
+            ):
+                raise ValueError(
+                    "autoregressive prefill/resume requires complete input_ids [B,T]"
+                )
+            tokens = inputs[:, 1:]
+            positions = torch.arange(1, width, device=self.device)[
+                None
+            ].expand_as(tokens)
+            self._run(
+                view,
+                {l: x[:, :-1] for l, x in taps.items()},
+                tokens,
+                positions,
+                counts=(counts - 1).clamp_min(0),
+            )
+
+    @torch.no_grad()
+    def propose(self, view, hidden_taps, last_tokens):
+        ids = self._begin(view)
+        if self.capability.has_draft_kv:
+            lengths = self.cache.lengths(ids)
+            self._bases.update(
+                {seq: lengths[row].clone() for row, seq in enumerate(ids)}
+            )
+        if not ids or view.draft_k == 0:
+            return self._empty(len(ids), view.draft_k)
+        hidden = self.head.fuse(self._last_taps(ids))
+        token = last_tokens[:, None]
+        tokens, probabilities = [], []
+        for step in range(view.draft_k):
+            positions = view.state.cache_seqlens[:, None].to(torch.int64) + step
+            hidden = self._step(view, hidden, token, positions)
+            logits = self.head.project(hidden, self.target_lm_head)
+            token, probs = self._sample(logits)
+            tokens.append(token)
+            if probs is not None:
+                probabilities.append(probs)
+        return SpecDraftPlan(
+            view.draft_k,
+            torch.cat(tokens, dim=1),
+            torch.cat(probabilities, dim=1) if probabilities else None,
+        )
+
+    @torch.no_grad()
+    def on_commit(self, view, acc, verify):
+        ids = self._end(view)
+        if not ids:
+            return
+        taps = self._taps(verify.hidden_taps, len(ids))
+        width = view.draft_k + 1
+        if any(x.shape[1] != width for x in taps.values()):
+            raise ValueError("verify hidden taps must have K+1 positions")
+        if self.capability.has_draft_kv:
+            self.cache.rollback(
+                ids, torch.stack([self._bases.pop(seq) for seq in ids])
+            )
+        previous = self._last_taps(ids)
+        paired = {
+            l: torch.cat((previous[l], x[:, :-1]), dim=1)
+            for l, x in taps.items()
+        }
+        inputs = torch.cat(
+            (view.state.last_tokens[:, None], acc.tokens[:, :-1].clamp_min(0)),
+            dim=1,
+        )
+        positions = view.state.cache_seqlens[:, None].to(
+            torch.int64
+        ) + torch.arange(width, device=self.device)
+        self._run(view, paired, inputs, positions, counts=acc.counts)
+        self._save_taps(view, taps, acc.counts)
+
+    def on_sequences_evicted(self, ids):
+        super().on_sequences_evicted(ids)
+        for seq in ids:
+            self._bases.pop(seq, None)
