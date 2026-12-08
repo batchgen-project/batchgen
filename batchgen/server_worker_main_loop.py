@@ -343,6 +343,7 @@ def _start_shutdown_abort_watchdog(
 	live_process_groups: Optional[Any] = None,
 	abort_one_group: Optional[Any] = None,
 	exit_process: Optional[Any] = None,
+	teardown_lock: Optional[Any] = None,
 ) -> Optional[threading.Thread]:
 	"""Let a collective blocked at teardown return instead of hanging.
 
@@ -369,6 +370,7 @@ def _start_shutdown_abort_watchdog(
 	"""
 	if shutdown_flag is None:
 		return None
+	handoff_lock = teardown_lock if teardown_lock is not None else threading.Lock()
 	enumerate_groups = live_process_groups or _live_process_groups
 	abort_group = abort_one_group or _abort_one_process_group
 	def _record_and_exit(code: int) -> None:
@@ -493,31 +495,40 @@ def _start_shutdown_abort_watchdog(
 				"no-groups",
 			)
 			return
+		# Atomically claim abort dispatch against normal teardown: if the main
+		# loop already retired under handoff_lock, skip abort dispatch so normal
+		# _destroy_process_groups_in_creation_order never races an abort thread.
 		# Publish aborted only once a thread actually starts (and inside
 		# _abort_entry before abort_group runs) so a failed Thread.start()
-		# can never expose a transient false-positive aborted window.
+		# can never expose a transient false-positive aborted window. Never log
+		# or perform blocking I/O while holding handoff_lock.
 		started_aborts = 0
-		for index, group in enumerate(groups):
-			try:
-				threading.Thread(
-					target=_abort_entry,
-					args=(group, str(index)),
-					name=f"worker-shutdown-abort-{global_rank}-{index}",
-					daemon=True,
-				).start()
-				aborted.set()
-				started_aborts += 1
-			except BaseException:
-				exc = sys.exc_info()
-				_log_nonblocking(
-					lambda idx=index, err=exc: logging.warning(
-						"[shutdown] rank %s failed to start abort thread for process group %s",
-						global_rank,
-						idx,
-						exc_info=err,
-					),
-					f"abort-start-err-{index}",
-				)
+		start_errors = []
+		with handoff_lock:
+			if loop_exited.is_set():
+				return
+			for index, group in enumerate(groups):
+				try:
+					threading.Thread(
+						target=_abort_entry,
+						args=(group, str(index)),
+						name=f"worker-shutdown-abort-{global_rank}-{index}",
+						daemon=True,
+					).start()
+					aborted.set()
+					started_aborts += 1
+				except BaseException:
+					start_errors.append((index, sys.exc_info()))
+		for index, exc in start_errors:
+			_log_nonblocking(
+				lambda idx=index, err=exc: logging.warning(
+					"[shutdown] rank %s failed to start abort thread for process group %s",
+					global_rank,
+					idx,
+					exc_info=err,
+				),
+				f"abort-start-err-{index}",
+			)
 		if started_aborts > 0:
 			_log_nonblocking(
 				lambda count=started_aborts: logging.warning(
@@ -1173,7 +1184,14 @@ def _server_worker_main_impl(
 	# shutdown flag alone, so arming it here cannot affect serving.
 	loop_exited = threading.Event()
 	aborted = threading.Event()
-	_start_shutdown_abort_watchdog(global_rank, shutdown_flag, loop_exited, aborted)
+	teardown_lock = threading.Lock()
+	_start_shutdown_abort_watchdog(
+		global_rank,
+		shutdown_flag,
+		loop_exited,
+		aborted,
+		teardown_lock=teardown_lock,
+	)
 	exit_path = EXIT_PATH_SENTINEL
 	try:
 		while True:
@@ -1323,8 +1341,10 @@ def _server_worker_main_impl(
 		# Tell the watchdog the loop is done BEFORE the ordered teardown below:
 		# that teardown releases a large registered mapping and can take
 		# minutes, and it must never be mistaken for a loop still running and
-		# aborted underneath.
-		loop_exited.set()
+		# aborted underneath.  Coordinate under teardown_lock so normal process
+		# group destruction and per-group abort dispatch are mutually exclusive.
+		with teardown_lock:
+			loop_exited.set()
 
 	# Cleanup.  Keep the engine alive until its worker threads stop, then drop
 	# the storage mapping only after all non-owning references are gone.  The
