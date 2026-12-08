@@ -759,23 +759,11 @@ def _worker_shutdown_callback_impl(
 			or teardown_state.get("abort_dispatching", False)
 		):
 			return
-	start = time.monotonic()
 	try:
 		if dist.is_available() and dist.is_initialized():
 			_destroy_process_groups_in_creation_order()
-	except Exception:
+	except BaseException:
 		pass
-	finally:
-		try:
-			os.write(
-				2,
-				(
-					f"[shutdown] worker process-group teardown "
-					f"elapsed={time.monotonic() - start:.3f}s\n"
-				).encode("utf-8", errors="replace"),
-			)
-		except BaseException:
-			pass
 
 
 def _setup_nccl_env():

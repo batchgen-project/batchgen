@@ -2366,15 +2366,14 @@ def test_signal_shutdown_callback_respects_abort_and_teardown_exclusion(monkeypa
 
     # 4. Out-of-band signal outside cohort shutdown destroys once, marks
     #    destroy_started (blocking re-entry and later watchdog aborts), and
-    #    never acquires logging locks.
-    stderr_writes = []
+    #    performs zero synchronous logging or fd I/O.
     monkeypatch.setitem(
         helpers,
         "os",
         SimpleNamespace(
             getpid=os.getpid,
             _exit=os._exit,
-            write=lambda fd, data: (stderr_writes.append((fd, data)), len(data))[1],
+            write=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("signal callback must not call os.write")),
         ),
     )
     monkeypatch.setattr(
@@ -2386,7 +2385,6 @@ def test_signal_shutdown_callback_respects_abort_and_teardown_exclusion(monkeypa
     callback(aborted=threading.Event(), shutdown_flag=_Flag(0), teardown_state=state)
     assert destroy_calls == ["destroy"]
     assert state["destroy_started"] is True
-    assert len(stderr_writes) == 1 and stderr_writes[0][0] == 2
     callback(aborted=threading.Event(), shutdown_flag=_Flag(0), teardown_state=state)
     assert destroy_calls == ["destroy"]
 
