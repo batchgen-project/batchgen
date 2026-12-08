@@ -869,3 +869,31 @@ def test_kimi_context_requires_the_reserved_runtime_interface():
     with pytest.raises(ValueError, match="runtime-reserved target interface"):
         ServingVerifyContexts(model=NS(), model_name="moonshotai/Kimi-K3.1-Pro",
                               primary=None, auxiliary=None, capture=None, max_seqlen=128)
+
+
+@pytest.mark.parametrize("model_name,algorithm,num_tokens,expected", [
+    ("openai/gpt-oss-120b", "eagle3", 3, {"max_draft_k": 3}),
+    ("openai/gpt-oss-120b", "dflash", 9, {"max_draft_k": 9}),
+    ("zai-org/GLM-5.3-FP8", "mtp", 3, {"load_mtp_layer": True}),
+    ("tencent/Hy4", "dfly", 6, {"load_dfly": True}),
+    ("moonshotai/Kimi-K3.1-Pro", "dflash", 4, {}),
+])
+def test_input_arguments_accepts_native_spec_manager_options(model_name, algorithm, num_tokens, expected):
+    from dataclasses import dataclass
+    from typing import Dict, List, Optional
+
+    cls_node = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "InputArguments")
+    module = ast.Module(
+        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls_node],
+        type_ignores=[],
+    )
+    values = {"dataclass": dataclass, "Optional": Optional, "List": List, "Dict": Dict, "detect_gpu_arch": lambda: "sm_103"}
+    exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), values)
+    InputArguments = values["InputArguments"]
+
+    settings = NS(model_name=model_name, algorithm=algorithm, num_tokens=num_tokens)
+    options = composition_root.native_spec_manager_options(settings)
+    assert options == expected
+    args = InputArguments(huggingface_ckpt_name=model_name, **options)
+    for key, value in expected.items():
+        assert getattr(args, key) == value

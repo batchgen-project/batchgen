@@ -978,6 +978,7 @@ class InputArguments:
 	converted_ckpt_dir: Optional[str] = None
 	load_mtp_layer: bool = False
 	load_dfly: bool = False
+	max_draft_k: int = 0
 	queries: Optional[List[str]] = None
 	max_prompt_length: Optional[int] = None
 	padding_length: Optional[int] = None  # Deprecated alias for older initializers.
