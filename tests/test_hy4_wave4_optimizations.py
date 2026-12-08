@@ -25,8 +25,9 @@ from tests.test_hy4_wave1_optimizations import (
     _KernelLaunch,
     _RankComm,
     _small_config,
-    cpu_triton_loader,
 )
+
+pytest_plugins = ["tests.test_hy4_wave1_optimizations"]
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 ROOT = Path(__file__).resolve().parents[1]

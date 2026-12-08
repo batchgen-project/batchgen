@@ -511,8 +511,6 @@ def test_fixed_eplb_cuda_triton_parity_and_graph_replay():
     # Real CUDA graph capture + dynamic input replay on rank 0 EPLB routing + fused_moe_bf16 path.
     from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
 
-    ls0, rc0, rr0 = build_rank_eplb_tables(plan, 0, torch.device("cuda"))
-    tables0 = (ls0[0], rc0[0], rr0[0])
     # Production-shape dual-tile (M=384, H=6144, I=2048, m>=257 hot expert) + negative controls:
     # exercise the real _fused_moe_bf16_dual_tile_tma branch across 4 simulated EP ranks (E=32, base=8, S=10)
     # and verify that zeroing output or dropping a single rank's expert contribution FAILS the assertion.

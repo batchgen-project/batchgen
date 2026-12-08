@@ -20,7 +20,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence, Tuple
+from typing import Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -325,14 +325,14 @@ def build_fixed_eplb_plan(
         rank_slots = [list(range(r * base, (r + 1) * base)) for r in range(world_size)]
         replicas = [1] * num_logical_experts
 
-        def _rank_load(r: int) -> float:
-            return sum(counts[e] / replicas[e] for e in rank_slots[r])
-
         total_extra = world_size * extra_slots_per_rank
         for _ in range(total_extra):
             # Pick the heaviest rank whose experts can still be replicated onto
             # at least one rank with free capacity that does not already hold it.
-            rank_loads = [_rank_load(r) for r in range(world_size)]
+            rank_loads = [
+                sum(counts[e] / replicas[e] for e in rank_slots[r])
+                for r in range(world_size)
+            ]
             best_choice = None
             for src_r in sorted(range(world_size), key=lambda r: (-rank_loads[r], r)):
                 # Candidate experts on the heaviest rank, ordered by per-replica load.
