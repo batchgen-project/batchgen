@@ -206,20 +206,53 @@ def cleanup_shm_files(
     return removed
 
 
+_EXIT_LOG_TIMEOUT_S = 2.0
+
+
+def _write_signal_stderr(message: str) -> None:
+    """Write a signal-path diagnostic directly to fd 2 without taking logging locks."""
+    try:
+        os.write(2, (message + "\n").encode("utf-8", errors="replace"))
+    except BaseException:
+        pass
+
+
 def _exit_process(code: int, reason: str) -> None:
     """Write the event log's ``process.exit`` record, then ``os._exit``.
 
     Callers run in signal handlers and before the worker configured logging,
     so nothing is imported here: a BatchGen worker has loaded
     ``batchgen.eventlog.process`` by then (its entry module imports it). This
-    module loaded on its own, by path, logs the plain way instead. The exit
-    itself is always this module's ``os._exit``.
+    module loaded on its own, by path, logs the plain way on a bounded daemon
+    thread instead so a held logging lock can never block ``os._exit``. The
+    exit itself is always this module's ``os._exit``.
     """
     events = sys.modules.get("batchgen.eventlog.process")
     if events is not None:
-        events.record_exit(code, reason, logger=logger)
+        try:
+            events.record_exit(code, reason, logger=logger)
+        except BaseException:
+            pass
     else:
-        logger.critical("process.exit code=%s reason=%s", code, reason)
+        done = threading.Event()
+
+        def _log_critical() -> None:
+            try:
+                logger.critical("process.exit code=%s reason=%s", code, reason)
+            except BaseException:
+                pass
+            finally:
+                done.set()
+
+        try:
+            threading.Thread(
+                target=_log_critical,
+                name="process-exit-log",
+                daemon=True,
+            ).start()
+            done.wait(timeout=_EXIT_LOG_TIMEOUT_S)
+        except BaseException:
+            pass
     os._exit(code)
 
 
@@ -229,19 +262,23 @@ def install_worker_signal_handlers(
     """Install signal handlers for worker processes.
 
     This enables workers to respond to Ctrl+C and other termination signals
-    even when blocked in NCCL operations.
+    even when blocked in NCCL operations.  The handler avoids synchronous
+    ``logging`` calls so a held logging handler lock on any thread cannot block
+    callback entry or ``os._exit``.
 
     Args:
         shutdown_callback: Optional callback to execute before exiting.
     """
     def signal_handler(signum, frame):
         sig_name = signal.Signals(signum).name
-        logger.info(f"Worker received {sig_name}, initiating shutdown...")
+        _write_signal_stderr(
+            f"[shutdown] Worker received {sig_name}, initiating shutdown..."
+        )
         if shutdown_callback:
             try:
                 shutdown_callback()
-            except Exception as e:
-                logger.warning(f"Shutdown callback failed: {e}")
+            except BaseException as exc:
+                _write_signal_stderr(f"[shutdown] Shutdown callback failed: {exc}")
         # Use os._exit to force exit even if blocked in NCCL
         _exit_process(128 + signum, f"worker received {sig_name}")
 

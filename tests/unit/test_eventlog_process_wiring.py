@@ -480,3 +480,59 @@ def test_process_utils_exit_falls_back_when_not_loaded(monkeypatch, caplog):
         module._exit_process(1, "parent died")
     assert exc.value.args == (1,)
     assert "process.exit code=1 reason=parent died" in caplog.text
+
+
+def test_signal_handler_reaches_callback_and_exit_while_logging_lock_held(monkeypatch):
+    """A logging handler lock held by another thread must never block signal
+    callback entry or os._exit on SIGTERM."""
+    import signal
+    import threading
+    import time
+
+    module = _load_process_utils()
+    monkeypatch.setattr(module, "_EXIT_LOG_TIMEOUT_S", 0.05)
+    monkeypatch.delitem(sys.modules, "batchgen.eventlog.process", raising=False)
+
+    # Install a standard logging handler and permanently hold its lock from a
+    # background thread for the duration of the signal dispatch.
+    blocking_handler = logging.NullHandler()
+    module.logger.addHandler(blocking_handler)
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_handler_lock():
+        blocking_handler.acquire()
+        try:
+            lock_acquired.set()
+            release_lock.wait(timeout=5.0)
+        finally:
+            blocking_handler.release()
+
+    holder = threading.Thread(target=hold_handler_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=2.0)
+
+    installed = {}
+    monkeypatch.setattr(module.signal, "signal", lambda sig, fn: installed.setdefault(sig, fn))
+    monkeypatch.setattr(module.os, "write", lambda fd, data: len(data))
+
+    callback_entered = []
+
+    def fake_exit(code):
+        raise _Exited(code)
+
+    monkeypatch.setattr(module.os, "_exit", fake_exit)
+    try:
+        module.install_worker_signal_handlers(lambda: callback_entered.append(True))
+        handler = installed[signal.SIGTERM]
+        started = time.monotonic()
+        with pytest.raises(_Exited) as exc:
+            handler(signal.SIGTERM, None)
+        elapsed = time.monotonic() - started
+        assert callback_entered == [True]
+        assert exc.value.args == (128 + int(signal.SIGTERM),)
+        assert elapsed < 1.0
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+        module.logger.removeHandler(blocking_handler)
