@@ -79,6 +79,11 @@ fallback. Native providers may obtain `mtp_state_dict` or `dfly_state_dict` from
 the engine. They also accept the corresponding native checkpoint prefixes.
 Supply only the drafter's state, not an entire target checkpoint.
 
+Checkpoint-owned head constructors preserve their declared parameter shapes
+under the server's host-weight placeholder policy. The construction scope is
+context-local and restores on failure; borrowed target modules remain shared.
+Strict loading reports both actual and expected shape/dtype on a mismatch.
+
 Engine handles declare `model_name`, `has_linear_attention_state`, `device` and
 `dtype` (BF16 or FP32). They expose callable `target_embed_tokens(ids)` and
 `target_lm_head(hidden)`. The head must return the complete global vocabulary;

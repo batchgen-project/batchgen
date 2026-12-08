@@ -12,6 +12,7 @@ from batchgen.speculative.algorithms.common import (
     GatedMLP,
     RMSNorm,
     checkpoint_state,
+    preserve_module_shapes,
     strict_load,
     validate_dimensions,
 )
@@ -86,6 +87,7 @@ class Eagle3Decoder(nn.Module):
 
 
 class Eagle3DraftHead(nn.Module):
+    @preserve_module_shapes()
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg

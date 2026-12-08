@@ -17,6 +17,7 @@ from batchgen.speculative.accept import (
     stochastic_chain_accept,
 )
 from batchgen.speculative.algorithms.draft_kv import DraftKVCacheStore
+from batchgen.utils import preserve_module_shapes as preserve_module_shapes
 
 MODULE_CONTRACT = {
     "purpose": "Supply tensor reference layers, strict loading and private sequence lifecycle.",
@@ -34,6 +35,7 @@ MODULE_CONTRACT = {
         "batchgen.contracts.spec_algorithm",
         "batchgen.speculative.accept",
         "batchgen.speculative.algorithms.draft_kv",
+        "batchgen.utils",
     ),
 }
 
@@ -365,7 +367,11 @@ def strict_load(module, state):
             tensor.shape != expected[name].shape
             or tensor.dtype != expected[name].dtype
         ):
-            raise ValueError(f"checkpoint shape/dtype mismatch for {name}")
+            raise ValueError(
+                f"checkpoint shape/dtype mismatch for {name}: "
+                f"got shape={tuple(tensor.shape)} dtype={tensor.dtype}, "
+                f"expected shape={tuple(expected[name].shape)} dtype={expected[name].dtype}"
+            )
     module.load_state_dict(state, strict=True)
     module.eval().requires_grad_(False)
 
