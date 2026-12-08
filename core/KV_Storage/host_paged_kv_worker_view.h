@@ -83,7 +83,8 @@ class ScopedCudaEvent final {
 
 void LaunchUvaPageCopyKernel(uint8_t** src_ptrs, uint8_t** dst_ptrs,
                              std::size_t page_size_bytes, int num_pages,
-                             cudaStream_t stream);
+                             cudaStream_t stream,
+                             const std::int64_t* copy_sizes = nullptr);
 }  // namespace worker_detail
 
 struct KVAsyncTask {
@@ -1065,7 +1066,7 @@ class HostPagedKVWorkerView : private LayerMapper {
         std::size_t layer_idx, std::vector<std::int64_t> sequence_ids,
         torch::Tensor k_tensor, std::optional<torch::Tensor> v_tensor,
         SequenceLengths sequence_lengths,
-        // Page-split only: fp32 per-token scales, one per sequence.
+        // Page-split only: fp32 per-token scales, B*S values.
         std::optional<torch::Tensor> scale_tensor = std::nullopt) {
         const std::size_t physical_layer_idx =
             ResolvePhysicalLayer(layer_idx, "AsyncAppendDecodeKVToHost");
@@ -1200,7 +1201,7 @@ class HostPagedKVWorkerView : private LayerMapper {
 
     /**
      * Collapse all per-(layer × seq) host-KV appends for this decode step
-     * into a single kernel launch per cache. Reuses
+     * into a single kernel launch for all K/V/scale regions. Reuses
      * `worker_detail::LaunchUvaPageCopyKernel` (direction-agnostic): src
      * ptrs are GPU-resident K/V token slots, dst ptrs are UVA-mapped host
      * pinned pages. GPU issues PCIe writes directly — no cudaMemcpyAsync
@@ -1214,172 +1215,209 @@ class HostPagedKVWorkerView : private LayerMapper {
         std::vector<BatchedKVEntry> entries,
         std::vector<std::int64_t> sequence_ids,
         SequenceLengths sequence_lengths) {
-        if (entries.empty() || sequence_ids.empty()) {
+        const SequenceLengthVector counts(sequence_ids.size(), 1);
+        return AsyncAppendDecodeKVToHostBatchedImpl(
+            std::move(entries), std::move(sequence_ids),
+            std::move(sequence_lengths), counts, 1);
+    }
+
+    KVAsyncTask AsyncAppendDecodeKVToHostVariableCountBatchedKernel(
+        std::vector<BatchedKVEntry> entries,
+        std::vector<std::int64_t> sequence_ids,
+        std::vector<std::int64_t> raw_start_positions,
+        std::vector<std::int64_t> token_counts) {
+        if (raw_start_positions.size() != sequence_ids.size() ||
+            token_counts.size() != sequence_ids.size()) {
+            throw std::invalid_argument(
+                "raw_start_positions/token_counts must match sequence_ids");
+        }
+        std::unordered_set<std::int64_t> active_ids;
+        SequenceLengthVector starts, counts;
+        starts.reserve(sequence_ids.size());
+        counts.reserve(sequence_ids.size());
+        for (std::size_t b = 0; b < sequence_ids.size(); ++b) {
+            if (raw_start_positions[b] < 0 || token_counts[b] < 0) {
+                throw std::invalid_argument(
+                    "raw_start_positions/token_counts must be non-negative");
+            }
+            if (token_counts[b] > 0 && !active_ids.insert(sequence_ids[b]).second) {
+                throw std::invalid_argument("active sequence_ids must be unique");
+            }
+            starts.push_back(static_cast<std::size_t>(raw_start_positions[b]));
+            counts.push_back(static_cast<std::size_t>(token_counts[b]));
+        }
+        return AsyncAppendDecodeKVToHostBatchedImpl(
+            std::move(entries), std::move(sequence_ids), std::move(starts),
+            std::move(counts), std::nullopt);
+    }
+
+   private:
+    KVAsyncTask AsyncAppendDecodeKVToHostBatchedImpl(
+        std::vector<BatchedKVEntry> entries,
+        std::vector<std::int64_t> sequence_ids,
+        SequenceLengths raw_start_positions, SequenceLengths token_counts,
+        std::optional<std::size_t> required_width) {
+        constexpr std::string_view op_name = "AsyncAppendDecodeKVToHostBatched";
+        const std::size_t batch = sequence_ids.size();
+        ValidateSequenceLengthsInput(raw_start_positions, batch, op_name);
+        ValidateSequenceLengthsInput(token_counts, batch, op_name);
+        if (entries.empty()) {
+            for (std::size_t b = 0; b < batch; ++b) {
+                if (ResolveSequenceLength(token_counts, b, sequence_ids[b],
+                                          std::nullopt, op_name) != 0 &&
+                    !required_width.has_value()) {
+                    throw std::invalid_argument(
+                        "nonzero token_counts require at least one layer entry");
+                }
+            }
             return LaunchAsyncTask([] {});
         }
         EnsureDeviceReady();
-        const std::size_t batch = sequence_ids.size();
-
-        // Validate each entry and detect V presence
-        bool has_v = false;
-        for (auto& e : entries) {
-            e.layer_idx = ResolvePhysicalLayer(
-                e.layer_idx, "AsyncAppendDecodeKVToHostBatchedKernel");
-            const std::size_t tokens_per_seq =
-                ValidateKTensorShape(e.k_tensor, batch);
-            if (tokens_per_seq != 1) {
+        std::size_t width = 0;
+        for (auto& entry : entries) {
+            entry.layer_idx = ResolvePhysicalLayer(entry.layer_idx, op_name);
+            const std::size_t entry_width =
+                ValidateKTensorShape(entry.k_tensor, batch);
+            if (entry_width == 0 || (width != 0 && entry_width != width) ||
+                (required_width.has_value() && entry_width != *required_width)) {
                 throw std::invalid_argument(
-                    "AsyncAppendDecodeKVToHostBatchedKernel expects 1 token "
-                    "per sequence");
+                    "batched decode entries require a common positive token width; "
+                    "single-token append expects 1 token per sequence");
             }
-            if (e.v_tensor.has_value()) {
+            width = entry_width;
+            if (!required_width.has_value() && !geometry_.IsPageSplit() &&
+                entry.k_tensor.scalar_type() != torch::kBFloat16) {
+                throw std::invalid_argument("primary decode K must be BF16");
+            }
+            if constexpr (kHasVCache) {
+                if (!required_width.has_value() && !entry.v_tensor.has_value()) {
+                    throw std::invalid_argument(
+                        "variable-count decode append requires V for a K/V cache");
+                }
+            }
+            if (entry.v_tensor.has_value()) {
                 if constexpr (kHasVCache) {
-                    ValidateVTensorShape(*e.v_tensor, batch, tokens_per_seq);
-                    has_v = true;
+                    ValidateVTensorShape(*entry.v_tensor, batch, width);
+                    if (entry.v_tensor->scalar_type() != entry.k_tensor.scalar_type()) {
+                        throw std::invalid_argument("decode V dtype must match K dtype");
+                    }
                 } else {
                     throw std::invalid_argument(
                         "V tensor provided but V cache is disabled");
                 }
             }
-            e.scale_tensor = PrepareScaleTensor(
-                std::move(e.scale_tensor), batch * tokens_per_seq,
-                "AsyncAppendDecodeKVToHostBatchedKernel");
+            entry.scale_tensor = PrepareScaleTensor(
+                std::move(entry.scale_tensor), batch * width, op_name);
+            if (geometry_.IsPageSplit() &&
+                entry.k_tensor.scalar_type() != torch::kFloat8_e4m3fn &&
+                entry.k_tensor.scalar_type() != torch::kUInt8) {
+                throw std::invalid_argument(
+                    "page-split K must be FP8 e4m3 or its uint8 byte carrier");
+            }
         }
-        ValidateSequenceLengthsInput(
-            sequence_lengths, batch,
-            "AsyncAppendDecodeKVToHostBatchedKernel");
 
-        auto producer_event = RecordProducerEvent();
-
-        // Resolve per-seq page locations ONCE (shared across all layers).
-        struct SeqLoc {
-            std::size_t page_idx;
-            std::size_t page_offset_tokens;
+        struct Chunk {
+            std::size_t row;
+            std::int32_t page;
+            std::size_t offset;
+            std::size_t tokens;
+            std::size_t source_offset;
         };
-        std::vector<SeqLoc> seq_locs;
-        seq_locs.reserve(batch);
+        std::vector<Chunk> chunks;
         for (std::size_t b = 0; b < batch; ++b) {
-            const std::int64_t sid = sequence_ids[b];
-            const std::size_t start_token = ResolveSequenceLength(
-                sequence_lengths, b, sid, std::nullopt,
-                "AsyncAppendDecodeKVToHostBatchedKernel");
+            const auto sid = sequence_ids[b];
+            const auto start = ResolveSequenceLength(
+                raw_start_positions, b, sid, std::nullopt, op_name);
+            const auto count = ResolveSequenceLength(
+                token_counts, b, sid, width, op_name);
+            if (count == 0) {
+                continue;  // Finished rows need no live page-table entry.
+            }
+            if (start > std::numeric_limits<std::size_t>::max() - count) {
+                throw std::out_of_range("batched decode raw range overflows size_t");
+            }
             const auto pages = page_table_.Pages(sid);
-            geometry_.ValidatePageCapacity(
-                pages, start_token + 1,
-                "AsyncAppendDecodeKVToHostBatchedKernel");
-            const auto loc = ResolvePageLocation(
-                pages, sid, start_token,
-                "AsyncAppendDecodeKVToHostBatchedKernel");
-            seq_locs.push_back({loc.page_idx, loc.page_offset_tokens});
+            geometry_.ValidatePageCapacity(pages, start + count, op_name);
+            ForEachPageChunk(pages, start, count,
+                [&](std::int32_t page, std::size_t offset,
+                    std::size_t tokens, std::size_t relative) {
+                    geometry_.EnsurePageBounds(page, op_name);
+                    chunks.push_back({b, page, offset, tokens, relative});
+                });
         }
-
-        const std::size_t k_token_bytes = geometry_.KDataTokenBytes();
-        const std::size_t scale_token_bytes = geometry_.ScaleTokenBytes();
-        std::size_t v_token_bytes = 0;
-        if constexpr (kHasVCache) {
-            if (has_v) {
-                v_token_bytes = geometry_.template VTokenBytes<kHasVCache>();
-            }
+        if (chunks.empty()) {
+            return LaunchAsyncTask([] {});
         }
-
-        const std::size_t k_total = entries.size() * batch;
-        const std::size_t v_total = has_v ? k_total : 0;
-        // PrepareScaleTensor already proved every entry carries scales iff
-        // this region is page-split.
-        const std::size_t scale_total = geometry_.IsPageSplit() ? k_total : 0;
-        const std::size_t capacity = k_total + v_total + scale_total;
-
-        // Pointer arrays the UVA kernel reads from pinned host memory (see
-        // PinnedPointerSlots): [k_src | v_src | s_src | k_dst | v_dst | s_dst].
-        auto pointer_slots = PinnedPointerSlots(1, capacity).zero_();
-        auto** src_host = reinterpret_cast<uint8_t**>(
-            pointer_slots.data_ptr<std::int64_t>());
+        std::size_t fields = 0;
+        for (const auto& entry : entries) {
+            fields += 1 + entry.v_tensor.has_value() +
+                      entry.scale_tensor.has_value();
+        }
+        if (fields > static_cast<std::size_t>(std::numeric_limits<int>::max()) /
+                         chunks.size()) {
+            throw std::overflow_error("too many batched decode copy descriptors");
+        }
+        const std::size_t capacity = fields * chunks.size();
+        // One pinned allocation: source pointers, destination pointers and
+        // per-descriptor byte counts. No device allocation or pageable H2D copy.
+        auto pointer_slots = PinnedPointerSlots(2, capacity);
+        auto* slots = pointer_slots.data_ptr<std::int64_t>();
+        auto** src_host = reinterpret_cast<uint8_t**>(slots);
         auto** dst_host = src_host + capacity;
-        auto** k_src_host = src_host;
-        auto** k_dst_host = dst_host;
-        auto** v_src_host = src_host + k_total;
-        auto** v_dst_host = dst_host + k_total;
-        auto** s_src_host = src_host + k_total + v_total;
-        auto** s_dst_host = dst_host + k_total + v_total;
-
+        auto* copy_sizes = slots + 2 * capacity;
+        std::size_t index = 0;
+        const std::size_t k_bytes = geometry_.KDataTokenBytes();
+        const std::size_t scale_bytes = geometry_.ScaleTokenBytes();
         std::byte* host_base = backend_.DataBase();
-        for (std::size_t li = 0; li < entries.size(); ++li) {
-            const auto& e = entries[li];
-            auto* k_base = static_cast<uint8_t*>(e.k_tensor.data_ptr());
-            uint8_t* v_base = nullptr;
-            if constexpr (kHasVCache) {
-                if (e.v_tensor.has_value()) {
-                    v_base =
-                        static_cast<uint8_t*>(e.v_tensor->data_ptr());
-                }
+        const auto emit = [&](const torch::Tensor& tensor, const Chunk& chunk,
+                              std::size_t token_bytes, std::byte* destination) {
+            const std::size_t bytes = chunk.tokens * token_bytes;
+            if (bytes > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+                throw std::overflow_error("batched decode copy size overflows int64");
             }
-            uint8_t* scale_base =
-                e.scale_tensor.has_value()
-                    ? static_cast<uint8_t*>(e.scale_tensor->data_ptr())
-                    : nullptr;
-            for (std::size_t b = 0; b < batch; ++b) {
-                const auto& loc = seq_locs[b];
-                const std::size_t idx = li * batch + b;
-                k_src_host[idx] = k_base + b * k_token_bytes;
-                k_dst_host[idx] = reinterpret_cast<uint8_t*>(
-                    layout_.KDataTokenAddress(
-                        host_base, e.layer_idx,
-                        static_cast<std::int32_t>(loc.page_idx),
-                        loc.page_offset_tokens));
-                if (scale_base != nullptr) {
-                    s_src_host[idx] = scale_base + b * scale_token_bytes;
-                    s_dst_host[idx] = reinterpret_cast<uint8_t*>(
-                        layout_.ScaleTokenAddress(
-                            host_base, e.layer_idx,
-                            static_cast<std::int32_t>(loc.page_idx),
-                            loc.page_offset_tokens));
+            src_host[index] = static_cast<uint8_t*>(tensor.data_ptr()) +
+                (chunk.row * width + chunk.source_offset) * token_bytes;
+            dst_host[index] = reinterpret_cast<uint8_t*>(destination);
+            copy_sizes[index++] = static_cast<std::int64_t>(bytes);
+        };
+        for (const auto& entry : entries) {
+            for (const auto& chunk : chunks) {
+                emit(entry.k_tensor, chunk, k_bytes,
+                     layout_.KDataTokenAddress(host_base, entry.layer_idx,
+                                               chunk.page, chunk.offset));
+                if (entry.scale_tensor.has_value()) {
+                    emit(*entry.scale_tensor, chunk, scale_bytes,
+                         layout_.ScaleTokenAddress(host_base, entry.layer_idx,
+                                                   chunk.page, chunk.offset));
                 }
                 if constexpr (kHasVCache) {
-                    if (v_base != nullptr) {
-                        v_src_host[idx] = v_base + b * v_token_bytes;
-                        v_dst_host[idx] = reinterpret_cast<uint8_t*>(
-                            layout_.template VPageAddress<>(
-                                host_base, e.layer_idx, loc.page_idx)
-                            + loc.page_offset_tokens * v_token_bytes);
+                    if (entry.v_tensor.has_value()) {
+                        const auto v_bytes = geometry_.template VTokenBytes<kHasVCache>();
+                        emit(*entry.v_tensor, chunk, v_bytes,
+                             layout_.template VPageAddress<>(
+                                 host_base, entry.layer_idx, chunk.page) +
+                                 chunk.offset * v_bytes);
                     }
                 }
             }
         }
-
+        // Record on the issuing thread after any scale/source preparation.
+        auto producer_event = RecordProducerEvent();
         return LaunchAsyncTask([this, pointer_slots = std::move(pointer_slots),
-                                 k_src_host, k_dst_host, v_src_host,
-                                 v_dst_host, s_src_host, s_dst_host,
-                                 k_token_bytes, v_token_bytes,
-                                 scale_token_bytes, k_total, v_total,
-                                 scale_total, producer_event]() mutable {
+                                 entries = std::move(entries), src_host,
+                                 dst_host, copy_sizes, capacity,
+                                 producer_event]() mutable {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
             const auto cuda_stream = CopyStream(CopyDirection::kDeviceToHost);
             this->WaitForProducerEvent(cuda_stream, *producer_event);
-
             worker_detail::LaunchUvaPageCopyKernel(
-                k_src_host, k_dst_host, k_token_bytes,
-                static_cast<int>(k_total), cuda_stream);
-
-            if constexpr (kHasVCache) {
-                if (v_total > 0) {
-                    worker_detail::LaunchUvaPageCopyKernel(
-                        v_src_host, v_dst_host, v_token_bytes,
-                        static_cast<int>(v_total), cuda_stream);
-                }
-            }
-
-            // One extra launch per STEP (not per layer) writes every token's
-            // 4 scale bytes into the pages' scale regions.
-            if (scale_total > 0) {
-                worker_detail::LaunchUvaPageCopyKernel(
-                    s_src_host, s_dst_host, scale_token_bytes,
-                    static_cast<int>(scale_total), cuda_stream);
-            }
-
+                src_host, dst_host, 0, static_cast<int>(capacity), cuda_stream,
+                copy_sizes);
             this->SynchronizeWithEvent(cuda_stream);
         });
     }
 
+   public:
     // ================================================================
     // Direct host→CPU read/write for migration (no GPU staging)
     // ================================================================

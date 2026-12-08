@@ -13,7 +13,7 @@ as a drop-in replacement.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Model-agnostic dual GPU paged KV coordinator pairing primary and auxiliary GPU pools.',
+    "purpose": 'Model-agnostic dual GPU paged KV coordinator with explicit primary/auxiliary multi-token writes.',
     "state_lifetime": 'phase',
     "owned_mutable_state": (
         'DualKVCacheCoordinator.primary',
@@ -439,6 +439,43 @@ class DualKVCacheCoordinator:
 		raise RuntimeError(
 			"DualKVCacheCoordinator.get_layer_kv_with_page_table() is primary-only and invalid for DSA; "
 			"use explicit primary/auxiliary managers"
+		)
+
+	def update_primary_decode_tokens(
+		self, k_tensor: torch.Tensor, v_tensor: Optional[torch.Tensor],
+		layer_idx: int, slot_indices: torch.Tensor,
+		token_start_positions: Optional[torch.Tensor] = None, *,
+		token_indices: Optional[torch.Tensor] = None,
+		valid_token_widths: Optional[torch.Tensor] = None,
+		num_valid_tokens: Optional[torch.Tensor] = None,
+	) -> None:
+		"""Write verify tokens to the primary pool using its own page table."""
+		self.primary.update_layer_decode_tokens(
+			k_tensor, v_tensor, layer_idx, slot_indices, token_start_positions,
+			token_indices=token_indices, valid_token_widths=valid_token_widths,
+			num_valid_tokens=num_valid_tokens,
+		)
+
+	def update_auxiliary_decode_tokens(
+		self, k_tensor: torch.Tensor, layer_idx: int,
+		slot_indices: torch.Tensor,
+		token_start_positions: Optional[torch.Tensor] = None, *,
+		token_indices: Optional[torch.Tensor] = None,
+		valid_token_widths: Optional[torch.Tensor] = None,
+		num_valid_tokens: Optional[torch.Tensor] = None,
+		scale_tensor: Optional[torch.Tensor] = None,
+	) -> None:
+		"""Write auxiliary keys and optional page-split FP32 scales."""
+		self.auxiliary.update_layer_decode_tokens(
+			k_tensor, None, layer_idx, slot_indices, token_start_positions,
+			token_indices=token_indices, valid_token_widths=valid_token_widths,
+			num_valid_tokens=num_valid_tokens, scale_tensor=scale_tensor,
+		)
+
+	def update_layer_decode_tokens(self, *args, **kwargs):
+		raise RuntimeError(
+			"DSA multi-token writes require explicit update_primary_decode_tokens "
+			"and update_auxiliary_decode_tokens calls"
 		)
 
 	def update_layer_decode_new_token(self, *args, **kwargs):

@@ -305,8 +305,23 @@ void BindCommonHostPagedWorkerViewMethods(py::class_<WorkerView>& cls) {
            "and is resolved before building destination pointers. An entry "
            "may be (layer_idx, k_tensor, v_tensor|None) or, for a "
            "page_split_fp8_scale region, (layer_idx, k_tensor, v_tensor|None, "
-           "scale_tensor); the scales go out in one extra kernel launch per "
-           "step.")
+           "scale_tensor); all data and scales share one kernel launch.")
+       .def("async_append_decode_kv_to_host_variable_count_batched_kernel",
+           [](WorkerView& self, py::list entries_py,
+              std::vector<std::int64_t> sequence_ids,
+              std::vector<std::int64_t> raw_start_positions,
+              std::vector<std::int64_t> token_counts) {
+               auto entries = ParseBatchedKVEntries<WorkerView>(entries_py);
+               return self.AsyncAppendDecodeKVToHostVariableCountBatchedKernel(
+                   std::move(entries), std::move(sequence_ids),
+                   std::move(raw_start_positions), std::move(token_counts));
+           },
+           py::arg("entries"), py::arg("sequence_ids"),
+           py::arg("raw_start_positions"), py::arg("token_counts"),
+           "Append each row's accepted prefix from [B, S, H, D] tensors. "
+           "Counts must be in [0, S]; zero rows need no pages. Entries accept "
+           "the same optional FP32 scales as single-token append. All page "
+           "chunks, layers, K/V and scales share one UVA kernel launch.")
         .def(
             "async_load_layer_kv_to_device",
             [](WorkerView& self, torch::Tensor sequence_ids,

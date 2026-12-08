@@ -57,3 +57,49 @@ any device synchronization. `get_stats()` retains its diagnostic mirror check.
 whose CPU reference count is one, including keyed pages with a sole remaining
 owner. Shared pages do not provide eviction credit until the final owner is
 removed. Unknown rows and missing live references fail loudly.
+
+# Multi-token decode storage
+
+`GPUPagedKVCacheManager.update_layer_decode_tokens` accepts contiguous
+`[B, S, H, D]` keys and optional values, with `S >= 1`. Slots `[B]`, absolute
+starts `[B]` (or pre-expanded indices `[B*S]`), and optional valid widths `[B]`
+stay on the cache device. Widths select each row's accepted write prefix;
+alternatively, the scalar `num_valid_tokens` selects a prefix of the flattened
+batch. These two masks are mutually exclusive. All negative slots and masked
+tail positions become `-1` before dispatch. Invalid metadata raises before
+dispatch; device-value assertions report asynchronously on CUDA. The caller
+must reserve every active page before writing.
+
+Single-token and multi-token writes share `_write_decode_tokens` and the
+existing fused page-table kernel. The new path has no host readback. BF16
+storage keeps its dtype. Page-split FP8 accepts e4m3 keys (or their uint8 byte
+carrier) `[B, S, 1, D]` and
+FP32 `scale_tensor` `[B, S]` or `[B, S, 1]`; byte views preserve the cache page
+stride and place scales after the page's complete K region. No quantization
+or dtype conversion occurs. `DualKVCacheCoordinator` exposes explicit
+`update_primary_decode_tokens` and `update_auxiliary_decode_tokens` methods,
+so each pool uses its own page table and logical layer map. The legacy
+single-token signature cannot carry scales and rejects page-split input;
+use the new API with S=1 for that layout. Sliding-window and compressed-ratio
+GPU managers reject raw multi-token ranges in their position-mapped parent,
+pending an explicit retention/emission map.
+
+The native `async_append_decode_kv_to_host_variable_count_batched_kernel`
+accepts `(layer, K, V)` entries or `(layer, K, V, scales)` entries, plus CPU
+`sequence_ids`, `raw_start_positions` and `token_counts`. All entries have
+the same positive width S; each count is in `[0, S]`. A zero count emits no
+copies and needs no live sequence pages. Page chunks contain only accepted
+tokens. K, V and scales from every layer share one UVA launch using pinned
+source pointers, destination pointers and per-copy byte counts. Both native
+batched APIs share this implementation. The task owns sources and descriptors
+until completion; an event recorded on the issuing thread orders the copy
+stream after its producer.
+
+`dual_host_kv_coordinator.async_append_decode_kv_to_host_variable_count_batched_kernel`
+validates CPU list/tuple metadata and tensor metadata before calling the native
+method. It never converts GPU acceptance counts to CPU or falls back to another
+append API. The coordinator's explicit `_dual` method validates both pools
+before enqueue, launches once per pool, and drains then poisons a partial launch
+failure. Full-context and layer-mapped host views support this API. Sliding
+window and compressed-ratio host views reject it explicitly: raw ranges need
+their own retention/emission mapping and must not inherit full-context writes.
