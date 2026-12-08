@@ -45,7 +45,7 @@ from .model import (
     project_lm_head,
 )
 from .moe_tp_reshard import all_gather_rows, scatter_rows
-from .serving_attn import bind_absorbed_kv_weights
+from .serving_attn import bind_absorbed_kv_weights, bind_packed_qkv_gate_weight
 from .tp_weight_sharding import (
     permute_indexer_tail_rope_to_front,
     shard_hy4_attn_tensor,
@@ -1080,8 +1080,15 @@ class HyV4ParallelStrategyManager:
                 _bind_parameter(model, f"model.layers.{i}.self_attn.module.{name}", tensor)
             if attn.persistent and use_serving_fast_path:
                 bind_absorbed_kv_weights(attn.module)
+                bind_packed_qkv_gate_weight(attn.module)
+                if build_attn_cache:
+                    parameters["q_a_proj.weight"] = attn.module.q_a_proj.weight.data
+                    parameters["kv_a_proj_with_mqa.weight"] = attn.module.kv_a_proj_with_mqa.weight.data
+                    parameters["linear_gate.weight"] = attn.module.linear_gate.weight.data
         if build_attn_cache:
             self._shared_attn_gpu[tp_key] = cached_attn
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
         if use_resident_ep:
             from batchgen.moe.fused_moe_bf16_resident import (

@@ -149,7 +149,7 @@ def test_packed_projection_and_direct_output_match_original(dtype, bound, monkey
     result = project_mla_2d_with_gate(module, hidden, cos, sin)
     for actual, expected in zip(result, (*original, gate)):
         if bound and dtype == torch.float32:
-            torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+            assert torch.allclose(actual, expected, rtol=1e-6, atol=1e-6)
         else:
             assert torch.equal(actual, expected)
     if not bound:

@@ -60,13 +60,32 @@ def bind_absorbed_kv_weights(module) -> None:
 
 @torch.no_grad()
 def bind_packed_qkv_gate_weight(module) -> None:
-    """Bind the decode projection before graph capture; HY4 requires its gate."""
+    """Pack Q/KV/gate projections into one contiguous buffer and re-alias views (zero extra HBM)."""
     if getattr(module, "linear_gate", None) is None:
         raise ValueError("HY4 attention requires linear_gate")
-    module._w_qkv_gate = torch.cat(
-        [module.q_a_proj.weight, module.kv_a_proj_with_mqa.weight,
-         module.linear_gate.weight], dim=0,
-    ).contiguous()
+    wq = module.q_a_proj.weight.data
+    wkv = module.kv_a_proj_with_mqa.weight.data
+    wg = module.linear_gate.weight.data
+    q_rows, kv_rows, g_rows = wq.shape[0], wkv.shape[0], wg.shape[0]
+    total_rows = q_rows + kv_rows + g_rows
+    base = wq._base
+    if (
+        base is not None
+        and base is wkv._base
+        and base is wg._base
+        and base.shape == (total_rows, wq.shape[1])
+        and base.is_contiguous()
+        and wq.storage_offset() == 0
+        and wkv.storage_offset() == q_rows * wq.shape[1]
+        and wg.storage_offset() == (q_rows + kv_rows) * wq.shape[1]
+    ):
+        module._w_qkv_gate = base
+        return
+    packed = torch.cat((wq, wkv, wg), dim=0).contiguous()
+    module._w_qkv_gate = packed
+    module.q_a_proj.weight.data = packed[:q_rows]
+    module.kv_a_proj_with_mqa.weight.data = packed[q_rows : q_rows + kv_rows]
+    module.linear_gate.weight.data = packed[q_rows + kv_rows :]
 
 
 def _reduce_tp(module, tensor: torch.Tensor, tp_comm=None) -> torch.Tensor:
