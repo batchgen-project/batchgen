@@ -162,6 +162,7 @@ PINS = {
                         "aux_k_device_ptrs",
                         "aux_v_device_ptrs",
                         "tensors",
+                        "on_primary_launched",
                     ],
                     "returns": "DualAsyncKVTask",
                 },
