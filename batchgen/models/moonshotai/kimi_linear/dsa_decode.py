@@ -550,3 +550,66 @@ def dsa_decode_graph_safe(
     attn_output = _finish(module, attn_out, out_absorb, hidden_flat)
     return KimiDsaGraphStep(
         attn_output.view(bsz, 1, -1), k_tensor, index_k_fp8, index_scales)
+
+
+def dsa_verify_multi_token(
+    module, hidden_states: torch.Tensor, *, layer_idx: int,
+    start_positions: torch.Tensor, page_table: torch.Tensor,
+    aux_page_table: torch.Tensor, num_valid_sequences: torch.Tensor,
+    page_size_tokens: int, blocked_k: torch.Tensor,
+    aux_blocked_k: torch.Tensor, aux_page_size: int, max_seqlen: int,
+) -> KimiDsaGraphStep:
+    """Causal DSA verify over flat N=B*S rows using sparse_mla_decode.
+
+    Tables are in SEQUENCE batch order; start_positions holds each committed
+    prefix length. The caller reserves pages for the entire proposed span,
+    including page crossings, before invoking this method. All proposed KV
+    is written first; row (b,t) can see only prefix[b]+t+1 tokens. Rejected
+    suffix KV stays unreachable: the caller publishes accepted cache lengths
+    and appends only accepted rows to Host KV after acceptance.
+
+    Padding consists of whole sequences at the batch tail. Primary BF16 and
+    auxiliary page-split e4m3/FP32 storage pass through the existing writer
+    and sparse-attention seams unchanged. Kernel seams remain mockable on CPU.
+    """
+    if hidden_states.ndim != 3 or hidden_states.shape[1] < 1:
+        raise ValueError("verify hidden_states must be [batch, positive width, hidden]")
+    batch, width, hidden = hidden_states.shape
+    if (start_positions.shape != (batch,)
+            or start_positions.dtype not in (torch.int32, torch.int64)
+            or start_positions.device != hidden_states.device):
+        raise ValueError("start_positions must be [batch] integers on the hidden device")
+    if page_table.shape[0] != batch or aux_page_table.shape[0] != batch:
+        raise ValueError("verify page tables must be in sequence batch order")
+    if (num_valid_sequences.shape != (1,)
+            or num_valid_sequences.dtype not in (torch.int32, torch.int64)
+            or num_valid_sequences.device != hidden_states.device):
+        raise ValueError("num_valid_sequences must be a device integer scalar vector")
+    torch._assert_async(
+        ((num_valid_sequences >= 0) & (num_valid_sequences <= batch)).all(),
+        "num_valid_sequences outside verify batch",
+    )
+    valid = torch.arange(batch, device=hidden_states.device) < num_valid_sequences
+    torch._assert_async(
+        ((~valid) | ((start_positions >= 0) & (start_positions + width <= max_seqlen))).all(),
+        "verify span outside reserved context capacity",
+    )
+    positions = start_positions[:, None] + torch.arange(width, device=hidden_states.device)
+    lengths = torch.where(valid[:, None], positions + 1, 0).reshape(batch * width).to(torch.int32)
+    step = dsa_decode_graph_safe(
+        module, hidden_states.reshape(batch * width, 1, hidden), layer_idx=layer_idx,
+        page_table=page_table.repeat_interleave(width, dim=0),
+        aux_page_table=aux_page_table.repeat_interleave(width, dim=0),
+        slot_indices=torch.arange(batch * width, dtype=torch.int32, device=hidden_states.device),
+        token_indices=positions.reshape(batch * width).to(torch.int32),
+        cache_seqlens=lengths, num_valid_tokens=num_valid_sequences * width,
+        page_size_tokens=page_size_tokens, blocked_k=blocked_k,
+        aux_blocked_k=aux_blocked_k, aux_page_size=aux_page_size,
+        max_seqlen=max_seqlen,
+    )
+    return KimiDsaGraphStep(
+        step.attn_output.reshape(batch, width, hidden),
+        step.k_tensor.reshape(batch, width, *step.k_tensor.shape[2:]),
+        step.index_k_fp8.reshape(batch, width, *step.index_k_fp8.shape[2:]),
+        step.index_scales.reshape(batch, width),
+    )

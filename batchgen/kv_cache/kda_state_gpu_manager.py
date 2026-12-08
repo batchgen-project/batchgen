@@ -13,6 +13,8 @@ MODULE_CONTRACT = {
         "KDAStateGPUManager._prepared_state_slots",
         "KDAStateGPUManager._prepared_state_slot_count",
         "KDAStateGPUManager._is_initialized",
+        "KDAStateGPUManager._spec_checkpoint_workspace",
+        "KDAStateGPUManager._spec_verify_owner",
     ),
     "allowed_collaborators": (
         'batchgen.kv_cache.coordinator_utils',
@@ -64,6 +66,91 @@ class KDAStateGPUConfig:
         if self.conv_dim is not None:
             return int(self.conv_dim)
         return int(self.num_heads) * int(self.head_dim)
+
+    def per_sequence_state_bytes(self) -> int:
+        """Exact recurrent plus three short-conv pools, for one rank."""
+        recurrent = (
+            self.num_kda_layers * self.num_heads * self.head_dim ** 2
+            * self.recurrent_dtype.itemsize
+        )
+        conv = (
+            3 * self.num_kda_layers * self.resolved_conv_dim()
+            * (self.conv_width - 1) * self.conv_dtype.itemsize
+        )
+        return recurrent + conv
+
+
+@dataclass(frozen=True)
+class KDASpecCheckpointWorkspace:
+    """Setup-allocated post-token checkpoints in physical KDA layer order.
+
+    One outstanding verify may own this workspace at a time. Its views stay
+    valid until commit/abort; another verify must not overwrite them sooner.
+    """
+
+    rec_ckpts: torch.Tensor
+    conv_q_ckpts: torch.Tensor
+    conv_k_ckpts: torch.Tensor
+    conv_v_ckpts: torch.Tensor
+
+    def layer(self, physical_layer: int) -> Tuple[torch.Tensor, ...]:
+        return tuple(t[physical_layer] for t in self.tensors())
+
+    def tensors(self) -> Tuple[torch.Tensor, ...]:
+        return (self.rec_ckpts, self.conv_q_ckpts,
+                self.conv_k_ckpts, self.conv_v_ckpts)
+
+
+def _spec_size(value: int, name: str, minimum: int) -> None:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+
+
+def validate_speculative_rows(slot_indices, accepted_counts, pool, width):
+    """Validate metadata on host and row values on device, without readback.
+
+    Active slots must be unique. Zero-accept rows may duplicate any slot or
+    use -1 padding. Invalid active slots/counts fail before state is written.
+    """
+    for name, tensor in (("slot_indices", slot_indices),
+                         ("accepted_counts", accepted_counts)):
+        if tensor.ndim != 1 or tensor.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"{name} must be a one-dimensional integer tensor")
+        if tensor.device != pool.device:
+            raise ValueError(f"{name} must be on the state device")
+    if slot_indices.shape != accepted_counts.shape:
+        raise ValueError("slot_indices and accepted_counts must have equal shapes")
+    active = accepted_counts > 0
+    torch._assert_async(
+        ((accepted_counts >= 0) & (accepted_counts <= width)).all(),
+        "accepted_counts outside verify width",
+    )
+    torch._assert_async(
+        ((~active) | ((slot_indices >= 0) & (slot_indices < pool.shape[0]))).all(),
+        "active state slot out of range",
+    )
+    rows = torch.arange(slot_indices.shape[0], device=pool.device)
+    duplicates = (
+        (slot_indices[:, None] == slot_indices[None, :])
+        & active[:, None] & active[None, :] & (rows[:, None] != rows[None, :])
+    )
+    torch._assert_async(~duplicates.any(), "active state slots must be unique")
+
+
+def commit_speculative_state_rows(pool, slot_indices, active, values):
+    """Copy accepted rows without a dynamic-size mask or duplicate writes.
+
+    The loop bound is static batch metadata. Read the old value immediately
+    before each write: a zero-accept duplicate must not restore a stale value
+    over an earlier active row. Padding is mapped to a valid read and masked.
+    This also preserves NaN payloads and signed zeros on unchanged rows.
+    """
+    slots = slot_indices.to(torch.long).clamp(0, pool.shape[0] - 1)
+    for row in range(slot_indices.shape[0]):
+        index = slots[row:row + 1]
+        old = pool.index_select(0, index)
+        mask = active[row:row + 1].reshape((1,) * pool.ndim)
+        pool.index_copy_(0, index, torch.where(mask, values[row:row + 1], old))
 
 
 @dataclass(frozen=True)
@@ -300,6 +387,135 @@ class KDAStateGPUManager:
         self._ensure_initialized()
         return (self._conv_q, self._conv_k, self._conv_v)
 
+    def per_sequence_state_bytes(self) -> int:
+        return self.config.per_sequence_state_bytes()
+
+    def select_speculative_kda_tier(
+        self, batch_size: int, verify_width: int, *, checkpoint_budget_bytes: int
+    ) -> str:
+        """Select by the exact checkpoint payload bytes, without allocating."""
+        _spec_size(batch_size, "batch_size", 0)
+        _spec_size(verify_width, "verify_width", 1)
+        _spec_size(checkpoint_budget_bytes, "checkpoint_budget_bytes", 0)
+        needed = batch_size * verify_width * self.per_sequence_state_bytes()
+        return "checkpoint" if needed <= checkpoint_budget_bytes else "readonly_recompute"
+
+    def allocate_spec_checkpoint_workspace(
+        self, max_batch: int, max_verify_width: int
+    ) -> KDASpecCheckpointWorkspace:
+        """Setup only; retain addresses on repeat calls with the same capacity.
+
+        Capacity changes require destroy/initialize, so a captured graph cannot
+        silently retain an obsolete allocation. Verify never allocates a
+        checkpoint tensor.
+        """
+        self._ensure_initialized()
+        _spec_size(max_batch, "max_batch", 0)
+        _spec_size(max_verify_width, "max_verify_width", 1)
+        existing = self._spec_checkpoint_workspace
+        if existing is not None:
+            if existing.rec_ckpts.shape[1:3] != (max_batch, max_verify_width):
+                raise ValueError("reset the manager before changing checkpoint capacity")
+            return existing
+        cfg = self.config
+        prefix = (cfg.num_kda_layers, max_batch, max_verify_width)
+        rec = torch.empty(
+            (*prefix, cfg.num_heads, cfg.head_dim, cfg.head_dim),
+            dtype=cfg.recurrent_dtype, device=self.device,
+        )
+        conv_shape = (*prefix, cfg.resolved_conv_dim(), cfg.conv_width - 1)
+        conv = tuple(torch.empty(conv_shape, dtype=cfg.conv_dtype, device=self.device)
+                     for _ in range(3))
+        self._spec_checkpoint_workspace = KDASpecCheckpointWorkspace(rec, *conv)
+        return self._spec_checkpoint_workspace
+
+    def get_spec_checkpoint_workspace(self) -> KDASpecCheckpointWorkspace:
+        self._ensure_initialized()
+        if self._spec_checkpoint_workspace is None:
+            raise RuntimeError("allocate the speculative checkpoint workspace at setup")
+        return self._spec_checkpoint_workspace
+
+    def begin_speculative_verify(self, owner: object) -> None:
+        """Lease live-state provenance and scratch across model interfaces."""
+        self._ensure_initialized()
+        if owner is None:
+            raise ValueError("a speculative transaction must have an owner")
+        if self._spec_verify_owner is not None:
+            raise RuntimeError("commit or abort the outstanding verify on this state manager")
+        self._spec_verify_owner = owner
+
+    def end_speculative_verify(self, owner: object) -> None:
+        self.require_speculative_verify_owner(owner)
+        self._spec_verify_owner = None
+
+    def require_speculative_verify_owner(self, owner: object) -> None:
+        if self._spec_verify_owner is not owner:
+            raise RuntimeError("speculative transaction no longer owns this state manager")
+
+    @torch.no_grad()
+    def commit_from_checkpoints(
+        self, slot_indices: torch.Tensor, accepted_counts: torch.Tensor,
+        rec_ckpts: torch.Tensor, conv_q_ckpts: torch.Tensor,
+        conv_k_ckpts: torch.Tensor, conv_v_ckpts: torch.Tensor,
+    ) -> None:
+        """Commit post-token checkpoints, in physical layer order.
+
+        Pass slices narrowed to the actual verify width, not the workspace's
+        capacity. Counts are device tensors in [0, width], including the
+        bonus token when it was verified. Zero counts preserve all live bits.
+        """
+        self._ensure_initialized()
+        pools = (self._recurrent_state, self._conv_q, self._conv_k, self._conv_v)
+        checkpoints = (rec_ckpts, conv_q_ckpts, conv_k_ckpts, conv_v_ckpts)
+        batch = slot_indices.shape[0]
+        if rec_ckpts.ndim != 6 or rec_ckpts.shape[2] < 1:
+            raise ValueError("recurrent checkpoints must be [layers, batch, width, H, D, D]")
+        width = rec_ckpts.shape[2]
+        # Validate the complete transaction before touching any layer/pool.
+        for pool, ckpt in zip(pools, checkpoints):
+            if (ckpt.ndim != pool.ndim + 1 or ckpt.shape[0] != pool.shape[0]
+                    or ckpt.shape[1] < batch or ckpt.shape[2] != width
+                    or ckpt.shape[3:] != pool.shape[2:]
+                    or ckpt.dtype != pool.dtype or ckpt.device != pool.device):
+                raise ValueError("checkpoint geometry, dtype or device does not match state")
+        validate_speculative_rows(slot_indices, accepted_counts, pools[0][0], width)
+        positions = (accepted_counts.to(torch.long) - 1).clamp(0, width - 1)
+        rows = torch.arange(batch, device=self.device)
+        for pool, ckpt in zip(pools, checkpoints):
+            selected = ckpt[:, rows, positions]
+            for layer in range(pool.shape[0]):
+                commit_speculative_state_rows(
+                    pool[layer], slot_indices, accepted_counts > 0, selected[layer]
+                )
+
+    @torch.no_grad()
+    def commit_readonly_advance(
+        self, slot_indices: torch.Tensor, accepted_counts: torch.Tensor,
+        verify_inputs_per_layer, advance_fn,
+    ) -> None:
+        """Advance every physical layer through the injected model operator.
+
+        ``verify_inputs_per_layer`` is a sequence in physical pool order;
+        each entry exposes ``verify_width``. ``advance_fn`` receives the four
+        live layer views, slot_indices, accepted_counts, and the saved entry.
+        Model math is injected here; this storage module never imports it.
+        """
+        self._ensure_initialized()
+        if len(verify_inputs_per_layer) != self.config.num_kda_layers:
+            raise ValueError("saved verify inputs must cover every physical KDA layer")
+        widths = tuple(inputs.verify_width for inputs in verify_inputs_per_layer)
+        if not widths or widths[0] < 1 or any(w != widths[0] for w in widths):
+            raise ValueError("saved verify inputs must have one positive verify width")
+        validate_speculative_rows(
+            slot_indices, accepted_counts, self._recurrent_state[0], widths[0]
+        )
+        for physical, inputs in enumerate(verify_inputs_per_layer):
+            advance_fn(
+                self._recurrent_state[physical], self._conv_q[physical],
+                self._conv_k[physical], self._conv_v[physical],
+                slot_indices, accepted_counts, inputs,
+            )
+
     # ------------------------------------------------------------------
     # decode-step slot preparation (CUDA graph static buffer)
     # ------------------------------------------------------------------
@@ -382,6 +598,8 @@ class KDAStateGPUManager:
         self._sequence_state_items: dict[int, int] = {}
         self._prepared_state_slots: Optional[torch.Tensor] = None
         self._prepared_state_slot_count = 0
+        self._spec_checkpoint_workspace: Optional[KDASpecCheckpointWorkspace] = None
+        self._spec_verify_owner: Optional[object] = None
 
     def _ensure_initialized(self) -> None:
         if not self._is_initialized:
@@ -446,4 +664,5 @@ __all__ = [
     "KDAStateGPUConfig",
     "KDAStateGPUManager",
     "KDAStateGPUStats",
+    "KDASpecCheckpointWorkspace",
 ]
