@@ -1017,7 +1017,7 @@ def guarded(name, *args, **kwargs):
     return original(name, *args, **kwargs)
 builtins.__import__ = guarded
 from batchgen.composition_root import list_spec_algorithms, create_spec_scheduling_policy, create_decode_step_executor
-assert list_spec_algorithms() == ()
+assert list_spec_algorithms() == ('dflash', 'dfly', 'eagle3', 'mtp')
 create_spec_scheduling_policy()
 try:
     create_decode_step_executor(algorithm='unknown')

@@ -23,6 +23,7 @@ from batchgen.models.composition import (
 )
 from batchgen.speculative.composition import (
     create_decode_step_executor,
+    create_spec_algorithm,
     create_spec_scheduling_policy,
     list_spec_algorithms as _list_registered_spec_algorithms,
 )
@@ -119,6 +120,7 @@ __all__ = [
     "require_worker_decode_backend",
     "create_runtime_decode_step_executor",
     "create_decode_step_executor",
+    "create_spec_algorithm",
     "create_spec_scheduling_policy",
     "list_spec_algorithms",
     "UnknownModelByteSizeError",
