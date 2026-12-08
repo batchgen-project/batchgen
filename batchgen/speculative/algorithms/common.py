@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+import math
 from pathlib import Path
 from typing import Mapping
 
@@ -91,11 +92,15 @@ class Rotary(nn.Module):
         original_context=8192,
         low_freq_factor=1.0,
         high_freq_factor=4.0,
+        beta_fast=32.0,
+        beta_slow=1.0,
+        truncate=True,
+        attention_factor=None,
     ):
         super().__init__()
         if theta <= 0 or factor <= 0 or dim % 2:
             raise ValueError("invalid rotary configuration")
-        if rope_type not in ("linear", "llama3"):
+        if rope_type not in ("linear", "llama3", "yarn", "default"):
             raise ValueError("unsupported rotary scaling type")
         if original_context <= 0 or not 0 < low_freq_factor < high_freq_factor:
             raise ValueError("invalid frequency scaling configuration")
@@ -106,6 +111,19 @@ class Rotary(nn.Module):
         self.high_freq_factor = high_freq_factor
         self.factor = factor
         self.interleaved = interleaved
+        self.attention_factor = 1.0
+        if rope_type == "yarn":
+            if theta == 1 or beta_fast <= 0 or beta_slow <= 0 or type(truncate) is not bool:
+                raise ValueError("invalid YARN correction configuration")
+            low = dim * math.log(original_context / (beta_fast * 2 * math.pi)) / (2 * math.log(theta))
+            high = dim * math.log(original_context / (beta_slow * 2 * math.pi)) / (2 * math.log(theta))
+            if truncate:
+                low, high = math.floor(low), math.ceil(high)
+            self.yarn_low, self.yarn_high = max(low, 0), min(high, dim - 1)
+            self.attention_factor = (attention_factor if attention_factor is not None else
+                                     0.1 * math.log(factor) + 1.0 if factor > 1 else 1.0)
+            if self.attention_factor <= 0:
+                raise ValueError("YARN attention_factor must be positive")
 
     def forward(self, x, positions):
         # Construct in FP32: Module.to(bfloat16) must not round RoPE frequencies.
@@ -115,7 +133,20 @@ class Rotary(nn.Module):
         )
         if self.rope_type == "linear":
             frequency = frequency / self.factor
-        else:
+        elif self.rope_type == "yarn":
+            # Match HF's reciprocal construction and unrounded correction range.
+            pos_freqs = self.theta ** (
+                torch.arange(0, self.dim, 2, dtype=torch.float32, device=x.device) / self.dim
+            )
+            low, high = self.yarn_low, self.yarn_high
+            if low == high:
+                high += 0.001
+            ramp = ((torch.arange(self.dim // 2, dtype=torch.float32, device=x.device)
+                     - low) / (high - low)).clamp(0, 1)
+            extrapolation = 1 - ramp
+            frequency = (1 / (self.factor * pos_freqs) * (1 - extrapolation)
+                         + 1 / pos_freqs * extrapolation)
+        elif self.rope_type == "llama3":
             wavelength = 2 * torch.pi / frequency
             smooth = (
                 self.original_context / wavelength - self.low_freq_factor
@@ -131,7 +162,7 @@ class Rotary(nn.Module):
                 ),
             )
         angles = positions.float()[..., None, None] * frequency
-        cos, sin = angles.cos(), angles.sin()
+        cos, sin = angles.cos() * self.attention_factor, angles.sin() * self.attention_factor
         a, b = (
             (x[..., ::2], x[..., 1::2])
             if self.interleaved
@@ -206,16 +237,19 @@ class Attention(nn.Module):
         self.num_heads = cfg.num_attention_heads
         self.num_kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
-        self.q_proj = nn.Linear(h, self.num_heads * self.head_dim, bias=False)
+        bias = getattr(cfg, "attention_bias", False)
+        self.q_proj = nn.Linear(h, self.num_heads * self.head_dim, bias=bias)
         self.k_proj = nn.Linear(
-            h, self.num_kv_heads * self.head_dim, bias=False
+            h, self.num_kv_heads * self.head_dim, bias=bias
         )
         self.v_proj = nn.Linear(
-            h, self.num_kv_heads * self.head_dim, bias=False
+            h, self.num_kv_heads * self.head_dim, bias=bias
         )
         self.o_proj = nn.Linear(
-            self.num_heads * self.head_dim, cfg.hidden_size, bias=False
+            self.num_heads * self.head_dim, cfg.hidden_size, bias=bias
         )
+        self.q_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps) if getattr(cfg, "use_qk_norm", False) else nn.Identity()
+        self.k_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps) if getattr(cfg, "use_qk_norm", False) else nn.Identity()
         self.rotary = Rotary(
             self.head_dim,
             getattr(cfg, "rope_theta", 10000.0),
@@ -224,12 +258,16 @@ class Attention(nn.Module):
             original_context=getattr(cfg, "rope_original_context", 8192),
             low_freq_factor=getattr(cfg, "rope_low_freq_factor", 1.0),
             high_freq_factor=getattr(cfg, "rope_high_freq_factor", 4.0),
+            beta_fast=getattr(cfg, "rope_beta_fast", 32.0),
+            beta_slow=getattr(cfg, "rope_beta_slow", 1.0),
+            truncate=getattr(cfg, "rope_truncate", True),
+            attention_factor=getattr(cfg, "rope_attention_factor", None),
         )
 
     def project_kv(self, x, positions):
         shape = (*x.shape[:2], self.num_kv_heads, self.head_dim)
         return self.rotary(
-            self.k_proj(x).reshape(shape), positions
+            self.k_norm(self.k_proj(x).reshape(shape)), positions
         ), self.v_proj(x).reshape(shape)
 
     def forward(self, x, positions, *, context=None, causal=True):
@@ -241,7 +279,7 @@ class Attention(nn.Module):
             empty_kv = x.new_empty((0, x.shape[1], self.num_kv_heads, self.head_dim))
             return x.new_empty((0, x.shape[1], self.o_proj.out_features)), empty_kv, empty_kv
         q = self.rotary(
-            self.q_proj(x).reshape(*x.shape[:2], self.num_heads, self.head_dim),
+            self.q_norm(self.q_proj(x).reshape(*x.shape[:2], self.num_heads, self.head_dim)),
             positions,
         )
         k, v = self.project_kv(x, positions)

@@ -31,7 +31,7 @@ from batchgen.models.openai.gpt_oss_120b.wrappers import GptOssAttnWrapper
 from batchgen.models.wrappers.attention import AttnWrapperBase
 
 EAGLE_LAYERS = (1, 17, 32)
-DFLASH_LAYERS = (0, 8, 16, 25, 35)
+DFLASH_LAYERS = (1, 9, 17, 25, 33)
 
 
 @contextmanager

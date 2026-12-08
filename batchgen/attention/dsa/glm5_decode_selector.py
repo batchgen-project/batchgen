@@ -2,8 +2,8 @@
 
 This module owns the full eager selector segment for GLM-5 DSA decode:
 decode hidden states and metadata enter here, the GLM-5 DSA kernels are
-invoked, sparse MLA attention runs on FlashAttention-3 directly over the
-resident paged KV, and the return value carries the attention output ready
+invoked, MLA attention dispatches to FA3 on Hopper or trtllm-gen on Blackwell
+over the resident paged KV, and the return value carries the output ready
 for out-absorb / o_proj.
 
 The eager path shares its attention backend with the GLM-5 whole-model graph
@@ -751,6 +751,19 @@ def _run_all_short_fa3(
     cache_seqlens: torch.Tensor,
 ) -> torch.Tensor:
     """Dense MLA decode straight over the resident page-`page_size` KV."""
+    if torch.cuda.get_device_capability()[0] == 10:
+        from batchgen.attention.mla.paged_decode import mla_paged_decode
+
+        # FA3 accepts storage-ordered tables plus slots. The dense MLA seam
+        # accepts batch-ordered tables; gather on device, never read slots back.
+        table = (page_table if cache_batch_idx is None else
+                 page_table.index_select(0, cache_batch_idx.to(torch.int64)))
+        query = torch.cat((absorbed_q.unsqueeze(1), q_pe.squeeze(2).unsqueeze(1)), dim=-1)
+        # mla_paged_decode pads the table to trtllm-gen's 128-token groups.
+        return mla_paged_decode(
+            query, mla_blocked_k, table, cache_seqlens,
+            attn.kv_lora_rank, float(attn.softmax_scale),
+        )
     fa3 = _require_fa3()
     return fa3(
         q=q_pe.squeeze(2).unsqueeze(1),
@@ -782,6 +795,14 @@ def _run_selected_fa3(
     materialized. ``cache_batch_idx`` is intentionally absent — the token IDs
     are already absolute, so there is no slot indirection.
     """
+    if torch.cuda.get_device_capability()[0] == 10:
+        from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode
+
+        return sparse_mla_decode(
+            q_pe.squeeze(2).unsqueeze(1), absorbed_q.unsqueeze(1),
+            mla_blocked_k, selected_token_ids, selected_lengths,
+            float(attn.softmax_scale),
+        )
     fa3 = _require_fa3()
     flat_kv = mla_blocked_k.view(-1, 1, 1, mla_blocked_k.shape[-1])
     return fa3(
