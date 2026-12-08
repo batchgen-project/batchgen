@@ -38,6 +38,7 @@ def test_async_dma_channel_declares_k15_round_contract():
     assert isinstance(contract["purpose"], str) and contract["purpose"].strip()
     assert contract["state_lifetime"] == "round"
     assert "DecodeRoundAsyncChannel._pending_kv_append_tasks" in contract["owned_mutable_state"]
+    assert "DecodeRoundAsyncChannel._pending_async_load_task" in contract["owned_mutable_state"]
     assert "batchgen.worker.rank_sync_engine" in contract["allowed_collaborators"]
 
 
@@ -98,6 +99,33 @@ def test_reset_refuses_undrained_work_without_mutating_the_channel(task, tensors
     assert channel.deferred_kv_append_wait_errors == ("error",)
 
 
+@pytest.mark.parametrize("bundle", [None, ["key", "value"]])
+def test_active_load_cannot_be_replaced_or_reset(bundle):
+    channel = DecodeRoundAsyncChannel()
+    task = object()
+    channel.register_async_load(task, bundle)
+    with pytest.raises(RuntimeError, match="previous async load is still active"):
+        channel.register_async_load(object())
+    with pytest.raises(RuntimeError, match="undrained async KV load"):
+        channel.reset_round()
+    if bundle is not None:
+        with pytest.raises(RuntimeError, match="Cannot overwrite active async load tensors"):
+            channel.hold_async_load_tensors([])
+    assert channel.pending_async_load_task is task
+    assert channel.async_load_tensors == (tuple(bundle) if bundle else None)
+    channel.clear_async_load()
+    assert not channel.has_pending_async_load()
+    channel.reset_round()
+
+
+def test_quiesce_requires_an_explicit_deferred_error_source():
+    with pytest.raises(TypeError, match="take_deferred_wait_errors"):
+        quiesce_decode_for_cohort_shutdown(
+            None, None, wait_pending_kv_append_tasks=lambda **kw: None,
+            disable_decode_watchdog=lambda: None,
+        )
+
+
 def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
     events = []
 
@@ -131,6 +159,7 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
         pending_async_task=load_task,
         wait_pending_kv_append_tasks=lambda **kw: events.append(("append_wait", kw)),
         disable_decode_watchdog=lambda: events.append("watchdog_off"),
+        take_deferred_wait_errors=tuple,
     )
     assert outcome.self_exit_required is False
     assert events == [
@@ -150,6 +179,7 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
         ),
         wait_pending_kv_append_tasks=lambda **kw: timeout_events.append("must_not_wait"),
         disable_decode_watchdog=lambda: timeout_events.append("watchdog_off"),
+        take_deferred_wait_errors=tuple,
     )
     assert outcome_timeout.self_exit_required is True
     assert timeout_events == ["watchdog_off"]
@@ -172,11 +202,16 @@ def test_quiesce_requests_self_exit_after_a_ready_drain_raises(failed_drain):
     outcome = quiesce_decode_for_cohort_shutdown(
         rank_sync, QuiesceContext(rank=0, torch_device="cpu", pending_kv_append_tasks=("task",)),
         pending_async_task=SimpleNamespace(done=lambda: True, wait=lambda: drain("load")),
+        on_async_load_drained=lambda: events.append("load cleared"),
         wait_pending_kv_append_tasks=lambda **kwargs: drain("append"),
         disable_decode_watchdog=lambda: events.append("watchdog off"),
+        take_deferred_wait_errors=tuple,
     )
     assert outcome.self_exit_required
-    assert events == ["append", "load", "watchdog off"]
+    expected = ["append", "load"]
+    if failed_drain == "append":
+        expected.append("load cleared")
+    assert events == [*expected, "watchdog off"]
 
 
 def _engine_wait(channel, synchronize):

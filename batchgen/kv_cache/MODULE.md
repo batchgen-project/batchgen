@@ -31,6 +31,7 @@ combines multiple rates in `batchgen/models/deepseek/deepseekv4_flash/kv_coordin
 
 | Change / Concern | Owning Module | Lifetime |
 |------------------|---------------|----------|
+| Compressed and sliding-window KV manager exports | `batchgen/kv_cache/__init__.py` | `stateless` |
 | GPU kernels for compressed-ratio paged KV cache writes and reads | `batchgen/kv_cache/compressed_ratio_gpu_kv_kernels.py` | `stateless` |
 | GPU paged KV cache manager for compressed-ratio attention layers | `batchgen/kv_cache/compressed_ratio_gpu_paged_kv_manager.py` | `phase` |
 | GPU state manager for compressed recurrent/compressor KV states | `batchgen/kv_cache/compressed_state_gpu_manager.py` | `phase` |

@@ -3259,10 +3259,9 @@ class BatchGenWorker:
 	) -> str:
 		"""Wait for a deferred step's tokens, drain its host-KV appends, consume.
 
-		The same three phases, in the same order and with the same teardown
-		exits, as the undeferred step's tail: pollable token wait (ABANDONED
-		leaves before anything else), per-step [KV_APPEND_DRAIN], post-drain
-		cohort flag test, bookkeeping.
+		As in immediate readback, an abandoned wait or a shutdown request
+		leaves pending appends for bounded quiesce. Check again after the
+		normal append drain before consuming tokens.
 
 		``overlapped``: the NEXT step is already enqueued on the stream, so the
 		drain must not end in its device-wide sync -- that would wait for the
@@ -3285,6 +3284,9 @@ class BatchGenWorker:
 		if status == _DECODE_WAIT_ABANDONED:
 			ring.abandon(step.slot)
 			return _DECODE_WAIT_ABANDONED
+		if self._cohort_shutdown_requested():
+			ring.abandon(step.slot)
+			return _DECODE_STEP_SHUTDOWN
 		if self._ensure_async_dma().has_pending_kv_appends():
 			self._wait_pending_kv_append_tasks(
 				defer_errors=True, device_sync=not overlapped
@@ -3333,13 +3335,18 @@ class BatchGenWorker:
 
 	def _quiesce_decode_for_cohort_shutdown(self, pending_async_task=None) -> None:
 		async_dma = self._ensure_async_dma()
+		effective_async_task = (
+			pending_async_task if pending_async_task is not None
+			else async_dma.pending_async_load_task
+		)
 		outcome = quiesce_decode_for_cohort_shutdown(
 			self._rank_sync_engine,
 			QuiesceContext(
 				rank=self.rank, torch_device=self.torch_device,
 				pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
 			),
-			pending_async_task=pending_async_task,
+			pending_async_task=effective_async_task,
+			on_async_load_drained=async_dma.clear_async_load_tensors,
 			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
 			disable_decode_watchdog=self.disable_decode_watchdog,
 			take_deferred_wait_errors=async_dma.take_deferred_wait_errors,
@@ -3373,17 +3380,16 @@ class BatchGenWorker:
 		# The engine owns the handle; enable/disable flip the handle's own
 		# flag, so they act on the object, never on engine or worker state.
 		watchdog = self._decode_watchdog
-		if watchdog is not None and hasattr(watchdog, '_active'):
-			watchdog._active = True
-			watchdog.feed()  # Reset timer
+		if watchdog is not None:
+			watchdog.set_active(True)
 
 	def disable_decode_watchdog(self) -> None:
 		# Self-contained on the handle: the cohort-shutdown quiesce path runs
 		# this method on a stand-in built from the worker's own source, with
 		# no lifecycle engine behind it.
 		watchdog = self._decode_watchdog
-		if watchdog is not None and hasattr(watchdog, '_active'):
-			watchdog._active = False
+		if watchdog is not None:
+			watchdog.set_active(False)
 
 	@contextmanager
 	def disable_watchdog(self):
@@ -10958,13 +10964,15 @@ class BatchGenWorker:
 		"""Carry out the broadcast boundary decisions on this rank.
 
 		The carry-out lives in ``BoundaryExecutor.apply`` and runs from the
-		decode context. The worker supplies the completion outlet and keeps
-		the pointer bundle of a load the carry-out launched.
+		decode context. Register any launched load and its pointer bundle
+		on the round channel before the boundary issues another collective.
 		"""
 		from batchgen.worker.admission.boundary_executor import BoundaryExecutor, CompletionIO
 		decode_ctx = self._decode_phase_context()
 		outlet = self._completion_outlet(decode_ctx)
-		*outcome, async_load_tensors = BoundaryExecutor().apply(
+		async_dma = self._ensure_async_dma()
+		async_dma.require_no_pending_async_load()
+		*outcome, _ = BoundaryExecutor().apply(
 			decode_ctx,
 			CompletionIO(
 				gather_completed_tokens=outlet.gather_completed_tokens,
@@ -10972,10 +10980,9 @@ class BatchGenWorker:
 			),
 			decisions, decode_uuids, batch, gpu_manager, worker_view,
 			global_seq_state, chunk_size, timing, boundary_start, t0,
+			register_async_load=async_dma.register_async_load,
 			kv_capacity_engine=getattr(self, "_kv_capacity_engine", None),
 		)
-		if async_load_tensors is not None:
-			self._ensure_async_dma().hold_async_load_tensors(async_load_tensors)
 		return tuple(outcome)
 
 	def _plan_boundary(self, decode_uuids: List[str], gpu_manager, timing, t0: float):
@@ -12411,6 +12418,7 @@ class BatchGenWorker:
 			pending_step=_pending_step,
 			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
 			pending_async_task=pending_async_task,
+			on_async_load_complete=self._ensure_async_dma().clear_async_load_tensors,
 			torch_device=self.torch_device,
 			step_counters=_step_counters,
 			step_counters_interval_s=STEP_COUNTERS_INTERVAL_S,

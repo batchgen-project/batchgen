@@ -483,6 +483,7 @@ def _resolve_main_loop_exit(
 	global_rank: int,
 	shutdown_flag: Optional[Any],
 	error: BaseException,
+	worker,
 ) -> str:
 	"""Classify an error out of the main loop: this cohort's teardown, or fatal.
 
@@ -499,6 +500,11 @@ def _resolve_main_loop_exit(
 	error that arrives with the flag unset is re-raised untouched and keeps
 	today's fatal behavior.
 	"""
+	# A boundary collective may fail after the local KV load was
+	# launched but before its handle returns to the decode loop.
+	async_dma = worker._ensure_async_dma()
+	if async_dma.has_pending_kv_appends() or async_dma.has_pending_async_load():
+		worker._quiesce_decode_for_cohort_shutdown()
 	if not _shutdown_requested(shutdown_flag):
 		raise error
 	logging.warning(
@@ -1158,7 +1164,7 @@ def _server_worker_main_impl(
 		# the ONE guard -- the collective call sites inside the loop are
 		# deliberately left alone -- and it re-raises anything that arrives
 		# without the shutdown flag set, so a genuine failure stays fatal.
-		exit_path = _resolve_main_loop_exit(global_rank, shutdown_flag, exc)
+		exit_path = _resolve_main_loop_exit(global_rank, shutdown_flag, exc, worker)
 	finally:
 		# Tell the watchdog the loop is done BEFORE the ordered teardown below:
 		# that teardown releases a large registered mapping and can take

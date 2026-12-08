@@ -59,6 +59,21 @@ def test_bind_refuses_a_missing_sequence_by_name():
     assert len(table) == 0 and query_book == {}
 
 
+def test_entry_construction_failure_preserves_the_slot_allocator_and_book():
+    table, book = SequenceTable(), {}
+    bind_query_book_slot("kept", _sequence("kept"), query_book=book, table=table)
+    bind_query_book_slot("old", _sequence("old"), query_book=book, table=table)
+    release_query_book_slot("old", query_book=book, table=table)
+    previous_book = book.copy()
+    with pytest.raises(AttributeError, match="input_ids"):
+        bind_query_book_slot("broken", object(), query_book=book, table=table)
+    assert dict(table.uuid_to_local) == {"kept": 0}
+    assert dict(table.local_to_uuid) == {0: "kept"}
+    assert set(table.free_local_indices) == {1}
+    assert table.next_local_idx == 2
+    assert book == previous_book
+
+
 def test_bind_refreshes_a_reused_slot():
     table, query_book = SequenceTable(), {}
     bind_query_book_slot("a", _sequence("a"), query_book=query_book, table=table)

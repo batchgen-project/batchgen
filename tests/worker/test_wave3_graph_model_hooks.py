@@ -19,8 +19,8 @@ def test_graph_runtime_declares_k15_contract() -> None:
     contract = graph_runtime.MODULE_CONTRACT
     assert contract["state_lifetime"] == "process"
     assert isinstance(contract["purpose"], str) and contract["purpose"].strip()
-    assert "cuda_graph_manager" in contract["owned_mutable_state"]
-    assert "decode_graph_captures" in contract["owned_mutable_state"]
+    assert "GraphRuntime.cuda_graph_manager" in contract["owned_mutable_state"]
+    assert "GraphRuntime.decode_graph_captures" in contract["owned_mutable_state"]
     assert "batchgen.cuda_graph" in contract["allowed_collaborators"]
     assert "batchgen.batchgen_worker" not in contract["allowed_collaborators"]
 

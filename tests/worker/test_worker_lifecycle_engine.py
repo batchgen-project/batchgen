@@ -266,8 +266,13 @@ def _host_class(extra=()):
 
 class _Watchdog:
     def __init__(self):
-        self._active = None
+        self.is_active = None
         self.fed = 0
+
+    def set_active(self, active):
+        self.is_active = active
+        if active:
+            self.feed()
 
     def feed(self):
         self.fed += 1
@@ -297,11 +302,11 @@ def test_direct_assignment_lazily_builds_the_engine_and_reads_back():
     assert host._watchdog is sentinel
 
     decode = _Watchdog()
-    decode._active = True
+    decode.is_active = True
     host._decode_watchdog = decode
     # Direct assignment is a plain store: unlike set_decode_watchdog it does
-    # NOT initialize `_active` (test fixtures rely on the raw semantics).
-    assert decode._active is True
+    # NOT change activation (test fixtures rely on the raw semantics).
+    assert decode.is_active is True
     assert host._decode_watchdog is decode
     assert host._worker_lifecycle_engine is engine  # one engine, reused
 
@@ -319,10 +324,10 @@ def test_the_engine_setter_and_the_bridge_see_one_state():
     assert host._watchdog is run
 
     decode = _Watchdog()
-    decode._active = True
+    decode.is_active = True
     engine.set_decode_watchdog(watchdog=decode)
     # Installed disabled: only decode loops enable it.
-    assert decode._active is False
+    assert decode.is_active is False
     assert host._decode_watchdog is decode
 
 
@@ -343,14 +348,14 @@ def test_the_decode_watchdog_counts_only_between_enable_and_disable():
 
     decode = _Watchdog()
     engine.set_decode_watchdog(watchdog=decode)
-    assert decode._active is False
+    assert decode.is_active is False
     host.enable_decode_watchdog()
-    assert decode._active is True
+    assert decode.is_active is True
     assert decode.fed == 1  # enabling resets the timer with one feed
     host.feed_decode_watchdog()
     assert decode.fed == 2
     host.disable_decode_watchdog()
-    assert decode._active is False
+    assert decode.is_active is False
 
     run = _Watchdog()
     engine.set_watchdog(watchdog=run)

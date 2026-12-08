@@ -314,6 +314,7 @@ def finish_decode_round(
     pending_step,
     wait_pending_kv_append_tasks,
     pending_async_task,
+    on_async_load_complete,
     torch_device,
     step_counters,
     step_counters_interval_s,
@@ -343,6 +344,7 @@ def finish_decode_round(
     if pending_async_task is not None:
         pending_async_task.wait()
         torch.cuda.synchronize(torch_device)
+        on_async_load_complete()
     _step_now_s = time.perf_counter()
     step_counters.end_round(_step_now_s)
     step_counters.maybe_emit(_step_now_s, step_counters_interval_s)
@@ -1665,6 +1667,14 @@ def complete_decode_step_readback(
     split_t3 = time.perf_counter()
 
     if decode_wait == _DECODE_WAIT_ABANDONED:
+        return DecodeStepReadbackOutcome(
+            control=_READBACK_SHUTDOWN,
+            pending_step=pending_step,
+            new_tokens_pinned=new_tokens_pinned,
+            forward_ms_delta=0.0,
+        )
+
+    if cohort_shutdown_requested():
         return DecodeStepReadbackOutcome(
             control=_READBACK_SHUTDOWN,
             pending_step=pending_step,

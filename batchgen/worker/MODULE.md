@@ -39,7 +39,8 @@ state across module boundaries.
 | Round-owned async H2D/D2H DMA channel & cohort-shutdown quiesce | `batchgen/worker/async_dma_channel.py` | `round` | Owns `DecodeRoundAsyncChannel` and `quiesce_decode_for_cohort_shutdown` |
 | Resident device sampling-parameter tensors & cast host decisions | `batchgen/worker/sampling_residency.py` | `round` | Rebuilds only on composition/row epoch change |
 | Depth-1 deferred sampled-token readback ring & CUDA events | `batchgen/worker/deferred_readback.py` | `round` | Overlaps decode step replay with host harvesting |
-| Request intake, decode DP group assignment, prefix rank packing | `batchgen/worker/admission/intake.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
+| Admission transition API exports | `batchgen/worker/admission/__init__.py` | `stateless` | Re-exports transition types and their application API |
+| Request intake and prefix rank packing | `batchgen/worker/admission/intake.py` | `stateless` | Intake calls the decode DP group assignment callback. Placement branching lives in `batchgen/batchgen_worker.py`. |
 | Prefill wave candidate selection under node host-KV budgets | `batchgen/worker/admission/prefill_selection.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
 | Decode entry batch selection from live collective capacity | `batchgen/worker/admission/decode_entry.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
 | Page-boundary completion, extension, eviction, ON_HOLD, and async load planning | `batchgen/worker/admission/boundary_planner.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |

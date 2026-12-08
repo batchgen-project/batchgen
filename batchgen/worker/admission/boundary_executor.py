@@ -162,6 +162,7 @@ class BoundaryExecutor:
         boundary_start: float,
         t0: float,
         *,
+        register_async_load: Callable[[object, object], None],
         kv_capacity_engine: KVCapacityEngine | None = None,
     ):
         """Carry out the broadcast boundary decisions on this rank.
@@ -171,8 +172,8 @@ class BoundaryExecutor:
         async_load_tensors)``. When ``no_decode_rows_left`` is True the
         boundary ends here: no extension, on-hold or load ran.
         ``async_load_tensors`` is the pointer bundle of a load launched here,
-        which the caller must keep alive until the load is waited for; None
-        when no load was launched.
+        or None when no load was launched. Register the task and its pointers
+        with the round owner at launch, before any further page-table work.
         """
         kv = (
             kv_capacity_engine
@@ -798,26 +799,28 @@ class BoundaryExecutor:
                             ctx,
                             gpu_manager, new_load_global, existing_global_ids
                         )
-                        new_async_task = kv._launch_dual_host_kv_load(ctx, pointers)
                         async_load_tensors = pointers
+                        new_async_task = kv._launch_dual_host_kv_load(ctx, pointers)
+                        register_async_load(new_async_task, pointers)
                     else:
                         gpu_manager.rebuild_page_table(new_load_global)
                         k_ptrs, v_ptrs = gpu_manager.get_padded_3d_page_pointers()
                         active_page_counts = gpu_manager.export_active_sequence_page_counts()
                         sequence_tensor = torch.tensor(new_load_global, dtype=torch.int64, device="cpu")
+                        async_load_tensors = {
+                            'k_ptrs': k_ptrs, 'v_ptrs': v_ptrs,
+                            'sequence_tensor': sequence_tensor,
+                            'active_page_counts': active_page_counts,
+                        }
                         new_async_task = worker_view.async_load_layer_paged_kv_to_device(
                             sequence_ids=sequence_tensor,
                             active_page_counts=active_page_counts,
                             k_device_ptrs=k_ptrs,
                             v_device_ptrs=v_ptrs,
                         )
+                        register_async_load(new_async_task, async_load_tensors)
                         if existing_global_ids:
                             gpu_manager.rebuild_page_table(existing_global_ids)
-                        async_load_tensors = {
-                            'k_ptrs': k_ptrs, 'v_ptrs': v_ptrs,
-                            'sequence_tensor': sequence_tensor,
-                            'active_page_counts': active_page_counts,
-                        }
                     timing.load_launch_ms = (time.perf_counter() - t_launch) * 1000
 
         timing.num_loaded = len(new_load_uuids)

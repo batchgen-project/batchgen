@@ -260,6 +260,7 @@ finish_decode_round(
     pending_step=_pending_step,
     wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
     pending_async_task=pending_async_task,
+    on_async_load_complete=self._ensure_async_dma().clear_async_load_tensors,
     torch_device=self.torch_device,
     step_counters=_step_counters,
     step_counters_interval_s=STEP_COUNTERS_INTERVAL_S,

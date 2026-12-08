@@ -104,10 +104,11 @@ def test_worker_lifecycle_engine_watchdogs_start_disabled() -> None:
     engine = WorkerLifecycleEngine()
     fed: list[int] = []
     run_wd = SimpleNamespace(feed=lambda: fed.append(1))
-    decode_wd = SimpleNamespace(_active=True)
+    activation = []
+    decode_wd = SimpleNamespace(set_active=activation.append)
 
     engine.set_watchdog(watchdog=run_wd)
     engine.set_decode_watchdog(watchdog=decode_wd)
-    assert decode_wd._active is False
+    assert activation == [False]
     engine.feed_watchdog()
     assert fed == [1]

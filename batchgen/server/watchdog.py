@@ -6,7 +6,7 @@ MODULE_CONTRACT = {
     "purpose": 'Lock-free watchdog timers for detecting hung worker processes.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
-        "_WatchdogReal._active",
+        "_WatchdogReal._watchdog_active",
         "_WatchdogReal._counter",
     ),
     "allowed_collaborators": (),
@@ -65,6 +65,13 @@ class Watchdog:
             dump_info=dump_info,
         )
 
+    def set_active(self, active: bool) -> None:
+        raise NotImplementedError
+
+    @property
+    def is_active(self) -> bool:
+        raise NotImplementedError
+
     def feed(self) -> None:
         pass
 
@@ -83,12 +90,12 @@ class _WatchdogReal(Watchdog):
         dump_info: Optional[Callable[[], str]] = None,
     ) -> None:
         self._counter = 0
-        self._active = True
+        self._watchdog_active = True
         self._test_stuck_time = test_stuck_time
         self._raw = WatchdogRaw(
             debug_name=debug_name,
             get_counter=lambda: self._counter,
-            is_active=lambda: self._active,
+            is_active=lambda: self._watchdog_active,
             watchdog_timeout=watchdog_timeout,
             soft=soft,
             dump_info=dump_info,
@@ -100,6 +107,15 @@ class _WatchdogReal(Watchdog):
                 self._raw.debug_name,
                 self._test_stuck_time,
             )
+
+    def set_active(self, active: bool) -> None:
+        self._watchdog_active = active
+        if active:
+            self.feed()
+
+    @property
+    def is_active(self) -> bool:
+        return self._watchdog_active
 
     def feed(self) -> None:
         if self._test_stuck_time > 0:
@@ -118,16 +134,23 @@ class _WatchdogReal(Watchdog):
 
     @contextmanager
     def disable(self):
-        assert self._active
-        self._active = False
+        assert self._watchdog_active
+        self._watchdog_active = False
         try:
             yield
         finally:
-            assert not self._active
-            self._active = True
+            assert not self._watchdog_active
+            self._watchdog_active = True
 
 
 class _WatchdogNoop(Watchdog):
+    def set_active(self, active: bool) -> None:
+        pass
+
+    @property
+    def is_active(self) -> bool:
+        return False
+
     def feed(self) -> None:
         return
 

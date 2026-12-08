@@ -156,6 +156,35 @@ def test_release_without_a_charge_fails_loudly():
         ledger.release((SharedSegment(key=3, pages=10),))
 
 
+@pytest.mark.parametrize("operation", ["preview", "charge", "release"])
+def test_conflicting_registered_pages_leave_all_segments_untouched(operation):
+    ledger = SharedPrefixLedger()
+    first, second = SharedSegment(1, 2), SharedSegment(2, 3)
+    ledger.charge(total_pages=6, segments=[first, second])
+    snapshot = ledger.savepoint()
+    conflicting = [first, SharedSegment(2, 4)]
+
+    with pytest.raises(SharedPrefixChargeError, match="shared segment 2 registered with 3 pages, got 4"):
+        if operation == "release":
+            ledger.release(conflicting)
+        else:
+            getattr(ledger, operation)(total_pages=7, segments=conflicting)
+
+    assert ledger.savepoint() == snapshot
+    assert ledger.release([first]) == 2
+    assert ledger.release([second]) == 3
+
+
+def test_rollback_cannot_remove_a_resident_holder():
+    ledger = SharedPrefixLedger(resident={9: 3})
+    ledger.charge(total_pages=4, segments=[SharedSegment(1, 2)])
+    snapshot = ledger.savepoint()
+    with pytest.raises(SharedPrefixRefcountError, match="resident shared segment 9"):
+        ledger.rollback(())
+    assert ledger.savepoint() == snapshot
+    assert ledger.charged_pages() == 5
+
+
 def test_rollback_undoes_every_charge_a_failed_second_phase_took():
     """A rejected reservation must leave the ledger as the wave found it."""
     ledger = SharedPrefixLedger()

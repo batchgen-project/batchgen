@@ -131,6 +131,24 @@ def test_immediate_readback_returns_shutdown_on_abandoned_wait_before_kv_drain(m
     assert drained == []
 
 
+def test_ready_event_with_shutdown_leaves_immediate_appends_for_quiesce(monkeypatch):
+    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
+    channel = DecodeRoundAsyncChannel()
+    channel.record_kv_append("kv")
+    kwargs = _base_kwargs(
+        new_tokens_ready=SimpleNamespace(record=lambda stream: None, query=lambda: True),
+        wait_decode_tokens=lambda ev: _DECODE_WAIT_COMPLETED if ev.query() else _DECODE_WAIT_ABANDONED,
+        has_pending_kv_appends=channel.has_pending_kv_appends,
+        wait_pending_kv_append_tasks=lambda **kw: channel.clear_pending_kv_appends(),
+        cohort_shutdown_requested=lambda: True,
+    )
+    out = complete_decode_step_readback(**kwargs)
+    assert out.control == _READBACK_SHUTDOWN
+    assert out.new_tokens_pinned is kwargs["new_tokens_pinned"]
+    assert out.forward_ms_delta == 0.0
+    assert channel.pending_kv_append_tasks == ("kv",)
+
+
 def test_immediate_readback_drains_kv_before_post_drain_shutdown(monkeypatch):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     events = []
@@ -138,12 +156,12 @@ def test_immediate_readback_drains_kv_before_post_drain_shutdown(monkeypatch):
         **_base_kwargs(
             has_pending_kv_appends=lambda: True,
             wait_pending_kv_append_tasks=lambda **kw: events.append(("drain", kw)),
-            cohort_shutdown_requested=lambda: (events.append("shutdown_check") or True),
+            cohort_shutdown_requested=lambda: bool(events),
             append_trajectory_tokens=lambda *a: events.append("should_not_append"),
         )
     )
     assert out.control == _READBACK_SHUTDOWN
-    assert events == [("drain", {"defer_errors": True}), "shutdown_check"]
+    assert events == [("drain", {"defer_errors": True})]
 
 
 def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
