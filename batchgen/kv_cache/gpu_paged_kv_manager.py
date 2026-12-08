@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Model-agnostic GPU paged KV pool allocator, CUDA-graph page-table manager, and bulk host/GPU transfer engine.',
+    "purpose": 'Model-agnostic GPU paged KV pool allocator, CUDA-graph page-table manager, and precision-preserving single/multi-token decode writer.',
     "state_lifetime": 'phase',
     "owned_mutable_state": (
         'GPUPagedKVCacheManager._sequences',
@@ -1942,15 +1942,9 @@ class GPUPagedKVCacheManager:
 			else:
 				print(f"[GPU KV WRITE L0] v_tokens=None (BUG: V should be written for GQA!)")
 
-		run_paged_kv_token_update_fused(
-			k_cache=k_cache_layer,
-			k_tokens=k_tokens,
-			page_table=page_table_view,
-			slot_indices=slot_indices,
-			token_indices=token_indices,
-			page_size_tokens=self.config.page_size_tokens,
-			v_cache=v_cache_layer,
-			v_tokens=v_tokens,
+		self._write_decode_tokens(
+			layer_idx, k_tokens, v_tokens, page_table_view,
+			slot_indices, token_indices,
 		)
 
 		# DEBUG: Verify write happened by reading back from cache
@@ -1999,6 +1993,150 @@ class GPUPagedKVCacheManager:
 						if abs(w - r) >= 1e-3:
 							print(f"[GPU KV WRITE L0] V head0 MISMATCH at dim {i}: written={w}, read={r}")
 							break
+
+	def update_layer_decode_tokens(
+		self,
+		k_tensor: torch.Tensor,
+		v_tensor: Optional[torch.Tensor],
+		layer_idx: int,
+		slot_indices: torch.Tensor,
+		token_start_positions: Optional[torch.Tensor] = None,
+		*,
+		token_indices: Optional[torch.Tensor] = None,
+		valid_token_widths: Optional[torch.Tensor] = None,
+		num_valid_tokens: Optional[torch.Tensor] = None,
+		scale_tensor: Optional[torch.Tensor] = None,
+	) -> None:
+		"""Write [B, S, H, D] verify tokens without host readback.
+
+		Starts are absolute, zero-based positions. Supply exactly one of starts
+		[B] and expanded indices [B*S]. Widths [B] select each row's prefix;
+		num_valid_tokens is an alternative device scalar counting a flat prefix.
+		Negative slots are padding. The caller reserves all active pages first.
+		Value validation uses device assertions, so CUDA failures are asynchronous.
+		Page-split e4m3 keys (or their uint8 carrier) require separate FP32
+		scales [B, S] (or [B, S, 1]).
+		"""
+		if type(layer_idx) is not int or layer_idx < 0:
+			raise ValueError("layer_idx must be a non-negative integer")
+		layer_idx = self.resolve_physical_layer(layer_idx)
+		page_table = self._gpu_page_table_manager.gpu_table
+		if page_table is None:
+			raise RuntimeError("update_layer_decode_tokens: GPU page table is not initialized")
+		if k_tensor.ndim != 4 or k_tensor.shape[1] < 1:
+			raise ValueError("k_tensor must have shape [B, S, H, D] with S >= 1")
+		batch, width, heads, dim = k_tensor.shape
+		device = page_table.device
+		if k_tensor.device != device or not k_tensor.is_contiguous():
+			raise ValueError("k_tensor must be contiguous on the page table device")
+		if heads != self.config.num_k_heads:
+			raise ValueError("k_tensor head count does not match configuration")
+		if self._k_cache.element_size() == 1 and scale_tensor is None:
+			raise ValueError("page-split FP8 decode writes require scale_tensor")
+		if (token_start_positions is None) == (token_indices is None):
+			raise ValueError("supply exactly one of token_start_positions and token_indices")
+		if valid_token_widths is not None and num_valid_tokens is not None:
+			raise ValueError("valid_token_widths and num_valid_tokens are mutually exclusive")
+
+		def validate_index(tensor, shape, name):
+			if not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != shape:
+				raise ValueError(f"{name} must have shape {shape}")
+			if tensor.dtype not in (torch.int32, torch.int64) or tensor.device != device:
+				raise ValueError(f"{name} must be int32/int64 on the page table device")
+
+		validate_index(slot_indices, (batch,), "slot_indices")
+		offsets = torch.arange(width, device=device)
+		if token_indices is None:
+			validate_index(token_start_positions, (batch,), "token_start_positions")
+			flat_indices = (token_start_positions.to(torch.int64)[:, None] + offsets).reshape(-1)
+		else:
+			validate_index(token_indices, (batch * width,), "token_indices")
+			flat_indices = token_indices.contiguous()
+		flat_slots = slot_indices.repeat_interleave(width)
+		active = flat_slots >= 0
+		if valid_token_widths is not None:
+			validate_index(valid_token_widths, (batch,), "valid_token_widths")
+			torch._assert_async(
+				((valid_token_widths >= 0) & (valid_token_widths <= width)).all(),
+				"valid_token_widths must be in [0, S]",
+			)
+			active = active & (offsets[None, :] < valid_token_widths[:, None]).reshape(-1)
+		if num_valid_tokens is not None:
+			if not isinstance(num_valid_tokens, torch.Tensor) or num_valid_tokens.numel() != 1:
+				raise ValueError("num_valid_tokens must contain one element")
+			validate_index(num_valid_tokens, tuple(num_valid_tokens.shape), "num_valid_tokens")
+			torch._assert_async(
+				((num_valid_tokens >= 0) & (num_valid_tokens <= batch * width)).all(),
+				"num_valid_tokens must be in [0, B*S]",
+			)
+			active = active & (torch.arange(batch * width, device=device) < num_valid_tokens.reshape(()))
+		torch._assert_async(
+			((~active) | ((flat_slots < page_table.shape[0]) & (flat_indices >= 0)
+				& (flat_indices < page_table.shape[1] * self.config.page_size_tokens))).all(),
+			"active decode slot or token index is outside the page table",
+		)
+		flat_slots = flat_slots.masked_fill(~active, -1)
+		k_tokens = k_tensor.view(batch * width, heads * dim)
+		v_tokens = None
+		if v_tensor is not None:
+			expected = (batch, width, self.config.num_v_heads, self.config.v_head_dim)
+			if self._v_cache is None or tuple(v_tensor.shape) != expected:
+				raise ValueError("v_tensor shape does not match configuration")
+			if v_tensor.device != device or not v_tensor.is_contiguous():
+				raise ValueError("v_tensor must be contiguous on the page table device")
+			v_tokens = v_tensor.view(batch * width, -1)
+		elif self._v_cache is not None:
+			raise ValueError("v_tensor is required when the V cache is enabled")
+		if scale_tensor is not None:
+			if tuple(scale_tensor.shape) not in ((batch, width), (batch, width, 1)):
+				raise ValueError("scale_tensor must have shape [B, S] or [B, S, 1]")
+			if scale_tensor.dtype != torch.float32 or scale_tensor.device != device or not scale_tensor.is_contiguous():
+				raise ValueError("scale_tensor must be contiguous FP32 on the page table device")
+		self._write_decode_tokens(
+			layer_idx, k_tokens, v_tokens, page_table, flat_slots, flat_indices,
+			scale_tensor=scale_tensor,
+		)
+
+	def _write_decode_tokens(
+		self, layer_idx, k_tokens, v_tokens, page_table, slot_indices,
+		token_indices, *, scale_tensor=None,
+	) -> None:
+		"""Shared single/multi-token dispatch; reinterpret page-split bytes only."""
+		k_cache = self._k_cache[layer_idx]
+		v_cache = None if self._v_cache is None else self._v_cache[layer_idx]
+		if scale_tensor is not None:
+			if (v_cache is not None or v_tokens is not None or k_cache.shape[2] != 1
+				or k_cache.element_size() != 1 or not k_cache.is_contiguous()
+				or k_tokens.dtype not in (torch.float8_e4m3fn, torch.uint8)
+				or k_tokens.shape[1] + 4 != k_cache.shape[3]):
+				raise ValueError("page-split KV requires FP8 e4m3 keys, one head, and four scale bytes per token")
+			pages, page_size, _, carrier_dim = k_cache.shape
+			data_dim = carrier_dim - 4
+			page_bytes = page_size * carrier_dim
+			base = k_cache.view(torch.uint8)
+			# Strides preserve the page pitch while exposing its two regions.
+			k_cache = base.as_strided((pages, page_size, data_dim), (page_bytes, data_dim, 1))
+			v_cache = base.as_strided(
+				(pages, page_size, 4), (page_bytes, 4, 1),
+				storage_offset=base.storage_offset() + page_size * data_dim,
+			)
+			k_tokens = k_tokens.view(torch.uint8)
+			v_tokens = scale_tensor.view(torch.uint8).view(k_tokens.shape[0], 4)
+		elif k_cache.element_size() == 1:
+			raise ValueError(
+				"page-split FP8 decode writes require scale_tensor; "
+				"use update_layer_decode_tokens for S=1 as well"
+			)
+		elif k_tokens.shape[1] != self.config.num_k_heads * self.config.k_head_dim:
+			raise ValueError("k_tensor head dimension does not match configuration; page-split KV requires scale_tensor")
+		if k_tokens.dtype != k_cache.dtype or (v_tokens is not None and v_tokens.dtype != v_cache.dtype):
+			raise ValueError("decode KV source dtype must equal cache dtype")
+		run_paged_kv_token_update_fused(
+			k_cache=k_cache, k_tokens=k_tokens, page_table=page_table,
+			slot_indices=slot_indices, token_indices=token_indices,
+			page_size_tokens=self.config.page_size_tokens,
+			v_cache=v_cache, v_tokens=v_tokens,
+		)
 
 	def get_layer_kv_cache(
 		self, layer_idx: int

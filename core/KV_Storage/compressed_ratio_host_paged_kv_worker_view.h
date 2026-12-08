@@ -280,6 +280,18 @@ class CompressedRatioHostPagedKVWorkerView : public BaseView {
         return task;
     }
 
+    KVAsyncTask AsyncAppendDecodeKVToHostVariableCountBatchedKernel(
+        std::vector<BatchedKVEntry>,
+        std::vector<std::int64_t>,
+        std::vector<std::int64_t>,
+        std::vector<std::int64_t>) {
+        // Do not inherit the base method: raw token counts are not compressed
+        // storage counts, and the source rows need an explicit emission map.
+        throw std::invalid_argument(
+            "variable-count batched append is not supported by compressed-ratio "
+            "host views; raw ranges require a compression emission map");
+    }
+
    private:
     struct SequenceState {
         std::size_t allocated_pages = 0;
