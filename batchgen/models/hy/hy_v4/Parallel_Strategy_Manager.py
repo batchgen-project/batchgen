@@ -9,13 +9,12 @@ from torch import nn
 from torch.distributed import ProcessGroup
 
 from batchgen.distributed.utils import StatelessProcessGroup
+from batchgen.models.wrappers import AttnWrapperBase, phase_state
 from batchgen.parallel_declaration import (
     GRAPH_MODE_OFF,
     GROUP_DIVISOR,
     GROUP_WORLD,
     LAYOUT_PHASES,
-    LayoutSupport,
-    ModuleSupport,
     PHASE_DECODE,
     PHASE_PREFILL,
     RESIDENCY_PARTIAL,
@@ -25,6 +24,8 @@ from batchgen.parallel_declaration import (
     SCHEME_EP,
     SCHEME_TP,
     DecodeGraphDeclaration,
+    LayoutSupport,
+    ModuleSupport,
     ParallelDeclarationError,
     PhaseLayout,
     UnsupportedLayoutError,
@@ -32,10 +33,14 @@ from batchgen.parallel_declaration import (
     planned_resident_experts,
     read_supported_layouts,
 )
-from batchgen.models.wrappers import AttnWrapperBase, phase_state
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
 
 from .config import HyV4Config
+from .eplb import (
+    build_rank_eplb_tables,
+    load_fixed_eplb_plan,
+    replicate_extra_expert_slots,
+)
 from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
 from .model import (
@@ -530,6 +535,29 @@ class HyV4ParallelStrategyManager:
         self._dp_groups = {}
         self._resident_ep_shards = {}
         self._resident_ep_built = False
+        self._decode_eplb_mode = str(getattr(basic, "decode_eplb_mode", "off") or "off")
+        self._decode_eplb_map = getattr(basic, "decode_eplb_map", None)
+        self._decode_eplb_plan = None
+        self._decode_eplb_shards = {}
+        self._decode_eplb_tables = None
+        if self._decode_eplb_mode == "fixed":
+            if layout.decode.moe.residency != RESIDENCY_RESIDENT:
+                raise UnsupportedLayoutError(
+                    "HyV4ParallelStrategyManager.__init__: --decode-eplb-mode fixed "
+                    f"requires resident decode MoE, got {layout.decode.moe.residency!r}"
+                )
+            self._decode_eplb_plan = load_fixed_eplb_plan(
+                self._decode_eplb_map,
+                num_hidden_layers=loaded_model_config.num_hidden_layers,
+                first_k_dense_replace=loaded_model_config.first_k_dense_replace,
+                num_logical_experts=loaded_model_config.n_routed_experts,
+                world_size=world_size,
+            )
+        elif self._decode_eplb_mode != "off":
+            raise ValueError(
+                "HyV4ParallelStrategyManager.__init__: unsupported "
+                f"decode_eplb_mode={self._decode_eplb_mode!r}"
+            )
         self._shared_attn_gpu = {}
         self._shared_expert_gpu = {}
         self._shared_dense_mlp_gpu = {}
@@ -696,6 +724,8 @@ class HyV4ParallelStrategyManager:
                 dp_gloo_group=dp_gloo_group,
                 max_context_length=max_ctx,
                 shared_expert_weights=shared_w,
+                eplb_shards=self._decode_eplb_shards or None,
+                eplb_tables=self._decode_eplb_tables,
             )
         return self.model, self.weight_copy_task
 
@@ -783,6 +813,10 @@ class HyV4ParallelStrategyManager:
 
     def supports_resident_ep_pool_prefill(self) -> bool:
         """HY4 resident-EP prefill synchronizes per-chunk token counts and pads passes."""
+        return True
+
+    def supports_decode_eplb(self) -> bool:
+        """HY4 supports opt-in fixed decode EPLB (--decode-eplb-mode fixed)."""
         return True
 
     def set_num_tokens_per_rank(self, num_tokens_per_rank: int) -> None:
@@ -1128,7 +1162,7 @@ class HyV4ParallelStrategyManager:
                 if i in self._resident_ep_shards:
                     w13, w2 = self._resident_ep_shards[i]
                 else:
-                    w13, w2 = build_layer_shard(
+                    w13_base, w2_base = build_layer_shard(
                         _get_host_expert,
                         i,
                         expert_start,
@@ -1139,6 +1173,19 @@ class HyV4ParallelStrategyManager:
                         dtype=torch.bfloat16,
                         weight_keys=weight_keys,
                     )
+                    if self._decode_eplb_plan is not None:
+                        w13_full, w2_full = replicate_extra_expert_slots(
+                            w13_base,
+                            w2_base,
+                            self._decode_eplb_plan,
+                            i - config.first_k_dense_replace,
+                            rank=self.global_rank,
+                        )
+                        del w13_base, w2_base
+                        self._decode_eplb_shards[i] = (w13_full, w2_full)
+                        w13, w2 = w13_full[:num_local], w2_full[:num_local]
+                    else:
+                        w13, w2 = w13_base, w2_base
                     self._resident_ep_shards[i] = (w13, w2)
                 moe = model.model.layers[i].mlp
                 moe._resident_ep_moe = ResidentEPMoELayer(
@@ -1156,6 +1203,12 @@ class HyV4ParallelStrategyManager:
                 moe.attn_tp_group = tp_group
                 moe._shared_tp_sharded = tp_size > 1
             self._resident_ep_built = True
+            if self._decode_eplb_plan is not None and self._decode_eplb_tables is None:
+                self._decode_eplb_tables = build_rank_eplb_tables(
+                    self._decode_eplb_plan,
+                    self.global_rank,
+                    device,
+                )
 
             # Only materialize shared_expert_{i} in weights.resident_experts (TP-sharded);
             # routed experts live solely in the stacked _resident_ep_shards tensors.

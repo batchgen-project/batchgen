@@ -110,16 +110,28 @@ if HAS_TRITON:
 
     @triton.jit
     def _filter_router_tokens_kernel(
-        w_ptr, ids_ptr, out_w_ptr, out_ids_ptr, stride_w, stride_ids,
+        w_ptr, ids_ptr, out_w_ptr, out_ids_ptr,
+        local_slot_ptr, replica_count_ptr, replica_rank_ptr,
+        stride_w, stride_ids,
         SLOTS: tl.constexpr, TOP_K: tl.constexpr,
-        START: tl.constexpr, COUNT: tl.constexpr, BLOCK: tl.constexpr,
+        START: tl.constexpr, COUNT: tl.constexpr,
+        NUM_EXPERTS: tl.constexpr, USE_EPLB: tl.constexpr,
+        BLOCK: tl.constexpr,
     ):
         slots = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         row, k = slots // TOP_K, slots % TOP_K
         ids = tl.load(ids_ptr + row * stride_ids + k, slots < SLOTS, -1)
         weights = tl.load(w_ptr + row * stride_w + k, slots < SLOTS, 0.0)
-        local = ids - START
-        valid = (local >= 0) & (local < COUNT)
+        if USE_EPLB:
+            in_range = (slots < SLOTS) & (ids >= 0) & (ids < NUM_EXPERTS)
+            safe_id = tl.where(in_range, ids, 0)
+            local = tl.load(local_slot_ptr + safe_id, mask=in_range, other=-1)
+            rc = tl.load(replica_count_ptr + safe_id, mask=in_range, other=1)
+            rr = tl.load(replica_rank_ptr + safe_id, mask=in_range, other=-1)
+            valid = in_range & (local >= 0) & ((row % rc) == rr)
+        else:
+            local = ids - START
+            valid = (local >= 0) & (local < COUNT)
         tl.store(out_ids_ptr + slots, tl.where(valid, local, -1), slots < SLOTS)
         tl.store(out_w_ptr + slots, tl.where(valid, weights, 0.0), slots < SLOTS)
 
@@ -230,6 +242,9 @@ if HAS_TRITON:
         valid_mask_ptr,
         out_weights_ptr,
         out_indices_ptr,
+        local_slot_ptr,
+        replica_count_ptr,
+        replica_rank_ptr,
         stride_ls,
         stride_lm,
         stride_wm,
@@ -245,6 +260,7 @@ if HAS_TRITON:
         FILTER_LOCAL: tl.constexpr,
         HAS_VALID_MASK: tl.constexpr,
         SPLIT_K: tl.constexpr,
+        USE_EPLB: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         k_offs = tl.arange(0, TOP_K_POW2)
@@ -297,9 +313,16 @@ if HAS_TRITON:
             sel = tl.where(e_offs == best_idx, -1e38, sel)
             sum_w += best_score
             if FILTER_LOCAL:
-                local_id = best_idx - expert_start
-                is_local = (local_id >= 0) & (local_id < num_local_experts)
-                stored_id = tl.where(is_local, local_id, -1)
+                if USE_EPLB:
+                    slot = tl.load(local_slot_ptr + best_idx)
+                    rc = tl.load(replica_count_ptr + best_idx)
+                    rr = tl.load(replica_rank_ptr + best_idx)
+                    is_local = (slot >= 0) & ((row % rc) == rr)
+                    stored_id = tl.where(is_local, slot, -1)
+                else:
+                    local_id = best_idx - expert_start
+                    is_local = (local_id >= 0) & (local_id < num_local_experts)
+                    stored_id = tl.where(is_local, local_id, -1)
             else:
                 stored_id = best_idx
             tl.store(out_indices_ptr + row * stride_im + k, stored_id)
@@ -517,6 +540,7 @@ def fused_hy4_router_gemm_topk(
     expert_start: Optional[int] = None,
     num_local_experts: Optional[int] = None,
     valid_mask: Optional[torch.Tensor] = None,
+    eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused fixed-order Split-K router GEMM + sigmoid/bias/top-k/renorm (+ EP filter)."""
     if (x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]
@@ -547,6 +571,7 @@ def fused_hy4_router_gemm_topk(
             expert_start=expert_start,
             num_local_experts=num_local_experts,
             valid_mask=valid_mask,
+            eplb_tables=eplb_tables,
         )
     partials, split_k = _hy4_router_logits_partials(x, weight)
     return _fused_hy4_router_topk_cuda(
@@ -559,6 +584,7 @@ def fused_hy4_router_gemm_topk(
         expert_start=expert_start,
         num_local_experts=num_local_experts,
         valid_mask=valid_mask,
+        eplb_tables=eplb_tables,
     )
 
 
@@ -593,7 +619,15 @@ def pack_router_tokens(x, weights, ids):
     return out
 
 
-def unpack_router_tokens(packed, hidden_size, top_k, *, expert_start, num_local_experts):
+def unpack_router_tokens(
+    packed,
+    hidden_size,
+    top_k,
+    *,
+    expert_start,
+    num_local_experts,
+    eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+):
     """Return a zero-copy token view and locally filtered routing metadata."""
     width = hidden_size + router_metadata_columns(top_k)
     if (packed.ndim != 2 or packed.shape[1] != width or hidden_size <= 0 or hidden_size % 8
@@ -604,7 +638,23 @@ def unpack_router_tokens(packed, hidden_size, top_k, *, expert_start, num_local_
     tokens = packed[:, :hidden_size]
     w = packed[:, hidden_size:hidden_size + 2 * top_k].view(torch.float32)
     ids = packed[:, hidden_size + 2 * top_k:hidden_size + 4 * top_k].view(torch.int32)
+    use_eplb = eplb_tables is not None
+    if use_eplb:
+        local_slot, replica_count, replica_rank = eplb_tables
+        num_e = int(local_slot.shape[0])
+    else:
+        local_slot = replica_count = replica_rank = ids
+        num_e = 0
     if not packed.is_cuda:
+        if use_eplb:
+            in_range = (ids >= 0) & (ids < num_e)
+            safe_id = torch.where(in_range, ids, 0).long()
+            slot = local_slot[safe_id]
+            rc = replica_count[safe_id]
+            rr = replica_rank[safe_id]
+            rows = torch.arange(ids.shape[0], dtype=torch.int32, device=ids.device).unsqueeze(1)
+            valid = in_range & (slot >= 0) & ((rows % rc) == rr)
+            return tokens, torch.where(valid, w, 0.0), torch.where(valid, slot, -1)
         local = ids - expert_start
         valid = (local >= 0) & (local < num_local_experts)
         return tokens, torch.where(valid, w, 0.0), torch.where(valid, local, -1)
@@ -614,8 +664,11 @@ def unpack_router_tokens(packed, hidden_size, top_k, *, expert_start, num_local_
     out_ids = torch.empty(ids.shape, dtype=torch.int32, device=packed.device)
     if ids.numel():
         _filter_router_tokens_kernel[(triton.cdiv(ids.numel(), 256),)](
-            w, ids, out_w, out_ids, w.stride(0), ids.stride(0),
-            SLOTS=ids.numel(), TOP_K=top_k, START=expert_start, COUNT=num_local_experts, BLOCK=256,
+            w, ids, out_w, out_ids,
+            local_slot, replica_count, replica_rank,
+            w.stride(0), ids.stride(0),
+            SLOTS=ids.numel(), TOP_K=top_k, START=expert_start, COUNT=num_local_experts,
+            NUM_EXPERTS=num_e, USE_EPLB=use_eplb, BLOCK=256,
         )
     return tokens, out_w, out_ids
 
@@ -702,10 +755,14 @@ def fused_hy4_router_topk(
     expert_start: Optional[int] = None,
     num_local_experts: Optional[int] = None,
     valid_mask: Optional[torch.Tensor] = None,
+    eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused FP32 sigmoid + selection bias + top-k + renorm (+ optional EP filter)."""
     m, num_experts = logits.shape
-    filter_local = expert_start is not None and num_local_experts is not None
+    filter_local = (
+        (expert_start is not None and num_local_experts is not None)
+        or eplb_tables is not None
+    )
     if (
         not HAS_TRITON
         or not logits.is_cuda
@@ -722,8 +779,17 @@ def fused_hy4_router_topk(
             )
         topk_weights = topk_weights * float(routed_scaling_factor)
         if filter_local:
-            local_ids = topk_indices - int(expert_start)
-            local_mask = (local_ids >= 0) & (local_ids < int(num_local_experts))
+            if eplb_tables is not None:
+                local_slot, replica_count, replica_rank = eplb_tables
+                slot = local_slot[topk_indices]
+                rc = replica_count[topk_indices]
+                rr = replica_rank[topk_indices]
+                rows = torch.arange(m, dtype=torch.int32, device=logits.device).unsqueeze(1)
+                local_mask = (slot >= 0) & ((rows % rc) == rr)
+                local_ids = slot
+            else:
+                local_ids = topk_indices - int(expert_start)
+                local_mask = (local_ids >= 0) & (local_ids < int(num_local_experts))
             if valid_mask is not None:
                 local_mask = local_mask & valid_mask.bool().unsqueeze(-1)
             topk_indices = torch.where(
@@ -747,6 +813,7 @@ def fused_hy4_router_topk(
         expert_start=expert_start,
         num_local_experts=num_local_experts,
         valid_mask=valid_mask,
+        eplb_tables=eplb_tables,
     )
 
 
@@ -761,9 +828,14 @@ def _fused_hy4_router_topk_cuda(
     expert_start: Optional[int] = None,
     num_local_experts: Optional[int] = None,
     valid_mask: Optional[torch.Tensor] = None,
+    eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     _, m, num_experts = logits_or_partials.shape
-    filter_local = expert_start is not None and num_local_experts is not None
+    use_eplb = eplb_tables is not None
+    filter_local = (
+        (expert_start is not None and num_local_experts is not None)
+        or use_eplb
+    )
     bias_c = bias.contiguous()
     out_w = torch.empty((m, top_k), dtype=torch.float32, device=logits_or_partials.device)
     idx_dtype = torch.int32 if filter_local else torch.int64
@@ -776,6 +848,11 @@ def _fused_hy4_router_topk_cuda(
     if m == 0:
         return out_w, out_i
 
+    if use_eplb:
+        local_slot, replica_count, replica_rank = eplb_tables
+    else:
+        local_slot = replica_count = replica_rank = out_i
+
     block_e = max(2, triton.next_power_of_2(num_experts))
     top_k_pow2 = max(2, triton.next_power_of_2(top_k))
     _hy4_router_topk_kernel[(m,)](
@@ -784,13 +861,16 @@ def _fused_hy4_router_topk_cuda(
         vm_tensor,
         out_w,
         out_i,
+        local_slot,
+        replica_count,
+        replica_rank,
         logits_or_partials.stride(0),
         logits_or_partials.stride(1),
         out_w.stride(0),
         out_i.stride(0),
         float(routed_scaling_factor),
-        int(expert_start) if filter_local else 0,
-        int(num_local_experts) if filter_local else 0,
+        int(expert_start) if (expert_start is not None) else 0,
+        int(num_local_experts) if (num_local_experts is not None) else 0,
         NUM_EXPERTS=num_experts,
         BLOCK_E=block_e,
         TOP_K=top_k,
@@ -799,6 +879,7 @@ def _fused_hy4_router_topk_cuda(
         FILTER_LOCAL=filter_local,
         HAS_VALID_MASK=has_vm,
         SPLIT_K=split_k,
+        USE_EPLB=use_eplb,
         num_warps=4 if split_k > 1 else 1,
     )
     return out_w, out_i

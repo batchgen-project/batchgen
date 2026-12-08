@@ -229,6 +229,8 @@ class HyV4DecodeStepGraph:
         dp_group=None,
         dp_gloo_group=None,
         buckets: Optional[Sequence[int]] = None,
+        eplb_shards: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
+        eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> None:
         self.model = model
         self.model_config = model_config
@@ -242,6 +244,8 @@ class HyV4DecodeStepGraph:
         self.dp_rank = self.rank // max(1, self.tp_size)
         self.dp_group = dp_group
         self.dp_gloo_group = dp_gloo_group
+        self._eplb_shards = dict(eplb_shards) if eplb_shards is not None else None
+        self._eplb_tables = eplb_tables
         self._dp_comm = None
         self._tp_comm = None
         self._shared_stream = (
@@ -699,6 +703,23 @@ class HyV4DecodeStepGraph:
 
         resident = moe._resident_ep_moe
         guw, dw = self._shared_expert_packed[layer_idx]
+        eplb_shards = getattr(self, "_eplb_shards", None)
+        eplb_tables = getattr(self, "_eplb_tables", None)
+        if eplb_shards is not None and layer_idx in eplb_shards:
+            w13, w2 = eplb_shards[layer_idx]
+        else:
+            w13, w2 = resident.w13, resident.w2
+        if eplb_tables is not None:
+            moe_l = layer_idx - int(self.model_config.first_k_dense_replace)
+            layer_eplb: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
+                eplb_tables[0][moe_l],
+                eplb_tables[1][moe_l],
+                eplb_tables[2][moe_l],
+            )
+        else:
+            layer_eplb = None
+
+        route_eplb_kw = {"eplb_tables": layer_eplb} if layer_eplb is not None else {}
 
         # Case 1: single rank (canary / world_size == 1).
         if self.world_size == 1:
@@ -708,11 +729,12 @@ class HyV4DecodeStepGraph:
                 expert_start=resident.expert_start,
                 num_local_experts=resident.num_local_experts,
                 valid_mask=all_valid_mask,
+                **route_eplb_kw,
             )
             partial = fused_moe_bf16(
                 h2d,
-                resident.w13,
-                resident.w2,
+                w13,
+                w2,
                 masked_weight,
                 local_ids,
                 swiglu_limit=resident.swiglu_limit,
@@ -728,11 +750,12 @@ class HyV4DecodeStepGraph:
                 expert_start=resident.expert_start,
                 num_local_experts=resident.num_local_experts,
                 valid_mask=all_valid_mask,
+                **route_eplb_kw,
             )
             partial = fused_moe_bf16(
                 h2d,
-                resident.w13,
-                resident.w2,
+                w13,
+                w2,
                 masked_weight,
                 local_ids,
                 swiglu_limit=resident.swiglu_limit,
@@ -782,6 +805,7 @@ class HyV4DecodeStepGraph:
                     gathered, self.hidden_size, moe.gate.num_experts_per_tok,
                     expert_start=resident.expert_start,
                     num_local_experts=resident.num_local_experts,
+                    **route_eplb_kw,
                 )
             else:
                 all_tokens = self._h2d_gather(x_local)
@@ -790,13 +814,14 @@ class HyV4DecodeStepGraph:
                     expert_start=resident.expert_start,
                     num_local_experts=resident.num_local_experts,
                     valid_mask=all_valid_mask,
+                    **route_eplb_kw,
                 )
             # The fused store consumes shared_part. Join before any such read;
             # routing and both gathers above overlap the shared-expert stream.
             if main_stream is not None:
                 main_stream.wait_event(self._ev_shared_done)
             partial = fused_moe_bf16(
-                all_tokens, resident.w13, resident.w2, masked_weight, local_ids,
+                all_tokens, w13, w2, masked_weight, local_ids,
                 swiglu_limit=resident.swiglu_limit,
                 out=self._symm_rs_buf[:all_tokens.shape[0]] if self._symm_h2d_ready else None,
                 shared_add=shared_part,
@@ -824,11 +849,12 @@ class HyV4DecodeStepGraph:
             expert_start=resident.expert_start,
             num_local_experts=resident.num_local_experts,
             valid_mask=all_valid_mask,
+            **route_eplb_kw,
         )
         if main_stream is not None:
             main_stream.wait_event(self._ev_shared_done)
         partial = fused_moe_bf16(
-            all_tokens, resident.w13, resident.w2, masked_weight, local_ids,
+            all_tokens, w13, w2, masked_weight, local_ids,
             swiglu_limit=resident.swiglu_limit,
             shared_add=shared_part, shared_add_row_offset=self.dp_rank * bucket,
         )

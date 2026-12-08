@@ -416,6 +416,7 @@ class HyV4MoEGate(nn.Module):
         expert_start: int,
         num_local_experts: int,
         valid_mask: Optional[torch.Tensor] = None,
+        eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fused router + resident-EP local-expert filter + optional padded-row mask."""
         x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
@@ -438,6 +439,7 @@ class HyV4MoEGate(nn.Module):
                 expert_start=expert_start,
                 num_local_experts=num_local_experts,
                 valid_mask=valid_mask,
+                eplb_tables=eplb_tables,
             )
         from batchgen.models.hy.hy_v4.fused_ops import fused_hy4_router_topk
 
@@ -451,6 +453,7 @@ class HyV4MoEGate(nn.Module):
             expert_start=expert_start,
             num_local_experts=num_local_experts,
             valid_mask=valid_mask,
+            eplb_tables=eplb_tables,
         )
 
     def forward(self, hidden_states: torch.Tensor
