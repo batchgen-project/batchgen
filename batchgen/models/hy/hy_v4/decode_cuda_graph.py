@@ -1023,7 +1023,7 @@ class HyV4DecodeStepGraph:
         mgr.register_segment(self._seg_dense_name, _HyV4WholeSegment(self, sparse=False))
         mgr.register_segment(self._seg_sparse_name, _HyV4WholeSegment(self, sparse=True))
 
-        for bucket in self.bucketing.bucket_sizes:
+        for bucket in reversed(self.bucketing.bucket_sizes):
             b = int(bucket)
             self._collective_barrier()
             # Use no_grad() rather than inference_mode() so static buffers allocated

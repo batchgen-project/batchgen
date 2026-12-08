@@ -67,19 +67,25 @@ def bind_packed_qkv_gate_weight(module) -> None:
     wkv = module.kv_a_proj_with_mqa.weight.data
     wg = module.linear_gate.weight.data
     q_rows, kv_rows, g_rows = wq.shape[0], wkv.shape[0], wg.shape[0]
+    in_dim = wq.shape[1]
     total_rows = q_rows + kv_rows + g_rows
-    base = wq._base
+    s_q = wq.untyped_storage()
     if (
-        base is not None
-        and base is wkv._base
-        and base is wg._base
-        and base.shape == (total_rows, wq.shape[1])
-        and base.is_contiguous()
+        wq.is_contiguous()
+        and wkv.is_contiguous()
+        and wg.is_contiguous()
+        and wkv.shape[1] == in_dim
+        and wg.shape[1] == in_dim
+        and wq.dtype == wkv.dtype == wg.dtype
+        and s_q._cdata == wkv.untyped_storage()._cdata == wg.untyped_storage()._cdata
         and wq.storage_offset() == 0
-        and wkv.storage_offset() == q_rows * wq.shape[1]
-        and wg.storage_offset() == (q_rows + kv_rows) * wq.shape[1]
+        and wkv.storage_offset() == q_rows * in_dim
+        and wg.storage_offset() == (q_rows + kv_rows) * in_dim
+        and s_q.nbytes() >= total_rows * in_dim * wq.element_size()
     ):
-        module._w_qkv_gate = base
+        module._w_qkv_gate = torch.empty(
+            0, dtype=wq.dtype, device=wq.device
+        ).set_(s_q, 0, (total_rows, in_dim), (in_dim, 1))
         return
     packed = torch.cat((wq, wkv, wg), dim=0).contiguous()
     module._w_qkv_gate = packed

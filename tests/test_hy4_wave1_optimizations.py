@@ -200,6 +200,32 @@ def test_missing_attention_gate_fails_explicitly():
         project_mla_2d_with_gate(module, torch.zeros(1, 32), torch.ones(1, 4), torch.zeros(1, 4))
 
 
+def test_bind_packed_qkv_gate_weight_is_idempotent_across_parameter_rebinding():
+    module = HyV4MLA(_small_config(), layer_idx=0)
+    bind_packed_qkv_gate_weight(module)
+    storage_id = module._w_qkv_gate.untyped_storage()._cdata
+    expected = module._w_qkv_gate.clone()
+
+    # Re-binding the same module (as decode_cuda_graph._bind_kv_caches does) must
+    # reuse the exact underlying storage with zero extra allocation.
+    bind_packed_qkv_gate_weight(module)
+    assert module._w_qkv_gate.untyped_storage()._cdata == storage_id
+
+    # Re-binding a second phase module sharing cached nn.Parameter views (as
+    # Parallel_Strategy_Manager does across prefill/decode) must also reuse it.
+    module2 = HyV4MLA(_small_config(), layer_idx=0)
+    module2.q_a_proj.weight = torch.nn.Parameter(module.q_a_proj.weight.data, requires_grad=False)
+    module2.kv_a_proj_with_mqa.weight = torch.nn.Parameter(
+        module.kv_a_proj_with_mqa.weight.data, requires_grad=False
+    )
+    module2.linear_gate.weight = torch.nn.Parameter(
+        module.linear_gate.weight.data, requires_grad=False
+    )
+    bind_packed_qkv_gate_weight(module2)
+    assert module2._w_qkv_gate.untyped_storage()._cdata == storage_id
+    assert torch.equal(module2._w_qkv_gate, expected)
+
+
 @pytest.mark.parametrize("failure", [None, "allocate", "rendezvous", "smoke"])
 def test_symmetric_reduction_init_and_release(failure, monkeypatch, caplog):
     symm = types.ModuleType("torch.distributed._symmetric_memory")
