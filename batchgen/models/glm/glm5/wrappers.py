@@ -1658,13 +1658,13 @@ class GLM5AttnWrapper(AttnWrapperBase):
                 cache_seqlens=context.cache_seqlens, indexer_kv_manager=aux,
                 page_size=aux.config.page_size_tokens, positions=positions,
                 max_seqlen=context.max_seqlen, q_index_raw=q_index_raw,
-            )
+            ).to(torch.int32)
         topk = context.topk_indices
         if topk.ndim != 2 or topk.shape[0] != rows or topk.shape[1] == 0:
             raise ValueError("verify top-k must be nonempty [N, topk] logical indices")
         width = topk.shape[1]
         lengths = context.cache_seqlens.clamp(max=width).to(torch.int32)
-        dense = torch.arange(width, device=topk.device).expand(rows, -1)
+        dense = torch.arange(width, device=topk.device, dtype=torch.int32).expand(rows, -1)
         # A short prefix attends every token exactly once, regardless of the
         # scorer's unused top-k entries. Shared layers carry logical positions.
         logical = torch.where(context.cache_seqlens[:, None] <= width, dense, topk)

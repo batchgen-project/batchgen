@@ -292,7 +292,11 @@ class SpecHiddenTapStore:
         buffers, ids_buffer, selected_buffers = self.staging[slot]
         def copy(source, destination):
             if source.ndim != destination.ndim or source.dtype != destination.dtype or any(a > b for a, b in zip(source.shape, destination.shape)):
-                raise ValueError("speculative staging capacity or dtype mismatch")
+                raise ValueError(
+                    "speculative staging capacity or dtype mismatch: "
+                    f"source={tuple(source.shape)}/{source.dtype}, "
+                    f"destination={tuple(destination.shape)}/{destination.dtype}"
+                )
             target = destination[tuple(slice(0, n) for n in source.shape)]
             target.copy_(source.detach(), non_blocking=True)
             return target

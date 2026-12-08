@@ -276,7 +276,7 @@ class ServingVerifyContexts:
         raise ValueError(f"no serving speculative target: {self.model_name}")
 
     def _save_topk(self, indices):
-        self.last_topk["target"] = indices
+        self.last_topk["target"] = None if indices is None else indices.to(torch.int32)
 
     def _hy_contexts(self, view, writer):
         from batchgen.models.hy.hy_v4.serving_attn import HyV4VerifyAttentionContext

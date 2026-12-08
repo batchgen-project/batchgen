@@ -484,6 +484,7 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
     hidden = torch.randn(rows, 1, 8)
     assert wrapper.forward_verify(hidden, ctx).shape == hidden.shape
     carried = ctx.topk_indices
+    assert carried.dtype == torch.int32
     torch.testing.assert_close(observed_lengths[0], ctx.cache_seqlens)
     assert len(aux_writes) == 1
     assert callbacks[0][2].dtype == torch.float8_e4m3fn
