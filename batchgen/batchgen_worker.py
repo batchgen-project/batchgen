@@ -5951,7 +5951,7 @@ class BatchGenWorker:
 			self._phase_profile_overrides = ()
 			self._transition_phase(prefill_key)
 			self.set_phase("prefill")
-			self._install_prefill_weight_copy_pipeline(k3_prefill_profile=False)
+			self._install_prefill_weight_copy_pipeline(False)
 
 		# Slice 3: the DeepEP buffer lives for the process; build it before
 		# readiness so the first decode configure does not pay the NVSHMEM
