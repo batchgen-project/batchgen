@@ -29,6 +29,11 @@ class SpecServingControl:
         self.world_size, self.process_group, self.tp_size = world_size, process_group, tp_size
         self.device = torch.device(device)
         self._gather_host = torch.empty((world_size,), dtype=torch.int64, device="cpu")
+        self._gather_stream = None
+        self._gather_pinned = None
+        self._gather_local_pinned = None
+        self._gather_local_dev = None
+        self._gather_dev_list = None
         self.bind_counts = bind_counts
         self.begin_forward, self.end_forward = begin_forward, end_forward
         self.max_draft_k = max_draft_k
@@ -50,6 +55,32 @@ class SpecServingControl:
                 and (self.process_group is None or isinstance(self.process_group, dist.ProcessGroup))
                 and dist.get_backend(self.process_group) == "nccl"):
             gather_device = self.device
+        cuda_mod = getattr(torch, "cuda", None)
+        if gather_device != "cpu" and cuda_mod is not None and cuda_mod.is_available():
+            if self._gather_stream is None:
+                self._gather_stream = cuda_mod.Stream(device=self.device)
+                self._gather_pinned = torch.empty(
+                    (self.world_size,), dtype=torch.int64, device="cpu", pin_memory=True
+                )
+                self._gather_local_pinned = torch.empty(
+                    (1,), dtype=torch.int64, device="cpu", pin_memory=True
+                )
+                self._gather_local_dev = torch.empty(
+                    (1,), dtype=torch.int64, device=gather_device
+                )
+                self._gather_dev_list = [
+                    torch.empty((1,), dtype=torch.int64, device=gather_device)
+                    for _ in range(self.world_size)
+                ]
+            self._gather_local_pinned[0] = value
+            with cuda_mod.stream(self._gather_stream):
+                self._gather_local_dev.copy_(self._gather_local_pinned, non_blocking=True)
+                dist.all_gather(
+                    self._gather_dev_list, self._gather_local_dev, group=self.process_group
+                )
+                self._gather_pinned.copy_(torch.cat(self._gather_dev_list), non_blocking=True)
+            self._gather_stream.synchronize()
+            return [int(v) for v in self._gather_pinned.tolist()]
         local = torch.tensor([value], dtype=torch.int64, device=gather_device)
         gathered = [torch.empty_like(local) for _ in range(self.world_size)]
         dist.all_gather(gathered, local, group=self.process_group)
