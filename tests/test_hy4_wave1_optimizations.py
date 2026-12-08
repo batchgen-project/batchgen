@@ -910,7 +910,7 @@ def _run_cpu_mla_stage1(kernel, tl, q, qr, kv, table, length, sparse, splits=4):
     seq = torch.tensor([length], dtype=torch.int32)
     reads = []
     for split in range(splits):
-        tl.program_id = lambda axis: torch.tensor(0 if axis == 0 else split)
+        tl.program_id = lambda axis, s=split: torch.tensor(0 if axis == 0 else s)
         if sparse:
             phys = (table.long().view(-1, 1) * page_size + torch.arange(page_size)).reshape(1, -1).int()
             kernel._mla_h8_sparse_decode_stage1(
@@ -929,7 +929,7 @@ def _run_cpu_mla_stage1(kernel, tl, q, qr, kv, table, length, sparse, splits=4):
             )
     output, lse = torch.empty(1, 1, heads, 512, dtype=q.dtype), torch.empty(1, heads, 1)
     for head in range(heads):
-        tl.program_id = lambda axis: torch.tensor(0 if axis == 0 else head)
+        tl.program_id = lambda axis, h=head: torch.tensor(0 if axis == 0 else h)
         kernel._mla_h8_decode_stage2(
             _CpuPointer(mid), _CpuPointer(lses), _CpuPointer(output), _CpuPointer(lse),
             *mid.stride(), *lses.stride(), *output.stride(), *lse.stride()[:2],
@@ -1135,7 +1135,7 @@ def _install_dual_moe_cpu(kernel, tl, monkeypatch):
             pointers = tuple(_CpuPointer(arg) if isinstance(arg, torch.Tensor) else arg for arg in args)
             for pid0 in range(grid[0]):
                 for pid1 in range(grid[1] if len(grid) > 1 else 1):
-                    tl.program_id = lambda axis: torch.tensor(pid0 if axis == 0 else pid1)
+                    tl.program_id = lambda axis, p0=pid0, p1=pid1: torch.tensor(p0 if axis == 0 else p1)
                     body(*pointers, **options)
         monkeypatch.setattr(kernel, name, _KernelLaunch(launch))
     return SimpleNamespace(trace=trace, launches=launches, descriptors=descriptors, recorded=recorded,
