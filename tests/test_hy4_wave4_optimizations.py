@@ -126,8 +126,10 @@ def _cpu_launch(body, tl, grid, args, kw):
     pointers = [_physical_pointer(v) if isinstance(v, torch.Tensor) else v for v in args]
     for i in range(grid[0]):
         for j in range(grid[1] if len(grid) > 1 else 1):
-            tl.program_id = lambda axis, i=i, j=j: torch.tensor(i if axis == 0 else j)
-            body(*pointers, **options)
+            for k in range(grid[2] if len(grid) > 2 else 1):
+                pids = (i, j, k)
+                tl.program_id = lambda axis, pids=pids: torch.tensor(pids[axis])
+                body(*pointers, **options)
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -530,12 +532,8 @@ def test_full_decode_moe_collective_mapping_cpu(bucket, symm, hidden, monkeypatc
         if bucket <= 8:
             names = [v[0] for v in trace]
             assert names.count("DP_RS") == 1 and names.count("TP_AR") == 1
-            if symm:
-                assert names.index("TP_AR") < names.index("DP_RS")
-                assert ("TP_AR", (dp * bucket, hidden)) in trace
-                assert ("DIRECT_OUT", (dp * bucket, hidden)) in trace
-            else:
-                assert names.index("DP_RS") < names.index("TP_AR")
+            assert names.index("DP_RS") < names.index("TP_AR")
+            assert ("TP_AR", (bucket, hidden)) in trace
         elif symm and hidden % 64 == 0:
             assert ("ROUTE", bucket // tp) in trace
             assert ("MOE", (width, 1)) in trace
@@ -695,3 +693,49 @@ def test_strided_moe_shared_cuda(m, k, n, e, monkeypatch):
                                        shared_add=shared, shared_add_row_offset=1)
     graph.replay()
     assert torch.equal(replayed, expected)
+
+
+def test_router_splitk_selection_is_batch_independent():
+    assert fused_ops._router_split_k(6144) == 8
+    assert fused_ops._router_split_k(1024) == 8
+    assert fused_ops._router_split_k(128) == 1
+    assert fused_ops._router_split_k(768) == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not fused_ops.HAS_TRITON, reason="CUDA Triton required")
+def test_router_splitk_fused_gemm_topk_parity_and_invariance_cuda():
+    torch.manual_seed(42)
+    e, k, top_k = 256, 6144, 8
+    x_full = torch.randn(96, k, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(e, k, device="cuda", dtype=torch.bfloat16) * 0.02
+    bias = torch.randn(e, device="cuda", dtype=torch.float32) * 0.01
+    full_logits = fused_ops.hy4_router_logits(x_full, w)
+    for m in (1, 2, 12, 32):
+        sub_logits = fused_ops.hy4_router_logits(x_full[:m], w)
+        assert torch.equal(sub_logits, full_logits[:m])
+
+    ref_w, ref_i = fused_ops.fused_hy4_router_topk(
+        full_logits, bias, top_k=top_k, norm_topk_prob=True,
+        routed_scaling_factor=1.5, expert_start=24, num_local_experts=8,
+    )
+    got_w, got_i = fused_ops.fused_hy4_router_gemm_topk(
+        x_full, w, bias, top_k=top_k, norm_topk_prob=True,
+        routed_scaling_factor=1.5, expert_start=24, num_local_experts=8,
+    )
+    assert torch.equal(got_w, ref_w)
+    assert torch.equal(got_i, ref_i)
+
+    valid_mask = torch.ones(12, device="cuda", dtype=torch.int32)
+    valid_mask[9:] = 0
+    ref_mw, ref_mi = fused_ops.fused_hy4_router_topk(
+        full_logits[:12], bias, top_k=top_k, norm_topk_prob=True,
+        routed_scaling_factor=1.0, expert_start=0, num_local_experts=256,
+        valid_mask=valid_mask,
+    )
+    got_mw, got_mi = fused_ops.fused_hy4_router_gemm_topk(
+        x_full[:12], w, bias, top_k=top_k, norm_topk_prob=True,
+        routed_scaling_factor=1.0, expert_start=0, num_local_experts=256,
+        valid_mask=valid_mask,
+    )
+    assert torch.equal(got_mw, ref_mw)
+    assert torch.equal(got_mi, ref_mi)

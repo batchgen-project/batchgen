@@ -807,7 +807,9 @@ class HyV4DecodeStepGraph:
             return self._h2d_reduce(partial, bucket=bucket)
 
         # Case 4: DP-full rows. A shared TP shard is added only on its own
-        # DP row slice, so TP AR then DP RS includes every shared shard once.
+        # DP row slice, so DP RS then TP AR includes every shared shard once
+        # while reducing TP all-reduce volume by dp_size and avoiding an
+        # intra-node barrier before inter-node DP reduce-scatter.
         all_tokens = torch.empty(
             (self.dp_size * bucket, self.hidden_size), dtype=h2d.dtype, device=self.device,
         )
@@ -825,15 +827,11 @@ class HyV4DecodeStepGraph:
         )
         if main_stream is not None:
             main_stream.wait_event(self._ev_shared_done)
-        tp_first = self.tp_size > 1 and self._symm_h2d_ready and self._symm_rs_buf is not None
         partial = fused_moe_bf16(
             all_tokens, resident.w13, resident.w2, masked_weight, local_ids,
             swiglu_limit=resident.swiglu_limit,
-            out=self._symm_rs_buf[:self.dp_size * bucket] if tp_first else None,
             shared_add=shared_part, shared_add_row_offset=self.dp_rank * bucket,
         )
-        if tp_first:
-            torch.ops.symm_mem.multimem_all_reduce_(partial, "sum", self.tp_group.group_name)
         dp_slice = (
             self._symm_ar_buf[:bucket] if self._symm_ar_buf is not None
             else torch.empty((bucket, self.hidden_size), dtype=partial.dtype, device=self.device)
@@ -843,7 +841,7 @@ class HyV4DecodeStepGraph:
                 self._dp_comm.reduce_scatter(dp_slice, partial, op=ReduceOp.SUM)
         else:
             dist.reduce_scatter_tensor(dp_slice, partial, op=ReduceOp.SUM, group=self.dp_group)
-        if self.tp_size > 1 and not tp_first:
+        if self.tp_size > 1:
             if self._symm_ar_buf is not None:
                 self._tp_allreduce_symm(dp_slice)
             elif self._tp_comm is not None:

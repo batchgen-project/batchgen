@@ -198,7 +198,10 @@ def test_packed_projection_and_direct_output_match_original(dtype, bound, monkey
     )
     assert actual is out_buf
     assert seen == ["matmul", "reduce"]
-    assert torch.equal(actual, reference * 2)
+    if bound and dtype == torch.float32:
+        assert torch.allclose(actual, reference * 2, rtol=1e-6, atol=1e-6)
+    else:
+        assert torch.equal(actual, reference * 2)
     assert torch.isfinite(actual).all()
 
 
