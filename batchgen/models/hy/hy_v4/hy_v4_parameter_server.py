@@ -303,7 +303,10 @@ class HyV4NativeParameterServer:
             )
             # Imported here: hy_v4_publication imports loader helpers from this module.
             from .hy_v4_publication import build_publication_manifest
-            manifest = build_publication_manifest(self.cache_dir, config, load_dfly=self.load_dfly)
+            manifest = build_publication_manifest(
+                self.cache_dir, config, load_dfly=self.load_dfly,
+                converted_ckpt_dir=self.converted_ckpt_dir,
+            )
             manifest.validate_converted(Path(self.converted_ckpt_dir))
             labels = (f"/shm_{uuid4()}", f"/shm_{uuid4()}")
             owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp)

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from math import prod
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -18,6 +19,7 @@ from .hy_v4_parameter_server import (
     _partition_weights,
     _read_index,
     _require_bf16,
+    _true_module_shapes,
     _unique_json_members,
 )
 from .weight_map import GROUP_DFLY, GROUP_IHC, GROUP_VIT, refuse_deferred_key
@@ -114,14 +116,10 @@ class PublicationManifest:
 
     def validate_converted(self, directory):
         """Check the converter's output before the native publisher reads a byte."""
+        directory = Path(directory)
         for shard in self.shards:
             path = directory / shard.json_name
-            if not path.is_file():
-                raise FileNotFoundError(f"HY4 converted publication metadata is missing: {path}")
-            with path.open(encoding="utf-8") as stream:
-                actual = json.load(stream, object_pairs_hook=partial(
-                    _unique_json_members, source=f"HY4 converted publication shard {path}",
-                ))
+            actual = _read_converted_metadata(path)
             if (
                 not isinstance(actual, dict)
                 or actual.get("file_name") != shard.bin_name
@@ -153,6 +151,8 @@ class PublicationManifest:
                     )
 
             payload = directory / shard.bin_name
+            if not payload.is_file():
+                raise FileNotFoundError(f"HY4 converted publication payload is missing: {payload}")
             size = payload.stat().st_size
             if size != shard.byte_size:
                 raise ValueError(
@@ -194,12 +194,27 @@ def _view_range(extent, view, name):
     return tensor
 
 
-def build_publication_manifest(checkpoint_dir, config, load_dfly: bool = False):
-    """Describe a served-only conversion using headers and the existing lease layout."""
+def build_publication_manifest(checkpoint_dir, config, load_dfly: bool = False,
+                               converted_ckpt_dir: str | Path | None = None):
+    """Describe the canonical served-only layout without reading tensor payloads.
+
+    Complete raw checkpoints retain header validation. If any raw shard is
+    absent, an explicit converted directory must supply the entire served
+    publication; partial raw and converted layouts are never mixed.
+    """
     _require_bf16(config)
     checkpoint_dir = Path(checkpoint_dir)
     by_shard, classified = _read_index(checkpoint_dir, config, load_dfly=load_dfly)
     skeleton = _build_skeleton(config)
+    if (
+        converted_ckpt_dir is not None
+        and Path(converted_ckpt_dir).is_dir()
+        and any(not shard.is_file() for shard in by_shard)
+    ):
+        return _manifest_from_converted(
+            checkpoint_dir, Path(converted_ckpt_dir), config, skeleton,
+            by_shard, classified, load_dfly,
+        )
     params = dict(skeleton.named_parameters())
     state_dict = {}
     sources = defaultdict(list)
@@ -227,6 +242,12 @@ def build_publication_manifest(checkpoint_dir, config, load_dfly: bool = False):
         sources[shard].append((name, native_dtype, tensor))
     _check_coverage(params, state_dict)
 
+    shards = _publication_shards(checkpoint_dir, skeleton, state_dict, sources)
+    return PublicationManifest(tuple(shards), dict(deferred), load_dfly=load_dfly)
+
+
+def _publication_shards(checkpoint_dir, skeleton, state_dict, sources):
+    """Use one physical layout and lease mapping for either metadata source."""
     shards, storage = [], {}
     for path, entries in sources.items():
         # FP32 first keeps every tensor on its element boundary in packed storage.
@@ -259,4 +280,89 @@ def build_publication_manifest(checkpoint_dir, config, load_dfly: bool = False):
             shard, extent = storage[view.untyped_storage()]
             shard.records[name] = Record(extent, _view_range(extent, view, name), module_key, tensor_key)
 
-    return PublicationManifest(tuple(shards), dict(deferred), load_dfly=load_dfly)
+    return shards
+
+
+def _read_converted_metadata(path):
+    if not path.is_file():
+        raise FileNotFoundError(f"HY4 converted publication metadata is missing: {path}")
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream, object_pairs_hook=partial(
+            _unique_json_members, source=f"HY4 converted publication shard {path}",
+        ))
+
+
+def _dfly_parameters(config):
+    """Derive checkpoint shapes from the consuming head, including fixed bundles."""
+    from batchgen.speculative.algorithms.mtp import HyV4DflyConfig, HyV4DflyHead
+
+    head_config = SimpleNamespace(
+        **vars(config),
+        dfly_num_hidden_layers=config.dfly_config["dfly_num_hidden_layers"],
+        # This released dimension belongs to the head, not the target config.
+        hidden_correction_intermediate_size=HyV4DflyConfig.hidden_correction_intermediate_size,
+    )
+    with _true_module_shapes(), torch.device("meta"):
+        head = HyV4DflyHead(head_config)
+    return {
+        "model.dfly_layers." + name.removeprefix("layers."): tensor
+        for name, tensor in head.named_parameters()
+    }
+
+
+def _manifest_from_converted(checkpoint_dir, converted_dir, config, skeleton,
+                             by_shard, classified, load_dfly):
+    params = dict(skeleton.named_parameters())
+    dfly = _dfly_parameters(config) if load_dfly else {}
+    state_dict, sources = {}, defaultdict(list)
+    deferred = Counter({GROUP_DFLY: 0, GROUP_VIT: 0})
+    for path, names in sorted(by_shard.items()):
+        for name in sorted(names):
+            group, is_deferred = classified[name]
+            if is_deferred:
+                deferred[group] += 1
+                continue
+            target = name if group == GROUP_DFLY else _checked_target(name, path, params, state_dict)
+            shape = (dfly if group == GROUP_DFLY else params)[target].shape
+            dtype, torch_dtype = _DTYPES[_expected_header_dtype(name, group)[0]]
+            tensor = torch.empty(shape, device="meta", dtype=torch_dtype)
+            state_dict[target] = tensor
+            sources[path].append((name, dtype, tensor))
+    _check_coverage(params, state_dict)
+
+    # First derive logical names and their physical sources using the same
+    # partition as raw checkpoints. Only allowed dtypes come from the sidecars;
+    # shapes, aliases and offsets are independently re-derived, never trusted.
+    source_dtypes = {}
+    for shard in _publication_shards(checkpoint_dir, skeleton, state_dict, sources):
+        path = converted_dir / shard.json_name
+        metadata = _read_converted_metadata(path)
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("state_dict"), dict):
+            raise ValueError(f"HY4 converted publication shard {path} has invalid payload metadata")
+        for name, record in shard.records.items():
+            entry = metadata["state_dict"].get(name)
+            if entry is None:
+                raise ValueError(f"HY4 converted publication shard {path} is missing record {name!r}")
+            source = record.extent.source_name
+            allowed = [_DTYPES[dtype][0] for dtype in _expected_header_dtype(source, classified[source][0])]
+            dtype = entry.get("dtype") if isinstance(entry, dict) else None
+            if dtype not in allowed:
+                raise ValueError(
+                    f"HY4 dtype mismatch for {name!r} in shard {path}: "
+                    f"expected {' or '.join(allowed)}, got {dtype!r}"
+                )
+            if source in source_dtypes and source_dtypes[source] != dtype:
+                raise ValueError(f"HY4 converted publication source {source!r} has inconsistent alias dtypes")
+            source_dtypes[source] = dtype
+
+    for path, entries in sources.items():
+        for i, (name, _, tensor) in enumerate(entries):
+            dtype = source_dtypes[name]
+            tensor = torch.empty(tensor.shape, device="meta", dtype=getattr(torch, dtype))
+            target = name if classified[name][0] == GROUP_DFLY else _checked_target(name, path, params, {})
+            state_dict[target] = tensor
+            entries[i] = (name, dtype, tensor)
+    shards = _publication_shards(checkpoint_dir, skeleton, state_dict, sources)
+    manifest = PublicationManifest(tuple(shards), dict(deferred), load_dfly=load_dfly)
+    manifest.validate_converted(converted_dir)
+    return manifest
