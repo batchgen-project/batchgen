@@ -279,12 +279,15 @@ class RankSyncEngine:
                     return False
                 time.sleep(_COHORT_QUIESCE_POLL_INTERVAL_S)
         except BaseException:
-            logging.warning(
-                "Rank %s: probing a decode teardown quiesce wait failed; "
-                "treating it as not quiesced",
-                rank,
-                exc_info=True,
-            )
+            try:
+                logging.warning(
+                    "Rank %s: probing a decode teardown quiesce wait failed; "
+                    "treating it as not quiesced",
+                    rank,
+                    exc_info=True,
+                )
+            except BaseException:
+                pass
             return False
 
     def pending_kv_appends_done(self, *, pending_tasks) -> bool:
@@ -321,12 +324,15 @@ class RankSyncEngine:
             event.record(torch.cuda.current_stream(context.torch_device))
             return event
         except BaseException:
-            logging.warning(
-                "Rank %s: recording the decode teardown quiesce device probe "
-                "failed; treating it as not quiesced",
-                context.rank,
-                exc_info=True,
-            )
+            try:
+                logging.warning(
+                    "Rank %s: recording the decode teardown quiesce device probe "
+                    "failed; treating it as not quiesced",
+                    context.rank,
+                    exc_info=True,
+                )
+            except BaseException:
+                pass
             return None
 
     def _self_exit_on_quiesce_deadline(self, *, rank: int) -> SelfExitOutcome:
@@ -355,15 +361,24 @@ class RankSyncEngine:
             record_exit,
         )
 
-        logging.error(
-            "[shutdown] worker exit path=%s rank=%s pid=%s reason=%s",
-            EXIT_PATH_SELF_EXIT,
-            rank,
-            os.getpid(),
-            _COHORT_QUIESCE_DEADLINE_REASON,
-        )
-        flush_logs_before_exit()
-        record_exit(WORKER_SELF_EXIT_CODE, _COHORT_QUIESCE_DEADLINE_REASON)
+        try:
+            logging.error(
+                "[shutdown] worker exit path=%s rank=%s pid=%s reason=%s",
+                EXIT_PATH_SELF_EXIT,
+                rank,
+                os.getpid(),
+                _COHORT_QUIESCE_DEADLINE_REASON,
+            )
+        except BaseException:
+            pass
+        try:
+            flush_logs_before_exit()
+        except BaseException:
+            pass
+        try:
+            record_exit(WORKER_SELF_EXIT_CODE, _COHORT_QUIESCE_DEADLINE_REASON)
+        except BaseException:
+            pass
         return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)
 
     # ---- Communicator handles ----------------------------------------------

@@ -235,7 +235,10 @@ def ensure_run_bound(fallback_run_id: Optional[str] = None) -> None:
     try:
         bind_run(new_run_identity(run_id))
     except Exception:
-        _logger.exception("Binding a fallback log run failed")
+        try:
+            _logger.exception("Binding a fallback log run failed")
+        except BaseException:
+            pass
 
 
 def current_run() -> Optional[RunIdentity]:
@@ -264,17 +267,21 @@ def flush_logs_before_exit() -> None:
     """
     try:
         eventlog.flush()
-    except Exception:
+    except BaseException:
         pass
-    for handler in list(logging.getLogger().handlers):
+    try:
+        handlers = list(logging.getLogger().handlers)
+    except BaseException:
+        handlers = []
+    for handler in handlers:
         try:
             handler.flush()
-        except Exception:
+        except BaseException:
             pass
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
-        except Exception:
+        except BaseException:
             pass
 
 
