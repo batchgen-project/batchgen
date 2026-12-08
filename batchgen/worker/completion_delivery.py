@@ -12,6 +12,7 @@ MODULE_CONTRACT = {
         "CompletionDeliveryChannel._pending", "CompletionDeliveryChannel._messages",
         "CompletionDeliveryChannel._sent", "CompletionDeliveryChannel._histories",
         "CompletionDeliveryChannel._jobs",
+        "CompletionDeliveryChannel._parts",
     ),
     "allowed_collaborators": (),
 }
@@ -32,6 +33,7 @@ class CompletionDeliveryChannel:
         self.response_queue = response_queue
         self._pending = None
         self._messages = []
+        self._parts = {}
         self._sent = {}
         self._histories = {}
         self._jobs = Queue()
@@ -79,20 +81,36 @@ class CompletionDeliveryChannel:
                 if self.response_queue is not None:
                     self.response_queue.put(message)
 
-    def advance(self, histories=None):
-        """Publish the prior frame and enqueue this step's CPU snapshots."""
-        self.drain()
-        parts = {}
+    @property
+    def has_payload(self):
+        """CPU snapshot readiness, folded into the next step control vote."""
+        return bool(self._messages or self._parts)
+
+    def stage(self, histories=None):
+        """Snapshot new logprobs before voting; never submit or wait here."""
         histories = {} if histories is None else histories
         self._sent = {uuid: positions for uuid, positions in self._sent.items() if uuid in histories}
         for uuid, history in histories.items():
             sent = self._sent.setdefault(uuid, set())
             delta = {i: record for i, record in history.records.items() if i not in sent}
             if delta:
-                parts[uuid] = delta
+                self._parts.setdefault(uuid, {}).update(delta)
                 sent.update(delta)
-        frame = (self._messages, parts)
-        self._messages = []
+
+    def advance(self, *, has_completions):
+        """Submit only on a globally agreed payload vote, in vote order.
+
+        An empty vote neither submits Gloo work nor waits for an older frame.
+        Nonempty frames drain their predecessor before submission; explicit
+        recycle/exit drains also surface asynchronous errors.
+        """
+        if not has_completions:
+            if self.has_payload:
+                raise RuntimeError("completion vote omitted staged local payload")
+            return
+        self.drain()
+        frame = (self._messages, self._parts)
+        self._messages, self._parts = [], {}
         if self.world_size == 1:
             self._publish([frame])
         else:

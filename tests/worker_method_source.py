@@ -571,6 +571,21 @@ class _ContextToWorker(ast.NodeTransformer):
         return node
 
     def visit_Call(self, node):
+        if (isinstance(node.func, ast.Name) and node.func.id == "getattr"
+                and len(node.args) == 3 and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)):
+            # getattr(ctx.facts, "field", default) needs the same projection
+            # as ctx.facts.field; otherwise the worker-shaped fixture retains
+            # a free ctx name after its context parameter has been removed.
+            projected = _context_attr_worker_expr(ast.Attribute(
+                value=node.args[0], attr=node.args[1].value, ctx=ast.Load(),
+            ))
+            if isinstance(projected, ast.Attribute):
+                node.args[:2] = [projected.value, ast.Constant(projected.attr)]
+            elif (isinstance(projected, ast.Call)
+                    and isinstance(projected.func, ast.Name)
+                    and projected.func.id == "getattr"):
+                node.args[:2] = projected.args[:2]
         node = self.generic_visit(node)
         if (
             isinstance(node.func, ast.Attribute)

@@ -188,16 +188,18 @@ def test_eos_step_three_delivers_by_step_four_before_offload_reclamation(batch, 
 def test_native_task_error_is_polled_and_votes_abort_before_membership_change():
     dma = DecodeRoundAsyncChannel()
     scheduler = StepScheduler(transport=LocalSingleRankStepControlTransport(), async_dma=dma, page_size=64)
-    scheduler.bind([sequence()], model_context_length=10000)
-    scheduler.vote(1, scheduler.flags(sequences=[sequence()]))
+    seq = sequence()
+    scheduler.bind([seq], model_context_length=10000)
+    scheduler.vote(1, scheduler.flags(sequences=[seq]))
     scheduler.apply(scheduler.poll_commit())
     scheduler.launched(scheduler.plan(1), Event())
+    seq.advance_tokens(1)
     task = NativeTask(error=RuntimeError("copy failed"))
     dma.record_kv_append(task)
     scheduler.offload(1)
     assert dma.poll_retired_offloads() == ()
     task.ready = True
-    scheduler.vote(2, scheduler.flags(sequences=[sequence()]))
+    scheduler.vote(2, scheduler.flags(sequences=[seq]))
     with pytest.raises(RuntimeError, match="all ranks abort"):
         scheduler.poll_commit()
     assert scheduler.controller.aborted
@@ -316,7 +318,7 @@ def test_completion_fan_in_routes_remote_owner_and_merges_migrated_logprobs():
     message = {"request_id": "remote", "decoded_length": 2, "token_logprobs": []}
     frames = [([], {"remote": {0: "first"}}), ([message], {"remote": {1: "second"}})]
     channel = CompletionDeliveryChannel(rank=0, world_size=2, response_queue=queue, exchange=lambda _: frames)
-    channel.advance()
+    channel.advance(has_completions=True)
     channel.drain()
     assert queue.get_nowait()["token_logprobs"] == ["first", "second"]
     assert queue.empty() and not channel._histories

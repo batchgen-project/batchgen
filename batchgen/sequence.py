@@ -1024,7 +1024,7 @@ _COMPOSITION_EPOCHS = itertools.count(1)
 class SequenceBatch:
     __slots__ = (
         'sequences', '_status_index', '_rank_index', '_gid_index',
-        '_composition_epoch',
+        '_composition_epoch', '_scheduling_epoch',
     )
 
     def __init__(self):
@@ -1048,6 +1048,25 @@ class SequenceBatch:
         # forget it. Does NOT cover row order -- that is the decode-side row
         # epoch in `batchgen.worker.sampling_residency`.
         self._composition_epoch: int = next(_COMPOSITION_EPOCHS)
+        self._scheduling_epoch = 0
+
+    @property
+    def scheduling_epoch(self) -> int:
+        """Version of membership, status and ownership used by admission."""
+        return self._scheduling_epoch
+
+    def minimum_resumable_pages(
+        self, local_uuids, *, max_step_tokens=1, crossing_reserve_pages=0,
+    ) -> Optional[int]:
+        """Smallest local waiting allocation; only evaluated on queue changes."""
+        waiting = self._status_index[SequenceStatus.PREFILLED] | self._status_index[SequenceStatus.ON_HOLD]
+        return min((
+            self.sequences[uuid].get_gpu_pages_for_initial_load(
+                max_step_tokens=max_step_tokens,
+                crossing_reserve_pages=crossing_reserve_pages,
+            )
+            for uuid in waiting if uuid in local_uuids
+        ), default=None)
 
     @property
     def composition_epoch(self) -> int:
@@ -1055,6 +1074,7 @@ class SequenceBatch:
         return self._composition_epoch
 
     def add_sequence(self, sequence: SequenceEntry) -> None:
+        self._scheduling_epoch += 1
         # Handle UUID collision: if a sequence with this uuid already exists,
         # clean it out of the status and rank indices first. Otherwise the old
         # status entry lingers (e.g., COMPLETED) even after the dict is
@@ -1086,6 +1106,7 @@ class SequenceBatch:
 
     def remove_sequence(self, uuid: str) -> Optional[SequenceEntry]:
         """Remove a sequence from the batch and all indices."""
+        self._scheduling_epoch += 1
         # Bumped unconditionally, before the lookup: a removal that found
         # nothing changed no membership, but making the stamp depend on the
         # outcome would turn "this path cannot change membership" into a thing
@@ -1158,6 +1179,7 @@ class SequenceBatch:
                 continue
             self._status_index[old_status].discard(uuid)
             self._status_index[transition.to].add(uuid)
+            self._scheduling_epoch += 1
         return tuple(rejected)
 
     def assign_rank(self, uuid: str, rank: int) -> None:
@@ -1175,6 +1197,7 @@ class SequenceBatch:
         self._rank_index[rank].add(uuid)
         
         seq.assigned_rank = rank
+        self._scheduling_epoch += 1
 
     def get_sequences_by_status(self, status: SequenceStatus) -> List[str]:
         return sorted(self._status_index[status])

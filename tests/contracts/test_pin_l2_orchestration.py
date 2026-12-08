@@ -466,11 +466,21 @@ PINS = {
                 "has_prefilled",
                 "has_queueing",
                 "has_resumable",
+                "minimum_resumable_pages",
                 "plan_transitions",
                 "remove_sequence",
                 "reset_gpu_allocations_for_sequences",
+                "scheduling_epoch",
             ],
             "methods": {
+                "minimum_resumable_pages": {
+                    "params": ["self", "local_uuids", "max_step_tokens", "crossing_reserve_pages"],
+                    "returns": "Optional[int]",
+                },
+                "scheduling_epoch": {
+                    "params": ["self"],
+                    "returns": "int",
+                },
                 "composition_epoch": {
                     "params": ["self"],
                     "returns": "int",

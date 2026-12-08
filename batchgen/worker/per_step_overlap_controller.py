@@ -45,6 +45,14 @@ MODULE_CONTRACT = {
         "PerStepOverlapController._last_submitted",
         "PerStepOverlapController._last_committed",
         "PerStepOverlapController._applying_stage",
+        "PerStepOverlapController._batch_key",
+        "PerStepOverlapController._row_epochs",
+        "PerStepOverlapController._binding_checksum",
+        "PerStepOverlapController._progress_checksum",
+        "PerStepOverlapController._progress_weights",
+        "PerStepOverlapController._active_count",
+        "PerStepOverlapController._last_fwd_event",
+        "PerStepOverlapController._last_offload_step",
     ),
     "allowed_collaborators": (
         "batchgen.contracts.decode_step",
@@ -177,6 +185,7 @@ class PerStepOverlapController:
         )
         self.page_size = page_size
         self._rows = rows
+        self._cache_binding()
         self._retirements = {}
         self._finish_cycles = {}
         self._seen_epochs = {r.row_epoch for r in rows}
@@ -184,6 +193,8 @@ class PerStepOverlapController:
         self._offload_bindings = {}
         self._last_launch = -1
         self._last_harvest = -1
+        self._last_fwd_event = None
+        self._last_offload_step = -1
         self._cycle = -1
         self._pending = None
         self._resolution = None
@@ -216,11 +227,47 @@ class PerStepOverlapController:
 
     @property
     def batch_key(self):
-        return tuple(r.seq_id for r in self._rows)
+        return self._batch_key
 
     @property
     def row_epochs(self):
-        return tuple(r.row_epoch for r in self._rows)
+        return self._row_epochs
+
+    def _cache_binding(self):
+        """Hash allocator/identity invariants only when binding changes.
+
+        Confirmed progress is folded into the checksum incrementally at
+        retirement. Launch/offload fences belong to the whole bound batch;
+        they do not require replacing every immutable confirmed row.
+        """
+        keys = tuple(r.seq_id for r in self._rows)
+        epochs = tuple(r.row_epoch for r in self._rows)
+        if keys != getattr(self, "_batch_key", None):
+            self._batch_key = keys
+        if epochs != getattr(self, "_row_epochs", None):
+            self._row_epochs = epochs
+        retirements = getattr(self, "_retirements", {})
+        self._active_count = sum((r.seq_id, r.row_epoch) not in retirements for r in self._rows)
+        metadata = (self.page_size, tuple(
+            (r.seq_id, r.row_epoch, r.ctx_confirmed, r.decoded_confirmed,
+             r.ctx_upper, r.kv_token_budget, r.host_token_capacity,
+             r.mapped_logical_pages_primary, r.mapped_logical_pages_aux,
+             (r.seq_id, r.row_epoch) in retirements)
+            for r in self._rows
+        ))
+        self._binding_checksum = int.from_bytes(
+            hashlib.blake2b(repr(metadata).encode(), digest_size=8).digest(), "little"
+        ) & ((1 << 63) - 1)
+        self._progress_checksum = 0
+        # Independent position-sensitive coefficients, computed only at bind.
+        # Dynamic checksums then require integer additions/multiplications,
+        # with no serialization, row scans or cryptographic work in a vote.
+        self._progress_weights = tuple(
+            int.from_bytes(hashlib.blake2b(
+                str(i).encode(), digest_size=8
+            ).digest(), "little") | 1
+            for i in range(2 * len(self._rows))
+        )
 
     @property
     def retirements(self):
@@ -290,12 +337,13 @@ class PerStepOverlapController:
                     "finished rows require committed compaction before rebind"
                 )
             if not self.async_dma_channel.is_row_epoch_reclaimable(
-                row.row_epoch, forward_event=row.last_fwd_event
+                row.row_epoch, forward_event=self._last_fwd_event or row.last_fwd_event
             ):
                 raise RuntimeError(
                     "cannot rebind a row with pending device work"
                 )
         self._rows = rows
+        self._cache_binding()
         self._seen_epochs.update(r.row_epoch for r in rows)
 
     def plan_step(
@@ -440,10 +488,7 @@ class PerStepOverlapController:
         self._inflight[plan.step_id] = (output, forward_event)
         self._offload_bindings[plan.step_id] = (plan.batch_key, plan.row_epochs)
         self._last_launch = plan.step_id
-        self._rows = tuple(
-            replace(r, ctx_upper=upper, last_fwd_event=forward_event)
-            for r, upper in zip(self._rows, plan.ctx_upper)
-        )
+        self._last_fwd_event = forward_event
         for key, state in tuple(self._retirements.items()):
             if not state.reclaimed:
                 self._retirements[key] = replace(
@@ -482,9 +527,7 @@ class PerStepOverlapController:
             keepalive_tensors=keepalive_tensors,
         )
         del self._offload_bindings[step_id]
-        self._rows = tuple(
-            replace(r, last_offload_step=step_id) for r in self._rows
-        )
+        self._last_offload_step = step_id
         for key, state in tuple(self._retirements.items()):
             if not state.reclaimed:
                 self._retirements[key] = replace(
@@ -503,9 +546,10 @@ class PerStepOverlapController:
         if outcome.retired_token_counts is None:
             raise ValueError("readback is not retired")
         rows, finished = [], []
-        for row, count, flag in zip(
+        progress_delta = 0
+        for index, (row, count, flag) in enumerate(zip(
             self._rows, outcome.retired_token_counts, outcome.completion_flags
-        ):
+        )):
             key = (row.seq_id, row.row_epoch)
             if key in self._retirements and count:
                 raise ValueError(
@@ -518,8 +562,10 @@ class PerStepOverlapController:
                 replace(
                     row,
                     ctx_confirmed=ctx,
-                    ctx_upper=max(ctx, row.ctx_upper),
+                    ctx_upper=max(ctx, output.plan.ctx_upper[index]),
                     decoded_confirmed=row.decoded_confirmed + count,
+                    last_fwd_event=self._last_fwd_event,
+                    last_offload_step=self._last_offload_step,
                 )
             )
             if key not in self._retirements and (
@@ -531,13 +577,20 @@ class PerStepOverlapController:
                         row.row_epoch,
                         "length" if ctx == row.kv_token_budget else "eos",
                         outcome.step_id,
-                        last_fwd_event=row.last_fwd_event,
+                        last_fwd_event=self._last_fwd_event,
                         last_offload_step=max(
-                            row.last_offload_step, outcome.step_id
+                            self._last_offload_step, outcome.step_id
                         ),
                     )
                 )
+            # Position-sensitive rolling integer checksum. Counts and stop
+            # decisions must agree across replicas even with unchanged rows.
+            progress_delta += count * self._progress_weights[2 * index]
+            if key not in self._retirements and (flag or ctx == row.kv_token_budget):
+                progress_delta += self._progress_weights[2 * index + 1]
         self._rows = tuple(rows)
+        self._progress_checksum = (self._progress_checksum + progress_delta) & ((1 << 63) - 1)
+        self._active_count -= len(finished)
         del self._inflight[outcome.step_id]
         self._last_harvest = outcome.step_id
         for state in finished:
@@ -643,6 +696,7 @@ class PerStepOverlapController:
             )
             for i, r in enumerate(self._rows)
         )
+        self._cache_binding()
 
     def _compaction_candidate(self):
         # Rebinding must also retire CPU readbacks, not just device events.
@@ -708,37 +762,11 @@ class PerStepOverlapController:
         if self._error_latched:
             action_flags |= StepActionFlags.ANY_OFFLOAD_OR_ALLOC_ERROR
         if tp_checksum is None:
-            metadata = (
-                self.page_size,
-                tuple(
-                    (
-                        r.seq_id,
-                        r.row_epoch,
-                        r.ctx_confirmed,
-                        r.ctx_upper,
-                        r.decoded_confirmed,
-                        r.kv_token_budget,
-                        r.host_token_capacity,
-                        r.mapped_logical_pages_primary,
-                        r.mapped_logical_pages_aux,
-                        (r.seq_id, r.row_epoch) in self._retirements,
-                    )
-                    for r in self._rows
-                ),
-            )
-            tp_checksum = int.from_bytes(
-                hashlib.blake2b(
-                    repr(metadata).encode(), digest_size=8
-                ).digest(),
-                "little",
-            ) & ((1 << 63) - 1)
+            tp_checksum = (self._binding_checksum + self._progress_checksum) & ((1 << 63) - 1)
         vote = StepControlVote(
             step_id,
             action_flags,
-            sum(
-                (r.seq_id, r.row_epoch) not in self._retirements
-                for r in self._rows
-            ),
+            self._active_count,
             load_ready_mask,
             tp_checksum,
             admit_count,
@@ -842,6 +870,7 @@ class PerStepOverlapController:
                                 state, reclaimed=True
                             )
                     self._rows = tuple(self._rows[i] for i in plan.keep_indices)
+                    self._cache_binding()
                 if stage in actions:
                     actions[stage](resolution)
         except Exception:

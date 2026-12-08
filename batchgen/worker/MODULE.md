@@ -138,6 +138,26 @@ Core worker modules are directly testable on CPU without CUDA or `triton`:
 
 ## Exact decode admission
 
+The shortage vote and boundary allocator use the same sequence page-demand
+method. Vanilla sequence counters already include the unretired single-token
+advance; variable-width readbacks retire before voting. A vote refuses an
+unprojected context. Waiting-candidate page demand is cached by the sequence
+pool's scheduling epoch, invalidated on membership/status/ownership changes
+and at every decode bind, and compared with live free pages on each step.
+
+Completion/logprob snapshots contribute one flag to the existing control vote.
+Only a globally nonempty vote submits a CPU completion collective. The boundary
+fence votes again after readback retirement and flushes before membership changes.
+Empty steps neither submit nor wait for completion collectives.
+
+The host step timer spans the entire loop iteration, including boundary-only
+iterations. Besides the six forward/readback buckets it reports control,
+scheduler, completion, boundary and loop time; device forward timing remains
+separate. Controller identity tuples and binding checksums change only at bind
+or membership/capacity changes. Retired counts and stops update the replica
+checksum arithmetically, while batch-wide launch/offload fences stay separate
+from immutable confirmed row snapshots.
+
 Decode admission uses the model profile's page size and the maximum per-step
 write width. Initial and resumed rows reserve the pages covering
 `min(context + width, token_budget)`, plus the configured crossing reserve

@@ -18,7 +18,8 @@ MODULE_CONTRACT = {
     "owned_mutable_state": ("StepScheduler.controller", "StepScheduler._next_epoch",
         "StepScheduler._pending_readbacks", "StepScheduler._model_context_length",
         "StepScheduler._boundary_handle", "StepScheduler._last_boundary",
-        "StepScheduler._launch_outcomes"),
+        "StepScheduler._launch_outcomes", "StepScheduler._admission_key",
+        "StepScheduler._admission_min_pages", "StepScheduler._boundary_completions"),
     "allowed_collaborators": (
         "batchgen.contracts.decode_step", "batchgen.worker.async_dma_channel",
         "batchgen.worker.per_step_overlap_controller",
@@ -29,16 +30,20 @@ MODULE_CONTRACT = {
 class StepScheduler:
     def __init__(self, *, transport, async_dma, page_size, max_step_tokens=1, boundary_transport=None, completions=None,
                  executor: DecodeStepExecutor | None = None,
-                 policy: StepSchedulingPolicy | None = None, crossing_reserve_pages=0):
+                 policy: StepSchedulingPolicy | None = None, crossing_reserve_pages=0,
+                 draft_kv_pages_per_seq=0):
         if type(max_step_tokens) is not int or max_step_tokens < 1:
             raise ValueError("max_step_tokens must be positive")
-        self.admission = DecodeAdmissionConfig(page_size, max_step_tokens, crossing_reserve_pages)
+        self.admission = DecodeAdmissionConfig(
+            page_size, max_step_tokens, crossing_reserve_pages, draft_kv_pages_per_seq,
+        )
         self.executor = executor
         self.policy = policy
         self.boundary_transport = boundary_transport
         self.completions = completions
         self._boundary_handle = None
         self._last_boundary = -1
+        self._boundary_completions = False
         self.transport = transport
         self.async_dma = async_dma
         self.page_size = page_size
@@ -48,12 +53,15 @@ class StepScheduler:
         self._model_context_length = 0
         self._next_epoch = 0
         self.controller = None
+        self._admission_key = None
+        self._admission_min_pages = None
 
     def bind(self, sequences, *, model_context_length):
         """A coordinated boundary has retired all old device and host readers."""
         if self._pending_readbacks or self._launch_outcomes:
             raise RuntimeError("cannot rebind with unretired decode readbacks")
         self.async_dma.require_retired_offloads()
+        self._admission_key = None
         self._model_context_length = model_context_length
         rows = []
         for seq in sequences:
@@ -77,15 +85,21 @@ class StepScheduler:
     def flags(self, *, sequences, pending_load=False, admission=False, interrupt=False):
         flags = StepActionFlags.NONE
         width = self.max_step_tokens
-        for seq in sequences:
+        unretired_advance = len(self._pending_readbacks) * width
+        for seq, row in zip(sequences, self.controller.rows, strict=True):
             if (seq.eos_reached or seq._rep_detected or seq.decoded_length >= seq.max_decode_length
                     or seq.current_context_length >= self._model_context_length):
                 flags |= StepActionFlags.ANY_COMPACT_OR_LOAD_READY
                 continue
-            # Sequence counters include the known vanilla in-flight advance.
-            # Variable steps use the full unretired upper bound instead.
-            endpoint = seq.current_context_length + 2 * width
-            if endpoint > seq.gpu_pages_allocated * self.page_size:
+            if seq.current_context_length < row.ctx_confirmed + unretired_advance:
+                raise RuntimeError("capacity vote requires projected context or retired readback")
+            # Vanilla counters already include its one unretired write.
+            # Variable-width executors retire before this vote. Use the same
+            # endpoint/reserve calculation as the boundary allocator, once.
+            if seq.get_additional_gpu_pages_needed(
+                max_step_tokens=width,
+                crossing_reserve_pages=self.admission.crossing_reserve_pages,
+            ):
                 flags |= StepActionFlags.ANY_GPU_SHORTFALL
             if seq.needs_host_kv_growth(0, max_step_tokens=width, crossing_reserve_pages=self.admission.crossing_reserve_pages):
                 flags |= StepActionFlags.ANY_HOST_GROWTH_DUE
@@ -97,10 +111,31 @@ class StepScheduler:
             flags |= StepActionFlags.PHASE_INTERRUPT_REQUESTED
         return flags
 
+    def admission_ready(self, pool, local_uuids, free_pages):
+        """O(1) between queue mutations; candidate demand uses allocator units.
+
+        Waiting rows do not advance. Status/membership mutations invalidate
+        the pool epoch, and bind invalidates local ownership after a boundary.
+        Capacity is compared on every call without rescanning or sorting.
+        """
+        key = (pool, pool.scheduling_epoch)
+        if key != self._admission_key:
+            self._admission_min_pages = pool.minimum_resumable_pages(
+                local_uuids,
+                max_step_tokens=self.max_step_tokens,
+                crossing_reserve_pages=self.admission.crossing_reserve_pages,
+            )
+            if self._admission_min_pages is not None:
+                self._admission_min_pages += self.admission.draft_kv_pages_per_seq
+            self._admission_key = key
+        return self._admission_min_pages is not None and self._admission_min_pages <= free_pages
+
     def vote(self, step_id, flags):
         # The runtime allocator owns compaction after the holder fence. Local
         # event timing must not produce different TP membership proposals.
         c = self.controller
+        if self.completions is not None and self.completions.has_payload:
+            flags |= StepActionFlags.ANY_COMPLETIONS
         return c.submit_vote(step_id=step_id, batch_key=c.batch_key,
                              row_epochs=c.row_epochs, action_flags=flags, propose_compaction=False)
 
@@ -114,6 +149,12 @@ class StepScheduler:
         # must never make one rank skip a collective accepted by its peers.
         c.apply_commit(resolution, batch_key=c.batch_key, row_epochs=c.row_epochs,
                        poll_offloads=False)
+
+    def exchange_completions(self, resolution):
+        if self.completions is not None:
+            self.completions.advance(has_completions=bool(
+                resolution.commit.action_flags & StepActionFlags.ANY_COMPLETIONS
+            ))
 
     def begin_boundary_fence(self, step_id, pending_load=None):
         """All ranks re-vote after DMA retirement, before allocator collectives."""
@@ -129,6 +170,8 @@ class StepScheduler:
                 self.async_dma.record_deferred_wait_errors((str(exc),))
                 errors = True
         flags = StepActionFlags.ANY_OFFLOAD_OR_ALLOC_ERROR if errors else StepActionFlags.NONE
+        if self.completions is not None and self.completions.has_payload:
+            flags |= StepActionFlags.ANY_COMPLETIONS
         self._boundary_handle = self.boundary_transport.submit_vote(StepControlVote(step_id, flags))
 
     def poll_boundary_fence(self, step_id):
@@ -140,7 +183,14 @@ class StepScheduler:
         if commit.must_abort:
             raise StepControlAbortError("all ranks abort: late DMA error before membership changes")
         self._last_boundary = step_id
+        self._boundary_completions = bool(commit.action_flags & StepActionFlags.ANY_COMPLETIONS)
         return True
+
+    def flush_completions(self):
+        """Flush the post-drain snapshot agreed by the boundary fence."""
+        if self.completions is not None:
+            self.completions.advance(has_completions=self._boundary_completions)
+            self.completions.drain()
 
     def plan(self, step_id):
         c = self.controller
@@ -225,4 +275,4 @@ class StepScheduler:
         for record in self.deliveries(step_id):
             outlet.deliver_completion(by_id[record.seq_id])
         if self.completions is not None:
-            self.completions.advance(outlet.batch_logprobs)
+            self.completions.stage(outlet.batch_logprobs)

@@ -113,8 +113,9 @@ def test_forward_event_pair_brackets_forward_and_sample():
     # decode-loop iteration early.
     assert _loop_exits(body[begin + 1:end]) == []
 
-    rb_body = _readback_helper().body
-    _index(rb_body, _calls("new_tokens_pinned[:bs].copy_"), "token copy")
+    launches = [n for n in ast.walk(_readback_helper()) if isinstance(n, ast.Call)
+                and ast.unparse(n.func) == "readback_ring.launch"]
+    assert len(launches) == 2  # Fixed-width and explicit-count launches.
 
 
 def test_forward_events_are_timing_events_harvested_after_the_split():
@@ -132,14 +133,17 @@ def test_forward_events_are_timing_events_harvested_after_the_split():
     assert "torch.cuda.Event(enable_timing=True)" in ast.unparse(ring_ctor[0].args[1])
 
     body = _readback_helper().body
-    t5 = _index(body, _assigns("split_t5"), "split_t5")
-    accumulate = _index(body, _calls("accumulate_decode_step_split"), "split accumulate")
+    t5 = _index(body, _assigns("split_end"), "split_end")
+    marks_index = _index(body, _assigns("split_marks"), "split marks")
     harvest = _index(body, _calls("fwd_ring.harvest"), "fwd_ring.harvest")
-    assert t5 < accumulate < harvest
-    marks = ast.unparse(body[accumulate].value.args[1])
+    assert t5 < marks_index < harvest
+    marks = ast.unparse(body[marks_index].value)
     assert marks == (
-        "(forward_start, split_t0, split_t1, split_t2, split_t3, split_t4, split_t5)"
+        "deferred_decode_step_marks(forward_start, split_t0, split_t1, split_t2, "
+        "rb_marks[0], rb_marks[1], rb_marks[2], split_kv, split_end)"
     )
+    assert not any(_calls("accumulate_decode_step_split")(stmt) for stmt in body)
+    assert "split_marks=split_marks" in ast.unparse(body[-1])
 
 
 def test_decode_loop_never_captures_a_cuda_graph():

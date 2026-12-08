@@ -243,18 +243,20 @@ def test_many_steps_conserve_slots():
 def test_step_split_layout_and_accumulation():
     assert DECODE_STEP_SPLIT_SEGMENTS == (
         "setup", "fwd_launch", "kv_launch", "readback", "kv_drain", "bookkeeping",
+        "control", "scheduler", "completion", "boundary", "loop",
     )
-    assert DECODE_STEP_SPLIT_SLOTS == 8
+    assert DECODE_STEP_SPLIT_SLOTS == 13
     split = new_decode_step_split()
-    assert split == [0.0] * 8
+    assert split == [0.0] * 13
     # Marks in seconds: step start, then the end of each segment.
     accumulate_decode_step_split(split, (0.0, 0.001, 0.003, 0.004, 0.010, 0.012, 0.013))
     accumulate_decode_step_split(split, (1.0, 1.001, 1.003, 1.004, 1.010, 1.012, 1.013))
     assert split[0] == 2
-    assert split[1:] == pytest.approx([26.0, 2.0, 4.0, 2.0, 12.0, 4.0, 2.0])
+    assert split[1:] == pytest.approx([26.0, 2.0, 4.0, 2.0, 12.0, 4.0, 2.0] + [0.0] * 5)
     assert format_decode_step_split(split) == (
         "step_ms=13.0 (setup 1.0, fwd_launch 2.0, kv_launch 1.0, readback 6.0, "
-        "kv_drain 2.0, bookkeeping 1.0)"
+        "kv_drain 2.0, bookkeeping 1.0, control 0.0, scheduler 0.0, "
+        "completion 0.0, boundary 0.0, loop 0.0)"
     )
 
 

@@ -2897,9 +2897,10 @@ def _load_worker_shutdown_seam():
 
 def test_decode_loop_tests_the_cohort_flag_at_the_top_of_every_step():
     """The ordinary case: teardown began between steps, so the step must not
-    start at all.  First statement in the loop, before any work is issued."""
+    start at all. Only the host timer may precede the shutdown check."""
     loop = _decode_loop()
-    first = loop.body[0]
+    assert ast.unparse(loop.body[0]) == "_step_timer = DecodeStepTimer()"
+    first = loop.body[1]
     assert isinstance(first, ast.If)
     assert ast.unparse(first.test) == "self._cohort_shutdown_requested()"
 
@@ -4247,13 +4248,14 @@ def test_every_decode_teardown_exit_takes_the_same_ordered_route():
         assert [ast.unparse(stmt) for stmt in check.body] == [
             "self._cohort_shutdown_observed = True",
             "self._quiesce_decode_for_cohort_shutdown(pending_async_task)",
+            "_step_timer.finish(_step_split)",
             "return (decode_uuids, batch)",
         ]
         assert not check.orelse
         assert [
             ast.unparse(node.func) for node in ast.walk(body)
             if isinstance(node, ast.Call)
-        ] == ["self._quiesce_decode_for_cohort_shutdown"]
+        ] == ["self._quiesce_decode_for_cohort_shutdown", "_step_timer.finish"]
 
 
 # ---- W3: the quiesce is bounded, and a missed bound does not unwind ------

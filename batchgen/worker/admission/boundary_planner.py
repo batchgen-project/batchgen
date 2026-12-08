@@ -223,6 +223,9 @@ class BoundaryPlanner:
                         allow_terminal_capacity_gap=is_completed,
                     )
                     exclusive_pages = gpu_manager.count_exclusive_gpu_pages(seq.global_idx)
+                    # The boundary fence retired every readback. StepScheduler
+                    # uses this same demand with already-projected vanilla
+                    # counters, or retired variable-width counts, before voting.
                     additional_pages = seq.get_additional_gpu_pages_needed(
                         max_step_tokens=ctx.facts.max_step_tokens,
                         crossing_reserve_pages=ctx.facts.crossing_reserve_pages,

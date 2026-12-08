@@ -12207,7 +12207,8 @@ class BatchGenWorker:
 		from batchgen.worker.vanilla_stepper import DecodeForwardInputs
 		from batchgen.worker.step_scheduler import StepScheduler
 		from batchgen.worker.completion_delivery import CompletionDeliveryChannel
-		from batchgen.contracts.decode_step import StepActionFlags
+		from batchgen.contracts.decode_step import StepActionFlags, STEP_BOUNDARY_ACTIONS
+		from batchgen.worker.step_timing import DecodeStepTimer
 		if getattr(self, "_step_control_transport", None) is None:
 			_tp_size = self._decode_attn_tp_size()
 			self._step_control_transport = create_step_control_transport(
@@ -12236,6 +12237,7 @@ class BatchGenWorker:
 			transport=self._step_control_transport, async_dma=async_dma,
 			page_size=self.page_size, max_step_tokens=self.max_step_tokens,
 			crossing_reserve_pages=self.crossing_reserve_pages,
+			draft_kv_pages_per_seq=self.draft_kv_pages_per_seq,
 			boundary_transport=self._step_boundary_transport, completions=self._completion_delivery,
 			executor=_executor,
 		)
@@ -12247,10 +12249,12 @@ class BatchGenWorker:
 
 		# Every rank participates in the same per-step control sequence.
 		while decode_uuids:
+			_step_timer = DecodeStepTimer()
 			# --- Decode-step teardown boundary (top of step) ---
 			if self._cohort_shutdown_requested():
 				self._cohort_shutdown_observed = True
 				self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+				_step_timer.finish(_step_split)
 				return decode_uuids, batch
 
 			_sc_out = advance_decode_step_counts(
@@ -12295,20 +12299,22 @@ class BatchGenWorker:
 			)
 			_hkv_last_time = _hkv_out.hkv_last_time
 
+			_step_timer.mark("loop")
 			if _pending_step is not None and getattr(_executor, "retire_before_launch", False):
 				_retired = self._finish_deferred_decode_step(_pending_step, _readback_ring, overlapped=True)
 				_pending_step = None
 				if _retired != _DECODE_WAIT_COMPLETED:
 					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+					_step_timer.finish(_step_split)
 					return decode_uuids, batch
 
+			_step_timer.mark("bookkeeping")
 			# Every rank votes for this exact step, including ranks with no rows.
 			async_dma.poll_retired_offloads()
 			_control_sequences = [self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch]
-			_admission_ready = bool(
-				self.global_batch.get_sequences_by_status(SequenceStatus.PREFILLED)
-				or self.global_batch.get_sequences_by_status(SequenceStatus.ON_HOLD)
-			) and gpu_manager.free_page_count_fast() > 0
+			_admission_ready = step_control.admission_ready(
+				self.global_batch, self._uuid_to_local_map, gpu_manager.free_page_count_fast(),
+			)
 			_intake_ready = bool(self.rank == 0 and self._admission_queue is not None
 				and not self._admission_queue.empty())
 			_watermark_due = False
@@ -12329,17 +12335,22 @@ class BatchGenWorker:
 			)
 			if force_host_boundary:
 				_flags |= StepActionFlags.ANY_HOST_GROWTH_DUE
+			_step_timer.mark("scheduler")
 			step_control.vote(self._cumulative_decode_iterations, _flags)
 			_resolution = step_control.poll_commit()
 			while _resolution is None:
 				if self._cohort_shutdown_requested():
 					self._cohort_shutdown_observed = True
 					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+					_step_timer.finish(_step_split)
 					return decode_uuids, batch
 				async_dma.poll_retired_offloads()
 				_resolution = step_control.poll_commit()
 			step_control.apply(_resolution)
-			if _resolution.commit.action_flags:
+			_step_timer.mark("control")
+			step_control.exchange_completions(_resolution)
+			_step_timer.mark("completion")
+			if _resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS:
 				# [DEFERRED_READBACK_BOUNDARY_DRAIN]
 				if _pending_step is not None:
 					_finish = self._finish_deferred_decode_step(
@@ -12349,11 +12360,14 @@ class BatchGenWorker:
 					if _finish != _DECODE_WAIT_COMPLETED:
 						self._cohort_shutdown_observed = True
 						self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+						_step_timer.finish(_step_split)
 						return decode_uuids, batch
 					if _bad_rows_drain_due:
 						_bad_rows_drain_due = False
 						self._warn_sampling_bad_rows(_sampling_residency)
+				_step_timer.mark("bookkeeping")
 				step_control.deliver(self._cumulative_decode_iterations, _control_sequences, self._completion_outlet())
+				_step_timer.mark("completion")
 				# Membership may change only after both native copy pools retire.
 				while async_dma.has_pending_offload_slots() or (
 					pending_async_task is not None and not pending_async_task.done()
@@ -12361,6 +12375,7 @@ class BatchGenWorker:
 					if self._cohort_shutdown_requested():
 						self._cohort_shutdown_observed = True
 						self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+						_step_timer.finish(_step_split)
 						return decode_uuids, batch
 					async_dma.poll_retired_offloads()
 				step_control.begin_boundary_fence(self._cumulative_decode_iterations, pending_async_task)
@@ -12368,7 +12383,11 @@ class BatchGenWorker:
 					if self._cohort_shutdown_requested():
 						self._cohort_shutdown_observed = True
 						self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+						_step_timer.finish(_step_split)
 						return decode_uuids, batch
+				_step_timer.mark("boundary")
+				step_control.flush_completions()
+				_step_timer.mark("completion")
 				async_dma.require_retired_offloads()
 				force_host_boundary = False
 
@@ -12433,13 +12452,18 @@ class BatchGenWorker:
 				new_tokens = _decision.new_tokens
 				_control = _decision.control
 				del _decision
+				_step_timer.mark("boundary")
 				if _control == _BOUNDARY_BREAK:
+					_step_timer.finish(_step_split)
 					break
 				step_control.bind([self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch], model_context_length=self.model_context_length)
 				if _control == _BOUNDARY_CONTINUE:
+					_step_timer.finish(_step_split)
 					continue
 
+			_step_timer.mark("loop")
 			_step_plan = step_control.plan(self._cumulative_decode_iterations)
+			_step_timer.mark("scheduler")
 			# Forward pass
 			forward_start = time.perf_counter()
 
@@ -12587,13 +12611,19 @@ class BatchGenWorker:
 			_new_tokens_pinned = _rb_out.new_tokens_pinned
 			_rb_control = _rb_out.control
 			_rb_ms_delta = _rb_out.forward_ms_delta
+			if _rb_out.split_marks:
+				_step_timer.forward(_rb_out.split_marks)
 			del _rb_out
 			if _rb_control == _READBACK_SHUTDOWN:
 				self._cohort_shutdown_observed = True
 				self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+				_step_timer.finish(_step_split)
 				return decode_uuids, batch
 			self._cumulative_forward_ms += _rb_ms_delta
+			_step_timer.mark("loop")
 			step_control.deliver(self._cumulative_decode_iterations, _control_sequences, self._completion_outlet())
+			_step_timer.mark("completion")
+			_step_timer.finish(_step_split)
 
 		self._completion_delivery.drain()
 		self._decode_step_scheduler = None

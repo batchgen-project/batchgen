@@ -284,6 +284,11 @@ class StepActionFlags(IntFlag):
     ANY_LOAD_LAUNCH_CANDIDATE = 1 << 3
     PHASE_INTERRUPT_REQUESTED = 1 << 4
     ANY_OFFLOAD_OR_ALLOC_ERROR = 1 << 5
+    ANY_COMPLETIONS = 1 << 6
+
+
+# Payload delivery participates in consensus but does not change membership.
+STEP_BOUNDARY_ACTIONS = StepActionFlags(63)
 
 
 # Every rank, including an empty rank, enters the vote once for every step.
@@ -318,11 +323,11 @@ def _validate_control(
         _nonnegative(name, value)
         if value >= 1 << 63:
             raise ValueError(f"{name} must fit signed int64")
-    if action_flags & ~63:
+    if action_flags & ~127:
         raise ValueError("unknown step action flags")
     if type(compact_flag) is not bool:
         raise ValueError("compact_flag must be a boolean")
-    if not action_flags and (admit_count or evict_count or compact_flag):
+    if not action_flags & STEP_BOUNDARY_ACTIONS and (admit_count or evict_count or compact_flag):
         raise ValueError("membership changes require a coordinated step")
 
 

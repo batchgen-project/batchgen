@@ -894,7 +894,7 @@ def test_deferred_tail_enqueues_the_forward_before_waiting_the_previous_step():
 def test_boundary_drains_the_deferred_step_before_the_planner():
     _, loop = _loop()
     boundary = next(n for n in loop.body if isinstance(n, ast.If)
-                    and ast.unparse(n.test) == "_resolution.commit.action_flags")
+                    and ast.unparse(n.test) == "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS")
     first = boundary.body[0]
     assert ast.unparse(first.test) == "_pending_step is not None"
     call = next(c for c in ast.walk(first) if isinstance(c, ast.Call)
@@ -918,6 +918,7 @@ def test_every_deferred_teardown_exit_is_the_ordered_three_statement_exit():
         assert [ast.unparse(s) for s in check.body] == [
             "self._cohort_shutdown_observed = True",
             "self._quiesce_decode_for_cohort_shutdown(pending_async_task)",
+            "_step_timer.finish(_step_split)",
             "return (decode_uuids, batch)",
         ]
 

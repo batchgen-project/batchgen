@@ -275,7 +275,7 @@ def test_commit_rejects_missing_votes_mismatched_steps_and_reordered_collectives
     "changes",
     [
         dict(step_id=-1),
-        dict(action_flags=64),
+        dict(action_flags=128),
         dict(admit_count=-1),
         dict(evict_count=-1),
         dict(compact_flag=1),

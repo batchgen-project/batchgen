@@ -172,7 +172,6 @@ from batchgen.worker.sampling_residency import DecodeSamplingResidency
 from batchgen.worker.step_timing import (
     FORWARD_EVENT_RING_SLOTS,
     ForwardEventRing,
-    accumulate_decode_step_split,
     format_decode_step_split,
     new_decode_step_split,
 )
@@ -1569,6 +1568,7 @@ class DecodeStepReadbackOutcome:
     pending_step: Any
     new_tokens_pinned: Any
     forward_ms_delta: float
+    split_marks: tuple = ()
 
 
 def complete_decode_step_readback(
@@ -1639,12 +1639,9 @@ def complete_decode_step_readback(
                 new_tokens_pinned=new_tokens_pinned, forward_ms_delta=0.0,
             )
     split_end = time.perf_counter()
-    accumulate_decode_step_split(
-        step_split,
-        deferred_decode_step_marks(
-            forward_start, split_t0, split_t1, split_t2,
-            rb_marks[0], rb_marks[1], rb_marks[2], split_kv, split_end,
-        ),
+    split_marks = deferred_decode_step_marks(
+        forward_start, split_t0, split_t1, split_t2,
+        rb_marks[0], rb_marks[1], rb_marks[2], split_kv, split_end,
     )
     harvested = fwd_ring.harvest()
     if probe is not None:
@@ -1659,6 +1656,7 @@ def complete_decode_step_readback(
         control=_READBACK_COMPLETED, pending_step=pending_step,
         new_tokens_pinned=new_tokens_pinned,
         forward_ms_delta=(split_end - forward_start) * 1000,
+        split_marks=split_marks,
     )
 
 

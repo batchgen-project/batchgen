@@ -40,15 +40,19 @@ if _pending_step is not None:
     if _finish != _DECODE_WAIT_COMPLETED:
         self._cohort_shutdown_observed = True
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        _step_timer.finish(_step_split)
         return decode_uuids, batch
     if _bad_rows_drain_due:
         _bad_rows_drain_due = False
         self._warn_sampling_bad_rows(_sampling_residency)
+_step_timer.mark("bookkeeping")
 step_control.deliver(self._cumulative_decode_iterations, _control_sequences, self._completion_outlet())
+_step_timer.mark("completion")
 while async_dma.has_pending_offload_slots() or (pending_async_task is not None and not pending_async_task.done()):
     if self._cohort_shutdown_requested():
         self._cohort_shutdown_observed = True
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        _step_timer.finish(_step_split)
         return decode_uuids, batch
     async_dma.poll_retired_offloads()
 step_control.begin_boundary_fence(self._cumulative_decode_iterations, pending_async_task)
@@ -56,7 +60,11 @@ while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
     if self._cohort_shutdown_requested():
         self._cohort_shutdown_observed = True
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        _step_timer.finish(_step_split)
         return decode_uuids, batch
+_step_timer.mark("boundary")
+step_control.flush_completions()
+_step_timer.mark("completion")
 async_dma.require_retired_offloads()
 force_host_boundary = False
 
@@ -246,7 +254,9 @@ if new_tokens.shape[0] != len(batch):
 """
 
 _FORWARD_PREFIX = """
+_step_timer.mark("loop")
 _step_plan = step_control.plan(self._cumulative_decode_iterations)
+_step_timer.mark("scheduler")
 # Forward pass
 forward_start = time.perf_counter()
 
@@ -357,7 +367,7 @@ def _boundary(tree):
     (loop,) = [node for node in run.body
                if isinstance(node, ast.While) and ast.unparse(node.test) == "decode_uuids"]
     (guard,) = [node for node in loop.body if isinstance(node, ast.If) and ast.unparse(node.test) ==
-                "_resolution.commit.action_flags"]
+                "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS"]
     return run, loop, guard
 
 
@@ -382,10 +392,13 @@ def _assert_caller(tree):
     _assert_statements(after, ast.parse(rebinds + """
 _control = _decision.control
 del _decision
+_step_timer.mark("boundary")
 if _control == _BOUNDARY_BREAK:
+    _step_timer.finish(_step_split)
     break
 step_control.bind([self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch], model_context_length=self.model_context_length)
 if _control == _BOUNDARY_CONTINUE:
+    _step_timer.finish(_step_split)
     continue
 """).body)
     start = loop.body.index(guard) + 1
@@ -494,6 +507,9 @@ def _run_boundary(worker, *, helper=decode_engine.decide_after_page_boundary):
     driver = ast.parse("""
 def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
     _pending_step = _readback_ring = _sampling_residency = None
+    _step_timer = SimpleNamespace(mark=lambda *a: None, finish=lambda *a: None)
+    _step_split = []
+    STEP_BOUNDARY_ACTIONS = 63
     _resolution = SimpleNamespace(commit=SimpleNamespace(action_flags=True))
     async_dma = SimpleNamespace(
         has_pending_offload_slots=lambda: False,
@@ -501,7 +517,7 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
         require_retired_offloads=lambda **kwargs: self._wait_pending_kv_append_tasks(**kwargs) if kwargs else 0,
     )
     _control_sequences = ()
-    step_control = SimpleNamespace(begin_boundary_fence=lambda *a: None, poll_boundary_fence=lambda *a: True, bind=lambda *a, **kw: None, deliver=lambda *a: None)
+    step_control = SimpleNamespace(flush_completions=lambda: None, begin_boundary_fence=lambda *a: None, poll_boundary_fence=lambda *a: True, bind=lambda *a, **kw: None, deliver=lambda *a: None)
     _bad_rows_drain_due = False
     local_iteration, last_boundary, force_host_boundary = 1, 0, True
     pending_async_task, pending_load_uuids, pending_load_local, pending_load_global = self.pending
@@ -1252,9 +1268,9 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
         else:
             control_index = next(i for i, node in enumerate(body)
                                  if ast.unparse(node) == "_control = _decision.control")
-            control, release, break_branch, rebind, continue_branch = body[control_index:]
+            control, release, timing, break_branch, rebind, continue_branch = body[control_index:]
             rebinds = body[prefix_length + 1:control_index]
-            body[prefix_length + 1:] = [control, break_branch, *rebinds, release, continue_branch]
+            body[prefix_length + 1:] = [control, break_branch, *rebinds, release, timing, continue_branch]
         with pytest.raises(AssertionError):
             _assert_caller(mutant)
 

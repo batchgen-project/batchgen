@@ -22,15 +22,19 @@ if _pending_step is not None:
     if _finish != _DECODE_WAIT_COMPLETED:
         self._cohort_shutdown_observed = True
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        _step_timer.finish(_step_split)
         return decode_uuids, batch
     if _bad_rows_drain_due:
         _bad_rows_drain_due = False
         self._warn_sampling_bad_rows(_sampling_residency)
+_step_timer.mark("bookkeeping")
 step_control.deliver(self._cumulative_decode_iterations, _control_sequences, self._completion_outlet())
+_step_timer.mark("completion")
 while async_dma.has_pending_offload_slots() or (pending_async_task is not None and not pending_async_task.done()):
     if self._cohort_shutdown_requested():
         self._cohort_shutdown_observed = True
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        _step_timer.finish(_step_split)
         return decode_uuids, batch
     async_dma.poll_retired_offloads()
 step_control.begin_boundary_fence(self._cumulative_decode_iterations, pending_async_task)
@@ -38,7 +42,11 @@ while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
     if self._cohort_shutdown_requested():
         self._cohort_shutdown_observed = True
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        _step_timer.finish(_step_split)
         return decode_uuids, batch
+_step_timer.mark("boundary")
+step_control.flush_completions()
+_step_timer.mark("completion")
 async_dma.require_retired_offloads()
 force_host_boundary = False
 """
@@ -92,7 +100,7 @@ def _boundary(tree):
         node for node in loop.body
         if isinstance(node, ast.If)
         and ast.unparse(node.test)
-        == "_resolution.commit.action_flags"
+        == "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS"
     ]
     return run, boundary
 
@@ -389,11 +397,14 @@ def _execute_boundary(worker):
 def execute(self, gpu_manager):
     decode_uuids, batch = self.initial_uuids, self.initial_batch
     _resolution = SimpleNamespace(commit=SimpleNamespace(action_flags=True))
+    STEP_BOUNDARY_ACTIONS = 63
+    _step_timer = SimpleNamespace(mark=lambda *a: None, finish=lambda *a: None)
+    _step_split = []
     async_dma = SimpleNamespace(has_pending_offload_slots=lambda: False,
         require_retired_offloads=lambda **kwargs: self._wait_pending_kv_append_tasks(**kwargs) if kwargs else 0,
         poll_retired_offloads=lambda: ())
     _control_sequences = ()
-    step_control = SimpleNamespace(begin_boundary_fence=lambda *a: None, poll_boundary_fence=lambda *a: True, deliver=lambda *a: None, bind=lambda *a, **kw: None)
+    step_control = SimpleNamespace(flush_completions=lambda: None, begin_boundary_fence=lambda *a: None, poll_boundary_fence=lambda *a: True, deliver=lambda *a: None, bind=lambda *a, **kw: None)
     new_tokens = None
     global_batch_size = len(decode_uuids)
     pending_async_task = self.task

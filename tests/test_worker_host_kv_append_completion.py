@@ -79,7 +79,7 @@ def test_decode_step_polls_offloads_and_fences_them_before_page_mutation():
 
     run_fn = _method("decoding_continuous")
     (boundary,) = [n for n in ast.walk(run_fn) if isinstance(n, ast.If)
-                   and ast.unparse(n.test) == "_resolution.commit.action_flags"]
+                   and ast.unparse(n.test) == "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS"]
     fence = _single(boundary.body, lambda s: isinstance(s, ast.While)
                     and "async_dma.has_pending_offload_slots()" in ast.unparse(s.test),
                     "both-pool completion fence")
@@ -93,6 +93,7 @@ def test_decode_step_polls_offloads_and_fences_them_before_page_mutation():
     assert [ast.unparse(s) for s in shutdown.body] == [
         "self._cohort_shutdown_observed = True",
         "self._quiesce_decode_for_cohort_shutdown(pending_async_task)",
+        "_step_timer.finish(_step_split)",
         "return (decode_uuids, batch)",
     ]
     shutdown_handlers = [n for n in ast.walk(run_fn) if isinstance(n, ast.If)
