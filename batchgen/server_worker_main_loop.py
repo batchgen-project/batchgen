@@ -106,6 +106,7 @@ _SHUTDOWN_FLAG_POLL_S = 0.25
 # this window rather than that grace, and is the only mechanism proven to end a
 # rank in that state.
 _SHUTDOWN_SELF_EXIT_GRACE_S = 20.0
+_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S = 2.0
 
 # The worker exit protocol -- the self-exit status, the exit-path markers and
 # the pre-exit log flush -- is defined in batchgen.eventlog.process, shared
@@ -474,28 +475,44 @@ def _start_shutdown_abort_watchdog(
 		# SIGKILL.  So give the loop that window and then end this process.
 		if loop_exited.wait(timeout=_SHUTDOWN_SELF_EXIT_GRACE_S):
 			return
+		diag_done = threading.Event()
+
+		def _emit_self_exit_diagnostics() -> None:
+			try:
+				try:
+					logging.error(
+						"[shutdown] worker exit path=%s rank=%s pid=%s",
+						EXIT_PATH_SELF_EXIT,
+						global_rank,
+						os.getpid(),
+					)
+				except BaseException:
+					pass
+				# The main loop is wedged: keep its stack and the last events before
+				# this process ends itself.  Bounded, and never raises.
+				try:
+					flight_recorder.dump(
+						flight_recorder.TRIGGER_HANG,
+						"main loop did not retire after the shutdown abort",
+					)
+				except BaseException:
+					pass
+				# os._exit runs no handler and flushes nothing, so the marker above has
+				# to reach the log first or the exit is unattributable.
+				try:
+					flush_logs_before_exit()
+				except BaseException:
+					pass
+			finally:
+				diag_done.set()
+
 		try:
-			logging.error(
-				"[shutdown] worker exit path=%s rank=%s pid=%s",
-				EXIT_PATH_SELF_EXIT,
-				global_rank,
-				os.getpid(),
-			)
-		except BaseException:
-			pass
-		# The main loop is wedged: keep its stack and the last events before
-		# this process ends itself.  Bounded, and never raises.
-		try:
-			flight_recorder.dump(
-				flight_recorder.TRIGGER_HANG,
-				"main loop did not retire after the shutdown abort",
-			)
-		except BaseException:
-			pass
-		# os._exit runs no handler and flushes nothing, so the marker above has
-		# to reach the log first or the exit is unattributable.
-		try:
-			flush_logs_before_exit()
+			threading.Thread(
+				target=_emit_self_exit_diagnostics,
+				name=f"worker-self-exit-diag-{global_rank}",
+				daemon=True,
+			).start()
+			diag_done.wait(timeout=_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S)
 		except BaseException:
 			pass
 		self_exit(WORKER_SELF_EXIT_CODE)
@@ -537,19 +554,30 @@ def _resolve_main_loop_exit(
 	async_dma = worker._ensure_async_dma()
 	if async_dma.needs_shutdown_quiesce():
 		if not _shutdown_requested(shutdown_flag):
-			try:
-				logging.error(
-					"Rank %d: fatal main-loop error before DMA quiesce: %s",
-					global_rank, error,
-					exc_info=(type(error), error, error.__traceback__),
-				)
-			except Exception:
-				pass
-			for handler in logging.getLogger().handlers:
+			def _emit_fatal_before_quiesce() -> None:
 				try:
-					handler.flush()
-				except Exception:
+					logging.error(
+						"Rank %d: fatal main-loop error before DMA quiesce: %s",
+						global_rank, error,
+						exc_info=(type(error), error, error.__traceback__),
+					)
+				except BaseException:
 					pass
+				try:
+					flush_logs_before_exit()
+				except BaseException:
+					pass
+
+			try:
+				diag = threading.Thread(
+					target=_emit_fatal_before_quiesce,
+					name=f"worker-fatal-diag-{global_rank}",
+					daemon=True,
+				)
+				diag.start()
+				diag.join(timeout=_SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S)
+			except BaseException:
+				pass
 		worker._quiesce_decode_for_cohort_shutdown()
 	if not _shutdown_requested(shutdown_flag):
 		raise error
@@ -560,7 +588,7 @@ def _resolve_main_loop_exit(
 			global_rank,
 			exc_info=error,
 		)
-	except Exception:
+	except BaseException:
 		pass
 	return EXIT_PATH_ABORT
 

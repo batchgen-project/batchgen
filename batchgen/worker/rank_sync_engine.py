@@ -70,6 +70,7 @@ import gc
 import logging
 import os
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, List, Protocol, Set, Tuple
@@ -120,6 +121,7 @@ COHORT_QUIESCE_DEADLINE_S = 5.0
 _COHORT_QUIESCE_DEADLINE_S = COHORT_QUIESCE_DEADLINE_S
 _COHORT_QUIESCE_POLL_INTERVAL_S = 1e-3
 _COHORT_QUIESCE_DEADLINE_REASON = "quiesce-deadline"
+_COHORT_SELF_EXIT_DIAG_TIMEOUT_S = 2.0
 
 
 class QuiesceProbeProtocol(Protocol):
@@ -361,22 +363,34 @@ class RankSyncEngine:
             record_exit,
         )
 
+        def _emit_self_exit_diagnostics() -> None:
+            try:
+                logging.error(
+                    "[shutdown] worker exit path=%s rank=%s pid=%s reason=%s",
+                    EXIT_PATH_SELF_EXIT,
+                    rank,
+                    os.getpid(),
+                    _COHORT_QUIESCE_DEADLINE_REASON,
+                )
+            except BaseException:
+                pass
+            try:
+                flush_logs_before_exit()
+            except BaseException:
+                pass
+            try:
+                record_exit(WORKER_SELF_EXIT_CODE, _COHORT_QUIESCE_DEADLINE_REASON)
+            except BaseException:
+                pass
+
         try:
-            logging.error(
-                "[shutdown] worker exit path=%s rank=%s pid=%s reason=%s",
-                EXIT_PATH_SELF_EXIT,
-                rank,
-                os.getpid(),
-                _COHORT_QUIESCE_DEADLINE_REASON,
+            diag = threading.Thread(
+                target=_emit_self_exit_diagnostics,
+                name=f"worker-quiesce-self-exit-diag-{rank}",
+                daemon=True,
             )
-        except BaseException:
-            pass
-        try:
-            flush_logs_before_exit()
-        except BaseException:
-            pass
-        try:
-            record_exit(WORKER_SELF_EXIT_CODE, _COHORT_QUIESCE_DEADLINE_REASON)
+            diag.start()
+            diag.join(timeout=_COHORT_SELF_EXIT_DIAG_TIMEOUT_S)
         except BaseException:
             pass
         return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)
