@@ -326,6 +326,52 @@ class HyV4DecodeStepGraph:
                     exc,
                 )
 
+        self._symm_ag_buf = None
+        self._symm_ag_handle = None
+        self._symm_rs_buf = None
+        self._symm_rs_handle = None
+        self._symm_h2d_ready = False
+        if self._symm_ar_buf is not None and self.dp_size > 1:
+            try:
+                self._symm_ag_buf = symm_mem.empty(
+                    (self.dp_size * self.max_bucket, self.hidden_size),
+                    dtype=torch.bfloat16, device=self.device,
+                )
+                self._symm_ag_handle = symm_mem.rendezvous(self._symm_ag_buf, self.tp_group)
+                self._symm_rs_buf = symm_mem.empty(
+                    (self.dp_size * self.max_bucket, self.hidden_size),
+                    dtype=torch.bfloat16, device=self.device,
+                )
+                self._symm_rs_handle = symm_mem.rendezvous(self._symm_rs_buf, self.tp_group)
+                probe_ag_in = torch.ones(
+                    (1, self.hidden_size), dtype=torch.bfloat16, device=self.device,
+                )
+                torch.ops.symm_mem.multimem_all_gather_out(
+                    probe_ag_in, self.tp_group.group_name, self._symm_ag_buf[:self.tp_size],
+                )
+                self._symm_rs_buf[:self.tp_size].fill_(1.0)
+                probe_rs_out = torch.empty(
+                    (1, self.hidden_size), dtype=torch.bfloat16, device=self.device,
+                )
+                torch.ops.symm_mem.reduce_scatter_out(
+                    self._symm_rs_buf[:self.tp_size], self.tp_group.group_name,
+                    False, probe_rs_out,
+                )
+                got_rs = float(probe_rs_out[0, 0].item())
+                if got_rs != float(self.tp_size):
+                    raise RuntimeError(
+                        f"symm_mem.reduce_scatter_out smoke returned {got_rs}, expected {float(self.tp_size)}"
+                    )
+                self._symm_h2d_ready = True
+            except Exception as exc:
+                self._symm_ag_buf = self._symm_ag_handle = None
+                self._symm_rs_buf = self._symm_rs_handle = None
+                self._symm_h2d_ready = False
+                logger.warning(
+                    "HY4 symmetric-memory H2D TP collectives unavailable; "
+                    "using existing TP collectives: %s", exc,
+                )
+
         self._ladder_captured = False
         self._kv_signature: Optional[Tuple[int, ...]] = None
         self._graph_manager: Optional[CUDAGraphManager] = None
@@ -493,6 +539,7 @@ class HyV4DecodeStepGraph:
 
     def _h2d_gather(self, local: torch.Tensor) -> torch.Tensor:
         """Gather tokens or validity in ``[tp, dp, local_row, ...]`` order."""
+        local = local.contiguous()
         dp_gathered = torch.empty(
             (self.dp_size * local.shape[0], *local.shape[1:]),
             dtype=local.dtype, device=local.device,
@@ -502,6 +549,13 @@ class HyV4DecodeStepGraph:
                 self._dp_comm.all_gather(dp_gathered, local)
         else:
             dist.all_gather_into_tensor(dp_gathered, local, group=self.dp_group)
+        if (self._symm_h2d_ready and local.dtype == torch.bfloat16
+                and local.ndim == 2 and local.shape[1] == self.hidden_size):
+            gathered = self._symm_ag_buf[:self.tp_size * dp_gathered.shape[0]]
+            torch.ops.symm_mem.multimem_all_gather_out(
+                dp_gathered, self.tp_group.group_name, gathered,
+            )
+            return gathered
         gathered = torch.empty(
             (self.tp_size * dp_gathered.shape[0], *local.shape[1:]),
             dtype=local.dtype, device=local.device,
@@ -526,7 +580,14 @@ class HyV4DecodeStepGraph:
             (self.dp_size * local_bucket, self.hidden_size),
             dtype=partial.dtype, device=partial.device,
         )
-        if self._tp_comm is not None:
+        if self._symm_h2d_ready and (
+            partial is self._symm_rs_buf
+            or (partial._base is self._symm_rs_buf and partial.storage_offset() == 0)
+        ):
+            torch.ops.symm_mem.reduce_scatter_out(
+                partial, self.tp_group.group_name, False, tp_reduced,
+            )
+        elif self._tp_comm is not None:
             with self._tp_comm.change_state(enable=True):
                 self._tp_comm.reduce_scatter(tp_reduced, partial, op=ReduceOp.SUM)
         else:
@@ -539,6 +600,14 @@ class HyV4DecodeStepGraph:
                 self._dp_comm.reduce_scatter(my_slice, tp_reduced, op=ReduceOp.SUM)
         else:
             dist.reduce_scatter_tensor(my_slice, tp_reduced, op=ReduceOp.SUM, group=self.dp_group)
+        if (self._symm_h2d_ready and self._symm_ar_buf is not None
+                and my_slice.dtype == torch.bfloat16):
+            # bucket == tp_size * local_bucket; DP RS restores one TP row shard.
+            out = self._symm_ar_buf[:bucket]
+            torch.ops.symm_mem.multimem_all_gather_out(
+                my_slice, self.tp_group.group_name, out,
+            )
+            return out
         out = torch.empty_like(shared_part)
         if self._tp_comm is not None:
             with self._tp_comm.change_state(enable=True):
@@ -651,6 +720,7 @@ class HyV4DecodeStepGraph:
                 masked_weight,
                 local_ids,
                 swiglu_limit=resident.swiglu_limit,
+                out=self._symm_rs_buf[:all_tokens.shape[0]] if self._symm_h2d_ready else None,
             )
             if main_stream is not None:
                 main_stream.wait_event(self._ev_shared_done)
@@ -1067,7 +1137,8 @@ class HyV4DecodeStepGraph:
             )
             raw_table = raw_table.index_select(0, slots.to(raw_table.device, non_blocking=True))
         cols = min(int(raw_table.shape[1]), max_cols)
-        return raw_table[:, :cols].to(dtype=torch.int32)
+        rows = raw_table[:, :cols]
+        return rows if rows.dtype == torch.int32 else rows.to(dtype=torch.int32)
 
     def _synced_bucket(self, local_bsz: int) -> Optional[int]:
         if self.dp_gloo_group is not None:
@@ -1213,6 +1284,7 @@ class HyV4DecodeStepGraph:
             self.model.lm_head,
             hidden,
             enable_fp32=bool(self.model.config.enable_lm_head_fp32),
+            tp_comm=self._tp_comm,
         )
         return logits.unsqueeze(1)
 
@@ -1233,6 +1305,9 @@ class HyV4DecodeStepGraph:
         self._index_scale_buffer = None
         self._symm_ar_buf = None
         self._symm_ar_handle = None
+        self._symm_ag_buf = self._symm_ag_handle = None
+        self._symm_rs_buf = self._symm_rs_handle = None
+        self._symm_h2d_ready = False
         self._ladder_captured = False
         self._kv_signature = None
         self._step_active = False

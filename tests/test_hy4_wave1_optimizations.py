@@ -1,5 +1,8 @@
-"""Wave 1 HY4 numerical, collective-layout and CUDA replay regressions."""
+"""HY4 numerical, collective-layout and CUDA replay regressions (Waves 1 and 2)."""
 
+import importlib.util
+import logging
+from pathlib import Path
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +18,8 @@ from batchgen.models.hy.hy_v4.config import HyV4Config
 from batchgen.models.hy.hy_v4.decode_cuda_graph import HyV4DecodeStepGraph
 from batchgen.models.hy.hy_v4.fused_ops import fused_ihc_pre_rmsnorm
 from batchgen.models.hy.hy_v4.model import HyV4HCPre, HyV4MLA, HyV4RMSNorm
+from batchgen.models.hy.hy_v4.model import project_lm_head
+from batchgen.models.hy.hy_v4.tp_weight_sharding import shard_hy4_vocab_tensor
 from batchgen.models.hy.hy_v4.serving_attn import (
     bind_packed_qkv_gate_weight,
     finish_absorbed_with_sink,
@@ -96,6 +101,7 @@ def test_hierarchical_ep_matches_global_reference(bucket):
         owner = HyV4DecodeStepGraph.__new__(HyV4DecodeStepGraph)
         owner.dp_size, owner.tp_size, owner.dp_rank, owner.tp_rank = dp, tp, d, t
         owner.hidden_size = hidden
+        owner._symm_h2d_ready = False
         owner._dp_comm = _RankComm(dp_groups[t], d)
         owner._tp_comm = _RankComm(tp_groups[d], t)
         gathered = owner._h2d_gather(x[d, t * local:(t + 1) * local].contiguous())
@@ -262,7 +268,7 @@ def test_symmetric_reduction_init_and_release(failure, monkeypatch, caplog):
     monkeypatch.setattr(torch.ops.symm_mem, "multimem_all_reduce_", reduce, raising=False)
     owner = HyV4DecodeStepGraph(
         torch.nn.Module(), _small_config(), device=torch.device("cuda"),
-        rank=0, world_size=32, tp_size=8, tp_rank=0, tp_group=group,
+        rank=0, world_size=8, tp_size=8, tp_rank=0, tp_group=group,
         max_context_length=32, shared_expert_weights={}, buckets=[8, 16],
     )
     if failure is None:
@@ -473,3 +479,509 @@ def test_nonpersistent_moe_contract(e, m, k, n, dtype, monkeypatch):
     out = kernel.fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=10.0)
     reference = _moe_reference(x, w13, w2, weights, ids, 10.0)
     torch.testing.assert_close(out, reference, rtol=2e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("failure", [None, "ag_alloc", "ag_rendezvous", "rs_alloc", "rs_rendezvous", "ag_smoke", "rs_smoke"])
+def test_symmetric_h2d_init_failure_cleanup(failure, monkeypatch, caplog):
+    symm = types.ModuleType("torch.distributed._symmetric_memory")
+    group = SimpleNamespace(group_name="tp8")
+    allocated, handles, smoke = [], [], []
+    cpu_empty, cpu_ones = torch.empty, torch.ones
+
+    def empty(shape, *, dtype, device):
+        index = len(allocated)
+        if failure is not None and failure == {1: "ag_alloc", 2: "rs_alloc"}.get(index):
+            raise RuntimeError(failure)
+        assert shape == ((16, 32) if index == 0 else (64, 32))
+        buf = cpu_empty(shape, dtype=dtype)
+        allocated.append(buf)
+        return buf
+
+    def rendezvous(buf, pg):
+        assert pg is group
+        index = len(handles)
+        if failure is not None and failure == {1: "ag_rendezvous", 2: "rs_rendezvous"}.get(index):
+            raise RuntimeError(failure)
+        handle = object()
+        handles.append(handle)
+        return handle
+
+    def ag(inp, name, out):
+        smoke.append("ag")
+        assert name == "tp8" and inp.shape == (1, 32) and out.shape == (8, 32)
+        if failure == "ag_smoke":
+            raise RuntimeError(failure)
+        out.copy_(inp.expand_as(out))
+
+    def rs(inp, name, split_last_dim, out):
+        smoke.append("rs")
+        assert name == "tp8" and split_last_dim is False
+        assert inp.shape == (8, 32) and out.shape == (1, 32)
+        assert torch.equal(inp, torch.ones_like(inp))
+        if failure == "rs_smoke":
+            raise RuntimeError(failure)
+        out.copy_(inp.sum(0, keepdim=True))
+
+    symm.empty, symm.rendezvous = empty, rendezvous
+    monkeypatch.setitem(sys.modules, "torch.distributed._symmetric_memory", symm)
+    monkeypatch.setattr(torch.distributed, "_symmetric_memory", symm, raising=False)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch, "empty", lambda shape, **kw: cpu_empty(shape, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(torch, "ones", lambda shape, **kw: cpu_ones(shape, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(torch.ops.symm_mem, "multimem_all_reduce_", lambda *args: None, raising=False)
+    monkeypatch.setattr(torch.ops.symm_mem, "multimem_all_gather_out", ag, raising=False)
+    monkeypatch.setattr(torch.ops.symm_mem, "reduce_scatter_out", rs, raising=False)
+    owner = HyV4DecodeStepGraph(
+        torch.nn.Module(), _small_config(), device=torch.device("cuda"),
+        rank=0, world_size=32, tp_size=8, tp_rank=0, tp_group=group,
+        max_context_length=32, shared_expert_weights={}, buckets=[8, 16],
+    )
+    assert owner._symm_ar_buf is allocated[0]
+    assert owner._symm_h2d_ready == (failure is None)
+    if failure is None:
+        assert smoke == ["ag", "rs"]
+        assert owner._symm_ag_buf is allocated[1] and owner._symm_rs_buf is allocated[2]
+        assert owner._symm_ag_handle is handles[1] and owner._symm_rs_handle is handles[2]
+        assert not caplog.records
+    else:
+        assert owner._symm_ag_buf is owner._symm_ag_handle is None
+        assert owner._symm_rs_buf is owner._symm_rs_handle is None
+        assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.WARNING
+        assert "using existing TP collectives" in caplog.text and failure in caplog.text
+        # Exercise the actual fallback after the failed initializer.
+        owner._dp_comm = SimpleNamespace(change_state=lambda **kw: nullcontext(),
+                                        all_gather=lambda out, inp: out.copy_(inp.repeat(4, 1)))
+        tp_calls = []
+        def tp_ag(out, inp):
+            tp_calls.append("ag")
+            out.copy_(inp.repeat(8, 1))
+        owner._tp_comm = SimpleNamespace(change_state=lambda **kw: nullcontext(), all_gather=tp_ag)
+        assert torch.equal(owner._h2d_gather(cpu_ones((2, 32), dtype=torch.bfloat16)),
+                           cpu_ones((64, 32), dtype=torch.bfloat16))
+        assert tp_calls == ["ag"]
+        owner._dp_comm = owner._tp_comm = None
+    owner.release()
+    owner.release()
+    assert owner._symm_ag_buf is owner._symm_ag_handle is None
+    assert owner._symm_rs_buf is owner._symm_rs_handle is None
+    assert not owner._symm_h2d_ready
+
+
+@pytest.mark.parametrize("bucket", [16, 24, 48, 128])
+@pytest.mark.parametrize("backend", ["symm", "symm_dist_dp", "tp_comm", "dist", "non_symm", "offset", "non_bf16"])
+def test_h2d_symmetric_collectives_exact(bucket, backend, monkeypatch):
+    dp, tp, hidden = 4, 8, 3
+    local = bucket // tp
+    dtype = torch.float32 if backend == "non_bf16" else torch.bfloat16
+    x = (torch.arange(dp * bucket * hidden).reshape(dp, bucket, hidden) % 5).to(dtype)
+    dp_groups = [_CollectiveGroup(dp) for _ in range(tp)]
+    tp_groups = [_CollectiveGroup(tp) for _ in range(dp)]
+    groups = {}
+    calls = [[] for _ in range(dp * tp)]
+    for rank in range(dp * tp):
+        d, t = divmod(rank, tp)
+        groups[f"tp{rank}"] = (tp_groups[d], t, rank)
+        groups[f"dp{rank}"] = (dp_groups[t], d, rank)
+
+    def ag(inp, name, out):
+        group, t, rank = groups[name]
+        calls[rank].append("symm_ag")
+        group.run(t, "AG", out, inp)
+
+    def rs(inp, name, split, out):
+        assert split is False
+        group, t, rank = groups[name]
+        calls[rank].append("symm_rs")
+        group.run(t, "RS", out, inp)
+
+    def dist_run(kind, out, inp, *, group, **kw):
+        coll, r, rank = groups[group.group_name]
+        calls[rank].append(f"dist_{group.group_name[:2]}_{kind}")
+        coll.run(r, kind, out, inp)
+
+    monkeypatch.setattr(torch.ops.symm_mem, "multimem_all_gather_out", ag, raising=False)
+    monkeypatch.setattr(torch.ops.symm_mem, "reduce_scatter_out", rs, raising=False)
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", lambda out, inp, **kw: dist_run("AG", out, inp, **kw))
+    monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor", lambda out, inp, **kw: dist_run("RS", out, inp, **kw))
+
+    def run(rank):
+        d, t = divmod(rank, tp)
+        owner = HyV4DecodeStepGraph.__new__(HyV4DecodeStepGraph)
+        owner.dp_size, owner.tp_size, owner.dp_rank, owner.tp_rank = dp, tp, d, t
+        owner.hidden_size = hidden
+        owner.dp_group, owner.tp_group = (SimpleNamespace(group_name=f"{g}{rank}") for g in ("dp", "tp"))
+        owner._dp_comm = None if backend in ("dist", "symm_dist_dp") else _RankComm(dp_groups[t], d)
+        owner._tp_comm = None if backend == "dist" else _RankComm(tp_groups[d], t)
+        owner._symm_h2d_ready = backend not in ("dist", "tp_comm")
+        owner._symm_ag_buf = torch.empty(dp * bucket, hidden, dtype=torch.bfloat16)
+        owner._symm_rs_buf = torch.empty(dp * bucket + (backend == "offset"), hidden, dtype=torch.bfloat16)
+        owner._symm_ar_buf = torch.empty(bucket, hidden, dtype=torch.bfloat16)
+        # A strided input also exercises the contiguous collective boundary.
+        storage = torch.zeros(local, hidden * 2, dtype=dtype)
+        storage[:, ::2] = x[d, t * local:(t + 1) * local]
+        gathered = owner._h2d_gather(storage[:, ::2])
+        expected = x.view(dp, tp, local, hidden).transpose(0, 1).reshape(-1, hidden)
+        assert torch.equal(gathered, expected)
+        if backend in ("non_symm", "non_bf16", "dist", "tp_comm"):
+            partial = gathered.clone()
+        elif backend == "offset":
+            partial = owner._symm_rs_buf[1:]
+            partial.copy_(gathered)
+        else:
+            partial = owner._symm_rs_buf[:dp * bucket] if bucket != 16 else owner._symm_rs_buf
+            partial.copy_(gathered)
+        out = owner._h2d_reduce(partial, torch.ones(bucket, hidden, dtype=dtype))
+        assert torch.equal(out, x[d] * (dp * tp) + tp)
+        assert out.dtype == dtype
+        if owner._tp_comm is not None:
+            expected_calls = (["AG", "RS", "AG"] if backend in ("tp_comm", "non_bf16") else
+                              ["RS"] if backend in ("non_symm", "offset") else [])
+            assert owner._tp_comm.calls == expected_calls
+        if backend in ("symm", "symm_dist_dp"):
+            assert [c for c in calls[rank] if c.startswith("symm")] == ["symm_ag", "symm_rs", "symm_ag"]
+        # Validity masks always use the original TP collective.
+        mask = owner._h2d_gather(torch.full((local,), rank, dtype=torch.int32))
+        expected_mask = torch.tensor([d0 * tp + t0 for t0 in range(tp) for d0 in range(dp)]).repeat_interleave(local).int()
+        assert torch.equal(mask, expected_mask)
+        if owner._tp_comm is not None:
+            assert owner._tp_comm.calls[-1] == "AG"
+
+    with ThreadPoolExecutor(max_workers=dp * tp) as pool:
+        list(pool.map(run, range(dp * tp)))
+
+
+@pytest.mark.parametrize("vocab,tp,align", [(137, 8, 64), (128167, 8, 64), (512, 8, 64), (17, 1, 64), (13, 3, 4)])
+def test_vocab_shards_padding_and_identity(vocab, tp, align):
+    weight = torch.arange(vocab * 2).reshape(vocab, 2).float()
+    original = weight.clone()
+    shards = [shard_hy4_vocab_tensor(weight, tp, rank, align) for rank in range(tp)]
+    assert all(size == vocab for _, size in shards)
+    combined = torch.cat([shard for shard, _ in shards])
+    assert torch.equal(combined[:vocab], weight) and torch.equal(original, weight)
+    assert torch.count_nonzero(combined[vocab:]) == 0
+    if tp == 1:
+        assert shards[0][0] is weight
+    else:
+        assert len({shard.shape for shard, _ in shards}) == 1
+        assert shards[0][0].shape[0] % align == 0
+        assert all(shard.is_contiguous() for shard, _ in shards)
+
+
+@pytest.mark.parametrize("tp,rank,align", [(0, 0, 64), (-1, 0, 64), (8, -1, 64), (8, 8, 64), (1, 1, 64), (8, 0, 0)])
+def test_vocab_shard_invalid_arguments(tp, rank, align):
+    with pytest.raises(ValueError):
+        shard_hy4_vocab_tensor(torch.ones(137, 4), tp, rank, align)
+
+
+@pytest.mark.parametrize("shape", [(3, 4), (2, 3, 4), (0, 4), (2, 0, 4)])
+@pytest.mark.parametrize("fp32", [False, True])
+@pytest.mark.parametrize("use_comm", [False, True])
+@torch.no_grad()
+def test_tp_vocab_projection_exact(shape, fp32, use_comm, monkeypatch):
+    # Dyadic inputs give exact GEMM comparison even when the shard changes tiling.
+    weight = ((torch.arange(137 * 4).reshape(137, 4) % 9) - 4).to(torch.bfloat16) / 8
+    hidden = (torch.arange(torch.Size(shape).numel()).reshape(shape) % 7).to(torch.bfloat16) / 4
+    hidden = hidden.transpose(0, 1) if len(shape) == 3 else hidden
+    expected = F.linear(hidden.float(), weight.float()) if fp32 else F.linear(hidden, weight)
+    parts = [shard_hy4_vocab_tensor(weight, 8, rank)[0] for rank in range(8)]
+    group = object()
+    calls = []
+
+    def gather(out, inp, *, group):
+        assert group is pg
+        calls.append(1)
+        flat = hidden.reshape(-1, 4)
+        logits = [F.linear(flat.float(), w.float()) if fp32 else F.linear(flat, w) for w in parts]
+        assert torch.equal(inp, logits[current_rank])
+        assert out.shape == (8 * flat.shape[0], 64) and inp.is_contiguous()
+        out.copy_(torch.cat(logits))
+
+    pg = group
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    comm = SimpleNamespace(change_state=lambda **kw: nullcontext(),
+                           all_gather=lambda out, inp: gather(out, inp, group=pg)) if use_comm else None
+    for current_rank in range(8):
+        head = torch.nn.Linear(4, 64, bias=False).to(torch.bfloat16)
+        head.weight = torch.nn.Parameter(parts[current_rank], requires_grad=False)
+        head._tp_size, head._tp_vocab_size, head._tp_group = 8, 137, pg
+        actual = project_lm_head(head, hidden, enable_fp32=fp32, tp_comm=comm)
+        assert torch.equal(actual, expected) and actual.dtype == expected.dtype and actual.is_contiguous()
+    assert len(calls) == (8 if hidden.numel() else 0)
+    full_head = torch.nn.Linear(4, 137, bias=False).to(torch.bfloat16)
+    full_head.weight = torch.nn.Parameter(weight, requires_grad=False)
+    assert torch.equal(project_lm_head(full_head, hidden, enable_fp32=fp32), expected)
+
+
+def test_lm_head_materialization_reuses_shards_across_phases(monkeypatch):
+    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import HyV4ParallelStrategyManager
+    manager = HyV4ParallelStrategyManager.__new__(HyV4ParallelStrategyManager)
+    manager.global_rank = 3
+    manager._cuda_device = lambda phase: torch.device("cpu")
+    group = object()
+    manager._bind_active_attn_tp = lambda tp: group if tp > 1 else None
+    weight = torch.randn(137, 32, dtype=torch.bfloat16)
+    manager._device_skeleton = {"lm_head.weight": weight}
+    manager._shared_indexer_gpu = None
+    manager._shared_dense_mlp_gpu, manager._shared_lm_head_gpu = {}, {}
+    manager._shared_attn_gpu = {}
+    models = []
+    for phase, tp in [("prefill", 8), ("decode", 8), ("prefill", 1)]:
+        model = torch.nn.Module()
+        model.config = _small_config(vocab_size=137)
+        model.lm_head = torch.nn.Linear(32, 137, bias=False)
+        model.model = SimpleNamespace(layers=[])
+        cfg = SimpleNamespace(layout=SimpleNamespace(attention=SimpleNamespace(group_size=tp), phase=phase),
+                              indexer_types=[], first_k_dense_replace=0)
+        instance = SimpleNamespace(model=model, config=cfg, weights=SimpleNamespace(host={}, resident_experts={}))
+        manager._materialize_phase(instance)
+        assert model.lm_head._tp_size == tp and model.lm_head._tp_vocab_size == 137
+        assert model.lm_head._tp_group is (group if tp > 1 else None)
+        assert model.lm_head.out_features == model.lm_head.weight.shape[0] == (64 if tp > 1 else 137)
+        models.append(model)
+    assert models[0].lm_head.weight.untyped_storage()._cdata == models[1].lm_head.weight.untyped_storage()._cdata
+    assert len(manager._shared_lm_head_gpu) == 1
+    assert torch.equal(models[2].lm_head.weight, weight)
+
+
+@pytest.fixture
+def cpu_triton_loader(monkeypatch):
+    """Load production wrappers/JIT bodies without importing a CUDA runtime."""
+    triton = types.ModuleType("triton")
+    tl = types.ModuleType("triton.language")
+    tl.constexpr = object
+    triton.jit = lambda fn: fn
+    triton.cdiv = lambda a, b: (a + b - 1) // b
+    triton.next_power_of_2 = lambda value: 1 << (value - 1).bit_length()
+    triton.language = tl
+    weighted = types.ModuleType("batchgen_kernels.triton.moe_weighted_sum")
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Unexpected GPU kernel call in a CPU wrapper test")
+    weighted.moe_weighted_sum_triton = unexpected
+    monkeypatch.setitem(sys.modules, "triton", triton)
+    monkeypatch.setitem(sys.modules, "triton.language", tl)
+    monkeypatch.setitem(sys.modules, weighted.__name__, weighted)
+
+    def load(name):
+        path = Path(__file__).resolve().parents[1] / "batchgen_kernels" / "triton" / f"{name}.py"
+        spec = importlib.util.spec_from_file_location(f"_hy4_cpu_{name}", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module, tl
+    return load
+
+
+@pytest.mark.parametrize("entry", ["fused_moe_bf16", "_fused_moe_bf16_persistent"])
+@pytest.mark.parametrize("bad", ["shape", "dtype", "device", "contiguous"])
+def test_moe_out_validation_cpu(entry, bad, cpu_triton_loader):
+    kernel, _ = cpu_triton_loader("fused_moe_bf16")
+    x, w13, w2 = torch.ones(2, 64, dtype=torch.bfloat16), torch.ones(8, 128, 64), torch.ones(8, 64, 64)
+    buffers = {
+        "shape": torch.empty(3, 64, dtype=x.dtype),
+        "dtype": torch.empty(2, 64, dtype=torch.float32),
+        "device": torch.empty(2, 64, dtype=x.dtype, device="meta"),
+        "contiguous": torch.empty(2, 128, dtype=x.dtype)[:, ::2],
+    }
+    with pytest.raises(ValueError, match=bad):
+        getattr(kernel, entry)(x, w13, w2, torch.ones(2, 8), torch.zeros(2, 8, dtype=torch.int32),
+                               swiglu_limit=7.0, out=buffers[bad])
+
+
+@pytest.mark.parametrize("m", [0, 1, 5])
+@pytest.mark.parametrize("provided", [False, True])
+def test_moe_out_nonpersistent_cpu(m, provided, cpu_triton_loader, monkeypatch, caplog):
+    kernel, _ = cpu_triton_loader("fused_moe_bf16")
+    monkeypatch.setattr(kernel, "_MAX_CHUNK_TOKENS", 2)
+    torch.manual_seed(5)
+    x = torch.randn(m, 4, dtype=torch.bfloat16)
+    w13, w2 = torch.randn(2, 8, 4, dtype=x.dtype), torch.randn(2, 4, 4, dtype=x.dtype)
+    ids = torch.arange(2).expand(m, 2).int()
+    weights = torch.full((m, 2), 0.5)
+    calls = []
+    def chunk(x, w13, w2, weights, ids, *, swiglu_limit):
+        calls.append(x.shape[0])
+        return _moe_reference(x, w13, w2, weights, ids, swiglu_limit)
+    monkeypatch.setattr(kernel, "_fused_moe_bf16_chunk", chunk)
+    storage = torch.full((m + 1, 4), -19.0, dtype=x.dtype)
+    out = storage[:m] if provided else None
+    result = kernel.fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=7.0, out=out)
+    assert torch.equal(result, _moe_reference(x, w13, w2, weights, ids, 7.0))
+    if provided:
+        assert result is out
+        assert torch.equal(storage[m], torch.full((4,), -19.0, dtype=x.dtype))
+    assert sum(calls) == m
+    if m:
+        assert "non-persistent path" in caplog.text
+
+
+class _KernelLaunch:
+    def __init__(self, run):
+        self.run = run
+
+    def __getitem__(self, grid):
+        return lambda *args, **kw: self.run(grid, args, kw)
+
+
+@pytest.mark.parametrize("m", [1, 32, 33, 129])
+@pytest.mark.parametrize("provided", [False, True])
+def test_persistent_moe_out_and_alignment_launch_cpu(m, provided, cpu_triton_loader, monkeypatch):
+    kernel, _ = cpu_triton_loader("fused_moe_bf16")
+    torch.manual_seed(8)
+    x = torch.randn(m, 64, dtype=torch.bfloat16)
+    w13 = torch.randn(8, 128, 64, dtype=x.dtype) / 8
+    w2 = torch.randn(8, 64, 64, dtype=x.dtype) / 8
+    weights = torch.full((m, 8), 1 / 8)
+    ids = torch.arange(8).expand(m, 8).int()
+    expected = _moe_reference(x, w13, w2, weights, ids, 7.0)
+    calls = []
+    storage = torch.full((m + 1, 64), -19.0, dtype=x.dtype)
+    out = storage[:m] if provided else None
+    def align(grid, args, kw):
+        assert grid == (1,)  # The kernel loops over all slots in one CTA.
+        assert (kw["BLOCK_T"], kw["num_warps"]) == ((512, 8) if m * 8 > 256 else (256, 4))
+        assert args[-1] == m * 8
+        calls.append("align")
+    def weighted(grid, args, kw):
+        if provided:
+            assert args[3] is out
+        args[3].copy_(expected)
+        calls.append("weighted")
+    monkeypatch.setattr(kernel, "_align_compact_kernel", _KernelLaunch(align))
+    monkeypatch.setattr(kernel, "_persistent_moe_stage1_swiglu_kernel", _KernelLaunch(lambda *args: calls.append("stage1")))
+    monkeypatch.setattr(kernel, "_persistent_moe_stage2_kernel", _KernelLaunch(lambda *args: calls.append("stage2")))
+    monkeypatch.setattr(kernel, "_compact_weighted_sum_kernel", _KernelLaunch(weighted))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(multi_processor_count=8))
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    result = kernel.fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=7.0, out=out)
+    assert calls == ["align", "stage1", "stage2", "weighted"]
+    assert torch.equal(result, expected)
+    if provided:
+        assert result is out
+        assert torch.equal(storage[m], torch.full((64,), -19.0, dtype=x.dtype))
+
+
+class _CpuPointer:
+    """Bounds-checked pointer operations for executing the real Triton math on CPU."""
+    def __init__(self, tensor, offset=0, reads=None):
+        self.tensor, self.offset, self.reads = tensor, offset, reads
+        self.dtype = SimpleNamespace(element_ty=tensor.dtype)
+
+    def __add__(self, offset):
+        return _CpuPointer(self.tensor, self.offset + offset, self.reads)
+
+
+def _install_cpu_tl(tl):
+    def load(ptr, mask=None, other=0):
+        indices = torch.as_tensor(ptr.offset).long()
+        valid = torch.ones_like(indices, dtype=torch.bool) if mask is None else torch.broadcast_to(mask, indices.shape)
+        selected = indices[valid]
+        assert torch.all((selected >= 0) & (selected < ptr.tensor.numel()))
+        if ptr.reads is not None:
+            ptr.reads.append(selected.clone())
+        out = torch.full(indices.shape, other, dtype=ptr.tensor.dtype)
+        out[valid] = ptr.tensor.reshape(-1)[selected]
+        return out
+    def store(ptr, value, mask=None):
+        indices, value = torch.broadcast_tensors(torch.as_tensor(ptr.offset).long(), value)
+        valid = torch.ones_like(indices, dtype=torch.bool) if mask is None else torch.broadcast_to(mask, indices.shape)
+        assert torch.all((indices[valid] >= 0) & (indices[valid] < ptr.tensor.numel()))
+        ptr.tensor.reshape(-1)[indices[valid]] = value[valid].to(ptr.tensor.dtype)
+    for name in ("int64", "int32", "float32", "arange", "full", "zeros", "where", "exp", "exp2", "log", "maximum", "minimum"):
+        setattr(tl, name, getattr(torch, name))
+    tl.load, tl.store = load, store
+    tl.cdiv = lambda a, b: (a + b - 1) // b
+    tl.max = lambda x, axis: x.max(dim=axis).values
+    tl.sum = lambda x, axis: x.sum(dim=axis)
+    tl.trans = lambda x: x.T
+    tl.dot = lambda a, b: a.float() @ b.float()
+    tl.static_range = range
+
+
+def _run_cpu_mla_stage1(kernel, tl, q, qr, kv, table, length, sparse, splits=4):
+    heads, page_size = q.shape[1], kv.shape[1]
+    mid = torch.empty(1, splits, heads, 512)
+    lses = torch.empty(1, splits, heads)
+    seq = torch.tensor([length], dtype=torch.int32)
+    reads = []
+    for split in range(splits):
+        tl.program_id = lambda axis: torch.tensor(0 if axis == 0 else split)
+        if sparse:
+            phys = (table.long().view(-1, 1) * page_size + torch.arange(page_size)).reshape(1, -1).int()
+            kernel._mla_h8_sparse_decode_stage1(
+                _CpuPointer(q), _CpuPointer(qr), _CpuPointer(kv), _CpuPointer(phys, reads=reads),
+                _CpuPointer(seq), _CpuPointer(mid), _CpuPointer(lses), 0.25,
+                *q.stride()[:2], *qr.stride()[:2], 576, phys.stride(0),
+                *mid.stride()[:3], *lses.stride()[:2],
+                H=heads, D_NOPE=512, D_ROPE=64, NUM_SPLITS=splits, BLOCK_N=32,
+            )
+        else:
+            kernel._mla_h8_decode_stage1(
+                _CpuPointer(q), _CpuPointer(qr), _CpuPointer(kv), _CpuPointer(table, reads=reads),
+                _CpuPointer(seq), _CpuPointer(mid), _CpuPointer(lses), 0.25,
+                *q.stride(), *qr.stride(), *kv.stride(), *table.stride(), *mid.stride(), *lses.stride(),
+                H=heads, D_NOPE=512, D_ROPE=64, PAGE_SIZE=page_size, NUM_SPLITS=splits, BLOCK_N=32,
+            )
+    output, lse = torch.empty(1, 1, heads, 512, dtype=q.dtype), torch.empty(1, heads, 1)
+    for head in range(heads):
+        tl.program_id = lambda axis: torch.tensor(0 if axis == 0 else head)
+        kernel._mla_h8_decode_stage2(
+            _CpuPointer(mid), _CpuPointer(lses), _CpuPointer(output), _CpuPointer(lse),
+            *mid.stride(), *lses.stride(), *output.stride(), *lse.stride()[:2],
+            H=heads, D_NOPE=512, NUM_SPLITS=splits,
+        )
+    return output, lse, reads
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("page_size,length", [(64, 0), (64, 1), (64, 33), (64, 64), (64, 65), (64, 193), (16, 65), (48, 97), (96, 127)])
+@torch.no_grad()
+def test_mla_exp2_natural_lse_page_indexing_and_sink_cpu(sparse, page_size, length, cpu_triton_loader):
+    kernel, tl = cpu_triton_loader("mla_h8_decode")
+    _install_cpu_tl(tl)
+    torch.manual_seed(34)
+    heads = 4
+    pages = max(1, (length + page_size - 1) // page_size)
+    table = torch.randperm(pages).reshape(1, -1).int()
+    kv = (torch.randn(pages, page_size, 576) / 32).to(torch.bfloat16)
+    q, qr = torch.randn(1, heads, 512).to(torch.bfloat16), torch.randn(1, heads, 64).to(torch.bfloat16)
+    out, lse, reads = _run_cpu_mla_stage1(kernel, tl, q, qr, kv, table, length, sparse)
+    if not length:
+        assert torch.count_nonzero(out) == 0 and torch.isneginf(lse).all() and reads == []
+        expected, expected_lse = torch.zeros_like(out), torch.full_like(lse, -torch.inf)
+    else:
+        keys = kv[table[0].long()].reshape(-1, 576)[:length].float()
+        scores = (q[0].float() @ keys[:, :512].T + qr[0].float() @ keys[:, 512:].T) * 0.25
+        expected = (scores.softmax(-1) @ keys[:, :512]).reshape_as(out).to(q.dtype)
+        expected_lse = scores.logsumexp(-1).reshape_as(lse)
+        torch.testing.assert_close(out.float(), expected.float(), rtol=0, atol=1e-3)
+        torch.testing.assert_close(lse, expected_lse, rtol=0, atol=1e-5)
+        if not sparse and page_size % 32 == 0:
+            assert len(reads) == (length + 31) // 32 and all(indices.numel() == 1 for indices in reads)
+            assert torch.equal(torch.cat(reads), torch.arange(0, length, 32) // page_size)
+        elif not sparse:
+            assert torch.equal(torch.cat(reads), torch.arange(length) // page_size)
+    config = _small_config(kv_lora_rank=512)
+    attn = HyV4MLA(config, layer_idx=0).to(torch.bfloat16)
+    attn.learnable_sink_param.data = torch.tensor([-4.0, 0.0, 3.0, 9.0])
+    hidden = torch.randn(1, config.hidden_size, dtype=torch.bfloat16)
+    actual = finish_absorbed_with_sink(attn, out, lse, hidden)
+    reference = finish_absorbed_with_sink(attn, expected, expected_lse, hidden)
+    torch.testing.assert_close(actual.float(), reference.float(), rtol=0, atol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("reordered", [False, True])
+def test_aligned_page_table_slice_cpu(dtype, reordered, monkeypatch):
+    from batchgen.models.wrappers import AttnWrapperBase
+    table = torch.arange(12, dtype=dtype).reshape(3, 4)
+    ptm = SimpleNamespace(slot_to_seq_id=[10, 20, 30], seq_id_to_slot={10: 0, 20: 1, 30: 2})
+    manager = SimpleNamespace(_gpu_page_table_manager=ptm, get_layer_kv_with_page_table=lambda layer: (None, None, table))
+    monkeypatch.setattr(AttnWrapperBase, "current_phase_state", lambda: SimpleNamespace(gpu_paged_kv_manager=manager))
+    owner = HyV4DecodeStepGraph.__new__(HyV4DecodeStepGraph)
+    ids = [30, 10] if reordered else [10, 20, 30]
+    result = owner._aligned_page_table_slice(manager, ids, 2)
+    expected = table[[2, 0], :2] if reordered else table[:, :2]
+    assert result.dtype == torch.int32 and torch.equal(result, expected.int())
+    if dtype == torch.int32 and not reordered:
+        assert result.untyped_storage()._cdata == table.untyped_storage()._cdata

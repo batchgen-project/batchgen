@@ -50,6 +50,7 @@ from .tp_weight_sharding import (
     permute_indexer_tail_rope_to_front,
     shard_hy4_attn_tensor,
     shard_hy4_mlp_tensor,
+    shard_hy4_vocab_tensor,
 )
 from .wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
 
@@ -532,6 +533,7 @@ class HyV4ParallelStrategyManager:
         self._shared_attn_gpu = {}
         self._shared_expert_gpu = {}
         self._shared_dense_mlp_gpu = {}
+        self._shared_lm_head_gpu = {}
         self._shared_indexer_gpu = None
         self._active_phase = None
         self._decode_graph = None
@@ -1017,6 +1019,16 @@ class HyV4ParallelStrategyManager:
             dense_mlp_cache = {}
         rich = model.config
         for name, tensor in skeleton.items():
+            if name == "lm_head.weight":
+                if tp_size > 1:
+                    if tp_key not in self._shared_lm_head_gpu:
+                        shard, _ = shard_hy4_vocab_tensor(tensor, tp_size, tp_rank)
+                        self._shared_lm_head_gpu[tp_key] = shard
+                    tensor = self._shared_lm_head_gpu[tp_key]
+                model.lm_head._tp_vocab_size = rich.vocab_size
+                model.lm_head._tp_size = tp_size
+                model.lm_head._tp_group = tp_group
+                model.lm_head.out_features = tensor.shape[0]
             # TP-shard layer-0 dense MLP on device when attn_tp_size > 1.
             if tp_size > 1 and name.startswith("model.layers.0.mlp."):
                 if name in dense_mlp_cache:

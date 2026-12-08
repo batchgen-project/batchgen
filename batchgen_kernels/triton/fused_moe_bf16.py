@@ -611,11 +611,29 @@ def _stage_gemm(a, b, c, sorted_ids, expert_ids, num_post, top_k, num_valid, con
 _MAX_CHUNK_TOKENS = 4096
 
 
-def _fused_moe_bf16_persistent(x, w13, w2, topk_weights, topk_ids, *, swiglu_limit):
+def _validate_moe_out(out: torch.Tensor, x: torch.Tensor, h: int) -> None:
+    if out.shape != (x.shape[0], h):
+        raise ValueError(f"out.shape must be {(x.shape[0], h)}, got {tuple(out.shape)}")
+    if out.dtype != x.dtype:
+        raise ValueError(f"out.dtype must be {x.dtype}, got {out.dtype}")
+    if out.device != x.device:
+        raise ValueError(f"out.device must be {x.device}, got {out.device}")
+    if not out.is_contiguous():
+        raise ValueError("out must be contiguous")
+
+
+def _fused_moe_bf16_persistent(
+    x, w13, w2, topk_weights, topk_ids, *, swiglu_limit,
+    out: torch.Tensor | None = None,
+):
     """Compact resident-expert execution with a device-side active tile count."""
     m, k = x.shape
     e, n2, _ = w13.shape
     n, h = n2 // 2, w2.shape[1]
+    if out is not None:
+        _validate_moe_out(out, x, h)
+    else:
+        out = torch.empty((m, h), dtype=x.dtype, device=x.device)
     top_k = topk_ids.shape[1]
     numel = m * top_k
     block_m = 16
@@ -627,11 +645,12 @@ def _fused_moe_bf16_persistent(x, w13, w2, topk_weights, topk_ids, *, swiglu_lim
     dst_pos = torch.empty((numel,), dtype=torch.int32, device=x.device)
     c2 = torch.empty((max_padded, n), dtype=x.dtype, device=x.device)
     c3 = torch.empty((max_padded, h), dtype=x.dtype, device=x.device)
-    out = torch.empty((m, h), dtype=x.dtype, device=x.device)
+    block_t, align_warps = (512, 8) if numel > 256 else (256, 4)
+    # One CTA counts and compacts all slots; BLOCK_T is its loop stride.
     _align_compact_kernel[(1,)](
         topk_ids.reshape(-1).contiguous(), sorted_ids, expert_ids, num_post, dst_pos,
         numel, E=e, BLOCK_M=block_m, BLOCK_E=max(2, triton.next_power_of_2(e)),
-        BLOCK_T=256, num_warps=4,
+        BLOCK_T=block_t, num_warps=align_warps,
     )
     num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
     stage1_ctas = min(2 * num_sms, max_blocks * triton.cdiv(n, 64))
@@ -720,6 +739,7 @@ def fused_moe_bf16(
     topk_ids: torch.Tensor,
     *,
     swiglu_limit: float | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused BF16 MoE forward.
 
@@ -733,6 +753,7 @@ def fused_moe_bf16(
             ``-1``) are skipped and their ``topk_weights`` must be 0.
         swiglu_limit: optional HY4 clamped-SwiGLU bound (gate clamped to
             ``<= limit``, up clamped to ``[-limit, limit]`` in fp32).
+        out: optional contiguous (M, H) output on x's device and in x.dtype.
 
     Returns:
         (M, H) tensor in x.dtype: sum_k topk_weights[m, k] * expert(x[m]).
@@ -742,6 +763,8 @@ def fused_moe_bf16(
     E, N2, _ = w13.shape
     N = N2 // 2
     H = w2.shape[1]
+    if out is not None:
+        _validate_moe_out(out, x, H)
     assert w13.shape[2] == K and w2.shape[2] == N and w2.shape[0] == E
     if E <= 0 or N2 % 2 or topk_ids.ndim != 2 or topk_ids.shape[0] != M:
         raise ValueError("Invalid expert or routing shapes")
@@ -750,7 +773,7 @@ def fused_moe_bf16(
     if swiglu_limit is not None and swiglu_limit <= 0:
         raise ValueError(f"swiglu_limit must be positive, got {swiglu_limit!r}")
     if M == 0:
-        return torch.empty((0, H), dtype=x.dtype, device=x.device)
+        return out if out is not None else torch.empty((0, H), dtype=x.dtype, device=x.device)
     if (x.is_cuda and x.dtype == torch.bfloat16
             and w13.dtype == torch.bfloat16 and w2.dtype == torch.bfloat16
             and E <= _ALIGN_TRITON_MAX_EXPERTS
@@ -758,13 +781,16 @@ def fused_moe_bf16(
             and N % 64 == 0 and K % 64 == 0):
         return _fused_moe_bf16_persistent(
             x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit,
+            out=out,
         )
     _warn_nonpersistent("requires CUDA BF16, E <= 32, slots <= 8192 and N/K divisible by 64")
     if M <= _MAX_CHUNK_TOKENS:
-        return _fused_moe_bf16_chunk(
+        result = _fused_moe_bf16_chunk(
             x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit
         )
-    out = torch.empty((M, H), device=x.device, dtype=x.dtype)
+        return result if out is None else out.copy_(result)
+    if out is None:
+        out = torch.empty((M, H), device=x.device, dtype=x.dtype)
     for start in range(0, M, _MAX_CHUNK_TOKENS):
         end = min(start + _MAX_CHUNK_TOKENS, M)
         out[start:end].copy_(

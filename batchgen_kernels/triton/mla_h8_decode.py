@@ -16,6 +16,8 @@ def _mla_h8_decode_stage1(
     H: tl.constexpr, D_NOPE: tl.constexpr, D_ROPE: tl.constexpr,
     PAGE_SIZE: tl.constexpr, NUM_SPLITS: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
+    PAGE_ALIGNED: tl.constexpr = PAGE_SIZE % BLOCK_N == 0
+    sm_scale_log2 = sm_scale * 1.4426950408889634
     b = tl.program_id(0).to(tl.int64)
     split_id = tl.program_id(1)
     seqlen = tl.load(seqlens_ptr + b)
@@ -44,21 +46,30 @@ def _mla_h8_decode_stage1(
         tok_start = blk * BLOCK_N
         tok_pos = tok_start + n_offs
         n_mask = tok_pos < seqlen
-        p_idx = tok_pos // PAGE_SIZE
-        in_page = tok_pos % PAGE_SIZE
-        phys_p = tl.load(
-            pt_ptr + b * stride_ptb + p_idx * stride_ptm, mask=n_mask, other=0,
-        ).to(tl.int64)
-        kv_base = kv_ptr + phys_p[:, None] * stride_kvp + in_page[:, None] * stride_kvt
+        if PAGE_ALIGNED:
+            # blk < ceil(seqlen / BLOCK_N), so tok_start is a valid token.
+            # Aligned blocks cannot cross a page; tail KV loads stay masked.
+            phys_p = tl.load(
+                pt_ptr + b * stride_ptb + (tok_start // PAGE_SIZE) * stride_ptm,
+            ).to(tl.int64)
+            in_page = (tok_start % PAGE_SIZE) + n_offs
+            kv_base = kv_ptr + phys_p * stride_kvp + in_page[:, None] * stride_kvt
+        else:
+            p_idx = tok_pos // PAGE_SIZE
+            in_page = tok_pos % PAGE_SIZE
+            phys_p = tl.load(
+                pt_ptr + b * stride_ptb + p_idx * stride_ptm, mask=n_mask, other=0,
+            ).to(tl.int64)
+            kv_base = kv_ptr + phys_p[:, None] * stride_kvp + in_page[:, None] * stride_kvt
         k_lo = tl.load(kv_base + d_lo[None, :], mask=n_mask[:, None], other=0.0)
         k_hi = tl.load(kv_base + d_hi[None, :], mask=n_mask[:, None], other=0.0)
         k_rp = tl.load(kv_base + D_NOPE + d_rope[None, :], mask=n_mask[:, None], other=0.0)
 
         qk = tl.dot(q_lo, tl.trans(k_lo)) + tl.dot(q_hi, tl.trans(k_hi)) + tl.dot(q_rp, tl.trans(k_rp))
-        qk = tl.where(n_mask[None, :], qk * sm_scale, float("-inf"))
+        qk = tl.where(n_mask[None, :], qk * sm_scale_log2, float("-inf"))
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-        p = tl.exp(qk - m_ij[:, None])
-        alpha = tl.exp(m_i - m_ij)
+        p = tl.exp2(qk - m_ij[:, None])
+        alpha = tl.exp2(m_i - m_ij)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         p_bf16 = p.to(k_lo.dtype)
         acc_lo = acc_lo * alpha[:, None] + tl.dot(p_bf16, k_lo)
@@ -66,7 +77,7 @@ def _mla_h8_decode_stage1(
         m_i = m_ij
 
     inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
-    lse = tl.where(l_i > 0.0, m_i + tl.log(l_i), float("-inf"))
+    lse = tl.where(l_i > 0.0, m_i * 0.6931471805599453 + tl.log(l_i), float("-inf"))
     mo_base = mid_o_ptr + b * stride_mob + split_id.to(tl.int64) * stride_mos
     tl.store(mo_base + h_offs[:, None] * stride_moh + d_lo[None, :], acc_lo * inv_l[:, None], mask=h_mask[:, None])
     tl.store(mo_base + h_offs[:, None] * stride_moh + d_hi[None, :], acc_hi * inv_l[:, None], mask=h_mask[:, None])
@@ -169,7 +180,7 @@ def triton_mla_h8_decode(q_nope, q_rope, blocked_k, block_table, cache_seqlens, 
         mid_o.stride(0), mid_o.stride(1), mid_o.stride(2), mid_o.stride(3),
         mid_lse.stride(0), mid_lse.stride(1), mid_lse.stride(2),
         H=H, D_NOPE=D_NOPE, D_ROPE=D_ROPE, PAGE_SIZE=PAGE_SIZE, NUM_SPLITS=num_splits, BLOCK_N=BLOCK_N,
-        num_warps=4, num_stages=2,
+        num_warps=4, num_stages=3,
     )
 
     out = torch.empty((B, 1, H, D_NOPE), dtype=q_nope.dtype, device=device)
@@ -201,6 +212,7 @@ def _mla_h8_sparse_decode_stage1(
     H: tl.constexpr, D_NOPE: tl.constexpr, D_ROPE: tl.constexpr,
     NUM_SPLITS: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
+    sm_scale_log2 = sm_scale * 1.4426950408889634
     b = tl.program_id(0).to(tl.int64)
     split_id = tl.program_id(1)
     vlen = tl.load(vlen_ptr + b)
@@ -235,10 +247,10 @@ def _mla_h8_sparse_decode_stage1(
         k_rp = tl.load(kv_base + D_NOPE + d_rope[None, :], mask=n_mask[:, None], other=0.0)
 
         qk = tl.dot(q_lo, tl.trans(k_lo)) + tl.dot(q_hi, tl.trans(k_hi)) + tl.dot(q_rp, tl.trans(k_rp))
-        qk = tl.where(n_mask[None, :], qk * sm_scale, float("-inf"))
+        qk = tl.where(n_mask[None, :], qk * sm_scale_log2, float("-inf"))
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-        p = tl.exp(qk - m_ij[:, None])
-        alpha = tl.exp(m_i - m_ij)
+        p = tl.exp2(qk - m_ij[:, None])
+        alpha = tl.exp2(m_i - m_ij)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         p_bf16 = p.to(k_lo.dtype)
         acc_lo = acc_lo * alpha[:, None] + tl.dot(p_bf16, k_lo)
@@ -246,7 +258,7 @@ def _mla_h8_sparse_decode_stage1(
         m_i = m_ij
 
     inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
-    lse = tl.where(l_i > 0.0, m_i + tl.log(l_i), float("-inf"))
+    lse = tl.where(l_i > 0.0, m_i * 0.6931471805599453 + tl.log(l_i), float("-inf"))
     mo_base = mid_o_ptr + b * stride_mob + split_id.to(tl.int64) * stride_mos
     tl.store(mo_base + h_offs[:, None] * stride_moh + d_lo[None, :], acc_lo * inv_l[:, None], mask=h_mask[:, None])
     tl.store(mo_base + h_offs[:, None] * stride_moh + d_hi[None, :], acc_hi * inv_l[:, None], mask=h_mask[:, None])
