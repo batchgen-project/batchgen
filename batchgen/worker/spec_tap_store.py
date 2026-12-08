@@ -7,12 +7,14 @@ from collections import OrderedDict
 
 import torch
 
+from batchgen.contracts.spec_algorithm import CaptureSpec, CapturedHiddenStates
+
 MODULE_CONTRACT = {
     "purpose": "Retain committed target features on the host across phase changes and GPU eviction.",
     "state_lifetime": "process",
     "owned_mutable_state": ("SpecHiddenTapStore.entries", "SpecHiddenTapStore.staging",
                             "SpecHiddenTapStore.prefixes"),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen.contracts.spec_algorithm",),
 }
 
 
@@ -23,6 +25,7 @@ class SpecTapEntry:
     input_ids: torch.Tensor
     last_token: int
     selections: dict[int, torch.Tensor] = field(default_factory=dict)
+    capture_spec: CaptureSpec | None = None
 
     @property
     def hidden_taps(self):
@@ -30,20 +33,45 @@ class SpecTapEntry:
 
 
 class SpecHiddenTapStore:
-    def __init__(self, capture_layer_indices=(), *, prefix_capacity_bytes=256 << 20):
-        self.capture_layer_indices = tuple(capture_layer_indices)
+    def __init__(self, capture_layer_indices=(), *, capture_spec=None, prefix_capacity_bytes=256 << 20):
+        self.capture_spec = capture_spec or CaptureSpec(tuple(capture_layer_indices))
+        if capture_layer_indices and tuple(capture_layer_indices) != self.capture_spec.target_layer_ids:
+            raise ValueError("store capture layer order differs from capture spec")
+        self.capture_layer_indices = self.capture_spec.target_layer_ids
         self.entries: dict[str, SpecTapEntry] = {}
         self.staging = None
         self._staging_busy = set()
         self._staging_leases = {}
+        self._staging_signature = None
         # A prefix hit is valid only when both KV and target features exist.
         # This disposable CPU cache has no sequence ownership; its eviction
         # makes subsequent composite lookups miss, just like KV eviction.
         self.prefixes = OrderedDict()
         self.prefix_capacity_bytes = prefix_capacity_bytes
 
+    def _validate_spec(self, supplied):
+        if supplied is None and self.capture_spec == CaptureSpec(self.capture_layer_indices):
+            return
+        if supplied != self.capture_spec:
+            raise ValueError("hidden capture spec mismatch: layers, stream, width or provenance")
+
+    def _validate_taps(self, taps):
+        self._validate_spec(getattr(taps, "capture_spec", None))
+        if set(taps) != set(self.capture_layer_indices):
+            raise ValueError("hidden taps must cover every configured target layer")
+        if self.capture_spec.hidden_width is not None and any(t.shape[-1] != self.capture_spec.hidden_width for t in taps.values()):
+            raise ValueError("hidden tap width differs from capture spec")
+
+    def _validate_entry(self, entry):
+        self._validate_spec(entry.capture_spec)
+        if set(entry.hidden_history) != set(self.capture_layer_indices):
+            raise ValueError("stored capture layers differ from capture spec")
+        if self.capture_spec.hidden_width is not None and any(t.shape[-1] != self.capture_spec.hidden_width for t in entry.hidden_history.values()):
+            raise ValueError("stored hidden width differs from capture spec")
+
     def remember_prefix(self, seq_uuid):
         entry = self.entries[seq_uuid]
+        self._validate_entry(entry)
         key = tuple(entry.input_ids)
         # Python integer keys, never device scalars; this is prefill/retirement.
         key = tuple(int(token) for token in key)
@@ -52,7 +80,7 @@ class SpecHiddenTapStore:
         if size > self.prefix_capacity_bytes:
             return
         snapshot = SpecTapEntry(dict(entry.hidden_history), entry.input_ids, entry.last_token,
-                                dict(entry.selections))
+                                dict(entry.selections), entry.capture_spec)
         self.prefixes.pop(key, None)
         self.prefixes[key] = (snapshot, size)
         while sum(size for _, size in self.prefixes.values()) > self.prefix_capacity_bytes:
@@ -64,6 +92,7 @@ class SpecHiddenTapStore:
         candidates = [entry for entry, _ in self.prefixes.values()] + list(self.entries.values())
         prompt = torch.as_tensor(prompt_tokens, dtype=torch.int64, device="cpu")
         for entry in candidates:
+            self._validate_entry(entry)
             length = min(prompt.numel(), entry.input_ids.numel())
             different = (prompt[:length] != entry.input_ids[:length]).nonzero()
             common = int(different[0, 0]) if different.numel() else length
@@ -74,6 +103,7 @@ class SpecHiddenTapStore:
                 {layer: values[:best_length].clone() for layer, values in best.hidden_history.items()},
                 best.input_ids[:best_length].clone(), int(prompt[best_length - 1]),
                 {layer: values[:best_length].clone() for layer, values in best.selections.items()},
+                best.capture_spec,
             )
         return best_length
 
@@ -82,6 +112,7 @@ class SpecHiddenTapStore:
 
     def adopt_mirror(self, entries):
         for uuid, entry in entries.items():
+            self._validate_entry(entry)
             if any(t.device.type != "cpu" for t in
                    (entry.input_ids, *entry.hidden_history.values(), *entry.selections.values())):
                 raise ValueError("mirrored speculative histories must be host authoritative")
@@ -95,8 +126,7 @@ class SpecHiddenTapStore:
         """
         if not self.capture_layer_indices:
             return
-        if set(hidden_taps) != set(self.capture_layer_indices):
-            raise ValueError("prefill must capture every configured target layer")
+        self._validate_taps(hidden_taps)
         ids = input_ids.detach().to(device="cpu", dtype=torch.int64).clone().reshape(-1)
         taps = {layer: tensor.detach().to(device="cpu").clone()
                 for layer, tensor in hidden_taps.items()}
@@ -104,12 +134,13 @@ class SpecHiddenTapStore:
             raise ValueError("prefill features and tokens must have matching nonempty lengths")
         if start:
             old = self.entries[seq_uuid]
+            self._validate_entry(old)
             if old.input_ids.numel() < start:
                 raise ValueError("prefill capture leaves a gap in host target history")
             ids = torch.cat((old.input_ids[:start], ids))
             taps = {layer: torch.cat((old.hidden_history[layer][:start], tensor))
                     for layer, tensor in taps.items()}
-        self.entries[seq_uuid] = SpecTapEntry(taps, ids, int(last_token))
+        self.entries[seq_uuid] = SpecTapEntry(taps, ids, int(last_token), capture_spec=self.capture_spec)
 
     def set_last_token(self, seq_uuid, token):
         self.entries[seq_uuid].last_token = int(token)
@@ -120,8 +151,11 @@ class SpecHiddenTapStore:
         if not self.capture_layer_indices:
             yield
             return
-        with capture_factory(model, self.capture_layer_indices) as taps:
+        capture_request = (self.capture_layer_indices if self.capture_spec == CaptureSpec(self.capture_layer_indices)
+                           else self.capture_spec)
+        with capture_factory(model, capture_request) as taps:
             yield
+        self._validate_taps(taps)
         ids = input_ids.detach().to(device="cpu").reshape(-1)
         n = ids.numel()
         flat = {}
@@ -138,7 +172,8 @@ class SpecHiddenTapStore:
             missing = old_selections.keys() - getattr(taps, "selections", {}).keys()
             if missing:
                 raise ValueError(f"prefill continuation omitted sparse selection layers: {sorted(missing)}")
-            self.capture(uuid, {layer: value[first:end] for layer, value in flat.items()},
+            self.capture(uuid, CapturedHiddenStates({layer: value[first:end] for layer, value in flat.items()},
+                                                   capture_spec=self.capture_spec),
                          ids[first:end], int(ids[end - 1]), start=start)
             for layer, (selected, key_slots, causal_starts) in getattr(taps, "selections", {}).items():
                 selected = selected.detach().to(device="cpu")[first:end].clone()
@@ -177,6 +212,8 @@ class SpecHiddenTapStore:
         entries = [self.entries[uuid] for uuid in seq_uuids]
         if not entries:
             return {}, torch.empty((0, 0), dtype=torch.int64, device=device)
+        for entry in entries:
+            self._validate_entry(entry)
         width = max(e.input_ids.numel() for e in entries)
         ids = torch.zeros((len(entries), width), dtype=torch.int64)
         taps = {layer: torch.zeros((len(entries), width, *entries[0].hidden_history[layer].shape[1:]),
@@ -187,13 +224,22 @@ class SpecHiddenTapStore:
             ids[row, :n] = entry.input_ids
             for layer in taps:
                 taps[layer][row, :n] = entry.hidden_history[layer]
-        restored = {layer: values.to(device=device) for layer, values in taps.items()}
+        restored = CapturedHiddenStates({layer: values.to(device=device) for layer, values in taps.items()},
+                                        capture_spec=self.capture_spec)
         return restored, ids.to(device=device)
 
     def reserve_staging(self, *, max_rows, max_width, tap_shapes, selection_widths, pin_memory):
         """Allocate the two in-flight decode slots at a retired membership boundary."""
+        if set(tap_shapes) != set(self.capture_layer_indices):
+            raise ValueError("staging must cover every capture layer")
+        if self.capture_spec.hidden_width is not None and any(shape[-1] != self.capture_spec.hidden_width for shape, _ in tap_shapes.values()):
+            raise ValueError("staging hidden width differs from capture spec")
+        signature = (max_rows, max_width, tap_shapes, selection_widths, pin_memory, self.capture_spec)
         if self.staging is not None:
+            if signature != self._staging_signature:
+                raise ValueError("staging geometry or capture spec changed after reservation")
             return
+        self._staging_signature = signature
         def allocate():
             def empty(shape, dtype):
                 return torch.empty((max_rows, max_width, *shape), dtype=dtype,
@@ -207,26 +253,40 @@ class SpecHiddenTapStore:
         """Lease preallocated host storage until the token-ring event retires."""
         if self.staging is None:
             raise RuntimeError("reserve speculative staging before decode")
+        self._validate_taps(hidden_taps)
+        if any(t.shape[:2] != input_ids.shape for t in hidden_taps.values()):
+            raise ValueError("staged hidden taps must match input row and token dimensions")
         slot = next((i for i in range(2) if i not in self._staging_busy), None)
         if slot is None:
             raise RuntimeError("both speculative staging slots are still in flight")
         buffers, ids_buffer, selected_buffers = self.staging[slot]
         def copy(source, destination):
-            if source.dtype != destination.dtype or any(a > b for a, b in zip(source.shape, destination.shape)):
+            if source.ndim != destination.ndim or source.dtype != destination.dtype or any(a > b for a, b in zip(source.shape, destination.shape)):
                 raise ValueError("speculative staging capacity or dtype mismatch")
             target = destination[tuple(slice(0, n) for n in source.shape)]
             target.copy_(source.detach(), non_blocking=True)
             return target
-        staged = ({layer: copy(tensor, buffers[layer]) for layer, tensor in hidden_taps.items()},
+        staged = (CapturedHiddenStates({layer: copy(tensor, buffers[layer]) for layer, tensor in hidden_taps.items()},
+                                       capture_spec=self.capture_spec),
                   copy(input_ids, ids_buffer),
                   {layer: copy(tensor, selected_buffers[layer]) for layer, tensor in (selections or {}).items()})
         self._staging_busy.add(slot)
-        self._staging_leases[id(staged[1])] = slot
+        self._staging_leases[id(staged[1])] = (slot, self.capture_spec)
         return staged
 
     def retire(self, seq_uuids, staged, token_rows, counts):
         """Consume only ready host buffers and append precisely accepted inputs."""
         taps, ids, selections = staged
+        self._validate_taps(taps)
+        lease = self._staging_leases.get(id(ids))
+        if lease is None or lease[1] != self.capture_spec:
+            raise ValueError("staged capture lease is absent or has different provenance")
+        if not len(seq_uuids) == len(counts) == len(token_rows) == ids.shape[0]:
+            raise ValueError("retired capture row counts disagree")
+        for uuid, count, tokens in zip(seq_uuids, counts, token_rows):
+            self._validate_entry(self.entries[uuid])
+            if type(count) is not int or not 0 <= count <= ids.shape[1] or count > len(tokens):
+                raise ValueError("retired capture count exceeds verified inputs")
         if ids.device.type != "cpu" or any(t.device.type != "cpu" for t in taps.values()):
             raise ValueError("tap retirement requires host buffers")
         for row, (uuid, count) in enumerate(zip(seq_uuids, counts)):
@@ -244,7 +304,7 @@ class SpecHiddenTapStore:
                 suffix = values[row, :count]
                 old.selections[layer] = suffix.clone() if prefix is None else torch.cat((prefix, suffix))
 
-        self._staging_busy.remove(self._staging_leases.pop(id(ids)))
+        self._staging_busy.remove(self._staging_leases.pop(id(ids))[0])
 
     def on_sequences_evicted(self, seq_uuids):
         # CPU history is authoritative; there is no retained device history.

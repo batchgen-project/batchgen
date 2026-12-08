@@ -53,7 +53,7 @@ from .config import KimiLinearConfig
 from .layer_body import (
     KimiLayerBodyOps,
     bind_kimi_layer_ffn,
-    capture_layer_hidden,
+    capture_kimi_hidden,
     validate_capture_buffers,
     validate_hidden_capture,
     run_kimi_block_residual_layer_body,
@@ -1270,17 +1270,27 @@ class KimiLinearModel(nn.Module):
         capture_layer_indices: tuple[int, ...] = (),
         capture_mode: str = "post_layer_partial_sum",
         capture_buffers: Optional[dict[int, torch.Tensor]] = None,
+        capture_spec=None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[int, torch.Tensor]]:
         """Return the historical tensor, or (tensor, taps) when taps are requested.
 
-        Taps snapshot the post-layer partial sum before output AttnRes/norm;
-        they do not materialize or modify the carried block-residual bank.
+        Taps snapshot either the post-layer partial sum or the next layer's
+        attention depth mix, as declared by the capture spec. Both streams
+        leave the carried block-residual bank unchanged.
         """
-        validate_hidden_capture(len(self.layers), capture_layer_indices, capture_mode)
+        from batchgen.contracts.spec_algorithm import CapturedHiddenStates
+
+        capture_spec = validate_hidden_capture(len(self.layers), capture_layer_indices, capture_mode,
+                                               capture_spec=capture_spec)
+        capture_layer_indices = capture_spec.target_layer_ids
+        if capture_spec.hidden_width is not None and capture_spec.hidden_width != self.config.hidden_size:
+            raise ValueError("capture hidden width differs from target")
+        if capture_spec.stream_kind == "attn_res" and not self.use_attn_residuals:
+            raise ValueError("attn_res capture requires Block AttnRes")
         if capture_buffers is not None and set(capture_buffers) != set(capture_layer_indices):
             raise ValueError("capture_buffers must cover exactly capture_layer_indices")
-        captures = {}
+        captures = CapturedHiddenStates(capture_spec=capture_spec)
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = inputs_embeds
@@ -1322,8 +1332,11 @@ class KimiLinearModel(nn.Module):
                 )[0]
 
             if layer_idx in capture_layer_indices:
-                captures[layer_idx] = capture_layer_hidden(
-                    hidden_states, None if capture_buffers is None else capture_buffers[layer_idx]
+                captures[layer_idx] = capture_kimi_hidden(
+                    hidden_states, block_residual,
+                    next_layer=self.layers[layer_idx + 1] if capture_spec.stream_kind == "attn_res" else None,
+                    stream_kind=capture_spec.stream_kind,
+                    buffer=None if capture_buffers is None else capture_buffers[layer_idx],
                 )
 
         if self.use_attn_residuals:

@@ -25,6 +25,64 @@ class UnsupportedSpecModelError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class CaptureSpec:
+    """Ordered target feature identity, including the stream before normalization.
+
+    Width may be unspecified for legacy post-layer callers. Released draft
+    configurations always bind it, along with checkpoint provenance.
+    """
+
+    target_layer_ids: tuple[int, ...]
+    stream_kind: str = "post_layer_partial_sum"
+    hidden_width: int | None = None
+    provenance: str = "target-post-layer"
+
+    def __post_init__(self):
+        if (not isinstance(self.target_layer_ids, tuple)
+                or any(type(i) is not int or i < 0 for i in self.target_layer_ids)
+                or len(set(self.target_layer_ids)) != len(self.target_layer_ids)):
+            raise ValueError("capture layers must be ordered unique nonnegative integers")
+        if self.stream_kind not in ("post_layer_partial_sum", "attn_res"):
+            raise ValueError(f"unsupported capture stream: {self.stream_kind}")
+        if self.hidden_width is not None and (type(self.hidden_width) is not int or self.hidden_width < 1):
+            raise ValueError("capture hidden width must be positive")
+        if not isinstance(self.provenance, str) or not self.provenance:
+            raise ValueError("capture provenance is required")
+
+    @property
+    def points(self):
+        return tuple((layer, self.stream_kind, order)
+                     for order, layer in enumerate(self.target_layer_ids))
+
+
+class CapturedHiddenStates(dict):
+    """Tensor mapping carrying the immutable meaning of its ordered features."""
+
+    def __init__(self, values=(), *, capture_spec: CaptureSpec):
+        super().__init__(values)
+        self.capture_spec = capture_spec
+
+
+@dataclass(frozen=True)
+class DraftParallelLayout:
+    """Head/MLP tensor parallelism with replicated latent KV and selector.
+
+    Q/KV down projections, norms, context fusion and block convolutions are
+    replicated. Q/KV up projections and MLP gate/up split output rows; attention
+    output and MLP down split input columns, followed by a sum reduction.
+    """
+
+    tp_size: int
+    tp_rank: int
+
+    def __post_init__(self):
+        if self.tp_size not in (1, 8) or type(self.tp_size) is not int:
+            raise ValueError(f"unimplemented draft layout: TP{self.tp_size}")
+        if type(self.tp_rank) is not int or not 0 <= self.tp_rank < self.tp_size:
+            raise ValueError("invalid draft TP rank")
+
+
+@dataclass(frozen=True)
 class SpecCapability:
     """Algorithm requirements, independent of draft depth and model identity.
 
@@ -45,6 +103,8 @@ class SpecCapability:
     requires_target_lm_head_ref: bool = False
     has_draft_kv: bool = False
     draft_kv_layers: int = 0
+    capture_spec: CaptureSpec | None = None
+    requires_draft_parallel_layout: bool = False
 
     def __post_init__(self) -> None:
         for name in ("max_draft_k", "draft_kv_layers"):
@@ -66,6 +126,10 @@ class SpecCapability:
             )
         if self.has_draft_kv != (self.draft_kv_layers > 0):
             raise ValueError("draft KV ownership and layer count must agree")
+        if self.capture_spec is None:
+            object.__setattr__(self, "capture_spec", CaptureSpec(self.hidden_state_layers))
+        elif self.capture_spec.target_layer_ids != self.hidden_state_layers:
+            raise ValueError("capture spec and hidden-state layers must agree")
 
     def validate_model(
         self, model_name: str, *, has_linear_attention_state: bool,

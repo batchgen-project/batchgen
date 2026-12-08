@@ -56,20 +56,40 @@ from typing import Callable, Dict, Optional, Tuple
 
 import torch
 
+from batchgen.contracts.spec_algorithm import CaptureSpec
 from .block_residual import apply_attn_res
 
 
-def validate_hidden_capture(num_layers, indices, mode):
-    """A tap is the post-FFN partial sum, BEFORE the final depth mix/norm.
-
-    With Block AttnRes this is not the sum of the residual bank. Capturing
-    it never reduces, resets, or otherwise changes that bank.
-    """
-    if mode != "post_layer_partial_sum":
-        raise ValueError("capture_mode must be 'post_layer_partial_sum'")
-    if (len(set(indices)) != len(indices)
-            or any(type(i) is not int or not 0 <= i < num_layers for i in indices)):
+def validate_hidden_capture(num_layers, indices, mode="post_layer_partial_sum", *, capture_spec=None):
+    """Normalize a capture identity before executing any decoder layer."""
+    if mode not in ("post_layer_partial_sum", "attn_res"):
+        raise ValueError(f"unsupported capture mode: {mode}")
+    spec = capture_spec or CaptureSpec(tuple(indices), mode)
+    if indices and tuple(indices) != spec.target_layer_ids:
+        raise ValueError("capture_layer_indices disagree with ordered capture spec")
+    if any(i >= num_layers for i in spec.target_layer_ids):
         raise ValueError("capture_layer_indices must contain unique in-range layer indices")
+    if spec.stream_kind == "attn_res" and any(i + 1 >= num_layers for i in spec.target_layer_ids):
+        raise ValueError("attn_res capture requires a following decoder layer")
+    return spec
+
+
+def capture_kimi_hidden(hidden, block_residual=None, *, next_layer=None,
+                        stream_kind="post_layer_partial_sum", buffer=None):
+    """Read the next attention depth mix without appending/resetting the bank.
+
+    The next layer normalizes this value after its depth mixer. A capture is
+    the input to that normalization, not the raw post-FFN partial sum.
+    """
+    validate_capture_buffers(None if buffer is None else {0: buffer}, hidden, block_residual)
+    if stream_kind == "post_layer_partial_sum":
+        return capture_layer_hidden(hidden, buffer)
+    if stream_kind != "attn_res" or next_layer is None or block_residual is None:
+        raise ValueError("attn_res capture requires the next layer and residual bank")
+    mixed = apply_attn_res(hidden.reshape(-1, hidden.shape[-1]), block_residual,
+                          next_layer.self_attention_res_proj, next_layer.self_attention_res_norm)
+    shape = hidden.shape if mixed.numel() == hidden.numel() else (1, mixed.shape[0], mixed.shape[-1])
+    return capture_layer_hidden(mixed.reshape(shape), buffer)
 
 
 def capture_layer_hidden(hidden, buffer=None):

@@ -7,7 +7,8 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 
 from batchgen.contracts.spec_algorithm import (
-    SpecAlgorithm, SpecCapability, SpecVerifyResult, UnsupportedSpecModelError,
+    CaptureSpec, CapturedHiddenStates, SpecAlgorithm, SpecCapability,
+    SpecVerifyResult, UnsupportedSpecModelError,
 )
 from batchgen.speculative.policy import AdaptiveSpecSchedulingPolicy
 
@@ -36,8 +37,21 @@ def _eagle3(**kwargs):
 
 
 def _dflash(**kwargs):
-    from batchgen.speculative.algorithms.dflash import DFlashAlgorithm
+    from batchgen.speculative.algorithms.dflash import (
+        DFlashAlgorithm, DFlashConfig, DFlash2Algorithm, DFlash2Config,
+    )
 
+    cfg = kwargs.get("cfg")
+    if isinstance(cfg, DFlash2Config):
+        return DFlash2Algorithm(**kwargs)
+    if isinstance(cfg, Mapping):
+        architecture = cfg.get("architecture", "DFlashDraftModel")
+        if architecture == "DFlash2DraftModel":
+            return DFlash2Algorithm(**kwargs)
+        if architecture != "DFlashDraftModel":
+            raise ValueError(f"unknown DFlash architecture: {architecture}")
+    elif cfg is not None and not isinstance(cfg, DFlashConfig):
+        raise TypeError("unknown DFlash config architecture")
     return DFlashAlgorithm(**kwargs)
 
 
@@ -152,12 +166,14 @@ def compose_model_decode_executor(
         interface, model_name=model_name, device=state.cache_seqlens.device,
         dtype=next(iter(state.hidden_taps.values())).dtype,
         bindings={} if engine_bindings is None else engine_bindings,
+        require_draft_parallel_layout=algorithm.capability.requires_draft_parallel_layout,
     )
     algorithm.load(engine, draft_path, load_config)
     algorithm.on_prefill(prefill_view, state.hidden_taps, state.last_tokens)
     target = TargetVerifyAdapter(
         verify=verify, metadata=verify_metadata,
         capture_layer_indices=algorithm.capability.hidden_state_layers,
+        capture_spec=algorithm.capability.capture_spec,
         require_transaction=linear,
     )
 
@@ -176,10 +192,10 @@ def compose_model_decode_executor(
     executor.lifecycle_observer = SpecSequenceLifecycle(algorithm, resume_view)
     # DraftKVCacheStore allocates K and V plus one int64 length per layer.
     # Shared position/zero buffers are phase overhead, not per-row capacity.
-    executor.draft_kv_bytes_per_sequence = algorithm.capability.draft_kv_layers * (
+    executor.draft_kv_bytes_per_sequence = (algorithm.cache.bytes_per_sequence if hasattr(algorithm.cache, "bytes_per_sequence") else algorithm.capability.draft_kv_layers * (
         2 * max_cache_tokens * algorithm.cfg.num_key_value_heads
         * algorithm.cfg.head_dim * next(iter(state.hidden_taps.values())).element_size() + 8
-    )
+    ))
     return executor
 
 
@@ -219,20 +235,25 @@ class TargetVerifyAdapter:
     The returned transaction is committed only after EOS/budget clamping.
     """
 
-    def __init__(self, *, verify, metadata, capture_layer_indices, require_transaction=False):
+    def __init__(self, *, verify, metadata, capture_layer_indices=(), capture_spec=None, require_transaction=False):
         if not callable(metadata):
             raise TypeError("target verify metadata factory is required")
         self.verify = verify
         self.metadata = metadata
-        self.capture_layer_indices = capture_layer_indices
+        self.capture_spec = capture_spec or CaptureSpec(capture_layer_indices)
+        if capture_layer_indices and capture_layer_indices != self.capture_spec.target_layer_ids:
+            raise ValueError("capture layer order differs from capture spec")
+        self.capture_layer_indices = self.capture_spec.target_layer_ids
         self.require_transaction = require_transaction
 
     def __call__(self, view, proposal):
         import torch
 
         ids = torch.cat((view.state.last_tokens[:, None], proposal.tokens), dim=1)
+        capture_options = ({"capture_spec": self.capture_spec}
+                           if self.capture_spec.stream_kind != "post_layer_partial_sum" else {})
         result = self.verify(
-            input_ids=ids, capture_layer_indices=self.capture_layer_indices,
+            input_ids=ids, capture_layer_indices=self.capture_layer_indices, **capture_options,
             **self.metadata(view, ids),
         )
         transaction = result if callable(getattr(result, "commit", None)) else None
@@ -251,7 +272,9 @@ class TargetVerifyAdapter:
                 raise ValueError("target logits must be [B,S,V] or [B*S,V]")
             if not isinstance(taps, Mapping):
                 raise ValueError("target must return captured_hidden_states")
-            normalized = {}
+            if self.capture_spec.stream_kind != "post_layer_partial_sum" and getattr(taps, "capture_spec", None) != self.capture_spec:
+                raise ValueError("target capture semantic contract differs from requested stream")
+            normalized = CapturedHiddenStates(capture_spec=self.capture_spec)
             for layer in self.capture_layer_indices:
                 # GLM publishes named captures; the other target seams use
                 # integer layer ids. Both identify the same post-layer tap.
@@ -267,6 +290,8 @@ class TargetVerifyAdapter:
                     tensor = tensor.reshape(batch, width, *tensor.shape[1:])
                 if tensor.shape[:2] != (batch, width):
                     raise ValueError("target captures must retain every verify position")
+                if self.capture_spec.hidden_width is not None and tensor.shape[-1] != self.capture_spec.hidden_width:
+                    raise ValueError("target capture hidden width differs from capture spec")
                 normalized[layer] = tensor
             return SpecVerifyResult(logits.reshape(batch, width, logits.shape[-1]), normalized, transaction)
         except Exception:
@@ -357,7 +382,7 @@ class SpecSequenceLifecycle:
         self.algorithm.on_sequences_resumed(view, view.state.hidden_taps)
 
 
-def target_engine(target, *, model_name, device, dtype, bindings):
+def target_engine(target, *, model_name, device, dtype, bindings, require_draft_parallel_layout=False):
     """Explicit extra bindings carry native heads and target KV selection."""
     values = dict(bindings)
     values.update(
@@ -372,4 +397,7 @@ def target_engine(target, *, model_name, device, dtype, bindings):
         value = target_field(target, name)
         if value is not None:
             values[name] = value
+    if require_draft_parallel_layout:
+        values["draft_parallel_layout"] = target_field(target, "draft_parallel_layout")
+        values["draft_all_reduce"] = target_field(target, "draft_all_reduce")
     return SimpleNamespace(**values)

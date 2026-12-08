@@ -6,11 +6,15 @@ from contextvars import ContextVar
 
 import torch
 
+from batchgen.contracts.spec_algorithm import CaptureSpec, CapturedHiddenStates
+
 MODULE_CONTRACT = {
     "purpose": "Bind target verification to bounded primary and auxiliary paged KV writes.",
     "state_lifetime": "phase",
     "owned_mutable_state": ("_gpt_context", "ServingVerifyContexts.last_topk"),
     "allowed_collaborators": (
+        "batchgen.contracts.spec_algorithm",
+        "batchgen.models.moonshotai.kimi_linear.layer_body",
         "batchgen.models.glm.glm5.spec_seam",
         "batchgen.models.hy.hy_v4.serving_attn",
         "batchgen.models.hy.hy_v4.serving_indexer",
@@ -438,9 +442,15 @@ def bind_gpt_verify_context(context):
 def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_input_rows=None,
                            streamed_sp8=False, collapse_ihc=True):
     """Capture post-layer residuals while the existing prefill forward runs."""
-    class Captures(dict):
-        pass
-    captures = Captures()
+    spec = layer_indices if isinstance(layer_indices, CaptureSpec) else CaptureSpec(tuple(layer_indices))
+    layer_indices = spec.target_layer_ids
+    if spec.stream_kind == "attn_res":
+        from batchgen.models.moonshotai.kimi_linear.layer_body import capture_kimi_hidden, validate_hidden_capture
+
+        validate_hidden_capture(len(model.model.layers), layer_indices, capture_spec=spec)
+        if not getattr(model.model, "use_attn_residuals", False):
+            raise ValueError("attn_res prefill capture requires Block AttnRes")
+    captures = CapturedHiddenStates(capture_spec=spec)
     captures.selections = {}
     handles = []
     selection_callbacks = []
@@ -461,6 +471,13 @@ def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_inpu
             def capture(module, args, kwargs, output, layer=index):
                 hidden = output[0] if isinstance(output, tuple) else output
                 if layer in layer_indices:
+                    if spec.stream_kind == "attn_res":
+                        if not isinstance(output, tuple) or len(output) != 2:
+                            raise ValueError("Kimi prefill must publish its residual bank")
+                        hidden = capture_kimi_hidden(hidden, output[1], next_layer=model.model.layers[layer + 1],
+                                                     stream_kind=spec.stream_kind)
+                    if spec.hidden_width is not None and hidden.shape[-1] != spec.hidden_width:
+                        raise ValueError("prefill hidden width differs from capture spec")
                     if collapse_ihc and hidden.ndim >= 3 and hidden.shape[-2] == 4 and hasattr(model.model, "hc_head"):
                         hidden = model.model.hc_head(hidden.reshape(-1, 4, hidden.shape[-1]))
                     if (streamed_sp8 and hidden.ndim == 3 and hidden.shape[0] == 1

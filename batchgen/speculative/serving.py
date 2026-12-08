@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import torch
 
+from batchgen.contracts.spec_algorithm import CaptureSpec
 from batchgen.speculative.composition import (
     AcceptedKVOffload, TargetVerifyAdapter, create_spec_algorithm,
     create_spec_scheduling_policy, target_engine, validate_target,
@@ -23,7 +24,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": ("ServingSpecRuntime.algorithm", "ServingSpecRuntime.executor",
                             "ServingSpecRuntime.pending_taps", "ServingSpecRuntime.sequences"),
     "allowed_collaborators": (
-        "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
+        "batchgen.contracts.spec_algorithm", "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
         "batchgen.speculative.vanilla_adapter", "batchgen.speculative.algorithms.eagle3",
         "batchgen.speculative.algorithms.dflash", "batchgen.speculative.algorithms.mtp",
     ),
@@ -54,6 +55,11 @@ class ServingSpecSettings:
     config: object | None
     capture_layer_indices: tuple[int, ...]
     kda_checkpoint_budget_bytes: int = 0
+
+    @property
+    def capture_spec(self):
+        return (self.config.capture_spec if hasattr(self.config, "capture_spec")
+                else CaptureSpec(self.capture_layer_indices))
 
 
 class ServingSpecPolicy:
@@ -100,10 +106,19 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
         if not weights_path.is_file() or weights_path == config_path:
             raise ValueError("draft checkpoint weights must exist before worker startup")
         from batchgen.speculative.algorithms.eagle3 import Eagle3Config
-        from batchgen.speculative.algorithms.dflash import DFlashConfig
-        cls = Eagle3Config if algorithm == "eagle3" else DFlashConfig
+        from batchgen.speculative.algorithms.dflash import DFlashConfig, DFlash2Config
         values = json.loads(config_path.read_text())
         values = values.get("speculative_config", values)
+        cls = Eagle3Config
+        if algorithm == "dflash":
+            architectures = values.get("architectures")
+            if architectures is None and "architecture" in values:
+                architectures = [values["architecture"]]
+            declared = {"DFlashDraftModel": DFlashConfig, "DFlash": DFlashConfig,
+                        "DFlash2DraftModel": DFlash2Config}
+            if not isinstance(architectures, list) or len(architectures) != 1 or architectures[0] not in declared:
+                raise ValueError(f"unknown DFlash architectures: {architectures}")
+            cls = declared[architectures[0]]
         names = {f.name for f in fields(cls)}
         selected = {k: v for k, v in values.items() if k in names}
         if algorithm == "eagle3":
@@ -118,7 +133,7 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
                 selected.setdefault("mask_token_id", dflash["mask_token_id"])
             if "num_hidden_layers" in values:
                 selected.setdefault("num_layers", values["num_hidden_layers"])
-            if "fused_context" not in selected:
+            if cls is DFlashConfig and "fused_context" not in selected:
                 fused = "dflash_config" in values
                 if not fused and weights_path.suffix == ".safetensors":
                     from safetensors import safe_open
@@ -126,7 +141,7 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
                     with safe_open(str(weights_path), framework="pt", device="cpu") as weights:
                         fused = bool({"fc.weight", "hidden_norm.weight"} & set(weights.keys()))
                 selected["fused_context"] = fused
-            if "use_qk_norm" not in selected:
+            if cls is DFlashConfig and "use_qk_norm" not in selected:
                 qk_norm = values.get("model_type") == "qwen3"
                 if not qk_norm and weights_path.suffix == ".safetensors":
                     from safetensors import safe_open
@@ -135,10 +150,30 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
                         qk_norm = any(k.endswith((".q_norm.weight", ".k_norm.weight")) for k in weights.keys())
                 selected["use_qk_norm"] = qk_norm
             # Released DFlash predicts tokens from mask positions, after the anchor.
-            selected.setdefault("sample_from_anchor", False)
+            if cls is DFlashConfig:
+                selected.setdefault("sample_from_anchor", False)
+            else:
+                if name not in ("kimi-k3.1", "kimi-k3.1-pro"):
+                    raise ValueError("DFlash2 attn_res requires a Kimi-K3.1 target")
+                for key in ("attention_mode", "aux_hidden_stream", "conv_group_size", "conv_kernel_size",
+                            "selector_rank", "selector_top_k", "block_size"):
+                    if key in dflash:
+                        if key in selected and selected[key] != dflash[key]:
+                            raise ValueError(f"conflicting DFlash2 config field: {key}")
+                        selected[key] = dflash[key]
+                if values.get("attention_bias", False) or values.get("use_qk_norm", False):
+                    raise ValueError("DFlash2 MLA has no projection bias or Q/K norm")
+                if values.get("is_causal", True) is not True:
+                    raise ValueError("DFlash2 MLA requires causal attention")
+                if "sliding_window" in values:
+                    selected["attention_window"] = values["sliding_window"]
+                if "base_model" in values:
+                    if values["base_model"] != "moonshotai/Kimi-K3.1-Pro":
+                        raise ValueError("DFlash2 checkpoint base_model differs from the target")
+                    selected["capture_provenance"] = ":".join((values["base_model"], values.get("base_model_revision", "unversioned"), "DFlash2DraftModel"))
         if taps is not None:
             selected.setdefault("hidden_state_layers", taps)
-        rope = values.get("rope_scaling") or {}
+        rope = values.get("rope_parameters") or values.get("rope_scaling") or {}
         for source, dest in (
             ("factor", "rope_scaling_factor"), ("rope_type", "rope_type"),
             ("original_max_position_embeddings", "rope_original_context"),
@@ -146,6 +181,8 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
             ("high_freq_factor", "rope_high_freq_factor"),
             ("beta_fast", "rope_beta_fast"), ("beta_slow", "rope_beta_slow"),
             ("truncate", "rope_truncate"), ("attention_factor", "rope_attention_factor"),
+            ("mscale", "rope_mscale"), ("mscale_all_dim", "rope_mscale_all_dim"),
+            ("rope_theta", "rope_theta"),
         ):
             if source in rope and dest in names:
                 selected.setdefault(dest, rope[source])
@@ -205,6 +242,8 @@ class ServingSpecRuntime:
     def __init__(self, *, settings, model, store, device, max_cache_tokens,
                  contexts_factory, max_rows, native_resources_factory, eos_token_ids=()):
         self.settings, self.model, self.store = settings, model, store
+        if store.capture_spec != settings.capture_spec:
+            raise ValueError("serving store capture spec differs from the draft checkpoint")
         self.device = torch.device(device)
         self.eos_token_ids = tuple(eos_token_ids)
         self.max_rows = max_rows
@@ -237,10 +276,13 @@ class ServingSpecRuntime:
             raise ValueError("requested draft depth exceeds checkpoint capability")
         engine = target_engine(
             self.interface, model_name=settings.model_name, device=self.device, dtype=torch.bfloat16,
+            require_draft_parallel_layout=self.algorithm.capability.requires_draft_parallel_layout,
             bindings=dict(mtp_context_provider=self.mtp_context,
                           target_kv_provider=self.target_kv,
                           target_hidden_reduce=getattr(model.model, "hc_head", None)),
         )
+        if self.algorithm.capability.requires_draft_parallel_layout:
+            logging.info("Speculative draft parallel layout: %s", engine.draft_parallel_layout)
         self.algorithm.load(engine, settings.draft_path)
         self.native_resources, native_bytes = native_resources_factory(
             settings=settings, model=model, max_rows=max_rows,
@@ -250,7 +292,7 @@ class ServingSpecRuntime:
         elif self.algorithm.capability.has_draft_kv:
             self.algorithm.cache.reserve(
                 max_rows, self.algorithm.capability.draft_kv_layers,
-                config.num_key_value_heads, config.head_dim, torch.bfloat16, self.device,
+                *self.algorithm.cache_geometry, torch.bfloat16, self.device,
             )
         # Count unique allocations, including mixed released dtypes and shared
         # position buffers. Borrowed target-head storage was already measured.
@@ -261,8 +303,16 @@ class ServingSpecRuntime:
         self.draft_allocation_bytes = (sum(allocations.values()) + self.algorithm.cache.reserved_bytes
                                        + native_bytes + self.target_state_allocation_bytes)
         self.resident_draft_allocation_bytes = self.draft_allocation_bytes
+        if hasattr(self.algorithm.cache, "bytes_per_sequence"):
+            # Sliding MLA storage is fully resident and measured above. Target
+            # pages incur no additional draft allocation or speculative headroom.
+            self.draft_bytes_per_token = self.algorithm.cache.bytes_per_token
+            self.draft_pool_bytes_per_token = 0
+            self.draft_headroom_tokens = 0
+            return
         self.draft_bytes_per_token = (config.head_dim * 2 if self.native_resources is not None else
             2 * self.algorithm.capability.draft_kv_layers * config.num_key_value_heads * config.head_dim * 2)
+        self.draft_pool_bytes_per_token = self.draft_bytes_per_token
         # At most one target page plus two outstanding verify blocks per row.
         page = 64
         self.draft_headroom_tokens = max_rows * ((page + 2 * (settings.num_tokens + 1) + page - 1) // page) * page
@@ -362,6 +412,7 @@ class ServingSpecRuntime:
         self.offload.positions.update(dict(zip(batch_key, lengths)))
         target = TargetVerifyAdapter(verify=self.verify, metadata=self.contexts.metadata,
                                      capture_layer_indices=self.settings.capture_layer_indices,
+                                     capture_spec=self.settings.capture_spec,
                                      require_transaction=self.linear)
         def forward(view, proposal):
             self.offload.begin(view)
