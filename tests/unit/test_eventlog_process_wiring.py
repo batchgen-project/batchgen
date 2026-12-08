@@ -483,8 +483,9 @@ def test_process_utils_exit_falls_back_when_not_loaded(monkeypatch, caplog):
 
 
 def test_signal_handler_reaches_callback_and_exit_while_logging_lock_held(monkeypatch):
-    """A logging handler lock held by another thread must never block signal
-    callback entry or os._exit on SIGTERM."""
+    """A real logging handler lock held by another thread must never block
+    signal callback entry or os._exit on SIGTERM."""
+    import io
     import signal
     import threading
     import time
@@ -493,9 +494,10 @@ def test_signal_handler_reaches_callback_and_exit_while_logging_lock_held(monkey
     monkeypatch.setattr(module, "_EXIT_LOG_TIMEOUT_S", 0.05)
     monkeypatch.delitem(sys.modules, "batchgen.eventlog.process", raising=False)
 
-    # Install a standard logging handler and permanently hold its lock from a
-    # background thread for the duration of the signal dispatch.
-    blocking_handler = logging.NullHandler()
+    # Use a real locking StreamHandler (not NullHandler, whose lock is None)
+    # and permanently hold its RLock from a background thread during SIGTERM.
+    blocking_handler = logging.StreamHandler(io.StringIO())
+    assert blocking_handler.lock is not None
     module.logger.addHandler(blocking_handler)
     lock_acquired = threading.Event()
     release_lock = threading.Event()
@@ -514,7 +516,6 @@ def test_signal_handler_reaches_callback_and_exit_while_logging_lock_held(monkey
 
     installed = {}
     monkeypatch.setattr(module.signal, "signal", lambda sig, fn: installed.setdefault(sig, fn))
-    monkeypatch.setattr(module.os, "write", lambda fd, data: len(data))
 
     callback_entered = []
 
@@ -536,3 +537,51 @@ def test_signal_handler_reaches_callback_and_exit_while_logging_lock_held(monkey
         release_lock.set()
         holder.join(timeout=2.0)
         module.logger.removeHandler(blocking_handler)
+
+
+def test_signal_handler_reaches_callback_and_exit_with_full_stderr_pipe(monkeypatch):
+    """A completely full fd 2 pipe must never block signal callback entry or
+    os._exit on SIGTERM."""
+    import os
+    import signal
+    import time
+
+    module = _load_process_utils()
+    monkeypatch.setattr(module, "_EXIT_LOG_TIMEOUT_S", 0.05)
+    monkeypatch.delitem(sys.modules, "batchgen.eventlog.process", raising=False)
+
+    r_fd, w_fd = os.pipe()
+    saved_stderr = os.dup(2)
+    try:
+        os.set_blocking(w_fd, False)
+        chunk = b"x" * 4096
+        while True:
+            try:
+                os.write(w_fd, chunk)
+            except BlockingIOError:
+                break
+        os.set_blocking(w_fd, True)
+        os.dup2(w_fd, 2)
+
+        installed = {}
+        monkeypatch.setattr(module.signal, "signal", lambda sig, fn: installed.setdefault(sig, fn))
+        callback_entered = []
+
+        def fake_exit(code):
+            raise _Exited(code)
+
+        monkeypatch.setattr(module.os, "_exit", fake_exit)
+        module.install_worker_signal_handlers(lambda: callback_entered.append(True))
+        handler = installed[signal.SIGTERM]
+        started = time.monotonic()
+        with pytest.raises(_Exited) as exc:
+            handler(signal.SIGTERM, None)
+        elapsed = time.monotonic() - started
+        assert callback_entered == [True]
+        assert exc.value.args == (128 + int(signal.SIGTERM),)
+        assert elapsed < 1.0
+    finally:
+        os.dup2(saved_stderr, 2)
+        os.close(saved_stderr)
+        os.close(r_fd)
+        os.close(w_fd)

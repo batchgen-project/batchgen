@@ -209,14 +209,6 @@ def cleanup_shm_files(
 _EXIT_LOG_TIMEOUT_S = 2.0
 
 
-def _write_signal_stderr(message: str) -> None:
-    """Write a signal-path diagnostic directly to fd 2 without taking logging locks."""
-    try:
-        os.write(2, (message + "\n").encode("utf-8", errors="replace"))
-    except BaseException:
-        pass
-
-
 def _exit_process(code: int, reason: str) -> None:
     """Write the event log's ``process.exit`` record, then ``os._exit``.
 
@@ -224,8 +216,8 @@ def _exit_process(code: int, reason: str) -> None:
     so nothing is imported here: a BatchGen worker has loaded
     ``batchgen.eventlog.process`` by then (its entry module imports it). This
     module loaded on its own, by path, logs the plain way on a bounded daemon
-    thread instead so a held logging lock can never block ``os._exit``. The
-    exit itself is always this module's ``os._exit``.
+    thread instead so a held logging lock or full stderr pipe can never block
+    ``os._exit``. The exit itself is always this module's ``os._exit``.
     """
     events = sys.modules.get("batchgen.eventlog.process")
     if events is not None:
@@ -262,23 +254,23 @@ def install_worker_signal_handlers(
     """Install signal handlers for worker processes.
 
     This enables workers to respond to Ctrl+C and other termination signals
-    even when blocked in NCCL operations.  The handler avoids synchronous
-    ``logging`` calls so a held logging handler lock on any thread cannot block
-    callback entry or ``os._exit``.
+    even when blocked in NCCL operations.  The handler performs zero
+    synchronous logging and zero synchronous fd I/O before entering
+    ``shutdown_callback`` or ``_exit_process``, so neither a held logging
+    handler lock nor a full stderr pipe can block callback entry or
+    ``os._exit``.  The terminal exit reason is still recorded on the bounded
+    daemon thread inside ``_exit_process``.
 
     Args:
         shutdown_callback: Optional callback to execute before exiting.
     """
     def signal_handler(signum, frame):
         sig_name = signal.Signals(signum).name
-        _write_signal_stderr(
-            f"[shutdown] Worker received {sig_name}, initiating shutdown..."
-        )
         if shutdown_callback:
             try:
                 shutdown_callback()
-            except BaseException as exc:
-                _write_signal_stderr(f"[shutdown] Shutdown callback failed: {exc}")
+            except BaseException:
+                pass
         # Use os._exit to force exit even if blocked in NCCL
         _exit_process(128 + signum, f"worker received {sig_name}")
 
