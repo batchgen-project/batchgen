@@ -677,6 +677,7 @@ class HyV4ParallelStrategyManager:
         self._active_phase = None
         self._decode_graph = None
         self._synced_max_group_batch = None
+        self._boundary_generation = 0
         self._comm = None
         self._last_decode_comm = None
         self.attn_tp_size = int(layout.decode.attention.group_size)
@@ -839,7 +840,10 @@ class HyV4ParallelStrategyManager:
                 eplb_shards=self._decode_eplb_shards or None,
                 eplb_tables=self._decode_eplb_tables,
             )
-            self._decode_graph.set_synced_max_group_batch(self._synced_max_group_batch)
+            self._decode_graph.set_synced_max_group_batch(
+                self._synced_max_group_batch,
+                generation=getattr(self, "_boundary_generation", 0),
+            )
         return self.model, self.weight_copy_task
 
     def admit(self, key, ctx):
@@ -937,9 +941,12 @@ class HyV4ParallelStrategyManager:
 
         ResidentEPMoELayer.set_num_tokens_per_rank(num_tokens_per_rank)
         # Worker calls this before set_rank_token_counts at each boundary.
+        self._boundary_generation = getattr(self, "_boundary_generation", 0) + 1
         self._synced_max_group_batch = None
         if self._decode_graph is not None:
-            self._decode_graph.set_synced_max_group_batch(None)
+            self._decode_graph.set_synced_max_group_batch(
+                None, generation=self._boundary_generation
+            )
 
     def set_rank_token_counts(self, all_rank_counts: torch.Tensor) -> None:
         """Cache the exact group maximum once at the scheduling boundary."""
@@ -949,9 +956,12 @@ class HyV4ParallelStrategyManager:
         if int(all_rank_counts.min().item()) < 0:
             raise ValueError("HyV4ParallelStrategyManager: negative rank token count")
         max_group_batch = int(all_rank_counts.max().item())
+        self._boundary_generation = getattr(self, "_boundary_generation", 0) + 1
         self._synced_max_group_batch = max_group_batch
         if self._decode_graph is not None:
-            self._decode_graph.set_synced_max_group_batch(max_group_batch)
+            self._decode_graph.set_synced_max_group_batch(
+                max_group_batch, generation=self._boundary_generation
+            )
 
     def prepare_resident_ep_prefill_output(self, num_global: int) -> None:
         # BF16 ResidentEPMoELayer allocates per-step buffers directly; hook exists

@@ -769,12 +769,12 @@ def test_eager_decode_fallback_preserves_fixed_eplb_over_bucket_and_empty_dp(mon
     graph.dp_gloo_group = None
     graph.dp_size = 4
     graph.tp_size = 1
-    graph._synced_max_group_batch = None
+    graph._synced_max_group_batch = 129
+    graph._boundary_generation = 1
     graph.bucketing = BatchSizeBucketing([1, 4, 8, 16, 32, 64, 128])
     graph.max_bucket = 128
     graph._fallback_warned = set()
     graph._warn_fallback = lambda msg: graph._fallback_warned.add(msg)
-    _StubResidentEPMoELayer.num_tokens_per_rank = 129
     assert graph._synced_bucket(129) is None
     assert any("exceeds top bucket 128" in m for m in graph._fallback_warned)
 

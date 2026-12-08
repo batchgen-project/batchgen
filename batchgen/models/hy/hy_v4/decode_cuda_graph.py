@@ -282,6 +282,7 @@ class HyV4DecodeStepGraph:
         self.dp_group = dp_group
         self.dp_gloo_group = dp_gloo_group
         self._synced_max_group_batch: Optional[int] = None
+        self._boundary_generation: int = 0
         self._dp_ranks: Optional[Tuple[int, ...]] = None
         if (self.dp_size > 1 and self.dp_group is not None
                 and dist.is_available() and dist.is_initialized()):
@@ -334,18 +335,10 @@ class HyV4DecodeStepGraph:
             and dist.is_available()
             and dist.is_initialized()
         ):
-            from batchgen.distributed.device_communicators.pynccl import (
-                PyNcclCommunicator,
-            )
-
             if self.dp_size > 1 and self.dp_group is not None:
-                comm = PyNcclCommunicator(self.dp_group, device=self.device)
-                if comm.available:
-                    self._dp_comm = comm
+                self._dp_comm = self._init_pynccl_comm(self.dp_group, "dp")
             if self.tp_size > 1 and self.tp_group is not None:
-                comm = PyNcclCommunicator(self.tp_group, device=self.device)
-                if comm.available:
-                    self._tp_comm = comm
+                self._tp_comm = self._init_pynccl_comm(self.tp_group, "tp")
             torch.cuda.synchronize(self.device)
         self.max_context_length = int(max_context_length)
         self.shared_expert_weights = dict(shared_expert_weights)
@@ -1429,12 +1422,61 @@ class HyV4DecodeStepGraph:
         rows = raw_table[:, :cols]
         return rows if rows.dtype == torch.int32 else rows.to(dtype=torch.int32)
 
-    def set_synced_max_group_batch(self, max_group_batch: Optional[int]) -> None:
+    def _init_pynccl_comm(self, group, label: str):
+        """Coordinate NCCL library availability across the group and fail fast."""
+        import batchgen.distributed.device_communicators.pynccl as pynccl_mod
+
+        local_exc: Optional[Exception] = None
+        try:
+            pynccl_mod.NCCLLibrary()
+        except Exception as exc:
+            local_exc = exc
+            logger.error(
+                "HyV4DecodeStepGraph rank %d: NCCL library load failed for %s group: %s",
+                self.rank,
+                label,
+                exc,
+            )
+        ok = torch.tensor(
+            [0 if local_exc is not None else 1],
+            dtype=torch.int32,
+            device=self.device,
+        )
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        if int(ok.item()) == 0:
+            raise RuntimeError(
+                f"HyV4DecodeStepGraph rank {self.rank}: NCCL library unavailable "
+                f"for {label} PyNcclCommunicator; refusing uncoordinated bootstrap "
+                "or silent ProcessGroup fallback"
+            ) from local_exc
+        comm = pynccl_mod.PyNcclCommunicator(group, device=self.device)
+        if not comm.available:
+            raise RuntimeError(
+                f"HyV4DecodeStepGraph rank {self.rank}: PyNcclCommunicator "
+                f"unavailable for {label} group; refusing silent ProcessGroup fallback"
+            )
+        return comm
+
+    def set_synced_max_group_batch(
+        self,
+        max_group_batch: Optional[int],
+        *,
+        generation: Optional[int] = None,
+    ) -> None:
         """Update at scheduling boundaries; None clears an obsolete exact count."""
         if max_group_batch is not None and (
             type(max_group_batch) is not int or max_group_batch < 0
         ):
             raise ValueError("HyV4DecodeStepGraph: max group batch must be a nonnegative int")
+        if generation is not None:
+            if type(generation) is not int or generation < 0:
+                raise ValueError("HyV4DecodeStepGraph: boundary generation must be a nonnegative int")
+            if generation < self._boundary_generation:
+                raise ValueError(
+                    "HyV4DecodeStepGraph: stale boundary generation "
+                    f"{generation} < {self._boundary_generation}"
+                )
+            self._boundary_generation = generation
         self._synced_max_group_batch = max_group_batch
 
     def _synced_bucket(self, local_bsz: int) -> Optional[int]:
@@ -1443,15 +1485,10 @@ class HyV4DecodeStepGraph:
         elif self._synced_max_group_batch is not None:
             group_size = self._synced_max_group_batch
         else:
-            from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
-
-            ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
-            if ntp <= 0:
-                raise RuntimeError(
-                    "HyV4DecodeStepGraph: missing boundary-synced group batch size; "
-                    "set rank token counts before decode"
-                )
-            group_size = self.tp_size * ntp
+            raise RuntimeError(
+                "HyV4DecodeStepGraph: missing boundary-synced group batch size; "
+                "set_rank_token_counts must run before decode"
+            )
         if int(local_bsz) < 0 or int(local_bsz) > group_size:
             raise RuntimeError(
                 f"HyV4DecodeStepGraph: local batch {local_bsz} exceeds boundary-synced "

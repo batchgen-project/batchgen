@@ -1320,7 +1320,8 @@ def test_symmetric_init_tp_group_consensus(peer_fail_phase, monkeypatch, caplog)
     cpu_empty, cpu_ones, cpu_tensor = torch.empty, torch.ones, torch.tensor
     rendezvous_calls = []
     reduce_step = {"n": 0}
-    fail_on_step = {"ar_alloc": 1, "ar_probe": 2, "h2d_alloc": 3, "h2d_probe": 4}[peer_fail_phase]
+    # Step 1 is the coordinated PyNccl NCCLLibrary availability check on tp_group.
+    fail_on_step = {"ar_alloc": 2, "ar_probe": 3, "h2d_alloc": 4, "h2d_probe": 5}[peer_fail_phase]
 
     def fake_all_reduce(flag, *, op=None, group=None):
         reduce_step["n"] += 1
@@ -1338,7 +1339,8 @@ def test_symmetric_init_tp_group_consensus(peer_fail_phase, monkeypatch, caplog)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
     import batchgen.distributed.device_communicators.pynccl as pynccl_mod
-    monkeypatch.setattr(pynccl_mod, "PyNcclCommunicator", lambda *a, **kw: SimpleNamespace(available=False))
+    monkeypatch.setattr(pynccl_mod, "NCCLLibrary", lambda *a, **kw: object())
+    monkeypatch.setattr(pynccl_mod, "PyNcclCommunicator", lambda *a, **kw: SimpleNamespace(available=True))
     monkeypatch.setattr(torch, "empty", lambda shape, **kw: cpu_empty(shape, **{**kw, "device": "cpu"}))
     monkeypatch.setattr(torch, "ones", lambda shape, **kw: cpu_ones(shape, **{**kw, "device": "cpu"}))
     monkeypatch.setattr(torch, "tensor", lambda data, **kw: cpu_tensor(data, **{**kw, "device": "cpu"}))

@@ -382,19 +382,71 @@ def test_one_hop_constructor_allocates_pynccl(monkeypatch, dp):
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda _: list(range(dp)))
-    monkeypatch.setattr(dist, "all_reduce", lambda *args, **kw: None)
+    all_reduce_calls = []
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        all_reduce_calls.append((int(tensor.item()), op, group))
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
     original_tensor = torch.tensor
     monkeypatch.setattr(torch, "tensor", lambda *a, **kw:
                         original_tensor(*a, **{**kw, "device": "cpu"}))
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(pynccl, "NCCLLibrary", lambda *a, **kw: object())
     comm = SimpleNamespace(available=True)
     allocate = Mock(return_value=comm)
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
     graph = _graph(dp=dp, tp=1, device="cuda", group=group)
+    assert all_reduce_calls[0] == (1, dist.ReduceOp.MIN, group)
     allocate.assert_called_once_with(group, device=torch.device("cuda"))
     assert graph._dp_comm is comm
+
+
+def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monkeypatch):
+    import batchgen.distributed.device_communicators.pynccl as pynccl
+
+    class Group:
+        pass
+
+    group = Group()
+    monkeypatch.setattr(dist, "ProcessGroup", Group)
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda _: [0, 1])
+    original_tensor = torch.tensor
+    monkeypatch.setattr(torch, "tensor", lambda *a, **kw:
+                        original_tensor(*a, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+
+    # Case 1: Local rank fails NCCLLibrary() -> coordinates MIN all_reduce and raises preserving cause.
+    root_err = OSError("libnccl.so.2 missing")
+    monkeypatch.setattr(pynccl, "NCCLLibrary", Mock(side_effect=root_err))
+    allocate = Mock()
+    monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
+    seen_min = []
+    monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: seen_min.append(int(t.item())))
+    with pytest.raises(RuntimeError, match="NCCL library unavailable") as exc_info:
+        _graph(dp=2, tp=1, device="cuda", group=group)
+    assert exc_info.value.__cause__ is root_err
+    assert seen_min == [0]
+    allocate.assert_not_called()
+
+    # Case 2: Remote peer failed NCCLLibrary() (MIN reduces 1 -> 0) -> healthy rank fails before bootstrap.
+    monkeypatch.setattr(pynccl, "NCCLLibrary", lambda *a, **kw: object())
+    monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: t.fill_(0))
+    with pytest.raises(RuntimeError, match="NCCL library unavailable"):
+        _graph(dp=2, tp=1, device="cuda", group=group)
+    allocate.assert_not_called()
+
+    # Case 3: NCCLLibrary probes ok on all ranks, but PyNcclCommunicator returns available=False -> fail fast.
+    monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: None)
+    monkeypatch.setattr(pynccl, "PyNcclCommunicator", Mock(return_value=SimpleNamespace(available=False)))
+    with pytest.raises(RuntimeError, match="refusing silent ProcessGroup fallback"):
+        _graph(dp=2, tp=1, device="cuda", group=group)
 
 
 @pytest.fixture
@@ -425,7 +477,7 @@ def test_empty_world_and_over_bucket(batch, expected, resident, no_gloo, caplog)
         assert "exceeds top bucket 128" in caplog.text
 
 
-@pytest.mark.parametrize("exact,ntp,local", [(96, 100, 97), (None, 12, 97), (None, 0, 0), (None, None, 1)])
+@pytest.mark.parametrize("exact,ntp,local", [(96, 100, 97), (None, 12, 95), (None, 12, 97), (None, 0, 0), (None, None, 1)])
 def test_missing_or_exceeded_boundary_fails_closed(exact, ntp, local, resident, no_gloo):
     graph = _graph()
     graph.dp_gloo_group = object()
@@ -435,13 +487,18 @@ def test_missing_or_exceeded_boundary_fails_closed(exact, ntp, local, resident, 
         graph._synced_bucket(local)
 
 
-def test_secondary_boundary_source_and_single_dp(resident, no_gloo):
+def test_single_dp_and_monotonic_boundary_generation(resident, no_gloo):
     graph = _graph()
     resident.num_tokens_per_rank = 12
-    assert graph._synced_bucket(0) == 96
+    # Missing exact boundary count MUST fail closed even when class-level ntp is populated.
+    with pytest.raises(RuntimeError, match="boundary-synced"):
+        graph._synced_bucket(0)
+    graph.set_synced_max_group_batch(96, generation=3)
     assert graph._synced_bucket(95) == 96
+    with pytest.raises(ValueError, match="stale boundary generation"):
+        graph.set_synced_max_group_batch(16, generation=2)
     graph.dp_size = 1
-    graph.set_synced_max_group_batch(128)
+    graph.set_synced_max_group_batch(128, generation=4)
     assert graph._synced_bucket(1) == 1
     assert graph._synced_bucket(0) is None
 
@@ -471,12 +528,17 @@ def test_boundary_cache_survives_begin_end_steps(monkeypatch, resident, no_gloo)
 def test_manager_boundary_order_invalidates_then_propagates_exact_max(resident, no_gloo):
     manager = HyV4ParallelStrategyManager.__new__(HyV4ParallelStrategyManager)
     manager.world_size = 32
+    manager._boundary_generation = 0
     manager._decode_graph = _graph()
     manager.set_rank_token_counts(torch.full((32,), 128, dtype=torch.int64))
+    gen1 = manager._boundary_generation
+    assert manager._decode_graph._boundary_generation == gen1
     manager.set_num_tokens_per_rank(1)
     assert manager._synced_max_group_batch is None
     assert manager._decode_graph._synced_max_group_batch is None
-    assert manager._decode_graph._synced_bucket(0) == 8
+    assert manager._boundary_generation == gen1 + 1
+    with pytest.raises(RuntimeError, match="boundary-synced"):
+        manager._decode_graph._synced_bucket(0)
     counts = torch.tensor([0, 1, 2, 4], dtype=torch.int64).repeat_interleave(8)
     manager.set_rank_token_counts(counts)
     assert manager._synced_max_group_batch == 4
@@ -486,7 +548,8 @@ def test_manager_boundary_order_invalidates_then_propagates_exact_max(resident, 
     assert manager._decode_graph._synced_bucket(1) == 4
     manager.set_num_tokens_per_rank(12)
     assert manager._synced_max_group_batch is None
-    assert manager._decode_graph._synced_bucket(0) == 96
+    with pytest.raises(RuntimeError, match="boundary-synced"):
+        manager._decode_graph._synced_bucket(0)
 
 
 @pytest.mark.parametrize("counts", [torch.zeros(31, dtype=torch.int64),
@@ -556,3 +619,177 @@ def test_one_hop_communication_errors_propagate(monkeypatch, operation):
         else:
             graph._dp_reduce_scatter(torch.empty(3, 5), torch.ones(12, 5))
     failure.assert_called_once()
+
+
+def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
+    """Live 8-GPU TP2xDP4=EP8 verification of HyV4DecodeStepGraph DP4 PyNccl helpers.
+
+    Run under:
+      torchrun --standalone --nproc_per_node=8 -m pytest -v \\
+        tests/test_hy4_wave5_optimizations.py -k distributed_dp4_pynccl
+    """
+    import os
+
+    world_size_env = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size_env != 8 or not torch.cuda.is_available() or torch.cuda.device_count() < 8:
+        pytest.skip("requires 8-GPU torchrun (WORLD_SIZE=8 with >=8 CUDA devices)")
+
+    created_pg = False
+    if not dist.is_initialized():
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl")
+        created_pg = True
+
+    try:
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        assert world_size == 8
+        device = torch.device(f"cuda:{rank}")
+        torch.cuda.set_device(device)
+
+        tp_size, dp_size = 2, 4
+        tp_rank = rank % tp_size
+        dp_rank = rank // tp_size
+        tp_groups = [
+            dist.new_group([d * tp_size + t for t in range(tp_size)])
+            for d in range(dp_size)
+        ]
+        dp_groups = [
+            dist.new_group([d * tp_size + t for d in range(dp_size)])
+            for t in range(tp_size)
+        ]
+        tp_group = tp_groups[dp_rank]
+        dp_group = dp_groups[tp_rank]
+
+        graph = HyV4DecodeStepGraph(
+            torch.nn.Module(),
+            _small_config(),
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            tp_group=tp_group,
+            dp_group=dp_group,
+            max_context_length=32,
+            shared_expert_weights={},
+            buckets=(4, 8, 16, 32, 64),
+        )
+        assert graph._dp_comm is not None and graph._dp_comm.available
+        assert graph._tp_comm is not None and graph._tp_comm.available
+        assert graph._dp_ranks == tuple(d * tp_size + tp_rank for d in range(dp_size))
+
+        hidden = 128
+
+        # 1. Verify strict boundary-synced bucket selection across uneven + empty DP ranks.
+        # DP groups have active rows [4, 0, 12, 8] -> synced max group batch = 12 -> bucket 16.
+        dp_active_counts = [4, 0, 12, 8]
+        all_counts = torch.tensor(
+            [c for c in dp_active_counts for _ in range(tp_size)],
+            dtype=torch.int64,
+            device=device,
+        )
+        local_bsz = dp_active_counts[dp_rank]
+        graph.set_synced_max_group_batch(int(all_counts.max().item()), generation=1)
+        assert graph._synced_bucket(local_bsz) == 16
+
+        # 2. Capture live CUDA graphs for TWO distinct buckets (16 and 64) exercising BOTH
+        #    _dp_all_gather (BF16 + int32) and _dp_reduce_scatter (BF16 FP32-accum kernel).
+        captured = {}
+        for bucket in (16, 64):
+            m = bucket // tp_size  # post-TP-scatter rows per rank
+            ag_in = torch.zeros((m, hidden), dtype=torch.bfloat16, device=device)
+            ag_out = torch.empty((dp_size * m, hidden), dtype=torch.bfloat16, device=device)
+            idx_in = torch.zeros((m,), dtype=torch.int32, device=device)
+            idx_out = torch.empty((dp_size * m,), dtype=torch.int32, device=device)
+            rs_in = torch.zeros((dp_size * m, hidden), dtype=torch.bfloat16, device=device)
+            rs_out = torch.empty((m, hidden), dtype=torch.bfloat16, device=device)
+
+            # Warmup on a non-default capture stream so Triton/PyNccl are initialized before capture.
+            cap_stream = torch.cuda.Stream(device=device)
+            cap_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(cap_stream):
+                graph._dp_all_gather(ag_out, ag_in)
+                graph._dp_all_gather(idx_out, idx_in)
+                graph._dp_reduce_scatter(rs_out, rs_in)
+            torch.cuda.current_stream(device).wait_stream(cap_stream)
+            torch.cuda.synchronize(device)
+            dist.barrier()
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=cap_stream):
+                graph._dp_all_gather(ag_out, ag_in)
+                graph._dp_all_gather(idx_out, idx_in)
+                graph._dp_reduce_scatter(rs_out, rs_in)
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            captured[bucket] = (g, ag_in, ag_out, idx_in, idx_out, rs_in, rs_out)
+
+        # 3. Replay sequence across bucket switches (16 -> 64 -> 16 -> 64), uneven/empty DP ranks,
+        #    and catastrophic-cancellation BF16 values ([256.0, 1.0, -256.0, 0.5] -> sum=1.5).
+        schedule = [
+            (2, [4, 0, 12, 8], 16, True),
+            (3, [64, 32, 0, 48], 64, False),
+            (4, [0, 0, 16, 2], 16, False),
+            (5, [50, 60, 40, 0], 64, True),
+        ]
+        cancel_vals = [256.0, 1.0, -256.0, 0.5]
+        for gen_id, active_rows, expected_bucket, use_cancel in schedule:
+            max_rows = max(active_rows)
+            graph.set_synced_max_group_batch(max_rows, generation=gen_id)
+            bucket = graph._synced_bucket(active_rows[dp_rank])
+            assert bucket == expected_bucket
+            m = bucket // tp_size
+            g, ag_in, ag_out, idx_in, idx_out, rs_in, rs_out = captured[bucket]
+
+            rng = torch.Generator(device=device).manual_seed(1000 + gen_id * 37 + rank)
+            local_active = (active_rows[dp_rank] + tp_size - 1) // tp_size
+            x_local = torch.zeros((m, hidden), dtype=torch.bfloat16, device=device)
+            if local_active > 0:
+                x_local[:local_active].copy_(
+                    torch.randn((local_active, hidden), generator=rng, device=device, dtype=torch.bfloat16)
+                )
+            i_local = torch.full((m,), -1, dtype=torch.int32, device=device)
+            if local_active > 0:
+                i_local[:local_active].copy_(
+                    torch.arange(local_active, dtype=torch.int32, device=device) + rank * 1000 + gen_id * 10
+                )
+            if use_cancel:
+                rs_src = torch.full(
+                    (dp_size * m, hidden), cancel_vals[dp_rank], dtype=torch.bfloat16, device=device
+                )
+            else:
+                rs_src = torch.randn((dp_size * m, hidden), generator=rng, device=device, dtype=torch.bfloat16)
+
+            ag_in.copy_(x_local)
+            idx_in.copy_(i_local)
+            rs_in.copy_(rs_src)
+            ag_out.zero_()
+            idx_out.fill_(-99)
+            rs_out.zero_()
+
+            g.replay()
+            torch.cuda.synchronize(device)
+
+            # Reference via PyTorch ProcessGroup NCCL collectives (FP32 reference for RS).
+            ref_ag = torch.empty_like(ag_out)
+            dist.all_gather_into_tensor(ref_ag, x_local, group=dp_group)
+            ref_idx = torch.empty_like(idx_out)
+            dist.all_gather_into_tensor(ref_idx, i_local, group=dp_group)
+            ref_rs_fp32 = torch.empty((m, hidden), dtype=torch.float32, device=device)
+            dist.reduce_scatter_tensor(
+                ref_rs_fp32, rs_src.to(torch.float32), op=dist.ReduceOp.SUM, group=dp_group
+            )
+            ref_rs = ref_rs_fp32.to(torch.bfloat16)
+
+            assert torch.equal(ag_out.view(torch.int16), ref_ag.view(torch.int16))
+            assert torch.equal(idx_out, ref_idx)
+            if use_cancel:
+                assert torch.equal(rs_out, torch.full_like(rs_out, 1.5))
+            else:
+                assert torch.allclose(rs_out, ref_rs, rtol=1e-2, atol=1e-2)
+            dist.barrier()
+    finally:
+        if created_pg:
+            dist.destroy_process_group()
