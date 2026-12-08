@@ -88,6 +88,16 @@ class DecodeRoundAsyncChannel:
     def has_pending_kv_appends(self) -> bool:
         return bool(self._pending_kv_append_tasks or self._pending_kv_append_tensors)
 
+    def has_deferred_kv_append_wait_errors(self) -> bool:
+        return bool(self._deferred_kv_append_wait_errors)
+
+    def needs_shutdown_quiesce(self) -> bool:
+        return (
+            self.has_pending_kv_appends()
+            or self.has_pending_async_load()
+            or self.has_deferred_kv_append_wait_errors()
+        )
+
     def record_kv_append(self, task: Any, *tensors: Any) -> int:
         self._pending_kv_append_tensors.extend(t for t in tensors if t is not None)
         if task is not None:
@@ -123,6 +133,12 @@ class DecodeRoundAsyncChannel:
         self._pending_async_load_task = task
         if pointer_bundle is not None:
             self._set_async_load_tensors(pointer_bundle)
+
+    def update_async_load_task(self, task: Any) -> None:
+        """Upgrade a registered partial load without releasing its pointers."""
+        if not self.has_pending_async_load():
+            raise RuntimeError("Cannot update an async KV load before registering it")
+        self._pending_async_load_task = task
 
     def hold_async_load_tensors(self, pointer_bundle: Any) -> None:
         """Retain the pointers used by a launched async host-to-GPU load."""
@@ -201,8 +217,8 @@ def quiesce_decode_for_cohort_shutdown(
         try:
             if pending_async_task is not None:
                 pending_async_task.wait()
-                if on_async_load_drained is not None:
-                    on_async_load_drained()
+            if on_async_load_drained is not None:
+                on_async_load_drained()
         except BaseException:
             quiesced = False
             logging.warning(

@@ -94,13 +94,14 @@ MODULE_CONTRACT = {
         "releases precede acquisitions, because the pages an acquisition needs are the ones a release just freed.",
         "the completion read precedes the releases and the completion send follows them, so a completed sequence's tokens are read while its pages still exist.",
         "the page table is rebuilt after every page set changes, once.",
+        "with task upgrade enabled, a dual load registers its primary task and pointer bundle before auxiliary launch, then upgrades the task after both launches succeed.",
     ),
 }
 
 import logging
 import time
 from dataclasses import dataclass
-from typing import Callable, List
+from typing import Callable, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -163,6 +164,7 @@ class BoundaryExecutor:
         t0: float,
         *,
         register_async_load: Callable[[object, object], None],
+        upgrade_async_load: Optional[Callable[[object], None]] = None,
         kv_capacity_engine: KVCapacityEngine | None = None,
     ):
         """Carry out the broadcast boundary decisions on this rank.
@@ -174,6 +176,8 @@ class BoundaryExecutor:
         ``async_load_tensors`` is the pointer bundle of a load launched here,
         or None when no load was launched. Register the task and its pointers
         with the round owner at launch, before any further page-table work.
+        With ``upgrade_async_load``, register the primary half before launching
+        the auxiliary half, then replace the task with the completed pair.
         """
         kv = (
             kv_capacity_engine
@@ -800,8 +804,17 @@ class BoundaryExecutor:
                             gpu_manager, new_load_global, existing_global_ids
                         )
                         async_load_tensors = pointers
-                        new_async_task = kv._launch_dual_host_kv_load(ctx, pointers)
-                        register_async_load(new_async_task, pointers)
+                        if upgrade_async_load is not None:
+                            new_async_task = kv._launch_dual_host_kv_load(
+                                ctx, pointers,
+                                on_primary_launched=lambda primary_task: register_async_load(
+                                    primary_task, pointers
+                                ),
+                            )
+                            upgrade_async_load(new_async_task)
+                        else:
+                            new_async_task = kv._launch_dual_host_kv_load(ctx, pointers)
+                            register_async_load(new_async_task, pointers)
                     else:
                         gpu_manager.rebuild_page_table(new_load_global)
                         k_ptrs, v_ptrs = gpu_manager.get_padded_3d_page_pointers()

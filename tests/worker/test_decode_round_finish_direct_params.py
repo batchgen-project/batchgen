@@ -122,6 +122,7 @@ def test_round_finish_harvests_and_logs_probe_on_rank_zero(finish_inputs, action
 
     assert actions.mock_calls == [
         call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.on_async_load_complete(),
         call.perf_counter(),
         call.step_counters.end_round(100.0),
         call.step_counters.maybe_emit(100.0, 17.0),
@@ -133,3 +134,31 @@ def test_round_finish_harvests_and_logs_probe_on_rank_zero(finish_inputs, action
         call.disable_decode_watchdog(),
     ]
     assert caplog.messages == ["decode probe report"]
+
+
+def test_round_finish_clears_pointer_only_load(finish_inputs, actions):
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+
+    channel = DecodeRoundAsyncChannel()
+    channel.register_async_load(None, object())
+    finish_inputs.update(
+        pending_async_task=channel.pending_async_load_task,
+        on_async_load_complete=channel.clear_async_load,
+    )
+    finish_decode_round(**finish_inputs)
+    assert not channel.has_pending_async_load()
+    actions.synchronize.assert_not_called()
+
+
+def test_round_finish_retains_load_when_wait_fails(finish_inputs, actions):
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+
+    channel = DecodeRoundAsyncChannel()
+    channel.register_async_load(actions.pending_async_task, "pointers")
+    finish_inputs["on_async_load_complete"] = channel.clear_async_load
+    actions.pending_async_task.wait.side_effect = RuntimeError("load failed")
+    with pytest.raises(RuntimeError, match="load failed"):
+        finish_decode_round(**finish_inputs)
+    assert channel.has_pending_async_load()
+    assert channel.async_load_tensors == ("pointers",)
+    actions.teardown_decode_model_state.assert_not_called()

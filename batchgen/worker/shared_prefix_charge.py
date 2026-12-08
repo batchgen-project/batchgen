@@ -31,6 +31,8 @@ to two owners.  ``savepoint``/``rollback`` exist because a charge is the first
 phase of a two-phase acquire: the second phase (the real allocation, behind a
 fresh collective snapshot) can still reject the wave, and without a rollback
 every rejection would leak the charge and shrink the pool forever.
+The savepoint covers a charge-only window: no ``release()`` may occur between
+``savepoint()`` and ``rollback()``. It snapshots counts, not released pages.
 """
 
 from __future__ import annotations
@@ -230,11 +232,20 @@ class SharedPrefixLedger:
     # --------------------------------------------------------- two-phase use
 
     def savepoint(self) -> Tuple[Tuple[int, int], ...]:
-        """Snapshot the refcounts so a failed second phase can be undone."""
+        """Snapshot refcounts for a charge-only window with no ``release()``.
+
+        Page geometry is retained by the ledger, not copied into this tuple.
+        Releasing a reader invalidates outstanding savepoints; rollback does
+        not restore physical allocations or page geometry removed by release.
+        """
         return tuple(sorted(self._refcounts.items()))
 
     def rollback(self, savepoint: Tuple[Tuple[int, int], ...]) -> None:
-        """Restore a ``savepoint``, undoing every charge taken since it.
+        """Restore a ``savepoint``, undoing charges in a charge-only window.
+
+        Interleaved ``release()`` is unsupported. If it removed a saved key,
+        reject the snapshot before mutating anything; never recreate counts
+        for pages the ledger no longer holds.
 
         A rejected reservation must leave the ledger exactly as the wave found
         it.  Restoring the counts wholesale (rather than releasing row by row)

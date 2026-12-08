@@ -28,7 +28,7 @@ MODULE_CONTRACT = {
 
 import logging
 from dataclasses import dataclass
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 from batchgen.eventlog.process import native_log_level
 from batchgen.native_loader import core_engine as bg_lib
@@ -498,7 +498,14 @@ class DualHostKVCoordinator:
 		aux_k_device_ptrs,
 		aux_v_device_ptrs,
 		tensors=None,
+		on_primary_launched: Optional[Callable[[Any], None]] = None,
 	) -> DualAsyncKVTask:
+		"""Launch both loads, handing off the primary before auxiliary launch.
+
+		The callback assumes ownership of the primary task and all pointer
+		keepalives so an auxiliary launch error can use the owner's bounded
+		drain. Without a callback, this method drains the primary on failure.
+		"""
 		aux = self.require_auxiliary("async_load_layer_paged_kv_to_device_dual")
 		if primary_active_page_counts.tolist() != aux_active_page_counts.tolist():
 			raise RuntimeError(
@@ -512,6 +519,8 @@ class DualHostKVCoordinator:
 			k_device_ptrs=primary_k_device_ptrs,
 			v_device_ptrs=primary_v_device_ptrs,
 		)
+		if on_primary_launched is not None:
+			on_primary_launched(primary_task)
 		try:
 			aux_task = aux.async_load_layer_paged_kv_to_device(
 				sequence_ids=sequence_ids,
@@ -520,6 +529,9 @@ class DualHostKVCoordinator:
 				v_device_ptrs=aux_v_device_ptrs,
 			)
 		except Exception as aux_launch_error:
+			if on_primary_launched is not None:
+				# The round channel retains primary + pointers for bounded quiesce.
+				raise aux_launch_error
 			try:
 				primary_task.wait()
 			except Exception as primary_wait_error:
