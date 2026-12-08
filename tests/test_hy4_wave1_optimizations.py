@@ -1320,8 +1320,8 @@ def test_symmetric_init_tp_group_consensus(peer_fail_phase, monkeypatch, caplog)
     cpu_empty, cpu_ones, cpu_tensor = torch.empty, torch.ones, torch.tensor
     rendezvous_calls = []
     reduce_step = {"n": 0}
-    # Step 1 is the coordinated PyNccl NCCLLibrary availability check on tp_group.
-    fail_on_step = {"ar_alloc": 2, "ar_probe": 3, "h2d_alloc": 4, "h2d_probe": 5}[peer_fail_phase]
+    # Steps 1-2 are the coordinated PyNccl NCCLLibrary + availability consensus on tp_group.
+    fail_on_step = {"ar_alloc": 3, "ar_probe": 4, "h2d_alloc": 5, "h2d_probe": 6}[peer_fail_phase]
 
     def fake_all_reduce(flag, *, op=None, group=None):
         reduce_step["n"] += 1

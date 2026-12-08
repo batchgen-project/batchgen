@@ -335,10 +335,7 @@ class HyV4DecodeStepGraph:
             and dist.is_available()
             and dist.is_initialized()
         ):
-            if self.dp_size > 1 and self.dp_group is not None:
-                self._dp_comm = self._init_pynccl_comm(self.dp_group, "dp")
-            if self.tp_size > 1 and self.tp_group is not None:
-                self._tp_comm = self._init_pynccl_comm(self.tp_group, "tp")
+            self._init_pynccl_comms()
             torch.cuda.synchronize(self.device)
         self.max_context_length = int(max_context_length)
         self.shared_expert_weights = dict(shared_expert_weights)
@@ -704,6 +701,9 @@ class HyV4DecodeStepGraph:
         elif (local.is_cuda and self.device.type == "cuda"
                 and 2 <= self.dp_size <= 4 and self._dp_ranks is not None
                 and self.dp_group is not None):
+            self._warn_fallback(
+                "DP all-gather using non-primary ProcessGroup batch_isend_irecv path"
+            )
             m = local.shape[0]
             if (dp_gathered.shape != (self.dp_size * m, *local.shape[1:])
                     or dp_gathered.dtype != local.dtype
@@ -722,9 +722,17 @@ class HyV4DecodeStepGraph:
             for req in dist.batch_isend_irecv(ops):
                 req.wait()
         elif self._dp_comm is not None:
+            if local.is_cuda and self.device.type == "cuda":
+                self._warn_fallback(
+                    "DP all-gather using non-primary PyNccl collective path"
+                )
             with self._dp_comm.change_state(enable=True):
                 self._dp_comm.all_gather(dp_gathered, local)
         else:
+            if local.is_cuda and self.device.type == "cuda":
+                self._warn_fallback(
+                    "DP all-gather using non-primary ProcessGroup all_gather_into_tensor path"
+                )
             dist.all_gather_into_tensor(dp_gathered, local, group=self.dp_group)
 
     def _dp_reduce_scatter(self, my_slice: torch.Tensor, tp_reduced: torch.Tensor) -> None:
@@ -779,6 +787,9 @@ class HyV4DecodeStepGraph:
         elif (tp_reduced.is_cuda and self.device.type == "cuda"
                 and 2 <= self.dp_size <= 4 and self._dp_ranks is not None
                 and self.dp_group is not None):
+            self._warn_fallback(
+                "DP reduce-scatter using non-primary ProcessGroup all_to_all_single path"
+            )
             if (tp_reduced.shape != (self.dp_size * my_slice.shape[0], *my_slice.shape[1:])
                     or my_slice.dtype != tp_reduced.dtype
                     or my_slice.device != tp_reduced.device
@@ -800,9 +811,17 @@ class HyV4DecodeStepGraph:
                     recv_buf.view(self.dp_size, *my_slice.shape), dim=0, dtype=torch.float32,
                 ).to(my_slice.dtype))
         elif self._dp_comm is not None:
+            if tp_reduced.is_cuda and self.device.type == "cuda":
+                self._warn_fallback(
+                    "DP reduce-scatter using non-primary PyNccl collective path"
+                )
             with self._dp_comm.change_state(enable=True):
                 self._dp_comm.reduce_scatter(my_slice, tp_reduced, op=ReduceOp.SUM)
         else:
+            if tp_reduced.is_cuda and self.device.type == "cuda":
+                self._warn_fallback(
+                    "DP reduce-scatter using non-primary ProcessGroup reduce_scatter_tensor path"
+                )
             dist.reduce_scatter_tensor(my_slice, tp_reduced, op=ReduceOp.SUM, group=self.dp_group)
 
     def _h2d_gather(self, local: torch.Tensor) -> torch.Tensor:
@@ -1422,40 +1441,117 @@ class HyV4DecodeStepGraph:
         rows = raw_table[:, :cols]
         return rows if rows.dtype == torch.int32 else rows.to(dtype=torch.int32)
 
-    def _init_pynccl_comm(self, group, label: str):
-        """Coordinate NCCL library availability across the group and fail fast."""
-        import batchgen.distributed.device_communicators.pynccl as pynccl_mod
-
-        local_exc: Optional[Exception] = None
-        try:
-            pynccl_mod.NCCLLibrary()
-        except Exception as exc:
-            local_exc = exc
-            logger.error(
-                "HyV4DecodeStepGraph rank %d: NCCL library load failed for %s group: %s",
-                self.rank,
-                label,
-                exc,
-            )
-        ok = torch.tensor(
-            [0 if local_exc is not None else 1],
+    def _world_all_ok(self, local_ok: bool) -> bool:
+        """Unanimous consensus across all participating ranks (orthogonal DP x TP safe)."""
+        flag = torch.tensor(
+            [1 if local_ok else 0],
             dtype=torch.int32,
             device=self.device,
         )
-        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-        if int(ok.item()) == 0:
+        need_dp = self.dp_size > 1 and self.dp_group is not None
+        need_tp = self.tp_size > 1 and self.tp_group is not None
+        real_pg = (
+            (need_dp and isinstance(self.dp_group, dist.ProcessGroup))
+            or (need_tp and isinstance(self.tp_group, dist.ProcessGroup))
+        )
+        if real_pg:
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        else:
+            if need_dp:
+                dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.dp_group)
+            if need_tp:
+                dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.tp_group)
+        return int(flag.item()) == 1
+
+    def _init_pynccl_comms(self) -> None:
+        """Coordinate NCCL load and PyNccl init globally across all DP x TP ranks."""
+        need_dp = self.dp_size > 1 and self.dp_group is not None
+        need_tp = self.tp_size > 1 and self.tp_group is not None
+        if not need_dp and not need_tp:
+            return
+        import batchgen.distributed.device_communicators.pynccl as pynccl_mod
+
+        # Phase 1: Global NCCL library load consensus BEFORE any subgroup bootstrap.
+        load_exc: Optional[Exception] = None
+        try:
+            pynccl_mod.NCCLLibrary()
+        except Exception as exc:
+            load_exc = exc
+            logger.error(
+                "HyV4DecodeStepGraph rank %d: NCCL library load failed: %s",
+                self.rank,
+                exc,
+            )
+        if not self._world_all_ok(load_exc is None):
             raise RuntimeError(
                 f"HyV4DecodeStepGraph rank {self.rank}: NCCL library unavailable "
-                f"for {label} PyNcclCommunicator; refusing uncoordinated bootstrap "
+                "on one or more ranks; refusing uncoordinated DP/TP PyNccl bootstrap "
                 "or silent ProcessGroup fallback"
-            ) from local_exc
-        comm = pynccl_mod.PyNcclCommunicator(group, device=self.device)
-        if not comm.available:
-            raise RuntimeError(
-                f"HyV4DecodeStepGraph rank {self.rank}: PyNcclCommunicator "
-                f"unavailable for {label} group; refusing silent ProcessGroup fallback"
-            )
-        return comm
+            ) from load_exc
+
+        # Phase 2a: Construct DP PyNccl communicator and verify world-wide readiness
+        # BEFORE any rank enters the orthogonal TP communicator bootstrap.
+        dp_comm = None
+        if need_dp:
+            dp_exc: Optional[Exception] = None
+            try:
+                dp_comm = pynccl_mod.PyNcclCommunicator(self.dp_group, device=self.device)
+            except Exception as exc:
+                dp_exc = exc
+                logger.error(
+                    "HyV4DecodeStepGraph rank %d: DP PyNcclCommunicator init failed: %s",
+                    self.rank,
+                    exc,
+                )
+            if not self._world_all_ok(
+                dp_exc is None and dp_comm is not None and bool(dp_comm.available)
+            ):
+                if dp_comm is not None and hasattr(dp_comm, "destroy"):
+                    try:
+                        dp_comm.destroy()
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "HyV4DecodeStepGraph rank %d: DP cleanup destroy failed: %s",
+                            self.rank,
+                            cleanup_exc,
+                        )
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: DP PyNcclCommunicator "
+                    "unavailable on one or more ranks; refusing silent ProcessGroup fallback"
+                ) from dp_exc
+
+        # Phase 2b: Construct TP PyNccl communicator and verify world-wide readiness.
+        tp_comm = None
+        if need_tp:
+            tp_exc: Optional[Exception] = None
+            try:
+                tp_comm = pynccl_mod.PyNcclCommunicator(self.tp_group, device=self.device)
+            except Exception as exc:
+                tp_exc = exc
+                logger.error(
+                    "HyV4DecodeStepGraph rank %d: TP PyNcclCommunicator init failed: %s",
+                    self.rank,
+                    exc,
+                )
+            if not self._world_all_ok(
+                tp_exc is None and tp_comm is not None and bool(tp_comm.available)
+            ):
+                for comm in (dp_comm, tp_comm):
+                    if comm is not None and hasattr(comm, "destroy"):
+                        try:
+                            comm.destroy()
+                        except Exception as cleanup_exc:
+                            logger.warning(
+                                "HyV4DecodeStepGraph rank %d: cleanup destroy failed: %s",
+                                self.rank,
+                                cleanup_exc,
+                            )
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: TP PyNcclCommunicator "
+                    "unavailable on one or more ranks; refusing silent ProcessGroup fallback"
+                ) from tp_exc
+        self._dp_comm = dp_comm
+        self._tp_comm = tp_comm
 
     def set_synced_max_group_batch(
         self,
@@ -1468,7 +1564,28 @@ class HyV4DecodeStepGraph:
             type(max_group_batch) is not int or max_group_batch < 0
         ):
             raise ValueError("HyV4DecodeStepGraph: max group batch must be a nonnegative int")
-        if generation is not None:
+        if self.dp_size > 1:
+            if generation is None:
+                raise ValueError(
+                    "HyV4DecodeStepGraph: boundary generation is required when dp_size > 1"
+                )
+            if type(generation) is not int or generation < 0:
+                raise ValueError("HyV4DecodeStepGraph: boundary generation must be a nonnegative int")
+            if generation < self._boundary_generation:
+                raise ValueError(
+                    "HyV4DecodeStepGraph: stale boundary generation "
+                    f"{generation} < {self._boundary_generation}"
+                )
+            if (
+                generation == self._boundary_generation
+                and max_group_batch != self._synced_max_group_batch
+            ):
+                raise ValueError(
+                    "HyV4DecodeStepGraph: conflicting update at boundary generation "
+                    f"{generation} ({self._synced_max_group_batch!r} -> {max_group_batch!r})"
+                )
+            self._boundary_generation = generation
+        elif generation is not None:
             if type(generation) is not int or generation < 0:
                 raise ValueError("HyV4DecodeStepGraph: boundary generation must be a nonnegative int")
             if generation < self._boundary_generation:

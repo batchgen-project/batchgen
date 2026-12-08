@@ -399,7 +399,8 @@ def test_one_hop_constructor_allocates_pynccl(monkeypatch, dp):
     allocate = Mock(return_value=comm)
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
     graph = _graph(dp=dp, tp=1, device="cuda", group=group)
-    assert all_reduce_calls[0] == (1, dist.ReduceOp.MIN, group)
+    assert all_reduce_calls[0] == (1, dist.ReduceOp.MIN, None)
+    assert all_reduce_calls[1] == (1, dist.ReduceOp.MIN, None)
     allocate.assert_called_once_with(group, device=torch.device("cuda"))
     assert graph._dp_comm is comm
 
@@ -422,17 +423,17 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
 
-    # Case 1: Local rank fails NCCLLibrary() -> coordinates MIN all_reduce and raises preserving cause.
+    # Case 1: Local rank fails NCCLLibrary() -> coordinates global MIN all_reduce and raises preserving cause.
     root_err = OSError("libnccl.so.2 missing")
     monkeypatch.setattr(pynccl, "NCCLLibrary", Mock(side_effect=root_err))
     allocate = Mock()
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
     seen_min = []
-    monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: seen_min.append(int(t.item())))
+    monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: seen_min.append((int(t.item()), group)))
     with pytest.raises(RuntimeError, match="NCCL library unavailable") as exc_info:
         _graph(dp=2, tp=1, device="cuda", group=group)
     assert exc_info.value.__cause__ is root_err
-    assert seen_min == [0]
+    assert seen_min == [(0, None)]
     allocate.assert_not_called()
 
     # Case 2: Remote peer failed NCCLLibrary() (MIN reduces 1 -> 0) -> healthy rank fails before bootstrap.
@@ -449,6 +450,90 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
         _graph(dp=2, tp=1, device="cuda", group=group)
 
 
+@pytest.mark.parametrize("fail_phase", ["nccl_load", "dp_comm_unavailable", "tp_comm_unavailable"])
+def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeypatch, fail_phase):
+    """Single-rank failure on rank 0 aborts ALL 32 ranks across orthogonal DP4 x TP8 groups."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    import batchgen.distributed.device_communicators.pynccl as pynccl
+
+    class MinGroup:
+        def __init__(self, size):
+            self.inputs = [None] * size
+            self.outputs = [None] * size
+            self.barrier = threading.Barrier(size, timeout=5.0)
+
+        def reduce(self, rank, tensor):
+            self.inputs[rank], self.outputs[rank] = tensor.clone(), tensor
+            self.barrier.wait()
+            if rank == 0:
+                mn = torch.stack(self.inputs).amin(0)
+                for out in self.outputs:
+                    out.copy_(mn)
+            self.barrier.wait()
+
+    tp_groups = [MinGroup(8) for _ in range(4)]
+    dp_groups = [MinGroup(4) for _ in range(8)]
+    ctx = threading.local()
+    root_err = OSError("rank0 libnccl missing")
+    destroyed = []
+    orig_tensor = torch.tensor
+
+    def fake_nccl_lib(*a, **kw):
+        if fail_phase == "nccl_load" and ctx.rank == 0:
+            raise root_err
+        return object()
+
+    def fake_pynccl(grp, device=None):
+        is_dp = getattr(grp, "group_name", "").startswith("dp")
+        avail = not (
+            ctx.rank == 0
+            and (
+                (fail_phase == "dp_comm_unavailable" and is_dp)
+                or (fail_phase == "tp_comm_unavailable" and not is_dp)
+            )
+        )
+        return SimpleNamespace(available=avail, destroy=lambda r=ctx.rank: destroyed.append(r))
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "all_reduce", lambda buf, *, group=None, op=None:
+                        group.collective.reduce(group.rank, buf))
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(torch, "tensor", lambda *a, **kw: orig_tensor(*a, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(pynccl, "NCCLLibrary", fake_nccl_lib)
+    monkeypatch.setattr(pynccl, "PyNcclCommunicator", fake_pynccl)
+
+    def run_rank(r):
+        ctx.rank = r
+        d, t = divmod(r, 8)
+        try:
+            HyV4DecodeStepGraph(
+                torch.nn.Module(), _small_config(), device=torch.device("cuda"),
+                rank=r, world_size=32, tp_size=8, tp_rank=t,
+                tp_group=SimpleNamespace(collective=tp_groups[d], rank=t, group_name=f"tp{d}"),
+                dp_group=SimpleNamespace(collective=dp_groups[t], rank=d, group_name=f"dp{t}"),
+                max_context_length=32, shared_expert_weights={}, buckets=(8, 16),
+            )
+            return None
+        except RuntimeError as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        results = list(pool.map(run_rank, range(32)))
+
+    assert all(isinstance(exc, RuntimeError) for exc in results)
+    if fail_phase == "nccl_load":
+        assert results[0].__cause__ is root_err
+        assert destroyed == []
+    elif fail_phase == "dp_comm_unavailable":
+        assert len(destroyed) == 32  # all 32 ranks cleaned up dp_comm and never entered tp_comm
+    else:
+        assert len(destroyed) == 64  # all 32 ranks cleaned up both dp_comm and tp_comm
+
+
 @pytest.fixture
 def no_gloo(monkeypatch):
     call = Mock(side_effect=AssertionError("decode bucket must not synchronize"))
@@ -462,7 +547,7 @@ def test_exact_boundary_bucket(batch, resident, no_gloo):
     graph = _graph()
     graph.dp_gloo_group = object()
     resident.num_tokens_per_rank = 99  # Exact count must override this source.
-    graph.set_synced_max_group_batch(batch)
+    graph.set_synced_max_group_batch(batch, generation=1)
     assert graph._synced_bucket(batch) == batch
     assert graph._synced_bucket(0) == batch
 
@@ -471,7 +556,7 @@ def test_exact_boundary_bucket(batch, resident, no_gloo):
 def test_empty_world_and_over_bucket(batch, expected, resident, no_gloo, caplog):
     graph = _graph()
     graph.dp_gloo_group = object()
-    graph.set_synced_max_group_batch(batch)
+    graph.set_synced_max_group_batch(batch, generation=1)
     assert graph._synced_bucket(batch) is expected
     if batch:
         assert "exceeds top bucket 128" in caplog.text
@@ -482,7 +567,7 @@ def test_missing_or_exceeded_boundary_fails_closed(exact, ntp, local, resident, 
     graph = _graph()
     graph.dp_gloo_group = object()
     resident.num_tokens_per_rank = ntp
-    graph.set_synced_max_group_batch(exact)
+    graph.set_synced_max_group_batch(exact, generation=1)
     with pytest.raises(RuntimeError, match="boundary-synced"):
         graph._synced_bucket(local)
 
@@ -493,10 +578,19 @@ def test_single_dp_and_monotonic_boundary_generation(resident, no_gloo):
     # Missing exact boundary count MUST fail closed even when class-level ntp is populated.
     with pytest.raises(RuntimeError, match="boundary-synced"):
         graph._synced_bucket(0)
+    # Omitting generation when dp_size > 1 MUST raise ValueError.
+    with pytest.raises(ValueError, match="boundary generation is required"):
+        graph.set_synced_max_group_batch(96)
     graph.set_synced_max_group_batch(96, generation=3)
     assert graph._synced_bucket(95) == 96
+    # Stale generation MUST raise ValueError.
     with pytest.raises(ValueError, match="stale boundary generation"):
         graph.set_synced_max_group_batch(16, generation=2)
+    # Conflicting write at the SAME generation MUST raise ValueError.
+    with pytest.raises(ValueError, match="conflicting update at boundary generation"):
+        graph.set_synced_max_group_batch(16, generation=3)
+    # Idempotent same-generation write with identical value is permitted.
+    graph.set_synced_max_group_batch(96, generation=3)
     graph.dp_size = 1
     graph.set_synced_max_group_batch(128, generation=4)
     assert graph._synced_bucket(1) == 1
@@ -505,7 +599,7 @@ def test_single_dp_and_monotonic_boundary_generation(resident, no_gloo):
 
 def test_boundary_cache_survives_begin_end_steps(monkeypatch, resident, no_gloo):
     graph = _graph()
-    graph.set_synced_max_group_batch(96)
+    graph.set_synced_max_group_batch(96, generation=1)
     graph._ladder_captured = True
     graph._graph_manager = object()
     graph._require_signature = lambda *args: None
@@ -661,6 +755,37 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
         ]
         tp_group = tp_groups[dp_rank]
         dp_group = dp_groups[tp_rank]
+
+        # 0. Live 8-GPU TP2xDP4 single-rank NCCL load fault injection: rank 0 fails
+        #    NCCLLibrary(); ALL 8 ranks across both DP groups and all 4 TP groups must
+        #    abort with RuntimeError immediately (no watchdog hang), rank 0 keeping __cause__.
+        import batchgen.distributed.device_communicators.pynccl as pynccl_mod
+
+        orig_nccl_lib = pynccl_mod.NCCLLibrary
+        injected_err = OSError("injected rank-0 libnccl failure")
+        if rank == 0:
+            pynccl_mod.NCCLLibrary = Mock(side_effect=injected_err)
+        try:
+            with pytest.raises(RuntimeError, match="NCCL library unavailable") as exc_info:
+                HyV4DecodeStepGraph(
+                    torch.nn.Module(),
+                    _small_config(),
+                    device=device,
+                    rank=rank,
+                    world_size=world_size,
+                    tp_size=tp_size,
+                    tp_rank=tp_rank,
+                    tp_group=tp_group,
+                    dp_group=dp_group,
+                    max_context_length=32,
+                    shared_expert_weights={},
+                    buckets=(4, 8, 16, 32, 64),
+                )
+            if rank == 0:
+                assert exc_info.value.__cause__ is injected_err
+        finally:
+            pynccl_mod.NCCLLibrary = orig_nccl_lib
+        dist.barrier()
 
         graph = HyV4DecodeStepGraph(
             torch.nn.Module(),
