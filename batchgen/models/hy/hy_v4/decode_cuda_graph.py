@@ -302,28 +302,52 @@ class HyV4DecodeStepGraph:
         self.bucketing = BatchSizeBucketing(bucket_list)
         self.max_bucket = int(self.bucketing.bucket_sizes[-1])
 
+        def _tp_all_ok(local_ok: bool) -> bool:
+            if not dist.is_initialized() or self.tp_group is None:
+                return bool(local_ok)
+            flag = torch.tensor(
+                [1 if local_ok else 0], dtype=torch.int32, device=self.device,
+            )
+            dist.all_reduce(flag, op=ReduceOp.MIN, group=self.tp_group)
+            return int(flag.item()) == 1
+
         self._symm_ar_buf = None
         self._symm_ar_handle = None
+        symm_mem = None
         if self.tp_size > 1 and self.tp_group is not None and self.device.type == "cuda":
+            ar_buf = None
+            ar_err: Optional[Exception] = None
             try:
                 import torch.distributed._symmetric_memory as symm_mem
 
-                buf = symm_mem.empty(
+                ar_buf = symm_mem.empty(
                     (self.max_bucket, self.hidden_size),
                     dtype=torch.bfloat16, device=self.device,
                 )
-                self._symm_ar_handle = symm_mem.rendezvous(buf, self.tp_group)
-                buf[:1].zero_()
-                torch.ops.symm_mem.multimem_all_reduce_(
-                    buf[:1], "sum", self.tp_group.group_name,
-                )
-                self._symm_ar_buf = buf
             except Exception as exc:
-                self._symm_ar_buf = None
-                self._symm_ar_handle = None
+                ar_err = exc
+            if _tp_all_ok(ar_err is None):
+                ar_handle = None
+                try:
+                    ar_handle = symm_mem.rendezvous(ar_buf, self.tp_group)
+                    ar_buf[:1].zero_()
+                    torch.ops.symm_mem.multimem_all_reduce_(
+                        ar_buf[:1], "sum", self.tp_group.group_name,
+                    )
+                except Exception as exc:
+                    ar_err = exc
+                if _tp_all_ok(ar_err is None):
+                    self._symm_ar_buf = ar_buf
+                    self._symm_ar_handle = ar_handle
+                else:
+                    logger.warning(
+                        "HY4 symmetric-memory TP all-reduce unavailable; using existing TP collective: %s",
+                        ar_err or "peer TP rank failed probe",
+                    )
+            else:
                 logger.warning(
                     "HY4 symmetric-memory TP all-reduce unavailable; using existing TP collective: %s",
-                    exc,
+                    ar_err or "peer TP rank failed allocation",
                 )
 
         self._symm_ag_buf = None
@@ -332,46 +356,64 @@ class HyV4DecodeStepGraph:
         self._symm_rs_handle = None
         self._symm_h2d_ready = False
         if self._symm_ar_buf is not None and self.dp_size > 1:
+            ag_buf = rs_buf = None
+            ag_handle = rs_handle = None
+            h2d_err: Optional[Exception] = None
             try:
-                self._symm_ag_buf = symm_mem.empty(
+                ag_buf = symm_mem.empty(
                     (self.dp_size * self.max_bucket, self.hidden_size),
                     dtype=torch.bfloat16, device=self.device,
                 )
-                self._symm_ag_handle = symm_mem.rendezvous(self._symm_ag_buf, self.tp_group)
-                self._symm_rs_buf = symm_mem.empty(
+                rs_buf = symm_mem.empty(
                     (self.dp_size * self.max_bucket, self.hidden_size),
                     dtype=torch.bfloat16, device=self.device,
                 )
-                self._symm_rs_handle = symm_mem.rendezvous(self._symm_rs_buf, self.tp_group)
-                probe_ag_in = torch.ones(
-                    (1, self.hidden_size), dtype=torch.bfloat16, device=self.device,
-                )
-                torch.ops.symm_mem.multimem_all_gather_out(
-                    probe_ag_in, self.tp_group.group_name, self._symm_ag_buf[:self.tp_size],
-                )
-                self._symm_rs_buf[:self.tp_size].fill_(1.0)
-                probe_rs_out = torch.empty(
-                    (1, self.hidden_size), dtype=torch.bfloat16, device=self.device,
-                )
-                torch.ops.symm_mem.reduce_scatter_out(
-                    self._symm_rs_buf[:self.tp_size].view(-1),
-                    self.tp_group.group_name,
-                    False,
-                    probe_rs_out.view(-1),
-                )
-                got_rs = float(probe_rs_out[0, 0].item())
-                if got_rs != float(self.tp_size):
-                    raise RuntimeError(
-                        f"symm_mem.reduce_scatter_out smoke returned {got_rs}, expected {float(self.tp_size)}"
-                    )
-                self._symm_h2d_ready = True
             except Exception as exc:
-                self._symm_ag_buf = self._symm_ag_handle = None
-                self._symm_rs_buf = self._symm_rs_handle = None
-                self._symm_h2d_ready = False
+                h2d_err = exc
+            if _tp_all_ok(h2d_err is None):
+                try:
+                    ag_handle = symm_mem.rendezvous(ag_buf, self.tp_group)
+                    rs_handle = symm_mem.rendezvous(rs_buf, self.tp_group)
+                    probe_ag_in = torch.ones(
+                        (1, self.hidden_size), dtype=torch.bfloat16, device=self.device,
+                    )
+                    torch.ops.symm_mem.multimem_all_gather_out(
+                        probe_ag_in, self.tp_group.group_name, ag_buf[:self.tp_size],
+                    )
+                    rs_buf[:self.tp_size].fill_(1.0)
+                    probe_rs_out = torch.empty(
+                        (1, self.hidden_size), dtype=torch.bfloat16, device=self.device,
+                    )
+                    torch.ops.symm_mem.reduce_scatter_out(
+                        rs_buf[:self.tp_size].view(-1),
+                        self.tp_group.group_name,
+                        False,
+                        probe_rs_out.view(-1),
+                    )
+                    got_rs = float(probe_rs_out[0, 0].item())
+                    if got_rs != float(self.tp_size):
+                        raise RuntimeError(
+                            f"symm_mem.reduce_scatter_out smoke returned {got_rs}, expected {float(self.tp_size)}"
+                        )
+                except Exception as exc:
+                    h2d_err = exc
+                if _tp_all_ok(h2d_err is None):
+                    self._symm_ag_buf = ag_buf
+                    self._symm_ag_handle = ag_handle
+                    self._symm_rs_buf = rs_buf
+                    self._symm_rs_handle = rs_handle
+                    self._symm_h2d_ready = True
+                else:
+                    logger.warning(
+                        "HY4 symmetric-memory H2D TP collectives unavailable; "
+                        "using existing TP collectives: %s",
+                        h2d_err or "peer TP rank failed probe",
+                    )
+            else:
                 logger.warning(
                     "HY4 symmetric-memory H2D TP collectives unavailable; "
-                    "using existing TP collectives: %s", exc,
+                    "using existing TP collectives: %s",
+                    h2d_err or "peer TP rank failed allocation",
                 )
 
         self._ladder_captured = False

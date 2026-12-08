@@ -1020,12 +1020,17 @@ class HyV4ParallelStrategyManager:
         rich = model.config
         for name, tensor in skeleton.items():
             if name == "lm_head.weight":
+                weight_vocab = int(tensor.shape[0])
+                if weight_vocab != rich.vocab_size:
+                    raise ValueError(
+                        f"lm_head.weight vocab rows ({weight_vocab}) != config.vocab_size ({rich.vocab_size})"
+                    )
                 if tp_size > 1:
                     if tp_key not in self._shared_lm_head_gpu:
                         shard, _ = shard_hy4_vocab_tensor(tensor, tp_size, tp_rank)
                         self._shared_lm_head_gpu[tp_key] = shard
                     tensor = self._shared_lm_head_gpu[tp_key]
-                model.lm_head._tp_vocab_size = rich.vocab_size
+                model.lm_head._tp_vocab_size = weight_vocab
                 model.lm_head._tp_size = tp_size
                 model.lm_head._tp_group = tp_group
                 model.lm_head.out_features = tensor.shape[0]

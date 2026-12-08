@@ -127,8 +127,8 @@ def _mla_h8_decode_stage2(
         acc += tl.load(mid_o_ptr + b * stride_mob + s * stride_mos + h * stride_moh + d) * scale_s
 
     out_val = tl.where(sum_w > 0.0, acc, 0.0)
-    tl.store(out_ptr + b * stride_ob + h * stride_oh + d, out_val.to(out_ptr.dtype.element_ty))
     if h < H:
+        tl.store(out_ptr + b * stride_ob + h * stride_oh + d, out_val.to(out_ptr.dtype.element_ty))
         tl.store(lse_ptr + b * stride_olb + h * stride_olh, lse_out)
 
 
@@ -312,15 +312,30 @@ def triton_mla_h8_sparse_decode(
         q_nope = q_nope.squeeze(1)
     if q_rope.ndim == 4 and q_rope.shape[1] == 1:
         q_rope = q_rope.squeeze(1)
+    if blocked_k.ndim == 4:
+        if blocked_k.shape[2] != 1:
+            raise ValueError(f"Expected blocked_k dim2 to be 1, got {blocked_k.shape}")
+        blocked_k = blocked_k.squeeze(2)
     assert q_nope.stride(-1) == 1 and q_rope.stride(-1) == 1
     B, H, D_NOPE = q_nope.shape
     D_ROPE = q_rope.shape[-1]
     if not 1 <= H <= 16 or D_NOPE != 512 or D_ROPE != 64:
         raise ValueError("Sparse MLA decode requires 1 <= H <= 16, D_NOPE=512, D_ROPE=64")
+    if (q_rope.shape != (B, H, 64) or blocked_k.ndim != 3 or blocked_k.shape[-1] != 576
+            or physical_indices.ndim != 2 or physical_indices.shape[0] != B
+            or valid_lengths.shape != (B,) or valid_lengths.stride(0) != 1):
+        raise ValueError("Incompatible sparse MLA tensor shapes or sequence strides")
+    tensors = (q_nope, q_rope, blocked_k, physical_indices, valid_lengths)
+    if any(not t.is_cuda or t.device != q_nope.device for t in tensors):
+        raise ValueError("Sparse MLA tensors must share a CUDA device")
+    if any(t.dtype != torch.bfloat16 for t in (q_nope, q_rope, blocked_k)):
+        raise ValueError("Sparse MLA decode requires BF16 queries and KV cache")
     kv_flat = blocked_k.reshape(-1, D_NOPE + D_ROPE)
-    assert kv_flat.stride(-1) == 1 and physical_indices.stride(-1) == 1 and valid_lengths.stride(0) == 1
+    assert kv_flat.stride(-1) == 1 and physical_indices.stride(-1) == 1
     if num_splits is None:
         num_splits = 16 if B <= 8 else 8
+    if num_splits < 1 or num_splits & (num_splits - 1):
+        raise ValueError("num_splits must be a positive power of two")
     device = q_nope.device
     mid_o = torch.empty((B, num_splits, H, D_NOPE), dtype=torch.float32, device=device)
     mid_lse = torch.empty((B, num_splits, H), dtype=torch.float32, device=device)

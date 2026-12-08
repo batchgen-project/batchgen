@@ -264,6 +264,7 @@ def test_symmetric_reduction_init_and_release(failure, monkeypatch, caplog):
     monkeypatch.setattr(torch.distributed, "_symmetric_memory", symm, raising=False)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.ops.symm_mem, "multimem_all_reduce_", reduce, raising=False)
     owner = HyV4DecodeStepGraph(
@@ -528,6 +529,7 @@ def test_symmetric_h2d_init_failure_cleanup(failure, monkeypatch, caplog):
     monkeypatch.setattr(torch.distributed, "_symmetric_memory", symm, raising=False)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     monkeypatch.setattr(torch, "empty", lambda shape, **kw: cpu_empty(shape, **{**kw, "device": "cpu"}))
     monkeypatch.setattr(torch, "ones", lambda shape, **kw: cpu_ones(shape, **{**kw, "device": "cpu"}))
@@ -1293,3 +1295,117 @@ def test_dual_tile_resources_cached_per_device_cpu(cpu_triton_loader, monkeypatc
     second = kernel._get_moe_aux_resources(torch.device("cuda", 3))
     assert all(a is not b for a, b in zip(first, second))
     assert allocated == [2, 3] and set(kernel._MOE_AUX_RESOURCES) == {2, 3}
+
+
+@pytest.mark.parametrize("peer_fail_phase", ["ar_alloc", "ar_probe", "h2d_alloc", "h2d_probe"])
+def test_symmetric_init_tp_group_consensus(peer_fail_phase, monkeypatch, caplog):
+    """When any peer TP rank fails symm_mem alloc/probe, healthy ranks disable symm_mem too."""
+    symm = types.ModuleType("torch.distributed._symmetric_memory")
+    group = SimpleNamespace(group_name="tp8")
+    cpu_empty, cpu_ones, cpu_tensor = torch.empty, torch.ones, torch.tensor
+    rendezvous_calls = []
+    reduce_step = {"n": 0}
+    fail_on_step = {"ar_alloc": 1, "ar_probe": 2, "h2d_alloc": 3, "h2d_probe": 4}[peer_fail_phase]
+
+    def fake_all_reduce(flag, *, op=None, group=None):
+        reduce_step["n"] += 1
+        assert op == torch.distributed.ReduceOp.MIN
+        if reduce_step["n"] == fail_on_step:
+            flag.zero_()
+
+    symm.empty = lambda shape, *, dtype, device: cpu_empty(shape, dtype=dtype)
+    symm.rendezvous = lambda buf, pg: (rendezvous_calls.append(buf.shape), object())[1]
+    monkeypatch.setitem(sys.modules, "torch.distributed._symmetric_memory", symm)
+    monkeypatch.setattr(torch.distributed, "_symmetric_memory", symm, raising=False)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    import batchgen.distributed.device_communicators.pynccl as pynccl_mod
+    monkeypatch.setattr(pynccl_mod, "PyNcclCommunicator", lambda *a, **kw: SimpleNamespace(available=False))
+    monkeypatch.setattr(torch, "empty", lambda shape, **kw: cpu_empty(shape, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(torch, "ones", lambda shape, **kw: cpu_ones(shape, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(torch, "tensor", lambda data, **kw: cpu_tensor(data, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(torch.ops.symm_mem, "multimem_all_reduce_", lambda *args: None, raising=False)
+    monkeypatch.setattr(torch.ops.symm_mem, "multimem_all_gather_out", lambda inp, name, out: out.copy_(inp.expand_as(out)), raising=False)
+    monkeypatch.setattr(torch.ops.symm_mem, "reduce_scatter_out", lambda inp, name, split, out: out.copy_(inp.view(8, 32).sum(0)), raising=False)
+
+    with caplog.at_level(logging.WARNING):
+        owner = HyV4DecodeStepGraph(
+            torch.nn.Module(), _small_config(), device=torch.device("cuda"),
+            rank=0, world_size=32, tp_size=8, tp_rank=0, tp_group=group,
+            max_context_length=32, shared_expert_weights={}, buckets=[8, 16],
+        )
+    if peer_fail_phase == "ar_alloc":
+        assert rendezvous_calls == []
+        assert owner._symm_ar_buf is None and not owner._symm_h2d_ready
+        assert "peer TP rank failed allocation" in caplog.text
+    elif peer_fail_phase == "ar_probe":
+        assert len(rendezvous_calls) == 1
+        assert owner._symm_ar_buf is None and not owner._symm_h2d_ready
+        assert "peer TP rank failed probe" in caplog.text
+    elif peer_fail_phase == "h2d_alloc":
+        assert len(rendezvous_calls) == 1
+        assert owner._symm_ar_buf is not None and not owner._symm_h2d_ready
+        assert "peer TP rank failed allocation" in caplog.text
+    else:
+        assert len(rendezvous_calls) == 3
+        assert owner._symm_ar_buf is not None and not owner._symm_h2d_ready
+        assert owner._symm_ag_buf is None and owner._symm_rs_buf is None
+        assert "peer TP rank failed probe" in caplog.text
+    owner.release()
+
+
+def test_sparse_mla_input_validation_cpu(cpu_triton_loader, monkeypatch):
+    kernel, _ = cpu_triton_loader("mla_h8_decode")
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    q = torch.empty(2, 8, 512, dtype=torch.bfloat16)
+    qr = torch.empty(2, 8, 64, dtype=torch.bfloat16)
+    kv = torch.empty(4, 64, 576, dtype=torch.bfloat16)
+    phys = torch.zeros(2, 32, dtype=torch.int32)
+    vlens = torch.tensor([16, 16], dtype=torch.int32)
+    with pytest.raises(ValueError, match="Incompatible sparse MLA"):
+        kernel.triton_mla_h8_sparse_decode(q, qr[:1], kv, phys, vlens, 0.25)
+    with pytest.raises(ValueError, match="BF16"):
+        kernel.triton_mla_h8_sparse_decode(q.float(), qr, kv, phys, vlens, 0.25)
+    with pytest.raises(ValueError, match="power of two"):
+        kernel.triton_mla_h8_sparse_decode(q, qr, kv, phys, vlens, 0.25, num_splits=3)
+    with pytest.raises(ValueError, match="Incompatible sparse MLA"):
+        kernel.triton_mla_h8_sparse_decode(q, qr, kv, phys, vlens[:1], 0.25)
+
+
+@CUDA
+@pytest.mark.parametrize("routing", ["mixed", "hot", "cold", "empty"])
+@torch.no_grad()
+def test_dual_tile_moe_cuda(routing):
+    import importlib
+
+    kernel = importlib.import_module("batchgen_kernels.triton.fused_moe_bf16")
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("Hopper TMA dual-tile requires SM90+")
+    torch.manual_seed(101)
+    m, e, k, n, h, top_k = 384, 8, 128, 128, 128, 8
+    numel = m * top_k
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w13 = torch.randn(e, 2 * n, k, device="cuda", dtype=torch.bfloat16) * 0.2
+    w2 = torch.randn(e, h, n, device="cuda", dtype=torch.bfloat16) * 0.05
+    counts = {
+        "mixed": [180, 120, 33, 32, 17, 1, 0, 0],
+        "hot": [256, 256, 128, 64, 0, 0, 0, 0],
+        "cold": [32, 31, 16, 15, 8, 4, 2, 1],
+        "empty": [0] * e,
+    }[routing]
+    flat = torch.cat([torch.full((c,), idx, dtype=torch.int32) for idx, c in enumerate(counts)])
+    pad = torch.full((numel - flat.numel(),), -1, dtype=torch.int32)
+    ids = torch.cat((flat, pad))[torch.randperm(numel)].reshape(m, top_k).cuda()
+    weights = (torch.rand(m, top_k, device="cuda") / top_k).masked_fill((ids < 0) | (ids >= e), 0)
+
+    graph, out = _capture(lambda: kernel.fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=None))
+    ref = _moe_reference(x, w13, w2, weights, ids, None)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    ids.fill_(-1)
+    weights.zero_()
+    graph.replay()
+    assert torch.count_nonzero(out) == 0
