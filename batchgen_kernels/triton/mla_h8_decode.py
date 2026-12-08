@@ -28,18 +28,24 @@ def _mla_h8_decode_stage1(
 
     h_offs = tl.arange(0, 16)
     h_mask = h_offs < H
-    d_lo = tl.arange(0, 256)
-    d_hi = 256 + tl.arange(0, 256)
+    d0 = 0 + tl.arange(0, 128)
+    d1 = 128 + tl.arange(0, 128)
+    d2 = 256 + tl.arange(0, 128)
+    d3 = 384 + tl.arange(0, 128)
     d_rope = tl.arange(0, D_ROPE)
 
-    q_lo = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d_lo[None, :], mask=h_mask[:, None], other=0.0)
-    q_hi = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d_hi[None, :], mask=h_mask[:, None], other=0.0)
+    q0 = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d0[None, :], mask=h_mask[:, None], other=0.0)
+    q1 = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d1[None, :], mask=h_mask[:, None], other=0.0)
+    q2 = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d2[None, :], mask=h_mask[:, None], other=0.0)
+    q3 = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d3[None, :], mask=h_mask[:, None], other=0.0)
     q_rp = tl.load(q_rope_ptr + b * stride_qrb + h_offs[:, None] * stride_qrh + d_rope[None, :], mask=h_mask[:, None], other=0.0)
 
     m_i = tl.full((16,), float("-inf"), dtype=tl.float32)
     l_i = tl.zeros((16,), dtype=tl.float32)
-    acc_lo = tl.zeros((16, 256), dtype=tl.float32)
-    acc_hi = tl.zeros((16, 256), dtype=tl.float32)
+    a0 = tl.zeros((16, 128), dtype=tl.float32)
+    a1 = tl.zeros((16, 128), dtype=tl.float32)
+    a2 = tl.zeros((16, 128), dtype=tl.float32)
+    a3 = tl.zeros((16, 128), dtype=tl.float32)
 
     n_offs = tl.arange(0, BLOCK_N)
     for blk in range(b_start, b_end):
@@ -61,26 +67,36 @@ def _mla_h8_decode_stage1(
                 pt_ptr + b * stride_ptb + p_idx * stride_ptm, mask=n_mask, other=0,
             ).to(tl.int64)
             kv_base = kv_ptr + phys_p[:, None] * stride_kvp + in_page[:, None] * stride_kvt
-        k_lo = tl.load(kv_base + d_lo[None, :], mask=n_mask[:, None], other=0.0)
-        k_hi = tl.load(kv_base + d_hi[None, :], mask=n_mask[:, None], other=0.0)
+        kv0 = tl.load(kv_base + d0[None, :], mask=n_mask[:, None], other=0.0)
+        kv1 = tl.load(kv_base + d1[None, :], mask=n_mask[:, None], other=0.0)
+        kv2 = tl.load(kv_base + d2[None, :], mask=n_mask[:, None], other=0.0)
+        kv3 = tl.load(kv_base + d3[None, :], mask=n_mask[:, None], other=0.0)
         k_rp = tl.load(kv_base + D_NOPE + d_rope[None, :], mask=n_mask[:, None], other=0.0)
 
-        qk = tl.dot(q_lo, tl.trans(k_lo)) + tl.dot(q_hi, tl.trans(k_hi)) + tl.dot(q_rp, tl.trans(k_rp))
+        qk = tl.dot(q0, tl.trans(kv0))
+        qk = tl.dot(q1, tl.trans(kv1), acc=qk)
+        qk = tl.dot(q2, tl.trans(kv2), acc=qk)
+        qk = tl.dot(q3, tl.trans(kv3), acc=qk)
+        qk = tl.dot(q_rp, tl.trans(k_rp), acc=qk)
         qk = tl.where(n_mask[None, :], qk * sm_scale_log2, float("-inf"))
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.exp2(qk - m_ij[:, None])
         alpha = tl.exp2(m_i - m_ij)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        p_bf16 = p.to(k_lo.dtype)
-        acc_lo = acc_lo * alpha[:, None] + tl.dot(p_bf16, k_lo)
-        acc_hi = acc_hi * alpha[:, None] + tl.dot(p_bf16, k_hi)
+        p_bf16 = p.to(kv0.dtype)
+        a0 = tl.dot(p_bf16, kv0, acc=a0 * alpha[:, None])
+        a1 = tl.dot(p_bf16, kv1, acc=a1 * alpha[:, None])
+        a2 = tl.dot(p_bf16, kv2, acc=a2 * alpha[:, None])
+        a3 = tl.dot(p_bf16, kv3, acc=a3 * alpha[:, None])
         m_i = m_ij
 
     inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
     lse = tl.where(l_i > 0.0, m_i * 0.6931471805599453 + tl.log(l_i), float("-inf"))
     mo_base = mid_o_ptr + b * stride_mob + split_id.to(tl.int64) * stride_mos
-    tl.store(mo_base + h_offs[:, None] * stride_moh + d_lo[None, :], acc_lo * inv_l[:, None], mask=h_mask[:, None])
-    tl.store(mo_base + h_offs[:, None] * stride_moh + d_hi[None, :], acc_hi * inv_l[:, None], mask=h_mask[:, None])
+    tl.store(mo_base + h_offs[:, None] * stride_moh + d0[None, :], a0 * inv_l[:, None], mask=h_mask[:, None])
+    tl.store(mo_base + h_offs[:, None] * stride_moh + d1[None, :], a1 * inv_l[:, None], mask=h_mask[:, None])
+    tl.store(mo_base + h_offs[:, None] * stride_moh + d2[None, :], a2 * inv_l[:, None], mask=h_mask[:, None])
+    tl.store(mo_base + h_offs[:, None] * stride_moh + d3[None, :], a3 * inv_l[:, None], mask=h_mask[:, None])
     tl.store(mid_lse_ptr + b * stride_lb + split_id.to(tl.int64) * stride_ls + h_offs, lse, mask=h_mask)
 
 
@@ -180,7 +196,7 @@ def triton_mla_h8_decode(q_nope, q_rope, blocked_k, block_table, cache_seqlens, 
         mid_o.stride(0), mid_o.stride(1), mid_o.stride(2), mid_o.stride(3),
         mid_lse.stride(0), mid_lse.stride(1), mid_lse.stride(2),
         H=H, D_NOPE=D_NOPE, D_ROPE=D_ROPE, PAGE_SIZE=PAGE_SIZE, NUM_SPLITS=num_splits, BLOCK_N=BLOCK_N,
-        num_warps=4, num_stages=3,
+        num_warps=4, num_stages=2,
     )
 
     out = torch.empty((B, 1, H, D_NOPE), dtype=q_nope.dtype, device=device)
@@ -223,18 +239,24 @@ def _mla_h8_sparse_decode_stage1(
 
     h_offs = tl.arange(0, 16)
     h_mask = h_offs < H
-    d_lo = tl.arange(0, 256)
-    d_hi = 256 + tl.arange(0, 256)
+    d0 = 0 + tl.arange(0, 128)
+    d1 = 128 + tl.arange(0, 128)
+    d2 = 256 + tl.arange(0, 128)
+    d3 = 384 + tl.arange(0, 128)
     d_rope = tl.arange(0, D_ROPE)
 
-    q_lo = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d_lo[None, :], mask=h_mask[:, None], other=0.0)
-    q_hi = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d_hi[None, :], mask=h_mask[:, None], other=0.0)
+    q0 = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d0[None, :], mask=h_mask[:, None], other=0.0)
+    q1 = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d1[None, :], mask=h_mask[:, None], other=0.0)
+    q2 = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d2[None, :], mask=h_mask[:, None], other=0.0)
+    q3 = tl.load(q_nope_ptr + b * stride_qb + h_offs[:, None] * stride_qh + d3[None, :], mask=h_mask[:, None], other=0.0)
     q_rp = tl.load(q_rope_ptr + b * stride_qrb + h_offs[:, None] * stride_qrh + d_rope[None, :], mask=h_mask[:, None], other=0.0)
 
     m_i = tl.full((16,), float("-inf"), dtype=tl.float32)
     l_i = tl.zeros((16,), dtype=tl.float32)
-    acc_lo = tl.zeros((16, 256), dtype=tl.float32)
-    acc_hi = tl.zeros((16, 256), dtype=tl.float32)
+    a0 = tl.zeros((16, 128), dtype=tl.float32)
+    a1 = tl.zeros((16, 128), dtype=tl.float32)
+    a2 = tl.zeros((16, 128), dtype=tl.float32)
+    a3 = tl.zeros((16, 128), dtype=tl.float32)
 
     n_offs = tl.arange(0, BLOCK_N)
     for blk in range(b_start, b_end):
@@ -242,26 +264,36 @@ def _mla_h8_sparse_decode_stage1(
         n_mask = (tok_start + n_offs) < vlen
         pids = tl.load(phys_ptr + b * stride_pb + tok_start + n_offs, mask=n_mask, other=0).to(tl.int64)
         kv_base = kv_flat_ptr + pids[:, None] * stride_kvt
-        k_lo = tl.load(kv_base + d_lo[None, :], mask=n_mask[:, None], other=0.0)
-        k_hi = tl.load(kv_base + d_hi[None, :], mask=n_mask[:, None], other=0.0)
+        kv0 = tl.load(kv_base + d0[None, :], mask=n_mask[:, None], other=0.0)
+        kv1 = tl.load(kv_base + d1[None, :], mask=n_mask[:, None], other=0.0)
+        kv2 = tl.load(kv_base + d2[None, :], mask=n_mask[:, None], other=0.0)
+        kv3 = tl.load(kv_base + d3[None, :], mask=n_mask[:, None], other=0.0)
         k_rp = tl.load(kv_base + D_NOPE + d_rope[None, :], mask=n_mask[:, None], other=0.0)
 
-        qk = tl.dot(q_lo, tl.trans(k_lo)) + tl.dot(q_hi, tl.trans(k_hi)) + tl.dot(q_rp, tl.trans(k_rp))
+        qk = tl.dot(q0, tl.trans(kv0))
+        qk = tl.dot(q1, tl.trans(kv1), acc=qk)
+        qk = tl.dot(q2, tl.trans(kv2), acc=qk)
+        qk = tl.dot(q3, tl.trans(kv3), acc=qk)
+        qk = tl.dot(q_rp, tl.trans(k_rp), acc=qk)
         qk = tl.where(n_mask[None, :], qk * sm_scale_log2, float("-inf"))
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.exp2(qk - m_ij[:, None])
         alpha = tl.exp2(m_i - m_ij)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        p_bf16 = p.to(k_lo.dtype)
-        acc_lo = acc_lo * alpha[:, None] + tl.dot(p_bf16, k_lo)
-        acc_hi = acc_hi * alpha[:, None] + tl.dot(p_bf16, k_hi)
+        p_bf16 = p.to(kv0.dtype)
+        a0 = tl.dot(p_bf16, kv0, acc=a0 * alpha[:, None])
+        a1 = tl.dot(p_bf16, kv1, acc=a1 * alpha[:, None])
+        a2 = tl.dot(p_bf16, kv2, acc=a2 * alpha[:, None])
+        a3 = tl.dot(p_bf16, kv3, acc=a3 * alpha[:, None])
         m_i = m_ij
 
     inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
     lse = tl.where(l_i > 0.0, m_i * 0.6931471805599453 + tl.log(l_i), float("-inf"))
     mo_base = mid_o_ptr + b * stride_mob + split_id.to(tl.int64) * stride_mos
-    tl.store(mo_base + h_offs[:, None] * stride_moh + d_lo[None, :], acc_lo * inv_l[:, None], mask=h_mask[:, None])
-    tl.store(mo_base + h_offs[:, None] * stride_moh + d_hi[None, :], acc_hi * inv_l[:, None], mask=h_mask[:, None])
+    tl.store(mo_base + h_offs[:, None] * stride_moh + d0[None, :], a0 * inv_l[:, None], mask=h_mask[:, None])
+    tl.store(mo_base + h_offs[:, None] * stride_moh + d1[None, :], a1 * inv_l[:, None], mask=h_mask[:, None])
+    tl.store(mo_base + h_offs[:, None] * stride_moh + d2[None, :], a2 * inv_l[:, None], mask=h_mask[:, None])
+    tl.store(mo_base + h_offs[:, None] * stride_moh + d3[None, :], a3 * inv_l[:, None], mask=h_mask[:, None])
     tl.store(mid_lse_ptr + b * stride_lb + split_id.to(tl.int64) * stride_ls + h_offs, lse, mask=h_mask)
 
 
@@ -301,7 +333,7 @@ def triton_mla_h8_sparse_decode(
         mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
         mid_lse.stride(0), mid_lse.stride(1),
         H=H, D_NOPE=D_NOPE, D_ROPE=D_ROPE, NUM_SPLITS=num_splits, BLOCK_N=32,
-        num_warps=4, num_stages=3,
+        num_warps=4, num_stages=2,
     )
     out = torch.empty((B, 1, H, D_NOPE), dtype=q_nope.dtype, device=device)
     lse = torch.empty((B, H, 1), dtype=torch.float32, device=device)

@@ -1,4 +1,4 @@
-"""HY4 numerical, collective-layout and CUDA replay regressions (Waves 1 and 2)."""
+"""HY4 numerical, collective-layout and CUDA replay regressions (Waves 1–3)."""
 
 import importlib.util
 import logging
@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -885,7 +885,7 @@ def _install_cpu_tl(tl):
         out[valid] = ptr.tensor.reshape(-1)[selected]
         return out
     def store(ptr, value, mask=None):
-        indices, value = torch.broadcast_tensors(torch.as_tensor(ptr.offset).long(), value)
+        indices, value = torch.broadcast_tensors(torch.as_tensor(ptr.offset).long(), torch.as_tensor(value))
         valid = torch.ones_like(indices, dtype=torch.bool) if mask is None else torch.broadcast_to(mask, indices.shape)
         assert torch.all((indices[valid] >= 0) & (indices[valid] < ptr.tensor.numel()))
         ptr.tensor.reshape(-1)[indices[valid]] = value[valid].to(ptr.tensor.dtype)
@@ -896,7 +896,10 @@ def _install_cpu_tl(tl):
     tl.max = lambda x, axis: x.max(dim=axis).values
     tl.sum = lambda x, axis: x.sum(dim=axis)
     tl.trans = lambda x: x.T
-    tl.dot = lambda a, b: a.float() @ b.float()
+    tl.dot = lambda a, b, acc=0: a.float() @ b.float() + acc
+    tl.cumsum = lambda x, axis: x.cumsum(dim=axis)
+    tl.minimum = lambda a, b: torch.minimum(torch.as_tensor(a), torch.as_tensor(b))
+    tl.maximum = lambda a, b: torch.maximum(torch.as_tensor(a), torch.as_tensor(b))
     tl.static_range = range
 
 
@@ -941,6 +944,13 @@ def _run_cpu_mla_stage1(kernel, tl, q, qr, kv, table, length, sparse, splits=4):
 def test_mla_exp2_natural_lse_page_indexing_and_sink_cpu(sparse, page_size, length, cpu_triton_loader):
     kernel, tl = cpu_triton_loader("mla_h8_decode")
     _install_cpu_tl(tl)
+    dots = []
+    def dot(a, b, acc=None):
+        assert a.dtype == b.dtype == torch.bfloat16
+        assert acc is None or acc.dtype == torch.float32
+        dots.append((tuple(a.shape), tuple(b.shape), acc is not None))
+        return a.float() @ b.float() + (0 if acc is None else acc)
+    tl.dot = dot
     torch.manual_seed(34)
     heads = 4
     pages = max(1, (length + page_size - 1) // page_size)
@@ -948,6 +958,11 @@ def test_mla_exp2_natural_lse_page_indexing_and_sink_cpu(sparse, page_size, leng
     kv = (torch.randn(pages, page_size, 576) / 32).to(torch.bfloat16)
     q, qr = torch.randn(1, heads, 512).to(torch.bfloat16), torch.randn(1, heads, 64).to(torch.bfloat16)
     out, lse, reads = _run_cpu_mla_stage1(kernel, tl, q, qr, kv, table, length, sparse)
+    block_dots = [((16, 128), (128, 32), False)]
+    block_dots += [((16, 128), (128, 32), True)] * 3
+    block_dots += [((16, 64), (64, 32), True)]
+    block_dots += [((16, 32), (32, 128), True)] * 4
+    assert dots == block_dots * ((length + 31) // 32)
     if not length:
         assert torch.count_nonzero(out) == 0 and torch.isneginf(lse).all() and reads == []
         expected, expected_lse = torch.zeros_like(out), torch.full_like(lse, -torch.inf)
@@ -987,3 +1002,294 @@ def test_aligned_page_table_slice_cpu(dtype, reordered, monkeypatch):
     assert result.dtype == torch.int32 and torch.equal(result, expected.int())
     if dtype == torch.int32 and not reordered:
         assert result.untyped_storage()._cdata == table.untyped_storage()._cdata
+
+
+@pytest.mark.parametrize("case", ["small", "boundary", "hopper", "blackwell", "pre_hopper", "w13", "w2", "n", "k", "h", "descriptor"])
+def test_dual_tile_dispatch_cpu(case, cpu_triton_loader, monkeypatch):
+    kernel, _ = cpu_triton_loader("fused_moe_bf16")
+    m = 1 if case == "small" else 32 if case == "boundary" else 33
+    e, n, k, h = 8, 64 if case == "n" else 128, 65 if case == "k" else 64, 129 if case == "h" else 128
+    x = torch.empty(m, k, dtype=torch.bfloat16)
+    w13 = torch.empty(e, 2 * n, k, dtype=x.dtype)
+    w2 = torch.empty(e, h, n, dtype=x.dtype)
+    if case == "w13":
+        w13 = torch.empty(e, 2 * n, 2 * k, dtype=x.dtype)[:, :, ::2]
+    if case == "w2":
+        w2 = torch.empty(e, h, 2 * n, dtype=x.dtype)[:, :, ::2]
+    weights, ids = torch.ones(m, 8), torch.zeros(m, 8, dtype=torch.int32)
+    out = torch.empty(m, h, dtype=x.dtype)
+    calls = []
+    def capability(device):
+        assert case not in ("small", "boundary"), "Small M must skip capability queries"
+        return (8, 0) if case == "pre_hopper" else (10, 0) if case == "blackwell" else (9, 0)
+    def descriptor():
+        assert case not in ("small", "boundary", "pre_hopper")
+        return None if case == "descriptor" else object
+    def dual(*args, **kw):
+        calls.append("dual")
+        assert kw == {"swiglu_limit": None, "out": out}
+        out.fill_(3)
+        return out
+    def stage(grid, args, kw):
+        assert kw["BLOCK_M"] == 16 and kw["GROUP_M"] == 32
+        calls.append("single")
+    def weighted(grid, args, kw):
+        assert args[3] is out
+        out.fill_(5)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(multi_processor_count=8))
+    monkeypatch.setattr(kernel, "_get_tensor_descriptor_cls", descriptor)
+    monkeypatch.setattr(kernel, "_fused_moe_bf16_dual_tile_tma", dual)
+    monkeypatch.setattr(kernel, "_align_compact_kernel", _KernelLaunch(lambda *args: None))
+    for name in ("_persistent_moe_stage1_swiglu_kernel", "_persistent_moe_stage2_kernel"):
+        monkeypatch.setattr(kernel, name, _KernelLaunch(stage))
+    monkeypatch.setattr(kernel, "_compact_weighted_sum_kernel", _KernelLaunch(weighted))
+    result = kernel._fused_moe_bf16_persistent(x, w13, w2, weights, ids, swiglu_limit=None, out=out)
+    is_dual = case in ("hopper", "blackwell")
+    assert calls == (["dual"] if is_dual else ["single", "single"])
+    assert result is out and torch.all(out == (3 if is_dual else 5))
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_tensor_descriptor_lazy_cached_cpu(available, cpu_triton_loader, monkeypatch, caplog):
+    import builtins
+    kernel, _ = cpu_triton_loader("fused_moe_bf16")
+    original_import = builtins.__import__
+    imports = []
+    descriptor = object()
+    def importing(name, *args, **kwargs):
+        if name == "triton.tools.tensor_descriptor":
+            imports.append(name)
+            if available:
+                return SimpleNamespace(TensorDescriptor=descriptor)
+            raise ImportError("TensorDescriptor unavailable")
+        return original_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", importing)
+    expected = descriptor if available else None
+    assert kernel._get_tensor_descriptor_cls() is expected
+    assert kernel._get_tensor_descriptor_cls() is expected
+    assert len(imports) == 1
+    assert available or "TensorDescriptor unavailable" in caplog.text
+
+
+def _install_dual_moe_cpu(kernel, tl, monkeypatch):
+    """Execute production JIT bodies and trace the stream fork/join on CPU."""
+    _install_cpu_tl(tl)
+    trace, launches, descriptors, recorded = [], [], [], []
+    class Stream:
+        def __init__(self, name):
+            self.name = name
+        def wait_event(self, event):
+            trace.append((self.name, "wait", event.name))
+    main, aux = Stream("main"), Stream("aux")
+    active = [main]
+    events = []
+    class Event:
+        def __init__(self):
+            self.name = "align" if not events else "cold"
+            events.append(self)
+        def record(self, stream):
+            assert active[0] is stream
+            trace.append((stream.name, "record", self.name))
+    @contextmanager
+    def stream_context(stream):
+        previous, active[0] = active[0], stream
+        try:
+            yield
+        finally:
+            active[0] = previous
+    def stream_factory(device):
+        trace.append(("allocate_stream", device))
+        return aux
+    class Descriptor:
+        def __init__(self, tensor, block):
+            self.tensor, self.block = tensor, block
+        @classmethod
+        def from_tensor(cls, tensor, block):
+            descriptors.append((tuple(tensor.shape), block))
+            return cls(tensor, block)
+        def load(self, offsets):
+            row, col = map(int, offsets)
+            nr, nc = self.block
+            assert row >= 0 and col >= 0
+            assert row + nr <= self.tensor.shape[0] and col + nc <= self.tensor.shape[1]
+            return self.tensor[row:row + nr, col:col + nc]
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: active[0])
+    monkeypatch.setattr(torch.cuda, "stream", stream_context)
+    monkeypatch.setattr(torch.cuda, "Stream", stream_factory)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(multi_processor_count=4))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: recorded.append((tensor, stream)))
+    monkeypatch.setattr(kernel, "_get_tensor_descriptor_cls", lambda: Descriptor)
+    names = ("_align_dual_tile_kernel", "_tma_moe_stage1_swiglu_dual", "_hot64_moe_stage1_tma",
+             "_hot64_swiglu_kernel", "_tma_moe_stage2_dual", "_compact_weighted_sum_kernel")
+    for name in names:
+        body = getattr(kernel, name)
+        def launch(grid, args, kw, name=name, body=body):
+            trace.append((active[0].name, name, kw.get("BLOCK_M")))
+            launches.append((name, grid, args, kw))
+            options = {key: value for key, value in kw.items() if key not in ("num_warps", "num_stages")}
+            pointers = tuple(_CpuPointer(arg) if isinstance(arg, torch.Tensor) else arg for arg in args)
+            for pid0 in range(grid[0]):
+                for pid1 in range(grid[1] if len(grid) > 1 else 1):
+                    tl.program_id = lambda axis: torch.tensor(pid0 if axis == 0 else pid1)
+                    body(*pointers, **options)
+        monkeypatch.setattr(kernel, name, _KernelLaunch(launch))
+    return SimpleNamespace(trace=trace, launches=launches, descriptors=descriptors, recorded=recorded,
+                           main=main, aux=aux, events=events)
+
+
+@pytest.mark.parametrize("routing", ["mixed", "cold", "hot", "empty"])
+@pytest.mark.parametrize("limit", [None, 1.0])
+@torch.no_grad()
+def test_dual_tile_math_streams_and_out_cpu(routing, limit, cpu_triton_loader, monkeypatch):
+    kernel, tl = cpu_triton_loader("fused_moe_bf16")
+    state = _install_dual_moe_cpu(kernel, tl, monkeypatch)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    torch.manual_seed(93)
+    m, e, n, k, h, top_k = 128, 8, 128, 128, 128, 2
+    numel = m * top_k
+    x = torch.randn(m, k, dtype=torch.bfloat16)
+    w13 = torch.randn(e, 2 * n, k, dtype=x.dtype) * 0.2
+    w2 = torch.randn(e, h, n, dtype=x.dtype) * 0.05
+    counts = {"mixed": [33, 32, 0, 17, 1, 0, 65, 0], "cold": [32] * e,
+              "hot": [64, 64, 0, 0, 0, 0, 64, 64], "empty": [0] * e}[routing]
+    flat = torch.cat([torch.full((count,), expert, dtype=torch.int32) for expert, count in enumerate(counts)])
+    invalid = torch.tensor([-1, e + 2], dtype=torch.int32).repeat(numel)
+    flat = torch.cat((flat, invalid[:numel - flat.numel()]))
+    ids = flat[torch.randperm(numel)].reshape(m, top_k)
+    weights = torch.rand(m, top_k).masked_fill((ids < 0) | (ids >= e), 0)
+    storage = torch.full((m + 1, h), -19.0, dtype=x.dtype)
+    out = storage[:m]
+    result = kernel.fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=limit, out=out)
+    assert result is out
+    reference = _moe_reference(x, w13, w2, weights, ids, limit)
+    torch.testing.assert_close(result.float(), reference.float(), rtol=2e-2, atol=2e-2)
+    assert torch.all(storage[m] == -19)
+    align = state.launches[0]
+    _, grid, args, kw = align
+    assert grid == (1,) and (kw["BLOCK_T"], kw["num_warps"]) == (256, 4)
+    _, s64, s16, e64, e16, n64, n16, dst, _ = args
+    assert s16.numel() == e * 32 and e16.numel() == e * 2
+    assert s64.numel() == numel + e * 64 and e64.numel() == s64.numel() // 64
+    expected64 = sum((c + 63) // 64 * 64 for c in counts if c >= 33)
+    expected16 = sum((c + 15) // 16 * 16 for c in counts if 0 < c < 33)
+    assert (n64.item(), n16.item()) == (expected64, expected16)
+    flat = ids.reshape(-1)
+    assert torch.all(dst[(flat < 0) | (flat >= e)] == -1)
+    for hot, sorted_ids, exp_ids, total, block in ((True, s64, e64, expected64, 64), (False, s16, e16, expected16, 16)):
+        offset = 0
+        for expert, count in enumerate(counts):
+            if not count or (count >= 33) != hot:
+                continue
+            slots = torch.where(flat == expert)[0].int()
+            padded = (count + block - 1) // block * block
+            assert torch.equal(sorted_ids[offset:offset + count], slots)
+            assert torch.all(sorted_ids[offset + count:offset + padded] == numel)
+            assert torch.all(exp_ids[offset // block:(offset + padded) // block] == expert)
+            assert torch.equal(dst[slots.long()], torch.arange(offset, offset + count) + (0 if hot else expected64))
+            offset += padded
+        assert offset == total
+    assert state.descriptors == [((e * 2 * n, k), [128, 64]), ((e * h, n), [128, 64]),
+                                 ((e * 2 * n, k), [64, 64]), ((e * h, n), [128, 64])]
+    assert state.trace[:11] == [
+        ("allocate_stream", 2), ("main", "_align_dual_tile_kernel", None), ("main", "record", "align"),
+        ("aux", "wait", "align"), ("aux", "_tma_moe_stage1_swiglu_dual", 16),
+        ("aux", "_tma_moe_stage2_dual", 16), ("aux", "record", "cold"),
+        ("main", "_hot64_moe_stage1_tma", 64), ("main", "_hot64_swiglu_kernel", None),
+        ("main", "_tma_moe_stage2_dual", 64), ("main", "wait", "cold"),
+    ]
+    assert state.trace[11] == ("main", "_compact_weighted_sum_kernel", None)
+    for name, grid, args, kw in state.launches[1:-1]:
+        assert grid == (kw["NUM_CTAS"],) and kw["num_warps"] == 4
+        if name == "_hot64_swiglu_kernel":
+            assert kw["BLOCK_N"] == 1024 and kw["NUM_CTAS"] == 8
+        else:
+            cold = kw["BLOCK_M"] == 16
+            assert kw["GROUP_M"] == 8 and kw["BLOCK_K"] == 64
+            assert kw["num_stages"] == (4 if cold else 3)
+            assert kw["NUM_CTAS"] == (8 if cold else 4)
+        if "CLAMP_SWIGLU" in kw:
+            assert kw["CLAMP_SWIGLU"] == (limit is not None)
+        if "USE_BASE_OFFSET" in kw:
+            assert kw["USE_BASE_OFFSET"] == (kw["BLOCK_M"] == 16)
+    cold1, cold2 = state.launches[1][2], state.launches[2][2]
+    expected_recorded = (x, cold1[2], cold2[2], s16, e16, n16, n64)
+    assert [id(tensor) for tensor, stream in state.recorded] == [id(tensor) for tensor in expected_recorded]
+    assert all(stream is state.aux for tensor, stream in state.recorded)
+    # Repeated invocation reuses events/stream and recomputes counts after routing changes.
+    ids.fill_(-1)
+    result = kernel.fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=limit)
+    assert torch.count_nonzero(result) == 0
+    assert len(state.events) == 2 and state.trace.count(("allocate_stream", 2)) == 1
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_mla_pipeline_stages_cpu(sparse, cpu_triton_loader, monkeypatch):
+    kernel, _ = cpu_triton_loader("mla_h8_decode")
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    calls = []
+    def stage1(grid, args, kw):
+        assert kw["num_stages"] == 2 and kw["BLOCK_N"] == 32
+        calls.append("stage1")
+    name = "_mla_h8_sparse_decode_stage1" if sparse else "_mla_h8_decode_stage1"
+    monkeypatch.setattr(kernel, name, _KernelLaunch(stage1))
+    monkeypatch.setattr(kernel, "_mla_h8_decode_stage2", _KernelLaunch(lambda *args: calls.append("stage2")))
+    q, qr = torch.empty(1, 8, 512, dtype=torch.bfloat16), torch.empty(1, 8, 64, dtype=torch.bfloat16)
+    kv = torch.empty(2, 64, 576, dtype=torch.bfloat16)
+    table, lengths = torch.zeros(1, 2, dtype=torch.int32), torch.tensor([1], dtype=torch.int32)
+    entry = kernel.triton_mla_h8_sparse_decode if sparse else kernel.triton_mla_h8_decode
+    out, lse = entry(q, qr, kv, table, lengths, 0.25, num_splits=4)
+    assert out.shape == (1, 1, 8, 512) and out.dtype == torch.bfloat16
+    assert lse.shape == (1, 8, 1) and lse.dtype == torch.float32
+    assert calls == ["stage1", "stage2"]
+
+
+@pytest.mark.parametrize("e,numel", [(1, 33), (3, 513), (8, 8192)])
+def test_dual_tile_alignment_multichunk_cpu(e, numel, cpu_triton_loader):
+    kernel, tl = cpu_triton_loader("fused_moe_bf16")
+    _install_cpu_tl(tl)
+    torch.manual_seed(18)
+    ids = torch.full((numel,), -1, dtype=torch.int32)
+    ids[:33] = 0
+    if e > 1:
+        ids[33:65] = e - 1
+        ids[65:82] = 1
+    ids = ids[torch.randperm(numel)]
+    s64 = torch.full((numel + e * 64,), -77, dtype=torch.int32)
+    s16 = torch.full((e * 32,), -77, dtype=torch.int32)
+    e64, e16 = torch.full((s64.numel() // 64,), -77, dtype=torch.int32), torch.full((e * 2,), -77, dtype=torch.int32)
+    n64, n16 = torch.empty(1, dtype=torch.int32), torch.empty(1, dtype=torch.int32)
+    dst = torch.full((numel,), -77, dtype=torch.int32)
+    kernel._align_dual_tile_kernel(
+        *map(_CpuPointer, (ids, s64, s16, e64, e16, n64, n16, dst)), numel,
+        E=e, HOT_THRESH=33, BLOCK_E=max(2, 1 << (e - 1).bit_length()), BLOCK_T=512 if numel > 256 else 256,
+    )
+    assert n64.item() == 64 and n16.item() == (0 if e == 1 else 64)
+    assert torch.all(s64[n64.item():] == -77) and torch.all(s16[n16.item():] == -77)
+    assert torch.all(e64[n64.item() // 64:] == -77) and torch.all(e16[n16.item() // 16:] == -77)
+    assert torch.equal(s64[:33], torch.where(ids == 0)[0].int()) and torch.all(s64[33:64] == numel)
+    combined = torch.cat((s64[:n64.item()], s16[:n16.item()]))
+    valid_slots = torch.where(ids >= 0)[0]
+    assert torch.equal(combined[dst[valid_slots].long()], valid_slots.int())
+    assert torch.all(dst[ids < 0] == -1)
+
+
+def test_dual_tile_resources_cached_per_device_cpu(cpu_triton_loader, monkeypatch):
+    kernel, _ = cpu_triton_loader("fused_moe_bf16")
+    allocated = []
+    def stream(device):
+        allocated.append(device)
+        return object()
+    monkeypatch.setattr(torch.cuda, "Stream", stream)
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    first = kernel._get_moe_aux_resources(torch.device("cuda"))
+    assert kernel._get_moe_aux_resources(torch.device("cuda", 2)) is first
+    second = kernel._get_moe_aux_resources(torch.device("cuda", 3))
+    assert all(a is not b for a, b in zip(first, second))
+    assert allocated == [2, 3] and set(kernel._MOE_AUX_RESOURCES) == {2, 3}

@@ -1,9 +1,9 @@
 """BF16 fused MoE (grouped GEMM) — Triton port of the classic vLLM fused_moe.
 
 Structure (per MoE block, all on GPU, CUDA-graph safe — no host syncs):
-  1. moe_align_block_size: sort (token, expert-slot) pairs by expert, pad each
-     expert's segment to BLOCK_M (torch impl: bincount/cumsum/stable-argsort —
-     graph-capturable; can be upgraded to the CUDA align kernel later).
+  1. Align (token, expert-slot) pairs by expert and pad to BLOCK_M. The compact
+     resident path assigns hot/cold experts to concurrent BM64/BM16 TMA tiles
+     on Hopper+, or uses single-stream BM16 tiles for other eligible shapes.
   2. stage1 grouped GEMM: C1 = x @ W13[e]^T for each token's expert e
      (W13 = [gate; up] packed (E, 2N, K)).
   3. silu_and_mul: y = silu(C1[:, :N]) * C1[:, N:] (fp32 internally).
@@ -11,7 +11,7 @@ Structure (per MoE block, all on GPU, CUDA-graph safe — no host syncs):
   5. weighted reduce over top-k via the production
      batchgen_kernels.triton.moe_weighted_sum kernel.
 
-vs vLLM's kernel: BF16-only (no quant/bias/LoRA/TMA paths), top_k is a runtime
+vs vLLM's kernel: BF16-only (no quant/bias/LoRA paths), top_k is a runtime
 arg, and routed-weight multiply is deferred to moe_weighted_sum.
 
 Usage:
@@ -33,12 +33,242 @@ _CONFIG_LARGE = (64, 64, 32, 8, 4, 3)
 _CONFIG_SMALL = (16, 128, 128, 8, 8, 3)
 _ALIGN_TRITON_MAX_EXPERTS = 32
 _ALIGN_TRITON_MAX_SLOTS = 8192
+_DUAL_TILE_HOT_THRESH = 33
+_MOE_AUX_RESOURCES: dict[int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]] = {}
 logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=None)
 def _warn_nonpersistent(reason: str) -> None:
     logger.warning("fused_moe_bf16 uses the non-persistent path: %s", reason)
+
+
+@lru_cache(maxsize=1)
+def _get_tensor_descriptor_cls():
+    """Resolve optional TMA support lazily, including a cached availability miss."""
+    try:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+    except ImportError:
+        logger.warning("fused_moe_bf16 uses single-stream tiles: TensorDescriptor unavailable")
+        return None
+    return TensorDescriptor
+
+
+@lru_cache(maxsize=None)
+def _has_hopper_tma(device: torch.device) -> bool:
+    supported = torch.cuda.get_device_capability(device)[0] >= 9
+    if not supported:
+        logger.warning("fused_moe_bf16 uses single-stream tiles: Hopper TMA requires SM90+")
+    return supported
+
+
+def _get_moe_aux_resources(device: torch.device):
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index not in _MOE_AUX_RESOURCES:
+        with torch.cuda.device(index):
+            _MOE_AUX_RESOURCES[index] = (
+                torch.cuda.Stream(device=index), torch.cuda.Event(), torch.cuda.Event(),
+            )
+    return _MOE_AUX_RESOURCES[index]
+
+
+@triton.jit
+def _align_dual_tile_kernel(
+    topk_ids_ptr, sorted64_ptr, sorted16_ptr, exp64_ptr, exp16_ptr,
+    num_post64_ptr, num_post16_ptr, dst_pos_ptr, numel,
+    E: tl.constexpr, HOT_THRESH: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_T: tl.constexpr,
+):
+    """Give each expert one owner: BM64 for hot experts, BM16 for cold ones."""
+    e_offs = tl.arange(0, BLOCK_E)
+    e_mask = e_offs < E
+    counts = tl.zeros((BLOCK_E,), dtype=tl.int32)
+    for t_base in range(0, numel, BLOCK_T):
+        t_offs = t_base + tl.arange(0, BLOCK_T)
+        t_mask = t_offs < numel
+        eids = tl.load(topk_ids_ptr + t_offs, mask=t_mask, other=-1).to(tl.int32)
+        match = (eids[None, :] == e_offs[:, None]) & e_mask[:, None] & t_mask[None, :]
+        counts += tl.sum(match.to(tl.int32), axis=1)
+    is_hot = e_mask & (counts >= HOT_THRESH)
+    is_cold = e_mask & (counts > 0) & (counts < HOT_THRESH)
+    pad64 = tl.where(is_hot, tl.cdiv(counts, 64) * 64, 0)
+    pad16 = tl.where(is_cold, tl.cdiv(counts, 16) * 16, 0)
+    ends64 = tl.cumsum(pad64, axis=0)
+    ends16 = tl.cumsum(pad16, axis=0)
+    starts64, starts16 = ends64 - pad64, ends16 - pad16
+    total64, total16 = tl.sum(pad64, axis=0), tl.sum(pad16, axis=0)
+    tl.store(num_post64_ptr, total64)
+    tl.store(num_post16_ptr, total16)
+    num_post = total64 + total16
+    if num_post == 0:
+        for t_base in range(0, numel, BLOCK_T):
+            t_offs = t_base + tl.arange(0, BLOCK_T)
+            tl.store(dst_pos_ptr + t_offs, -1, mask=t_offs < numel)
+        return
+    for b_base in range(0, total64 // 64, BLOCK_T):
+        blocks = b_base + tl.arange(0, BLOCK_T)
+        ge = (ends64[:, None] <= blocks[None, :] * 64) & e_mask[:, None]
+        tl.store(exp64_ptr + blocks, tl.sum(ge.to(tl.int32), axis=0), mask=blocks < total64 // 64)
+    for b_base in range(0, total16 // 16, BLOCK_T):
+        blocks = b_base + tl.arange(0, BLOCK_T)
+        ge = (ends16[:, None] <= blocks[None, :] * 16) & e_mask[:, None]
+        tl.store(exp16_ptr + blocks, tl.sum(ge.to(tl.int32), axis=0), mask=blocks < total16 // 16)
+    for s_base in range(0, total64, BLOCK_T):
+        pos = s_base + tl.arange(0, BLOCK_T)
+        tl.store(sorted64_ptr + pos, numel, mask=pos < total64)
+    for s_base in range(0, total16, BLOCK_T):
+        pos = s_base + tl.arange(0, BLOCK_T)
+        tl.store(sorted16_ptr + pos, numel, mask=pos < total16)
+
+    seen = tl.zeros((BLOCK_E,), dtype=tl.int32)
+    for t_base in range(0, numel, BLOCK_T):
+        t_offs = t_base + tl.arange(0, BLOCK_T)
+        t_mask = t_offs < numel
+        eids = tl.load(topk_ids_ptr + t_offs, mask=t_mask, other=-1).to(tl.int32)
+        match = ((eids[None, :] == e_offs[:, None]) & e_mask[:, None] & t_mask[None, :]).to(tl.int32)
+        rk = seen[:, None] + tl.cumsum(match, axis=1) - 1
+        pos64 = tl.sum((starts64[:, None] + rk) * match, axis=0)
+        pos16 = tl.sum((starts16[:, None] + rk) * match, axis=0)
+        hot = tl.sum(match * is_hot[:, None], axis=0) > 0
+        cold = tl.sum(match * is_cold[:, None], axis=0) > 0
+        tl.store(sorted64_ptr + pos64, t_offs.to(tl.int32), mask=hot)
+        tl.store(sorted16_ptr + pos16, t_offs.to(tl.int32), mask=cold)
+        dst = tl.where(hot, pos64, tl.where(cold, total64 + pos16, -1))
+        tl.store(dst_pos_ptr + t_offs, dst, mask=t_mask)
+        seen += tl.sum(match, axis=1)
+
+
+@triton.jit
+def _tma_moe_stage1_swiglu_dual(
+    a_ptr, b_desc, c_ptr, sorted_ids_ptr, expert_ids_ptr, num_post_ptr, num_post64_ptr,
+    N: tl.constexpr, K: tl.constexpr, num_valid_tokens, TOP_K: tl.constexpr,
+    stride_am, stride_ak, stride_cm,
+    SWIGLU_LIMIT: tl.constexpr, CLAMP_SWIGLU: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr, NUM_CTAS: tl.constexpr, USE_BASE_OFFSET: tl.constexpr,
+):
+    num_post = tl.load(num_post_ptr)
+    if num_post == 0:
+        return
+    base = tl.load(num_post64_ptr) if USE_BASE_OFFSET else 0
+    num_pid_m, num_pid_n = num_post // BLOCK_M, tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    for tile_id in range(tl.program_id(0), num_pid_m * num_pid_n, NUM_CTAS):
+        first_pid_m = (tile_id // num_pid_in_group) * GROUP_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + (tile_id % num_pid_in_group) % group_size_m
+        pid_n = (tile_id % num_pid_in_group) // group_size_m
+        pos = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        slots = tl.load(sorted_ids_ptr + pos).to(tl.int64)
+        valid = slots < num_valid_tokens
+        expert = tl.load(expert_ids_ptr + pid_m)
+        offs_k = tl.arange(0, BLOCK_K)
+        acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for ki in range(K // BLOCK_K):
+            a = tl.load(a_ptr + (slots[:, None] // TOP_K) * stride_am
+                        + (ki * BLOCK_K + offs_k[None, :]) * stride_ak, mask=valid[:, None], other=0.0)
+            bg = b_desc.load([expert * (2 * N) + pid_n * BLOCK_N, ki * BLOCK_K])
+            acc_g = tl.dot(a, tl.trans(bg), acc_g)
+            bu = b_desc.load([expert * (2 * N) + N + pid_n * BLOCK_N, ki * BLOCK_K])
+            acc_u = tl.dot(a, tl.trans(bu), acc_u)
+        g = acc_g.to(c_ptr.dtype.element_ty).to(tl.float32)
+        u = acc_u.to(c_ptr.dtype.element_ty).to(tl.float32)
+        if CLAMP_SWIGLU:
+            g = tl.minimum(g, SWIGLU_LIMIT)
+            u = tl.maximum(tl.minimum(u, SWIGLU_LIMIT), -SWIGLU_LIMIT)
+        y = (g / (1.0 + tl.exp(-g)) * u).to(c_ptr.dtype.element_ty)
+        cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        tl.store(c_ptr + (base + pos[:, None]) * stride_cm + cols[None, :], y, mask=valid[:, None])
+
+
+@triton.jit
+def _hot64_moe_stage1_tma(
+    a_ptr, b_desc, c_ptr, sorted_ids_ptr, expert_ids_ptr, num_post_ptr,
+    N: tl.constexpr, K: tl.constexpr, num_valid_tokens, TOP_K: tl.constexpr,
+    stride_am, stride_ak, stride_cm,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr, NUM_CTAS: tl.constexpr,
+):
+    num_post = tl.load(num_post_ptr)
+    if num_post == 0:
+        return
+    num_pid_m, num_pid_n = num_post // BLOCK_M, tl.cdiv(2 * N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    for tile_id in range(tl.program_id(0), num_pid_m * num_pid_n, NUM_CTAS):
+        first_pid_m = (tile_id // num_pid_in_group) * GROUP_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + (tile_id % num_pid_in_group) % group_size_m
+        pid_n = (tile_id % num_pid_in_group) // group_size_m
+        pos = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        slots = tl.load(sorted_ids_ptr + pos).to(tl.int64)
+        expert = tl.load(expert_ids_ptr + pid_m)
+        offs_k = tl.arange(0, BLOCK_K)
+        # One accumulator for a gate OR up tile; SwiGLU runs after BF16 storage.
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for ki in range(K // BLOCK_K):
+            a = tl.load(a_ptr + (slots[:, None] // TOP_K) * stride_am
+                        + (ki * BLOCK_K + offs_k[None, :]) * stride_ak,
+                        mask=slots[:, None] < num_valid_tokens, other=0.0)
+            b = b_desc.load([expert * (2 * N) + pid_n * BLOCK_N, ki * BLOCK_K])
+            acc = tl.dot(a, tl.trans(b), acc)
+        cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        tl.store(c_ptr + pos[:, None] * stride_cm + cols[None, :], acc.to(c_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _hot64_swiglu_kernel(
+    c1_ptr, c2_ptr, num_post_ptr, N: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr, CLAMP_SWIGLU: tl.constexpr,
+    BLOCK_N: tl.constexpr, NUM_CTAS: tl.constexpr,
+):
+    num_post = tl.load(num_post_ptr)
+    if num_post == 0:
+        return
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    for tile_id in range(tl.program_id(0), num_post * num_pid_n, NUM_CTAS):
+        row = tile_id // num_pid_n
+        cols = (tile_id % num_pid_n) * BLOCK_N + tl.arange(0, BLOCK_N)
+        g = tl.load(c1_ptr + row * (2 * N) + cols, mask=cols < N, other=0.0).to(tl.float32)
+        u = tl.load(c1_ptr + row * (2 * N) + N + cols, mask=cols < N, other=0.0).to(tl.float32)
+        if CLAMP_SWIGLU:
+            g = tl.minimum(g, SWIGLU_LIMIT)
+            u = tl.maximum(tl.minimum(u, SWIGLU_LIMIT), -SWIGLU_LIMIT)
+        y = (g / (1.0 + tl.exp(-g)) * u).to(c2_ptr.dtype.element_ty)
+        tl.store(c2_ptr + row * N + cols, y, mask=cols < N)
+
+
+@triton.jit
+def _tma_moe_stage2_dual(
+    a_ptr, b_desc, c_ptr, sorted_ids_ptr, expert_ids_ptr, num_post_ptr, num_post64_ptr,
+    N: tl.constexpr, K: tl.constexpr, num_valid_tokens, stride_am, stride_cm,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr, NUM_CTAS: tl.constexpr, USE_BASE_OFFSET: tl.constexpr,
+):
+    num_post = tl.load(num_post_ptr)
+    if num_post == 0:
+        return
+    base = tl.load(num_post64_ptr) if USE_BASE_OFFSET else 0
+    num_pid_m, num_pid_n = num_post // BLOCK_M, tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    for tile_id in range(tl.program_id(0), num_pid_m * num_pid_n, NUM_CTAS):
+        first_pid_m = (tile_id // num_pid_in_group) * GROUP_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + (tile_id % num_pid_in_group) % group_size_m
+        pid_n = (tile_id % num_pid_in_group) // group_size_m
+        pos = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        slots = tl.load(sorted_ids_ptr + pos)
+        valid = slots < num_valid_tokens
+        expert = tl.load(expert_ids_ptr + pid_m)
+        offs_k = tl.arange(0, BLOCK_K)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for ki in range(K // BLOCK_K):
+            a = tl.load(a_ptr + (base + pos[:, None]) * stride_am + ki * BLOCK_K + offs_k[None, :],
+                        mask=valid[:, None], other=0.0)
+            b = b_desc.load([expert * N + pid_n * BLOCK_N, ki * BLOCK_K])
+            acc = tl.dot(a, tl.trans(b), acc)
+        cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        tl.store(c_ptr + (base + pos[:, None]) * stride_cm + cols[None, :],
+                 acc.to(c_ptr.dtype.element_ty), mask=valid[:, None])
 
 
 @triton.jit
@@ -634,6 +864,14 @@ def _fused_moe_bf16_persistent(
         _validate_moe_out(out, x, h)
     else:
         out = torch.empty((m, h), dtype=x.dtype, device=x.device)
+    # Top-k has distinct experts per token: below 33 rows no expert can be hot.
+    # Shape/layout selection is intentional; launch failures are never caught.
+    if (m >= _DUAL_TILE_HOT_THRESH and n % 128 == 0 and k % 64 == 0 and h % 128 == 0
+            and w13.is_contiguous() and w2.is_contiguous()
+            and _has_hopper_tma(x.device) and _get_tensor_descriptor_cls() is not None):
+        return _fused_moe_bf16_dual_tile_tma(
+            x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit, out=out,
+        )
     top_k = topk_ids.shape[1]
     numel = m * top_k
     block_m = 16
@@ -663,7 +901,7 @@ def _fused_moe_bf16_persistent(
         stride_cm=c2.stride(0),
         SWIGLU_LIMIT=float(swiglu_limit) if swiglu_limit is not None else 0.0,
         CLAMP_SWIGLU=swiglu_limit is not None,
-        BLOCK_M=block_m, BLOCK_N=64, BLOCK_K=64, GROUP_M=8, NUM_SMS=stage1_ctas,
+        BLOCK_M=block_m, BLOCK_N=64, BLOCK_K=64, GROUP_M=32, NUM_SMS=stage1_ctas,
         num_warps=4, num_stages=4,
     )
     _persistent_moe_stage2_kernel[(stage2_ctas,)](
@@ -671,8 +909,104 @@ def _fused_moe_bf16_persistent(
         N=h, K=n, num_valid_tokens=numel, stride_am=c2.stride(0),
         stride_be=w2.stride(0), stride_bn=w2.stride(1), stride_bk=w2.stride(2),
         stride_cm=c3.stride(0), BLOCK_M=block_m, BLOCK_N=128, BLOCK_K=64,
-        GROUP_M=8, NUM_SMS=stage2_ctas, num_warps=4, num_stages=4,
+        GROUP_M=32, NUM_SMS=stage2_ctas, num_warps=4, num_stages=4,
     )
+    _compact_weighted_sum_kernel[(m, triton.cdiv(h, 512))](
+        c3, dst_pos, topk_weights.float().contiguous(), out,
+        m, H=h, TOP_K=top_k, BLOCK_H=512, num_warps=4,
+    )
+    return out
+
+
+def _fused_moe_bf16_dual_tile_tma(
+    x, w13, w2, topk_weights, topk_ids, *, swiglu_limit,
+    out: torch.Tensor | None = None,
+):
+    """Run single-owner hot/cold experts concurrently, joining before reduction."""
+    m, k = x.shape
+    e, n2, _ = w13.shape
+    n, h = n2 // 2, w2.shape[1]
+    if out is None:
+        out = torch.empty((m, h), dtype=x.dtype, device=x.device)
+    else:
+        _validate_moe_out(out, x, h)
+    top_k = topk_ids.shape[1]
+    numel = m * top_k
+    max_pad64 = numel + e * 64
+    max_pad16 = e * (((_DUAL_TILE_HOT_THRESH - 1 + 15) // 16) * 16)
+    max_blk64, max_blk16 = max_pad64 // 64, max_pad16 // 16
+    s64 = torch.empty((max_pad64,), dtype=torch.int32, device=x.device)
+    s16 = torch.empty((max_pad16,), dtype=torch.int32, device=x.device)
+    e64 = torch.empty((max_blk64,), dtype=torch.int32, device=x.device)
+    e16 = torch.empty((max_blk16,), dtype=torch.int32, device=x.device)
+    n64 = torch.empty((1,), dtype=torch.int32, device=x.device)
+    n16 = torch.empty((1,), dtype=torch.int32, device=x.device)
+    dst_pos = torch.empty((numel,), dtype=torch.int32, device=x.device)
+    c1 = torch.empty((max_pad64, 2 * n), dtype=x.dtype, device=x.device)
+    # Cold rows start at the device-computed total64, not at max_pad64.
+    c2 = torch.empty((max_pad64 + max_pad16, n), dtype=x.dtype, device=x.device)
+    c3 = torch.empty((max_pad64 + max_pad16, h), dtype=x.dtype, device=x.device)
+    descriptor_cls = _get_tensor_descriptor_cls()
+    if descriptor_cls is None:
+        raise RuntimeError("Dual-tile MoE requires Triton TensorDescriptor")
+    d13_64 = descriptor_cls.from_tensor(w13.view(e * 2 * n, k), [128, 64])
+    d2_64 = descriptor_cls.from_tensor(w2.view(e * h, n), [128, 64])
+    d13_16 = descriptor_cls.from_tensor(w13.view(e * 2 * n, k), [64, 64])
+    d2_16 = descriptor_cls.from_tensor(w2.view(e * h, n), [128, 64])
+    num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    aux_stream, ev_align, ev_cold = _get_moe_aux_resources(x.device)
+    ms = torch.cuda.current_stream(x.device)
+    block_t, align_warps = (512, 8) if numel > 256 else (256, 4)
+    _align_dual_tile_kernel[(1,)](
+        topk_ids.reshape(-1).contiguous(), s64, s16, e64, e16, n64, n16, dst_pos, numel,
+        E=e, HOT_THRESH=_DUAL_TILE_HOT_THRESH, BLOCK_E=max(2, triton.next_power_of_2(e)),
+        BLOCK_T=block_t, num_warps=align_warps,
+    )
+    ev_align.record(ms)
+    limit = float(swiglu_limit) if swiglu_limit is not None else 0.0
+    with torch.cuda.stream(aux_stream):
+        aux_stream.wait_event(ev_align)
+        cold1_ctas = min(2 * num_sms, max_blk16 * triton.cdiv(n, 64))
+        _tma_moe_stage1_swiglu_dual[(cold1_ctas,)](
+            x, d13_16, c2, s16, e16, n16, n64,
+            N=n, K=k, num_valid_tokens=numel, TOP_K=top_k,
+            stride_am=x.stride(0), stride_ak=x.stride(1), stride_cm=c2.stride(0),
+            SWIGLU_LIMIT=limit, CLAMP_SWIGLU=swiglu_limit is not None,
+            BLOCK_M=16, BLOCK_N=64, BLOCK_K=64, GROUP_M=8, NUM_CTAS=cold1_ctas,
+            USE_BASE_OFFSET=True, num_warps=4, num_stages=4,
+        )
+        cold2_ctas = min(2 * num_sms, max_blk16 * triton.cdiv(h, 128))
+        _tma_moe_stage2_dual[(cold2_ctas,)](
+            c2, d2_16, c3, s16, e16, n16, n64,
+            N=h, K=n, num_valid_tokens=numel, stride_am=c2.stride(0), stride_cm=c3.stride(0),
+            BLOCK_M=16, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, NUM_CTAS=cold2_ctas,
+            USE_BASE_OFFSET=True, num_warps=4, num_stages=4,
+        )
+        ev_cold.record(aux_stream)
+    hot1_ctas = min(num_sms, max_blk64 * triton.cdiv(2 * n, 128))
+    _hot64_moe_stage1_tma[(hot1_ctas,)](
+        x, d13_64, c1, s64, e64, n64,
+        N=n, K=k, num_valid_tokens=numel, TOP_K=top_k,
+        stride_am=x.stride(0), stride_ak=x.stride(1), stride_cm=c1.stride(0),
+        BLOCK_M=64, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, NUM_CTAS=hot1_ctas,
+        num_warps=4, num_stages=3,
+    )
+    act_ctas = min(2 * num_sms, max_pad64 * triton.cdiv(n, 1024))
+    _hot64_swiglu_kernel[(act_ctas,)](
+        c1, c2, n64, N=n, SWIGLU_LIMIT=limit, CLAMP_SWIGLU=swiglu_limit is not None,
+        BLOCK_N=1024, NUM_CTAS=act_ctas, num_warps=4,
+    )
+    hot2_ctas = min(num_sms, max_blk64 * triton.cdiv(h, 128))
+    _tma_moe_stage2_dual[(hot2_ctas,)](
+        c2, d2_64, c3, s64, e64, n64, n64,
+        N=h, K=n, num_valid_tokens=numel, stride_am=c2.stride(0), stride_cm=c3.stride(0),
+        BLOCK_M=64, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, NUM_CTAS=hot2_ctas,
+        USE_BASE_OFFSET=False, num_warps=4, num_stages=3,
+    )
+    ms.wait_event(ev_cold)
+    for tensor in (x, c2, c3, s16, e16, n16, n64):
+        if hasattr(tensor, "record_stream"):
+            tensor.record_stream(aux_stream)
     _compact_weighted_sum_kernel[(m, triton.cdiv(h, 512))](
         c3, dst_pos, topk_weights.float().contiguous(), out,
         m, H=h, TOP_K=top_k, BLOCK_H=512, num_warps=4,
