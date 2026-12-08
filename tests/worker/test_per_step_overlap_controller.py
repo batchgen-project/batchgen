@@ -29,7 +29,6 @@ from batchgen.worker.per_step_overlap_controller import (
     StepControlAbortError,
 )
 from batchgen.worker.step_control_transport import (
-    CpuGlooStepControlTransport,
     LocalSingleRankStepControlTransport,
     SideStreamNcclStepControlTransport,
     StepControlTransport,
@@ -85,11 +84,12 @@ class Work:
 
 
 class GatherWorld:
-    """Collective completes only after every rank submits; buffers are real CPU tensors."""
+    """CPU simulation of NCCL and its side-stream readback across all ranks."""
 
     def __init__(self, size):
         self.size = size
         self.pending = {}
+        self.streams = {}
         self.submissions = [0] * size
         self.auto_complete = True
 
@@ -100,41 +100,74 @@ class GatherWorld:
             @staticmethod
             def get_backend(group):
                 assert group == "dedicated"
-                return "gloo"
+                return "nccl"
 
             @staticmethod
             def get_world_size(group):
                 return world.size
 
             @staticmethod
-            def all_gather(output, tensor, *, group, async_op):
+            def all_gather_into_tensor(output, tensor, *, group, async_op):
                 assert group == "dedicated" and async_op is True
-                assert tensor.dtype == torch.int64 and tensor.shape == (8,)
-                assert tensor.device.type == "cpu"
+                assert tensor.data.dtype == torch.int64 and tensor.data.shape == (8,)
                 assert rank not in world.pending
-                work = Work()
-                world.pending[rank] = (output, tensor.clone(), work)
+
+                class SideWork(Work):
+                    def block_current_stream(self):
+                        def dependency():
+                            assert self.ready
+                        world.streams[rank].queue.append(dependency)
+
+                    def is_completed(self):
+                        pytest.fail("NCCL completion must be polled through the side event")
+
+                work = SideWork()
+                world.pending[rank] = (output.data, tensor.data, work)
                 world.submissions[rank] += 1
-                if len(world.pending) == world.size and world.auto_complete:
-                    world.complete()
                 return work
 
         return Dist()
 
     def complete(self):
         assert len(self.pending) == self.size
+        # Run each H2D, complete the collective, then its dependent D2H/event.
+        for stream in self.streams.values():
+            stream.queue.pop(0)()
         for output, _, work in self.pending.values():
-            for rank, dst in enumerate(output):
+            for rank, dst in enumerate(output.view(self.size, 8)):
                 dst.copy_(self.pending[rank][1])
             work.ready = True
+        for stream in self.streams.values():
+            stream.drain()
         self.pending.clear()
 
 
-def gloo(world, rank=0, **kwargs):
-    return CpuGlooStepControlTransport(
+def nccl(world, rank=0, **kwargs):
+    stream = FakeSideStream()
+    world.streams[rank] = stream
+
+    class SideEvent(Event):
+        def record(self, active):
+            assert active is stream and stream.current
+            self.ready = False
+            stream.queue.append(lambda: setattr(self, "ready", True))
+            if len(world.pending) == world.size and world.auto_complete:
+                world.complete()
+
+        def synchronize(self):
+            assert self.allow_boundary
+            self.boundary_waits += 1
+            world.complete()
+
+    return create_step_control_transport(
+        "side_stream_nccl",
         world_size=world.size,
         dist=world.rank(rank),
         process_group="dedicated",
+        side_stream=stream,
+        stream_context=stream.context,
+        event_factory=SideEvent,
+        tensor_factory=lambda *a, **kw: FakeBuffer(*a, **kw, stream=stream),
         **kwargs,
     )
 
@@ -433,10 +466,10 @@ def test_local_transport_factory_and_handle_validation():
         create_step_control_transport("not-a-backend")
 
 
-def test_gloo_pending_ready_and_preallocated_buffer_reuse():
+def test_nccl_multirank_pending_ready_and_preallocated_buffer_reuse():
     world = GatherWorld(2)
-    transports = [gloo(world, rank) for rank in range(2)]
-    pointers = [(t._send.data_ptr(), t._gather.data_ptr()) for t in transports]
+    transports = [nccl(world, rank) for rank in range(2)]
+    pointers = [tuple(b.data.data_ptr() for b in (t._send_host, t._send_device, t._gather_device, t._gather_host)) for t in transports]
     for step in (0, 1):
         h0 = transports[0].submit_vote(StepControlVote(step))
         assert (
@@ -455,18 +488,19 @@ def test_gloo_pending_ready_and_preallocated_buffer_reuse():
             )
             assert h.work.waits == 0
     assert pointers == [
-        (t._send.data_ptr(), t._gather.data_ptr()) for t in transports
+        tuple(b.data.data_ptr() for b in (t._send_host, t._send_device, t._gather_device, t._gather_host)) for t in transports
     ]
 
 
-def test_gloo_wait_is_only_at_explicit_boundary():
+def test_nccl_multirank_wait_is_only_at_explicit_boundary():
     world = GatherWorld(1)
-    t = gloo(world)
+    t = nccl(world)
+    world.auto_complete = False
     handle = t.submit_vote(StepControlVote(0))
-    handle.work.ready = False
-    handle.work.allow_boundary = True
+    handle.event.allow_boundary = True
     result = t.wait_commit(handle, step_id=0, previous_step_id=-1)
-    assert result.step_id == 0 and handle.work.waits == 1
+    assert result.step_id == 0 and handle.event.boundary_waits == 1
+    assert handle.work.waits == 0
 
 
 class FakeSideStream:
@@ -608,7 +642,7 @@ def test_nccl_explicit_boundary_wait():
 def test_four_rank_consensus_with_empty_rank_and_tp_deduplication(step_class):
     world = GatherWorld(4)
     transports = [
-        gloo(
+        nccl(
             world,
             r,
             tp_group_ranks=((0, 1), (2,), (3,)),
@@ -666,7 +700,7 @@ def test_four_rank_error_or_is_lossless_and_membership_is_unchanged():
     world = GatherWorld(4)
     groups = tuple((i,) for i in range(4))
     ts = [
-        gloo(
+        nccl(
             world,
             r,
             tp_group_ranks=groups,
@@ -702,7 +736,7 @@ def test_four_rank_error_or_is_lossless_and_membership_is_unchanged():
     world = GatherWorld(4)
     cs = [
         PerStepOverlapController(
-            transport=gloo(world, r, tp_group_ranks=groups),
+            transport=nccl(world, r, tp_group_ranks=groups),
             rows=() if r == 3 else (row(),),
         )
         for r in range(4)
@@ -722,7 +756,7 @@ def test_four_rank_error_or_is_lossless_and_membership_is_unchanged():
 @pytest.mark.parametrize("mismatch", ["step_id", "tp_checksum", "proposal"])
 def test_mismatched_rank_votes_fail_loudly(mismatch):
     world = GatherWorld(4)
-    ts = [gloo(world, r) for r in range(4)]
+    ts = [nccl(world, r) for r in range(4)]
     votes = [StepControlVote(2) for _ in ts]
     changes = (
         {"step_id": 3}
@@ -742,7 +776,7 @@ def test_mismatched_rank_votes_fail_loudly(mismatch):
 def test_load_readiness_requires_both_owning_pools(ready):
     world = GatherWorld(2)
     ts = [
-        gloo(world, r, expected_load_holder_mask=3, load_holder_masks=(1, 2))
+        nccl(world, r, expected_load_holder_mask=3, load_holder_masks=(1, 2))
         for r in range(2)
     ]
     hs = [
@@ -816,27 +850,9 @@ def test_error_arriving_after_vote_prevents_mutation_and_next_launch():
         c.poll_commit(**binding(c))
 
 
-def test_real_cpu_gloo_all_gather_at_boundary(tmp_path):
-    import torch.distributed as dist
-
-    dist.init_process_group(
-        "gloo",
-        init_method=(tmp_path / "rendezvous").as_uri(),
-        rank=0,
-        world_size=1,
-    )
-    try:
-        transport = create_step_control_transport("cpu_gloo", world_size=1)
-        handle = transport.submit_vote(StepControlVote(0))
-        assert (
-            transport.wait_commit(
-                handle, step_id=0, previous_step_id=-1
-            ).step_id
-            == 0
-        )
-        dist.destroy_process_group(transport.process_group)
-    finally:
-        dist.destroy_process_group()
+def test_retired_cpu_gloo_backend_is_rejected_before_initialization():
+    with pytest.raises(ValueError, match="unknown step control backend: 'cpu_gloo'"):
+        create_step_control_transport("cpu_gloo", world_size=2)
 
 
 def test_ordered_capacity_updates_are_atomic_and_affect_next_page_demand():
@@ -939,13 +955,13 @@ def test_missing_nccl_stream_dependency_fails_instead_of_falling_back():
 def test_wrong_process_group_backend_and_size_are_refused():
     world = GatherWorld(2)
     with pytest.raises(ValueError, match="world_size"):
-        CpuGlooStepControlTransport(
+        SideStreamNcclStepControlTransport(
             world_size=1, dist=world.rank(0), process_group="dedicated"
         )
     dist = world.rank(0)
-    dist.get_backend = lambda group: "nccl"
-    with pytest.raises(ValueError, match="gloo"):
-        CpuGlooStepControlTransport(
+    dist.get_backend = lambda group: "gloo"
+    with pytest.raises(ValueError, match="nccl"):
+        SideStreamNcclStepControlTransport(
             world_size=2, dist=dist, process_group="dedicated"
         )
 

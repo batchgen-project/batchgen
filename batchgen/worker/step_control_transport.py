@@ -4,10 +4,8 @@ Each instance owns one preallocated slot; consume its commit before submitting
 again. Setup creates a dedicated process group when none is injected. Group
 creation/destruction belong to the phase boundary, never to submit/poll.
 
-The two multi-rank backends are temporary measurement candidates: empirical GPU
-selection across steady, page-extension, completion and admission steps on the
-identical [submit_vote -> commit_ready] span must retire the losing backend
-before Stage 3 merge (K9).
+Single-rank execution uses local consensus. Multi-rank execution uses only
+side-stream NCCL, with an event that covers the collective and host readback.
 """
 
 from __future__ import annotations
@@ -32,8 +30,6 @@ MODULE_CONTRACT = {
         "_VoteHandle.commit",
         "_VoteHandle.work",
         "_VoteHandle.event",
-        "CpuGlooStepControlTransport._send",
-        "CpuGlooStepControlTransport._gather",
         "SideStreamNcclStepControlTransport._send_host",
         "SideStreamNcclStepControlTransport._send_device",
         "SideStreamNcclStepControlTransport._gather_device",
@@ -268,66 +264,6 @@ def _process_group(dist, process_group, backend, world_size):
     return group
 
 
-class CpuGlooStepControlTransport(_ConsensusTransport):
-    name = "cpu_gloo"
-
-    def __init__(
-        self,
-        *,
-        world_size,
-        dist=None,
-        process_group=None,
-        tensor_factory=None,
-        **kwargs,
-    ):
-        super().__init__(world_size=world_size, **kwargs)
-        import torch
-
-        self._dist = torch.distributed if dist is None else dist
-        self.process_group = _process_group(
-            self._dist, process_group, "gloo", world_size
-        )
-        factory = torch.empty if tensor_factory is None else tensor_factory
-        self._send = factory((8,), dtype=torch.int64, device="cpu")
-        self._gather = factory((world_size, 8), dtype=torch.int64, device="cpu")
-        self._gather_list = list(self._gather.unbind(0))
-
-    def submit_vote(self, vote):
-        handle = self._begin(vote)
-        try:
-            for index, word in enumerate(vote.to_words()):
-                self._send[index] = word
-            handle.work = self._dist.all_gather(
-                self._gather_list,
-                self._send,
-                group=self.process_group,
-                async_op=True,
-            )
-        except Exception:
-            self._failed = True
-            raise
-        return handle
-
-    def poll_commit(self, handle, *, step_id, previous_step_id):
-        self._check(handle, step_id, previous_step_id)
-        if handle.commit is not None:
-            return handle.commit
-        if not handle.work.is_completed():
-            return None
-        return self._assemble(
-            handle, self._gather.tolist(), step_id, previous_step_id
-        )
-
-    def wait_commit(self, handle, *, step_id, previous_step_id):
-        """Blocking boundary/teardown entrypoint, separate from submit/poll."""
-        self._check(handle, step_id, previous_step_id)
-        if handle.commit is None:
-            handle.work.wait()
-        return self.poll_commit(
-            handle, step_id=step_id, previous_step_id=previous_step_id
-        )
-
-
 class SideStreamNcclStepControlTransport(_ConsensusTransport):
     name = "side_stream_nccl"
 
@@ -423,10 +359,9 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
 def create_step_control_transport(
     backend: str, **kwargs
 ) -> StepControlTransport:
-    """Select explicitly; retire the GPU A/B loser before Stage 3 merge (K9)."""
+    """Select local or side-stream NCCL consensus; reject retired backends."""
     backends = {
         "local": LocalSingleRankStepControlTransport,
-        "cpu_gloo": CpuGlooStepControlTransport,
         "side_stream_nccl": SideStreamNcclStepControlTransport,
     }
     if backend not in backends:

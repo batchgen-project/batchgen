@@ -385,8 +385,11 @@ def test_server_args_validation_rejects_invalid_configuration(tmp_path, monkeypa
 @pytest.mark.parametrize('name', ['eagle3', 'dflash', 'mtp', 'dfly'])
 def test_server_args_validation_accepts_declared_names(tmp_path, monkeypatch, name):
     from tests.test_server_args import server_args_module, _args
+    from tests.integration.test_live_serving_worker_spec_wiring import checkpoint
     monkeypatch.setattr(server_args_module, '_ensure_local_port_free', lambda *a: None)
-    args = _args(tmp_path, model='tencent/Hy4', nnodes=1, world_size=8,
+    path = checkpoint(tmp_path, name) if name in ('eagle3', 'dflash') else None
+    args = _args(tmp_path, model='GLM-5.3' if name == 'mtp' else 'tencent/Hy4', nnodes=1, world_size=8,
                  distributed_weight_config=None, speculative_algorithm=name,
+                 speculative_draft_model=path,
                  speculative_num_tokens=3, decode_page_crossing_reserve=1)
     server_args_module.validate_server_args(args)

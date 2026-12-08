@@ -69,7 +69,7 @@ def checkpoint(tmp_path, name):
     return str(tmp_path)
 
 
-def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None):
+def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, worker_args=None):
     """Execute the complete __init__; replace native registrations, not its spec branch."""
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
     args = {n.attr: None for n in ast.walk(method) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == 'args'}
@@ -79,6 +79,8 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None):
                 decode_page_crossing_reserve=0, global_host_kv_cache_size_gb=1, host_kv_chunk_size=64,
                 gpu_memory_frac=0.9, input_ids_pool_size_gb=0.1, dist_init_addr='localhost:0',
                 kda_record_map_memfd_pid=-1, kda_record_map_memfd_fd=-1)
+    if worker_args is not None:
+        args.update(vars(worker_args))
     names = {n.id for n in ast.walk(method) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     namespace = {n: Mock(name=n) for n in names if n not in vars(builtins)}
     namespace.update(torch=torch, logging=logging, os=os, BATCHGEN_SYNC_KV=False,

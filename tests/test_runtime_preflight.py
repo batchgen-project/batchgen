@@ -9,6 +9,28 @@ import batchgen.runtime_preflight as preflight
 SITE = Path("/opt/conda/lib/python3.11/site-packages")
 
 
+@pytest.mark.parametrize("version", ["2.13.0", "2.13.0+cu130"])
+def test_cu130_pinned_torch_passes(monkeypatch, version):
+    monkeypatch.setenv("TORCH_CUDA_CHANNEL", "cu130")
+    monkeypatch.setattr(preflight.torch, "__version__", version)
+    monkeypatch.setattr(preflight.torch.version, "cuda", "13.0")
+    preflight._check_torch()
+
+
+@pytest.mark.parametrize("version,cuda,match", [
+    ("2.9.0+cu130", "13.0", "expected 2.13.0 for cu130"),
+    ("2.15.0+cu130", "13.0", "expected 2.13.0 for cu130"),
+    ("2.13.0+cu128", "12.8", "does not match"),
+    ("2.13.0", None, "does not match"),
+])
+def test_cu130_rejects_wrong_torch_or_cuda(monkeypatch, version, cuda, match):
+    monkeypatch.setenv("TORCH_CUDA_CHANNEL", "cu130")
+    monkeypatch.setattr(preflight.torch, "__version__", version)
+    monkeypatch.setattr(preflight.torch.version, "cuda", cuda)
+    with pytest.raises(preflight.RuntimePreflightError, match=match):
+        preflight._check_torch()
+
+
 def test_unknown_model_type_fails_closed(monkeypatch):
     monkeypatch.setattr(preflight, "_check_torch", lambda: None)
     monkeypatch.setattr(preflight, "_detect_model_type_from_identifier", lambda _: "new_model")

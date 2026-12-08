@@ -12198,15 +12198,17 @@ class BatchGenWorker:
 		if getattr(self, "_step_control_transport", None) is None:
 			_tp_size = self._decode_attn_tp_size()
 			self._step_control_transport = create_step_control_transport(
-				"local" if self.world_size == 1 else "cpu_gloo",
+				"local" if self.world_size == 1 else "side_stream_nccl",
 				world_size=self.world_size,
+				**({"device": self.torch_device} if self.world_size > 1 else {}),
 				tp_group_ranks=tuple(tuple(range(i, i + _tp_size))
 					for i in range(0, self.world_size, _tp_size)),
 			)
 			self._step_boundary_transport = create_step_control_transport(
-				"local" if self.world_size == 1 else "cpu_gloo",
+				"local" if self.world_size == 1 else "side_stream_nccl",
 				world_size=self.world_size,
-				**({"process_group": self._step_control_transport.process_group}
+				**({"process_group": self._step_control_transport.process_group,
+				    "device": self.torch_device}
 				   if self.world_size > 1 else {}),
 			)
 		if getattr(self, "_completion_delivery", None) is None:

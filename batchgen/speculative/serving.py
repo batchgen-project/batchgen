@@ -11,6 +11,7 @@ import torch
 from batchgen.speculative.composition import (
     AcceptedKVOffload, TargetVerifyAdapter, create_spec_algorithm,
     create_spec_scheduling_policy, target_engine, validate_target,
+    list_spec_algorithms,
 )
 from batchgen.speculative.spec_adapter import SpeculativeDecodeStepExecutor
 from batchgen.speculative.vanilla_adapter import DecodeTensorState
@@ -38,6 +39,10 @@ _MODELS = {
     "kimi-k3.1-pro": ("eagle3", "dflash"),
 }
 
+for _model, _algorithms in _MODELS.items():
+    if not set(_algorithms) <= set(list_spec_algorithms()):
+        raise ValueError(f"unregistered serving speculative provider for {_model}")
+
 
 @dataclass(frozen=True)
 class ServingSpecSettings:
@@ -64,7 +69,11 @@ class ServingSpecPolicy:
 
 def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_tokens):
     if algorithm is None:
+        if draft_path is not None or num_tokens is not None:
+            raise ValueError("speculative draft model/num tokens require speculative_algorithm")
         return None
+    if algorithm not in list_spec_algorithms():
+        raise ValueError(f"unknown speculative algorithm: {algorithm}")
     name = model_name.lower().rsplit("/", 1)[-1]
     if name not in _MODELS or algorithm not in _MODELS[name]:
         raise ValueError(f"unsupported speculative model/algorithm: {model_name}/{algorithm}")
@@ -92,6 +101,9 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
             raise ValueError("draft config must declare target hidden_state_layers")
         selected["hidden_state_layers"] = tuple(selected["hidden_state_layers"])
         config = cls(**selected)
+        max_draft_k = config.max_draft_k if algorithm == "eagle3" else config.block_size - 1
+        if num_tokens > max_draft_k:
+            raise ValueError("requested draft depth exceeds checkpoint capability")
         layers = config.hidden_state_layers
     else:
         if draft_path is not None:

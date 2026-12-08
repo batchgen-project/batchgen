@@ -20,6 +20,8 @@ from typing import Optional
 
 from batchgen.composition_root import (
     get_model_launch_capabilities,
+    list_spec_algorithms,
+    resolve_serving_spec_settings,
     validate_decode_options,
     require_cuda_graph_flag_supported,
     verify_published_distributed_weight_store,
@@ -686,9 +688,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0.9,
         help="Fraction of GPU memory to use for KV cache. GPU KV cache size = GPU_mem * frac - model_size (default: 0.9)",
     )
-    parser.add_argument("--speculative-algorithm", type=str, default=None)
-    parser.add_argument("--speculative-draft-model", type=str, default=None)
-    parser.add_argument("--speculative-num-tokens", type=int, default=None)
+    parser.add_argument(
+        "--speculative-algorithm", choices=list_spec_algorithms(), default=None,
+        help="Speculative provider; omitted selects vanilla per-step decoding",
+    )
+    parser.add_argument(
+        "--speculative-draft-model", type=str, default=None,
+        help="Local draft checkpoint directory or weights file with adjacent config.json; external providers only",
+    )
+    parser.add_argument(
+        "--speculative-num-tokens", type=int, default=None,
+        help="Required speculative draft depth, excluding the bonus token",
+    )
     parser.add_argument(
         "--decode-page-crossing-reserve", type=int, default=0,
         help="Exact decode admission crossing reserve (0 or 1 page)",
@@ -1053,6 +1064,12 @@ def validate_server_args(args: ServerArgs) -> None:
         speculative_draft_model=args.speculative_draft_model,
         speculative_num_tokens=args.speculative_num_tokens,
         decode_page_crossing_reserve=args.decode_page_crossing_reserve,
+    )
+    # Resolve checkpoint metadata before workers, weight stores or CUDA start.
+    # Workers resolve again from their own filesystem before building a model.
+    resolve_serving_spec_settings(
+        model_name=args.model, algorithm=args.speculative_algorithm,
+        draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
     )
     for name in ("initial_gpu_page_buffer", "extension_gpu_page_buffer", "decision_frequency_pages"):
         if getattr(args, name) is not None:

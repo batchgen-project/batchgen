@@ -96,6 +96,7 @@ def create_decode_admission_config(
 
 
 def resolve_serving_spec_settings(**kwargs):
+    """Resolve the same serving contract for CLI validation and worker startup."""
     from batchgen.speculative.serving import resolve_serving_spec_settings as resolve
     return resolve(**kwargs)
 
