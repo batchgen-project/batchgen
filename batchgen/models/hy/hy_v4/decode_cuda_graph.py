@@ -42,7 +42,12 @@ from torch.distributed import ReduceOp
 try:
     import triton
     import triton.language as tl
-except ImportError:  # CPU-only imports; CUDA reduction requires Triton below.
+except ImportError as _triton_exc:
+    logging.getLogger(__name__).warning(
+        "Triton unavailable during decode_cuda_graph import (%s); "
+        "CUDA BF16 DP reduction requires Triton",
+        _triton_exc,
+    )
     triton = None
     tl = None
 
