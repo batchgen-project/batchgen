@@ -36,6 +36,8 @@ from batchgen.models.openai.gpt_oss_120b.whole_model_graph_inputs import (
     whole_model_replay_page_inputs,
 )
 
+from .speculative import validate_capture_layer_indices
+
 logger = logging.getLogger(__name__)
 
 SEGMENT_NAME_WHOLE_MODEL = "whole_model"
@@ -69,12 +71,18 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
         world_size: int,
         rank: int,
         use_whole_model: bool = True,
+        capture_layer_indices: tuple[int, ...] = (),
     ):
         self.model_config = model_config
         self.engine_config = engine_config
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.use_whole_model = bool(use_whole_model)
+        self.capture_layer_indices = validate_capture_layer_indices(
+            capture_layer_indices, model_config.num_hidden_layers
+        )
+        if self.capture_layer_indices and not self.use_whole_model:
+            raise ValueError("Static hidden-state capture requires whole-model graphs")
         self._ctx: Optional[_GptOssAdapterContext] = None
         self._captured_signatures: Dict[Tuple[str, int], Hashable] = {}
 
@@ -182,6 +190,7 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                 vocab_size=vocab_size,
                 hidden_size=hidden_size,
                 max_bucket_size=max(bucketing.bucket_sizes),
+                capture_layer_indices=self.capture_layer_indices,
             )
             bundle = SegmentBundle(
                 whole_model=whole_seg,
@@ -372,6 +381,7 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
             int(max_seqlen),
             int(self.world_size),
             page_size,
+            self.capture_layer_indices,
         )
 
     def capture_inputs_for(
