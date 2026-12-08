@@ -779,6 +779,130 @@ def test_blackwell_verify_wrapper_consumes_prepared_plan(monkeypatch, cpu_ops, w
     assert not cpu_ops.flash  # The Hopper callable is never reached.
 
 
+@pytest.mark.parametrize("width", [4, 10])
+@pytest.mark.parametrize("layer_idx", [0, 1])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_blackwell_verify_omits_layer_metadata_preserving_output_and_kv(
+    monkeypatch, cpu_ops, width, layer_idx, bounded,
+):
+    from contextlib import nullcontext
+
+    from batchgen.attention.gqa import fa_extend, flashinfer_gqa as fi
+    from batchgen.models.spec_verify_contexts import (
+        BoundedVerifyWriter, bind_gpt_verify_context,
+    )
+
+    batch = 3
+    obj = wrapper(layer_idx)
+    state, pages = phase(monkeypatch, batch, width)
+    manager = state.gpu_paged_kv_manager
+    slots = manager.page_table_slot_index_tensor
+    prefix = torch.tensor([63, 64, 127], dtype=torch.int32)
+    widths = torch.tensor([width, 2, 0] if bounded else [width] * batch, dtype=torch.int32)
+    state.cache_seqlens = prefix + width
+    positions = prefix[:, None] + torch.arange(width, dtype=torch.int32)
+    lengths = torch.minimum(positions + 1, (prefix + widths)[:, None])
+    lengths = torch.where(widths[:, None] > 0, lengths, 0)
+    k_cache, v_cache, _ = manager.get_layer_kv_with_page_table(layer_idx)
+    writes = []
+
+    def write(key, value, layer, row_slots, starts=None, *, token_indices=None,
+              valid_token_widths=None, scale_tensor=None):
+        pos = (starts[:, None] + torch.arange(width, dtype=torch.int32) if token_indices is None
+               else token_indices.reshape(batch, width))
+        writes.append(tuple(t.clone() for t in (key, value, row_slots, pos, valid_token_widths)))
+        valid = torch.arange(width)[None] < valid_token_widths[:, None]
+        physical = pages[row_slots.long()].gather(1, pos.long() // 64)
+        k_cache[physical[valid], pos[valid] % 64] = key[valid]
+        v_cache[physical[valid], pos[valid] % 64] = value[valid]
+
+    manager.update_layer_decode_tokens = write
+    view = SimpleNamespace(
+        draft_k=width - 1, write_widths=widths,
+        state=SimpleNamespace(cache_seqlens=prefix),
+        plan=SimpleNamespace(batch_key=tuple(range(batch)), ctx_upper=(64, 65, 128)),
+    )
+    context = BoundedVerifyWriter(view, manager, None, Mock())
+    hidden = torch.arange(batch * width * 16).reshape(batch, width, 16).bfloat16() / 128
+
+    class PagedWrapper:
+        def __init__(self, workspace, **kwargs):
+            pass
+
+        def plan(self, *args, **kwargs):
+            pass
+
+        def run(self, q, kv, *, return_lse):
+            return torch.ones_like(q), torch.zeros(q.shape[:2], dtype=torch.float32)
+
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(
+        __version__="0.7.1", BatchPrefillWithPagedKVCacheWrapper=PagedWrapper))
+    monkeypatch.setattr(fi, "workspace", lambda device: torch.empty(1, dtype=torch.uint8))
+    plan = fi.prepare_paged(
+        torch.arange(batch * width + 1, dtype=torch.int32),
+        pages[slots.long()].repeat_interleave(width, 0), lengths.flatten(),
+        page_size=64, num_q_heads=4, num_kv_heads=2, head_dim=4,
+        dtype=torch.bfloat16, device="cpu", softmax_scale=obj.scale,
+        sliding_window=obj.sliding_window,
+    )
+    extend = fa_extend.gqa_extend_fa
+
+    def attend(**kwargs):
+        if kwargs["flashinfer_plan"] is not None:
+            assert kwargs["page_table"] is None
+            assert kwargs["cu_seqlens_q"] is None
+            assert kwargs["cache_seqlens"] is None
+        output, lse = extend(**kwargs)
+        # Exercise the wrapper's mask even if a backend emits NaN for empty rows.
+        return output.masked_fill(lengths.flatten()[:, None, None] == 0, torch.nan), lse
+
+    monkeypatch.setattr(fa_extend, "gqa_extend_fa", attend)
+    index_select, repeat = torch.Tensor.index_select, torch.Tensor.repeat_interleave
+    arange = torch.arange
+
+    def select(tensor, *args, **kwargs):
+        assert not (tensor.ndim == 2 and tensor.dtype == torch.int32), "per-layer page selection"
+        return index_select(tensor, *args, **kwargs)
+
+    def repeat_rows(tensor, *args, **kwargs):
+        assert not (tensor.ndim == 2 and tensor.dtype == torch.int32), "per-layer page repetition"
+        return repeat(tensor, *args, **kwargs)
+
+    def query_offsets(*args, **kwargs):
+        assert args != (batch * width + 1,), "per-layer cu_seqlens_q"
+        return arange(*args, **kwargs)
+
+    results = []
+    for blackwell in (False, True):
+        monkeypatch.setattr(fi, "is_blackwell", lambda blackwell=blackwell: blackwell)
+        state.flashinfer_plans = {obj.sliding_window: plan} if blackwell else None
+        k_cache.fill_(-42)
+        v_cache.fill_(-42)
+        with monkeypatch.context() as guard:
+            if blackwell:
+                guard.setattr(torch.Tensor, "index_select", select)
+                guard.setattr(torch.Tensor, "repeat_interleave", repeat_rows)
+                guard.setattr(torch, "arange", query_offsets)
+            with torch.no_grad(), no_host_sync(monkeypatch), (
+                bind_gpt_verify_context(context) if bounded else nullcontext()
+            ):
+                output, _, _ = obj(hidden, verify=True)
+        results.append((output, k_cache.clone(), v_cache.clone()))
+    for actual, expected in zip(results[1], results[0]):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for actual, expected in zip(writes[1], writes[0]):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(writes[1][2], slots)
+    torch.testing.assert_close(writes[1][3], positions)
+    torch.testing.assert_close(writes[1][4], widths)
+    if bounded:
+        torch.testing.assert_close(results[1][0][-1], obj.module.o_proj.bias.expand(width, -1), rtol=0, atol=0)
+        untouched = pages[slots[-1].long()].long()
+        assert torch.all(results[1][1][untouched] == -42)
+        assert torch.all(results[1][2][untouched] == -42)
+    state.kv_append_callback.assert_not_called()
+
+
 @pytest.mark.parametrize("k", [3, 9])
 @pytest.mark.parametrize("rank", range(8))
 @pytest.mark.parametrize("fused_qkv", [False, True])

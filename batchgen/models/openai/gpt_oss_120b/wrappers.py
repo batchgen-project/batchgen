@@ -1389,9 +1389,11 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 token_indices=token_positions,
                 valid_token_widths=torch.full((batch,), seq_len, dtype=torch.int32, device=key.device),
             )
-        # FlashAttention consumes page rows in query order, while the KV writer
-        # indexes the full table through slots (including micro-batch offsets).
-        page_table = page_table.index_select(0, slots.long())
+        flashinfer_plan = (self.phase_state.flashinfer_plans or {}).get(self.sliding_window)
+        # Blackwell's model-entry plan already owns the query-ordered pages.
+        # FlashAttention needs per-layer rows; KV writes above always use slots.
+        page_table = (page_table.index_select(0, slots.long())
+                      if flashinfer_plan is None else None)
 
 
         # === Stage 4: FlashAttention with paged KV cache ===
@@ -1404,9 +1406,6 @@ class GptOssAttnWrapper(AttnWrapperBase):
         #   cache_seqlens: [batch] - total tokens to attend over (including newly written KV)
         # After writing KV at position (cache_seqlens - 1), we have cache_seqlens total tokens
         # e.g., if cache_seqlens=11, we wrote at position 10, so we have 11 valid KV entries (0-10)
-        cache_seqlens_for_attn = micro_cache_seqlens if cache_seqlens is not None else torch.ones(batch, dtype=torch.int32, device=hidden_states.device)
-
-
         # Treat each query as one causal row. This keeps a budget-tail query
         # aligned to its own prefix even when fewer than K+1 writes are valid.
         lengths = (micro_cache_seqlens[:, None] - seq_len
@@ -1416,23 +1415,27 @@ class GptOssAttnWrapper(AttnWrapperBase):
                         + verify_context.view.write_widths)
             lengths = torch.minimum(lengths, endpoint[:, None])
             lengths = torch.where(verify_context.view.write_widths[:, None] > 0, lengths, 0)
+        # Keep lengths for output masking even when the plan supplies KV metadata.
+        cache_seqlens_for_attn = (lengths.reshape(-1).to(torch.int32)
+                                  if flashinfer_plan is None else None)
         if seq_len == 1:
             attn_output, _ = batchgen_gqa_decode_bf16(
                 q=query, k_cache=k_cache_layer, v_cache=v_cache_layer,
-                cache_seqlens=lengths.reshape(-1).to(torch.int32), block_table=page_table,
+                cache_seqlens=cache_seqlens_for_attn, block_table=page_table,
                 sinks=self.sinks, softmax_scale=self.scale, sliding_window=self.sliding_window,
-                flashinfer_plan=(self.phase_state.flashinfer_plans or {}).get(self.sliding_window),
+                flashinfer_plan=flashinfer_plan,
             )
         else:
             from batchgen.attention.gqa.fa_extend import gqa_extend_fa
             attn_output, lse = gqa_extend_fa(
                 q=query.reshape(batch * seq_len, self.num_heads, self.head_dim),
                 k_cache=k_cache_layer, v_cache=v_cache_layer,
-                cache_seqlens=lengths.reshape(-1).to(torch.int32),
-                page_table=page_table.repeat_interleave(seq_len, 0),
-                cu_seqlens_q=torch.arange(batch * seq_len + 1, device=query.device, dtype=torch.int32),
+                cache_seqlens=cache_seqlens_for_attn,
+                page_table=page_table.repeat_interleave(seq_len, 0) if flashinfer_plan is None else None,
+                cu_seqlens_q=(torch.arange(batch * seq_len + 1, device=query.device, dtype=torch.int32)
+                              if flashinfer_plan is None else None),
                 max_seqlen_q=1, sinks=self.sinks,
-                flashinfer_plan=(self.phase_state.flashinfer_plans or {}).get(self.sliding_window),
+                flashinfer_plan=flashinfer_plan,
                 softmax_scale=self.scale, sliding_window=self.sliding_window,
             )
             if self.sinks is not None and lse is None:

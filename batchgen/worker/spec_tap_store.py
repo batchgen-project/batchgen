@@ -207,14 +207,19 @@ class SpecHiddenTapStore:
                     if key_slots is None:
                         selected = torch.where(selected >= 0, selected - starts[:, None], -1)
                     else:
-                        slots = key_slots.detach().to(device="cpu")
-                        # Physical slots are unique within the pooled allocation.
-                        # One inverse lookup replaces the per-row/per-token Python map.
+                        # Each pooled request has its own contiguous key slice,
+                        # including its cached prefix. Shared physical slots may
+                        # occur again in another request's slice. Invert only this
+                        # request so sibling offsets cannot overwrite its history.
+                        # starts is host metadata at this retired prefill boundary.
+                        req_start = int(starts[0])
+                        req_end = req_start + start + end - first
+                        slots = key_slots.detach().to(device="cpu")[req_start:req_end]
                         size = int(slots.max()) + 1 if slots.numel() else 0
                         inverse = torch.full((size + 1,), -1, dtype=torch.int64)
                         inverse[slots.long()] = torch.arange(slots.numel())
                         in_range = (selected >= 0) & (selected < size)
-                        logical = inverse[torch.where(in_range, selected.long(), size)] - starts[:, None]
+                        logical = inverse[torch.where(in_range, selected.long(), size)]
                         context = start + torch.arange(end - first) + 1
                         selected = torch.where(in_range & (logical >= 0) & (logical < context[:, None]),
                                                logical, -1).to(selected.dtype)
