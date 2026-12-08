@@ -12,13 +12,217 @@ from tests.triton_cpu_stub import install_triton_cpu_stub
 install_triton_cpu_stub()
 
 from batchgen.kv_cache.kda_state_gpu_manager import KDAStateGPUConfig, KDAStateGPUManager
-from batchgen.models.spec_verify_contexts import NativePagedDraftCache
+from batchgen.models.spec_verify_contexts import NativePagedDraftCache, ServingVerifyContexts
 from batchgen.speculative.algorithms.common import Rotary
 from batchgen.speculative.algorithms.dflash import DFlash2Algorithm, DFlash2CandidateSelector
 from batchgen.speculative.algorithms.mtp import DflyTargetKV, HyV4DflyHead
 from batchgen.worker.spec_serving_stepper import SpecServingControl
 from tests.speculative.test_dflash2 import tiny
 from tests.speculative.test_stage5_algorithms import build, config_for
+
+
+def forbid_host_readback(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("verify hot path performed host readback")
+    for name in ("item", "tolist", "cpu", "numpy", "__int__", "__bool__"):
+        monkeypatch.setattr(torch.Tensor, name, forbidden)
+
+
+def verify_context_fixture(name, batch, width=4, distinct=False):
+    layers = 78 if name == "hy4" else 24
+    table = torch.tensor([[3, 0, 2], [1, 4, 5], [2, 5, 0]], dtype=torch.int32)
+    atable = table.flip(1).contiguous()
+    primary_tables = [table] * layers
+    aux_tables = [atable] * layers
+    if distinct:
+        primary_tables[-1] = table.clone()
+        aux_tables[-1] = atable.clone()
+    config = NS(page_size_tokens=64)
+    primary = NS(config=config, page_table_slot_index_tensor=torch.tensor([2, 0][:batch], dtype=torch.int32),
+                 get_layer_kv_with_page_table=lambda idx: (None, None, primary_tables[idx]))
+    auxiliary = NS(config=config, page_table_slot_index_tensor=torch.tensor([1, 2][:batch], dtype=torch.int32),
+                   get_layer_kv_with_scoring_page_table=lambda idx: (None, None, aux_tables[idx]))
+    model = NS(config=NS(indexer_types=["full"] + ["shared"] * (layers - 1), index_topk=128),
+               model=NS(layers=[NS(layer_idx=i, is_linear_attn=False, self_attn=NS()) for i in range(layers)]))
+    interface = NS(kda_state_manager=NS(prepare_decode_step=lambda batch: ()), checkpoint_budget_bytes=4096)
+    contexts = ServingVerifyContexts(model=model, model_name=name, primary=primary, auxiliary=auxiliary,
+                                      capture=lambda *a, **kw: None, max_seqlen=1024, interface=interface)
+    view = NS(plan=NS(batch_key=(7, 3)[:batch], row_epochs=(0, 0)[:batch], step_id=9, draft_k=width - 1), draft_k=width - 1,
+              state=NS(cache_seqlens=torch.tensor([61, 2][:batch], dtype=torch.int32)),
+              write_widths=torch.full((batch,), width, dtype=torch.int32))
+    return contexts, view, primary_tables, aux_tables
+
+
+@pytest.mark.parametrize("name", ["hy4", "kimi-k3.1"])
+@pytest.mark.parametrize("batch", [0, 2])
+@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize("distinct", [False, True])
+def test_verify_page_tables_are_cached_only_within_each_call(monkeypatch, name, batch, width, distinct):
+    contexts, view, tables, atables = verify_context_fixture(name, batch, width, distinct)
+    ids = torch.zeros(batch, width, dtype=torch.int64)
+    selects, repeats, slot_calls = [], [], []
+    original_select, original_repeat = torch.Tensor.index_select, torch.Tensor.repeat_interleave
+    original_slots = contexts._slots
+
+    def select(tensor, dim, indices):
+        selects.append(tensor)
+        return original_select(tensor, dim, indices)
+
+    def repeat(tensor, *args, **kwargs):
+        repeats.append(tensor)
+        return original_repeat(tensor, *args, **kwargs)
+
+    def slots(manager, *args):
+        slot_calls.append(manager)
+        return original_slots(manager, *args)
+
+    def run():
+        with monkeypatch.context() as patch:
+            forbid_host_readback(patch)
+            patch.setattr(torch.Tensor, "index_select", select)
+            patch.setattr(torch.Tensor, "repeat_interleave", repeat)
+            patch.setattr(contexts, "_slots", slots)
+            return contexts.metadata(view, ids)
+
+    first = run()
+    unique = 2 if distinct else 1
+    assert len(selects) == unique * (1 if name == "hy4" else 2)
+    assert len(repeats) == (unique if name == "hy4" else 0)
+    assert len(slot_calls) == (1 if name == "hy4" else 2)
+    if name == "hy4":
+        rows = [c.block_table for c in first["attention_contexts"]]
+        expected = tables[0][[2, 0][:batch]].repeat_interleave(width, 0)
+    else:
+        metadata = list(first["mla_verify_inputs"].values())
+        rows = [m["page_table"] for m in metadata]
+        aux_rows = [m["aux_page_table"] for m in metadata]
+        assert all(t is aux_rows[0] for t in aux_rows[:-1])
+        assert (aux_rows[-1] is aux_rows[0]) is not distinct
+        torch.testing.assert_close(aux_rows[0], atables[0][[1, 2][:batch]], rtol=0, atol=0)
+        assert all(m["num_valid_sequences"] is metadata[0]["num_valid_sequences"] for m in metadata)
+        assert metadata[0]["num_valid_sequences"].tolist() == [batch]
+        expected = tables[0][[2, 0][:batch]]
+    assert len(rows) == (78 if name == "hy4" else 24)
+    assert all(t is rows[0] for t in rows[:-1])
+    assert (rows[-1] is rows[0]) is not distinct
+    torch.testing.assert_close(rows[0], expected, rtol=0, atol=0)
+    tables[0].add_(11)
+    selects.clear()
+    second = run()
+    fresh = (second["attention_contexts"][0].block_table if name == "hy4" else
+             second["mla_verify_inputs"][0]["page_table"])
+    assert fresh is not rows[0]
+    torch.testing.assert_close(fresh, expected + 11, rtol=0, atol=0)
+    assert len(selects) == unique * (1 if name == "hy4" else 2)
+
+
+def accepted_offload(contexts, positions):
+    from batchgen.speculative.composition import AcceptedKVOffload
+    offload = AcceptedKVOffload(positions=positions, append=lambda **kw: {}, record_events=lambda **kw: None)
+    contexts.capture = offload.capture
+    return offload
+
+
+@pytest.mark.parametrize("begun", [False, True])
+@pytest.mark.parametrize("maximum", [80, 1024])
+@pytest.mark.parametrize("previous_width,rounded", [(8, 128), (68, 192)])
+def test_hy_host_bound_counts_variable_pending_widths_and_retirement(monkeypatch, begun, maximum, previous_width, rounded):
+    contexts, view, _, _ = verify_context_fixture("hy4", 2)
+    contexts.max_seqlen = maximum
+    offload = accepted_offload(contexts, {7: 61, 3: 2, 99: 999})
+    previous = NS(plan=NS(batch_key=(7, 3), row_epochs=(0, 0), step_id=8, draft_k=previous_width - 1))
+    offload.begin(previous)
+    if begun:
+        offload.begin(view)
+    with monkeypatch.context() as patch:
+        forbid_host_readback(patch)
+        # Include each unretired width, but count the current step only once.
+        assert contexts._hy_max_active_seqlen(view) == min(maximum, rounded)
+        offload.retire(previous.plan, NS(retired_token_counts=(1, 0)))
+        assert contexts._hy_max_active_seqlen(view) == min(maximum, 128)
+    assert offload.positions == {7: 62, 3: 2, 99: 999}
+    # Retire all pending work, then admit a shorter row under the same owner.
+    if begun:
+        offload.retire(view.plan, NS(retired_token_counts=(1, 1)))
+    rebound = NS(plan=NS(batch_key=(3,), step_id=10, draft_k=0), draft_k=0)
+    assert contexts._hy_max_active_seqlen(rebound) == 64
+
+
+@pytest.mark.parametrize("missing", ["owner", "positions", "pending", "row"])
+def test_hy_host_bound_without_complete_metadata_uses_configured_max(monkeypatch, missing):
+    contexts, view, _, _ = verify_context_fixture("hy4", 2)
+    if missing != "owner":
+        offload = accepted_offload(contexts, {7: 61, 3: 2})
+        if missing == "row":
+            del offload.positions[3]
+        else:
+            delattr(offload, missing)
+    with monkeypatch.context() as patch:
+        forbid_host_readback(patch)
+        assert contexts._hy_max_active_seqlen(view) == 1024
+
+
+@pytest.mark.parametrize("batch", [0, 2])
+@pytest.mark.parametrize("prefix,topk,maximum,expected", [
+    (60, 64, 1024, 64), (61, 64, 1024, 128),
+    (125, 128, 150, 150), (0, 128, 1024, 64),
+])
+def test_hy_selection_bound_dense_padding_and_aux_write(monkeypatch, batch, prefix, topk, maximum, expected):
+    from batchgen.models.hy.hy_v4 import serving_indexer as si
+    contexts, view, _, _ = verify_context_fixture("hy4", batch)
+    contexts.max_seqlen = maximum
+    contexts.model.config.index_topk = topk
+    offload = accepted_offload(contexts, dict(zip(view.plan.batch_key, (prefix, 0))))
+    offload.begin(view)
+    if batch == 0:
+        expected = 64
+    lengths = (torch.tensor([prefix, 0][:batch], dtype=torch.int32)[:, None]
+               + torch.arange(1, 5, dtype=torch.int32)).flatten()
+    if batch:
+        lengths[-1] = 0  # finished / masked query
+    hidden = torch.zeros(batch * 4, 8, dtype=torch.bfloat16)
+    events = []
+    scored = torch.full((batch * 4, topk), -1, dtype=torch.int64)
+
+    def rotary(module, bound, device):
+        assert bound == expected and device.type == "cpu"
+        events.append("rotary")
+        return torch.ones(bound, 2), torch.zeros(bound, 2)
+
+    def keys(indexer, h, **kwargs):
+        events.append("keys")
+        assert kwargs["cos_cache"].shape[0] == expected
+        assert torch.equal(kwargs["slot_indices"], torch.full((batch * 4,), -1, dtype=torch.int32))
+        assert torch.equal(kwargs["positions"], (lengths - 1).clamp_min(0))
+        return torch.ones(batch * 4, 8, dtype=torch.float8_e4m3fn), torch.ones(batch * 4)
+
+    def write(idx, tensor, *, scales, auxiliary):
+        events.append("write")
+        assert idx == 0 and auxiliary and tensor.shape == (batch * 4, 1, 1, 8)
+        assert tensor.dtype == torch.float8_e4m3fn and scales.dtype == torch.float32
+
+    def score(*args, **kwargs):
+        events.append("score")
+        assert expected > topk and kwargs["max_seqlen"] == expected
+        return scored
+
+    monkeypatch.setattr(si, "ensure_rotary_tables", rotary)
+    monkeypatch.setattr(si, "write_decode_index_keys_fp8", keys)
+    monkeypatch.setattr(si, "score_decode_long_rows", score)
+    with monkeypatch.context() as patch:
+        forbid_host_readback(patch)
+        result = contexts._hy_select(view, NS(write=write), 0, NS(rotary_emb=None, indexer=None),
+                                     hidden, hidden, None, None, lengths)
+    assert result.dtype == torch.int32 and result.shape == (batch * 4, topk)
+    assert contexts.last_topk[0] is result
+    assert events == ["rotary", "keys", "write"] + (["score"] if expected > topk else [])
+    if expected <= topk:
+        reference = torch.full_like(result, -1)
+        for row, length in enumerate(lengths.tolist()):
+            reference[row, :length] = torch.arange(length, dtype=torch.int32)
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(result, scored.to(torch.int32), rtol=0, atol=0)
 
 
 @pytest.fixture(autouse=True)

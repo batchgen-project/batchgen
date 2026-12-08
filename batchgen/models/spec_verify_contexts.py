@@ -242,17 +242,27 @@ class ServingVerifyContexts:
             manager = self.kda_state_manager
             slots = manager.prepare_decode_step(view.plan.batch_key)
             mla = {}
+            primary_slots_long = self._slots(self.primary, b, ids.device).long()
+            aux_slots_long = self._slots(self.auxiliary, b, ids.device).long()
+            num_valid_sequences = torch.full((1,), ids.shape[0], dtype=torch.int32, device=ids.device)
+            primary_tables, aux_tables = {}, {}
             for layer in self.model.model.layers:
                 if layer.is_linear_attn:
                     continue
                 idx = layer.layer_idx
                 k, _, table = self.primary.get_layer_kv_with_page_table(idx)
                 aux, _, atable = self.auxiliary.get_layer_kv_with_scoring_page_table(idx)
+                # Retain the source tensors as well as the gathered rows so
+                # identities cannot be recycled within this metadata call.
+                if id(table) not in primary_tables:
+                    primary_tables[id(table)] = (table, table.index_select(0, primary_slots_long))
+                if id(atable) not in aux_tables:
+                    aux_tables[id(atable)] = (atable, atable.index_select(0, aux_slots_long))
                 mla[idx] = dict(
                     start_positions=view.state.cache_seqlens,
-                    page_table=table.index_select(0, self._slots(self.primary, b, ids.device).long()),
-                    aux_page_table=atable.index_select(0, self._slots(self.auxiliary, b, ids.device).long()),
-                    num_valid_sequences=torch.full((1,), ids.shape[0], dtype=torch.int32, device=ids.device),
+                    page_table=primary_tables[id(table)][1],
+                    aux_page_table=aux_tables[id(atable)][1],
+                    num_valid_sequences=num_valid_sequences,
                     page_size_tokens=self.primary.config.page_size_tokens,
                     blocked_k=k, aux_blocked_k=aux,
                     aux_page_size=self.auxiliary.config.page_size_tokens,
@@ -273,8 +283,13 @@ class ServingVerifyContexts:
 
         width = view.draft_k + 1
         result = []
+        slots = self._slots(self.primary, len(view.plan.batch_key), view.state.cache_seqlens.device).long()
+        cached_tables = {}
         for idx, layer in enumerate(self.model.model.layers):
             k, _, table = self.primary.get_layer_kv_with_page_table(idx)
+            key = (id(table), width)
+            if key not in cached_tables:
+                cached_tables[key] = (table, table.index_select(0, slots).repeat_interleave(width, 0))
             attn = getattr(layer.self_attn, "module", layer.self_attn)
             def write(k, positions, layer_idx=idx):
                 # HY MLA exposes compressed KV as [B * W, latent + rope].
@@ -285,10 +300,28 @@ class ServingVerifyContexts:
                 def select(q, hidden, cos, sin, lengths, layer_idx=idx, module=attn):
                     return self._hy_select(view, writer, layer_idx, module, q, hidden, cos, sin, lengths)
             result.append(HyV4VerifyAttentionContext(
-                k, table.index_select(0, self._slots(self.primary, len(view.plan.batch_key), view.state.cache_seqlens.device).long()).repeat_interleave(width, 0),
+                k, cached_tables[key][1],
                 write, select, getattr(layer.self_attn, "tp_comm", None),
             ))
         return result
+
+    def _hy_max_active_seqlen(self, view):
+        """Bound every unretired verify span using only host-owned metadata."""
+        offload = getattr(self.capture, "__self__", None)
+        positions = getattr(offload, "positions", None)
+        pending = getattr(offload, "pending", None)
+        batch = view.plan.batch_key
+        if (positions is None or pending is None
+                or any(sid not in positions for sid in batch)):
+            return self.max_seqlen
+        # begin() precedes target metadata, so pending normally includes this
+        # step already. Sum actual widths: pipelined steps may use different K.
+        advance = sum(plan.draft_k + 1 for plan, _, _ in pending.values())
+        if view.plan.step_id not in pending:
+            advance += view.draft_k + 1
+        bound = max((positions[sid] for sid in batch), default=0) + advance
+        page = self.auxiliary.config.page_size_tokens
+        return min(self.max_seqlen, ((bound + page - 1) // page) * page)
 
     def _hy_select(self, view, writer, idx, module, q, hidden, cos, sin, lengths):
         from batchgen.models.hy.hy_v4.serving_indexer import (
@@ -297,7 +330,8 @@ class ServingVerifyContexts:
 
         aux, _, table = self.auxiliary.get_layer_kv_with_scoring_page_table(idx)
         slots = self._slots(self.auxiliary, len(view.plan.batch_key), hidden.device).repeat_interleave(view.draft_k + 1)
-        cos_table, sin_table = ensure_rotary_tables(module.rotary_emb, self.max_seqlen, hidden.device)
+        host_max_seqlen = self._hy_max_active_seqlen(view)
+        cos_table, sin_table = ensure_rotary_tables(module.rotary_emb, host_max_seqlen, hidden.device)
         # Quantize through the released fused operator; -1 slots suppress its
         # store. The sole actual store below uses the per-sequence width mask.
         fp8, scales = write_decode_index_keys_fp8(
@@ -306,15 +340,22 @@ class ServingVerifyContexts:
             aux_page_table=table, slot_indices=torch.full_like(slots, -1),
             page_size=self.auxiliary.config.page_size_tokens,
         )
-        writer.write(idx, fp8.reshape(hidden.shape[0], 1, 1, -1), scales=scales, auxiliary=True)
-        # Preserve HY's per-head dynamic Q quantization and gate scale fold.
-        topk = score_decode_long_rows(
-            module.indexer, hidden, q, cos, sin,
-            aux_blocked_k=aux, aux_page_table=table, aux_slots=slots,
-            cache_seqlens=lengths, index_topk=self.model.config.index_topk,
-            max_seqlen=self.max_seqlen,
-            page_size=self.auxiliary.config.page_size_tokens,
-        ).to(torch.int32)
+        writer.write(idx, fp8.reshape(hidden.shape[0], 1, 1, fp8.shape[-1]), scales=scales, auxiliary=True)
+        index_topk = self.model.config.index_topk
+        if host_max_seqlen <= index_topk:
+            # The physical transform already selects this dense causal prefix
+            # for short rows. Keep keys/scales above for later long-context steps.
+            positions = torch.arange(index_topk, dtype=torch.int32, device=hidden.device)
+            topk = torch.where(positions[None, :] < lengths[:, None], positions[None, :], -1)
+        else:
+            # Preserve HY's per-head dynamic Q quantization and gate scale fold.
+            topk = score_decode_long_rows(
+                module.indexer, hidden, q, cos, sin,
+                aux_blocked_k=aux, aux_page_table=table, aux_slots=slots,
+                cache_seqlens=lengths, index_topk=index_topk,
+                max_seqlen=host_max_seqlen,
+                page_size=self.auxiliary.config.page_size_tokens,
+            ).to(torch.int32)
         self.last_topk[idx] = topk
         return topk
 

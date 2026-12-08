@@ -307,15 +307,154 @@ def stub_module(monkeypatch, name, **functions):
 
 
 def install_page_transform(monkeypatch):
+    calls = []
+
     def transform(table, lengths, topk, physical, valid, *, page_size, **kwargs):
+        calls.append((table, physical, valid))
         width = topk.shape[1]
         slots = torch.arange(width).expand_as(topk)
         logical = torch.where(lengths[:, None] <= width, slots, topk)
-        pages = table.gather(1, (logical.clamp(min=0) // page_size).long())
-        physical.copy_(pages * page_size + logical.clamp(min=0) % page_size)
+        logical_page = logical.clamp(min=0) // page_size
+        pages = table.gather(1, logical_page.clamp(max=table.shape[1] - 1).long())
+        live = ((slots < lengths[:, None].clamp(max=width)) & (logical >= 0)
+                & (logical < lengths[:, None]) & (logical_page < table.shape[1]) & (pages >= 0))
+        physical.copy_(torch.where(live, pages * page_size + logical.clamp(min=0) % page_size, -1))
         valid.copy_(lengths.clamp(max=width))
     stub_module(monkeypatch, "batchgen_kernels.attention.dsa.selected_page_table",
                 transform_selected_positions_out=transform)
+    return calls
+
+
+def install_sparse_cpu_attention(monkeypatch, cfg):
+    def reference(qr, qa, blocked, physical, lens, scale, *, return_lse):
+        assert return_lse
+        flat = blocked.reshape(-1, cfg.compressed_kv_dim).float()
+        q = torch.cat((qa[:, 0], qr[:, 0]), dim=-1).float()
+        keys = flat[physical.clamp_min(0).long()]
+        scores = torch.einsum("nhd,nsd->nhs", q, keys) * scale
+        scores.masked_fill_(torch.arange(physical.shape[1])[None, None, :] >= lens[:, None, None], -torch.inf)
+        out = torch.einsum("nhs,nsl->nhl", scores.softmax(-1), keys[..., :cfg.kv_lora_rank])
+        return out[:, None].bfloat16(), scores.logsumexp(-1)
+    monkeypatch.setattr(sa, "sparse_mla_decode", reference)
+
+
+@pytest.mark.parametrize("change", ["same", "table", "page_size", "topk_only", "missing_lengths"])
+def test_verify_physical_indices_reuse_matches_recomputation(monkeypatch, change):
+    torch.manual_seed(37)
+    cfg = tiny_config()
+    attn = bf16_model(cfg).model.layers[0].self_attn
+    transforms = install_page_transform(monkeypatch)
+    install_sparse_cpu_attention(monkeypatch, cfg)
+    hidden = torch.randn(3, cfg.hidden_size, dtype=torch.bfloat16)
+    lengths = torch.tensor([0, 5, 12], dtype=torch.int32)
+    table = torch.tensor([[2, 0], [1, 2], [0, 1]], dtype=torch.int32)
+    cache = torch.randn(3, 8, 1, cfg.compressed_kv_dim, dtype=torch.bfloat16)
+    selected = torch.tensor([[-1] * 8, [0, 1, 2, 3, 4, -1, -1, -1],
+                             [11, 9, 7, 5, 3, 1, 0, 2]], dtype=torch.int32)
+    writes = []
+    context = sa.HyV4VerifyAttentionContext(cache, table, lambda *a: writes.append(a), lambda *a: selected)
+    state = sa.HyV4ServingIndexerState()
+    cos, sin = torch.ones(3, 2), torch.zeros(3, 2)
+    with torch.no_grad():
+        full = sa.verify_sparse_mla(attn, hidden, cos, sin, causal_lengths=lengths,
+                                    context=context, indexer_state=state, full=True)
+        assert len(transforms) == 1
+        physical, valid = state.physical_indices, state.valid_lengths
+        assert physical is transforms[0][1] and valid is transforms[0][2]
+        context.select_topk = None
+        if change == "table":
+            context.block_table = table.roll(1, 0)
+        elif change == "page_size":
+            context.blocked_k = torch.randn(3, 16, 1, cfg.compressed_kv_dim, dtype=torch.bfloat16)
+        elif change == "topk_only":
+            state = sa.HyV4ServingIndexerState(topk_indices=selected)
+        elif change == "missing_lengths":
+            state.valid_lengths = None
+        shared = sa.verify_sparse_mla(attn, hidden, cos, sin, causal_lengths=lengths,
+                                      context=context, indexer_state=state, full=False)
+        assert len(transforms) == (1 if change == "same" else 2)
+        if change == "same":
+            assert state.physical_indices is physical and state.valid_lengths is valid
+            torch.testing.assert_close(shared, full, rtol=0, atol=0)
+        reference = sa.verify_sparse_mla(attn, hidden, cos, sin, causal_lengths=lengths,
+            context=context, indexer_state=sa.HyV4ServingIndexerState(topk_indices=selected), full=False)
+        torch.testing.assert_close(shared, reference, rtol=0, atol=0)
+        count = len(transforms)
+        sa.verify_sparse_mla(attn, hidden, cos, sin, causal_lengths=lengths,
+                             context=context, indexer_state=state, full=False)
+        assert len(transforms) == count
+        context.select_topk = lambda *a: selected.flip(1).contiguous()
+        sa.verify_sparse_mla(attn, hidden, cos, sin, causal_lengths=lengths,
+                             context=context, indexer_state=state, full=True)
+        assert len(transforms) == count + 1  # each full layer replaces the cached selection
+    assert len(writes) == 5
+
+
+def test_empty_verify_clears_full_physical_state_without_projection(monkeypatch):
+    cfg = tiny_config()
+    stale = torch.ones(1, dtype=torch.int32)
+    state = sa.HyV4ServingIndexerState(physical_indices=stale, valid_lengths=stale,
+                                     physical_block_table=stale, physical_page_size=64)
+    monkeypatch.setattr(sa, "project_mla_2d", lambda *a: pytest.fail("empty verify projected QKV"))
+    for full in (True, False):
+        result = sa.verify_sparse_mla(SimpleNamespace(config=cfg), torch.empty(0, 16), None, None,
+            causal_lengths=torch.empty(0, dtype=torch.int32), context=None, indexer_state=state, full=full)
+        assert result.shape == (0, 16)
+        assert state.topk_indices.shape == (0, cfg.index_topk)
+        assert state.physical_indices is None and state.valid_lengths is None
+        assert state.physical_block_table is None and state.physical_page_size is None
+
+
+@pytest.mark.parametrize("bound", [4, 8])
+def test_dense_short_selection_matches_scorer_and_sparse_decode(monkeypatch, bound):
+    from batchgen.models.hy.hy_v4 import serving_indexer as si
+    from batchgen_kernels.attention.dsa.paged_mqa_logits import topk_from_logits_reference
+    from tests.speculative.test_hotpath_contracts import verify_context_fixture, accepted_offload
+
+    torch.manual_seed(83)
+    cfg = tiny_config()
+    attn = bf16_model(cfg).model.layers[0].self_attn
+    attn.indexer = SimpleNamespace(index_n_heads=cfg.index_n_heads, index_head_dim=cfg.index_head_dim)
+    lengths = torch.tensor([0, 1, bound - 1, bound], dtype=torch.int32)
+    hidden = torch.randn(4, cfg.hidden_size, dtype=torch.bfloat16)
+    q = torch.randn(4, cfg.q_lora_rank, dtype=torch.bfloat16)
+    cos, sin = torch.ones(4, 2), torch.zeros(4, 2)
+    contexts, view, _, _ = verify_context_fixture("hy4", 2, width=2)
+    contexts.model.config.index_topk = cfg.index_topk
+    contexts.auxiliary.config.page_size_tokens = 4
+    offload = accepted_offload(contexts, {7: bound - 2, 3: 0})
+    offload.begin(view)
+    monkeypatch.setattr(si, "write_decode_index_keys_fp8", lambda *a, **kw:
+                        (torch.ones(4, 8, dtype=torch.float8_e4m3fn), torch.ones(4)))
+    actual = contexts._hy_select(view, SimpleNamespace(write=lambda *a, **kw: None), 0,
+        attn, q, hidden, cos, sin, lengths)
+    # Execute the real scorer wrapper and its padding/clamping around a CPU
+    # implementation of the documented production top-k contract.
+    scorer_calls = []
+    def scorer(**kw):
+        scorer_calls.append(kw)
+        logits = torch.randn(4, bound)
+        kw["top_k_indices"].copy_(topk_from_logits_reference(logits, kw["cache_seqlens"], kw["topk"]))
+    stub_module(monkeypatch, "batchgen_kernels.attention.dsa.paged_mqa_scorer",
+                paged_mqa_score_and_topk_out=scorer)
+    monkeypatch.setattr(si, "project_index_q_and_gates", lambda *a:
+                        (torch.randn(4, cfg.index_n_heads, cfg.index_head_dim), torch.ones(4, cfg.index_n_heads)))
+    scored = si.score_decode_long_rows(attn.indexer, hidden, q, cos, sin, cache_seqlens=lengths,
+        max_seqlen=bound, aux_blocked_k=None, aux_page_table=torch.zeros(4, 2, dtype=torch.int32),
+        aux_slots=torch.arange(4, dtype=torch.int32), page_size=4, index_topk=cfg.index_topk).int()
+    assert len(scorer_calls) == 1
+    torch.testing.assert_close(actual, scored, rtol=0, atol=0)
+    transforms = install_page_transform(monkeypatch)
+    install_sparse_cpu_attention(monkeypatch, cfg)
+    table = torch.tensor([[1, 0], [0, 1], [2, 0], [1, 2]], dtype=torch.int32)
+    cache = torch.randn(3, 4, 1, cfg.compressed_kv_dim, dtype=torch.bfloat16)
+    with torch.no_grad():
+        _, q_nope, q_rope, _ = sa.project_mla_2d(attn, hidden, cos, sin)
+        outputs = [sa.decode_sparse_mla(attn, hidden, q_nope, q_rope, cache,
+                   table, lengths, selected, 4, return_physical=True) for selected in (actual, scored)]
+    assert len(transforms) == 2
+    for dense, reference in zip(*outputs):
+        torch.testing.assert_close(dense, reference, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("collapse", [True, False])
@@ -652,10 +791,14 @@ def test_sink_gate_projection_and_tp_reduce_preserve_released_precision():
 
 
 def test_no_host_sync_in_spec_hot_paths():
+    from batchgen.models.spec_verify_contexts import ServingVerifyContexts
+
     functions = [HyV4Model.forward, HyV4ForCausalLM.verify_forward,
                  graphs.HyV4DecodeStepGraph._forward_body,
                  graphs._HyV4WholeSegment.forward, sa.verify_sparse_mla,
-                 sa.verify_causal_lengths, sa.HyV4VerifyAttentionContext.validate]
+                 sa.verify_causal_lengths, sa.HyV4VerifyAttentionContext.validate,
+                 ServingVerifyContexts.metadata, ServingVerifyContexts._hy_contexts,
+                 ServingVerifyContexts._hy_max_active_seqlen, ServingVerifyContexts._hy_select]
     for fn in functions:
         tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
         forbidden = [node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
