@@ -238,10 +238,12 @@ class _PhaseMoE(nn.Module):
                 all_tokens = padded.new_empty((num_global, hidden_size))
                 with resident.comm.change_state(enable=True):
                     resident.comm.all_gather(all_tokens, padded)
+            valid_mask = torch.ones((num_global,), dtype=torch.int32, device=all_tokens.device)
             masked_weight, local_ids = self.gate.route_local_ep(
                 all_tokens,
                 expert_start=resident.expert_start,
                 num_local_experts=resident.num_local_experts,
+                valid_mask=valid_mask,
                 eplb_tables=layer_tables,
             )
             if resident.swiglu_limit is not None:
@@ -647,6 +649,7 @@ class HyV4ParallelStrategyManager:
         self._decode_eplb_plan = None
         self._decode_eplb_shards = {}
         self._decode_eplb_tables = None
+        self._decode_eplb_digest_verified = False
         if self._decode_eplb_mode == "fixed":
             if not self._can_persist_phase_instances():
                 raise UnsupportedLayoutError(
@@ -1275,12 +1278,13 @@ class HyV4ParallelStrategyManager:
                 alt = key.replace("routed_expert_", "expert_", 1)
                 return weights.host[alt]
 
-            if self._decode_eplb_plan is not None and not self._decode_eplb_shards:
+            if self._decode_eplb_plan is not None and not self._decode_eplb_digest_verified:
                 verify_fixed_eplb_plan_consistent(
                     self._decode_eplb_plan,
                     rank=self.global_rank,
                     device=device,
                 )
+                self._decode_eplb_digest_verified = True
 
             for i in range(config.first_k_dense_replace, len(model.model.layers)):
                 if i in self._resident_ep_shards:

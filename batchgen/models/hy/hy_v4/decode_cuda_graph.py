@@ -1288,7 +1288,11 @@ class HyV4DecodeStepGraph:
         primary_mgr = ps.gpu_paged_kv_manager
         aux_mgr = ps.gpu_paged_kv_manager_aux
         if primary_mgr is None or aux_mgr is None:
-            return False
+            raise RuntimeError(
+                f"HyV4DecodeStepGraph rank {self.rank}: missing KV manager "
+                f"(primary={primary_mgr is not None}, aux={aux_mgr is not None}) "
+                "while decode graph ladder is armed; refusing asymmetric fallback"
+            )
 
         seq_ids = list(ps.cur_batch or [])
         bsz = len(seq_ids)
@@ -1297,16 +1301,20 @@ class HyV4DecodeStepGraph:
             return False
 
         if bsz > bucket:
-            self._warn_fallback(f"local bsz {bsz} > synced bucket {bucket}")
-            return False
+            raise RuntimeError(
+                f"HyV4DecodeStepGraph rank {self.rank}: local bsz {bsz} > synced bucket {bucket}; "
+                "refusing asymmetric fallback"
+            )
 
         self._require_signature(primary_mgr, aux_mgr)
         st = self._statics[bucket]
         max_seqlen = int(ps.max_seqlen or 0)
         regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
         if self._graph_manager is None:
-            self._warn_fallback("graph manager not initialized")
-            return False
+            raise RuntimeError(
+                f"HyV4DecodeStepGraph rank {self.rank}: graph manager not initialized "
+                "while decode graph ladder is armed"
+            )
 
         if bsz > 0:
             if (
@@ -1314,13 +1322,19 @@ class HyV4DecodeStepGraph:
                 or input_ids.ndim != 2
                 or input_ids.shape != (bsz, 1)
             ):
-                self._warn_fallback("unexpected decode input_ids shape")
-                return False
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: unexpected decode input_ids "
+                    f"shape {tuple(input_ids.shape) if isinstance(input_ids, torch.Tensor) else type(input_ids).__name__}, "
+                    f"expected ({bsz}, 1); refusing asymmetric fallback"
+                )
             positions = ps.position_ids
             seqlens = ps.cache_seqlens
             if positions is None or seqlens is None:
-                self._warn_fallback("missing position_ids or cache_seqlens")
-                return False
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: missing decode metadata "
+                    f"(positions={positions is not None}, cache_seqlens={seqlens is not None}); "
+                    "refusing asymmetric fallback"
+                )
 
             st.input_ids[:bsz].copy_(input_ids, non_blocking=True)
             if bsz < bucket:
