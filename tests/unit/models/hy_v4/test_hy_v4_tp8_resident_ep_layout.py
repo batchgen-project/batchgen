@@ -59,7 +59,8 @@ def test_hy4_tp_resident_ep_layout_planning(checkpoint, monkeypatch):
     from batchgen.models.hy.hy_v4 import hy_v4_initializer as init_mod
 
     class _FakeServer(HyV4ParameterServer):
-        def __init__(self, directory, loaded_cfg):
+        def __init__(self, directory, loaded_cfg, *, load_dfly=False):
+            self.load_dfly = load_dfly
             self.skeleton = None
             self.skeleton_state_dict = {}
 

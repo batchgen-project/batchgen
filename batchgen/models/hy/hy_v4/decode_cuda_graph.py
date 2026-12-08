@@ -51,6 +51,7 @@ from batchgen.models.hy.hy_v4.model import (
     hc_prepare_input,
     hy4_hc_post,
     project_lm_head,
+    validate_capture_layers,
 )
 from batchgen.models.hy.hy_v4.moe_tp_reshard import balanced_row_split
 from batchgen.models.hy.hy_v4.serving_attn import (
@@ -114,6 +115,7 @@ class _BucketStatics:
     top_k: torch.Tensor                # [bucket, index_topk] int32
     physical: torch.Tensor             # [bucket, index_topk] int32
     valid_lengths: torch.Tensor        # [bucket] int32
+    capture_outputs: Optional[Dict[str, torch.Tensor]] = None
 
 
 class _HyV4WholeSegment:
@@ -132,11 +134,17 @@ class _HyV4WholeSegment:
 
     def get_static_output_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
         del bucket_size
-        return {
+        outputs = {
             "hidden_states": TensorSpec(
                 ("batch_size", self._owner.hidden_size), torch.bfloat16
             )
         }
+        shape = ("batch_size", self._owner.hidden_size)
+        if not self._owner.capture_collapse_ihc:
+            shape = ("batch_size", self._owner.model_config.hc_mult, self._owner.hidden_size)
+        for idx in self._owner.capture_layer_indices:
+            outputs[f"capture_layer_{idx:03d}_hidden"] = TensorSpec(shape, torch.bfloat16)
+        return outputs
 
     def setup_static_buffers(self, bucket_size: int) -> None:
         st = self._owner._build_bucket_statics(int(bucket_size))
@@ -160,8 +168,13 @@ class _HyV4WholeSegment:
             input_ids=input_ids,
             num_valid_tokens=num_valid_tokens,
             sparse=self._sparse,
+            capture_layer_indices=self._owner.capture_layer_indices,
+            capture_collapse_ihc=self._owner.capture_collapse_ihc,
         )
-        return {"hidden_states": out}
+        outputs = {"hidden_states": out}
+        if st.capture_outputs is not None:
+            outputs.update(st.capture_outputs)
+        return outputs
 
 
 def _build_bucket_row_maps(
@@ -221,7 +234,12 @@ class HyV4DecodeStepGraph:
         dp_group=None,
         dp_gloo_group=None,
         buckets: Optional[Sequence[int]] = None,
+        capture_layer_indices: tuple[int, ...] = (),
+        capture_collapse_ihc: bool = True,
     ) -> None:
+        validate_capture_layers(capture_layer_indices, model_config.num_hidden_layers)
+        self.capture_layer_indices = capture_layer_indices
+        self.capture_collapse_ihc = capture_collapse_ihc
         self.model = model
         self.model_config = model_config
         self.device = device
@@ -447,6 +465,14 @@ class HyV4DecodeStepGraph:
             physical=torch.zeros((bucket, self.index_topk), dtype=torch.int32, device=self.device),
             valid_lengths=torch.zeros((bucket,), dtype=torch.int32, device=self.device),
         )
+        if self.capture_layer_indices:
+            shape = ((bucket, self.hidden_size) if self.capture_collapse_ihc else
+                     (bucket, self.model_config.hc_mult, self.hidden_size))
+            st.capture_outputs = {
+                f"capture_layer_{idx:03d}_hidden": torch.empty(
+                    shape, dtype=torch.bfloat16, device=self.device,
+                ) for idx in self.capture_layer_indices
+            }
         self._statics[bucket] = st
         return st
 
@@ -656,7 +682,20 @@ class HyV4DecodeStepGraph:
         input_ids: torch.Tensor,
         num_valid_tokens: torch.Tensor,
         sparse: bool,
+        capture_layer_indices: tuple[int, ...] = (),
+        capture_collapse_ihc: bool = True,
     ) -> torch.Tensor:
+        validate_capture_layers(capture_layer_indices, self.num_layers)
+        if capture_layer_indices:
+            shape = ((st.bucket, self.hidden_size) if capture_collapse_ihc else
+                     (st.bucket, self.model_config.hc_mult, self.hidden_size))
+            for idx in capture_layer_indices:
+                name = f"capture_layer_{idx:03d}_hidden"
+                if (st.capture_outputs is None or name not in st.capture_outputs
+                        or st.capture_outputs[name].shape != shape
+                        or st.capture_outputs[name].dtype != torch.bfloat16
+                        or st.capture_outputs[name].device != self.device):
+                    raise ValueError(f"HY4 capture buffer {name} must be allocated before graph capture")
         from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
             paged_mqa_score_and_topk_prepared_out,
             paged_mqa_step_prologue_out,
@@ -875,6 +914,9 @@ class HyV4DecodeStepGraph:
             x = hy4_hc_post(
                 mlp_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
             )
+            if layer_idx in capture_layer_indices:
+                tapped = inner.hc_head(x) if capture_collapse_ihc else x
+                st.capture_outputs[f"capture_layer_{layer_idx:03d}_hidden"].copy_(tapped)
 
         out = inner.norm(inner.hc_head(x))
         return torch.where(valid_col, out, zero_2d)
@@ -1066,7 +1108,8 @@ class HyV4DecodeStepGraph:
         self._step_active = True
         return True
 
-    def replay_whole_model_step(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def replay_whole_model_step(self, input_ids: torch.Tensor):
+        """Return logits, or (logits, layer-indexed borrowed taps) when opted in."""
         del input_ids
         if not self._step_active:
             raise RuntimeError("HyV4DecodeStepGraph.replay_whole_model_step called unarmed")
@@ -1086,7 +1129,11 @@ class HyV4DecodeStepGraph:
         if bsz == 0:
             vocab = int(self.model.config.vocab_size)
             dtype = torch.float32 if self.model.config.enable_lm_head_fp32 else torch.bfloat16
-            return torch.empty((0, 1, vocab), dtype=dtype, device=self.device)
+            logits = torch.empty((0, 1, vocab), dtype=dtype, device=self.device)
+            if self.capture_layer_indices:
+                return logits, {idx: graph_out[f"capture_layer_{idx:03d}_hidden"][:0]
+                                for idx in self.capture_layer_indices}
+            return logits
 
         ps = AttnWrapperBase.current_phase_state()
         kv_cb = ps.kv_append_callback
@@ -1114,7 +1161,12 @@ class HyV4DecodeStepGraph:
             hidden,
             enable_fp32=bool(self.model.config.enable_lm_head_fp32),
         )
-        return logits.unsqueeze(1)
+        logits = logits.unsqueeze(1)
+        if self.capture_layer_indices:
+            # Borrowed graph outputs: callers retaining taps across replay must clone.
+            return logits, {idx: graph_out[f"capture_layer_{idx:03d}_hidden"][:bsz]
+                            for idx in self.capture_layer_indices}
+        return logits
 
     def end_decode_step(self) -> None:
         self._step_active = False

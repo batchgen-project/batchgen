@@ -88,6 +88,7 @@ class Shard:
 class PublicationManifest:
     shards: tuple[Shard, ...]
     deferred_counts: dict[str, int]
+    load_dfly: bool = False
 
     @property
     def payload_bytes(self):
@@ -130,7 +131,7 @@ class PublicationManifest:
             ):
                 raise ValueError(f"HY4 converted publication shard {path} has invalid payload metadata")
             for name in actual["state_dict"]:
-                refuse_deferred_key(name)
+                refuse_deferred_key(name, load_dfly=self.load_dfly)
                 if name not in shard.records:
                     raise ValueError(f"HY4 converted publication shard {path} has unknown record {name!r}")
             for name, record in shard.records.items():
@@ -167,6 +168,9 @@ def _expected_header_dtype(name, group):
         # sinks, and the router's selection-bias vector (77 sparse layers in
         # the real checkpoint; the dense layer 0 has no gate).
         return ("F32",)
+    if group == GROUP_DFLY:
+        # Keep the checkpoint's released precision, including scalar gates.
+        return ("BF16", "F32")
     if ".self_attn.indexer.k_norm." in name:
         # The indexer binds normalization weights at their checkpoint dtype.
         return ("BF16", "F32")
@@ -190,11 +194,11 @@ def _view_range(extent, view, name):
     return tensor
 
 
-def build_publication_manifest(checkpoint_dir, config):
+def build_publication_manifest(checkpoint_dir, config, load_dfly: bool = False):
     """Describe a served-only conversion using headers and the existing lease layout."""
     _require_bf16(config)
     checkpoint_dir = Path(checkpoint_dir)
-    by_shard, classified = _read_index(checkpoint_dir, config)
+    by_shard, classified = _read_index(checkpoint_dir, config, load_dfly=load_dfly)
     skeleton = _build_skeleton(config)
     params = dict(skeleton.named_parameters())
     state_dict = {}
@@ -205,10 +209,11 @@ def build_publication_manifest(checkpoint_dir, config):
         if is_deferred:
             deferred[group] += 1
             continue
-        target = _checked_target(name, shard, params, state_dict)
+        target = name if group == GROUP_DFLY else _checked_target(name, shard, params, state_dict)
         header = reader.get_slice(name)
         shape = tuple(header.get_shape())
-        _check_shape(name, shard, tuple(params[target].shape), shape)
+        if group != GROUP_DFLY:
+            _check_shape(name, shard, tuple(params[target].shape), shape)
         dtype = header.get_dtype()
         expected = _expected_header_dtype(name, group)
         if dtype not in expected:
@@ -254,4 +259,4 @@ def build_publication_manifest(checkpoint_dir, config):
             shard, extent = storage[view.untyped_storage()]
             shard.records[name] = Record(extent, _view_range(extent, view, name), module_key, tensor_key)
 
-    return PublicationManifest(tuple(shards), dict(deferred))
+    return PublicationManifest(tuple(shards), dict(deferred), load_dfly=load_dfly)

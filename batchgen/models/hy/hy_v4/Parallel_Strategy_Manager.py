@@ -374,7 +374,8 @@ def _copy_weights(weights, device):
     return {
         name: tensor.to(
             device=device,
-            dtype=tensor.dtype if ".indexer.k_norm." in name else _weight_dtype(name),
+            dtype=(tensor.dtype if ".indexer.k_norm." in name or name.startswith("model.dfly_layers.")
+                   else _weight_dtype(name)),
         )
         for name, tensor in weights.items()
     }
@@ -1016,7 +1017,13 @@ class HyV4ParallelStrategyManager:
         if tp_size > 1 and dense_mlp_cache is None:
             dense_mlp_cache = {}
         rich = model.config
+        dfly_weights = {} if self.parameter_server.load_dfly else None
         for name, tensor in skeleton.items():
+            if name.startswith("model.dfly_layers."):
+                if dfly_weights is None:
+                    raise ValueError("HY4 resident DFly weights require load_dfly=True")
+                dfly_weights[name] = tensor
+                continue
             # TP-shard layer-0 dense MLP on device when attn_tp_size > 1.
             if tp_size > 1 and name.startswith("model.layers.0.mlp."):
                 if name in dense_mlp_cache:
@@ -1026,6 +1033,8 @@ class HyV4ParallelStrategyManager:
                     tensor = shard_hy4_mlp_tensor(tensor, leaf, tp_size, tp_rank)
                     dense_mlp_cache[name] = tensor
             _bind_parameter(model, name.replace(".self_attn.", ".self_attn.module."), tensor)
+        if dfly_weights is not None:
+            model.bind_dfly_state_dict(dfly_weights)
         if tp_size > 1 and dense_mlp_cache is not None:
             self._shared_dense_mlp_gpu[tp_key] = dense_mlp_cache
 

@@ -76,7 +76,7 @@ def _unique_json_members(pairs, *, source="HY4 checkpoint index"):
     return obj
 
 
-def _read_index(checkpoint_dir, config):
+def _read_index(checkpoint_dir, config, load_dfly: bool = False):
     index_path = checkpoint_dir / "model.safetensors.index.json"
     with index_path.open(encoding="utf-8") as stream:
         index = json.load(stream, object_pairs_hook=_unique_json_members)
@@ -105,7 +105,9 @@ def _read_index(checkpoint_dir, config):
             raise ValueError(f"HY4 {kind} tensor {name!r} in shard {filename!r}")
         by_shard[checkpoint_dir / shard].add(name)
 
-    classified = {name: classify(name) for name in expected}
+    if load_dfly and not config.dfly_config.get("dfly_num_hidden_layers"):
+        raise ValueError("HY4 load_dfly requires a checkpoint DFly configuration")
+    classified = {name: classify(name, load_dfly=load_dfly) for name in expected}
     missing = sorted(name for name in expected - weight_map.keys() if not classified[name][1])
     if missing:
         raise ValueError(
@@ -166,9 +168,16 @@ def _load_text_weights(by_shard, classified, skeleton):
         if is_deferred:
             deferred[group] += 1
             continue
-        target = _checked_target(name, shard, params, state_dict)
+        # DFly is a checkpoint-named resident bundle, not target-layer modules.
+        target = name if group == GROUP_DFLY else _checked_target(name, shard, params, state_dict)
         tensor = reader.get_tensor(name)
-        _check_shape(name, shard, params[target].shape, tensor.shape)
+        if group == GROUP_DFLY:
+            if tensor.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(f"HY4 DFly tensor {name!r} has unsupported dtype {tensor.dtype}")
+            if name.endswith(".learnable_sink_param") and tensor.dtype != torch.float32:
+                raise ValueError(f"HY4 DFly sink {name!r} must remain FP32")
+        else:
+            _check_shape(name, shard, params[target].shape, tensor.shape)
         state_dict[target] = tensor
         loaded[group] += 1
 
@@ -227,22 +236,33 @@ class HyV4ParameterServer:
     holds embedding, head, iHC, norms, dense MLP, router and full-layer indexer
     weights for the resident part of a streamed model. The meta graph itself
     stays unmaterialized. Deferred DFly and vision entries are checked against
-    shard headers and counted without fetching their tensors.
+    shard headers and counted without fetching their tensors. With load_dfly,
+    every configured DFly tensor is required and published under its checkpoint
+    name in both dfly_state_dict and the resident skeleton_state_dict.
     """
 
-    def __init__(self, checkpoint_dir: str | Path, config: HyV4Config):
+    def __init__(self, checkpoint_dir: str | Path, config: HyV4Config, *,
+                 load_dfly: bool = False):
         _require_bf16(config)
-        by_shard, classified = _read_index(Path(checkpoint_dir), config)
+        self.load_dfly = load_dfly
+        by_shard, classified = _read_index(Path(checkpoint_dir), config, load_dfly=load_dfly)
         self.skeleton = _build_skeleton(config)
         self.state_dict, self.load_summary = _load_text_weights(by_shard, classified, self.skeleton)
         self.skeleton_state_dict, self._module_weights = _partition_weights(
             self.skeleton, self.state_dict
         )
+        self.dfly_state_dict = (
+            {name: tensor for name, tensor in self.skeleton_state_dict.items()
+             if name.startswith("model.dfly_layers.")}
+            if load_dfly else None
+        )
         logger.info("HY4 checkpoint tensor counts: %s", self.load_summary)
 
     def get_weights(self, key: str) -> dict[str, torch.Tensor]:
         """Lease module-local names. Expert aliases share the same tensor views."""
-        refuse_deferred_key(key)
+        refuse_deferred_key(key, load_dfly=self.load_dfly)
+        if self.load_dfly and key in ("dfly", GROUP_DFLY, "model.dfly_layers"):
+            return self.dfly_state_dict.copy()
         if key not in self._module_weights:
             raise KeyError(f"HY4 parameter server has no module key {key!r}")
         return self._module_weights[key].copy()
@@ -256,9 +276,10 @@ class HyV4NativeParameterServer:
 
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir,
                  enable_hugetlbfs, enable_thp, debug_num_layers=None, *,
-                 requested_weight_keys=(), num_hidden_layers=None):
+                 requested_weight_keys=(), num_hidden_layers=None, load_dfly: bool = False):
         refuse_debug_num_layers(debug_num_layers)
-        refuse_deferred_requests(requested_weight_keys)
+        refuse_deferred_requests(requested_weight_keys, load_dfly=load_dfly)
+        self.load_dfly = load_dfly
         self.huggingface_ckpt_name = huggingface_ckpt_name
         self.cache_dir = Path(cache_dir)
         self.converted_ckpt_dir = str(
@@ -278,10 +299,11 @@ class HyV4NativeParameterServer:
                 return self._labels
             config = load_checkpoint_config(
                 self.cache_dir, publication=True, requested_layers=self._requested_layers,
+                load_dfly=self.load_dfly,
             )
             # Imported here: hy_v4_publication imports loader helpers from this module.
             from .hy_v4_publication import build_publication_manifest
-            manifest = build_publication_manifest(self.cache_dir, config)
+            manifest = build_publication_manifest(self.cache_dir, config, load_dfly=self.load_dfly)
             manifest.validate_converted(Path(self.converted_ckpt_dir))
             labels = (f"/shm_{uuid4()}", f"/shm_{uuid4()}")
             owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp)

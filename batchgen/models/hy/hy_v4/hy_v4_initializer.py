@@ -191,7 +191,9 @@ class HyV4Initializer:
 
     def __init__(self, input_arguments):
         refuse_debug_num_layers(getattr(input_arguments, "debug_num_layers", None))
-        refuse_deferred_requests(getattr(input_arguments, "requested_weight_keys", None))
+        self.load_dfly = getattr(input_arguments, "load_dfly", False)
+        refuse_deferred_requests(getattr(input_arguments, "requested_weight_keys", None),
+                                 load_dfly=self.load_dfly)
         checkpoint_dir = getattr(input_arguments, "cache_dir", None)
         if not checkpoint_dir:
             raise NotImplementedError(
@@ -214,13 +216,15 @@ class HyV4Initializer:
         self.loaded_model_config = load_checkpoint_config(
             self.checkpoint_path, publication=self._uses_publication,
             requested_layers=getattr(input_arguments, "num_hidden_layers", None),
+            load_dfly=self.load_dfly,
         )
         self.loaded_model_config._name_or_path = self.model_name
         self.model_config = self._parse_model_config()
         self.device = getattr(input_arguments, "device", getattr(input_arguments, "local_rank", 0))
         self._input_arguments = input_arguments
         if not self._uses_publication:
-            server = HyV4ParameterServer(self.checkpoint_path, self.loaded_model_config)
+            server = HyV4ParameterServer(self.checkpoint_path, self.loaded_model_config,
+                                        load_dfly=self.load_dfly)
             self.skeleton = server.skeleton
             self.skeleton_state_dict = server.skeleton_state_dict
             self._plan_host(server)
@@ -274,7 +278,8 @@ class HyV4Initializer:
                 raise ValueError(
                     "HyV4Initializer.Init: weights_storage requires published skeleton_state_dict"
                 )
-            self._plan_host(PublishedWeights(weights_storage, self.skeleton_state_dict))
+            self._plan_host(PublishedWeights(weights_storage, self.skeleton_state_dict,
+                                             load_dfly=self.load_dfly))
             torch.cuda.set_device(self.device)
             config = self.engine_config
             basic = config.Basic_Config

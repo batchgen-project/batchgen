@@ -5,7 +5,7 @@ release checkpoint ships (verified 1:1 against model.safetensors.index.json
 of tencent/Hy4 on 2026-11-30: 2710 names; inventory doc:
 knowledge/.../hy4-a49b-model-support/e6-tensor-inventory-a49b.md).
 `classify(name)` assigns every tensor to an engine consumer group or an
-explicit DEFERRED group (dfly drafter, vision tower). Anything that fits
+explicit DEFERRED group (DFly unless opted in, vision tower). Anything that fits
 neither raises — a checkpoint with unknown tensors must fail staging (e2),
 never load partially.
 
@@ -29,7 +29,7 @@ GROUP_NORM = "layer_norms"
 GROUP_DENSE_MLP = "dense_mlp"
 GROUP_MOE = "moe"
 GROUP_HEAD = "lm_head"
-GROUP_DFLY = "dfly_drafter"      # deferred (speculative decoding follow-up)
+GROUP_DFLY = "dfly_drafter"      # loaded only with explicit load_dfly=True
 GROUP_VIT = "vision_tower"       # deferred (vision follow-up sub-project)
 
 _MLA_SUFFIXES = (
@@ -155,12 +155,12 @@ def expected_tensor_names(cfg) -> Set[str]:
     return names
 
 
-def classify(name: str) -> Tuple[str, bool]:
+def classify(name: str, load_dfly: bool = False) -> Tuple[str, bool]:
     """(group, deferred) for one checkpoint tensor; raises on unknown names."""
     if name.startswith("vit."):
         return GROUP_VIT, True
     if name.startswith("model.dfly_layers."):
-        return GROUP_DFLY, True
+        return GROUP_DFLY, not load_dfly
     if name in ("model.embed_tokens.weight",):
         return GROUP_EMBEDDING, False
     if name in ("lm_head.weight",):
@@ -184,23 +184,27 @@ def classify(name: str) -> Tuple[str, bool]:
         f"load a checkpoint with unmapped tensors (e2/e6 gate).")
 
 
-def refuse_deferred_key(key: str) -> None:
+def refuse_deferred_key(key: str, load_dfly: bool = False) -> None:
     if key in ("vit", GROUP_VIT) or key.startswith("vit."):
         group = "vit"
     elif key in ("dfly", GROUP_DFLY, "model.dfly_layers") or key.startswith(
         ("dfly.", "model.dfly_layers.")
     ):
+        if load_dfly:
+            return
         group = "dfly"
     else:
         return
     raise NotImplementedError(f"HY4 deferred weight group {group!r} requested by key {key!r}")
 
 
-def refuse_deferred_requests(keys: str | Iterable[str] | None) -> None:
+def refuse_deferred_requests(
+    keys: str | Iterable[str] | None, load_dfly: bool = False,
+) -> None:
     if isinstance(keys, str):
         keys = (keys,)
     for key in keys or ():
-        refuse_deferred_key(key)
+        refuse_deferred_key(key, load_dfly=load_dfly)
 
 
 def audit(names: Iterable[str], cfg) -> List[str]:
