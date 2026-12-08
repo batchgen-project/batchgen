@@ -51,6 +51,8 @@ def assert_decode_phase_active(held_context: Any, *, rank: Any) -> None:
 class PhaseRuntime:
     """Single-writer owner of a worker rank's held decode-phase context."""
 
+    __slots__ = ("_held_decode_phase_context",)
+
     def __init__(self) -> None:
         self._held_decode_phase_context: Optional[Any] = None
 

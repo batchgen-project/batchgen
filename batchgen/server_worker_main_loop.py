@@ -507,11 +507,14 @@ def _resolve_main_loop_exit(
 	async_dma = worker._ensure_async_dma()
 	if async_dma.needs_shutdown_quiesce():
 		if not _shutdown_requested(shutdown_flag):
-			logging.error(
-				"Rank %d: fatal main-loop error before DMA quiesce: %s",
-				global_rank, error,
-				exc_info=(type(error), error, error.__traceback__),
-			)
+			try:
+				logging.error(
+					"Rank %d: fatal main-loop error before DMA quiesce: %s",
+					global_rank, error,
+					exc_info=(type(error), error, error.__traceback__),
+				)
+			except Exception:
+				pass
 			for handler in logging.getLogger().handlers:
 				try:
 					handler.flush()
@@ -520,12 +523,15 @@ def _resolve_main_loop_exit(
 		worker._quiesce_decode_for_cohort_shutdown()
 	if not _shutdown_requested(shutdown_flag):
 		raise error
-	logging.warning(
-		"Rank %s: main loop left through the shutdown abort; running the "
-		"ordered teardown",
-		global_rank,
-		exc_info=error,
-	)
+	try:
+		logging.warning(
+			"Rank %s: main loop left through the shutdown abort; running the "
+			"ordered teardown",
+			global_rank,
+			exc_info=error,
+		)
+	except Exception:
+		pass
 	return EXIT_PATH_ABORT
 
 
