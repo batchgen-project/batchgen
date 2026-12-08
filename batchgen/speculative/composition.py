@@ -391,6 +391,7 @@ def target_engine(target, *, model_name, device, dtype, bindings, require_draft_
         supports_kda_spec_rollback=target_field(target, "supports_kda_spec_rollback", False),
         target_embed_tokens=target_field(target, "embed_tokens"),
         target_lm_head=target_field(target, "lm_head"),
+        target_greedy_lm_head=target_field(target, "greedy_lm_head"),
     )
     for name in ("mtp_head", "mtp_decoder", "mtp_state_dict", "mtp_context_provider",
                  "dfly_state_dict", "target_hidden_reduce", "target_kv_provider"):

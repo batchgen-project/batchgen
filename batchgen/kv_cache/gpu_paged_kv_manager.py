@@ -8,6 +8,7 @@ MODULE_CONTRACT = {
         'GPUPagedKVCacheManager._free_pages',
         'GPUPagedKVCacheManager._gpu_page_table_manager',
         'GPUPagedKVCacheManager._scoring_page_table_dirty',
+        'GPUPagedKVCacheManager._cached_decode_write_plan',
     ),
     "allowed_collaborators": (
         'batchgen.cuda_graph.vmm_arena',
@@ -120,6 +121,41 @@ class _DtypeResolver:
 		if normalized not in cls._DTYPE_MAP:
 			raise ValueError(f"Unsupported kv dtype '{dtype_str}'")
 		return cls._DTYPE_MAP[normalized]
+
+
+@dataclass(frozen=True, eq=False)
+class DecodeTokenWritePlan:
+	"""Validated step addressing shared by layer writes on the issuing stream.
+
+	Source references prevent identity reuse. Inference tensors do not track
+	versions and cannot enter the automatic cache. Explicit plans are step-scoped
+	leases: callers keep unversioned inputs immutable and prepare inside capture
+	when capturing, so replay includes the addressing computations.
+	"""
+
+	offsets: torch.Tensor
+	flat_indices: torch.Tensor
+	flat_slots: torch.Tensor
+	active: torch.Tensor
+	inputs: Tuple[Optional[torch.Tensor], ...]
+	versions: Tuple[Optional[int], ...]
+	geometry: Tuple[int, int, int]
+
+	@property
+	def cacheable(self) -> bool:
+		return all(t is None or v is not None for t, v in zip(self.inputs, self.versions))
+
+	def matches(self, inputs, geometry) -> bool:
+		return len(self.inputs) == len(self.versions) == len(inputs) and self.geometry == geometry and all(
+			old is new and (new is None or version == _decode_index_version(new))
+			for old, new, version in zip(self.inputs, inputs, self.versions)
+		)
+
+
+def _decode_index_version(tensor: Optional[torch.Tensor]) -> Optional[int]:
+	if tensor is None or tensor.is_inference():
+		return None
+	return tensor._version
 
 
 @dataclass(frozen=True)
@@ -489,6 +525,7 @@ class _GPUPageTableManager:
 		# reused in place and keeps the same data_ptr().
 		self.rebuild_version: int = 0
 
+	@torch.inference_mode(False)
 	def rebuild(
 		self,
 		sequence_ids: Sequence[int],
@@ -500,6 +537,8 @@ class _GPUPageTableManager:
 		the separate graph-stable backing table when the active batch fits
 		within reserved CUDA graph metadata capacity.
 		"""
+		# Address metadata must retain version counters even inside decode's
+		# inference_mode: the per-step write cache detects in-place updates.
 		wanted_order = list(sequence_ids)
 
 		# Compute the maximum number of pages required by the provided sequences.
@@ -728,6 +767,7 @@ class _GPUPageTableManager:
 			)
 		return tensor[:batch_size]
 
+	@torch.inference_mode(False)
 	def _refresh_slot_view_tensors(self, sequence_ids: Sequence[int]) -> None:
 		"""Point the 1-D graph-visible tensors at fixed-capacity prefixes.
 
@@ -1004,6 +1044,7 @@ class GPUPagedKVCacheManager:
 		physical memory goes back to the driver, which is what the prefill
 		phase needs.
 		"""
+		self._cached_decode_write_plan = None
 		self._set_device()
 		if self.device.type == "cuda":
 			# Nothing may still be reading the pool when its pages go back.
@@ -1638,6 +1679,7 @@ class GPUPagedKVCacheManager:
 					)
 			source_offset = end_offset
 
+	@torch.inference_mode(False)
 	def clear_page_table(self) -> None:
 		"""Clear the GPU page table to empty state (0 sequences).
 		
@@ -1707,6 +1749,7 @@ class GPUPagedKVCacheManager:
 		import logging
 
 		self._ensure_initialized()
+		self._cached_decode_write_plan = None
 		ordered_ids = list(sequence_ids)
 		if not ordered_ids:
 			raise ValueError(
@@ -1748,6 +1791,7 @@ class GPUPagedKVCacheManager:
 	def free_pages_for_sequences(self, sequence_ids: Sequence[int]) -> None:
 		"""Batch version of :meth:`free_sequence` for releasing multiple IDs."""
 
+		self._cached_decode_write_plan = None
 		self._ensure_initialized()
 		if not sequence_ids:
 			return
@@ -1999,45 +2043,23 @@ class GPUPagedKVCacheManager:
 							print(f"[GPU KV WRITE L0] V head0 MISMATCH at dim {i}: written={w}, read={r}")
 							break
 
-	def update_layer_decode_tokens(
-		self,
-		k_tensor: torch.Tensor,
-		v_tensor: Optional[torch.Tensor],
-		layer_idx: int,
-		slot_indices: torch.Tensor,
+	def prepare_decode_token_write_plan(
+		self, slot_indices: torch.Tensor,
 		token_start_positions: Optional[torch.Tensor] = None,
-		*,
+		*, batch: int, width: int,
 		token_indices: Optional[torch.Tensor] = None,
 		valid_token_widths: Optional[torch.Tensor] = None,
 		num_valid_tokens: Optional[torch.Tensor] = None,
-		scale_tensor: Optional[torch.Tensor] = None,
-	) -> None:
-		"""Write [B, S, H, D] verify tokens without host readback.
-
-		Starts are absolute, zero-based positions. Supply exactly one of starts
-		[B] and expanded indices [B*S]. Widths [B] select each row's prefix;
-		num_valid_tokens is an alternative device scalar counting a flat prefix.
-		Negative slots are padding. The caller reserves all active pages first.
-		Value validation uses device assertions, so CUDA failures are asynchronous.
-		Page-split e4m3 keys (or their uint8 carrier) require separate FP32
-		scales [B, S] (or [B, S, 1]).
-		"""
-		if type(layer_idx) is not int or layer_idx < 0:
-			raise ValueError("layer_idx must be a non-negative integer")
-		layer_idx = self.resolve_physical_layer(layer_idx)
+	) -> DecodeTokenWritePlan:
+		"""Validate and expand one step's addressing independently of layer data."""
 		page_table = self._gpu_page_table_manager.gpu_table
 		if page_table is None:
 			raise RuntimeError("update_layer_decode_tokens: GPU page table is not initialized")
-		if k_tensor.ndim != 4 or k_tensor.shape[1] < 1:
-			raise ValueError("k_tensor must have shape [B, S, H, D] with S >= 1")
-		batch, width, heads, dim = k_tensor.shape
+		if type(batch) is not int or batch < 0 or type(width) is not int or width < 1:
+			raise ValueError("decode write plan requires B >= 0 and S >= 1")
+		if page_table.ndim != 2 or page_table.dtype not in (torch.int32, torch.int64):
+			raise ValueError("page_table must be a two-dimensional int32/int64 tensor")
 		device = page_table.device
-		if k_tensor.device != device or not k_tensor.is_contiguous():
-			raise ValueError("k_tensor must be contiguous on the page table device")
-		if heads != self.config.num_k_heads:
-			raise ValueError("k_tensor head count does not match configuration")
-		if self._k_cache.element_size() == 1 and scale_tensor is None:
-			raise ValueError("page-split FP8 decode writes require scale_tensor")
 		if (token_start_positions is None) == (token_indices is None):
 			raise ValueError("supply exactly one of token_start_positions and token_indices")
 		if valid_token_widths is not None and num_valid_tokens is not None:
@@ -2081,6 +2103,81 @@ class GPUPagedKVCacheManager:
 			"active decode slot or token index is outside the page table",
 		)
 		flat_slots = flat_slots.masked_fill(~active, -1)
+		inputs = (page_table, slot_indices, token_start_positions, token_indices,
+			valid_token_widths, num_valid_tokens)
+		return DecodeTokenWritePlan(
+			offsets, flat_indices, flat_slots, active, inputs,
+			tuple(_decode_index_version(t) for t in inputs),
+			(batch, width, self.config.page_size_tokens),
+		)
+
+	def update_layer_decode_tokens(
+		self,
+		k_tensor: torch.Tensor,
+		v_tensor: Optional[torch.Tensor],
+		layer_idx: int,
+		slot_indices: torch.Tensor,
+		token_start_positions: Optional[torch.Tensor] = None,
+		*,
+		token_indices: Optional[torch.Tensor] = None,
+		valid_token_widths: Optional[torch.Tensor] = None,
+		num_valid_tokens: Optional[torch.Tensor] = None,
+		scale_tensor: Optional[torch.Tensor] = None,
+		prepared_write_plan: Optional[DecodeTokenWritePlan] = None,
+	) -> None:
+		"""Write [B, S, H, D] verify tokens without host readback.
+
+		Starts are absolute, zero-based positions. Supply exactly one of starts
+		[B] and expanded indices [B*S]. Widths [B] select each row's prefix;
+		num_valid_tokens is an alternative device scalar counting a flat prefix.
+		Negative slots are padding. The caller reserves all active pages first.
+		Value validation uses device assertions, so CUDA failures are asynchronous.
+		Page-split e4m3 keys (or their uint8 carrier) require separate FP32
+		scales [B, S] (or [B, S, 1]).
+		"""
+		if type(layer_idx) is not int or layer_idx < 0:
+			raise ValueError("layer_idx must be a non-negative integer")
+		layer_idx = self.resolve_physical_layer(layer_idx)
+		page_table = self._gpu_page_table_manager.gpu_table
+		if page_table is None:
+			raise RuntimeError("update_layer_decode_tokens: GPU page table is not initialized")
+		if k_tensor.ndim != 4 or k_tensor.shape[1] < 1:
+			raise ValueError("k_tensor must have shape [B, S, H, D] with S >= 1")
+		batch, width, heads, dim = k_tensor.shape
+		device = page_table.device
+		if k_tensor.device != device or not k_tensor.is_contiguous():
+			raise ValueError("k_tensor must be contiguous on the page table device")
+		if heads != self.config.num_k_heads:
+			raise ValueError("k_tensor head count does not match configuration")
+		if self._k_cache.element_size() == 1 and scale_tensor is None:
+			raise ValueError("page-split FP8 decode writes require scale_tensor")
+		inputs = (page_table, slot_indices, token_start_positions, token_indices,
+			valid_token_widths, num_valid_tokens)
+		geometry = (batch, width, self.config.page_size_tokens)
+		plan = prepared_write_plan
+		if plan is not None:
+			if not isinstance(plan, DecodeTokenWritePlan) or not plan.matches(inputs, geometry):
+				raise ValueError("prepared_write_plan does not match the current decode metadata")
+		else:
+			# A captured graph must include the addressing producers on replay.
+			capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+			cached = self._cached_decode_write_plan
+			if not capturing and cached is not None and cached.matches(inputs, geometry):
+				plan = cached
+			else:
+				self._cached_decode_write_plan = None
+				plan = self.prepare_decode_token_write_plan(
+					slot_indices, token_start_positions, batch=batch, width=width,
+					token_indices=token_indices, valid_token_widths=valid_token_widths,
+					num_valid_tokens=num_valid_tokens,
+				)
+				if not capturing and plan.cacheable:
+					self._cached_decode_write_plan = plan
+				elif not capturing and not self._unversioned_decode_plan_warned:
+					logging.warning("Decode write metadata has inference tensors without version counters; "
+						"automatic plan reuse is disabled; supply an explicit step-scoped plan to reuse metadata")
+					self._unversioned_decode_plan_warned = True
+		flat_slots, flat_indices = plan.flat_slots, plan.flat_indices
 		k_tokens = k_tensor.view(batch * width, heads * dim)
 		v_tokens = None
 		if v_tensor is not None:
@@ -2218,6 +2315,7 @@ class GPUPagedKVCacheManager:
 	def ensure_cuda_graph_page_table(self, sequence_ids: Sequence[int]) -> torch.Tensor:
 		"""Refresh and return graph-stable page-table storage for a capture."""
 		self._ensure_initialized()
+		self._cached_decode_write_plan = None
 		ordered_ids = list(sequence_ids)
 		mgr = self._gpu_page_table_manager
 		if mgr._cuda_graph_table_valid and mgr.slot_to_seq_id == ordered_ids:
@@ -2507,6 +2605,7 @@ class GPUPagedKVCacheManager:
 			)
 
 	def _release_gpu_pages(self, pages: torch.Tensor) -> None:
+		self._cached_decode_write_plan = None
 		reclaimed: List[int] = []
 		for page in pages.tolist():
 			page_id = int(page)
@@ -2790,6 +2889,8 @@ class GPUPagedKVCacheManager:
 		return pointer_table
 
 	def _reset_runtime_state(self) -> None:
+		self._cached_decode_write_plan: Optional[DecodeTokenWritePlan] = None
+		self._unversioned_decode_plan_warned = False
 		self._scoring_page_table_dirty = True
 		self._k_cache = None
 		self._v_cache = None
@@ -2866,6 +2967,7 @@ class GPUPagedKVCacheManager:
 		return _ceil_div(DEFAULT_INITIAL_TOKEN_CAPACITY, self.config.page_size_tokens)
 
 	def _release_cached_cuda_memory(self) -> None:
+		self._cached_decode_write_plan = None
 		if self.device.type != "cuda":
 			return
 		self._set_device()
@@ -2886,6 +2988,7 @@ class GPUPagedKVCacheManager:
 			self._v_active_page_ptr_table = None
 
 	def _clear_active_page_pointer_tables(self) -> None:
+		self._cached_decode_write_plan = None
 		self._scoring_page_table_dirty = True
 		self._active_page_indices = None
 		self._k_active_page_ptr_table = None

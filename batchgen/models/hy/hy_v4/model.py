@@ -19,8 +19,9 @@ HY4 deltas vs the GLM-5 reference modules:
     pending the hc.py read — NOT implemented here yet, fail-loud below).
 """
 
+import logging
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import Optional, Tuple
 
 import torch
@@ -325,6 +326,34 @@ def hc_prepare_input(hidden_states: torch.Tensor, hc_mult: int,
         f"got {d1}")
 
 
+@lru_cache(maxsize=None)
+def _warn_unfused_layer_norm(reason: str) -> None:
+    logging.getLogger(__name__).warning("HY4 layer pre-norm uses unfused execution: %s", reason)
+
+
+def _hy4_pre_norm(x, hc, norm):
+    """Compose iHC reduction and RMSNorm with their original rounding boundary."""
+    from .fused_ops import fused_ihc_pre_rmsnorm
+
+    if (type(hc) is HyV4HCPre and type(norm) is HyV4RMSNorm
+            and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)
+            and x.ndim == 3 and x.shape[1] == hc.hc_mult
+            and hc.hc_fn.weight.shape == (2 * x.shape[1], x.shape[1] * x.shape[2])
+            and hc.hc_scale.shape == (2,) and hc.hc_base.shape == (2 * x.shape[1],)
+            and norm.weight.shape == (x.shape[2],)
+            and all(t.dtype == torch.float32 for t in (hc.hc_fn.weight, hc.hc_scale, hc.hc_base))
+            and norm.weight.dtype in (torch.float32, x.dtype)
+            and all(t.device == x.device for t in (hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight))):
+        return fused_ihc_pre_rmsnorm(
+            x, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
+            magnitude=hc.magnitude, hc_eps=hc.hc_eps,
+            ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
+        )
+    _warn_unfused_layer_norm("non-CUDA input" if not x.is_cuda else "unsupported iHC/RMSNorm contract")
+    reduced, post = hc(x)
+    return norm(reduced), post
+
+
 def hy4_layer_body(
     *,
     hidden_states: torch.Tensor,
@@ -337,7 +366,7 @@ def hy4_layer_body(
     hc_mult: int,
     hidden_size: int,
 ) -> torch.Tensor:
-    """One HY4 decoder layer under iHC (eager reference).
+    """One HY4 decoder layer under iHC, sharing decode's fused pre-norm.
 
     The carrier [tokens, hc, d] IS the residual stream: each sub-block
     reduces it (pre), runs norm + sub-block on the reduced 2D state, and
@@ -346,12 +375,12 @@ def hy4_layer_body(
     (ledger risk B3).
     """
     x = hc_prepare_input(hidden_states, hc_mult, hidden_size)
-    reduced, post_gates = hc_attn_pre(x)
-    attn_out = attn_fn(input_layernorm(reduced))
+    normed, post_gates = _hy4_pre_norm(x, hc_attn_pre, input_layernorm)
+    attn_out = attn_fn(normed)
     x = hy4_hc_post(attn_out, x, post_gates, inplace=True)
 
-    reduced, post_gates = hc_mlp_pre(x)
-    mlp_out = mlp_fn(post_attention_layernorm(reduced))
+    normed, post_gates = _hy4_pre_norm(x, hc_mlp_pre, post_attention_layernorm)
+    mlp_out = mlp_fn(normed)
     return hy4_hc_post(mlp_out, x, post_gates, inplace=True)
 
 
@@ -675,14 +704,8 @@ class HyV4Model(nn.Module):
         return hidden_states
 
 
-def project_lm_head(
-    lm_head: nn.Linear,
-    hidden: torch.Tensor,
-    *,
-    enable_fp32: bool,
-    tp_comm=None,
-) -> torch.Tensor:
-    """Project logits and reassemble a TP-sharded vocabulary, preserving FP32 output."""
+def _project_local_lm_head(lm_head, hidden, *, enable_fp32):
+    """The released projection arithmetic, shared by logits and greedy heads."""
     flat_hidden = hidden.reshape(-1, hidden.shape[-1])
     weight = lm_head.weight
     if not enable_fp32:
@@ -697,6 +720,19 @@ def project_lm_head(
         local_logits = torch.mm(flat_hidden, weight.t(), out_dtype=torch.float32)
     else:
         local_logits = torch.mm(flat_hidden.float(), weight.t().float())
+    return local_logits
+
+
+def project_lm_head(
+    lm_head: nn.Linear,
+    hidden: torch.Tensor,
+    *,
+    enable_fp32: bool,
+    tp_comm=None,
+) -> torch.Tensor:
+    """Project logits and reassemble a TP-sharded vocabulary, preserving FP32 output."""
+    local_logits = _project_local_lm_head(lm_head, hidden, enable_fp32=enable_fp32)
+    weight = lm_head.weight
     tp_size = getattr(lm_head, "_tp_size", 1)
     if tp_size == 1:
         return local_logits.reshape(*hidden.shape[:-1], weight.shape[0])
@@ -713,6 +749,50 @@ def project_lm_head(
         *hidden.shape[:-1], tp_size * local_vocab,
     )
     return logits[..., :lm_head._tp_vocab_size].contiguous()
+
+
+def project_lm_head_greedy(lm_head, hidden, *, enable_fp32: bool, tp_comm=None):
+    """Exact global argmax with only a value and int64 token ID per row/rank.
+
+    Each shard excludes vocabulary padding before argmax. Global value ties
+    (including infinities) choose the lowest token ID; NaNs follow torch.argmax
+    by winning over numbers and choosing the first NaN in vocabulary order.
+    """
+    logits = _project_local_lm_head(lm_head, hidden, enable_fp32=enable_fp32)
+    if logits.dtype != torch.float32:
+        raise ValueError("HY4 greedy lm_head must provide FP32 output")
+    tp_size = getattr(lm_head, "_tp_size", 1)
+    if tp_size == 1:
+        return logits.argmax(-1).reshape(hidden.shape[:-1])
+    rows, local_vocab = logits.shape
+    vocab_size = lm_head._tp_vocab_size
+    rank = lm_head._tp_rank
+    if not 0 <= rank < tp_size or not 0 < vocab_size <= tp_size * local_vocab:
+        raise ValueError("invalid TP vocabulary geometry")
+    if rows == 0:
+        return torch.empty(hidden.shape[:-1], dtype=torch.int64, device=hidden.device)
+    offset = rank * local_vocab
+    valid = max(0, min(local_vocab, vocab_size - offset))
+    if valid:
+        values, indices = logits[:, :valid].max(-1)
+        indices = indices + offset
+    else:
+        values = logits.new_full((rows,), -torch.inf)
+        indices = torch.full((rows,), vocab_size, dtype=torch.int64, device=logits.device)
+    all_values = values.new_empty(tp_size * rows)
+    all_indices = indices.new_empty(tp_size * rows)
+    if tp_comm is not None:
+        with tp_comm.change_state(enable=True):
+            tp_comm.all_gather(all_values, values)
+            tp_comm.all_gather(all_indices, indices)
+    else:
+        dist.all_gather_into_tensor(all_values, values, group=lm_head._tp_group)
+        dist.all_gather_into_tensor(all_indices, indices, group=lm_head._tp_group)
+    all_values = all_values.view(tp_size, rows)
+    all_indices = all_indices.view(tp_size, rows)
+    best = all_values.max(0).values
+    winners = (all_values == best) | (all_values.isnan() & best.isnan())
+    return all_indices.masked_fill(~winners, vocab_size).min(0).values.reshape(hidden.shape[:-1])
 
 
 class HyV4ForCausalLM(nn.Module):
@@ -752,6 +832,8 @@ class HyV4ForCausalLM(nn.Module):
             embed_tokens=self.model.embed_tokens,
             lm_head=partial(project_lm_head, self.lm_head,
                             enable_fp32=self.config.enable_lm_head_fp32),
+            greedy_lm_head=partial(project_lm_head_greedy, self.lm_head,
+                                   enable_fp32=self.config.enable_lm_head_fp32),
             dfly_config=self.config.dfly_config,
             dfly_state_dict=self.dfly_state_dict,
             has_linear_attention_state=False,

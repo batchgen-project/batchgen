@@ -83,6 +83,12 @@ class DecodeTensorState:
             or self.eos_enabled.device != self.cache_seqlens.device
         ):
             raise ValueError("eos_enabled must be bool [B] on the row-state device")
+        # Row state owns an immutable prefix snapshot. Preserve a version
+        # counter even when a producer runs in inference_mode, so layer-shared
+        # KV write plans can detect any accidental in-place mutation.
+        if self.cache_seqlens.is_inference():
+            with torch.inference_mode(False):
+                object.__setattr__(self, "cache_seqlens", self.cache_seqlens.clone())
         torch._assert_async(
             (self.cache_seqlens >= 0).all(), "negative cache length"
         )
@@ -178,6 +184,7 @@ class VanillaDecodeStepExecutor:
             )
         return plan
 
+    @torch.inference_mode(False)
     def prepare_step(self, plan: DecodeStepPlan) -> PreparedStep:
         self._require_healthy()
         if self._prepared is not None:
@@ -195,19 +202,30 @@ class VanillaDecodeStepExecutor:
             raise ValueError("this backend requires clamped verify writes")
         device = self.state.cache_seqlens.device
         lengths = self.state.cache_seqlens.to(torch.int64)
-        # Host bounds become scalar kernel arguments, not blocking tensor H2D
-        # copies. A backend can stage batched resident metadata before launch.
-        for row, (upper, budget) in enumerate(
-            zip(plan.ctx_upper, plan.kv_token_budgets)
-        ):
-            torch._assert_async(
-                lengths[row] <= upper,
-                "device context exceeds reserved upper bound",
-            )
-            torch._assert_async(
-                lengths[row] + self.state.remaining_budget[row] <= budget,
-                "device budget exceeds plan",
-            )
+        # Stage host-known bounds in pinned memory. One asynchronous H2D
+        # copy on the issuing stream orders both batch assertions.
+        bounds_host = torch.empty(
+            (2, len(plan.batch_key)), dtype=torch.int64, device="cpu",
+            pin_memory=device.type == "cuda",
+        )
+        bounds_host.copy_(torch.tensor(
+            (plan.ctx_upper, plan.kv_token_budgets), dtype=torch.int64, device="cpu",
+        ))
+        bounds = bounds_host.to(device=device, non_blocking=True)
+        context_ok = lengths <= bounds[0]
+        budget_ok = lengths + self.state.remaining_budget <= bounds[1]
+        invalid = (~(context_ok & budget_ok)).to(torch.int32)
+        first_or_valid = invalid.cumsum(0) - invalid == 0
+        # Preserve the old first-invalid-row error precedence, including a
+        # budget error in an earlier row than a context error.
+        torch._assert_async(
+            ((~first_or_valid) | context_ok).all(),
+            "device context exceeds reserved upper bound",
+        )
+        torch._assert_async(
+            ((~first_or_valid) | budget_ok).all(),
+            "device budget exceeds plan",
+        )
         selected = self._select_plan(plan)
         widths = self.state.remaining_budget.clamp(
             max=selected.verify_write_width_cap

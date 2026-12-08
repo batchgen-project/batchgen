@@ -1045,6 +1045,7 @@ class HyV4ParallelStrategyManager:
                         self._shared_lm_head_gpu[tp_key] = shard
                     tensor = self._shared_lm_head_gpu[tp_key]
                 model.lm_head._tp_vocab_size = weight_vocab
+                model.lm_head._tp_rank = tp_rank
                 model.lm_head._tp_size = tp_size
                 model.lm_head._tp_group = tp_group
                 model.lm_head.out_features = tensor.shape[0]

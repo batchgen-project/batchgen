@@ -181,16 +181,17 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
         for node in worker_source_class.body
         if isinstance(node, ast.FunctionDef)
     }
-    # Execute the real initialization prefix, stopping before any worker setup.
-    # Catalog resolution must happen before page-buffer configuration or GPU work.
+    # Execute the real initialization prefix through profile resolution, before
+    # admission configuration or GPU work. Page-buffer setup moved out of __init__.
     init = methods["__init__"]
     stop = next(
-        i
+        i + 1
         for i, node in enumerate(init.body)
-        if isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Name)
-        and node.value.func.id == "configure_page_buffers"
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self" and target.attr == "page_size"
+                for target in node.targets)
     )
     init.body = init.body[:stop]
     context = methods["_build_decode_phase_context"]
@@ -219,6 +220,9 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
         _decode_attn_tp_size=lambda: 1,
         torch_device="cpu",
         DECISION_INTERVAL=128,
+        max_step_tokens=1,
+        crossing_reserve_pages=1,
+        draft_kv_pages_per_seq=0,
         enable_prefix_cache=False,
         enable_host_kv_eviction=False,
         host_kv_chunk_size=0,
@@ -229,6 +233,7 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
         _traj=None,
         _prefix=None,
         gpu_paged_kv_cache_manager=None,
+        decode_lifecycle_observer=None,
     )
     namespace["__init__"](
         worker, SimpleNamespace(global_rank=0, model_name="test-model")

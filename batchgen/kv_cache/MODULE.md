@@ -77,6 +77,21 @@ tail positions become `-1` before dispatch. Invalid metadata raises before
 dispatch; device-value assertions report asynchronously on CUDA. The caller
 must reserve every active page before writing.
 
+`prepare_decode_token_write_plan` builds a `DecodeTokenWritePlan` from the
+slot/position/mask tensors and `(batch, width, page_size_tokens)`. Passing it as
+`prepared_write_plan` shares addressing and device assertions across layers;
+source identity or version changes reject a stale explicit plan. The original
+API automatically caches one plan per manager outside CUDA graph capture,
+using held tensor references and version counters for the page table and all
+index tensors. Page-table rebuild, reset and release discard the cached plan.
+Capture always recomputes automatic metadata so graph replay includes its
+producers. Explicit capture users must prepare the plan inside capture.
+
+Page-table and slot producers retain version counters even in inference mode.
+Unversioned externally supplied tensors disable automatic reuse with a warning;
+explicit plans for those tensors require caller-owned, step-scoped immutability.
+Layer-specific KV and scale shape/dtype checks still run on every write.
+
 Single-token and multi-token writes share `_write_decode_tokens` and the
 existing fused page-table kernel. The new path has no host readback. BF16
 storage keeps its dtype. Page-split FP8 accepts e4m3 keys (or their uint8 byte

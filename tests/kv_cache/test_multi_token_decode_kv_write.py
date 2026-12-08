@@ -448,3 +448,162 @@ def test_transformed_gpu_managers_reject_inherited_raw_ranges():
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name.endswith("GPUPagedKVCacheManager"))
         assert [ast.unparse(base) for base in cls.bases] == ["PositionMappedGPUPagedKVCacheManager"]
         assert not any(isinstance(n, ast.FunctionDef) and n.name == "update_layer_decode_tokens" for n in cls.body)
+
+
+@pytest.mark.parametrize("layout", ["gqa", "mla", "fp8"])
+@pytest.mark.parametrize("expanded", [False, True])
+@pytest.mark.parametrize("mask", ["widths", "count", "none"])
+def test_prepared_write_plan_exact_dispatch(monkeypatch, layout, expanded, mask):
+    manager = _manager(layout)
+    k, v, scales = _inputs(layout, 2, 4)
+    slots = torch.tensor([0, 1], dtype=torch.int32)
+    starts = torch.tensor([62, 63], dtype=torch.int32)
+    args = ({"token_indices": (starts[:, None] + torch.arange(4)).flatten()}
+            if expanded else {"token_start_positions": starts})
+    if mask == "widths":
+        args["valid_token_widths"] = torch.tensor([0, 3], dtype=torch.int32)
+    if mask == "count":
+        args["num_valid_tokens"] = torch.tensor(5, dtype=torch.int64)
+    kernel = Mock()
+    monkeypatch.setitem(GPU_GLOBALS, "run_paged_kv_token_update_fused", kernel)
+    manager.update_layer_decode_tokens(k, v, 1, slots, **args, scale_tensor=scales)
+    original = kernel.call_args.kwargs
+    plan = manager.prepare_decode_token_write_plan(slots, batch=2, width=4, **args)
+    torch.testing.assert_close(plan.offsets, torch.arange(4), rtol=0, atol=0)
+    manager.update_layer_decode_tokens(k, v, 1, slots, **args, scale_tensor=scales,
+                                       prepared_write_plan=plan)
+    for name, value in original.items():
+        if isinstance(value, torch.Tensor):
+            # Float8 equality is not implemented on CPU; compare carrier bytes.
+            torch.testing.assert_close(kernel.call_args.kwargs[name].view(torch.uint8),
+                                       value.view(torch.uint8), rtol=0, atol=0)
+        else:
+            assert kernel.call_args.kwargs[name] == value
+
+
+@pytest.mark.parametrize("field", ["page_table", "slot_indices", "token_start_positions",
+                                    "token_indices", "valid_token_widths", "num_valid_tokens"])
+@pytest.mark.parametrize("mutation", ["inplace", "swap"])
+def test_write_plan_cache_identity_and_version(monkeypatch, field, mutation):
+    manager = _manager("mla")
+    k, v, _ = _inputs("mla", 2, 4)
+    args = {"slot_indices": torch.tensor([0, 1], dtype=torch.int32)}
+    if field == "token_indices":
+        args[field] = torch.arange(8, dtype=torch.int32)
+    else:
+        args["token_start_positions"] = torch.tensor([60, 62], dtype=torch.int32)
+    if field == "num_valid_tokens":
+        args[field] = torch.tensor(7, dtype=torch.int32)
+    else:
+        args["valid_token_widths"] = torch.tensor([4, 2], dtype=torch.int32)
+    kernel = Mock()
+    monkeypatch.setitem(GPU_GLOBALS, "run_paged_kv_token_update_fused", kernel)
+    prepare = Mock(wraps=manager.prepare_decode_token_write_plan)
+    monkeypatch.setattr(manager, "prepare_decode_token_write_plan", prepare)
+    for layer in (1, 2, 1):
+        manager.update_layer_decode_tokens(k, v, layer, **args)
+    assert prepare.call_count == 1
+    first = manager._cached_decode_write_plan
+    tensor = manager._gpu_page_table_manager.gpu_table if field == "page_table" else args[field]
+    if mutation == "inplace":
+        tensor.add_(0)  # Same values still invalidate by _version.
+    elif field == "page_table":
+        manager._gpu_page_table_manager.gpu_table = tensor.clone()
+    else:
+        args[field] = tensor.clone()
+    with pytest.raises(ValueError, match="prepared_write_plan"):
+        manager.update_layer_decode_tokens(k, v, 1, **args, prepared_write_plan=first)
+    manager.update_layer_decode_tokens(k, v, 1, **args)
+    assert prepare.call_count == 2
+    assert manager._cached_decode_write_plan is not first
+    assert any(ref is tensor for ref in first.inputs)  # held references, never bare id()
+
+
+def test_write_plan_capture_and_inference_guards(monkeypatch, caplog):
+    manager = _manager("mla")
+    k, v, _ = _inputs("mla", 2, 2)
+    slots = torch.tensor([0, 1], dtype=torch.int32)
+    starts = torch.tensor([1, 2], dtype=torch.int32)
+    monkeypatch.setitem(GPU_GLOBALS, "run_paged_kv_token_update_fused", Mock())
+    prepare = Mock(wraps=manager.prepare_decode_token_write_plan)
+    monkeypatch.setattr(manager, "prepare_decode_token_write_plan", prepare)
+    manager.update_layer_decode_tokens(k, v, 1, slots, starts)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    for _ in range(2):
+        manager.update_layer_decode_tokens(k, v, 1, slots, starts)
+        assert manager._cached_decode_write_plan is None
+    assert prepare.call_count == 3
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    with torch.inference_mode():
+        starts = starts.clone()
+        manager.update_layer_decode_tokens(k, v, 1, slots, starts)
+        starts.add_(1)
+        manager.update_layer_decode_tokens(k, v, 1, slots, starts)
+    assert prepare.call_count == 5 and manager._cached_decode_write_plan is None
+    assert "without version counters" in caplog.text
+
+
+@pytest.mark.parametrize("lifecycle", ["clear_page_table", "reset_allocations", "destroy", "free_pages"])
+def test_write_plan_cache_dropped_on_lifecycle(monkeypatch, lifecycle):
+    manager = _manager("mla")
+    k, v, _ = _inputs("mla", 2, 2)
+    monkeypatch.setitem(GPU_GLOBALS, "run_paged_kv_token_update_fused", Mock())
+    manager.update_layer_decode_tokens(k, v, 1, torch.tensor([0, 1]), torch.tensor([0, 0]))
+    assert manager._cached_decode_write_plan is not None
+    if lifecycle == "free_pages":
+        page = int(manager._free_pages.pop(1)[0])
+        manager._gpu_page_refcounts[page] = 1
+        manager._release_gpu_pages(torch.tensor([page]))
+    else:
+        getattr(manager, lifecycle)()
+    assert manager._cached_decode_write_plan is None
+
+
+@pytest.mark.parametrize("batch,width", [(-1, 2), (1, 0), (1, True)])
+def test_prepare_write_plan_rejects_invalid_geometry(batch, width):
+    with pytest.raises(ValueError, match="B >= 0 and S >= 1"):
+        _manager("mla").prepare_decode_token_write_plan(torch.tensor([0]), torch.tensor([0]),
+                                                       batch=batch, width=width)
+
+
+def test_inference_mode_manager_metadata_still_cacheable(monkeypatch):
+    manager = _manager("mla")
+    monkeypatch.setitem(GPU_GLOBALS, "run_paged_kv_token_update_fused", Mock())
+    with torch.inference_mode():
+        # Exercise the actual page-table producer used during admission.
+        state = SimpleNamespace(pages=torch.tensor([0, 1], dtype=torch.int32))
+        table = manager._gpu_page_table_manager.rebuild([12], {12: state})
+        slots = manager.page_table_slot_index_tensor
+        assert not table.is_inference() and not slots.is_inference()
+        with torch.inference_mode(False):
+            starts = torch.tensor([2], dtype=torch.int32)
+            widths = torch.tensor([2], dtype=torch.int32)
+        k, v, _ = _inputs("mla", 1, 2)
+        manager.update_layer_decode_tokens(k, v, 1, slots, starts, valid_token_widths=widths)
+        first = manager._cached_decode_write_plan
+        manager.update_layer_decode_tokens(k, v, 2, slots, starts, valid_token_widths=widths)
+        assert first is not None and manager._cached_decode_write_plan is first
+
+
+def test_unchanged_bounded_writer_reuses_primary_and_auxiliary_plans(monkeypatch):
+    from batchgen.models.spec_verify_contexts import BoundedVerifyWriter
+    primary, auxiliary = _manager("mla"), _manager("fp8")
+    view = SimpleNamespace(
+        plan=SimpleNamespace(batch_key=(0, 1)), draft_k=1,
+        state=SimpleNamespace(cache_seqlens=torch.tensor([60, 62], dtype=torch.int32)),
+        write_widths=torch.tensor([2, 1], dtype=torch.int32),
+    )
+    writer = BoundedVerifyWriter(view, primary, auxiliary, Mock())
+    monkeypatch.setitem(GPU_GLOBALS, "run_paged_kv_token_update_fused", Mock())
+    plans = []
+    with torch.inference_mode():
+        for manager, layout, count in ((primary, "mla", 78), (auxiliary, "fp8", 21)):
+            prepare = Mock(wraps=manager.prepare_decode_token_write_plan)
+            monkeypatch.setattr(manager, "prepare_decode_token_write_plan", prepare)
+            k, _, scales = _inputs(layout, 2, 2)
+            for _ in range(count):
+                writer.write(1, k, scales=scales, auxiliary=layout == "fp8")
+            assert prepare.call_count == 1
+            plans.append(manager._cached_decode_write_plan)
+    assert plans[0] is not None and plans[1] is not None and plans[0] is not plans[1]

@@ -88,8 +88,22 @@ Engine handles declare `model_name`, `has_linear_attention_state`, `device` and
 `dtype` (BF16 or FP32). They expose callable `target_embed_tokens(ids)` and
 `target_lm_head(hidden)`. The head must return the complete global vocabulary;
 the callable owns any TP communication. Algorithms never inspect target weight
-storage. HY4's callable must preserve FP32-output projection. Recurrent target
-state is rejected at load and executor construction until the capability
+storage. HY4's callable must preserve FP32-output projection. HY4 also exposes
+`greedy_lm_head(hidden)` through the target interface, injected into DFly as
+`target_greedy_lm_head`. It returns global int64 token IDs without gathering full
+logits. Shards exclude vocabulary padding and resolve equal maxima to the lowest
+global token ID; the local projection retains exactly the full-logit arithmetic.
+Stochastic proposals continue to use full logits and probabilities. Reference
+engines without the greedy callable retain the full-logit API with a load-time
+warning. Confidence remains the independent learned confidence-head output.
+
+Adapter prefix snapshots and write widths keep tensor version counters under
+inference mode, enabling layer-shared KV metadata. Step-bound assertions stage
+host limits through one pinned, asynchronous copy and retain first-invalid-row
+error precedence. Hidden tap selection and zero-count preservation run once per
+layer across the batch; only Python row ownership is updated per sequence.
+
+Recurrent target state is rejected at load and executor construction until the capability
 explicitly supports checkpoint/rollback.
 
 - EAGLE-3 fuses its ordered target taps, concatenates normalized embeddings and

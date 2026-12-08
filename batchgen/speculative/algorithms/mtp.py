@@ -5,6 +5,7 @@ preserve model-specific MLA/MoE and sparse index semantics without importing a
 model runtime. DFly linears retain the released checkpoint names.
 """
 
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -528,6 +529,16 @@ class HyV4DflyAlgorithm(AlgorithmBase):
 
     def load(self, engine, draft_path=None, cfg=None):
         supplied = self._configure(engine, cfg)
+        self.target_greedy_lm_head = getattr(engine, "target_greedy_lm_head", None)
+        if self.target_greedy_lm_head is None:
+            # Standalone reference engines can explicitly keep the full logits
+            # contract; production HY4 supplies the sharded argmax callable.
+            logging.getLogger(__name__).warning(
+                "DFly target has no greedy lm_head callable; greedy proposals use full logits"
+            )
+            self.target_greedy_lm_head = self._greedy_from_logits
+        elif not callable(self.target_greedy_lm_head):
+            raise TypeError("target_greedy_lm_head must be callable")
         self.target_kv_provider = getattr(engine, "target_kv_provider", None)
         if not callable(self.target_kv_provider):
             raise TypeError(
@@ -594,6 +605,12 @@ class HyV4DflyAlgorithm(AlgorithmBase):
     def on_prefill(self, view, hidden_taps, first_tokens):
         self._prime(view, hidden_taps)
 
+    def _greedy_from_logits(self, hidden):
+        logits = self.target_lm_head(hidden)
+        if logits.dtype != torch.float32:
+            raise ValueError("HY4 target_lm_head must provide FP32 output")
+        return self._sample(logits)[0]
+
     @torch.no_grad()
     def propose(self, view, hidden_taps, last_tokens):
         ids = self._begin(view)
@@ -632,11 +649,18 @@ class HyV4DflyAlgorithm(AlgorithmBase):
                 corrected = self.head.hidden_correction(
                     corrected, self.target_embed_tokens(previous)
                 )
-            # The target callable must perform the released FP32-output projection.
-            logits = self.target_lm_head(corrected)
-            if logits.dtype != torch.float32:
-                raise ValueError("HY4 target_lm_head must provide FP32 output")
-            previous, probs = self._sample(logits)
+            if self.sampling == "greedy":
+                previous = self.target_greedy_lm_head(corrected)
+                if (previous.shape != (len(ids),) or previous.dtype != torch.int64
+                        or previous.device != corrected.device):
+                    raise ValueError("HY4 greedy lm_head must return int64 [B] on the hidden device")
+                probs = None
+            else:
+                # Stochastic acceptance requires the full proposal distribution.
+                logits = self.target_lm_head(corrected)
+                if logits.dtype != torch.float32:
+                    raise ValueError("HY4 target_lm_head must provide FP32 output")
+                previous, probs = self._sample(logits)
             tokens.append(previous)
             confidence.append(
                 self.head.confidence_head.proj(corrected.to(self.head.confidence_head.proj.weight.dtype)).float().sigmoid()

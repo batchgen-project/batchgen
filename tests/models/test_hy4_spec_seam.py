@@ -592,9 +592,10 @@ def test_pinned_verify_flat_rows_causal_lengths_and_wiring(monkeypatch, batch, k
 
     comm = object()
 
-    def finish(m, o, lse, h, *, tp_comm):
+    def finish(m, o, lse, h, *, tp_comm, gate_logits=None):
         events.append("finish")
         assert tp_comm is comm and h is hidden and lse.dtype == torch.float32
+        assert gate_logits is None
         return h
 
     install_page_transform(monkeypatch)

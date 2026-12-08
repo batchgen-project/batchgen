@@ -492,6 +492,7 @@ def decode_sparse_mla(
     valid_lengths: Optional[torch.Tensor] = None,
     return_physical: bool = False,
     tp_comm=None,
+    gate_logits: Optional[torch.Tensor] = None,
 ):
     """Sparse paged absorbed MLA decode via FA3 + exact FP32 learnable sink."""
     if physical_indices is None or valid_lengths is None:
@@ -527,7 +528,9 @@ def decode_sparse_mla(
     valid = cache_seqlens > 0
     o_latent = torch.where(valid.reshape(-1, *([1] * (o_latent.ndim - 1))), o_latent, 0)
     lse = torch.where(valid.reshape(-1, *([1] * (lse.ndim - 1))), lse, 0)
-    out = finish_absorbed_with_sink(module, o_latent, lse, hidden_2d, tp_comm=tp_comm)
+    out = finish_absorbed_with_sink(
+        module, o_latent, lse, hidden_2d, tp_comm=tp_comm, gate_logits=gate_logits,
+    )
     if return_physical:
         return out, physical_indices, valid_lengths
     return out

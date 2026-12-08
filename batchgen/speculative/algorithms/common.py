@@ -721,19 +721,18 @@ class AlgorithmBase:
             chosen[layer] = x.gather(
                 1, (counts - 1).clamp_min(0)[:, None, None].expand(-1, 1, x.shape[-1])
             ).squeeze(1)
-        for row, (seq, epoch) in enumerate(
-            zip(view.state.batch_key, view.state.row_epochs)
-        ):
-            values = {}
+        ids = view.state.batch_key
+        if not initial and ids:
+            active = (counts > 0)[:, None]
             for layer, selected in chosen.items():
-                values[layer] = (
-                    selected[row]
-                    if initial
-                    else torch.where(
-                        counts[row] > 0, selected[row], self._rows[seq][1][layer]
-                    )
-                )
-            self._rows[seq] = (epoch, values)
+                previous = torch.stack([self._rows[seq][1][layer] for seq in ids])
+                chosen[layer] = torch.where(active, selected, previous)
+        # Only Python ownership bookkeeping is per row; the device mask is
+        # applied once per tap layer, including zero-count preservation.
+        rows = [dict(zip(chosen, values)) for values in zip(
+            *(selected.unbind(0) for selected in chosen.values())
+        )] if chosen else [{} for _ in ids]
+        self._rows.update(zip(ids, zip(view.state.row_epochs, rows)))
 
     def _prime(self, view, hidden_taps):
         if not self._loaded:
