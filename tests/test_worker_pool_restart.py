@@ -1912,6 +1912,116 @@ def test_shutdown_abort_logging_failure_still_returns_abort_exit_path(monkeypatc
     assert quiesced == ["quiesced"]
 
 
+def test_quiesce_probe_drain_and_self_exit_survive_broken_logging(monkeypatch):
+    """Broken logging handlers must never escape quiesce or block os._exit(86)."""
+    from batchgen.eventlog.process import WORKER_SELF_EXIT_CODE
+    from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
+    from batchgen.worker.rank_sync_engine import QuiesceContext, RankSyncEngine
+
+    def broken_log(*args, **kwargs):
+        raise OSError("broken logging handler")
+
+    monkeypatch.setattr(logging, "warning", broken_log)
+    monkeypatch.setattr(logging, "error", broken_log)
+
+    engine = RankSyncEngine()
+    # 1. poll_until probe failure must return False, never raise OSError.
+    assert engine.poll_until(
+        rank=2,
+        ready=lambda: (_ for _ in ()).throw(RuntimeError("probe failed")),
+        deadline=time.perf_counter() + 1.0,
+    ) is False
+
+    # 2. record_quiesce_device_event failure must return None, never raise OSError.
+    assert engine.record_quiesce_device_event(
+        QuiesceContext(rank=2, torch_device=object())
+    ) is None
+
+    # 3. quiesce_decode_for_cohort_shutdown drain & deferred-error logging failures
+    #    must return QuiesceOutcome(self_exit_required=True), never raise OSError.
+    class _DoneTask:
+        def done(self):
+            return True
+
+        def wait(self):
+            raise RuntimeError("async load wait failed")
+
+    class _ReadyEvent:
+        def query(self):
+            return True
+
+    class _FakeSync:
+        def record_quiesce_device_event(self, ctx):
+            return _ReadyEvent()
+
+        def poll_until(self, *, rank, ready, deadline):
+            return bool(ready())
+
+        def pending_kv_appends_done(self, *, pending_tasks):
+            return True
+
+    outcome = quiesce_decode_for_cohort_shutdown(
+        _FakeSync(),
+        QuiesceContext(rank=2, torch_device=None, pending_kv_append_tasks=[_DoneTask()]),
+        pending_async_task=_DoneTask(),
+        wait_pending_kv_append_tasks=lambda **kw: (_ for _ in ()).throw(RuntimeError("append drain failed")),
+        disable_decode_watchdog=lambda: None,
+        take_deferred_wait_errors=lambda: ["deferred wait failure"],
+    )
+    assert outcome.self_exit_required is True
+
+    # 4. Deadline self-exit must still return WORKER_SELF_EXIT_CODE and reach os._exit(86).
+    self_exit_outcome = engine._self_exit_on_quiesce_deadline(rank=2)
+    assert self_exit_outcome.exit_code == WORKER_SELF_EXIT_CODE
+
+    exits = []
+    worker_ns = _load_worker_decode_wait()
+    worker = _decode_wait_worker(worker_ns)
+    monkeypatch.setattr(worker_ns["os"], "_exit", lambda code: exits.append(code))
+    worker._self_exit_on_quiesce_deadline()
+    assert exits == [WORKER_SELF_EXIT_CODE]
+
+
+def test_shutdown_abort_watchdog_reaches_self_exit_despite_broken_logging(monkeypatch):
+    helpers = _load_worker_loop_helpers()
+    monkeypatch.setitem(helpers, "_SHUTDOWN_FLAG_POLL_S", 0.005)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_ABORT_GRACE_S", 0.01)
+    monkeypatch.setitem(helpers, "_SHUTDOWN_SELF_EXIT_GRACE_S", 0.01)
+
+    def broken_log(*args, **kwargs):
+        raise OSError("broken logging handler")
+
+    monkeypatch.setattr(logging, "warning", broken_log)
+    monkeypatch.setattr(logging, "error", broken_log)
+    monkeypatch.setattr(logging, "exception", broken_log)
+
+    aborted_groups = []
+    exits = []
+    done = threading.Event()
+
+    def fake_exit(code):
+        exits.append(code)
+        done.set()
+
+    flag = _Flag(1)
+    loop_exited = threading.Event()
+    aborted = threading.Event()
+    t = helpers["_start_shutdown_abort_watchdog"](
+        global_rank=2,
+        shutdown_flag=flag,
+        loop_exited=loop_exited,
+        aborted=aborted,
+        live_process_groups=lambda: ["pg0"],
+        abort_one_group=lambda g: aborted_groups.append(g),
+        exit_process=fake_exit,
+    )
+    assert done.wait(timeout=5.0)
+    t.join(timeout=5.0)
+    assert aborted.is_set()
+    assert aborted_groups == ["pg0"]
+    assert exits == [helpers["WORKER_SELF_EXIT_CODE"]]
+
+
 def test_main_loop_has_exactly_one_abort_guard_at_its_boundary():
     """The guard belongs at the main-loop boundary, not sprinkled over the
     collective call sites, and the ordered teardown must run after it rather
@@ -2624,11 +2734,11 @@ def test_the_decode_exit_never_strands_in_flight_local_work():
     ]
 
     # And it cannot raise: this runs on a path whose purpose is to unwind
-    # normally, so a failed quiesce must not become an escaping exception.
+    # normally, so a failed quiesce or broken logger must not escape.
     handlers = [
         node for node in ast.walk(helper) if isinstance(node, ast.ExceptHandler)
     ]
-    assert len(handlers) == 2
+    assert len(handlers) >= 2
     for handler in handlers:
         assert isinstance(handler.type, ast.Name)
         assert handler.type.id == "BaseException"
@@ -4219,11 +4329,14 @@ def test_the_quiesce_self_exit_reuses_the_supervisor_s_status_and_path():
     ]
     assert ast.unparse(exit_call.args[0]) == "outcome.exit_code"
     assert ast.unparse(fn.body[-1]) == "return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)"
-    # Log, then flush, then exit -- os._exit runs no handler and no flush.
-    order = [
-        ast.unparse(node.value.func) for node in fn.body
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-    ]
+    # Log, then flush, then record_exit -- each guarded so a failing logger
+    # never prevents reaching os._exit(outcome.exit_code).
+    order = []
+    for node in fn.body:
+        stmts = node.body if isinstance(node, ast.Try) else [node]
+        for stmt in stmts:
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                order.append(ast.unparse(stmt.value.func))
     assert order == [
         "logging.error", "flush_logs_before_exit", "record_exit",
     ]

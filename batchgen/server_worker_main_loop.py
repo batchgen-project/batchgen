@@ -371,32 +371,44 @@ def _start_shutdown_abort_watchdog(
 	enumerate_groups = live_process_groups or _live_process_groups
 	abort_group = abort_one_group or _abort_one_process_group
 	def _record_and_exit(code: int) -> None:
-		eventlog_process.record_exit(code, EXIT_PATH_SELF_EXIT)
+		try:
+			eventlog_process.record_exit(code, EXIT_PATH_SELF_EXIT)
+		except BaseException:
+			pass
 		os._exit(code)
 
 	self_exit = exit_process or _record_and_exit
 
 	def _abort_entry(group: Any, label: str) -> None:
 		started = time.monotonic()
-		logging.warning(
-			"[shutdown] rank %s aborting process group %s", global_rank, label
-		)
+		try:
+			logging.warning(
+				"[shutdown] rank %s aborting process group %s", global_rank, label
+			)
+		except BaseException:
+			pass
 		try:
 			abort_group(group)
 		except BaseException:
-			logging.exception(
-				"[shutdown] rank %s abort of process group %s raised",
+			try:
+				logging.exception(
+					"[shutdown] rank %s abort of process group %s raised",
+					global_rank,
+					label,
+				)
+			except BaseException:
+				pass
+			return
+		try:
+			logging.warning(
+				"[shutdown] rank %s abort of process group %s returned "
+				"elapsed=%.3fs",
 				global_rank,
 				label,
+				time.monotonic() - started,
 			)
-			return
-		logging.warning(
-			"[shutdown] rank %s abort of process group %s returned "
-			"elapsed=%.3fs",
-			global_rank,
-			label,
-			time.monotonic() - started,
-		)
+		except BaseException:
+			pass
 
 	def _watch() -> None:
 		# Poll the flag; the same timed wait notices a loop that left on its
@@ -411,31 +423,40 @@ def _start_shutdown_abort_watchdog(
 		try:
 			groups = list(enumerate_groups())
 		except BaseException:
-			logging.exception(
-				"[shutdown] rank %s could not enumerate its process groups; "
-				"the manager's signal fallback still covers this worker",
-				global_rank,
-			)
+			try:
+				logging.exception(
+					"[shutdown] rank %s could not enumerate its process groups; "
+					"the manager's signal fallback still covers this worker",
+					global_rank,
+				)
+			except BaseException:
+				pass
 			return
 		if not groups:
 			# Nothing to abort, so claim nothing: the exit-path marker must not
 			# say an abort freed this rank when none was issued.
+			try:
+				logging.warning(
+					"[shutdown] rank %s main loop still running %.1fs after "
+					"shutdown was requested, but it holds no live process group; "
+					"the manager's signal fallback still covers this worker",
+					global_rank,
+					_SHUTDOWN_ABORT_GRACE_S,
+				)
+			except BaseException:
+				pass
+			return
+		try:
 			logging.warning(
-				"[shutdown] rank %s main loop still running %.1fs after "
-				"shutdown was requested, but it holds no live process group; "
-				"the manager's signal fallback still covers this worker",
+				"[shutdown] rank %s main loop still running %.1fs after shutdown "
+				"was requested; aborting %d process group(s) so the blocked "
+				"collective returns",
 				global_rank,
 				_SHUTDOWN_ABORT_GRACE_S,
+				len(groups),
 			)
-			return
-		logging.warning(
-			"[shutdown] rank %s main loop still running %.1fs after shutdown "
-			"was requested; aborting %d process group(s) so the blocked "
-			"collective returns",
-			global_rank,
-			_SHUTDOWN_ABORT_GRACE_S,
-			len(groups),
-		)
+		except BaseException:
+			pass
 		# Published before the threads start: the main loop reads this to name
 		# the exit path it ends up taking.
 		aborted.set()
@@ -453,21 +474,30 @@ def _start_shutdown_abort_watchdog(
 		# SIGKILL.  So give the loop that window and then end this process.
 		if loop_exited.wait(timeout=_SHUTDOWN_SELF_EXIT_GRACE_S):
 			return
-		logging.error(
-			"[shutdown] worker exit path=%s rank=%s pid=%s",
-			EXIT_PATH_SELF_EXIT,
-			global_rank,
-			os.getpid(),
-		)
+		try:
+			logging.error(
+				"[shutdown] worker exit path=%s rank=%s pid=%s",
+				EXIT_PATH_SELF_EXIT,
+				global_rank,
+				os.getpid(),
+			)
+		except BaseException:
+			pass
 		# The main loop is wedged: keep its stack and the last events before
 		# this process ends itself.  Bounded, and never raises.
-		flight_recorder.dump(
-			flight_recorder.TRIGGER_HANG,
-			"main loop did not retire after the shutdown abort",
-		)
+		try:
+			flight_recorder.dump(
+				flight_recorder.TRIGGER_HANG,
+				"main loop did not retire after the shutdown abort",
+			)
+		except BaseException:
+			pass
 		# os._exit runs no handler and flushes nothing, so the marker above has
 		# to reach the log first or the exit is unattributable.
-		flush_logs_before_exit()
+		try:
+			flush_logs_before_exit()
+		except BaseException:
+			pass
 		self_exit(WORKER_SELF_EXIT_CODE)
 
 	thread = threading.Thread(

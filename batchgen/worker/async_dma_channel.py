@@ -206,14 +206,28 @@ def quiesce_decode_for_cohort_shutdown(
         try:
             if context.pending_kv_append_tasks:
                 wait_pending_kv_append_tasks(defer_errors=True, device_sync=False)
+            # The normal append drain defers task.wait() errors for a collective.
+            # Shutdown has no later collective, so report them here before exiting.
+            errors = take_deferred_wait_errors()
+            if errors:
+                quiesced = False
+                try:
+                    logging.warning(
+                        "Rank %s: host-KV append drain failed: %s", context.rank, errors
+                    )
+                except BaseException:
+                    pass
         except BaseException:
             quiesced = False
-            logging.warning(
-                "Rank %s: draining host-KV appends at the decode teardown "
-                "boundary failed; worker self-exit required",
-                context.rank,
-                exc_info=True,
-            )
+            try:
+                logging.warning(
+                    "Rank %s: draining host-KV appends at the decode teardown "
+                    "boundary failed; worker self-exit required",
+                    context.rank,
+                    exc_info=True,
+                )
+            except BaseException:
+                pass
         try:
             if pending_async_task is not None:
                 pending_async_task.wait()
@@ -221,19 +235,18 @@ def quiesce_decode_for_cohort_shutdown(
                 on_async_load_drained()
         except BaseException:
             quiesced = False
-            logging.warning(
-                "Rank %s: draining the pending async KV load at the decode "
-                "teardown boundary failed; worker self-exit required",
-                context.rank,
-                exc_info=True,
-            )
+            try:
+                logging.warning(
+                    "Rank %s: draining the pending async KV load at the decode "
+                    "teardown boundary failed; worker self-exit required",
+                    context.rank,
+                    exc_info=True,
+                )
+            except BaseException:
+                pass
 
-        # The normal append drain defers task.wait() errors for a collective.
-        # Shutdown has no later collective, so report them here before exiting.
-        errors = take_deferred_wait_errors()
-        if errors:
-            quiesced = False
-            logging.warning("Rank %s: host-KV append drain failed: %s", context.rank, errors)
-
-    disable_decode_watchdog()
+    try:
+        disable_decode_watchdog()
+    except BaseException:
+        quiesced = False
     return QuiesceOutcome(self_exit_required=not quiesced)
