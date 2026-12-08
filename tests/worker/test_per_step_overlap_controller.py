@@ -654,7 +654,7 @@ def test_four_rank_consensus_with_empty_rank_and_tp_deduplication(step_class):
             result,
             **binding(c),
             actions={
-                stage: lambda res, stage=stage: order.append(stage)
+                stage: lambda res, stage=stage, order=order: order.append(stage)
                 for stage in STEP_CONTROL_ORDER[1:]
             },
         )

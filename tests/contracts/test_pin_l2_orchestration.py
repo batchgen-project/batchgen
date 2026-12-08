@@ -608,6 +608,7 @@ PINS = {
                 # writes behind the owning entry; see
                 # tests/worker/test_sequence_resource_scalars_single_writer.py.
                 "advance_one_token",
+                "advance_tokens",
                 "assign_buffer_slot",
                 "assign_decode_group",
                 "begin_eviction",
@@ -714,8 +715,12 @@ PINS = {
                     "params": ["self"],
                     "returns": "None",
                 },
+                "advance_tokens": {
+                    "params": ["self", "count"],
+                    "returns": "None",
+                },
                 "needs_host_kv_growth": {
-                    "params": ["self", "chunk_size"],
+                    "params": ["self", "chunk_size", "max_step_tokens", "lookahead_depth"],
                     "returns": "bool",
                 },
                 "get_host_growth_pages": {

@@ -1906,7 +1906,8 @@ class KVCapacityEngine:
             if seq is None or _is_sequence_completed(seq):
                 continue
             if host_capacity_due(
-                int(seq.host_token_capacity), int(seq.current_context_length)
+                int(seq.host_token_capacity), int(seq.current_context_length),
+                max_step_tokens=getattr(ctx.facts, "max_step_tokens", 1),
             ):
                 return True
         return False
@@ -2984,10 +2985,8 @@ class KVCapacityEngine:
 
                     async_dma.record_kv_append(task, k_tensor, scale_tensor)
 
-        # This function only LAUNCHES the D2H append tasks. The decode loop
-        # drains them every step right after the sampled-token readback, in
-        # a step-split slot of its own; see [KV_APPEND_DRAIN] in
-        # ``decoding_continuous`` for why that drain must stay per step.
+        # The per-step scheduler transfers these tasks and their tensor
+        # keepalives into the event ring, then polls retirement without waiting.
         _deferred_kv_entries = []
         _deferred_kv_entries_aux = []
         _deferred_kv_batch = None
@@ -3735,7 +3734,7 @@ class KVCapacityEngine:
         growth), so a short sequence never reserves past its budget. Capping it
         by the worker-wide ``max_decoding_length`` instead would size every
         later pool-mode batch by the first batch's budget. The result is always
-        rounded up to a page boundary (multiple of PAGE_SIZE=64).
+        rounded up to a boundary of the resolved model page size.
         """
         if ctx.chunk_sizer is not None:
             chunk = ctx.chunk_sizer.get_chunk_size()
@@ -3744,8 +3743,8 @@ class KVCapacityEngine:
         # Clamp + page rounding: single definition in kv_plan.
         return effective_chunk_size(
             chunk,
-            decision_interval=ctx.facts.decision_interval,
-            page_size=SequenceEntry.PAGE_SIZE,
+            max_step_tokens=getattr(ctx.facts, "max_step_tokens", 1),
+            page_size=ctx.facts.page_size,
         )
 
     def _prefill_host_reservation_plan(

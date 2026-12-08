@@ -32,7 +32,7 @@ PINS = {
             "fields": [],
             "members": {
                 "REPETITION_NGRAM_CHECK_INTERVAL": "64",
-                "DECISION_INTERVAL": "_sequence_module.DECISION_FREQUENCY_PAGES * 64",
+                "max_step_tokens": "1",
             },
             "public_methods": [
                 "Init",

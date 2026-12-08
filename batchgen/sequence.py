@@ -13,8 +13,7 @@
     Server flags:
     - --initial-gpu-page-buffer: Pages to reserve on first GPU load (default: 32)
     - --extension-gpu-page-buffer: Pages to add at boundaries (default: 4)
-    - --decision-frequency-pages: How often to make scheduling decisions (default: 2)
-      Must be <= extension_gpu_page_buffer to ensure sequences don't overflow between decisions.
+    - --decision-frequency-pages: Deprecated no-op; scheduling runs every step.
 """
 import itertools
 from dataclasses import dataclass
@@ -29,8 +28,8 @@ import math
 INITIAL_GPU_PAGE_BUFFER = 32  # Pages to reserve on first GPU load
 # Extension buffer at page boundaries (for sequences already in decode)
 EXTENSION_GPU_PAGE_BUFFER = 4  # Pages to add at boundaries
-# Decision frequency: how many pages (each 64 tokens) between boundary checks
-DECISION_FREQUENCY_PAGES = 2  # How often to make scheduling decisions (in pages)
+# Retained only for callers that still pass the deprecated CLI option.
+DECISION_FREQUENCY_PAGES = 2  # Deprecated configuration compatibility; scheduler ignores it.
 
 
 def configure_page_buffers(
@@ -46,7 +45,7 @@ def configure_page_buffers(
     Args:
         initial_gpu_page_buffer: Pages to reserve on first GPU load (default: 32)
         extension_gpu_page_buffer: Pages to add at page boundaries (default: 4)
-        decision_frequency_pages: How often to make scheduling decisions in pages (default: 2)
+        decision_frequency_pages: Deprecated no-op (default: 2)
     """
     global INITIAL_GPU_PAGE_BUFFER, EXTENSION_GPU_PAGE_BUFFER, DECISION_FREQUENCY_PAGES
 
@@ -108,7 +107,7 @@ class SequenceEntry:
         'uuid', 'global_idx', 'prompt_length', 'max_decode_length',
         'status', 'decoded_length', 'current_context_length',
         'input_ids', 'decoded_tokens',
-        'kv_token_budget', 'assigned_rank', 'eos_reached',
+        'kv_token_budget', 'assigned_rank', 'eos_reached', 'completion_delivered',
         # Prefix-grouped admission order, the default assignment; a wave on
         # prefix_rank_assignment_mode 'global_idx' leaves this unset.
         'prefill_order',
@@ -206,6 +205,7 @@ class SequenceEntry:
         self.decode_dp_group: Optional[int] = None
         self.evicted_from_dp_group: Optional[int] = None
         self.eos_reached: bool = False
+        self.completion_delivered: bool = False
         
         # Two-page buffer: tracks current GPU page allocation
         # This is separate from host pages (which always hold full kv_token_budget)
@@ -838,14 +838,14 @@ class SequenceEntry:
         self.current_context_length = actual_prompt_len
 
     def advance_one_token(self) -> None:
-        """Advance the length pair by the one token a decode step produced.
+        """Advance one accepted token through the shared length invariant."""
+        self.advance_tokens(1)
 
-        The owning rank calls this once per live row per step (the hot
-        decode loop), keeping the context identity
-        ``current_context_length == original_prompt_length +
-        decoded_length`` in lockstep with the counter.
-        """
-        self.decoded_length += 1
+    def advance_tokens(self, count: int) -> None:
+        """Advance only accepted tokens, preserving the original prompt identity."""
+        if type(count) is not int or count < 0:
+            raise ValueError("accepted token count must be a nonnegative integer")
+        self.decoded_length += count
         self.current_context_length = (
             self.original_prompt_length + self.decoded_length
         )
@@ -928,20 +928,22 @@ class SequenceEntry:
 
     # ============ Dynamic Host KV Reservation Methods ============
 
-    def needs_host_kv_growth(self, chunk_size: int) -> bool:
+    def needs_host_kv_growth(
+        self, chunk_size: int, *, max_step_tokens: int = 1,
+        lookahead_depth: int = 1,
+    ) -> bool:
         """Check if sequence needs more host KV pages to continue decoding.
 
         Returns True when the sequence is approaching its current host token
         capacity, leaving enough runway for one extension buffer.
         """
-        if self.host_token_capacity <= 0:
+        if max_step_tokens < 1 or lookahead_depth < 0:
+            raise ValueError("invalid decode step runway")
+        if self.host_token_capacity <= 0 or self.host_token_capacity >= self.kv_token_budget:
             return False
-        # Trigger growth when within one extension buffer of capacity.  The
-        # caller's effective chunk is also the decode-boundary lookahead, so
-        # the boundary planner reserves enough pages for the whole interval
-        # rather than relying on a post-sample emergency allocation.
+        # Reserve the in-flight advance, the next write, and one growth cycle.
         runway = self.host_token_capacity - self.current_context_length
-        threshold = EXTENSION_GPU_PAGE_BUFFER * self.PAGE_SIZE
+        threshold = (lookahead_depth + 2) * max_step_tokens
         return runway <= threshold
 
     def get_host_growth_pages(self, chunk_size: int) -> int:

@@ -17,6 +17,8 @@ state across module boundaries.
 
 | Change / Concern | Owning Module | Lifetime | Boundary Notes |
 |------------------|---------------|----------|----------------|
+| Installed vanilla forward protocol adapter | `batchgen/worker/vanilla_stepper.py` | `round` | Constructed through the composition root; receives explicit forward arguments |
+| Asynchronous CPU completion and sparse logprob fan-in to rank zero | `batchgen/worker/completion_delivery.py` | `process` | Point 2 delivery precedes physical KV reclamation; dedicated CPU group |
 | Worker process watchdogs, startup-phase reporting, manager hook/phase contract verification, ordered runtime teardown | `batchgen/worker/worker_lifecycle_engine.py` | `process` | CPU-importable; `server_worker_main_loop._shutdown_worker_runtime` delegates here |
 | Immutable rank/world/node/decode-group identity & ownership predicates | `batchgen/worker/rank_context.py` | `process` | Pure value object + predicates (`owns_sequence`, `owns_host_kv`) |
 | Node-shared memfd allocation & int64/tensor IPC helpers | `batchgen/worker/node_memory_allocator.py` | `process` | CPU-importable leaf; breaks `batchgen_worker <-> replica_transport_engine` cycle |
@@ -39,6 +41,7 @@ state across module boundaries.
 | Round-owned async H2D/D2H DMA channel & cohort-shutdown quiesce | `batchgen/worker/async_dma_channel.py` | `round` | Owns `DecodeRoundAsyncChannel` and `quiesce_decode_for_cohort_shutdown` |
 | Per-step integer vote transport and replica consensus | `batchgen/worker/step_control_transport.py` | `round` | L3; one preallocated in-flight slot; non-blocking polling; waits only at explicit boundaries. GPU measurement selects one multi-rank backend before Stage 3 merge. |
 | Per-step CPU overlap bounds, completion delivery and lazy reclamation | `batchgen/worker/per_step_overlap_controller.py` | `round` | L3; identities and epochs guard every transition; physical release follows consensus and forward plus both offload events. Injected actions follow the fixed control order. |
+| Per-step runtime control | `batchgen/worker/step_scheduler.py` | `round` | Bind runtime rows to per-step votes, retired token counts and non-blocking native offload fences. |
 | Resident device sampling-parameter tensors & cast host decisions | `batchgen/worker/sampling_residency.py` | `round` | Rebuilds only on composition/row epoch change |
 | Depth-1 deferred sampled-token readback ring & CUDA events | `batchgen/worker/deferred_readback.py` | `round` | Overlaps decode step replay with host harvesting |
 | Admission transition API exports | `batchgen/worker/admission/__init__.py` | `stateless` | Re-exports transition types and their application API |
@@ -71,8 +74,8 @@ state across module boundaries.
 `BatchGenWorker.page_size` is resolved from the installed `HostKVModelProfile`
 at initialization and passed unchanged into `RankFacts.page_size`. The worker's
 `REPETITION_NGRAM_CHECK_INTERVAL` remains 64 tokens, independent of KV geometry.
-This contract change does not change the legacy decision interval or the
-per-sequence page-buffer policy.
+Per-step consensus replaces the legacy decision interval. Host growth reserves
+three maximum step widths; per-sequence GPU page buffers remain unchanged.
 
 ## Boundary Rules (Enforced Statically)
 

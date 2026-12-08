@@ -36,6 +36,7 @@ MODULE_CONTRACT = {
         "ctx.host_view",
         "ctx.sched",
         "ctx.sched.pool.get_sequence().assigned_rank",
+        "ctx.sched.pool.get_sequence().completion_delivered",
         "ctx.sched.pool.get_sequence().current_context_length",
         "ctx.sched.pool.get_sequence().decode_dp_group",
         "ctx.sched.pool.get_sequence().decoded_length",
@@ -231,6 +232,7 @@ class BoundaryPlanner:
                     'eos_reached': seq.eos_reached,
                     'rep_detected': getattr(seq, '_rep_detected', False),
                     'completed': is_completed,
+                    'completion_delivered': seq.completion_delivered,
                     'additional_pages_needed': seq.get_additional_gpu_pages_needed(),
                     'assigned_rank': seq.assigned_rank,  # Include for consistency
                     # Option 1 (G>1): the serve-group id. The boundary validator keys
@@ -238,7 +240,7 @@ class BoundaryPlanner:
                     # contiguous ranks [g*G,(g+1)*G)), not on a single assigned_rank.
                     'decode_dp_group': seq.decode_dp_group,
                     # Host KV growth fields
-                    'needs_host_growth': seq.needs_host_kv_growth(chunk_size),
+                    'needs_host_growth': seq.needs_host_kv_growth(chunk_size, max_step_tokens=ctx.facts.max_step_tokens),
                     'host_growth_pages': seq.get_host_growth_pages(chunk_size),
                     'host_pages_allocated': seq.host_pages_allocated,
                     'host_owned_pages': seq.host_owned_pages,

@@ -688,6 +688,7 @@ class PerStepOverlapController:
         tp_checksum=None,
         admit_count=0,
         evict_count=0,
+        propose_compaction=True,
     ) -> StepControlVote:
         self._guard(batch_key, row_epochs)
         if self._pending is not None:
@@ -699,7 +700,7 @@ class PerStepOverlapController:
                 "vote step_id must follow submitted and launched steps"
             )
         self._poll_offloads()
-        compaction = self._compaction_candidate()
+        compaction = self._compaction_candidate() if propose_compaction else None
         if compaction is not None or admit_count or load_ready_mask:
             action_flags |= StepActionFlags.ANY_COMPACT_OR_LOAD_READY
         if evict_count:
@@ -786,6 +787,7 @@ class PerStepOverlapController:
         batch_key,
         row_epochs,
         actions: Mapping[str, Callable[[CommitResolution], None]] | None = None,
+        poll_offloads: bool = True,
     ) -> CompactionPlan | None:
         """Run injected local actions in canonical order, including local no-ops.
 
@@ -812,7 +814,8 @@ class PerStepOverlapController:
             raise ValueError(
                 "eviction requires an ordered eviction action on every rank"
             )
-        self._poll_offloads()
+        if poll_offloads:
+            self._poll_offloads()
         if self._error_latched:
             # Error discovered after vote: do not mutate. The next vote must
             # carry it to every rank before any new forward can be launched.

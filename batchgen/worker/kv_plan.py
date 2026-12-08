@@ -229,20 +229,22 @@ def provisional_pool_gb(
 def effective_chunk_size(
     chunk: int,
     *,
-    decision_interval: int,
     page_size: int,
+    max_step_tokens: int = 1,
+    lookahead_depth: int = 1,
 ) -> int:
-    """Clamp a base host-KV chunk and round it up to a page boundary."""
-    # A boundary is the only place where host pages may be allocated.  Keep
-    # one complete decision interval of runway so the next boundary is
-    # reached while the metadata invariant still holds.  This removes the
-    # unsafe post-sample emergency growth path.
-    chunk = max(chunk, decision_interval)
-    # Round up to page boundary
-    chunk = math.ceil(chunk / page_size) * page_size
-    return chunk
+    """Page-rounded runway for in-flight advance, next write and growth cycle."""
+    if page_size < 1 or max_step_tokens < 1 or lookahead_depth < 0:
+        raise ValueError("invalid decode step runway")
+    chunk = max(chunk, (lookahead_depth + 2) * max_step_tokens)
+    return (chunk + page_size - 1) // page_size * page_size
 
 
-def host_capacity_due(host_token_capacity: int, current_context_length: int) -> bool:
-    """Whether a decode row has no host-KV runway for its next token."""
-    return host_token_capacity <= current_context_length
+def host_capacity_due(
+    host_token_capacity: int, current_context_length: int, *,
+    max_step_tokens: int = 1, lookahead_depth: int = 0,
+) -> bool:
+    """Whether the next write can exceed capacity, including in-flight advance."""
+    if max_step_tokens < 1 or lookahead_depth < 0:
+        raise ValueError("invalid decode step runway")
+    return host_token_capacity < current_context_length + (lookahead_depth + 1) * max_step_tokens

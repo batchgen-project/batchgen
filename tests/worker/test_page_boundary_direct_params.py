@@ -172,7 +172,7 @@ def test_pending_load_waits_and_finalizes_before_entry_empty_check(inputs, actio
     outcome = dispatch_page_boundary(**inputs)
 
     _assert_empty_outcome(outcome, empty_uuids, empty_batch)
-    wait_calls = [call.task.wait(), call.synchronize("cpu")] if has_task else []
+    wait_calls = [call.task.done(), call.task.result()] if has_task else []
     assert actions.mock_calls == [
         call.require_decode_tokens_read("_page_boundary_fast"),
         call.wait_pending_kv_append_tasks(sync_distributed_errors=True),

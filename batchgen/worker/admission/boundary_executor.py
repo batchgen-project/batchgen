@@ -88,7 +88,9 @@ MODULE_CONTRACT = {
         "timing.total_completed_cumulative",
         "timing.total_ms",
     ),
-    "writes_via_local": (),
+    "writes_via_local": (
+        'ctx.sched.pool.get_sequence().completion_delivered',
+    ),
     "mutates": (),
     "orderings": (
         "releases precede acquisitions, because the pages an acquisition needs are the ones a release just freed.",
@@ -280,6 +282,7 @@ class BoundaryExecutor:
             for uuid in completed_uuids:
                 seq = ctx.sched.pool.get_sequence(uuid)
                 if seq is not None:
+                    seq.completion_delivered = bool(global_seq_state.get(uuid, {}).get("completion_delivered", False))
                     seq.finish_and_release()
                     ctx.gpu_resident.drop(uuid)
 

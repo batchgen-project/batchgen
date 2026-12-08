@@ -1,0 +1,198 @@
+"""Round control for the shared per-step decode loop.
+
+The caller owns forward execution, pinned readback and allocator actions. This
+helper owns step-numbered consensus and the three independent completion points.
+No model implementation or speculative package is imported here.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+
+from batchgen.contracts.decode_step import DecodeStepOutcome, StepActionFlags, StepControlVote, DecodeStepExecutor, StepSchedulingPolicy
+from batchgen.worker.async_dma_channel import NativeTaskResult, TaskCompletionEvent
+from batchgen.worker.per_step_overlap_controller import PerStepOverlapController, RowTrackingState, StepControlAbortError
+
+MODULE_CONTRACT = {
+    "purpose": "Bind runtime rows to per-step consensus, readback retirement and non-blocking offload fences.",
+    "state_lifetime": "round",
+    "owned_mutable_state": ("StepScheduler.controller", "StepScheduler._next_epoch",
+        "StepScheduler._pending_readbacks", "StepScheduler._model_context_length",
+        "StepScheduler._boundary_handle", "StepScheduler._last_boundary"),
+    "allowed_collaborators": (
+        "batchgen.contracts.decode_step", "batchgen.worker.async_dma_channel",
+        "batchgen.worker.per_step_overlap_controller",
+    ),
+}
+
+
+class StepScheduler:
+    def __init__(self, *, transport, async_dma, page_size, max_step_tokens=1, boundary_transport=None, completions=None,
+                 executor: DecodeStepExecutor | None = None,
+                 policy: StepSchedulingPolicy | None = None):
+        if type(max_step_tokens) is not int or max_step_tokens < 1:
+            raise ValueError("max_step_tokens must be positive")
+        self.executor = executor
+        self.policy = policy
+        self.boundary_transport = boundary_transport
+        self.completions = completions
+        self._boundary_handle = None
+        self._last_boundary = -1
+        self.transport = transport
+        self.async_dma = async_dma
+        self.page_size = page_size
+        self.max_step_tokens = max_step_tokens
+        self._pending_readbacks = set()
+        self._model_context_length = 0
+        self._next_epoch = 0
+        self.controller = None
+
+    def bind(self, sequences, *, model_context_length):
+        """A coordinated boundary has retired all old device and host readers."""
+        if self._pending_readbacks:
+            raise RuntimeError("cannot rebind with unretired decode readbacks")
+        self.async_dma.require_retired_offloads()
+        self._model_context_length = model_context_length
+        rows = []
+        for seq in sequences:
+            rows.append(RowTrackingState(
+                seq.global_idx, self._next_epoch, seq.current_context_length,
+                seq.decoded_length,
+                min(seq.original_prompt_length + seq.max_decode_length, model_context_length),
+                seq.host_token_capacity, seq.gpu_pages_allocated,
+            ))
+            self._next_epoch += 1
+        self.controller = PerStepOverlapController(
+            transport=self.transport, rows=tuple(rows),
+            async_dma_channel=self.async_dma, page_size=self.page_size,
+        )
+
+    def flags(self, *, sequences, pending_load=False, admission=False, interrupt=False):
+        flags = StepActionFlags.NONE
+        width = self.max_step_tokens
+        for seq in sequences:
+            if (seq.eos_reached or seq._rep_detected or seq.decoded_length >= seq.max_decode_length
+                    or seq.current_context_length >= self._model_context_length):
+                flags |= StepActionFlags.ANY_COMPACT_OR_LOAD_READY
+                continue
+            # Sequence counters include the known vanilla in-flight advance.
+            # Variable steps use the full unretired upper bound instead.
+            endpoint = seq.current_context_length + 2 * width
+            if endpoint > seq.gpu_pages_allocated * self.page_size:
+                flags |= StepActionFlags.ANY_GPU_SHORTFALL
+            if seq.needs_host_kv_growth(0, max_step_tokens=width):
+                flags |= StepActionFlags.ANY_HOST_GROWTH_DUE
+        if pending_load:
+            flags |= StepActionFlags.ANY_COMPACT_OR_LOAD_READY
+        if admission:
+            flags |= StepActionFlags.ANY_LOAD_LAUNCH_CANDIDATE
+        if interrupt:
+            flags |= StepActionFlags.PHASE_INTERRUPT_REQUESTED
+        return flags
+
+    def vote(self, step_id, flags):
+        # The runtime allocator owns compaction after the holder fence. Local
+        # event timing must not produce different TP membership proposals.
+        c = self.controller
+        return c.submit_vote(step_id=step_id, batch_key=c.batch_key,
+                             row_epochs=c.row_epochs, action_flags=flags, propose_compaction=False)
+
+    def poll_commit(self):
+        c = self.controller
+        return c.poll_commit(batch_key=c.batch_key, row_epochs=c.row_epochs)
+
+    def apply(self, resolution):
+        c = self.controller
+        # A vote is a snapshot. Later DMA errors enter the next vote; they
+        # must never make one rank skip a collective accepted by its peers.
+        c.apply_commit(resolution, batch_key=c.batch_key, row_epochs=c.row_epochs,
+                       poll_offloads=False)
+
+    def begin_boundary_fence(self, step_id, pending_load=None):
+        """All ranks re-vote after DMA retirement, before allocator collectives."""
+        self.async_dma.poll_retired_offloads()
+        errors = bool(self.async_dma.deferred_kv_append_wait_errors
+                      or self.async_dma.failed_offload_epochs)
+        if pending_load is not None:
+            if not pending_load.done():
+                raise RuntimeError("load fence submitted before readiness")
+            try:
+                pending_load.result()
+            except Exception as exc:
+                self.async_dma.record_deferred_wait_errors((str(exc),))
+                errors = True
+        flags = StepActionFlags.ANY_OFFLOAD_OR_ALLOC_ERROR if errors else StepActionFlags.NONE
+        self._boundary_handle = self.boundary_transport.submit_vote(StepControlVote(step_id, flags))
+
+    def poll_boundary_fence(self, step_id):
+        commit = self.boundary_transport.poll_commit(
+            self._boundary_handle, step_id=step_id, previous_step_id=self._last_boundary,
+        )
+        if commit is None:
+            return False
+        if commit.must_abort:
+            raise StepControlAbortError("all ranks abort: late DMA error before membership changes")
+        self._last_boundary = step_id
+        return True
+
+    def plan(self, step_id):
+        c = self.controller
+        output = c.plan_step(step_id=step_id, draft_k=self.max_step_tokens - 1,
+                             batch_key=c.batch_key, row_epochs=c.row_epochs)
+        if self.policy is not None:
+            selected = self.policy.decide_next_step(step_id, output.plan)
+            if (selected.step_id, selected.batch_key, selected.row_epochs, selected.ctx_upper,
+                    selected.kv_token_budgets, selected.host_token_capacities) != (
+                    output.plan.step_id, output.plan.batch_key, output.plan.row_epochs, output.plan.ctx_upper,
+                    output.plan.kv_token_budgets, output.plan.host_token_capacities):
+                raise ValueError("policy cannot change scheduler row bounds")
+            if selected.verify_write_width_cap > self.max_step_tokens:
+                raise ValueError("policy exceeded the configured readback width")
+            output = replace(output, plan=selected)
+        return output
+
+    def execute(self, output):
+        prepared = self.executor.prepare_step(output.plan)
+        return self.executor.launch_step(output.plan, prepared)
+
+    def launched(self, plan, event):
+        self.controller.record_launch(plan, forward_event=event)
+        self._pending_readbacks.add(plan.plan.step_id)
+
+    def offload(self, step_id):
+        c = self.controller
+        tasks = tuple(NativeTaskResult(task) for task in self.async_dma.pending_kv_append_tasks)
+        event = TaskCompletionEvent(tasks)
+        c.record_offload(
+            step_id=step_id, batch_key=c.batch_key, row_epochs=c.row_epochs,
+            primary_event=event, tasks=tasks,
+            keepalive_tensors=self.async_dma.pending_kv_append_tensors,
+        )
+        self.async_dma.clear_pending_kv_appends()
+
+    def harvested(self, step_id, counts, completed):
+        c = self.controller
+        outcome = DecodeStepOutcome(
+            step_id, c.batch_key, c.row_epochs,
+            retired_token_counts=tuple(counts), completion_flags=tuple(completed),
+        )
+        if self.executor is not None:
+            outcome = self.executor.harvest_retired_step(outcome)
+            if outcome is None:
+                raise RuntimeError("executor rejected an already retired CPU readback")
+        c.harvest(outcome)
+        if self.policy is not None:
+            self.policy.on_step_retired(outcome)
+        self._pending_readbacks.remove(step_id)
+
+    def deliveries(self, step_id):
+        c = self.controller
+        return c.overlap_cycle(step_id=step_id, batch_key=c.batch_key, row_epochs=c.row_epochs)
+
+    def deliver(self, step_id, sequences, outlet):
+        if self.completions is not None:
+            outlet = replace(outlet, response_queue=self.completions)
+        by_id = {seq.global_idx: seq for seq in sequences}
+        for record in self.deliveries(step_id):
+            outlet.deliver_completion(by_id[record.seq_id])
+        if self.completions is not None:
+            self.completions.advance(outlet.batch_logprobs)

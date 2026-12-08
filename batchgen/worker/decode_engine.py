@@ -23,7 +23,6 @@ MODULE_CONTRACT = {
     ),
     "reads": (
         "batch_sequences[]._lifespan_log",
-        "batch_sequences[].advance_one_token",
         "batch_sequences[].current_context_length",
         "batch_sequences[].decoded_length",
         "batch_sequences[].global_idx",
@@ -78,9 +77,8 @@ MODULE_CONTRACT = {
         "graph_state.whole_model_graph",
         "local_to_uuid_map.get",
         "new_tokens.shape",
-        "new_tokens_pinned.shape",
-        "new_tokens_ready.record",
-        "pending_async_load_task.wait",
+        "pending_async_load_task.done",
+        "pending_async_load_task.result",
         "pending_async_task.wait",
         "pending_step.local_iteration",
         "probe.before_replay",
@@ -88,6 +86,7 @@ MODULE_CONTRACT = {
         "probe.record",
         "probe.report",
         "profile_capture.log_suffix",
+        "readback_ring.event",
         "readback_ring.launch",
         "sequences_with_gpu_kv.drop",
         "sequences_with_gpu_kv.mark_resident",
@@ -140,7 +139,6 @@ MODULE_CONTRACT = {
         "global_batch.get_sequence().eos_reached",
     ),
     "mutates": (
-        "new_tokens_pinned[].copy_()",
     ),
     "orderings": (
         "page-boundary wait for KV append and async loads precedes boundary planning, page-table rebuild, MoE rank-count sync, and the single closing dist.barrier().",
@@ -162,7 +160,7 @@ from batchgen import lifespan
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
 from batchgen.lifespan import SeqEvent
 from batchgen.prefill.batch_order import local_indices_to_uuid_order
-from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.sequence import SequenceStatus
 from batchgen.worker.deferred_readback import (
     DeferredTokenReadbackError,
     PendingDecodeStep,
@@ -489,6 +487,7 @@ def initialize_decode_round_observability(
     probe_adapter,
     probe_round_request,
     read_decode_step_graph,
+    max_step_tokens: int = 1,
 ) -> DecodeRoundObservabilityOutcome:
     # Local iteration counter (for boundary interval tracking within this decode round)
     local_iteration = 0
@@ -501,8 +500,8 @@ def initialize_decode_round_observability(
 
     # ========== INITIAL MOE BUFFER SYNC ==========
     # Sync buffer size BEFORE first forward pass to prevent overflow.
-    # The boundary sync (in _page_boundary_fast) only happens after DECISION_INTERVAL
-    # iterations, but the first forward pass runs immediately. Without this sync,
+    # Step consensus may leave membership unchanged for many forwards.
+    # The first forward needs agreed counts before any launch. Without this sync,
     # if one rank has more tokens than the initial estimate (ceil(total/world_size)),
     # we get buffer overflow.
     max_batch_size = sync_decode_moe_rank_counts(batch, reason="decode_entry")
@@ -513,20 +512,20 @@ def initialize_decode_round_observability(
 
     # P0: Pre-allocate pinned memory and one reusable completion event for the
     # only mandatory steady-state GPU→CPU dependency: the sampled token IDs.
-    _new_tokens_pinned = torch.empty(max(max_batch_size, 1), 1, dtype=torch.long, pin_memory=True)
+    _new_tokens_pinned = torch.empty(max(max_batch_size, 1), max_step_tokens, dtype=torch.int64, pin_memory=True)
     _new_tokens_ready = torch.cuda.Event()
     # Deferred readback (DECODE_DEFERRED_TOKEN_READBACK): two alternating
     # pinned slots so the in-flight step's copy never targets the buffer
     # the host is about to read, plus the one launched-but-unread step.
     # Read once per round so the loop never mixes the two step shapes.
     _deferred_readback = DECODE_DEFERRED_TOKEN_READBACK
-    _readback_ring = None
-    if _deferred_readback:
-        _readback_ring = TokenReadbackRing(
-            max(max_batch_size, 1),
-            lambda n: torch.empty(n, 1, dtype=torch.long, pin_memory=True),
-            torch.cuda.Event,
-        )
+    _readback_ring = TokenReadbackRing(
+        max(max_batch_size, 1),
+        lambda n: torch.empty(n, max_step_tokens, dtype=torch.int64, pin_memory=True),
+        torch.cuda.Event,
+        max_step_tokens=max_step_tokens,
+        count_buffer_factory=lambda n: torch.empty(n, dtype=torch.int32, pin_memory=True),
+    )
     _pending_step = None
     _bad_rows_drain_due = False
 
@@ -721,8 +720,9 @@ def dispatch_page_boundary(
             )
 
         if pending_async_load_task is not None:
-            pending_async_load_task.wait()
-            torch.cuda.synchronize(torch_device)
+            if not pending_async_load_task.done():
+                raise RuntimeError("load integration requires all holders to be ready")
+            pending_async_load_task.result()
 
         timing.wait_async_load_ms = (time.perf_counter() - t0) * 1000
 
@@ -1194,6 +1194,8 @@ def prepare_decode_step_forward_metadata(
     probe_round_request: Any,
     probe_mismatch_logged: bool,
     decode_assert_enabled: bool,
+    page_size: int = 64,
+    max_step_tokens: int = 1,
 ) -> DecodeStepForwardMetadataOutcome:
     """Resolve per-step row lists, refresh step metadata, and check KV page bounds."""
     batch_sequences = (
@@ -1211,19 +1213,19 @@ def prepare_decode_step_forward_metadata(
     )
     if decode_assert_enabled and batch:
         for seq in batch_sequences:
-            max_tokens = seq.gpu_pages_allocated * SequenceEntry.PAGE_SIZE
+            max_tokens = seq.gpu_pages_allocated * page_size
             if seq.current_context_length > max_tokens:
                 logging.error(
                     f"DECODE_ASSERT FAIL rank={rank}: {seq.uuid[:8]} gid={seq.global_idx} "
                     f"ctx={seq.current_context_length} > max_tokens={max_tokens} "
-                    f"(pages={seq.gpu_pages_allocated}, PAGE_SIZE={SequenceEntry.PAGE_SIZE}, "
+                    f"(pages={seq.gpu_pages_allocated}, PAGE_SIZE={page_size}, "
                     f"prompt={seq.prompt_length}, orig_prompt={seq.original_prompt_length}, "
                     f"decoded={seq.decoded_length}, baseline={seq.reentry_decoded_baseline}, "
                     f"status={seq.status})"
                 )
                 raise RuntimeError(
                     f"cache_seqlens overrun: ctx={seq.current_context_length} > "
-                    f"pages={seq.gpu_pages_allocated}×{SequenceEntry.PAGE_SIZE}="
+                    f"pages={seq.gpu_pages_allocated}×{page_size}="
                     f"{max_tokens} for {seq.uuid[:8]}"
                 )
     return DecodeStepForwardMetadataOutcome(
@@ -1587,156 +1589,80 @@ def complete_decode_step_readback(
     readback_ring: Any,
     pending_step: Any,
     new_tokens_pinned: Any,
-    new_tokens_ready: Any,
-    has_pending_kv_appends: Callable[[], bool],
     step_split: Any,
     fwd_ring: Any,
     probe: Any,
     finish_deferred_decode_step: Callable[..., Any],
     begin_deferred_decode_step: Callable[..., Any],
     flush_deferred_kv_to_host: Callable[[], None],
-    wait_decode_tokens: Callable[[Any], Any],
-    wait_pending_kv_append_tasks: Callable[..., Any],
-    cohort_shutdown_requested: Callable[[], bool],
-    is_sequence_completed: Callable[[Any], bool],
-    append_trajectory_tokens: Callable[[list, list], None],
-    apply_decode_row_token: Callable[[Any, int, int, int], None],
+    poll_retired_offloads: Callable[[], Any],
+    new_token_counts=None,
+    record_decode_launch=None,
+    seal_decode_offloads=None,
 ) -> DecodeStepReadbackOutcome:
-    """Complete deferred or immediate token readback, host KV drain, writeback, and timing."""
-    if deferred_readback:
-        bs = new_tokens.shape[0]
-        rb_slot = readback_ring.launch(
-            new_tokens, bs, torch.cuda.current_stream(torch_device)
-        )
-        split_t2 = time.perf_counter()
-        rb_marks = []
-        if pending_step is not None:
-            finish = finish_deferred_decode_step(
-                pending_step, readback_ring, overlapped=True, marks=rb_marks
-            )
-            pending_step = None
-            if finish != _DECODE_WAIT_COMPLETED:
-                return DecodeStepReadbackOutcome(
-                    control=_READBACK_SHUTDOWN,
-                    pending_step=pending_step,
-                    new_tokens_pinned=new_tokens_pinned,
-                    forward_ms_delta=0.0,
-                )
-        else:
-            rb_marks = [split_t2, split_t2, split_t2]
-        flush_deferred_kv_to_host()
-        split_kv = time.perf_counter()
-        pending_step = begin_deferred_decode_step(
-            batch, batch_sequences, rb_slot, bs, local_iteration
-        )
-        split_end = time.perf_counter()
-        forward_ms_delta = (split_end - forward_start) * 1000
-        accumulate_decode_step_split(
-            step_split,
-            deferred_decode_step_marks(
-                forward_start, split_t0, split_t1, split_t2,
-                rb_marks[0], rb_marks[1], rb_marks[2],
-                split_kv, split_end,
-            ),
-        )
-        harvested = fwd_ring.harvest()
-        if probe is not None:
-            for tag, elapsed_ms in harvested:
-                probe.record(tag, elapsed_ms)
-        from batchgen.timing import get_decode_timer
-        dt = get_decode_timer()
-        if dt and dt.enabled:
-            dt.log_summary()
-            dt.reset()
-        return DecodeStepReadbackOutcome(
-            control=_READBACK_COMPLETED,
-            pending_step=pending_step,
-            new_tokens_pinned=new_tokens_pinned,
-            forward_ms_delta=forward_ms_delta,
-        )
-
+    """Launch count-aware readback and reconcile through one shared consumer."""
     bs = new_tokens.shape[0]
-    if bs > new_tokens_pinned.shape[0]:
-        new_tokens_pinned = torch.empty(bs, 1, dtype=torch.long, pin_memory=True)
-    new_tokens_pinned[:bs].copy_(new_tokens[:bs], non_blocking=True)
-    new_tokens_ready.record(torch.cuda.current_stream(torch_device))
-
-    flush_deferred_kv_to_host()
+    stream = torch.cuda.current_stream(torch_device)
+    if new_token_counts is None:
+        rb_slot = readback_ring.launch(new_tokens, bs, stream)
+    else:
+        rb_slot = readback_ring.launch(new_tokens, bs, stream, counts=new_token_counts)
+    if record_decode_launch is not None:
+        record_decode_launch(readback_ring.event(rb_slot))
     split_t2 = time.perf_counter()
-    decode_wait = wait_decode_tokens(new_tokens_ready)
-    split_t3 = time.perf_counter()
-
-    if decode_wait == _DECODE_WAIT_ABANDONED:
-        return DecodeStepReadbackOutcome(
-            control=_READBACK_SHUTDOWN,
-            pending_step=pending_step,
-            new_tokens_pinned=new_tokens_pinned,
-            forward_ms_delta=0.0,
+    rb_marks = [split_t2, split_t2, split_t2]
+    if pending_step is not None:
+        rb_marks = []
+        finish = finish_deferred_decode_step(
+            pending_step, readback_ring, overlapped=True, marks=rb_marks
         )
-
-    if cohort_shutdown_requested():
-        return DecodeStepReadbackOutcome(
-            control=_READBACK_SHUTDOWN,
-            pending_step=pending_step,
-            new_tokens_pinned=new_tokens_pinned,
-            forward_ms_delta=0.0,
-        )
-
-    if has_pending_kv_appends():
-        wait_pending_kv_append_tasks(defer_errors=True)
-
-    if cohort_shutdown_requested():
-        return DecodeStepReadbackOutcome(
-            control=_READBACK_SHUTDOWN,
-            pending_step=pending_step,
-            new_tokens_pinned=new_tokens_pinned,
-            forward_ms_delta=0.0,
-        )
-
-    split_t4 = time.perf_counter()
-    new_token_ids = new_tokens_pinned[:bs].reshape(-1).tolist()
-    if len(new_token_ids) < len(batch_sequences):
-        raise RuntimeError(
-            f"decode sampled {len(new_token_ids)} tokens for "
-            f"{len(batch_sequences)} rows"
-        )
-
-    row_active = [
-        not is_sequence_completed(seq) for seq in batch_sequences
-    ]
-    append_trajectory_tokens(
-        [seq for seq, live in zip(batch_sequences, row_active) if live],
-        [tok for tok, live in zip(new_token_ids, row_active) if live],
+        pending_step = None
+        if finish != _DECODE_WAIT_COMPLETED:
+            return DecodeStepReadbackOutcome(
+                control=_READBACK_SHUTDOWN, pending_step=None,
+                new_tokens_pinned=new_tokens_pinned, forward_ms_delta=0.0,
+            )
+    flush_deferred_kv_to_host()
+    if seal_decode_offloads is not None:
+        seal_decode_offloads(local_iteration)
+    poll_retired_offloads()
+    split_kv = time.perf_counter()
+    pending_step = begin_deferred_decode_step(
+        batch, batch_sequences, rb_slot, bs, local_iteration
     )
-
-    for i, (_local_idx, seq) in enumerate(zip(batch, batch_sequences)):
-        if not row_active[i]:
-            continue
-        seq.advance_one_token()
-        token_id = new_token_ids[i]
-        apply_decode_row_token(seq, token_id, i, local_iteration)
-
-    split_t5 = time.perf_counter()
-    forward_ms_delta = (split_t5 - forward_start) * 1000
+    # The diagnostic depth-zero mode shares the exact same count-aware
+    # consumer. It changes only when the current slot is harvested.
+    if not deferred_readback:
+        finish = finish_deferred_decode_step(
+            pending_step, readback_ring, overlapped=False
+        )
+        pending_step = None
+        if finish != _DECODE_WAIT_COMPLETED:
+            return DecodeStepReadbackOutcome(
+                control=_READBACK_SHUTDOWN, pending_step=None,
+                new_tokens_pinned=new_tokens_pinned, forward_ms_delta=0.0,
+            )
+    split_end = time.perf_counter()
     accumulate_decode_step_split(
         step_split,
-        (forward_start, split_t0, split_t1, split_t2, split_t3, split_t4, split_t5),
+        deferred_decode_step_marks(
+            forward_start, split_t0, split_t1, split_t2,
+            rb_marks[0], rb_marks[1], rb_marks[2], split_kv, split_end,
+        ),
     )
     harvested = fwd_ring.harvest()
     if probe is not None:
         for tag, elapsed_ms in harvested:
             probe.record(tag, elapsed_ms)
-
     from batchgen.timing import get_decode_timer
     dt = get_decode_timer()
     if dt and dt.enabled:
         dt.log_summary()
         dt.reset()
     return DecodeStepReadbackOutcome(
-        control=_READBACK_COMPLETED,
-        pending_step=pending_step,
+        control=_READBACK_COMPLETED, pending_step=pending_step,
         new_tokens_pinned=new_tokens_pinned,
-        forward_ms_delta=forward_ms_delta,
+        forward_ms_delta=(split_end - forward_start) * 1000,
     )
 
 
@@ -2034,6 +1960,7 @@ def resolve_decode_step_rank_batch_size(
     current_decode_local_batch_size: int,
     current_decode_max_rank_batch_size: int,
     sync_decode_moe_rank_counts: Callable[..., int],
+    max_step_tokens: int = 1,
 ) -> tuple[int, Any, bool]:
     """Resolve the step's global max rank batch size and whether counts refreshed."""
     synced = False
@@ -2051,4 +1978,8 @@ def resolve_decode_step_rank_batch_size(
     else:
         max_bs = max(len(batch), 1)
         all_rank_counts = None
-    return max_bs, all_rank_counts, synced
+    if max_step_tokens < 1:
+        raise ValueError("max_step_tokens must be positive")
+    if all_rank_counts is not None:
+        all_rank_counts = tuple(int(rows) * max_step_tokens for rows in all_rank_counts)
+    return max_bs * max_step_tokens, all_rank_counts, synced

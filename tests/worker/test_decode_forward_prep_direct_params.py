@@ -64,7 +64,8 @@ def test_slot10_helpers_take_keyword_only_params_and_no_worker():
         assert "self" not in sig.parameters
         for param in sig.parameters.values():
             assert param.kind is inspect.Parameter.KEYWORD_ONLY
-            assert param.default is inspect.Parameter.empty
+            if param.name not in {"page_size", "max_step_tokens"}:
+                assert param.default is inspect.Parameter.empty
 
 
 def test_prepare_decode_step_forward_metadata_resolves_sequences_and_asserts():

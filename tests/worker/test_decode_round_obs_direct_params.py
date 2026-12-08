@@ -106,10 +106,12 @@ def test_decode_round_observability_direct_params_contract(obs_inputs, actions):
         "probe_adapter",
         "probe_round_request",
         "read_decode_step_graph",
+        "max_step_tokens",
     )
     assert all(
-        parameter.kind is Parameter.KEYWORD_ONLY and parameter.default is Parameter.empty
-        for parameter in parameters.values()
+        parameter.kind is Parameter.KEYWORD_ONLY and (
+            parameter.default is Parameter.empty or parameter.name == "max_step_tokens"
+        ) for parameter in parameters.values()
     )
 
     initializer = ast.parse(getsource(initialize_decode_round_observability))
@@ -259,6 +261,7 @@ def test_caller_binds_worker_state_at_round_entry(
         _ensure_async_dma=lambda: async_dma,
         _decode_tokens_unread=True,
         rank=1,
+        max_step_tokens=1,
         global_batch=batch,
         torch_device="cuda:0",
         model=SimpleNamespace(parameters=actions.model_parameters),

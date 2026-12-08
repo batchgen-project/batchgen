@@ -190,6 +190,7 @@ def round_entry(monkeypatch):
         _cumulative_boundary_ms=0.0,
         _cumulative_forward_ms=0.0,
         rank=1,
+        max_step_tokens=1,
         torch_device="cuda:0",
         model=SimpleNamespace(parameters=Mock()),
         _host_capacity_due_all_ranks=Mock(),
@@ -440,6 +441,7 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
             probe_adapter=self._graph.cuda_graph_adapter,
             probe_round_request=getattr(self, "_criticality_probe_request", None),
             read_decode_step_graph=self._read_decode_step_graph,
+            max_step_tokens=self.max_step_tokens,
         )
         self._decode_tokens_unread = False
         self._step_counters = _obs_out.step_counters

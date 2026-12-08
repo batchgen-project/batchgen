@@ -69,6 +69,50 @@ class RetiredOffload:
     task_count: int
 
 
+class NativeTaskResult:
+    """Expose native shared_future results only after its event-backed done()."""
+
+    def __init__(self, task):
+        if not callable(getattr(task, "done", None)) or not callable(getattr(task, "result", None)):
+            raise TypeError("native offload task requires done() and result()")
+        self.task = task
+
+    def done(self):
+        return self.task.done()
+
+    def exception(self, timeout=0):
+        if timeout != 0 or not self.done():
+            raise RuntimeError("native result is only readable after completion")
+        try:
+            self.task.result()
+        except Exception as exc:
+            return exc
+        return None
+
+
+class TaskCompletionEvent:
+    """Native done() becomes true after its copy-stream event has completed."""
+
+    def __init__(self, tasks):
+        self.tasks = tuple(tasks)
+
+    def query(self):
+        return all(task.done() for task in self.tasks)
+
+
+class OffloadCompletionProbe:
+    """Shutdown must observe both pool fences as well as native task results."""
+
+    def __init__(self, slot):
+        self.slot = slot
+
+    def done(self):
+        slot = self.slot
+        return (slot.primary_event.query()
+                and (slot.aux_event is None or slot.aux_event.query())
+                and all(task.done() for task in slot.tasks))
+
+
 class DecodeRoundAsyncChannel:
     """Single round-scoped owner of pending KV append DMA and load keepalives."""
 
@@ -184,6 +228,10 @@ class DecodeRoundAsyncChannel:
         return bool(self._offload_slots)
 
     @property
+    def pending_offload_tasks(self):
+        return tuple(OffloadCompletionProbe(slot) for slot in self._offload_slots)
+
+    @property
     def pending_kv_append_tasks(self) -> tuple[Any, ...]:
         return tuple(self._pending_kv_append_tasks)
 
@@ -218,6 +266,15 @@ class DecodeRoundAsyncChannel:
     def clear_pending_kv_appends(self) -> None:
         self._pending_kv_append_tasks.clear()
         self._pending_kv_append_tensors.clear()
+
+    def require_retired_offloads(self, **_kwargs) -> int:
+        """A coordinated mutation may only use already-retired DMA sources."""
+        retired = self.poll_retired_offloads()
+        if self.has_pending_offload_slots() or self.has_pending_kv_appends():
+            raise RuntimeError("coordinated mutation reached unretired KV offloads")
+        if self.deferred_kv_append_wait_errors or self.failed_offload_epochs:
+            raise RuntimeError(f"KV offload failed: {self.deferred_kv_append_wait_errors}")
+        return sum(item.task_count for item in retired)
 
     def record_deferred_wait_errors(self, errors: Sequence[str]) -> None:
         self._deferred_kv_append_wait_errors.extend(errors)
@@ -281,6 +338,7 @@ def quiesce_decode_for_cohort_shutdown(
     disable_decode_watchdog: Callable[[], None],
     take_deferred_wait_errors: Callable[[], Sequence[str]],
     on_async_load_drained: Callable[[], None] | None = None,
+    poll_retired_offloads: Callable[[], Any] | None = None,
 ) -> QuiesceOutcome:
     """Let LOCAL in-flight decode work finish before ordered teardown.
 
@@ -315,6 +373,8 @@ def quiesce_decode_for_cohort_shutdown(
 
     if quiesced:
         try:
+            if poll_retired_offloads is not None:
+                poll_retired_offloads()
             if context.pending_kv_append_tasks:
                 wait_pending_kv_append_tasks(defer_errors=True, device_sync=False)
         except BaseException:

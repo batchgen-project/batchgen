@@ -360,7 +360,7 @@ def test_each_module_has_only_its_named_write_surface():
                 "global_batch.get_sequence()._rep_last_token",
                 "global_batch.get_sequence().eos_reached",
             },
-            "mutates": {"new_tokens_pinned[].copy_()"},
+            "mutates": set(),
         },
         "graph_runtime.py": {
             "writes": {
@@ -449,8 +449,10 @@ def test_each_module_has_only_its_named_write_surface():
             if not name.startswith("timing."):
                 offenders.append(f"{path.name}: writes {name}")
         for name in sorted(derived["writes_via_local"]):
-            if not (path.name == "boundary_planner.py"
-                    and name.startswith("ctx.sched.pool.get_sequence().")):
+            if not ((path.name == "boundary_planner.py"
+                    and name.startswith("ctx.sched.pool.get_sequence()."))
+                    or (path.name == "boundary_executor.py"
+                        and name == "ctx.sched.pool.get_sequence().completion_delivered")):
                 offenders.append(f"{path.name}: writes through a local {name}")
         for name in sorted(derived["mutates"]):
             offenders.append(f"{path.name}: mutates {name}")

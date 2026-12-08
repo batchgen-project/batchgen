@@ -7,6 +7,8 @@ module rather than importing concrete model packages directly.
 
 from __future__ import annotations
 
+from batchgen.contracts.decode_step import DecodeStepExecutor
+
 from batchgen.models.composition import (
     UnknownModelByteSizeError,
     create_local_parameter_server,
@@ -30,12 +32,22 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": [],
     "allowed_collaborators": [
+        "batchgen/contracts/decode_step.py",
         "batchgen/models/composition.py",
         "batchgen/speculative/composition.py",
     ],
 }
 
+def create_runtime_decode_step_executor(*, backend_factory, **kwargs) -> DecodeStepExecutor:
+    """Construct an installed backend without importing its owning runtime layer."""
+    executor = backend_factory(**kwargs)
+    if not isinstance(executor, DecodeStepExecutor):
+        raise TypeError("runtime backend must implement DecodeStepExecutor")
+    return executor
+
+
 __all__ = [
+    "create_runtime_decode_step_executor",
     "create_decode_step_executor",
     "create_spec_scheduling_policy",
     "list_spec_algorithms",

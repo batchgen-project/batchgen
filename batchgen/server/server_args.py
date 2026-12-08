@@ -235,7 +235,7 @@ class ServerArgs:
     # GPU page buffer settings for decode scheduling
     initial_gpu_page_buffer: int = 32  # Pages to reserve on first GPU load
     extension_gpu_page_buffer: int = 4  # Pages to add at boundaries
-    decision_frequency_pages: int = 2  # How often to make scheduling decisions (in pages)
+    decision_frequency_pages: int = 2  # Deprecated compatibility option; no effect
     # EP with offloading settings
     enable_ep_with_offloading: bool = False  # Enable EP with partial expert offloading
     ep_offloading_ratio: float = 0.0  # Ratio of experts to offload (0.0-1.0)
@@ -696,7 +696,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--decision-frequency-pages",
         type=int,
         default=2,
-        help="How often to make scheduling decisions in pages (default: 2, each page = 64 tokens)",
+        help="Deprecated; accepted for compatibility but decode scheduling runs every step",
     )
     parser.add_argument(
         "--enable-ep-with-offloading",
@@ -1054,11 +1054,6 @@ def validate_server_args(args: ServerArgs) -> None:
         raise ValueError("extension_gpu_page_buffer must be positive")
     if args.decision_frequency_pages <= 0:
         raise ValueError("decision_frequency_pages must be positive")
-    if args.extension_gpu_page_buffer < args.decision_frequency_pages:
-        raise ValueError(
-            f"extension_gpu_page_buffer ({args.extension_gpu_page_buffer}) must be >= "
-            f"decision_frequency_pages ({args.decision_frequency_pages}) to prevent overflow"
-        )
     if args.ep_offloading_ratio < 0.0 or args.ep_offloading_ratio > 1.0:
         raise ValueError("ep_offloading_ratio must be between 0.0 and 1.0")
     if args.ep_offloading_ratio > 0.0 and not args.enable_ep_with_offloading:

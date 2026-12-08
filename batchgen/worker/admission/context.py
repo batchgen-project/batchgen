@@ -45,6 +45,7 @@ class RankFacts:
     host_kv_chunk_size: int
     prefix_cache_debug_stats: bool = False
     shared_prefix_admission: bool = True
+    max_step_tokens: int = 1
 
 
 @dataclass(frozen=True)

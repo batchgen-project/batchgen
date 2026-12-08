@@ -26,6 +26,20 @@ if _pending_step is not None:
     if _bad_rows_drain_due:
         _bad_rows_drain_due = False
         self._warn_sampling_bad_rows(_sampling_residency)
+step_control.deliver(self._cumulative_decode_iterations, _control_sequences, self._completion_outlet())
+while async_dma.has_pending_offload_slots() or (pending_async_task is not None and not pending_async_task.done()):
+    if self._cohort_shutdown_requested():
+        self._cohort_shutdown_observed = True
+        self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        return decode_uuids, batch
+    async_dma.poll_retired_offloads()
+step_control.begin_boundary_fence(self._cumulative_decode_iterations, pending_async_task)
+while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
+    if self._cohort_shutdown_requested():
+        self._cohort_shutdown_observed = True
+        self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        return decode_uuids, batch
+async_dma.require_retired_offloads()
 last_boundary = local_iteration
 force_host_boundary = False
 """
@@ -79,7 +93,7 @@ def _boundary(tree):
         node for node in loop.body
         if isinstance(node, ast.If)
         and ast.unparse(node.test)
-        == "force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL"
+        == "_resolution.commit.action_flags"
     ]
     return run, boundary
 
@@ -140,7 +154,7 @@ def _assert_caller_order(tree):
         "host_kv_page_stats": "getattr(self, '_host_kv_page_stats', None)",
         "cumulative_decode_iterations": "self._cumulative_decode_iterations",
         "cumulative_decode_boundaries": "self._cumulative_decode_boundaries",
-        "wait_pending_kv_append_tasks": "self._wait_pending_kv_append_tasks",
+        "wait_pending_kv_append_tasks": "async_dma.require_retired_offloads",
         "integrate_pending_async_load": "self._integrate_pending_async_load",
         "put_sequences_on_hold": "self._put_sequences_on_hold",
         "poll_admissions": "self._poll_admissions",
@@ -375,6 +389,12 @@ def _execute_boundary(worker):
     entry = ast.parse("""
 def execute(self, gpu_manager):
     decode_uuids, batch = self.initial_uuids, self.initial_batch
+    _resolution = SimpleNamespace(commit=SimpleNamespace(action_flags=True))
+    async_dma = SimpleNamespace(has_pending_offload_slots=lambda: False,
+        require_retired_offloads=lambda **kwargs: self._wait_pending_kv_append_tasks(**kwargs) if kwargs else 0,
+        poll_retired_offloads=lambda: ())
+    _control_sequences = ()
+    step_control = SimpleNamespace(begin_boundary_fence=lambda *a: None, poll_boundary_fence=lambda *a: True, deliver=lambda *a: None, bind=lambda *a, **kw: None)
     new_tokens = None
     global_batch_size = len(decode_uuids)
     pending_async_task = self.task
@@ -398,7 +418,7 @@ def execute(self, gpu_manager):
         worker.events.append("outcome")
         return outcome
 
-    scope = dict(verify_boundary_page_table=verifier,
+    scope = dict(SimpleNamespace=SimpleNamespace, verify_boundary_page_table=verifier,
                  decide_after_page_boundary=decode_engine.decide_after_page_boundary,
                  _BOUNDARY_BREAK=decode_engine._BOUNDARY_BREAK,
                  _BOUNDARY_CONTINUE=decode_engine._BOUNDARY_CONTINUE,
@@ -407,6 +427,12 @@ def execute(self, gpu_manager):
     exec(compile(ast.fix_missing_locations(entry), decode_engine.__file__, "exec"), scope)
     worker.manager = _Manager(worker.events, page_table=_PageTable([10], worker.events),
                               repair=worker.rebuild)
+    worker._completion_outlet = lambda: None
+    worker._cumulative_decode_iterations = 2
+    worker.global_batch = SimpleNamespace(get_sequence=lambda uid: None)
+    worker.task = SimpleNamespace(done=lambda: True)
+    worker.model_context_length = 10000
+    worker._local_to_uuid_map = dict.fromkeys(range(100))
     return scope["execute"](worker, worker.manager)
 
 

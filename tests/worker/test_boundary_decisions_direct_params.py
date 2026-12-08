@@ -44,6 +44,20 @@ if _pending_step is not None:
     if _bad_rows_drain_due:
         _bad_rows_drain_due = False
         self._warn_sampling_bad_rows(_sampling_residency)
+step_control.deliver(self._cumulative_decode_iterations, _control_sequences, self._completion_outlet())
+while async_dma.has_pending_offload_slots() or (pending_async_task is not None and not pending_async_task.done()):
+    if self._cohort_shutdown_requested():
+        self._cohort_shutdown_observed = True
+        self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        return decode_uuids, batch
+    async_dma.poll_retired_offloads()
+step_control.begin_boundary_fence(self._cumulative_decode_iterations, pending_async_task)
+while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
+    if self._cohort_shutdown_requested():
+        self._cohort_shutdown_observed = True
+        self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        return decode_uuids, batch
+async_dma.require_retired_offloads()
 last_boundary = local_iteration
 force_host_boundary = False
 
@@ -233,6 +247,7 @@ if new_tokens.shape[0] != len(batch):
 """
 
 _FORWARD_PREFIX = """
+_step_plan = step_control.plan(self._cumulative_decode_iterations)
 # Forward pass
 forward_start = time.perf_counter()
 
@@ -248,6 +263,8 @@ _step_prep = prepare_decode_step_forward_metadata(
     probe_round_request=_probe_round_request,
     probe_mismatch_logged=_probe_mismatch_logged,
     decode_assert_enabled=BATCHGEN_DECODE_ASSERT,
+    page_size=self.page_size,
+    max_step_tokens=self.max_step_tokens,
 )
 batch_sequences = _step_prep.batch_sequences
 _probe_mismatch_logged = _step_prep.probe_mismatch_logged
@@ -255,6 +272,8 @@ del _step_prep
 """
 
 _ROUND_FINISH = """
+self._completion_delivery.drain()
+self._decode_step_scheduler = None
 finish_decode_round(
     rank=self.rank,
     pending_step=_pending_step,
@@ -274,7 +293,7 @@ finish_decode_round(
     cumulative_forward_ms=self._cumulative_forward_ms,
     cumulative_boundary_ms=self._cumulative_boundary_ms,
     cb_debug=BATCHGEN_CB_DEBUG,
-    decision_interval=self.DECISION_INTERVAL,
+    decision_interval=1,
     disable_decode_watchdog=self.disable_decode_watchdog,
 )
 return decode_uuids, batch
@@ -300,7 +319,7 @@ _CALLER_ARGUMENTS = {
     "host_kv_page_stats": 'getattr(self, "_host_kv_page_stats", None)',
     "cumulative_decode_iterations": "self._cumulative_decode_iterations",
     "cumulative_decode_boundaries": "self._cumulative_decode_boundaries",
-    "wait_pending_kv_append_tasks": "self._wait_pending_kv_append_tasks",
+    "wait_pending_kv_append_tasks": "async_dma.require_retired_offloads",
     "integrate_pending_async_load": "self._integrate_pending_async_load",
     "put_sequences_on_hold": "self._put_sequences_on_hold",
     "poll_admissions": "self._poll_admissions",
@@ -339,7 +358,7 @@ def _boundary(tree):
     (loop,) = [node for node in run.body
                if isinstance(node, ast.While) and ast.unparse(node.test) == "decode_uuids"]
     (guard,) = [node for node in loop.body if isinstance(node, ast.If) and ast.unparse(node.test) ==
-                "force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL"]
+                "_resolution.commit.action_flags"]
     return run, loop, guard
 
 
@@ -364,6 +383,7 @@ def _assert_caller(tree):
     _assert_statements(after, ast.parse(rebinds + """
 _control = _decision.control
 del _decision
+step_control.bind([self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch], model_context_length=self.model_context_length)
 if _control == _BOUNDARY_BREAK:
     break
 if _control == _BOUNDARY_CONTINUE:
@@ -401,7 +421,7 @@ class _BoundaryBody(ast.NodeTransformer):
 
 _WORKER_SPELLINGS = {
     value: key for key, value in _CALLER_ARGUMENTS.items() if value.startswith("self.")
-} | {"self._host_kv_page_stats": "host_kv_page_stats"}
+} | {"self._host_kv_page_stats": "host_kv_page_stats", "self._wait_pending_kv_append_tasks": "wait_pending_kv_append_tasks"}
 
 
 def _assert_body(tree):
@@ -470,9 +490,19 @@ def test_boundary_decision_body_equivalence_and_signature():
 def _run_boundary(worker, *, helper=decode_engine.decide_after_page_boundary):
     """Execute the real guarded caller statements and stop at the first loop action."""
     _, _, guard = _boundary(_tree(_WORKER_SOURCE))
+    if isinstance(worker.pending[0], SimpleNamespace) and not hasattr(worker.pending[0], "done"):
+        worker.pending[0].done = lambda: True
     driver = ast.parse("""
 def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
     _pending_step = _readback_ring = _sampling_residency = None
+    _resolution = SimpleNamespace(commit=SimpleNamespace(action_flags=True))
+    async_dma = SimpleNamespace(
+        has_pending_offload_slots=lambda: False,
+        poll_retired_offloads=lambda: (),
+        require_retired_offloads=lambda **kwargs: self._wait_pending_kv_append_tasks(**kwargs) if kwargs else 0,
+    )
+    _control_sequences = ()
+    step_control = SimpleNamespace(begin_boundary_fence=lambda *a: None, poll_boundary_fence=lambda *a: True, bind=lambda *a, **kw: None, deliver=lambda *a: None)
     _bad_rows_drain_due = False
     local_iteration, last_boundary, force_host_boundary = 1, 0, True
     pending_async_task, pending_load_uuids, pending_load_local, pending_load_global = self.pending
@@ -500,6 +530,7 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
         return outcome
 
     scope = {
+        "SimpleNamespace": SimpleNamespace,
         "decide_after_page_boundary": decide,
         "verify_boundary_page_table": decode_engine.verify_boundary_page_table,
         "_BOUNDARY_BREAK": decode_engine._BOUNDARY_BREAK,
@@ -540,7 +571,10 @@ class _Pool(SequenceBatch):
 
 
 class _BoundaryWorker:
-    DECISION_INTERVAL = 1
+    model_context_length = 10000
+
+    def _completion_outlet(self):
+        return None
     _cumulative_boundary_ms = 10.0
     _cumulative_decode_boundaries = 3
     _cumulative_decode_iterations = 17
@@ -552,6 +586,7 @@ class _BoundaryWorker:
         self.global_batch = _Pool(self.events)
         self.uuids = [] if uuids is None else uuids
         self.rows = [] if rows is None else rows
+        self._local_to_uuid_map = dict.fromkeys(range(100))
         self.watermark = watermark
         self.pending = (None, [], [], []) if pending is None else pending
         self.manager = None
@@ -600,7 +635,7 @@ def test_boundary_decision_exit_traces(monkeypatch, caplog):
         caplog.clear()
         uuids, rows = (["active"], [2]) if active else ([], [])
         load_rows = [4] if local else []
-        pending = (object() if task else None, ["load"] if load else [], load_rows, [40] if local else [])
+        pending = (SimpleNamespace(done=lambda: True) if task else None, ["load"] if load else [], load_rows, [40] if local else [])
         worker = _BoundaryWorker(rank=rank, uuids=uuids, rows=rows, watermark=watermark,
                                  pending=pending)
         integrated = ([], load_rows) if integrated_empty else (uuids + ["load"], rows + load_rows)
@@ -1215,7 +1250,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
         else:
             control_index = next(i for i, node in enumerate(body)
                                  if ast.unparse(node) == "_control = _decision.control")
-            control, release, break_branch, continue_branch = body[control_index:]
+            control, release, rebind, break_branch, continue_branch = body[control_index:]
             rebinds = body[prefix_length + 1:control_index]
             body[prefix_length + 1:] = [control, break_branch, *rebinds, release, continue_branch]
         with pytest.raises(AssertionError):
