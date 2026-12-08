@@ -20,6 +20,7 @@ HY4 deltas vs the GLM-5 reference modules:
 """
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Optional, Tuple
 
 import torch
@@ -27,6 +28,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from batchgen.models.hy.hy_v4.config import HyV4Config
+from batchgen.models.hy.hy_v4.rotary import apply_rope_interleaved
 
 
 class HyV4RMSNorm(nn.Module):
@@ -73,17 +75,6 @@ class HyV4RotaryEmbedding(nn.Module):
                 ) -> Tuple[torch.Tensor, torch.Tensor]:
         freqs = torch.outer(positions.to(torch.float32), self.inv_freq)
         return freqs.cos(), freqs.sin()
-
-
-def apply_rope_interleaved(x: torch.Tensor, cos: torch.Tensor,
-                           sin: torch.Tensor) -> torch.Tensor:
-    """x: [..., seq, dim] with dim even; even/odd lanes interleaved."""
-    x1 = x[..., 0::2]
-    x2 = x[..., 1::2]
-    out = torch.empty_like(x)
-    out[..., 0::2] = x1 * cos - x2 * sin
-    out[..., 1::2] = x2 * cos + x1 * sin
-    return out
 
 
 class HyV4MLA(nn.Module):
@@ -618,6 +609,16 @@ class HyV4DecoderLayer(nn.Module):
         )
 
 
+def validate_capture_layers(indices: tuple[int, ...], num_layers: int) -> None:
+    """Validate Python metadata before embedding, KV writes, or graph capture."""
+    if not isinstance(indices, tuple):
+        raise TypeError("capture_layer_indices must be a tuple of layer indices")
+    if any(type(i) is not int or not 0 <= i < num_layers for i in indices):
+        raise ValueError(f"capture_layer_indices must contain integers in [0, {num_layers})")
+    if len(set(indices)) != len(indices):
+        raise ValueError("capture_layer_indices must not contain duplicates")
+
+
 class HyV4Model(nn.Module):
     """Eager HY4 text backbone: embed -> iHC layers -> hc_head -> norm."""
 
@@ -639,16 +640,33 @@ class HyV4Model(nn.Module):
 
     def forward(self, input_ids: torch.Tensor,
                 attention_mask: Optional[torch.Tensor] = None,
-                position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+                position_ids: Optional[torch.Tensor] = None, *,
+                capture_layer_indices: tuple[int, ...] = (),
+                capture_collapse_ihc: bool = True):
+        """Return final hidden, or ``(final_hidden, {layer: post_layer_tap})``.
+
+        Taps precede the final norm. Raw carriers are cloned because subsequent
+        layers update the iHC residual in place. Empty capture keeps the tensor API.
+        """
+        validate_capture_layers(capture_layer_indices, len(self.layers))
+        captures = {} if capture_layer_indices else None
         hidden_states = self.embed_tokens(input_ids.reshape(-1))
         indexer_selection = HyV4IndexerSelection()
-        for layer in self.layers:
+        for layer_idx, layer in enumerate(self.layers):
             hidden_states = layer(hidden_states,
                                   attention_mask=attention_mask,
                                   position_ids=position_ids,
                                   indexer_selection=indexer_selection)
+            if layer_idx in capture_layer_indices:
+                captures[layer_idx] = (
+                    self.hc_head(hidden_states) if capture_collapse_ihc
+                    else hidden_states.clone()
+                )
         hidden_states = self.hc_head(hidden_states)
-        return self.norm(hidden_states)
+        hidden_states = self.norm(hidden_states)
+        if captures is not None:
+            return hidden_states, captures
+        return hidden_states
 
 
 def project_lm_head(
@@ -676,12 +694,120 @@ class HyV4ForCausalLM(nn.Module):
     """Eager reference LM: fp32-OUTPUT head GEMM (accumulator dtype is an
     open parity question — ledger E4-vLLM-head; do not claim more here)."""
 
-    def __init__(self, config: HyV4Config):
+    def __init__(self, config: HyV4Config, *, dfly_state_dict=None):
         super().__init__()
         self.config = config
         self.model = HyV4Model(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size,
                                  bias=False)
+        self.dfly_state_dict = None
+        if dfly_state_dict is not None:
+            self.bind_dfly_state_dict(dfly_state_dict)
+
+    def bind_dfly_state_dict(self, state_dict) -> None:
+        """Borrow a complete checkpoint-named DFly bundle without copying tensors."""
+        from .weight_map import expected_tensor_names
+
+        expected = {name for name in expected_tensor_names(self.config)
+                    if name.startswith("model.dfly_layers.")}
+        if not expected or set(state_dict) != expected:
+            raise ValueError("HY4 DFly state dict must contain every configured DFly tensor, and no extras")
+        for name, tensor in state_dict.items():
+            if not torch.is_tensor(tensor) or tensor.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(f"HY4 DFly tensor {name!r} must retain BF16 or FP32 checkpoint precision")
+            if name.endswith(".learnable_sink_param") and tensor.dtype != torch.float32:
+                raise ValueError(f"HY4 DFly sink {name!r} must remain FP32")
+        self.dfly_state_dict = dict(state_dict)
+
+    def get_spec_target_interface(self):
+        """Model-owned callables and optional checkpoint-named DFly weights.
+
+        The caller supplies verify KV/indexer callbacks; this interface never
+        imports scheduling, cache ownership, or speculative algorithm modules.
+        """
+        return dict(
+            embed_tokens=self.model.embed_tokens,
+            lm_head=partial(project_lm_head, self.lm_head,
+                            enable_fp32=self.config.enable_lm_head_fp32),
+            dfly_config=self.config.dfly_config,
+            dfly_state_dict=self.dfly_state_dict,
+            has_linear_attention_state=False,
+            verify_forward=self.verify_forward,
+        )
+
+    def verify_forward(
+        self, input_ids: torch.Tensor, *, prefix_lengths: torch.Tensor,
+        attention_contexts, capture_layer_indices: tuple[int, ...] = (),
+        capture_collapse_ihc: bool = True,
+    ):
+        """Verify ``[B, K+1]`` tokens in sequence-major order, returning flat rows.
+
+        ``prefix_lengths [B]`` excludes all proposed tokens. Each context owns
+        one layer's paged KV and explicit write/DSA callbacks (see
+        ``HyV4VerifyAttentionContext``). Writes are speculative; acceptance and
+        host append remain the caller's responsibility. Return logits, final
+        hidden, and post-layer captures without reading device scalars.
+
+        Attention weights must already be bound for this phase. The context
+        callbacks own the repeated page rows and validate allocated capacity;
+        prefix lengths must be nonnegative and leave room for K+1 tokens.
+        """
+        from .serving_attn import (
+            HyV4ServingIndexerState, verify_causal_lengths, verify_sparse_mla,
+        )
+
+        validate_capture_layers(capture_layer_indices, len(self.model.layers))
+        if input_ids.ndim != 2 or input_ids.shape[0] == 0 or input_ids.shape[1] < 2:
+            raise ValueError("HY4 verify requires input_ids [B, K+1] with B > 0 and K >= 1")
+        if not self.config.enable_ihc:
+            raise NotImplementedError("HY4 verify requires the released iHC configuration")
+        batch, width = input_ids.shape
+        if prefix_lengths.shape != (batch,) or prefix_lengths.device != input_ids.device:
+            raise ValueError("HY4 verify prefix_lengths must be [B] on the input device")
+        lengths = verify_causal_lengths(prefix_lengths, width)
+        if len(attention_contexts) != len(self.model.layers):
+            raise ValueError("HY4 verify requires one attention context per target layer")
+        for i, context in enumerate(attention_contexts):
+            context.validate(batch * width, self.config, input_ids.device,
+                             full=self.config.indexer_types[i] == "full")
+
+        positions = lengths - 1
+        rotary = self.model.layers[0].self_attn
+        rotary = getattr(rotary, "module", rotary).rotary_emb
+        cos, sin = rotary(positions)
+        x = self.model.embed_tokens(input_ids.reshape(-1))
+        selection = HyV4ServingIndexerState()
+        captures = {}
+        for i, layer in enumerate(self.model.layers):
+            attn = getattr(layer.self_attn, "module", layer.self_attn)
+
+            def attn_fn(
+                normed,
+                _attn=attn,
+                _ctx=attention_contexts[i],
+                _full=self.config.indexer_types[i] == "full",
+            ):
+                return verify_sparse_mla(
+                    _attn, normed, cos, sin, causal_lengths=lengths,
+                    context=_ctx, indexer_state=selection,
+                    full=_full,
+                )
+
+            x = hy4_layer_body(
+                hidden_states=x, hc_attn_pre=layer.hc_attn_layer,
+                hc_mlp_pre=layer.hc_mlp_layer, input_layernorm=layer.input_layernorm,
+                post_attention_layernorm=layer.post_attention_layernorm,
+                attn_fn=attn_fn, mlp_fn=layer.mlp, hc_mult=self.config.hc_mult,
+                hidden_size=self.config.hidden_size,
+            )
+            if i in capture_layer_indices:
+                captures[i] = self.model.hc_head(x) if capture_collapse_ihc else x.clone()
+        hidden = self.model.norm(self.model.hc_head(x))
+        return dict(
+            logits=project_lm_head(self.lm_head, hidden,
+                                   enable_fp32=self.config.enable_lm_head_fp32),
+            hidden_states=hidden, captured_hidden_states=captures,
+        )
 
     def forward(self, input_ids: torch.Tensor,
                 attention_mask: Optional[torch.Tensor] = None,
