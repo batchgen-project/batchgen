@@ -74,6 +74,12 @@ def _signature_errors(
             f"{where}: must be a plain instance method, "
             f"got {type(member).__name__}"
         ]
+    if inspect.iscoroutinefunction(member):
+        return [f"{where}: must be a synchronous method, got coroutine function (async def)"]
+    if inspect.isasyncgenfunction(member):
+        return [f"{where}: must be a synchronous method, got async generator function"]
+    if inspect.isgeneratorfunction(member):
+        return [f"{where}: must be a synchronous method, got generator function"]
     errors: List[str] = []
     params = list(
         inspect.signature(member, follow_wrapped=False).parameters.values()

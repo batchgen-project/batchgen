@@ -134,3 +134,51 @@ def test_kimi_linear_hooks_declare_prefill_profile_key():
     assert mgr.prefill_profile_debug_key() == "k3_prefill_profile"
     assert mgr.prefill_lmhead_fp32_debug_key() is None
     assert mgr.legacy_decode_uses_mask_position_ids() is False
+
+
+def _make_valid_sync_manager_cls():
+    namespace = {}
+    for hook_name, params in MODEL_HOOK_SIGNATURES.items():
+        sig = ", ".join(params)
+        body = "self.released = True" if hook_name == "release_class_level_buffers" else "return None"
+        exec(f"def {hook_name}({sig}):\n    {body}\n", namespace)
+    return type("ValidSyncManager", (), {name: namespace[name] for name in MODEL_HOOK_SIGNATURES})
+
+
+def test_async_and_generator_lifecycle_hooks_are_rejected_and_sync_cleanup_executes():
+    base_cls = _make_valid_sync_manager_cls()
+    ok_mgr = base_cls()
+    ok_mgr.released = False
+    assert verify_model_hooks(ok_mgr) == []
+    verify_manager_model_hooks(parallel_manager=ok_mgr)
+    ok_mgr.release_class_level_buffers()
+    assert ok_mgr.released is True
+
+    class AsyncCleanupManager(base_cls):
+        async def release_class_level_buffers(self):
+            self.released = True
+
+    async_errors = verify_model_hooks(AsyncCleanupManager())
+    assert len(async_errors) == 1
+    assert "release_class_level_buffers" in async_errors[0]
+    assert "synchronous" in async_errors[0]
+    with pytest.raises(RuntimeError, match="model hook contract failed"):
+        verify_manager_model_hooks(parallel_manager=AsyncCleanupManager())
+
+    class GeneratorCleanupManager(base_cls):
+        def release_class_level_buffers(self):
+            self.released = True
+            yield
+
+    gen_errors = verify_model_hooks(GeneratorCleanupManager())
+    assert len(gen_errors) == 1
+    assert "generator" in gen_errors[0]
+
+    class AsyncGenCleanupManager(base_cls):
+        async def release_class_level_buffers(self):
+            self.released = True
+            yield
+
+    agen_errors = verify_model_hooks(AsyncGenCleanupManager())
+    assert len(agen_errors) == 1
+    assert "async generator" in agen_errors[0]

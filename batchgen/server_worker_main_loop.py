@@ -705,7 +705,12 @@ def _destroy_process_groups_in_creation_order() -> None:
 	creation order first establishes one globally acyclic teardown order across
 	every rank before tearing down WORLD.
 	"""
-	from torch.distributed.distributed_c10d import GroupMember, _world
+	c10d = sys.modules.get("torch.distributed.distributed_c10d")
+	if c10d is None:
+		dist.destroy_process_group()
+		return
+	GroupMember = c10d.GroupMember
+	_world = c10d._world
 
 	world_pg = GroupMember.WORLD
 	subgroups = [

@@ -85,11 +85,19 @@ def test_destroy_process_groups_uses_reverse_numeric_order_before_world(monkeypa
     fn = _load_top_level_func(
         "batchgen/server_worker_main_loop.py",
         "_destroy_process_groups_in_creation_order",
-        {"dist": fake_dist},
+        {"dist": fake_dist, "sys": sys},
     )
     fn()
 
     assert destroyed == [dp12, dp11, dp5, tp2, tp1, None]
+
+    # Signal-invoked helper must perform zero runtime imports (no import-lock deadlock).
+    tree = ast.parse((ROOT / "batchgen/server_worker_main_loop.py").read_text(encoding="utf-8"))
+    func_node = next(
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_destroy_process_groups_in_creation_order"
+    )
+    assert not any(isinstance(n, (ast.Import, ast.ImportFrom)) for n in ast.walk(func_node))
 
 
 def test_prefix_cache_debug_stats_is_declared_k12_rewarm_key():
