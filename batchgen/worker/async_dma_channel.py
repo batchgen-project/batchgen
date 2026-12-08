@@ -96,6 +96,11 @@ class DecodeRoundAsyncChannel:
         self._failed_offload_epochs: set[int] = set()
 
     @property
+    def failed_offload_epochs(self) -> frozenset[int]:
+        """Sticky failures remain visible even after deferred messages are taken."""
+        return frozenset(self._failed_offload_epochs)
+
+    @property
     def retired_offload_watermarks(self) -> tuple[tuple[int, int], ...]:
         """Successful (step_id, row_epoch) watermarks, one per epoch."""
         return tuple((step, epoch) for epoch, step in self._retired_offload_watermarks.items())

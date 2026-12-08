@@ -37,6 +37,8 @@ state across module boundaries.
 | Step observability, prefix-cache metrics, host-resource fields, drain telemetry | `batchgen/worker/step_observability_engine.py` | `process` | Owns Nsight capture window counters & phase clock; exposes `emit_prefix_cache_metric_for_ctx` |
 | Decoupled GPU decode wave driver, step replay, deferred readback/sampling harvest | `batchgen/worker/decode_engine.py` | `round` | Explicit parameters; zero worker references |
 | Round-owned async H2D/D2H DMA channel & cohort-shutdown quiesce | `batchgen/worker/async_dma_channel.py` | `round` | Owns `DecodeRoundAsyncChannel` and `quiesce_decode_for_cohort_shutdown` |
+| Per-step integer vote transport and replica consensus | `batchgen/worker/step_control_transport.py` | `round` | L3; one preallocated in-flight slot; non-blocking polling; waits only at explicit boundaries. GPU measurement selects one multi-rank backend before Stage 3 merge. |
+| Per-step CPU overlap bounds, completion delivery and lazy reclamation | `batchgen/worker/per_step_overlap_controller.py` | `round` | L3; identities and epochs guard every transition; physical release follows consensus and forward plus both offload events. Injected actions follow the fixed control order. |
 | Resident device sampling-parameter tensors & cast host decisions | `batchgen/worker/sampling_residency.py` | `round` | Rebuilds only on composition/row epoch change |
 | Depth-1 deferred sampled-token readback ring & CUDA events | `batchgen/worker/deferred_readback.py` | `round` | Overlaps decode step replay with host harvesting |
 | Admission transition API exports | `batchgen/worker/admission/__init__.py` | `stateless` | Re-exports transition types and their application API |

@@ -6,7 +6,6 @@ are opaque: constructing or validating a contract never reads a device value.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from enum import IntFlag
 from typing import Any, Protocol, Sequence, runtime_checkable
@@ -39,7 +38,7 @@ def required_new_logical_pages(
     if page_size == 0:
         raise ValueError("page_size must be positive")
     return max(
-        0, math.ceil(write_right_endpoint / page_size) - mapped_logical_pages
+        0, (write_right_endpoint + page_size - 1) // page_size - mapped_logical_pages
     )
 
 
