@@ -125,6 +125,8 @@ class StepMetadata:
     position_ids: Optional[Any] = None
     cur_batch: Optional[Any] = None
     cache_seqlens: Optional[Any] = None
+    cache_seqlens_cpu: Optional[Any] = None
+    flashinfer_plans: Optional[Any] = None
     max_seqlen: Optional[Any] = None
 
 

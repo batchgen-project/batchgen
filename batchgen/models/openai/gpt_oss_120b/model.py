@@ -1621,6 +1621,14 @@ class GptOssModel(nn.Module):
 
         hidden_states = inputs_embeds
 
+        from batchgen.models.attention_plans import prepare_gqa
+        from batchgen.models.spec_verify_contexts import current_gpt_verify_context
+        prepare_gqa(
+            self, device=hidden_states.device, dtype=hidden_states.dtype,
+            batch=batch_size, query_length=seq_length,
+            verify_context=current_gpt_verify_context() if verify else None,
+        )
+
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
         next_cache = () if use_cache else None
@@ -1792,6 +1800,12 @@ class GptOss(nn.Module):
             attentions=outputs[3],
             **({"captured_hidden_states": outputs[4]} if capture_layer_indices else {}),
         )
+
+    def prepare_attention(self, input_ids):
+        """Prepare shared attention metadata before the packed prefill layer loop."""
+        from batchgen.models.attention_plans import prepare_gqa
+        prepare_gqa(self.model, device=input_ids.device, dtype=self.model.embed_tokens.weight.dtype,
+                    batch=1, query_length=input_ids.numel())
 
     def verify_forward(
         self,

@@ -197,6 +197,7 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                 shared_resources={"moe_pool": moe_pool} if moe_pool is not None else {},
             )
         else:
+            flashinfer_graph_plans = {}
             for layer_idx, decoder_layer in enumerate(model.model.layers):
                 attn_wrapper = decoder_layer.self_attn
                 seg = FullAttnSegment(
@@ -207,6 +208,8 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                     max_pages,
                     page_size_tokens,
                 )
+                seg.flashinfer_graph_plans = flashinfer_graph_plans
+                seg.flashinfer_attentions = [layer.self_attn for layer in model.model.layers]
                 attn_segments[f"layer_{layer_idx}_full_attn"] = seg
             bundle = SegmentBundle(
                 attn=attn_segments,

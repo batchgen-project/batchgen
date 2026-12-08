@@ -328,6 +328,9 @@ class _PhaseModel(HyV4ForCausalLM):
     def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None):
         """Model-owned packed prefill pass preserving iHC carrier, shared DSA selection, and fp32 lm_head."""
         hidden_states = self.model.embed_tokens(input_ids.reshape(-1))
+        from batchgen.models.attention_plans import prepare_mla_prefill
+        prepare_mla_prefill(self.model, device=hidden_states.device, dtype=hidden_states.dtype)
+
         indexer_selection = HyV4IndexerSelection()
         for layer_idx, layer in enumerate(self.model.layers):
             hidden_states = layer(

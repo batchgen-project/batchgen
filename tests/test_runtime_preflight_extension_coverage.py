@@ -27,6 +27,7 @@ _EXT = re.compile(r"^batchgen_kernels\.\w+\._C_\w+$")
 # The model packages that implement each contract's generation path.
 _MODEL_PACKAGES = {
     "gpt_oss": ("batchgen.models.openai.gpt_oss_120b",),
+    "hy_v4_vl": ("batchgen.models.hy.hy_v4",),
     "glm_moe_dsa": ("batchgen.models.glm.glm5",),
     "glm_moe_dsa_5_2": ("batchgen.models.glm.glm5",),
     "glm_moe_dsa_5_3": ("batchgen.models.glm.glm5",),
@@ -71,6 +72,9 @@ _K31_ONLY_INDEXER = {
     "batchgen_kernels.attention._C_dsa_fast_topk",
 }
 _OFF_PATH = {
+    # HY4 uses its own projections and no Hadamard transform; these are
+    # GLM-only exports of the shared DSA package, as for Kimi-K3.1.
+    "hy_v4_vl": _GLM5_ONLY_INDEXER,
     "kimi_linear": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER,
     "kimi_k3": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER,
     "kimi_k31": _GLM5_ONLY_INDEXER,
@@ -260,6 +264,26 @@ def test_non_hopper_device_skips_only_hopper_extensions(monkeypatch):
     imported = _run_with_device(monkeypatch, "gpt_oss", (10, 0))
     assert "batchgen_kernels.moe._C_expert_mxfp4_wgmma" not in imported
     assert "batchgen_kernels.moe._C_mxfp4_dequant_cute" in imported
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("model_type", sorted(preflight._BLACKWELL_CONTRACTS))
+def test_blackwell_imports_selected_extensions(monkeypatch, model_type, capability):
+    imported = _run_with_device(monkeypatch, model_type, capability)
+    contract = preflight._contract_for_capability(model_type, capability)
+    assert set(contract.modules) <= set(imported)
+    assert {name for name in imported if _EXT.match(name)} == set(contract.extensions)
+    assert "flash_attn_interface" not in imported
+    assert "batchgen_kernels.attention._C_gqa_mha_decode_bf16" not in imported
+
+
+@pytest.mark.parametrize("model_type", ["gpt_oss", "hy_v4_vl", "glm_moe_dsa_5_3"])
+def test_blackwell_checks_deepgemm(monkeypatch, model_type):
+    _run_with_device(monkeypatch, model_type, (10, 3))
+    calls = []
+    monkeypatch.setattr(preflight, "_check_deepgemm", lambda: calls.append("deepgemm"))
+    preflight.run_runtime_preflight(SimpleNamespace(model="m"))
+    assert calls == ["deepgemm"]
 
 
 def test_missing_moe_extension_fails_preflight(monkeypatch):

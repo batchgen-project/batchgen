@@ -58,6 +58,7 @@ def batchgen_gqa_decode_bf16(
     sinks: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     sliding_window: Optional[int] = None,
+    flashinfer_plan=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GQA decode with automatic backend selection.
 
@@ -82,6 +83,13 @@ def batchgen_gqa_decode_bf16(
             lse: Log-sum-exp values or None
     """
     global _backend_logged
+
+    from . import flashinfer_gqa
+    if flashinfer_gqa.is_blackwell():
+        return flashinfer_gqa.paged(
+            q, k_cache, v_cache, flashinfer_plan=flashinfer_plan,
+            sinks=sinks, softmax_scale=softmax_scale, sliding_window=sliding_window,
+        )
 
     if _check_custom_kernel():
         if not _backend_logged:
@@ -128,4 +136,5 @@ def batchgen_gqa_decode_bf16(
         q, k_cache, v_cache, cache_seqlens, block_table,
         sinks=sinks, softmax_scale=softmax_scale,
         sliding_window=sliding_window,
+        flashinfer_plan=flashinfer_plan,
     )

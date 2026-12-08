@@ -433,6 +433,7 @@ def decode_dense_mla(
     cache_seqlens: torch.Tensor,
     *,
     schedule: Optional[DecodeSchedule] = None,
+    flashinfer_plan=None,
 ) -> torch.Tensor:
     """Dense paged absorbed MLA decode via FlashMLA + exact FP32 learnable sink."""
     q_abs = absorb_q(module, q_nope)
@@ -445,6 +446,7 @@ def decode_dense_mla(
         module.config.kv_lora_rank,
         float(module.softmax_scale),
         schedule=schedule,
+        flashinfer_plan=flashinfer_plan,
         return_lse=True,
     )
     return finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)
@@ -515,9 +517,9 @@ def prefill_dense_varlen_mla(
     new_kv: torch.Tensor,
     cu_seqlens: torch.Tensor,
     max_seqlen: int,
+    *, flashinfer_plan=None,
 ) -> torch.Tensor:
     """Packed dense causal prefill (``max_seqlen <= index_topk``) via FA3 varlen."""
-    from flash_attn_interface import _flash_attn_forward
 
     t = hidden_2d.shape[0]
     h_local = module.num_heads
@@ -533,33 +535,42 @@ def prefill_dense_varlen_mla(
         dim=-1,
     ).contiguous()
     v = v.contiguous()
-    out, lse, *_ = _flash_attn_forward(
-        q=q,
-        k=k,
-        v=v,
-        k_new=None,
-        v_new=None,
-        qv=None,
-        out=None,
-        cu_seqlens_q=cu_seqlens,
-        cu_seqlens_k=cu_seqlens,
-        cu_seqlens_k_new=None,
-        seqused_q=None,
-        seqused_k=None,
-        max_seqlen_q=int(max_seqlen),
-        max_seqlen_k=int(max_seqlen),
-        page_table=None,
-        kv_batch_idx=None,
-        leftpad_k=None,
-        rotary_cos=None,
-        rotary_sin=None,
-        seqlens_rotary=None,
-        q_descale=None,
-        k_descale=None,
-        v_descale=None,
-        softmax_scale=float(module.softmax_scale),
-        causal=True,
-    )
+    from batchgen.attention.gqa.flashinfer_gqa import is_blackwell, ragged_attention
+    if is_blackwell():
+        out, lse = ragged_attention(
+            q, k, v, flashinfer_plan=flashinfer_plan,
+            softmax_scale=float(module.softmax_scale), return_lse=True,
+        )
+    else:
+        from flash_attn_interface import _flash_attn_forward
+
+        out, lse, *_ = _flash_attn_forward(
+            q=q,
+            k=k,
+            v=v,
+            k_new=None,
+            v_new=None,
+            qv=None,
+            out=None,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            cu_seqlens_k_new=None,
+            seqused_q=None,
+            seqused_k=None,
+            max_seqlen_q=int(max_seqlen),
+            max_seqlen_k=int(max_seqlen),
+            page_table=None,
+            kv_batch_idx=None,
+            leftpad_k=None,
+            rotary_cos=None,
+            rotary_sin=None,
+            seqlens_rotary=None,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            softmax_scale=float(module.softmax_scale),
+            causal=True,
+        )
     return finish_dense_with_sink(module, out, lse, hidden_2d)
 
 

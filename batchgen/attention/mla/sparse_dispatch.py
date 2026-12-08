@@ -28,6 +28,9 @@ Backends (resolved once per process from the device capability):
             prefill: ``flash_mla.flash_mla_sparse_fwd`` on its legacy SM10x
             kernels (``d_qk`` 576), query heads zero-padded to the kernel's
             64/128 head tile, ``topk_length`` = the active length.
+On Blackwell, requests for LSE use the sparse BF16 FlashMLA kernel in both
+phases. Decode passes a flat view of the same paged KV storage; natural-log
+statistics are returned as [N, H, 1] without scaling.
 Anything else fails loud.
 """
 
@@ -169,7 +172,22 @@ def _trtllm_sparse_decode(q_pe, q_latent, blocked_k, token_rows, lengths, softma
     )
 
 
-def _flashmla_sparse_prefill(q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale):
+def dense_token_rows(page_table, cache_seqlens, page_size, max_tokens):
+    """Select a complete dense prefix for the graph-capturable sparse kernel.
+
+    The caller's dense regime guarantees every length is <= max_tokens. Only
+    integer metadata is materialized; the latent KV cache remains a view.
+    """
+    offsets = torch.arange(max_tokens, dtype=torch.int32, device=page_table.device)
+    columns = (offsets // page_size).clamp(max=page_table.shape[1] - 1)
+    pages = page_table[:, columns]
+    rows = pages * page_size + offsets % page_size
+    rows = torch.where(offsets[None, :] < cache_seqlens[:, None], rows, -1)
+    return rows.to(torch.int32), cache_seqlens.to(torch.int32)
+
+
+def _flashmla_sparse_prefill(q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale,
+                             *, return_lse=False):
     from flash_mla import flash_mla_sparse_fwd
 
     total, _, num_heads, lora = q_latent.shape
@@ -193,13 +211,14 @@ def _flashmla_sparse_prefill(q_pe, q_latent, kv_rows, token_rows, lengths, softm
         )
     kv = kv_rows.view(-1, 1, width)
     out = q_latent.new_empty((total, 1, num_heads, lora))
+    lse = torch.empty((total, num_heads, 1), dtype=torch.float32, device=q_latent.device) if return_lse else None
     for start in range(0, total, _FLASHMLA_PREFILL_ROW_CHUNK):
         end = min(start + _FLASHMLA_PREFILL_ROW_CHUNK, total)
         rows = end - start
         query = q_latent.new_zeros((rows, head_tile, width))
         query[:, :num_heads, :lora] = q_latent[start:end, 0]
         query[:, :num_heads, lora:] = q_pe[start:end, 0]
-        chunk = flash_mla_sparse_fwd(
+        result = flash_mla_sparse_fwd(
             query,
             kv,
             token_rows[start:end].to(torch.int32).contiguous().view(rows, 1, topk),
@@ -207,9 +226,15 @@ def _flashmla_sparse_prefill(q_pe, q_latent, kv_rows, token_rows, lengths, softm
             d_v=lora,
             topk_length=lengths[start:end].to(torch.int32).contiguous(),
             use_legacy=True,
-            return_log2_lse=False,
-        )[0]
-        out[start:end, 0] = chunk[:, :num_heads]
+            return_log2_lse=None if return_lse else False,
+        )
+        out[start:end, 0] = result[0][:, :num_heads]
+        if return_lse:
+            # FlashMLA returns natural-log [query, head] statistics.
+            lse[start:end, :, 0] = result[2][:, :num_heads]
+    if return_lse:
+        empty = lengths == 0
+        return out.masked_fill(empty[:, None, None, None], 0), lse.masked_fill(empty[:, None, None], -torch.inf)
     return out
 
 
@@ -249,9 +274,9 @@ def sparse_mla_decode(
             num_splits=num_splits,
         )
     if return_lse:
-        raise NotImplementedError(
-            "sparse_mla_decode(return_lse=True) is not implemented for backend "
-            f"{_backend()!r}"
+        return _flashmla_sparse_prefill(
+            q_pe, q_latent, blocked_k.view(-1, blocked_k.shape[-1]),
+            token_rows, lengths, softmax_scale, return_lse=True,
         )
     return _trtllm_sparse_decode(q_pe, q_latent, blocked_k, token_rows, lengths, softmax_scale)
 
@@ -274,9 +299,6 @@ def sparse_mla_prefill(
             q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale,
             return_lse=return_lse,
         )
-    if return_lse:
-        raise NotImplementedError(
-            "sparse_mla_prefill(return_lse=True) is not implemented for backend "
-            f"{_backend()!r}"
-        )
-    return _flashmla_sparse_prefill(q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale)
+    return _flashmla_sparse_prefill(
+        q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale, return_lse=return_lse
+    )

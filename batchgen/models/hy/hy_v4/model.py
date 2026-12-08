@@ -653,6 +653,10 @@ class HyV4Model(nn.Module):
         validate_capture_layers(capture_layer_indices, len(self.layers))
         captures = {} if capture_layer_indices else None
         hidden_states = self.embed_tokens(input_ids.reshape(-1))
+        from batchgen.models.attention_plans import prepare_mla_prefill, prepare_mla_decode
+        prepare_mla_prefill(self, device=hidden_states.device, dtype=hidden_states.dtype)
+        prepare_mla_decode(self, device=hidden_states.device, dtype=hidden_states.dtype)
+
         indexer_selection = HyV4IndexerSelection()
         for layer_idx, layer in enumerate(self.layers):
             hidden_states = layer(hidden_states,

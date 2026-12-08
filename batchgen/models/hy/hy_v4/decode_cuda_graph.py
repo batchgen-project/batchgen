@@ -944,7 +944,19 @@ class HyV4DecodeStepGraph:
             and self.model_config.qk_rope_head_dim == 64
             and self.device.type == "cuda"
         )
-        if not sparse and not use_triton_mla:
+        from batchgen.attention.gqa.flashinfer_gqa import is_blackwell
+        blackwell_dense = not sparse and not use_triton_mla and is_blackwell()
+        if blackwell_dense:
+            # FlashInfer MLA's CPU schedule embeds exact lengths. Graph replay
+            # instead uses the BF16 sparse kernel over the complete dense prefix;
+            # this regime is bounded by index_topk and keeps KV storage unchanged.
+            from batchgen.attention.mla.sparse_dispatch import dense_token_rows
+            rows, lengths = dense_token_rows(
+                st.page_table, st.cache_seqlens, self._page_size, self.index_topk,
+            )
+            st.physical.copy_(rows)
+            st.valid_lengths.copy_(lengths)
+        elif not sparse and not use_triton_mla:
             mla_schedule = decode_schedule(st.cache_seqlens, int(first_attn.num_heads))
         elif sparse:
             mqa_schedule_meta = paged_mqa_step_prologue_out(
@@ -1055,7 +1067,7 @@ class HyV4DecodeStepGraph:
                     st.valid_lengths,
                     float(attn.softmax_scale),
                 )
-            elif sparse:
+            elif sparse or blackwell_dense:
                 q_abs = absorb_q(attn, q_nope)
                 fa3_splits = 0 if bucket <= _FA3_AUTOSPLIT_MAX_BUCKET else 1
                 o_latent, lse = sparse_mla_decode(

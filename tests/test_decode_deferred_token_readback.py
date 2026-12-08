@@ -779,7 +779,9 @@ def _bind_metadata(deferred):
 
     fake_cuda = SimpleNamespace(Event=Ev, current_stream=lambda d: "stream")
     fake_torch = SimpleNamespace(cuda=fake_cuda, int64=torch.int64)
-    ns = {"torch": fake_torch,
+    from batchgen.models.wrappers import phase_state
+    target = type("MetadataTarget", (), {})
+    ns = {"torch": fake_torch, "phase_state": phase_state, "AttnWrapperBase": target,
           # The worker reads the flag as a module attribute (single
           # definition on decode_engine, flippable at runtime).
           "_decode_engine": SimpleNamespace(
@@ -802,6 +804,7 @@ def _bind_metadata(deferred):
     bind(rows, [5, 6])        # seed: staging copy
     bind(rows, [6, 7])        # +1 everywhere: on-device advance, no staging
     bind(rows, [6, 8])        # a frozen (finished) row: staging rewrite
+    assert phase_state.get_phase_state(target).cache_seqlens_cpu == (6, 8)
     return worker, events
 
 

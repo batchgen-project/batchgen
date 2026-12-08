@@ -1,0 +1,260 @@
+"""FlashInfer attention adapters for capability 10.x devices.
+
+The workspace is shared by sequential attention calls on each device's compute
+stream. Page metadata has a shape-derived capacity: unused indices after the
+last indptr are ignored, avoiding a device-dependent allocation or host read.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+
+from .sink_correction import apply_sink_correction
+
+
+MODULE_CONTRACT = {
+    "purpose": "Adapt ragged and paged FlashInfer attention to the GQA tensor and sink contracts.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("_WORKSPACES",),
+    "allowed_collaborators": ("batchgen.attention.gqa.sink_correction",),
+}
+
+_WORKSPACE_BYTES = 128 * 1024 * 1024
+_WORKSPACES: dict[torch.device, torch.Tensor] = {}
+
+
+def is_blackwell() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+
+
+def workspace(device: torch.device) -> torch.Tensor:
+    """Return the process-lifetime scratch buffer for an explicit device."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    buffer = _WORKSPACES.get(device)
+    if buffer is None:
+        buffer = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        _WORKSPACES[device] = buffer
+    return buffer
+
+
+def _window_left(sliding_window: int | None) -> int:
+    return sliding_window - 1 if sliding_window is not None and sliding_window > 0 else -1
+
+
+def _paged_kv_metadata(
+    page_table: torch.Tensor, cache_seqlens: torch.Tensor, page_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compact page IDs into fixed-capacity CSR without device-to-host reads.
+
+    Empty rows use one token in page zero; their result must be masked by the
+    caller. This also avoids dereferencing a padding row's sentinel page ID.
+    The caller guarantees nonempty rows fit the table and reference live pages.
+    """
+    batch, max_pages = page_table.shape
+    if batch == 0 or max_pages == 0 or page_size <= 0:
+        raise ValueError("paged attention requires a nonempty page table and positive page size")
+    lengths = cache_seqlens.to(dtype=torch.int32).clamp(min=1)
+    pages = (lengths + page_size - 1) // page_size
+    indptr = torch.cat((pages.new_zeros(1), pages.cumsum(0, dtype=torch.int32)))
+    offsets = torch.arange(batch * max_pages, dtype=torch.int32, device=page_table.device)
+    rows = torch.searchsorted(indptr[1:], offsets, right=True).clamp(max=batch - 1)
+    columns = (offsets - indptr[rows]).clamp(min=0, max=max_pages - 1)
+    indices = page_table[rows, columns].to(dtype=torch.int32)
+    indices = torch.where((offsets < indptr[-1]) & (cache_seqlens[rows] > 0), indices, 0)
+    last_len = (lengths - 1) % page_size + 1
+    return indptr, indices, last_len
+
+
+def _cpu_indices(value: torch.Tensor, name: str) -> torch.Tensor:
+    if value.device.type != "cpu":
+        raise ValueError(f"{name} must be CPU metadata prepared before the attention loop")
+    if value.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"{name} must contain integer indices")
+    return value.to(dtype=torch.int32).contiguous()
+
+
+def _validate_indptr(qo, kv=None):
+    if qo.ndim != 1 or qo.numel() < 2 or int(qo[0]) != 0 or bool((qo.diff() < 0).any()):
+        raise ValueError("query indptr must start at zero and be nondecreasing")
+    if kv is not None and (kv.shape != qo.shape or int(kv[0]) != 0 or bool((kv.diff() < 0).any())):
+        raise ValueError("KV indptr must match query rows and be nondecreasing from zero")
+
+
+@dataclass
+class FlashInferPlan:
+    """A caller-owned plan, with stable metadata addresses for graph replay.
+
+    Planning and refresh belong to the step boundary. Layers may only run it.
+    The paged backend disables split KV, so a CPU-planned upper bound can
+    schedule a speculative step whose exact lengths remain on the device.
+    The kernel reads refreshed device indptr/last-page lengths, never the bound.
+    """
+
+    wrapper: object
+    kind: str
+    signature: tuple
+    valid_queries: torch.Tensor
+    query_rows: torch.Tensor
+    metadata: tuple = ()
+
+    def refresh_paged(self, page_table, cache_seqlens):
+        """Refresh exact device lengths once before the layer loop, without D2H."""
+        indptr, indices, last_len = _paged_kv_metadata(
+            page_table, cache_seqlens, self.signature[-1]
+        )
+        for target, source in zip(self.metadata, (indptr, indices, last_len)):
+            if source.shape != target.shape:
+                raise ValueError("page-table capacity changed; prepare a new attention plan")
+            target.copy_(source)
+        self.valid_queries.copy_(cache_seqlens[self.query_rows] > 0)
+
+
+def prepare_ragged(
+    cu_seqlens_q, cu_seqlens_k, *, num_q_heads, num_kv_heads,
+    head_dim_qk, head_dim_vo=None, dtype, device, softmax_scale=None,
+    sliding_window=None, previous=None,
+):
+    """Plan once from CPU cumulative lengths, outside graph capture/layer loops."""
+    import flashinfer
+
+    qo = _cpu_indices(cu_seqlens_q, "cu_seqlens_q")
+    kv = _cpu_indices(cu_seqlens_k, "cu_seqlens_k")
+    _validate_indptr(qo, kv)
+    _validate_indptr(qo)
+    device = torch.device(device)
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("FlashInfer planning must precede CUDA graph capture")
+    head_dim_vo = head_dim_qk if head_dim_vo is None else head_dim_vo
+    scale = head_dim_qk ** -0.5 if softmax_scale is None else softmax_scale
+    signature = (int(qo[-1]), len(qo), num_q_heads, num_kv_heads,
+                 head_dim_qk, head_dim_vo, dtype, device, _window_left(sliding_window), scale)
+    if previous is None or previous.signature != signature or previous.kind != "ragged":
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(workspace(device), kv_layout="NHD")
+        rows = torch.repeat_interleave(torch.arange(len(qo) - 1), qo.diff().long())
+        previous = FlashInferPlan(wrapper, "ragged", signature,
+                                  (kv.diff()[rows] > 0).to(device, non_blocking=True), rows.to(device, non_blocking=True))
+    else:
+        previous.query_rows.copy_(torch.repeat_interleave(torch.arange(len(qo) - 1), qo.diff().long()).to(device, non_blocking=True))
+        previous.valid_queries.copy_((kv.diff().repeat_interleave(qo.diff().long()) > 0).to(device, non_blocking=True))
+    previous.wrapper.plan(
+        qo, kv, num_q_heads, num_kv_heads, head_dim_qk,
+        head_dim_vo=head_dim_vo, causal=True, window_left=_window_left(sliding_window),
+        sm_scale=scale, q_data_type=dtype, kv_data_type=dtype, non_blocking=True,
+    )
+    return previous
+
+
+def prepare_paged(
+    qo_indptr, page_table, cache_seqlens, *, page_size, num_q_heads, num_kv_heads,
+    head_dim, dtype, device, softmax_scale=None, sliding_window=None, previous=None,
+):
+    """Plan from CPU rows; ``cache_seqlens`` may be exact reserved upper bounds.
+
+    When planning bounds, call ``refresh_paged`` with exact device lengths
+    before running any layer. Split KV is disabled so the schedule is invariant
+    to shorter KV lengths. Padding pages are never consumed by valid queries.
+    """
+    import flashinfer
+
+    qo = _cpu_indices(qo_indptr, "qo_indptr")
+    table = _cpu_indices(page_table, "page_table")
+    lengths = _cpu_indices(cache_seqlens, "cache_seqlens")
+    _validate_indptr(qo)
+    device = torch.device(device)
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("FlashInfer planning must precede CUDA graph capture")
+    if len(qo) != len(lengths) + 1 or table.shape[0] != len(lengths):
+        raise ValueError("query, KV lengths and page table must share the same row order")
+    if bool((lengths < 0).any()) or bool((lengths > table.shape[1] * page_size).any()):
+        raise ValueError("cache lengths exceed the prepared page-table capacity")
+    indptr, indices, last_len = _paged_kv_metadata(table, lengths, page_size)
+    scale = head_dim ** -0.5 if softmax_scale is None else softmax_scale
+    signature = (int(qo[-1]), len(qo), num_q_heads, num_kv_heads, head_dim,
+                 head_dim, dtype, device, _window_left(sliding_window), scale,
+                 table.shape[1], page_size)
+    if previous is None or previous.signature != signature or previous.kind != "paged":
+        qo_buf = qo.to(device, non_blocking=True)
+        buffers = tuple(value.to(device, non_blocking=True) for value in (indptr, indices, last_len))
+        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace(device), kv_layout="NHD", backend="fa2", use_cuda_graph=True,
+            qo_indptr_buf=qo_buf, paged_kv_indptr_buf=buffers[0],
+            paged_kv_indices_buf=buffers[1], paged_kv_last_page_len_buf=buffers[2],
+        )
+        rows = torch.repeat_interleave(torch.arange(len(lengths)), qo.diff().long())
+        previous = FlashInferPlan(wrapper, "paged", signature,
+                                  (lengths[rows] > 0).to(device, non_blocking=True), rows.to(device, non_blocking=True), buffers)
+    else:
+        previous.query_rows.copy_(torch.repeat_interleave(torch.arange(len(lengths)), qo.diff().long()).to(device, non_blocking=True))
+        previous.valid_queries.copy_((lengths.repeat_interleave(qo.diff().long()) > 0).to(device, non_blocking=True))
+    previous.wrapper.plan(
+        qo, indptr, indices, last_len, num_q_heads, num_kv_heads, head_dim, page_size,
+        causal=True, window_left=_window_left(sliding_window), sm_scale=scale,
+        q_data_type=dtype, kv_data_type=dtype, disable_split_kv=True, non_blocking=True,
+    )
+    return previous
+
+
+def _require_plan(plan, kind, q, k, softmax_scale, sliding_window):
+    if plan is None:
+        raise ValueError("Blackwell attention requires flashinfer_plan prepared from CPU metadata before the layer loop")
+    scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+    sig = plan.signature
+    if (plan.kind != kind or sig[0] != q.numel() // (q.shape[-2] * q.shape[-1])
+            or sig[2:5] != (q.shape[-2], k.shape[-2], q.shape[-1])
+            or sig[6:10] != (q.dtype, q.device, _window_left(sliding_window), scale)):
+        raise ValueError("FlashInfer plan does not match attention geometry, dtype, scale or window")
+    return plan
+
+
+def ragged_attention(q, k, v, *, flashinfer_plan, softmax_scale=None,
+                     sliding_window=None, return_lse=False):
+    """Run ragged attention; expose natural-log LSE in FA's [H, T] layout."""
+    plan = _require_plan(flashinfer_plan, "ragged", q, k, softmax_scale, sliding_window)
+    if v.shape[-1] != plan.signature[5] or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise ValueError("FlashInfer plan does not match KV dtype or value head dimension")
+    result = plan.wrapper.run(q, k, v, return_lse=return_lse)
+    if return_lse:
+        output, lse_b2 = result
+        lse = (lse_b2.float() * math.log(2.0)).transpose(0, 1).contiguous()
+        lse = lse.masked_fill(~plan.valid_queries[None, :], -torch.inf)
+    else:
+        output, lse = result, None
+    return output.masked_fill(~plan.valid_queries[:, None, None], 0), lse
+
+
+def prefill(q, k, v, *, flashinfer_plan, sinks=None, softmax_scale=None, sliding_window=None):
+    output, lse = ragged_attention(
+        q, k, v, flashinfer_plan=flashinfer_plan, softmax_scale=softmax_scale,
+        sliding_window=sliding_window, return_lse=sinks is not None,
+    )
+    if sinks is not None:
+        output = apply_sink_correction(output, lse, sinks)
+    return output, lse
+
+
+def paged(q, k_cache, v_cache, *, flashinfer_plan, sinks=None,
+          softmax_scale=None, sliding_window=None):
+    """Run decode [B, S, H, D] or extend [T, H, D], preserving FA's returns."""
+    plan = _require_plan(flashinfer_plan, "paged", q, k_cache, softmax_scale, sliding_window)
+    if (k_cache.shape[1] != plan.signature[-1] or k_cache.dtype != q.dtype
+            or v_cache.dtype != q.dtype or v_cache.shape != k_cache.shape):
+        raise ValueError("FlashInfer plan does not match paged KV geometry or dtype")
+    query = q.reshape(-1, q.shape[-2], q.shape[-1])
+    result = plan.wrapper.run(query, (k_cache, v_cache), return_lse=sinks is not None)
+    if sinks is None:
+        output, lse = result, None
+    else:
+        output, lse_b2 = result
+        lse_rows = (lse_b2.float() * math.log(2.0)).masked_fill(~plan.valid_queries[:, None], -torch.inf)
+        lse = (lse_rows.reshape(q.shape[0], q.shape[1], q.shape[2]).transpose(1, 2).contiguous()
+               if q.ndim == 4 else lse_rows.transpose(0, 1).contiguous())
+    output = output.reshape(q.shape)
+    if sinks is not None:
+        output = apply_sink_correction(output, lse, sinks)
+    valid = plan.valid_queries.reshape(*q.shape[:-2], 1, 1)
+    return output.masked_fill(~valid, 0), lse

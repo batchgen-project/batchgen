@@ -1098,6 +1098,19 @@ class GptOssAttnWrapper(AttnWrapperBase):
         if seqlens is None:
             seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 
+        from batchgen.attention.gqa import flashinfer_gqa
+        if flashinfer_gqa.is_blackwell():
+            if is_decode:
+                raise ValueError("Blackwell decode requires the paged KV serving path")
+            out, _ = flashinfer_gqa.prefill(
+                query.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim),
+                key.transpose(1, 2).reshape(-1, self.num_kv_heads, self.head_dim),
+                value.transpose(1, 2).reshape(-1, self.num_kv_heads, self.head_dim),
+                flashinfer_plan=(self.phase_state.flashinfer_plans or {}).get(self.sliding_window),
+                sinks=self.sinks, softmax_scale=self.scale, sliding_window=self.sliding_window,
+            )
+            return out.reshape(batch, seq_q, num_heads * head_dim)
+
         # Use GQA attention with sinks from batchgen/attention/gqa/
         output = gqa_attention_with_sinks(
             query=query,
@@ -1471,6 +1484,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 q=query, k_cache=k_cache_layer, v_cache=v_cache_layer,
                 cache_seqlens=lengths.reshape(-1).to(torch.int32), block_table=page_table,
                 sinks=self.sinks, softmax_scale=self.scale, sliding_window=self.sliding_window,
+                flashinfer_plan=(self.phase_state.flashinfer_plans or {}).get(self.sliding_window),
             )
         else:
             from batchgen.attention.gqa.fa_extend import gqa_extend_fa
@@ -1481,6 +1495,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 page_table=page_table.repeat_interleave(seq_len, 0),
                 cu_seqlens_q=torch.arange(batch * seq_len + 1, device=query.device, dtype=torch.int32),
                 max_seqlen_q=1, sinks=self.sinks,
+                flashinfer_plan=(self.phase_state.flashinfer_plans or {}).get(self.sliding_window),
                 softmax_scale=self.scale, sliding_window=self.sliding_window,
             )
             if self.sinks is not None and lse is None:
@@ -1898,6 +1913,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 sinks=self.sinks,
                 softmax_scale=self.scale,
                 sliding_window=self.sliding_window,
+                flashinfer_plan=(self.phase_state.flashinfer_plans or {}).get(self.sliding_window),
             )
         elif prefix_reuse_mode:
             materialization.wait_for_layer(self.layer_idx)
@@ -1927,6 +1943,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 sinks=self.sinks,
                 softmax_scale=self.scale,
                 sliding_window=self.sliding_window,
+                flashinfer_plan=(self.phase_state.flashinfer_plans or {}).get(self.sliding_window),
             )
         else:
             attn_output, lse = gqa_prefill_fa(
@@ -1940,6 +1957,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 sinks=self.sinks,
                 softmax_scale=self.scale,
                 sliding_window=self.sliding_window,
+                flashinfer_plan=(self.phase_state.flashinfer_plans or {}).get(self.sliding_window),
             )
 
         # attn_output: [total_tokens, num_heads, head_dim]

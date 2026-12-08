@@ -97,6 +97,7 @@ class RuntimeContract:
     # non-WGMMA kernels there.
     hopper_extensions: tuple[str, ...] = ()
     require_deepgemm: bool = False
+    blackwell: RuntimeContract | None = None
 
 
 _COMMON_EXTENSIONS = (
@@ -175,12 +176,13 @@ _KDA_HOPPER_EXTENSIONS = _ext(
 # _C_gqa_mha_decode_bf16 is excluded: it is a sourceless prebuilt binary for
 # the Hopper decode path (its consumer falls back on any non-(9,0) device),
 # so it cannot be rebuilt for this lane and is not reachable on it.
+_BLACKWELL_COMMON_EXTENSIONS = tuple(
+    extension
+    for extension in _COMMON_EXTENSIONS
+    if extension != "batchgen_kernels.attention._C_gqa_mha_decode_bf16"
+)
 _SM103A_EXTENSIONS = (
-    tuple(
-        extension
-        for extension in _COMMON_EXTENSIONS
-        if extension != "batchgen_kernels.attention._C_gqa_mha_decode_bf16"
-    )
+    _BLACKWELL_COMMON_EXTENSIONS
     + (
         "batchgen_kernels.conv1d._C_causal_conv1d",
         "batchgen_kernels.attention._C_add_rmsnorm_fp8_quant",
@@ -220,6 +222,11 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             "attention._C_qkv_wgmma",
         ),
         require_deepgemm=True,
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "flash_mla", "libucx"),
+            extensions=_BLACKWELL_COMMON_EXTENSIONS + _ext("moe._C_mxfp4_dequant_cute"),
+            require_deepgemm=True,
+        ),
     ),
     "glm_moe_dsa": RuntimeContract(
         modules=("flash_attn_interface", "flash_mla", "libucx"),
@@ -241,6 +248,11 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                     + _DSA_MOE_WGMMA_EXTENSIONS),
         hopper_extensions=_DSA_FP8_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "flash_mla", "libucx"),
+            extensions=_SM103A_EXTENSIONS,
+            require_deepgemm=True,
+        ),
     ),
     "deepseek_v2": RuntimeContract(
         modules=("flash_attn", "libucx"),
@@ -310,14 +322,17 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             "attention._C_fused_q_split",
         ),
     ),
-    # HY4 A49B (text model of the hy_v4_vl checkpoint).  The current model
-    # package is the reference/eager path and imports no model-specific
-    # native kernels or flash modules; the contract therefore demands only
-    # the generic worker set.  The HY4 kernel slice (indexer scoring/top-k,
-    # sinks, pre-o_proj gate, vendored iHC) extends this entry when it lands.
+    # HY4 serving uses the page-split indexer and the grouped MoE path.
     "hy_v4_vl": RuntimeContract(
-        modules=("libucx",),
-        extensions=_COMMON_EXTENSIONS,
+        modules=("flash_attn_interface", "flash_mla", "libucx"),
+        extensions=(_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                    + _ext("common._C_mgn_ops")),
+        require_deepgemm=True,
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "flash_mla", "libucx"),
+            extensions=_BLACKWELL_COMMON_EXTENSIONS,
+            require_deepgemm=True,
+        ),
     ),
 }
 
@@ -353,6 +368,15 @@ _BLACKWELL_KIMI_CONTRACTS = {
     if model_type in _KIMI_MODEL_TYPES
 }
 
+_BLACKWELL_CONTRACTS = {
+    **_BLACKWELL_KIMI_CONTRACTS,
+    **{
+        model_type: contract.blackwell
+        for model_type, contract in _CONTRACTS.items()
+        if contract.blackwell is not None
+    },
+}
+
 
 def _detect_runtime_capability() -> tuple[tuple[int, int], int | None]:
     """Return one capability snapshot for backend and contract selection."""
@@ -380,8 +404,8 @@ def _contract_for_capability(
     model_type: str, capability: tuple[int, int]
 ) -> RuntimeContract:
     """Select the exact model contract from the one capability snapshot."""
-    if capability[0] == 10 and model_type in _BLACKWELL_KIMI_CONTRACTS:
-        return _BLACKWELL_KIMI_CONTRACTS[model_type]
+    if capability[0] == 10 and model_type in _BLACKWELL_CONTRACTS:
+        return _BLACKWELL_CONTRACTS[model_type]
     return _CONTRACTS[model_type]
 
 

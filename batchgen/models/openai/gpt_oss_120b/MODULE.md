@@ -53,3 +53,18 @@ The GPU pages must be writable for the candidate suffix. Verification runs
 through the eager layer path because existing per-layer graphs capture a
 single-token attention shape and a committed host-append contract. Multi-token
 whole-model graph capture and worker integration are outside this interface.
+
+## Blackwell attention plans
+
+The model entry prepares FlashInfer GQA plans from CPU sequence lengths and
+allocator page IDs before its layer loop. Packed and pooled prefill preserve
+host cumulative lengths; decode publishes a host length tuple; speculative
+verify uses the reserved CPU context bounds and refreshes exact lengths on the
+device. Layers share one plan per sliding window and only call `run()`.
+
+CUDA graph owners retain one plan per window and bucket, prepared before
+capture. With one query per row and split KV disabled, the schedule covers the
+fixed page-table capacity. Capture/replay refreshes device CSR metadata once
+before attention, without CPU reads or replanning. Each bucket retains its own
+metadata addresses; the 128 MiB scratch workspace is shared by sequential calls
+on the device compute stream. Empty rows use a safe page and are masked to zero.

@@ -2986,6 +2986,22 @@ class GPUPagedKVCacheManager:
 		page_counts = self._build_sequence_page_counts(slot_order)
 		return torch.tensor(page_counts, dtype=torch.int32, device="cpu")
 
+	def export_cpu_page_table(self, sequence_ids: Sequence[int]) -> torch.Tensor:
+		"""Snapshot host-owned page IDs in caller order for attention planning.
+
+		No device readback: allocator sequence state is authoritative on the CPU.
+		Match the device table capacity so graph metadata can be refreshed in place.
+		"""
+		self._ensure_initialized()
+		width = self._gpu_page_table_manager.gpu_table.shape[1]
+		table = torch.full((len(sequence_ids), width), -1, dtype=torch.int32)
+		for row, seq_id in enumerate(sequence_ids):
+			pages = self._get_sequence_state(seq_id).pages
+			if pages.device.type != "cpu":
+				raise RuntimeError("attention planning requires CPU-owned allocator page IDs")
+			table[row, :pages.numel()] = pages
+		return table
+
 	def get_padded_3d_page_pointers(
 		self,
 	) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:

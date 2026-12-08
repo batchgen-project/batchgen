@@ -9,6 +9,40 @@ import batchgen.runtime_preflight as preflight
 SITE = Path("/opt/conda/lib/python3.11/site-packages")
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("model_type", ["gpt_oss", "hy_v4_vl", "glm_moe_dsa_5_3"])
+def test_blackwell_attention_contracts(model_type, capability):
+    contract = preflight._contract_for_capability(model_type, capability)
+    common = tuple(
+        name for name in preflight._COMMON_EXTENSIONS
+        if name != "batchgen_kernels.attention._C_gqa_mha_decode_bf16"
+    )
+    expected = {
+        "gpt_oss": common + preflight._ext("moe._C_mxfp4_dequant_cute"),
+        "hy_v4_vl": common,
+        "glm_moe_dsa_5_3": preflight._SM103A_EXTENSIONS,
+    }
+    assert contract.modules == ("flashinfer", "flash_mla", "libucx")
+    assert contract.extensions == expected[model_type]
+    assert contract.hopper_extensions == ()
+    assert contract.require_deepgemm is True
+
+
+@pytest.mark.parametrize("model_type", sorted(preflight._CONTRACTS))
+def test_hopper_retains_its_exact_contract(model_type):
+    assert preflight._contract_for_capability(model_type, (9, 0)) is preflight._CONTRACTS[model_type]
+
+
+@pytest.mark.parametrize("model_type", sorted(preflight._BLACKWELL_KIMI_CONTRACTS))
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+def test_blackwell_kimi_contracts_remain_selected(model_type, capability):
+    contract = preflight._contract_for_capability(model_type, capability)
+    assert contract is preflight._BLACKWELL_KIMI_CONTRACTS[model_type]
+    assert contract.modules == ("flash_mla", "flashinfer")
+    assert contract.extensions == preflight._SM103A_EXTENSIONS
+    assert contract.require_deepgemm == preflight._CONTRACTS[model_type].require_deepgemm
+
+
 @pytest.mark.parametrize("version", ["2.13.0", "2.13.0+cu130"])
 def test_cu130_pinned_torch_passes(monkeypatch, version):
     monkeypatch.setenv("TORCH_CUDA_CHANNEL", "cu130")
@@ -323,6 +357,7 @@ _PAGE_SPLIT_DSA_CONTRACTS = {
     "glm_moe_dsa_5_2": "_GLM5_DSA_EXTENSIONS",
     "glm_moe_dsa_5_3": "_GLM5_DSA_EXTENSIONS",
     "kimi_k31": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
+    "hy_v4_vl": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
 }
 
 

@@ -77,6 +77,8 @@ class FullAttnSegment:
         # Page table dimensions for static buffer
         self.max_pages_per_seq = max_pages_per_seq
         self.page_size_tokens = page_size_tokens
+        self.flashinfer_graph_plans = {}
+        self.flashinfer_attentions = (attn_wrapper,)
 
     def _setup_wgmma_buffers(self, bucket_size: int) -> None:
         """Pre-allocate WGMMA scratch buffers + TMA descs. Must be called before graph capture."""
@@ -101,6 +103,12 @@ class FullAttnSegment:
     def get_static_input_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
         # Set up WGMMA buffers before graph capture (this is called before capture)
         self._setup_wgmma_buffers(bucket_size)
+        from batchgen.models.attention_plans import prepare_decode_graph_plans
+        prepare_decode_graph_plans(
+            self.flashinfer_attentions, batch=bucket_size,
+            max_pages=self.max_pages_per_seq, page_size=self.page_size_tokens,
+            device=self.qkv_weight.device, cache=self.flashinfer_graph_plans,
+        )
         return {
             "hidden_states": TensorSpec(
                 ("batch_size", 1, self.hidden_size), torch.bfloat16
@@ -148,6 +156,10 @@ class FullAttnSegment:
 
         B = hidden_states.shape[0]
         nvt = num_valid_tokens  # 1-element int32 device tensor
+        plans = self.flashinfer_graph_plans.get(B, {})
+        if self.layer_idx == 0:
+            for plan in plans.values():
+                plan.refresh_paged(page_table, cache_seqlens)
 
         # === Pre-attn: RMSNorm → QKV proj → split → reshape + RoPE ===
         normed = cuda_rmsnorm(hidden_states, self.ln_weight, self.ln_eps, num_valid_tokens=nvt)
@@ -203,6 +215,7 @@ class FullAttnSegment:
             cache_seqlens=cache_seqlens, block_table=page_table,
             sinks=self.sinks, softmax_scale=self.scale,
             sliding_window=self.sliding_window,
+            flashinfer_plan=plans.get(self.sliding_window),
         )
 
         # === O_proj ===
@@ -715,6 +728,7 @@ class WholeModelSegment:
         self.head_dim = attn0.head_dim
 
         # Per-layer KV buffers allocated in setup_static_buffers
+        self.flashinfer_graph_plans = {}
         self._kv_buffers = None
 
         # Use WGMMA fused kernel when available (SM90+)
@@ -803,6 +817,15 @@ class WholeModelSegment:
                 seg._fused_gate_warmed = True
 
     def get_static_input_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
+        from batchgen.models.attention_plans import prepare_decode_graph_plans
+        from batchgen.attention.gqa.flashinfer_gqa import is_blackwell
+        if is_blackwell():
+            manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
+            prepare_decode_graph_plans(
+                [layer.self_attn for layer in self.model.model.layers], batch=bucket_size,
+                max_pages=self.max_pages_per_seq, page_size=manager.config.page_size_tokens,
+                device=self.device, cache=self.flashinfer_graph_plans,
+            )
         return {
             "input_ids": TensorSpec(("batch_size", 1), torch.int64, fill_value=0),
             "cache_seqlens": TensorSpec(("batch_size",), torch.int32, fill_value=0),
@@ -838,6 +861,9 @@ class WholeModelSegment:
 
         B = input_ids.shape[0]
         model = self.model.model  # GptOssModel
+        plans = self.flashinfer_graph_plans.get(B, {})
+        for plan in plans.values():
+            plan.refresh_paged(page_table, cache_seqlens)
 
         # === Embedding ===
         hidden_states = model.embed_tokens(input_ids)  # [B, 1, H]
@@ -920,6 +946,7 @@ class WholeModelSegment:
                 cache_seqlens=cache_seqlens, block_table=page_table,
                 sinks=attn_wrapper.sinks, softmax_scale=attn_wrapper.scale,
                 sliding_window=attn_wrapper.sliding_window,
+                flashinfer_plan=plans.get(attn_wrapper.sliding_window),
             )
 
             # O_proj

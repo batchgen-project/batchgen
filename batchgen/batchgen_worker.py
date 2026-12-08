@@ -11345,6 +11345,7 @@ class BatchGenWorker:
 
 		self._decode_metadata_batch_key = batch_key
 		self._decode_metadata_cpu_seqlens = cache_seqlens_key
+		phase_state.bind_step(AttnWrapperBase, cache_seqlens_cpu=cache_seqlens_key)
 		return cache_view, position_view
 
 	def _bind_decode_attention_metadata_for_graph_config(

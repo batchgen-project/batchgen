@@ -190,6 +190,7 @@ def phase(monkeypatch, batch, seq_len, *, kv_heads=2, head_dim=4):
     )
     state = SimpleNamespace(
         phase="decode",
+        flashinfer_plans=None,
         gpu_paged_kv_manager=manager,
         cache_seqlens=torch.arange(batch, dtype=torch.int32) + 63 + seq_len,
         max_seqlen=512,
@@ -690,3 +691,36 @@ def test_released_shape_and_precision_contract():
     ) == (128, 4, 128)
     assert cfg.quantization == "mxfp4"
     assert cfg.pre_dequantize_weights is False
+
+
+def test_blackwell_verify_wrapper_consumes_prepared_plan(monkeypatch, cpu_ops):
+    from batchgen.attention.gqa import flashinfer_gqa as fi
+
+    class PagedWrapper:
+        def __init__(self, workspace, **kwargs):
+            self.plan_calls = 0
+            self.run_calls = 0
+        def plan(self, *args, **kwargs):
+            assert all(v.device.type == 'cpu' for v in args if isinstance(v, torch.Tensor))
+            self.plan_calls += 1
+        def run(self, q, kv, *, return_lse):
+            assert return_lse
+            self.run_calls += 1
+            return torch.ones_like(q), torch.zeros(q.shape[:2], dtype=torch.float32)
+
+    monkeypatch.setitem(sys.modules, 'flashinfer', SimpleNamespace(BatchPrefillWithPagedKVCacheWrapper=PagedWrapper))
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda: (10, 3))
+    obj = wrapper()
+    state, pages = phase(monkeypatch, 2, 3)
+    table = pages.flip(0).repeat_interleave(3, 0)
+    lengths = (state.cache_seqlens[:, None] - 3 + torch.arange(1, 4)).flatten()
+    plan = fi.prepare_paged(torch.arange(7, dtype=torch.int32), table, lengths,
+        page_size=64, num_q_heads=4, num_kv_heads=2, head_dim=4,
+        dtype=torch.bfloat16, device='cpu', softmax_scale=obj.scale, sliding_window=128)
+    state.flashinfer_plans = {128: plan}
+    with no_host_sync(monkeypatch):
+        output, _, _ = obj(torch.zeros(2, 3, 16, dtype=torch.bfloat16), verify=True)
+    assert output.shape == (2, 3, 16)
+    assert plan.wrapper.plan_calls == plan.wrapper.run_calls == 1
+    assert not cpu_ops.flash  # The Hopper callable is never reached.

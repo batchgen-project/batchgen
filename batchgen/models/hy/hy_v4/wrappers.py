@@ -417,7 +417,8 @@ class HyV4AttnWrapper(AttnWrapperBase):
             )
         else:
             out = prefill_dense_varlen_mla(
-                attn, hidden_2d, q_nope, q_rope, new_kv, cu_seqlens, max_seqlen
+                attn, hidden_2d, q_nope, q_rope, new_kv, cu_seqlens, max_seqlen,
+                flashinfer_plan=(ps.flashinfer_plans or {}).get("dense_mla"),
             )
         return out.view_as(hidden_states), None, None
 
@@ -959,6 +960,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 block_table,
                 seqlens_i32,
                 schedule=schedule,
+                flashinfer_plan=(ps.flashinfer_plans or {}).get("dense_mla_decode"),
             )
 
         if ps.kv_append_callback is not None:

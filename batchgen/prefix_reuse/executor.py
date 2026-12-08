@@ -61,6 +61,8 @@ class ChunkBatch:
     row_bounds: tuple[int, ...]  # cu_seqlens_q on the host
     max_seqlen_q: int
     max_cache_seqlen: int
+    page_table_cpu: torch.Tensor | None = None
+    cache_seqlens_cpu: torch.Tensor | None = None
     # Segments this chunk loads instead of computing; empty in every wave that
     # materializes nothing, which is every flag-off wave.
     materialized: tuple[MaterializedStage, ...] = ()
@@ -188,6 +190,8 @@ class PoolChunkExecutor:
             max_seqlen_q=max(item.tokens for item in forward_items),
             max_cache_seqlen=max(cache_seqlens),
             materialized=tuple(stages),
+            page_table_cpu=torch.tensor(table, dtype=torch.int32),
+            cache_seqlens_cpu=torch.tensor(cache_seqlens, dtype=torch.int32),
         )
         if self.pool.kernel_dump is not None:
             self.pool.kernel_dump.begin_chunk(batch)
@@ -227,6 +231,7 @@ def pool_prefill_attention(
     sinks,
     softmax_scale: float,
     sliding_window,
+    flashinfer_plan=None,
 ):
     """Write one layer of a chunk's K/V into the pool, then attend.
 
@@ -263,4 +268,5 @@ def pool_prefill_attention(
         sinks=sinks,
         softmax_scale=softmax_scale,
         sliding_window=sliding_window,
+        flashinfer_plan=flashinfer_plan,
     )

@@ -3246,6 +3246,10 @@ class PrefillEngine:
         if model_pass is not None:
             return model_pass(input_ids, tail_rows, layer_probe=layer_probe)
 
+        prepare_attention = getattr(ctx.model, "prepare_attention", None)
+        if prepare_attention is not None:
+            prepare_attention(input_ids)
+
         # The unsqueeze is a VIEW, so binding only ``hidden_states`` keeps
         # the embedding storage alive exactly as long as layer 0 needs it; a
         # second local pinning that storage for the whole stack cost 1.75 GiB
