@@ -344,6 +344,7 @@ def _start_shutdown_abort_watchdog(
 	abort_one_group: Optional[Any] = None,
 	exit_process: Optional[Any] = None,
 	teardown_lock: Optional[Any] = None,
+	teardown_state: Optional[dict[str, bool]] = None,
 ) -> Optional[threading.Thread]:
 	"""Let a collective blocked at teardown return instead of hanging.
 
@@ -505,20 +506,31 @@ def _start_shutdown_abort_watchdog(
 		started_aborts = 0
 		start_errors = []
 		with handoff_lock:
-			if loop_exited.is_set():
+			if teardown_state is not None:
+				teardown_state["abort_dispatching"] = True
+			if loop_exited.is_set() or (
+				teardown_state is not None
+				and teardown_state.get("destroy_started", False)
+			):
+				if teardown_state is not None:
+					teardown_state["abort_dispatching"] = False
 				return
-			for index, group in enumerate(groups):
-				try:
-					threading.Thread(
-						target=_abort_entry,
-						args=(group, str(index)),
-						name=f"worker-shutdown-abort-{global_rank}-{index}",
-						daemon=True,
-					).start()
-					aborted.set()
-					started_aborts += 1
-				except BaseException:
-					start_errors.append((index, sys.exc_info()))
+			try:
+				for index, group in enumerate(groups):
+					try:
+						threading.Thread(
+							target=_abort_entry,
+							args=(group, str(index)),
+							name=f"worker-shutdown-abort-{global_rank}-{index}",
+							daemon=True,
+						).start()
+						aborted.set()
+						started_aborts += 1
+					except BaseException:
+						start_errors.append((index, sys.exc_info()))
+			finally:
+				if teardown_state is not None and started_aborts == 0:
+					teardown_state["abort_dispatching"] = False
 		for index, exc in start_errors:
 			_log_nonblocking(
 				lambda idx=index, err=exc: logging.warning(
@@ -714,8 +726,39 @@ def _destroy_process_groups_in_creation_order() -> None:
 	dist.destroy_process_group()
 
 
-def _worker_shutdown_callback_impl() -> None:
-	"""Shared signal-callback teardown of process groups."""
+def _worker_shutdown_callback_impl(
+	aborted: Optional[threading.Event] = None,
+	shutdown_flag: Optional[Any] = None,
+	teardown_state: Optional[dict[str, bool]] = None,
+) -> None:
+	"""Shared signal-callback teardown of process groups.
+
+	Invoked inside a POSIX signal handler immediately before ``os._exit`` and
+	therefore MUST NOT acquire non-reentrant locks.  Skip destruction whenever
+	abort dispatch is active or completed, whenever cohort shutdown is active
+	(watchdog armed), or whenever destruction has already started, preventing
+	concurrent abort-vs-destroy races and c10d re-entrancy deadlocks.
+	"""
+	if (
+		(aborted is not None and aborted.is_set())
+		or (shutdown_flag is not None and _shutdown_requested(shutdown_flag))
+		or (
+			teardown_state is not None
+			and (
+				teardown_state.get("abort_dispatching", False)
+				or teardown_state.get("destroy_started", False)
+			)
+		)
+	):
+		return
+	if teardown_state is not None:
+		teardown_state["destroy_started"] = True
+		if (
+			(aborted is not None and aborted.is_set())
+			or (shutdown_flag is not None and _shutdown_requested(shutdown_flag))
+			or teardown_state.get("abort_dispatching", False)
+		):
+			return
 	start = time.monotonic()
 	try:
 		if dist.is_available() and dist.is_initialized():
@@ -723,10 +766,13 @@ def _worker_shutdown_callback_impl() -> None:
 	except Exception:
 		pass
 	finally:
-		logging.info(
-			"[shutdown] worker process-group teardown elapsed=%.3fs",
-			time.monotonic() - start,
-		)
+		try:
+			logging.info(
+				"[shutdown] worker process-group teardown elapsed=%.3fs",
+				time.monotonic() - start,
+			)
+		except BaseException:
+			pass
 
 
 def _setup_nccl_env():
@@ -920,10 +966,26 @@ def _server_worker_main_impl(
 
 	# Step 0.1: Install signal handlers so workers respond to Ctrl+C
 	# This is critical for multi-node setups where node 1 workers might be
-	# blocked in NCCL operations when node 0 is killed.
+	# blocked in NCCL operations when node 0 is killed.  Share the lock-free
+	# teardown state with the signal callback so SIGTERM during cohort shutdown
+	# or after abort dispatch never races active abort threads or re-enters
+	# process-group destruction (and never acquires teardown_lock in a signal
+	# handler).
+	loop_exited = threading.Event()
+	aborted = threading.Event()
+	teardown_lock = threading.Lock()
+	teardown_state: dict[str, bool] = {
+		"abort_dispatching": False,
+		"destroy_started": False,
+	}
+
 	def _worker_shutdown_callback():
 		"""Cleanup callback when worker receives termination signal."""
-		_worker_shutdown_callback_impl()
+		_worker_shutdown_callback_impl(
+			aborted=aborted,
+			shutdown_flag=shutdown_flag,
+			teardown_state=teardown_state,
+		)
 
 	install_worker_signal_handlers(_worker_shutdown_callback)
 
@@ -1182,15 +1244,13 @@ def _server_worker_main_impl(
 
 	# The abort watchdog is armed with the loop and reacts to the cohort
 	# shutdown flag alone, so arming it here cannot affect serving.
-	loop_exited = threading.Event()
-	aborted = threading.Event()
-	teardown_lock = threading.Lock()
 	_start_shutdown_abort_watchdog(
 		global_rank,
 		shutdown_flag,
 		loop_exited,
 		aborted,
 		teardown_lock=teardown_lock,
+		teardown_state=teardown_state,
 	)
 	exit_path = EXIT_PATH_SENTINEL
 	try:
@@ -1359,6 +1419,7 @@ def _server_worker_main_impl(
 	# block on a sibling communicator -- the exact failure mode the per-group
 	# abort exists to avoid.
 	if dist.is_available() and dist.is_initialized() and not aborted.is_set():
+		teardown_state["destroy_started"] = True
 		_destroy_process_groups_in_creation_order()
 	logging.info(
 		"[shutdown] worker exit path=%s rank=%s", exit_path, global_rank
