@@ -239,6 +239,7 @@ class ServerArgs:
     speculative_algorithm: Optional[str] = None
     speculative_draft_model: Optional[str] = None
     speculative_num_tokens: Optional[int] = None
+    speculative_kda_checkpoint_budget_bytes: int = 0
     decode_page_crossing_reserve: int = 0
     # Deprecated compatibility options; exact admission ignores these values.
     initial_gpu_page_buffer: Optional[int] = None
@@ -701,6 +702,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Required speculative draft depth, excluding the bonus token",
     )
     parser.add_argument(
+        "--speculative-kda-checkpoint-budget-bytes", type=int, default=0,
+        help="Per-rank KDA verification checkpoint byte budget; 0 selects readonly recompute",
+    )
+    parser.add_argument(
         "--decode-page-crossing-reserve", type=int, default=0,
         help="Exact decode admission crossing reserve (0 or 1 page)",
     )
@@ -1070,6 +1075,7 @@ def validate_server_args(args: ServerArgs) -> None:
     resolve_serving_spec_settings(
         model_name=args.model, algorithm=args.speculative_algorithm,
         draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
+        kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
     )
     for name in ("initial_gpu_page_buffer", "extension_gpu_page_buffer", "decision_frequency_pages"):
         if getattr(args, name) is not None:
@@ -1207,6 +1213,7 @@ def prepare_server_args(argv: Optional[list[str]] = None) -> ServerArgs:
         speculative_algorithm=parsed.speculative_algorithm,
         speculative_draft_model=parsed.speculative_draft_model,
         speculative_num_tokens=parsed.speculative_num_tokens,
+        speculative_kda_checkpoint_budget_bytes=parsed.speculative_kda_checkpoint_budget_bytes,
         decode_page_crossing_reserve=parsed.decode_page_crossing_reserve,
         initial_gpu_page_buffer=parsed.initial_gpu_page_buffer,
         extension_gpu_page_buffer=parsed.extension_gpu_page_buffer,

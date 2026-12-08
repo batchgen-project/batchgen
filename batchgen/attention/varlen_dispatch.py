@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Callable, Optional
 
 import torch
 import torch.nn.functional as F
 
 
-logger = logging.getLogger(__name__)
+MODULE_CONTRACT = {
+    "purpose": "Dispatch packed prefill attention and plan native kernels from host-owned lengths.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("_BACKEND_CACHE", "_BACKEND_CAPABILITY", "_FLASHINFER_PLAN"),
+    "allowed_collaborators": ("batchgen.attention.gqa.flashinfer_gqa",),
+}
 
 _BACKEND_CACHE: Optional[Callable[..., torch.Tensor]] = None
 _BACKEND_CAPABILITY: Optional[tuple[int, int]] = None
+_FLASHINFER_PLAN = None
 
 
 def _detect_capability() -> tuple[int, int]:
@@ -80,45 +85,50 @@ def _sdpa_varlen_prefill(
 
 
 def _flashinfer_varlen_prefill(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    cu_seqlens_q: torch.Tensor,
-    cu_seqlens_k: torch.Tensor,
-    max_seqlen_q: int,
-    max_seqlen_k: int,
-    softmax_scale: Optional[float],
-    causal: bool,
-) -> torch.Tensor:
-    import flashinfer
-    from flashinfer.prefill import single_prefill_with_kv_cache
+    q, k, v, *, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+    softmax_scale, causal, sequence_lengths_q, sequence_lengths_k,
+):
+    """One ragged native launch; planning reads the caller's CPU lengths only.
 
-    del max_seqlen_q, max_seqlen_k, flashinfer
-    outputs = []
-    q_bounds = cu_seqlens_q.tolist()
-    k_bounds = cu_seqlens_k.tolist()
-    for q_start, q_end, k_start, k_end in zip(
-        q_bounds[:-1], q_bounds[1:], k_bounds[:-1], k_bounds[1:]
-    ):
-        q_seq = q[q_start:q_end]
-        if q_seq.shape[0] == 0:
-            outputs.append(q_seq.new_empty((0, q.shape[1], v.shape[2])))
-            continue
-        kwargs = {"causal": causal}
-        if softmax_scale is not None:
-            kwargs["sm_scale"] = softmax_scale
-        out = single_prefill_with_kv_cache(
-            q_seq,
-            k[k_start:k_end],
-            v[k_start:k_end],
-            **kwargs,
+    Host lengths are authoritative on this backend. Callers must derive both
+    the host lengths and device offsets from the same packed layout; checking
+    device offset values here would introduce a device read or another kernel.
+    The last plan is shared across layers with the same geometry and lengths.
+    The portable FA2 backend supports asymmetric MLA QK/V head dimensions on
+    capability 10.x; it is selected explicitly, with no dependency fallback.
+    """
+    from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
+    from batchgen.attention.gqa.flashinfer_gqa import workspace
+
+    global _FLASHINFER_PLAN
+    if sequence_lengths_q is None or sequence_lengths_k is None:
+        raise ValueError("Blackwell varlen prefill requires host-owned sequence lengths")
+    q_lengths, k_lengths = tuple(sequence_lengths_q), tuple(sequence_lengths_k)
+    if (not q_lengths or len(q_lengths) != len(k_lengths)
+            or any(type(n) is not int or n < 0 for n in (*q_lengths, *k_lengths))):
+        raise ValueError("varlen host lengths must be matching nonnegative integer rows")
+    if (sum(q_lengths) != q.shape[0] or sum(k_lengths) != k.shape[0]
+            or k.shape[0] != v.shape[0]
+            or cu_seqlens_q.shape != (len(q_lengths) + 1,)
+            or cu_seqlens_k.shape != (len(k_lengths) + 1,)
+            or max(q_lengths) > max_seqlen_q or max(k_lengths) > max_seqlen_k):
+        raise ValueError("varlen host lengths disagree with the packed geometry")
+    scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+    signature = (q_lengths, k_lengths, q.shape[1:], k.shape[1:], v.shape[1:],
+                 q.dtype, k.dtype, v.dtype, q.device, scale, causal)
+    if _FLASHINFER_PLAN is None or _FLASHINFER_PLAN[0] != signature:
+        if q.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("varlen planning must precede CUDA graph capture")
+        qo = torch.tensor((0, *q_lengths), dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        kv = torch.tensor((0, *k_lengths), dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        wrapper = BatchPrefillWithRaggedKVCacheWrapper(
+            workspace(q.device), kv_layout="NHD", backend="fa2",
         )
-        outputs.append(out[0] if isinstance(out, tuple) else out)
-
-    if not outputs:
-        return q.new_empty((0, q.shape[1], v.shape[2]))
-    return torch.cat(outputs, dim=0)
+        wrapper.plan(qo, kv, q.shape[1], k.shape[1], q.shape[2],
+                     head_dim_vo=v.shape[2], causal=causal, sm_scale=scale,
+                     q_data_type=q.dtype, kv_data_type=k.dtype, non_blocking=True)
+        _FLASHINFER_PLAN = (signature, wrapper)
+    return _FLASHINFER_PLAN[1].run(q, k, v)
 
 
 def _select_backend(capability: tuple[int, int]) -> Callable[..., torch.Tensor]:
@@ -154,14 +164,21 @@ def varlen_attention_func(
     max_seqlen_k: int,
     softmax_scale: Optional[float] = None,
     causal: bool = False,
+    sequence_lengths_q=None,
+    sequence_lengths_k=None,
 ) -> torch.Tensor:
-    """Run prepacked attention with the required architecture backend."""
-    global _BACKEND_CACHE, _BACKEND_CAPABILITY
+    """Run packed prefill with the architecture's required native backend.
+
+    CPU reference tests may call _sdpa_varlen_prefill explicitly. A missing
+    production dependency is an error and never changes the selected backend.
+    """
     capability = _detect_capability()
     backend = _backend_for_capability(capability)
-    output = backend(
-        q, k, v, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
-        softmax_scale=softmax_scale, causal=causal,
-    )
+    kwargs = dict(cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+                  max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+                  softmax_scale=softmax_scale, causal=causal)
+    if capability[0] == 10:
+        kwargs.update(sequence_lengths_q=sequence_lengths_q,
+                      sequence_lengths_k=sequence_lengths_k)
+    output = backend(q, k, v, **kwargs)
     return output[0] if isinstance(output, tuple) else output

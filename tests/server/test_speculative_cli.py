@@ -97,7 +97,7 @@ def test_cli_to_worker_and_serving_settings(tmp_path, monkeypatch, name):
     server_args = server_args_module.prepare_server_args(launch_args(tmp_path, name))
     worker_args = capture_worker_args(server_args)
     for field in ("speculative_algorithm", "speculative_draft_model", "speculative_num_tokens",
-                  "decode_page_crossing_reserve"):
+                  "decode_page_crossing_reserve", "speculative_kda_checkpoint_budget_bytes"):
         assert getattr(worker_args, field) == getattr(server_args, field)
     # Per-rank placeholders are normally filled by server_worker_main.
     worker_args.local_rank = worker_args.global_rank = worker_args.device = 0
@@ -194,3 +194,27 @@ def test_direct_vanilla_settings_reject_orphan_options(options):
     with pytest.raises(ValueError, match="require speculative_algorithm"):
         composition_root.resolve_serving_spec_settings(
             model_name="gpt-oss-120b", algorithm=None, **options)
+
+
+@pytest.mark.parametrize("name", ["eagle3", "dflash"])
+def test_kimi_checkpoint_budget_reaches_worker_and_settings(tmp_path, monkeypatch, name):
+    args = launch_args(tmp_path, name)
+    args[1] = "moonshotai/Kimi-K3.1-Pro"
+    args += ["--speculative-kda-checkpoint-budget-bytes", "123456"]
+    server_args = server_args_module.prepare_server_args(args)
+    worker_args = capture_worker_args(server_args)
+    assert worker_args.speculative_kda_checkpoint_budget_bytes == 123456
+    worker_args.local_rank = worker_args.global_rank = worker_args.device = 0
+    worker = startup(monkeypatch, worker_args=worker_args)
+    assert worker._spec_settings.kda_checkpoint_budget_bytes == 123456
+
+
+@pytest.mark.parametrize("name,budget,message", [
+    (None, "1", "require speculative_algorithm"),
+    ("eagle3", "-1", "nonnegative integer"),
+    ("eagle3", "1", "requires a KDA speculative target"),
+])
+def test_invalid_checkpoint_budget_fails_before_worker_start(tmp_path, name, budget, message):
+    with pytest.raises(ValueError, match=message):
+        server_args_module.prepare_server_args(launch_args(tmp_path, name) +
+            ["--speculative-kda-checkpoint-budget-bytes", budget])

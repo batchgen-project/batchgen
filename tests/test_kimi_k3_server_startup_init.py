@@ -326,6 +326,7 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
         weight_copy_task=None,
         parallel_manager=manager,
         _pre_readiness_startup_completed=False,
+        enable_prefix_cache=False,
     )
     worker.Init = lambda *args, **kwargs: trace.append(("Init", args, kwargs))
     manager.preload_runtime_extensions = lambda: trace.append(
@@ -629,6 +630,10 @@ def test_kimi_k3_flashmla_warmup_launches_the_real_decode_kernel_and_syncs(
             return value
 
         @staticmethod
+        def tensor(value, *, dtype, device):
+            return ("tensor", value, dtype, device)
+
+        @staticmethod
         def zeros(shape, *, dtype, device):
             value = ("zeros", shape, dtype, device)
             trace.append(value)
@@ -642,13 +647,17 @@ def test_kimi_k3_flashmla_warmup_launches_the_real_decode_kernel_and_syncs(
         trace.append(("decode", args, kwargs))
 
     monkeypatch.setattr(paged_decode, "mla_paged_decode", seam)
+    from batchgen.attention import varlen_dispatch
+    monkeypatch.setattr(varlen_dispatch, "varlen_attention_func",
+                        lambda *args, **kwargs: trace.append(("prefill", args, kwargs)))
 
     warmup = _isolated_method(
         (ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "Parallel_Strategy_Manager.py"),
         "KimiLinearParallelStrategyManager",
         "_warmup_flash_mla",
         {"torch": FakeTorch},
-    ).__get__(SimpleNamespace(rank=11))
+    ).__get__(SimpleNamespace(rank=11, loaded_model_config=SimpleNamespace(
+        num_attention_heads=96, qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128)))
     warmup(object())
 
     assert trace[0] == "current_device"
@@ -659,6 +668,10 @@ def test_kimi_k3_flashmla_warmup_launches_the_real_decode_kernel_and_syncs(
     decode = next(item for item in trace if item[0] == "decode")
     assert decode[1] == (query, blocked_k, block_table, cache_seqlens, 512, 576 ** -0.5)
     assert decode[2] == {}
+    prefill = next(item for item in trace if item[0] == "prefill")
+    assert prefill[1][0][1] == (1, 96, 192)
+    assert prefill[1][2][1] == (1, 96, 128)
+    assert prefill[2]["sequence_lengths_q"] == prefill[2]["sequence_lengths_k"] == (1,)
     assert trace[-1] == ("synchronize", "cuda:3")
 
 

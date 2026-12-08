@@ -76,6 +76,7 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
     args.update(global_rank=0, local_rank=0, world_size=1, local_world_size=1, device=0,
                 model_name=model, speculative_algorithm=algorithm, speculative_draft_model=path,
                 speculative_num_tokens=None if algorithm is None else (15 if algorithm == 'dflash' else 1),
+                speculative_kda_checkpoint_budget_bytes=0,
                 decode_page_crossing_reserve=0, global_host_kv_cache_size_gb=1, host_kv_chunk_size=64,
                 gpu_memory_frac=0.9, input_ids_pool_size_gb=0.1, dist_init_addr='localhost:0',
                 kda_record_map_memfd_pid=-1, kda_record_map_memfd_fd=-1)
@@ -367,16 +368,25 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
     assert not store.entries
 
 
-def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("checkpoint_tokens", [0, 12])
+def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monkeypatch, checkpoint_tokens):
     from tests.models.test_kimi_k31_spec_and_kda_rollback import tiny_model, manager, snapshot, pools
     cfg = config_for('eagle3', vocab_size=24)
     save_file(Eagle3DraftHead(cfg).bfloat16().state_dict(), str(tmp_path / 'model.safetensors'))
     (tmp_path / 'config.json').write_text(json.dumps(asdict(cfg)))
-    settings = composition_root.resolve_serving_spec_settings(model_name='Kimi-K3.1', algorithm='eagle3',
+    settings = composition_root.resolve_serving_spec_settings(model_name='moonshotai/Kimi-K3.1-Pro', algorithm='eagle3',
                         draft_path=str(tmp_path), num_tokens=3)
     model = tiny_model(93).bfloat16()
     kda = [i for i, layer in enumerate(model.model.layers) if layer.is_linear_attn]
     mgr = manager(layers=69, slots=3, mapping=[kda.index(i) if i in kda else -1 for i in range(93)])
+    settings = replace(settings, kda_checkpoint_budget_bytes=checkpoint_tokens * mgr.per_sequence_state_bytes())
+    checkpoint_inputs = []
+    from batchgen.models.moonshotai.kimi_linear import spec_target
+    original_checkpoint = spec_target.kda_verify_step_with_checkpoints
+    def observe_checkpoint(*args):
+        checkpoint_inputs.append(args[5])
+        return original_checkpoint(*args)
+    monkeypatch.setattr(spec_target, 'kda_verify_step_with_checkpoints', observe_checkpoint)
     mgr.allocate_state_items_for_sequences([0, 1, 2])
     mgr.prepare_decode_step([0, 1, 2])
     for layer in model.model.layers:
@@ -384,16 +394,42 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
             layer.self_attn.state_manager = mgr
     with torch.no_grad():
         model.lm_head.weight.zero_()
-    # Global-vocabulary callable used by both the target and the draft.
-    class Head(torch.nn.Module):
-        def forward(self, hidden):
-            logits = torch.zeros((*hidden.shape[:-1], 24), dtype=torch.float32)
-            logits[..., 7] = 100
-            rows = logits.reshape(3, -1, 24)
-            rows[2, :, 7] = 0
-            rows[2, :, 9] = 100
-            return logits
-    model.lm_head = Head()
+    # Execute actual TP8 vocabulary modules; mock only the transport. The
+    # head hook imposes deterministic EOS/budget/repetition outcomes after
+    # the real full-vocabulary gather used by both target and drafter.
+    from batchgen.models.moonshotai.kimi_linear.vocab_parallel import (
+        VocabParallelEmbedding, VocabParallelLMHead,
+    )
+    import torch.distributed as dist
+    full_embedding = model.model.embed_tokens.weight.detach().clone()
+    group, lookup, collectives = object(), {}, []
+    model.model.embed_tokens = VocabParallelEmbedding(full_embedding[15:18], 15, group)
+    def remember_ids(module, args):
+        lookup['ids'] = args[0]
+    model.model.embed_tokens.register_forward_pre_hook(remember_ids)
+    def reduce(out, *, group):
+        ids = lookup['ids']
+        expected = torch.nn.functional.embedding(ids, full_embedding)
+        local = expected * ((ids >= 15) & (ids < 18))[..., None]
+        torch.testing.assert_close(out, local)
+        out.copy_(expected)
+        collectives.append('embedding')
+    def gather(out, local, *, group):
+        assert out.shape[0] == 8 and local.shape[-1] == 3
+        assert torch.count_nonzero(local) == 0
+        out.copy_(local.expand_as(out))
+        collectives.append('logits')
+    monkeypatch.setattr(dist, 'all_reduce', reduce)
+    monkeypatch.setattr(dist, 'all_gather_into_tensor', gather)
+    model.lm_head = VocabParallelLMHead(model.lm_head.weight[15:18], 24, 8, group)
+    def fixed_logits(module, args, logits):
+        logits = logits.float()
+        logits[..., 7] = 100
+        rows = logits.reshape(3, -1, 24)
+        rows[2, :, 7] = 0
+        rows[2, :, 9] = 100
+        return logits
+    model.lm_head.register_forward_hook(fixed_logits)
     store = SpecHiddenTapStore(cfg.hidden_state_layers)
     seqs = [sequence(i, budget=20) for i in range(3)]
     seqs[1].max_decode_length = 3
@@ -404,6 +440,9 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
                       torch.ones(7, dtype=torch.int64), 7)
     runtime = composition_root.create_serving_spec_runtime(settings=settings, model=model, store=store,
                     device='cpu', max_cache_tokens=128, max_rows=3, eos_token_ids=(7,))
+    assert runtime.target_state_allocation_bytes == settings.kda_checkpoint_budget_bytes
+    assert runtime.interface.checkpoint_budget_bytes == settings.kda_checkpoint_budget_bytes
+    assert runtime.resident_draft_allocation_bytes >= runtime.target_state_allocation_bytes
     primary, auxiliary = DevicePool(3), DevicePool(3)
     table = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
     primary.get_layer_kv_with_page_table = lambda i: (torch.zeros(6, 64, 1, 6, dtype=torch.bfloat16), None, table)
@@ -431,7 +470,8 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
     verify = runtime.verify
     def observed_verify(**kw):
         result = verify(**kw)
-        transactions.append((result, tuple(result._context.saved_inputs)))
+        assert result.tier == ("checkpoint" if checkpoint_tokens else "readonly_recompute")
+        transactions.append((result, tuple(checkpoint_inputs if checkpoint_tokens else result._context.saved_inputs)))
         return result
     runtime.verify = observed_verify
     worker = worker_for(seqs, 4)
@@ -444,6 +484,8 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
     before = snapshot(mgr)
     counts = retire_step(worker, control, seqs, 0)
     assert counts == [1, 2, 4]
+    assert collectives.count("embedding") >= 2
+    assert collectives.count("logits") >= 2
     assert seqs[2]._rep_detected
     assert runtime.executor.state.row_finished_mask.tolist() == [True, True, True]
     # Independent sequential recurrence for exactly the retired count, including
@@ -819,3 +861,11 @@ def test_last_sparse_prefill_layer_captures_topk_before_carry_reset(monkeypatch)
     assert not hasattr(last.self_attn,'_prefill_selection_callback')
     torch.testing.assert_close(captures.selections[77][0],topk)
     assert captures[77].shape==(1,4097,8)
+
+
+def test_kimi_context_requires_the_reserved_runtime_interface():
+    # Creating another interface here would silently reset the reserved
+    # checkpoint budget to zero and make the checkpoint tier unreachable.
+    with pytest.raises(ValueError, match="runtime-reserved target interface"):
+        ServingVerifyContexts(model=NS(), model_name="moonshotai/Kimi-K3.1-Pro",
+                              primary=None, auxiliary=None, capture=None, max_seqlen=128)

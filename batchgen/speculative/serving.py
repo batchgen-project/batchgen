@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,6 +53,7 @@ class ServingSpecSettings:
     num_tokens: int
     config: object | None
     capture_layer_indices: tuple[int, ...]
+    kda_checkpoint_budget_bytes: int = 0
 
 
 class ServingSpecPolicy:
@@ -69,9 +71,12 @@ class ServingSpecPolicy:
         self.policy.on_step_retired(*args)
 
 
-def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_tokens):
+def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_tokens,
+                                  kda_checkpoint_budget_bytes=0):
+    if type(kda_checkpoint_budget_bytes) is not int or kda_checkpoint_budget_bytes < 0:
+        raise ValueError("speculative_kda_checkpoint_budget_bytes must be a nonnegative integer")
     if algorithm is None:
-        if draft_path is not None or num_tokens is not None:
+        if draft_path is not None or num_tokens is not None or kda_checkpoint_budget_bytes:
             raise ValueError("speculative draft model/num tokens require speculative_algorithm")
         return None
     if algorithm not in list_spec_algorithms():
@@ -79,6 +84,8 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
     name = model_name.lower().rsplit("/", 1)[-1]
     if name not in _MODELS or algorithm not in _MODELS[name]:
         raise ValueError(f"unsupported speculative model/algorithm: {model_name}/{algorithm}")
+    if kda_checkpoint_budget_bytes and name not in ("kimi-k3.1", "kimi-k3.1-pro"):
+        raise ValueError("KDA checkpoint budget requires a KDA speculative target")
     if type(num_tokens) is not int or num_tokens < 1:
         raise ValueError("speculative_num_tokens must be positive")
     config = None
@@ -154,7 +161,8 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
         if draft_path is not None:
             raise ValueError("native speculative heads use the target checkpoint")
         layers = (77,)
-    return ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers)
+    return ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers,
+                               kda_checkpoint_budget_bytes)
 
 
 def native_config(settings, target_config):
@@ -213,6 +221,15 @@ class ServingSpecRuntime:
         self.linear, self.rollback, self.verify = validate_target(
             self.interface, settings.algorithm, settings.model_name,
         )
+        self.target_state_allocation_bytes = 0
+        if self.linear:
+            self.target_state_allocation_bytes = self.interface.reserve_speculative_state(
+                max_batch=max_rows, max_verify_width=settings.num_tokens + 1,
+                checkpoint_budget_bytes=settings.kda_checkpoint_budget_bytes,
+            )
+            logging.info("Speculative KDA checkpoint workspace: %d bytes per rank; "
+                         "verification blocks beyond that budget use readonly recompute",
+                         self.target_state_allocation_bytes)
         config = settings.config or native_config(settings, model.config)
         self.algorithm = create_spec_algorithm(settings.algorithm, cfg=config,
                                                max_cache_tokens=max_cache_tokens + settings.num_tokens)
@@ -241,7 +258,8 @@ class ServingSpecRuntime:
         allocations = {p.untyped_storage().data_ptr(): p.untyped_storage().nbytes()
                        for p in (*self.algorithm.head.parameters(), *self.algorithm.head.buffers())
                        if p.untyped_storage().data_ptr() not in borrowed}
-        self.draft_allocation_bytes = sum(allocations.values()) + self.algorithm.cache.reserved_bytes + native_bytes
+        self.draft_allocation_bytes = (sum(allocations.values()) + self.algorithm.cache.reserved_bytes
+                                       + native_bytes + self.target_state_allocation_bytes)
         self.resident_draft_allocation_bytes = self.draft_allocation_bytes
         self.draft_bytes_per_token = (config.head_dim * 2 if self.native_resources is not None else
             2 * self.algorithm.capability.draft_kv_layers * config.num_key_value_heads * config.head_dim * 2)

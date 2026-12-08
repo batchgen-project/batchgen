@@ -76,7 +76,13 @@ def _load_as_package(alias: str, directory: Path, module: str):
     pkg = types.ModuleType(alias)
     pkg.__path__ = [str(directory)]
     sys.modules[alias] = pkg
-    return importlib.import_module("{}.{}".format(alias, module))
+    from batchgen.config.model_registry import CONFIG_REGISTRY
+    saved = dict(CONFIG_REGISTRY)
+    try:
+        return importlib.import_module("{}.{}".format(alias, module))
+    finally:
+        CONFIG_REGISTRY.clear()
+        CONFIG_REGISTRY.update(saved)
 
 
 def _stub_fla() -> None:
@@ -102,6 +108,7 @@ def _stub_batchgen_config() -> None:
 
     model_config.BaseModelConfig = BaseModelConfig
     registry = types.ModuleType("batchgen.config.model_registry")
+    registry.CONFIG_REGISTRY = {}
     registry.register_config = lambda *a, **k: (lambda cls: cls)
     sys.modules.update({
         "batchgen": bg,
@@ -179,6 +186,9 @@ class _StubLayer:
         self.mlp_res_proj = params["mlp_res_proj"]
         self._w_attn = w_attn
         self._w_ffn = w_ffn
+
+    def _record_prefill_finite(self, *args):
+        pass
 
     def _run_attn(self, hidden_states, *args, **kwargs):
         return hidden_states @ self._w_attn
