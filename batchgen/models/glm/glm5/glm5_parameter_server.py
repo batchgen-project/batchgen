@@ -61,7 +61,8 @@ except ImportError:
 
 class GLM5_Parameter_Server:
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs, enable_thp=False,
-                 debug_num_layers=None):
+                 debug_num_layers=None, load_mtp_layer: bool = False):
+        self.load_mtp_layer = load_mtp_layer
         self.cache_dir = cache_dir
         self.huggingface_ckpt_name = huggingface_ckpt_name
         self.converted_ckpt_dir = converted_ckpt_dir
@@ -91,7 +92,7 @@ class GLM5_Parameter_Server:
             f"{total_memory / 1024**3:.1f} GB"
         )
 
-        self._parse_state_dict()
+        self._parse_state_dict(load_mtp_layer=self.load_mtp_layer)
 
         self.parameter_server = Parameter_Server(
             native_log_level(), self.enable_hugetlbfs, self.enable_thp
@@ -131,7 +132,7 @@ class GLM5_Parameter_Server:
         )
         return self.shm_name, self.tensor_meta_shm_name
 
-    def _parse_state_dict(self):
+    def _parse_state_dict(self, load_mtp_layer: bool = False):
         """Build state_dict_name_map by walking model named_parameters.
 
         GLM-5 differences from DeepSeek:
@@ -142,14 +143,16 @@ class GLM5_Parameter_Server:
         - MTP layer 78 has eh_proj, enorm, hnorm, shared_head.norm
         """
         self.hf_config._attn_implementation = "eager"
-        model = Glm5ForCausalLM(self.hf_config).to('cpu')
+        model = Glm5ForCausalLM(self.hf_config, load_mtp_layer=load_mtp_layer).to('cpu')
         model.eval()
 
         self.weight_copy_task["attn"] = []
         self.weight_copy_task["routed_expert"] = []
         self.weight_copy_task["shared_expert"] = []
 
-        num_layers = self.model_config.num_hidden_layers  # 78
+        # Fixed MTP norms/projection remain replicated skeleton tensors.
+        # Attention and experts use exactly the target copy-task classification.
+        num_layers = len(model.weight_layers)
         first_k_dense = self.model_config.first_k_dense_replace  # 3
 
         for layer_idx in trange(num_layers, desc="Parsing state_dict"):
@@ -161,7 +164,7 @@ class GLM5_Parameter_Server:
             # its `ones_()` init and every attention layer's Q/K norm is wrong.
             # q_a_layernorm is [2048] bf16 = 4KB/layer, kv_a_layernorm is [512]
             # bf16 = 1KB/layer → ~400KB total, trivial to hold in skeleton.)
-            for name, _ in model.model.layers[layer_idx].self_attn.named_parameters():
+            for name, _ in model.weight_layers[layer_idx].self_attn.named_parameters():
                 if name.startswith("indexer."):
                     continue
                 if name in ("q_a_layernorm.weight", "kv_a_layernorm.weight"):
