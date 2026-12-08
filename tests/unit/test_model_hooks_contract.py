@@ -220,3 +220,48 @@ def test_instance_shadowing_and_custom_getattribute_are_rejected_without_executi
     clean.released = False
     assert verify_model_hooks(clean) == []
     assert clean.released is False
+
+
+def test_spoofed_dunder_signature_and_wrapped_cannot_bypass_code_inspection():
+    import inspect
+
+    base_cls = _make_valid_sync_manager_cls()
+    good = base_cls.configure_decode_dispatch_trace
+
+    def bad(self):
+        return None
+
+    bad.__signature__ = inspect.signature(good)
+    bad.__wrapped__ = good
+
+    class SpoofedSigManager(base_cls):
+        configure_decode_dispatch_trace = bad
+
+    errors = verify_model_hooks(SpoofedSigManager())
+    assert len(errors) == 1
+    assert "configure_decode_dispatch_trace" in errors[0]
+    assert "do not match the contract" in errors[0]
+
+    def bad_varargs(self, debug, batch_sequences, rank, *extra):
+        return None
+
+    bad_varargs.__signature__ = inspect.signature(good)
+
+    class SpoofedVarargsManager(base_cls):
+        configure_decode_dispatch_trace = bad_varargs
+
+    varargs_errors = verify_model_hooks(SpoofedVarargsManager())
+    assert any("*extra is not allowed" in e for e in varargs_errors), varargs_errors
+
+    def bad_posonly_and_default(self, debug, /, batch_sequences, *, rank=0):
+        return None
+
+    bad_posonly_and_default.__signature__ = inspect.signature(good)
+
+    class SpoofedKindManager(base_cls):
+        configure_decode_dispatch_trace = bad_posonly_and_default
+
+    kind_errors = verify_model_hooks(SpoofedKindManager())
+    assert any("positional-only" in e for e in kind_errors), kind_errors
+    assert any("keyword-only" in e for e in kind_errors), kind_errors
+    assert any("must not have a default" in e for e in kind_errors), kind_errors

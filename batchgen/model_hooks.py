@@ -75,43 +75,56 @@ def _signature_errors(
             f"{where}: must be a plain instance method, "
             f"got {type(member).__name__}"
         ]
-    if inspect.iscoroutinefunction(member):
+    code = member.__code__
+    co_flags = code.co_flags
+    if inspect.iscoroutinefunction(member) or (
+        co_flags & (inspect.CO_COROUTINE | inspect.CO_ITERABLE_COROUTINE)
+    ):
         return [f"{where}: must be a synchronous method, got coroutine function (async def)"]
-    if inspect.isasyncgenfunction(member):
+    if inspect.isasyncgenfunction(member) or (co_flags & inspect.CO_ASYNC_GENERATOR):
         return [f"{where}: must be a synchronous method, got async generator function"]
-    if inspect.isgeneratorfunction(member):
+    if inspect.isgeneratorfunction(member) or (co_flags & inspect.CO_GENERATOR):
         return [f"{where}: must be a synchronous method, got generator function"]
     errors: List[str] = []
-    params = list(
-        inspect.signature(member, follow_wrapped=False).parameters.values()
-    )
-    for param in params:
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            errors.append(f"{where}: *{param.name} is not allowed")
-        elif param.kind is inspect.Parameter.VAR_KEYWORD:
-            errors.append(f"{where}: **{param.name} is not allowed")
-    named = [
-        param
-        for param in params
-        if param.kind
-        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-    ]
-    names = tuple(param.name for param in named)
+    posonly_count = code.co_posonlyargcount
+    arg_count = code.co_argcount
+    kwonly_count = code.co_kwonlyargcount
+    total_named = arg_count + kwonly_count
+    varnames = code.co_varnames
+    var_idx = total_named
+    if co_flags & inspect.CO_VARARGS:
+        errors.append(f"{where}: *{varnames[var_idx]} is not allowed")
+        var_idx += 1
+    if co_flags & inspect.CO_VARKEYWORDS:
+        errors.append(f"{where}: **{varnames[var_idx]} is not allowed")
+    names = tuple(varnames[:total_named])
     if names != expected:
         errors.append(
             f"{where}: parameters ({', '.join(names)}) do not match the "
             f"contract ({', '.join(expected)})"
         )
         return errors
-    for param in named:
-        if param.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD:
+    defaults = member.__defaults__ or ()
+    default_start = arg_count - len(defaults)
+    kwdefaults = member.__kwdefaults__ or {}
+    for idx, param_name in enumerate(names):
+        if idx < posonly_count:
             errors.append(
-                f"{where}: parameter {param.name!r} must be positional-or-"
-                f"keyword, got {param.kind.description}"
+                f"{where}: parameter {param_name!r} must be positional-or-"
+                "keyword, got positional-only"
             )
-        if param.default is not inspect.Parameter.empty:
+        elif idx >= arg_count:
             errors.append(
-                f"{where}: parameter {param.name!r} must not have a default"
+                f"{where}: parameter {param_name!r} must be positional-or-"
+                "keyword, got keyword-only"
+            )
+        if idx < arg_count and idx >= default_start:
+            errors.append(
+                f"{where}: parameter {param_name!r} must not have a default"
+            )
+        elif idx >= arg_count and param_name in kwdefaults:
+            errors.append(
+                f"{where}: parameter {param_name!r} must not have a default"
             )
     return errors
 
