@@ -887,7 +887,8 @@ class _CpuPointer:
 
 
 def _install_cpu_tl(tl):
-    def load(ptr, mask=None, other=0):
+    def load(ptr, mask=None, other=0, eviction_policy=None):
+        _ = eviction_policy
         indices = torch.as_tensor(ptr.offset).long()
         valid = torch.ones_like(indices, dtype=torch.bool) if mask is None else torch.broadcast_to(mask, indices.shape)
         selected = indices[valid]
@@ -1248,7 +1249,8 @@ def test_mla_pipeline_stages_cpu(sparse, cpu_triton_loader, monkeypatch):
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     calls = []
     def stage1(grid, args, kw):
-        assert kw["num_stages"] == 2 and kw["BLOCK_N"] == 32
+        expected_stages = 2 if sparse else 3
+        assert kw["num_stages"] == expected_stages and kw["BLOCK_N"] == 32
         calls.append("stage1")
     name = "_mla_h8_sparse_decode_stage1" if sparse else "_mla_h8_decode_stage1"
     monkeypatch.setattr(kernel, name, _KernelLaunch(stage1))

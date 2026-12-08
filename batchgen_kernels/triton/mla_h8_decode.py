@@ -67,11 +67,11 @@ def _mla_h8_decode_stage1(
                 pt_ptr + b * stride_ptb + p_idx * stride_ptm, mask=n_mask, other=0,
             ).to(tl.int64)
             kv_base = kv_ptr + phys_p[:, None] * stride_kvp + in_page[:, None] * stride_kvt
-        kv0 = tl.load(kv_base + d0[None, :], mask=n_mask[:, None], other=0.0)
-        kv1 = tl.load(kv_base + d1[None, :], mask=n_mask[:, None], other=0.0)
-        kv2 = tl.load(kv_base + d2[None, :], mask=n_mask[:, None], other=0.0)
-        kv3 = tl.load(kv_base + d3[None, :], mask=n_mask[:, None], other=0.0)
-        k_rp = tl.load(kv_base + D_NOPE + d_rope[None, :], mask=n_mask[:, None], other=0.0)
+        kv0 = tl.load(kv_base + d0[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+        kv1 = tl.load(kv_base + d1[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+        kv2 = tl.load(kv_base + d2[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+        kv3 = tl.load(kv_base + d3[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+        k_rp = tl.load(kv_base + D_NOPE + d_rope[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
 
         qk = tl.dot(q0, tl.trans(kv0))
         qk = tl.dot(q1, tl.trans(kv1), acc=qk)
@@ -172,12 +172,10 @@ def triton_mla_h8_decode(q_nope, q_rope, blocked_k, block_table, cache_seqlens, 
     if num_splits is None:
         if B <= 4:
             num_splits = 16
-        elif B <= 16:
-            num_splits = 8
         elif B <= 96:
-            num_splits = 4
+            num_splits = 8
         else:
-            num_splits = 2
+            num_splits = 4
     if num_splits < 1 or num_splits & (num_splits - 1):
         raise ValueError("num_splits must be a positive power of two")
 
@@ -196,7 +194,7 @@ def triton_mla_h8_decode(q_nope, q_rope, blocked_k, block_table, cache_seqlens, 
         mid_o.stride(0), mid_o.stride(1), mid_o.stride(2), mid_o.stride(3),
         mid_lse.stride(0), mid_lse.stride(1), mid_lse.stride(2),
         H=H, D_NOPE=D_NOPE, D_ROPE=D_ROPE, PAGE_SIZE=PAGE_SIZE, NUM_SPLITS=num_splits, BLOCK_N=BLOCK_N,
-        num_warps=4, num_stages=2,
+        num_warps=4, num_stages=3 if BLOCK_N == 32 else 2,
     )
 
     out = torch.empty((B, 1, H, D_NOPE), dtype=q_nope.dtype, device=device)
@@ -264,11 +262,11 @@ def _mla_h8_sparse_decode_stage1(
         n_mask = (tok_start + n_offs) < vlen
         pids = tl.load(phys_ptr + b * stride_pb + tok_start + n_offs, mask=n_mask, other=0).to(tl.int64)
         kv_base = kv_flat_ptr + pids[:, None] * stride_kvt
-        kv0 = tl.load(kv_base + d0[None, :], mask=n_mask[:, None], other=0.0)
-        kv1 = tl.load(kv_base + d1[None, :], mask=n_mask[:, None], other=0.0)
-        kv2 = tl.load(kv_base + d2[None, :], mask=n_mask[:, None], other=0.0)
-        kv3 = tl.load(kv_base + d3[None, :], mask=n_mask[:, None], other=0.0)
-        k_rp = tl.load(kv_base + D_NOPE + d_rope[None, :], mask=n_mask[:, None], other=0.0)
+        kv0 = tl.load(kv_base + d0[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+        kv1 = tl.load(kv_base + d1[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+        kv2 = tl.load(kv_base + d2[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+        kv3 = tl.load(kv_base + d3[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+        k_rp = tl.load(kv_base + D_NOPE + d_rope[None, :], mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
 
         qk = tl.dot(q0, tl.trans(kv0))
         qk = tl.dot(q1, tl.trans(kv1), acc=qk)

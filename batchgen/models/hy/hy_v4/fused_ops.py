@@ -176,6 +176,66 @@ if HAS_TRITON:
 
 
     @triton.jit
+    def _ihc_post_and_pre_stage1_tiled(
+        sub_ptr,
+        x_ptr,
+        post_prev_ptr,
+        w_ptr,
+        partial_ptr,
+        num_valid_ptr,
+        M,
+        stride_sm, stride_sd,
+        stride_xm, stride_xc, stride_xd,
+        stride_pm, stride_pc,
+        HIDDEN_SIZE: tl.constexpr,
+        K_TOTAL: tl.constexpr,
+        HC_MULT: tl.constexpr,
+        HC_POW2: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        PARTIAL_STRIDE: tl.constexpr,
+        HAS_VALID_TOKENS: tl.constexpr,
+    ):
+        tl.static_assert(HIDDEN_SIZE % BLOCK_K == 0)
+        split_idx = tl.program_id(1)
+        splits_per_ch = HIDDEN_SIZE // BLOCK_K
+        channel = split_idx // splits_per_ch
+        d_offs = (split_idx % splits_per_ch) * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_offs = channel * HIDDEN_SIZE + d_offs
+        rows = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        row_mask = rows < M
+        valid = row_mask
+        if HAS_VALID_TOKENS:
+            valid = valid & (rows < tl.load(num_valid_ptr).to(tl.int64))
+
+        x_addr = (x_ptr + rows[:, None] * stride_xm + channel * stride_xc
+                  + d_offs[None, :] * stride_xd)
+        residual = tl.load(x_addr, mask=row_mask[:, None], other=0.0).to(tl.float32)
+        sub = tl.load(
+            sub_ptr + rows[:, None] * stride_sm + d_offs[None, :] * stride_sd,
+            mask=valid[:, None], other=0.0,
+        ).to(tl.float32)
+        gate = tl.load(post_prev_ptr + rows * stride_pm + channel * stride_pc,
+                       mask=valid, other=0.0).to(tl.float32)
+        # Match the store/reload boundary between separate post and pre kernels.
+        updated = (residual + gate[:, None] * sub).to(x_ptr.dtype.element_ty)
+        tl.store(x_addr, updated, mask=valid[:, None])
+        x = tl.where(valid[:, None], updated.to(tl.float32), residual)
+
+        # The pre stage still processes padded rows, using their original carrier.
+        out_base = partial_ptr + (rows * NUM_SPLITS + split_idx) * PARTIAL_STRIDE
+        tl.store(out_base, tl.sum(x * x, axis=1), mask=row_mask)
+        for c in tl.static_range(HC_MULT):
+            wp = tl.load(w_ptr + c * K_TOTAL + k_offs)
+            tl.store(out_base + 1 + c, tl.sum(x * wp[None, :], axis=1), mask=row_mask)
+        for c in tl.static_range(HC_MULT):
+            wq = tl.load(w_ptr + (HC_MULT + c) * K_TOTAL + k_offs)
+            tl.store(out_base + 1 + HC_POW2 + c,
+                     tl.sum(x * wq[None, :], axis=1), mask=row_mask)
+
+
+    @triton.jit
     def _ihc_pre_stage2_rmsnorm(
         x_ptr,
         partial_ptr,
@@ -735,6 +795,103 @@ def fused_ihc_pre_rmsnorm(
     )
     _ihc_pre_stage2_rmsnorm[(m,)](
         x, partial, hc_scale.contiguous(), hc_base.contiguous(),
+        norm_weight.contiguous(), out, post,
+        HIDDEN_SIZE=hidden, K_TOTAL=k_total, HC_MULT=hc, HC_POW2=hc_pow2,
+        NUM_SPLITS=num_splits, PARTIAL_STRIDE=partial_stride,
+        BLOCK_D=triton.next_power_of_2(hidden), MAGNITUDE=float(magnitude),
+        NORM_EPS=float(ihc_norm_eps), HC_EPS=float(hc_eps), RMS_EPS=float(rms_eps),
+        num_warps=8, enable_fp_fusion=False,
+    )
+    return out, post
+
+
+def fused_ihc_post_and_pre_rmsnorm(
+    sub_out: torch.Tensor,
+    x: torch.Tensor,
+    post_prev: torch.Tensor,
+    hc_weight: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    magnitude: float,
+    hc_eps: float,
+    ihc_norm_eps: float,
+    rms_eps: float,
+    num_valid_tokens: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Update the iHC carrier in place, then reduce and normalize every row.
+
+    Equivalent to in-place ``hy4_hc_post`` followed by ``fused_ihc_pre_rmsnorm``.
+    The post update rounds to the carrier dtype before either pre reduction.
+    ``num_valid_tokens`` masks only the update, never the pre/RMSNorm outputs;
+    it is a scalar or one-element int32/int64 tensor on the carrier's device.
+    """
+    if x.ndim != 3:
+        raise ValueError("iHC expects [tokens, hc, hidden]")
+    m, hc, hidden = x.shape
+    k_total = hc * hidden
+    if hc <= 0 or hidden <= 0:
+        raise ValueError("iHC channel and hidden dimensions must be positive")
+    if sub_out.shape != (m, hidden) or post_prev.shape != (m, hc):
+        raise ValueError("iHC sub_out/post_prev shapes do not match the carrier")
+    if (hc_weight.shape != (2 * hc, k_total)
+            or hc_scale.shape != (2,) or hc_base.shape != (2 * hc,)
+            or norm_weight.shape != (hidden,)):
+        raise ValueError("iHC/RMSNorm weight shapes do not match the carrier")
+    if any(t.dtype != torch.float32 for t in (post_prev, hc_weight, hc_scale, hc_base)):
+        raise ValueError("iHC post gates, weights, scale and base must be FP32")
+    float_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+    if x.dtype not in float_dtypes or sub_out.dtype != x.dtype:
+        raise ValueError("iHC carrier and sub_out must share a BF16, FP16 or FP32 dtype")
+    if norm_weight.dtype not in float_dtypes:
+        raise ValueError("iHC RMSNorm weight must be BF16, FP16 or FP32")
+    if any(t.device != x.device for t in
+           (sub_out, post_prev, hc_weight, hc_scale, hc_base, norm_weight)):
+        raise ValueError("iHC/RMSNorm tensors must share a device")
+    if num_valid_tokens is not None:
+        if (not isinstance(num_valid_tokens, torch.Tensor)
+                or num_valid_tokens.ndim > 1 or num_valid_tokens.numel() != 1
+                or num_valid_tokens.dtype not in (torch.int32, torch.int64)
+                or num_valid_tokens.device != x.device):
+            raise ValueError("num_valid_tokens must be a scalar or one-element int32/int64 "
+                             "tensor on the carrier device")
+
+    if not HAS_TRITON or not x.is_cuda:
+        _warn_ihc_eager("Triton unavailable" if not HAS_TRITON else "non-CUDA input")
+        updated = (x.float() + post_prev.unsqueeze(-1) * sub_out.float().unsqueeze(1)).to(x.dtype)
+        if num_valid_tokens is not None:
+            valid = (torch.arange(m, device=x.device) < num_valid_tokens).view(-1, 1, 1)
+            updated = torch.where(valid, updated, x)
+        x.copy_(updated)
+        return fused_ihc_pre_rmsnorm(
+            x, hc_weight, hc_scale, hc_base, norm_weight,
+            magnitude=magnitude, hc_eps=hc_eps, ihc_norm_eps=ihc_norm_eps, rms_eps=rms_eps,
+        )
+
+    # A tile belongs to one channel, including for small/nonstandard hidden sizes.
+    block_k = min(256, hidden & -hidden)
+    hc_pow2 = triton.next_power_of_2(hc)
+    num_splits = k_total // block_k
+    partial_stride = 1 + 2 * hc_pow2
+    out = torch.empty((m, hidden), dtype=x.dtype, device=x.device)
+    post = torch.empty((m, hc), dtype=torch.float32, device=x.device)
+    if m == 0:
+        return out, post
+    partial = torch.empty((m, num_splits, partial_stride), dtype=torch.float32, device=x.device)
+    block_m = 8 if m <= 8 else 16
+    _ihc_post_and_pre_stage1_tiled[(triton.cdiv(m, block_m), num_splits)](
+        sub_out, x, post_prev, hc_weight.contiguous(), partial,
+        num_valid_tokens if num_valid_tokens is not None else x, m,
+        sub_out.stride(0), sub_out.stride(1), x.stride(0), x.stride(1), x.stride(2),
+        post_prev.stride(0), post_prev.stride(1),
+        HIDDEN_SIZE=hidden, K_TOTAL=k_total, HC_MULT=hc, HC_POW2=hc_pow2,
+        NUM_SPLITS=num_splits, BLOCK_M=block_m, BLOCK_K=block_k,
+        PARTIAL_STRIDE=partial_stride, HAS_VALID_TOKENS=num_valid_tokens is not None,
+        num_warps=4, enable_fp_fusion=False,
+    )
+    _ihc_pre_stage2_rmsnorm[(m,)](
+        x.contiguous(), partial, hc_scale.contiguous(), hc_base.contiguous(),
         norm_weight.contiguous(), out, post,
         HIDDEN_SIZE=hidden, K_TOTAL=k_total, HC_MULT=hc, HC_POW2=hc_pow2,
         NUM_SPLITS=num_splits, PARTIAL_STRIDE=partial_stride,

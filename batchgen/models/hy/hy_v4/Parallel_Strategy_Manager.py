@@ -676,6 +676,7 @@ class HyV4ParallelStrategyManager:
         self._shared_indexer_gpu = None
         self._active_phase = None
         self._decode_graph = None
+        self._synced_max_group_batch = None
         self._comm = None
         self._last_decode_comm = None
         self.attn_tp_size = int(layout.decode.attention.group_size)
@@ -838,6 +839,7 @@ class HyV4ParallelStrategyManager:
                 eplb_shards=self._decode_eplb_shards or None,
                 eplb_tables=self._decode_eplb_tables,
             )
+            self._decode_graph.set_synced_max_group_batch(self._synced_max_group_batch)
         return self.model, self.weight_copy_task
 
     def admit(self, key, ctx):
@@ -934,6 +936,22 @@ class HyV4ParallelStrategyManager:
         from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
         ResidentEPMoELayer.set_num_tokens_per_rank(num_tokens_per_rank)
+        # Worker calls this before set_rank_token_counts at each boundary.
+        self._synced_max_group_batch = None
+        if self._decode_graph is not None:
+            self._decode_graph.set_synced_max_group_batch(None)
+
+    def set_rank_token_counts(self, all_rank_counts: torch.Tensor) -> None:
+        """Cache the exact group maximum once at the scheduling boundary."""
+        if (all_rank_counts.ndim != 1 or all_rank_counts.numel() != self.world_size
+                or all_rank_counts.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("HyV4ParallelStrategyManager: invalid rank token counts")
+        if int(all_rank_counts.min().item()) < 0:
+            raise ValueError("HyV4ParallelStrategyManager: negative rank token count")
+        max_group_batch = int(all_rank_counts.max().item())
+        self._synced_max_group_batch = max_group_batch
+        if self._decode_graph is not None:
+            self._decode_graph.set_synced_max_group_batch(max_group_batch)
 
     def prepare_resident_ep_prefill_output(self, num_global: int) -> None:
         # BF16 ResidentEPMoELayer allocates per-step buffers directly; hook exists

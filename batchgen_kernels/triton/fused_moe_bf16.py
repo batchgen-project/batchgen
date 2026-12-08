@@ -1024,7 +1024,7 @@ def _fused_moe_bf16_dual_tile_tma(
     num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
     aux_stream, ev_align, ev_cold = _get_moe_aux_resources(x.device)
     ms = torch.cuda.current_stream(x.device)
-    block_t, align_warps = (512, 8) if numel > 256 else (256, 4)
+    block_t, align_warps = (1024, 8) if numel >= 1024 else ((512, 8) if numel > 256 else (256, 4))
     _align_dual_tile_kernel[(1,)](
         topk_ids.reshape(-1).contiguous(), s64, s16, e64, e16, n64, n16, dst_pos, numel,
         E=e, HOT_THRESH=_DUAL_TILE_HOT_THRESH, BLOCK_E=max(2, triton.next_power_of_2(e)),

@@ -767,7 +767,9 @@ def test_eager_decode_fallback_preserves_fixed_eplb_over_bucket_and_empty_dp(mon
     # 1. Verify HyV4DecodeStepGraph._synced_bucket returns None when rows exceed max_bucket (129 > 128).
     graph = HyV4DecodeStepGraph.__new__(HyV4DecodeStepGraph)
     graph.dp_gloo_group = None
+    graph.dp_size = 4
     graph.tp_size = 1
+    graph._synced_max_group_batch = None
     graph.bucketing = BatchSizeBucketing([1, 4, 8, 16, 32, 64, 128])
     graph.max_bucket = 128
     graph._fallback_warned = set()

@@ -39,6 +39,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed import ReduceOp
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # CPU-only imports; CUDA reduction requires Triton below.
+    triton = None
+    tl = None
+
 from batchgen.attention.mla.paged_decode import (
     decode_schedule,
     mla_paged_decode,
@@ -50,6 +57,7 @@ from batchgen.cuda_graph.graph_manager import (
     TensorSpec,
 )
 from batchgen.models.hy.hy_v4.fused_ops import (
+    fused_ihc_post_and_pre_rmsnorm,
     fused_ihc_pre_rmsnorm,
     pack_router_tokens,
     router_metadata_columns,
@@ -89,6 +97,19 @@ DEFAULT_HY4_TP1_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
 _DP_FULL_MAX_BUCKET = 8
 _FA3_AUTOSPLIT_MAX_BUCKET = 32
 _WARMUP_ITERS = 3
+
+
+if triton is not None:
+
+    @triton.jit
+    def _sum_dp_slices_bf16(
+        recv_ptr, out_ptr, N: tl.constexpr, DP: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        for peer in tl.static_range(DP):
+            acc += tl.load(recv_ptr + peer * N + offsets, offsets < N, 0).to(tl.float32)
+        tl.store(out_ptr + offsets, acc, offsets < N)
 
 
 @dataclass
@@ -244,6 +265,22 @@ class HyV4DecodeStepGraph:
         self.dp_rank = self.rank // max(1, self.tp_size)
         self.dp_group = dp_group
         self.dp_gloo_group = dp_gloo_group
+        self._synced_max_group_batch: Optional[int] = None
+        self._dp_ranks: Optional[Tuple[int, ...]] = None
+        if (self.dp_size > 1 and self.dp_group is not None
+                and dist.is_available() and dist.is_initialized()):
+            # CPU collective emulators are not registered ProcessGroups.
+            # Real groups (including Gloo) must resolve or fail at construction.
+            if isinstance(self.dp_group, dist.ProcessGroup) or torch.cuda.is_available():
+                self._dp_ranks = tuple(dist.get_process_group_ranks(self.dp_group))
+                if (len(self._dp_ranks) != self.dp_size
+                        or not 0 <= self.dp_rank < self.dp_size
+                        or self._dp_ranks[self.dp_rank] != self.rank):
+                    raise ValueError(
+                        "HyV4DecodeStepGraph: DP group ranks do not match the layout: "
+                        f"ranks={self._dp_ranks}, dp_size={self.dp_size}, "
+                        f"dp_rank={self.dp_rank}, rank={self.rank}"
+                    )
         self._eplb_shards = dict(eplb_shards) if eplb_shards is not None else None
         self._eplb_tables = eplb_tables
         if (self._eplb_shards is None) != (self._eplb_tables is None):
@@ -285,7 +322,8 @@ class HyV4DecodeStepGraph:
                 PyNcclCommunicator,
             )
 
-            if self.dp_size > 1 and self.dp_group is not None:
+            if (self.dp_size > 1 and self.dp_group is not None
+                    and not (2 <= self.dp_size <= 4 and self._dp_ranks is not None)):
                 comm = PyNcclCommunicator(self.dp_group, device=self.device)
                 if comm.available:
                     self._dp_comm = comm
@@ -630,6 +668,66 @@ class HyV4DecodeStepGraph:
         torch.ops.symm_mem.multimem_all_reduce_(tensor, "sum", self.tp_group.group_name)
         return tensor
 
+    def _dp_all_gather(self, dp_gathered: torch.Tensor, local: torch.Tensor) -> None:
+        """Gather DP rows directly from each peer for small CUDA groups."""
+        local = local.contiguous()
+        if (local.is_cuda and self.device.type == "cuda"
+                and 2 <= self.dp_size <= 4 and self._dp_ranks is not None
+                and self.dp_group is not None):
+            m = local.shape[0]
+            if (dp_gathered.shape != (self.dp_size * m, *local.shape[1:])
+                    or dp_gathered.dtype != local.dtype
+                    or dp_gathered.device != local.device
+                    or not dp_gathered.is_contiguous()):
+                raise ValueError("HyV4DecodeStepGraph: invalid DP all-gather output")
+            dp_gathered[self.dp_rank * m:(self.dp_rank + 1) * m].copy_(local)
+            ops = []
+            for peer_dp, peer_global in enumerate(self._dp_ranks):
+                if peer_dp != self.dp_rank:
+                    ops.append(dist.P2POp(dist.isend, local, peer_global, group=self.dp_group))
+                    ops.append(dist.P2POp(
+                        dist.irecv, dp_gathered[peer_dp * m:(peer_dp + 1) * m],
+                        peer_global, group=self.dp_group,
+                    ))
+            for req in dist.batch_isend_irecv(ops):
+                req.wait()
+        elif self._dp_comm is not None:
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.all_gather(dp_gathered, local)
+        else:
+            dist.all_gather_into_tensor(dp_gathered, local, group=self.dp_group)
+
+    def _dp_reduce_scatter(self, my_slice: torch.Tensor, tp_reduced: torch.Tensor) -> None:
+        """Exchange one slice per DP peer, then sum in FP32 before the store."""
+        if (tp_reduced.is_cuda and self.device.type == "cuda"
+                and 2 <= self.dp_size <= 4 and self._dp_ranks is not None
+                and self.dp_group is not None):
+            if (tp_reduced.shape != (self.dp_size * my_slice.shape[0], *my_slice.shape[1:])
+                    or my_slice.dtype != tp_reduced.dtype
+                    or my_slice.device != tp_reduced.device
+                    or not my_slice.is_contiguous()):
+                raise ValueError("HyV4DecodeStepGraph: invalid DP reduce-scatter output")
+            use_bf16_kernel = my_slice.dtype == torch.bfloat16 and my_slice.ndim == 2
+            if use_bf16_kernel and triton is None:
+                raise RuntimeError("HyV4DecodeStepGraph: BF16 DP reduction requires Triton")
+            tp_reduced = tp_reduced.contiguous()
+            recv_buf = torch.empty_like(tp_reduced)
+            dist.all_to_all_single(recv_buf, tp_reduced, group=self.dp_group)
+            if use_bf16_kernel:
+                n = my_slice.numel()
+                _sum_dp_slices_bf16[(triton.cdiv(n, 256),)](
+                    recv_buf, my_slice, n, self.dp_size, 256,
+                )
+            else:
+                my_slice.copy_(torch.sum(
+                    recv_buf.view(self.dp_size, *my_slice.shape), dim=0, dtype=torch.float32,
+                ).to(my_slice.dtype))
+        elif self._dp_comm is not None:
+            with self._dp_comm.change_state(enable=True):
+                self._dp_comm.reduce_scatter(my_slice, tp_reduced, op=ReduceOp.SUM)
+        else:
+            dist.reduce_scatter_tensor(my_slice, tp_reduced, op=ReduceOp.SUM, group=self.dp_group)
+
     def _h2d_gather(self, local: torch.Tensor) -> torch.Tensor:
         """Gather tokens or validity in ``[tp, dp, local_row, ...]`` order."""
         local = local.contiguous()
@@ -637,11 +735,7 @@ class HyV4DecodeStepGraph:
             (self.dp_size * local.shape[0], *local.shape[1:]),
             dtype=local.dtype, device=local.device,
         )
-        if self._dp_comm is not None:
-            with self._dp_comm.change_state(enable=True):
-                self._dp_comm.all_gather(dp_gathered, local)
-        else:
-            dist.all_gather_into_tensor(dp_gathered, local, group=self.dp_group)
+        self._dp_all_gather(dp_gathered, local)
         if (self._symm_h2d_ready and local.dtype == torch.bfloat16
                 and local.ndim == 2 and local.shape[1] == self._symm_ag_buf.shape[1]):
             gathered = self._symm_ag_buf[:self.tp_size * dp_gathered.shape[0]]
@@ -684,11 +778,7 @@ class HyV4DecodeStepGraph:
         my_slice = torch.empty(
             (local_bucket, self.hidden_size), dtype=partial.dtype, device=partial.device,
         )
-        if self._dp_comm is not None:
-            with self._dp_comm.change_state(enable=True):
-                self._dp_comm.reduce_scatter(my_slice, tp_reduced, op=ReduceOp.SUM)
-        else:
-            dist.reduce_scatter_tensor(my_slice, tp_reduced, op=ReduceOp.SUM, group=self.dp_group)
+        self._dp_reduce_scatter(my_slice, tp_reduced)
         if (self._symm_h2d_ready and self._symm_ar_buf is not None
                 and my_slice.dtype == torch.bfloat16):
             # bucket == tp_size * local_bucket; DP RS restores one TP row shard.
@@ -861,12 +951,7 @@ class HyV4DecodeStepGraph:
         all_tokens = torch.empty(
             (self.dp_size * bucket, self.hidden_size), dtype=h2d.dtype, device=self.device,
         )
-        h2d_c = h2d.contiguous()
-        if self._dp_comm is not None:
-            with self._dp_comm.change_state(enable=True):
-                self._dp_comm.all_gather(all_tokens, h2d_c)
-        else:
-            dist.all_gather_into_tensor(all_tokens, h2d_c, group=self.dp_group)
+        self._dp_all_gather(all_tokens, h2d)
         masked_weight, local_ids = moe.gate.route_local_ep(
             all_tokens,
             expert_start=resident.expert_start,
@@ -885,11 +970,7 @@ class HyV4DecodeStepGraph:
             self._symm_ar_buf[:bucket] if self._symm_ar_buf is not None
             else torch.empty((bucket, self.hidden_size), dtype=partial.dtype, device=self.device)
         )
-        if self._dp_comm is not None:
-            with self._dp_comm.change_state(enable=True):
-                self._dp_comm.reduce_scatter(dp_slice, partial, op=ReduceOp.SUM)
-        else:
-            dist.reduce_scatter_tensor(dp_slice, partial, op=ReduceOp.SUM, group=self.dp_group)
+        self._dp_reduce_scatter(dp_slice, partial)
         if self.tp_size > 1:
             if self._symm_ar_buf is not None:
                 self._tp_allreduce_symm(dp_slice)
@@ -962,13 +1043,7 @@ class HyV4DecodeStepGraph:
                     dtype=torch.int32,
                     device=self.device,
                 )
-                if self._dp_comm is not None:
-                    with self._dp_comm.change_state(enable=True):
-                        self._dp_comm.all_gather(all_valid_mask, valid_i32)
-                else:
-                    dist.all_gather_into_tensor(
-                        all_valid_mask, valid_i32, group=self.dp_group
-                    )
+                self._dp_all_gather(all_valid_mask, valid_i32)
 
         mla_schedule = None
         mqa_schedule_meta = None
@@ -994,15 +1069,26 @@ class HyV4DecodeStepGraph:
         cap_i32 = (st.cache_seqlens - 1).clamp(min=0).unsqueeze(-1)
         sparse_max_seqlen = self._max_aux_pages * self._aux_page_size
 
+        prev_mlp_out: Optional[torch.Tensor] = None
+        post_gates: Optional[torch.Tensor] = None
         for layer_idx, layer in enumerate(layers):
             # --- Attention sub-block ---
             hc = layer.hc_attn_layer
             norm = layer.input_layernorm
-            normed, post_gates = fused_ihc_pre_rmsnorm(
-                x, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
-                magnitude=hc.magnitude, hc_eps=hc.hc_eps,
-                ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
-            )
+            if prev_mlp_out is None:
+                normed, post_gates = fused_ihc_pre_rmsnorm(
+                    x, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
+                    magnitude=hc.magnitude, hc_eps=hc.hc_eps,
+                    ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
+                )
+            else:
+                normed, post_gates = fused_ihc_post_and_pre_rmsnorm(
+                    prev_mlp_out, x, post_gates,
+                    hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
+                    magnitude=hc.magnitude, hc_eps=hc.hc_eps,
+                    ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
+                    num_valid_tokens=num_valid_tokens,
+                )
 
             attn = layer.self_attn.module
             q_a_norm, q_nope, q_rope, new_kv, gate_logits = project_mla_2d_with_gate(
@@ -1137,19 +1223,15 @@ class HyV4DecodeStepGraph:
                 out_buf=self._symm_ar_buf[:bucket] if self._symm_ar_buf is not None else None,
             )
 
-            # Padded rows (tok >= num_valid_tokens) are skipped inside in-place
-            # triton_ihc_post so x stays zero without a separate torch.where launch.
-            x = hy4_hc_post(
-                attn_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
-            )
-
-            # --- MLP / MoE sub-block ---
+            # --- MLP / MoE sub-block (fused post-attn iHC + pre-MLP iHC+RMSNorm) ---
             hc = layer.hc_mlp_layer
             norm = layer.post_attention_layernorm
-            normed, post_gates = fused_ihc_pre_rmsnorm(
-                x, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
+            normed, post_gates = fused_ihc_post_and_pre_rmsnorm(
+                attn_out, x, post_gates,
+                hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
                 magnitude=hc.magnitude, hc_eps=hc.hc_eps,
                 ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
+                num_valid_tokens=num_valid_tokens,
             )
             if layer_idx < self.model_config.first_k_dense_replace:
                 mlp_out = layer.mlp(normed)
@@ -1162,8 +1244,11 @@ class HyV4DecodeStepGraph:
                     all_valid_mask=all_valid_mask,
                     local_valid_mask=local_valid_mask,
                 )
+            prev_mlp_out = mlp_out
+
+        if prev_mlp_out is not None and post_gates is not None:
             x = hy4_hc_post(
-                mlp_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
+                prev_mlp_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
             )
 
         out = inner.norm(inner.hc_head(x))
@@ -1260,16 +1345,34 @@ class HyV4DecodeStepGraph:
         rows = raw_table[:, :cols]
         return rows if rows.dtype == torch.int32 else rows.to(dtype=torch.int32)
 
+    def set_synced_max_group_batch(self, max_group_batch: Optional[int]) -> None:
+        """Update at scheduling boundaries; None clears an obsolete exact count."""
+        if max_group_batch is not None and (
+            type(max_group_batch) is not int or max_group_batch < 0
+        ):
+            raise ValueError("HyV4DecodeStepGraph: max group batch must be a nonnegative int")
+        self._synced_max_group_batch = max_group_batch
+
     def _synced_bucket(self, local_bsz: int) -> Optional[int]:
-        if self.dp_gloo_group is not None:
-            max_bsz_t = torch.tensor([int(local_bsz)], dtype=torch.int64)
-            dist.all_reduce(max_bsz_t, op=ReduceOp.MAX, group=self.dp_gloo_group)
-            group_size = int(max_bsz_t.item())
+        if self.dp_size <= 1:
+            group_size = int(local_bsz)
+        elif self._synced_max_group_batch is not None:
+            group_size = self._synced_max_group_batch
         else:
             from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
             ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
-            group_size = max(int(local_bsz), self.tp_size * ntp)
+            if ntp <= 0:
+                raise RuntimeError(
+                    "HyV4DecodeStepGraph: missing boundary-synced group batch size; "
+                    "set rank token counts before decode"
+                )
+            group_size = self.tp_size * ntp
+        if int(local_bsz) < 0 or int(local_bsz) > group_size:
+            raise RuntimeError(
+                f"HyV4DecodeStepGraph: local batch {local_bsz} exceeds boundary-synced "
+                f"group batch {group_size} or is negative; refusing asymmetric fallback"
+            )
         if group_size <= 0:
             return None
         try:
