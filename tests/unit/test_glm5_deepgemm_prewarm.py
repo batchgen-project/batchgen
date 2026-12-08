@@ -617,3 +617,22 @@ def test_sm103_uses_native_layouts_and_rank_local_grouped_decode_inventory(monke
     grouped=[entry for entry in entries if 'contiguous:decode' in entry.name]
     assert len(grouped)==3
     assert all(entry.run.args[0].groups==32 for entry in grouped)
+
+
+def test_masked_moe_prewarm_can_use_blackwell_packed_dispatch_scales():
+    fn = _Recorder()
+    weight = torch.zeros((2,128,512),dtype=torch.float8_e4m3fn)
+    scale = torch.ones((2,1,4))
+    DGP._run_masked_moe(weight, scale, 1, 'cpu', fn=fn, packed_input=True)
+    ((a,sfa),(b,sfb),out,counts,em), kw = fn.calls[0]
+    assert sfa.dtype == torch.int32
+    assert sfa.shape == (2,DGP.MOE_MASKED_ROWS,1)
+    assert torch.all(sfa == 0x7f7f7f7f)
+    assert torch.equal(sfb, scale)
+
+
+def test_synthetic_prewarm_weights_are_ue8m0_even_on_partial_blocks():
+    from batchgen_kernels.ue8m0 import validate_ue8m0_scales
+    weight, scale = DGP._weight(129,257,'cpu')
+    assert weight.shape == (129,257)
+    validate_ue8m0_scales(scale, 'synthetic weight')

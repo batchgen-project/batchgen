@@ -572,10 +572,9 @@ def w8a16_gemm(
 		x_fp8 = act_quant(x)
 	else:
 		x_fp8 = _w8a16_gemm_check_act_quant_pair(x_fp8, m, k, x.device)
-	# disable_ue8m0_cast removed — on Hopper (SM90) the flag is a no-op
-	# (layout.hpp:22 early-exits for arch_major==9 regardless), and omitting
-	# lets DeepGEMM's default handling apply (same as SGLang). This also
-	# ensures Blackwell upgrade path uses UE8M0 natively when appropriate.
+	# DeepGEMM's cast packs exponent bits; it does not round FP32 scales.
+	# Blackwell activations use UE8M0 quantization and checkpoint payload/scale
+	# pairs are requantized once by the parameter server before publication.
 	deep_gemm.fp8_gemm_nt(x_fp8, y_fp8, out)
 	if activation_bf16.dim() == 3:
 		out = out.view(n_group, l, n)

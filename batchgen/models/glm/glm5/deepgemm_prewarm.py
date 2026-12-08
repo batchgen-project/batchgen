@@ -363,7 +363,7 @@ def _valid_count(rows: int, device):
 
 def _weight(n: int, k: int, device):
     """B operand: FP8 ``[N, K]`` and fp32 ``[ceil(N/128), ceil(K/128)]``
-    block scales, both contiguous, as every GLM-5 weight is held."""
+    block scales, both contiguous. Ones are valid UE8M0 on Blackwell too."""
     weight = torch.zeros((n, k), dtype=torch.float8_e4m3fn, device=device)
     scale = torch.ones((-(-n // SCALE_BLOCK), -(-k // SCALE_BLOCK)),
                        dtype=torch.float32, device=device)
@@ -446,7 +446,7 @@ def _run_masked_dense(site: MaskedSite, expected_m: int, device,
 
 
 def _run_masked_moe(weight, weight_scale, expected_m: int, device,
-                    fn: Optional[Callable] = None) -> None:
+                    fn: Optional[Callable] = None, *, packed_input=False) -> None:
     """One MoE masked GEMM against the resident ``[E, N, K]`` stack, laid
     out as ``run_deepgemm_masked_moe`` hands it: A ``[E, S, K]`` e4m3, its
     scales the (1, 2) transpose of a contiguous ``[E, K/128, S]`` block, D
@@ -457,8 +457,12 @@ def _run_masked_moe(weight, weight_scale, expected_m: int, device,
     groups, n, k = (int(v) for v in weight.shape)
     rows = MOE_MASKED_ROWS
     x = torch.zeros((groups, rows, k), dtype=torch.float8_e4m3fn, device=device)
-    x_scale = torch.ones((groups, k // SCALE_BLOCK, rows), dtype=torch.float32,
-                         device=device).transpose(1, 2)
+    if packed_input:
+        x_scale = torch.full((groups, k // 512, rows), 0x7f7f7f7f,
+                             dtype=torch.int32, device=device).transpose(1, 2)
+    else:
+        x_scale = torch.ones((groups, k // SCALE_BLOCK, rows), dtype=torch.float32,
+                             device=device).transpose(1, 2)
     out = torch.empty((groups, rows, n), dtype=torch.bfloat16, device=device)
     masked_m = torch.zeros((groups,), dtype=torch.int32, device=device)
     fn((x, x_scale), (weight, weight_scale), out, masked_m, int(expected_m))
@@ -692,7 +696,9 @@ def geometry_entries(shapes, device, *, max_decode_rows: int, num_sms: int,
             for em in representatives:
                 entries.append(PrewarmEntry(
                     f"deepgemm/masked/{site.n}x{site.k}/g{groups}/em{em}",
-                    partial(_run_masked_moe, weight, scale, em, device),
+                    partial(_run_masked_moe, weight, scale, em, device,
+                            packed_input=(_config_selector(device) is not _dg
+                                          and weight is moe_stacks.gate_up)),
                 ))
     if _config_selector(device) is not _dg:
         local_experts = shapes.num_routed_experts // world_size

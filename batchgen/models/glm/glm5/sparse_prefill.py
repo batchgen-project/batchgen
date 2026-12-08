@@ -398,7 +398,7 @@ def select_packed_glm52_topk(
     )
 
     packed_k = indexer_kv[0, :, 0, :].contiguous()
-    k_fp8, k_scale = act_quant(packed_k)
+    k_fp8, k_scale = act_quant(packed_k, use_ue8m0=False)
     k_fp8_with_scale = (k_fp8, k_scale.squeeze(-1).contiguous())
 
     if output is None:
@@ -434,7 +434,7 @@ def select_packed_glm52_topk(
             position_ids[start:end],
             apply_hadamard=apply_hadamard,
         )
-        q_fp8, q_scale = act_quant(q)
+        q_fp8, q_scale = act_quant(q, use_ue8m0=False)
         head_gates = torch.mm(
             hidden_states[start:end],
             indexer.weights_proj.weight.data.t(),

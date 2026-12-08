@@ -228,6 +228,14 @@ def get_registry():
                 "--threads", "4",
             ] + _GENERIC_GENCODE,
         },
+        "batchgen_kernels.attention._C_add_rmsnorm_fp8_quant_ue8m0": {
+            "sources": ["src/attention/csrc/add_rmsnorm_fp8_quant_ue8m0.cu"],
+            "nvcc_flags": [
+                "-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                "--threads", "4",
+            ] + _GENERIC_GENCODE,
+        },
         "batchgen_kernels.conv1d._C_causal_conv1d": {
             "sources": ["src/conv1d/causal_conv1d.cu"],
             "nvcc_flags": [

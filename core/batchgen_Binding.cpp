@@ -1256,6 +1256,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("get_skeleton_state_dict",
              &Parameter_Server::get_skeleton_state_dict)
+        .def("get_fp8_state_dict", &Parameter_Server::get_fp8_state_dict)
         .def("byte_size", &Parameter_Server::byte_size)
         .def("module_weights_shm", &Parameter_Server::module_weights_shm)
         .def("weights_memfd_fd", &Parameter_Server::weights_memfd_fd)

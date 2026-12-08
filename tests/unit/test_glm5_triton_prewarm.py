@@ -741,3 +741,28 @@ def test_imports_without_triton(monkeypatch):
     module = _load_prewarm("_glm5_triton_prewarm_no_gpu_deps")
     assert callable(module.prewarm_glm5_prefill)
     assert callable(module.prewarm_glm5_geometry)
+
+
+def test_blackwell_prewarm_includes_ragged_and_mqa_scale_specializations(monkeypatch):
+    import batchgen_kernels.ue8m0 as policy
+    monkeypatch.setattr(policy, 'uses_ue8m0', lambda device: True)
+    entries = TP.prefill_entries(_shapes(), 'cpu')
+    names = {e.name for e in entries}
+    assert {'ue8m0_ragged_input/d6144', 'ue8m0_ragged_input/d2048', 'mqa_fp32_quant/d128'} <= names
+    score = next(e for e in entries if e.name == 'mqa_fp32_quant/d128')
+    record = _Recorder()
+    score.run(fn=record)
+    assert all(kw['use_ue8m0'] is False for _, kw in record.calls)
+    decode = set(_decode_names([16], deepep=True))
+    assert {'ue8m0_deepep_padding/s16','ue8m0_deepep_padding/s20'} <= decode
+    monkeypatch.setattr(policy, 'uses_ue8m0', lambda device: False)
+    assert not any(e.name.startswith(('ue8m0_', 'mqa_fp32_')) for e in TP.prefill_entries(_shapes(),'cpu'))
+
+
+def test_blackwell_deepep_padding_runner_uses_packed_layout():
+    fn = _Recorder()
+    TP._run_blackwell_deepep_padding(6144, 20, 'cpu', fn=fn)
+    (scales, counts, width), kw = fn.calls[0]
+    assert scales.dtype == torch.int32 and scales.shape == (1,20,12)
+    assert scales.stride() == (240,1,20)
+    assert width == 6144 and torch.count_nonzero(counts) == 0

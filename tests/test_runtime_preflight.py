@@ -21,7 +21,8 @@ def test_blackwell_attention_contracts(model_type, capability):
         "gpt_oss": common + preflight._ext("moe._C_mxfp4_dequant_cute"),
         "hy_v4_vl": common + preflight._DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
         + preflight._ext("common._C_mgn_ops", "attention._C_fused_rope_hadamard"),
-        "glm_moe_dsa_5_3": preflight._SM103A_EXTENSIONS,
+        "glm_moe_dsa_5_3": preflight._SM103A_EXTENSIONS
+        + preflight._ext("attention._C_add_rmsnorm_fp8_quant_ue8m0"),
     }
     assert contract.modules == ("flashinfer", "flash_mla", "libucx")
     assert contract.extensions == expected[model_type]

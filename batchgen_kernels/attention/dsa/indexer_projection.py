@@ -1,7 +1,7 @@
 """Architecture-selected FP8 indexer projections, shared by eager and graphs.
 
 Hopper retains its per-row WGMMA projection. Blackwell uses checkpoint block
-scales with native DeepGEMM; no Hopper extension or weight re-quantization is
+scales prepared at load time with native DeepGEMM; no Hopper extension is
 involved. Backend selection and weight construction happen at initialization.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ class DeepGemmIndexerBackend:
 
     def scratch(self, rows, width, *, device):
         data = torch.empty((rows, width), dtype=torch.float8_e4m3fn, device=device)
-        scales = torch.empty((width // 128, (rows + 3) // 4 * 4),
+        scales = torch.ones((width // 128, (rows + 3) // 4 * 4),
                              dtype=torch.float32, device=device).t()[:rows]
         return data, scales, None
 
@@ -39,7 +39,7 @@ class DeepGemmIndexerBackend:
             hidden, scales, data, num_valid_tokens if num_valid_tokens is not None else scales,
             rows, width, 128, blocks, 1 << (blocks - 1).bit_length(),
             *hidden.stride(), *scales.stride(), *data.stride(),
-            HAS_VALID_TOKENS=num_valid_tokens is not None, num_warps=4, num_stages=2,
+            HAS_VALID_TOKENS=num_valid_tokens is not None, USE_UE8M0=True, num_warps=4, num_stages=2,
         )
         self.gemm((data, scales), (weights.w_fp8, weights.w_scale), out)
         return out

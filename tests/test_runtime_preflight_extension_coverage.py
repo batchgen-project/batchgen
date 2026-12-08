@@ -71,7 +71,13 @@ _K31_ONLY_INDEXER = {
     "batchgen_kernels.attention._C_fused_indexer_k_norm_rope_write_fp8",
     "batchgen_kernels.attention._C_dsa_fast_topk",
 }
+# The default contracts below are Hopper contracts. This separately versioned
+# kernel is selected only by arch_major == 10; test its Blackwell contract too.
+_BLACKWELL_NORM_QUANT = {"batchgen_kernels.attention._C_add_rmsnorm_fp8_quant_ue8m0"}
 _OFF_PATH = {
+    "glm_moe_dsa": _BLACKWELL_NORM_QUANT,
+    "glm_moe_dsa_5_2": _BLACKWELL_NORM_QUANT,
+    "glm_moe_dsa_5_3": _BLACKWELL_NORM_QUANT,
     # HY4 uses its own projections and no Hadamard transform; these are
     # GLM-only exports of the shared DSA package, as for Kimi-K3.1.
     "hy_v4_vl": _GLM5_ONLY_INDEXER,
@@ -298,3 +304,11 @@ def test_missing_moe_extension_fails_preflight(monkeypatch):
     monkeypatch.setattr(preflight, "_import_required", broken)
     with pytest.raises(preflight.RuntimePreflightError, match="_C_fp8_blockwise_gemm"):
         preflight.run_runtime_preflight(SimpleNamespace(model="zai-org/GLM-5.3-FP8"))
+
+
+def test_blackwell_norm_quant_is_required_only_on_blackwell():
+    for capability in ((10, 0), (10, 3)):
+        contract = preflight._contract_for_capability("glm_moe_dsa_5_3", capability)
+        assert _BLACKWELL_NORM_QUANT <= set(contract.extensions)
+    hopper = preflight._contract_for_capability("glm_moe_dsa_5_3", (9, 0))
+    assert not _BLACKWELL_NORM_QUANT & set(hopper.extensions)

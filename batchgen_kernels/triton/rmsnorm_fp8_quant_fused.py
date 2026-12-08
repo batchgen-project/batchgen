@@ -67,6 +67,8 @@ kernels on CPU.
 import torch
 import triton
 import triton.language as tl
+from batchgen_kernels.ue8m0 import uses_ue8m0
+from batchgen_kernels.triton.ue8m0 import ue8m0_scale
 
 
 @triton.jit
@@ -89,6 +91,7 @@ def _rmsnorm_fp8_quant_kernel(
     NUM_BLOCKS: tl.constexpr,        # dim // QUANT_BLOCK
     NUM_BLOCKS_P2: tl.constexpr,     # pow-2 pad of NUM_BLOCKS
     HAS_VALID_TOKENS: tl.constexpr,
+    USE_UE8M0: tl.constexpr = False,
 ):
     """One program per row: RMSNorm, then the per-token 128-block FP8 cast.
 
@@ -161,7 +164,7 @@ def _rmsnorm_fp8_quant_kernel(
                      tl.zeros([NUM_BLOCKS_P2, QUANT_BLOCK], dtype=tl.float32),
                      mask=col_mask)
             tl.store(S_ptr + s_offsets,
-                     EPSILON + tl.zeros([NUM_BLOCKS_P2], dtype=tl.float32),
+                     (1.0 if USE_UE8M0 else EPSILON) + tl.zeros([NUM_BLOCKS_P2], dtype=tl.float32),
                      mask=block_valid)
             return
 
@@ -176,6 +179,8 @@ def _rmsnorm_fp8_quant_kernel(
     # e4m3 block-scale convention: scale = amax * (1 / 448). Matches the
     # 3D-grid kernel.
     scale = tl.maximum(amax * FP8_SAFE_MAX_INV, EPSILON)
+    if USE_UE8M0:
+        scale = ue8m0_scale(q_float, 1)
 
     q_scaled = q_float / scale[:, None]
     q_scaled = tl.minimum(q_scaled, FP8_SAFE_MAX)
@@ -280,7 +285,7 @@ def fused_rmsnorm_fp8_quant(
     )
     if scale_tma_aligned:
         aligned_m = ((num_rows + 3) // 4) * 4
-        x_scale = torch.empty(
+        x_scale = (torch.ones if uses_ue8m0(x.device) else torch.empty)(
             (num_blocks, aligned_m), device=x.device, dtype=torch.float32
         ).transpose(0, 1)[:num_rows, :]
     else:
@@ -309,5 +314,6 @@ def fused_rmsnorm_fp8_quant(
         NUM_BLOCKS=num_blocks,
         NUM_BLOCKS_P2=num_blocks_p2,
         HAS_VALID_TOKENS=num_valid_tokens is not None,
+        USE_UE8M0=uses_ue8m0(x.device),
     )
     return out.reshape(orig_shape), x_fp8, x_scale

@@ -717,3 +717,23 @@ std::unordered_map<std::string, std::unordered_map<std::string, tensor_meta>>
 Parameter_Server::module_weights_shm() {
     return this->module_weights_storage_;
 };
+
+std::unordered_map<std::string, torch::Tensor>
+Parameter_Server::get_fp8_state_dict(
+    const std::unordered_map<std::string,
+        std::unordered_map<std::string, std::string>>& name_map) {
+    std::unordered_map<std::string, torch::Tensor> result;
+    for (const auto& [name, keys] : name_map) {
+        const auto& meta = module_weights_storage_.at(keys.at("module_key"))
+                                                .at(keys.at("tensor_key"));
+        if (meta.dtype != "float8_e4m3fn" && meta.dtype != "float32") {
+            continue;
+        }
+        const auto dtype = meta.dtype == "float8_e4m3fn"
+            ? torch::kFloat8_e4m3fn : torch::kFloat32;
+        result.emplace(name, torch::from_blob(
+            static_cast<char*>(weight_ptr_) + meta.offset, meta.tensor_shape,
+            torch::TensorOptions().dtype(dtype).device(torch::kCPU)));
+    }
+    return result;
+}
