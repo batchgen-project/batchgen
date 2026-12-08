@@ -557,7 +557,9 @@ class _GPUPageTableManager:
 		self.slot_to_seq_id = list(wanted_order)
 		self.max_pages_per_sequence = int(desired_pages)
 
-		fill_region = table[:num_slots, :desired_pages]
+		# Reuse can retain a wider allocation after rows shrink. Clear its full
+		# tail so the device table still equals the host-owned page-ID snapshot.
+		fill_region = table[:num_slots, :]
 
 		# The active and graph-stable tables may have been created while the
 		# decode loop was under inference_mode. Watermark-driven rebuilds can run
@@ -574,7 +576,7 @@ class _GPUPageTableManager:
 				pages = state.pages.to(self.device, dtype=torch.int32)
 				count = int(pages.numel())
 				fill_region[slot, :count] = pages[:count]
-				if count < desired_pages:
+				if count < fill_region.shape[1]:
 					fill_region[slot, count:] = -1
 
 			if not reuse_existing:
@@ -3023,6 +3025,25 @@ class GPUPagedKVCacheManager:
 			if pages.device.type != "cpu":
 				raise RuntimeError("attention planning requires CPU-owned allocator page IDs")
 			table[row, :pages.numel()] = pages
+		return table
+
+	def get_active_page_table(self, sequence_ids: Sequence[int]) -> torch.Tensor:
+		"""Return the device counterpart of ``export_cpu_page_table`` without copies.
+
+		Rebuild owns both the active table and its host slot order. Consumers must
+		request that exact order; a stale cohort is an error, never a CPU export.
+		The active width (not the graph reservation width) matches the CPU export.
+		"""
+		self._ensure_initialized()
+		mgr = self._gpu_page_table_manager
+		if mgr is None or mgr.gpu_table is None:
+			raise RuntimeError("GPU page table is not initialized; rebuild_page_table before attention")
+		table = mgr.gpu_table
+		if list(sequence_ids) != mgr.slot_to_seq_id:
+			raise ValueError("active page-table row order differs from the attention batch; rebuild_page_table first")
+		if (table.ndim != 2 or table.shape[0] != len(sequence_ids) or table.shape[1] == 0
+				or table.dtype != torch.int32 or table.device != self._k_cache.device):
+			raise ValueError("active page table must be an int32 matrix on the KV cache device")
 		return table
 
 	def get_padded_3d_page_pointers(

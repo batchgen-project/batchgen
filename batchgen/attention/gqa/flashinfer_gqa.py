@@ -50,6 +50,49 @@ def _window_left(sliding_window: int | None) -> int:
     return sliding_window - 1 if sliding_window is not None and sliding_window > 0 else -1
 
 
+def _device(device):
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+def paged_signature(*, num_queries, num_rows, max_pages, page_size, num_q_heads,
+                    num_kv_heads, head_dim, dtype, device, softmax_scale=None,
+                    sliding_window=None, query_shape=None):
+    """Shape-only plan identity, usable before constructing any CPU metadata."""
+    scale = head_dim ** -0.5 if softmax_scale is None else softmax_scale
+    return (num_queries, num_rows + 1, num_q_heads, num_kv_heads, head_dim,
+            head_dim, dtype, _device(device), _window_left(sliding_window), scale,
+            query_shape, max_pages, page_size)
+
+
+def _upload(value, device):
+    """Transfer host metadata from owned pinned storage at a planning boundary.
+
+    Each upload owns a fresh source; it is never rewritten while DMA is pending.
+    CPU execution needs no staging allocation.
+    """
+    if device.type == "cuda":
+        source = torch.empty_like(value, device="cpu", pin_memory=True)
+        source.copy_(value)
+    else:
+        source = value
+    return source.to(device, non_blocking=True)
+
+
+def _refresh_query_metadata(plan, qo, lengths):
+    """Update only changed host-known query layout/masks, with pinned uploads."""
+    if plan.qo_cpu is None or not torch.equal(plan.qo_cpu, qo):
+        rows = torch.repeat_interleave(torch.arange(len(qo) - 1), qo.diff().long())
+        plan.query_rows.copy_(_upload(rows, plan.query_rows.device))
+        plan.qo_cpu = qo.clone()
+    valid = torch.repeat_interleave(lengths > 0, qo.diff().long())
+    if plan.valid_cpu is None or not torch.equal(plan.valid_cpu, valid):
+        plan.valid_queries.copy_(_upload(valid, plan.valid_queries.device))
+        plan.valid_cpu = valid.clone()
+
+
 def _paged_kv_metadata(
     page_table: torch.Tensor, cache_seqlens: torch.Tensor, page_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -106,9 +149,22 @@ class FlashInferPlan:
     query_rows: torch.Tensor
     metadata: tuple = ()
     fixed_schedule: bool = False
+    qo_cpu: torch.Tensor | None = None
+    valid_cpu: torch.Tensor | None = None
+
+    def matches_paged(self, signature, *, fixed_schedule):
+        return (self.kind == "paged" and self.signature == signature
+                and self.fixed_schedule == fixed_schedule)
 
     def refresh_paged(self, page_table, cache_seqlens):
         """Refresh exact device lengths once before the layer loop, without D2H."""
+        rows, width = self.signature[1] - 1, self.signature[-2]
+        if self.kind != "paged" or page_table.shape != (rows, width) or cache_seqlens.shape != (rows,):
+            raise ValueError("page-table capacity changed; prepare a new attention plan")
+        if (page_table.device != self.query_rows.device or cache_seqlens.device != page_table.device
+                or page_table.dtype not in (torch.int32, torch.int64)
+                or cache_seqlens.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("paged refresh requires integer metadata on the plan device")
         indptr, indices, last_len = _paged_kv_metadata(
             page_table, cache_seqlens, self.signature[-1]
         )
@@ -117,6 +173,7 @@ class FlashInferPlan:
                 raise ValueError("page-table capacity changed; prepare a new attention plan")
             target.copy_(source)
         self.valid_queries.copy_(cache_seqlens[self.query_rows] > 0)
+        self.valid_cpu = None  # Device refresh supersedes the last host mask.
 
 
 def prepare_ragged(
@@ -130,8 +187,7 @@ def prepare_ragged(
     qo = _cpu_indices(cu_seqlens_q, "cu_seqlens_q")
     kv = _cpu_indices(cu_seqlens_k, "cu_seqlens_k")
     _validate_indptr(qo, kv)
-    _validate_indptr(qo)
-    device = torch.device(device)
+    device = _device(device)
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("FlashInfer planning must precede CUDA graph capture")
     head_dim_vo = head_dim_qk if head_dim_vo is None else head_dim_vo
@@ -140,12 +196,10 @@ def prepare_ragged(
                  head_dim_qk, head_dim_vo, dtype, device, _window_left(sliding_window), scale)
     if previous is None or previous.signature != signature or previous.kind != "ragged":
         wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(workspace(device), kv_layout="NHD")
-        rows = torch.repeat_interleave(torch.arange(len(qo) - 1), qo.diff().long())
         previous = FlashInferPlan(wrapper, "ragged", signature,
-                                  (kv.diff()[rows] > 0).to(device, non_blocking=True), rows.to(device, non_blocking=True))
-    else:
-        previous.query_rows.copy_(torch.repeat_interleave(torch.arange(len(qo) - 1), qo.diff().long()).to(device, non_blocking=True))
-        previous.valid_queries.copy_((kv.diff().repeat_interleave(qo.diff().long()) > 0).to(device, non_blocking=True))
+                                  torch.empty(signature[0], dtype=torch.bool, device=device),
+                                  torch.empty(signature[0], dtype=torch.long, device=device))
+    _refresh_query_metadata(previous, qo, kv.diff())
     previous.wrapper.plan(
         qo, kv, num_q_heads, num_kv_heads, head_dim_qk,
         head_dim_vo=head_dim_vo, causal=True, window_left=_window_left(sliding_window),
@@ -157,7 +211,7 @@ def prepare_ragged(
 def prepare_paged(
     qo_indptr, page_table, cache_seqlens, *, page_size, num_q_heads, num_kv_heads,
     head_dim, dtype, device, softmax_scale=None, sliding_window=None, previous=None,
-    fixed_schedule=False,
+    fixed_schedule=False, query_shape=None,
 ):
     """Plan from CPU rows; ``cache_seqlens`` may be exact reserved upper bounds.
 
@@ -166,6 +220,8 @@ def prepare_paged(
     to shorter KV lengths. Padding pages are never consumed by valid queries.
     ``fixed_schedule`` prepares single-query rows at the full table capacity
     once; its caller must refresh before each run, including the first run.
+    ``query_shape`` retains the caller's (batch, query_length) identity when
+    causal queries have been flattened into those single-query rows.
     """
     import flashinfer
 
@@ -174,46 +230,56 @@ def prepare_paged(
     table = _cpu_indices(page_table, "page_table")
     lengths = _cpu_indices(cache_seqlens, "cache_seqlens")
     _validate_indptr(qo)
-    device = torch.device(device)
+    device = _device(device)
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("FlashInfer planning must precede CUDA graph capture")
+    if table.ndim != 2 or lengths.ndim != 1:
+        raise ValueError("paged attention requires a matrix page table and vector cache lengths")
+    if table.shape[0] == 0 or table.shape[1] == 0 or page_size <= 0:
+        raise ValueError("paged attention requires a nonempty page table and positive page size")
     if len(qo) != len(lengths) + 1 or table.shape[0] != len(lengths):
         raise ValueError("query, KV lengths and page table must share the same row order")
     if bool((lengths < 0).any()) or bool((lengths > table.shape[1] * page_size).any()):  # gpu-sync: allow CPU metadata validated by _cpu_indices
         raise ValueError("cache lengths exceed the prepared page-table capacity")
     if fixed_schedule and not bool((qo.diff() == 1).all()):  # gpu-sync: allow CPU metadata validated by _cpu_indices
         raise ValueError("a fixed paged schedule requires one query per row")
+    num_queries = int(qo[-1])  # gpu-sync: allow CPU metadata validated by _cpu_indices
+    if query_shape is not None and (len(query_shape) != 2 or min(query_shape) <= 0
+                                    or math.prod(query_shape) != num_queries):
+        raise ValueError("query_shape must be positive (batch, query_length) matching the query count")
+    signature = paged_signature(
+        num_queries=num_queries, num_rows=len(lengths), max_pages=table.shape[1],
+        page_size=page_size, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
+        head_dim=head_dim, dtype=dtype, device=device, softmax_scale=softmax_scale,
+        sliding_window=sliding_window, query_shape=query_shape,
+    )
+    reuse = previous is not None and previous.matches_paged(signature, fixed_schedule=fixed_schedule)
+    if fixed_schedule and reuse:
+        # One query per row and no split KV give a length-independent schedule.
+        # The caller refreshes device page IDs and exact lengths before run().
+        return previous
     planned_lengths = torch.full_like(lengths, table.shape[1] * page_size) if fixed_schedule else lengths
     indptr, indices, last_len = _paged_kv_metadata(table, planned_lengths, page_size)
-    scale = head_dim ** -0.5 if softmax_scale is None else softmax_scale
-    signature = (int(qo[-1]), len(qo), num_q_heads, num_kv_heads, head_dim,  # gpu-sync: allow CPU metadata validated by _cpu_indices
-                 head_dim, dtype, device, _window_left(sliding_window), scale,
-                 table.shape[1], page_size)
-    reuse = (previous is not None and previous.signature == signature
-             and previous.kind == "paged" and previous.fixed_schedule == fixed_schedule)
     if not reuse:
-        qo_buf = qo.to(device, non_blocking=True)
-        buffers = tuple(value.to(device, non_blocking=True) for value in (indptr, indices, last_len))
+        qo_buf = _upload(qo, device)
+        buffers = tuple(_upload(value, device) for value in (indptr, indices, last_len))
         wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             workspace(device), kv_layout="NHD", backend="fa2", use_cuda_graph=True,
             qo_indptr_buf=qo_buf, paged_kv_indptr_buf=buffers[0],
             paged_kv_indices_buf=buffers[1], paged_kv_last_page_len_buf=buffers[2],
         )
-        rows = torch.repeat_interleave(torch.arange(len(lengths)), qo.diff().long())
         previous = FlashInferPlan(wrapper, "paged", signature,
-                                  (lengths[rows] > 0).to(device, non_blocking=True), rows.to(device, non_blocking=True),
+                                  torch.empty(num_queries, dtype=torch.bool, device=device),
+                                  torch.empty(num_queries, dtype=torch.long, device=device),
                                   buffers, fixed_schedule)
+    if fixed_schedule:
+        previous.query_rows.copy_(torch.arange(num_queries, device=device))
+        previous.valid_queries.copy_(_upload(lengths > 0, device))
     else:
-        previous.query_rows.copy_(torch.repeat_interleave(torch.arange(len(lengths)), qo.diff().long()).to(device, non_blocking=True))
-        previous.valid_queries.copy_((lengths.repeat_interleave(qo.diff().long()) > 0).to(device, non_blocking=True))
-    if fixed_schedule and reuse:
-        # One query per row and no split KV give a length-independent schedule.
-        # The caller refreshes device page IDs and exact lengths before run().
-        # Never rewrite a pinned planning buffer while its prior H2D is pending.
-        return previous
+        _refresh_query_metadata(previous, qo, lengths)
     previous.wrapper.plan(
         qo, indptr, indices, last_len, num_q_heads, num_kv_heads, head_dim, page_size,
-        causal=True, window_left=_window_left(sliding_window), sm_scale=scale,
+        causal=True, window_left=_window_left(sliding_window), sm_scale=signature[9],
         q_data_type=dtype, kv_data_type=dtype, disable_split_kv=True, non_blocking=True,
     )
     return previous

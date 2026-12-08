@@ -372,7 +372,7 @@ def test_p0_9_native_prefill_chunks_at_most_512_flat_rows(batch):
                         num_key_value_heads=1,head_dim=576,vocab_size=154880,max_draft_k=15)
     algorithm=NativeMtpAlgorithm(cfg=cfg,max_cache_tokens=131072)
     cache=NativePagedDraftCache(model=NS(),max_rows=128,max_tokens=131072,device='cpu')
-    cache.manager=NS(allocate_pages_for_sequences=Mock(), rebuild_page_table=Mock())
+    cache.manager=NS(allocate_pages_for_sequences=Mock(), rebuild_page_table=Mock(), clear_page_table=Mock())
     cache.prepare_rows({sid:64 for sid in range(batch)}, token_budget=batch * 64)
     calls=[]
     class Head:
@@ -465,7 +465,8 @@ def test_p0_5_native_mtp_empty_rank_reads_empty_kv_and_runs_moe(glm_model_ns):
     manager.config.max_model_len = 131072
     manager.page_table_slot_index_tensor = None
     ctx = ServingVerifyContexts(model=model, model_name="GLM-5.3", primary=manager,
-        auxiliary=None, capture=Mock(), max_seqlen=131072, native_resources=NS(manager=manager, validate_append=Mock()))
+        auxiliary=None, capture=Mock(), max_seqlen=131072,
+        native_resources=NS(manager=manager, validate_append=Mock(), slot_indices=lambda ids: torch.empty(len(ids), dtype=torch.int32)))
     ctx.committed_topk[77] = torch.empty(0, 2048, dtype=torch.int32)
     view = NS(state=NS(batch_key=(), cache_seqlens=torch.empty(0, dtype=torch.int32)), prefill_start=1)
     ctx.selection_history[77] = ()
@@ -600,9 +601,10 @@ def test_p1_2_host_count_staging_pins_only_at_setup(monkeypatch):
         begin_forward=Mock(), end_forward=Mock(), max_draft_k=15, device='cuda')
     assert allocated == [True]
     pointers = []
+    control.bind_rows(64)
     for step in range(4):
         control.begin_step()
-        control.bind_tokens(64 * 16)
+        control.bind_tokens(64 * 16, width=16)
         pointers.append(manager.set_rank_token_counts.call_args.args[0].data_ptr())
         control.end_step()
     assert allocated == [True]

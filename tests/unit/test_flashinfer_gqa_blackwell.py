@@ -296,7 +296,9 @@ def model_planning(monkeypatch, flashinfer_mock):
     model = SimpleNamespace(layers=[SimpleNamespace(self_attn=Attention(128 if i % 2 == 0 else None)) for i in range(36)])
     ps = Attention.current_phase_state()
     table = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
-    manager = SimpleNamespace(config=SimpleNamespace(page_size_tokens=4), export_cpu_page_table=lambda ids: table)
+    manager = SimpleNamespace(config=SimpleNamespace(page_size_tokens=4),
+                              export_cpu_page_table=lambda ids: table,
+                              get_active_page_table=lambda ids: table)
     ps.gpu_paged_kv_manager = manager
     ps.cur_batch = [8, 9]
     return ap, model, ps, manager
@@ -377,6 +379,7 @@ def test_decode_plan_survives_local_retirement_and_page_crossing(model_planning,
     ap, model, ps, manager = model_planning
     ps.phase = 'decode'
     manager.export_cpu_page_table = lambda ids: torch.arange(len(ids) * 3, dtype=torch.int32).reshape(len(ids), 3)
+    manager.get_active_page_table = manager.export_cpu_page_table
     for rows, length in ((4, 3), (4, 5), (3, 7), (3, 9), (0, 9)):
         ps.cur_batch = tuple(range(rows))
         ps.cache_seqlens_cpu = (length,) * rows
@@ -404,7 +407,7 @@ def test_decode_plan_survives_local_retirement_and_page_crossing(model_planning,
 
 def test_cpu_page_table_uses_allocator_order_without_device_reads(monkeypatch):
     from types import SimpleNamespace
-    from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
+    from tests.test_gpu_page_table_stability import GPUPagedKVCacheManager
 
     states = {9: SimpleNamespace(pages=torch.tensor([4, 1])),
               3: SimpleNamespace(pages=torch.tensor([7]))}

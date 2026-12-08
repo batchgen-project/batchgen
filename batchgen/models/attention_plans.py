@@ -1,4 +1,4 @@
-"""Model-entry preparation of attention plans from host-owned batch metadata."""
+"""Model-entry attention planning and device-only fixed-schedule refresh."""
 
 import torch
 
@@ -13,6 +13,7 @@ MODULE_CONTRACT = {
         "batchgen.attention.gqa.flashinfer_gqa", "batchgen.models.wrappers",
         "batchgen.models.wrappers.phase_state",
         "batchgen.attention.mla.flashinfer_decode",
+        "batchgen.kv_cache.gpu_paged_kv_manager",
     ),
 }
 
@@ -70,37 +71,65 @@ def prepare_gqa(model, *, device, dtype, batch, query_length, verify_context=Non
                 )
     else:
         manager = ps.gpu_paged_kv_manager if verify_context is None else verify_context.primary
+        batch_key = ps.cur_batch if verify_context is None else verify_context.view.plan.batch_key
+        table = manager.get_active_page_table(batch_key)
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        if table.shape[0] != batch or table.device != device:
+            raise ValueError("Blackwell decode page table must match the batch and attention device")
         if verify_context is None:
-            if ps.cache_seqlens_cpu is None:
-                raise ValueError("Blackwell decode requires CPU cache lengths at the step boundary")
-            table = manager.export_cpu_page_table(ps.cur_batch)
-            lengths = torch.tensor(ps.cache_seqlens_cpu, dtype=torch.int32)
             live_lengths = ps.cache_seqlens
         else:
             view = verify_context.view
-            table = manager.export_cpu_page_table(view.plan.batch_key)
-            lengths = torch.tensor(view.plan.ctx_upper, dtype=torch.int32) + query_length
             live_lengths = view.state.cache_seqlens + query_length
+        if (live_lengths is None or live_lengths.shape != (batch,)
+                or live_lengths.device != device or live_lengths.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("Blackwell decode requires integer cache lengths on the attention device")
         # One query per causal row also covers clamped speculative budget tails.
-        offsets = torch.arange(1, query_length + 1, dtype=torch.int32)
-        lengths = lengths[:, None] - query_length + offsets
-        live_lengths = live_lengths[:, None] - query_length + offsets.to(device, non_blocking=True)
+        offsets = torch.arange(1, query_length + 1, dtype=torch.int32, device=device)
+        live_lengths = live_lengths[:, None] - query_length + offsets
         if verify_context is not None:
-            view = verify_context.view
-            budget = torch.tensor(view.plan.kv_token_budgets, dtype=torch.int32)
-            lengths = torch.minimum(lengths, budget[:, None])
+            if (view.write_widths.shape != (batch,) or view.write_widths.device != device
+                    or view.write_widths.dtype not in (torch.int32, torch.int64)):
+                raise ValueError("Blackwell verify requires integer write widths on the attention device")
             live_lengths = torch.minimum(live_lengths, (view.state.cache_seqlens + view.write_widths)[:, None])
             live_lengths = torch.where(view.write_widths[:, None] > 0, live_lengths, 0)
-        table = table.repeat_interleave(query_length, 0)
-        qo = torch.arange(batch * query_length + 1, dtype=torch.int32)
-        # Page IDs are host authoritative; exact runtime lengths remain on device.
-        live_table = table.to(device, non_blocking=True)
+        live_table = table.repeat_interleave(query_length, 0)
+        geometry = dict(page_size=manager.config.page_size_tokens, head_dim=first.head_dim,
+                        query_shape=(batch, query_length), **common)
+        missing = []
         for window in windows:
-            plans[window] = fi.prepare_paged(
-                qo, table, lengths.flatten(), page_size=manager.config.page_size_tokens,
-                head_dim=first.head_dim, sliding_window=window,
-                previous=previous.get(window), fixed_schedule=True, **common,
+            signature = fi.paged_signature(
+                num_queries=batch * query_length, num_rows=batch * query_length,
+                max_pages=live_table.shape[1], sliding_window=window, **geometry,
             )
+            plan = previous.get(window)
+            if plan is not None and plan.matches_paged(signature, fixed_schedule=True):
+                plans[window] = plan
+            else:
+                missing.append(window)
+        if missing:
+            # Host metadata is needed only when the geometry needs a new plan.
+            table_cpu = manager.export_cpu_page_table(batch_key).repeat_interleave(query_length, 0)
+            if table_cpu.shape != live_table.shape:
+                raise ValueError("CPU and device page-table capacities must match")
+            offsets_cpu = torch.arange(1, query_length + 1, dtype=torch.int32)
+            if verify_context is None:
+                if ps.cache_seqlens_cpu is None:
+                    raise ValueError("Blackwell decode requires CPU cache lengths when preparing a new plan")
+                lengths = torch.tensor(ps.cache_seqlens_cpu, dtype=torch.int32)[:, None] - query_length + offsets_cpu
+            else:
+                lengths = torch.tensor(view.plan.ctx_upper, dtype=torch.int32)[:, None] + offsets_cpu
+                budget = torch.tensor(view.plan.kv_token_budgets, dtype=torch.int32)
+                lengths = torch.minimum(lengths, budget[:, None])
+            qo = torch.arange(batch * query_length + 1, dtype=torch.int32)
+        for window in missing:
+            plans[window] = fi.prepare_paged(
+                qo, table_cpu, lengths.flatten(), sliding_window=window,
+                fixed_schedule=True, **geometry,
+            )
+        for window in windows:
             plans[window].refresh_paged(live_table, live_lengths.flatten())
     phase_state.bind_step(AttnWrapperBase, flashinfer_plans=plans)
 

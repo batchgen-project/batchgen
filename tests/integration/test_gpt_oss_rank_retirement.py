@@ -180,6 +180,7 @@ def test_rank_local_attention_plan_retirement(monkeypatch, cpu_ops, flashinfer_m
             state.flashinfer_plans = plans_by_rank[rank]
             manager = state.gpu_paged_kv_manager
             manager.export_cpu_page_table = lambda ids, table=pages: table.flip(0)
+            manager.get_active_page_table = lambda ids, table=pages: table.flip(0)
             monkeypatch.setattr(attention_plans.phase_state, 'bind_step',
                                 lambda target, state=state, **fields: vars(state).update(fields))
             before = len(flashinfer_mock)
