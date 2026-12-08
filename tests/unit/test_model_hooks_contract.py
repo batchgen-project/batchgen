@@ -182,3 +182,41 @@ def test_async_and_generator_lifecycle_hooks_are_rejected_and_sync_cleanup_execu
     agen_errors = verify_model_hooks(AsyncGenCleanupManager())
     assert len(agen_errors) == 1
     assert "async generator" in agen_errors[0]
+
+
+def test_instance_shadowing_and_custom_getattribute_are_rejected_without_executing_hooks():
+    base_cls = _make_valid_sync_manager_cls()
+
+    # 1. Shadowing a required hook on the instance (e.g. inside __init__) must fail loudly.
+    shadowed = base_cls()
+    shadowed.on_decode_round_cleanup = None
+    errors = verify_model_hooks(shadowed)
+    assert len(errors) == 1
+    assert "on_decode_round_cleanup" in errors[0]
+    assert "shadows" in errors[0]
+    with pytest.raises(RuntimeError, match="model hook contract failed"):
+        verify_manager_model_hooks(parallel_manager=shadowed)
+
+    # 2. Shadowing with a callable (e.g. lambda) must also be rejected.
+    shadowed_fn = base_cls()
+    shadowed_fn.on_decode_round_cleanup = lambda: None
+    fn_errors = verify_model_hooks(shadowed_fn)
+    assert len(fn_errors) == 1
+    assert "shadows" in fn_errors[0]
+
+    # 3. Custom __getattribute__ redirecting lookup away from the verified method must fail.
+    class RedirectingManager(base_cls):
+        def __getattribute__(self, item):
+            if item == "on_decode_round_cleanup":
+                return None
+            return super().__getattribute__(item)
+
+    redir_errors = verify_model_hooks(RedirectingManager())
+    assert len(redir_errors) == 1
+    assert "did not bind" in redir_errors[0]
+
+    # 4. Verification must never execute hook bodies (e.g. release_class_level_buffers).
+    clean = base_cls()
+    clean.released = False
+    assert verify_model_hooks(clean) == []
+    assert clean.released is False
