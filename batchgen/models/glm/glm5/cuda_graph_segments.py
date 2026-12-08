@@ -1206,7 +1206,7 @@ class Glm5FullDsaAttnSegment:
         self.aux_host_kv_dtype = (
             torch.float8_e4m3fn if self.aux_is_page_split else torch.bfloat16
         )
-        if _fa3_with_kvcache is None:
+        if torch.cuda.get_device_capability()[0] != 10 and _fa3_with_kvcache is None:
             raise RuntimeError(
                 "GLM-5 DSA graph requires flash_attn_interface "
                 "(FlashAttention-3): flash_attn_with_kvcache is unavailable"
@@ -1436,10 +1436,10 @@ class Glm5FullDsaAttnSegment:
         """Dense MLA decode straight over the resident page-size-N KV.
 
         Valid only for an ``all_short`` graph: every row attends to its whole
-        context, so no selection is needed and the page table / slot indices
-        of the real cache are used as-is (no copy, no top-k).
+        context, so no selection is needed. The shared dispatch resolves slot
+        indirection on device for backends requiring a batch-ordered table.
 
-        The FA3 call exists ONCE (``glm5_decode_selector._run_all_short_fa3``,
+        The dispatch exists ONCE (``glm5_decode_selector._run_all_short_fa3``,
         shared with the eager step); this binding passes the segment's static
         tables and buffers.
         """
@@ -1468,7 +1468,7 @@ class Glm5FullDsaAttnSegment:
         never materialized. ``cache_batch_idx`` is intentionally absent —
         the token IDs are already absolute, so there is no slot indirection.
 
-        The FA3 call exists ONCE (``glm5_decode_selector._run_selected_fa3``,
+        The dispatch exists ONCE (``glm5_decode_selector._run_selected_fa3``,
         shared with the eager step); this binding passes the segment's static
         cache view and selection buffers.
         """

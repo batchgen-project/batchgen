@@ -22,6 +22,8 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (
         "DFlashBlockDrafter.layers",
         "DFlashBlockDrafter.norm",
+        "DFlashBlockDrafter.fc",
+        "DFlashBlockDrafter.hidden_norm",
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
@@ -42,19 +44,31 @@ class DFlashConfig:
     hidden_state_layers: tuple[int, ...] = (3, 9, 17, 25, 32)
     mask_token_id: int = 0
     sample_from_anchor: bool = True
+    fused_context: bool = False
+    attention_bias: bool = False
+    use_qk_norm: bool = False
     rms_norm_eps: float = 1e-6
     vocab_size: int = 201088
     rope_theta: float = 10000.0
     rope_scaling_factor: float = 1.0
+    rope_type: str = "linear"
+    rope_original_context: int = 8192
+    rope_low_freq_factor: float = 1.0
+    rope_high_freq_factor: float = 4.0
+    rope_beta_fast: float = 32.0
+    rope_beta_slow: float = 1.0
+    rope_truncate: bool = True
+    rope_attention_factor: float | None = None
 
     def __post_init__(self):
         validate_dimensions(self)
         if (
             type(self.num_layers) is not int
             or self.num_layers < 1
-            or len(self.hidden_state_layers) != self.num_layers
         ):
-            raise ValueError("one target tap is required per DFlash layer")
+            raise ValueError("num_layers must be positive")
+        if not self.fused_context and len(self.hidden_state_layers) != self.num_layers:
+            raise ValueError("one target tap is required per unfused DFlash layer")
         if type(self.block_size) is not int or self.block_size < 2:
             raise ValueError(
                 "block_size must include an anchor and at least one draft"
@@ -66,14 +80,16 @@ class DFlashConfig:
             or not 0 <= self.mask_token_id < self.vocab_size
         ):
             raise ValueError("mask token outside vocabulary")
-        if type(self.sample_from_anchor) is not bool:
-            raise ValueError("sample_from_anchor must be boolean")
+        for name in ("sample_from_anchor", "fused_context", "attention_bias", "use_qk_norm"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
 
 
 class DFlashLayer(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.context_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        if not cfg.fused_context:
+            self.context_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.self_attn = Attention(cfg)
         self.post_attention_layernorm = RMSNorm(
@@ -96,18 +112,25 @@ class DFlashBlockDrafter(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        if cfg.fused_context:
+            self.fc = nn.Linear(
+                len(cfg.hidden_state_layers) * cfg.hidden_size, cfg.hidden_size, bias=False
+            )
+            self.hidden_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.layers = nn.ModuleList(
             [DFlashLayer(cfg) for _ in range(cfg.num_layers)]
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
 
     def condition(self, taps, positions, cache, seq_ids, counts):
-        for index, (layer, tap) in enumerate(
-            zip(self.layers, self.cfg.hidden_state_layers)
-        ):
-            k, v = layer.self_attn.project_kv(
-                layer.context_norm(taps[tap]), positions
-            )
+        if self.cfg.fused_context:
+            target_hidden = self.hidden_norm(self.fc(torch.cat(
+                [taps[tap] for tap in self.cfg.hidden_state_layers], dim=-1
+            )))
+        for index, layer in enumerate(self.layers):
+            context = (target_hidden if self.cfg.fused_context else
+                       layer.context_norm(taps[self.cfg.hidden_state_layers[index]]))
+            k, v = layer.self_attn.project_kv(context, positions)
             cache.append(seq_ids, index, k, v, counts=counts)
 
     def forward(

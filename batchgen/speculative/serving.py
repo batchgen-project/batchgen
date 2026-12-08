@@ -97,6 +97,41 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
         values = values.get("speculative_config", values)
         names = {f.name for f in fields(cls)}
         selected = {k: v for k, v in values.items() if k in names}
+        if algorithm == "eagle3":
+            taps = values.get("eagle_config", {}).get("eagle_aux_hidden_state_layer_ids")
+            if selected.get("draft_vocab_size") is None:
+                selected["draft_vocab_size"] = 0
+            selected.setdefault("max_draft_k", max(8, num_tokens))
+        else:
+            dflash = values.get("dflash_config", {})
+            taps = dflash.get("target_layer_ids")
+            if "mask_token_id" in dflash:
+                selected.setdefault("mask_token_id", dflash["mask_token_id"])
+            if "num_hidden_layers" in values:
+                selected.setdefault("num_layers", values["num_hidden_layers"])
+            if "fused_context" not in selected:
+                fused = "dflash_config" in values
+                if not fused and weights_path.suffix == ".safetensors":
+                    from safetensors import safe_open
+
+                    with safe_open(str(weights_path), framework="pt", device="cpu") as weights:
+                        fused = bool({"fc.weight", "hidden_norm.weight"} & set(weights.keys()))
+                selected["fused_context"] = fused
+            # Released DFlash predicts tokens from mask positions, after the anchor.
+            selected.setdefault("sample_from_anchor", False)
+        if taps is not None:
+            selected.setdefault("hidden_state_layers", taps)
+        rope = values.get("rope_scaling") or {}
+        for source, dest in (
+            ("factor", "rope_scaling_factor"), ("rope_type", "rope_type"),
+            ("original_max_position_embeddings", "rope_original_context"),
+            ("low_freq_factor", "rope_low_freq_factor"),
+            ("high_freq_factor", "rope_high_freq_factor"),
+            ("beta_fast", "rope_beta_fast"), ("beta_slow", "rope_beta_slow"),
+            ("truncate", "rope_truncate"), ("attention_factor", "rope_attention_factor"),
+        ):
+            if source in rope and dest in names:
+                selected.setdefault(dest, rope[source])
         if "hidden_state_layers" not in selected:
             raise ValueError("draft config must declare target hidden_state_layers")
         selected["hidden_state_layers"] = tuple(selected["hidden_state_layers"])

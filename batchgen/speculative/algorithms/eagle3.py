@@ -192,7 +192,14 @@ class Eagle3Algorithm(AutoregressiveAlgorithm):
         head = Eagle3DraftHead(self.cfg).to(
             device=self.device, dtype=self.dtype
         )
-        strict_load(head, checkpoint_state(draft_path, supplied))
+        state = checkpoint_state(draft_path, supplied)
+        normalized = {}
+        for name, tensor in state.items():
+            key = "layers.0." + name[len("midlayer."):] if name.startswith("midlayer.") else name
+            if key in normalized:
+                raise ValueError(f"duplicate EAGLE-3 checkpoint key after normalization: {key}")
+            normalized[key] = tensor
+        strict_load(head, normalized)
         head.validate_maps()
         self.head = head
         self._loaded = True
