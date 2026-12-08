@@ -46,6 +46,67 @@ def _warn_ihc_eager(reason: str) -> None:
 if HAS_TRITON:
 
     @triton.jit
+    def _router_logits_kernel(
+        x_ptr, w_ptr, out_ptr, M,
+        stride_xm, stride_xk, stride_we, stride_wk,
+        E: tl.constexpr, K: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+        experts = tl.program_id(1) * BLOCK_E + tl.arange(0, BLOCK_E)
+        ks = tl.arange(0, BLOCK_K)
+        acc = tl.zeros((BLOCK_M, BLOCK_E), dtype=tl.float32)
+        # Fixed reduction order at every batch size, including a single row.
+        for start in range(tl.cdiv(K, BLOCK_K)):
+            cols = start * BLOCK_K + ks
+            x = tl.load(x_ptr + rows[:, None] * stride_xm + cols[None, :] * stride_xk,
+                        (rows[:, None] < M) & (cols[None, :] < K), 0.0)
+            w = tl.load(w_ptr + experts[:, None] * stride_we + cols[None, :] * stride_wk,
+                        (experts[:, None] < E) & (cols[None, :] < K), 0.0)
+            acc = tl.dot(x, tl.trans(w), acc)
+        tl.store(out_ptr + rows[:, None] * E + experts[None, :], acc,
+                 (rows[:, None] < M) & (experts[None, :] < E))
+
+    @triton.jit
+    def _pack_router_tokens_kernel(
+        x_ptr, w_ptr, ids_ptr, out_ptr, stride_x, stride_w, stride_ids,
+        H: tl.constexpr, TOP_K: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(x_ptr + row * stride_x + col, col < H, 0.0)
+        wc = col - H
+        ic = wc - 2 * TOP_K
+        w = tl.load(w_ptr + row * stride_w + wc // 2,
+                    (wc >= 0) & (wc < 2 * TOP_K), 0.0)
+        ids = tl.load(ids_ptr + row * stride_ids + ic // 2,
+                      (ic >= 0) & (ic < 2 * TOP_K), 0)
+        shift = (col % 2) * 16
+        wb = (w.to(tl.uint32, bitcast=True) >> shift).to(tl.uint16)
+        ib = (ids.to(tl.uint32, bitcast=True) >> shift).to(tl.uint16)
+        bits = tl.where(col < H, x.to(tl.uint16, bitcast=True),
+                        tl.where(wc < 2 * TOP_K, wb,
+                                 tl.where(ic < 2 * TOP_K, ib, 0)))
+        # Metadata halves can encode BF16 NaNs. Store integers, never convert.
+        tl.store(out_ptr.to(tl.pointer_type(tl.uint16)) + row * WIDTH + col,
+                 bits, col < WIDTH)
+
+    @triton.jit
+    def _filter_router_tokens_kernel(
+        w_ptr, ids_ptr, out_w_ptr, out_ids_ptr, stride_w, stride_ids,
+        SLOTS: tl.constexpr, TOP_K: tl.constexpr,
+        START: tl.constexpr, COUNT: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        slots = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        row, k = slots // TOP_K, slots % TOP_K
+        ids = tl.load(ids_ptr + row * stride_ids + k, slots < SLOTS, -1)
+        weights = tl.load(w_ptr + row * stride_w + k, slots < SLOTS, 0.0)
+        local = ids - START
+        valid = (local >= 0) & (local < COUNT)
+        tl.store(out_ids_ptr + slots, tl.where(valid, local, -1), slots < SLOTS)
+        tl.store(out_w_ptr + slots, tl.where(valid, weights, 0.0), slots < SLOTS)
+
+    @triton.jit
     def _ihc_pre_stage1_tiled(
         x_ptr,
         w_ptr,
@@ -357,6 +418,98 @@ if HAS_TRITON:
         tl.store(out_ptr + n * stride_outn + offs, y, mask=mask)
 
 
+def router_metadata_columns(top_k: int) -> int:
+    """FP32 weights + int32 ids, padded to a 16-byte collective boundary."""
+    if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k <= 0:
+        raise ValueError("top_k must be a positive integer")
+    return ((4 * top_k + 7) // 8) * 8
+
+
+def hy4_router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """BF16 GEMM with FP32 output and a batch-size-independent reduction order.
+
+    Routing before/after a gather must use the same algorithm: a library GEMM
+    may select different split-K reductions for different numbers of rows.
+    """
+    if (x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]
+            or weight.shape[0] <= 0 or weight.shape[1] <= 0):
+        raise ValueError("Incompatible router input and weight shapes")
+    if x.device != weight.device:
+        raise ValueError("Router input and weight must share a device")
+    if not x.is_cuda:
+        return torch.nn.functional.linear(x.float(), weight.float())
+    if not HAS_TRITON or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError("The CUDA router requires Triton and BF16 inputs/weights")
+    m, k = x.shape
+    e = weight.shape[0]
+    out = torch.empty((m, e), dtype=torch.float32, device=x.device)
+    if m:
+        _router_logits_kernel[(triton.cdiv(m, 16), triton.cdiv(e, 32))](
+            x, weight, out, m, x.stride(0), x.stride(1), weight.stride(0), weight.stride(1),
+            E=e, K=k, BLOCK_M=16, BLOCK_E=32, BLOCK_K=64,
+            num_warps=4, num_stages=3,
+        )
+    return out
+
+
+def pack_router_tokens(x, weights, ids):
+    """Pack tokens and routing metadata without converting any metadata bits."""
+    if (x.ndim != 2 or weights.ndim != 2 or ids.shape != weights.shape
+            or weights.shape[0] != x.shape[0]):
+        raise ValueError("Incompatible token/routing shapes")
+    if x.dtype != torch.bfloat16 or weights.dtype != torch.float32 or ids.dtype != torch.int32:
+        raise ValueError("Packing requires BF16 tokens, FP32 weights and int32 ids")
+    if any(t.device != x.device or t.stride(1) != 1 for t in (x, weights, ids)):
+        raise ValueError("Packing requires one device and contiguous columns")
+    m, h = x.shape
+    top_k = weights.shape[1]
+    if h <= 0 or h % 8:
+        raise ValueError("Packed token width must be aligned to 16 bytes")
+    width = h + router_metadata_columns(top_k)
+    out = torch.empty((m, width), dtype=x.dtype, device=x.device)
+    if not x.is_cuda:
+        bits = out.view(torch.int16)
+        bits.zero_()
+        bits[:, :h].copy_(x.view(torch.int16))
+        bits[:, h:h + 2 * top_k].copy_(weights.view(torch.int16))
+        bits[:, h + 2 * top_k:h + 4 * top_k].copy_(ids.view(torch.int16))
+    elif m:
+        if not HAS_TRITON:
+            raise RuntimeError("CUDA routing metadata packing requires Triton")
+        _pack_router_tokens_kernel[(m, triton.cdiv(width, 256))](
+            x, weights, ids, out, x.stride(0), weights.stride(0), ids.stride(0),
+            H=h, TOP_K=top_k, WIDTH=width, BLOCK=256,
+        )
+    return out
+
+
+def unpack_router_tokens(packed, hidden_size, top_k, *, expert_start, num_local_experts):
+    """Return a zero-copy token view and locally filtered routing metadata."""
+    width = hidden_size + router_metadata_columns(top_k)
+    if (packed.ndim != 2 or packed.shape[1] != width or hidden_size <= 0 or hidden_size % 8
+            or packed.dtype != torch.bfloat16 or not packed.is_contiguous()):
+        raise ValueError("Invalid packed routing buffer")
+    if expert_start < 0 or num_local_experts <= 0:
+        raise ValueError("Invalid local expert range")
+    tokens = packed[:, :hidden_size]
+    w = packed[:, hidden_size:hidden_size + 2 * top_k].view(torch.float32)
+    ids = packed[:, hidden_size + 2 * top_k:hidden_size + 4 * top_k].view(torch.int32)
+    if not packed.is_cuda:
+        local = ids - expert_start
+        valid = (local >= 0) & (local < num_local_experts)
+        return tokens, torch.where(valid, w, 0.0), torch.where(valid, local, -1)
+    if not HAS_TRITON:
+        raise RuntimeError("CUDA routing metadata unpacking requires Triton")
+    out_w = torch.empty(w.shape, dtype=torch.float32, device=packed.device)
+    out_ids = torch.empty(ids.shape, dtype=torch.int32, device=packed.device)
+    if ids.numel():
+        _filter_router_tokens_kernel[(triton.cdiv(ids.numel(), 256),)](
+            w, ids, out_w, out_ids, w.stride(0), ids.stride(0),
+            SLOTS=ids.numel(), TOP_K=top_k, START=expert_start, COUNT=num_local_experts, BLOCK=256,
+        )
+    return tokens, out_w, out_ids
+
+
 def fused_ihc_pre_rmsnorm(
     x: torch.Tensor,
     hc_weight: torch.Tensor,
@@ -465,20 +618,24 @@ def fused_hy4_router_topk(
                 local_mask = local_mask & valid_mask.bool().unsqueeze(-1)
             topk_indices = torch.where(
                 local_mask, local_ids, torch.full_like(local_ids, -1)
-            )
+            ).to(torch.int32)
             topk_weights = topk_weights * local_mask.to(topk_weights.dtype)
         elif valid_mask is not None:
             vm = valid_mask.bool().unsqueeze(-1)
             topk_weights = topk_weights * vm.to(topk_weights.dtype)
         return topk_weights, topk_indices
 
-    logits_c = logits.contiguous()
+    if logits.stride(1) != 1:
+        raise ValueError("Router logits must have contiguous columns")
+    logits_c = logits
     bias_c = bias.contiguous()
     out_w = torch.empty((m, top_k), dtype=torch.float32, device=logits.device)
     idx_dtype = torch.int32 if filter_local else torch.int64
     out_i = torch.empty((m, top_k), dtype=idx_dtype, device=logits.device)
     has_vm = valid_mask is not None
-    vm_tensor = valid_mask.to(torch.uint8).contiguous() if has_vm else out_i
+    if has_vm and (valid_mask.shape != (m,) or valid_mask.stride(0) != 1):
+        raise ValueError("Router valid_mask must be a contiguous row mask")
+    vm_tensor = valid_mask if has_vm else out_i
 
     block_e = max(2, triton.next_power_of_2(num_experts))
     top_k_pow2 = max(2, triton.next_power_of_2(top_k))
@@ -526,27 +683,26 @@ def fused_interleaved_rope_q_and_kv(
         and (half_rope & (half_rope - 1)) == 0
         and kv_a_raw.shape == (n, kv_lora + rope_dim)
     )
-    kv_a_c = kv_a_raw.contiguous()
-    cos_c = cos.contiguous()
-    sin_c = sin.contiguous()
+    if any(t.stride(-1) != 1 for t in (kv_a_raw, cos, sin)):
+        raise ValueError("RoPE inputs must have contiguous columns")
     q_out = torch.empty((n, h_local, rope_dim), dtype=q_rope.dtype, device=q_rope.device)
     new_kv = torch.empty(
         (n, kv_lora + rope_dim), dtype=kv_a_raw.dtype, device=kv_a_raw.device
     )
     _interleaved_rope_q_and_kv_kernel[(n,)](
         q_rope,
-        kv_a_c,
+        kv_a_raw,
         kv_norm_weight.contiguous(),
-        cos_c,
-        sin_c,
+        cos,
+        sin,
         q_out,
         new_kv,
         q_rope.stride(0),
         q_rope.stride(1),
         q_rope.stride(2),
-        kv_a_c.stride(0),
-        cos_c.stride(0),
-        sin_c.stride(0),
+        kv_a_raw.stride(0),
+        cos.stride(0),
+        sin.stride(0),
         q_out.stride(0),
         q_out.stride(1),
         new_kv.stride(0),
@@ -567,21 +723,22 @@ def fused_sink_sigmoid_gate(
 ) -> torch.Tensor:
     """Fused FP32 learnable sink + pre-``o_proj`` elementwise sigmoid gate."""
     n, h_local, v_dim = o_v.shape
-    gate_c = gate_logits.contiguous()
+    if gate_logits.shape != (n, h_local * v_dim) or gate_logits.stride(1) != 1:
+        raise ValueError("Gate logits must have shape (N, H * V) with contiguous columns")
     out = torch.empty((n, h_local * v_dim), dtype=o_v.dtype, device=o_v.device)
     block_v = max(16, triton.next_power_of_2(v_dim))
     _sink_sigmoid_gate_kernel[(n, h_local)](
         o_v,
         lse_nh,
         sink.contiguous(),
-        gate_c,
+        gate_logits,
         out,
         o_v.stride(0),
         o_v.stride(1),
         o_v.stride(2),
         lse_nh.stride(0),
         lse_nh.stride(1),
-        gate_c.stride(0),
+        gate_logits.stride(0),
         out.stride(0),
         V_DIM=v_dim,
         BLOCK_V=block_v,

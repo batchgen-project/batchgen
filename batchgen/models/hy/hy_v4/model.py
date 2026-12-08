@@ -46,7 +46,7 @@ class HyV4RMSNorm(nn.Module):
 
             orig_shape = x.shape
             out = fused_rmsnorm(
-                x.reshape(-1, orig_shape[-1]).contiguous(),
+                x.reshape(-1, orig_shape[-1]),
                 self.weight,
                 self.variance_epsilon,
             )
@@ -404,9 +404,9 @@ class HyV4MoEGate(nn.Module):
             and x2d.dtype == torch.bfloat16
             and self.weight.dtype == torch.bfloat16
         ):
-            # BF16 Tensor Core GEMM accumulates in FP32 and writes FP32 directly
-            # without materializing an FP32 copy of hidden_states or weight.
-            return torch.mm(x2d, self.weight.t(), out_dtype=torch.float32)
+            from batchgen.models.hy.hy_v4.fused_ops import hy4_router_logits
+
+            return hy4_router_logits(x2d, self.weight)
         return F.linear(x2d.float(), self.weight.float())
 
     def route_local_ep(
