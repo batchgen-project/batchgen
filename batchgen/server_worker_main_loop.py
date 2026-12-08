@@ -496,14 +496,27 @@ def _resolve_main_loop_exit(
 
 	An abort cannot be told from a real communicator failure by exception type:
 	both arrive as an error from a collective.  The cohort shutdown flag is the
-	only thing that separates them, and nothing but teardown sets it, so an
-	error that arrives with the flag unset is re-raised untouched and keeps
-	today's fatal behavior.
+	only thing that separates them, and nothing but teardown sets it. Fatal
+	errors with in-flight DMA or deferred DMA wait errors log their full
+	traceback and flush handlers first, then run bounded quiesce before
+	teardown (self-exiting only if DMA cannot drain). Otherwise the original
+	error is re-raised untouched, including after a successful quiesce.
 	"""
 	# A boundary collective may fail after the local KV load was
 	# launched but before its handle returns to the decode loop.
 	async_dma = worker._ensure_async_dma()
-	if async_dma.has_pending_kv_appends() or async_dma.has_pending_async_load():
+	if async_dma.needs_shutdown_quiesce():
+		if not _shutdown_requested(shutdown_flag):
+			logging.error(
+				"Rank %d: fatal main-loop error before DMA quiesce: %s",
+				global_rank, error,
+				exc_info=(type(error), error, error.__traceback__),
+			)
+			for handler in logging.getLogger().handlers:
+				try:
+					handler.flush()
+				except Exception:
+					pass
 		worker._quiesce_decode_for_cohort_shutdown()
 	if not _shutdown_requested(shutdown_flag):
 		raise error

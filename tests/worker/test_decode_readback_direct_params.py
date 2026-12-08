@@ -3,6 +3,7 @@
 import inspect
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
@@ -89,7 +90,7 @@ def test_immediate_readback_skips_completed_rows_and_drains_kv(monkeypatch):
             wait_decode_tokens=lambda _ev: (
                 events.append("wait_tokens") or _DECODE_WAIT_COMPLETED
             ),
-            wait_pending_kv_append_tasks=lambda defer_errors=False: events.append(
+            wait_pending_kv_append_tasks=lambda defer_errors=False, cohort_shutdown_probe=None: events.append(
                 ("drain_kv", defer_errors)
             ),
             append_trajectory_tokens=lambda seqs, toks: events.append(
@@ -152,16 +153,56 @@ def test_ready_event_with_shutdown_leaves_immediate_appends_for_quiesce(monkeypa
 def test_immediate_readback_drains_kv_before_post_drain_shutdown(monkeypatch):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     events = []
+    shutdown_probe = lambda: bool(events)
     out = complete_decode_step_readback(
         **_base_kwargs(
             has_pending_kv_appends=lambda: True,
             wait_pending_kv_append_tasks=lambda **kw: events.append(("drain", kw)),
-            cohort_shutdown_requested=lambda: bool(events),
+            cohort_shutdown_requested=shutdown_probe,
             append_trajectory_tokens=lambda *a: events.append("should_not_append"),
         )
     )
     assert out.control == _READBACK_SHUTDOWN
-    assert events == [("drain", {"defer_errors": True})]
+    assert events == [("drain", {
+        "defer_errors": True, "cohort_shutdown_probe": shutdown_probe,
+    })]
+
+
+def test_immediate_readback_shutdown_during_append_poll_never_consumes_tokens(monkeypatch):
+    from tests.worker.test_wave2_dma_quiesce import _engine_wait
+
+    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
+    channel = DecodeRoundAsyncChannel()
+    sleeps = []
+    task = SimpleNamespace(done=lambda: False, wait=lambda: pytest.fail("unfinished wait"))
+    channel.record_kv_append(task, "source")
+    kwargs = _base_kwargs(
+        has_pending_kv_appends=channel.has_pending_kv_appends,
+        wait_pending_kv_append_tasks=_engine_wait(
+            channel, lambda _: pytest.fail("device sync"), sleep=sleeps.append,
+        ),
+        cohort_shutdown_requested=lambda: bool(sleeps),
+        append_trajectory_tokens=lambda *a: pytest.fail("consumed tokens during shutdown"),
+        apply_decode_row_token=lambda *a: pytest.fail("advanced row during shutdown"),
+    )
+    out = complete_decode_step_readback(**kwargs)
+    assert out.control == _READBACK_SHUTDOWN
+    assert out.forward_ms_delta == 0.0
+    assert channel.pending_kv_append_tasks == (task,)
+    assert channel.pending_kv_append_tensors == ("source",)
+
+
+def test_immediate_readback_honors_drain_abort_without_reprobing(monkeypatch):
+    from batchgen.worker.admission.context import WaitOutcome
+
+    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
+    out = complete_decode_step_readback(**_base_kwargs(
+        has_pending_kv_appends=lambda: True,
+        wait_pending_kv_append_tasks=lambda **kw: WaitOutcome(0, aborted_for_shutdown=True),
+        cohort_shutdown_requested=lambda: False,
+        append_trajectory_tokens=lambda *a: pytest.fail("ignored drain abort"),
+    ))
+    assert out.control == _READBACK_SHUTDOWN
 
 
 def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):

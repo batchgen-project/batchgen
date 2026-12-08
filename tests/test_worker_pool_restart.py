@@ -1800,6 +1800,85 @@ def test_main_loop_guard_reraises_a_real_collective_failure(shutdown_flag):
     assert excinfo.value is error
 
 
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_main_loop_deferred_error_alone_requires_quiesce(shutdown):
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    channel = worker._ensure_async_dma()
+    channel.record_deferred_wait_errors(["append wait failed"])
+    calls = []
+    worker._quiesce_decode_for_cohort_shutdown = lambda: calls.append("quiesce")
+    resolve = _load_worker_loop_helpers()["_resolve_main_loop_exit"]
+    error = RuntimeError("main-loop failed")
+
+    if shutdown:
+        assert resolve(2, _Flag(1), error, worker) == "ordered-via-abort"
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            resolve(2, _Flag(0), error, worker)
+        assert caught.value is error
+    assert calls == ["quiesce"]
+    assert not channel.has_pending_kv_appends()
+    assert not channel.has_pending_async_load()
+
+
+@pytest.mark.parametrize("pending", ["append", "load", "deferred_error"])
+def test_fatal_traceback_and_all_handlers_flush_before_quiesce_self_exit(pending, monkeypatch):
+    import io
+
+    worker = _decode_wait_worker(_load_worker_decode_wait())
+    channel = worker._ensure_async_dma()
+    if pending == "append":
+        channel.record_kv_append(object(), "source")
+    elif pending == "load":
+        channel.register_async_load(object(), "pointers")
+    else:
+        channel.record_deferred_wait_errors(["append wait failed"])
+
+    def original_failure():
+        raise RuntimeError("original fatal failure")
+
+    try:
+        original_failure()
+    except RuntimeError as exc:
+        error = exc
+    original_tb = error.__traceback__
+    records, events = [], []
+    stream = io.StringIO()
+
+    class BufferedHandler(logging.Handler):
+        def __init__(self, name):
+            super().__init__()
+            self.label = name
+            self.pending = []
+
+        def emit(self, record):
+            records.append(record)
+            self.pending.append(self.format(record))
+
+        def flush(self):
+            for message in self.pending:
+                stream.write(message)
+            self.pending.clear()
+            events.append(self.label)
+
+    handlers = [BufferedHandler("first flush"), BufferedHandler("second flush")]
+    monkeypatch.setattr(logging.getLogger(), "handlers", handlers)
+
+    def quiesce():
+        assert events == ["first flush", "second flush"]
+        assert "Traceback (most recent call last)" in stream.getvalue()
+        assert "original_failure" in stream.getvalue()
+        assert "original fatal failure" in stream.getvalue()
+        assert records[0].exc_info == (RuntimeError, error, original_tb)
+        assert records[0].getMessage().startswith("Rank 2: fatal main-loop error before DMA quiesce:")
+        raise SystemExit(86)  # Model bounded quiesce's process self-exit.
+
+    worker._quiesce_decode_for_cohort_shutdown = quiesce
+    with pytest.raises(SystemExit) as caught:
+        _load_worker_loop_helpers()["_resolve_main_loop_exit"](2, _Flag(0), error, worker)
+    assert caught.value.code == 86
+
+
 def test_main_loop_has_exactly_one_abort_guard_at_its_boundary():
     """The guard belongs at the main-loop boundary, not sprinkled over the
     collective call sites, and the ordered teardown must run after it rather

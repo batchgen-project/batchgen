@@ -79,7 +79,7 @@ def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
     drain = _single(
         body,
         lambda s: isinstance(s, ast.If) and any(
-            isinstance(b, ast.Expr) and _is_wait_call(b.value) for b in s.body),
+            isinstance(b, (ast.Expr, ast.Assign)) and _is_wait_call(b.value) for b in s.body),
         "per-step append drain",
     )
     bookkeeping = _single(
@@ -94,12 +94,16 @@ def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
     # Query the live channel after flush has registered this step's appends.
     assert ast.unparse(stmt.test) == "has_pending_kv_appends()", ast.dump(stmt.test)
     assert not stmt.orelse
-    (wait_stmt,) = stmt.body
+    wait_stmt, abort_guard = stmt.body
     wait = wait_stmt.value
     assert _is_wait_call(wait)
     assert [(k.arg, ast.unparse(k.value)) for k in wait.keywords] == [
-        ("defer_errors", "True")
+        ("defer_errors", "True"),
+        ("cohort_shutdown_probe", "cohort_shutdown_requested"),
     ]
+    assert isinstance(abort_guard, ast.If)
+    assert 'aborted_for_shutdown' in ast.unparse(abort_guard.test)
+    assert '_READBACK_SHUTDOWN' in ast.unparse(abort_guard.body)
 
     # Nothing between the launch and the drain can skip the drain -- with one
     # exception, and only because it drains by another route. When the token

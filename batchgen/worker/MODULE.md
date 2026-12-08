@@ -82,6 +82,26 @@ state across module boundaries.
    `state_lifetime` (`process` | `batch` | `phase` | `round` | `stateless`),
    `owned_mutable_state`, and `allowed_collaborators`.
 
+## DMA and rollback lifecycle
+
+`DecodeRoundAsyncChannel` retains append tasks, their tensors, deferred wait
+errors, and async-load pointers through shutdown. Deferred/readback drains
+receive a cohort shutdown probe; an aborted `WaitOutcome` leaves the channel
+intact for bounded quiesce and prevents token consumption. The worker facade
+returns that outcome to shutdown-aware drains and preserves integer counts for
+callers without a probe. Fatal main-loop exits log and flush the original
+traceback before quiescing any pending work or deferred errors.
+
+The boundary executor registers a dual load's primary task and full pointer
+bundle before auxiliary launch, then upgrades the channel to the composite
+task. Auxiliary launch failures leave the primary with the round owner for
+bounded quiesce. Round finish and successful quiesce also clear pointer-only
+loads, which have keepalives but no task.
+
+`SharedPrefixLedger.savepoint()` snapshots reference counts for a charge-only
+window. No `release()` may interleave before `rollback()`; the snapshot does not
+restore released allocations or their page geometry.
+
 ## Direct CPU Verification Entrypoints
 
 Core worker modules are directly testable on CPU without CUDA or `triton`:

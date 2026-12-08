@@ -35,6 +35,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
 WATCHDOG = ROOT / "batchgen" / "server" / "watchdog.py"
@@ -342,3 +344,151 @@ def test_main_loop_arms_both_watchdogs_at_the_readiness_boundary():
     assert max(creates) < probe
     assert ready < set_hang < probe
     assert ready < set_decode < probe
+
+
+# --------------------------------------------------------------------------- #
+#  disable()/__slots__ contract: stub raw backend, no watchdog thread
+# --------------------------------------------------------------------------- #
+
+
+class _StubWatchdogRaw:
+    """WatchdogRaw stand-in: same wiring surface, never starts a thread."""
+
+    def __init__(
+        self,
+        debug_name,
+        get_counter,
+        is_active,
+        watchdog_timeout,
+        soft=False,
+        dump_info=None,
+    ):
+        self.debug_name = debug_name
+        self.get_counter = get_counter
+        self.is_active = is_active
+        self.watchdog_timeout = watchdog_timeout
+        self.soft = soft
+        self.dump_info = dump_info
+
+
+def _stubbed_watchdog_module():
+    wd = _load_watchdog_module()
+    wd.WatchdogRaw = _StubWatchdogRaw
+    return wd
+
+
+def _make_real_watchdog(wd):
+    watchdog = wd.Watchdog.create(
+        debug_name="worker-0", watchdog_timeout=TIMEOUT, soft=False)
+    assert isinstance(watchdog._raw, _StubWatchdogRaw)
+    return watchdog
+
+
+def test_disable_restores_activity_on_normal_exit():
+    wd = _stubbed_watchdog_module()
+    watchdog = _make_real_watchdog(wd)
+
+    assert watchdog.is_active
+    with watchdog.disable():
+        assert not watchdog.is_active
+        watchdog.feed()  # feeding while disabled is legal
+    assert watchdog.is_active
+
+
+def test_disable_restores_activity_when_the_body_raises():
+    wd = _stubbed_watchdog_module()
+    watchdog = _make_real_watchdog(wd)
+
+    with pytest.raises(ValueError, match="body failure"):
+        with watchdog.disable():
+            raise ValueError("body failure")
+    assert watchdog.is_active
+
+
+def test_disable_rejects_entry_while_inactive():
+    wd = _stubbed_watchdog_module()
+    watchdog = _make_real_watchdog(wd)
+    watchdog.set_active(False)
+
+    with pytest.raises(RuntimeError, match="already inactive"):
+        with watchdog.disable():
+            raise AssertionError("the body must never run")
+    assert not watchdog.is_active
+
+
+def test_disable_rejects_reactivation_inside_the_context():
+    wd = _stubbed_watchdog_module()
+    watchdog = _make_real_watchdog(wd)
+
+    with pytest.raises(RuntimeError, match="reactivated inside"):
+        with watchdog.disable():
+            watchdog.set_active(True)
+
+
+def test_watchdog_instances_reject_stray_attributes():
+    wd = _stubbed_watchdog_module()
+    real = _make_real_watchdog(wd)
+    noop = wd.Watchdog.create(debug_name="worker-0", watchdog_timeout=None)
+    assert isinstance(noop, wd._WatchdogNoop)
+
+    for instance in (real, noop):
+        with pytest.raises(AttributeError):
+            instance.stray_attribute = 1
+        assert not hasattr(instance, "__dict__")
+
+
+# The old guards were ``assert`` statements, stripped under ``python -O``;
+# the RuntimeError checks must keep firing there.
+_OPT_CHECK = """\
+import importlib.util, sys
+
+if __debug__:
+    sys.exit(3)  # not running under -O: the check would prove nothing
+
+spec = importlib.util.spec_from_file_location(
+    "batchgen_server_watchdog_opt", {watchdog_path!r})
+wd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wd)
+
+
+class _StubRaw:
+    def __init__(self, debug_name, get_counter, is_active, watchdog_timeout,
+                 soft=False, dump_info=None):
+        self.debug_name = debug_name
+
+
+wd.WatchdogRaw = _StubRaw
+watchdog = wd.Watchdog.create(
+    debug_name="worker-0", watchdog_timeout={timeout}, soft=False)
+
+watchdog.set_active(False)
+try:
+    with watchdog.disable():
+        pass
+except RuntimeError:
+    pass
+else:
+    sys.exit(1)
+
+watchdog.set_active(True)
+try:
+    with watchdog.disable():
+        watchdog.set_active(True)
+except RuntimeError:
+    pass
+else:
+    sys.exit(2)
+
+sys.exit(0)
+"""
+
+
+def test_disable_checks_survive_python_O(tmp_path):
+    script = _write(tmp_path, "opt_check.py", _OPT_CHECK)
+
+    done = subprocess.run(
+        [sys.executable, "-O", str(script)],
+        capture_output=True, text=True, timeout=60,
+    )
+
+    assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)

@@ -93,6 +93,7 @@ class PrefillPhaseContext:
 class WaitOutcome:
     num_tasks: int
     new_deferred_errors: Optional[Tuple[str, ...]] = None
+    aborted_for_shutdown: bool = False
 
 
 @dataclass(frozen=True)

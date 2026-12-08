@@ -609,7 +609,10 @@ def test_shutdown_after_the_drain_reads_no_token():
     worker._cohort_shutdown_requested = lambda: bool(worker.kv_waits)
     status = worker._finish_deferred_decode_step(step, ring, overlapped=True)
     assert status == ns["_DECODE_STEP_SHUTDOWN"]
-    assert worker.kv_waits == [{"defer_errors": True, "device_sync": False}]
+    assert worker.kv_waits == [{
+        "defer_errors": True, "device_sync": False,
+        "cohort_shutdown_probe": worker._cohort_shutdown_requested,
+    }]
     # migrated: worker._trajectory_book -> worker._traj.trajectory_book, same owner object.
     assert worker._traj.trajectory_book.tokens["u0"] == [3]  # nothing appended
     assert ring.in_flight() == 0
@@ -643,6 +646,45 @@ def test_abandoned_wait_neither_drains_nor_reads():
     # migrated: worker._trajectory_book -> worker._traj.trajectory_book, same owner object.
     assert worker._traj.trajectory_book.tokens["u0"] == [3]
     assert ring.in_flight() == 0
+
+
+@pytest.mark.parametrize("overlapped", [False, True])
+def test_shutdown_during_deferred_append_poll_abandons_ring_without_reading(overlapped):
+    from tests.worker.test_wave2_dma_quiesce import _engine_wait
+
+    ns = _namespace()
+    stream = FakeStream()
+    sleeps = []
+    worker, ring, step, _ = _one_pending(ns, stream, probe=lambda: bool(sleeps))
+    ring.event(step.slot).synchronize()
+    channel = worker._ensure_async_dma()
+    task = SimpleNamespace(done=lambda: False, wait=lambda: pytest.fail("unfinished wait"))
+    channel.record_kv_append(task, "source")
+    worker._wait_pending_kv_append_tasks = _engine_wait(
+        channel, lambda _: pytest.fail("device sync"), sleep=sleeps.append,
+    )
+
+    assert worker._finish_deferred_decode_step(step, ring, overlapped=overlapped) == ns["_DECODE_STEP_SHUTDOWN"]
+    assert channel.pending_kv_append_tasks == (task,)
+    assert channel.pending_kv_append_tensors == ("source",)
+    assert worker._traj.trajectory_book.tokens["u0"] == [3]
+    assert ring.in_flight() == 0
+    assert worker._decode_tokens_unread
+
+
+def test_deferred_readback_honors_drain_abort_without_reprobing():
+    from batchgen.worker.admission.context import WaitOutcome
+
+    ns = _namespace()
+    stream = FakeStream()
+    worker, ring, step, _ = _one_pending(ns, stream)
+    worker._ensure_async_dma().record_kv_append("task", "source")
+    worker._wait_pending_kv_append_tasks = lambda **kw: WaitOutcome(0, aborted_for_shutdown=True)
+
+    assert worker._finish_deferred_decode_step(step, ring, overlapped=True) == ns["_DECODE_STEP_SHUTDOWN"]
+    assert worker._traj.trajectory_book.tokens["u0"] == [3]
+    assert ring.in_flight() == 0
+    assert worker._decode_tokens_unread
 
 
 def test_finish_reports_marks_and_completes():
