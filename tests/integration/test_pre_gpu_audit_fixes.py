@@ -599,7 +599,7 @@ def test_p1_2_host_count_staging_pins_only_at_setup(monkeypatch):
         bind_serving_spec_counts(model_name='GLM-5.3', manager=manager, device='cpu', **kwargs)
     control = SpecServingControl(world_size=1, process_group=None, tp_size=1, bind_counts=bind,
         begin_forward=Mock(), end_forward=Mock(), max_draft_k=15, device='cuda')
-    assert allocated == [True]
+    assert allocated == [False, True]  # Gather readback, then pinned count staging.
     pointers = []
     control.bind_rows(64)
     for step in range(4):
@@ -607,7 +607,7 @@ def test_p1_2_host_count_staging_pins_only_at_setup(monkeypatch):
         control.bind_tokens(64 * 16, width=16)
         pointers.append(manager.set_rank_token_counts.call_args.args[0].data_ptr())
         control.end_step()
-    assert allocated == [True]
+    assert allocated == [False, True]
     assert pointers[0] == pointers[2] and pointers[1] == pointers[3]
     assert pointers[0] != pointers[1]
 

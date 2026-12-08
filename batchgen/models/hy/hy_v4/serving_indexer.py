@@ -309,9 +309,9 @@ def dense_pool_causal_slots(
     *,
     rows_per_step: int = 4096,
 ) -> torch.Tensor:
-    """Build exact causal pool-slot indices when ``max_cache_seqlen <= index_topk``."""
+    """Build causal pool slots with -1 padding to sparse prefill's 128-slot tile."""
     total_tokens = int(pool_ctx.causal_lengths.numel())
-    width = max(1, int(pool_ctx.max_cache_seqlen))
+    width = ((max(1, int(pool_ctx.max_cache_seqlen)) + 127) // 128) * 128
     device = pool_ctx.causal_lengths.device
     out = torch.full((total_tokens, width), -1, dtype=torch.int32, device=device)
     max_key_idx = max(int(pool_ctx.key_slots.numel()) - 1, 0)

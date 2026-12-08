@@ -19,19 +19,22 @@ MODULE_CONTRACT = {
 class SpecServingControl:
     """Agree on host-known launch geometry before model collectives execute.
 
-    Row counts cross the CPU control group only at membership boundaries.
+    Row counts cross the control group only at membership boundaries.
+    Draft depth is agreed by every rank before each step's model collectives.
     Each forward derives its token counts from those rows and a shared width.
     """
     def __init__(self, *, world_size, process_group, tp_size, bind_counts,
                  begin_forward, end_forward, max_draft_k, rank=0, tp_group=None, device="cpu"):
 
         self.world_size, self.process_group, self.tp_size = world_size, process_group, tp_size
+        self.device = torch.device(device)
+        self._gather_host = torch.empty((world_size,), dtype=torch.int64, device="cpu")
         self.bind_counts = bind_counts
         self.begin_forward, self.end_forward = begin_forward, end_forward
         self.max_draft_k = max_draft_k
         self.rank, self.tp_group = rank, tp_group
         self._count_staging = torch.empty((2, 2 * max_draft_k + 4, world_size), dtype=torch.int64,
-                                          device="cpu", pin_memory=torch.device(device).type == "cuda")
+                                          device="cpu", pin_memory=self.device.type == "cuda")
         self._count_slot = -1
         self._count_call = 0
         self._decode_active = False
@@ -42,10 +45,17 @@ class SpecServingControl:
     def _gather(self, value):
         if self.world_size == 1:
             return [value]
-        local = torch.tensor([value], dtype=torch.int64, device="cpu")
+        gather_device = "cpu"
+        if (self.device.type == "cuda" and dist.is_initialized()
+                and (self.process_group is None or isinstance(self.process_group, dist.ProcessGroup))
+                and dist.get_backend(self.process_group) == "nccl"):
+            gather_device = self.device
+        local = torch.tensor([value], dtype=torch.int64, device=gather_device)
         gathered = [torch.empty_like(local) for _ in range(self.world_size)]
         dist.all_gather(gathered, local, group=self.process_group)
-        return [int(count[0]) for count in gathered]
+        # Host-visible agreement is required before launching model collectives.
+        self._gather_host.copy_(torch.cat(gathered))
+        return [int(v) for v in self._gather_host.tolist()]
 
     def bind_rows(self, count):
         """Exchange host-known membership before any native forward calls."""
@@ -58,7 +68,8 @@ class SpecServingControl:
         self._row_counts = counts
 
     def choose_depth(self, depth, active_count):
-        # Empty ranks still execute the cohort's target and native collectives.
+        # Called on every step, including empty ranks: abstain with the maximum
+        # depth so all peers execute the same target and native collectives.
         return min(self._gather(depth if active_count else self.max_draft_k))
 
     def history_width(self, width):
