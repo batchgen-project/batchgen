@@ -356,7 +356,10 @@ def _blackwell_kimi_contract(contract: RuntimeContract) -> RuntimeContract:
         if name in contract.extensions and name not in _SM103A_EXTENSIONS
     )
     return RuntimeContract(
-        modules=("flash_mla", "flashinfer"),
+        modules=("flash_mla", "flashinfer") + tuple(
+            name for name in contract.modules
+            if name not in {"flash_attn_interface", "flash_attn", "flash_mla", "flashinfer"}
+        ),
         extensions=_SM103A_EXTENSIONS + dsa,
         require_deepgemm=contract.require_deepgemm,
     )

@@ -414,6 +414,8 @@ def test_probe_releases_slots_and_restores_state_on_step_failure(monkeypatch):
         monkeypatch, num_slots=8, cap=4
     )
     initial = state_manager.snapshot()
+    phase = AttnWrapperBase.current_phase_state()
+    previous_manager, previous_batch = phase.gpu_paged_kv_manager, phase.cur_batch
 
     def _boom(**kwargs):
         raise RuntimeError("synthetic forward failure")
@@ -425,8 +427,8 @@ def test_probe_releases_slots_and_restores_state_on_step_failure(monkeypatch):
 
     assert state_manager.snapshot() == initial
     assert "forward" not in gate.__dict__
-    assert AttnWrapperBase.current_phase_state().gpu_paged_kv_manager is None
-    assert AttnWrapperBase.current_phase_state().cur_batch is None
+    assert phase.gpu_paged_kv_manager is previous_manager
+    assert phase.cur_batch is previous_batch
 
 
 # --------------------------------------------------------------------------- #

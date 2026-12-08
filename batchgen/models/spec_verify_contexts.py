@@ -74,7 +74,9 @@ class ServingVerifyContexts:
         self.interface = interface
         self.kda_state_manager = None
         if model_name.lower().rsplit("/", 1)[-1] in ("kimi-k3.1", "kimi-k3.1-pro"):
-            self.interface = model.get_spec_target_interface() if interface is None else interface
+            if interface is None:
+                raise ValueError("Kimi serving verification requires the runtime-reserved target interface")
+            self.interface = interface
             self.kda_state_manager = self.interface.kda_state_manager
         self.selection_history = {}
         self.committed_topk = {}
@@ -254,7 +256,9 @@ class ServingVerifyContexts:
                     max_seqlen=self.max_seqlen, valid_token_widths=view.write_widths,
                     kv_writer=writer.write,
                 )
-            return dict(slot_indices=slots, checkpoint_budget_bytes=0, mla_verify_inputs=mla,
+            return dict(slot_indices=slots,
+                        checkpoint_budget_bytes=self.interface.checkpoint_budget_bytes,
+                        mla_verify_inputs=mla,
                         valid_token_widths=view.write_widths)
         raise ValueError(f"no serving speculative target: {self.model_name}")
 

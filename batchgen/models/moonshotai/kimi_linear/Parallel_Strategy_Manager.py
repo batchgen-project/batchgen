@@ -1763,6 +1763,21 @@ class KimiLinearParallelStrategyManager:
         from batchgen.attention.mla.paged_decode import mla_paged_decode
 
         mla_paged_decode(query, blocked_k, block_table, cache_seqlens, 512, 576 ** -0.5)
+        # Compile the dense prefill signature before readiness as well. Packed
+        # sequence lengths affect planning, not the native kernel signature.
+        from batchgen.attention.varlen_dispatch import varlen_attention_func
+
+        cfg = self.loaded_model_config
+        heads = cfg.num_attention_heads
+        qk_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
+        q = torch.zeros((1, heads, qk_dim), dtype=torch.bfloat16, device=device)
+        v = torch.zeros((1, heads, cfg.v_head_dim), dtype=torch.bfloat16, device=device)
+        bounds = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        varlen_attention_func(
+            q, q, v, cu_seqlens_q=bounds, cu_seqlens_k=bounds,
+            max_seqlen_q=1, max_seqlen_k=1, softmax_scale=qk_dim ** -0.5,
+            causal=True, sequence_lengths_q=(1,), sequence_lengths_k=(1,),
+        )
         torch.cuda.synchronize(device)
 
     def _preload_family_runtime_extensions(self) -> tuple:

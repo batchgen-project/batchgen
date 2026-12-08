@@ -100,6 +100,31 @@ class KDASpecCheckpointWorkspace:
         return (self.rec_ckpts, self.conv_q_ckpts,
                 self.conv_k_ckpts, self.conv_v_ckpts)
 
+    @property
+    def capacity_tokens(self) -> int:
+        return self.rec_ckpts.shape[1] * self.rec_ckpts.shape[2]
+
+    @property
+    def allocated_bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self.tensors())
+
+    def for_verify(self, batch: int, width: int) -> "KDASpecCheckpointWorkspace":
+        """View the fixed storage as the current batch/width, without allocating.
+
+        Checkpoint cost depends on the product of rows and verified tokens.
+        Retiling these two dimensions lets the same byte budget serve any
+        admitted shape, including a wider batch at a smaller draft depth.
+        """
+        _spec_size(batch, "batch", 0)
+        _spec_size(width, "width", 1)
+        tokens = batch * width
+        if tokens > self.capacity_tokens:
+            raise ValueError("verify exceeds the setup-allocated checkpoint workspace")
+        return KDASpecCheckpointWorkspace(*(
+            t.flatten(1, 2)[:, :tokens].view(t.shape[0], batch, width, *t.shape[3:])
+            for t in self.tensors()
+        ))
+
 
 def _spec_size(value: int, name: str, minimum: int) -> None:
     if type(value) is not int or value < minimum:

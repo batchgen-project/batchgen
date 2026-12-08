@@ -77,10 +77,7 @@ class _VerifyContext:
             raise ValueError("model KDA layers must cover the manager's physical rows exactly")
         self.workspace = None
         if tier == "checkpoint":
-            self.workspace = manager.get_spec_checkpoint_workspace()
-            if (self.workspace.rec_ckpts.shape[1] < batch
-                    or self.workspace.rec_ckpts.shape[2] < width):
-                raise ValueError("verify exceeds the setup-allocated checkpoint workspace")
+            self.workspace = manager.get_spec_checkpoint_workspace().for_verify(batch, width)
         manager.begin_speculative_verify(self)
 
     def attention(self, layer, hidden_states):
@@ -171,6 +168,28 @@ class KimiSpecTargetInterface:
         self._bound_manager = kda_state_manager
         self._pending = None
         self._ffn_ops = self._bind_ffn_ops()
+        self.checkpoint_budget_bytes = 0
+
+    def reserve_speculative_state(self, *, max_batch, max_verify_width,
+                                  checkpoint_budget_bytes):
+        """Reserve and report exact checkpoint bytes before the KV pool is sized."""
+        manager = self.kda_state_manager
+        # Validate through the storage contract, including an explicit zero
+        # budget (readonly verification followed by accepted-prefix replay).
+        manager.select_speculative_kda_tier(
+            max_batch, max_verify_width, checkpoint_budget_bytes=checkpoint_budget_bytes
+        )
+        state_bytes = manager.per_sequence_state_bytes()
+        tokens = min(max_batch * max_verify_width, checkpoint_budget_bytes // state_bytes)
+        if checkpoint_budget_bytes and not tokens:
+            raise ValueError("KDA checkpoint budget cannot hold one token's state")
+        if self._pending is not None:
+            raise RuntimeError("cannot reserve checkpoint storage during verification")
+        workspace = manager.allocate_spec_checkpoint_workspace(tokens, 1)
+        if workspace.allocated_bytes != tokens * state_bytes:
+            raise RuntimeError("KDA checkpoint allocation disagrees with its exact byte budget")
+        self.checkpoint_budget_bytes = workspace.allocated_bytes
+        return workspace.allocated_bytes
 
     def _bind_ffn_ops(self):
         """Setup-time binding: refuse unconfigured/streamed MoE before verify.

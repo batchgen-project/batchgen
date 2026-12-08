@@ -1952,6 +1952,7 @@ class WorkerManager:
             speculative_algorithm=self.args.speculative_algorithm,
             speculative_draft_model=self.args.speculative_draft_model,
             speculative_num_tokens=self.args.speculative_num_tokens,
+            speculative_kda_checkpoint_budget_bytes=self.args.speculative_kda_checkpoint_budget_bytes,
             decode_page_crossing_reserve=self.args.decode_page_crossing_reserve,
             initial_gpu_page_buffer=self.args.initial_gpu_page_buffer,
             extension_gpu_page_buffer=self.args.extension_gpu_page_buffer,

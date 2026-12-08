@@ -1088,6 +1088,7 @@ class BatchGenWorkerArgs:
 	speculative_algorithm: Optional[str] = None
 	speculative_draft_model: Optional[str] = None
 	speculative_num_tokens: Optional[int] = None
+	speculative_kda_checkpoint_budget_bytes: int = 0
 	decode_page_crossing_reserve: int = 0
 	# Deprecated compatibility options; ignored by exact admission
 	initial_gpu_page_buffer: Optional[int] = None
@@ -1215,6 +1216,7 @@ class BatchGenWorker:
 		self._spec_settings = resolve_serving_spec_settings(
 			model_name=args.model_name, algorithm=args.speculative_algorithm,
 			draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
+			kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
 		)
 		from batchgen.worker.spec_tap_store import SpecHiddenTapStore
 		self.spec_tap_store = SpecHiddenTapStore(

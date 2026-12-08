@@ -38,7 +38,7 @@ def test_hopper_retains_its_exact_contract(model_type):
 def test_blackwell_kimi_contracts_remain_selected(model_type, capability):
     contract = preflight._contract_for_capability(model_type, capability)
     assert contract is preflight._BLACKWELL_KIMI_CONTRACTS[model_type]
-    assert contract.modules == ("flash_mla", "flashinfer")
+    assert contract.modules == ("flash_mla", "flashinfer", "libucx")
     assert contract.extensions == preflight._SM103A_EXTENSIONS
     assert contract.require_deepgemm == preflight._CONTRACTS[model_type].require_deepgemm
 

@@ -547,6 +547,7 @@ def test_host_sync_ast_and_storage_dependency_direction():
     files = [code / 'kda_spec_verify.py', code / 'spec_target.py']
     methods = {
         'per_sequence_state_bytes', 'select_speculative_kda_tier',
+        'for_verify', 'allocated_bytes', 'capacity_tokens',
         'allocate_spec_checkpoint_workspace', 'get_spec_checkpoint_workspace',
         'commit_from_checkpoints', 'commit_readonly_advance',
         'commit_speculative_state_rows', 'validate_speculative_rows', '_spec_size',
@@ -557,6 +558,15 @@ def test_host_sync_ast_and_storage_dependency_direction():
     trees += [n for n in ast.walk(manager_tree) if isinstance(n, ast.FunctionDef) and n.name in methods]
     dsa_tree = ast.parse((code / 'dsa_decode.py').read_text())
     trees += [n for n in ast.walk(dsa_tree) if isinstance(n, ast.FunctionDef) and n.name == 'dsa_verify_multi_token']
+    graph_paths = ('cuda_graph_segments.py', 'moe_cuda_graph_segments.py',
+                   'whole_model_cuda_graph_segments.py', 'vocab_parallel.py')
+    for name in graph_paths:
+        graph = ast.parse((code / name).read_text())
+        trees.extend(n for n in ast.walk(graph) if isinstance(n, ast.FunctionDef)
+                     and n.name in ('forward', '_graph_attention', '_mla_decode_graph_safe'))
+    varlen = ast.parse((root / 'batchgen/attention/varlen_dispatch.py').read_text())
+    trees.extend(n for n in ast.walk(varlen) if isinstance(n, ast.FunctionDef)
+                 and n.name in ('_flashinfer_varlen_prefill', 'varlen_attention_func'))
     for tree in trees:
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
@@ -653,3 +663,106 @@ def test_verify_binds_resident_moe_and_refuses_host_reading_expert_paths():
     assert calls == [(4, 8)] * 4
     assert all(torch.equal(a, b) for a, b in zip(before, pools(mgr)))
     result.abort()
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 6, 12])
+def test_serving_reservation_charges_exact_workspace_and_retiles(tokens):
+    model, mgr = tiny_model(5), manager(layers=3)
+    interface = model.get_spec_target_interface(kda_state_manager=mgr)
+    unit = mgr.per_sequence_state_bytes()
+    charged = interface.reserve_speculative_state(max_batch=3, max_verify_width=4,
+                                                  checkpoint_budget_bytes=tokens * unit)
+    assert charged == tokens * unit == interface.checkpoint_budget_bytes
+    work = mgr.get_spec_checkpoint_workspace()
+    assert work.allocated_bytes == charged
+    for batch, width in ((0, 4), (1, 1), (2, 3), (3, 2), (3, 4)):
+        if batch * width > tokens:
+            with pytest.raises(ValueError, match="setup-allocated"):
+                work.for_verify(batch, width)
+            continue
+        view = work.for_verify(batch, width)
+        for original, retiled in zip(work.tensors(), view.tensors()):
+            assert original.untyped_storage().data_ptr() == retiled.untyped_storage().data_ptr()
+            assert retiled.shape[1:3] == (batch, width)
+    assert interface.reserve_speculative_state(max_batch=3, max_verify_width=4,
+                                               checkpoint_budget_bytes=tokens * unit) == charged
+    with pytest.raises(ValueError, match="reset the manager"):
+        interface.reserve_speculative_state(max_batch=3, max_verify_width=4,
+                                             checkpoint_budget_bytes=(1 if tokens == 0 else 0) * unit)
+    assert interface.checkpoint_budget_bytes == charged
+
+
+def test_tp8_callable_vocabulary_preserves_all_verify_positions(monkeypatch):
+    import torch.distributed as dist
+    model = tiny_model(5)
+    embedding = model.model.embed_tokens.weight.detach().clone()
+    weights = model.lm_head.weight.detach().clone()
+    ids = torch.tensor([[0, 4, 9, 23], [7, 12, 16, 21]])
+    hidden = torch.randn(2, 4, 8)
+    calls = []
+    for rank in range(8):
+        group = object()
+        def reduce(out, *, group):
+            calls.append(('embed', group))
+            out.copy_(torch.nn.functional.embedding(ids, embedding))
+        def gather(out, local, *, group, rank=rank):
+            calls.append(('head', group))
+            flat = hidden.reshape(-1, 1, 8)
+            expected_local = torch.nn.functional.linear(flat, weights[rank * 3:(rank + 1) * 3])
+            torch.testing.assert_close(local, expected_local)
+            out.copy_(torch.stack([torch.nn.functional.linear(flat, shard) for shard in weights.chunk(8)]))
+        monkeypatch.setattr(dist, 'all_reduce', reduce)
+        monkeypatch.setattr(dist, 'all_gather_into_tensor', gather)
+        model.model.embed_tokens = VocabParallelEmbedding(embedding[rank * 3:(rank + 1) * 3], rank * 3, group)
+        model.lm_head = VocabParallelLMHead(weights[rank * 3:(rank + 1) * 3], 24, 8, group)
+        # The normal serving head hook selects the final time step. The seam
+        # must flatten every query into its own one-token row before the hook.
+        handle = model.lm_head.register_forward_pre_hook(lambda module, args: (args[0][:, -1:],))
+        interface = model.get_spec_target_interface(kda_state_manager=manager(layers=3))
+        assert interface.embed_tokens is model.model.embed_tokens
+        torch.testing.assert_close(interface.embed_tokens(ids), torch.nn.functional.embedding(ids, embedding))
+        torch.testing.assert_close(interface.lm_head(hidden), torch.nn.functional.linear(hidden, weights))
+        assert calls[-2:] == [('embed', group), ('head', group)]
+        handle.remove()
+
+
+def test_checkpoint_budget_rounding_and_failure_are_atomic():
+    model, mgr = tiny_model(5), manager(layers=3)
+    interface = model.get_spec_target_interface(kda_state_manager=mgr)
+    unit = mgr.per_sequence_state_bytes()
+    with pytest.raises(ValueError, match="cannot hold one token"):
+        interface.reserve_speculative_state(max_batch=2, max_verify_width=4,
+                                             checkpoint_budget_bytes=unit - 1)
+    assert interface.checkpoint_budget_bytes == 0
+    with pytest.raises(RuntimeError, match="allocate"):
+        mgr.get_spec_checkpoint_workspace()
+    assert interface.reserve_speculative_state(max_batch=2, max_verify_width=4,
+                                               checkpoint_budget_bytes=10 * unit + 7) == 8 * unit
+    assert mgr.select_speculative_kda_tier(2, 4, checkpoint_budget_bytes=8 * unit) == 'checkpoint'
+    assert mgr.select_speculative_kda_tier(3, 3, checkpoint_budget_bytes=8 * unit) == 'readonly_recompute'
+
+
+@pytest.mark.parametrize("batch,width", [(2, 3), (3, 2), (1, 5)])
+def test_retiled_checkpoint_commit_matches_readonly_advance(batch, width):
+    model, mgr = tiny_model(5), manager(layers=3, dtype=torch.float32)
+    interface = model.get_spec_target_interface(kda_state_manager=mgr)
+    interface.reserve_speculative_state(max_batch=3, max_verify_width=3,
+                                         checkpoint_budget_bytes=6 * mgr.per_sequence_state_bytes())
+    ids = torch.arange(batch * width).reshape(batch, width) % 24
+    slots = torch.arange(batch, dtype=torch.int32)
+    counts = torch.arange(batch, dtype=torch.int32).clamp(max=width)
+    counts[-1] = width
+    args = dict(input_ids=ids, slot_indices=slots,
+                mla_verify_inputs={3: {}, 4: {}},
+                mla_verify_fn=lambda module, hidden, **kwargs: SimpleNamespace(attn_output=hidden * 0.01))
+    original = snapshot(mgr)
+    checkpoints = interface.verify_multi_token(**args, checkpoint_budget_bytes=interface.checkpoint_budget_bytes)
+    checkpoints.commit(counts)
+    committed = snapshot(mgr)
+    for live, before in zip(pools(mgr), original):
+        live.copy_(before)
+    readonly = interface.verify_multi_token(**args, checkpoint_budget_bytes=0)
+    readonly.commit(counts)
+    torch.testing.assert_close(checkpoints.logits, readonly.logits, rtol=0, atol=0)
+    for live, expected in zip(pools(mgr), committed):
+        torch.testing.assert_close(live, expected, rtol=0, atol=0)
