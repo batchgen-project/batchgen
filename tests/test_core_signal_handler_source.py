@@ -58,12 +58,12 @@ def test_core_signal_handler_is_async_signal_safe_and_nonblocking():
     record_body = _extract_brace_block(
         SOURCE, r"void\s+write_signal_record\s*\([^)]*\)\s*\{"
     )
-    assert "O_NONBLOCK" in record_body
-    assert "F_GETFL" in record_body
-    assert "F_SETFL" in record_body
+    assert "fstat(" in record_body
+    assert "S_ISREG(" in record_body
+    assert "F_SETFL" not in record_body
 
 
-def test_core_signal_handler_does_not_block_on_full_stderr_pipe(tmp_path):
+def _compile_signal_harness(tmp_path: Path) -> Path:
     compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
     if compiler is None:
         pytest.skip("no C++ compiler available")
@@ -82,8 +82,8 @@ def test_core_signal_handler_does_not_block_on_full_stderr_pipe(tmp_path):
     harness_bin = tmp_path / "signal_harness"
     harness_cpp.write_text(
         "#include <cstring>\n"
-        "#include <fcntl.h>\n"
         "#include <signal.h>\n"
+        "#include <sys/stat.h>\n"
         "#include <unistd.h>\n"
         "namespace {\n"
         f"char* append_unsigned(char* cursor, unsigned long long value) {append_fn}\n"
@@ -107,10 +107,15 @@ def test_core_signal_handler_does_not_block_on_full_stderr_pipe(tmp_path):
         capture_output=True,
         text=True,
     )
+    return harness_bin
+
+
+def test_core_signal_handler_concurrent_full_stderr_pipe_exits_without_blocking(tmp_path):
+    harness_bin = _compile_signal_harness(tmp_path)
 
     read_fd, write_fd = os.pipe()
     try:
-        # Fill stderr pipe completely before spawning so a blocking write() would hang forever.
+        # Fill shared stderr pipe completely before spawning so any pipe write() would block.
         flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
         fcntl.fcntl(write_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         chunk = b"X" * 4096
@@ -121,27 +126,59 @@ def test_core_signal_handler_does_not_block_on_full_stderr_pipe(tmp_path):
                 break
         fcntl.fcntl(write_fd, fcntl.F_SETFL, flags)
 
+        procs = [
+            subprocess.Popen(
+                [str(harness_bin)],
+                stdout=subprocess.PIPE,
+                stderr=write_fd,
+            )
+            for _ in range(2)
+        ]
+        try:
+            for proc in procs:
+                assert proc.stdout is not None
+                assert proc.stdout.readline() == b"READY\n"
+            t0 = time.monotonic()
+            for proc in procs:
+                proc.send_signal(signal.SIGTERM)
+            for proc in procs:
+                rc = proc.wait(timeout=3.0)
+                assert rc == 128 + int(signal.SIGTERM), f"unexpected rc={rc}"
+            elapsed = time.monotonic() - t0
+            assert elapsed < 2.0, f"concurrent signal handlers blocked for {elapsed:.2f}s"
+            # Shared pipe flags must remain completely untouched.
+            after_flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+            assert (after_flags & os.O_NONBLOCK) == 0
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_core_signal_handler_records_identity_to_regular_stderr_file(tmp_path):
+    harness_bin = _compile_signal_harness(tmp_path)
+    log_path = tmp_path / "stderr.log"
+    with log_path.open("wb") as log_file:
         proc = subprocess.Popen(
             [str(harness_bin)],
             stdout=subprocess.PIPE,
-            stderr=write_fd,
+            stderr=log_file,
         )
         try:
             assert proc.stdout is not None
             assert proc.stdout.readline() == b"READY\n"
-            t0 = time.monotonic()
             proc.send_signal(signal.SIGTERM)
             rc = proc.wait(timeout=3.0)
-            elapsed = time.monotonic() - t0
             assert rc == 128 + int(signal.SIGTERM), f"unexpected rc={rc}"
-            assert elapsed < 2.0, f"signal handler blocked for {elapsed:.2f}s"
-            # Verify shared stderr pipe did not retain O_NONBLOCK after write_signal_record restored it.
-            after_flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
-            assert (after_flags & os.O_NONBLOCK) == 0
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2.0)
-    finally:
-        os.close(read_fd)
-        os.close(write_fd)
+    text = log_path.read_text()
+    assert f"[BATCHGEN_SIGNAL] signal={int(signal.SIGTERM)}" in text
+    assert f"sender_pid={os.getpid()}" in text
+    assert f"target_pid={proc.pid}" in text

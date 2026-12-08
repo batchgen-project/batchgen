@@ -606,8 +606,8 @@ py::object BatchGen::gpu_paged_kv_manager() const {
 
 
 
-#include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -658,16 +658,14 @@ void write_signal_record(int signum, siginfo_t* info) {
     cursor += sizeof(target) - 1;
     cursor = append_unsigned(cursor, static_cast<unsigned>(getpid()));
     *cursor++ = '\n';
-    const int flags = fcntl(STDERR_FILENO, F_GETFL);
-    const bool set_nonblock = flags >= 0 && (flags & O_NONBLOCK) == 0;
-    if (set_nonblock) {
-        (void)fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK);
-    }
-    const ssize_t ignored =
-        write(STDERR_FILENO, message, static_cast<size_t>(cursor - message));
-    (void)ignored;
-    if (set_nonblock) {
-        (void)fcntl(STDERR_FILENO, F_SETFL, flags);
+    // Only write when stderr is a regular file: pipes/FIFOs/sockets can block
+    // when full, and toggling O_NONBLOCK on a shared open file description
+    // races with sibling processes.
+    struct stat stderr_stat {};
+    if (fstat(STDERR_FILENO, &stderr_stat) == 0 && S_ISREG(stderr_stat.st_mode)) {
+        const ssize_t ignored =
+            write(STDERR_FILENO, message, static_cast<size_t>(cursor - message));
+        (void)ignored;
     }
 }
 
