@@ -123,7 +123,9 @@ def verify_sparse_mla(
         raise ValueError("HY4 verify requires BF16 hidden states and causal lengths on the same device")
     if not full and indexer_state.topk_indices is None:
         raise ValueError("HY4 verify shared layer has no preceding full-layer DSA selection")
-    q_a, q_nope, q_rope, new_kv = project_mla_2d(module, hidden_2d, cos, sin)
+    q_a, q_nope, q_rope, new_kv, gate_logits = project_mla_2d_with_gate(
+        module, hidden_2d, cos, sin,
+    )
     context.write_kv(new_kv, causal_lengths - 1)
     if full:
         indexer_state.topk_indices = context.select_topk(q_a, hidden_2d, cos, sin, causal_lengths)
@@ -146,7 +148,7 @@ def verify_sparse_mla(
         context.block_table, causal_lengths, top_k, page_size,
         physical_indices=indexer_state.physical_indices if reuse_physical else None,
         valid_lengths=indexer_state.valid_lengths if reuse_physical else None,
-        return_physical=True, tp_comm=context.tp_comm,
+        return_physical=True, tp_comm=context.tp_comm, gate_logits=gate_logits,
     )
     indexer_state.physical_indices = physical
     indexer_state.valid_lengths = valid

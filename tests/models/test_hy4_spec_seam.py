@@ -395,7 +395,7 @@ def test_empty_verify_clears_full_physical_state_without_projection(monkeypatch)
     stale = torch.ones(1, dtype=torch.int32)
     state = sa.HyV4ServingIndexerState(physical_indices=stale, valid_lengths=stale,
                                      physical_block_table=stale, physical_page_size=64)
-    monkeypatch.setattr(sa, "project_mla_2d", lambda *a: pytest.fail("empty verify projected QKV"))
+    monkeypatch.setattr(sa, "project_mla_2d_with_gate", lambda *a: pytest.fail("empty verify projected QKV"))
     for full in (True, False):
         result = sa.verify_sparse_mla(SimpleNamespace(config=cfg), torch.empty(0, 16), None, None,
             causal_lengths=torch.empty(0, dtype=torch.int32), context=None, indexer_state=state, full=full)
@@ -407,9 +407,16 @@ def test_empty_verify_clears_full_physical_state_without_projection(monkeypatch)
 
 @pytest.mark.parametrize("bound", [4, 8])
 def test_dense_short_selection_matches_scorer_and_sparse_decode(monkeypatch, bound):
+    import importlib.util
     from batchgen.models.hy.hy_v4 import serving_indexer as si
-    from batchgen_kernels.attention.dsa.paged_mqa_logits import topk_from_logits_reference
     from tests.speculative.test_hotpath_contracts import verify_context_fixture, accepted_offload
+
+    logits_path = Path(__file__).resolve().parents[2] / "batchgen_kernels/attention/dsa/paged_mqa_logits.py"
+    spec = importlib.util.spec_from_file_location("_test_paged_mqa_logits", logits_path)
+    logits_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "_test_paged_mqa_logits", logits_mod)
+    spec.loader.exec_module(logits_mod)
+    topk_from_logits_reference = logits_mod.topk_from_logits_reference
 
     torch.manual_seed(83)
     cfg = tiny_config()
@@ -564,10 +571,18 @@ def test_pinned_verify_flat_rows_causal_lengths_and_wiring(monkeypatch, batch, k
     table = torch.zeros(n, 8, dtype=torch.int32)
     topk = torch.arange(8, dtype=torch.int32).expand(n, -1).contiguous()
 
+    gate_sentinel = torch.zeros(n, 2, 128, dtype=torch.bfloat16)
+
     def project(m, h, cos, sin):
         events.append("project")
         assert h is hidden
-        return h[:, :1536], h[:, :384].reshape(n, 2, 192), h[:, :128].reshape(n, 2, 64), h[:, :576]
+        return (
+            h[:, :1536],
+            h[:, :384].reshape(n, 2, 192),
+            h[:, :128].reshape(n, 2, 64),
+            h[:, :576],
+            gate_sentinel,
+        )
 
     def write(new_kv, positions):
         events.append("write")
@@ -595,11 +610,11 @@ def test_pinned_verify_flat_rows_causal_lengths_and_wiring(monkeypatch, batch, k
     def finish(m, o, lse, h, *, tp_comm, gate_logits=None):
         events.append("finish")
         assert tp_comm is comm and h is hidden and lse.dtype == torch.float32
-        assert gate_logits is None
+        assert gate_logits is gate_sentinel
         return h
 
     install_page_transform(monkeypatch)
-    for name, fn in (("project_mla_2d", project), ("absorb_q", absorb),
+    for name, fn in (("project_mla_2d_with_gate", project), ("absorb_q", absorb),
                      ("sparse_mla_decode", kernel), ("finish_absorbed_with_sink", finish)):
         monkeypatch.setattr(sa, name, fn)
     context = sa.HyV4VerifyAttentionContext(kv, table, write, select, comm)
