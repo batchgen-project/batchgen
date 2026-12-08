@@ -791,9 +791,15 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
                 assert torch.allclose(rs_out, ref_rs, rtol=1e-2, atol=1e-2)
             dist.barrier()
 
-        # Drop CUDA graphs referencing NCCL communicators before deterministic
+        # Drop CUDA graphs (including loop-bound references) before deterministic
         # communicator teardown so ncclCommDestroy cannot race or deadlock in GC.
+        import gc
+
+        g = None
+        cap_stream = None
+        ag_in = ag_out = idx_in = idx_out = rs_in = rs_out = None
         captured.clear()
+        gc.collect()
         torch.cuda.synchronize(device)
         dist.barrier()
         graph.release()
