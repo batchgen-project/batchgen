@@ -79,6 +79,10 @@ class BasicConfig:
     # Server-level prefill MoE mode (--prefill-moe-mode). None = the model's
     # default (streaming); every prefill wave of the server uses one mode.
     prefill_moe_mode: Optional[str] = None
+    # Decode-only opt-in fixed expert placement/replication (--decode-eplb-mode
+    # / --decode-eplb-map); "off" = the model's default decode placement.
+    decode_eplb_mode: str = "off"
+    decode_eplb_map: Optional[str] = None
     # --prefill-moe-ep: the ranks one prefill expert partition spans, for
     # models whose planner takes it; None = the planner's default.
     prefill_moe_ep: Optional[int] = None
@@ -125,7 +129,9 @@ class BasicConfig:
             f"  rank: {self.rank}\n"
             f"  world_size: {self.world_size}\n"
             f"  gpu_arch: {self.gpu_arch}\n"
-            f"  distributed_weight_sharded: {self.distributed_weight_sharded}"
+            f"  distributed_weight_sharded: {self.distributed_weight_sharded}\n"
+            f"  decode_eplb_mode: {self.decode_eplb_mode}\n"
+            f"  decode_eplb_map: {self.decode_eplb_map}"
         )
 
 

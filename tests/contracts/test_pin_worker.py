@@ -226,6 +226,9 @@ PINS = {
                 "pre_dequantize_weights",
                 "enable_deepep",
                 "prefill_moe_mode",
+                # Opt-in decode expert placement is carried across worker restarts.
+                "decode_eplb_mode",
+                "decode_eplb_map",
                 "prefill_attention_tp",
                 "prefill_moe_ep",
                 "decode_attention_tp",
