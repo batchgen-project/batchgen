@@ -242,7 +242,8 @@ class ServingVerifyContexts:
         if values is None or values.shape != shape:
             # One workspace per draft layer/cohort; the next proposal reuses
             # it only after every draft layer has consumed the current block.
-            values = blocked.new_empty(shape)
+            with torch.inference_mode(False):
+                values = blocked.new_empty(shape)
             self._target_kv_buffers[buffer_key] = values
         indices = torch.where(valid, pages * page_size + safe % page_size, 0)
         torch.index_select(blocked.view(-1, blocked.shape[-1]), 0, indices.reshape(-1),

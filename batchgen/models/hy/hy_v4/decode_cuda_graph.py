@@ -167,7 +167,9 @@ class _HyV4WholeSegment:
         st = self._owner._build_bucket_statics(int(bucket_size))
         st.input_ids.zero_()
         st.positions.zero_()
-        st.cache_seqlens.fill_(1)
+        # Verification exercises empty rows during warmup/capture as well as
+        # replay. The sparse scorer guards its own scheduling lengths.
+        st.cache_seqlens.fill_(0 if self._owner.verify_enabled else 1)
         st.num_valid_tokens.zero_()
         st.page_table.zero_()
         st.aux_page_table.zero_()
@@ -999,8 +1001,10 @@ class HyV4DecodeStepGraph:
             )
         cap_i32 = (st.cache_seqlens - 1).clamp(min=0).unsqueeze(-1)
         sparse_max_seqlen = self._max_aux_pages * self._aux_page_size
+        write_slots = st.write_slot_indices if self.verify_enabled else st.slot_indices
         dense_topk = (dense_causal_topk(st.cache_seqlens, self.index_topk)
                       if not sparse and st.topk_outputs is not None else None)
+        empty_rows = st.cache_seqlens == 0 if self.verify_enabled else None
 
         for layer_idx, layer in enumerate(layers):
             # --- Attention sub-block ---
@@ -1021,7 +1025,7 @@ class HyV4DecodeStepGraph:
                 k_cache=blocked_k,
                 k_tokens=new_kv,
                 page_table=st.page_table,
-                slot_indices=st.write_slot_indices,
+                slot_indices=write_slots,
                 token_indices=st.positions,
                 page_size_tokens=self._page_size,
                 num_valid_tokens=num_valid_tokens,
@@ -1040,7 +1044,7 @@ class HyV4DecodeStepGraph:
                     positions=st.positions,
                     aux_blocked_k=aux_blocked_k,
                     aux_page_table=st.aux_page_table,
-                    slot_indices=st.write_slot_indices,
+                    slot_indices=write_slots,
                     page_size=self._aux_page_size,
                     k_fp8_out=self._index_key_buffer[pos_idx, :bucket],
                     scales_out=self._index_scale_buffer[pos_idx, :bucket],
@@ -1141,6 +1145,12 @@ class HyV4DecodeStepGraph:
                     schedule=mla_schedule,
                     return_lse=True,
                 )
+            if empty_rows is not None:
+                # Match eager decode_sparse_mla: empty attention outputs can
+                # be undefined (including NaN), but must not reach residuals,
+                # later-layer KV snapshots, or offload captures.
+                o_latent = o_latent.masked_fill(empty_rows.reshape(-1, *([1] * (o_latent.ndim - 1))), 0)
+                lse = lse.masked_fill(empty_rows.reshape(-1, *([1] * (lse.ndim - 1))), 0)
             attn_out = finish_absorbed_with_sink(
                 attn, o_latent, lse, normed, gate_logits=gate_logits,
                 tp_comm=self._tp_comm,
@@ -1186,6 +1196,8 @@ class HyV4DecodeStepGraph:
     #  Prewarm + capture-once before readiness (K1)                      #
     # ------------------------------------------------------------------ #
 
+    @torch.inference_mode(False)
+    @torch.no_grad()
     def prewarm_decode_graphs(self, *, primary_mgr=None, aux_mgr=None) -> bool:
         if primary_mgr is None and aux_mgr is None:
             ps = AttnWrapperBase.current_phase_state()
@@ -1433,8 +1445,9 @@ class HyV4DecodeStepGraph:
 
         self._require_signature(primary_mgr, aux_mgr)
         st = self._statics[bucket]
-        st.write_slot_indices.copy_(st.slot_indices)
-        st.write_slot_indices[bsz:].fill_(-1)
+        if self.verify_enabled:
+            st.write_slot_indices.copy_(st.slot_indices)
+            st.write_slot_indices[bsz:].fill_(-1)
         max_seqlen = int(ps.max_seqlen or 0)
         regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
         if self._graph_manager is None:

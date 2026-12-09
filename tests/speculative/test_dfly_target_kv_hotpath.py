@@ -60,7 +60,8 @@ def test_target_kv_reuses_workspaces_but_refreshes_rows_and_keeps_layers_distinc
         with torch.no_grad(), monkeypatch.context() as patch:
             forbid_host_readback(patch)
             return contexts.target_kv(view, kv_layer=kv, index_layer=index, query_positions=positions)
-    first = gather(0, 0, query)
+    with torch.inference_mode():
+        first = gather(0, 0, query)
     first_bytes = first.latent.clone()
     gather(1, 1, query)
     torch.testing.assert_close(first.latent, first_bytes, rtol=0, atol=0)

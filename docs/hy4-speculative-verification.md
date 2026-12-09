@@ -21,6 +21,9 @@ unwritten tails; a zero write width produces zero readable length. Identity
 slots select read metadata. Separate write slots use `-1` for each invalid row,
 including non-contiguous finished sequences and the padded suffix. Both native
 primary and auxiliary KV writers inspect this sentinel before any page access.
+Empty attention rows are normalized before sink scaling, so undefined native
+outputs cannot contaminate later-layer KV snapshots. Verification warmup also
+exercises zero readable lengths; the scorer guards its own scheduling lengths.
 
 The primary and auxiliary page tables are gathered independently from each
 manager's prepared slots. CUDA replay returns flat logits/hidden rows;
@@ -35,7 +38,9 @@ the committed prefixes. Dense selections are ascending causal positions with
 int32 `-1` padding; sparse selections preserve the native scorer's output.
 
 The manager derives speculative buckets from maximum batch, checkpoint block
-width and TP alignment. Vanilla keeps its existing ladder. Both attention
+width and TP alignment. Capture layers, block width and carrier collapse use
+the checkpoint values and native DFly configuration defaults. Vanilla keeps its
+existing ladder. Both attention
 regimes and the fixed capture signature must be captured before replay.
 Deployments that skip startup prewarm lazily capture the complete ladder on the
 first verification, with a warning identifying the startup omission and capture

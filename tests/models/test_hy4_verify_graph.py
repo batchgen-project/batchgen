@@ -123,7 +123,9 @@ def native_doubles(monkeypatch, cfg):
         scores = torch.einsum("nhd,nsd->nhs", q, keys) * scale
         live = torch.arange(physical.shape[1])[None] < lengths[:, None]
         scores.masked_fill_(~live[:, None], -torch.inf)
-        probs = scores.softmax(-1).nan_to_num()
+        # Native attention may leave empty rows undefined. The model must
+        # normalize them before residuals or later-layer KV consume them.
+        probs = scores.softmax(-1)
         out = torch.einsum("nhs,nsl->nhl", probs, keys[..., :cfg.kv_lora_rank])
         return out[:, None].bfloat16(), scores.logsumexp(-1)
 
@@ -407,23 +409,34 @@ def test_prewarm_seals_both_regimes_and_never_reduces_ladder(monkeypatch, oom):
         assert not graph.ladder_captured and graph._graph_manager is None
         assert captured == [16]
     else:
-        assert graph.prewarm_decode_graphs()
+        # Lazy serving capture is entered from inference_mode. Its persistent
+        # metadata must also be writable at the next ordinary phase boundary.
+        with torch.inference_mode():
+            assert graph.prewarm_decode_graphs()
         assert graph.prewarm_decode_graphs()  # Pool/signature reuse, no recapture.
         assert captured == [16, 8]
         assert set(segments) == {graph._seg_dense_name, graph._seg_sparse_name}
         for st in graph._statics.values():
+            assert not torch.is_inference(st.cache_seqlens)
+            assert (st.cache_seqlens == 0).all()
+            st.cache_seqlens.zero_()
             assert (st.write_slot_indices == -1).all()
     assert warms == [8, 16]
 
 
 @pytest.mark.parametrize("dfly", [False, True])
-def test_manager_derives_verify_ladder_without_changing_vanilla(monkeypatch, dfly):
+@pytest.mark.parametrize("tap", [None, 0, 2])
+def test_manager_derives_verify_ladder_without_changing_vanilla(monkeypatch, dfly, tap):
     import importlib
     from batchgen.phase_lifecycle import PhaseEnterContext, PhaseKey
+    from batchgen.speculative.algorithms.mtp import HyV4DflyConfig
+    from batchgen.speculative.serving import native_config
     module = importlib.import_module("batchgen.models.hy.hy_v4.Parallel_Strategy_Manager")
     manager = module.HyV4ParallelStrategyManager.__new__(module.HyV4ParallelStrategyManager)
     cfg = tiny_config()
     cfg.dfly_config = {"dfly_block_size": 7, "dfly_enable_ihc": True}
+    if tap is not None:
+        cfg.dfly_config["hidden_state_layers"] = (tap,)
     config = NS(layout=NS(attention=NS(group_size=8)), first_k_dense_replace=cfg.num_hidden_layers)
     model = NS(model=NS(layers=[None] * cfg.num_hidden_layers))
     instance = NS(model=model, weight_copy_task={}, weights=None)
@@ -443,8 +456,14 @@ def test_manager_derives_verify_ladder_without_changing_vanilla(monkeypatch, dfl
     manager.phase_enter(PhaseKey("decode", "resident_ep"), PhaseEnterContext(object(), 32))
     args = constructor.call_args.kwargs
     assert args["verify_max_width"] == (7 if dfly else 1)
-    assert args["capture_layer_indices"] == ((cfg.num_hidden_layers - 1,) if dfly else ())
+    expected_taps = HyV4DflyConfig.hidden_state_layers if tap is None else (tap,)
+    assert args["capture_layer_indices"] == (expected_taps if dfly else ())
     assert args["capture_collapse_ihc"] is not dfly
+    if dfly:
+        native = native_config(NS(algorithm="dfly"), cfg)
+        assert args["capture_layer_indices"] == tuple(native.hidden_state_layers)
+        assert args["verify_max_width"] == native.dfly_block_size
+        assert args["capture_collapse_ihc"] == (not native.dfly_enable_ihc)
     assert args["buckets"] == (graphs.verify_graph_buckets(32, 7, 8) if dfly else None)
     assert model._decode_step_graph is manager._decode_graph
     stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident",
@@ -471,3 +490,20 @@ def test_first_verify_captures_full_ladder_once_then_only_replays(monkeypatch, c
     assert prewarm.call_count == 1
     assert len(calls) == 2
     assert caplog.text.count("capturing the complete dense+sparse ladder now") == 1
+
+
+def test_vanilla_body_uses_fixed_slots_without_staging_verify_masks(monkeypatch):
+    _, _, graph, primary, auxiliary, _ = graph_fixture(monkeypatch, width=1)
+    st = graph._statics[16]
+    context = sa.HyV4VerifyGraphContext(primary, auxiliary, 8, Mock(), {})
+    graph._stage_verify_rows(st, torch.ones(2, 1, dtype=torch.int64),
+                             torch.tensor([0, 1], dtype=torch.int32), None, context)
+    # Ordinary decode retains its old identity-slot path, so no per-step
+    # copy or initialization of the verification write mask is necessary.
+    st.write_slot_indices.fill_(-1)
+    before = (primary._k_cache.clone(), auxiliary._k_cache.clone())
+    with torch.no_grad():
+        graph._graph_manager.replay(graph._seg_dense_name, 16,
+            input_ids=st.input_ids, num_valid_tokens=st.num_valid_tokens)
+    assert not torch.equal(primary._k_cache, before[0])
+    assert not torch.equal(auxiliary._k_cache, before[1])

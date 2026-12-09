@@ -692,7 +692,15 @@ class HyV4ParallelStrategyManager:
                 )
             )
             dfly = self.loaded_model_config.dfly_config if self.parameter_server.load_dfly else None
-            verify_width = dfly.get("dfly_block_size", 5) if dfly is not None else 1
+            from batchgen.speculative.algorithms.mtp import HyV4DflyConfig
+
+            # Use the checkpoint and the native head's declared defaults for
+            # every captured property; layer count is not a tap declaration.
+            verify_width = (dfly.get("dfly_block_size", HyV4DflyConfig.dfly_block_size)
+                            if dfly is not None else 1)
+            capture_layers = (tuple(dfly.get("hidden_state_layers", HyV4DflyConfig.hidden_state_layers))
+                              if dfly is not None else ())
+            collapse_ihc = not (dfly or {}).get("dfly_enable_ihc", HyV4DflyConfig.dfly_enable_ihc)
             self._decode_graph = HyV4DecodeStepGraph(
                 instance.model,
                 self.loaded_model_config,
@@ -709,9 +717,8 @@ class HyV4ParallelStrategyManager:
                 buckets=(verify_graph_buckets(ctx.max_num_seq, verify_width, tp_size)
                          if dfly is not None else None),
                 verify_max_width=verify_width,
-                capture_layer_indices=((self.loaded_model_config.num_hidden_layers - 1,)
-                                       if dfly is not None else ()),
-                capture_collapse_ihc=not (dfly or {}).get("dfly_enable_ihc", False),
+                capture_layer_indices=capture_layers,
+                capture_collapse_ihc=collapse_ihc,
             )
             instance.model._decode_step_graph = self._decode_graph
         return self.model, self.weight_copy_task
