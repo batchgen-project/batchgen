@@ -24,6 +24,7 @@
 <!-- news-rewrite-ack 2026/12: update the 2026/12 HY4-A49B News entry to index the standardized release article (docs/articles/2026-12-hy4-a49b.md) and add the NarrativeQA-64K (Grouped) prefix-caching benchmark result -->
 <!-- news-rewrite-ack 2026/12: retract premature HY4-A49B headline numbers and "Full serving support" wording pending formal baseline tuning sweep, accuracy gate, and release closeout -->
 <!-- news-rewrite-ack 2026/12: publish verified 4x8 H20 BF16 text HY4-A49B results on release commit 5ea8a212 with distributed host-weight storage (1,024 GiB/node Host KV) against the completed tuned vLLM 0.35 sweep -->
+<!-- news-rewrite-ack 2026/12: refresh HY4-A49B 4-suite BCT, MMLU-Pro, and Clause C4 results to main + PR #957 (a31743634) after merging Wave 4-5b decode optimizations -->
 - **2026/12 — [HY4-A49B (`tencent/Hy4`) on 4×8 H20 (BF16 text, v1.1.3 release candidate)](docs/articles/2026-12-hy4-a49b.md).**
   4×8 H20 BF16 text serving support for [tencent/Hy4](https://huggingface.co/tencent/Hy4)
   (78-layer BF16 sparse MoE with MLA, 21 full / 57 shared DSA sparse indexer
@@ -32,15 +33,18 @@
   Host KV, zero runtime cross-node weight transfers under `resident_ep`), unified
   DP=4 × TP=8 × EP=32 resident execution, dual-region paged KV cache (78L MLA
   latent + 21L page-split FP8 index keys), in-wave & cross-wave prefix caching
-  (`--enable-prefix-cache`), and pre-readiness whole-model decode CUDA graphs.
+  (`--enable-prefix-cache`), single-stream `PyNccl` 1-hop DP4 P2P & symmetric-memory
+  TP8 collectives, fused tiled iHC / split-K router / dual-tile TMA MoE, optional
+  `--decode-eplb-mode`, and pre-readiness whole-model decode CUDA graphs.
   On identical exact-length replay sets vs a recorded tuned vLLM 0.35 sweep on
-  4×8 H20 (`5ea8a212`): **1.26× faster** on LiveCodeBench (1,024), **1.36× faster**
-  on MMLU-Pro + LongBench (2,048), **2.05× faster** (completed-row rate) on
-  NarrativeQA-64K Distinct (312), and **5.79× faster** (completed-row rate,
+  4×8 H20 (`a31743634`): **1.86× faster** on LiveCodeBench (1,024), **1.89× faster**
+  on MMLU-Pro + LongBench (2,048), **2.35× faster** (completed-row rate) on
+  NarrativeQA-64K Distinct (312), and **6.50× faster** (completed-row rate,
   87.48% DP-group-0 prompt tokens saved in-wave with zero NarrativeQA books
-  pre-cached) on
-  NarrativeQA-64K Grouped (512); MMLU-Pro `n=128` scored `83.59%` vs vLLM
-  `80.47%`. See the [release article](docs/articles/2026-12-hy4-a49b.md),
+  pre-cached) on NarrativeQA-64K Grouped (512); Clause C4 pure decode reached
+  `63.4 ms/step` (**1.44× faster** than vLLM `91.42 ms/step`) and MMLU-Pro
+  `n=128` scored `81.25%` (`185.5 s`) vs vLLM `80.47%` (`551.0 s`). See the
+  [release article](docs/articles/2026-12-hy4-a49b.md),
   [deployment guide](docs/deploy-hy4-h20.md), and [`benchmarks/`](benchmarks/).
 - **2026/11 — Kimi-K3.1-Pro support (release pending).** Support for
   [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) — Kimi-K3 with a
@@ -95,10 +99,10 @@ Full settings and reproduction scripts: [`benchmarks/`](benchmarks/).
 
 | Model and hardware | Workload | BatchGen | Best tuned reference | Faster engine |
 | --- | --- | ---: | ---: | ---: |
-| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | LiveCodeBench code/reasoning replay: 1,024 prompts, exact-length replay (`525,883` prompt / `3,622,084` completion tokens) | 1,397.9 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 1,764.3 s | **BatchGen 1.26×** |
-| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Mixed eval replay (MMLU-Pro + LongBench): 2,048 prompts (`2,796,546` prompt / `5,324,779` completion tokens) | 2,359.0 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 3,203.0 s | **BatchGen 1.36×** |
-| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Long-context QA, distinct 64K books: 312 books × 1 Q (`19.99M` prompt / `985.7K` completion tokens) | 6,248.3 s (312/312; `0.0499 rows/s`) | vLLM 0.35 · DP=4 × TP=8 × EP=32 Arm A: 263/312 at 10,800.8 s timeout (`0.0244 rows/s`) | **BatchGen 2.05×** *(rate)* |
-| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Document-grouped 64K QA (zero NarrativeQA books pre-cached): 64 books × 8 Qs = 512 prompts | 2,928.1 s (512/512; `0.1749 rows/s`, 87.48% DP-group-0 prompt saved) | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2: 435/512 at 14,401.2 s timeout (`0.0302 rows/s`) | **BatchGen 5.79×** *(rate)* |
+| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | LiveCodeBench code/reasoning replay: 1,024 prompts, exact-length replay (`525,883` prompt / `3,622,084` completion tokens) | 947.4 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 1,764.3 s | **BatchGen 1.86×** |
+| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Mixed eval replay (MMLU-Pro + LongBench): 2,048 prompts (`2,796,546` prompt / `5,324,779` completion tokens) | 1,696.7 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 3,203.0 s | **BatchGen 1.89×** |
+| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Long-context QA, distinct 64K books: 312 books × 1 Q (`19.99M` prompt / `985.7K` completion tokens) | 5,450.3 s (312/312; `0.0572 rows/s`) | vLLM 0.35 · DP=4 × TP=8 × EP=32 Arm A: 263/312 at 10,800.8 s timeout (`0.0244 rows/s`) | **BatchGen 2.35×** *(rate)* |
+| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Document-grouped 64K QA (zero NarrativeQA books pre-cached): 64 books × 8 Qs = 512 prompts | 2,609.0 s (512/512; `0.1962 rows/s`, 87.48% DP-group-0 prompt saved) | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2: 435/512 at 14,401.2 s timeout (`0.0302 rows/s`) | **BatchGen 6.50×** *(rate)* |
 | [GLM-5.3-FP8](https://huggingface.co/zai-org/GLM-5.3) (753B), 8×H200 | Long-context QA, no cross-request sharing: 312 distinct 64K-token documents × 1 question each (~0.1% cross-request prefix overlap), EOS honoured (cap 4,096) | 2,251.9 s | SGLang 0.5.21 · TP8/DP8-attention/EP8, grouped-tuned stack: 2,909.4 s | **BatchGen 1.29×** |
 | [GLM-5.3-FP8](https://huggingface.co/zai-org/GLM-5.3) (753B), 8×H200 | Document-grouped QA: 64 docs × 64K-token shared prefix × 8 questions, 512 requests, EOS honoured (cap 4,096) | 1,381.7 s | SGLang 0.5.21 · TP8/DP8-attention/EP8, 4-arm tuned sweep incl. prefix-aware external router: 1,253.7 s | **reference 1.10×** |
 | [Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3) (2.8T), 4×8 H20 | Code-generation long decode: 512 LiveCodeBench prompts × forced 4,096 completion tokens | 901.6 s | SGLang 0.5.22 · 3-arm sweep (TP32 and DP4-attention mamba-budget arms): 2,523.6 s | **BatchGen 2.80×** |
@@ -111,8 +115,8 @@ tool, and the row documents exactly where that crossover sits. BatchGen's
 advantage concentrates where reuse cannot help — long distinct contexts and
 long forced decodes under heavy oversubscription.
 
-The 2026/12 HY4-A49B rows use the `v1.1.3` release-candidate engine (`5ea8a212`,
-see the [HY4-A49B release article](docs/articles/2026-12-hy4-a49b.md) and
+The 2026/12 HY4-A49B rows use the `v1.1.3` release-candidate engine (`a31743634`,
+`main` + PR `#957`; see the [HY4-A49B release article](docs/articles/2026-12-hy4-a49b.md) and
 [deployment guide](docs/deploy-hy4-h20.md)). The 2026/11 GLM-5.3 and Kimi-K3
 rows use the v1.1.1 engine and their linked deployment guides (v1.1.1 is v1.1.0
 plus the scheduler fix
