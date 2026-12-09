@@ -91,17 +91,22 @@ class StepScheduler:
                     or seq.current_context_length >= self._model_context_length):
                 flags |= StepActionFlags.ANY_COMPACT_OR_LOAD_READY
                 continue
-            if seq.current_context_length < row.ctx_confirmed + unretired_advance:
-                raise RuntimeError("capacity vote requires projected context or retired readback")
-            # Vanilla counters already include its one unretired write.
-            # Variable-width executors retire before this vote. Use the same
-            # endpoint/reserve calculation as the boundary allocator, once.
+            if seq.current_context_length < row.ctx_confirmed:
+                raise RuntimeError("capacity vote sequence context lags confirmed readback")
+            # Vanilla counters already include the one unretired write; overlapped
+            # speculative steps defer counter retirement until readback completes.
+            projected_ctx = max(seq.current_context_length, row.ctx_confirmed + unretired_advance)
             if seq.get_additional_gpu_pages_needed(
                 max_step_tokens=width,
                 crossing_reserve_pages=self.admission.crossing_reserve_pages,
+                ctx_upper=projected_ctx,
             ):
                 flags |= StepActionFlags.ANY_GPU_SHORTFALL
-            if seq.needs_host_kv_growth(0, max_step_tokens=width, crossing_reserve_pages=self.admission.crossing_reserve_pages):
+            if seq.needs_host_kv_growth(
+                0,
+                max_step_tokens=width,
+                crossing_reserve_pages=self.admission.crossing_reserve_pages,
+            ):
                 flags |= StepActionFlags.ANY_HOST_GROWTH_DUE
         if pending_load:
             flags |= StepActionFlags.ANY_COMPACT_OR_LOAD_READY

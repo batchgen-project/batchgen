@@ -68,18 +68,32 @@ def test_ctx_63_with_one_page_does_not_trigger_an_empty_boundary():
 
 
 @pytest.mark.parametrize("width", [4, 16])
-def test_variable_width_vote_requires_retirement_or_projected_writes(width):
+def test_variable_width_vote_projects_unretired_step_and_rejects_stale_context(width):
     seq = sequence(budget=200)
-    seq.current_context_length, seq.decoded_length = 63, 56
-    seq.gpu_pages_allocated = 2
+    seq.current_context_length = 64 - 2 * width
+    seq.decoded_length = seq.current_context_length - seq.original_prompt_length
+    seq.gpu_pages_allocated = 1
     control = scheduler([seq], max_step_tokens=width)
     control.launched(control.plan(1), Event())
-    with pytest.raises(RuntimeError, match="projected context or retired readback"):
-        control.flags(sequences=[seq])
-    control.offload(1)
-    seq.advance_tokens(1)
-    control.harvested(1, [1], [False])
-    assert not control.flags(sequences=[seq]) & StepActionFlags.ANY_GPU_SHORTFALL
+    # Exact boundary: ctx + unretired(width) + next(width) == 64 fits in 1 page.
+    assert not (control.flags(sequences=[seq]) & StepActionFlags.ANY_GPU_SHORTFALL)
+    # One token closer: ctx + 2*width == 65 > 64 triggers GPU shortfall.
+    seq2 = sequence(budget=200)
+    seq2.current_context_length = 65 - 2 * width
+    seq2.decoded_length = seq2.current_context_length - seq2.original_prompt_length
+    seq2.gpu_pages_allocated = 1
+    control2 = scheduler([seq2], max_step_tokens=width)
+    control2.launched(control2.plan(1), Event())
+    assert control2.flags(sequences=[seq2]) & StepActionFlags.ANY_GPU_SHORTFALL
+    # Retiring 1 accepted token clears shortfall when ctx + 1 + width <= 64.
+    control2.offload(1)
+    seq2.advance_tokens(1)
+    control2.harvested(1, [1], [False])
+    assert not (control2.flags(sequences=[seq2]) & StepActionFlags.ANY_GPU_SHORTFALL)
+    # Stale sequence context behind confirmed controller row must fail fast.
+    seq2.current_context_length -= 1
+    with pytest.raises(RuntimeError, match="lags confirmed readback"):
+        control2.flags(sequences=[seq2])
 
 
 def test_empty_completion_vote_submits_and_waits_for_nothing(monkeypatch):
