@@ -51,6 +51,17 @@ class HyV4ServingIndexerState:
 
 
 @dataclass
+class HyV4VerifyGraphContext:
+    """Serving-owned pools and consumers for snapshots exported after replay."""
+
+    primary: object
+    auxiliary: object
+    max_seqlen: int
+    capture_kv: Callable
+    last_topk: dict
+
+
+@dataclass
 class HyV4VerifyAttentionContext:
     """Explicit model-layer boundary to caller-owned speculative KV storage.
 
@@ -98,6 +109,33 @@ def verify_causal_lengths(prefix_lengths: torch.Tensor, tokens_per_sequence: int
     offsets = torch.arange(1, tokens_per_sequence + 1, dtype=torch.int32,
                            device=prefix_lengths.device)
     return (prefix_lengths.unsqueeze(1) + offsets).reshape(-1).contiguous()
+
+
+def verify_row_metadata(prefix_lengths, width, valid_token_widths=None):
+    """Separate query positions, readable lengths and per-row write permission.
+
+    Even a capped query keeps its own rotary position. Its attention cannot
+    read an unwritten tail; a finished sequence reads nothing and writes nothing.
+    """
+    lengths = verify_causal_lengths(prefix_lengths, width)
+    torch._assert_async((prefix_lengths >= 0).all(), "HY4 verify prefixes must be nonnegative")
+    positions = lengths - 1
+    if valid_token_widths is None:
+        valid = torch.ones_like(lengths, dtype=torch.bool)
+    else:
+        if (valid_token_widths.shape != prefix_lengths.shape
+                or valid_token_widths.device != prefix_lengths.device
+                or valid_token_widths.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("HY4 verify widths must be integer [B] on the input device")
+        torch._assert_async(((valid_token_widths >= 0) & (valid_token_widths <= width)).all(),
+                            "HY4 verify widths must lie in [0, W]")
+        valid_token_widths = valid_token_widths.to(torch.int32)
+        offsets = torch.arange(width, device=prefix_lengths.device)
+        valid = (offsets[None] < valid_token_widths[:, None]).reshape(-1)
+        lengths = torch.minimum(lengths.view(-1, width),
+                                (prefix_lengths + valid_token_widths)[:, None])
+        lengths = torch.where(valid_token_widths[:, None] > 0, lengths, 0).reshape(-1)
+    return positions, lengths, valid
 
 
 def verify_sparse_mla(

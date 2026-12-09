@@ -670,7 +670,7 @@ class HyV4ParallelStrategyManager:
             and self._resident_ep_built
             and self._decode_graph is None
         ):
-            from .decode_cuda_graph import HyV4DecodeStepGraph
+            from .decode_cuda_graph import HyV4DecodeStepGraph, verify_graph_buckets
 
             tp_size = int(config.layout.attention.group_size)
             tp_rank = self.global_rank % tp_size
@@ -691,6 +691,8 @@ class HyV4ParallelStrategyManager:
                     self.loaded_model_config.max_position_embeddings,
                 )
             )
+            dfly = self.loaded_model_config.dfly_config if self.parameter_server.load_dfly else None
+            verify_width = dfly.get("dfly_block_size", 5) if dfly is not None else 1
             self._decode_graph = HyV4DecodeStepGraph(
                 instance.model,
                 self.loaded_model_config,
@@ -704,7 +706,14 @@ class HyV4ParallelStrategyManager:
                 dp_gloo_group=dp_gloo_group,
                 max_context_length=max_ctx,
                 shared_expert_weights=shared_w,
+                buckets=(verify_graph_buckets(ctx.max_num_seq, verify_width, tp_size)
+                         if dfly is not None else None),
+                verify_max_width=verify_width,
+                capture_layer_indices=((self.loaded_model_config.num_hidden_layers - 1,)
+                                       if dfly is not None else ()),
+                capture_collapse_ihc=not (dfly or {}).get("dfly_enable_ihc", False),
             )
+            instance.model._decode_step_graph = self._decode_graph
         return self.model, self.weight_copy_task
 
     def admit(self, key, ctx):
@@ -797,6 +806,8 @@ class HyV4ParallelStrategyManager:
         from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
         ResidentEPMoELayer.set_num_tokens_per_rank(num_tokens_per_rank)
+        if self._decode_graph is not None:
+            self._decode_graph.verify_group_tokens = num_tokens_per_rank * self._decode_graph.tp_size
 
     def prepare_resident_ep_prefill_output(self, num_global: int) -> None:
         # BF16 ResidentEPMoELayer allocates per-step buffers directly; hook exists

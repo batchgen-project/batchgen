@@ -185,13 +185,13 @@ def test_hy_selection_bound_dense_padding_and_aux_write(monkeypatch, batch, pref
     scored = torch.full((batch * 4, topk), -1, dtype=torch.int64)
 
     def rotary(module, bound, device):
-        assert bound == expected and device.type == "cpu"
+        assert bound == maximum + view.draft_k + 1 and device.type == "cpu"
         events.append("rotary")
         return torch.ones(bound, 2), torch.zeros(bound, 2)
 
     def keys(indexer, h, **kwargs):
         events.append("keys")
-        assert kwargs["cos_cache"].shape[0] == expected
+        assert kwargs["cos_cache"].shape[0] == maximum + view.draft_k + 1
         assert torch.equal(kwargs["slot_indices"], torch.full((batch * 4,), -1, dtype=torch.int32))
         assert torch.equal(kwargs["positions"], (lengths - 1).clamp_min(0))
         return torch.ones(batch * 4, 8, dtype=torch.float8_e4m3fn), torch.ones(batch * 4)

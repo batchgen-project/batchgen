@@ -368,9 +368,17 @@ class DflyMLA(nn.Module):
         self.rotary = Rotary(
             cfg.qk_rope_head_dim, cfg.rope_theta, interleaved=True
         )
+        local = torch.ones((cfg.dfly_block_size, cfg.dfly_block_size), dtype=torch.bool)
+        self.register_buffer("_local_mask", local.tril() if cfg.dfly_attn_causal else local,
+                             persistent=False)
 
     def forward(self, x, positions, context):
         cfg, b, width = self.cfg, x.shape[0], x.shape[1]
+        if width > self._local_mask.shape[0]:
+            # The standalone attention API also serves longer reference
+            # blocks. Grow once; production proposals fit the loaded buffer.
+            local = torch.ones((width, width), dtype=torch.bool, device=x.device)
+            self._local_mask = local.tril() if cfg.dfly_attn_causal else local
         if not isinstance(context, DflyTargetKV):
             raise TypeError("DFly target KV provider must return DflyTargetKV")
         c = context.latent.shape[1]
@@ -407,10 +415,7 @@ class DflyMLA(nn.Module):
             (context.rope, self.rotary(rope[:, :, None], positions).squeeze(2)),
             dim=1,
         )
-        local = torch.ones((b, width, width), dtype=torch.bool, device=x.device)
-        if cfg.dfly_attn_causal:
-            p = torch.arange(width, device=x.device)
-            local = local & (p[None] <= p[:, None])[None]
+        local = self._local_mask[:width, :width].expand(b, width, width)
         mask = torch.cat((context.mask, local), dim=-1)
         weight = self.kv_b_proj.weight.reshape(
             cfg.num_attention_heads, cfg.qk_nope_head_dim + cfg.v_head_dim, cfg.kv_lora_rank)
@@ -490,6 +495,7 @@ class HyV4DflyHead(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        self.register_buffer("query_offsets", torch.arange(cfg.dfly_block_size), persistent=False)
         self.mtp_fusion = DflyFusion(cfg)
         self.hidden_correction = DflyHiddenCorrection(cfg)
         self.confidence_head = nn.Module()
@@ -626,7 +632,7 @@ class HyV4DflyAlgorithm(AlgorithmBase):
         block[:, 0] = last_tokens
         positions = view.state.cache_seqlens[:, None].to(
             torch.int64
-        ) + torch.arange(width, device=self.device)
+        ) + self.head.query_offsets[:width]
         contexts = [
             self.target_kv_provider(
                 view, kv_layer=kv, index_layer=index, query_positions=positions

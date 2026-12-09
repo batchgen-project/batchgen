@@ -166,7 +166,7 @@ def test_published_dfly_startup_draft_and_verify(monkeypatch, released, tp_size,
         # TP doubles return the full-vocabulary shape at the borrowed target seam.
         if tp_size > 1:
             def gather(output, local, **kwargs):
-                output.copy_(local.repeat(tp_size, 1))
+                output.copy_(local.repeat((tp_size,) + (1,) * (local.ndim - 1)))
             monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
         if released:
             # Fake storage has no address; allocation accounting only needs
@@ -186,9 +186,14 @@ def test_published_dfly_startup_draft_and_verify(monkeypatch, released, tp_size,
         parameters = dict(runtime.algorithm.head.named_parameters())
         assert len(parameters) == 82
         assert runtime.algorithm.head.state_dict().keys() == parameters.keys()
-        # RoPE builds frequencies in forward; neither persistent nor
-        # non-persistent buffers add anything to the 82-parameter inventory.
-        assert dict(runtime.algorithm.head.named_buffers()) == {}
+        # Query metadata is allocated at load, excluded from checkpoint keys,
+        # and included in the runtime's measured resident allocation.
+        buffers = dict(runtime.algorithm.head.named_buffers())
+        assert buffers["query_offsets"].shape == (7,)
+        assert len(buffers) == 6
+        for name, value in buffers.items():
+            if name != "query_offsets":
+                assert value.shape == (7, 7) and value.dtype == torch.bool
         for name, parameter in parameters.items():
             source = bound["model.dfly_layers." + name.removeprefix("layers.")]
             assert parameter.shape == source.shape and parameter.dtype == source.dtype

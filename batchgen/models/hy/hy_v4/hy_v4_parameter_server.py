@@ -162,11 +162,13 @@ def _check_coverage(params, seen):
 
 def _dfly_parameters(config):
     """Derive checkpoint shapes from the consuming head, including fixed bundles."""
-    from batchgen.speculative.algorithms.mtp import HyV4DflyHead
+    from batchgen.speculative.algorithms.mtp import HyV4DflyConfig, HyV4DflyHead
 
     head_config = SimpleNamespace(
         **vars(config),
         dfly_num_hidden_layers=config.dfly_config["dfly_num_hidden_layers"],
+        dfly_block_size=config.dfly_config.get("dfly_block_size", HyV4DflyConfig.dfly_block_size),
+        dfly_attn_causal=config.dfly_config.get("dfly_attn_causal", HyV4DflyConfig.dfly_attn_causal),
         # Match native_config: correction consumes two hidden vectors and
         # projects through one hidden-width intermediate, replicated per rank.
         hidden_correction_intermediate_size=config.hidden_size,

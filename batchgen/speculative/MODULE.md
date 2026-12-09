@@ -97,6 +97,17 @@ Stochastic proposals continue to use full logits and probabilities. Reference
 engines without the greedy callable retain the full-logit API with a load-time
 warning. Confidence remains the independent learned confidence-head output.
 
+DFly heads retain query offsets and each layer's local causal mask as
+nonpersistent buffers. They move with the head, are included in resident memory
+accounting, and add no checkpoint keys. The model-owned target KV provider lends
+one sparse context per layer/index pair for the duration of a proposal; callers
+must consume it before requesting the next proposal. HY4 CUDA target verification
+uses its prewarmed decode transformer graph, and the adapter restores flat graph
+outputs to `[B, K+1, ...]`. Provisional Host KV snapshots remain owned by
+`AcceptedKVOffload` until retirement, independent of graph buffer reuse.
+The model-side graph lifecycle and KV contracts are documented in
+[`docs/hy4-speculative-verification.md`](../../docs/hy4-speculative-verification.md).
+
 Adapter prefix snapshots and write widths keep tensor version counters under
 inference mode, enabling layer-shared KV metadata. Step-bound assertions stage
 host limits through one pinned, asynchronous copy and retain first-invalid-row
