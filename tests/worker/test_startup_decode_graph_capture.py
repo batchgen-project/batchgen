@@ -560,3 +560,35 @@ def test_speculative_lifecycle_selects_only_verify_startup_capture():
     verify = lambda: None
     worker = SimpleNamespace(_spec_settings=object(), _prewarm_startup_spec_graphs=verify)
     assert method(worker, PhaseKey("prefill", "streamed", ())) is verify
+
+
+def test_speculative_startup_captures_manager_verify_ladder_when_runtime_declines():
+    events = []
+    class Dual:
+        primary, auxiliary = object(), object()
+    methods = load_worker_methods(["_prewarm_startup_spec_graphs", "_manager_verify_graphs_persist"], {
+        "DualKVCacheCoordinator": Dual,
+    })
+    runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: events.append(("runtime", kw)) or None)
+    adapter = SimpleNamespace(verify_enabled=True)
+    pm = SimpleNamespace(get_cuda_graph_adapter=lambda: adapter)
+    worker = SimpleNamespace(
+        _ensure_spec_runtime=lambda: events.append("ensure"),
+        _spec_runtime=runtime,
+        gpu_paged_kv_cache_manager=Dual(),
+        model_context_length=128,
+        parallel_manager=pm,
+        _manager_decode_graphs_persist=lambda: True,
+        _bind_decode_attention_metadata_for_graph_config=lambda rows: events.append(("bind", rows)),
+        _prewarm_startup_decode_jit=lambda: events.append("manager_prewarm"),
+        _record_decode_graph_capture=lambda: events.append("record"),
+    )
+    worker._manager_verify_graphs_persist = lambda: methods["_manager_verify_graphs_persist"](worker)
+    methods["_prewarm_startup_spec_graphs"](worker)
+    assert events == [
+        "ensure",
+        ("bind", []),
+        ("runtime", dict(primary=Dual.primary, auxiliary=Dual.auxiliary, max_seqlen=128)),
+        "manager_prewarm",
+        "record",
+    ]

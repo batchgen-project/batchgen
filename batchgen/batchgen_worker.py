@@ -8035,6 +8035,16 @@ class BatchGenWorker:
 			self.parallel_manager, "decode_prewarm_compiles_kernels", False
 		))
 
+	def _manager_verify_graphs_persist(self) -> bool:
+		"""Whether the strategy manager owns a persistent speculative verify
+		CUDA-graph ladder (e.g. HY4 DFly) that captures via ``prewarm_decode_graphs``.
+		"""
+		if not self._manager_decode_graphs_persist():
+			return False
+		get_adapter = getattr(self.parallel_manager, "get_cuda_graph_adapter", None)
+		adapter = get_adapter() if callable(get_adapter) else None
+		return bool(getattr(adapter, "verify_enabled", False))
+
 	def _prewarm_startup_spec_graphs(self) -> None:
 		"""Capture model-owned verification after pool binding, before readiness."""
 		self._ensure_spec_runtime()
@@ -8047,6 +8057,9 @@ class BatchGenWorker:
 		if self._spec_runtime.prewarm_verify_graphs(
 			primary=primary, auxiliary=auxiliary, max_seqlen=self.model_context_length,
 		):
+			self._record_decode_graph_capture()
+		elif self._manager_verify_graphs_persist():
+			self._prewarm_startup_decode_jit()
 			self._record_decode_graph_capture()
 
 	def _prewarm_startup_decode_jit(self) -> None:
