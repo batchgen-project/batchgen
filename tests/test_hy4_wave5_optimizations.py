@@ -23,12 +23,12 @@ from tests.test_hy4_wave1_optimizations import (
 )
 
 
-def _graph(dp=4, dp_rank=1, tp=8, device="cpu", group=None):
+def _graph(dp=4, dp_rank=1, tp=8, device="cpu", group=None, world_gloo_group=None):
     return HyV4DecodeStepGraph(
         torch.nn.Module(), _small_config(), device=torch.device(device),
         rank=dp_rank * tp, world_size=dp * tp, tp_size=tp, tp_rank=0,
-        tp_group=None, dp_group=group, max_context_length=32,
-        shared_expert_weights={},
+        tp_group=None, dp_group=group, world_gloo_group=world_gloo_group,
+        max_context_length=32, shared_expert_weights={},
     )
 
 
@@ -375,16 +375,20 @@ def test_one_hop_constructor_allocates_pynccl(monkeypatch, dp):
     import batchgen.distributed.device_communicators.pynccl as pynccl
 
     class Group:
-        pass
+        def __init__(self, backend="nccl"):
+            self.backend = backend
 
-    group = Group()
+    group = Group("nccl")
+    gloo_group = Group("gloo")
     monkeypatch.setattr(dist, "ProcessGroup", Group)
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda g=None: "nccl" if g is None else g.backend)
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda _: list(range(dp)))
     all_reduce_calls = []
 
     def fake_all_reduce(tensor, op=None, group=None):
+        assert tensor.device.type == "cpu"
         all_reduce_calls.append((int(tensor.item()), op, group))
 
     monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
@@ -400,9 +404,9 @@ def test_one_hop_constructor_allocates_pynccl(monkeypatch, dp):
     comm = SimpleNamespace(available=True)
     allocate = Mock(return_value=comm)
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
-    graph = _graph(dp=dp, tp=1, device="cuda", group=group)
-    assert all_reduce_calls[0] == (1, dist.ReduceOp.MIN, None)
-    assert all_reduce_calls[1] == (1, dist.ReduceOp.MIN, None)
+    graph = _graph(dp=dp, tp=1, device="cuda", group=group, world_gloo_group=gloo_group)
+    assert all_reduce_calls[0] == (1, dist.ReduceOp.MIN, gloo_group)
+    assert all_reduce_calls[1] == (1, dist.ReduceOp.MIN, gloo_group)
     allocate.assert_called_once_with(group, device=torch.device("cuda"))
     assert graph._dp_comm is comm
 
@@ -411,31 +415,42 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
     import batchgen.distributed.device_communicators.pynccl as pynccl
 
     class Group:
-        pass
+        def __init__(self, backend="nccl"):
+            self.backend = backend
 
-    group = Group()
+    group = Group("nccl")
+    gloo_group = Group("gloo")
     monkeypatch.setattr(dist, "ProcessGroup", Group)
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda g=None: "nccl" if g is None else g.backend)
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda _: [0, 1])
-    original_tensor = torch.tensor
-    monkeypatch.setattr(torch, "tensor", lambda *a, **kw:
-                        original_tensor(*a, **{**kw, "device": "cpu"}))
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
 
-    # Case 1: Local rank fails NCCLLibrary() -> coordinates global MIN all_reduce and raises preserving cause.
+    # Case 0: Real NCCL world without pre-established CPU Gloo control group fails fast before Phase 1.
+    with pytest.raises(ValueError, match="world_gloo_group is required"):
+        _graph(dp=2, tp=1, device="cuda", group=group)
+    with pytest.raises(ValueError, match="must use the CPU 'gloo' backend"):
+        _graph(dp=2, tp=1, device="cuda", group=group, world_gloo_group=group)
+
+    # Case 1: Local rank fails NCCLLibrary() -> coordinates global CPU Gloo MIN all_reduce and raises preserving cause.
     root_err = OSError("libnccl.so.2 missing")
     monkeypatch.setattr(pynccl, "NCCLLibrary", Mock(side_effect=root_err))
     allocate = Mock()
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
     seen_min = []
-    monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: seen_min.append((int(t.item()), group)))
+
+    def record_cpu_all_reduce(t, op=None, group=None):
+        assert t.device.type == "cpu"
+        seen_min.append((int(t.item()), group))
+
+    monkeypatch.setattr(dist, "all_reduce", record_cpu_all_reduce)
     with pytest.raises(RuntimeError, match="NCCL pre-bootstrap probe failed") as exc_info:
-        _graph(dp=2, tp=1, device="cuda", group=group)
+        _graph(dp=2, tp=1, device="cuda", group=group, world_gloo_group=gloo_group)
     assert exc_info.value.__cause__ is root_err
-    assert seen_min == [(0, None)]
+    assert seen_min == [(0, gloo_group)]
     allocate.assert_not_called()
 
     # Case 2: Remote peer failed NCCLLibrary() (MIN reduces 1 -> 0) -> healthy rank fails before bootstrap.
@@ -444,14 +459,14 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
     )
     monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: t.fill_(0))
     with pytest.raises(RuntimeError, match="NCCL pre-bootstrap probe failed"):
-        _graph(dp=2, tp=1, device="cuda", group=group)
+        _graph(dp=2, tp=1, device="cuda", group=group, world_gloo_group=gloo_group)
     allocate.assert_not_called()
 
     # Case 3: NCCLLibrary probes ok on all ranks, but PyNcclCommunicator returns available=False -> fail fast.
     monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: None)
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", Mock(return_value=SimpleNamespace(available=False)))
     with pytest.raises(RuntimeError, match="refusing silent ProcessGroup fallback"):
-        _graph(dp=2, tp=1, device="cuda", group=group)
+        _graph(dp=2, tp=1, device="cuda", group=group, world_gloo_group=gloo_group)
 
 
 @pytest.mark.parametrize(
@@ -459,7 +474,11 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
     ["nccl_load", "nccl_unique_id", "cuda_oom", "dp_comm_unavailable", "tp_comm_unavailable"],
 )
 def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeypatch, fail_phase):
-    """Single-rank failure on rank 0 aborts ALL 32 ranks across orthogonal DP4 x TP8 groups."""
+    """Single-rank failure on rank 0 aborts ALL 32 ranks across orthogonal DP4 x TP8 groups.
+
+    In ``cuda_oom`` mode, EVERY CUDA tensor allocation on rank 0 raises immediately from the very
+    first call (no prior CUDA allocations permitted), proving consensus runs purely over CPU Gloo.
+    """
     import threading
     from concurrent.futures import ThreadPoolExecutor
     import batchgen.distributed.device_communicators.pynccl as pynccl
@@ -471,6 +490,7 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
             self.barrier = threading.Barrier(size, timeout=5.0)
 
         def reduce(self, rank, tensor):
+            assert tensor.device.type == "cpu"
             self.inputs[rank], self.outputs[rank] = tensor.clone(), tensor
             self.barrier.wait()
             if rank == 0:
@@ -479,28 +499,33 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
                     out.copy_(mn)
             self.barrier.wait()
 
+    world_gloo = MinGroup(32)
     tp_groups = [MinGroup(8) for _ in range(4)]
     dp_groups = [MinGroup(4) for _ in range(8)]
     ctx = threading.local()
     root_err = OSError("rank0 libnccl missing")
     uid_err = RuntimeError("rank0 ncclGetUniqueId failed")
-    oom_err = RuntimeError("rank0 persistent CUDA OOM")
+    oom_err = RuntimeError("rank0 immediate first-call CUDA OOM")
     destroyed = []
     orig_ones = torch.ones
     orig_empty = torch.empty
     orig_tensor = torch.tensor
 
+    def _is_cuda_device(dev) -> bool:
+        return dev is not None and torch.device(dev).type == "cuda"
+
     def fake_ones(*a, **kw):
+        if fail_phase == "cuda_oom" and ctx.rank == 0 and _is_cuda_device(kw.get("device")):
+            raise oom_err
         return orig_ones(*a, **{**kw, "device": "cpu"})
 
     def fake_empty(*a, **kw):
-        if fail_phase == "cuda_oom" and ctx.rank == 0 and kw.get("dtype") == torch.uint8:
-            ctx.oom_active = True
+        if fail_phase == "cuda_oom" and ctx.rank == 0 and _is_cuda_device(kw.get("device")):
             raise oom_err
         return orig_empty(*a, **{**kw, "device": "cpu"})
 
     def fake_tensor(*a, **kw):
-        if getattr(ctx, "oom_active", False):
+        if fail_phase == "cuda_oom" and ctx.rank == 0 and _is_cuda_device(kw.get("device")):
             raise oom_err
         return orig_tensor(*a, **{**kw, "device": "cpu"})
 
@@ -541,7 +566,6 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
 
     def run_rank(r):
         ctx.rank = r
-        ctx.oom_active = False
         d, t = divmod(r, 8)
         try:
             HyV4DecodeStepGraph(
@@ -554,6 +578,10 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
                 dp_group=SimpleNamespace(
                     collective=dp_groups[t], rank=d, group_name=f"dp{t}",
                     ranks=[i * 8 + t for i in range(4)],
+                ),
+                world_gloo_group=SimpleNamespace(
+                    collective=world_gloo, rank=r, group_name="world_gloo",
+                    ranks=list(range(32)),
                 ),
                 max_context_length=32, shared_expert_weights={}, buckets=(8, 16),
             )
@@ -801,10 +829,12 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
         ]
         tp_group = tp_groups[dp_rank]
         dp_group = dp_groups[tp_rank]
+        world_gloo_group = dist.new_group(ranks=list(range(world_size)), backend="gloo")
 
         # 0. Live 8-GPU TP2xDP4 single-rank NCCL pre-bootstrap fault injection: rank 0 fails
-        #    (a) NCCLLibrary() and (b) ncclGetUniqueId(); ALL 8 ranks across both DP groups and
-        #    all 4 TP groups must abort with RuntimeError immediately (no watchdog hang), rank 0 keeping __cause__.
+        #    (a) NCCLLibrary(), (b) ncclGetUniqueId(), and (c) immediate first-call CUDA OOM;
+        #    ALL 8 ranks coordinate purely over CPU Gloo (zero CUDA allocations on the consensus
+        #    path) and abort with RuntimeError immediately (no watchdog hang), rank 0 keeping __cause__.
         import batchgen.distributed.device_communicators.pynccl as pynccl_mod
 
         orig_nccl_lib = pynccl_mod.NCCLLibrary
@@ -823,6 +853,7 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
                     tp_rank=tp_rank,
                     tp_group=tp_group,
                     dp_group=dp_group,
+                    world_gloo_group=world_gloo_group,
                     max_context_length=32,
                     shared_expert_weights={},
                     buckets=(4, 8, 16, 32, 64),
@@ -851,6 +882,7 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
                     tp_rank=tp_rank,
                     tp_group=tp_group,
                     dp_group=dp_group,
+                    world_gloo_group=world_gloo_group,
                     max_context_length=32,
                     shared_expert_weights={},
                     buckets=(4, 8, 16, 32, 64),
@@ -859,6 +891,46 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
                 assert exc_info.value.__cause__ is uid_err
         finally:
             pynccl_mod.NCCLLibrary = orig_nccl_lib
+        dist.barrier()
+
+        oom_err = RuntimeError("injected rank-0 immediate first-call CUDA OOM")
+        orig_empty = torch.empty
+        orig_ones = torch.ones
+        orig_tensor = torch.tensor
+        if rank == 0:
+            def _fail_cuda(orig_fn):
+                def _wrapped(*a, **kw):
+                    dev = kw.get("device")
+                    if dev is not None and torch.device(dev).type == "cuda":
+                        raise oom_err
+                    return orig_fn(*a, **kw)
+                return _wrapped
+            torch.empty = _fail_cuda(orig_empty)
+            torch.ones = _fail_cuda(orig_ones)
+            torch.tensor = _fail_cuda(orig_tensor)
+        try:
+            with pytest.raises(RuntimeError, match="NCCL pre-bootstrap probe failed") as exc_info:
+                HyV4DecodeStepGraph(
+                    torch.nn.Module(),
+                    _small_config(),
+                    device=device,
+                    rank=rank,
+                    world_size=world_size,
+                    tp_size=tp_size,
+                    tp_rank=tp_rank,
+                    tp_group=tp_group,
+                    dp_group=dp_group,
+                    world_gloo_group=world_gloo_group,
+                    max_context_length=32,
+                    shared_expert_weights={},
+                    buckets=(4, 8, 16, 32, 64),
+                )
+            if rank == 0:
+                assert exc_info.value.__cause__ is oom_err
+        finally:
+            torch.empty = orig_empty
+            torch.ones = orig_ones
+            torch.tensor = orig_tensor
         dist.barrier()
 
         graph = HyV4DecodeStepGraph(
@@ -871,6 +943,7 @@ def test_distributed_dp4_pynccl_helpers_and_cuda_graph_replay():
             tp_rank=tp_rank,
             tp_group=tp_group,
             dp_group=dp_group,
+            world_gloo_group=world_gloo_group,
             max_context_length=32,
             shared_expert_weights={},
             buckets=(4, 8, 16, 32, 64),

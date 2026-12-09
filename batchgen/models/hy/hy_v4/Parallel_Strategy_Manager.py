@@ -642,6 +642,7 @@ class HyV4ParallelStrategyManager:
         self.persistent_phase_instances = False
         self._attn_tp_groups = {}
         self._dp_groups = {}
+        self._world_gloo_group = None
         self._resident_ep_shards = {}
         self._resident_ep_built = False
         self._decode_eplb_mode = str(getattr(basic, "decode_eplb_mode", "off") or "off")
@@ -809,6 +810,7 @@ class HyV4ParallelStrategyManager:
             tp_rank = self.global_rank % tp_size
             tp_group = self._ensure_attn_tp_group(tp_size) if tp_size > 1 else None
             dp_group, dp_gloo_group = self._ensure_dp_groups(tp_size)
+            world_gloo_group = self._ensure_world_gloo_group()
             shared_w = {}
             for i in range(config.first_k_dense_replace, len(instance.model.model.layers)):
                 sw = instance.weights.resident_experts[f"shared_expert_{i}"]
@@ -835,6 +837,7 @@ class HyV4ParallelStrategyManager:
                 tp_group=tp_group,
                 dp_group=dp_group,
                 dp_gloo_group=dp_gloo_group,
+                world_gloo_group=world_gloo_group,
                 max_context_length=max_ctx,
                 shared_expert_weights=shared_w,
                 eplb_shards=self._decode_eplb_shards or None,
@@ -1021,6 +1024,22 @@ class HyV4ParallelStrategyManager:
                 my_gloo = grp_gloo
         self._dp_groups[tp_size] = (my_nccl, my_gloo)
         return my_nccl, my_gloo
+
+    def _ensure_world_gloo_group(self):
+        if self.world_size <= 1:
+            return None
+        cached = getattr(self, "_world_gloo_group", None)
+        if cached is not None:
+            return cached
+        import torch.distributed as dist
+
+        if not dist.is_available() or not dist.is_initialized():
+            return None
+        self._world_gloo_group = dist.new_group(
+            ranks=list(range(self.world_size)),
+            backend="gloo",
+        )
+        return self._world_gloo_group
 
     def configure_prefill(self, comm=None):
         rich = self.loaded_model_config

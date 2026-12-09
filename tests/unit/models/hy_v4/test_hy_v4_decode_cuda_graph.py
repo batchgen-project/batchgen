@@ -53,6 +53,7 @@ def test_decode_step_graph_rejects_indivisible_buckets():
         index_head_dim = 16
         kv_lora_rank = 32
         qk_rope_head_dim = 8
+        num_experts_per_tok = 8
         indexer_types = ("full", "shared")
 
     with pytest.raises(ValueError, match="must be divisible by tp_size"):

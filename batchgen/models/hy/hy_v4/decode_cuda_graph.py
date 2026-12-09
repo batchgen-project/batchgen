@@ -265,6 +265,7 @@ class HyV4DecodeStepGraph:
         shared_expert_weights: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
         dp_group=None,
         dp_gloo_group=None,
+        world_gloo_group=None,
         buckets: Optional[Sequence[int]] = None,
         eplb_shards: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
         eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
@@ -281,6 +282,7 @@ class HyV4DecodeStepGraph:
         self.dp_rank = self.rank // max(1, self.tp_size)
         self.dp_group = dp_group
         self.dp_gloo_group = dp_gloo_group
+        self.world_gloo_group = world_gloo_group
         self._synced_max_group_batch: Optional[int] = None
         self._boundary_generation: int = 0
         self._dp_ranks: Optional[Tuple[int, ...]] = None
@@ -319,6 +321,13 @@ class HyV4DecodeStepGraph:
             )
         self._dp_comm = None
         self._tp_comm = None
+        if (
+            self.device.type == "cuda"
+            and dist.is_available()
+            and dist.is_initialized()
+        ):
+            self._init_pynccl_comms()
+            torch.cuda.synchronize(self.device)
         self._shared_stream = (
             torch.cuda.Stream(device=self.device)
             if self.device.type == "cuda"
@@ -330,13 +339,6 @@ class HyV4DecodeStepGraph:
         self._ev_shared_done = (
             torch.cuda.Event() if self.device.type == "cuda" else None
         )
-        if (
-            self.device.type == "cuda"
-            and dist.is_available()
-            and dist.is_initialized()
-        ):
-            self._init_pynccl_comms()
-            torch.cuda.synchronize(self.device)
         self.max_context_length = int(max_context_length)
         self.shared_expert_weights = dict(shared_expert_weights)
         self._shared_expert_packed: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {
@@ -1441,22 +1443,58 @@ class HyV4DecodeStepGraph:
         rows = raw_table[:, :cols]
         return rows if rows.dtype == torch.int32 else rows.to(dtype=torch.int32)
 
-    def _world_all_ok(self, local_ok: bool, flag: torch.Tensor) -> bool:
-        """Unanimous consensus across all participating ranks using a pre-allocated flag."""
-        flag.fill_(1 if local_ok else 0)
-        need_dp = self.dp_size > 1 and self.dp_group is not None
-        need_tp = self.tp_size > 1 and self.tp_group is not None
+    def _validate_control_channel(self, need_dp: bool, need_tp: bool) -> bool:
+        """Validate the CPU Gloo control channel before any CUDA allocation or NCCL probe."""
         real_pg = (
             (need_dp and isinstance(self.dp_group, dist.ProcessGroup))
             or (need_tp and isinstance(self.tp_group, dist.ProcessGroup))
         )
-        if real_pg:
-            expected_world = self.dp_size * self.tp_size
+        expected_world = self.dp_size * self.tp_size
+        if self.world_gloo_group is not None:
             if self.world_size != expected_world:
                 raise RuntimeError(
                     f"HyV4DecodeStepGraph rank {self.rank}: world-wide PyNccl init "
                     f"requires world_size ({self.world_size}) == dp_size * tp_size ({expected_world})"
                 )
+            if isinstance(self.world_gloo_group, dist.ProcessGroup):
+                backend = dist.get_backend(self.world_gloo_group)
+                if backend != "gloo":
+                    raise ValueError(
+                        f"HyV4DecodeStepGraph rank {self.rank}: world_gloo_group must use "
+                        f"the CPU 'gloo' backend, got {backend!r}"
+                    )
+                ranks = tuple(dist.get_process_group_ranks(self.world_gloo_group))
+                if ranks != tuple(range(self.world_size)):
+                    raise ValueError(
+                        f"HyV4DecodeStepGraph rank {self.rank}: world_gloo_group ranks "
+                        f"{ranks} do not match world_size={self.world_size}"
+                    )
+            return True
+        if real_pg:
+            if self.world_size != expected_world:
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: world-wide PyNccl init "
+                    f"requires world_size ({self.world_size}) == dp_size * tp_size ({expected_world})"
+                )
+            if dist.get_backend() != "gloo":
+                raise ValueError(
+                    f"HyV4DecodeStepGraph rank {self.rank}: pre-established CPU Gloo "
+                    "world_gloo_group is required for zero-CUDA-allocation PyNccl coordination"
+                )
+            return True
+        return False
+
+    def _world_all_ok(self, local_ok: bool, flag: torch.Tensor) -> bool:
+        """Unanimous consensus across all participating ranks over CPU Gloo (zero CUDA allocation)."""
+        flag.fill_(1 if local_ok else 0)
+        need_dp = self.dp_size > 1 and self.dp_group is not None
+        need_tp = self.tp_size > 1 and self.tp_group is not None
+        if self.world_gloo_group is not None:
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.world_gloo_group)
+        elif (
+            (need_dp and isinstance(self.dp_group, dist.ProcessGroup))
+            or (need_tp and isinstance(self.tp_group, dist.ProcessGroup))
+        ):
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
         else:
             if need_dp:
@@ -1468,22 +1506,23 @@ class HyV4DecodeStepGraph:
     def _init_pynccl_comms(self) -> None:
         """Coordinate pre-bootstrap NCCL readiness and DP/TP PyNccl init across all ranks.
 
-        Pre-allocates a 1-element consensus flag before Phase 1 so failure reporting needs zero
-        new device allocations even under persistent allocation failures. Phase 1 probes
-        NCCLLibrary(), ncclGetUniqueId(), and CUDA unique-id buffer allocation world-wide BEFORE
-        any subgroup bootstrap; Phases 2a/2b coordinate returned DP and TP PyNcclCommunicator
-        readiness across orthogonal groups. Faults raised mid-handshake inside core
-        PyNcclCommunicator.__init__ remain governed by core pynccl / NCCL watchdog.
+        Uses a pre-established CPU Gloo control channel (``world_gloo_group``) and a CPU
+        1-element consensus flag so failure coordination requires zero CUDA allocations even
+        under immediate first-call CUDA OOM. Phase 1 probes NCCLLibrary(), ncclGetUniqueId(),
+        and CUDA unique-id buffer allocation world-wide BEFORE any subgroup bootstrap; Phases
+        2a/2b coordinate returned DP and TP PyNcclCommunicator readiness across orthogonal
+        groups. Faults raised mid-handshake inside core PyNcclCommunicator.__init__ remain
+        governed by core pynccl / NCCL watchdog.
         """
         need_dp = self.dp_size > 1 and self.dp_group is not None
         need_tp = self.tp_size > 1 and self.tp_group is not None
         if not need_dp and not need_tp:
             return
+        self._validate_control_channel(need_dp, need_tp)
         import batchgen.distributed.device_communicators.pynccl as pynccl_mod
 
-        # Pre-allocate the 4-byte consensus buffer ONCE before probing so failure reporting
-        # never requires a fresh CUDA allocation.
-        consensus_flag = torch.tensor([1], dtype=torch.int32, device=self.device)
+        # CPU-only consensus buffer: coordination over world_gloo_group never allocates CUDA memory.
+        consensus_flag = torch.ones(1, dtype=torch.int32, device="cpu")
 
         # Phase 1: Global NCCL library, ncclGetUniqueId, and device buffer probe BEFORE subgroup bootstrap.
         load_exc: Optional[Exception] = None
