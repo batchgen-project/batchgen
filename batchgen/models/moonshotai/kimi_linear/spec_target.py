@@ -374,8 +374,8 @@ class KimiSpecTargetInterface:
                 idx = layer.layer_idx
                 k, _ = primary.get_layer_kv_cache(idx)
                 aux, _ = auxiliary.get_layer_kv_cache(idx)
-                table = primary.get_cuda_graph_page_table()
-                atable = auxiliary.get_cuda_graph_page_table()
+                table = primary.get_cuda_graph_page_table_storage()
+                atable = auxiliary.get_cuda_graph_page_table_storage()
                 metadata[idx] = dict(
                     start_positions=starts, valid_token_widths=starts,
                     num_valid_sequences=starts, page_table=table, aux_page_table=atable,
