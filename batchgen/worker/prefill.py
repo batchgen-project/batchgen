@@ -52,7 +52,6 @@ def compute_prefill_host_reservation(
     kv_token_budget: int,
     page_size: int,
     chunk_size: int,
-    initial_gpu_page_buffer: int = 0,
     max_step_tokens: int = 1,
     crossing_reserve_pages: int = 0,
 ) -> Tuple[int, int]:
@@ -70,11 +69,8 @@ def compute_prefill_host_reservation(
 		raise ValueError("page_size must be > 0")
 	if chunk_size < 0:
 		raise ValueError("chunk_size must be >= 0")
-	if initial_gpu_page_buffer < 0:
-		raise ValueError("initial_gpu_page_buffer must be >= 0")
 
-	# The legacy argument is accepted for source compatibility only. GPU
-	# admission and host reservations share the same exact write endpoint.
+	# GPU admission and host reservations share the same exact write endpoint.
 	from batchgen.contracts.decode_step import DecodeAdmissionConfig
 	gpu_initial_pages = DecodeAdmissionConfig(
 		page_size, max_step_tokens, crossing_reserve_pages
@@ -142,7 +138,6 @@ class PrefillSelectionRequest:
     """Frozen snapshot for ``select_prefill_batch``.
 
     ``per_node_host_free`` is indexed by node id (gathered across ranks).
-    ``initial_gpu_page_buffer`` is a deprecated, ignored compatibility field.
     """
 
     candidates: Tuple[PrefillCandidate, ...]
@@ -150,7 +145,6 @@ class PrefillSelectionRequest:
     chunk_size: int
     num_nodes: int
     gpus_per_node: int
-    initial_gpu_page_buffer: int = 0
     max_step_tokens: int = 1
     crossing_reserve_pages: int = 0
     # Persistent model state is a separate constraint from the token cap.

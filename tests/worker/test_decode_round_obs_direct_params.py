@@ -139,13 +139,10 @@ def test_decode_round_observability_direct_params_contract(obs_inputs, actions):
     with pytest.raises(FrozenInstanceError):
         outcome.local_iteration = 1
 
-    assert (outcome.local_iteration, outcome.last_boundary, outcome.global_batch_size) == (0, 0, 4)
+    assert (outcome.local_iteration, outcome.global_batch_size) == (0, 4)
     assert outcome.force_host_boundary is True
     assert outcome.max_batch_size == 3
     assert outcome.page_table_verified_this_batch is True
-    assert outcome.new_tokens_pinned is actions.empty.return_value
-    assert outcome.new_tokens_ready is actions.event.return_value
-    assert outcome.deferred_readback is True
     assert isinstance(outcome.readback_ring, decode_engine.TokenReadbackRing)
     assert outcome.pending_step is None
     assert outcome.bad_rows_drain_due is False
@@ -329,3 +326,14 @@ def test_caller_binds_worker_state_at_round_entry(
     ) == expected_counters
     outcome.device_memory_query()
     actions.mem_get_info.assert_called_once_with("cuda:0")
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 16])
+def test_readback_allocates_count_buffers_only_for_variable_width(obs_inputs, actions, width):
+    outcome = initialize_decode_round_observability(**obs_inputs, max_step_tokens=width)
+    counts = [c for c in actions.empty.call_args_list if c.kwargs.get("dtype") == decode_engine.torch.int32]
+    tokens = [c for c in actions.empty.call_args_list if c.kwargs.get("dtype") == decode_engine.torch.int64]
+    assert len(tokens) == outcome.readback_ring.SLOTS
+    assert len(counts) == (0 if width == 1 else outcome.readback_ring.SLOTS)
+    assert all(c.args == (3, width) and c.kwargs["pin_memory"] for c in tokens)
+    assert (outcome.readback_ring._count_buffer_factory is None) == (width == 1)

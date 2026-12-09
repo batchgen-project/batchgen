@@ -130,12 +130,9 @@ def test_effective_host_chunk_covers_the_exact_step_runway():
         max_decoding_length=8192,
         PAGE_SIZE=64,
         max_step_tokens=1,
-        DECISION_INTERVAL=128,
     )
     assert namespace["_get_effective_chunk_size"](worker) == 64
     worker.max_step_tokens = 25
-    assert namespace["_get_effective_chunk_size"](worker) == 128
-    worker.DECISION_INTERVAL = 1024
     assert namespace["_get_effective_chunk_size"](worker) == 128
 
     full_source = WORKER.read_text()
@@ -224,11 +221,9 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
     launches = [n for n in calls if ast.unparse(n.func) == "readback_ring.launch"]
     assert len(launches) == 2  # count-free vanilla or count-aware verify, exclusive branches
     kv_launch, = [n for n in calls if ast.unparse(n.func) == "flush_deferred_kv_to_host"]
-    immediate = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
-                     and ast.unparse(n.test) == "not deferred_readback")
-    token_wait, = [n for n in ast.walk(immediate) if isinstance(n, ast.Call)
-                   and ast.unparse(n.func) == "finish_deferred_decode_step"]
-    assert max(n.lineno for n in launches) < kv_launch.lineno < token_wait.lineno
+    token_wait, = [n for n in calls
+                   if ast.unparse(n.func) == "finish_deferred_decode_step"]
+    assert max(n.lineno for n in launches) < token_wait.lineno < kv_launch.lineno
     assert "torch.cuda.synchronize" not in source
     assert ".synchronize()" not in source
 

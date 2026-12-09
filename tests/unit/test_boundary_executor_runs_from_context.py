@@ -256,7 +256,6 @@ def _harness(monkeypatch, *, gpu_free=100, extend_raises=False):
         attn_tp_size=1,
         device="cpu",
         page_size=PAGE,
-        decision_interval=8,
         enable_prefix_cache=False,
         enable_host_kv_eviction=False,
         host_kv_chunk_size=PAGE,

@@ -38,7 +38,6 @@ def test_initial_host_kv_capacity_is_page_rounded_before_metadata_validation():
         kv_token_budget=seq.kv_token_budget,
         page_size=seq.PAGE_SIZE,
         chunk_size=0,
-        initial_gpu_page_buffer=0,
     )
     assert (pages, rounded_capacity) == (96, 96 * seq.PAGE_SIZE)
 

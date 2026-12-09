@@ -39,11 +39,6 @@ MODULE_CONTRACT = {
         "fwd_ring.harvest",
         "fwd_ring.take_summary",
         "global_batch.get_sequence",
-        "global_batch.get_sequence()._lifespan_log",
-        "global_batch.get_sequence()._rep_count",
-        "global_batch.get_sequence()._rep_detected",
-        "global_batch.get_sequence()._rep_last_token",
-        "global_batch.get_sequence().advance_one_token",
         "global_batch.get_sequence().current_context_length",
         "global_batch.get_sequence().decoded_length",
         "global_batch.get_sequence().finish_and_release",
@@ -52,10 +47,8 @@ MODULE_CONTRACT = {
         "global_batch.get_sequence().had_initial_gpu_reservation",
         "global_batch.get_sequence().host_pages_allocated",
         "global_batch.get_sequence().log_event",
-        "global_batch.get_sequence().max_decode_length",
         "global_batch.get_sequence().prompt_length",
         "global_batch.get_sequence().status",
-        "global_batch.get_sequence().uuid",
         "global_batch.get_sequences_by_status",
         "global_batch.has_evicted",
         "global_batch.has_queueing",
@@ -133,10 +126,6 @@ MODULE_CONTRACT = {
         "timing.wait_kv_append_ms",
     ),
     "writes_via_local": (
-        "global_batch.get_sequence()._rep_count",
-        "global_batch.get_sequence()._rep_detected",
-        "global_batch.get_sequence()._rep_last_token",
-        "global_batch.get_sequence().eos_reached",
     ),
     "mutates": (
     ),
@@ -183,7 +172,6 @@ from batchgen.worker.step_timing import (
 # so none of the step's outputs may be read.
 _DECODE_WAIT_COMPLETED = "completed"
 _DECODE_WAIT_ABANDONED = "abandoned"
-DECODE_DEFERRED_TOKEN_READBACK = True
 # Env-evaluated debug flags, evaluated once here (single owner; the worker
 # imports them).
 # Debug logging level for continuous batching page boundary.
@@ -325,7 +313,6 @@ def finish_decode_round(
     cumulative_forward_ms,
     cumulative_boundary_ms,
     cb_debug,
-    decision_interval,
     disable_decode_watchdog,
 ) -> None:
     # Cleanup
@@ -373,7 +360,6 @@ def finish_decode_round(
             f"Total Iterations: {cumulative_decode_iterations}, Total Rounds: {cumulative_decode_boundaries}\n"
             f"Avg forward: {avg_forward:.2f}ms\n"
             f"Avg round overhead: {avg_round:.2f}ms\n"
-            f"Round overhead/token: {avg_round / decision_interval:.3f}ms\n"
             f"{'='*50}"
         )
 
@@ -436,7 +422,6 @@ def prepare_decode_round(
 @dataclass(frozen=True)
 class DecodeRoundObservabilityOutcome:
     local_iteration: int
-    last_boundary: int
     global_batch_size: int
     force_host_boundary: bool
     max_batch_size: int
@@ -445,10 +430,7 @@ class DecodeRoundObservabilityOutcome:
     cumulative_boundary_ms: float
     cumulative_forward_ms: float
     page_table_verified_this_batch: bool
-    new_tokens_pinned: torch.Tensor
-    new_tokens_ready: torch.cuda.Event
-    deferred_readback: bool
-    readback_ring: TokenReadbackRing | None
+    readback_ring: TokenReadbackRing
     pending_step: PendingDecodeStep | None
     bad_rows_drain_due: bool
     sampling_residency: DecodeSamplingResidency
@@ -489,7 +471,6 @@ def initialize_decode_round_observability(
 ) -> DecodeRoundObservabilityOutcome:
     # Local iteration counter (for boundary interval tracking within this decode round)
     local_iteration = 0
-    last_boundary = 0
     global_batch_size = len(global_batch)
     # Re-entry can be admitted with exactly enough host capacity for the
     # current context.  Force one planner pass before the first forward so
@@ -508,21 +489,18 @@ def initialize_decode_round_observability(
     # Avoids redundant page table checks between boundaries
     _page_table_verified_this_batch = True  # Start True after entry check
 
-    # P0: Pre-allocate pinned memory and one reusable completion event for the
-    # only mandatory steady-state GPU→CPU dependency: the sampled token IDs.
-    _new_tokens_pinned = torch.empty(max(max_batch_size, 1), max_step_tokens, dtype=torch.int64, pin_memory=True)
-    _new_tokens_ready = torch.cuda.Event()
-    # Deferred readback (DECODE_DEFERRED_TOKEN_READBACK): two alternating
-    # pinned slots so the in-flight step's copy never targets the buffer
-    # the host is about to read, plus the one launched-but-unread step.
-    # Read once per round so the loop never mixes the two step shapes.
-    _deferred_readback = DECODE_DEFERRED_TOKEN_READBACK
+    # Two alternating pinned slots retain the one launched-but-unread step.
+    # Unit-width decoding has an implicit accepted count of one: it needs no
+    # count allocation, fill or device-to-host count copy.
     _readback_ring = TokenReadbackRing(
         max(max_batch_size, 1),
         lambda n: torch.empty(n, max_step_tokens, dtype=torch.int64, pin_memory=True),
         torch.cuda.Event,
         max_step_tokens=max_step_tokens,
-        count_buffer_factory=lambda n: torch.empty(n, dtype=torch.int32, pin_memory=True),
+        count_buffer_factory=(
+            (lambda n: torch.empty(n, dtype=torch.int32, pin_memory=True))
+            if max_step_tokens > 1 else None
+        ),
     )
     _pending_step = None
     _bad_rows_drain_due = False
@@ -601,7 +579,6 @@ def initialize_decode_round_observability(
 
     return DecodeRoundObservabilityOutcome(
         local_iteration=local_iteration,
-        last_boundary=last_boundary,
         global_batch_size=global_batch_size,
         force_host_boundary=force_host_boundary,
         max_batch_size=max_batch_size,
@@ -610,9 +587,6 @@ def initialize_decode_round_observability(
         cumulative_boundary_ms=cumulative_boundary_ms,
         cumulative_forward_ms=cumulative_forward_ms,
         page_table_verified_this_batch=_page_table_verified_this_batch,
-        new_tokens_pinned=_new_tokens_pinned,
-        new_tokens_ready=_new_tokens_ready,
-        deferred_readback=_deferred_readback,
         readback_ring=_readback_ring,
         pending_step=_pending_step,
         bad_rows_drain_due=_bad_rows_drain_due,
@@ -1566,14 +1540,12 @@ _READBACK_COMPLETED = "completed"
 class DecodeStepReadbackOutcome:
     control: str
     pending_step: Any
-    new_tokens_pinned: Any
     forward_ms_delta: float
     split_marks: tuple = ()
 
 
 def complete_decode_step_readback(
     *,
-    deferred_readback: bool,
     new_tokens: Any,
     batch: List[int],
     batch_sequences: list,
@@ -1584,7 +1556,6 @@ def complete_decode_step_readback(
     torch_device: Any,
     readback_ring: Any,
     pending_step: Any,
-    new_tokens_pinned: Any,
     step_split: Any,
     fwd_ring: Any,
     probe: Any,
@@ -1616,7 +1587,7 @@ def complete_decode_step_readback(
         if finish != _DECODE_WAIT_COMPLETED:
             return DecodeStepReadbackOutcome(
                 control=_READBACK_SHUTDOWN, pending_step=None,
-                new_tokens_pinned=new_tokens_pinned, forward_ms_delta=0.0,
+                forward_ms_delta=0.0,
             )
     flush_deferred_kv_to_host()
     if seal_decode_offloads is not None:
@@ -1626,18 +1597,6 @@ def complete_decode_step_readback(
     pending_step = begin_deferred_decode_step(
         batch, batch_sequences, rb_slot, bs, local_iteration
     )
-    # The diagnostic depth-zero mode shares the exact same count-aware
-    # consumer. It changes only when the current slot is harvested.
-    if not deferred_readback:
-        finish = finish_deferred_decode_step(
-            pending_step, readback_ring, overlapped=False
-        )
-        pending_step = None
-        if finish != _DECODE_WAIT_COMPLETED:
-            return DecodeStepReadbackOutcome(
-                control=_READBACK_SHUTDOWN, pending_step=None,
-                new_tokens_pinned=new_tokens_pinned, forward_ms_delta=0.0,
-            )
     split_end = time.perf_counter()
     split_marks = deferred_decode_step_marks(
         forward_start, split_t0, split_t1, split_t2,
@@ -1654,7 +1613,6 @@ def complete_decode_step_readback(
         dt.reset()
     return DecodeStepReadbackOutcome(
         control=_READBACK_COMPLETED, pending_step=pending_step,
-        new_tokens_pinned=new_tokens_pinned,
         forward_ms_delta=(split_end - forward_start) * 1000,
         split_marks=split_marks,
     )
@@ -1901,48 +1859,6 @@ def finalize_decode_wave_interval(
         return DecodeWaveExitOutcome(break_for_prefill=True)
 
     return DecodeWaveExitOutcome(break_for_prefill=False)
-
-
-def _advance_legacy_decode_sequences(
-    *,
-    batch: List[int],
-    token_ids: List[int],
-    rank: int,
-    global_batch: Any,
-    local_to_uuid_map: Mapping[int, str],
-    rep_detection: bool,
-    should_stop_at_eos: Callable[[int, Any], bool],
-    repetition_check_enabled: Callable[[Any], bool],
-) -> None:
-    for i, local_idx in enumerate(batch):
-        uuid = local_to_uuid_map[local_idx]
-        seq = global_batch.get_sequence(uuid)
-        seq.advance_one_token()
-
-        token_id = token_ids[i]
-        if should_stop_at_eos(token_id, seq):
-            seq.eos_reached = True
-
-        if seq.decoded_length >= seq.max_decode_length:
-            seq.eos_reached = True
-
-        if rep_detection and not seq._rep_detected and repetition_check_enabled(seq):
-            if token_id == seq._rep_last_token:
-                seq._rep_count += 1
-                if seq._rep_count >= 32:
-                    seq._rep_detected = True
-                    seq.eos_reached = True
-                    seq.log_event(
-                        SeqEvent.REPETITION,
-                        rank,
-                        f"token={token_id}, count={seq._rep_count}",
-                    )
-                    lifespan.dump_lifespan(
-                        seq.uuid, seq.global_idx, seq._lifespan_log, "REPETITION"
-                    )
-            else:
-                seq._rep_last_token = token_id
-                seq._rep_count = 1
 
 
 def resolve_decode_step_rank_batch_size(

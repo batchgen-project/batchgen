@@ -45,7 +45,6 @@ MODEL_HOOK_SIGNATURES = {
     "flush_decode_dispatch_trace": ("self", "reason", "rank"),
     "release_class_level_buffers": ("self",),
     "prepare_model_attention_for_phase": ("self", "model", "phase"),
-    "legacy_decode_uses_mask_position_ids": ("self",),
     "prefill_profile_debug_key": ("self",),
     "prefill_lmhead_fp32_debug_key": ("self",),
     "reset_prefill_profile": ("self", "enabled"),

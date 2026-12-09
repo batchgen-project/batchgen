@@ -99,12 +99,12 @@ METHODS = {
     "_flush_deferred_kv_to_host", "_ensure_host_kv_append_capacity",
     "_aux_layers_with_slots", "_append_decode_kv_to_host_aux_async",
     "_load_host_kv_to_gpu", "_integrate_pending_async_load",
-    "_allocate_gpu_kv_two_page_buffer",
+    "_allocate_gpu_kv_for_decode",
     # D6.5: the last worker-shaped operations of this engine.
     "_exchange_node_memfd_identity", "_collective_prefill_host_capacity_ok",
     "_retry_prefill_host_capacity_after_reclaim",
     "_destroy_gpu_paged_kv_cache", "_prefill_host_reservation_plan",
-    "_put_sequences_on_hold", "_try_load_new_sequences",
+    "_put_sequences_on_hold",
 }
 # The D6.3 names, so a test can assert the guard covers exactly this stage.
 D6_3_METHODS = {
@@ -123,7 +123,7 @@ D6_4_METHODS = {
     "_flush_deferred_kv_to_host", "_ensure_host_kv_append_capacity",
     "_aux_layers_with_slots", "_append_decode_kv_to_host_aux_async",
     "_load_host_kv_to_gpu", "_integrate_pending_async_load",
-    "_allocate_gpu_kv_two_page_buffer",
+    "_allocate_gpu_kv_for_decode",
 }
 # The D6.5 names: the LAST worker-shaped operations of this engine, so after
 # this stage ``METHODS`` is every delegated operation the file defines.
@@ -131,7 +131,7 @@ D6_5_METHODS = {
     "_exchange_node_memfd_identity", "_collective_prefill_host_capacity_ok",
     "_retry_prefill_host_capacity_after_reclaim",
     "_destroy_gpu_paged_kv_cache", "_prefill_host_reservation_plan",
-    "_put_sequences_on_hold", "_try_load_new_sequences",
+    "_put_sequences_on_hold",
 }
 
 
@@ -185,7 +185,7 @@ def load_kv_capacity(namespace=None):
         refresh_query_book_entry=refresh_query_book_entry,
         BATCHGEN_CB_DEBUG=False,
         # D6.4 module-scope collaborators of the deferred flush, the aux
-        # append and the two-page allocation.
+        # append and the exact decode allocation.
         BATCHGEN_ENABLE_CRITICAL_DIAGS=False,
         IndexManager=IndexManager,
         IndexLookupRequest=IndexLookupRequest,

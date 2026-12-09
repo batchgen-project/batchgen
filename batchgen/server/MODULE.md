@@ -244,8 +244,8 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 
 `--decode-page-crossing-reserve` accepts 0 (default) or 1. The retired
 `--initial-gpu-page-buffer`, `--extension-gpu-page-buffer` and
-`--decision-frequency-pages` options are accepted with a deprecation warning
-and do not change exact per-step admission.
+`--decision-frequency-pages` and `--decode-schedule` options are refused with
+a deprecation error before startup. Exact per-step admission is always active.
 
 The live HTTP entrypoint is `python -m batchgen.launch_http_server`. Per-step
 decoding and exact admission are always active; vanilla requires no enable flag.

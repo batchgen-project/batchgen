@@ -156,7 +156,6 @@ def _facts(*, rank=0, world_size=8, local_world_size=8, attn_tp_size=1):
         attn_tp_size=attn_tp_size,
         device="cpu",
         page_size=PAGE,
-        decision_interval=8,
         enable_prefix_cache=False,
         enable_host_kv_eviction=False,
         host_kv_chunk_size=PAGE,
@@ -455,7 +454,7 @@ def test_selection_request_snapshots_the_candidates_at_g1():
     assert request.per_node_host_free == (50,)
     assert request.chunk_size == PAGE and request.num_nodes == 1
     assert request.gpus_per_node == 8
-    assert request.initial_gpu_page_buffer == 0
+    assert not hasattr(request, "initial_gpu_page_buffer")
     assert request.max_step_tokens == ctx.facts.max_step_tokens
     assert request.crossing_reserve_pages == ctx.facts.crossing_reserve_pages
     assert request.per_rank_sequence_free is None

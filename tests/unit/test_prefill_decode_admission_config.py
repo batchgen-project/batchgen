@@ -1,8 +1,7 @@
 """Exact decode width and page-crossing reserve reach every prefill consumer.
 
-Legacy fixed-buffer arguments are compatibility no-ops. Both admission and
-host allocation must use the deployment's current step width and crossing
-reserve, including when the old configure_page_buffers API was called first.
+Both admission and host allocation must use the deployment's current step
+width and crossing reserve.
 CPU only: compile the shipping worker seams against explicit fakes.
 """
 
@@ -17,7 +16,7 @@ import pytest
 from tests.worker.worker_fakes import attach_identity, attach_prefix_state
 
 import batchgen.sequence as sequence_module
-from batchgen.sequence import SequenceEntry, configure_page_buffers
+from batchgen.sequence import SequenceEntry
 from batchgen.worker.prefill import (
     PrefillCandidate,
     PrefillSelectionRequest,
@@ -33,21 +32,7 @@ PAGE_BUFFER_NAMES = frozenset({
     "EXTENSION_GPU_PAGE_BUFFER",
     "DECISION_FREQUENCY_PAGES",
 })
-DEFAULTS = dict(
-    initial_gpu_page_buffer=32,
-    extension_gpu_page_buffer=4,
-    decision_frequency_pages=2,
-)
-CONFIGURED_INITIAL = 7  # any value != the default 32
 CHUNK_TOKENS = 64
-
-
-@pytest.fixture(autouse=True)
-def _default_page_buffers():
-    """Start from the import-time defaults and leave them that way."""
-    configure_page_buffers(**DEFAULTS)
-    yield
-    configure_page_buffers(**DEFAULTS)
 
 
 def _imported_module(node: ast.ImportFrom, path: Path) -> str:
@@ -73,8 +58,7 @@ def test_no_module_imports_the_page_buffer_globals_by_value():
                         f"{path.relative_to(REPO)}:{node.lineno} {alias.name}"
                     )
     assert not offenders, (
-        "page-buffer sizes are rebound by configure_page_buffers(); importing "
-        "them by value freezes the import-time default: " + ", ".join(offenders)
+        "removed page-buffer globals must have no importers: " + ", ".join(offenders)
     )
 
 
@@ -134,11 +118,6 @@ def _sequence() -> SequenceEntry:
 @pytest.mark.parametrize("width,reserve,expected_pages", [(1, 0, 3), (65, 1, 4)])
 def test_prefill_host_reservation_uses_exact_step_budget(width, reserve, expected_pages):
     namespace = _worker_sequence_imports()  # module import precedes __init__
-    configure_page_buffers(
-        initial_gpu_page_buffer=CONFIGURED_INITIAL,
-        extension_gpu_page_buffer=4,
-        decision_frequency_pages=2,
-    )
     seen = []
 
     def recording_reservation(**kwargs):
@@ -176,11 +155,6 @@ def test_prefill_host_reservation_uses_exact_step_budget(width, reserve, expecte
 @pytest.mark.parametrize("width,reserve", [(1, 0), (65, 1)])
 def test_prefill_selection_request_uses_exact_step_budget(width, reserve):
     namespace = _worker_sequence_imports()
-    configure_page_buffers(
-        initial_gpu_page_buffer=CONFIGURED_INITIAL,
-        extension_gpu_page_buffer=4,
-        decision_frequency_pages=2,
-    )
     namespace.update(
         PrefillCandidate=PrefillCandidate,
         PrefillSelectionRequest=PrefillSelectionRequest,
@@ -205,7 +179,7 @@ def test_prefill_selection_request_uses_exact_step_budget(width, reserve):
     request = make_request(worker, ["a"], [1 << 20], num_nodes=1,
                            chunk_size=CHUNK_TOKENS)
 
-    assert request.initial_gpu_page_buffer == 0
+    assert not hasattr(request, "initial_gpu_page_buffer")
     assert request.max_step_tokens == width
     assert request.crossing_reserve_pages == reserve
     assert not any(hasattr(sequence_module, name) for name in PAGE_BUFFER_NAMES)

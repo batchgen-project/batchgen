@@ -84,7 +84,7 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
         args.update(vars(worker_args))
     names = {n.id for n in ast.walk(method) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     namespace = {n: Mock(name=n) for n in names if n not in vars(builtins)}
-    namespace.update(torch=torch, logging=logging, os=os, BATCHGEN_SYNC_KV=False,
+    namespace.update(torch=torch, logging=logging, os=os,
                      DualHostKVCoordinator=NS(from_budget=lambda **kw: None),
                      build_host_kv_config=lambda **kw: NS(page_size_tokens=64),
                      DEBUG_KEY_REGISTRY=NS(from_wire=lambda _: NS(to_wire=lambda: {'values': {}})))
@@ -115,6 +115,14 @@ def test_actual_vanilla_startup_and_stepper(monkeypatch):
     worker = startup(monkeypatch)
     assert worker._spec_settings is None
     assert worker.spec_tap_store.capture_layer_indices == ()
+    original_import = builtins.__import__
+
+    def vanilla_import(name, *args, **kwargs):
+        if name == 'batchgen.worker.spec_serving_stepper':
+            pytest.fail('vanilla stepper must not import the speculative adapter')
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', vanilla_import)
     factory = worker_method('_create_serving_decode_stepper', execute_decode_step_forward_and_sample=Mock())
     stepper = factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=None, async_dma=None)
     assert isinstance(stepper, VanillaDecodeStepper)
@@ -287,10 +295,14 @@ def test_native_mtp_boundary_grows_pages_without_resetting_cursors():
     cache.prepare_rows({1: 64, 2: 64}, token_budget=128)
     cache.allocate((1, 2))
     cache.append((1, 2), 0, torch.empty(2, 63, 1, 4))
-    cursors = dict(cache._lengths)
+    cursors = cache._lengths
+    row_indices = dict(cache._rows)
+    lengths = cache.lengths((1, 2)).clone()
     cache.prepare_rows({2: 64, 1: 128, 3: 64}, token_budget=256)
     cache.allocate((3,))
-    assert all(cache._lengths[sid] is value for sid, value in cursors.items())
+    assert cache._lengths is cursors
+    assert all(cache._rows[sid] == row for sid, row in row_indices.items())
+    torch.testing.assert_close(cache.lengths((1, 2)), lengths, atol=0, rtol=0)
     assert cache.lengths((2, 1, 3)).tolist() == [63, 63, 0]
     pool.allocate_pages_for_sequences.assert_called_with((2, 1, 3), [64, 128, 64])
     cache.bind_slots((3,))
@@ -365,9 +377,11 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
     """Run the complete worker loop, including its deferred readback and vote fence."""
     from batchgen.worker import decode_engine as engine
     from batchgen.worker.gpu_residency import GpuResidencySet
+    from batchgen.worker.completion_delivery import CompletionDeliveryChannel
     worker, _, seqs, store, runtime, pool, host, dma = live_runtime(tmp_path, monkeypatch, rows=1)
     seq = seqs[0]
     seq.max_decode_length = 2
+    seq.gpu_pages_allocated = 1
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == '_run_decoupled_gpu_decode')
     for node in ast.walk(method):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'self':
@@ -384,12 +398,13 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
     worker._cumulative_boundary_ms = worker._cumulative_forward_ms = 0
     worker._sequences_with_gpu_kv = GpuResidencySet()
     worker.crossing_reserve_pages = 0
+    worker.draft_kv_pages_per_seq = 0
     worker.page_size = 64
     worker.enable_decode_preemption = False
     worker._admission_queue = None
     worker._step_control_transport = LocalSingleRankStepControlTransport()
     worker._step_boundary_transport = LocalSingleRankStepControlTransport()
-    worker._completion_delivery = NS(advance=Mock(), drain=Mock())
+    worker._completion_delivery = CompletionDeliveryChannel(rank=0, world_size=1, response_queue=None)
     worker._ensure_async_dma = lambda: dma
     worker._cohort_shutdown_requested = lambda: False
     worker._whole_model_decode_graphs_requested = lambda: False
@@ -397,7 +412,11 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
     worker._current_decode_max_rank_batch_size = 1
     worker._debug_sequences_for_decode_uuids = lambda ids: seqs
     worker._rebind_decode_replay_model_metadata = lambda seqs, lens, maximum, batch, tokens, verified, pool: (tokens, True)
-    worker.global_batch = NS(get_sequence=lambda _: seq, get_sequences_by_status=lambda _: [])
+    from batchgen.sequence import SequenceBatch
+    worker.global_batch = SequenceBatch()
+    worker.global_batch.add_sequence(seq)
+    pool.free_page_count_fast = lambda: pool.config.num_pages - seq.gpu_pages_allocated
+    worker._uuid_to_local_map = {seq.uuid: 0}
     worker._local_to_uuid_map = {0: seq.uuid}
     worker._flush_deferred_kv_to_host = lambda: None
     worker._create_serving_decode_stepper = worker_method('_create_serving_decode_stepper',
@@ -414,7 +433,7 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
     fwd = NS(begin=lambda *a: 0, end=lambda *a, **kw: None, harvest=lambda: [])
     obs = {f.name: None for f in __import__('dataclasses').fields(engine.DecodeRoundObservabilityOutcome)}
     obs.update(local_iteration=0, global_batch_size=1, force_host_boundary=False,
-               page_table_verified_this_batch=False, readback_ring=ring, deferred_readback=True,
+               page_table_verified_this_batch=False, readback_ring=ring,
                bad_rows_drain_due=False, heartbeat_last_time=0, heartbeat_tokens=0, hkv_last_time=0,
                step_split=engine.new_decode_step_split(), forward_event_ring=fwd, probe_mismatch_logged=False)
     def boundary(*args):

@@ -354,12 +354,7 @@ def test_each_module_has_only_its_named_write_surface():
                 "timing.wait_async_load_ms",
                 "timing.wait_kv_append_ms",
             },
-            "writes_via_local": {
-                "global_batch.get_sequence()._rep_count",
-                "global_batch.get_sequence()._rep_detected",
-                "global_batch.get_sequence()._rep_last_token",
-                "global_batch.get_sequence().eos_reached",
-            },
+            "writes_via_local": set(),
             "mutates": set(),
         },
         "graph_runtime.py": {

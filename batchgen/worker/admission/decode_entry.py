@@ -40,7 +40,7 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().assigned_rank",
         "ctx.sched.pool.get_sequence().current_context_length",
         "ctx.sched.pool.get_sequence().decode_dp_group",
-        "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
+        "ctx.sched.pool.get_sequence().get_gpu_pages_for_initial_load",
         "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
         "shared_segments.get",
@@ -125,7 +125,7 @@ def _local_decode_shared_prefix_runs(
         if uuid not in ctx.sched.seq_table.uuid_to_local:
             continue
         seq = ctx.sched.pool.get_sequence(uuid)
-        req_pages = int(seq.get_gpu_pages_for_two_page_buffer(
+        req_pages = int(seq.get_gpu_pages_for_initial_load(
             max_step_tokens=ctx.facts.max_step_tokens,
             crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
         ))
@@ -232,7 +232,7 @@ def _make_decode_batch_request(
             uuid=uuid,
             assigned_rank=seq.assigned_rank,
             global_idx=seq.global_idx,
-            req_pages=seq.get_gpu_pages_for_two_page_buffer(
+            req_pages=seq.get_gpu_pages_for_initial_load(
                 max_step_tokens=ctx.facts.max_step_tokens,
                 crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
             ) + ctx.facts.draft_kv_pages_per_seq,

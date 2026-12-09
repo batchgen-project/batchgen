@@ -192,22 +192,6 @@ class _Entry:
     PAGE_SIZE = PAGE
 
 
-def _old_chunk(self, SequenceEntry=_Entry):
-    # copied verbatim from batchgen_worker.py @ main post-#648 (the
-    # max_decoding_length cap was removed there; chunks are sized by each
-    # sequence's own decode budget at admission instead)
-    if self.adaptive_chunk_sizer is not None:
-        chunk = self.adaptive_chunk_sizer.get_chunk_size()
-    else:
-        chunk = self.host_kv_chunk_size
-    # A boundary is the only place where host pages may be allocated.  Keep
-    # one complete decision interval of runway so the next boundary is
-    # reached while the metadata invariant still holds.  This removes the
-    # unsafe post-sample emergency growth path.
-    chunk = max(chunk, self.DECISION_INTERVAL)
-    # Round up to page boundary
-    chunk = math.ceil(chunk / SequenceEntry.PAGE_SIZE) * SequenceEntry.PAGE_SIZE
-    return chunk
 
 
 class _Log:

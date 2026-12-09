@@ -41,7 +41,6 @@ class RankFacts:
     attn_tp_size: int
     device: Any
     page_size: int
-    decision_interval: int
     enable_prefix_cache: bool
     enable_host_kv_eviction: bool
     host_kv_chunk_size: int

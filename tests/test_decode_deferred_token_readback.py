@@ -74,7 +74,6 @@ def _module_function(name):
 
 # Constants whose single owner is decode_engine (the worker imports them).
 _ENGINE_OWNED_CONSTANTS = frozenset({
-    "DECODE_DEFERRED_TOKEN_READBACK",
     "_DECODE_WAIT_COMPLETED",
     "_DECODE_WAIT_ABANDONED",
 })
@@ -762,7 +761,7 @@ def test_split_marks_keep_segment_meaning_and_total():
 
 # ------------------------------------------- metadata staging rewrite guard
 
-def _bind_metadata(deferred):
+def _bind_metadata():
     events = []
 
     class Ev:
@@ -782,10 +781,6 @@ def _bind_metadata(deferred):
     from batchgen.models.wrappers import phase_state
     target = type("MetadataTarget", (), {})
     ns = {"torch": fake_torch, "phase_state": phase_state, "AttnWrapperBase": target,
-          # The worker reads the flag as a module attribute (single
-          # definition on decode_engine, flippable at runtime).
-          "_decode_engine": SimpleNamespace(
-              DECODE_DEFERRED_TOKEN_READBACK=deferred),
           "List": List, "Tuple": tuple, "SequenceEntry": object}
     exec(compile(_source_of(_method_node("_bind_decode_attention_metadata")),
                  str(WORKER), "exec"), ns)
@@ -809,16 +804,9 @@ def _bind_metadata(deferred):
 
 
 def test_deferred_mode_requires_retired_staging_copy_before_rewriting():
-    worker, events = _bind_metadata(True)
+    worker, events = _bind_metadata()
     assert len(events) == 1
     assert events[0].calls == ["record", "query", "record"]
-    assert worker._decode_cache_seqlens_i32[:2].tolist() == [6, 8]
-
-
-def test_undeferred_mode_never_touches_a_staging_event():
-    worker, events = _bind_metadata(False)
-    assert events == []
-    assert worker._decode_metadata_staging_event is None
     assert worker._decode_cache_seqlens_i32[:2].tolist() == [6, 8]
 
 
@@ -849,18 +837,10 @@ def _call_index(body, func_src):
     return hits[0]
 
 
-def test_switch_is_a_module_constant_read_once_per_round():
-    assert _module_constant("DECODE_DEFERRED_TOKEN_READBACK") is True
-    fn = next(
-        node for node in ENGINE_TREE.body
-        if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
-    )
-    reads = [n for n in ast.walk(fn)
-             if isinstance(n, ast.Name) and n.id == "DECODE_DEFERRED_TOKEN_READBACK"]
-    assert len(reads) == 1
-    assign = [n for n in fn.body if isinstance(n, ast.Assign)
-              and ast.unparse(n.targets[0]) == "_deferred_readback"]
-    assert len(assign) == 1
+def test_readback_has_no_scheduler_switch():
+    assert not any(isinstance(n, ast.Name) and n.id == "DECODE_DEFERRED_TOKEN_READBACK"
+                   for n in ast.walk(ENGINE_TREE))
+    assert "deferred_readback" not in [a.arg for a in _readback_helper().args.kwonlyargs]
     for name in ("_begin_deferred_decode_step", "_finish_deferred_decode_step",
                  "_consume_deferred_decode_tokens", "_require_decode_tokens_read",
                  "_apply_decode_row_token"):
@@ -964,15 +944,13 @@ def test_planner_and_input_rebuild_guard_on_unread_tokens():
     assert ast.unparse(stmts[0]) == "self._require_decode_tokens_read('_rebuild_input_tokens')"
 
 
-def test_both_step_shapes_share_one_stop_implementation():
+def test_per_step_readback_has_one_stop_implementation():
     fn, _ = _loop()
     rb = _readback_helper()
-    immediate = next(n for n in rb.body if isinstance(n, ast.If)
-                     and ast.unparse(n.test) == "not deferred_readback")
-    calls = [n for n in ast.walk(immediate) if isinstance(n, ast.Call)
+    calls = [n for n in ast.walk(rb) if isinstance(n, ast.Call)
              and ast.unparse(n.func) == "finish_deferred_decode_step"]
     assert len(calls) == 1
-    assert {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords} == {"overlapped": "False"}
+    assert next(kw.value for kw in calls[0].keywords if kw.arg == "overlapped").value is True
     assert "advance_one_token" not in ast.unparse(rb)
     consume = ast.unparse(_method_node("_consume_deferred_decode_tokens"))
     assert "self._apply_decode_row_token(" in consume

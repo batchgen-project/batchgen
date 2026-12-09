@@ -1397,7 +1397,6 @@ def _random_request(rng):
         candidates=candidates,
         per_node_host_free=tuple(rng.randrange(0, 400) for _ in range(nodes)),
         chunk_size=rng.choice([0, 512]), num_nodes=nodes, gpus_per_node=2,
-        initial_gpu_page_buffer=32,
         per_rank_sequence_free=(
             tuple(rng.randrange(0, 4) for _ in range(ranks))
             if scope == "rank" else None

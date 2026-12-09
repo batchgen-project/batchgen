@@ -54,7 +54,7 @@ class DecodeCandidate:
     uuid: str
     assigned_rank: int
     global_idx: int
-    req_pages: int  # GPU pages for its two-page-buffer reservation
+    req_pages: int  # Logical GPU pages covering its exact initial write endpoint
     decode_dp_group: Optional[int] = None
     # ``(key, pages)`` leading run this row reads from a GPU page copy SHARED
     # with other candidates. The GPU allocator maps ONE physical page per

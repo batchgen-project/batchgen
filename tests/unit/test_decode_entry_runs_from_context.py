@@ -142,8 +142,8 @@ def _add_seq(pool, table, uuid, global_idx, *, status, req_pages,
              decode_dp_group=None):
     """A real pool row walked to ``status`` whose reservation is ``req_pages``.
 
-    ``get_gpu_pages_for_two_page_buffer`` caps at ``host_pages_allocated``, so
-    setting that scalar pins the candidate's GPU reservation exactly.
+    Place the context at the preceding page end so its next write requires
+    exactly ``req_pages``. Host capacity covers that reservation.
     """
     seq = SequenceEntry(
         uuid=uuid,
@@ -198,7 +198,6 @@ def _context(monkeypatch, gpu, *, world_size=1, attn_tp_size=1):
         attn_tp_size=attn_tp_size,
         device="cpu",
         page_size=PAGE,
-        decision_interval=8,
         enable_prefix_cache=False,
         enable_host_kv_eviction=False,
         host_kv_chunk_size=PAGE,

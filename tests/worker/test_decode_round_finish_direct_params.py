@@ -44,7 +44,6 @@ def finish_inputs(actions):
         cumulative_forward_ms=40.0,
         cumulative_boundary_ms=12.0,
         cb_debug=True,
-        decision_interval=4,
         disable_decode_watchdog=actions.disable_decode_watchdog,
     )
 
@@ -70,7 +69,6 @@ def test_decode_round_finish_direct_params_contract(finish_inputs):
         "cumulative_forward_ms",
         "cumulative_boundary_ms",
         "cb_debug",
-        "decision_interval",
         "disable_decode_watchdog",
     )
     assert all(

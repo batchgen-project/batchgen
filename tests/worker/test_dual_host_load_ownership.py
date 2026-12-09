@@ -96,7 +96,7 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), ns)
     seqs = {
         "live": SimpleNamespace(global_idx=11),
-        "pending": SimpleNamespace(global_idx=17, get_gpu_pages_for_two_page_buffer=lambda **kwargs: 2),
+        "pending": SimpleNamespace(global_idx=17, get_gpu_pages_for_initial_load=lambda **kwargs: 2),
     }
     ctx = SimpleNamespace(
         facts=SimpleNamespace(rank=0, world_size=1, page_size=64,

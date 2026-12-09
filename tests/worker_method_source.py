@@ -156,7 +156,6 @@ def _context_attr_worker_expr(node: ast.AST) -> Optional[ast.AST]:
         "ctx.facts.crossing_reserve_pages": "getattr(self, 'crossing_reserve_pages', 0)",
         "ctx.facts.draft_kv_pages_per_seq": "getattr(self, 'draft_kv_pages_per_seq', 0)",
         "ctx.lifecycle_observer": "getattr(self, 'decode_lifecycle_observer', None)",
-        "ctx.facts.decision_interval": "self.DECISION_INTERVAL",
         "ctx.facts.enable_prefix_cache": "self.enable_prefix_cache",
         "ctx.facts.enable_host_kv_eviction": "self.enable_host_kv_eviction",
         "ctx.facts.host_kv_chunk_size": "self.host_kv_chunk_size",

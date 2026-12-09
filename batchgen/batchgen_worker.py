@@ -459,7 +459,6 @@ from batchgen.worker.trajectory_store import (
     make_kda_record_shared_map_factory,
 )
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
-from batchgen.worker import decode_engine as _decode_engine
 from batchgen.worker.decode_engine import (
 	BATCHGEN_CB_DEBUG,
 	BATCHGEN_DECODE_ASSERT,
@@ -666,8 +665,6 @@ from batchgen.worker.kv_migration_types import MigrationOp
 # BATCHGEN_CB_DEBUG / BATCHGEN_DECODE_ASSERT / BATCHGEN_MULTI_BATCH_DIAG are
 # evaluated once, by their single owner decode_engine (imported above).
 
-# Force synchronous KV offload (disable deferred flush) for debugging
-BATCHGEN_SYNC_KV = os.environ.get("BATCHGEN_SYNC_KV", "0") == "1"
 
 
 # Decode budget the startup pass uses. max_decoding_length only sizes scheduler
@@ -1095,7 +1092,8 @@ class BatchGenWorkerArgs:
 	speculative_num_tokens: Optional[int] = None
 	speculative_kda_checkpoint_budget_bytes: int = 0
 	decode_page_crossing_reserve: int = 0
-	# Deprecated compatibility options; ignored by exact admission
+	# Retained only to reject removed public options by name.
+	decode_schedule: Optional[str] = None
 	initial_gpu_page_buffer: Optional[int] = None
 	extension_gpu_page_buffer: Optional[int] = None
 	decision_frequency_pages: Optional[int] = None
@@ -1179,6 +1177,9 @@ class BatchGenWorkerArgs:
 	# in the appended per-rank files.
 	log_cohort: int = 0
 
+	def __post_init__(self):
+		from batchgen.contracts.decode_step import reject_legacy_decode_options
+		reject_legacy_decode_options(self)
 
 
 class BatchGenWorker:
@@ -1199,6 +1200,11 @@ class BatchGenWorker:
 
 
 	def __init__(self, args: BatchGenWorkerArgs):
+		from batchgen.contracts.decode_step import reject_legacy_decode_options
+		reject_legacy_decode_options(args)
+		if "BATCHGEN_SYNC_KV" in os.environ:
+			from batchgen.contracts.decode_step import LegacyDecodeScheduleDeprecated
+			raise LegacyDecodeScheduleDeprecated("BATCHGEN_SYNC_KV")
 		logging.info(f"Rank {args.global_rank}: Initializing BatchGenWorker.")
 		# One worker per process: the model wrappers' phase state is process
 		# wide. Claimed before any configuration, GPU or shared-memory work so
@@ -1234,8 +1240,6 @@ class BatchGenWorker:
 		self.max_step_tokens = admission.max_step_tokens
 		self.crossing_reserve_pages = admission.crossing_reserve_pages
 		self.draft_kv_pages_per_seq = admission.draft_kv_pages_per_seq
-		if BATCHGEN_SYNC_KV:
-			logging.warning("Synchronous decode KV offload is retired; using the event ring")
 
 		# Dynamic host KV reservation
 		self.host_kv_chunk_size = args.host_kv_chunk_size
@@ -1343,7 +1347,7 @@ class BatchGenWorker:
 		self._decode_position_ids_i64 = None
 		self._decode_cache_seqlens_cpu_staging = None
 		# Completion event of the last H2D copy out of the pinned staging
-		# above; only recorded under DECODE_DEFERRED_TOKEN_READBACK.
+		# above; reused only after the corresponding copy retires.
 		self._decode_metadata_staging_event = None
 		# True while a decode step's sampled tokens are launched but unread
 		# (deferred readback); host-token consumers fail loud on it.
@@ -2236,7 +2240,6 @@ class BatchGenWorker:
 				max_step_tokens=self.max_step_tokens,
 				crossing_reserve_pages=self.crossing_reserve_pages,
 				draft_kv_pages_per_seq=self.draft_kv_pages_per_seq,
-				decision_interval=1,
 				enable_prefix_cache=self.enable_prefix_cache,
 				enable_host_kv_eviction=self.enable_host_kv_eviction,
 				host_kv_chunk_size=self.host_kv_chunk_size,
@@ -3212,7 +3215,7 @@ class BatchGenWorker:
 	def _require_decode_tokens_read(self, where: str) -> None:
 		"""Fail loud if a host-token consumer runs ahead of the deferred readback.
 
-		Under DECODE_DEFERRED_TOKEN_READBACK the last launched decode step's
+		The last launched decode step's
 		tokens are not in the trajectory book yet. Anything that reads host
 		tokens or makes a decision from them (input-id rebuild, the page
 		boundary planner) must drain that step first; reaching here with one
@@ -3472,7 +3475,7 @@ class BatchGenWorker:
 			free_pages,
 		)
 
-	def _allocate_gpu_kv_two_page_buffer(
+	def _allocate_gpu_kv_for_decode(
 		self, 
 		local_sequence_ids: List[int],
 		load_from_host: bool = True,
@@ -3484,7 +3487,7 @@ class BatchGenWorker:
 			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
-		return engine._allocate_gpu_kv_two_page_buffer(
+		return engine._allocate_gpu_kv_for_decode(
 			self._decode_phase_context(),
 			local_sequence_ids,
 			load_from_host,
@@ -5554,25 +5557,6 @@ class BatchGenWorker:
 
 		return completed_uuids
 
-	def _try_load_new_sequences(
-		self,
-		current_decode_uuids: List[str],
-		current_local_indices: List[int]
-	) -> Tuple[List[str], List[int]]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._try_load_new_sequences(
-			self._decode_phase_context(),
-			current_decode_uuids,
-			current_local_indices,
-			_assign_decode_dp_groups=self._assign_decode_dp_groups,
-			_prepare_decode_batch=self._prepare_decode_batch,
-			_update_batch_status=self._update_batch_status,
-		)
 
 
 
@@ -8293,11 +8277,11 @@ class BatchGenWorker:
 	def _create_serving_decode_stepper(self, *, forward_inputs, gpu_manager, async_dma):
 		from batchgen.composition_root import create_runtime_decode_step_executor, bind_serving_spec_counts
 		from batchgen.worker.vanilla_stepper import VanillaDecodeStepper
-		from batchgen.worker.spec_serving_stepper import SpecServingStepper, AcceptedHostKVAppend, SpecServingControl
 		if self._spec_settings is None:
 			return create_runtime_decode_step_executor(
 				backend_factory=VanillaDecodeStepper, forward=execute_decode_step_forward_and_sample,
 				inputs=forward_inputs)
+		from batchgen.worker.spec_serving_stepper import SpecServingStepper, AcceptedHostKVAppend, SpecServingControl
 		self._ensure_spec_runtime()
 		self._spec_runtime.control = SpecServingControl(
 			world_size=self.world_size, device=self.torch_device,
@@ -8508,20 +8492,20 @@ class BatchGenWorker:
 		# Allocate GPU KV for sequences
 		# Every rank participates, including ranks with no locally owned rows, so
 		# one rank cannot mutate its allocator after another rank reports failure.
-		alloc_ok = self._allocate_gpu_kv_two_page_buffer(
+		alloc_ok = self._allocate_gpu_kv_for_decode(
 			local_decode_indices,
 			load_from_host=True,
 			collective_preflight=True,
 		)
 		if alloc_ok:
-			# _allocate_gpu_kv_two_page_buffer already sets gpu_pages_allocated,
+			# _allocate_gpu_kv_for_decode already sets gpu_pages_allocated,
 			# mark_initial_gpu_reservation_done, and _sequences_with_gpu_kv.
 			# Keep these for safety / idempotence.
 			for local_idx in local_decode_indices:
 				uuid = self._local_to_uuid_map[local_idx]
 				seq = self.global_batch.get_sequence(uuid)
 				seq.grant_gpu_pages(
-					seq.get_gpu_pages_for_two_page_buffer(
+					seq.get_gpu_pages_for_initial_load(
 						max_step_tokens=self.max_step_tokens,
 						crossing_reserve_pages=self.crossing_reserve_pages,
 					), initial=True,
@@ -11332,26 +11316,19 @@ class BatchGenWorker:
 			position_view.add_(1)
 		else:
 			staging = self._decode_cache_seqlens_cpu_staging
-			# Module-attribute read: the flag's single definition lives on
-			# decode_engine and is documented as flippable on that module at
-			# runtime; a from-import here would freeze a copy.
-			_deferred = _decode_engine.DECODE_DEFERRED_TOKEN_READBACK
-			if _deferred:
-				# Reseeding follows a boundary readback drain. Its earlier
-				# metadata copy must already have retired before this pinned
-				# slot can be overwritten; steady unit steps advance on device.
-				_staging_event = getattr(self, "_decode_metadata_staging_event", None)
-				if _staging_event is not None and not _staging_event.query():
-					raise RuntimeError("decode metadata staging reused before its readback retired")
+			# Reseeding follows a boundary readback drain. Its earlier
+			# metadata copy must retire before this pinned slot is overwritten.
+			_staging_event = getattr(self, "_decode_metadata_staging_event", None)
+			if _staging_event is not None and not _staging_event.query():
+				raise RuntimeError("decode metadata staging reused before its readback retired")
 			for i, value in enumerate(cache_seqlens_key):
 				staging[i] = value
 			cache_view.copy_(staging[:batch_size], non_blocking=True)
-			if _deferred:
-				if getattr(self, "_decode_metadata_staging_event", None) is None:
-					self._decode_metadata_staging_event = torch.cuda.Event()
-				self._decode_metadata_staging_event.record(
-					torch.cuda.current_stream(self.torch_device)
-				)
+			if getattr(self, "_decode_metadata_staging_event", None) is None:
+				self._decode_metadata_staging_event = torch.cuda.Event()
+			self._decode_metadata_staging_event.record(
+				torch.cuda.current_stream(self.torch_device)
+			)
 			position_view[:, 0].copy_(cache_view.to(dtype=torch.int64))
 			position_view.sub_(1)
 
@@ -12182,9 +12159,6 @@ class BatchGenWorker:
 		global_batch_size = _obs_out.global_batch_size
 		force_host_boundary = _obs_out.force_host_boundary
 		_page_table_verified_this_batch = _obs_out.page_table_verified_this_batch
-		_new_tokens_pinned = _obs_out.new_tokens_pinned
-		_new_tokens_ready = _obs_out.new_tokens_ready
-		_deferred_readback = _obs_out.deferred_readback
 		_readback_ring = _obs_out.readback_ring
 		_pending_step = _obs_out.pending_step
 		_bad_rows_drain_due = _obs_out.bad_rows_drain_due
@@ -12584,7 +12558,6 @@ class BatchGenWorker:
 			_fwd_ring.end(_fwd_slot, torch.cuda.current_stream(self.torch_device), tag=_probe_tag)
 
 			_rb_out = complete_decode_step_readback(
-				deferred_readback=_deferred_readback,
 				new_tokens=new_tokens,
 				batch=batch,
 				batch_sequences=batch_sequences,
@@ -12596,7 +12569,6 @@ class BatchGenWorker:
 				readback_ring=_readback_ring,
 				new_token_counts=_new_token_counts,
 				pending_step=_pending_step,
-				new_tokens_pinned=_new_tokens_pinned,
 				step_split=_step_split,
 				fwd_ring=_fwd_ring,
 				probe=_probe,
@@ -12608,7 +12580,6 @@ class BatchGenWorker:
 				seal_decode_offloads=step_control.offload,
 			)
 			_pending_step = _rb_out.pending_step
-			_new_tokens_pinned = _rb_out.new_tokens_pinned
 			_rb_control = _rb_out.control
 			_rb_ms_delta = _rb_out.forward_ms_delta
 			if _rb_out.split_marks:
@@ -12646,7 +12617,6 @@ class BatchGenWorker:
 			cumulative_forward_ms=self._cumulative_forward_ms,
 			cumulative_boundary_ms=self._cumulative_boundary_ms,
 			cb_debug=BATCHGEN_CB_DEBUG,
-			decision_interval=1,
 			disable_decode_watchdog=self.disable_decode_watchdog,
 		)
 		return decode_uuids, batch

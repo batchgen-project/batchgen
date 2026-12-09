@@ -31,7 +31,7 @@ class _FakeSeq:
 
 def _base_kwargs(**overrides):
     defaults = dict(
-        deferred_readback=False,
+
         new_tokens=torch.tensor([[11], [22]], dtype=torch.long),
         batch=[0, 1],
         batch_sequences=[_FakeSeq("s0"), _FakeSeq("s1")],
@@ -42,7 +42,6 @@ def _base_kwargs(**overrides):
         torch_device=torch.device("cpu"),
         readback_ring=SimpleNamespace(launch=lambda toks, bs, stream: 0),
         pending_step=None,
-        new_tokens_pinned=torch.zeros(4, 1, dtype=torch.long),
         step_split=new_decode_step_split(),
         fwd_ring=SimpleNamespace(harvest=lambda: []),
         probe=None,
@@ -65,7 +64,7 @@ def test_complete_decode_step_readback_signature_takes_no_worker():
             assert param.default is inspect.Parameter.empty
 
 
-def test_depth_zero_uses_shared_consumer_after_flush(monkeypatch):
+def test_count_readback_stays_pending_after_flush(monkeypatch):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     events = []
     counts = torch.tensor([1, 0], dtype=torch.int32)
@@ -86,15 +85,16 @@ def test_depth_zero_uses_shared_consumer_after_flush(monkeypatch):
         poll_retired_offloads=lambda: events.append("poll"),
     ))
     assert isinstance(out, DecodeStepReadbackOutcome)
-    assert out.control == _READBACK_COMPLETED and out.pending_step is None
-    assert events == [("launch", [1, 0]), "flush", ("seal", 5), "poll", ("finish", "current", False)]
+    assert out.control == _READBACK_COMPLETED and out.pending_step == "current"
+    assert events == [("launch", [1, 0]), "flush", ("seal", 5), "poll"]
 
 
-def test_depth_zero_propagates_abandoned_consumer_without_releasing_offloads(monkeypatch):
+def test_abandoned_readback_preserves_offloads(monkeypatch):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     channel = DecodeRoundAsyncChannel()
     channel.record_kv_append("pending")
     out = complete_decode_step_readback(**_base_kwargs(
+        pending_step="previous",
         finish_deferred_decode_step=lambda *a, **kw: _DECODE_WAIT_ABANDONED,
     ))
     assert out.control == _READBACK_SHUTDOWN and out.pending_step is None
@@ -113,7 +113,7 @@ def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
 
     out = complete_decode_step_readback(
         **_base_kwargs(
-            deferred_readback=True,
+
             pending_step="prev_step",
             readback_ring=SimpleNamespace(
                 launch=lambda toks, bs, stream: (events.append(("launch", bs)) or 3)
@@ -136,7 +136,7 @@ def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
 
     out_sd = complete_decode_step_readback(
         **_base_kwargs(
-            deferred_readback=True,
+
             pending_step="prev_step",
             finish_deferred_decode_step=lambda *a, **kw: _DECODE_WAIT_ABANDONED,
         )
@@ -145,9 +145,8 @@ def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
     assert out_sd.pending_step is None
 
 
-@pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("status", [_DECODE_WAIT_ABANDONED, "shutdown"])
-def test_shared_consumer_shutdown_is_not_retried_or_followed_by_retirement(monkeypatch, deferred, status):
+def test_shared_consumer_shutdown_is_not_retried_or_followed_by_retirement(monkeypatch, status):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     channel = DecodeRoundAsyncChannel()
     channel.record_offload_events(
@@ -162,8 +161,8 @@ def test_shared_consumer_shutdown_is_not_retried_or_followed_by_retirement(monke
         return status
 
     out = complete_decode_step_readback(**_base_kwargs(
-        deferred_readback=deferred,
-        pending_step="previous" if deferred else None,
+
+        pending_step="previous",
         finish_deferred_decode_step=finish,
         flush_deferred_kv_to_host=lambda: events.append("flush"),
         poll_retired_offloads=lambda: events.append("poll"),
@@ -171,6 +170,6 @@ def test_shared_consumer_shutdown_is_not_retried_or_followed_by_retirement(monke
     assert out.control == _READBACK_SHUTDOWN
     assert out.pending_step is None
     assert out.forward_ms_delta == 0.0
-    assert events == (["finish"] if deferred else ["flush", "poll", "finish"])
+    assert events == ["finish"]
     assert channel.has_pending_offload_slots()
     assert channel.needs_shutdown_quiesce()

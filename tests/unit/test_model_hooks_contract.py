@@ -94,7 +94,7 @@ def test_glm5_hooks_own_lmhead_key_and_wgmma_buffer_release(monkeypatch):
     mgr = cls()
     assert mgr.prefill_lmhead_fp32_debug_key() == "glm5_lmhead_fp32"
     assert mgr.prefill_profile_debug_key() is None
-    assert mgr.legacy_decode_uses_mask_position_ids() is False
+
 
     freed = []
 
@@ -111,7 +111,7 @@ def test_glm5_hooks_own_lmhead_key_and_wgmma_buffer_release(monkeypatch):
     assert fake_moe._wgmma_next_layer_id == 0
 
 
-def test_deepseek_hooks_toggle_flash_attention_and_legacy_position_ids():
+def test_deepseek_hooks_toggle_flash_attention():
     for rel_path, cls_name in ALL_PSM_SPECS[:2]:
         cls = _isolated_psm_hooks_class(rel_path, cls_name)
         mgr = cls()
@@ -120,7 +120,7 @@ def test_deepseek_hooks_toggle_flash_attention_and_legacy_position_ids():
         assert fake_model.model._use_flash_attention_2 is False
         mgr.prepare_model_attention_for_phase(fake_model, "decode")
         assert fake_model.model._use_flash_attention_2 is True
-        assert mgr.legacy_decode_uses_mask_position_ids() is True
+
         assert mgr.prefill_profile_debug_key() is None
         assert mgr.prefill_lmhead_fp32_debug_key() is None
 
@@ -133,4 +133,3 @@ def test_kimi_linear_hooks_declare_prefill_profile_key():
     mgr = cls()
     assert mgr.prefill_profile_debug_key() == "k3_prefill_profile"
     assert mgr.prefill_lmhead_fp32_debug_key() is None
-    assert mgr.legacy_decode_uses_mask_position_ids() is False

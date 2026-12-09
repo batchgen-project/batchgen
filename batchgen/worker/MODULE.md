@@ -77,7 +77,10 @@ state across module boundaries.
 at initialization and passed unchanged into `RankFacts.page_size`. The worker's
 `REPETITION_NGRAM_CHECK_INTERVAL` remains 64 tokens, independent of KV geometry.
 Per-step consensus replaces the legacy decision interval. Host growth reserves
-three maximum step widths; per-sequence GPU page buffers remain unchanged.
+three maximum step widths; GPU reservations cover the exact next-write endpoint.
+The overlap schedule is shared by vanilla and speculative decoding. A unit-width
+readback has no accepted-count tensor or count copy. Removed buffer/interval
+options are rejected before startup; there is no synchronous scheduler toggle.
 
 ## Boundary Rules (Enforced Statically)
 
@@ -175,3 +178,24 @@ page units and are never discounted as shared target prefixes.
 An optional sequence lifecycle observer receives stable global sequence ids
 on the owning ranks, after completion/eviction releases or load integration.
 Launching an asynchronous copy does not emit a resume notification.
+
+### Resident-page safety
+
+For each rank and each GPU pool, let `P` be measured pool pages, `R` the
+number of unique resident physical pages (including pending loads and rows
+awaiting reclamation), and `F = P - R`. For a row with confirmed context `L`,
+unretired advance caps summing to `I`, step width `w`, token budget `B`,
+page size `p`, and `A` mapped logical pages, the next write ends at
+`E = min(L + I + w, B)` and needs `max(0, ceil(E / p) - A)` new pages.
+The configured crossing reserve is included in admission and allocation.
+
+Before another launch, per-step voting either establishes that the mapped
+pages cover the write or drains readback and both offload pools and executes
+a coordinated boundary. After that drain `I = 0`; exact extension or holding
+the row resolves any shortfall before rebinding. Allocation preflights require
+physical demand no greater than `F` on every replica and pool. Shared immutable
+prefix pages are counted once, writable tails stay private, and eviction
+credits only last-reference releases. Pending loads already consume `R`;
+logical completion does not release them. Thus allocation preserves `R <= P`,
+launches cannot increase `R`, and fenced reclamation can only decrease `R`.
+A fixed two-page buffer is unnecessary; next-write headroom remains mandatory.

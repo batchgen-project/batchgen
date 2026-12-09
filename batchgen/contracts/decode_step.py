@@ -18,6 +18,35 @@ MODULE_CONTRACT = {
 }
 
 
+LEGACY_DECODE_SCHEDULE_ERROR_CODE = "legacy_decode_schedule_deprecated"
+LEGACY_DECODE_SCHEDULE_MESSAGE = (
+    "The legacy page-buffer/interval decode schedule is removed. "
+    "Remove this option; vanilla and speculative decoding both use the "
+    "per-step overlapped scheduler with exact next-write page admission."
+)
+LEGACY_DECODE_OPTIONS = (
+    "decode_schedule",
+    "initial_gpu_page_buffer",
+    "extension_gpu_page_buffer",
+    "decision_frequency_pages",
+)
+
+
+class LegacyDecodeScheduleDeprecated(ValueError):
+    """Raised before startup when a removed scheduler option is supplied."""
+
+    def __init__(self, option: str) -> None:
+        super().__init__(f"{option}: {LEGACY_DECODE_SCHEDULE_MESSAGE}")
+        self.code = LEGACY_DECODE_SCHEDULE_ERROR_CODE
+
+
+def reject_legacy_decode_options(options) -> None:
+    """Refuse explicitly supplied legacy values, including zero and false."""
+    for name in LEGACY_DECODE_OPTIONS:
+        if getattr(options, name, None) is not None:
+            raise LegacyDecodeScheduleDeprecated(f"--{name.replace('_', '-')}")
+
+
 def _nonnegative(name: str, value: int) -> None:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer")

@@ -198,6 +198,7 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
     namespace = dict(
         BatchGenWorkerArgs=SimpleNamespace,
         logging=SimpleNamespace(info=lambda *a: None),
+        os=SimpleNamespace(environ={}),
         claim_process_phase_state=lambda worker: None,
         DecodePhaseContext=DecodePhaseContext,
         RankFacts=RankFacts,
@@ -219,7 +220,6 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
         rank_ctx=None,
         _decode_attn_tp_size=lambda: 1,
         torch_device="cpu",
-        DECISION_INTERVAL=128,
         max_step_tokens=1,
         crossing_reserve_pages=1,
         draft_kv_pages_per_seq=0,

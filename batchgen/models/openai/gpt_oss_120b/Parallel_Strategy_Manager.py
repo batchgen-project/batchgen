@@ -2139,8 +2139,6 @@ class GptOssParallelStrategyManager:
     def prepare_model_attention_for_phase(self, model, phase) -> None:
         return None
 
-    def legacy_decode_uses_mask_position_ids(self) -> bool:
-        return False
 
     def prefill_profile_debug_key(self):
         return None

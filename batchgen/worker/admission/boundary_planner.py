@@ -42,7 +42,7 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().decoded_length",
         "ctx.sched.pool.get_sequence().eos_reached",
         "ctx.sched.pool.get_sequence().get_additional_gpu_pages_needed",
-        "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
+        "ctx.sched.pool.get_sequence().get_gpu_pages_for_initial_load",
         "ctx.sched.pool.get_sequence().get_host_growth_pages",
         "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
@@ -321,7 +321,7 @@ class BoundaryPlanner:
                 )
                 continue
             try:
-                pages_needed = seq.get_gpu_pages_for_two_page_buffer(
+                pages_needed = seq.get_gpu_pages_for_initial_load(
                     max_step_tokens=ctx.facts.max_step_tokens,
                     crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
                 )

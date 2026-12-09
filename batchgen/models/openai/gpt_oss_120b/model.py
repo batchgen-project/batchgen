@@ -1611,7 +1611,7 @@ class GptOssModel(nn.Module):
         verify: bool = False,
     ) -> Tuple[torch.Tensor, ...]:
         validate_capture_layer_indices(capture_layer_indices, len(self.layers))
-        captured_hidden_states = {}
+        captured_hidden_states = {} if capture_layer_indices else None
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("Cannot specify both input_ids and inputs_embeds")
         elif input_ids is not None:
@@ -1662,7 +1662,7 @@ class GptOssModel(nn.Module):
                 past_key_value=past_key_value,
                 output_attentions=output_attentions,
                 use_cache=use_cache,
-                **({"verify": True} if verify else {}),
+                verify=verify,
             )
 
             hidden_states = layer_outputs[0]

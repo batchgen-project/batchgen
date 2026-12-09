@@ -1290,7 +1290,7 @@ class KimiLinearModel(nn.Module):
             raise ValueError("attn_res capture requires Block AttnRes")
         if capture_buffers is not None and set(capture_buffers) != set(capture_layer_indices):
             raise ValueError("capture_buffers must cover exactly capture_layer_indices")
-        captures = CapturedHiddenStates(capture_spec=capture_spec)
+        captures = CapturedHiddenStates(capture_spec=capture_spec) if capture_layer_indices else None
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = inputs_embeds

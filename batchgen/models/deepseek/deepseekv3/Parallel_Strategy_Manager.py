@@ -1255,8 +1255,6 @@ class DeepseekV3ParallelStrategyManager:
 	def prepare_model_attention_for_phase(self, model, phase) -> None:
 		model.model._use_flash_attention_2 = phase == "decode"
 
-	def legacy_decode_uses_mask_position_ids(self) -> bool:
-		return True
 
 	def prefill_profile_debug_key(self):
 		return None

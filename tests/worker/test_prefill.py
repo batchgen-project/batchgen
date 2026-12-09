@@ -18,7 +18,6 @@ from batchgen.worker.prefill import (
 )
 
 _PAGE = 64
-_BUF = 32
 _GPN = 8  # gpus per node
 
 
@@ -66,7 +65,6 @@ def _req(
         chunk_size=chunk,
         num_nodes=len(per_node_free),
         gpus_per_node=gpus_per_node,
-        initial_gpu_page_buffer=_BUF,
         per_rank_sequence_free=(
             tuple(per_rank_sequence_free)
             if per_rank_sequence_free is not None else None
@@ -92,7 +90,6 @@ def test_selection_reservation_formula_is_shared_with_worker_allocator():
         kv_token_budget=100000,
         page_size=_PAGE,
         chunk_size=128,
-        initial_gpu_page_buffer=_BUF,
     )
     assert (pages, tokens) == (4, 4 * _PAGE)
     assert PrefillScheduler.select_prefill_batch(
@@ -106,7 +103,6 @@ def test_reservation_formula_caps_at_budget_before_rounding():
         kv_token_budget=200,
         page_size=_PAGE,
         chunk_size=128,
-        initial_gpu_page_buffer=_BUF,
     )
     assert (pages, tokens) == (4, 4 * _PAGE)
 

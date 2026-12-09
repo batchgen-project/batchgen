@@ -757,7 +757,7 @@ class BoundaryExecutor:
                 new_load_local = IndexManager.get_local_indices_for_uuids(_index_request(ctx), my_new_uuids)
                 local_load_pages = sum(
                     ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[local_idx])
-                    .get_gpu_pages_for_two_page_buffer(
+                    .get_gpu_pages_for_initial_load(
                         max_step_tokens=ctx.facts.max_step_tokens,
                         crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
                     )
@@ -792,7 +792,7 @@ class BoundaryExecutor:
                 new_load_global = IndexManager.local_indices_to_global_seq_ids(_index_request(ctx), new_load_local)
                 tokens = [
                     ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[local_idx])
-                    .get_gpu_pages_for_two_page_buffer(
+                    .get_gpu_pages_for_initial_load(
                         max_step_tokens=ctx.facts.max_step_tokens,
                         crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
                     ) * ctx.facts.page_size

@@ -209,7 +209,7 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().decode_dp_group",
         "ctx.sched.pool.get_sequence().decoded_length",
         "ctx.sched.pool.get_sequence().get_additional_gpu_pages_needed",
-        "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
+        "ctx.sched.pool.get_sequence().get_gpu_pages_for_initial_load",
         "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
         "ctx.sched.pool.get_sequence().grant_gpu_pages",
@@ -2373,14 +2373,14 @@ class KVCapacityEngine:
         dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN)
         return bool(int(can_allocate.item()))
 
-    def _allocate_gpu_kv_two_page_buffer(
+    def _allocate_gpu_kv_for_decode(
         self, ctx,
         local_sequence_ids: List[int],
         load_from_host: bool = True,
         collective_preflight: bool = False,
     ) -> bool:
         """
-        Allocate GPU KV pages using two-page buffer strategy.
+        Allocate exact initial/resume GPU KV pages for the next decode write.
 
         Returns:
             True if allocation succeeded, False otherwise.
@@ -2419,7 +2419,7 @@ class KVCapacityEngine:
         for local_idx in local_sequence_ids:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
-            pages = seq.get_gpu_pages_for_two_page_buffer(
+            pages = seq.get_gpu_pages_for_initial_load(
                 max_step_tokens=ctx.facts.max_step_tokens,
                 crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
             )
@@ -2439,7 +2439,7 @@ class KVCapacityEngine:
     
         if alloc_details and BATCHGEN_CB_DEBUG and BATCHGEN_ENABLE_CRITICAL_DIAGS:
             logging.debug(
-                f"Rank {ctx.facts.rank}: _allocate_gpu_kv_two_page_buffer: Allocating GPU KV for {len(alloc_details)} RESUMING sequences. First 5: {alloc_details[:5]}"
+                f"Rank {ctx.facts.rank}: _allocate_gpu_kv_for_decode: Allocating GPU KV for {len(alloc_details)} RESUMING sequences. First 5: {alloc_details[:5]}"
             )
 
         free_pages = manager.free_page_count_fast()
@@ -2501,7 +2501,7 @@ class KVCapacityEngine:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
             seq.grant_gpu_pages(
-                seq.get_gpu_pages_for_two_page_buffer(
+                seq.get_gpu_pages_for_initial_load(
                     max_step_tokens=ctx.facts.max_step_tokens,
                     crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
                 ), initial=True
@@ -2532,7 +2532,7 @@ class KVCapacityEngine:
         if manager and manager._gpu_page_table_manager and BATCHGEN_CB_DEBUG and BATCHGEN_ENABLE_CRITICAL_DIAGS:
             final_slot_order = list(manager._gpu_page_table_manager.slot_to_seq_id) if manager._gpu_page_table_manager.slot_to_seq_id else []
             logging.debug(
-                f"Rank {ctx.facts.rank}: _allocate_gpu_kv_two_page_buffer finished. "
+                f"Rank {ctx.facts.rank}: _allocate_gpu_kv_for_decode finished. "
                 f"input_global_ids={global_ids[:5]}{'...' if len(global_ids) > 5 else ''} (len={len(global_ids)}), "
                 f"all_active_sorted={all_active_global_ids[:5]}{'...' if len(all_active_global_ids) > 5 else ''} (len={len(all_active_global_ids)}), "
                 f"final_slot_to_seq_id={final_slot_order[:5]}{'...' if len(final_slot_order) > 5 else ''} (len={len(final_slot_order)})"
@@ -4497,108 +4497,6 @@ class KVCapacityEngine:
         # Synchronize state across all ranks
         dist.barrier()
 
-    def _try_load_new_sequences(
-        self, ctx,
-        current_decode_uuids: List[str],
-        current_local_indices: List[int],
-        *,
-        _assign_decode_dp_groups: Callable[[List[object]], None],
-        _prepare_decode_batch: Callable[[], List[str]],
-        _update_batch_status: Callable[..., object],
-    ) -> Tuple[List[str], List[int]]:
-        """
-        Load PREFILLED sequences from Host KV to GPU KV if space available.
-        Maintains deterministic ordering across all ranks.
-
-        The collective allocation preflight did not move: it is the same
-        single call in the same statement position, still ahead of the status
-        transition, so every rank votes before any allocator mutation. The
-        three worker operations this body drives (the decode DP-group stamp,
-        the decode-entry selection and the status transition) arrive as
-        injected collaborators; the two index lookups resolve through
-        ``IndexManager`` from the context, as the sibling allocation does.
-        """
-        # Legacy attention modes still run on a live worker, so route their
-        # boundary admission through the same collective-capacity contract as
-        # mode 3.  The old local-free/pages-required loop could desynchronize
-        # ranks and bypass TP replication or the decode row cap.
-        # DecodeScheduler needs a TP group on every candidate, so stamp all
-        # PREFILLED/ON_HOLD candidates before taking its live capacity snapshot.
-        admission_candidates = (
-            ctx.sched.pool.get_sequences_by_status(SequenceStatus.PREFILLED)
-            + ctx.sched.pool.get_sequences_by_status(SequenceStatus.ON_HOLD)
-        )
-        _assign_decode_dp_groups(admission_candidates)
-        new_uuids = [
-            uuid for uuid in _prepare_decode_batch()
-            if uuid not in set(current_decode_uuids)
-        ]
-
-        if not new_uuids:
-            return current_decode_uuids, current_local_indices
-
-        # Get local indices for sequences belonging to THIS rank
-        new_local_indices = IndexManager.get_local_indices_for_uuids(
-            IndexLookupRequest(
-                rank=ctx.facts.rank,
-                local_to_uuid=ctx.sched.seq_table.local_to_uuid,
-                uuid_to_local=ctx.sched.seq_table.uuid_to_local,
-                global_batch=ctx.sched.pool,
-            ),
-            new_uuids,
-        )
-
-        # M2b: assign the decode DP-group before the transition (no-op for G==1).
-        _assign_decode_dp_groups(new_uuids)
-
-        # Every rank participates, including ranks with no local rows, before any
-        # allocator mutation.  A failed preflight is global and leaves statuses
-        # untouched, so the next caller can retry safely.
-        alloc_ok = self._allocate_gpu_kv_two_page_buffer(
-            ctx,
-            new_local_indices,
-            load_from_host=True,
-            collective_preflight=True,
-        )
-        if not alloc_ok:
-            raise RuntimeError(
-                f"Rank {ctx.facts.rank}: collective GPU KV load preflight failed for "
-                f"{len(new_uuids)} legacy-mode sequences"
-            )
-
-        # Update status AFTER load completes
-        _update_batch_status(
-            new_uuids, SequenceStatus.IN_DECODE, StatusEdge.DECODE_ENTRY
-        )
-
-        # Build updated lists
-        updated_uuids = current_decode_uuids + new_uuids
-        updated_batch = current_local_indices + new_local_indices
-
-        # Final page table rebuild with ALL active sequences
-        if ctx.gpu_kv is not None and updated_batch:
-            all_global_ids = IndexManager.local_indices_to_global_seq_ids(
-                IndexLookupRequest(
-                    rank=ctx.facts.rank,
-                    local_to_uuid=ctx.sched.seq_table.local_to_uuid,
-                    uuid_to_local=ctx.sched.seq_table.uuid_to_local,
-                    global_batch=ctx.sched.pool,
-                ),
-                updated_batch,
-            )
-            ctx.gpu_kv.rebuild_page_table(all_global_ids)
-
-        logging.info(
-            f"Rank {ctx.facts.rank}: Loaded {len(new_uuids)} new sequences, "
-            f"total decode batch now {len(updated_uuids)}"
-        )
-
-        if ctx.lifecycle_observer is not None and new_local_indices:
-            ctx.lifecycle_observer.on_sequences_resumed(
-                [ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[i]).global_idx
-                 for i in new_local_indices]
-            )
-        return updated_uuids, updated_batch
 
     def _finalize_async_load_minimal(
         self, ctx,
@@ -4674,7 +4572,7 @@ class KVCapacityEngine:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
             seq.grant_gpu_pages(
-                seq.get_gpu_pages_for_two_page_buffer(
+                seq.get_gpu_pages_for_initial_load(
                     max_step_tokens=ctx.facts.max_step_tokens,
                     crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
                 ), initial=True

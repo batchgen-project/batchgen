@@ -23,6 +23,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import List
 
+from tests.prefill_source import load_prefill
+
 import torch
 
 
@@ -130,6 +132,7 @@ def _stamping_worker(seqs, *, mode):
     methods = _worker_methods()
     worker_state = SimpleNamespace(
         rank=0,
+        _prefill_engine=load_prefill()["PrefillEngine"](),
         global_batch=SimpleNamespace(get_sequence=seqs.get),
         # The launch parameter the worker's delegator hands to the engine.
         args=SimpleNamespace(

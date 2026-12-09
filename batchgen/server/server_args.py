@@ -6,6 +6,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         'batchgen.composition_root',
+        'batchgen.deprecation',
         'batchgen.prefix_reuse.config',
         'batchgen.server.runtime_identity',
     ),
@@ -13,10 +14,11 @@ MODULE_CONTRACT = {
 
 import argparse
 import socket
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+from batchgen.deprecation import reject_legacy_decode_options
 
 from batchgen.composition_root import (
     get_model_launch_capabilities,
@@ -241,7 +243,8 @@ class ServerArgs:
     speculative_num_tokens: Optional[int] = None
     speculative_kda_checkpoint_budget_bytes: int = 0
     decode_page_crossing_reserve: int = 0
-    # Deprecated compatibility options; exact admission ignores these values.
+    # Retained only to reject removed public options by name.
+    decode_schedule: Optional[str] = None
     initial_gpu_page_buffer: Optional[int] = None
     extension_gpu_page_buffer: Optional[int] = None
     decision_frequency_pages: Optional[int] = None
@@ -297,6 +300,7 @@ class ServerArgs:
     runtime_identity: RuntimeIdentity = field(init=False)
 
     def __post_init__(self):
+        reject_legacy_decode_options(self)
         self.runtime_identity = RuntimeIdentity.create(
             self.instance_id,
             mode=self.runtime_mode,
@@ -709,10 +713,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--decode-page-crossing-reserve", type=int, default=0,
         help="Exact decode admission crossing reserve (0 or 1 page)",
     )
+    parser.add_argument(
+        "--decode-schedule", default=None,
+        help="Removed; decoding always uses the per-step overlapped scheduler",
+    )
     for flag in ("--initial-gpu-page-buffer", "--extension-gpu-page-buffer", "--decision-frequency-pages"):
         parser.add_argument(
             flag, type=int, default=None,
-            help="Deprecated and ignored; exact per-step admission is always active",
+            help="Removed; supplying this option is an error. Exact per-step admission is always active",
         )
     parser.add_argument(
         "--enable-ep-with-offloading",
@@ -898,6 +906,7 @@ def cluster_fail_fast_enabled(args: ServerArgs) -> bool:
 
 def validate_server_args(args: ServerArgs) -> None:
     """Validate parsed arguments."""
+    reject_legacy_decode_options(args)
     # Checked first: naming both weight sources is a contradiction whatever
     # else is wrong with the launch.
     if args.distributed_weight_config is not None and args.replicated_weights:
@@ -1077,12 +1086,6 @@ def validate_server_args(args: ServerArgs) -> None:
         draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
         kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
     )
-    for name in ("initial_gpu_page_buffer", "extension_gpu_page_buffer", "decision_frequency_pages"):
-        if getattr(args, name) is not None:
-            warnings.warn(
-                f"--{name.replace('_', '-')} is deprecated and ignored; exact decode admission is active",
-                FutureWarning, stacklevel=2,
-            )
     if args.ep_offloading_ratio < 0.0 or args.ep_offloading_ratio > 1.0:
         raise ValueError("ep_offloading_ratio must be between 0.0 and 1.0")
     if args.ep_offloading_ratio > 0.0 and not args.enable_ep_with_offloading:
@@ -1218,6 +1221,7 @@ def prepare_server_args(argv: Optional[list[str]] = None) -> ServerArgs:
         initial_gpu_page_buffer=parsed.initial_gpu_page_buffer,
         extension_gpu_page_buffer=parsed.extension_gpu_page_buffer,
         decision_frequency_pages=parsed.decision_frequency_pages,
+        decode_schedule=parsed.decode_schedule,
         enable_ep_with_offloading=parsed.enable_ep_with_offloading,
         ep_offloading_ratio=parsed.ep_offloading_ratio,
         parse_thinking=parsed.parse_thinking,

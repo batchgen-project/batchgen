@@ -302,7 +302,6 @@ finish_decode_round(
     cumulative_forward_ms=self._cumulative_forward_ms,
     cumulative_boundary_ms=self._cumulative_boundary_ms,
     cb_debug=BATCHGEN_CB_DEBUG,
-    decision_interval=1,
     disable_decode_watchdog=self.disable_decode_watchdog,
 )
 return decode_uuids, batch

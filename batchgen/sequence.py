@@ -14,13 +14,10 @@ def configure_page_buffers(
     extension_gpu_page_buffer: int = 4,
     decision_frequency_pages: int = 2,
 ) -> None:
-    """Deprecated compatibility entrypoint; exact admission is always active."""
-    import warnings
+    """Refuse removed page-buffer configuration before it can be ignored."""
+    from batchgen.contracts.decode_step import LegacyDecodeScheduleDeprecated
 
-    warnings.warn(
-        "configure_page_buffers is deprecated and ignored; use exact decode admission",
-        DeprecationWarning, stacklevel=2,
-    )
+    raise LegacyDecodeScheduleDeprecated("configure_page_buffers")
 
 
 class HostReservationCommitError(RuntimeError):
@@ -89,7 +86,7 @@ class SequenceEntry:
         # again: its decoded tokens live only in that group's node's
         # trajectory book, so the re-entry must regroup there. None otherwise.
         'evicted_from_dp_group',
-        # Two-page buffer tracking
+        # Exact GPU reservation tracking
         'gpu_pages_allocated',
         # Track whether this sequence has had its initial GPU reservation
         'had_initial_gpu_reservation',
@@ -176,7 +173,7 @@ class SequenceEntry:
         self.eos_reached: bool = False
         self.completion_delivered: bool = False
         
-        # Two-page buffer: tracks current GPU page allocation
+        # Exact mapped GPU page allocation
         # This is separate from host pages (which always hold full kv_token_budget)
         self.gpu_pages_allocated: int = 0
 
@@ -485,15 +482,6 @@ class SequenceEntry:
             self.PAGE_SIZE, max_step_tokens, crossing_reserve_pages
         ).initial_pages(self.current_context_length, self.kv_token_budget)
 
-    def get_gpu_pages_for_two_page_buffer(
-        self, *, max_step_tokens: int = 1, crossing_reserve_pages: int = 0,
-    ) -> int:
-        """Compatibility name for exact initial/resume demand; no fixed buffer."""
-        return self.get_gpu_pages_for_initial_load(
-            max_step_tokens=max_step_tokens,
-            crossing_reserve_pages=crossing_reserve_pages,
-        )
-
     def get_additional_gpu_pages_needed(
         self, *, max_step_tokens: int = 1, crossing_reserve_pages: int = 0,
         ctx_upper: Optional[int] = None,
@@ -537,7 +525,7 @@ class SequenceEntry:
 
     def needs_gpu_page_extension(self) -> bool:
         """
-        Check if sequence needs GPU page extension to maintain two-page buffer.
+        Check if sequence needs GPU page extension to cover the next decode step.
         
         Returns:
             True if additional GPU pages are needed
@@ -1312,23 +1300,6 @@ class SequenceBatch:
                 total += seq.get_current_pages_used()
         return total
 
-    def get_two_page_buffer_pages_for_sequences(self, uuids: List[str]) -> int:
-        """
-        Compute total GPU pages needed for two-page buffer design.
-        
-        Args:
-            uuids: List of sequence UUIDs
-            
-        Returns:
-            Total pages needed for all sequences with two-page buffer
-        """
-        total = 0
-        for uuid in uuids:
-            seq = self.sequences.get(uuid)
-            if seq:
-                total += seq.get_gpu_pages_for_two_page_buffer()
-        return total
-
     def get_total_gpu_pages_allocated(self, uuids: List[str]) -> int:
         """
         Get total GPU pages currently allocated for given sequences.
@@ -1348,7 +1319,7 @@ class SequenceBatch:
 
     def get_sequences_needing_gpu_extension(self, uuids: List[str]) -> List[str]:
         """
-        Get sequences that need GPU page extension to maintain two-page buffer.
+        Get sequences that need GPU page extension to cover the next decode step.
         
         Args:
             uuids: List of sequence UUIDs to check

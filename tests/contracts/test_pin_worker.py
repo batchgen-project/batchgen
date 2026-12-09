@@ -228,6 +228,7 @@ PINS = {
                 "speculative_num_tokens",
                 "speculative_kda_checkpoint_budget_bytes",
                 "decode_page_crossing_reserve",
+                "decode_schedule",
                 "initial_gpu_page_buffer",
                 "extension_gpu_page_buffer",
                 "decision_frequency_pages",

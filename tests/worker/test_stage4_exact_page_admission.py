@@ -58,7 +58,7 @@ def context(seqs, **facts):
         facts=RankFacts(rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(owns_sequence=lambda s: True, owns_host_kv=lambda s: True),
             attn_tp_size=1, device='cpu', page_size=seqs[0].PAGE_SIZE if seqs else 64,
-            decision_interval=1, enable_prefix_cache=False, enable_host_kv_eviction=False,
+            enable_prefix_cache=False, enable_host_kv_eviction=False,
             host_kv_chunk_size=64, **facts),
         sched=SchedulingState(pool, SimpleNamespace(
             uuid_to_local={s.uuid: i for i, s in enumerate(seqs)},
@@ -83,7 +83,7 @@ def test_exact_initial_resume_and_extension_matrix(page_size, k, reserve):
             cap = (budget + page_size - 1) // page_size
             assert seq.get_gpu_pages_for_initial_load(**opts) == min(target + reserve, cap)
             seq.had_initial_gpu_reservation = True
-            assert seq.get_gpu_pages_for_two_page_buffer(**opts) == min(target + reserve, cap)
+            assert seq.get_gpu_pages_for_initial_load(**opts) == min(target + reserve, cap)
             horizon = (min(ctx + (reserve + 1) * width, budget) + page_size - 1) // page_size
             assert seq.get_additional_gpu_pages_needed(**opts) == max(0, horizon - seq.gpu_pages_allocated)
     assert sequence(page_size=64).get_additional_gpu_pages_needed() == 1
@@ -178,7 +178,7 @@ def test_full_pool_crossing_hold_resume_simulation(batch, page_size, k, reserve)
 def test_decode_entry_prefix_credit_clamps_partial_tail(ctx_len, req_pages, expected):
     seqs = [sequence(i, ctx=ctx_len) for i in range(2)]
     for seq in seqs:
-        seq.get_gpu_pages_for_two_page_buffer = lambda **kw: req_pages
+        seq.get_gpu_pages_for_initial_load = lambda **kw: req_pages
     ctx = context(seqs)
     engine = Mock()
     engine._shared_page_identity_sources.return_value = [('main', None, SimpleNamespace(build_page_table=lambda ids: [[1, 2, 3]] * len(ids)))]
@@ -393,3 +393,49 @@ def test_server_args_validation_accepts_declared_names(tmp_path, monkeypatch, na
                  speculative_draft_model=path,
                  speculative_num_tokens=3, decode_page_crossing_reserve=1)
     server_args_module.validate_server_args(args)
+
+
+@pytest.mark.parametrize("page_size", [16, 32, 64, 128])
+@pytest.mark.parametrize("width", [1, 2, 4, 16])
+@pytest.mark.parametrize("reserve", [0, 1])
+def test_launch_bounds_with_unretired_advance_and_exact_boundary_extension(page_size, width, reserve):
+    from batchgen.contracts.decode_step import StepActionFlags
+    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+    from batchgen.worker.step_control_transport import LocalSingleRankStepControlTransport
+    from batchgen.worker.step_scheduler import StepScheduler
+
+    # Enumerate every offset at a crossing and a token-budget tail. Vanilla
+    # forecasts the known unit advance before retirement; overlapped spec
+    # keeps counters unchanged until readback. Both votes must include the
+    # still-unretired maximum advance.
+    for context_length in range(page_size - width, page_size + width + 1):
+        for remaining in (1, width, 3 * width):
+            budget = context_length + remaining
+            config = DecodeAdmissionConfig(page_size, width, reserve)
+            mapped = config.initial_pages(context_length, budget)
+            seq = sequence(page_size=page_size, ctx=context_length, budget=budget, mapped=mapped)
+            scheduler = StepScheduler(
+                transport=LocalSingleRankStepControlTransport(), async_dma=DecodeRoundAsyncChannel(),
+                page_size=page_size, max_step_tokens=width, crossing_reserve_pages=reserve)
+            scheduler.bind([seq], model_context_length=budget)
+            first = scheduler.plan(1)
+            assert first.new_pages_primary == (0,)
+            scheduler.launched(first, SimpleNamespace(query=lambda: True))
+            advance = min(width, remaining)
+            if width == 1:
+                seq.advance_tokens(advance)
+            next_plan = scheduler.plan(2)
+            assert next_plan.plan.ctx_upper == (context_length + width,)
+            flags = scheduler.flags(sequences=[seq])
+            if not flags & (StepActionFlags.ANY_GPU_SHORTFALL | StepActionFlags.ANY_COMPACT_OR_LOAD_READY):
+                assert next_plan.new_pages_primary == (0,)
+            # A boundary retires the advance before computing extensions. The
+            # allocation remains sufficient for every accepted length, including
+            # the maximum, without a fixed extra page buffer.
+            if width > 1:
+                seq.advance_tokens(advance)
+            scheduler.harvested(1, [advance], [advance == remaining])
+            seq.gpu_pages_allocated += config.additional_pages(seq.current_context_length, mapped, budget)
+            scheduler.bind([seq], model_context_length=budget)
+            assert scheduler.plan(2).new_pages_primary == (0,)
+            assert min(seq.current_context_length + width, budget) <= seq.gpu_pages_allocated * page_size

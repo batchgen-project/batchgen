@@ -4156,7 +4156,8 @@ def test_the_abandoned_exit_latches_returns_and_issues_nothing():
     dispatch = _decode_readback_helper()
     handlers = [node for node in ast.walk(dispatch) if isinstance(node, ast.If)
                 and ast.unparse(node.test) == "finish != _DECODE_WAIT_COMPLETED"]
-    assert len(handlers) == 2
+    # The retired synchronous readback branch no longer has a second exit.
+    assert len(handlers) == 1
     for handler in handlers:
         assert _called_funcs(handler) == ["DecodeStepReadbackOutcome"]
         assert "control=_READBACK_SHUTDOWN" in ast.unparse(handler)
