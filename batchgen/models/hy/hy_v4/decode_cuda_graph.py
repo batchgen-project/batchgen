@@ -257,6 +257,7 @@ class HyV4DecodeStepGraph:
         capture_layer_indices: tuple[int, ...] = (),
         capture_collapse_ihc: bool = True,
         verify_max_width: int = 1,
+        topk_output_layers: Optional[Sequence[int]] = None,
     ) -> None:
         validate_capture_layers(capture_layer_indices, model_config.num_hidden_layers)
         self.capture_layer_indices = capture_layer_indices
@@ -322,6 +323,11 @@ class HyV4DecodeStepGraph:
         self.indexer_types = tuple(model_config.indexer_types)
         self.full_layers = tuple(
             i for i, kind in enumerate(self.indexer_types) if kind == "full"
+        )
+        self.topk_output_layers = (
+            self.full_layers
+            if topk_output_layers is None
+            else tuple(i for i in self.full_layers if i in set(topk_output_layers))
         )
         self._full_layer_pos = {
             layer_idx: pos for pos, layer_idx in enumerate(self.full_layers)
@@ -618,7 +624,7 @@ class HyV4DecodeStepGraph:
         if self.verify_enabled:
             st.topk_outputs = {
                 idx: torch.empty((bucket, self.index_topk), dtype=torch.int32, device=self.device)
-                for idx in self.full_layers
+                for idx in self.topk_output_layers
             }
         self._statics[bucket] = st
         return st
@@ -1086,7 +1092,7 @@ class HyV4DecodeStepGraph:
                         page_size=self._page_size,
                         num_valid_tokens=num_valid_tokens,
                     )
-                if st.topk_outputs is not None:
+                if st.topk_outputs is not None and layer_idx in st.topk_outputs:
                     if sparse:
                         st.topk_outputs[layer_idx].copy_(st.top_k)
                     else:
@@ -1329,7 +1335,8 @@ class HyV4DecodeStepGraph:
             context.capture_kv(idx, primary[idx])
         for pos, idx in enumerate(self.full_layers):
             context.capture_kv(idx, keys[pos], scales=scales[pos], auxiliary=True)
-            context.last_topk[idx] = st.topk_outputs[idx][:rows].clone()
+            if st.topk_outputs is not None and idx in st.topk_outputs:
+                context.last_topk[idx] = st.topk_outputs[idx][:rows].clone()
         hidden = graph_out["hidden_states"][:rows].clone()
         return dict(
             logits=project_lm_head(self.model.lm_head, hidden,

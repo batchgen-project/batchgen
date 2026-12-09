@@ -701,6 +701,8 @@ class HyV4ParallelStrategyManager:
             capture_layers = (tuple(dfly.get("hidden_state_layers", HyV4DflyConfig.hidden_state_layers))
                               if dfly is not None else ())
             collapse_ihc = not (dfly or {}).get("dfly_enable_ihc", HyV4DflyConfig.dfly_enable_ihc)
+            topk_layers = (tuple(dfly.get("dfly_target_index_layer", HyV4DflyConfig.dfly_target_index_layer))
+                           if dfly is not None else None)
             self._decode_graph = HyV4DecodeStepGraph(
                 instance.model,
                 self.loaded_model_config,
@@ -719,6 +721,7 @@ class HyV4ParallelStrategyManager:
                 verify_max_width=verify_width,
                 capture_layer_indices=capture_layers,
                 capture_collapse_ihc=collapse_ihc,
+                topk_output_layers=topk_layers,
             )
             instance.model._decode_step_graph = self._decode_graph
         return self.model, self.weight_copy_task

@@ -40,8 +40,8 @@ MODULE_CONTRACT = {
 }
 
 
-_MLA_ATTENTION_WORKSPACE_BYTES = 128 * 1024 * 1024
-_MLA_SCORE_ELEMENTS = 32 * 1024 * 1024
+_MLA_ATTENTION_WORKSPACE_BYTES = 16 * 1024 * 1024
+_MLA_SCORE_ELEMENTS = 4 * 1024 * 1024
 
 
 def absorbed_mla(q_nope, q_rope, latent, rope, weight, mask, *, scale, sink=None):
@@ -100,7 +100,7 @@ def absorbed_mla(q_nope, q_rope, latent, rope, weight, mask, *, scale, sink=None
                     )
                     scores = scores * scale
                 visible = mask[first:last, None, start:stop]
-                scores = scores.masked_fill(~visible, -torch.inf)
+                scores.masked_fill_(~visible, -torch.inf)
                 if sink is not None:
                     scores = torch.cat((scores, sink[h:end_h].float()[None, :, None, None].expand(
                         last - first, -1, stop - start, 1)), dim=-1)
