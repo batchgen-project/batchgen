@@ -64,6 +64,15 @@ def test_complete_decode_step_readback_signature_takes_no_worker():
             assert param.default is inspect.Parameter.empty
 
 
+@pytest.mark.parametrize("rows", [0, 1, 3])
+def test_worker_readback_rejects_missing_or_extra_rows(rows):
+    from tests.worker_method_source import load_worker_methods
+    consume = load_worker_methods(["_consume_deferred_decode_tokens"], {"PendingDecodeStep": object})["_consume_deferred_decode_tokens"]
+    step = SimpleNamespace(bs=2, batch_sequences=[object(), object()])
+    with pytest.raises(RuntimeError, match="readback rows do not match"):
+        consume(SimpleNamespace(), step, [[11]] * rows, [1] * rows)
+
+
 def test_count_readback_stays_pending_after_flush(monkeypatch):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     events = []

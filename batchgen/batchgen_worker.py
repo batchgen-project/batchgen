@@ -3254,8 +3254,8 @@ class BatchGenWorker:
 		self, step: PendingDecodeStep, token_ids, counts=None,
 	) -> None:
 		"""Clamp and reconcile retired token chains in sequential token order."""
-		if len(token_ids) < len(step.batch_sequences):
-			raise RuntimeError("decode readback has fewer rows than the launched batch")
+		if len(token_ids) != len(step.batch_sequences):
+			raise RuntimeError("decode readback rows do not match the launched batch")
 		if counts is None:
 			counts = [1] * len(token_ids)
 			token_ids = [[token] for token in token_ids]
@@ -3290,7 +3290,7 @@ class BatchGenWorker:
 		if control is not None:
 			retire_tokens = getattr(executor, "retire_tokens", None)
 			if retire_tokens is not None:
-				retire_tokens(step.local_iteration, token_ids, accepted)
+				retire_tokens(step.local_iteration, token_ids, accepted, raw_counts=counts)
 			control.harvested(step.local_iteration, accepted,
 				[self._is_sequence_completed(seq) for seq in step.batch_sequences])
 
@@ -8057,20 +8057,25 @@ class BatchGenWorker:
 		return bool(getattr(adapter, "verify_enabled", False))
 
 	def _prewarm_startup_spec_graphs(self) -> None:
-		"""Capture model-owned verification after pool binding, before readiness."""
+		"""Prewarm decode geometry and verification after pool binding, before readiness."""
 		self._ensure_spec_runtime()
+		prewarmed = self._manager_decode_prewarm_compiles_kernels()
+		if prewarmed:
+			self._prewarm_startup_decode_jit()
 		manager = self.gpu_paged_kv_cache_manager
 		if isinstance(manager, DualKVCacheCoordinator):
 			primary, auxiliary = manager.primary, manager.auxiliary
 		else:
 			primary, auxiliary = manager, None
-		self._bind_decode_attention_metadata_for_graph_config([])
+		if not prewarmed:
+			self._bind_decode_attention_metadata_for_graph_config([])
 		if self._spec_runtime.prewarm_verify_graphs(
 			primary=primary, auxiliary=auxiliary, max_seqlen=self.model_context_length,
 		):
 			self._record_decode_graph_capture()
 		elif self._manager_verify_graphs_persist():
-			self._prewarm_startup_decode_jit()
+			if not prewarmed:
+				self._prewarm_startup_decode_jit()
 			self._record_decode_graph_capture()
 
 	def _prewarm_startup_decode_jit(self) -> None:
@@ -8327,7 +8332,7 @@ class BatchGenWorker:
 			world_size=self.world_size, device=self.torch_device,
 			rank=self.rank, tp_group=getattr(self.parallel_manager, "attn_tp_group", None),
 			process_group=getattr(self._step_boundary_transport, "process_group", None),
-			stream=getattr(self._step_boundary_transport, "_stream", None),
+			stream=self._step_boundary_transport.stream,
 			tp_size=self._decode_attn_tp_size(), max_draft_k=self.max_step_tokens - 1,
 			bind_counts=functools.partial(bind_serving_spec_counts,
 				model_name=self._spec_settings.model_name, manager=self.parallel_manager, device=self.torch_device),
@@ -12236,9 +12241,7 @@ class BatchGenWorker:
 			self._step_boundary_transport = create_step_control_transport(
 				"local" if self.world_size == 1 else "side_stream_nccl",
 				world_size=self.world_size,
-				**({"process_group": self._step_control_transport.process_group,
-				    "device": self.torch_device}
-				   if self.world_size > 1 else {}),
+				**({"device": self.torch_device} if self.world_size > 1 else {}),
 			)
 		if getattr(self, "_completion_delivery", None) is None:
 			self._completion_delivery = CompletionDeliveryChannel(
@@ -12353,12 +12356,29 @@ class BatchGenWorker:
 			_step_timer.mark("scheduler")
 			step_control.vote(self._cumulative_decode_iterations, _flags)
 			_resolution = step_control.poll_commit()
+			_control_wait_start = time.monotonic() if _resolution is None else None
+			_control_last_warning = _control_wait_start
 			while _resolution is None:
 				if self._cohort_shutdown_requested():
 					self._cohort_shutdown_observed = True
 					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
 					_step_timer.finish(_step_split)
 					return decode_uuids, batch
+				_control_now = time.monotonic()
+				_control_elapsed = _control_now - _control_wait_start
+				_control_timeout = self.args.decode_step_timeout
+				if _control_timeout is not None and _control_timeout > 0 and _control_elapsed > _control_timeout:
+					raise TimeoutError(
+						f"Rank {self.rank}: step control poll_commit timed out after "
+						f"{_control_elapsed:.1f}s at decode step {self._cumulative_decode_iterations} "
+						f"(decode_step_timeout={_control_timeout}s)"
+					)
+				if _control_now - _control_last_warning > 5.0:
+					logging.warning(
+						"Rank %s: waiting %.1fs for step control poll_commit at decode step %s",
+						self.rank, _control_elapsed, self._cumulative_decode_iterations,
+					)
+					_control_last_warning = _control_now
 				async_dma.poll_retired_offloads()
 				_resolution = step_control.poll_commit()
 			step_control.apply(_resolution)

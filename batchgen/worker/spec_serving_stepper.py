@@ -33,6 +33,10 @@ class SpecServingControl:
 
         self.world_size, self.process_group, self.tp_size = world_size, process_group, tp_size
         self.device = torch.device(device)
+        if (world_size > 1 and self.device.type == "cuda" and dist.is_initialized()
+                and dist.get_backend(process_group) == "nccl"
+                and (process_group is None or stream is None)):
+            raise ValueError("NCCL speculative boundaries require the boundary transport's group and stream")
         with torch.inference_mode(False):
             self._gather_host = torch.empty((world_size,), dtype=torch.int64, device="cpu")
         self._gather_stream = stream
@@ -112,7 +116,6 @@ class SpecServingControl:
             if len(set(counts[start:start + self.tp_size])) != 1:
                 raise ValueError("speculative TP peers disagree on model input rows")
         self._row_counts = counts
-        self.agreed_depth = self.max_draft_k
 
     def choose_depth(self, depth, active_count):
         return min(depth if active_count else self.max_draft_k, self.agreed_depth)
@@ -210,8 +213,8 @@ class SpecServingStepper:
         return replace(result, forward_handle=SimpleNamespace(probe_tag=None),
                        device_tokens=tokens, device_token_counts=result.device_token_counts.to(torch.int32))
 
-    def retire_tokens(self, step_id, token_rows, counts):
-        self.runtime.retire_tokens(step_id, token_rows, counts)
+    def retire_tokens(self, step_id, token_rows, counts, raw_counts=None):
+        self.runtime.retire_tokens(step_id, token_rows, counts, raw_counts=raw_counts)
 
     def harvest_retired_step(self, outcome):
         original = self._launches[outcome.step_id]

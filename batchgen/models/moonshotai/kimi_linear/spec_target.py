@@ -348,7 +348,7 @@ class KimiSpecTargetInterface:
 
     @torch.no_grad()
     def prewarm_verify_graphs(self, *, primary, auxiliary, width, max_batch, max_seqlen,
-                             capture_spec, buckets=(1, 2, 4, 8, 16, 32)):
+                             capture_spec, buckets=None):
         """Called by startup after real paged storage is bound, before readiness."""
         from .verify_cuda_graph import (
             KimiVerifyGraphRunner,
@@ -360,14 +360,21 @@ class KimiSpecTargetInterface:
             return
         self._graph_prepare_attempted = True
         manager = self.kda_state_manager
-        if manager.device.type != "cuda":
-            return
+        if manager.device.type != "cuda" or self.checkpoint_budget_bytes == 0:
+            return False
         graph, reason = None, None
         try:
             if auxiliary is None:
                 raise VerifyGraphUnavailable("DSA auxiliary KV manager is missing")
             capacity = manager.get_spec_checkpoint_workspace().capacity_tokens // width
-            available = tuple(b for b in buckets if b <= min(max_batch, capacity))
+            upper = min(max_batch, capacity)
+            if buckets is None:
+                # Keep padding within the exact checkpoint/admission limit,
+                # including non-power-of-two maxima and batches above 32.
+                buckets = tuple(1 << i for i in range(upper.bit_length())) if upper > 0 else ()
+                if upper > 0 and buckets[-1] != upper:
+                    buckets += (upper,)
+            available = tuple(b for b in buckets if b <= upper)
             if not available:
                 raise VerifyGraphUnavailable("checkpoint budget cannot hold a verify graph bucket")
             metadata = {}
@@ -400,8 +407,7 @@ class KimiSpecTargetInterface:
             if graph is not None:
                 graph.release()
             self._graph_unavailable_reason = reason
-            self._warn_verify_graph(reason)
-            return False
+            raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {reason}")
         try:
             graph.capture()
         except Exception:
@@ -421,8 +427,7 @@ class KimiSpecTargetInterface:
         if reason is not None:
             graph.release()
             self._graph_unavailable_reason = reason
-            self._warn_verify_graph(reason)
-            return False
+            raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {reason}")
         self.verify_graph = graph
         return True
 
@@ -533,9 +538,21 @@ class KimiSpecTargetInterface:
                                                capture_spec=capture_spec)
         capture_layer_indices = capture_spec.target_layer_ids
         manager = self.kda_state_manager
+        from .verify_cuda_graph import synchronized_verify_rows
+
+        global_rows = synchronized_verify_rows(self.model, width)
+        if global_rows is None:
+            global_rows = batch
+        if batch > global_rows:
+            raise ValueError("local verify batch exceeds synchronized EP row bound")
         tier = manager.select_speculative_kda_tier(
-            batch, width, checkpoint_budget_bytes=checkpoint_budget_bytes
+            global_rows, width, checkpoint_budget_bytes=checkpoint_budget_bytes
         )
+        graph_buckets = getattr(self.verify_graph, "buckets", ())
+        if graph_buckets and global_rows > max(graph_buckets):
+            # Narrow transactions can fit checkpoint bytes but exceed the
+            # fixed-width captured ladder. All DP ranks must choose eager.
+            tier = "readonly_recompute"
         use_graph = (tier == "checkpoint" and mla_verify_fn is None
                      and (input_ids if inputs_embeds is None else inputs_embeds).is_cuda)
         if mla_verify_fn is None:

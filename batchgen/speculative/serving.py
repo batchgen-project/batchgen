@@ -535,9 +535,9 @@ class ServingSpecRuntime:
                              )),
         )
 
-    def retire_tokens(self, step_id, token_rows, counts):
+    def retire_tokens(self, step_id, token_rows, counts, raw_counts=None):
         uuids, staged = self.pending_taps.pop(step_id)
-        self.store.retire(uuids, staged, token_rows, counts)
+        self.store.retire(uuids, staged, token_rows, counts, raw_counts=raw_counts)
 
     def publish_cpu_completion(self, flags):
         state = self.executor.state

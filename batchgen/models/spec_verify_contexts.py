@@ -35,7 +35,13 @@ def current_gpt_verify_context():
 def bind_serving_spec_counts(*, model_name, manager, counts, device, host_counts=None,
                              width=None, max_group_rows=None):
     """Bind a host-known token layout without a device scalar readback."""
-    rows = max_group_rows if max_group_rows is not None else (max(counts, default=0) // width if width else None)
+    if width is not None:
+        if type(width) is not int or width <= 0:
+            raise ValueError("verify width must be a positive int")
+        if any(c % width != 0 for c in counts):
+            raise ValueError("rank token counts must be exact multiples of verify width")
+    rows = max_group_rows if max_group_rows is not None else (
+        max(counts, default=0) // width if width is not None else None)
     if rows is not None and hasattr(manager, "set_spec_verify_group_rows"):
         manager.set_spec_verify_group_rows(rows)
     model = getattr(manager, "model", None)
@@ -49,10 +55,9 @@ def bind_serving_spec_counts(*, model_name, manager, counts, device, host_counts
     if hasattr(manager, "set_num_tokens_per_rank"):
         manager.set_num_tokens_per_rank((max(counts, default=0) + group_size - 1) // group_size)
     if hasattr(manager, "set_rank_token_counts"):
-        # Kimi consumes only the nonempty verdict; GLM consumes device counts
-        # in its MoE padding mask. Keep the Kimi verdict on its CPU source.
-        name = model_name.lower().rsplit("/", 1)[-1]
-        target = "cpu" if name in ("kimi-k3.1", "kimi-k3.1-pro") else device
+        # Managers consuming host verdicts retain their CPU source; device
+        # padding masks receive counts on the execution device.
+        target = "cpu" if getattr(manager, "rank_token_counts_on_cpu", False) else device
         host = torch.tensor(counts, dtype=torch.int64) if host_counts is None else host_counts
         manager.set_rank_token_counts(host.to(target, non_blocking=True))
 

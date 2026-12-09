@@ -54,6 +54,24 @@ def tensor_signature(tensor):
     return KimiLinearDecodeGraph._tensor_signature(tensor)
 
 
+def synchronized_verify_rows(model, width):
+    """Read the exact host-bound EP maximum shared by tier and bucket selection."""
+    if type(width) is not int or width <= 0:
+        raise ValueError("verify width must be a positive int")
+    binding = getattr(model, "_spec_verify_counts", None)
+    if binding is None:
+        rows = getattr(ResidentEPMXFP4MoELayer, "max_group_rows", None)
+    else:
+        counts, rows = binding
+        if any(c % width != 0 for c in counts):
+            raise ValueError("rank token counts must be exact multiples of verify width")
+        if rows is None:
+            rows = max(counts, default=0) // width
+    if rows is not None and (type(rows) is not int or rows < 0):
+        raise ValueError("max_group_rows must be a nonnegative int")
+    return rows
+
+
 def verify_bucket(batch, width, tp_size, num_tokens_per_rank, buckets, *,
                   active_width=None, max_group_rows=None):
     """Choose from the synchronized EP maximum, including empty local groups.
@@ -301,6 +319,7 @@ class KimiVerifyGraphRunner:
         self.graphs = CUDAGraphManager(BatchSizeBucketing(list(self.buckets)), device=self.device)
         self.graphs.WARMUP_ITERATIONS = self.graphs.WARMUP_ITERATIONS_SUBSEQUENT = 2
         self.graphs.register_segment("kimi_verify", self.segment)
+        self.graphs.prepare_static_inputs("kimi_verify", self.buckets)
         self.allocated_bytes = self.static_bytes()
         if self.allocated_bytes + self.result_bytes >= GRAPH_MEMORY_LIMIT_BYTES:
             raise VerifyGraphUnavailable(
@@ -363,20 +382,13 @@ class KimiVerifyGraphRunner:
             for row in ctx.mla_inputs.values():
                 tensors.extend(row[k] for k in ("start_positions", "valid_token_widths", "page_table", "aux_page_table"))
         if self.graphs is not None:
-            for graph in self.graphs._graphs["kimi_verify"].values():
-                tensors.extend(graph.static_inputs.values())
+            for inputs in self.graphs._static_inputs["kimi_verify"].values():
+                tensors.extend(inputs.values())
         return sum({storage_id(t): t.untyped_storage().nbytes() for t in tensors}.values())
 
     def bucket_for_step(self, batch, active_width=None):
-        binding = getattr(self.owner.model, "_spec_verify_counts", None)
-        max_group_rows = None
-        if binding is not None:
-            counts, max_group_rows = binding
-            if max_group_rows is None:
-                w_active = self.width if active_width is None else active_width
-                if type(w_active) is not int or not 1 <= w_active <= self.width:
-                    raise ValueError("active verify width must lie within the captured width")
-                max_group_rows = max(counts, default=0) // w_active
+        w_active = self.width if active_width is None else active_width
+        max_group_rows = synchronized_verify_rows(self.owner.model, w_active)
         return verify_bucket(batch, self.width, self.tp_size,
                              ResidentEPMXFP4MoELayer.num_tokens_per_rank, self.buckets,
                              active_width=active_width, max_group_rows=max_group_rows)[0]

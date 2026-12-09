@@ -21,9 +21,9 @@ partials join the routed-expert reduction exactly once per TP shard.
 Lifecycle:
   - Installed on the kept decode instance by ``HyV4ParallelStrategyManager``.
   - ``prewarm_decode_graphs`` compiles Triton/DeepGEMM kernels and captures
-    every ``(bucket, regime)`` graph once. Vanilla captures before readiness;
-    speculative deployments that skip startup prewarm capture the same full
-    ladder on their first verify call, with an explicit warning.
+    every ``(bucket, regime)`` graph once before readiness (K1). Startup
+    prewarm is mandatory; ``forward_verify()`` raises ``RuntimeError`` if
+    the full ladder was not prewarmed.
   - Subsequent decode configures verify the reserved KV pool data pointers
     have not moved and replay the sealed ladder directly.
 """
@@ -1381,7 +1381,7 @@ class HyV4DecodeStepGraph:
         bucket = self.bucketing.get_padded_size(max(1, group_rows))
         if not self._ladder_captured:
             raise RuntimeError("HY4 verify graph was not prewarmed before readiness (K1)")
-        if not self._ladder_captured or self._graph_manager is None:
+        if self._graph_manager is None:
             raise RuntimeError("HY4 verify graph prewarm did not capture the complete ladder")
         self._require_signature(context.primary, context.auxiliary)
         st = self._statics[bucket]

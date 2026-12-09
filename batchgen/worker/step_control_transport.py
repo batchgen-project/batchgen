@@ -44,6 +44,9 @@ MODULE_CONTRACT = {
 class StepControlTransport(Protocol):
     name: str
 
+    @property
+    def stream(self) -> Any: ...
+
     def submit_vote(self, vote: StepControlVote) -> Any: ...
 
     def poll_commit(
@@ -132,6 +135,11 @@ class _ConsensusTransport:
         self._pending = None
         self._last_submitted = -1
         self._failed = False
+
+    @property
+    def stream(self):
+        """Local consensus owns no CUDA stream."""
+        return None
 
     def _begin(self, vote: StepControlVote) -> _VoteHandle:
         if self._failed:
@@ -268,6 +276,11 @@ def _process_group(dist, process_group, backend, world_size):
 
 class SideStreamNcclStepControlTransport(_ConsensusTransport):
     name = "side_stream_nccl"
+
+    @property
+    def stream(self):
+        """Stream owned by this transport's dedicated NCCL process group."""
+        return self._stream
 
     def __init__(
         self,

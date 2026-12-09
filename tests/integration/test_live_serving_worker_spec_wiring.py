@@ -229,6 +229,8 @@ def retire_step(worker, control, seqs, step):
 
 def test_committed_four_token_block_stops_at_first_cpu_repetition(tmp_path, monkeypatch):
     worker, control, seqs, store, runtime, _, host, dma = live_runtime(tmp_path, monkeypatch, rows=1)
+    retire = Mock(wraps=store.retire)
+    monkeypatch.setattr(store, "retire", retire)
     seq = seqs[0]
     seq.ignore_eos = False
     seq._rep_last_token, seq._rep_count = 9, 31
@@ -241,6 +243,8 @@ def test_committed_four_token_block_stops_at_first_cpu_repetition(tmp_path, monk
     # This runs the real retire_tokens + control.harvested after a device
     # commit of four tokens, with repetition triggered by the first one.
     assert retire_step(worker, control, seqs, 0) == [4]
+    assert retire.call_args.args[3] == [1]
+    assert retire.call_args.kwargs == {"raw_counts": [4]}
     assert seq._rep_detected and seq.eos_reached
     assert seq.decoded_length == before_length + 1
     assert worker._trajectory_decoded_tokens(seq).numel() == before_tokens + 1
@@ -277,6 +281,28 @@ def test_live_scheduler_applies_voted_depth_without_a_second_collective(tmp_path
         assert runtime.model.calls[-1].shape[1] == depth + 1
 
 
+def test_voted_zero_depth_survives_boundary_rebind_and_launch(tmp_path, monkeypatch):
+    from batchgen.contracts.decode_step import StepActionFlags
+    worker, control, seqs, _, runtime, _, _, dma = live_runtime(tmp_path, monkeypatch, rows=1)
+    control.boundary_transport = worker._step_boundary_transport
+    control.vote(0, StepActionFlags.NONE)
+    control.apply(control.poll_commit())
+    assert retire_step(worker, control, seqs, 0) == [4]
+    runtime.executor.policy.policy.acceptance_ema = 0
+    vote = control.vote(1, StepActionFlags.PHASE_INTERRUPT_REQUESTED)
+    assert vote.proposed_draft_k == 0
+    resolution = control.poll_commit()
+    control.apply(resolution)
+    assert runtime.control.agreed_depth == 0
+    dma.poll_retired_offloads()
+    control.begin_boundary_fence(1)
+    assert control.poll_boundary_fence(1)
+    control.bind(seqs, model_context_length=128)
+    assert runtime.control.agreed_depth == 0
+    assert retire_step(worker, control, seqs, 1) == [1]
+    assert runtime.model.calls[-1].shape[1] == 1
+
+
 def test_cpu_stop_discards_an_already_launched_lookahead_block(tmp_path, monkeypatch):
     worker, control, seqs, store, runtime, _, host, dma = live_runtime(tmp_path, monkeypatch, rows=1)
     seq = seqs[0]
@@ -309,14 +335,100 @@ def test_cpu_stop_discards_an_already_launched_lookahead_block(tmp_path, monkeyp
 
 def test_worker_spec_factory_borrows_only_boundary_group_and_stream(tmp_path, monkeypatch):
     worker, _, _, _, runtime, pool, _, dma = live_runtime(tmp_path, monkeypatch, rows=1)
-    worker._step_control_transport = NS(process_group=object(), _stream=object())
-    worker._step_boundary_transport = NS(process_group=object(), _stream=object())
+    worker._step_control_transport = NS(process_group=object(), stream=object())
+    worker._step_boundary_transport = NS(process_group=object(), stream=object())
     factory = worker_method('_create_serving_decode_stepper', DualKVCacheCoordinator=type('DualGPU', (), {}),
                             DualHostKVCoordinator=type('DualHost', (), {}))
     factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=pool, async_dma=dma)
     assert runtime.control.process_group is worker._step_boundary_transport.process_group
-    assert runtime.control._gather_stream is worker._step_boundary_transport._stream
+    assert runtime.control._gather_stream is worker._step_boundary_transport.stream
     assert runtime.control.process_group is not worker._step_control_transport.process_group
+
+
+def test_worker_constructs_independent_nccl_transports(monkeypatch):
+    from batchgen.worker.step_control_transport import create_step_control_transport
+    groups = []
+    def new_group(*, backend):
+        assert backend == "nccl"
+        group = object()
+        groups.append(group)
+        return group
+    monkeypatch.setattr(torch.distributed, "new_group", new_group)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda shape, **kw: empty(shape, dtype=kw["dtype"], device="cpu"))
+    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
+    construct = next(n for n in method.body if isinstance(n, ast.If)
+                     and "getattr(self, '_step_control_transport', None) is None" == ast.unparse(n.test))
+    module = ast.Module(body=[construct], type_ignores=[])
+    worker = NS(world_size=2, torch_device="cuda", _decode_attn_tp_size=lambda: 1)
+    namespace = dict(self=worker, create_step_control_transport=create_step_control_transport)
+    code = compile(ast.fix_missing_locations(module), str(SOURCE), "exec")
+    exec(code, namespace)
+    assert groups == [worker._step_control_transport.process_group, worker._step_boundary_transport.process_group]
+    assert groups[0] is not groups[1]
+    assert worker._step_control_transport.stream is not worker._step_boundary_transport.stream
+    assert LocalSingleRankStepControlTransport().stream is None
+    exec(code, namespace)
+    assert len(groups) == 2  # Transports live across decode rounds.
+
+
+def run_worker_commit_poll(worker, poll, clock, dma, *, timer=None):
+    """Compile the real worker polling block without native loop setup."""
+    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
+    loop = next(n for n in method.body if isinstance(n, ast.While))
+    start = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign)
+                 and ast.unparse(n.value) == "step_control.poll_commit()")
+    end = next(i for i in range(start, len(loop.body)) if isinstance(loop.body[i], ast.While))
+    wrapper = ast.parse("def poll_worker():\n    pass").body[0]
+    wrapper.body = [*loop.body[start:end + 1], ast.Return(value=ast.Name(id="_resolution", ctx=ast.Load()))]
+    namespace = dict(self=worker, step_control=NS(poll_commit=poll), async_dma=dma,
+                     time=NS(monotonic=clock), logging=logging, pending_async_task=None,
+                     _step_timer=timer, _step_split=None, decode_uuids=["row"], batch=[0])
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), str(SOURCE), "exec"), namespace)
+    return namespace["poll_worker"]()
+
+
+@pytest.mark.parametrize("timeout", [None, 0, -1, 30])
+def test_worker_commit_poll_warns_periodically_and_keeps_polling(caplog, timeout):
+    resolution = object()
+    poll = Mock(side_effect=[None, None, None, None, resolution])
+    clock = Mock(side_effect=[100, 106, 107, 112, 113])
+    dma = NS(poll_retired_offloads=Mock())
+    worker = NS(rank=3, args=NS(decode_step_timeout=timeout), _cumulative_decode_iterations=7,
+                _cohort_shutdown_requested=lambda: False)
+    with caplog.at_level(logging.WARNING):
+        assert run_worker_commit_poll(worker, poll, clock, dma) is resolution
+    assert [record.getMessage() for record in caplog.records] == [
+        "Rank 3: waiting 6.0s for step control poll_commit at decode step 7",
+        "Rank 3: waiting 12.0s for step control poll_commit at decode step 7",
+    ]
+    assert dma.poll_retired_offloads.call_count == 4
+
+
+def test_worker_commit_poll_times_out_dead_peer():
+    worker = NS(rank=3, args=NS(decode_step_timeout=10), _cumulative_decode_iterations=7,
+                _cohort_shutdown_requested=lambda: False)
+    poll, dma = Mock(return_value=None), NS(poll_retired_offloads=Mock())
+    with pytest.raises(TimeoutError, match=r"Rank 3: step control poll_commit timed out.*decode step 7"):
+        run_worker_commit_poll(worker, poll, Mock(side_effect=[100, 111]), dma)
+    assert poll.call_count == 1
+    dma.poll_retired_offloads.assert_not_called()
+
+
+def test_worker_commit_poll_fast_path_and_shutdown_do_not_wait():
+    resolution = object()
+    clock = Mock(side_effect=AssertionError("fast path clock"))
+    assert run_worker_commit_poll(NS(), Mock(return_value=resolution), clock, NS()) is resolution
+    worker = NS(_cohort_shutdown_requested=lambda: True, _quiesce_decode_for_cohort_shutdown=Mock())
+    timer = Mock()
+    assert run_worker_commit_poll(worker, Mock(return_value=None), Mock(side_effect=[100]), NS(), timer=timer) == (["row"], [0])
+    assert worker._cohort_shutdown_observed
+    worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+    timer.finish.assert_called_once_with(None)
 
 
 @pytest.mark.parametrize('name', ['eagle3', 'dflash'])

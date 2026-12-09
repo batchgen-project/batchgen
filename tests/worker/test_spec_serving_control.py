@@ -39,7 +39,28 @@ def test_voted_depth_is_frozen_until_next_commit_including_empty_rank(monkeypatc
     ctl.end_step()
     monkeypatch.setattr(ctl, '_gather', lambda value: [value] * 4)
     ctl.bind_rows(0)
-    assert ctl.agreed_depth == 9
+    assert ctl.agreed_depth == 3
+
+
+@pytest.mark.parametrize("depth", [0, 3, 9])
+def test_boundary_rebind_preserves_voted_depth(depth):
+    ctl = control()
+    ctl._gather = lambda value: [value] * 4
+    ctl.apply_agreed_draft_k(depth)
+    for rows in (2, 0, 1):
+        ctl.bind_rows(rows)
+        assert ctl.agreed_depth == depth
+        assert ctl.choose_depth(9, rows) == depth
+
+
+@pytest.mark.parametrize("group", [None, object()])
+def test_nccl_boundary_requires_group_and_stream_at_construction(monkeypatch, group):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda pg: "nccl")
+    # Validation must happen before any pinned-memory or CUDA allocation.
+    monkeypatch.setattr(torch, "empty", Mock(side_effect=AssertionError("allocation before validation")))
+    with pytest.raises(ValueError, match="boundary transport's group and stream"):
+        control(device="cuda", process_group=group, stream=None)
 
 
 @pytest.mark.parametrize('extra', [(), ('width',), ('max_group_rows',), ('width', 'max_group_rows')])

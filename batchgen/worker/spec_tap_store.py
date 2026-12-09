@@ -351,7 +351,7 @@ class SpecHiddenTapStore:
         self._staging_leases[id(staged[1])] = (slot, self.capture_spec)
         return staged
 
-    def retire(self, seq_uuids, staged, token_rows, counts):
+    def retire(self, seq_uuids, staged, token_rows, counts, raw_counts=None):
         """Consume only ready host buffers and append precisely accepted inputs."""
         taps, ids, selections = staged
         self._validate_taps(taps)
@@ -360,16 +360,27 @@ class SpecHiddenTapStore:
             raise ValueError("staged capture lease is absent or has different provenance")
         if not len(seq_uuids) == len(counts) == len(token_rows) == ids.shape[0]:
             raise ValueError("retired capture row counts disagree")
-        for uuid, count, tokens in zip(seq_uuids, counts, token_rows):
+        if raw_counts is not None and len(raw_counts) != len(counts):
+            raise ValueError("raw capture row counts disagree")
+        for row, (uuid, count, tokens) in enumerate(zip(seq_uuids, counts, token_rows)):
             self._validate_entry(self.entries[uuid])
             if type(count) is not int or not 0 <= count <= ids.shape[1] or count > len(tokens):
                 raise ValueError("retired capture count exceeds verified inputs")
+            if raw_counts is not None:
+                raw = raw_counts[row]
+                if type(raw) is not int or not count <= raw <= ids.shape[1]:
+                    raise ValueError("raw capture count must cover committed inputs within verified width")
         if ids.device.type != "cpu" or any(t.device.type != "cpu" for t in taps.values()):
             raise ValueError("tap retirement requires host buffers")
         for row, (uuid, count) in enumerate(zip(seq_uuids, counts)):
+            old = self.entries[uuid]
+            shortened = raw_counts is not None and count < raw_counts[row]
+            if not self.retain_selection_history and shortened:
+                # The sole staged selection belongs to the GPU-accepted tail,
+                # which CPU stopping did not commit. Never export it as a prefix.
+                old.selections.clear()
             if not count:
                 continue
-            old = self.entries[uuid]
             prev_len = old.input_ids.numel()
             old.hidden_history = {
                 layer: old.append(("tap", layer), old.hidden_history[layer], tensor[row, :count])
@@ -377,6 +388,8 @@ class SpecHiddenTapStore:
             }
             old.input_ids = old.append("ids", old.input_ids, ids[row, :count])
             old.last_token = int(token_rows[row][count - 1])
+            if not self.retain_selection_history and shortened:
+                continue
             for layer, values in selections.items():
                 if not self.retain_selection_history:
                     latest = values[row, -1:] if values.shape[1] == 1 else values[row, count - 1:count]

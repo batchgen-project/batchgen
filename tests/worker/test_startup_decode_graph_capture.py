@@ -75,6 +75,7 @@ _METHOD_NAMES = [
     "_manager_verify_graphs_persist",
     "_manager_decode_prewarm_compiles_kernels",
     "_prewarm_startup_decode_jit",
+    "_prewarm_startup_spec_graphs",
 ]
 
 
@@ -92,6 +93,8 @@ def _load(cuda=None, dist=None):
         "ExitMode": ExitMode,
         "PhaseKey": PhaseKey,
         "AttnWrapperBase": AttnWrapperBase,
+        "DualKVCacheCoordinator": type("DualKVCacheCoordinator", (), {}),
+        "post_readiness": SimpleNamespace(GRAPH_CAPTURE="graph_capture", record=lambda *args: None),
         "any_cuda_graph_requested": any_cuda_graph_requested,
         "cli_enables_whole_model_graph": cli_enables_whole_model_graph,
         "should_warmup_decode_graphs_before_decode": (
@@ -548,6 +551,7 @@ def test_speculative_startup_captures_through_runtime_and_counts_it():
     runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: events.append(("capture", kw)) or True)
     worker = SimpleNamespace(
         _ensure_spec_runtime=lambda: events.append("ensure"), _spec_runtime=runtime,
+        _manager_decode_prewarm_compiles_kernels=lambda: False,
         gpu_paged_kv_cache_manager=Dual(), model_context_length=128,
         _bind_decode_attention_metadata_for_graph_config=lambda rows: events.append(("bind", rows)),
         _record_decode_graph_capture=lambda: events.append("record"))
@@ -579,6 +583,7 @@ def test_speculative_startup_captures_manager_verify_ladder_when_runtime_decline
         gpu_paged_kv_cache_manager=Dual(),
         model_context_length=128,
         parallel_manager=pm,
+        _manager_decode_prewarm_compiles_kernels=lambda: False,
         _manager_decode_graphs_persist=lambda: True,
         _bind_decode_attention_metadata_for_graph_config=lambda rows: events.append(("bind", rows)),
         _prewarm_startup_decode_jit=lambda: events.append("manager_prewarm"),
@@ -593,3 +598,27 @@ def test_speculative_startup_captures_manager_verify_ladder_when_runtime_decline
         "manager_prewarm",
         "record",
     ]
+
+
+@pytest.mark.parametrize("runtime_graphs,manager_graphs", [(False, False), (True, False), (False, True)])
+def test_speculative_geometry_prewarm_completes_before_readiness(runtime_graphs, manager_graphs):
+    worker = _worker(GLM5, retains_decode=True, graphs=False)
+    worker.gpu_paged_kv_cache_manager = object()
+    worker._get_cuda_graph_gpu_manager = lambda: worker.gpu_paged_kv_cache_manager
+    worker._spec_settings = object()
+    worker.parallel_manager.decode_prewarm_compiles_kernels = True
+    worker._ensure_spec_runtime = lambda: None
+    worker._manager_verify_graphs_persist = lambda: manager_graphs
+    worker._spec_runtime = SimpleNamespace(
+        prewarm_verify_graphs=lambda **kw: worker.events.append("verify_prewarm") or runtime_graphs,
+    )
+    # Use the same geometry hook as vanilla, including the manager invocation.
+    worker._prewarm_decode_jit = load_worker_methods(["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    worker.parallel_manager.prewarm_decode_graphs = lambda manager, **kw: worker.events.append(
+        ("geometry_prewarm", manager, kw, worker._current_decode_max_rank_batch_size))
+    worker.prepare_deployment()
+    worker.events.append("ready")
+    geometry = [event for event in worker.events if isinstance(event, tuple) and event[0] == "geometry_prewarm"]
+    assert geometry == [("geometry_prewarm", worker._get_cuda_graph_gpu_manager(), {"decode_buckets": None}, 1)]
+    assert worker.events.index(geometry[0]) < worker.events.index("verify_prewarm") < worker.events.index("ready")
+    assert worker._graph.decode_graph_captures == int(runtime_graphs or manager_graphs)

@@ -253,8 +253,7 @@ def test_consume_deferred_spec_clamps_already_completed_row_to_zero():
 
     class DummyControl:
         executor = SimpleNamespace(
-            counts_already_committed=True,
-            retire_tokens=lambda it, tok, acc: retired_calls.append((it, acc)),
+            retire_tokens=lambda it, tok, acc, raw_counts=None: retired_calls.append((it, acc, raw_counts)),
         )
 
         def harvested(self, it, accepted, flags):
@@ -294,7 +293,7 @@ def test_consume_deferred_spec_clamps_already_completed_row_to_zero():
     )
     consume(worker, step, [[11, 12, 13], [21, 22, 23]], [3, 2])
     assert step.accepted_counts == (0, 2)
-    assert retired_calls == [(7, [0, 2])]
+    assert retired_calls == [(7, [0, 2], [3, 2])]
     assert harvested_calls == [(7, [0, 2], [True, False])]
 
 
@@ -320,3 +319,44 @@ def test_staging_views_stay_contiguous_when_width_is_smaller_than_reserved():
     assert store.entries["r0"].input_ids[-2:].tolist() == [10, 11]
     assert store.entries["r1"].input_ids[-3:].tolist() == [20, 21, 22]
     assert store.entries["r1"].selections[77][0].tolist() == list(range(8, 16))
+
+
+@pytest.mark.parametrize("count,raw", [(2, 4), (0, 4), (4, 4), (2, None)])
+def test_latest_selection_truncation_cannot_leak_through_prefix_or_mirror(count, raw):
+    spec = CaptureSpec((7,), hidden_width=4)
+    store = SpecHiddenTapStore(capture_spec=spec, retain_selection_history=False)
+    store.capture("row", CapturedHiddenStates({7: torch.zeros(3, 4)}, capture_spec=spec), torch.arange(3), 3)
+    store.entries["row"].selections[77] = torch.full((1, 8), 7, dtype=torch.int32)
+    store.reserve_staging(max_rows=1, max_width=4, tap_shapes={7: ((4,), torch.float32)},
+                          selection_widths={77: 8}, pin_memory=False)
+    staged = store.stage(CapturedHiddenStates({7: torch.ones(1, 4, 4)}, capture_spec=spec),
+                         torch.arange(3, 7)[None], {77: torch.full((1, 1, 8), 42, dtype=torch.int32)})
+    store.retire(("row",), staged, [[4, 5, 6, 7]], [count], raw_counts=None if raw is None else [raw])
+    shortened = raw is not None and count < raw
+    assert bool(store.entries["row"].selections) is not shortened
+    if not shortened:
+        assert store.entries["row"].selections[77].tolist() == [[42] * 8]
+    assert store.entries["row"].input_ids.tolist() == list(range(3 + count))
+    mirror = SpecHiddenTapStore(capture_spec=spec, retain_selection_history=False)
+    mirror.adopt_mirror(store.mirror_payload(("row",)))
+    assert bool(mirror.entries["row"].selections) is not shortened
+    store.on_sequences_finished(("row",))
+    assert store.seed_prefix("reused", list(range(3 + count))) == 3 + count
+    assert bool(store.entries["reused"].selections) is not shortened
+    _, ids = store.restore(("reused",), device="cpu")
+    assert ids.tolist() == [list(range(3 + count))]
+    assert not store._staging_busy
+
+
+def test_full_selection_history_retains_cpu_committed_prefix():
+    spec = CaptureSpec((7,), hidden_width=4)
+    store = SpecHiddenTapStore(capture_spec=spec)
+    store.capture("row", CapturedHiddenStates({7: torch.zeros(3, 4)}, capture_spec=spec), torch.arange(3), 3)
+    store.reserve_staging(max_rows=1, max_width=4, tap_shapes={7: ((4,), torch.float32)},
+                          selection_widths={77: 8}, pin_memory=False)
+    selections = torch.arange(32, dtype=torch.int32).reshape(1, 4, 8)
+    staged = store.stage(CapturedHiddenStates({7: torch.ones(1, 4, 4)}, capture_spec=spec),
+                         torch.arange(3, 7)[None], {77: selections})
+    store.retire(("row",), staged, [[4, 5, 6, 7]], [2], raw_counts=[4])
+    assert store.entries["row"].selections[77].shape == (5, 8)
+    torch.testing.assert_close(store.entries["row"].selections[77][-2:], selections[0, :2])

@@ -23,7 +23,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 import torch
 
@@ -175,6 +175,8 @@ class CUDAGraphManager:
         # segment_name → {bucket_size → CapturedGraph}
         self._graphs: Dict[str, Dict[int, CapturedGraph]] = {}
         self._segments: Dict[str, CapturableSegment] = {}
+        self._static_inputs: Dict[str, Dict[int, Dict[str, torch.Tensor]]] = {}
+        self._static_input_fill_values: Dict[str, Dict[int, Dict[str, float]]] = {}
 
         self._total_capture_time_ms: float = 0.0
         self._is_captured: bool = False
@@ -197,6 +199,28 @@ class CUDAGraphManager:
             raise ValueError(f"Segment '{name}' already registered")
         self._segments[name] = segment
         self._graphs[name] = {}
+        self._static_inputs[name] = {}
+        self._static_input_fill_values[name] = {}
+
+    def prepare_static_inputs(self, segment_name: str, buckets: Sequence[int]) -> None:
+        """Allocate inputs before collective capture; repeated preparation reuses storage."""
+        segment = self._segments[segment_name]
+        unknown = [b for b in buckets if b not in self.bucketing.bucket_sizes]
+        if unknown:
+            raise ValueError(f"Cannot prepare unknown CUDA graph buckets {unknown}")
+        for bucket in buckets:
+            if bucket in self._static_inputs[segment_name]:
+                continue
+            specs = segment.get_static_input_specs(bucket)
+            inputs = {
+                key: torch.full(spec.resolve_shape(bucket), spec.fill_value,
+                                dtype=spec.dtype, device=self.device)
+                for key, spec in specs.items()
+            }
+            self._static_inputs[segment_name][bucket] = inputs
+            self._static_input_fill_values[segment_name][bucket] = {
+                key: spec.fill_value for key, spec in specs.items()
+            }
 
     # -- Capture ------------------------------------------------------------
 
@@ -272,15 +296,10 @@ class CUDAGraphManager:
         phase_start = self._capture_memory_snapshot()
         overall_start = phase_start
 
-        # 1. Allocate static input buffers
-        input_specs = segment.get_static_input_specs(bucket_size)
-        static_inputs = {}
-        fill_values = {}
-        for key, spec in input_specs.items():
-            shape = spec.resolve_shape(bucket_size)
-            t = torch.full(shape, spec.fill_value, dtype=spec.dtype, device=self.device)
-            static_inputs[key] = t
-            fill_values[key] = spec.fill_value
+        # 1. Reuse prepared inputs. Existing callers may allocate at capture.
+        self.prepare_static_inputs(name, (bucket_size,))
+        static_inputs = self._static_inputs[name][bucket_size]
+        fill_values = self._static_input_fill_values[name][bucket_size]
         phase_start = self._record_capture_memory_phase(
             memory_record, "static_input_allocation", phase_start
         )
@@ -533,6 +552,10 @@ class CUDAGraphManager:
         """Release captured graphs and segment-owned static buffers for a bucket."""
         for graphs in self._graphs.values():
             graphs.pop(bucket_size, None)
+        for inputs in self._static_inputs.values():
+            inputs.pop(bucket_size, None)
+        for fill_values in self._static_input_fill_values.values():
+            fill_values.pop(bucket_size, None)
         for segment in self._segments.values():
             release = getattr(segment, "release_static_buffers", None)
             if release is not None:

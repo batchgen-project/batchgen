@@ -216,6 +216,8 @@ def uniform_expert_assignment(
 class KimiLinearParallelStrategyManager:
     """Parallel Strategy Manager for Kimi-Linear (KDA + NoPE-MLA hybrid)."""
 
+    rank_token_counts_on_cpu = True
+
     # The layouts this family implements (batchgen.parallel_declaration); a
     # resolved layout outside this table is refused at start-up by name. Attention
     # is replicated at group size 1 and head-parallel over the attention group
