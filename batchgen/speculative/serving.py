@@ -68,7 +68,7 @@ class ServingSpecSettings:
 
 class ServingSpecPolicy:
     def __init__(self, control, max_draft_k):
-        self.policy = create_spec_scheduling_policy()
+        self.policy = create_spec_scheduling_policy(acceptance_threshold=0.1)
         self.control = control
         self.max_draft_k = max_draft_k
 

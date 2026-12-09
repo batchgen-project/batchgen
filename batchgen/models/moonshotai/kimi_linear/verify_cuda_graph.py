@@ -340,8 +340,8 @@ class KimiVerifyGraphRunner:
         # Rank-local storage/count protocol violations are hard errors.
         if self.graphs is None:
             raise VerifyGraphUnavailable("verify graphs were not captured before readiness")
-        if context.width != self.width:
-            raise VerifyGraphUnavailable(f"verify width {context.width} differs from captured width {self.width}")
+        if not 1 <= context.width <= self.width:
+            raise VerifyGraphUnavailable(f"verify width {context.width} exceeds captured width {self.width}")
         if capture_spec != self.capture_spec:
             raise VerifyGraphUnavailable("hidden capture specification differs from startup capture")
         bucket = self.bucket_for_step(context.batch)
@@ -355,19 +355,22 @@ class KimiVerifyGraphRunner:
                 raise VerifyGraphUnavailable(f"layer {idx} KV writer has no capture-only callback")
         if capture_buffers is not None and set(capture_buffers) != set(capture_spec.target_layer_ids):
             raise ValueError("capture_buffers must cover exactly capture_layer_indices")
+        w = context.width
         hidden_input = self.owner.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         validate_capture_buffers(capture_buffers, hidden_input, None)
+        if w < self.width:
+            hidden_input = torch.nn.functional.pad(hidden_input, (0, 0, 0, self.width - w))
         self.segment.prepare(bucket, context)
         # Use the globally chosen bucket rather than the local batch in the
         # generic manager. It copies and zeros the local input tail itself.
         outputs = self.graphs.replay("kimi_verify", batch_size=bucket, inputs_embeds=hidden_input)
         context.workspace = self.segment.contexts[bucket].workspace
         b = context.batch
-        hidden = outputs["hidden_states"][:b].clone()
+        hidden = outputs["hidden_states"][:b, :w].clone()
         validate_capture_buffers(capture_buffers, hidden, self.segment.banks[bucket])
         captures = CapturedHiddenStates(capture_spec=capture_spec)
         for idx in capture_spec.target_layer_ids:
-            value = outputs[f"hidden_layer_{idx}"][:b]
+            value = outputs[f"hidden_layer_{idx}"][:b, :w]
             if capture_buffers is not None:
                 capture_buffers[idx].copy_(value)
                 value = capture_buffers[idx]
@@ -377,8 +380,8 @@ class KimiVerifyGraphRunner:
         # Offload callbacks retain these rows until asynchronous retirement.
         # Clone each compact stack once, just as whole-model decode does; a
         # later replay must not overwrite a pending step's Host KV sources.
-        staged = tuple(t[:, :b].clone() for t in self.staging)
-        attention = self.attention_staging[:, :b].clone()
+        staged = tuple(t[:, :b, :w].clone() for t in self.staging)
+        attention = self.attention_staging[:, :b, :w].clone()
         for idx, pos in self.kv_positions.items():
             k, index, scales = (t[pos] for t in staged)
             context.mla_outputs[idx] = KimiDsaGraphStep(attention[pos], k, index, scales)

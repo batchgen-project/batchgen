@@ -91,9 +91,9 @@ class KimiVerifyGraphSegment:
             context.slots >= 0, r.work_rows[:batch], -1))
         ctx.valid_token_widths.zero_()
         if context.valid_token_widths is None:
-            ctx.valid_token_widths[:batch].fill_(r.width)
+            ctx.valid_token_widths[:batch].fill_(context.width)
         else:
-            ctx.valid_token_widths[:batch].copy_(context.valid_token_widths)
+            ctx.valid_token_widths[:batch].copy_(context.valid_token_widths.clamp(max=context.width))
         r.num_valid_sequences.fill_(batch)
         copied = set()
         for layer, inputs in ctx.mla_inputs.items():
@@ -104,8 +104,11 @@ class KimiVerifyGraphSegment:
                     continue
                 copied.add(id(target))
                 target.zero_()
-                if key == "valid_token_widths" and live.get(key) is None:
-                    target[:batch].fill_(r.width)
+                if key == "valid_token_widths":
+                    if live.get(key) is None:
+                        target[:batch].fill_(context.width)
+                    else:
+                        target[:batch].copy_(live[key].clamp(max=context.width))
                 else:
                     source = live[key]
                     if target.ndim == 2:

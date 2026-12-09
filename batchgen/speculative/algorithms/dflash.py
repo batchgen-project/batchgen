@@ -195,12 +195,16 @@ class DFlashAlgorithm(AlgorithmBase):
             return
         source = getattr(view, "host_hidden_taps", taps)
         width = getattr(view, "history_width", next(iter(taps.values())).shape[1])
-        chunk = max(1, 512 // len(view.state.batch_key))
+        chunk = min(512, max(64, 4096 // len(view.state.batch_key)))
         for start in range(0, width, chunk):
             end = min(width, start + chunk)
-            local = {layer: torch.nn.functional.pad(value[:, start:end],
-                     (0, 0, 0, end - start - value[:, start:end].shape[1])).to(self.device)
-                     for layer, value in source.items()}
+            local = {}
+            for layer, value in source.items():
+                piece = value[:, start:end]
+                pad_len = (end - start) - piece.shape[1]
+                if pad_len > 0:
+                    piece = torch.nn.functional.pad(piece, (0, 0, 0, pad_len))
+                local[layer] = piece.to(self.device, non_blocking=True)
             positions = torch.arange(start, end, device=self.device)[None].expand(len(view.state.batch_key), -1)
             self.head.condition(local, positions, self.cache, view.state.batch_key,
                                 (counts - start).clamp(min=0, max=end - start))

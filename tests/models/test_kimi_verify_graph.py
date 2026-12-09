@@ -141,8 +141,9 @@ def graph_fixture(monkeypatch, *, stream_kind="post_layer_partial_sum"):
     return fixture
 
 
-def transaction(fixture, batch):
+def transaction(fixture, batch, width=None):
     r = fixture.runner
+    w = r.width if width is None else width
     slots = torch.tensor([2, 5, 1][:batch], dtype=torch.int32)
     seen = []
     def capture(*args, **kw):
@@ -152,12 +153,12 @@ def transaction(fixture, batch):
     metadata = {}
     for idx, row in r.metadata.items():
         metadata[idx] = dict(row, start_positions=torch.tensor([2, 1, 4][:batch], dtype=torch.int32),
-                             valid_token_widths=torch.full((batch,), r.width, dtype=torch.int32),
+                             valid_token_widths=torch.full((batch,), w, dtype=torch.int32),
                              num_valid_sequences=torch.tensor([batch], dtype=torch.int32),
                              page_table=torch.tensor([[1, 2], [3, 4], [5, 6]][:batch], dtype=torch.int32).reshape(batch, 2),
                              aux_page_table=torch.tensor([[1, 2], [3, 4], [5, 6]][:batch], dtype=torch.int32).reshape(batch, 2),
                              kv_writer=write, writer_capture=capture)
-    ctx = spec_target._VerifyContext(fixture.interface, fixture.mgr, slots, batch, r.width, "checkpoint",
+    ctx = spec_target._VerifyContext(fixture.interface, fixture.mgr, slots, batch, w, "checkpoint",
                                     metadata, fixture.dsa, torch.full((batch,), r.width, dtype=torch.int32))
     fixture.interface._pending = ctx
     return ctx, seen
@@ -521,3 +522,19 @@ def test_worker_phase_switch_guard_recognizes_captured_spec_verify_graphs(monkey
     assert worker._decode_graph_state_present() is False
     with pytest.raises(RuntimeError, match="tore down the captured decode graph state"):
         methods["_assert_decode_graph_state_kept"](worker, "prefill->decode")
+
+
+def test_verify_graph_replays_narrower_width_without_eager_fallback(monkeypatch):
+    f = graph_fixture(monkeypatch)
+    r = f.runner  # captured width=3
+    with torch.no_grad():
+        r.capture()
+        ctx, _ = transaction(f, 2, width=1)
+        ids = torch.tensor([[3], [5]])
+        hidden, taps = r.replay(ctx, input_ids=ids, inputs_embeds=None,
+                                capture_spec=f.capture_spec, capture_buffers=None)
+        assert hidden.shape == (2, 1, 8)
+        assert all(t.shape == (2, 1, 8) for t in taps.values())
+        bucket = r.bucket_for_step(2)
+        assert r.segment.contexts[bucket].valid_token_widths[:2].tolist() == [1, 1]
+        ctx.close()
