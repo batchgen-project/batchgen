@@ -62,14 +62,23 @@ force_host_boundary = False
 """
 
 _DISPATCH_THROUGH_REBIND = """
-(decode_uuids, batch,
- pending_async_task, pending_load_uuids,
- pending_load_local, pending_load_global,
- timing, watermark_triggered) = self._page_boundary_fast(
-    decode_uuids, batch, gpu_manager,
-    pending_async_task, pending_load_uuids,
-    pending_load_local, pending_load_global
-)
+from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+try:
+    (decode_uuids, batch,
+     pending_async_task, pending_load_uuids,
+     pending_load_local, pending_load_global,
+     timing, watermark_triggered) = self._page_boundary_fast(
+        decode_uuids, batch, gpu_manager,
+        pending_async_task, pending_load_uuids,
+        pending_load_local, pending_load_global,
+        deadline_check=_check_step_wait_deadline,
+        shutdown_probe=self._cohort_shutdown_requested,
+    )
+except BoundedCollectiveShutdown:
+    self._cohort_shutdown_observed = True
+    self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+    _step_timer.finish(_step_split)
+    return decode_uuids, batch
 self._bump_decode_row_epoch()
 self._cumulative_boundary_ms += timing.total_ms
 self._cumulative_decode_boundaries += 1
@@ -143,15 +152,18 @@ def _assert_caller_order(tree):
     assert [ast.dump(node) for node in boundary.body[start:end]] == [
         ast.dump(node) for node in through_rebind
     ]
-    assert boundary.body[start].value is dispatch[0]
+    assert boundary.body[start + 1].body[0].value is dispatch[0]
     assert boundary.body[end - 2].value is verifier[0]
     assert mapper_refs == [verifier[0].keywords[2].value]
     (decision,) = [
         node for node in ast.walk(run)
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "decide_after_page_boundary"
     ]
-    assert ast.unparse(boundary.body[end].targets[0]) == "_decision"
-    assert boundary.body[end].value is decision
+    guarded_decision = boundary.body[end]
+    assert isinstance(guarded_decision, ast.Try)
+    assert ast.unparse(guarded_decision.body[0].targets[0]) == "_decision"
+    assert guarded_decision.body[0].value is decision
+    assert ast.unparse(guarded_decision.handlers[0].type) == "BoundedCollectiveShutdown"
     assert {keyword.arg: ast.unparse(keyword.value) for keyword in decision.keywords} == {
         "watermark_triggered": "watermark_triggered",
         "timing": "timing",
@@ -179,10 +191,13 @@ def _assert_caller_order(tree):
         "sync_decode_moe_rank_counts": "self._sync_decode_moe_rank_counts",
         "rebuild_input_tokens": "self._rebuild_input_tokens",
         "host_capacity_due_all_ranks": "self._host_capacity_due_all_ranks",
+        "deadline_check": "_check_step_wait_deadline",
+        "shutdown_probe": "self._cohort_shutdown_requested",
     }
     (helper,) = [node for node in _engine_tree().body if isinstance(node, ast.FunctionDef)
                  and node.name == "decide_after_page_boundary"]
-    watermark = helper.body[1]
+    (watermark,) = [node for node in helper.body if isinstance(node, ast.If)
+                   and ast.unparse(node.test) == "watermark_triggered"]
     assert isinstance(watermark, ast.If)
     assert ast.unparse(watermark.test) == "watermark_triggered"
     assert ast.unparse(watermark.body[0]) == (
@@ -363,7 +378,7 @@ class _BoundaryWorker:
         assert sampling is self.sampling
         self.events.append("warn rows")
 
-    def _page_boundary_fast(self, uuids, batch, manager, task, *load_lists):
+    def _page_boundary_fast(self, uuids, batch, manager, task, *load_lists, deadline_check=None, shutdown_probe=None):
         assert uuids is self.initial_uuids and batch is self.initial_batch
         assert manager is self.manager and task is self.task
         assert all(actual is expected for actual, expected in zip(load_lists, self.load_lists, strict=True))
@@ -399,8 +414,10 @@ class _BoundaryWorker:
         self.events.append("watermark")
         return 0
 
-    def _put_sequences_on_hold(self, uuids):
+    def _put_sequences_on_hold(self, uuids, *, deadline_check=None, shutdown_probe=None):
         assert uuids is self.new_uuids
+        assert callable(deadline_check)
+        assert shutdown_probe == self._cohort_shutdown_requested
         self.events.append("hold")
 
 
@@ -534,3 +551,29 @@ def test_boundary_wiring_preserves_dispatch_and_shutdown_order():
     uuids, batch = _execute_boundary(worker)
     assert uuids is worker.initial_uuids and batch is worker.initial_batch
     assert worker.events == ["drain", ("_cohort_shutdown_observed", True), "quiesce"]
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_post_boundary_abort_reaches_live_worker_handler(shutdown):
+    from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+    worker = _BoundaryWorker(completed=True, failure=None)
+    worker._admission_queue = None
+    for name in ("_integrate_pending_async_load", "_poll_admissions", "_rebuild_page_table_for_batch",
+                 "_sync_decode_moe_rank_counts", "_rebuild_input_tokens", "_host_capacity_due_all_ranks"):
+        setattr(worker, name, Mock(side_effect=AssertionError("unexpected callback")))
+    error = BoundedCollectiveShutdown("hold") if shutdown else TimeoutError("hold")
+    worker._put_sequences_on_hold = Mock(side_effect=error)
+    worker._quiesce_decode_for_cohort_shutdown = Mock()
+    if shutdown:
+        assert _execute_boundary(worker) == (worker.new_uuids, worker.new_batch)
+        assert worker._cohort_shutdown_observed is True
+        worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+    else:
+        with pytest.raises(TimeoutError) as raised:
+            _execute_boundary(worker)
+        assert raised.value is error
+        assert worker._cohort_shutdown_observed is False
+        worker._quiesce_decode_for_cohort_shutdown.assert_not_called()
+    hooks = worker._put_sequences_on_hold.call_args.kwargs
+    assert callable(hooks["deadline_check"])
+    assert hooks["shutdown_probe"] == worker._cohort_shutdown_requested

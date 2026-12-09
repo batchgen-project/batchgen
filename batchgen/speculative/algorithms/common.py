@@ -795,9 +795,11 @@ class AlgorithmBase:
         probs = self._probabilities(logits)
         # Inverse CDF uses resident random draws and handles empty batches.
         cdf = probs.cumsum(-1)
-        draws = (
-            self.uniform((*probs.shape[:-1], 1), device=probs.device)
-            * cdf[..., -1:]
+        total = cdf[..., -1:]
+        # Keep draws strictly below the FP32 total, skipping zero mass.
+        draws = torch.minimum(
+            self.uniform((*probs.shape[:-1], 1), device=probs.device) * total,
+            torch.nextafter(total, torch.zeros_like(total)),
         )
         tokens = (cdf <= draws).sum(-1).clamp_max(probs.shape[-1] - 1)
         return tokens, probs

@@ -223,6 +223,11 @@ def _engine_wait(channel, synchronize, sleep=None):
               synchronize=synchronize, Event=lambda: event, current_stream=lambda device: device,
           )),
           "time": SimpleNamespace(sleep=sleep or (lambda _: pytest.fail("unexpected sleep")))}
+    import inspect
+    from batchgen.worker.bounded_collective import drain_cuda_stream_bounded
+    # Run the shared production drain against this fixture's CUDA event API.
+    exec(compile(ast.parse(inspect.getsource(drain_cuda_stream_bounded)),
+                 "drain_cuda_stream_bounded", "exec"), ns)
     exec(compile(ast.Module(body=[node], type_ignores=[]), node.name, "exec"), ns)
     ctx = SimpleNamespace(facts=SimpleNamespace(rank=0, device="cpu"))
     return lambda **kw: ns[node.name](None, ctx, async_dma=channel, **kw)

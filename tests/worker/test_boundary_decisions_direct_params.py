@@ -19,6 +19,7 @@ from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
+from batchgen.worker.bounded_collective import make_wait_probe
 from batchgen.worker.admission.context import MoeCountsOutcome, WaitOutcome
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
 
@@ -78,14 +79,23 @@ _step_timer.mark("completion")
 async_dma.require_retired_offloads()
 force_host_boundary = False
 
-(decode_uuids, batch,
- pending_async_task, pending_load_uuids,
- pending_load_local, pending_load_global,
- timing, watermark_triggered) = self._page_boundary_fast(
-    decode_uuids, batch, gpu_manager,
-    pending_async_task, pending_load_uuids,
-    pending_load_local, pending_load_global
-)
+from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+try:
+    (decode_uuids, batch,
+     pending_async_task, pending_load_uuids,
+     pending_load_local, pending_load_global,
+     timing, watermark_triggered) = self._page_boundary_fast(
+        decode_uuids, batch, gpu_manager,
+        pending_async_task, pending_load_uuids,
+        pending_load_local, pending_load_global,
+        deadline_check=_check_step_wait_deadline,
+        shutdown_probe=self._cohort_shutdown_requested,
+    )
+except BoundedCollectiveShutdown:
+    self._cohort_shutdown_observed = True
+    self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+    _step_timer.finish(_step_split)
+    return decode_uuids, batch
 # `batch` has been rebound to a new ordered row list; anything
 # keyed to the previous rows (the resident sampling tensors) is
 # now stale.
@@ -357,6 +367,8 @@ _CALLER_ARGUMENTS = {
     "sync_decode_moe_rank_counts": "self._sync_decode_moe_rank_counts",
     "rebuild_input_tokens": "self._rebuild_input_tokens",
     "host_capacity_due_all_ranks": "self._host_capacity_due_all_ranks",
+    "deadline_check": "_check_step_wait_deadline",
+    "shutdown_probe": "self._cohort_shutdown_requested",
 }
 _RESULT_LOCALS = (
     "decode_uuids", "batch", "pending_async_task", "pending_load_uuids",
@@ -400,7 +412,18 @@ def _assert_caller(tree):
     run, loop, guard = _boundary(tree)
     prefix = ast.parse(_CALLER_PREFIX).body
     _assert_statements(guard.body[:len(prefix)], prefix)
-    call, *after = guard.body[len(prefix):]
+    guarded_call, *after = guard.body[len(prefix):]
+    assert isinstance(guarded_call, ast.Try)
+    (call,) = guarded_call.body
+    (handler,) = guarded_call.handlers
+    assert ast.unparse(handler.type) == "BoundedCollectiveShutdown"
+    _assert_statements(handler.body, ast.parse("""
+self._cohort_shutdown_observed = True
+self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+_step_timer.finish(_step_split)
+return decode_uuids, batch
+""").body)
+    assert not guarded_call.orelse and not guarded_call.finalbody
     assert isinstance(call, ast.Assign)
     assert [ast.unparse(target) for target in call.targets] == ["_decision"]
     assert _calls(run, "decide_after_page_boundary") == [call.value]
@@ -446,6 +469,15 @@ def _outcome_return(control):
 
 
 class _BoundaryBody(ast.NodeTransformer):
+    def visit_Call(self, node):
+        node = self.generic_visit(node)
+        if ast.unparse(node.func) in {
+            "integrate_pending_async_load", "put_sequences_on_hold", "poll_admissions",
+            "sync_decode_moe_rank_counts", "host_capacity_due_all_ranks",
+        }:
+            node.keywords.append(ast.keyword(arg=None, value=ast.Name(id="wait_kwargs", ctx=ast.Load())))
+        return node
+
     def visit_Attribute(self, node):
         replacement = _WORKER_SPELLINGS.get(ast.unparse(node))
         if replacement is None:
@@ -475,6 +507,10 @@ def _assert_body(tree):
     groups = [sum(isinstance(node, ast.stmt) for node in ast.walk(stmt)) for stmt in baseline.body]
     assert groups[:4] + [sum(groups[4:])] == [13, 12, 13, 15, 6]
     expected = _BoundaryBody().visit(baseline).body
+    expected[:0] = ast.parse("""
+wait_kwargs = (dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+               if deadline_check is not None or shutdown_probe is not None else {})
+""").body
     expected.append(_outcome_return("_BOUNDARY_FALL_THROUGH"))
     body = helper.body[1:] if ast.get_docstring(helper) else helper.body
     _assert_statements(body, expected)
@@ -482,7 +518,8 @@ def _assert_body(tree):
     arguments = helper.args
     assert not (arguments.posonlyargs or arguments.args or arguments.vararg or arguments.kwarg)
     assert [argument.arg for argument in arguments.kwonlyargs] == list(_CALLER_ARGUMENTS)
-    assert arguments.kw_defaults == [None] * len(_CALLER_ARGUMENTS)
+    assert arguments.kw_defaults[:-2] == [None] * (len(_CALLER_ARGUMENTS) - 2)
+    assert all(ast.literal_eval(value) is None for value in arguments.kw_defaults[-2:])
     assert ast.unparse(helper.returns) == "BoundaryDecisionOutcome"
     assert not any(
         isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
@@ -511,13 +548,60 @@ def test_boundary_decision_caller_order_and_wiring():
     _assert_caller(_tree(_WORKER_SOURCE))
 
 
+@pytest.mark.parametrize("case", ["hold", "pending", "admission", "active"])
+@pytest.mark.parametrize("abort", [None, "deadline", "shutdown"])
+def test_boundary_decisions_forward_wait_hooks(case, abort):
+    from unittest.mock import Mock
+    from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+    deadline = Mock()
+    shutdown = Mock(return_value=False)
+    hooks = dict(deadline_check=deadline, shutdown_probe=shutdown)
+    seen = []
+    def callback(name, result):
+        def run(*args, **kwargs):
+            assert kwargs.pop("reason", None) == ("post_pending_load_finalize" if name == "counts" else None)
+            assert kwargs == hooks
+            seen.append(name)
+            if abort:
+                raise (TimeoutError(name) if abort == "deadline" else BoundedCollectiveShutdown(name))
+            return result
+        return run
+    pool = SimpleNamespace(get_sequences_by_status=lambda status: [], has_queueing=lambda: False)
+    kwargs = dict(
+        watermark_triggered=case == "hold", timing=FastBoundaryTimingStats(),
+        decode_uuids=[] if case == "pending" else ["row"], batch=[0],
+        pending_async_task=None, pending_load_uuids=["load"] if case in {"hold", "pending"} else [],
+        pending_load_local=[0], pending_load_global=[1], gpu_manager=None,
+        force_host_boundary=False, new_tokens=torch.empty((1, 1)), rank=1, global_batch_size=1,
+        admission_queue=object() if case == "admission" else None, global_batch=pool,
+        host_kv_page_stats=None, cumulative_decode_iterations=1, cumulative_decode_boundaries=1,
+        wait_pending_kv_append_tasks=lambda **kw: 0,
+        integrate_pending_async_load=callback("integrate", (["loaded"], [0])),
+        put_sequences_on_hold=callback("hold", None), poll_admissions=callback("admit", False),
+        rebuild_page_table_for_batch=Mock(), sync_decode_moe_rank_counts=callback("counts", 1),
+        rebuild_input_tokens=lambda batch: torch.empty((len(batch), 1)),
+        host_capacity_due_all_ranks=callback("capacity", False), **hooks,
+    )
+    if abort:
+        with pytest.raises(TimeoutError if abort == "deadline" else BoundedCollectiveShutdown):
+            decode_engine.decide_after_page_boundary(**kwargs)
+        assert len(seen) == 1
+    else:
+        outcome = decode_engine.decide_after_page_boundary(**kwargs)
+        expected = {"hold": ["integrate", "hold"], "pending": ["integrate", "counts", "capacity"],
+                    "admission": ["admit", "capacity"], "active": ["capacity"]}
+        assert seen == expected[case]
+        assert outcome.control == {"hold": "break", "pending": "continue"}.get(case, "fall_through")
+
+
 def test_boundary_decision_body_equivalence_and_signature():
     _assert_body(_tree(_ENGINE_SOURCE))
     parameters = inspect.signature(decode_engine.decide_after_page_boundary).parameters
     assert list(parameters) == list(_CALLER_ARGUMENTS)
     assert all(parameter.kind is inspect.Parameter.KEYWORD_ONLY
-               and parameter.default is inspect.Parameter.empty
-               for parameter in parameters.values())
+               and parameter.default is (None if name in {"deadline_check", "shutdown_probe"}
+                                         else inspect.Parameter.empty)
+               for name, parameter in parameters.items())
 
     outcome_type = decode_engine.BoundaryDecisionOutcome
     assert [field.name for field in fields(outcome_type)] == ["control", *_RESULT_LOCALS]
@@ -574,6 +658,9 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
     outcomes = []
 
     def decide(**kwargs):
+        # These legacy equivalence traces exercise the public no-probe API.
+        # Bounded transport and abort propagation have dedicated regressions.
+        kwargs["deadline_check"] = kwargs["shutdown_probe"] = None
         outcome = helper(**kwargs)
         outcomes.append(outcome)
         return outcome
@@ -646,7 +733,7 @@ class _BoundaryWorker:
         self.input_tokens = torch.empty((0, 1), dtype=torch.long)
         self.timing = FastBoundaryTimingStats(total_ms=2.5, total_active=len(self.uuids))
 
-    def _page_boundary_fast(self, uuids, batch, manager, *pending):
+    def _page_boundary_fast(self, uuids, batch, manager, *pending, deadline_check=None, shutdown_probe=None):
         assert manager is self.manager
         assert all(value is original for value, original in zip(pending, self.pending, strict=True))
         return self.uuids, self.rows, *self.pending, self.timing, self.watermark
@@ -1145,6 +1232,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
         _finalize_async_load_minimal=finalize, _host_capacity_due_local=local_due,
     )
     capacity_namespace = dict(
+        make_wait_probe=make_wait_probe,
         dist=dist, logging=logging, SeqEvent=SeqEvent, WaitOutcome=WaitOutcome,
         SequenceStatus=SequenceStatus, StatusEdge=StatusEdge, Transition=Transition,
         TransitionPlan=TransitionPlan, apply_or_raise=apply_or_raise,
@@ -1164,7 +1252,8 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
     worker._rank_sync_engine = SimpleNamespace()
     _bind(worker._rank_sync_engine, _RANK_SYNC_SOURCE,
           _method(sync_tree, "RankSyncEngine", "_sync_decode_moe_rank_counts"),
-          dict(torch=torch, dist=dist, MoeCountsOutcome=MoeCountsOutcome, BATCHGEN_MULTI_BATCH_DIAG=False))
+          dict(torch=torch, dist=dist, MoeCountsOutcome=MoeCountsOutcome, BATCHGEN_MULTI_BATCH_DIAG=False,
+               make_wait_probe=make_wait_probe))
 
     def transition(plan):
         assert [(t.uuid, t.to) for t in plan.transitions] == [
@@ -1282,6 +1371,8 @@ def _statement_site(node, spelling):
 def _remove_statement(node, spelling):
     body, index = _statement_site(node, spelling)
     del body[index]
+    if not body:
+        body.append(ast.Pass())
 
 
 def test_boundary_decision_mutations_are_rejected(monkeypatch):
@@ -1326,7 +1417,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
             retry.body[-1] = ast.If(test=ast.Name(id="force_host_boundary", ctx=ast.Load()),
                                     body=[retry.body[-1]], orelse=[])
         else:
-            body, index = _statement_site(helper, "put_sequences_on_hold(decode_uuids)")
+            body, index = _statement_site(helper, "put_sequences_on_hold(decode_uuids, **wait_kwargs)")
             body[index:index + 2] = [body[index + 1], body[index]]
         with pytest.raises(AssertionError):
             _assert_body(mutant)
@@ -1380,7 +1471,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
 
     _assert_publications("hold", 0)
     mutant_helper = deepcopy(_named(engine.body, ast.FunctionDef, "decide_after_page_boundary"))
-    body, index = _statement_site(mutant_helper, "put_sequences_on_hold(decode_uuids)")
+    body, index = _statement_site(mutant_helper, "put_sequences_on_hold(decode_uuids, **wait_kwargs)")
     pending_index = next(i for i, statement in enumerate(body)
                          if isinstance(statement, ast.If) and ast.unparse(statement.test) == "pending_load_uuids")
     body.insert(pending_index, body.pop(index))

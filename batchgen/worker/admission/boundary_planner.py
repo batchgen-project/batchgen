@@ -24,6 +24,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.lifespan",
         "batchgen.sequence",
         "batchgen.worker.boundary",
@@ -99,6 +100,13 @@ from typing import Callable, List
 
 import torch.distributed as dist
 
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather_object,
+    bounded_broadcast_object_list,
+    make_wait_probe,
+)
+
 from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
 from batchgen.worker.boundary import (
@@ -167,6 +175,9 @@ class BoundaryPlanner:
         gpu_manager,
         timing,
         t0: float,
+        *,
+        deadline_check=None,
+        shutdown_probe=None,
     ):
         """Gather, decide on rank 0, broadcast.
 
@@ -175,6 +186,10 @@ class BoundaryPlanner:
         carry-out reads, the host view the decision was computed against, the
         effective host chunk size, and the timer mark for the next section.
         """
+        probe = make_wait_probe(
+            "boundary planning", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
         kv = KVCapacityEngine()
         # ========== PHASE 1: SINGLE BATCHED ALL_GATHER ==========
         t0 = time.perf_counter()
@@ -349,7 +364,14 @@ class BoundaryPlanner:
         }
 
         all_payloads = [None] * ctx.facts.world_size
-        dist.all_gather_object(all_payloads, local_payload)
+        if probe is None:
+            dist.all_gather_object(all_payloads, local_payload)
+        else:
+            completed, all_payloads = bounded_all_gather_object(
+                local_payload, world_size=ctx.facts.world_size, device=ctx.facts.device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary state gather")
         payload_errors = [
             f"rank {rank_idx}: {payload.get('error')}"
             for rank_idx, payload in enumerate(all_payloads)
@@ -507,7 +529,14 @@ class BoundaryPlanner:
                     )
 
         post_gather_reports = [None] * ctx.facts.world_size
-        dist.all_gather_object(post_gather_reports, post_gather_errors)
+        if probe is None:
+            dist.all_gather_object(post_gather_reports, post_gather_errors)
+        else:
+            completed, post_gather_reports = bounded_all_gather_object(
+                post_gather_errors, world_size=ctx.facts.world_size, device=ctx.facts.device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary state gather")
         post_gather_failures = [
             f"rank {rank_idx}: {error}"
             for rank_idx, errors in enumerate(post_gather_reports)
@@ -528,7 +557,7 @@ class BoundaryPlanner:
         worker_view = ctx.host_view
         if worker_view is None:
             worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
-        per_node_host_stats = kv._gather_host_kv_stats_by_node(ctx, worker_view)
+        per_node_host_stats = kv._gather_host_kv_stats_by_node(ctx, worker_view, **wait_kwargs)
 
         if ctx.facts.rank == 0:
             try:
@@ -557,7 +586,12 @@ class BoundaryPlanner:
 
         # ========== PHASE 3: BROADCAST DECISIONS ==========
         decisions_list = [decisions]
-        dist.broadcast_object_list(decisions_list, src=0)
+        if probe is None:
+            dist.broadcast_object_list(decisions_list, src=0)
+        elif not bounded_broadcast_object_list(
+            decisions_list, src=0, rank=ctx.facts.rank, device=ctx.facts.device, probe=probe,
+        ):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary decision broadcast")
         decisions = decisions_list[0]
         if decisions.scheduler_error:
             raise RuntimeError(f"Rank {ctx.facts.rank}: {decisions.scheduler_error}")

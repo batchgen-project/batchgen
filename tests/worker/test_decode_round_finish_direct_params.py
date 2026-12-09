@@ -233,7 +233,7 @@ def test_finish_round_ready_tasks_keep_normal_cleanup(finish_inputs, actions):
 
 
 @pytest.fixture
-def real_kv_wait():
+def real_kv_wait(monkeypatch):
     # Compile the production engine body verbatim, avoiding native CUDA imports.
     # Only CUDA events and the distributed transport are replaced; tensors,
     # the DMA channel, the worker delegator and finish_decode_round are real.
@@ -242,7 +242,7 @@ def real_kv_wait():
     event = SimpleNamespace(record=Mock(), query=Mock(return_value=True))
     cuda = SimpleNamespace(
         Event=Mock(return_value=event), current_stream=Mock(return_value=object()),
-        synchronize=Mock(),
+        synchronize=Mock(), is_available=lambda: False,
     )
     dist = SimpleNamespace(
         is_initialized=Mock(return_value=True), get_backend=Mock(return_value="gloo"),
@@ -250,11 +250,25 @@ def real_kv_wait():
         all_gather_object=Mock(side_effect=AssertionError("unexpected object gather")),
     )
     tensor_api = SimpleNamespace(
-        cuda=cuda, tensor=torch.tensor, empty=torch.empty, zeros=torch.zeros,
+        cuda=cuda, tensor=torch.tensor, empty=torch.empty, zeros=torch.zeros, empty_like=torch.empty_like,
         int64=torch.int64, uint8=torch.uint8,
     )
     sleep = Mock()
+    from batchgen.worker import bounded_collective as bounded
+    monkeypatch.setattr(bounded, "torch", tensor_api)
+    monkeypatch.setattr(bounded, "dist", dist)
+    monkeypatch.setattr(bounded, "time", SimpleNamespace(sleep=sleep))
+    real_to = torch.Tensor.to
+    transfers = []
+
+    def to(tensor, device, **kwargs):
+        transfers.append(str(device))
+        return real_to(tensor, "cpu", **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
     namespace = dict(torch=tensor_api, dist=dist, json=json, WaitOutcome=WaitOutcome,
+                     bounded_all_gather_object=bounded.bounded_all_gather_object,
+                     drain_cuda_stream_bounded=bounded.drain_cuda_stream_bounded,
                      time=SimpleNamespace(sleep=sleep))
     node = method_node("_wait_pending_kv_append_tasks")
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(KV_SOURCE), "exec"), namespace)
@@ -266,7 +280,7 @@ def real_kv_wait():
     worker_wait = load_worker_methods([node.name], {})[node.name].__get__(worker)
     return SimpleNamespace(
         channel=channel, ctx=ctx, cuda=cuda, event=event, dist=dist, sleep=sleep,
-        tensor_api=tensor_api, wait=partial(engine_wait, ctx, async_dma=channel),
+        tensor_api=tensor_api, transfers=transfers, wait=partial(engine_wait, ctx, async_dma=channel),
         worker_wait=worker_wait,
     )
 
@@ -282,7 +296,7 @@ def _error_exchange(case, payloads, *, stalled_phase=None, missing_phase=None, s
     encoded = [json.dumps(p).encode("utf-8") if p is not None else b"" for p in payloads]
     works = []
 
-    def gather(out, local, *, async_op):
+    def gather(out, local, *, async_op, group=None):
         assert async_op is True
         phase = len(works) + 1
         assert phase <= 2
@@ -353,12 +367,6 @@ def nccl_kv_wait(real_kv_wait, monkeypatch):
     case.dist.get_backend.return_value = "nccl"
     monkeypatch.setenv("TORCH_NCCL_BLOCKING_WAIT", "1")
 
-    def allocate(factory, *args, **kwargs):
-        assert kwargs["device"] == case.ctx.facts.device
-        return factory(*args, **(kwargs | {"device": "cpu"}))
-
-    for name in ("tensor", "empty", "zeros"):
-        setattr(case.tensor_api, name, partial(allocate, getattr(torch, name)))
     return case
 
 
@@ -376,12 +384,12 @@ def test_nccl_kv_error_sync_orders_stream_without_work_wait(nccl_kv_wait, with_e
         assert case.wait(sync_distributed_errors=True, cohort_shutdown_probe=probe) == WaitOutcome(0)
     phases = 2 if with_errors else 1
     assert len(works) == phases
-    assert case.event.query.call_count == phases
-    assert case.event.record.call_count == phases
-    assert case.cuda.current_stream.call_args_list == [call(case.ctx.facts.device)] * phases
+    assert case.event.query.call_count == 2 * phases
+    assert case.event.record.call_count == 2 * phases
+    assert case.cuda.current_stream.call_args_list == [call(case.ctx.facts.device)] * (2 * phases)
     for work in works:
         work.block_current_stream.assert_called_once_with()
-        work.is_completed.assert_not_called()
+        assert work.is_completed.called
         work.wait.assert_not_called()
     case.cuda.synchronize.assert_not_called()
     case.dist.all_gather_object.assert_not_called()
@@ -419,14 +427,14 @@ def test_nccl_kv_stalled_error_sync_event_is_bounded(nccl_kv_wait, phase, shutdo
             case.wait(sync_distributed_errors=True, cohort_shutdown_probe=probe)
         deadline.assert_called_once_with()
     assert len(works) == phase
-    assert case.event.query.call_count == phase + 1
+    assert case.event.query.call_count == 2 * phase + 1
     for work in works:
         if stream_ordered:
             work.block_current_stream.assert_called_once_with()
             work.wait.assert_not_called()
-            work.is_completed.assert_not_called()
+            assert work.is_completed.called
         else:
-            work.is_completed.assert_called_once_with()
+            assert work.is_completed.called
             work.wait.assert_called_once_with()
     case.sleep.assert_called_once_with(0.0005)
     case.cuda.synchronize.assert_not_called()
@@ -442,12 +450,12 @@ def test_nccl_kv_error_sync_requires_work_handle(nccl_kv_wait, phase):
         case, [{"rank": 0, "errors": ["prior failure"]}, None],
         missing_phase=phase, stream_ordered=True,
     )
-    with pytest.raises(RuntimeError, match="^async KV error sync returned no Work handle$"):
+    with pytest.raises(RuntimeError, match="^async collective returned no Work handle$"):
         case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
     assert len(works) == phase
     works[-1].block_current_stream.assert_not_called()
     works[-1].wait.assert_not_called()
-    assert case.event.query.call_count == phase - 1
+    assert case.event.query.call_count == 2 * phase - 1
     assert case.channel.deferred_kv_append_wait_errors == ("prior failure",)
 
 
@@ -570,7 +578,7 @@ def test_real_kv_error_sync_requires_work_handle(real_kv_wait, phase):
     case = real_kv_wait
     case.channel.record_deferred_wait_errors(["append failed"])
     _error_exchange(case, [{"rank": 0, "errors": ["append failed"]}, None], missing_phase=phase)
-    with pytest.raises(RuntimeError, match="^async KV error sync returned no Work handle$"):
+    with pytest.raises(RuntimeError, match="^async collective returned no Work handle$"):
         case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
     assert case.channel.deferred_kv_append_wait_errors == ("append failed",)
 
@@ -620,19 +628,11 @@ def test_real_kv_error_sync_uses_backend_device(real_kv_wait, initialized, backe
     case = real_kv_wait
     case.dist.is_initialized.return_value = initialized
     case.dist.get_backend.return_value = backend
-    allocations = []
-
-    def allocate(factory, *args, **kwargs):
-        allocations.append(kwargs["device"])
-        return factory(*args, **(kwargs | {"device": "cpu"}))
-
-    for name in ("tensor", "empty", "zeros"):
-        setattr(case.tensor_api, name, partial(allocate, getattr(torch, name)))
     case.channel.record_deferred_wait_errors(["local failure"])
     _error_exchange(case, [{"rank": 0, "errors": ["local failure"]}, None])
     with pytest.raises(RuntimeError, match="local failure"):
         case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
-    assert allocations and set(allocations) == {device}
+    assert case.transfers and set(case.transfers) == {device}
     if not initialized:
         case.dist.get_backend.assert_not_called()
 
@@ -674,14 +674,11 @@ def test_real_kv_device_errors_keep_error_reporting(real_kv_wait, operation, def
     _append_task(case)
     target = getattr(case.cuda if operation in ("Event", "current_stream") else case.event, operation)
     target.side_effect = RuntimeError("CUDA failed")
-    if defer_errors:
-        assert case.wait(defer_errors=True, cohort_shutdown_probe=lambda: False) == WaitOutcome(
-            1, ("RuntimeError: CUDA failed",),
-        )
-    else:
-        with pytest.raises(RuntimeError, match="Rank 0: KV append/offload failed"):
-            case.wait(cohort_shutdown_probe=lambda: False)
-    assert not case.channel.has_pending_kv_appends()
+    with pytest.raises(RuntimeError, match="^CUDA failed$"):
+        case.wait(defer_errors=defer_errors, cohort_shutdown_probe=lambda: False)
+    # Event failure is not evidence of completion: keep sources for quiesce.
+    assert case.channel.has_pending_kv_appends()
+    assert case.channel.pending_kv_append_tensors == ("source",)
 
 
 def test_real_kv_unbounded_caller_preserves_blocking_sync(real_kv_wait):
@@ -732,3 +729,55 @@ def test_finish_round_reaches_real_bounded_kv_wait(
     if phase != "gather":
         assert case.channel.pending_kv_append_tasks == (task,)
         assert case.channel.pending_kv_append_tensors == ("source",)
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_nccl_stalled_stream_before_error_staging(nccl_kv_wait, shutdown, local_failure):
+    case = nccl_kv_wait
+    task = _append_task(case, error=RuntimeError("append failed")) if local_failure else None
+    case.event.query.return_value = False
+    def probe():
+        if case.event.query.called:
+            if shutdown:
+                return True
+            raise TimeoutError("pre-staging deadline")
+        return False
+    if shutdown:
+        outcome = case.wait(sync_distributed_errors=True, cohort_shutdown_probe=probe)
+        assert outcome.aborted_for_shutdown
+    else:
+        with pytest.raises(TimeoutError, match="pre-staging deadline"):
+            case.wait(sync_distributed_errors=True, cohort_shutdown_probe=probe)
+    case.dist.all_gather.assert_not_called()
+    assert case.transfers == []
+    if task is not None:
+        assert case.channel.pending_kv_append_tasks == (task,)
+        assert case.channel.pending_kv_append_tensors == ("source",)
+
+
+def test_failed_append_drains_stream_before_keepalive_release(real_kv_wait):
+    case = real_kv_wait
+    task = _append_task(case, error=RuntimeError("append failed"))
+    def ready():
+        assert case.channel.pending_kv_append_tasks == (task,)
+        assert case.channel.pending_kv_append_tensors == ("source",)
+        return True
+    case.event.query.side_effect = ready
+    with pytest.raises(RuntimeError, match="append failed"):
+        case.wait(cohort_shutdown_probe=lambda: False)
+    case.event.query.assert_called_once_with()
+    assert not case.channel.has_pending_kv_appends()
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_kv_nccl_work_exception_surfaces_during_event(nccl_kv_wait, ready):
+    case = nccl_kv_wait
+    work = SimpleNamespace(block_current_stream=Mock(), is_completed=Mock(return_value=True),
+                           exception=Mock(return_value=RuntimeError("NCCL failed")), wait=Mock())
+    case.dist.all_gather.side_effect = lambda *args, **kwargs: work
+    case.event.query.side_effect = lambda: ready if case.dist.all_gather.called else True
+    with pytest.raises(RuntimeError, match="^NCCL failed$"):
+        case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
+    work.wait.assert_not_called()
+    case.sleep.assert_not_called()

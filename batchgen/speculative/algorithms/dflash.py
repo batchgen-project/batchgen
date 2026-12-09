@@ -414,8 +414,14 @@ class DFlash2CandidateSelector(nn.Module):
                 safe_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
                 shifted_scores = scores - safe_max
                 probabilities = (shifted_scores / safe_temp[:, None]).softmax(-1)
-                draws = uniform((batch, 1), device=logits.device)
-                index = (draws >= probabilities.cumsum(-1)).sum(-1).clamp_max(self.top_k - 1)
+                cdf = probabilities.cumsum(-1)
+                total = cdf[..., -1:]
+                # Keep draws strictly below the FP32 total, skipping zero mass.
+                draws = torch.minimum(
+                    uniform((batch, 1), device=logits.device) * total,
+                    torch.nextafter(total, torch.zeros_like(total)),
+                )
+                index = (cdf <= draws).sum(-1).clamp_max(self.top_k - 1)
                 index = torch.where(row_greedy, scores.argmax(-1), index)
                 point_mass = torch.zeros_like(probabilities).scatter(-1, index[:, None], 1.0)
                 probabilities = torch.where(row_greedy[:, None], point_mass, probabilities)

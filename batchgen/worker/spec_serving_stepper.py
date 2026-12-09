@@ -6,6 +6,8 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 
+from batchgen.worker.bounded_collective import check_dist_work_error
+
 import torch
 import torch.distributed as dist
 
@@ -18,7 +20,8 @@ MODULE_CONTRACT = {
     "purpose": "Connect a composed multi-token runtime to serving row rebinding and CPU readback retirement.",
     "state_lifetime": "round",
     "owned_mutable_state": ("SpecServingStepper.executor", "SpecServingStepper._launches"),
-    "allowed_collaborators": ("batchgen.worker.async_dma_channel",),
+    "allowed_collaborators": (
+        "batchgen.worker.bounded_collective","batchgen.worker.async_dma_channel",),
 }
 
 
@@ -121,7 +124,7 @@ class SpecServingControl:
                         work.block_current_stream()
                     else:
                         self._poll_gather(work.is_completed,
-                                          deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+                                          deadline_check=deadline_check, shutdown_probe=shutdown_probe, work=work)
                         work.wait()
                 self._gather_pinned.copy_(torch.cat(self._gather_dev_list), non_blocking=True)
                 self._gather_event.record(self._gather_stream)
@@ -129,7 +132,8 @@ class SpecServingControl:
                 self._gather_event.synchronize()
             else:
                 self._poll_gather(self._gather_event.query,
-                                  deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+                                  deadline_check=deadline_check, shutdown_probe=shutdown_probe, work=work)
+                check_dist_work_error(work)
             return [int(v) for v in self._gather_pinned.tolist()]
         local = torch.tensor([value], dtype=torch.int64, device=gather_device)
         gathered = [torch.empty_like(local) for _ in range(self.world_size)]
@@ -140,16 +144,19 @@ class SpecServingControl:
             if work is None:
                 raise RuntimeError("async boundary spec gather returned no Work handle")
             self._poll_gather(work.is_completed,
-                              deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+                              deadline_check=deadline_check, shutdown_probe=shutdown_probe, work=work)
             work.wait()
+            check_dist_work_error(work)
         # Host-visible agreement is required before launching model collectives.
         self._gather_host.copy_(torch.cat(gathered))
         return [int(v) for v in self._gather_host.tolist()]
 
     @staticmethod
-    def _poll_gather(ready, *, deadline_check, shutdown_probe):
+    def _poll_gather(ready, *, deadline_check, shutdown_probe, work=None):
         spins = 0
         while not ready():
+            if work is not None:
+                check_dist_work_error(work)
             if shutdown_probe is not None and shutdown_probe():
                 raise BoundaryGatherShutdown("cohort shutdown during boundary spec gather")
             if deadline_check is not None:
@@ -157,6 +164,8 @@ class SpecServingControl:
             spins += 1
             if spins >= 64:
                 time.sleep(0.0005)
+        if work is not None:
+            check_dist_work_error(work)
 
     def bind_rows(self, count, *, deadline_check=None, shutdown_probe=None):
         """Exchange host-known membership before any native forward calls."""

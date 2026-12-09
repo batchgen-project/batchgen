@@ -100,13 +100,13 @@ def worker_methods():
     )
 
 
-def test_all_dispatch_parameters_are_required_and_keyword_only(inputs):
+def test_dispatch_inputs_are_required_and_wait_hooks_optional(inputs):
     parameters = signature(dispatch_page_boundary).parameters
-    assert tuple(parameters) == tuple(inputs)
-    assert all(
-        parameter.kind is Parameter.KEYWORD_ONLY and parameter.default is Parameter.empty
-        for parameter in parameters.values()
-    )
+    assert tuple(parameters) == (*inputs, "deadline_check", "shutdown_probe")
+    assert all(parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values())
+    assert all(parameters[name].default is Parameter.empty for name in inputs)
+    assert parameters["deadline_check"].default is None
+    assert parameters["shutdown_probe"].default is None
     assert PageBoundaryOutcome.__dataclass_params__.frozen
 
 

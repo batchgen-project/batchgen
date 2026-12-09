@@ -49,6 +49,109 @@ def algorithm_for(parameters=None, *, sampling="stochastic", vocab_size=2):
     return algorithm
 
 
+def test_selector_top32_trailing_zero_probability_proposal_is_accepted():
+    selector = DFlash2CandidateSelector(SimpleNamespace(
+        selector_top_k=32, vocab_size=32, hidden_size=2, selector_rank=1,
+    ))
+    logits = torch.tensor([[[1.0, 0.0, -1.0] + [-1000.0] * 29]]).expand(2, 2, -1)
+    with NoHostReadback():
+        tokens, probs = selector(
+            torch.ones(2, 2, 2), logits, torch.zeros(2, dtype=torch.int64),
+            temperature=torch.ones(2), greedy=torch.zeros(2, dtype=torch.bool),
+            uniform=lambda shape, **kw: torch.full(shape, 1.0 - 2 ** -24, **kw),
+        )
+    # The unscaled upper-endpoint draw used to skip the whole CDF and clamp
+    # to a trailing candidate whose softmax probability underflowed to zero.
+    assert (probs.cumsum(-1)[..., -1] < 1.0 - 2 ** -24).all()
+    assert (probs[..., 3:] == 0).all()
+    assert (probs.gather(-1, tokens[..., None]) > 0).all()
+    result = stochastic_chain_accept(
+        tokens, probs, torch.cat((probs, probs[:, -1:]), dim=1),
+        uniform_samples=torch.full((2, 3), 0.5),
+        row_finished_mask=torch.zeros(2, dtype=torch.bool),
+        remaining_budget=torch.full((2,), 3, dtype=torch.int64),
+    )
+    assert torch.equal(result.tokens[:, :2], tokens)
+    assert torch.equal(result.counts, torch.full((2,), 3))
+
+
+@pytest.mark.parametrize("draw", [0.0, 1.0 - 2 ** -24])
+@pytest.mark.parametrize("zero_logit", [-1000.0, -torch.inf], ids=["underflow", "masked"])
+@pytest.mark.parametrize("with_positions", [False, True], ids=["BV", "BMV"])
+@pytest.mark.parametrize("request_params", [False, True], ids=["scalar", "per-request"])
+def test_sample_skips_zero_probability_candidates(draw, zero_logit, with_positions, request_params):
+    logits = torch.tensor([[zero_logit, 1.0, zero_logit]]).expand(2, -1)
+    if with_positions:
+        logits = logits[:, None].expand(-1, 3, -1)
+    params = (torch.ones(2), torch.ones(2), torch.zeros(2, dtype=torch.int64))
+    algorithm = algorithm_for(params if request_params else None, vocab_size=3)
+    algorithm.uniform = lambda shape, **kw: torch.full(shape, draw, **kw)
+    with NoHostReadback():
+        tokens, probs = algorithm._sample(logits)
+    assert torch.equal(tokens, torch.ones_like(tokens))
+    assert torch.isfinite(logits.gather(-1, tokens[..., None])).all()
+    assert torch.equal(probs, F.one_hot(tokens, 3).float())
+
+
+@pytest.mark.parametrize("draw", [0.0, 1.0 - 2 ** -24])
+@pytest.mark.parametrize("zero_logit", [-1000.0, -torch.inf], ids=["underflow", "masked"])
+def test_selector_skips_zero_probability_candidates(draw, zero_logit):
+    selector = DFlash2CandidateSelector(SimpleNamespace(
+        selector_top_k=3, vocab_size=3, hidden_size=2, selector_rank=1,
+    ))
+    logits = torch.tensor([[[zero_logit, 1.0, zero_logit]]]).expand(2, 3, -1)
+    with NoHostReadback():
+        tokens, probs = selector(
+            torch.ones(2, 3, 2), logits, torch.zeros(2, dtype=torch.int64),
+            temperature=torch.ones(2), greedy=torch.zeros(2, dtype=torch.bool),
+            uniform=lambda shape, **kw: torch.full(shape, draw, **kw),
+        )
+    assert torch.equal(tokens, torch.ones_like(tokens))
+    assert torch.isfinite(logits.gather(-1, tokens[..., None])).all()
+    assert torch.equal(probs, F.one_hot(tokens, 3).float())
+
+
+@pytest.mark.parametrize("draw", [0.0, 1.0 - 2 ** -24])
+def test_selector_skips_leading_zero_after_conditional_update(draw):
+    selector = DFlash2CandidateSelector(SimpleNamespace(
+        selector_top_k=3, vocab_size=3, hidden_size=2, selector_rank=1,
+    ))
+    # Top-k retains IDs [0, 1, 2]. The learned update then makes the scores
+    # [-1000, 1, -1000], so the leading zero remains first in CDF order.
+    with torch.no_grad():
+        selector.hidden_projection.weight.fill_(0.5)
+        selector.predecessor_codebook.fill_(1.0)
+        selector.successor_codebook.copy_(torch.tensor([[-1003.0], [-1.0], [-1001.0]]))
+    with NoHostReadback():
+        tokens, probs = selector(
+            torch.ones(2, 3, 2), torch.tensor([[[3.0, 2.0, 1.0]]]).expand(2, 3, -1),
+            torch.zeros(2, dtype=torch.int64),
+            temperature=torch.ones(2), greedy=torch.zeros(2, dtype=torch.bool),
+            uniform=lambda shape, **kw: torch.full(shape, draw, **kw),
+        )
+    assert torch.equal(tokens, torch.ones_like(tokens))
+    assert torch.equal(probs, F.one_hot(tokens, 3).float())
+
+
+@pytest.mark.parametrize("with_positions", [False, True], ids=["BV", "BMV"])
+def test_sample_caps_draw_when_fp32_product_rounds_to_total(monkeypatch, with_positions):
+    # A subnormal positive mass makes u * total round back up to total.
+    # Supply it at the probability boundary to exercise the cap directly.
+    tiny = torch.nextafter(torch.tensor(0.0), torch.tensor(1.0))
+    probs = torch.stack((torch.zeros_like(tiny), tiny, torch.zeros_like(tiny)))[None]
+    if with_positions:
+        probs = probs[:, None].expand(2, 3, -1)
+    total = probs.sum(-1, keepdim=True)
+    assert torch.equal((1.0 - 2 ** -24) * total, total)
+    algorithm = algorithm_for(vocab_size=3)
+    monkeypatch.setattr(algorithm, "_probabilities", lambda logits: probs)
+    algorithm.uniform = lambda shape, **kw: torch.full(shape, 1.0 - 2 ** -24, **kw)
+    with NoHostReadback():
+        tokens, sampled_probs = algorithm._sample(torch.zeros_like(probs))
+    assert torch.equal(tokens, torch.ones_like(tokens))
+    assert (sampled_probs.gather(-1, tokens[..., None]) > 0).all()
+
+
 def vanilla_distribution(logits, parameters, monkeypatch):
     """Capture the real vanilla sampler's final probabilities before its draw."""
     vocab = logits.shape[-1]

@@ -1092,7 +1092,7 @@ def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=Fa
                page_table_verified_this_batch=False, readback_ring=ring,
                bad_rows_drain_due=False, heartbeat_last_time=0, heartbeat_tokens=0, hkv_last_time=0,
                step_split=engine.new_decode_step_split(), forward_event_ring=fwd, probe_mismatch_logged=False)
-    def boundary(*args):
+    def boundary(*args, **kwargs):
         runtime.on_sequences_finished((seq.global_idx,))
         return [], [], None, [], [], [], NS(total_ms=0), False
     worker._page_boundary_fast = boundary
@@ -1161,7 +1161,7 @@ def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=Fa
 def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypatch):
     case = live_decode_loop(tmp_path, monkeypatch)
 
-    def boundary(*args):
+    def boundary(*args, **kwargs):
         assert case.deliveries == [(case.seq.global_idx, 2)]
         assert sum(call['token_counts'][0] for call in case.host.calls) == 1
         assert not case.dma.has_pending_offload_slots()
@@ -1205,7 +1205,7 @@ def test_pipelined_vote_boundary_clears_pending_and_uses_current_batch(tmp_path,
     flags = Mock(wraps=case.worker._collect_step_control_flags)
     case.worker._collect_step_control_flags = flags
 
-    def boundary(*args):
+    def boundary(*args, **kwargs):
         scheduler = case.schedulers[0]
         assert scheduler.controller._pending is None
         case.events.append(("boundary", case.worker._cumulative_decode_iterations))
@@ -2102,3 +2102,199 @@ def test_shutdown_transport_reset_waits_for_both_streams_and_reuses_groups(monke
         assert worker._step_control_transport is transports[0]
         assert worker._step_boundary_transport is transports[1]
         assert all(t._pending is not None for t in transports)
+
+
+def run_worker_page_collectives(worker, clock, *, pending_load=None):
+    """Run the actual fence, page boundary dispatch, and shutdown catch."""
+    bind_worker_deadline(worker, clock)
+    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef)
+                  and n.name == '_run_decoupled_gpu_decode')
+    loop = next(n for n in method.body if isinstance(n, ast.While))
+    boundary = next(n for n in loop.body if isinstance(n, ast.If)
+                    and ast.unparse(n.test) == '_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS')
+    start = next(i for i, n in enumerate(boundary.body) if isinstance(n, ast.Expr)
+                 and isinstance(n.value, ast.Call)
+                 and ast.unparse(n.value.func) == 'step_control.begin_boundary_fence')
+    stop = next(i for i, n in enumerate(boundary.body) if isinstance(n, ast.Try)
+                and any(isinstance(x, ast.Call) and ast.unparse(x.func) == 'self._page_boundary_fast'
+                        for x in ast.walk(n)))
+    wrapper = ast.parse('def page_boundary(decode_uuids, batch, pending_async_task, pending_load_uuids, pending_load_local, pending_load_global):\n    pass').body[0]
+    wrapper.body = [*step_wait_setup(loop), *boundary.body[start:stop + 1],
+                    ast.Return(value=ast.Constant('complete'))]
+    namespace = dict(self=worker, step_control=worker.control, async_dma=worker.dma,
+                     time=NS(monotonic=clock), logging=logging,
+                     pending_async_task=pending_load, _step_timer=worker.timer, _step_split=None,
+                     decode_uuids=['row-0'], batch=[0], gpu_manager=worker.manager,
+                     pending_load_uuids=['row-0'] if pending_load else [],
+                     pending_load_local=[0] if pending_load else [],
+                     pending_load_global=[0] if pending_load else [])
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
+                 str(SOURCE), 'exec'), namespace)
+    return namespace['page_boundary'](**{name: namespace[name] for name in (
+        'decode_uuids', 'batch', 'pending_async_task', 'pending_load_uuids', 'pending_load_local', 'pending_load_global',
+    )})
+
+
+def page_collective_case(monkeypatch, stall_at, shutdown):
+    """Real dispatch/planner/KV stats with a peer that stops at one transport op."""
+    from batchgen.continuous_batching import FastBoundaryTimingStats
+    from batchgen.worker import bounded_collective as bounded, decode_engine as engine
+    import importlib.util
+    import sys
+    from dataclasses import dataclass
+    from types import ModuleType
+    from batchgen.worker.boundary import BoundaryDecisions
+    from batchgen.worker.kv_manager import KVCacheManager, WatermarkTriggerRequest
+    from batchgen.sequence import SequenceStatus
+
+    # Match this suite's worker source loader: execute the real KV methods,
+    # excluding native module initialization that needs UCX and CUDA libraries.
+    kv_source = ROOT / 'batchgen/worker/kv_capacity_engine.py'
+    kv_tree = ast.parse(kv_source.read_text())
+    kv_class = next(n for n in kv_tree.body if isinstance(n, ast.ClassDef) and n.name == 'KVCapacityEngine')
+    kv_class.body = [n for n in kv_class.body if isinstance(n, ast.FunctionDef) and n.name in {
+        '_gather_host_kv_stats_by_node', '_check_host_kv_watermark_trigger', '_make_watermark_trigger_request',
+    }]
+    outcomes = [n for n in kv_tree.body if isinstance(n, ast.ClassDef) and n.name == 'WatermarkTriggerOutcome']
+    kv_module = ModuleType('batchgen.worker.kv_capacity_engine')
+    kv_module.__dict__.update(vars(bounded) | dict(__name__=kv_module.__name__,
+        dataclass=dataclass, GPU_KV_UNCHANGED=object(), logging=logging,
+        KVCacheManager=KVCacheManager, WatermarkTriggerRequest=WatermarkTriggerRequest,
+        SequenceStatus=SequenceStatus))
+    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
+    future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[future, *outcomes, kv_class], type_ignores=[])),
+                 str(kv_source), 'exec'), vars(kv_module))
+    KVCapacityEngine = kv_module.KVCapacityEngine
+    KVCapacityEngine._get_effective_chunk_size = lambda self, ctx: 64
+    spec = importlib.util.spec_from_file_location('batchgen.worker.admission.boundary_planner',
+                                                 ROOT / 'batchgen/worker/admission/boundary_planner.py')
+    planner = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, planner)
+    spec.loader.exec_module(planner)
+
+    state = NS(stalled=False, gathers=0, broadcasts=0, barriers=0, works=[])
+    seq = sequence()
+    seq.decode_dp_group = 0
+    seq.validate_metadata = Mock()  # This fixture isolates transport, not metadata validation.
+    pool = NS(get_sequence=lambda uuid: seq, get_sequences_by_status=lambda status: [])
+    host_view = NS(get_stats=lambda: NS(num_free_pages=128, num_total_pages=256))
+    facts = NS(rank=0, world_size=2, device='cpu', local_rank=0, local_world_size=2,
+               attn_tp_size=2, max_step_tokens=1, crossing_reserve_pages=0, enable_prefix_cache=False,
+               rank_ctx=NS(num_nodes=1, node_of=lambda rank: 0))
+    ctx = NS(facts=facts, host_view=host_view, core_engine=NS(),
+             sched=NS(pool=pool, seq_table=NS(uuid_to_local={'row-0': 0}),
+                      trajectories=NS(trajectory_book=None, has_sequence=lambda uuid: False)))
+    decisions = BoundaryDecisions(
+        completed_uuids=[], active_uuids=['row-0'], host_growth_uuids=[], host_growth_pages=[],
+        growth_feasible=True, host_evicted_uuids=[], onhold_uuids=[], seqs_needing_extension=[],
+        new_load_uuids=[], decode_uuids_final=['row-0'])
+    monkeypatch.setattr(KVCapacityEngine, '_get_effective_chunk_size', lambda self, ctx: 64)
+    monkeypatch.setattr(planner, '_compute_decisions', lambda *args: decisions)
+
+    worker = NS(rank=0, world_size=2, torch_device='cpu', core_engine=NS(), global_batch=pool,
+                _local_to_uuid_map={0: 'row-0'}, args=NS(decode_step_timeout=10),
+                _cumulative_decode_iterations=7, _cohort_shutdown_observed=False,
+                _cohort_shutdown_requested=lambda: shutdown and state.stalled,
+                _quiesce_decode_for_cohort_shutdown=Mock(), _decode_phase_context=lambda: ctx,
+                _is_sequence_completed=lambda seq: False, _decode_padding_bsz=0,
+                _require_decode_tokens_read=Mock(), _rebuild_page_table_for_batch=Mock(),
+                _local_indices_to_global_seq_ids=lambda batch: batch,
+                _get_local_indices_for_uuids=lambda uuids: [0], _advance_boundary_count=lambda: 1,
+                _get_effective_chunk_size=lambda: 64, _kv_capacity_engine=KVCapacityEngine(),
+                _host_kv_watermark_context=lambda: NS(
+                    enable_decode_preemption=bool(stall_at and 'watermark' in stall_at),
+                    local_rank=1, world_size=2),
+                _get_host_kv_utilization=Mock(), _credit_reclaimable_prefix_pages=Mock())
+    worker.dma = NS(require_retired_offloads=Mock(return_value=0))
+    worker._ensure_async_dma = lambda: worker.dma
+    worker.manager = NS(is_initialized=True, config=NS(num_pages=128),
+                        free_page_count_fast=lambda: 64, count_exclusive_gpu_pages=lambda index: 64,
+                        page_table_slot_order=[0], page_table_gpu_table=None)
+    worker.control = NS(begin_boundary_fence=Mock(), poll_boundary_fence=Mock(return_value=True),
+                        flush_completions=Mock(return_value=True))
+    worker.timer = Mock()
+    worker._finalize_async_load_minimal = Mock(return_value=(['row-0'], [0]))
+    worker._apply_boundary_decisions = Mock(return_value=(['row-0'], [0], None, [], [], [], False))
+    worker._sync_decode_moe_rank_counts = Mock()
+    worker._plan_boundary = worker_method('_plan_boundary').__get__(worker)
+    worker._page_boundary_fast = worker_method(
+        '_page_boundary_fast', dispatch_page_boundary=engine.dispatch_page_boundary,
+        FastBoundaryTimingStats=FastBoundaryTimingStats, BATCHGEN_CB_DEBUG=False).__get__(worker)
+
+    def work_for(label):
+        state.stalled = label == stall_at
+        work = NS(is_completed=Mock(return_value=not state.stalled),
+                  exception=Mock(return_value=None), wait=Mock())
+        state.works.append(work)
+        return work
+
+    def gather(outputs, local, *, group, async_op):
+        assert async_op and group is None
+        state.gathers += 1
+        labels = {1: 'uuid length', 2: 'uuid payload', 3: 'planner length', 4: 'planner payload',
+                  5: 'validation length', 6: 'validation payload', 7: 'host stats', 8: 'watermark length'}
+        for out in outputs:
+            out.copy_(local)
+        if state.gathers == 7:
+            outputs[1].fill_(-1)  # Only the node leader publishes host allocator stats.
+        return work_for(labels[state.gathers])
+
+    def broadcast(tensor, *, src, group, async_op):
+        assert async_op and group is None and src == 0
+        state.broadcasts += 1
+        return work_for('broadcast length' if state.broadcasts == 1 else 'broadcast payload')
+
+    def barrier(*, group, async_op):
+        assert async_op and group is None
+        state.barriers += 1
+        return work_for('load barrier' if stall_at == 'load barrier' else 'final barrier')
+
+    monkeypatch.setattr(bounded.dist, 'is_initialized', lambda: True)
+    monkeypatch.setattr(bounded.dist, 'get_world_size', lambda group=None: 2)
+    monkeypatch.setattr(bounded.dist, 'get_backend', lambda group=None: 'gloo')
+    monkeypatch.setattr(bounded.dist, 'all_gather', gather)
+    monkeypatch.setattr(bounded.dist, 'broadcast', broadcast)
+    monkeypatch.setattr(bounded.dist, 'barrier', barrier)
+    clock = Mock(side_effect=lambda: 111 if state.stalled else 100)
+    return worker, state, clock
+
+
+@pytest.mark.parametrize('stall_at', [
+    'uuid length', 'uuid payload', 'load barrier', 'planner length', 'planner payload',
+    'validation length', 'validation payload', 'host stats', 'broadcast length',
+    'broadcast payload', 'final barrier', 'watermark length',
+])
+@pytest.mark.parametrize('shutdown', [False, True])
+def test_page_collectives_after_fence_use_worker_deadline_and_quiesce(monkeypatch, stall_at, shutdown):
+    worker, state, clock = page_collective_case(monkeypatch, stall_at, shutdown)
+    pending = NS(done=Mock(return_value=True), result=Mock()) if stall_at == 'load barrier' else None
+    if shutdown:
+        assert run_worker_page_collectives(worker, clock, pending_load=pending) == (['row-0'], [0])
+        assert worker._cohort_shutdown_observed
+        worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(pending)
+        worker.timer.finish.assert_called_once_with(None)
+    else:
+        with pytest.raises(TimeoutError, match=r'timed out.*decode step 7.*decode_step_timeout=10'):
+            run_worker_page_collectives(worker, clock, pending_load=pending)
+        worker._quiesce_decode_for_cohort_shutdown.assert_not_called()
+        worker.timer.finish.assert_not_called()
+    worker.control.poll_boundary_fence.assert_called_once_with(7)
+    assert state.stalled
+    state.works[-1].wait.assert_not_called()
+    if stall_at == 'load barrier':
+        worker._finalize_async_load_minimal.assert_not_called()
+    if 'broadcast' in stall_at:
+        worker._apply_boundary_decisions.assert_not_called()
+
+
+def test_page_collectives_complete_and_forward_same_hooks(monkeypatch):
+    worker, state, clock = page_collective_case(monkeypatch, None, False)
+    assert run_worker_page_collectives(worker, clock) == 'complete'
+    assert state.gathers == 7 and state.broadcasts == 2 and state.barriers == 1
+    hooks = worker._apply_boundary_decisions.call_args.kwargs
+    assert callable(hooks['deadline_check'])
+    assert hooks['shutdown_probe'] == worker._cohort_shutdown_requested
+    sync_hooks = worker._sync_decode_moe_rank_counts.call_args.kwargs
+    assert sync_hooks['deadline_check'] is hooks['deadline_check']
+    assert sync_hooks['shutdown_probe'] is hooks['shutdown_probe']

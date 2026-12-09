@@ -11,6 +11,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "round",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.eventlog.counters",
         "batchgen.lifespan",
         "batchgen.prefill.batch_order",
@@ -72,6 +73,7 @@ MODULE_CONTRACT = {
         "new_tokens.shape",
         "pending_async_load_task.done",
         "pending_async_load_task.result",
+        "pending_async_task.done",
         "pending_async_task.wait",
         "pending_step.local_iteration",
         "probe.before_replay",
@@ -144,6 +146,13 @@ from typing import Any, Callable, List, Mapping
 
 import torch
 import torch.distributed as dist
+
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather_object,
+    bounded_barrier,
+    make_wait_probe,
+)
 
 from batchgen import lifespan
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
@@ -677,10 +686,16 @@ def dispatch_page_boundary(
     get_effective_chunk_size,
     check_host_kv_watermark_trigger,
     timing,
+    deadline_check=None,
+    shutdown_probe=None,
 ) -> PageBoundaryOutcome:
     # Completion, eviction and load decisions read every row's stop state;
     # a deferred step's tokens must already be consumed on this rank.
     require_decode_tokens_read("_page_boundary_fast")
+    probe = make_wait_probe(
+        "page boundary", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+    )
+    wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
     boundary_start = time.perf_counter()
 
     # ========== PHASE 0: Wait for pending async operations ==========
@@ -697,7 +712,14 @@ def dispatch_page_boundary(
     if world_size > 1:
         local_decode_set = tuple(sorted(set(decode_uuids)))
         all_decode_sets = [None] * world_size
-        dist.all_gather_object(all_decode_sets, local_decode_set)
+        if probe is None:
+            dist.all_gather_object(all_decode_sets, local_decode_set)
+        else:
+            completed, all_decode_sets = bounded_all_gather_object(
+                local_decode_set, world_size=world_size, device=torch_device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID gather")
         all_sets_equal = all(s == local_decode_set for s in all_decode_sets if s is not None)
         if not all_sets_equal:
             logging.error(
@@ -727,7 +749,10 @@ def dispatch_page_boundary(
         timing.wait_async_load_ms = (time.perf_counter() - t0) * 1000
 
         # barrier ensures all ranks finish async load before continuing
-        dist.barrier()
+        if probe is None:
+            dist.barrier()
+        elif not bounded_barrier(device=torch_device, probe=probe):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary load barrier")
 
         t0 = time.perf_counter()
         decode_uuids, batch = finalize_async_load_minimal(
@@ -756,7 +781,7 @@ def dispatch_page_boundary(
         return PageBoundaryOutcome(decode_uuids, batch, None, [], [], [], timing, False)
 
     decisions, global_seq_state, worker_view, chunk_size, t0 = plan_boundary(
-        decode_uuids, gpu_manager, timing, t0,
+        decode_uuids, gpu_manager, timing, t0, **wait_kwargs,
     )
 
     (
@@ -764,7 +789,7 @@ def dispatch_page_boundary(
         new_load_local, new_load_global, no_decode_rows_left,
     ) = apply_boundary_decisions(
         decisions, decode_uuids, batch, gpu_manager, worker_view,
-        global_seq_state, chunk_size, timing, boundary_start, t0,
+        global_seq_state, chunk_size, timing, boundary_start, t0, **wait_kwargs,
     )
     if no_decode_rows_left:
         return PageBoundaryOutcome(decode_uuids, batch, None, [], [], [], timing, False)
@@ -791,12 +816,15 @@ def dispatch_page_boundary(
     # ========== UPDATE MOE BUFFER SIZE ==========
     # Find max batch size across all ranks to minimize all-gather/all-reduce communication
     t0 = time.perf_counter()
-    sync_decode_moe_rank_counts(batch, reason="page_boundary")
+    sync_decode_moe_rank_counts(batch, reason="page_boundary", **wait_kwargs)
     timing.moe_buffer_update_ms = (time.perf_counter() - t0) * 1000
 
     # ========== SINGLE FINAL BARRIER ==========
     t0 = time.perf_counter()
-    dist.barrier()
+    if probe is None:
+        dist.barrier()
+    elif not bounded_barrier(device=torch_device, probe=probe):
+        raise BoundedCollectiveShutdown("cohort shutdown during final boundary barrier")
     timing.barrier_ms = (time.perf_counter() - t0) * 1000
 
     # ========== COLLECT STATUS COUNTS ==========
@@ -947,14 +975,20 @@ def decide_after_page_boundary(
     cumulative_decode_boundaries: int,
     wait_pending_kv_append_tasks: Callable[..., int],
     integrate_pending_async_load: Callable[..., tuple[list[str], list[int]]],
-    put_sequences_on_hold: Callable[[list[str]], None],
-    poll_admissions: Callable[[], bool],
+    put_sequences_on_hold: Callable[..., None],
+    poll_admissions: Callable[..., bool],
     rebuild_page_table_for_batch: Callable[[list[int], Any], None],
     sync_decode_moe_rank_counts: Callable[..., int],
     rebuild_input_tokens: Callable[[list[int]], torch.Tensor],
-    host_capacity_due_all_ranks: Callable[[list[int]], bool],
+    host_capacity_due_all_ranks: Callable[..., bool],
+    deadline_check=None,
+    shutdown_probe=None,
 ) -> BoundaryDecisionOutcome:
     """Apply post-boundary decisions and return the updated loop state."""
+    wait_kwargs = (
+        dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+        if deadline_check is not None or shutdown_probe is not None else {}
+    )
     # Check if watermark triggered - interrupt decode for prefill
     if watermark_triggered:
         # CRITICAL FIX: Wait for pending KV append tasks BEFORE going ON_HOLD!
@@ -978,6 +1012,7 @@ def decide_after_page_boundary(
                 pending_async_task, pending_load_uuids,
                 pending_load_local, pending_load_global,
                 decode_uuids, batch, gpu_manager,
+                **wait_kwargs,
             )
             pending_async_task = None
             pending_load_uuids = []
@@ -989,7 +1024,7 @@ def decide_after_page_boundary(
             f"sequences ON_HOLD, will trigger prefill"
         )
         # Put all remaining sequences ON_HOLD
-        put_sequences_on_hold(decode_uuids)
+        put_sequences_on_hold(decode_uuids, **wait_kwargs)
         # Exit decode loop - will return to generate() which will trigger prefill
         return BoundaryDecisionOutcome(
             control=_BOUNDARY_BREAK,
@@ -1007,7 +1042,7 @@ def decide_after_page_boundary(
     # New batches may have been submitted during decode — drain them
     # and break for prefill if QUEUEING sequences arrive.
     if admission_queue is not None:
-        admitted = poll_admissions()
+        admitted = poll_admissions(**wait_kwargs)
         if admitted and rank == 0:
             logging.info(
                 f"[DECODE] Mid-decode admission at iter {cumulative_decode_iterations}, "
@@ -1095,11 +1130,13 @@ def decide_after_page_boundary(
                 pending_async_task, pending_load_uuids,
                 pending_load_local, pending_load_global,
                 decode_uuids, batch, gpu_manager,
+                **wait_kwargs,
             )
             rebuild_page_table_for_batch(batch, gpu_manager)
             sync_decode_moe_rank_counts(
                 batch,
                 reason="post_pending_load_finalize",
+                **wait_kwargs,
             )
 
             if batch:
@@ -1111,7 +1148,7 @@ def decide_after_page_boundary(
             pending_load_global = []
 
             if decode_uuids:
-                force_host_boundary = host_capacity_due_all_ranks(batch)
+                force_host_boundary = host_capacity_due_all_ranks(batch, **wait_kwargs)
                 return BoundaryDecisionOutcome(
                     control=_BOUNDARY_CONTINUE,
                     decode_uuids=decode_uuids,
@@ -1139,7 +1176,7 @@ def decide_after_page_boundary(
     # ends exactly at their current context.  Run the planner once more
     # before forward; the check is collective but boundary-rate, not
     # token-rate.
-    force_host_boundary = host_capacity_due_all_ranks(batch)
+    force_host_boundary = host_capacity_due_all_ranks(batch, **wait_kwargs)
     if force_host_boundary:
         return BoundaryDecisionOutcome(
             control=_BOUNDARY_CONTINUE,

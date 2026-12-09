@@ -30,6 +30,7 @@ MODULE_CONTRACT = {
         "batchgen.lifespan",
         "batchgen.sequence",
         "batchgen.worker.admission.context",
+        "batchgen.worker.bounded_collective",
         "batchgen.worker.kv_capacity_engine",
         "batchgen.worker.step_observability_engine",
         "batchgen.worker.trajectory_store",
@@ -43,6 +44,11 @@ from typing import TYPE_CHECKING, Any, FrozenSet, List, Optional
 
 from batchgen import lifespan
 from batchgen.lifespan import SeqEvent
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather_object,
+    make_wait_probe,
+)
 
 if TYPE_CHECKING:
     from batchgen.sequence import SequenceEntry
@@ -236,7 +242,9 @@ class CompletionOutlet:
             min_tokens=min_tokens,
         )
 
-    def gather_completed_tokens(self, completed_uuids: List[str]) -> dict:
+    def gather_completed_tokens(
+        self, completed_uuids: List[str], *, deadline_check=None, shutdown_probe=None,
+    ) -> dict:
         """Gather decoded tokens from owning ranks for completed sequences."""
         if not completed_uuids:
             return {}
@@ -273,8 +281,18 @@ class CompletionOutlet:
             if parts:
                 my_tokens[None] = parts
 
-        all_tokens = [None] * facts.world_size
-        dist.all_gather_object(all_tokens, my_tokens)
+        probe = make_wait_probe(
+            "gather_completed_tokens", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is None:
+            all_tokens = [None] * facts.world_size
+            dist.all_gather_object(all_tokens, my_tokens)
+        else:
+            completed, all_tokens = bounded_all_gather_object(
+                my_tokens, world_size=facts.world_size, device=facts.device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during gather_completed_tokens")
 
         merged = {}
         owner_cached = {}

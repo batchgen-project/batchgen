@@ -172,6 +172,7 @@ MODULE_CONTRACT = {
         "_WeightPasses.totals",
     ),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.composition_root",
         "batchgen.config.cuda_graph_flag_policy",
         "batchgen.config.layer_truncation",
@@ -1952,7 +1953,7 @@ class BatchGenWorker:
 		"""Set the mp.Queue used to send per-request completion results."""
 		self._response_queue = queue
 
-	def _poll_admissions(self) -> bool:
+	def _poll_admissions(self, *, deadline_check=None, shutdown_probe=None) -> bool:
 		"""Poll for new admission messages. Called at top of generate() outer loop.
 
 		Only rank 0 polls the queue; result is broadcast to all ranks.
@@ -1962,6 +1963,12 @@ class BatchGenWorker:
 			True if new sequences were admitted.
 		"""
 		import queue as queue_mod
+		from batchgen.worker.bounded_collective import (
+			BoundedCollectiveShutdown, bounded_broadcast_object_list, make_wait_probe,
+		)
+		probe = make_wait_probe(
+			"boundary admission", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+		)
 
 		has_new = False
 		msg_data = None
@@ -1992,17 +1999,30 @@ class BatchGenWorker:
 				pass
 
 		# Broadcast status to all ranks
-		status = torch.tensor(
-			[1 if has_new else 0, 1 if self._shutdown_requested else 0],
-			dtype=torch.int32, device=self.torch_device,
-		)
-		dist.broadcast(status, src=0)
-		has_new = status[0].item() == 1
-		self._shutdown_requested = status[1].item() == 1
+		if probe is None:
+			status = torch.tensor(
+				[1 if has_new else 0, 1 if self._shutdown_requested else 0],
+				dtype=torch.int32, device=self.torch_device,
+			)
+			dist.broadcast(status, src=0)
+			has_new = status[0].item() == 1
+			self._shutdown_requested = status[1].item() == 1
+		else:
+			status = [has_new, self._shutdown_requested]
+			if not bounded_broadcast_object_list(
+				status, src=0, rank=self.rank, device=self.torch_device, probe=probe,
+			):
+				raise BoundedCollectiveShutdown("cohort shutdown during boundary admission status")
+			has_new, self._shutdown_requested = status
 
 		if has_new:
 			container = [msg_data]
-			dist.broadcast_object_list(container, src=0)
+			if probe is None:
+				dist.broadcast_object_list(container, src=0)
+			elif not bounded_broadcast_object_list(
+				container, src=0, rank=self.rank, device=self.torch_device, probe=probe,
+			):
+				raise BoundedCollectiveShutdown("cohort shutdown during boundary admission payload")
 			msg_data = container[0]
 			return self._take_queue_message(msg_data)
 
@@ -2787,9 +2807,12 @@ class BatchGenWorker:
 		if store is not None:
 			store.on_sequences_finished((uuid,))
 
-	def _gather_completed_tokens(self, completed_uuids: List[str]) -> dict:
+	def _gather_completed_tokens(self, completed_uuids: List[str], *,
+							 deadline_check=None, shutdown_probe=None) -> dict:
 		"""Gather decoded tokens from owning ranks through ``CompletionOutlet``."""
-		return self._completion_outlet().gather_completed_tokens(completed_uuids)
+		return self._completion_outlet().gather_completed_tokens(
+			completed_uuids, deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+		)
 
 	# ============ End Request Pool Methods ============
 
@@ -4511,7 +4534,8 @@ class BatchGenWorker:
 		"""
 		return update_batch_status(self.global_batch, self.rank, uuids, new_status, edge)
 
-	def _sync_sequence_metadata(self, decode_uuids: List[str]) -> None:
+	def _sync_sequence_metadata(self, decode_uuids: List[str], *,
+							deadline_check=None, shutdown_probe=None) -> None:
 		"""
 		Synchronize sequence metadata (decoded_length, current_context_length, 
 		gpu_pages_allocated) across all ranks.
@@ -4585,7 +4609,20 @@ class BatchGenWorker:
 		
 		# Step 2: All-gather state from all ranks
 		all_states = [None] * self.world_size
-		dist.all_gather_object(all_states, local_state)
+		from batchgen.worker.bounded_collective import (
+			BoundedCollectiveShutdown, bounded_all_gather_object, make_wait_probe,
+		)
+		probe = make_wait_probe(
+			"boundary sequence metadata", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+		)
+		if probe is None:
+			dist.all_gather_object(all_states, local_state)
+		else:
+			completed, all_states = bounded_all_gather_object(
+				local_state, world_size=self.world_size, device=self.torch_device, probe=probe,
+			)
+			if not completed:
+				raise BoundedCollectiveShutdown("cohort shutdown during boundary sequence metadata")
 		
 		# Host chain counters have ONE writer per sequence, its host-KV owner.
 		# At G>1 every rank of the serve group holds and reports the row, but
@@ -4753,7 +4790,8 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 		)
 
-	def _host_capacity_due_all_ranks(self, batch: List[int]) -> bool:
+	def _host_capacity_due_all_ranks(self, batch: List[int], *,
+								 deadline_check=None, shutdown_probe=None) -> bool:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -4764,6 +4802,8 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 			batch,
 			_is_sequence_completed=self._is_sequence_completed,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _prefill_host_reservation_plan(
@@ -5396,7 +5436,8 @@ class BatchGenWorker:
 			kda_record_pages=self._recurrent_record_pages_per_sequence(),
 		)
 
-	def _put_sequences_on_hold(self, uuids: List[str]) -> None:
+	def _put_sequences_on_hold(self, uuids: List[str], *,
+							deadline_check=None, shutdown_probe=None) -> None:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -5407,6 +5448,8 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 			uuids,
 			_sync_sequence_metadata=self._sync_sequence_metadata,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _snapshot_decode_capacity(self) -> DecodeCapacitySnapshot:
@@ -11239,6 +11282,9 @@ class BatchGenWorker:
 		timing,
 		boundary_start: float,
 		t0: float,
+		*,
+		deadline_check=None,
+		shutdown_probe=None,
 	):
 		"""Carry out the broadcast boundary decisions on this rank.
 
@@ -11263,10 +11309,13 @@ class BatchGenWorker:
 			upgrade_async_load=async_dma.update_async_load_task,
 			kv_capacity_engine=getattr(self, "_kv_capacity_engine", None),
 			lifecycle_observer=decode_ctx.lifecycle_observer,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 		return tuple(outcome)
 
-	def _plan_boundary(self, decode_uuids: List[str], gpu_manager, timing, t0: float):
+	def _plan_boundary(self, decode_uuids: List[str], gpu_manager, timing, t0: float,
+					   *, deadline_check=None, shutdown_probe=None):
 		"""Gather, decide on rank 0 and broadcast the page-boundary decisions.
 
 		The work lives in ``BoundaryPlanner.plan`` and runs from the decode
@@ -11279,6 +11328,8 @@ class BatchGenWorker:
 			self._is_sequence_completed,
 			getattr(self, "_decode_padding_bsz", 0) or 0,
 			decode_uuids, gpu_manager, timing, t0,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _page_boundary_fast(
@@ -11291,6 +11342,9 @@ class BatchGenWorker:
 		pending_load_local_indices: List[int],
 		pending_load_global_ids: List[int],
 		cumulative_completed: int = 0,  # Track total completed so far
+		*,
+		deadline_check=None,
+		shutdown_probe=None,
 	) -> Tuple[List[str], List[int], Optional[object], List[str], List[int], List[int], FastBoundaryTimingStats, bool]:
 		"""
 		OPTIMIZED page boundary with consolidated collective operations.
@@ -11307,6 +11361,27 @@ class BatchGenWorker:
 		Returns:
 			(decode_uuids, batch, new_async_task, new_load_uuids, new_load_local, new_load_global, timing, watermark_triggered)
 		"""
+		def check_watermark():
+			if deadline_check is None and shutdown_probe is None:
+				return self._check_host_kv_watermark_trigger()
+			from batchgen.worker.kv_capacity_engine import KVCapacityEngine, GPU_KV_UNCHANGED
+			engine = self._kv_capacity_engine
+			if engine is None:
+				engine = KVCapacityEngine()
+				self._kv_capacity_engine = engine
+			should_trigger, result = engine._check_host_kv_watermark_trigger(
+				self._host_kv_watermark_context(),
+				_get_host_kv_utilization=self._get_host_kv_utilization,
+				_credit_reclaimable_prefix_pages=self._credit_reclaimable_prefix_pages,
+				device=self.torch_device,
+				deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+			)
+			if result._host_kv_page_stats is not GPU_KV_UNCHANGED:
+				self._host_kv_page_stats = result._host_kv_page_stats
+			if result._watermark_check_counter is not GPU_KV_UNCHANGED:
+				self._watermark_check_counter = result._watermark_check_counter
+			return should_trigger
+
 		# STAYS on the worker: moves with the admission-policy seam (sub-project admission-policy-seam).
 		outcome = dispatch_page_boundary(
 			decode_uuids=decode_uuids,
@@ -11334,8 +11409,10 @@ class BatchGenWorker:
 			get_local_indices_for_uuids=self._get_local_indices_for_uuids,
 			advance_boundary_count=self._advance_boundary_count,
 			get_effective_chunk_size=self._get_effective_chunk_size,
-			check_host_kv_watermark_trigger=self._check_host_kv_watermark_trigger,
+			check_host_kv_watermark_trigger=check_watermark,
 			timing=FastBoundaryTimingStats(),
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 		return (
 			outcome.decode_uuids,
@@ -11395,6 +11472,7 @@ class BatchGenWorker:
 		decode_uuids: List[str],
 		batch: List[int],
 		gpu_manager,
+		*, deadline_check=None, shutdown_probe=None,
 	) -> Tuple[List[str], List[int]]:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
@@ -11412,6 +11490,8 @@ class BatchGenWorker:
 			batch,
 			gpu_manager,
 			_finalize_async_load_minimal=self._finalize_async_load_minimal,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _ensure_decode_metadata_capacity(self, batch_size: int) -> None:
@@ -11553,7 +11633,8 @@ class BatchGenWorker:
 				if slot_order != cur_batch:
 					manager.rebuild_page_table(cur_batch)
 
-	def _sync_decode_moe_rank_counts(self, batch: List[int], *, reason: str) -> int:
+	def _sync_decode_moe_rank_counts(self, batch: List[int], *, reason: str,
+								 deadline_check=None, shutdown_probe=None) -> int:
 		if self._spec_settings is not None:
 			return len(batch)
 
@@ -11561,6 +11642,8 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 			batch,
 			reason=reason,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 			decode_local_count_tensor=self._decode_local_count_tensor,
 			decode_all_rank_counts=self._decode_all_rank_counts,
 			previous_max=int(
@@ -12574,14 +12657,23 @@ class BatchGenWorker:
 				async_dma.require_retired_offloads()
 				force_host_boundary = False
 
-				(decode_uuids, batch,
-				 pending_async_task, pending_load_uuids,
-				 pending_load_local, pending_load_global,
-				 timing, watermark_triggered) = self._page_boundary_fast(
-					decode_uuids, batch, gpu_manager,
-					pending_async_task, pending_load_uuids,
-					pending_load_local, pending_load_global
-				)
+				from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+				try:
+					(decode_uuids, batch,
+					 pending_async_task, pending_load_uuids,
+					 pending_load_local, pending_load_global,
+					 timing, watermark_triggered) = self._page_boundary_fast(
+						decode_uuids, batch, gpu_manager,
+						pending_async_task, pending_load_uuids,
+						pending_load_local, pending_load_global,
+						deadline_check=_check_step_wait_deadline,
+						shutdown_probe=self._cohort_shutdown_requested,
+					)
+				except BoundedCollectiveShutdown:
+					self._cohort_shutdown_observed = True
+					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+					_step_timer.finish(_step_split)
+					return decode_uuids, batch
 				self._bump_decode_row_epoch()
 
 				self._cumulative_boundary_ms += timing.total_ms
@@ -12597,34 +12689,42 @@ class BatchGenWorker:
 				)
 				_page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
 
-				_decision = decide_after_page_boundary(
-					watermark_triggered=watermark_triggered,
-					timing=timing,
-					decode_uuids=decode_uuids,
-					batch=batch,
-					pending_async_task=pending_async_task,
-					pending_load_uuids=pending_load_uuids,
-					pending_load_local=pending_load_local,
-					pending_load_global=pending_load_global,
-					gpu_manager=gpu_manager,
-					force_host_boundary=force_host_boundary,
-					new_tokens=new_tokens,
-					rank=self.rank,
-					global_batch_size=global_batch_size,
-					admission_queue=self._admission_queue,
-					global_batch=self.global_batch,
-					host_kv_page_stats=getattr(self, "_host_kv_page_stats", None),
-					cumulative_decode_iterations=self._cumulative_decode_iterations,
-					cumulative_decode_boundaries=self._cumulative_decode_boundaries,
-					wait_pending_kv_append_tasks=async_dma.require_retired_offloads,
-					integrate_pending_async_load=self._integrate_pending_async_load,
-					put_sequences_on_hold=self._put_sequences_on_hold,
-					poll_admissions=self._poll_admissions,
-					rebuild_page_table_for_batch=self._rebuild_page_table_for_batch,
-					sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
-					rebuild_input_tokens=self._rebuild_input_tokens,
-					host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
-				)
+				try:
+					_decision = decide_after_page_boundary(
+						watermark_triggered=watermark_triggered,
+						timing=timing,
+						decode_uuids=decode_uuids,
+						batch=batch,
+						pending_async_task=pending_async_task,
+						pending_load_uuids=pending_load_uuids,
+						pending_load_local=pending_load_local,
+						pending_load_global=pending_load_global,
+						gpu_manager=gpu_manager,
+						force_host_boundary=force_host_boundary,
+						new_tokens=new_tokens,
+						rank=self.rank,
+						global_batch_size=global_batch_size,
+						admission_queue=self._admission_queue,
+						global_batch=self.global_batch,
+						host_kv_page_stats=getattr(self, "_host_kv_page_stats", None),
+						cumulative_decode_iterations=self._cumulative_decode_iterations,
+						cumulative_decode_boundaries=self._cumulative_decode_boundaries,
+						wait_pending_kv_append_tasks=async_dma.require_retired_offloads,
+						integrate_pending_async_load=self._integrate_pending_async_load,
+						put_sequences_on_hold=self._put_sequences_on_hold,
+						poll_admissions=self._poll_admissions,
+						rebuild_page_table_for_batch=self._rebuild_page_table_for_batch,
+						sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
+						rebuild_input_tokens=self._rebuild_input_tokens,
+						host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
+						deadline_check=_check_step_wait_deadline,
+						shutdown_probe=self._cohort_shutdown_requested,
+					)
+				except BoundedCollectiveShutdown:
+					self._cohort_shutdown_observed = True
+					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+					_step_timer.finish(_step_split)
+					return decode_uuids, batch
 				decode_uuids = _decision.decode_uuids
 				batch = _decision.batch
 				pending_async_task = _decision.pending_async_task

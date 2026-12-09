@@ -26,6 +26,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.contracts.decode_step",
         "batchgen.decode_dp_group",
         "batchgen.kv_cache.dual_kv_cache_coordinator",
@@ -111,6 +112,14 @@ from typing import Callable, List, Optional
 import torch
 import torch.distributed as dist
 
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_barrier,
+    bounded_all_reduce,
+    drain_cuda_stream_bounded,
+    make_wait_probe,
+)
+
 from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
 from batchgen.contracts.decode_step import SequenceLifecycleObserver
 from batchgen.lifespan import SeqEvent
@@ -136,6 +145,7 @@ class CompletionIO:
     completed sequences across ranks; ``report_completion(uuid, text)`` sends
     one completion. Both belong to the caller: they touch the request book and
     the response queue, which the decode context does not carry.
+    The gather accepts optional ``deadline_check`` and ``shutdown_probe`` keywords.
     """
 
     gather_completed_tokens: Callable
@@ -173,6 +183,8 @@ class BoundaryExecutor:
         upgrade_async_load: Optional[Callable[[object], None]] = None,
         kv_capacity_engine: KVCapacityEngine | None = None,
         lifecycle_observer: SequenceLifecycleObserver | None = None,
+        deadline_check=None,
+        shutdown_probe=None,
     ):
         """Carry out the broadcast boundary decisions on this rank.
 
@@ -186,6 +198,10 @@ class BoundaryExecutor:
         With ``upgrade_async_load``, register the primary half before launching
         the auxiliary half, then replace the task with the completed pair.
         """
+        probe = make_wait_probe(
+            "boundary execution", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
         kv = (
             kv_capacity_engine
             if kv_capacity_engine is not None
@@ -255,7 +271,7 @@ class BoundaryExecutor:
             ))
         if completed_uuids:
             # Gather decoded tokens from owning ranks before reporting
-            gathered_texts = completion.gather_completed_tokens(completed_uuids)
+            gathered_texts = completion.gather_completed_tokens(completed_uuids, **wait_kwargs)
 
             # Release resources on owners BEFORE popping local_map entries via
             # _report_completion (see ordering fix note above).
@@ -485,7 +501,10 @@ class BoundaryExecutor:
             or decisions.host_evicted_uuids
             or (decisions.growth_feasible and decisions.host_growth_uuids)
         ):
-            dist.barrier()
+            if probe is None:
+                dist.barrier()
+            elif not bounded_barrier(device=ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary release barrier")
 
         # C. Host KV growth. This intentionally runs after completed/evicted
         # host pages have been released so worker_view free pages match the
@@ -509,7 +528,8 @@ class BoundaryExecutor:
             if ctx.facts.enable_prefix_cache:
                 kv._reclaim_host_prefix_pages_for_growth(
                     ctx,
-                    growth_entries, worker_view
+                    growth_entries, worker_view,
+                    **wait_kwargs,
                 )
 
             # The rank-0 planner's stats are an admission snapshot.  Recheck the
@@ -518,7 +538,8 @@ class BoundaryExecutor:
             # from consuming pages on a stale free-page estimate.
             if not kv._collective_host_kv_growth_capacity_ok(
                 ctx,
-                host_grow_requests, worker_view
+                host_grow_requests, worker_view,
+                **wait_kwargs,
             ):
                 raise RuntimeError(
                     "[SCHED_INVARIANT] host-KV boundary growth rejected by fresh "
@@ -539,12 +560,18 @@ class BoundaryExecutor:
                     )
 
             if ctx.facts.world_size > 1:
+                if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                    if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                        raise BoundedCollectiveShutdown("cohort shutdown before boundary growth consensus")
                 growth_success = torch.tensor(
                     [1 if local_growth_success else 0],
                     dtype=torch.int32,
                     device=ctx.facts.device,
                 )
-                dist.all_reduce(growth_success, op=dist.ReduceOp.MIN)
+                if probe is None:
+                    dist.all_reduce(growth_success, op=dist.ReduceOp.MIN)
+                elif not bounded_all_reduce(growth_success, op=dist.ReduceOp.MIN, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary growth consensus")
                 all_growth_success = bool(int(growth_success.item()))
             else:
                 all_growth_success = local_growth_success
@@ -587,7 +614,8 @@ class BoundaryExecutor:
             # gather inside stays aligned; no-op for G==1.
             kv._mirror_group_host_page_tables(
                 ctx,
-                [u for u in decisions.host_growth_uuids if u in ctx.sched.seq_table.uuid_to_local]
+                [u for u in decisions.host_growth_uuids if u in ctx.sched.seq_table.uuid_to_local],
+                **wait_kwargs,
             )
 
         timing.process_ms = (time.perf_counter() - t0) * 1000
@@ -660,14 +688,15 @@ class BoundaryExecutor:
                 )
             except Exception as exc:
                 logging.exception("Rank %s: boundary extension snapshot failed", ctx.facts.rank)
-                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0)
+                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0, **wait_kwargs)
                 raise RuntimeError(
                     f"[SCHED_INVARIANT] boundary extension snapshot failed: "
                     f"{type(exc).__name__}: {exc}"
                 ) from exc
             extension_preflight_ok = kv._collective_gpu_kv_allocation_preflight(
                 ctx,
-                local_extension_pages, local_extension_free
+                local_extension_pages, local_extension_free,
+                **wait_kwargs,
             )
 
         local_extension_success = extension_preflight_ok
@@ -693,6 +722,7 @@ class BoundaryExecutor:
                 ctx,
                 0 if local_extension_success else 1,
                 1 if local_extension_success else 0,
+                **wait_kwargs,
             )
 
         if remaining_needing_ext and not local_extension_success:
@@ -771,14 +801,15 @@ class BoundaryExecutor:
                 logging.exception("Rank %s: boundary load snapshot failed", ctx.facts.rank)
                 # The failed rank still joins the preflight so peers cannot
                 # advance into allocation while this rank raises.
-                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0)
+                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0, **wait_kwargs)
                 raise RuntimeError(
                     f"[SCHED_INVARIANT] boundary load snapshot failed: "
                     f"{type(exc).__name__}: {exc}"
                 ) from exc
             load_preflight_ok = kv._collective_gpu_kv_allocation_preflight(
                 ctx,
-                local_load_pages, local_load_free
+                local_load_pages, local_load_free,
+                **wait_kwargs,
             )
             if not load_preflight_ok:
                 raise RuntimeError(
@@ -817,6 +848,7 @@ class BoundaryExecutor:
                 ctx,
                 0 if local_load_success else 1,
                 1 if local_load_success else 0,
+                **wait_kwargs,
             )
             if not load_success:
                 if local_load_success and new_load_global and gpu_manager is not None:

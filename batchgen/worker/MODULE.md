@@ -25,6 +25,7 @@ state across module boundaries.
 | Immutable rank/world/node/decode-group identity & ownership predicates | `batchgen/worker/rank_context.py` | `process` | Pure value object + predicates (`owns_sequence`, `owns_host_kv`) |
 | Node-shared memfd allocation & int64/tensor IPC helpers | `batchgen/worker/node_memory_allocator.py` | `process` | CPU-importable leaf; breaks `batchgen_worker <-> replica_transport_engine` cycle |
 | Weight replica transport & cross-node synchronization | `batchgen/worker/replica_transport_engine.py` | `phase` | Never imports `batchgen_worker` |
+| Probe-driven async collectives and CUDA stream drains | `batchgen/worker/bounded_collective.py` | `stateless` | Caller-owned deadline/shutdown probe; stream drain precedes device staging |
 | Rank collectives, decode MoE rank counts, cohort shutdown probe | `batchgen/worker/rank_sync_engine.py` | `process` | No KV/DMA ownership (`RankSync <-> KV` cycle eliminated) |
 | Prefix-reuse sequence states, pool pseudo-sids, digest cache, credit latches | `batchgen/worker/prefix_reuse_state.py` | `process` | Single writer of prefix sequence states |
 | Decode CUDA-graph state handles, capture-once guard, model-agnostic capture orchestration | `batchgen/worker/graph_runtime.py` | `process` | Model-specific capture/replay lives on `ModelCudaGraphAdapter` |

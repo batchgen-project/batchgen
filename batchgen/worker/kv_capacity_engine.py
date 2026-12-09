@@ -59,6 +59,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.config.max_model_len",
         "batchgen.decode_dp_group",
         "batchgen.kv_cache.dual_host_kv_coordinator",
@@ -244,6 +245,8 @@ MODULE_CONTRACT = {
         "manager.get_prefix_gpu_share_stats",
         "manager.primary",
         "pending_async_task.wait",
+        "pending_async_task.done",
+        "pending_async_task.result",
         "pending_migrated_query_book.pop",
         "pointers.aux_k_ptrs",
         "pointers.aux_page_counts",
@@ -278,7 +281,6 @@ MODULE_CONTRACT = {
 
 import dataclasses as _dataclasses
 import gc
-import json
 import logging
 import math
 import os
@@ -288,6 +290,12 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
+
+from batchgen.worker.bounded_collective import (
+    bounded_barrier,
+    BoundedCollectiveShutdown, bounded_all_gather_object, bounded_all_gather,
+    bounded_all_reduce, drain_cuda_stream_bounded, make_wait_probe,
+)
 
 from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask, DualHostKVCoordinator
 from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator, DualPoolPageKeys
@@ -1476,7 +1484,7 @@ class KVCapacityEngine:
         )
         return _dataclasses.asdict(native_obj)
 
-    def _gather_host_kv_stats_by_node(self, ctx, worker_view: Optional[object]) -> List[Dict[str, int]]:
+    def _gather_host_kv_stats_by_node(self, ctx, worker_view: Optional[object], *, deadline_check=None, shutdown_probe=None) -> List[Dict[str, int]]:
         """Gather one host-KV pool stat record per node.
 
         Host KV is shared by ranks on the same node, not globally. Rank 0 uses
@@ -1489,6 +1497,9 @@ class KVCapacityEngine:
         growth phase releases them on demand before the fresh capacity
         preflight. Zero when the prefix cache is off.
         """
+        probe = make_wait_probe(
+            "boundary KV gather_host_kv_stats_by_node", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         num_nodes = ctx.facts.rank_ctx.num_nodes
         report_free = 0
         report_total = 0
@@ -1517,13 +1528,20 @@ class KVCapacityEngine:
                 report_total = -1
                 report_reclaimable = -1
 
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
         stats_tensor = torch.tensor(
             [report_node, report_free, report_total, report_reclaimable],
             dtype=torch.int64,
             device=ctx.facts.device,
         )
         gathered = [torch.zeros_like(stats_tensor) for _ in range(ctx.facts.world_size)]
-        dist.all_gather(gathered, stats_tensor)
+        if probe is None:
+            dist.all_gather(gathered, stats_tensor)
+        else:
+            if not bounded_all_gather(gathered, stats_tensor, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         if any(int(item[0].item()) == -2 for item in gathered):
             raise RuntimeError(
                 "[SCHED_INVARIANT] host-KV stats snapshot failed on one or more ranks"
@@ -1623,7 +1641,7 @@ class KVCapacityEngine:
                 return flag_bucket
         return _MAX_DECODE_RANK_BSZ
 
-    def _mirror_group_host_page_tables(self, ctx, uuids: List[str]) -> None:
+    def _mirror_group_host_page_tables(self, ctx, uuids: List[str], *, deadline_check=None, shutdown_probe=None) -> None:
         """Re-install the serve-group leader's host page tables on its followers.
 
         Every rank reads and writes host KV through its own worker-view page
@@ -1635,6 +1653,9 @@ class KVCapacityEngine:
         No-op for G==1. For G>1 every rank reaches the one collective: the
         growth decision is identical on all ranks while ``uuids`` is not.
         """
+        probe = make_wait_probe(
+            "boundary KV mirror_group_host_page_tables", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         group_size = ctx.facts.attn_tp_size
         if group_size <= 1:
             return
@@ -1656,7 +1677,12 @@ class KVCapacityEngine:
             payload = host_page_table_payload(ctx.sched.pool, host_views, uuids)
 
         gathered = [None] * ctx.facts.world_size
-        dist.all_gather_object(gathered, payload)
+        if probe is None:
+            dist.all_gather_object(gathered, payload)
+        else:
+            completed, gathered = bounded_all_gather_object(payload, world_size=ctx.facts.world_size, device=ctx.facts.device, probe=probe)
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
 
         leader = host_kv_owner_rank(ctx.facts.rank // group_size, group_size)
         if leader == ctx.facts.rank:
@@ -1937,6 +1963,7 @@ class KVCapacityEngine:
 
     def _host_capacity_due_all_ranks(self, ctx, batch: List[int], *,
         _is_sequence_completed: Callable[[object], bool],
+        deadline_check=None, shutdown_probe=None,
     ) -> bool:
         """Collectively detect a re-entry row with no next-token runway.
 
@@ -1950,10 +1977,19 @@ class KVCapacityEngine:
         )
         if ctx.facts.world_size <= 1:
             return local_due
+        probe = make_wait_probe(
+            "boundary host capacity", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary host capacity")
         flag = torch.tensor(
             [1 if local_due else 0], dtype=torch.int32, device=ctx.facts.device
         )
-        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        if probe is None:
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        elif not bounded_all_reduce(flag, op=dist.ReduceOp.MAX, probe=probe):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary host capacity")
         return bool(int(flag.item()))
 
     def _collective_prefill_host_capacity_ok(
@@ -2075,6 +2111,8 @@ class KVCapacityEngine:
         page_target: Callable[[], int],
         *,
         reason: str,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> int:
         """Reclaim retained prefix pages on each node leader; all ranks align.
 
@@ -2090,6 +2128,9 @@ class KVCapacityEngine:
         the caller in logs, the ``prefix_reclaim`` metric and errors. Returns
         the largest page count any leader reclaimed.
         """
+        probe = make_wait_probe(
+            "boundary KV reclaim_host_prefix_pages_collective", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         from batchgen.prefix_reuse.eviction import (
             EvictedPageRecorder,
             reclaim_prefix_pages_for_host_admission,
@@ -2133,11 +2174,18 @@ class KVCapacityEngine:
                 failure = 1
         reclaimed_page_count = reclaimed_pages.page_count
         if ctx.facts.world_size > 1:
+            if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
             failed = torch.tensor(
                 [failure, reclaimed_page_count],
                 dtype=torch.int64, device=ctx.facts.device,
             )
-            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            if probe is None:
+                dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            else:
+                if not bounded_all_reduce(failed, op=dist.ReduceOp.MAX, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
             failure = int(failed[0].item())
             reclaimed_page_count = int(failed[1].item())
         if failure != 0:
@@ -2149,14 +2197,23 @@ class KVCapacityEngine:
         if ctx.facts.world_size > 1 and reclaimed_page_count != 0:
             frontier_failure = 0
             gathered_reclaims = [None] * ctx.facts.world_size
-            dist.all_gather_object(
-                gathered_reclaims,
-                (
+            if probe is None:
+                dist.all_gather_object(
+                    gathered_reclaims,
+                    (
+                        node_id,
+                        reclaimed_pages.pages_by_group
+                        if ctx.facts.local_rank == 0 else None,
+                    ),
+                )
+            else:
+                completed, gathered_reclaims = bounded_all_gather_object((
                     node_id,
                     reclaimed_pages.pages_by_group
                     if ctx.facts.local_rank == 0 else None,
-                ),
-            )
+                ), world_size=ctx.facts.world_size, device=ctx.facts.device, probe=probe)
+                if not completed:
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
             if ctx.facts.local_rank != 0:
                 try:
                     retire_node_frontiers(
@@ -2170,10 +2227,17 @@ class KVCapacityEngine:
                         "failed", reason,
                     )
                     frontier_failure = 1
+            if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
             retired = torch.tensor(
                 [frontier_failure], dtype=torch.int64, device=ctx.facts.device
             )
-            dist.all_reduce(retired, op=dist.ReduceOp.MAX)
+            if probe is None:
+                dist.all_reduce(retired, op=dist.ReduceOp.MAX)
+            else:
+                if not bounded_all_reduce(retired, op=dist.ReduceOp.MAX, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
             if int(retired.item()) != 0:
                 raise RuntimeError(
                     f"trajectory frontier retirement after {reason} reclaim "
@@ -2229,6 +2293,9 @@ class KVCapacityEngine:
         self, ctx,
         growth_entries: List[Tuple[str, int, object]],
         worker_view: Optional[object],
+        *,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> int:
         """Release the retained prefix pages this boundary's growth plan counted.
 
@@ -2272,12 +2339,16 @@ class KVCapacityEngine:
 
         return self._reclaim_host_prefix_pages_collective(
             ctx, node_growth_deficit, reason="host_growth",
+            deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
 
     def _collective_host_kv_growth_capacity_ok(
         self, ctx,
         host_grow_requests: List[Tuple[int, int]],
         worker_view: Optional[object] = None,
+        *,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> bool:
         """Preflight one boundary's shared host-KV growth transaction.
 
@@ -2294,6 +2365,9 @@ class KVCapacityEngine:
         worker-view API has no page-level rollback for a successful peer, and
         continuing would make scalar metadata and shared page tables disagree.
         """
+        probe = make_wait_probe(
+            "boundary KV collective_host_kv_growth_capacity_ok", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         local_need = sum(int(pages) for _, pages in host_grow_requests)
         node_id = ctx.facts.rank_ctx.node_id
         local_free = -1
@@ -2319,6 +2393,9 @@ class KVCapacityEngine:
                     "Rank %s: host-KV boundary growth snapshot failed", ctx.facts.rank
                 )
 
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
         report = torch.tensor(
             [node_id, local_need, local_free, local_total, snapshot_error],
             dtype=torch.int64,
@@ -2333,7 +2410,11 @@ class KVCapacityEngine:
                 "distributed process group is required for host-KV growth preflight"
             )
         gathered = [torch.zeros_like(report) for _ in range(ctx.facts.world_size)]
-        dist.all_gather(gathered, report)
+        if probe is None:
+            dist.all_gather(gathered, report)
+        else:
+            if not bounded_all_gather(gathered, report, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
 
         verdict = verdict_node_capacity(
             [
@@ -2349,18 +2430,31 @@ class KVCapacityEngine:
             want_rows=False,
         )
 
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
         decision = torch.tensor(
             [1 if verdict.ok else 0], dtype=torch.int32, device=ctx.facts.device
         )
-        dist.all_reduce(decision, op=dist.ReduceOp.MIN)
+        if probe is None:
+            dist.all_reduce(decision, op=dist.ReduceOp.MIN)
+        else:
+            if not bounded_all_reduce(decision, op=dist.ReduceOp.MIN, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         return bool(int(decision.item()))
 
     # ---- GPU KV page allocation and release --------------------------------
 
     def _collective_gpu_kv_allocation_preflight(
-        self, ctx, required_pages: int, free_pages: int
+        self, ctx, required_pages: int, free_pages: int,
+        *,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> bool:
         """Require every rank to approve a GPU-KV allocation before mutation."""
+        probe = make_wait_probe(
+            "boundary KV collective_gpu_kv_allocation_preflight", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         local_can_allocate = int(required_pages >= 0 and required_pages <= free_pages)
         if ctx.facts.world_size == 1:
             return bool(local_can_allocate)
@@ -2368,10 +2462,17 @@ class KVCapacityEngine:
             raise RuntimeError(
                 "distributed process group is required for GPU-KV allocation preflight"
             )
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
         can_allocate = torch.tensor(
             [local_can_allocate], dtype=torch.int32, device=ctx.facts.device
         )
-        dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN)
+        if probe is None:
+            dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN)
+        else:
+            if not bounded_all_reduce(can_allocate, op=dist.ReduceOp.MIN, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         return bool(int(can_allocate.item()))
 
     def _allocate_gpu_kv_for_decode(
@@ -3238,33 +3339,18 @@ class KVCapacityEngine:
         # Native task completion includes its private D2H stream's event sync
         # (also for each child of DualAsyncKVTask). Only the issuing thread's
         # current stream remains to drain here; no task exposes a .stream.
-        if device_sync and num_tasks > 0 and not local_errors:
+        if device_sync and num_tasks > 0 and (cohort_shutdown_probe is not None or not local_errors):
             if cohort_shutdown_probe is None:
                 try:
                     torch.cuda.synchronize(ctx.facts.device)
                 except Exception as e:
                     local_errors.append(f"{type(e).__name__}: {e}")
             else:
-                try:
-                    event = torch.cuda.Event()
-                    event.record(torch.cuda.current_stream(ctx.facts.device))
-                except Exception as e:
-                    local_errors.append(f"{type(e).__name__}: {e}")
-                else:
-                    while True:
-                        try:
-                            ready = event.query()
-                        except Exception as e:
-                            local_errors.append(f"{type(e).__name__}: {e}")
-                            break
-                        if ready:
-                            break
-                        # Probe failures (including deadlines) must propagate,
-                        # without releasing the channel's source keepalives.
-                        if cohort_shutdown_probe():
-                            return aborted_outcome()
-                        time.sleep(0.0005)
-    
+                # An errored append can still own buffers used by the current
+                # stream. Never release those keepalives before it drains.
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=cohort_shutdown_probe):
+                    return aborted_outcome()
+
         # Keep all source tensors alive through the task waits and device sync.
         async_dma.clear_pending_kv_appends()
         async_dma.record_deferred_wait_errors(local_errors)
@@ -3280,66 +3366,13 @@ class KVCapacityEngine:
             if cohort_shutdown_probe is None:
                 dist.all_gather_object(all_errors, error_payload)
             else:
-                comm_device = (
-                    ctx.facts.device
-                    if dist.is_initialized() and dist.get_backend() == "nccl"
-                    else "cpu"
+                completed, all_errors = bounded_all_gather_object(
+                    error_payload, world_size=ctx.facts.world_size,
+                    device=ctx.facts.device, probe=cohort_shutdown_probe,
+                    serializer="json",
                 )
-                is_cuda_comm = str(comm_device).startswith("cuda")
-
-                def _poll_dist_work(work):
-                    if work is None:
-                        raise RuntimeError("async KV error sync returned no Work handle")
-                    if is_cuda_comm and callable(getattr(work, "block_current_stream", None)):
-                        # Keep the host responsive even with TORCH_NCCL_BLOCKING_WAIT=1.
-                        work.block_current_stream()
-                    else:
-                        while not work.is_completed():
-                            if cohort_shutdown_probe():
-                                return False
-                            time.sleep(0.0005)
-                        work.wait()
-                    if is_cuda_comm:
-                        # Stream ordering need not mean GPU completion; poll an
-                        # event before reading collective outputs via .item()/.tolist().
-                        ev = torch.cuda.Event()
-                        ev.record(torch.cuda.current_stream(comm_device))
-                        while not ev.query():
-                            if cohort_shutdown_probe():
-                                return False
-                            time.sleep(0.0005)
-                    return True
-                payload_bytes = json.dumps(error_payload).encode("utf-8") if error_payload is not None else b""
-                local_len = torch.tensor([len(payload_bytes)], dtype=torch.int64, device=comm_device)
-                gathered_lens = [
-                    torch.empty(1, dtype=torch.int64, device=comm_device)
-                    for _ in range(ctx.facts.world_size)
-                ]
-                work = dist.all_gather(gathered_lens, local_len, async_op=True)
-                if not _poll_dist_work(work):
+                if not completed:
                     return aborted_outcome()
-                lengths = [int(t.item()) for t in gathered_lens]
-                max_len = max(lengths, default=0)
-                if max_len == 0:
-                    async_dma.take_deferred_wait_errors()
-                    return WaitOutcome(num_tasks)
-
-                local_buf = torch.zeros(max_len, dtype=torch.uint8, device=comm_device)
-                if payload_bytes:
-                    local_buf[:len(payload_bytes)].copy_(
-                        torch.tensor(list(payload_bytes), dtype=torch.uint8, device=comm_device)
-                    )
-                gathered_bufs = [
-                    torch.empty(max_len, dtype=torch.uint8, device=comm_device)
-                    for _ in range(ctx.facts.world_size)
-                ]
-                work = dist.all_gather(gathered_bufs, local_buf, async_op=True)
-                if not _poll_dist_work(work):
-                    return aborted_outcome()
-                all_errors = [
-                    json.loads(bytes(buf[:n].tolist()).decode("utf-8")) if n else None
-                    for buf, n in zip(gathered_bufs, lengths)
-                ]
             async_dma.take_deferred_wait_errors()
             flat_errors = [e for e in all_errors if e is not None]
             if flat_errors:
@@ -3596,6 +3629,7 @@ class KVCapacityEngine:
         _finalize_async_load_minimal: Callable[
             ..., Tuple[List[str], List[int]]
         ],
+        deadline_check=None, shutdown_probe=None,
     ) -> Tuple[List[str], List[int]]:
         """Complete an in-flight boundary GPU-KV load and fold its rows in.
 
@@ -3618,10 +3652,23 @@ class KVCapacityEngine:
         call and stamps the decode row epoch afterwards, so an engine-to-engine
         call would silently drop both.
         """
-        if pending_async_task is not None:
-            pending_async_task.wait()
-            torch.cuda.synchronize(ctx.facts.device)
-        dist.barrier()
+        probe = make_wait_probe(
+            "boundary pending load", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is None:
+            if pending_async_task is not None:
+                pending_async_task.wait()
+                torch.cuda.synchronize(ctx.facts.device)
+            dist.barrier()
+        else:
+            if pending_async_task is not None:
+                while not pending_async_task.done():
+                    if probe():
+                        raise BoundedCollectiveShutdown("cohort shutdown during boundary pending load")
+                    time.sleep(0.0005)
+                pending_async_task.result()
+            if not bounded_barrier(device=ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary pending load barrier")
         return _finalize_async_load_minimal(
             pending_async_task,
             pending_load_uuids,
@@ -3763,6 +3810,7 @@ class KVCapacityEngine:
         _credit_reclaimable_prefix_pages: Callable[
             [Dict[str, int]], Dict[str, int]
         ],
+        deadline_check=None, shutdown_probe=None, device=None,
     ) -> Tuple[bool, WatermarkTriggerOutcome]:
         """Check if any node exceeds host KV free page watermark.
 
@@ -3789,7 +3837,19 @@ class KVCapacityEngine:
 
         # Gather stats from all local_rank 0 representatives (NCCL side effect)
         all_stats = [None] * ctx.world_size
-        dist.all_gather_object(all_stats, local_stats)
+        probe = make_wait_probe(
+            "boundary host KV watermark", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is None:
+            dist.all_gather_object(all_stats, local_stats)
+        else:
+            if device is None:
+                raise ValueError("bounded watermark gather requires a communication device")
+            completed, all_stats = bounded_all_gather_object(
+                local_stats, world_size=ctx.world_size, device=device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary watermark gather")
 
         # Filter to only node representatives
         node_stats = [s for s in all_stats if s is not None]
@@ -4296,7 +4356,7 @@ class KVCapacityEngine:
         pending_migrated_query_book, *,
         _plan_kv_migration: Callable[[], List[MigrationOp]],
         _execute_kv_migrations_parallel: Callable[[List[MigrationOp]], None],
-        _sync_sequence_metadata: Callable[[List[str]], None],
+        _sync_sequence_metadata: Callable[..., None],
         _bump_decode_row_epoch: Callable[[], int],
         _get_host_kv_utilization: Callable[[], Dict[str, int]],
     ) -> None:
@@ -4514,6 +4574,7 @@ class KVCapacityEngine:
     def _put_sequences_on_hold(
         self, ctx, uuids: List[str], *,
         _sync_sequence_metadata: Callable[[List[str]], None],
+        deadline_check=None, shutdown_probe=None,
     ) -> None:
         """Move IN_DECODE sequences to ON_HOLD, freeing GPU KV but keeping host KV.
 
@@ -4534,7 +4595,11 @@ class KVCapacityEngine:
         # CRITICAL FIX: Sync sequence metadata BEFORE putting on hold
         # This ensures all ranks have consistent current_context_length values
         # which is essential for correct KV migration validation later
-        _sync_sequence_metadata(uuids)
+        probe = make_wait_probe(
+            "boundary on hold", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
+        _sync_sequence_metadata(uuids, **wait_kwargs)
 
         # Free GPU pages for these sequences
         # CRITICAL FIX: GPU KV manager uses global_idx (not local_idx) as sequence ID
@@ -4581,7 +4646,10 @@ class KVCapacityEngine:
             if ids:
                 ctx.lifecycle_observer.on_sequences_evicted(ids)
         # Synchronize state across all ranks
-        dist.barrier()
+        if probe is None:
+            dist.barrier()
+        elif not bounded_barrier(device=ctx.facts.device, probe=probe):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary on-hold barrier")
 
 
     def _finalize_async_load_minimal(

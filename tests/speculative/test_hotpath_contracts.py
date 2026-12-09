@@ -251,7 +251,10 @@ def selector_reference(selector, hidden, logits, anchors, temperatures, greedy):
         safe_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
         safe_temp = torch.where(greedy, torch.ones_like(temperatures), temperatures)
         probabilities = ((scores - safe_max) / safe_temp[:, None]).softmax(-1)
-        index = (0.42 >= probabilities.cumsum(-1)).sum(-1).clamp_max(selector.top_k - 1)
+        cdf = probabilities.cumsum(-1)
+        total = cdf[..., -1:]
+        draws = torch.minimum(0.42 * total, torch.nextafter(total, torch.zeros_like(total)))
+        index = (cdf <= draws).sum(-1).clamp_max(selector.top_k - 1)
         index = torch.where(greedy, scores.argmax(-1), index)
         probabilities = torch.where(greedy[:, None], F.one_hot(index, selector.top_k).float(), probabilities)
         previous = candidates[:, step].gather(-1, index[:, None]).squeeze(-1)

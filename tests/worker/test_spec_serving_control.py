@@ -173,7 +173,7 @@ def async_nccl_gather(monkeypatch):
     ctl.device = torch.device("cuda")
     active, trace = [], []
     work = SimpleNamespace(
-        is_completed=Mock(side_effect=AssertionError("unexpected Work polling")),
+        is_completed=Mock(return_value=True),
         wait=Mock(side_effect=AssertionError("blocking NCCL wait")),
     )
 
@@ -255,7 +255,7 @@ def test_nccl_boundary_orders_stream_without_blocking_host(async_nccl_gather, ho
     assert case.gather.call_args.kwargs == dict(group=case.ctl.process_group, async_op=True)
     case.work.block_current_stream.assert_called_once_with()
     case.work.wait.assert_not_called()
-    case.work.is_completed.assert_not_called()
+    assert case.work.is_completed.called
     assert case.trace == ["submit", "order", "copy", "record", "query", "query"]
     if hooks != "shutdown":
         deadline.assert_called_once_with("boundary spec gather")
@@ -287,7 +287,7 @@ def test_nccl_boundary_stalled_event_obeys_wait_hooks(async_nccl_gather, shutdow
         case.ctl._gather(2, deadline_check=deadline, shutdown_probe=probe)
     case.work.block_current_stream.assert_called_once_with()
     case.work.wait.assert_not_called()
-    case.work.is_completed.assert_not_called()
+    assert case.work.is_completed.called
     case.event.query.assert_called_once_with()
     probe.assert_called_once_with()
     if shutdown:
@@ -305,7 +305,7 @@ def test_nccl_boundary_without_stream_block_polls_work_first(async_nccl_gather, 
         work = gather(*args, **kwargs)
         order = work.block_current_stream.side_effect
         work.block_current_stream = None
-        work.is_completed.side_effect = [False, True]
+        work.is_completed.side_effect = lambda: case.work.is_completed.call_count > 2
         work.wait.side_effect = order
         return work
 
@@ -319,7 +319,7 @@ def test_nccl_boundary_without_stream_block_polls_work_first(async_nccl_gather, 
         case.event.record.assert_not_called()
     else:
         assert case.ctl._gather(2, deadline_check=deadline, shutdown_probe=probe) == [2, 3, 4, 5]
-        assert case.work.is_completed.call_count == 2
+        assert case.work.is_completed.call_count >= 2
         case.work.wait.assert_called_once_with()
         assert case.event.query.call_count == 2
 
@@ -344,3 +344,20 @@ def test_sampling_allows_different_dp_groups_and_broadcasts_only_to_tp(monkeypat
             ctl.uniform((2, 4), device='cpu')
             ctl.uniform((0, 4), device='cpu')
     assert broadcasts == [dict(src=2, group=groups[1])] * 2
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_nccl_boundary_work_error_surfaces_during_event(async_nccl_gather, ready):
+    case = async_nccl_gather
+    case.event.query.side_effect = None
+    case.event.query.return_value = ready
+    failure = RuntimeError("NCCL boundary peer failed")
+    case.work.exception = Mock(return_value=failure)
+    deadline = Mock(side_effect=AssertionError("Work error must precede deadline"))
+    with pytest.raises(RuntimeError) as caught:
+        case.ctl._gather(2, deadline_check=deadline, shutdown_probe=lambda: False)
+    assert caught.value is failure
+    case.work.wait.assert_not_called()
+    case.work.block_current_stream.assert_called_once_with()
+    case.event.query.assert_called_once_with()
+    deadline.assert_not_called()

@@ -29,6 +29,7 @@ MODULE_CONTRACT = {
         "RankSyncEngine._cohort_shutdown_probe_value",
     ),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.decode_dp_group",
         "batchgen.distributed.device_communicators.pynccl",
         "batchgen.distributed.utils",
@@ -51,6 +52,7 @@ MODULE_CONTRACT = {
         "decode_all_rank_counts.detach",
         "decode_all_rank_counts.max",
         "decode_all_rank_counts.shape",
+        "decode_all_rank_counts.split",
         "decode_all_rank_counts.tolist",
         "decode_local_count_tensor.fill_",
         "pending_tasks[].done",
@@ -77,6 +79,13 @@ from typing import Any, Callable, List, Protocol, Set, Tuple
 
 import torch
 import torch.distributed as dist
+
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather,
+    drain_cuda_stream_bounded,
+    make_wait_probe,
+)
 
 from batchgen.distributed.device_communicators.pynccl import PyNcclCommunicator
 from batchgen.distributed.utils import StatelessProcessGroup
@@ -702,8 +711,16 @@ class RankSyncEngine:
         decode_local_count_tensor,
         decode_all_rank_counts,
         previous_max: int,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> MoeCountsOutcome:
         """Synchronize per-rank decode row counts for 3D MoE padding masks."""
+        probe = make_wait_probe(
+            "boundary MoE rank counts", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary MoE rank counts")
         local_count = int(len(batch))
         if decode_local_count_tensor is None:
             decode_local_count_tensor = torch.empty(
@@ -719,7 +736,12 @@ class RankSyncEngine:
         local_count_tensor = decode_local_count_tensor
         all_rank_counts = decode_all_rank_counts
         local_count_tensor.fill_(local_count)
-        dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)
+        if probe is None:
+            dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)
+        elif not bounded_all_gather(
+            list(all_rank_counts.split(1)), local_count_tensor, probe=probe,
+        ):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary MoE rank counts")
         max_batch_size = int(all_rank_counts.max().item())
         # The max this sync replaces: its unit is the one the phase ran at
         # until now, so a changed unit is reported once, here, not per step.
