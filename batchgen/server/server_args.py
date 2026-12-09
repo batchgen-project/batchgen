@@ -167,6 +167,11 @@ class ServerArgs:
     # modes. None = the model's default, which is streaming; every prefill
     # wave of the server runs the one mode chosen here.
     prefill_moe_mode: Optional[str] = None
+    # Decode-only opt-in fixed expert placement/replication
+    # (--decode-eplb-mode / --decode-eplb-map); "off" = the model's default
+    # decode placement.
+    decode_eplb_mode: str = "off"
+    decode_eplb_map: Optional[Path] = None
     # The group sizes of the server's parallel layout, one per phase and
     # module: the ranks one attention shard group (TP) or one expert
     # partition (EP) spans. None = the model's default for the machine. A
@@ -323,6 +328,10 @@ class ServerArgs:
             )
         if isinstance(self.storage_path, str):
             self.storage_path = Path(self.storage_path)
+        if self.decode_eplb_map is not None:
+            # Resolved to an absolute path so the map survives worker
+            # startup/chdir.
+            self.decode_eplb_map = Path(self.decode_eplb_map).resolve()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -457,6 +466,27 @@ def _build_parser() -> argparse.ArgumentParser:
             "startup and runs every wave, the first included, against it. "
             "The model refuses a mode its topology cannot run at startup, and "
             "a model without prefill MoE modes refuses the option."
+        ),
+    )
+    parser.add_argument(
+        "--decode-eplb-mode",
+        choices=("off", "fixed"),
+        default="off",
+        help=(
+            "Opt-in fixed decode expert placement/replication. off (default): "
+            "the model's default decode expert placement. fixed: decode runs "
+            "under a fixed expert placement/replication; a model that does "
+            "not support fixed decode expert placement refuses the option at "
+            "startup by name."
+        ),
+    )
+    parser.add_argument(
+        "--decode-eplb-map",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSON placement file for --decode-eplb-mode fixed; the "
+            "map file must exist on each node."
         ),
     )
     parser.add_argument(
@@ -890,6 +920,21 @@ def validate_server_args(args: ServerArgs) -> None:
             "contradictory: pick either the distributed host-weight store or "
             "the replicated parameter server, not both"
         )
+    if args.decode_eplb_mode not in ("off", "fixed"):
+        raise ValueError(
+            f"--decode-eplb-mode must be 'off' or 'fixed', got "
+            f"{args.decode_eplb_mode!r}"
+        )
+    if args.decode_eplb_map is not None:
+        if args.decode_eplb_mode != "fixed":
+            raise ValueError(
+                "--decode-eplb-map requires --decode-eplb-mode fixed"
+            )
+        if not Path(args.decode_eplb_map).is_file():
+            raise ValueError(
+                f"--decode-eplb-map does not name an existing file: "
+                f"{args.decode_eplb_map}"
+            )
     # --debug-num-layers contradictions are checked before any deeper
     # validation of the named options: the combination is wrong whatever
     # their own contents are.
@@ -1196,6 +1241,8 @@ def prepare_server_args(argv: Optional[list[str]] = None) -> ServerArgs:
         pre_dequantize_weights=parsed.pre_dequantize_weights,
         enable_deepep=parsed.enable_deepep,
         prefill_moe_mode=parsed.prefill_moe_mode,
+        decode_eplb_mode=parsed.decode_eplb_mode,
+        decode_eplb_map=parsed.decode_eplb_map,
         prefill_attention_tp=parsed.prefill_attention_tp,
         prefill_moe_ep=parsed.prefill_moe_ep,
         decode_attention_tp=parsed.decode_attention_tp,

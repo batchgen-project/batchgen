@@ -1957,6 +1957,12 @@ class WorkerManager:
             pre_dequantize_weights=self.args.pre_dequantize_weights,
             enable_deepep=getattr(self.args, "enable_deepep", False),
             prefill_moe_mode=getattr(self.args, "prefill_moe_mode", None),
+            decode_eplb_mode=self.args.decode_eplb_mode,
+            decode_eplb_map=(
+                str(self.args.decode_eplb_map)
+                if self.args.decode_eplb_map is not None
+                else None
+            ),
             prefill_attention_tp=self.args.prefill_attention_tp,
             prefill_moe_ep=self.args.prefill_moe_ep,
             decode_attention_tp=self.args.decode_attention_tp,

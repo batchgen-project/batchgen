@@ -151,6 +151,15 @@ that declare resident-EP prefix-pool support (`prefix_reuse_supports_resident_ep
 such as `hy_v4_vl`); for all other models `validate_server_args` refuses the
 pair by name.
 
+# Decode EPLB mode (`--decode-eplb-mode`)
+
+`--decode-eplb-mode {off,fixed}` (default `off`) and optional `--decode-eplb-map <path>`
+configure opt-in fixed decode Expert Parallel Load Balancing (static expert placement
+and optional redundant expert replicas). `--decode-eplb-map` requires `--decode-eplb-mode fixed`
+and an existing regular file. The two values travel parser -> `ServerArgs` -> worker
+arguments -> `BasicConfig`; workers refuse `--decode-eplb-mode != off` loudly at startup
+unless the model's strategy manager declares `supports_decode_eplb() -> True`.
+
 # Layout group sizes (`--<phase>-attention-tp`, `--<phase>-moe-ep`)
 
 `--prefill-attention-tp`, `--prefill-moe-ep`, `--decode-attention-tp` and

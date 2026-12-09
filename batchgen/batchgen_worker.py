@@ -994,6 +994,8 @@ class InputArguments:
 	distributed_weight_config: Optional[str] = None
 	enable_deepep: bool = False  # Enable DeepEP low-latency EP exchange for decode (default: NCCL)
 	prefill_moe_mode: Optional[str] = None  # Server prefill MoE mode (None = model default, streaming)
+	decode_eplb_mode: str = "off"  # Opt-in fixed decode expert placement/replication
+	decode_eplb_map: Optional[str] = None
 	# Requested layout group sizes (None = the model's default); see server_args.
 	prefill_attention_tp: Optional[int] = None
 	prefill_moe_ep: Optional[int] = None
@@ -1090,6 +1092,8 @@ class BatchGenWorkerArgs:
 	pre_dequantize_weights: bool = False  # Pre-dequantize MoE routed expert MXFP4 weights to BF16
 	enable_deepep: bool = False  # Enable DeepEP low-latency EP exchange for decode (default: NCCL)
 	prefill_moe_mode: Optional[str] = None  # Server prefill MoE mode (None = model default, streaming)
+	decode_eplb_mode: str = "off"  # Opt-in fixed decode expert placement/replication
+	decode_eplb_map: Optional[str] = None
 	# Requested layout group sizes (None = the model's default); see server_args.
 	prefill_attention_tp: Optional[int] = None
 	prefill_moe_ep: Optional[int] = None
@@ -3703,6 +3707,8 @@ class BatchGenWorker:
 			"distributed_weight_config": self.args.distributed_weight_config,
 			"enable_deepep": getattr(self.args, "enable_deepep", False),
 			"prefill_moe_mode": getattr(self.args, "prefill_moe_mode", None),
+			"decode_eplb_mode": self.args.decode_eplb_mode,
+			"decode_eplb_map": self.args.decode_eplb_map,
 			"prefill_attention_tp": self.args.prefill_attention_tp,
 			"prefill_moe_ep": self.args.prefill_moe_ep,
 			"decode_attention_tp": self.args.decode_attention_tp,
@@ -3731,6 +3737,10 @@ class BatchGenWorker:
 			getattr(self.args, "debug_num_layers", None),
 		)
 		self.engine_config.Basic_Config.max_model_len = self.model_context_length
+		# Decode placement is launch-scoped and must reach every manager,
+		# including models whose initializer does not implement EPLB yet.
+		self.engine_config.Basic_Config.decode_eplb_mode = self.input_arguments.decode_eplb_mode
+		self.engine_config.Basic_Config.decode_eplb_map = self.input_arguments.decode_eplb_map
 		if self.enable_prepack and not getattr(
 			self.engine_config.Module_Batching_Config, "prefill_prepack_supported", True
 		):
@@ -3795,6 +3805,14 @@ class BatchGenWorker:
 			self.global_rank,
 			self.world_size
 		)
+		if self.args.decode_eplb_mode != "off" and not (
+			hasattr(self.parallel_manager, "supports_decode_eplb")
+			and self.parallel_manager.supports_decode_eplb()
+		):
+			raise ValueError(
+				f"--decode-eplb-mode {self.args.decode_eplb_mode} is set but "
+				f"{type(self.parallel_manager).__name__} does not support decode EPLB"
+			)
 		self._traj.bind_parallel_manager(self.parallel_manager)
 		self._resolve_server_layout()
 		self._verify_manager_phase_contract()
