@@ -386,8 +386,10 @@ class KimiSpecTargetInterface:
                                          metadata=metadata, capture_spec=capture_spec,
                                          context_factory=_VerifyContext)
             graph.validate_fused_kda()
-        except VerifyGraphUnavailable as exc:
-            reason = str(exc)
+        except Exception as exc:
+            # Even rank-local allocation/extension errors must join the startup
+            # agreement before peers enter graph collectives.
+            reason = f"verify graph preflight {type(exc).__name__}: {exc}"
         reason = startup_graph_consensus(reason, manager.device)
         if reason is not None:
             if graph is not None:
@@ -397,8 +399,8 @@ class KimiSpecTargetInterface:
             return False
         try:
             graph.capture()
-        except VerifyGraphUnavailable as exc:
-            reason = str(exc)
+        except Exception as exc:
+            reason = f"verify graph capture {type(exc).__name__}: {exc}"
         reason = startup_graph_consensus(reason, manager.device)
         if reason is not None:
             graph.release()

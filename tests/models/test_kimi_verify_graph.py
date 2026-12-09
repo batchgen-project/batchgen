@@ -25,8 +25,9 @@ def test_global_bucket_is_identical_for_empty_and_nonempty_groups(width, tp, ntp
 
 
 def test_invalid_global_bucket_is_explicit():
-    with pytest.raises(graph.VerifyGraphUnavailable, match="synchronized"):
+    with pytest.raises(RuntimeError, match="synchronized") as missing:
         graph.verify_bucket(0, 4, 8, None, (1, 2))
+    assert not isinstance(missing.value, graph.VerifyGraphUnavailable)
     with pytest.raises(graph.VerifyGraphUnavailable, match="max_bucket=2"):
         graph.verify_bucket(0, 4, 8, 8, (1, 2))
     with pytest.raises(ValueError, match="exceeds synchronized"):
@@ -346,7 +347,7 @@ def test_startup_memory_budget_rejects_before_allocating(monkeypatch):
     f = graph_fixture(monkeypatch)
     monkeypatch.setattr(graph, "GRAPH_MEMORY_LIMIT_BYTES", 1)
     monkeypatch.setattr(graph, "K3MoEGraphBufferPool", lambda **kw: pytest.fail("over-budget allocation"))
-    with pytest.raises(graph.VerifyGraphUnavailable, match="static buffers require"):
+    with pytest.raises(graph.VerifyGraphUnavailable, match="static buffers and one result require"):
         graph.KimiVerifyGraphRunner(f.interface, width=3, buckets=(1, 2, 4), metadata=f.runner.metadata,
                                     capture_spec=f.capture_spec, context_factory=spec_target._VerifyContext)
 
@@ -401,8 +402,14 @@ def test_pending_offload_rows_survive_a_later_graph_replay(monkeypatch):
     with torch.no_grad():
         f.runner.capture()
         first, seen = transaction(f, 3)
-        f.runner.replay(first, input_ids=torch.tensor([[1, 2, 3]] * 3), inputs_embeds=None,
-                        capture_spec=f.capture_spec, capture_buffers=None)
+        hidden, taps = f.runner.replay(first, input_ids=torch.tensor([[1, 2, 3]] * 3), inputs_embeds=None,
+                                      capture_spec=f.capture_spec, capture_buffers=None)
+        retained = [hidden, *taps.values(), *(step.attn_output for step in first.mla_outputs.values())]
+        originals = [t.clone() for t in retained]
+        result_tensors = [hidden, *taps.values(), *(t for step in first.mla_outputs.values() for t in step)]
+        result_bytes = sum({t.untyped_storage()._cdata: t.untyped_storage().nbytes()
+                            for t in result_tensors}.values())
+        assert result_bytes == f.runner.result_bytes * 3 // max(f.runner.buckets)
         saved = [(args[1].view(torch.uint8).clone(), kw.get("scales")) for args, kw in seen]
         first.close()
         second, _ = transaction(f, 3)
@@ -411,4 +418,71 @@ def test_pending_offload_rows_survive_a_later_graph_replay(monkeypatch):
         for (args, _), (before, _) in zip(seen, saved):
             assert torch.equal(args[1].view(torch.uint8), before)
             assert all(args[1].untyped_storage()._cdata != t.untyped_storage()._cdata for t in f.runner.staging)
+        for value, original in zip(retained, originals):
+            torch.testing.assert_close(value, original, rtol=0, atol=0)
         second.close()
+
+
+@pytest.mark.parametrize("stage", ["constructor", "preflight", "capture"])
+def test_startup_runtime_errors_reach_consensus(monkeypatch, stage):
+    events, warnings = [], []
+    manager = SimpleNamespace(device=torch.device("cuda"),
+        get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
+    owner = SimpleNamespace(_graph_prepare_attempted=False, kda_state_manager=manager,
+        model=SimpleNamespace(model=SimpleNamespace(layers=[])), _warn_verify_graph=warnings.append)
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
+
+    def fail(where):
+        if stage == where:
+            raise torch.OutOfMemoryError(f"injected {where} allocation failure")
+
+    class Runner:
+        def __init__(self, *a, **k):
+            fail("constructor")
+
+        def validate_fused_kda(self):
+            fail("preflight")
+
+        def capture(self):
+            fail("capture")
+
+        def release(self):
+            events.append("release")
+
+    def agree(reason, device):
+        events.append(reason)
+        return reason
+
+    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
+    monkeypatch.setattr(graph, "startup_graph_consensus", agree)
+    assert spec_target.KimiSpecTargetInterface.prewarm_verify_graphs(owner,
+        primary=object(), auxiliary=object(), width=4, max_batch=4,
+        max_seqlen=16, capture_spec=CaptureSpec(())) is False
+    assert len(warnings) == 1 and f"injected {stage}" in warnings[0]
+    assert any(isinstance(event, str) and "OutOfMemoryError" in event for event in events)
+    assert ("release" in events) == (stage != "constructor")
+    assert (events[0] is None) == (stage == "capture")
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_release_frees_only_owned_scratch_slot(monkeypatch, borrowed):
+    f = graph_fixture(monkeypatch)
+    runner = f.runner
+    if borrowed:
+        runner = graph.KimiVerifyGraphRunner(f.interface, width=3, buckets=(1, 2, 4),
+            metadata=f.runner.metadata, capture_spec=f.capture_spec,
+            context_factory=spec_target._VerifyContext)
+    assert runner._owns_scratch_slot is not borrowed
+    runner.release()
+    runner.release()
+    assert f.mgr.has_sequence_state_item(graph.GRAPH_SCRATCH_SEQ_ID) is borrowed
+
+
+def test_graph_rejects_hidden_and_state_dtype_mismatch(monkeypatch):
+    f = graph_fixture(monkeypatch)
+    f.model.model.embed_tokens.double()
+    with pytest.raises(graph.VerifyGraphUnavailable, match="hidden dtype differs"):
+        graph.KimiVerifyGraphRunner(f.interface, width=3, buckets=(1, 2, 4),
+            metadata=f.runner.metadata, capture_spec=f.capture_spec,
+            context_factory=spec_target._VerifyContext)

@@ -54,7 +54,9 @@ def verify_bucket(batch, width, tp_size, num_tokens_per_rank, buckets):
     up to whole sequences as well. Local batch sizes must never pick the rung.
     """
     if num_tokens_per_rank is None or num_tokens_per_rank <= 0:
-        raise VerifyGraphUnavailable("missing synchronized num_tokens_per_rank")
+        # A skipped count binding is a rank-local protocol failure. Falling
+        # back here could mix eager and graph EP collective shapes.
+        raise RuntimeError("missing synchronized num_tokens_per_rank")
     needed = (num_tokens_per_rank * tp_size + width - 1) // width
     if batch > needed:
         raise ValueError("local verify batch exceeds synchronized EP token capacity")
@@ -126,7 +128,9 @@ class KimiVerifyGraphRunner:
         if self.capture_spec.stream_kind == "attn_res" and not model.use_attn_residuals:
             raise VerifyGraphUnavailable("attn_res capture requires Block AttnRes")
         self.pools = (manager.get_recurrent_tensors(), *manager.get_conv_tensors())
-        self.device, self.dtype = self.pools[0].device, self.pools[1].dtype
+        self.device, self.dtype = self.pools[0].device, owner.embed_tokens.weight.dtype
+        if any(pool.dtype != self.dtype for pool in self.pools[1:]):
+            raise VerifyGraphUnavailable("model hidden dtype differs from KDA convolution state dtype")
         self.reserved_before = (torch.cuda.memory_reserved(self.device) if self.device.type == "cuda" else 0)
         self.hidden_size = model.config.hidden_size
         if self.capture_spec.hidden_width not in (None, self.hidden_size):
@@ -170,19 +174,25 @@ class KimiVerifyGraphRunner:
                        for key in ("start_positions", "valid_token_widths")}
         columns = ((len(model.layers) + model.config.attn_res_block_size - 1)
                    // model.config.attn_res_block_size if model.use_attn_residuals else 0)
+        kv_row_bytes = (first_kv["blocked_k"].shape[-1] * first_kv["blocked_k"].element_size()
+                        + mla.indexer.index_head_dim + 4 + self.hidden_size * self.dtype.itemsize)
+        self.result_bytes = self.buckets[-1] * width * (
+            len(metadata) * kv_row_bytes
+            + self.hidden_size * self.dtype.itemsize * (1 + len(self.capture_spec.target_layer_ids)))
         self.estimated_static_bytes = estimate_verify_static_bytes(
             buckets=self.buckets, width=width, tp_size=self.tp_size, world_size=resident.world_size,
             experts=resident.shard.num_local, intermediate=resident.shard.N, latent=resident.shard.K_latent,
             top_k=first.top_k, hidden=self.hidden_size,
             state_row_bytes=manager.per_sequence_state_bytes() // manager.config.num_kda_layers,
-            kv_layers=len(metadata), kv_row_bytes=first_kv["blocked_k"].shape[-1] * first_kv["blocked_k"].element_size()
-                + mla.indexer.index_head_dim + 4 + self.hidden_size * self.dtype.itemsize,
+            kv_layers=len(metadata), kv_row_bytes=kv_row_bytes,
             residual_columns=columns, taps=len(self.capture_spec.target_layer_ids),
             table_columns=[(t.shape[1], t.element_size()) for t in table_sources.values()],
             metadata_row_bytes=sum(t.element_size() for t in row_sources.values()),
             hidden_bytes=self.dtype.itemsize)
-        if self.estimated_static_bytes >= GRAPH_MEMORY_LIMIT_BYTES:
-            raise VerifyGraphUnavailable(f"verify static buffers require {self.estimated_static_bytes} bytes; limit is 4 GiB")
+        if self.estimated_static_bytes + self.result_bytes >= GRAPH_MEMORY_LIMIT_BYTES:
+            raise VerifyGraphUnavailable(
+                f"verify static buffers and one result require "
+                f"{self.estimated_static_bytes + self.result_bytes} bytes; limit is 4 GiB")
         self.pool = K3MoEGraphBufferPool(
             world_size=resident.world_size, tp_size=self.tp_size,
             num_local_experts=resident.shard.num_local, intermediate_size=resident.shard.N,
@@ -194,7 +204,6 @@ class KimiVerifyGraphRunner:
                                  for idx, moe, op in moes}
         except (ValueError, RuntimeError) as exc:
             raise VerifyGraphUnavailable(f"resident MoE graph: {exc}") from exc
-        self.scratch_slot = manager.allocate_state_item(GRAPH_SCRATCH_SEQ_ID)
         maximum = self.buckets[-1]
         self.work = tuple(p.new_empty((maximum, *p.shape[2:])) for p in self.pools)
         self.work_rows = torch.arange(maximum, dtype=torch.int32, device=self.device)
@@ -215,6 +224,11 @@ class KimiVerifyGraphRunner:
         self.storage_signature = self._storage_signature(metadata)
         self.allocated_bytes = 0
         self.cuda_reserved_bytes = 0
+        # Allocate last so a failed tensor allocation cannot leak admission
+        # capacity from a partially constructed runner. A pre-existing decode
+        # scratch slot is borrowed, not owned by this runner.
+        self._owns_scratch_slot = not manager.has_sequence_state_item(GRAPH_SCRATCH_SEQ_ID)
+        self.scratch_slot = manager.allocate_state_item(GRAPH_SCRATCH_SEQ_ID)
 
     def _storage_signature(self, metadata):
         manager = self.owner.kda_state_manager
@@ -262,13 +276,15 @@ class KimiVerifyGraphRunner:
         self.graphs.warmup_and_capture_buckets(list(reversed(self.buckets)))
         self.allocated_bytes = self.static_bytes()
         self.cuda_reserved_bytes = max(0, torch.cuda.memory_reserved(self.device) - before)
-        if self.allocated_bytes >= GRAPH_MEMORY_LIMIT_BYTES or self.cuda_reserved_bytes >= GRAPH_MEMORY_LIMIT_BYTES:
+        if max(self.allocated_bytes, self.cuda_reserved_bytes) + self.result_bytes >= GRAPH_MEMORY_LIMIT_BYTES:
             raise VerifyGraphUnavailable(
                 f"verify graph overhead exceeds 4 GiB: static={self.allocated_bytes} bytes, "
-                f"additional CUDA reserved={self.cuda_reserved_bytes} bytes")
+                f"additional CUDA reserved={self.cuda_reserved_bytes} bytes, "
+                f"one result={self.result_bytes} bytes")
         logger.info("Kimi verify graph memory: static=%d bytes (%.2f MiB); additional CUDA reserved=%d bytes "
-                    "(%.3f GiB); pre-reserved checkpoints excluded", self.allocated_bytes,
-                    self.allocated_bytes / 2**20, self.cuda_reserved_bytes, self.cuda_reserved_bytes / 2**30)
+                    "(%.3f GiB); one result=%d bytes; pre-reserved checkpoints excluded", self.allocated_bytes,
+                    self.allocated_bytes / 2**20, self.cuda_reserved_bytes, self.cuda_reserved_bytes / 2**30,
+                    self.result_bytes)
 
     def release(self):
         """Drop a refused startup capture without retaining its static storage."""
@@ -283,6 +299,9 @@ class KimiVerifyGraphRunner:
         self.segment.captures.clear()
         self.work = self.staging = ()
         self.attention_staging = None
+        if self._owns_scratch_slot:
+            self.owner.kda_state_manager.release_sequence_states([GRAPH_SCRATCH_SEQ_ID])
+            self._owns_scratch_slot = False
 
     def static_bytes(self):
         tensors = [*self.pool._base.values(), *self.work, *self.staging,
@@ -306,6 +325,9 @@ class KimiVerifyGraphRunner:
                              ResidentEPMXFP4MoELayer.num_tokens_per_rank, self.buckets)[0]
 
     def replay(self, context, *, input_ids, inputs_embeds, capture_spec, capture_buffers):
+        # Capability fallbacks must be rank-uniform: width/capture/table/writer
+        # configuration is shared, and the bucket uses synchronized EP counts.
+        # Rank-local storage/count protocol violations are hard errors.
         if self.graphs is None:
             raise VerifyGraphUnavailable("verify graphs were not captured before readiness")
         if context.width != self.width:
@@ -331,7 +353,7 @@ class KimiVerifyGraphRunner:
         outputs = self.graphs.replay("kimi_verify", batch_size=bucket, inputs_embeds=hidden_input)
         context.workspace = self.segment.contexts[bucket].workspace
         b = context.batch
-        hidden = outputs["hidden_states"][:b]
+        hidden = outputs["hidden_states"][:b].clone()
         validate_capture_buffers(capture_buffers, hidden, self.segment.banks[bucket])
         captures = CapturedHiddenStates(capture_spec=capture_spec)
         for idx in capture_spec.target_layer_ids:
@@ -339,14 +361,17 @@ class KimiVerifyGraphRunner:
             if capture_buffers is not None:
                 capture_buffers[idx].copy_(value)
                 value = capture_buffers[idx]
+            else:
+                value = value.clone()
             captures[idx] = value
         # Offload callbacks retain these rows until asynchronous retirement.
         # Clone each compact stack once, just as whole-model decode does; a
         # later replay must not overwrite a pending step's Host KV sources.
         staged = tuple(t[:, :b].clone() for t in self.staging)
+        attention = self.attention_staging[:, :b].clone()
         for idx, pos in self.kv_positions.items():
             k, index, scales = (t[pos] for t in staged)
-            context.mla_outputs[idx] = KimiDsaGraphStep(self.attention_staging[pos, :b], k, index, scales)
+            context.mla_outputs[idx] = KimiDsaGraphStep(attention[pos], k, index, scales)
             capture = context.mla_inputs[idx].get("writer_capture")
             if capture is not None:
                 capture(idx, k)
