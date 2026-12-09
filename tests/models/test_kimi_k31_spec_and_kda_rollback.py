@@ -494,6 +494,278 @@ def test_interface_refuses_missing_workspace_and_recovers_after_aborted_layer():
     assert all(torch.equal(a, b) for a, b in zip(before, pools(mgr)))
 
 
+def fused_verify_fixture(monkeypatch, *, num_layers=5, batch=3, width=3):
+    from batchgen.models.moonshotai.kimi_linear import serving_modules, spec_target
+    from batchgen_kernels.attention import kda_fused_decode as fused
+
+    model = tiny_model(num_layers)
+    linear = [layer for layer in model.model.layers if layer.is_linear_attn]
+    mapping = [-1] * num_layers
+    for physical, layer in enumerate(reversed(linear)):
+        mapping[layer.layer_idx] = physical
+    mgr = manager(layers=len(linear), dtype=torch.float32, mapping=mapping)
+    mgr.allocate_spec_checkpoint_workspace(batch, width)
+    interface = model.get_spec_target_interface(kda_state_manager=mgr)
+    for layer in linear:
+        assert serving_modules.fuse_kda_decode_projections(layer.self_attn)
+    slots = torch.tensor([2, 5, -1][:batch], dtype=torch.int32)
+    args = dict(
+        inputs_embeds=torch.randn(batch, width, 8), slot_indices=slots,
+        mla_verify_inputs={layer.layer_idx: {} for layer in model.model.layers if not layer.is_linear_attn},
+        mla_verify_fn=lambda attn, hidden, **kw: SimpleNamespace(attn_output=hidden * 0.01),
+        checkpoint_budget_bytes=10**9,
+        valid_token_widths=torch.tensor([width, 0, 0][:batch]),
+    )
+    # Change dispatch eligibility only. Every allocation and operation remains
+    # CPU-backed; neither the real extension nor a CUDA runtime is invoked.
+    cuda_inputs = set()
+    attention = spec_target._VerifyContext.attention
+
+    def cuda_attention(context, layer, hidden):
+        cuda_inputs.add(id(hidden))
+        try:
+            return attention(context, layer, hidden)
+        finally:
+            cuda_inputs.remove(id(hidden))
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: id(self) in cuda_inputs))
+    monkeypatch.setattr(spec_target._VerifyContext, "attention", cuda_attention)
+    spec_target._warn_fused_verify_gap.cache_clear()
+    return SimpleNamespace(model=model, linear=linear, mgr=mgr, interface=interface,
+                           args=args, fused=fused, serving=serving_modules, target=spec_target)
+
+
+def test_fused_verify_reuses_work_across_all_layers_and_commits_checkpoints(monkeypatch):
+    fixture = fused_verify_fixture(monkeypatch, num_layers=93, width=5)
+    before = snapshot(fixture.mgr)
+    calls, coverage, projections, projected_outputs, reductions = [], [], [], [], []
+    original_project = fixture.serving._kda_project
+    original_reduce = fixture.serving._reduce_mla_tp_output
+    original_index_select = torch.index_select
+    selections, scratch, slot_checks = [], [], []
+    original_assert_async = torch._assert_async
+
+    def assert_async(value, message):
+        if message == "verify state slot out of range (-1 is padding)":
+            slot_checks.append(True)
+        return original_assert_async(value, message)
+
+    def project(attn, hidden, **kwargs):
+        assert kwargs == dict(decode=True, return_mixed_qkv=True)
+        output = original_project(attn, hidden, **kwargs)
+        projections.append(output[-1])
+        return output
+
+    def check_coverage(*args):
+        # The working pool has exactly B rows, independent of live capacity.
+        assert args[16].shape[0] == 3
+        assert args[17].dtype == torch.int32
+        assert args[17].tolist() == [0, 1, -1]
+        assert args[0].shape == (3, 24)
+        scratch.append(tuple(args[i] for i in (16, 3, 4, 5, 17)))
+        coverage.append(tuple(args[i].data_ptr() for i in (16, 3, 4, 5, 17)))
+        return None
+
+    def decode(*args, **kwargs):
+        assert kwargs == dict(scale=0.5, onorm_eps=fixture.serving._kda_o_norm_eps(
+            fixture.linear[len(calls) // 5].self_attn), lower_bound=-5.0)
+        for i in (0, 1, 2, 14):
+            assert args[i].is_contiguous()
+        states = (args[16], args[3], args[4], args[5])
+        for delta, state in enumerate(states, 1):
+            mask = (args[17] >= 0).reshape((-1,) + (1,) * (state.ndim - 1))
+            state.add_(mask * delta)
+        value = torch.where((args[17] >= 0)[:, None], args[0][:, :8] + 0.5, 0)
+        calls.append((tuple(t.clone() for t in states), value.clone()))
+        return value
+
+    def select(pool, dim, slots, *, out=None):
+        assert out is not None
+        selections.append((out.data_ptr(), slots))
+        return original_index_select(pool, dim, slots, out=out)
+
+    def reduce(attn, out):
+        reductions.append(out.shape)
+        return original_reduce(attn, out)
+
+    monkeypatch.setattr(fixture.serving, "_kda_project", project)
+    monkeypatch.setattr(fixture.serving, "_reduce_mla_tp_output", reduce)
+    monkeypatch.setattr(fixture.fused, "coverage_gap", check_coverage)
+    monkeypatch.setattr(fixture.fused, "kda_fused_decode", decode)
+    monkeypatch.setattr(torch, "index_select", select)
+    monkeypatch.setattr(torch, "_assert_async", assert_async)
+    for layer in fixture.linear:
+        monkeypatch.setattr(layer.self_attn.o_norm, "forward", lambda *a: pytest.fail("second o_norm"))
+        layer.self_attn.o_proj.register_forward_pre_hook(
+            lambda module, args: projected_outputs.append(args[0].clone()))
+    result = fixture.interface.verify_multi_token(**fixture.args)
+    assert len(fixture.linear) == len(projections) == len(coverage) == len(reductions) == 69
+    assert len(calls) == 69 * 5
+    assert len(set(coverage)) == 1
+    assert all(all(a is b for a, b in zip(group, scratch[0])) for group in scratch)
+    assert len(slot_checks) == 1
+    assert len(selections) == 69 * 4
+    assert len({p for p, _ in selections}) == 4
+    assert all(slots is selections[0][1] for _, slots in selections)
+    assert all(torch.equal(a, b) for a, b in zip(before, pools(fixture.mgr)))
+    expected = snapshot(fixture.mgr)
+    for i, layer in enumerate(fixture.linear):
+        physical = fixture.mgr.resolve_physical_layer(layer.layer_idx)
+        checkpoints = result._context.workspace.layer(physical)
+        for step in range(5):
+            for kind, (checkpoint, state) in enumerate(zip(checkpoints, calls[i * 5 + step][0])):
+                torch.testing.assert_close(checkpoint[:, step], state, rtol=0, atol=0)
+                initial = before[kind][physical, fixture.args["slot_indices"].long().clamp(min=0)]
+                delta = torch.tensor([step + 1, step + 1, 0]).reshape((-1,) + (1,) * (state.ndim - 1))
+                torch.testing.assert_close(state, initial + delta * (kind + 1), rtol=1e-6, atol=1e-6)
+        projected = torch.stack([calls[i * 5 + step][1] for step in range(5)], 1)
+        projected[1:] = 0  # Existing valid_token_widths row mask precedes o_proj.
+        torch.testing.assert_close(projected_outputs[i], projected.reshape(15, 8))
+        for live, checkpoint in zip(expected, checkpoints):
+            live[physical, 2] = checkpoint[0, 2]
+    result.commit(torch.tensor([3, 0, 0]))
+    assert fixture.interface._pending is None
+    assert result._context._fused_work is None
+    for actual, wanted in zip(pools(fixture.mgr), expected):
+        torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("failure", ["coverage", "conv", "import", "extension", "symbol"])
+def test_fused_verify_warns_once_before_checkpoint_fallback(monkeypatch, caplog, failure):
+    import builtins
+
+    fixture = fused_verify_fixture(monkeypatch)
+    before = snapshot(fixture.mgr)
+    fallback_calls, norm_calls = [], []
+    original_fallback = fixture.target.kda_verify_step_with_checkpoints
+    marker = "synthetic fused coverage gap"
+    monkeypatch.setattr(fixture.fused, "coverage_gap", lambda *a: marker if failure == "coverage" else None)
+
+    def fail_extension(*args, **kwargs):
+        if failure == "symbol":
+            raise AttributeError("missing kda_fused_decode_forward")
+        if failure == "extension":
+            raise ImportError("missing _C_kda_fused_decode")
+        pytest.fail("uncovered tensors reached the extension")
+
+    monkeypatch.setattr(fixture.fused, "kda_fused_decode", fail_extension)
+    if failure == "conv":
+        marker = "q_conv1d"
+        monkeypatch.setattr(fixture.serving, "_kda_fused_conv_args", lambda conv: None)
+    elif failure == "import":
+        marker = "missing coverage_gap"
+        original_import = builtins.__import__
+
+        def missing(name, *args, **kwargs):
+            if name == "batchgen_kernels.attention.kda_fused_decode":
+                raise ImportError(marker)
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", missing)
+    elif failure == "extension":
+        marker = "missing _C_kda_fused_decode"
+    elif failure == "symbol":
+        marker = "missing kda_fused_decode_forward"
+
+    def fallback(*args):
+        assert any(record.levelname == "WARNING" and marker in record.message for record in caplog.records)
+        fallback_calls.append(True)
+        return original_fallback(*args)
+
+    monkeypatch.setattr(fixture.target, "kda_verify_step_with_checkpoints", fallback)
+    for layer in fixture.linear:
+        layer.self_attn.o_norm.register_forward_hook(lambda *args: norm_calls.append(True))
+    result = fixture.interface.verify_multi_token(**fixture.args)
+    assert len(fallback_calls) == len(norm_calls) == len(fixture.linear)
+    warnings = [r for r in caplog.records if r.name == fixture.target.__name__ and r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert marker in warnings[0].message
+    assert all(torch.equal(a, b) for a, b in zip(before, pools(fixture.mgr)))
+    result.abort()
+
+
+@pytest.mark.parametrize("slots", [[-2, 5, -1], [9, 5, -1]])
+def test_fused_verify_rejects_invalid_slots_without_launch(monkeypatch, slots):
+    fixture = fused_verify_fixture(monkeypatch)
+    before = snapshot(fixture.mgr)
+    fixture.args["slot_indices"] = torch.tensor(slots, dtype=torch.int32)
+    monkeypatch.setattr(fixture.fused, "kda_fused_decode", lambda *a, **kw: pytest.fail("invalid slot launched"))
+    with pytest.raises(RuntimeError, match="slot out of range"):
+        fixture.interface.verify_multi_token(**fixture.args)
+    assert fixture.interface._pending is None
+    assert all(torch.equal(a, b) for a, b in zip(before, pools(fixture.mgr)))
+
+
+def test_empty_fused_attention_does_not_project_or_launch(monkeypatch):
+    fixture = fused_verify_fixture(monkeypatch, batch=0)
+    context = fixture.target._VerifyContext(
+        fixture.interface, fixture.mgr, fixture.args["slot_indices"], 0, 3, "checkpoint",
+        fixture.args["mla_verify_inputs"], fixture.args["mla_verify_fn"],
+    )
+    monkeypatch.setattr(fixture.serving, "_kda_project", lambda *a, **kw: pytest.fail("empty projection"))
+    out = context.attention(fixture.linear[0], torch.empty(0, 3, 8))
+    assert out.shape == (0, 3, 8)
+    assert context._fused_work is None
+    context.close()
+
+
+@pytest.mark.parametrize("tier", ["checkpoint", "readonly_recompute"])
+def test_empty_attention_can_commit_without_live_state_changes(monkeypatch, tier):
+    fixture = fused_verify_fixture(monkeypatch, batch=0)
+    before = snapshot(fixture.mgr)
+    context = fixture.target._VerifyContext(
+        fixture.interface, fixture.mgr, fixture.args["slot_indices"], 0, 3, tier,
+        fixture.args["mla_verify_inputs"], fixture.args["mla_verify_fn"],
+    )
+    for layer in fixture.linear:
+        assert context.attention(layer, torch.empty(0, 3, 8)).shape == (0, 3, 8)
+    context.commit(torch.empty(0, dtype=torch.int32))
+    assert all(torch.equal(a, b) for a, b in zip(before, pools(fixture.mgr)))
+
+
+@pytest.mark.parametrize("ineligible", ["cpu", "readonly", "no_mixed_qkv", "low_rank_gate"])
+def test_ineligible_verify_retains_tensor_path(monkeypatch, ineligible):
+    fixture = fused_verify_fixture(monkeypatch)
+    before = snapshot(fixture.mgr)
+    if ineligible == "cpu":
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: False))
+    elif ineligible == "readonly":
+        fixture.args["checkpoint_budget_bytes"] = 0
+    elif ineligible == "low_rank_gate":
+        for layer in fixture.linear:
+            layer.self_attn.use_full_rank_gate = False
+    else:
+        project = fixture.serving._kda_project
+        monkeypatch.setattr(fixture.serving, "_kda_project",
+                            lambda *a, **kw: (*project(*a, **kw)[:6], None))
+    monkeypatch.setattr(fixture.fused, "coverage_gap", lambda *a: pytest.fail("ineligible fused path"))
+    result = fixture.interface.verify_multi_token(**fixture.args)
+    assert all(torch.equal(a, b) for a, b in zip(before, pools(fixture.mgr)))
+    result.abort()
+
+
+@pytest.mark.parametrize("invalid", ["alias", "dtype"])
+def test_fused_verify_rejects_invalid_checkpoints_before_write(monkeypatch, invalid):
+    from dataclasses import replace
+
+    fixture = fused_verify_fixture(monkeypatch)
+    before = snapshot(fixture.mgr)
+    workspace = fixture.mgr.get_spec_checkpoint_workspace()
+    if invalid == "alias":
+        rec = pools(fixture.mgr)[0].view_as(workspace.rec_ckpts)
+        message = "independent storage"
+    else:
+        rec = workspace.rec_ckpts.to(torch.float64)
+        message = "verify geometry"
+    fixture.mgr._spec_checkpoint_workspace = replace(workspace, rec_ckpts=rec)
+    monkeypatch.setattr(fixture.fused, "coverage_gap", lambda *a: None)
+    monkeypatch.setattr(fixture.fused, "kda_fused_decode", lambda *a, **kw: pytest.fail("invalid checkpoint launched"))
+    with pytest.raises(ValueError, match=message):
+        fixture.interface.verify_multi_token(**fixture.args)
+    assert fixture.interface._pending is None
+    assert all(torch.equal(a, b) for a, b in zip(before, pools(fixture.mgr)))
+
+
 # Reuse the existing DSA launch references, not an alternative attention path.
 from tests.test_kimi_k31_dsa_decode_graph import refs as _imported_dsa_refs
 from tests.test_kimi_k31_dsa_decode_graph import _clone_caches

@@ -66,6 +66,7 @@ the ntp layout contract.
 import logging
 import math
 import time
+from collections import OrderedDict
 
 import torch
 from torch.distributed import ReduceOp
@@ -106,6 +107,10 @@ def compact_prefill_chunk_rows(num_global, configured_rows, large_pass_rows=256)
     return rows
 
 
+_RANK_PADDED_ROW_MAP_CACHE = OrderedDict()
+_RANK_PADDED_ROW_MAP_CACHE_SIZE = 64
+
+
 def rank_padded_row_map(num_rows, group_size, ntp, device):
     """Map the TP group's ``num_rows`` group rows to a rank-padded layout of
     ``group_size * ntp`` rows: rank r's i-th row (``balanced_row_split``)
@@ -114,8 +119,14 @@ def rank_padded_row_map(num_rows, group_size, ntp, device):
     This is the row order every rank's EP-gather contribution uses when the
     latent projections are TP-sharded, so the gathered buffer assembles into
     the rank-major ``[world * ntp, K_latent]`` layout the dispatch consumes
-    without any cross-node bookkeeping."""
+    without any cross-node bookkeeping. Cached tensors are read-only to callers.
+    """
     from batchgen.models.moonshotai.kimi_linear.moe_tp_reshard import balanced_row_split
+    key = (int(num_rows), int(group_size), int(ntp), str(torch.device(device)))
+    cached = _RANK_PADDED_ROW_MAP_CACHE.get(key)
+    if cached is not None:
+        _RANK_PADDED_ROW_MAP_CACHE.move_to_end(key)
+        return cached
     padded_to_group = torch.full((group_size * ntp,), -1, dtype=torch.long, device=device)
     group_to_padded = torch.empty((num_rows,), dtype=torch.long, device=device)
     for r, (s, e) in enumerate(balanced_row_split(num_rows, group_size)):
@@ -126,12 +137,22 @@ def rank_padded_row_map(num_rows, group_size, ntp, device):
             idx = torch.arange(s, e, device=device)
             padded_to_group[r * ntp : r * ntp + n] = idx
             group_to_padded[s:e] = torch.arange(r * ntp, r * ntp + n, device=device)
-    return padded_to_group, group_to_padded
+    result = (padded_to_group, group_to_padded)
+    _RANK_PADDED_ROW_MAP_CACHE[key] = result
+    if len(_RANK_PADDED_ROW_MAP_CACHE) > _RANK_PADDED_ROW_MAP_CACHE_SIZE:
+        _RANK_PADDED_ROW_MAP_CACHE.popitem(last=False)
+    return result
 
 
-def pad_rows_rank_major(x_group, padded_to_group):
+def pad_rows_rank_major(x_group, padded_to_group, group_to_padded=None):
     """[num_rows, H] group rows -> [G*ntp, H] rank-padded rows (zeros pad)."""
     out = x_group.new_zeros((padded_to_group.numel(), x_group.shape[1]))
+    if group_to_padded is not None:
+        # Static integer indices avoid CUDA boolean compaction and host sync.
+        if group_to_padded.numel():
+            out.index_copy_(0, group_to_padded, x_group)
+        return out
+    # Compatibility for callers without the inverse; decode always supplies it.
     valid = padded_to_group >= 0
     out[valid] = x_group[padded_to_group[valid]]
     return out
@@ -1006,7 +1027,8 @@ class ResidentEPMXFP4MoELayer:
                     f"down_proj holds {cols} latent columns x {G} ranks != K_latent {K_latent}")
             padded_to_group, group_to_padded = rank_padded_row_map(
                 x_group.shape[0], G, ntp, x.device)
-            x_pad = pad_rows_rank_major(x_group, padded_to_group)  # [G*ntp, H]
+            x_pad = pad_rows_rank_major(
+                x_group, padded_to_group, group_to_padded=group_to_padded)  # [G*ntp, H]
             x_latent = self.down_proj(x_pad).contiguous()          # [G*ntp, cols]
         else:
             x_latent = self.down_proj(padded).contiguous()        # [ntp, K_latent]

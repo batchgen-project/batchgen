@@ -5,7 +5,72 @@ import pytest
 import torch
 
 from batchgen.contracts.spec_algorithm import CaptureSpec, CapturedHiddenStates
-from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+from batchgen.worker.spec_tap_store import SpecHiddenTapStore, SpecTapEntry
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32,
+                                 torch.int32, torch.int64, torch.bool, torch.uint8])
+@pytest.mark.parametrize("tail", [(), (3,), (2, 3)])
+def test_append_host_bytes_preserves_strided_values_and_growth(dtype, tail, monkeypatch):
+    shape = (3, *tail)
+    prefix = torch.arange(torch.Size(shape).numel()).reshape(shape).to(dtype)
+    # Stride both the token axis and (when present) the innermost axis.
+    shape = (6, *tail)
+    storage_shape = (*shape[:-1], shape[-1] * 2)
+    storage = torch.arange(torch.Size(storage_shape).numel()).reshape(storage_shape).to(dtype)
+    suffix = storage[..., ::2][::2]
+    expected = torch.cat((prefix, suffix))
+    before = prefix.clone()
+    entry = SpecTapEntry({}, torch.empty(0, dtype=torch.int64), 0)
+    def forbidden(*args, **kwargs):
+        pytest.fail("CPU append entered a PyTorch copy kernel")
+    monkeypatch.setattr(torch.Tensor, "copy_", forbidden)
+    monkeypatch.setattr(torch.Tensor, "contiguous", forbidden)
+    result = entry.append("history", prefix, suffix)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    torch.testing.assert_close(prefix, before, rtol=0, atol=0)
+    assert result.shape[0] == 6
+    assert entry._buffers["history"].shape[0] == 6
+    old_result = result
+    result = entry.append("history", result, suffix)
+    assert entry._buffers["history"].shape[0] == 12
+    assert result.shape[0] == 9
+    assert result.data_ptr() != old_result.data_ptr()
+    torch.testing.assert_close(old_result, expected, rtol=0, atol=0)
+    pointer = result.data_ptr()
+    result = entry.append("history", result, suffix[:1])
+    assert result.data_ptr() == pointer
+    torch.testing.assert_close(result[:6], expected, rtol=0, atol=0)
+    assert entry.append("history", result, suffix[:0]).data_ptr() == pointer
+
+
+@pytest.mark.parametrize("tail", [(), (3,), (2, 3)])
+def test_append_empty_host_histories(tail, monkeypatch):
+    entry = SpecTapEntry({}, torch.empty(0, dtype=torch.int64), 0)
+    empty = torch.empty((0, *tail), dtype=torch.bfloat16)
+    suffix = torch.ones((2, *tail), dtype=torch.bfloat16)
+    monkeypatch.setattr(torch.Tensor, "copy_", lambda *a, **kw: pytest.fail("CPU copy_"))
+    result = entry.append("history", empty, empty)
+    assert result.shape == empty.shape
+    assert entry._buffers["history"].shape[0] == 1
+    result = entry.append("history", result, suffix)
+    assert torch.equal(result, suffix)
+
+
+def test_append_rejects_dtype_and_shape_changes():
+    entry = SpecTapEntry({}, torch.empty(0, dtype=torch.int64), 0)
+    with pytest.raises(ValueError, match="dtype and shape"):
+        entry.append("history", torch.ones(2, 3), torch.ones(1, 3, dtype=torch.int32))
+    with pytest.raises(ValueError, match="dtype and shape"):
+        entry.append("history", torch.ones(2, 3), torch.ones(1, 4))
+
+
+def test_cpu_staging_and_retirement_do_not_call_tensor_copy(monkeypatch):
+    store = make_store(3)
+    monkeypatch.setattr(torch.Tensor, "copy_", lambda *a, **kw: pytest.fail("CPU copy_"))
+    append(store, 3, 3)
+    assert store.entries["row"].input_ids.tolist() == list(range(6))
+    assert store.entries["row"].selections[77][-1].tolist() == [5, 5]
 
 
 def make_store(length=32768):

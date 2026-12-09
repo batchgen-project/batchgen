@@ -10,6 +10,7 @@ The module imports the marlin extension, so the helpers are exec'd in
 isolation together with ``balanced_row_split``.
 """
 import ast
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
@@ -22,12 +23,17 @@ RESHARD = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "moe_tp_
 
 
 def _load():
-    ns = {"torch": torch, "List": list, "Tuple": tuple}
+    ns = {"torch": torch, "List": list, "Tuple": tuple, "OrderedDict": OrderedDict}
     tree = ast.parse(RESHARD.read_text())
     for name in ("balanced_row_split", "scatter_rows"):
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
         exec(compile(ast.Module([fn], []), str(RESHARD), "exec"), ns)
     tree = ast.parse(SRC.read_text())
+    for node in tree.body:
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id.startswith("_RANK_PADDED_ROW_MAP_CACHE")
+                        for t in node.targets)):
+            exec(compile(ast.Module([node], []), str(SRC), "exec"), ns)
     for name in ("rank_padded_row_map", "pad_rows_rank_major", "unpad_rows_rank_major",
                  "assemble_gathered_latent_slices"):
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
@@ -90,6 +96,53 @@ def test_forward_ep_sharded_contract_is_static():
     # the norm is applied to this rank's own full-latent rows before the node gather
     assert body.index("self.norm(y_rows[:T])") < body.index("dist.all_gather_into_tensor(gathered_rows")
     assert "unpad_rows_rank_major(part, group_to_padded)" in body
+    tree = ast.parse(src)
+    forward = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_forward_ep")
+    calls = [n for n in ast.walk(forward) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Name) and n.func.id == "pad_rows_rank_major"]
+    assert len(calls) == 1
+    assert any(k.arg == "group_to_padded" and ast.unparse(k.value) == "group_to_padded"
+               for k in calls[0].keywords)
+
+
+@pytest.mark.parametrize("rows,group_size,ntp", [(0, 4, 2), (1, 4, 1), (5, 4, 3),
+                                               (8, 4, 2), (7, 2, 5), (3, 1, 4)])
+def test_inverse_padding_has_no_boolean_compaction(rows, group_size, ntp):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class NoBooleanIndex(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert "nonzero" not in str(func)
+            if func in (torch.ops.aten.index.Tensor, torch.ops.aten.index_put_.default):
+                assert not any(t is not None and t.dtype == torch.bool for t in args[1])
+            return func(*args, **(kwargs or {}))
+
+    ns = _load()
+    maps = ns["rank_padded_row_map"](rows, group_size, ntp, "cpu")
+    originals = tuple(t.clone() for t in maps)
+    x = torch.arange(rows * 6).reshape(rows, 6)[:, ::2]
+    expected = ns["pad_rows_rank_major"](x, maps[0])
+    with NoBooleanIndex():
+        actual = ns["pad_rows_rank_major"](x, maps[0], group_to_padded=maps[1])
+        restored = ns["unpad_rows_rank_major"](actual, maps[1])
+    assert torch.equal(actual, expected)
+    assert torch.equal(restored, x)
+    assert all(torch.equal(a, b) for a, b in zip(maps, originals))
+
+
+def test_row_map_cache_reuses_and_evicts_least_recent_entry():
+    ns = _load()
+    row_map, cache = ns["rank_padded_row_map"], ns["_RANK_PADDED_ROW_MAP_CACHE"]
+    first = row_map(1, 2, 1, "cpu")
+    for ntp in range(2, 65):
+        row_map(1, 2, ntp, "cpu")
+    assert len(cache) == 64
+    assert row_map(1, 2, 1, torch.device("cpu")) is first
+    row_map(1, 2, 65, "cpu")
+    assert len(cache) == 64
+    assert (1, 2, 1, "cpu") in cache
+    assert (1, 2, 2, "cpu") not in cache
+    assert next(reversed(cache)) == (1, 2, 65, "cpu")
 
 
 def test_graph_buffer_views_only_pass_declared_fields():

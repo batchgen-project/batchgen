@@ -18,6 +18,19 @@ MODULE_CONTRACT = {
 }
 
 
+def _copy_host_bytes(destination, source):
+    """Copy CPU tensors without entering PyTorch's parallel copy kernels.
+
+    The extra unit-stride byte axis preserves arbitrary source/destination
+    strides and supports dtypes NumPy cannot represent, including BF16.
+    In particular, do not materialize a strided source with contiguous():
+    that would reintroduce the CPU thread-pool copy we are avoiding.
+    """
+    destination.unsqueeze(-1).view(torch.uint8).numpy()[...] = (
+        source.detach().unsqueeze(-1).view(torch.uint8).numpy()
+    )
+
+
 @dataclass
 class SpecTapEntry:
     # History is necessary to rebuild disposable autoregressive draft KV.
@@ -39,14 +52,23 @@ class SpecTapEntry:
             raise ValueError("appended target history must preserve dtype and shape")
         start, end = prefix.shape[0], prefix.shape[0] + suffix.shape[0]
         buffer = self._buffers.get(key)
+        host = prefix.device.type == suffix.device.type == "cpu"
         if buffer is None or buffer.shape[0] < end:
             capacity = max(1, start)
             while capacity < end:
                 capacity *= 2
             buffer = prefix.new_empty((capacity, *prefix.shape[1:]))
-            buffer[:start].copy_(prefix)
+            if start:
+                if host and buffer.device.type == "cpu":
+                    _copy_host_bytes(buffer[:start], prefix)
+                else:
+                    buffer[:start].copy_(prefix)
             self._buffers[key] = buffer
-        buffer[start:end].copy_(suffix)
+        if suffix.shape[0]:
+            if host and buffer.device.type == "cpu":
+                _copy_host_bytes(buffer[start:end], suffix)
+            else:
+                buffer[start:end].copy_(suffix)
         return buffer[:end]
 
     @property
@@ -299,7 +321,10 @@ class SpecHiddenTapStore:
                     f"destination={tuple(destination.shape)}/{destination.dtype}"
                 )
             target = destination[tuple(slice(0, n) for n in source.shape)]
-            target.copy_(source.detach(), non_blocking=True)
+            if source.device.type == "cpu":
+                _copy_host_bytes(target, source)
+            else:
+                target.copy_(source.detach(), non_blocking=True)
             return target
         staged = (CapturedHiddenStates({layer: copy(tensor, buffers[layer]) for layer, tensor in hidden_taps.items()},
                                        capture_spec=self.capture_spec),

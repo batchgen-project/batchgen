@@ -8,7 +8,8 @@ invokes the single-token wrapper that mutates live recurrent state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from functools import partial
+from functools import lru_cache, partial
+import logging
 
 import torch
 
@@ -31,8 +32,17 @@ MODULE_CONTRACT = {
         "batchgen.models.moonshotai.kimi_linear.kda_spec_verify",
         "batchgen.models.moonshotai.kimi_linear.dsa_decode",
         "batchgen.models.moonshotai.kimi_linear.serving_modules",
+        "batchgen_kernels.attention.kda_fused_decode",
     ),
 }
+
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=32)
+def _warn_fused_verify_gap(reason):
+    logger.warning("Kimi fused KDA verify unavailable; using checkpoint tensor path: %s", reason)
 
 
 @dataclass
@@ -70,6 +80,11 @@ class _VerifyContext:
         self.saved_inputs = [None] * manager.config.num_kda_layers
         self.closed = False
         self.layer_rows = {}
+        self._fused_work = None
+        self._fused_pool_geometry = None
+        self._work_slots = None
+        self._clamped_slots = None
+        self._fused_import_error = None
         for layer in owner.model.model.layers:
             if layer.is_linear_attn:
                 physical = (manager.resolve_physical_layer(layer.layer_idx)
@@ -84,8 +99,93 @@ class _VerifyContext:
             self.workspace = manager.get_spec_checkpoint_workspace().for_verify(batch, width)
         manager.begin_speculative_verify(self)
 
+    def _fused_checkpoint_verify(self, attn, pools, physical, mixed_qkv, g, beta, z):
+        """Run AOT token steps on transaction-owned scratch, never live pools."""
+        from .serving_modules import _kda_fused_conv_args, _kda_o_norm_eps
+
+        if self._fused_import_error is not None:
+            _warn_fused_verify_gap(self._fused_import_error)
+            return None
+        try:
+            from batchgen_kernels.attention.kda_fused_decode import coverage_gap, kda_fused_decode
+        except ImportError as exc:
+            self._fused_import_error = f"kda_fused_decode import: {exc}"
+            _warn_fused_verify_gap(self._fused_import_error)
+            return None
+        conv_args = tuple(_kda_fused_conv_args(conv)
+                          for conv in (attn.q_conv1d, attn.k_conv1d, attn.v_conv1d))
+        if any(args is None for args in conv_args):
+            missing = ", ".join(name for name, args in zip(
+                ("q_conv1d", "k_conv1d", "v_conv1d"), conv_args) if args is None)
+            _warn_fused_verify_gap(f"{missing} weight/bias not in native fp32 [channels, 4] layout")
+            return None
+        (wq, bq), (wk, bk), (wv, bv) = conv_args
+        batch, width = self.batch, self.width
+        heads, dim = attn.num_heads, attn.head_dim
+        geometry = tuple((p.shape, p.dtype, p.device) for p in pools)
+        if self._fused_work is None:
+            if (self.slots.shape != (batch,) or self.slots.dtype not in (torch.int32, torch.int64)
+                    or self.slots.device != pools[0].device):
+                raise ValueError("slot_indices must be [batch] integers on the state device")
+            torch._assert_async(
+                ((self.slots >= -1) & (self.slots < pools[0].shape[0])).all(),
+                "verify state slot out of range (-1 is padding)",
+            )
+            self._fused_work = tuple(p.new_empty((batch, *p.shape[1:])) for p in pools)
+            self._fused_pool_geometry = geometry
+            self._work_slots = torch.where(
+                self.slots >= 0, torch.arange(batch, dtype=torch.int32, device=self.slots.device), -1)
+            self._clamped_slots = self.slots.to(torch.long).clamp(min=0)
+        elif geometry != self._fused_pool_geometry:
+            raise ValueError("KDA layers must share speculative working-state geometry")
+        work_rec, work_cq, work_ck, work_cv = self._fused_work
+        mixed_qkv_bw = mixed_qkv.view(batch, width, 3 * heads * dim)
+        f_bw = g.view(batch, width, heads * dim)
+        beta_bw = beta.view(batch, width, heads)
+        z_bw = z.view(batch, width, heads * dim)
+        gap = coverage_gap(
+            mixed_qkv_bw[:, 0], f_bw[:, 0], beta_bw[:, 0], work_cq, work_ck, work_cv,
+            wq, wk, wv, bq, bk, bv, attn.A_log, attn.dt_bias, z_bw[:, 0], attn.o_norm.weight,
+            work_rec, self._work_slots,
+        )
+        if gap is not None:
+            _warn_fused_verify_gap(gap)
+            return None
+        checkpoints = self.workspace.layer(physical)
+        sources = (*pools, *self._fused_work, mixed_qkv, g, beta, z)
+        for i, (checkpoint, pool) in enumerate(zip(checkpoints, pools)):
+            if any(torch._C._overlaps(checkpoint, t) for t in (*sources, *checkpoints[:i])):
+                raise ValueError("checkpoint buffers must have independent storage")
+            if (checkpoint.shape != (batch, width, *pool.shape[1:])
+                    or checkpoint.dtype != pool.dtype or checkpoint.device != pool.device):
+                raise ValueError("checkpoint workspace does not match the verify geometry")
+        for pool, work in zip(pools, self._fused_work):
+            torch.index_select(pool, 0, self._clamped_slots, out=work)
+        out = torch.empty((batch, width, heads * dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
+        onorm_eps = _kda_o_norm_eps(attn)
+        for step in range(width):
+            try:
+                value = kda_fused_decode(
+                    mixed_qkv_bw[:, step].contiguous(), f_bw[:, step].contiguous(),
+                    beta_bw[:, step].contiguous(), work_cq, work_ck, work_cv,
+                    wq, wk, wv, bq, bk, bv, attn.A_log, attn.dt_bias,
+                    z_bw[:, step].contiguous(), attn.o_norm.weight, work_rec, self._work_slots,
+                    scale=dim ** -0.5, onorm_eps=onorm_eps, lower_bound=attn.gate_lower_bound,
+                )
+            except (ImportError, AttributeError) as exc:
+                # The Python wrapper loads the AOT image lazily on its first
+                # call. Live pools are still pristine, so fallback is safe.
+                self._fused_import_error = f"kda_fused_decode extension: {exc}"
+                _warn_fused_verify_gap(self._fused_import_error)
+                return None
+            out[:, step].copy_(value)
+            for checkpoint, work in zip(checkpoints, self._fused_work):
+                checkpoint[:batch, step].copy_(work)
+        # The AOT output already includes gated RMSNorm.
+        return out.view(batch * width, heads, dim)
+
     def attention(self, layer, hidden_states):
-        from .serving_modules import _conv_weights, _kda_project, _reduce_mla_tp_output
+        from .serving_modules import _kda_project, _reduce_mla_tp_output
 
         # Serving wraps attention handles; standalone CPU models use the same
         # module directly. This unwraps weights, never calls the stateful wrapper.
@@ -98,7 +198,32 @@ class _VerifyContext:
             self.mla_outputs[layer.layer_idx] = step
             return step.attn_output
         batch, width, hidden = hidden_states.shape
-        q, k, v, g, beta, z = _kda_project(attn, hidden_states.reshape(batch * width, hidden), decode=True)
+        if batch == 0 and self.tier == "checkpoint":
+            return hidden_states.new_empty((0, width, hidden))
+        q, k, v, g, beta, z, mixed_qkv = _kda_project(
+            attn, hidden_states.reshape(batch * width, hidden), decode=True, return_mixed_qkv=True)
+        heads, dim = attn.num_heads, attn.head_dim
+        physical = self.layer_rows[layer.layer_idx]
+        # Physical-row views avoid interpreting dense pool rows as logical
+        # model-layer ids when the manager has an explicit layer map.
+        pools = (self.manager.get_recurrent_tensors()[physical],
+                 *(pool[physical] for pool in self.manager.get_conv_tensors()))
+        out = None
+        if (self.tier == "checkpoint" and mixed_qkv is not None and hidden_states.is_cuda
+                and bool(getattr(attn, "use_full_rank_gate", False))):
+            out = self._fused_checkpoint_verify(attn, pools, physical, mixed_qkv, g, beta, z)
+        if out is None:
+            out = self._tensor_verify(attn, pools, physical, q, k, v, g, beta, z)
+        if self.valid_token_widths is not None:
+            live = (self.valid_token_widths > 0).repeat_interleave(width)
+            out = torch.where(live[:, None, None], out, 0)
+        out = attn.o_proj(out.reshape(batch * width, heads * dim))
+        return _reduce_mla_tp_output(attn, out).reshape(batch, width, hidden)
+
+    def _tensor_verify(self, attn, pools, physical, q, k, v, g, beta, z):
+        from .serving_modules import _conv_weights
+
+        batch, width = self.batch, self.width
         heads, dim = attn.num_heads, attn.head_dim
         weights = tuple(_conv_weights(conv, q.dtype)
                         for conv in (attn.q_conv1d, attn.k_conv1d, attn.v_conv1d))
@@ -108,11 +233,6 @@ class _VerifyContext:
             tuple(pair[0] for pair in weights), tuple(pair[1] for pair in weights),
             lower_bound=attn.gate_lower_bound,
         )
-        physical = self.layer_rows[layer.layer_idx]
-        # Physical-row views avoid interpreting dense pool rows as logical
-        # model-layer ids when the manager has an explicit layer map.
-        pools = (self.manager.get_recurrent_tensors()[physical],
-                 *(pool[physical] for pool in self.manager.get_conv_tensors()))
         if self.tier == "checkpoint":
             out = kda_verify_step_with_checkpoints(
                 *pools, self.slots, inputs, *self.workspace.layer(physical)
@@ -120,12 +240,7 @@ class _VerifyContext:
         else:
             out, saved = kda_verify_step_readonly(*pools, self.slots, inputs)
             self.saved_inputs[physical] = saved
-        out = attn.o_norm(out.reshape(batch * width, heads, dim), z)
-        if self.valid_token_widths is not None:
-            live = (self.valid_token_widths > 0).repeat_interleave(width)
-            out = torch.where(live[:, None, None], out, 0)
-        out = attn.o_proj(out.reshape(batch * width, heads * dim))
-        return _reduce_mla_tp_output(attn, out).reshape(batch, width, hidden)
+        return attn.o_norm(out.reshape(batch * width, heads, dim), z)
 
     def commit(self, accepted_counts):
         if self.closed:
@@ -152,6 +267,9 @@ class _VerifyContext:
         self.closed = True
         self.saved_inputs = []
         self.workspace = None
+        self._fused_work = None
+        self._work_slots = None
+        self._clamped_slots = None
         self.owner._pending = None
 
 
