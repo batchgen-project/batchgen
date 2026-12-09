@@ -41,29 +41,31 @@ import inspect
 import types
 from typing import Any, List
 
-MODEL_HOOK_SIGNATURES = {
-    "configure_decode_dispatch_trace": ("self", "debug", "batch_sequences", "rank"),
-    "flush_decode_dispatch_trace": ("self", "reason", "rank"),
-    "release_class_level_buffers": ("self",),
-    "prepare_model_attention_for_phase": ("self", "model", "phase"),
-    "legacy_decode_uses_mask_position_ids": ("self",),
-    "prefill_profile_debug_key": ("self",),
-    "prefill_lmhead_fp32_debug_key": ("self",),
-    "reset_prefill_profile": ("self", "enabled"),
-    "emit_prefill_profile_log": (
-        "self",
-        "profile_topk",
-        "rank",
-        "local_rank",
-        "core_engine",
-        "weight_passes",
-    ),
-    "on_decode_step_metadata": ("self", "cache_seqlens", "index_topk"),
-    "on_decode_step_empty": ("self",),
-    "on_decode_round_cleanup": ("self",),
-    "log_prefill_timing": ("self",),
-    "log_decode_timing": ("self",),
-}
+MODEL_HOOK_SIGNATURES = types.MappingProxyType(
+    {
+        "configure_decode_dispatch_trace": ("self", "debug", "batch_sequences", "rank"),
+        "flush_decode_dispatch_trace": ("self", "reason", "rank"),
+        "release_class_level_buffers": ("self",),
+        "prepare_model_attention_for_phase": ("self", "model", "phase"),
+        "legacy_decode_uses_mask_position_ids": ("self",),
+        "prefill_profile_debug_key": ("self",),
+        "prefill_lmhead_fp32_debug_key": ("self",),
+        "reset_prefill_profile": ("self", "enabled"),
+        "emit_prefill_profile_log": (
+            "self",
+            "profile_topk",
+            "rank",
+            "local_rank",
+            "core_engine",
+            "weight_passes",
+        ),
+        "on_decode_step_metadata": ("self", "cache_seqlens", "index_topk"),
+        "on_decode_step_empty": ("self",),
+        "on_decode_round_cleanup": ("self",),
+        "log_prefill_timing": ("self",),
+        "log_decode_timing": ("self",),
+    }
+)
 
 
 def _signature_errors(
@@ -129,50 +131,60 @@ def _signature_errors(
     return errors
 
 
-def verify_model_hooks(manager: Any) -> List[str]:
-    """Return one readable error per missing, drifted, or shadowed model hook on ``manager``."""
+def verify_sync_bound_hook(
+    manager: Any,
+    name: str,
+    expected: tuple[str, ...],
+    *,
+    missing_label: str = "model hook",
+) -> tuple[Any | None, List[str]]:
+    """Validate one required synchronous bound instance method on ``manager``."""
     cls = type(manager)
     owner = cls.__qualname__
+    try:
+        member = inspect.getattr_static(cls, name)
+    except AttributeError:
+        return None, [f"{owner}.{name}: required {missing_label} is missing"]
+    sig_errors = _signature_errors(owner, name, member, expected)
+    if sig_errors:
+        return member, sig_errors
+    try:
+        inst_static = inspect.getattr_static(manager, name)
+    except AttributeError:
+        return member, [f"{owner}.{name}: required {missing_label} is missing on instance"]
+    if inst_static is not member:
+        return member, [
+            f"{owner}.{name}: instance attribute shadows required class method "
+            f"(got {type(inst_static).__name__})"
+        ]
+    try:
+        bound = getattr(manager, name)
+    except Exception as exc:
+        return member, [
+            f"{owner}.{name}: failed to bind required {missing_label} on instance "
+            f"({type(exc).__name__}: {exc})"
+        ]
+    if not (
+        isinstance(bound, types.MethodType)
+        and bound.__func__ is member
+        and bound.__self__ is manager
+    ):
+        return member, [
+            f"{owner}.{name}: instance lookup did not bind to the verified "
+            f"class method (got {type(bound).__name__})"
+        ]
+    return member, []
+
+
+def verify_model_hooks(manager: Any) -> List[str]:
+    """Return one readable error per missing, drifted, or shadowed model hook on ``manager``."""
     errors: List[str] = []
     for name, expected in MODEL_HOOK_SIGNATURES.items():
-        try:
-            member = inspect.getattr_static(cls, name)
-        except AttributeError:
-            errors.append(f"{owner}.{name}: required model hook is missing")
-            continue
-        sig_errors = _signature_errors(owner, name, member, expected)
-        if sig_errors:
-            errors.extend(sig_errors)
-            continue
-        try:
-            inst_static = inspect.getattr_static(manager, name)
-        except AttributeError:
-            errors.append(f"{owner}.{name}: required model hook is missing on instance")
-            continue
-        if inst_static is not member:
-            errors.append(
-                f"{owner}.{name}: instance attribute shadows required class method "
-                f"(got {type(inst_static).__name__})"
-            )
-            continue
-        try:
-            bound = getattr(manager, name)
-        except Exception as exc:
-            errors.append(
-                f"{owner}.{name}: failed to bind required model hook on instance "
-                f"({type(exc).__name__}: {exc})"
-            )
-            continue
-        if not (
-            isinstance(bound, types.MethodType)
-            and bound.__func__ is member
-            and bound.__self__ is manager
-        ):
-            errors.append(
-                f"{owner}.{name}: instance lookup did not bind to the verified "
-                f"class method (got {type(bound).__name__})"
-            )
+        _, hook_errors = verify_sync_bound_hook(
+            manager, name, expected, missing_label="model hook"
+        )
+        errors.extend(hook_errors)
     return errors
 
 
-__all__ = ["MODEL_HOOK_SIGNATURES", "verify_model_hooks"]
+__all__ = ["MODEL_HOOK_SIGNATURES", "verify_model_hooks", "verify_sync_bound_hook"]
