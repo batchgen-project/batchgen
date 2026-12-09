@@ -236,3 +236,62 @@ def test_instance_attribute_does_not_satisfy_the_contract():
     assert verify_phase_contract(manager) == [
         "Manager.phase_exit: required phase hook is missing"
     ]
+
+
+def test_async_generator_spoofed_signature_and_instance_shadowing_are_rejected():
+    import inspect
+    import pytest
+    from batchgen.model_hooks import MODEL_HOOK_SIGNATURES
+    from batchgen.phase_lifecycle import _HOOK_PARAMETERS
+
+    # 1. Async, generator, and async-generator phase hooks must fail at startup.
+    async def async_admit(self, key, ctx):
+        return None
+
+    async_errors = verify_phase_contract(_manager_with(admit=async_admit))
+    assert len(async_errors) == 1
+    assert "admit" in async_errors[0] and "synchronous" in async_errors[0]
+
+    def gen_phase_enter(self, key, ctx):
+        yield None, {}
+
+    gen_errors = verify_phase_contract(_manager_with(phase_enter=gen_phase_enter))
+    assert len(gen_errors) == 1
+    assert "generator" in gen_errors[0]
+
+    async def agen_phase_exit(self, key, mode):
+        yield
+
+    agen_errors = verify_phase_contract(_manager_with(phase_exit=agen_phase_exit))
+    assert len(agen_errors) == 1
+    assert "async generator" in agen_errors[0]
+
+    # 2. Spoofed __signature__ / __wrapped__ on phase hooks must not bypass bytecode inspection.
+    def bad_admit(self):
+        return None
+
+    bad_admit.__signature__ = inspect.signature(_Conforming.admit)
+    bad_admit.__wrapped__ = _Conforming.admit
+    spoof_errors = verify_phase_contract(_manager_with(admit=bad_admit))
+    assert any("do not match the contract" in e for e in spoof_errors), spoof_errors
+
+    # 3. Instance attribute shadowing and custom __getattribute__ redirection must fail.
+    shadowed = _Conforming()
+    shadowed.admit = None
+    shadow_errors = verify_phase_contract(shadowed)
+    assert len(shadow_errors) == 1 and "shadows" in shadow_errors[0], shadow_errors
+
+    class _Redirecting(_Conforming):
+        def __getattribute__(self, item):
+            if item == "phase_exit":
+                return None
+            return super().__getattribute__(item)
+
+    redir_errors = verify_phase_contract(_Redirecting())
+    assert len(redir_errors) == 1 and "did not bind" in redir_errors[0], redir_errors
+
+    # 4. Contract signature tables are immutable MappingProxyType mappings.
+    with pytest.raises(TypeError):
+        MODEL_HOOK_SIGNATURES["x"] = ("self",)  # type: ignore[index]
+    with pytest.raises(TypeError):
+        _HOOK_PARAMETERS["admit"] = ("self",)  # type: ignore[index]

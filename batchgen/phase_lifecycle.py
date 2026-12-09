@@ -42,7 +42,10 @@ from __future__ import annotations
 
 import enum
 import inspect
+import types
 from dataclasses import dataclass
+
+from batchgen.model_hooks import verify_sync_bound_hook
 
 PHASES = ("prefill", "decode")
 
@@ -158,84 +161,42 @@ class AdmitContext:
     local_indices: list[int] | None = None
 
 
-_HOOK_PARAMETERS = {
-    "phase_enter": ("self", "key", "ctx"),
-    "admit": ("self", "key", "ctx"),
-    "phase_exit": ("self", "key", "mode"),
-    "holds_instance": ("self", "phase"),
-}
-
-
-def _signature_errors(owner, name, member, expected):
-    where = f"{owner}.{name}"
-    if not inspect.isfunction(member):
-        return [
-            f"{where}: must be a plain instance method, "
-            f"got {type(member).__name__}"
-        ]
-    errors = []
-    params = list(
-        inspect.signature(member, follow_wrapped=False).parameters.values()
-    )
-    for param in params:
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            errors.append(f"{where}: *{param.name} is not allowed")
-        elif param.kind is inspect.Parameter.VAR_KEYWORD:
-            errors.append(f"{where}: **{param.name} is not allowed")
-    named = [
-        param
-        for param in params
-        if param.kind
-        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-    ]
-    names = tuple(param.name for param in named)
-    if names != expected:
-        errors.append(
-            f"{where}: parameters ({', '.join(names)}) do not match the "
-            f"contract ({', '.join(expected)})"
-        )
-        return errors
-    for param in named:
-        if param.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD:
-            errors.append(
-                f"{where}: parameter {param.name!r} must be positional-or-"
-                f"keyword, got {param.kind.description}"
-            )
-        if param.default is not inspect.Parameter.empty:
-            errors.append(
-                f"{where}: parameter {param.name!r} must not have a default"
-            )
-    return errors
+_HOOK_PARAMETERS = types.MappingProxyType(
+    {
+        "phase_enter": ("self", "key", "ctx"),
+        "admit": ("self", "key", "ctx"),
+        "phase_exit": ("self", "key", "mode"),
+        "holds_instance": ("self", "phase"),
+    }
+)
 
 
 def verify_phase_contract(manager) -> list[str]:
     """Return one readable error per contract violation of ``manager``.
 
-    Inspects ``type(manager)`` for exactly ``phase_enter``, ``admit``,
-    ``phase_exit`` and ``holds_instance`` with the contract's parameter names
-    and kinds. An empty
-    list means the manager conforms.
+    Inspects ``type(manager)`` and ``manager`` via :func:`verify_sync_bound_hook`
+    for exactly ``phase_enter``, ``admit``, ``phase_exit``, and ``holds_instance``
+    using function bytecode, sync flags, instance-shadowing, and bound-method
+    identity checks, plus type annotations on ``holds_instance``. An empty list
+    means the manager conforms.
     """
-    cls = type(manager)
-    owner = cls.__qualname__
+    owner = type(manager).__qualname__
     errors = []
     for name, expected in _HOOK_PARAMETERS.items():
-        try:
-            member = inspect.getattr_static(cls, name)
-        except AttributeError:
-            errors.append(f"{owner}.{name}: required phase hook is missing")
-            continue
-        errors.extend(_signature_errors(owner, name, member, expected))
-        if name == "holds_instance" and inspect.isfunction(member):
-            signature = inspect.signature(member, follow_wrapped=False)
-            params = list(signature.parameters.values())
-            if len(params) == 2 and params[1].name == "phase":
-                if params[1].annotation not in (str, "str"):
+        member, hook_errors = verify_sync_bound_hook(
+            manager, name, expected, missing_label="phase hook"
+        )
+        errors.extend(hook_errors)
+        if name == "holds_instance" and member is not None and inspect.isfunction(member):
+            code = member.__code__
+            ann = inspect.get_annotations(member)
+            if code.co_argcount + code.co_kwonlyargcount == 2 and code.co_varnames[1] == "phase":
+                if ann.get("phase") not in (str, "str"):
                     errors.append(
                         f"{owner}.holds_instance: parameter 'phase' must be "
                         "annotated str"
                     )
-            if signature.return_annotation not in (bool, "bool"):
+            if ann.get("return") not in (bool, "bool"):
                 errors.append(
                     f"{owner}.holds_instance: return must be annotated bool"
                 )
