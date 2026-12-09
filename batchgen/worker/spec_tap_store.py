@@ -297,19 +297,20 @@ class SpecHiddenTapStore:
             raise ValueError("staging must cover every capture layer")
         if self.capture_spec.hidden_width is not None and any(shape[-1] != self.capture_spec.hidden_width for shape, _ in tap_shapes.values()):
             raise ValueError("staging hidden width differs from capture spec")
-        signature = (max_rows, max_width, tap_shapes, selection_widths, pin_memory, self.capture_spec)
+        sel_max_width = 1 if not self.retain_selection_history else max_width
+        signature = (max_rows, max_width, tap_shapes, selection_widths, pin_memory, self.capture_spec, sel_max_width)
         if self.staging is not None:
             if signature != self._staging_signature:
                 raise ValueError("staging geometry or capture spec changed after reservation")
             return
         self._staging_signature = signature
         def allocate():
-            def empty(shape, dtype):
-                return torch.empty((max_rows, max_width, *shape), dtype=dtype,
+            def empty(shape, dtype, width=max_width):
+                return torch.empty((max_rows, width, *shape), dtype=dtype,
                                    device="cpu", pin_memory=pin_memory)
             return ({layer: empty(shape, dtype) for layer, (shape, dtype) in tap_shapes.items()},
                     empty((), torch.int64),
-                    {layer: empty((width,), torch.int32) for layer, width in selection_widths.items()})
+                    {layer: empty((width,), torch.int32, width=sel_max_width) for layer, width in selection_widths.items()})
         with torch.inference_mode(False):
             self.staging = (allocate(), allocate())
 
@@ -331,11 +332,16 @@ class SpecHiddenTapStore:
                     f"source={tuple(source.shape)}/{source.dtype}, "
                     f"destination={tuple(destination.shape)}/{destination.dtype}"
                 )
-            target = destination[tuple(slice(0, n) for n in source.shape)]
+            # Keep staged host slices contiguous so pinned D2H copy_(..., non_blocking=True)
+            # stays asynchronous even when active width < max_width.
+            target = destination.reshape(-1)[:source.numel()].view(source.shape)
             if source.device.type == "cpu":
                 _copy_host_bytes(target, source)
             else:
-                target.copy_(source.detach(), non_blocking=True)
+                src = source.detach()
+                if not src.is_contiguous():
+                    src = src.contiguous()
+                target.copy_(src, non_blocking=True)
             return target
         staged = (CapturedHiddenStates({layer: copy(tensor, buffers[layer]) for layer, tensor in hidden_taps.items()},
                                        capture_spec=self.capture_spec),

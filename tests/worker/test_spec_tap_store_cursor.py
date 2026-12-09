@@ -296,3 +296,27 @@ def test_consume_deferred_spec_clamps_already_completed_row_to_zero():
     assert step.accepted_counts == (0, 2)
     assert retired_calls == [(7, [0, 2])]
     assert harvested_calls == [(7, [0, 2], [True, False])]
+
+
+def test_staging_views_stay_contiguous_when_width_is_smaller_than_reserved():
+    spec = CaptureSpec((7,), hidden_width=4)
+    store = SpecHiddenTapStore(capture_spec=spec, retain_selection_history=False)
+    for uuid in ("r0", "r1"):
+        store.capture(uuid, CapturedHiddenStates({7: torch.zeros(3, 4)}, capture_spec=spec), torch.arange(3), 3)
+    store.reserve_staging(
+        max_rows=4, max_width=7,
+        tap_shapes={7: ((4,), torch.float32)},
+        selection_widths={77: 8}, pin_memory=False,
+    )
+    assert store.staging[0][2][77].shape == (4, 1, 8)
+    taps = CapturedHiddenStates({7: torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)}, capture_spec=spec)
+    ids = torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int64)
+    sel = {77: torch.arange(16, dtype=torch.int32).reshape(2, 1, 8)}
+    staged = store.stage(taps, ids, sel)
+    assert staged[0][7].is_contiguous()
+    assert staged[1].is_contiguous()
+    assert staged[2][77].is_contiguous()
+    store.retire(("r0", "r1"), staged, [[11, 12, 13], [21, 22, 23]], [2, 3])
+    assert store.entries["r0"].input_ids[-2:].tolist() == [10, 11]
+    assert store.entries["r1"].input_ids[-3:].tolist() == [20, 21, 22]
+    assert store.entries["r1"].selections[77][0].tolist() == list(range(8, 16))
