@@ -569,6 +569,7 @@ def test_symmetric_readiness_consensus_across_nodes_cpu(monkeypatch):
     monkeypatch.setitem(sys.modules, symm.__name__, symm)
     monkeypatch.setattr(torch.distributed, "_symmetric_memory", symm, raising=False)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda grp: list(grp.ranks))
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda buf, *, group, op:
                         group.collective.reduce(group.rank, buf))
     monkeypatch.setattr(
@@ -592,8 +593,14 @@ def test_symmetric_readiness_consensus_across_nodes_cpu(monkeypatch):
         return HyV4DecodeStepGraph(
             torch.nn.Module(), _small_config(hidden_size=64, num_experts_per_tok=8),
             device=torch.device("cuda"), rank=rank, world_size=32, tp_size=8, tp_rank=t,
-            tp_group=SimpleNamespace(collective=tp_groups[d], rank=t, group_name=f"tp{d}"),
-            dp_group=SimpleNamespace(collective=dp_groups[t], rank=d, group_name=f"dp{t}"),
+            tp_group=SimpleNamespace(
+                collective=tp_groups[d], rank=t, group_name=f"tp{d}",
+                ranks=[d * 8 + i for i in range(8)],
+            ),
+            dp_group=SimpleNamespace(
+                collective=dp_groups[t], rank=d, group_name=f"dp{t}",
+                ranks=[i * 8 + t for i in range(4)],
+            ),
             max_context_length=32, shared_expert_weights={}, buckets=[8, 16],
         )
     with ThreadPoolExecutor(max_workers=32) as pool:
