@@ -7806,14 +7806,26 @@ class BatchGenWorker:
 
 
 	def _decode_graph_state_present(self) -> bool:
-		"""Whether any captured decode graph state is currently held."""
-		return any(
+		"""Whether any captured decode or verify graph state is currently held."""
+		if any(
 			getattr(self._graph, name, None) is not None
 			for name in (
 				"cuda_graph_manager",
 				"whole_model_segment",
 			)
-		)
+		):
+			return True
+		spec_runtime = getattr(self, "_spec_runtime", None)
+		if spec_runtime is not None and getattr(
+			spec_runtime, "has_captured_verify_graphs", False
+		):
+			return True
+		if self._manager_verify_graphs_persist():
+			get_adapter = getattr(self.parallel_manager, "get_cuda_graph_adapter", None)
+			adapter = get_adapter() if callable(get_adapter) else None
+			if bool(getattr(adapter, "_ladder_captured", False)):
+				return True
+		return False
 
 
 	def _finish_decode_interval(self) -> None:
@@ -12814,6 +12826,9 @@ class BatchGenWorker:
 		# the same moment the pre-seam body wrote it (no later statement of
 		# the release reads the probe).
 		outcome = release_decode_graph_state(graph=self._graph)
+		spec_runtime = getattr(self, "_spec_runtime", None)
+		if spec_runtime is not None and hasattr(spec_runtime, "release_verify_graphs"):
+			spec_runtime.release_verify_graphs()
 		# The probe's spin nodes live in the graphs dropped above.
 		self._criticality_probe = outcome.criticality_probe
 

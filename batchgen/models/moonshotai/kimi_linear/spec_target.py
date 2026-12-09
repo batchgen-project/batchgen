@@ -410,6 +410,15 @@ class KimiSpecTargetInterface:
         self.verify_graph = graph
         return True
 
+    @property
+    def has_captured_verify_graphs(self) -> bool:
+        return self.verify_graph is not None and self.verify_graph.graphs is not None
+
+    def release_verify_graphs(self) -> None:
+        if self.verify_graph is not None:
+            self.verify_graph.release()
+            self.verify_graph = None
+
     def _bind_ffn_ops(self):
         """Setup-time binding: refuse unconfigured/streamed MoE before verify.
 

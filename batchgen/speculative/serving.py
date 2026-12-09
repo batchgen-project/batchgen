@@ -356,6 +356,15 @@ class ServingSpecRuntime:
                     width=self.settings.num_tokens + 1, max_batch=self.max_rows,
                     capture_spec=self.settings.capture_spec)
 
+    @property
+    def has_captured_verify_graphs(self) -> bool:
+        return bool(getattr(self.interface, "has_captured_verify_graphs", False))
+
+    def release_verify_graphs(self) -> None:
+        release = getattr(self.interface, "release_verify_graphs", None)
+        if callable(release):
+            release()
+
     def bind_pools(self, *, primary, auxiliary, append, record_events, max_seqlen):
         self.draft_token_budget = primary.config.num_pages * primary.config.page_size_tokens + self.draft_headroom_tokens
         if self.native_resources is not None:

@@ -61,6 +61,10 @@ class CpuGraphs:
             static[k][:len(v)].copy_(v)
         return self._segments[name].forward(**static)
 
+    def drop_bucket(self, bucket):
+        for g in self._graphs.values():
+            g.pop(bucket, None)
+
 
 def graph_fixture(monkeypatch, *, stream_kind="post_layer_partial_sum"):
     fixture = fused_verify_fixture(monkeypatch, batch=4, width=3)
@@ -486,3 +490,34 @@ def test_graph_rejects_hidden_and_state_dtype_mismatch(monkeypatch):
         graph.KimiVerifyGraphRunner(f.interface, width=3, buckets=(1, 2, 4),
             metadata=f.runner.metadata, capture_spec=f.capture_spec,
             context_factory=spec_target._VerifyContext)
+
+
+def test_worker_phase_switch_guard_recognizes_captured_spec_verify_graphs(monkeypatch):
+    from tests.worker_method_source import load_worker_methods
+
+    f = graph_fixture(monkeypatch)
+    with torch.no_grad():
+        f.runner.capture()
+    f.interface.verify_graph = f.runner
+    assert f.interface.has_captured_verify_graphs is True
+
+    methods = load_worker_methods([
+        "_decode_graph_state_present",
+        "_assert_decode_graph_state_kept",
+    ], namespace={})
+    worker = SimpleNamespace(
+        rank=0,
+        _graph=SimpleNamespace(cuda_graph_manager=None, whole_model_segment=None, decode_graph_captures=1),
+        _spec_runtime=SimpleNamespace(has_captured_verify_graphs=f.interface.has_captured_verify_graphs),
+        _manager_verify_graphs_persist=lambda: False,
+    )
+    worker._decode_graph_state_present = lambda: methods["_decode_graph_state_present"](worker)
+    assert worker._decode_graph_state_present() is True
+    methods["_assert_decode_graph_state_kept"](worker, "prefill->decode")
+
+    f.interface.release_verify_graphs()
+    assert f.interface.has_captured_verify_graphs is False
+    worker._spec_runtime.has_captured_verify_graphs = False
+    assert worker._decode_graph_state_present() is False
+    with pytest.raises(RuntimeError, match="tore down the captured decode graph state"):
+        methods["_assert_decode_graph_state_kept"](worker, "prefill->decode")
