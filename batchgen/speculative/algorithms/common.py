@@ -320,7 +320,7 @@ class DraftMLAAttention(nn.Module):
         q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
         query = torch.cat((q_nope, self.rotary(q_rope, positions)), -1)
         latent, rope_key = self.project_kv(hidden, positions)
-        cache_width = max((cached.latent.shape[1] for cached in context), default=0)
+        cache_width = context.latent.shape[1]
         key_width = cache_width + width
         # Bound batch stacking of compressed inputs; absorbed_mla separately
         # tiles scores, including heads/queries of a single long-context row.
@@ -341,22 +341,10 @@ class DraftMLAAttention(nn.Module):
         return self.reduce(output) if self.layout.tp_size > 1 else output
 
     def _attend_tile(self, query, positions, latent, rope_key, context, cache_width):
-        # Pad only the cache, with invisible zero lanes. Current-block keys
-        # retain their absolute positions regardless of a row's cache width.
-        def stack_cache(name):
-            rows = []
-            for cached in context:
-                value = getattr(cached, name)
-                padding = cache_width - value.shape[1]
-                if padding:
-                    value = F.pad(value, (0, 0, 0, padding) if value.ndim == 3 else (0, padding))
-                rows.append(value)
-            return torch.cat(rows, dim=0)
-
-        combined = torch.cat((stack_cache("latent"), latent), 1)
-        key_rope = torch.cat((stack_cache("rope_key"), rope_key), 1)
-        key_positions = torch.cat((stack_cache("positions"), positions), 1)
-        valid = torch.cat((stack_cache("mask"), torch.ones_like(positions, dtype=torch.bool)), 1)
+        combined = torch.cat((context.latent, latent), 1)
+        key_rope = torch.cat((context.rope_key, rope_key), 1)
+        key_positions = torch.cat((context.positions, positions), 1)
+        valid = torch.cat((context.mask, torch.ones_like(positions, dtype=torch.bool)), 1)
         distance = positions[:, :, None] - key_positions[:, None]
         mask = valid[:, None] & (distance >= 0) & (distance < self.window)
         q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
@@ -377,55 +365,30 @@ class GatedMLP(nn.Module):
 
 
 def attend(q, k, v, mask, *, sink=None):
-    """[B,T,heads,D] tensors; True mask entries are visible. Softmax is FP32."""
-    # FP32 SDPA can select the math backend on released hardware. Tile heads
-    # and queries as well so even that backend cannot materialize T x T scores
-    # or a full repeated-GQA FP32 KV tensor at 131K context.
-    # Serving supplies one sequence at a time. Reject an oversized caller tile
-    # before even allocating repeated FP32 KV, rather than violating the bound
-    # when a single query would already exceed it.
-    score_elements = 16 * 1024 * 1024
-    row_elements = q.shape[0] * (k.shape[1] + int(sink is not None))
-    kv_elements = row_elements * (k.shape[-1] + v.shape[-1])
-    # Even a single head must fit the repeated-KV workspace. The separate
-    # 512 MiB cap permits a full 131K context without unbounded batch expansion.
-    if row_elements > score_elements or kv_elements > 128 * 1024 * 1024:
-        raise ValueError("attention row tile exceeds the FP32 KV/score budget")
-    repeats = q.shape[2] // k.shape[2]
-    # Derive both tiles from their actual storage instead of launching one
-    # SDPA for every four heads even for a single short decode query. Keep the
-    # FP32 arithmetic and account for repeated K/V when choosing the head tile.
-    # At least one head is necessary even when its KV alone exceeds the budget.
-    head_tile = min(q.shape[2], max(1, score_elements // max(1, kv_elements)))
-    outputs = []
-    for first_head in range(0, q.shape[2], head_tile):
-        last_head = min(q.shape[2], first_head + head_tile)
-        heads = last_head - first_head
-        kv_heads = torch.arange(first_head, last_head, device=k.device) // repeats
-        key = k.index_select(2, kv_heads).float().transpose(1, 2)
-        value = v.index_select(2, kv_heads).float().transpose(1, 2)
-        if sink is not None:
-            key = F.pad(key, (0, 0, 0, 1))
-            value = F.pad(value, (0, 0, 0, 1))
-        # At most 16M FP32 score elements (64 MiB) per SDPA call.
-        chunk = max(1, score_elements // max(1, q.shape[0] * heads * key.shape[2]))
-        chunks = []
-        for start in range(0, q.shape[1], chunk):
-            stop = min(q.shape[1], start + chunk)
-            query = q[:, start:stop, first_head:last_head].float().transpose(1, 2)
-            visible = mask[:, None, start:stop]
-            if sink is not None:
-                # The zero-valued extra key carries the released sink logit.
-                bias = torch.zeros_like(visible, dtype=torch.float32).masked_fill_(~visible, -torch.inf)
-                bias = bias.expand(-1, heads, -1, -1)
-                visible = torch.cat((bias, sink[first_head:last_head].float()[None, :, None, None].expand(
-                    q.shape[0], -1, stop - start, 1)), dim=-1)
-            output = F.scaled_dot_product_attention(query, key, value, attn_mask=visible,
-                                                   dropout_p=0.0, scale=q.shape[-1] ** -0.5)
-            chunks.append(output.transpose(1, 2).to(q.dtype))
-        outputs.append(torch.cat(chunks, dim=1) if chunks else
-                       q.new_empty((q.shape[0], 0, heads, v.shape[-1])))
-    return torch.cat(outputs, dim=2)
+    """One batched SDPA on [B,T,H,D]; True mask entries are visible.
+
+    CUDA keeps the native query dtype and lets SDPA own GQA head sharing and
+    accumulation. CPU reference math promotes BF16 inputs to FP32. The pinned
+    PyTorch dependency supports enable_gqa; unsupported backends fail explicitly.
+    """
+    if q.shape[2] % k.shape[2] or k.shape[2] != v.shape[2]:
+        raise ValueError("attention query heads must be divisible by KV heads")
+    dtype = q.dtype if q.device.type == "cuda" or q.dtype == torch.float64 else torch.float32
+    query = q.transpose(1, 2).to(dtype)
+    key, value = k.transpose(1, 2).to(dtype), v.transpose(1, 2).to(dtype)
+    visible = mask.unsqueeze(1)
+    if sink is not None:
+        key, value = F.pad(key, (0, 0, 0, 1)), F.pad(value, (0, 0, 0, 1))
+        bias = torch.zeros_like(visible, dtype=dtype).masked_fill_(~visible, -torch.inf)
+        bias = bias.expand(-1, q.shape[2], -1, -1)
+        visible = torch.cat((bias, sink.to(dtype)[None, :, None, None].expand(
+            q.shape[0], -1, q.shape[1], 1)), dim=-1)
+    # SDPA defines an all-masked query (including K=0) as zero, avoiding the
+    # NaN produced by a hand-written softmax over only negative infinities.
+    output = F.scaled_dot_product_attention(
+        query, key, value, attn_mask=visible, dropout_p=0.0,
+        scale=q.shape[-1] ** -0.5, enable_gqa=q.shape[2] != k.shape[2])
+    return output.transpose(1, 2).to(q.dtype)
 
 
 class Attention(nn.Module):
@@ -435,6 +398,11 @@ class Attention(nn.Module):
         self.num_heads = cfg.num_attention_heads
         self.num_kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
+        self.sliding_window = getattr(cfg, "sliding_window", None)
+        if self.sliding_window is not None and (
+            type(self.sliding_window) is not int or self.sliding_window < 1
+        ):
+            raise ValueError("sliding_window must be a positive integer or None")
         bias = getattr(cfg, "attention_bias", False)
         self.q_proj = nn.Linear(h, self.num_heads * self.head_dim, bias=bias)
         self.k_proj = nn.Linear(
@@ -474,40 +442,31 @@ class Attention(nn.Module):
             positions,
         )
         k, v = self.project_kv(x, positions)
-        if isinstance(context, tuple):
-            if len(context) != x.shape[0]:
-                raise ValueError("one draft KV row is required per input sequence")
-            rows = [self._attend(q[i:i + 1], k[i:i + 1], v[i:i + 1], row, causal)
-                    for i, row in enumerate(context)]
-            output = (torch.cat(rows, dim=0) if rows else
-                      q.new_empty((*q.shape[:2], self.num_heads * self.head_dim)))
-        else:
-            output = self._attend(q, k, v, context, causal)
+        output = self._attend(q, k, v, context, causal)
         return self.o_proj(output), k, v
 
     def _attend(self, q, k, v, context, causal):
         batch, width = q.shape[:2]
-        local_mask = torch.ones(
-            (batch, width, width), dtype=torch.bool, device=q.device
-        )
-        if causal:
-            p = torch.arange(width, device=q.device)
-            local_mask = local_mask & (p[None, :] <= p[:, None])[None]
+        local = torch.arange(width, device=q.device)
+        lengths = torch.zeros(batch, dtype=torch.int64, device=q.device) if context is None else context.lengths
+        if lengths.shape != (batch,):
+            raise ValueError("one draft KV row is required per input sequence")
+        query_positions = lengths[:, None] + local
         if context is None:
-            all_k, all_v, mask = k, v, local_mask
+            all_k, all_v = k, v
+            key_positions = query_positions
+            valid = torch.ones((batch, width), dtype=torch.bool, device=q.device)
         else:
-            all_k, all_v = (
-                torch.cat((context.k, k), dim=1),
-                torch.cat((context.v, v), dim=1),
-            )
-            visible = (
-                torch.arange(context.k.shape[1], device=q.device)[None]
-                < context.lengths[:, None]
-            )
-            mask = torch.cat(
-                (visible[:, None].expand(-1, width, -1), local_mask),
-                dim=-1,
-            )
+            all_k, all_v = torch.cat((context.k, k), 1), torch.cat((context.v, v), 1)
+            cached = torch.arange(context.k.shape[1], device=q.device).expand(batch, -1)
+            key_positions = torch.cat((cached, query_positions), 1)
+            valid = torch.cat((cached < lengths[:, None], torch.ones_like(query_positions, dtype=torch.bool)), 1)
+        distance = query_positions[:, :, None] - key_positions[:, None, :]
+        mask = valid[:, None, :].expand(-1, width, -1)
+        if causal:
+            mask = mask & (distance >= 0)
+        if self.sliding_window is not None:
+            mask = mask & (distance < self.sliding_window)
         return attend(q, all_k, all_v, mask).flatten(-2)
 
 
@@ -959,8 +918,11 @@ class AutoregressiveAlgorithm(AlgorithmBase):
         for step in range(view.draft_k):
             positions = view.state.cache_seqlens[:, None].to(torch.int64) + step
             hidden = self._step(view, hidden, token, positions)
-            logits = self.head.project(hidden, self.target_lm_head)
-            token, probs = self._sample(logits)
+            if self.sampling == "greedy":
+                token, probs = self.head.greedy_project(hidden, self.target_lm_head), None
+            else:
+                logits = self.head.project(hidden, self.target_lm_head)
+                token, probs = self._sample(logits)
             tokens.append(token)
             if probs is not None:
                 probabilities.append(probs)

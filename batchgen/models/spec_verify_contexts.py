@@ -369,7 +369,8 @@ class NativePagedDraftCache:
         self.model, self.max_rows, self.max_tokens = model, max_rows, max_tokens
         self.device = torch.device(device)
         self.manager = None
-        self._lengths = torch.zeros(max_rows, dtype=torch.int64, device=self.device)
+        with torch.inference_mode(False):
+            self._lengths = torch.zeros(max_rows, dtype=torch.int64, device=self.device)
         self._rows = {}
         self._capacities = {}
         self._cursor_metadata = {}

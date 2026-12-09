@@ -1,8 +1,6 @@
 """Serving admission reconciles retained draft rows without replaying history."""
 from __future__ import annotations
 
-from dataclasses import replace
-
 from batchgen.speculative.algorithms.draft_kv import (
     DraftKVCacheStore, MLADraftKVCacheStore,
 )
@@ -27,21 +25,9 @@ class ServingDraftKVCacheStore(DraftKVCacheStore):
                       for sid, n in capacities.items()}
         if token_budget is not None and sum(capacities.values()) > token_budget:
             raise ValueError("draft admission exceeds the jointly planned token budget")
-        # Stage replacements before publishing any of them. Existing cursors
-        # and committed KV survive page extensions; only storage grows.
-        replacements = {}
-        for sid, record in self._records.items():
-            capacity = capacities[sid]
-            previous = record.k.shape[1]
-            if capacity > previous:
-                shape = (record.k.shape[0], capacity, *record.k.shape[2:])
-                k, v = record.k.new_zeros(shape), record.v.new_zeros(shape)
-                k[:, :previous].copy_(record.k)
-                v[:, :previous].copy_(record.v)
-                replacements[sid] = replace(record, k=k, v=v)
-        self._records.update(replacements)
-        self._row_capacities = capacities
-        self._token_budget = token_budget
+        # The base store repacks its token slab at this retired boundary and
+        # preserves all surviving KV and device cursors transactionally.
+        super().prepare_rows(capacities, token_budget=token_budget)
 
 
 class ServingMLADraftKVCacheStore(MLADraftKVCacheStore):

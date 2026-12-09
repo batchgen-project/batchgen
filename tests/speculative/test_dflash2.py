@@ -231,7 +231,7 @@ def test_1024_window_absolute_positions_rollback_eviction_and_exact_bytes():
     cache = MLADraftKVCacheStore(1024, rollback_tokens=5)
     cache.reserve(2, 5, 512, 64, torch.bfloat16, 'cpu')
     assert cache.bytes_per_token == 5 * 576 * 2
-    assert cache.bytes_per_sequence == 1029 * 5 * 576 * 2 + 5 * 2 * 8
+    assert cache.bytes_per_sequence == 1029 * 5 * 576 * 2 + 5 * 2 * 8 + 2 * 8
     assert cache.reserved_bytes == 2 * cache.bytes_per_sequence + 1029 * 8
     reserved = cache.reserved_bytes
     cache.prepare_rows({11: 1048576, 3: 90}, token_budget=1)

@@ -46,6 +46,27 @@ def per_row_attention(module, hidden, positions, context):
     return module.reduce(output) if module.layout.tp_size > 1 else output
 
 
+def pack_mla_rows(rows, *, latent_dim=4, rope_dim=2, dtype=torch.float32):
+    """Build the batched context contract from independent reference fixtures."""
+    if not rows:
+        return MLADraftKVSlice(torch.empty(0, 0, latent_dim, dtype=dtype),
+                               torch.empty(0, 0, rope_dim, dtype=dtype),
+                               torch.empty(0, 0, dtype=torch.int64),
+                               torch.empty(0, 0, dtype=torch.bool),
+                               torch.empty(0, dtype=torch.int64))
+    width = max(row.latent.shape[1] for row in rows)
+    def stack(name):
+        values = []
+        for row in rows:
+            value = getattr(row, name)
+            if value.ndim > 1:
+                padding = (0, 0) * (value.ndim - 2) + (0, width - value.shape[1])
+                value = F.pad(value, padding)
+            values.append(value)
+        return torch.cat(values)
+    return MLADraftKVSlice(*(stack(f.name) for f in fields(MLADraftKVSlice)))
+
+
 def attention_inputs(batch, dtype, cache_kind):
     width, capacity = 5, 13
     hidden = torch.randn(batch, width, 16, dtype=dtype)
@@ -67,7 +88,7 @@ def attention_inputs(batch, dtype, cache_kind):
             torch.randn(1, cache_width, 4, dtype=dtype),
             key_positions[None], mask[None], ends[row:row + 1],
         ))
-    return hidden, positions, tuple(context)
+    return hidden, positions, pack_mla_rows(context, dtype=dtype)
 
 
 class ScoreBudget(TorchDispatchMode):
@@ -141,13 +162,13 @@ def test_released_tp8_geometry_has_bounded_batched_calls(batch):
         module = DraftMLAAttention(cfg, layout=DraftParallelLayout(8, 0), reduce=lambda x: x).bfloat16()
         hidden = torch.empty(batch, 5, 16, dtype=torch.bfloat16)
         positions = torch.empty(batch, 5, dtype=torch.int64)
-        context = tuple(MLADraftKVSlice(
+        context = pack_mla_rows(tuple(MLADraftKVSlice(
             torch.empty(1, 1029, 512, dtype=torch.bfloat16),
             torch.empty(1, 1029, 64, dtype=torch.bfloat16),
             torch.empty(1, 1029, dtype=torch.int64),
             torch.empty(1, 1029, dtype=torch.bool),
             torch.empty(1, dtype=torch.int64),
-        ) for _ in range(batch))
+        ) for _ in range(batch)))
         with patch.object(module.kv_b_proj, 'forward', side_effect=AssertionError('full KV projection')), \
              ScoreBudget(common._MLA_SCORE_ELEMENTS) as scores:
             actual = module(hidden, positions, context=context)
@@ -197,7 +218,7 @@ def test_attention_rejects_oversized_key_row_before_expanding_kv(monkeypatch):
         with pytest.raises(ValueError, match='FP32 score budget'):
             module(hidden, positions, context=context)
     with pytest.raises(ValueError, match='exactly one slice per row'):
-        module(hidden, positions, context=())
+        module(hidden, positions, context=pack_mla_rows(()))
 
 
 class FullRingReference(MLADraftKVCacheStore):
@@ -292,21 +313,26 @@ def test_block_append_matches_full_ring_and_writes_only_block(dtype, width):
             actual.append(ids, layer, latent, rope, counts=counts, positions=positions)
         expected.append(ids, layer, latent, rope, counts=counts)
         assert_cache_equal(actual, expected, tuple(reversed(ids)))
-        assert len(recorder.writes) == 2 * len(ids)
-        for sid, name, slots in recorder.writes:
-            count = count_values[sid]
-            first = max(0, count - actual.max_tokens)
-            candidates = (ends[sid] + first + torch.arange(min(width, actual.max_tokens))) % actual.max_tokens
+        assert len(recorder.writes) == 2
+        for (_, name, slots), expected_name in zip(recorder.writes, ('latent', 'rope_key')):
+            assert name == expected_name
+            candidates = torch.cat([
+                actual._slots[sid] * actual.max_tokens
+                + (ends[row] + max(0, count - actual.max_tokens)
+                   + torch.arange(min(width, actual.max_tokens))) % actual.max_tokens
+                for row, (sid, count) in enumerate(zip(ids, count_values))])
             assert torch.equal(slots, candidates)
-            assert slots.unique().numel() == min(width, actual.max_tokens)
-            # Masked candidate lanes retain their exact old values, and all
-            # slots outside the supplied block are excluded from the write.
-            touched = (ends[sid] + torch.arange(count)) % actual.max_tokens
-            untouched = torch.ones(actual.max_tokens, dtype=torch.bool)
-            untouched[touched] = False
-            before = old[sid][0 if name == 'latent' else 1]
-            torch.testing.assert_close(getattr(actual._records[sid], name)[layer, untouched],
-                                       before[layer, untouched], rtol=0, atol=0)
+            assert slots.unique().numel() == len(ids) * min(width, actual.max_tokens)
+        for sid, count in zip(ids, count_values):
+            for name in ('latent', 'rope_key'):
+                # Masked lanes preserve old values; destinations outside the
+                # supplied block are excluded from the batched write.
+                touched = (ends[sid] + torch.arange(count)) % actual.max_tokens
+                untouched = torch.ones(actual.max_tokens, dtype=torch.bool)
+                untouched[touched] = False
+                before = old[sid][0 if name == 'latent' else 1]
+                torch.testing.assert_close(getattr(actual._records[sid], name)[layer, untouched],
+                                           before[layer, untouched], rtol=0, atol=0)
     # Restore different accepted prefixes, inspect all ring slots, then reuse
     # the rolled-back cursors with a wrapped append.
     accepted = actual.lengths(ids) - counts.clamp_max(actual.rollback_tokens)
@@ -334,7 +360,7 @@ def test_empty_append_and_invalid_counts_do_not_mutate_cache():
     cache = MLADraftKVCacheStore(8)
     cache.allocate((), 1, 4, 2, torch.float32, 'cpu')
     cache.append((), 0, torch.empty(0, 20, 4), torch.empty(0, 20, 2))
-    assert cache.slice_rows(()) == ()
+    assert len(cache.slice_rows(())) == 0
     cache.allocate((0,), 1, 4, 2, torch.float32, 'cpu')
     record = cache._records[0]
     for count in (-1, 6):

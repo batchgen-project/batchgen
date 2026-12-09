@@ -14,7 +14,7 @@ from batchgen.speculative.algorithms.common import DraftMLAAttention, absorbed_m
 from batchgen.speculative.algorithms.draft_kv import MLADraftKVSlice
 from batchgen.speculative.algorithms.mtp import DflyMLA, DflyTargetKV
 from tests.speculative.test_dflash2 import cpu_only as cpu_only, tiny
-from tests.speculative.test_dflash2_batched import ScoreBudget, attention_inputs, per_row_attention
+from tests.speculative.test_dflash2_batched import ScoreBudget, attention_inputs, per_row_attention, pack_mla_rows
 from tests.speculative.test_stage5_algorithms import config_for
 
 
@@ -213,9 +213,9 @@ def test_context_precision_candidates(monkeypatch, record_property, kind, dtype,
         expected = naive_dfly(module, hidden, positions, context)
         name = 'DflyMLA'
     else:
-        context = tuple(MLADraftKVSlice(latent[r:r + 1], rope[r:r + 1], torch.arange(cached)[None],
+        context = pack_mla_rows(tuple(MLADraftKVSlice(latent[r:r + 1], rope[r:r + 1], torch.arange(cached)[None],
                                        torch.ones(1, cached, dtype=torch.bool), torch.tensor([cached]))
-                        for r in range(batch))
+                        for r in range(batch)))
         expected = per_row_attention(module, hidden, positions, context)
         name = 'DraftMLAAttention'
     actual = module(hidden, positions, context=context)
@@ -250,8 +250,8 @@ def test_large_head_geometry_parity(kind, dtype, record_property):
     else:
         module = DraftMLAAttention(replace(tiny(attention_window=32), num_attention_heads=96, **dimensions),
                                    layout=DraftParallelLayout(8, 0), reduce=lambda x: x * 8).to(dtype)
-        context = (MLADraftKVSlice(latent, rope, torch.arange(cached)[None],
-                                  torch.ones(1, cached, dtype=torch.bool), torch.tensor([cached])),)
+        context = MLADraftKVSlice(latent, rope, torch.arange(cached)[None],
+                                  torch.ones(1, cached, dtype=torch.bool), torch.tensor([cached]))
         expected = per_row_attention(module, hidden, positions, context)
         name = 'DraftMLAAttention'
     check_parity(module(hidden, positions, context=context), expected, record_property, name)

@@ -190,15 +190,30 @@ or resumed rows restore host history and rerun draft prefill. Native MTP selects
 that prefill cohort's page-table rows, then restores the full decode cohort;
 empty peers participate in the globally agreed prefill collective schedule.
 MLA rings retain their absolute cursors and fixed storage across boundaries.
-Append scatters only the supplied token block, with unique destination indices
-and masked wrapped lanes; it never gathers an entire context for one token.
-The eager reference gathers padded buffers and is not a serving memory planner.
+GQA stores admitted rows in one packed token slab per layer, with device row
+offsets, capacities and lengths. MLA stores fixed rings in contiguous slabs.
+Append scatters only the supplied block through unique batched indices; it never
+gathers a whole context for a one-token write. Rollback updates only device
+cursors across all layers, with work independent of context capacity and KV
+width. Raw storage beyond a logical length may contain stale values, including
+non-finite values. Batched slices mask invalid storage to zero before attention;
+subsequent writes overwrite from the cursor. Retired-boundary GQA repacking may
+move buffers while preserving committed contents and lengths. Persistent slabs
+and cached indices are allocated outside inference mode so no-grad calls may
+mutate them safely. Host sequence IDs only select cached device row indices;
+no device length is read back to construct a shape or select a Python branch.
 
-Greedy sampling selects directly from logits without constructing discarded
-full-vocabulary probabilities. Ragged draft attention projects the batch once,
-then attends to each row's admitted KV. FP32 attention derives its head/query
-tiles from tensor geometry and a score-storage budget. Commit gathers each
-captured layer's accepted hidden states in one batch and validates count bounds.
+Greedy sampling selects tokens without constructing discarded probabilities.
+EAGLE-3 reduces its draft vocabulary directly to target IDs, preserving global
+argmax tie order even for an unsorted vocabulary map. Stochastic proposals retain
+the full scattered logits and proposal-distribution contract.
+GQA attention projects and attends the batch with one SDPA call, using native
+CUDA query precision and grouped query attention. CPU reference computation
+uses FP32 for BF16 inputs. Causal, sliding-window and per-row prefix masks are
+combined before SDPA; a fully masked query returns finite zeros. Non-causal
+block attention allows future keys within the block while applying the same
+window lower bound. Commit gathers each captured layer's accepted hidden states
+in one batch and validates count bounds.
 CPU regressions check numerical results and operation counts; GPU latency and
 released-checkpoint quality require separate hardware validation.
 
@@ -228,11 +243,14 @@ all rings before target-pool sizing and charges their measured fixed bytes once,
 including absolute-length metadata. Target pages have zero marginal draft cost.
 Eviction releases a row lease; resume rebuilds the ring from host target history.
 
-MLA attention batches cache rows, padding unequal cache widths with invisible
-lanes. Batch tiles bound FP32 Q/K/V, output and score/probability storage to
-128 MiB; compressed inputs and released-dtype projections are separate storage.
-A single row exceeding that budget is rejected before expanding its KV.
-Attention keeps FP32 SDPA and rounds its output back to the activation dtype.
+MLA attention consumes a batched compressed cache slice directly. Absorbed MLA
+projects queries into latent space and never expands the full cached KV into
+attention heads. Geometry-derived batch/head/query tiles bound FP32 workspaces
+and score/probability storage; compressed inputs keep their released dtype.
+The FP32 value reduction and output projection round once at the activation
+boundary. Rollback retains the ring floor and changes only absolute ends; a
+request outside the complete retained window fails before updating any cursor.
+DFly reads its injected target MLA context and owns no private draft KV ring.
 Ring append scatters at most the supplied block width or ring capacity, using
 unique slots and preserving masked lanes. Overlong valid prefixes retain their
 last ring-sized suffix; padding beyond each row's valid count is never appended.

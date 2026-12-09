@@ -113,6 +113,12 @@ class NativeMtpHead(nn.Module):
             fused, positions, context=context, metadata=metadata
         )
 
+    def greedy_project(self, hidden, target_lm_head):
+        logits = self.project(hidden, target_lm_head)
+        if logits.shape[-1] != self.cfg.vocab_size:
+            raise ValueError("target lm_head must return the complete global vocabulary")
+        return logits.argmax(-1)
+
     def project(self, hidden, target_lm_head):
         return target_lm_head(self.shared_head.norm(hidden))
 
@@ -241,6 +247,12 @@ class TargetMtpHead(nn.Module):
         output = self.native_head(embedded, hidden, verify_context=verify_context)
         k, v = read_kv()
         return output, k, v
+
+    def greedy_project(self, hidden, target_lm_head):
+        logits = self.project(hidden, target_lm_head)
+        if logits.shape[-1] != self.cfg.vocab_size:
+            raise ValueError("target lm_head must return the complete global vocabulary")
+        return logits.argmax(-1)
 
     def project(self, hidden, target_lm_head):
         # Native head already applied shared_head.norm exactly once.

@@ -152,6 +152,21 @@ class Eagle3DraftHead(nn.Module):
         )
         return global_logits.scatter(-1, self.d2t.expand_as(logits), logits)
 
+    def greedy_project(self, hidden, target_lm_head):
+        """Global argmax without a global-vocabulary allocation, including ties."""
+        hidden = self.norm(hidden)
+        if self.lm_head is None:
+            return project_target_logits(hidden, target_lm_head, self.cfg.vocab_size).argmax(-1)
+        logits = self.lm_head(hidden)
+        maximum = logits.amax(-1, keepdim=True)
+        # Full-vocabulary argmax breaks ties by target ID, not draft ID. NaN
+        # logits have the same priority as torch.argmax's first NaN entry.
+        nan = logits.isnan()
+        winners = torch.where(nan.any(-1, keepdim=True), nan, logits == maximum)
+        tokens = torch.where(winners, self.d2t, self.cfg.vocab_size).amin(-1)
+        # If every logit is -inf, absent target entries tie as well.
+        return torch.where(maximum.squeeze(-1) == -torch.inf, 0, tokens)
+
     def forward(
         self,
         taps,
