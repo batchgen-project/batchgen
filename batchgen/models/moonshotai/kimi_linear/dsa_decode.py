@@ -452,7 +452,7 @@ def dsa_decode_graph_safe(
     aux_blocked_k: torch.Tensor,
     aux_page_table: torch.Tensor,
     aux_page_size: int,
-    max_seqlen: int, kv_writer=None,
+    max_seqlen: int, kv_writer=None, write_slot_indices=None,
 ) -> KimiDsaGraphStep:
     """One Kimi-K3.1 DSA layer decode step with no host synchronization.
 
@@ -476,13 +476,14 @@ def dsa_decode_graph_safe(
     hidden_flat = hidden_states.squeeze(1)
     indexer = module.indexer
 
+    write_slots = slot_indices if write_slot_indices is None else write_slot_indices
     # 1. this step's index keys, before anything scores the cache
     index_k_fp8, index_scales = write_index_keys_into(
         module,
         hidden_flat,
         aux_blocked_k=aux_blocked_k,
         aux_page_table=aux_page_table,
-        slot_indices=slot_indices if kv_writer is None else torch.full_like(slot_indices, -1),
+        slot_indices=write_slots if kv_writer is None else torch.full_like(slot_indices, -1),
         token_indices=token_indices,
         page_size=aux_page_size,
         num_valid_tokens=num_valid_tokens,
@@ -495,7 +496,7 @@ def dsa_decode_graph_safe(
         k_cache=blocked_k,
         k_tokens=k_tensor.view(bsz, -1),
         page_table=page_table,
-        slot_indices=slot_indices if kv_writer is None else torch.full_like(slot_indices, -1),
+        slot_indices=write_slots if kv_writer is None else torch.full_like(slot_indices, -1),
         token_indices=token_indices,
         page_size_tokens=int(page_size_tokens),
         num_valid_tokens=num_valid_tokens,
@@ -613,11 +614,14 @@ def dsa_verify_multi_token(
     positions = start_positions[:, None] + torch.arange(width, device=hidden_states.device)
     causal = torch.minimum(positions + 1, (start_positions + widths)[:, None])
     lengths = torch.where((valid & (widths > 0))[:, None], causal, 0).reshape(batch * width).to(torch.int32)
+    slots = torch.arange(batch * width, dtype=torch.int32, device=hidden_states.device)
+    writable = valid[:, None] & (torch.arange(width, device=hidden_states.device) < widths[:, None])
+    write_slots = torch.where(writable.reshape(-1), slots, -1)
     step = dsa_decode_graph_safe(
         module, hidden_states.reshape(batch * width, 1, hidden), layer_idx=layer_idx,
         page_table=page_table.repeat_interleave(width, dim=0),
         aux_page_table=aux_page_table.repeat_interleave(width, dim=0),
-        slot_indices=torch.arange(batch * width, dtype=torch.int32, device=hidden_states.device),
+        slot_indices=slots, write_slot_indices=write_slots,
         token_indices=positions.clamp(max=max_seqlen - 1).reshape(batch * width).to(torch.int32),
         cache_seqlens=lengths, num_valid_tokens=num_valid_sequences * width,
         page_size_tokens=page_size_tokens, blocked_k=blocked_k,

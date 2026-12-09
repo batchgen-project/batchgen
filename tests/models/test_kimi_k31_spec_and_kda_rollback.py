@@ -531,6 +531,7 @@ def fused_verify_fixture(monkeypatch, *, num_layers=5, batch=3, width=3):
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: id(self) in cuda_inputs))
     monkeypatch.setattr(spec_target._VerifyContext, "attention", cuda_attention)
     spec_target._warn_fused_verify_gap.cache_clear()
+    monkeypatch.setattr(spec_target, "bind_fused_verify_decode", lambda: fused.kda_fused_decode)
     return SimpleNamespace(model=model, linear=linear, mgr=mgr, interface=interface,
                            args=args, fused=fused, serving=serving_modules, target=spec_target)
 
@@ -599,7 +600,8 @@ def test_fused_verify_reuses_work_across_all_layers_and_commits_checkpoints(monk
         layer.self_attn.o_proj.register_forward_pre_hook(
             lambda module, args: projected_outputs.append(args[0].clone()))
     result = fixture.interface.verify_multi_token(**fixture.args)
-    assert len(fixture.linear) == len(projections) == len(coverage) == len(reductions) == 69
+    assert len(fixture.linear) == len(projections) == len(reductions) == 69
+    assert len(coverage) == 1
     assert len(calls) == 69 * 5
     assert len(set(coverage)) == 1
     assert all(all(a is b for a, b in zip(group, scratch[0])) for group in scratch)
@@ -1038,3 +1040,101 @@ def test_retiled_checkpoint_commit_matches_readonly_advance(batch, width):
     torch.testing.assert_close(checkpoints.logits, readonly.logits, rtol=0, atol=0)
     for live, expected in zip(pools(mgr), committed):
         torch.testing.assert_close(live, expected, rtol=0, atol=0)
+
+
+def test_fused_verify_validation_and_step_major_copies_are_hoisted(monkeypatch):
+    fixture = fused_verify_fixture(monkeypatch, num_layers=93, width=5)
+    workspace = fixture.mgr.get_spec_checkpoint_workspace()
+    storage = {t.untyped_storage()._cdata for t in workspace.tensors()}
+    calls = dict(overlap=0, copies=0, coverage=0)
+    overlaps, contiguous = torch._C._overlaps, torch.Tensor.contiguous
+    def overlap(a, b):
+        if a.untyped_storage()._cdata in storage:
+            calls["overlap"] += 1
+        return overlaps(a, b)
+    def copy(t, *args, **kwargs):
+        if t.ndim == 3 and t.shape[:2] == (5, 3) and t.shape[-1] in (24, 8, 2):
+            calls["copies"] += 1
+        return contiguous(t, *args, **kwargs)
+    def coverage(*args):
+        calls["coverage"] += 1
+        return None
+    monkeypatch.setattr(torch._C, "_overlaps", overlap)
+    monkeypatch.setattr(torch.Tensor, "contiguous", copy)
+    monkeypatch.setattr(fixture.fused, "coverage_gap", coverage)
+    monkeypatch.setattr(fixture.fused, "kda_fused_decode", lambda *args, **kwargs: args[0][:, :8])
+    result = fixture.interface.verify_multi_token(**fixture.args)
+    assert calls == dict(overlap=22, copies=4 * 69, coverage=1)
+    result.abort()
+
+
+def test_fused_verify_layout_cache_rechecks_changed_layer_weights(monkeypatch):
+    fixture = fused_verify_fixture(monkeypatch)
+    # Same-shape weights with a different stride must not reuse validation.
+    fixture.linear[-1].self_attn.A_log = nn.Parameter(torch.zeros(4)[::2])
+    checked = []
+    def coverage(*args):
+        checked.append(args[12].stride())
+        return None
+    monkeypatch.setattr(fixture.fused, "coverage_gap", coverage)
+    monkeypatch.setattr(fixture.fused, "kda_fused_decode", lambda *args, **kwargs: args[0][:, :8])
+    result = fixture.interface.verify_multi_token(**fixture.args)
+    assert checked == [(1,), (2,)]
+    result.abort()
+
+
+def test_fused_verify_dynamic_projection_cannot_alias_checkpoint(monkeypatch):
+    fixture = fused_verify_fixture(monkeypatch)
+    original = fixture.serving._kda_project
+    checkpoint = fixture.mgr.get_spec_checkpoint_workspace().rec_ckpts
+    def projection(*args, **kwargs):
+        q, k, v, g, beta, z, mixed = original(*args, **kwargs)
+        return q, k, v, g, beta, z, checkpoint.flatten()[:mixed.numel()].view_as(mixed)
+    monkeypatch.setattr(fixture.serving, "_kda_project", projection)
+    monkeypatch.setattr(fixture.fused, "kda_fused_decode", lambda *a, **k: pytest.fail("aliased projection"))
+    with pytest.raises(ValueError, match="independent storage"):
+        fixture.interface.verify_multi_token(**fixture.args)
+    assert fixture.interface._pending is None
+
+
+@pytest.mark.usefixtures("dsa_refs")
+def test_dsa_graph_writes_respect_each_rows_valid_width(monkeypatch):
+    module = _module().to(torch.bfloat16)
+    decode = dsa_decode.sparse_mla_decode
+    monkeypatch.setattr(dsa_decode, "sparse_mla_decode", lambda *a, **k: decode(*a, **k).to(torch.bfloat16))
+    primary, aux, _ = _caches([8, 8, 8])
+    primary.blocked = primary.blocked.to(torch.bfloat16)
+    before_p, before_a = primary.blocked.clone(), aux.blocked.clone()
+    with torch.no_grad():
+        dsa_decode.dsa_verify_multi_token(
+            module, torch.randn(3, 4, 64).bfloat16(), layer_idx=1,
+            start_positions=torch.tensor([2, 2, 0], dtype=torch.int32),
+            valid_token_widths=torch.tensor([2, 0, 0], dtype=torch.int32),
+            page_table=primary.page_table, aux_page_table=aux.page_table,
+            num_valid_sequences=torch.tensor([2], dtype=torch.int32),
+            page_size_tokens=PAGE, aux_page_size=PAGE, max_seqlen=primary.page_table.shape[1] * PAGE,
+            blocked_k=primary.blocked, aux_blocked_k=aux.blocked)
+    for row in (1, 2):
+        for page in primary.page_table[row].tolist():
+            torch.testing.assert_close(primary.blocked[page], before_p[page], rtol=0, atol=0)
+        for page in aux.page_table[row].tolist():
+            torch.testing.assert_close(aux.blocked[page], before_a[page], rtol=0, atol=0)
+    page = primary.page_table[0, 4 // PAGE]
+    torch.testing.assert_close(primary.blocked[page, 4 % PAGE:], before_p[page, 4 % PAGE:], rtol=0, atol=0)
+
+
+def test_fused_verify_binding_uses_validated_native_entry(monkeypatch):
+    from batchgen.models.moonshotai.kimi_linear.spec_kda_validation import bind_fused_verify_decode
+    from batchgen_kernels.attention import kda_fused_decode as fused
+    calls = []
+    expected = torch.ones(2, 8)
+    def native(*args):
+        calls.append(args)
+        return expected
+    monkeypatch.setattr(fused, "_get_ext", lambda: SimpleNamespace(kda_fused_decode_forward=native))
+    monkeypatch.setattr(fused, "coverage_gap", lambda *a: pytest.fail("repeated per-token validation"))
+    decode = bind_fused_verify_decode()
+    for lower in (None, -5.0):
+        assert decode(expected, scale=.5, onorm_eps=1e-6, lower_bound=lower) is expected
+    assert calls[0][1:] == (.5, 1e-6, 0., False, fused.DEFAULT_VERSION)
+    assert calls[1][1:] == (.5, 1e-6, -5., True, fused.DEFAULT_VERSION)

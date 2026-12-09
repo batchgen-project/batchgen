@@ -153,8 +153,9 @@ def pad_rows_rank_major(x_group, padded_to_group, group_to_padded=None):
             out.index_copy_(0, group_to_padded, x_group)
         return out
     # Compatibility for callers without the inverse; decode always supplies it.
-    valid = padded_to_group >= 0
-    out[valid] = x_group[padded_to_group[valid]]
+    if x_group.shape[0]:
+        gathered = x_group.index_select(0, padded_to_group.clamp_min(0))
+        out.copy_(torch.where((padded_to_group >= 0)[:, None], gathered, 0))
     return out
 
 
@@ -872,16 +873,9 @@ class ResidentEPMXFP4MoELayer:
             activation_rows, N, dtype=torch.bfloat16, device=device
         )
         row_N = N * intermediate.element_size()
-        if self.compact_dispatch and dispatch_capacity is None:
-            s1_C_ptrs = expert_starts.to(torch.int64).mul_(row_N).add_(
-                intermediate.data_ptr()
-            )
-        else:
-            s1_C_ptrs = torch.tensor(
-                [intermediate.data_ptr() + e * mtp * row_N for e in range(E)],
-                dtype=torch.int64,
-                device=device,
-            )
+        s1_C_ptrs = expert_starts.to(torch.int64).mul_(row_N).add_(
+            intermediate.data_ptr()
+        )
         s1_ws = torch.zeros(E * (N // 256 + 17), dtype=torch.int32, device=device)
         shard.s1_fn(
             dispatched, intermediate, expert_counts, expert_starts,
@@ -899,16 +893,9 @@ class ResidentEPMXFP4MoELayer:
             activation_rows, K_latent, dtype=torch.bfloat16, device=device
         )
         row_K = K_latent * expert_out.element_size()
-        if self.compact_dispatch and dispatch_capacity is None:
-            s3_C_ptrs = expert_starts.to(torch.int64).mul_(row_K).add_(
-                expert_out.data_ptr()
-            )
-        else:
-            s3_C_ptrs = torch.tensor(
-                [expert_out.data_ptr() + e * mtp * row_K for e in range(E)],
-                dtype=torch.int64,
-                device=device,
-            )
+        s3_C_ptrs = expert_starts.to(torch.int64).mul_(row_K).add_(
+            expert_out.data_ptr()
+        )
         s3_ws = torch.zeros(E * (K_latent // 256 + 17), dtype=torch.int32,
                             device=device)
         shard.s3_fn(
@@ -1129,7 +1116,6 @@ class ResidentEPMXFP4MoELayer:
             # all_reduce. Returns rows in GROUP order (padding dropped).
             y_rows = y[start:start + ntp].to(torch.bfloat16)      # [ntp, K_latent]
             if T < ntp:
-                y_rows = y_rows.clone()
                 y_rows[T:] = 0
             if self.norm is not None and T > 0:
                 y_rows[:T] = self.norm(y_rows[:T])

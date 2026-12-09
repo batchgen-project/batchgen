@@ -127,14 +127,15 @@ class FusedWriterRef:
         # rows at or beyond num_valid_tokens write nothing (graph padding);
         # the host-append sources still cover every row
         rows = k_raw.shape[0] if num_valid_tokens is None else int(num_valid_tokens.reshape(()))
-        if rows:
+        live = [i for i in range(rows) if int(slot_indices[i]) >= 0]
+        if live:
             slots = torch.stack([
-                _physical_slots(page_table[int(s)], token_indices[i:i + 1])[0]
-                for i, s in enumerate(slot_indices[:rows].tolist())
+                _physical_slots(page_table[int(slot_indices[i])], token_indices[i:i + 1])[0]
+                for i in live
             ])
             QUANT.page_split_write_reference(
                 aux_cache.view(torch.uint8).reshape(aux_cache.shape[0], _page_bytes(aux_cache)),
-                slots, k_fp8[:rows], scales[:rows], PAGE)
+                slots, k_fp8.view(torch.uint8)[live].view(torch.float8_e4m3fn), scales[live], PAGE)
         k_fp8_out.view(-1, D_IDX).copy_(k_fp8)
         scales_out.copy_(scales)
         self.calls.append(dict(slot_indices=slot_indices.clone(),

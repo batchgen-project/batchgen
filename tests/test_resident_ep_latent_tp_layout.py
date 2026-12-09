@@ -161,3 +161,53 @@ def test_graph_buffer_views_only_pass_declared_fields():
     for call in calls:
         passed = {kw.arg for kw in call.keywords}
         assert passed == fields, (passed - fields, fields - passed)
+
+
+@pytest.mark.parametrize("compact,capacity", [(False, None), (True, 32), (True, None)])
+def test_expert_output_pointers_use_device_offsets(monkeypatch, compact, capacity):
+    from types import SimpleNamespace
+    from tests.triton_cpu_stub import install_triton_cpu_stub
+    install_triton_cpu_stub()
+    from batchgen.moe import fused_moe_mxfp4_resident as resident
+
+    seen = []
+    starts = torch.tensor([0, 2, 3], dtype=torch.int32)
+    def s1(dispatched, intermediate, counts, offsets, gate, gs, up, us, pointers, *rest):
+        expected = offsets.long() * intermediate.shape[1] * intermediate.element_size() + intermediate.data_ptr()
+        assert torch.equal(pointers, expected)
+        seen.append(offsets.clone())
+    def s3(intermediate, down, pointers, scales, offsets, counts, *rest):
+        assert pointers.dtype == torch.int64
+        expected = offsets.long() * 256 * 2 + result_buffers[-1].data_ptr()
+        assert torch.equal(pointers, expected)
+        seen.append(offsets.clone())
+    def scatter(x, routes, dispatched, first, e, mtp, counts, counters, positions):
+        counts.fill_(1)
+        return counts, positions
+    final_offsets = torch.tensor([0, 2, 3, 5], dtype=torch.int32)
+    def gather(x, routes, first, e, **kw):
+        kw["expert_offsets"].copy_(final_offsets)
+        return kw["dispatched_x"], kw["expert_counts"], kw["expert_offsets"], kw["topk_pos"]
+    shard = SimpleNamespace(num_local=3, N=256, K_latent=256, s1_fn=s1, s3_fn=s3,
+                            gate_B_ptrs=None, gate_scales_ptrs=None, up_B_ptrs=None,
+                            up_scales_ptrs=None, down_B_ptrs=None, down_scales_ptrs=None)
+    layer = SimpleNamespace(shard=shard, compact_dispatch=compact, expert_start=0)
+    x, routes = torch.zeros(5, 256, dtype=torch.bfloat16), torch.zeros(5, 2, dtype=torch.int32)
+    result_buffers = []
+    empty = torch.empty
+    def record_empty(*args, **kwargs):
+        result = empty(*args, **kwargs)
+        if result.ndim == 2 and result.shape[1] == 256:
+            result_buffers.append(result)
+        return result
+    monkeypatch.setattr(resident, "dispatch_scatter_3d", scatter)
+    monkeypatch.setattr(resident, "dispatch_count_gather_cuda", gather)
+    monkeypatch.setattr(torch, "empty", record_empty)
+    monkeypatch.setattr(torch, "tensor", lambda *a, **k: pytest.fail("pageable host tensor construction"))
+    result, _ = resident.ResidentEPMXFP4MoELayer._expert_path(
+        layer, x, routes, 5, dispatch_capacity=capacity,
+        packed_capacity=5 if compact and capacity is None else None,
+        packed_max_rows=2 if compact and capacity is None else None)
+    expected = starts if compact and capacity is None else torch.arange(3) * (32 if capacity else 16)
+    assert len(seen) == 2 and all(torch.equal(offsets, expected) for offsets in seen)
+    assert result is result_buffers[-1]
