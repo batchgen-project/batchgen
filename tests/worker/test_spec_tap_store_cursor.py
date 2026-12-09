@@ -216,3 +216,83 @@ def test_retire_rejects_missing_sparse_selection_prefix_exceeding_topk():
     )
     with pytest.raises(ValueError, match="missing sparse prefix"):
         store.retire(("row",), staged, [list(range(11, 16))], [2])
+
+
+def test_latest_only_selection_store_overwrites_in_place_without_growth(monkeypatch):
+    spec = CaptureSpec((7,), hidden_width=4)
+    store = SpecHiddenTapStore(capture_spec=spec, retain_selection_history=False)
+    taps = CapturedHiddenStates({7: torch.zeros(10, 4)}, capture_spec=spec)
+    store.capture("row", taps, torch.arange(10), 10)
+    store.entries["row"].selections[77] = torch.full((1, 8), 3, dtype=torch.int32)
+    store.reserve_staging(
+        max_rows=1, max_width=5,
+        tap_shapes={7: ((4,), torch.float32)},
+        selection_widths={77: 8}, pin_memory=False,
+    )
+    ptr = store.entries["row"].selections[77].untyped_storage().data_ptr()
+    monkeypatch.setattr(torch.Tensor, "copy_", lambda *a, **kw: pytest.fail("CPU copy_"))
+    ids = torch.arange(10, 15)[None]
+    staged = store.stage(
+        CapturedHiddenStates({7: torch.ones(1, 5, 4)}, capture_spec=spec),
+        ids,
+        {77: torch.full((1, 1, 8), 42, dtype=torch.int32)},
+    )
+    store.retire(("row",), staged, [list(range(11, 16))], [3])
+    sel = store.entries["row"].selections[77]
+    assert sel.shape == (1, 8)
+    assert sel.untyped_storage().data_ptr() == ptr
+    assert sel[0].tolist() == [42] * 8
+
+
+def test_consume_deferred_spec_clamps_already_completed_row_to_zero():
+    from types import SimpleNamespace
+    from tests.worker_method_source import load_worker_methods
+
+    harvested_calls = []
+    retired_calls = []
+
+    class DummyControl:
+        executor = SimpleNamespace(
+            counts_already_committed=True,
+            retire_tokens=lambda it, tok, acc: retired_calls.append((it, acc)),
+        )
+
+        def harvested(self, it, accepted, flags):
+            harvested_calls.append((it, list(accepted), list(flags)))
+
+    class FakeCompletionHandler:
+        @staticmethod
+        def clamp_accepted_tokens_for_sequence(ctx, seq, tokens, raw):
+            return (0 if seq.done else raw, False, None)
+
+    consume = load_worker_methods(
+        ["_consume_deferred_decode_tokens"],
+        namespace={"CompletionHandler": FakeCompletionHandler, "PendingDecodeStep": object},
+    )["_consume_deferred_decode_tokens"]
+
+    worker = SimpleNamespace(
+        _decode_step_scheduler=DummyControl(),
+        _is_sequence_completed=lambda seq: seq.done,
+        _make_completion_context=lambda: None,
+        _append_trajectory_tokens=lambda seqs, toks: None,
+        _apply_decode_row_token=lambda seq, tok, idx, it: None,
+    )
+    seq_done = SimpleNamespace(
+        done=True, decoded_length=10, max_decode_length=4096,
+        eos_reached=False, _rep_detected=True, ignore_eos=False,
+        advance_tokens=lambda n: pytest.fail("already-done row must not advance"),
+    )
+    seq_live = SimpleNamespace(
+        done=False, decoded_length=10, max_decode_length=4096,
+        eos_reached=False, _rep_detected=False, ignore_eos=False,
+        advance_tokens=lambda n: None,
+    )
+    step = SimpleNamespace(
+        slot=0, bs=2, batch=[0, 1], batch_sequences=[seq_done, seq_live],
+        row_active=[True, True], local_iteration=7, advanced=False,
+        accepted_counts=None,
+    )
+    consume(worker, step, [[11, 12, 13], [21, 22, 23]], [3, 2])
+    assert step.accepted_counts == (0, 2)
+    assert retired_calls == [(7, [0, 2])]
+    assert harvested_calls == [(7, [0, 2], [True, False])]
