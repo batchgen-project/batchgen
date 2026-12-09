@@ -355,13 +355,23 @@ def hy4_layer_body(
     (ledger risk B3).
     """
     x = hc_prepare_input(hidden_states, hc_mult, hidden_size)
+
     reduced, post_gates = hc_attn_pre(x)
-    attn_out = attn_fn(input_layernorm(reduced))
+    normed = input_layernorm(reduced)
+    del reduced
+    attn_out = attn_fn(normed)
+    del normed
     x = hy4_hc_post(attn_out, x, post_gates, inplace=True)
+    del attn_out, post_gates
 
     reduced, post_gates = hc_mlp_pre(x)
-    mlp_out = mlp_fn(post_attention_layernorm(reduced))
-    return hy4_hc_post(mlp_out, x, post_gates, inplace=True)
+    normed = post_attention_layernorm(reduced)
+    del reduced
+    mlp_out = mlp_fn(normed)
+    del normed
+    x = hy4_hc_post(mlp_out, x, post_gates, inplace=True)
+    del mlp_out, post_gates
+    return x
 
 
 def clamped_swiglu(gate: torch.Tensor, up: torch.Tensor,
@@ -520,12 +530,21 @@ class HyV4MoE(nn.Module):
             expert_out = torch.einsum("tm,thm->th", act,
                                       self.experts_down[idx])
             out += w * expert_out.float()
+            del gu, gate, up, act, expert_out
 
-        shared_act = (
-            F.silu(self.shared_gate_proj(x).float())
-            * self.shared_up_proj(x).float()
-        ).to(x.dtype)
+        # FP32 multiplication promotes <=32-bit up without allocating an FP32 copy;
+        # wider inputs (e.g. FP64) still narrow to FP32 to match up.float().
+        gate = self.shared_gate_proj(x).float()
+        F.silu(gate, inplace=True)
+        up = self.shared_up_proj(x)
+        if up.dtype.itemsize > 4:
+            up = up.float()
+        gate.mul_(up)
+        del up
+        shared_act = gate.to(x.dtype)
+        del gate
         shared = self.shared_down_proj(shared_act)
+        del shared_act
         out = out.to(x.dtype) + shared
         return out.reshape(orig_shape)
 
@@ -543,9 +562,17 @@ class HyV4MLP(nn.Module):
                                    config.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        act = (
-            F.silu(self.gate_proj(x).float()) * self.up_proj(x).float()
-        ).to(x.dtype)
+        # FP32 multiplication promotes <=32-bit up without allocating an FP32 copy;
+        # wider inputs (e.g. FP64) still narrow to FP32 to match up.float().
+        gate = self.gate_proj(x).float()
+        F.silu(gate, inplace=True)
+        up = self.up_proj(x)
+        if up.dtype.itemsize > 4:
+            up = up.float()
+        gate.mul_(up)
+        del up
+        act = gate.to(x.dtype)
+        del gate
         return self.down_proj(act)
 
 

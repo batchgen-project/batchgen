@@ -32,6 +32,86 @@ from .Parallel_Strategy_Manager import (
 from .weight_map import refuse_deferred_requests
 
 
+_HY4_PREPACK_CHUNK_TOKENS = 131_072
+_HY4_KERNEL_SCRATCH_BYTES = 2 * (1024 ** 3)  # cuBLAS / FA3 / DeepGEMM scratch + allocator rounding
+_GIB = 1024 ** 3
+
+
+def hy4_prefill_prefix_pool_workspace_bytes(
+    rich,
+    prefill_attn_tp: int,
+    *,
+    prefill_moe_ep: int = 32,
+    max_chunk_tokens: int = _HY4_PREPACK_CHUNK_TOKENS,
+) -> int:
+    """Estimate prefill prefix-pool activation workspace from HY4 model constants.
+
+    Computes the peak coexisting activation bytes per rank for a packed prefill
+    chunk of ``max_chunk_tokens`` tokens under BF16 activations (FP32 SwiGLU
+    gate), fused iHC, and balanced EP dispatch:
+    4-channel iHC carrier + RMSNorm output + max(Layer-0 TP-sharded dense MLP,
+    TP-sharded MLA + DSA indexer projections, balanced-EP routed + shared MoE),
+    plus an empirical 2 GiB cuBLAS / FA3 / DeepGEMM / allocator headroom term
+    rounded up to whole GiB.
+
+    Scope & explicit assumptions:
+    - On HY4-A49B at TP=8, EP=32, and 131,072 tokens this yields 16 GiB, which
+      is empirically validated across all 4 standardized BCT suites on 4x8 H20.
+    - Non-TP=8 outputs are analytical scaling estimates from the same formula.
+    - Pathological single-rank MoE dispatch skew, eager-iHC FP32 fallback, and
+      worst-case pooled DSA indexer key quantization at the full 8M key cap
+      are outside the balanced-dispatch estimate.
+    """
+    bf16 = 2
+    fp32 = 4
+    tokens = int(max_chunk_tokens)
+    tp = int(prefill_attn_tp)
+    ep = max(1, int(prefill_moe_ep))
+    hidden = int(rich.hidden_size)
+    hc_mult = int(getattr(rich, "hc_mult", 4))
+    intermediate_local = -(-int(rich.intermediate_size) // tp)
+    heads_local = -(-int(rich.num_attention_heads) // tp)
+    q_lora = int(getattr(rich, "q_lora_rank", 2048))
+    kv_lora = int(getattr(rich, "kv_lora_rank", 512))
+    qk_nope = int(getattr(rich, "qk_nope_head_dim", 192))
+    qk_rope = int(getattr(rich, "qk_rope_head_dim", 64))
+    v_dim = int(getattr(rich, "v_head_dim", 256))
+    index_heads = int(getattr(rich, "index_n_heads", 32))
+    index_dim = int(getattr(rich, "index_head_dim", 128))
+    n_routed_experts = int(getattr(rich, "n_routed_experts", 256))
+    num_experts_per_tok = int(getattr(rich, "num_experts_per_tok", 8))
+    moe_intermediate = int(getattr(rich, "moe_intermediate_size", 2048))
+
+    carrier_bytes = tokens * hc_mult * hidden * bf16
+    normed_bytes = tokens * hidden * bf16
+    # Dense MLP: gate (FP32) + up (BF16) coexist before mul_, then act + down_proj out (BF16).
+    dense_mlp_bytes = max(
+        tokens * intermediate_local * (fp32 + bf16),
+        tokens * (intermediate_local + hidden) * bf16,
+    )
+    # MLA + DSA indexer: q_a/kv_a + Q/K/V/O/gate per local head + o_proj out + indexer Q/K.
+    mla_attn_bytes = (
+        tokens * (q_lora + kv_lora + qk_rope) * bf16
+        + tokens * heads_local * (2 * (qk_nope + qk_rope) + 3 * v_dim) * bf16
+        + tokens * hidden * bf16
+        + tokens * (index_heads * index_dim + index_dim) * bf16
+    )
+    # Balanced-EP routed MoE + shared expert SwiGLU + router logits + output.
+    local_routed_rows = -(-(tokens * num_experts_per_tok) // ep)
+    moe_balanced_bytes = (
+        tokens * n_routed_experts * fp32
+        + local_routed_rows * hidden * bf16
+        + local_routed_rows * moe_intermediate * (fp32 + bf16)
+        + tokens * moe_intermediate * (fp32 + bf16)
+        + tokens * hidden * bf16
+    )
+    live_peak = carrier_bytes + normed_bytes + max(
+        dense_mlp_bytes, mla_attn_bytes, moe_balanced_bytes,
+    )
+    total = live_peak + _HY4_KERNEL_SCRATCH_BYTES
+    return ((total + _GIB - 1) // _GIB) * _GIB
+
+
 def _resolve_hy4_attention_tp(requested, world_size: int, num_heads: int, flag: str) -> int:
     if requested is None:
         return 1
@@ -94,15 +174,18 @@ class _HyV4HostPlanner:
         # resident-EP is active; default DP-streamed keeps eager single-seq
         # micro-batch compatibility unless prepack is explicitly enabled.
         fast_prefill = (prefill_attn_tp > 1) or (mode == "resident_ep")
+        if not fast_prefill and getattr(args, "enable_prefix_cache", False):
+            raise UnsupportedLayoutError(
+                "HyV4Initializer.planner: --enable-prefix-cache requires packed prefill "
+                "(--prefill-attention-tp > 1 or --prefill-moe-mode resident_ep)"
+            )
         self.config.Module_Batching_Config.MoE_prefill_micro_batch_size = 8 if fast_prefill else 1
         self.config.Module_Batching_Config.prefill_prepack_supported = fast_prefill
         if fast_prefill:
-            # Resident-EP HY4 keeps weights already resident before prefill
-            # (~26.5 GiB free on H20); 11 GiB bounds 64K-context activations,
-            # 4-channel iHC carrier, DeepGEMM logits chunks, and FA3 scratch
-            # beside the in-wave pool (~2,385–2,420 pool pages remain).
             self.config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes = (
-                11 * (1024 ** 3)
+                hy4_prefill_prefix_pool_workspace_bytes(
+                    rich, prefill_attn_tp, prefill_moe_ep=basic.world_size,
+                )
             )
         basic.set_max_prompt_length(getattr(args, "max_prompt_length", None))
         basic.max_decoding_length = getattr(args, "max_decoding_length", None)
