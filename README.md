@@ -94,14 +94,15 @@ The numbers below are workload-specific measurements, not a universal ranking. C
 
 Batch completion time on identical request sets (same prompts, sampling, and
 arrival order), with every baseline tuned on the same hardware and workload via
-a recorded sweep; the baseline's best completed configuration is reported.
+a recorded sweep; the baseline's best completed configuration is reported (or
+completed-row rate where the baseline hits timeout on 64K-context runs).
 Full settings and reproduction scripts: [`benchmarks/`](benchmarks/).
 
 | Model and hardware | Workload | BatchGen | Best tuned reference | Faster engine |
 | --- | --- | ---: | ---: | ---: |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | LiveCodeBench code/reasoning replay: 1,024 prompts, exact-length replay (`525,883` prompt / `3,622,084` completion tokens) | 947.4 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 1,764.3 s | **BatchGen 1.86×** |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Mixed eval replay (MMLU-Pro + LongBench): 2,048 prompts (`2,796,546` prompt / `5,324,779` completion tokens) | 1,696.7 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 3,203.0 s | **BatchGen 1.89×** |
-| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Long-context QA, distinct 64K books: 312 books × 1 Q (`19.99M` prompt / `985.7K` completion tokens) | 5,450.3 s (312/312; `0.0572 rows/s`) | vLLM 0.35 · DP=4 × TP=8 × EP=32 Arm A: 263/312 at 10,800.8 s timeout (`0.0244 rows/s`) | **BatchGen 2.35×** *(rate)* |
+| [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Long-context QA, distinct 64K books: 312 books × 1 Q (`19.99M` prompt / `985.7K` completion tokens) | 5,450.3 s (312/312; `0.0572 rows/s`) | vLLM 0.35 · DP=4 × TP=8 × EP=32 Arm A (Arm A2 not run): 263/312 at 10,800.8 s timeout (`0.0244 rows/s`) | **BatchGen 2.35×** *(rate)* |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Document-grouped 64K QA (zero NarrativeQA books pre-cached): 64 books × 8 Qs = 512 prompts | 2,609.0 s (512/512; `0.1962 rows/s`, 87.48% DP-group-0 prompt saved) | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2: 435/512 at 14,401.2 s timeout (`0.0302 rows/s`) | **BatchGen 6.50×** *(rate)* |
 | [GLM-5.3-FP8](https://huggingface.co/zai-org/GLM-5.3) (753B), 8×H200 | Long-context QA, no cross-request sharing: 312 distinct 64K-token documents × 1 question each (~0.1% cross-request prefix overlap), EOS honoured (cap 4,096) | 2,251.9 s | SGLang 0.5.21 · TP8/DP8-attention/EP8, grouped-tuned stack: 2,909.4 s | **BatchGen 1.29×** |
 | [GLM-5.3-FP8](https://huggingface.co/zai-org/GLM-5.3) (753B), 8×H200 | Document-grouped QA: 64 docs × 64K-token shared prefix × 8 questions, 512 requests, EOS honoured (cap 4,096) | 1,381.7 s | SGLang 0.5.21 · TP8/DP8-attention/EP8, 4-arm tuned sweep incl. prefix-aware external router: 1,253.7 s | **reference 1.10×** |
