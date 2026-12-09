@@ -12166,6 +12166,40 @@ class BatchGenWorker:
 			profile_capture=self._decode_profile_capture_state(),
 		)
 
+	def _collect_step_control_flags(
+		self, step_control, async_dma, gpu_manager, batch,
+		pending_load_uuids, pending_async_task, force_host_boundary,
+	):
+		"""Snapshot host-side control state at the point a step vote is submitted."""
+		from batchgen.contracts.decode_step import StepActionFlags
+
+		async_dma.poll_retired_offloads()
+		sequences = [self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch]
+		admission_ready = step_control.admission_ready(
+			self.global_batch, self._uuid_to_local_map, gpu_manager.free_page_count_fast(),
+		)
+		intake_ready = bool(self.rank == 0 and self._admission_queue is not None
+			and not self._admission_queue.empty())
+		watermark_due = False
+		if self.enable_decode_preemption and self.local_rank == 0 and (
+			self.global_batch.has_queueing() or (
+				self.enable_host_kv_eviction and self.global_batch.has_evicted()
+			)
+		):
+			host_stats = self._credit_reclaimable_prefix_pages(self._get_host_kv_utilization())
+			watermark_due = host_stats["free_percent"] > self.host_kv_watermark
+
+		flags = step_control.flags(
+			sequences=sequences,
+			pending_load=bool(pending_load_uuids) and (
+				pending_async_task is None or pending_async_task.done()),
+			admission=admission_ready,
+			interrupt=intake_ready or watermark_due,
+		)
+		if force_host_boundary:
+			flags |= StepActionFlags.ANY_HOST_GROWTH_DUE
+		return flags
+
 	def _run_decoupled_gpu_decode(
 		self,
 		decode_uuids,
@@ -12263,7 +12297,7 @@ class BatchGenWorker:
 		from batchgen.worker.vanilla_stepper import DecodeForwardInputs
 		from batchgen.worker.step_scheduler import StepScheduler
 		from batchgen.worker.completion_delivery import CompletionDeliveryChannel
-		from batchgen.contracts.decode_step import StepActionFlags, STEP_BOUNDARY_ACTIONS
+		from batchgen.contracts.decode_step import STEP_BOUNDARY_ACTIONS
 		from batchgen.worker.step_timing import DecodeStepTimer
 		if getattr(self, "_step_control_transport", None) is None:
 			_tp_size = self._decode_attn_tp_size()
@@ -12302,6 +12336,7 @@ class BatchGenWorker:
 		)
 
 		# Every rank participates in the same per-step control sequence.
+		_pending_vote_step_id = None
 		while decode_uuids:
 			_step_timer = DecodeStepTimer()
 			# --- Decode-step teardown boundary (top of step) ---
@@ -12398,33 +12433,19 @@ class BatchGenWorker:
 
 			_step_timer.mark("bookkeeping")
 			# Every rank votes for this exact step, including ranks with no rows.
-			async_dma.poll_retired_offloads()
 			_control_sequences = [self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch]
-			_admission_ready = step_control.admission_ready(
-				self.global_batch, self._uuid_to_local_map, gpu_manager.free_page_count_fast(),
-			)
-			_intake_ready = bool(self.rank == 0 and self._admission_queue is not None
-				and not self._admission_queue.empty())
-			_watermark_due = False
-			if self.enable_decode_preemption and self.local_rank == 0 and (
-				self.global_batch.has_queueing() or (
-					self.enable_host_kv_eviction and self.global_batch.has_evicted()
+			if _pending_vote_step_id is None:
+				_flags = self._collect_step_control_flags(
+					step_control, async_dma, gpu_manager, batch,
+					pending_load_uuids, pending_async_task, force_host_boundary,
 				)
-			):
-				_host_stats = self._credit_reclaimable_prefix_pages(self._get_host_kv_utilization())
-				_watermark_due = _host_stats["free_percent"] > self.host_kv_watermark
-
-			_flags = step_control.flags(
-				sequences=_control_sequences,
-				pending_load=bool(pending_load_uuids) and (
-					pending_async_task is None or pending_async_task.done()),
-				admission=_admission_ready,
-				interrupt=_intake_ready or _watermark_due,
-			)
-			if force_host_boundary:
-				_flags |= StepActionFlags.ANY_HOST_GROWTH_DUE
+				step_control.vote(self._cumulative_decode_iterations, _flags)
+			elif _pending_vote_step_id != self._cumulative_decode_iterations:
+				raise RuntimeError(
+					f"pending control vote step {_pending_vote_step_id} does not match "
+					f"decode step {self._cumulative_decode_iterations}"
+				)
 			_step_timer.mark("scheduler")
-			step_control.vote(self._cumulative_decode_iterations, _flags)
 			_resolution = step_control.poll_commit()
 			while _resolution is None:
 				if self._cohort_shutdown_requested():
@@ -12435,6 +12456,7 @@ class BatchGenWorker:
 				_check_step_wait_deadline("step control poll_commit")
 				async_dma.poll_retired_offloads()
 				_resolution = step_control.poll_commit()
+			_pending_vote_step_id = None
 			step_control.apply(_resolution)
 			_step_timer.mark("control")
 			if step_control.exchange_completions(
@@ -12737,8 +12759,19 @@ class BatchGenWorker:
 				return decode_uuids, batch
 			self._cumulative_forward_ms += _rb_ms_delta
 			_step_timer.mark("loop")
+			_control_sequences = batch_sequences
 			step_control.deliver(self._cumulative_decode_iterations, _control_sequences, self._completion_outlet())
 			_step_timer.mark("completion")
+			if decode_uuids and not getattr(_executor, "retire_before_launch", False):
+				# Overlap the next vote with this step's queued GPU work. Kimi must
+				# retire its readback before snapshotting flags and the TP checksum.
+				_next_flags = self._collect_step_control_flags(
+					step_control, async_dma, gpu_manager, batch,
+					pending_load_uuids, pending_async_task, force_host_boundary,
+				)
+				step_control.vote(self._cumulative_decode_iterations + 1, _next_flags)
+				_pending_vote_step_id = self._cumulative_decode_iterations + 1
+			_step_timer.mark("scheduler")
 			_step_timer.finish(_step_split)
 
 		self._completion_delivery.drain()

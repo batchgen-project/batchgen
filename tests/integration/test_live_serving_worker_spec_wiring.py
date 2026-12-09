@@ -15,6 +15,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import time
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -1012,14 +1013,14 @@ def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_b
     assert worker.resident_draft_allocation_bytes == draft_bytes
 
 
-def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypatch):
-    """Run the complete worker loop, including its deferred readback and vote fence."""
+def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=False):
+    """Run the full worker with real scheduler/readback and CPU device substitutes."""
     from batchgen.worker import decode_engine as engine
     from batchgen.worker.gpu_residency import GpuResidencySet
     from batchgen.worker.completion_delivery import CompletionDeliveryChannel
     worker, _, seqs, store, runtime, pool, host, dma = live_runtime(tmp_path, monkeypatch, rows=1)
     seq = seqs[0]
-    seq.max_decode_length = 2
+    seq.max_decode_length = budget
     seq.gpu_pages_allocated = 1
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == '_run_decoupled_gpu_decode')
     for node in ast.walk(method):
@@ -1040,6 +1041,9 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
     worker.draft_kv_pages_per_seq = 0
     worker.page_size = 64
     worker.enable_decode_preemption = False
+    worker.args.decode_step_timeout = 10
+    worker._collect_step_control_flags = worker_method(
+        "_collect_step_control_flags").__get__(worker)
     worker._admission_queue = None
     worker._step_control_transport = LocalSingleRankStepControlTransport()
     worker._step_boundary_transport = LocalSingleRankStepControlTransport()
@@ -1076,9 +1080,6 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
                bad_rows_drain_due=False, heartbeat_last_time=0, heartbeat_tokens=0, hkv_last_time=0,
                step_split=engine.new_decode_step_split(), forward_event_ring=fwd, probe_mismatch_logged=False)
     def boundary(*args):
-        assert deliveries == [(seq.global_idx, 2)]
-        assert sum(call['token_counts'][0] for call in host.calls) == 1
-        assert not dma.has_pending_offload_slots()
         runtime.on_sequences_finished((seq.global_idx,))
         return [], [], None, [], [], [], NS(total_ms=0), False
     worker._page_boundary_fast = boundary
@@ -1097,11 +1098,219 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
                      BATCHGEN_MULTI_BATCH_DIAG=False, BATCHGEN_DECODE_ASSERT=True, BATCHGEN_CB_DEBUG=False)
     monkeypatch.setattr(torch.cuda, 'current_stream', lambda *a: None)
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
-    worker_method('_run_decoupled_gpu_decode', **namespace)(worker, [seq.uuid], [0], torch.tensor([[7]]),
-                                                         profile_capture=NS(log_suffix=''))
-    assert worker._cumulative_decode_iterations == 3
-    assert len(runtime.model.calls) == 2
-    assert not store.entries
+    events, schedulers = [], []
+
+    class TracedScheduler(StepScheduler):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.executor.retire_before_launch = retire_before_launch
+            schedulers.append(self)
+
+        def vote(self, step_id, flags):
+            events.append(("vote", step_id, worker._cumulative_decode_iterations))
+            return super().vote(step_id, flags)
+
+        def poll_commit(self):
+            events.append(("poll", worker._cumulative_decode_iterations))
+            return super().poll_commit()
+
+        def execute(self, output):
+            events.append(("execute", output.plan.step_id))
+            return super().execute(output)
+
+        def harvested(self, step_id, counts, completed):
+            events.append(("retire", step_id))
+            return super().harvested(step_id, counts, completed)
+
+        def deliver(self, step_id, sequences, outlet):
+            events.append(("deliver", step_id, tuple(s.global_idx for s in sequences)))
+            return super().deliver(step_id, sequences, outlet)
+
+        def bind(self, sequences, **kwargs):
+            if self.controller is not None:
+                assert self.controller._pending is None
+            events.append(("bind", tuple(s.global_idx for s in sequences)))
+            return super().bind(sequences, **kwargs)
+
+    import batchgen.worker.step_scheduler as scheduler_module
+    monkeypatch.setattr(scheduler_module, "StepScheduler", TracedScheduler)
+
+    def run():
+        return worker_method('_run_decoupled_gpu_decode', **namespace)(
+            worker, [seq.uuid], [0], torch.tensor([[7]]), profile_capture=NS(log_suffix=''))
+
+    return NS(worker=worker, seq=seq, store=store, runtime=runtime, pool=pool, host=host,
+              dma=dma, deliveries=deliveries, events=events, schedulers=schedulers,
+              namespace=namespace, run=run)
+
+
+def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypatch):
+    case = live_decode_loop(tmp_path, monkeypatch)
+
+    def boundary(*args):
+        assert case.deliveries == [(case.seq.global_idx, 2)]
+        assert sum(call['token_counts'][0] for call in case.host.calls) == 1
+        assert not case.dma.has_pending_offload_slots()
+        case.runtime.on_sequences_finished((case.seq.global_idx,))
+        return [], [], None, [], [], [], NS(total_ms=0), False
+
+    case.worker._page_boundary_fast = boundary
+    case.run()
+    assert case.worker._cumulative_decode_iterations == 3
+    assert len(case.runtime.model.calls) == 2
+    assert not case.store.entries
+    assert case.schedulers[0].controller._pending is None
+
+
+def test_worker_pipelines_next_vote_after_forward_and_delivery(tmp_path, monkeypatch):
+    case = live_decode_loop(tmp_path, monkeypatch, budget=10)
+    clock = Mock(return_value=100)
+    case.namespace["time"] = NS(monotonic=clock, perf_counter=time.perf_counter)
+    case.run()
+    events = case.events
+    assert events.index(("execute", 1)) < events.index(("deliver", 1, (0,)))
+    assert events.index(("deliver", 1, (0,))) < events.index(("vote", 2, 1))
+    assert events.index(("vote", 2, 1)) < events.index(("poll", 2)) < events.index(("execute", 2))
+    steps = case.worker._cumulative_decode_iterations
+    assert steps >= 3
+    assert [e for e in events if e[0] == "vote"] == [
+        ("vote", 1, 1), *[("vote", step, step - 1) for step in range(2, steps + 1)],
+    ]
+    assert [e for e in events if e[0] == "poll"] == [("poll", step) for step in range(1, steps + 1)]
+    # One clock read starts each deadline; no steady-state polling wait runs.
+    assert clock.call_count == steps
+    assert case.schedulers[0].controller._pending is None
+
+
+@pytest.mark.parametrize("action", ["break", "continue", "fall_through"])
+def test_pipelined_vote_boundary_clears_pending_and_uses_current_batch(tmp_path, monkeypatch, action):
+    case = live_decode_loop(tmp_path, monkeypatch, budget=20)
+    # Intake becomes ready after forward 1, so the pre-submitted vote 2
+    # requests a boundary. No request exists when vote 1 is collected.
+    case.worker._admission_queue = NS(empty=lambda: ("execute", 1) not in case.events)
+    flags = Mock(wraps=case.worker._collect_step_control_flags)
+    case.worker._collect_step_control_flags = flags
+
+    def boundary(*args):
+        scheduler = case.schedulers[0]
+        assert scheduler.controller._pending is None
+        case.events.append(("boundary", case.worker._cumulative_decode_iterations))
+        if case.worker._cumulative_decode_iterations == 2 and action != "break":
+            # All local rows leave, but a peer still has work. This exercises
+            # fresh flags and delivery after rebind with changed membership.
+            case.runtime.on_sequences_finished((case.seq.global_idx,))
+            case.pool.page_table_slot_index_tensor = torch.empty(0, dtype=torch.int32)
+            return ["remote-row"], [], None, [], [], [], NS(total_ms=0), False
+        return [], [], None, [], [], [], NS(total_ms=0), False
+
+    def decision(**kwargs):
+        first = case.worker._cumulative_decode_iterations == 2
+        return NS(decode_uuids=kwargs["decode_uuids"], batch=kwargs["batch"], pending_async_task=None,
+                  pending_load_uuids=[], pending_load_local=[], pending_load_global=[],
+                  force_host_boundary=False, new_tokens=kwargs["new_tokens"],
+                  control=action if first else "break")
+
+    case.worker._page_boundary_fast = boundary
+    case.namespace["decide_after_page_boundary"] = decision
+    case.run()
+    assert case.events.count(("vote", 2, 1)) == 1
+    assert case.schedulers[0].controller._pending is None
+    if action == "break":
+        assert [e for e in case.events if e[0] == "vote"] == [("vote", 1, 1), ("vote", 2, 1)]
+        assert ("execute", 2) not in case.events
+    elif action == "continue":
+        assert ("execute", 2) not in case.events
+        assert case.events.index(("boundary", 2)) < case.events.index(("vote", 3, 3))
+        assert ("vote", 3, 2) not in case.events
+        assert flags.call_args.args[3] == []
+    else:
+        # Boundary delivery uses old rows, then step 2 uses the rebound rows.
+        assert ("deliver", 2, (0,)) in case.events
+        assert case.events.index(("execute", 2)) < case.events.index(("deliver", 2, ()))
+        assert case.events.index(("deliver", 2, ())) < case.events.index(("vote", 3, 2))
+        assert flags.call_args.args[3] == []
+
+
+def test_retire_before_launch_votes_only_after_previous_readback(tmp_path, monkeypatch):
+    case = live_decode_loop(tmp_path, monkeypatch, budget=10, retire_before_launch=True)
+    case.run()
+    assert ("vote", 2, 1) not in case.events
+    assert case.events.index(("deliver", 1, (0,))) < case.events.index(("retire", 1))
+    assert case.events.index(("retire", 1)) < case.events.index(("vote", 2, 2))
+    assert case.events.index(("vote", 2, 2)) < case.events.index(("execute", 2))
+    assert all(event[1] == event[2] for event in case.events if event[0] == "vote")
+    assert case.schedulers[0].controller._pending is None
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_stalled_presubmitted_vote_honors_deadline_and_shutdown(tmp_path, monkeypatch, shutdown):
+    case = live_decode_loop(tmp_path, monkeypatch, budget=10)
+    transport = case.worker._step_control_transport
+    original_poll = transport.poll_commit
+    stalled = []
+
+    def poll(handle, *, step_id, previous_step_id):
+        if step_id == 2:
+            stalled.append(step_id)
+            return None
+        return original_poll(handle, step_id=step_id, previous_step_id=previous_step_id)
+
+    monkeypatch.setattr(transport, "poll_commit", poll)
+    case.worker._cohort_shutdown_requested = lambda: shutdown and bool(stalled)
+    clock = Mock(side_effect=[100, 100, 111])
+    case.namespace["time"] = NS(monotonic=clock, perf_counter=time.perf_counter)
+    if shutdown:
+        assert case.run() == ([case.seq.uuid], [0])
+        assert case.worker._cohort_shutdown_observed
+        case.worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+        assert clock.call_count == 2
+    else:
+        with pytest.raises(TimeoutError, match="step control poll_commit timed out.*decode step 2"):
+            case.run()
+    assert stalled == [2]
+    assert [e for e in case.events if e[0] == "vote"] == [("vote", 1, 1), ("vote", 2, 1)]
+    assert ("execute", 2) not in case.events
+
+
+def test_presubmitted_vote_step_mismatch_fails_before_poll(tmp_path, monkeypatch):
+    case = live_decode_loop(tmp_path, monkeypatch, budget=10)
+    advance = case.namespace["advance_decode_step_counts"]
+
+    def skip_step(**kwargs):
+        result = advance(**kwargs)
+        if result.cumulative_decode_iterations == 2:
+            result = replace(result, cumulative_decode_iterations=3)
+        return result
+
+    case.namespace["advance_decode_step_counts"] = skip_step
+    with pytest.raises(RuntimeError, match="pending control vote step 2 does not match decode step 3"):
+        case.run()
+    assert [e for e in case.events if e[0] == "vote"] == [("vote", 1, 1), ("vote", 2, 1)]
+    assert [e for e in case.events if e[0] == "poll"] == [("poll", 1)]
+
+
+def test_readback_shutdown_exits_before_presubmitting_vote(tmp_path, monkeypatch):
+    case = live_decode_loop(tmp_path, monkeypatch, budget=10)
+    readback = case.namespace["complete_decode_step_readback"]
+
+    def shutdown_readback(**kwargs):
+        return replace(readback(**kwargs), control=case.namespace["_READBACK_SHUTDOWN"])
+
+    case.namespace["complete_decode_step_readback"] = shutdown_readback
+    assert case.run() == ([case.seq.uuid], [0])
+    assert [e for e in case.events if e[0] == "vote"] == [("vote", 1, 1)]
+    assert case.schedulers[0].controller._pending is None
+    case.worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+
+
+def test_cohort_shutdown_at_next_step_does_not_resubmit_pending_vote(tmp_path, monkeypatch):
+    case = live_decode_loop(tmp_path, monkeypatch, budget=10)
+    case.worker._cohort_shutdown_requested = lambda: ("vote", 2, 1) in case.events
+    assert case.run() == ([case.seq.uuid], [0])
+    assert [e for e in case.events if e[0] == "vote"] == [("vote", 1, 1), ("vote", 2, 1)]
+    assert [e for e in case.events if e[0] == "poll"] == [("poll", 1)]
+    assert case.worker._cohort_shutdown_observed
+    case.worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
 
 
 @pytest.mark.parametrize("checkpoint_tokens", [0, 12])
