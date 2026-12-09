@@ -41,8 +41,9 @@
   on MMLU-Pro + LongBench (2,048), **2.35× faster** (completed-row rate) on
   NarrativeQA-64K Distinct (312), and **6.50× faster** (completed-row rate,
   87.48% DP-group-0 prompt tokens saved in-wave with zero NarrativeQA books
-  pre-cached) on NarrativeQA-64K Grouped (512); Clause C4 pure decode reached
-  `63.4 ms/step` (**1.44× faster** than vLLM `91.42 ms/step`) and MMLU-Pro
+  pre-cached) on NarrativeQA-64K Grouped (512); matched-concurrency (`B=384`,
+  `ctx=1024`) pure decode reached `63.4 ms/step` (**1.44× faster** than vLLM
+  `91.42 ms/step`, 2-run mean `63.65 ms/step`) and MMLU-Pro
   `n=128` scored `81.25%` (`185.5 s`) vs vLLM `80.47%` (`551.0 s`). See the
   [release article](docs/articles/2026-12-hy4-a49b.md),
   [deployment guide](docs/deploy-hy4-h20.md), and [`benchmarks/`](benchmarks/).
