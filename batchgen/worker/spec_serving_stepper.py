@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -19,6 +20,10 @@ MODULE_CONTRACT = {
     "owned_mutable_state": ("SpecServingStepper.executor", "SpecServingStepper._launches"),
     "allowed_collaborators": ("batchgen.worker.async_dma_channel",),
 }
+
+
+class BoundaryGatherShutdown(RuntimeError):
+    pass
 
 
 class SpecServingControl:
@@ -40,6 +45,7 @@ class SpecServingControl:
         with torch.inference_mode(False):
             self._gather_host = torch.empty((world_size,), dtype=torch.int64, device="cpu")
         self._gather_stream = stream
+        self._gather_event = None
         self._gather_pinned = None
         self._gather_local_pinned = None
         self._gather_local_dev = None
@@ -62,7 +68,7 @@ class SpecServingControl:
         if tp_size > 1 and tp_group is None:
             raise ValueError("speculative sampling requires the attention TP group")
 
-    def _gather(self, value):
+    def _gather(self, value, *, deadline_check=None, shutdown_probe=None):
         if self._decode_active:
             raise RuntimeError("speculative boundary gather cannot run during a step")
         if self.world_size == 1:
@@ -91,6 +97,7 @@ class SpecServingControl:
                         torch.empty((1,), dtype=torch.int64, device=gather_device)
                         for _ in range(self.world_size)
                     ]
+                self._gather_event = cuda_mod.Event()
             self._gather_local_pinned[0] = value
             with cuda_mod.stream(self._gather_stream):
                 self._gather_local_dev.copy_(self._gather_local_pinned, non_blocking=True)
@@ -98,20 +105,44 @@ class SpecServingControl:
                     self._gather_dev_list, self._gather_local_dev, group=self.process_group
                 )
                 self._gather_pinned.copy_(torch.cat(self._gather_dev_list), non_blocking=True)
-            self._gather_stream.synchronize()
+                self._gather_event.record(self._gather_stream)
+            if deadline_check is None and shutdown_probe is None:
+                self._gather_event.synchronize()
+            else:
+                self._poll_gather(self._gather_event.query,
+                                  deadline_check=deadline_check, shutdown_probe=shutdown_probe)
             return [int(v) for v in self._gather_pinned.tolist()]
         local = torch.tensor([value], dtype=torch.int64, device=gather_device)
         gathered = [torch.empty_like(local) for _ in range(self.world_size)]
-        dist.all_gather(gathered, local, group=self.process_group)
+        if deadline_check is None and shutdown_probe is None:
+            dist.all_gather(gathered, local, group=self.process_group)
+        else:
+            work = dist.all_gather(gathered, local, group=self.process_group, async_op=True)
+            if work is not None:
+                self._poll_gather(work.is_completed,
+                                  deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+                work.wait()
         # Host-visible agreement is required before launching model collectives.
         self._gather_host.copy_(torch.cat(gathered))
         return [int(v) for v in self._gather_host.tolist()]
 
-    def bind_rows(self, count):
+    @staticmethod
+    def _poll_gather(ready, *, deadline_check, shutdown_probe):
+        spins = 0
+        while not ready():
+            if shutdown_probe is not None and shutdown_probe():
+                raise BoundaryGatherShutdown("cohort shutdown during boundary spec gather")
+            if deadline_check is not None:
+                deadline_check("boundary spec gather")
+            spins += 1
+            if spins >= 64:
+                time.sleep(0.0005)
+
+    def bind_rows(self, count, *, deadline_check=None, shutdown_probe=None):
         """Exchange host-known membership before any native forward calls."""
         if self._decode_active:
             raise RuntimeError("cannot change speculative rows during a step")
-        counts = tuple(self._gather(count))
+        counts = tuple(self._gather(count, deadline_check=deadline_check, shutdown_probe=shutdown_probe))
         for start in range(0, len(counts), self.tp_size):
             if len(set(counts[start:start + self.tp_size])) != 1:
                 raise ValueError("speculative TP peers disagree on model input rows")
@@ -125,17 +156,18 @@ class SpecServingControl:
             raise ValueError("agreed draft depth exceeds the serving capability")
         self.agreed_depth = depth
 
-    def validate_sampling(self, mode):
+    def validate_sampling(self, mode, *, deadline_check=None, shutdown_probe=None):
         """Only TP peers share random draws; different DP groups may differ."""
         if mode not in ("greedy", "stochastic"):
             raise ValueError("invalid speculative sampling mode")
-        modes = self._gather(int(mode == "stochastic"))
+        modes = self._gather(int(mode == "stochastic"),
+                             deadline_check=deadline_check, shutdown_probe=shutdown_probe)
         for start in range(0, len(modes), self.tp_size):
             if len(set(modes[start:start + self.tp_size])) != 1:
                 raise ValueError("speculative TP peers disagree on sampling mode")
 
-    def history_width(self, width):
-        return max(self._gather(width))
+    def history_width(self, width, *, deadline_check=None, shutdown_probe=None):
+        return max(self._gather(width, deadline_check=deadline_check, shutdown_probe=shutdown_probe))
 
     def begin_step(self):
         self._count_slot = (self._count_slot + 1) % 2
@@ -182,12 +214,14 @@ class SpecServingStepper:
         self.executor = None
         self._launches = {}
 
-    def bind_rows(self, sequences, *, batch_key, row_epochs, model_context_length):
+    def bind_rows(self, sequences, *, batch_key, row_epochs, model_context_length,
+                  deadline_check=None, shutdown_probe=None):
         if self._launches:
             raise RuntimeError("cannot reconstruct rows with unretired accepted tokens")
         self.executor = self.runtime.bind_rows(
             sequences, batch_key=batch_key, row_epochs=row_epochs,
             model_context_length=model_context_length,
+            deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
 
     def propose_next_draft_k(self, step_id):
@@ -212,6 +246,9 @@ class SpecServingStepper:
             tokens = torch.nn.functional.pad(tokens, (0, self.max_step_tokens - tokens.shape[1]), value=-1)
         return replace(result, forward_handle=SimpleNamespace(probe_tag=None),
                        device_tokens=tokens, device_token_counts=result.device_token_counts.to(torch.int32))
+
+    def bind_retired_logprobs(self, step_id, sequences, accepted_counts):
+        self.runtime.bind_retired_logprobs(step_id, sequences, accepted_counts)
 
     def retire_tokens(self, step_id, token_rows, counts, raw_counts=None):
         self.runtime.retire_tokens(step_id, token_rows, counts, raw_counts=raw_counts)

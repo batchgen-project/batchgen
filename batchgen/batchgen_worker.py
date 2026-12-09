@@ -3276,6 +3276,9 @@ class BatchGenWorker:
 				self._make_completion_context(), seq, tokens, raw,
 			)
 			clamped.append(count if live else 0)
+		bind_logprobs = getattr(executor, "bind_retired_logprobs", None)
+		if bind_logprobs is not None:
+			bind_logprobs(step.local_iteration, step.batch_sequences, clamped)
 		accepted = [0] * len(step.batch_sequences)
 		for column in range(max(clamped, default=0)):
 			rows = [i for i, seq in enumerate(step.batch_sequences)
@@ -3289,6 +3292,13 @@ class BatchGenWorker:
 				seq.advance_tokens(1)
 				accepted[i] += 1
 				self._apply_decode_row_token(seq, token_ids[i][column], i, step.local_iteration)
+		if getattr(self, "_batch_logprobs", None):
+			for i, seq in enumerate(step.batch_sequences):
+				history = self._batch_logprobs.get(seq.uuid)
+				if history is not None and self._owns_host_kv(seq):
+					start = seq.decoded_length - accepted[i]
+					for col in range(accepted[i], clamped[i]):
+						history.pending.pop(start + col, None)
 		step.accepted_counts = tuple(accepted)
 		control = getattr(self, "_decode_step_scheduler", None)
 		if control is not None:
@@ -8346,6 +8356,14 @@ class BatchGenWorker:
 				inputs=forward_inputs)
 		from batchgen.worker.spec_serving_stepper import SpecServingStepper, AcceptedHostKVAppend, SpecServingControl
 		self._ensure_spec_runtime()
+		def logprobs_lookup(seq_uuid):
+			histories = getattr(self, "_batch_logprobs", None)
+			if histories:
+				history = histories.get(seq_uuid)
+				if history is not None and self._owns_host_kv(self.global_batch.get_sequence(seq_uuid)):
+					return history
+			return None
+		self._spec_runtime.logprobs_lookup = logprobs_lookup
 		self._spec_runtime.control = SpecServingControl(
 			world_size=self.world_size, device=self.torch_device,
 			rank=self.rank, tp_group=getattr(self.parallel_manager, "attn_tp_group", None),
@@ -12544,7 +12562,19 @@ class BatchGenWorker:
 				if _control == _BOUNDARY_BREAK:
 					_step_timer.finish(_step_split)
 					break
-				step_control.bind([self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch], model_context_length=self.model_context_length)
+				from batchgen.worker.spec_serving_stepper import BoundaryGatherShutdown
+				try:
+					step_control.bind(
+						[self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch],
+						model_context_length=self.model_context_length,
+						deadline_check=_check_step_wait_deadline,
+						shutdown_probe=self._cohort_shutdown_requested,
+					)
+				except BoundaryGatherShutdown:
+					self._cohort_shutdown_observed = True
+					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+					_step_timer.finish(_step_split)
+					return decode_uuids, batch
 				if _control == _BOUNDARY_CONTINUE:
 					_step_timer.finish(_step_split)
 					continue

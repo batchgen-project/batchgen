@@ -25,7 +25,8 @@ MODULE_CONTRACT = {
     "purpose": "Load serving draft providers once and bind their target, host-history and retirement lifecycles.",
     "state_lifetime": "process",
     "owned_mutable_state": ("ServingSpecRuntime.algorithm", "ServingSpecRuntime.executor",
-                            "ServingSpecRuntime.pending_taps", "ServingSpecRuntime.sequences"),
+                            "ServingSpecRuntime.pending_taps", "ServingSpecRuntime.pending_logprobs",
+                            "ServingSpecRuntime.sequences"),
     "allowed_collaborators": (
         "batchgen.models.glm.glm5.releases",
         "batchgen.contracts.spec_algorithm", "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
@@ -265,7 +266,8 @@ def compact_state(state, permutation, *, batch_key, row_epochs):
 
 class ServingSpecRuntime:
     def __init__(self, *, settings, model, store, device, max_cache_tokens,
-                 contexts_factory, max_rows, native_resources_factory, eos_token_ids=()):
+                 contexts_factory, max_rows, native_resources_factory, eos_token_ids=(),
+                 logprobs_lookup=None):
         self.settings, self.model, self.store = settings, model, store
         if store.capture_spec != settings.capture_spec:
             raise ValueError("serving store capture spec differs from the draft checkpoint")
@@ -281,6 +283,8 @@ class ServingSpecRuntime:
         self.contexts_factory = contexts_factory
         self.contexts = None
         self.pending_taps = {}
+        self.logprobs_lookup = logprobs_lookup
+        self.pending_logprobs = {}
         self.sequences = {}
         self.executor = None
         self.control = None
@@ -386,9 +390,11 @@ class ServingSpecRuntime:
             collapse_ihc=not (self.settings.algorithm == "dfly" and self.algorithm.cfg.dfly_enable_ihc),
         )
 
-    def bind_rows(self, sequences, *, batch_key, row_epochs, model_context_length):
-        if self.pending_taps or self.algorithm._pending:
+    def bind_rows(self, sequences, *, batch_key, row_epochs, model_context_length,
+                  deadline_check=None, shutdown_probe=None):
+        if self.pending_taps or self.pending_logprobs or self.algorithm._pending:
             raise RuntimeError("cannot bind before speculative retirement")
+        self.pending_logprobs.clear()
         if (tuple(seq.global_idx for seq in sequences) != tuple(batch_key)
                 or len(row_epochs) != len(batch_key) or len(set(batch_key)) != len(batch_key)):
             raise ValueError("serving sequence identities and row metadata disagree")
@@ -414,7 +420,8 @@ class ServingSpecRuntime:
             raise ValueError("invalid per-request speculative sampling parameters")
         self.algorithm.sampling = "stochastic" if any(t > 0 for t in temperatures) else "greedy"
         if self.control is not None:
-            self.control.validate_sampling(self.algorithm.sampling)
+            self.control.validate_sampling(self.algorithm.sampling,
+                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
         self.algorithm.sampling_parameters = (
             torch.tensor(temperatures, dtype=torch.float32, device=self.device),
             torch.tensor(top_ps, dtype=torch.float32, device=self.device),
@@ -463,9 +470,11 @@ class ServingSpecRuntime:
         history_width = ids.shape[1]
         prefill_rows = max(1, len(new_rows))
         if self.control is not None:
-            self.control.bind_rows(len(new_rows))
-            history_width = self.control.history_width(history_width)
-            prefill_rows = self.control.history_width(prefill_rows)
+            self.control.bind_rows(len(new_rows), deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+            history_width = self.control.history_width(history_width,
+                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+            prefill_rows = self.control.history_width(prefill_rows,
+                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
         if history_width:
             permutation = torch.tensor(new_rows, dtype=torch.int64, device=self.device)
             prefill_state = compact_state(
@@ -484,7 +493,7 @@ class ServingSpecRuntime:
         if self.native_resources is not None:
             self.native_resources.bind_slots(batch_key)
         if self.control is not None:
-            self.control.bind_rows(len(batch_key))
+            self.control.bind_rows(len(batch_key), deadline_check=deadline_check, shutdown_probe=shutdown_probe)
         self.store.reserve_staging(
             max_rows=self.max_rows, max_width=self.settings.num_tokens + 1,
             tap_shapes={layer: (tuple(t.shape[2:]), t.dtype) for layer, t in taps.items()},
@@ -524,6 +533,20 @@ class ServingSpecRuntime:
     def stage_taps(self, view, accepted, verify):
         if self.control is not None:
             self.control.end_step()
+        if self.logprobs_lookup is not None:
+            rows = {}
+            for row, sid in enumerate(view.plan.batch_key):
+                uuid = self.sequences[sid].uuid
+                history = self.logprobs_lookup(uuid)
+                if history is not None:
+                    rows[row] = (uuid, history)
+            if rows:
+                self.pending_logprobs[view.plan.step_id] = {
+                    row: (uuid, tuple(history.stage_packet(history.k, verify.logits[row, col],
+                                                          accepted.tokens[row, col])
+                                      for col in range(verify.logits.shape[1])))
+                    for row, (uuid, history) in rows.items()
+                }
         # The written inputs are anchor + drafts; the new bonus is not KV yet.
         inputs = torch.cat((view.state.last_tokens[:, None], accepted.tokens[:, :-1]), 1)
         self.pending_taps[view.plan.step_id] = (
@@ -534,6 +557,18 @@ class ServingSpecRuntime:
                                  latest_only=not getattr(self.store, "retain_selection_history", True),
                              )),
         )
+
+    def bind_retired_logprobs(self, step_id, sequences, accepted_counts):
+        staged = self.pending_logprobs.pop(step_id, None)
+        if staged:
+            for row, (uuid, packets) in staged.items():
+                seq = sequences[row]
+                if seq.uuid != uuid:
+                    raise RuntimeError("retired logprob row identity differs from the launched sequence")
+                history = self.logprobs_lookup(uuid)
+                if history is not None:
+                    for col in range(min(accepted_counts[row], len(packets))):
+                        history.bind_pending(seq.decoded_length + col, packets[col])
 
     def retire_tokens(self, step_id, token_rows, counts, raw_counts=None):
         uuids, staged = self.pending_taps.pop(step_id)

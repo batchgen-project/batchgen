@@ -21,7 +21,7 @@ def control(**kwargs):
 
 def test_voted_depth_is_frozen_until_next_commit_including_empty_rank(monkeypatch):
     ctl = control()
-    monkeypatch.setattr(ctl, '_gather', lambda value: [value] * 4)
+    monkeypatch.setattr(ctl, '_gather', lambda value, **kw: [value] * 4)
     ctl.bind_rows(2)
     assert ctl.agreed_depth == 9
     policy = ServingSpecPolicy(ctl, 9)
@@ -37,7 +37,7 @@ def test_voted_depth_is_frozen_until_next_commit_including_empty_rank(monkeypatc
     assert policy.propose_draft_k(1, 2, capability) == 0
     assert policy.propose_draft_k(2, 0, capability) == 9
     ctl.end_step()
-    monkeypatch.setattr(ctl, '_gather', lambda value: [value] * 4)
+    monkeypatch.setattr(ctl, '_gather', lambda value, **kw: [value] * 4)
     ctl.bind_rows(0)
     assert ctl.agreed_depth == 3
 
@@ -45,7 +45,7 @@ def test_voted_depth_is_frozen_until_next_commit_including_empty_rank(monkeypatc
 @pytest.mark.parametrize("depth", [0, 3, 9])
 def test_boundary_rebind_preserves_voted_depth(depth):
     ctl = control()
-    ctl._gather = lambda value: [value] * 4
+    ctl._gather = lambda value, **kw: [value] * 4
     ctl.apply_agreed_draft_k(depth)
     for rows in (2, 0, 1):
         ctl.bind_rows(rows)
@@ -71,7 +71,7 @@ def test_bind_tokens_passes_only_supported_geometry(extra):
     namespace = {'seen': seen}
     exec(f'def bind(*, {args}):\n    seen.append(locals())', namespace)
     ctl = control(bind_counts=namespace['bind'])
-    ctl._gather = lambda value: [2, 2, 5, 5]
+    ctl._gather = lambda value, **kw: [2, 2, 5, 5]
     ctl.bind_rows(2)
     ctl.begin_step()
     ctl.bind_tokens(8, width=4)
@@ -88,7 +88,8 @@ def test_boundary_nccl_uses_borrowed_stream_and_rejects_active_step(monkeypatch)
         pass
     group = Group()
     active, gathers, waits = [], [], []
-    stream = SimpleNamespace(synchronize=lambda: waits.append('boundary'))
+    stream = SimpleNamespace(synchronize=Mock(side_effect=AssertionError('stream synchronize')))
+    event = SimpleNamespace(record=Mock(), synchronize=lambda: waits.append('boundary'))
 
     @contextmanager
     def stream_context(selected):
@@ -114,8 +115,11 @@ def test_boundary_nccl_uses_borrowed_stream_and_rejects_active_step(monkeypatch)
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     monkeypatch.setattr(torch.cuda, 'stream', stream_context)
     monkeypatch.setattr(torch.cuda, 'Stream', Mock(side_effect=AssertionError('new stream')))
+    monkeypatch.setattr(torch.cuda, 'Event', lambda: event)
     ctl.bind_rows(2)
     assert ctl.history_width(7) == 7
+    assert event.record.call_count == 2
+    event.record.assert_called_with(stream)
     assert gathers == [group, group] and waits == ['boundary', 'boundary']
     ctl.begin_step()
     for call in (lambda: ctl.bind_rows(2), lambda: ctl.history_width(7), lambda: ctl._gather(1)):
@@ -127,7 +131,7 @@ def test_boundary_nccl_uses_borrowed_stream_and_rejects_active_step(monkeypatch)
 @pytest.mark.parametrize('modes', [(0, 1, 1, 1), (0, 0, 0, 1)])
 def test_sampling_rejects_disagreement_within_any_tp_group(modes):
     ctl = control()
-    ctl._gather = lambda value: modes
+    ctl._gather = lambda value, **kw: modes
     with pytest.raises(ValueError, match='TP peers disagree on sampling mode'):
         ctl.validate_sampling('greedy')
 
@@ -138,7 +142,7 @@ def test_sampling_allows_different_dp_groups_and_broadcasts_only_to_tp(monkeypat
     monkeypatch.setattr(torch.distributed, 'broadcast', lambda samples, **kw: broadcasts.append(kw))
     for rank in range(4):
         ctl = control(rank=rank, tp_group=groups[rank // 2])
-        ctl._gather = lambda value: [0, 0, 1, 1]
+        ctl._gather = lambda value, **kw: [0, 0, 1, 1]
         ctl.validate_sampling('greedy' if rank < 2 else 'stochastic')
         if rank >= 2:
             ctl.uniform((2, 4), device='cpu')

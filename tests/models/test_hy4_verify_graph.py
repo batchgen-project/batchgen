@@ -520,3 +520,79 @@ def test_vanilla_body_uses_fixed_slots_without_staging_verify_masks(monkeypatch)
             input_ids=st.input_ids, num_valid_tokens=st.num_valid_tokens)
     assert not torch.equal(primary._k_cache, before[0])
     assert not torch.equal(auxiliary._k_cache, before[1])
+
+
+@pytest.mark.parametrize("captured,primary,auxiliary,reason", [
+    (False, True, True, "decode graph ladder not captured"),
+    (True, False, True, "missing primary or auxiliary KV manager"),
+    (True, True, False, "missing primary or auxiliary KV manager"),
+    (True, False, False, "missing primary or auxiliary KV manager"),
+])
+def test_decode_graph_unavailable_warns(monkeypatch, caplog, captured, primary, auxiliary, reason):
+    graph = graphs.HyV4DecodeStepGraph.__new__(graphs.HyV4DecodeStepGraph)
+    graph._step_active = True
+    graph._ladder_captured = captured
+    graph._fallbacks_logged = {}
+    graph.rank = 0
+    warn = Mock(wraps=graph._warn_fallback)
+    monkeypatch.setattr(graph, "_warn_fallback", warn)
+    monkeypatch.setattr(graphs.AttnWrapperBase, "current_phase_state", lambda: NS(
+        phase="decode", gpu_paged_kv_manager=object() if primary else None,
+        gpu_paged_kv_manager_aux=object() if auxiliary else None,
+    ))
+    assert graph.begin_decode_step(torch.ones(1, 1, dtype=torch.long)) is False
+    assert graph._step_active is False
+    warn.assert_called_once_with(reason)
+    assert any(record.levelname == "WARNING" and reason in record.message
+               for record in caplog.records)
+
+
+def test_non_decode_phase_does_not_warn(monkeypatch):
+    graph = graphs.HyV4DecodeStepGraph.__new__(graphs.HyV4DecodeStepGraph)
+    graph._step_active = True
+    graph._ladder_captured = False
+    graph._warn_fallback = Mock()
+    monkeypatch.setattr(graphs.AttnWrapperBase, "current_phase_state", lambda: NS(phase="prefill"))
+    assert graph.begin_decode_step(torch.ones(1, 1, dtype=torch.long)) is False
+    assert graph._step_active is False
+    graph._warn_fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("local_bsz,ntp,expected", [
+    (0, 1, 8), (3, 2, 16), (16, 2, 16), (17, 2, 24), (2, 3, 24),
+])
+def test_synced_bucket_reuses_resident_rank_count(monkeypatch, local_bsz, ntp, expected):
+    graph = graphs.HyV4DecodeStepGraph.__new__(graphs.HyV4DecodeStepGraph)
+    graph.tp_size = 8
+    graph.dp_size = 2
+    graph.dp_gloo_group = object()
+    graph.bucketing = graphs.BatchSizeBucketing((8, 16, 24, 32))
+    stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident",
+                ResidentEPMoELayer=NS(num_tokens_per_rank=ntp))
+    all_reduce = Mock(side_effect=AssertionError("redundant per-step Gloo all_reduce"))
+    monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
+    for _ in range(3):
+        assert graph._synced_bucket(local_bsz) == expected
+    all_reduce.assert_not_called()
+
+
+@pytest.mark.parametrize("ntp", [None, 0, -1])
+def test_synced_bucket_reduces_when_rank_count_unbound(monkeypatch, ntp):
+    graph = graphs.HyV4DecodeStepGraph.__new__(graphs.HyV4DecodeStepGraph)
+    graph.tp_size = 8
+    graph.dp_gloo_group = object()
+    graph.bucketing = graphs.BatchSizeBucketing((8, 16, 24, 32))
+    stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident",
+                ResidentEPMoELayer=NS(num_tokens_per_rank=ntp))
+
+    def reduce_max(tensor, *, op, group):
+        assert tensor.device.type == "cpu"
+        assert tensor.tolist() == [3]
+        assert op == graphs.ReduceOp.MAX
+        assert group is graph.dp_gloo_group
+        tensor.fill_(19)
+
+    all_reduce = Mock(side_effect=reduce_max)
+    monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
+    assert graph._synced_bucket(3) == 24
+    all_reduce.assert_called_once()

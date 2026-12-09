@@ -1419,15 +1419,18 @@ class HyV4DecodeStepGraph:
         return rows if rows.dtype == torch.int32 else rows.to(dtype=torch.int32)
 
     def _synced_bucket(self, local_bsz: int) -> Optional[int]:
-        if self.dp_gloo_group is not None:
+        from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+
+        ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
+        if ntp > 0:
+            # The control plane already synchronized the post-TP-scatter count.
+            group_size = max(int(local_bsz), self.tp_size * ntp)
+        elif self.dp_gloo_group is not None:
             max_bsz_t = torch.tensor([int(local_bsz)], dtype=torch.int64)
             dist.all_reduce(max_bsz_t, op=ReduceOp.MAX, group=self.dp_gloo_group)
             group_size = int(max_bsz_t.item())
         else:
-            from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
-
-            ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
-            group_size = max(int(local_bsz), self.tp_size * ntp)
+            group_size = int(local_bsz)
         if group_size <= 0:
             return None
         try:
@@ -1441,11 +1444,15 @@ class HyV4DecodeStepGraph:
     def begin_decode_step(self, input_ids: torch.Tensor) -> bool:
         self._step_active = False
         ps = AttnWrapperBase.current_phase_state()
-        if ps.phase != "decode" or not self._ladder_captured:
+        if ps.phase != "decode":
+            return False
+        if not self._ladder_captured:
+            self._warn_fallback("decode graph ladder not captured")
             return False
         primary_mgr = ps.gpu_paged_kv_manager
         aux_mgr = ps.gpu_paged_kv_manager_aux
         if primary_mgr is None or aux_mgr is None:
+            self._warn_fallback("missing primary or auxiliary KV manager")
             return False
 
         seq_ids = list(ps.cur_batch or [])

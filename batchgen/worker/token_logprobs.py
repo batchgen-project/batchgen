@@ -28,10 +28,16 @@ class TokenLogprobHistory:
 
 	def stage(self, position: int, logits: torch.Tensor, token: torch.Tensor) -> None:
 		"""Queue the small readback before the existing sampled-token readiness event."""
+		self.bind_pending(position, self.stage_packet(self.k, logits, token))
+
+	@staticmethod
+	def stage_packet(k: int, logits: torch.Tensor, token: torch.Tensor) -> torch.Tensor:
+		"""Queue a position-independent packet; rejected slots retain their sentinel."""
 		probs = torch.log_softmax(logits.float(), dim=-1)
-		values, ids = torch.topk(probs, self.k)
+		values, ids = torch.topk(probs, k)
 		token = token.reshape(1)
-		chosen = probs.gather(0, token)
+		safe_tok = token.clamp(min=0)
+		chosen = probs.gather(0, safe_tok)
 		# One int32 carrier preserves both integer IDs and the fp32 bit patterns.
 		packet = torch.cat((token.int(), ids.int(), chosen.view(torch.int32), values.view(torch.int32)))
 		if packet.is_cuda:
@@ -39,7 +45,11 @@ class TokenLogprobHistory:
 			host.copy_(packet, non_blocking=True)
 		else:
 			host = packet
-		self.pending[position] = host
+		return host
+
+	def bind_pending(self, position: int, host_packet: torch.Tensor) -> None:
+		"""Bind a retired packet after earlier host steps have advanced the sequence."""
+		self.pending[position] = host_packet
 
 	def commit(self, position: int, token_id: int) -> None:
 		"""Called only when this row's host trajectory accepts the sampled token."""

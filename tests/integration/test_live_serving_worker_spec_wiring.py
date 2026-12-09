@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import builtins
 from concurrent.futures import Future
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 import functools
 import json
@@ -383,6 +384,135 @@ def step_wait_setup(loop):
     end = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.FunctionDef)
                and n.name == "_check_step_wait_deadline")
     return loop.body[start:end + 1]
+
+
+def run_worker_boundary_rebind(worker, control, clock, *, pending_load, timer):
+    """Execute the real worker deadline setup, rebind and shutdown catch."""
+    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef)
+                  and n.name == '_run_decoupled_gpu_decode')
+    loop = next(n for n in method.body if isinstance(n, ast.While))
+    boundary = next(n for n in loop.body if isinstance(n, ast.If)
+                    and ast.unparse(n.test) == '_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS')
+    rebind = next(i for i, n in enumerate(boundary.body) if isinstance(n, ast.ImportFrom)
+                  and any(a.name == 'BoundaryGatherShutdown' for a in n.names))
+    wrapper = ast.parse("def rebind_worker():\n    pass").body[0]
+    wrapper.body = [*step_wait_setup(loop), *boundary.body[rebind:rebind + 2],
+                    ast.Return(value=ast.Constant(value='bound'))]
+    namespace = dict(self=worker, step_control=control, time=NS(monotonic=clock), logging=logging,
+                     pending_async_task=pending_load, _step_timer=timer, _step_split=None,
+                     decode_uuids=['row-0'], batch=[0])
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
+                 str(SOURCE), 'exec'), namespace)
+    return namespace['rebind_worker']()
+
+
+def boundary_gather_backend(monkeypatch, control, backend, *, stall_at=None):
+    """Keep the production gather intact; replace only CUDA and transport APIs."""
+    import torch.distributed as dist
+
+    calls, events, works = [], [], []
+    control.world_size = 2
+    control._gather_host = torch.empty(2, dtype=torch.int64)
+    monkeypatch.setattr(dist, 'is_initialized', lambda: True)
+    monkeypatch.setattr(dist, 'get_backend', lambda group: backend)
+
+    def ready():
+        return len(calls) != stall_at
+
+    def gather(outputs, local, *, group, async_op=False):
+        assert local.dtype == torch.int64
+        assert group is control.process_group
+        calls.append(local.clone())
+        for output in outputs:
+            output.copy_(local)
+        if async_op:
+            work = NS(is_completed=Mock(side_effect=ready), wait=Mock())
+            works.append(work)
+            return work
+
+    monkeypatch.setattr(dist, 'all_gather', gather)
+    if backend == 'nccl':
+        class Group:
+            pass
+
+        monkeypatch.setattr(dist, 'ProcessGroup', Group)
+        control.process_group = Group()
+        control.device = torch.device('cuda')
+        control._gather_stream = NS(synchronize=Mock(side_effect=AssertionError('stream synchronize')))
+        empty = torch.empty
+
+        def cpu_storage(*args, **kwargs):
+            kwargs.pop('pin_memory', None)
+            kwargs['device'] = 'cpu'
+            return empty(*args, **kwargs)
+
+        def event():
+            value = NS(record=Mock(), query=Mock(side_effect=ready), synchronize=Mock())
+            events.append(value)
+            return value
+
+        monkeypatch.setattr(torch, 'empty', cpu_storage)
+        monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+        monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
+        monkeypatch.setattr(torch.cuda, 'Event', event)
+    return calls, events, works
+
+
+@pytest.mark.parametrize('backend', ['nccl', 'gloo'])
+@pytest.mark.parametrize('stall_at', [1, 2, 3, 4, 5])
+@pytest.mark.parametrize('shutdown', [False, True])
+def test_boundary_rebind_stall_honors_worker_deadline_and_shutdown(
+        tmp_path, monkeypatch, backend, stall_at, shutdown):
+    worker, scheduler, _, _, runtime, _, _, _ = live_runtime(tmp_path, monkeypatch, rows=1)
+    calls, events, works = boundary_gather_backend(monkeypatch, runtime.control, backend, stall_at=stall_at)
+    worker.args = NS(decode_step_timeout=10)
+    worker._cumulative_decode_iterations = 7
+    worker._cohort_shutdown_requested = lambda: shutdown
+    worker._quiesce_decode_for_cohort_shutdown = Mock()
+    timer, pending_load = Mock(), object()
+    clock = Mock(side_effect=[100, 111])
+    if shutdown:
+        assert run_worker_boundary_rebind(worker, scheduler, clock, pending_load=pending_load,
+                                          timer=timer) == (['row-0'], [0])
+        assert worker._cohort_shutdown_observed
+        worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(pending_load)
+        timer.finish.assert_called_once_with(None)
+        assert clock.call_count == 1  # Shutdown takes precedence over timeout.
+    else:
+        with pytest.raises(TimeoutError, match=r'boundary spec gather timed out.*decode step 7.*decode_step_timeout=10'):
+            run_worker_boundary_rebind(worker, scheduler, clock, pending_load=pending_load, timer=timer)
+        worker._quiesce_decode_for_cohort_shutdown.assert_not_called()
+        timer.finish.assert_not_called()
+    assert len(calls) == stall_at
+    if backend == 'nccl':
+        assert len(events) == 1  # Reused across all of this boundary's gathers.
+        assert events[0].record.call_count == stall_at
+        events[0].record.assert_called_with(runtime.control._gather_stream)
+        events[0].synchronize.assert_not_called()
+        runtime.control._gather_stream.synchronize.assert_not_called()
+    else:
+        assert len(works) == stall_at
+        works[-1].wait.assert_not_called()
+        assert all(work.wait.call_count == 1 for work in works[:-1])
+
+
+@pytest.mark.parametrize('backend', ['nccl', 'gloo'])
+@pytest.mark.parametrize('poll', [False, True])
+def test_boundary_gather_preserves_large_int64_values(tmp_path, monkeypatch, backend, poll):
+    _, _, _, _, runtime, _, _, _ = live_runtime(tmp_path, monkeypatch, rows=1)
+    _, events, works = boundary_gather_backend(monkeypatch, runtime.control, backend)
+    deadline, shutdown = Mock(), Mock(return_value=False)
+    hooks = dict(deadline_check=deadline, shutdown_probe=shutdown) if poll else {}
+    for value in (2**53 + 17, -(2**53) - 9):
+        assert runtime.control._gather(value, **hooks) == [value, value]
+    deadline.assert_not_called()
+    shutdown.assert_not_called()
+    if backend == 'nccl':
+        assert len(events) == 1 and events[0].record.call_count == 2
+        assert events[0].synchronize.call_count == (0 if poll else 2)
+    else:
+        assert len(works) == (2 if poll else 0)
+        assert all(work.wait.call_count == 1 for work in works)
 
 
 def run_worker_commit_poll(worker, poll, clock, dma, *, timer=None):

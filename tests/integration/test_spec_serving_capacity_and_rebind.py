@@ -131,7 +131,7 @@ def test_native_empty_admission_clears_table_and_preserves_collective_schedule(m
         max_draft_k=3, bind_counts=lambda **kw: counts.append(kw["counts"]),
         begin_forward=Mock(), end_forward=Mock())
     gathers = iter(([0, 2], [0, 1150], [1, 2], [0, 2]))
-    monkeypatch.setattr(control, "_gather", lambda value: list(next(gathers)))
+    monkeypatch.setattr(control, "_gather", lambda value, **kw: list(next(gathers)))
     runtime.control = control
     runtime.bind_rows([], batch_key=(), row_epochs=(), model_context_length=32768)
     clear.assert_called_once()

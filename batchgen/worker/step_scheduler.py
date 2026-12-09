@@ -56,7 +56,7 @@ class StepScheduler:
         self._admission_key = None
         self._admission_min_pages = None
 
-    def bind(self, sequences, *, model_context_length):
+    def bind(self, sequences, *, model_context_length, deadline_check=None, shutdown_probe=None):
         """A coordinated boundary has retired all old device and host readers."""
         if self._pending_readbacks or self._launch_outcomes:
             raise RuntimeError("cannot rebind with unretired decode readbacks")
@@ -80,7 +80,8 @@ class StepScheduler:
         binder = getattr(self.executor, "bind_rows", None)
         if binder is not None:
             binder(sequences, batch_key=self.controller.batch_key,
-                   row_epochs=self.controller.row_epochs, model_context_length=model_context_length)
+                   row_epochs=self.controller.row_epochs, model_context_length=model_context_length,
+                   deadline_check=deadline_check, shutdown_probe=shutdown_probe)
 
     def flags(self, *, sequences, pending_load=False, admission=False, interrupt=False):
         flags = StepActionFlags.NONE

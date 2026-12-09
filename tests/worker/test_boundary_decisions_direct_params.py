@@ -405,7 +405,19 @@ _step_timer.mark("boundary")
 if _control == _BOUNDARY_BREAK:
     _step_timer.finish(_step_split)
     break
-step_control.bind([self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch], model_context_length=self.model_context_length)
+from batchgen.worker.spec_serving_stepper import BoundaryGatherShutdown
+try:
+    step_control.bind(
+        [self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch],
+        model_context_length=self.model_context_length,
+        deadline_check=_check_step_wait_deadline,
+        shutdown_probe=self._cohort_shutdown_requested,
+    )
+except BoundaryGatherShutdown:
+    self._cohort_shutdown_observed = True
+    self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+    _step_timer.finish(_step_split)
+    return decode_uuids, batch
 if _control == _BOUNDARY_CONTINUE:
     _step_timer.finish(_step_split)
     continue
@@ -1281,7 +1293,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
         else:
             control_index = next(i for i, node in enumerate(body)
                                  if ast.unparse(node) == "_control = _decision.control")
-            control, release, timing, break_branch, rebind, continue_branch = body[control_index:]
+            control, release, timing, break_branch, *rebind, continue_branch = body[control_index:]
             rebinds = body[prefix_length + 1:control_index]
             body[prefix_length + 1:] = [control, break_branch, *rebinds, release, timing, continue_branch]
         with pytest.raises(AssertionError):

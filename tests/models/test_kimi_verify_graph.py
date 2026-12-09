@@ -118,9 +118,9 @@ def test_serving_control_binds_narrow_widths_without_tp_rounding_slack(monkeypat
         rank=rank, tp_group=object())
     for maximum in (32, 1):
         batch = maximum if rank else 0
-        monkeypatch.setattr(control, "_gather", lambda n, m=maximum: [0] * 8 + [m] * 8)
+        monkeypatch.setattr(control, "_gather", lambda n, m=maximum, **_: [0] * 8 + [m] * 8)
         control.bind_rows(batch)
-        monkeypatch.setattr(control, "_gather", lambda n: pytest.fail("per-forward host collective"))
+        monkeypatch.setattr(control, "_gather", lambda n, **_: pytest.fail("per-forward host collective"))
         for width in (5, 1, 2, 3, 4):
             control.begin_step()
             control.bind_tokens(batch * width, width=width)
