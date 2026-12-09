@@ -46,7 +46,7 @@ class HyV4RMSNorm(nn.Module):
 
             orig_shape = x.shape
             out = fused_rmsnorm(
-                x.reshape(-1, orig_shape[-1]).contiguous(),
+                x.reshape(-1, orig_shape[-1]),
                 self.weight,
                 self.variance_epsilon,
             )
@@ -404,9 +404,9 @@ class HyV4MoEGate(nn.Module):
             and x2d.dtype == torch.bfloat16
             and self.weight.dtype == torch.bfloat16
         ):
-            # BF16 Tensor Core GEMM accumulates in FP32 and writes FP32 directly
-            # without materializing an FP32 copy of hidden_states or weight.
-            return torch.mm(x2d, self.weight.t(), out_dtype=torch.float32)
+            from batchgen.models.hy.hy_v4.fused_ops import hy4_router_logits
+
+            return hy4_router_logits(x2d, self.weight)
         return F.linear(x2d.float(), self.weight.float())
 
     def route_local_ep(
@@ -416,11 +416,34 @@ class HyV4MoEGate(nn.Module):
         expert_start: int,
         num_local_experts: int,
         valid_mask: Optional[torch.Tensor] = None,
+        eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fused router + resident-EP local-expert filter + optional padded-row mask."""
+        x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if (
+            x2d.is_cuda
+            and x2d.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+        ):
+            from batchgen.models.hy.hy_v4.fused_ops import (
+                fused_hy4_router_gemm_topk,
+            )
+
+            return fused_hy4_router_gemm_topk(
+                x2d,
+                self.weight,
+                self.e_score_correction_bias,
+                top_k=self.num_experts_per_tok,
+                norm_topk_prob=self.norm_topk_prob,
+                routed_scaling_factor=self.routed_scaling_factor,
+                expert_start=expert_start,
+                num_local_experts=num_local_experts,
+                valid_mask=valid_mask,
+                eplb_tables=eplb_tables,
+            )
         from batchgen.models.hy.hy_v4.fused_ops import fused_hy4_router_topk
 
-        logits = self._router_logits_fp32(hidden_states)
+        logits = self._router_logits_fp32(x2d)
         return fused_hy4_router_topk(
             logits,
             self.e_score_correction_bias,
@@ -430,6 +453,7 @@ class HyV4MoEGate(nn.Module):
             expert_start=expert_start,
             num_local_experts=num_local_experts,
             valid_mask=valid_mask,
+            eplb_tables=eplb_tables,
         )
 
     def forward(self, hidden_states: torch.Tensor

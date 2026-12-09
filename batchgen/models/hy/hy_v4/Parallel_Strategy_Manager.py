@@ -6,16 +6,15 @@ from types import SimpleNamespace
 
 import torch
 from torch import nn
-from torch.distributed import ProcessGroup
+from torch.distributed import ProcessGroup, ReduceOp
 
 from batchgen.distributed.utils import StatelessProcessGroup
+from batchgen.models.wrappers import AttnWrapperBase, phase_state
 from batchgen.parallel_declaration import (
     GRAPH_MODE_OFF,
     GROUP_DIVISOR,
     GROUP_WORLD,
     LAYOUT_PHASES,
-    LayoutSupport,
-    ModuleSupport,
     PHASE_DECODE,
     PHASE_PREFILL,
     RESIDENCY_PARTIAL,
@@ -25,6 +24,8 @@ from batchgen.parallel_declaration import (
     SCHEME_EP,
     SCHEME_TP,
     DecodeGraphDeclaration,
+    LayoutSupport,
+    ModuleSupport,
     ParallelDeclarationError,
     PhaseLayout,
     UnsupportedLayoutError,
@@ -32,10 +33,16 @@ from batchgen.parallel_declaration import (
     planned_resident_experts,
     read_supported_layouts,
 )
-from batchgen.models.wrappers import AttnWrapperBase, phase_state
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
 
 from .config import HyV4Config
+from .eplb import (
+    build_rank_eplb_tables,
+    load_fixed_eplb_plan,
+    replicate_extra_expert_slots,
+    validate_rank_eplb_tables,
+    verify_fixed_eplb_plan_consistent,
+)
 from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
 from .model import (
@@ -161,6 +168,8 @@ class _PhaseMoE(nn.Module):
         self.expert_range = expert_range
         self.comm = comm
         self._resident_ep_moe = None
+        self._eplb_shards = None
+        self._eplb_layer_tables = None
         self.attn_tp_size = 1
         self.attn_tp_rank = 0
         self.attn_tp_group = None
@@ -190,13 +199,114 @@ class _PhaseMoE(nn.Module):
             routed.index_add_(0, rows, expert(hidden_states[rows]).float() * weights)
         return routed.to(hidden_states.dtype) + self.shared_expert(hidden_states)
 
-    def _forward_resident_ep(self, hidden_states):
+    def _forward_resident_ep_eplb(self, x_local: torch.Tensor) -> torch.Tensor:
+        """Eager resident-EP MoE executing the active fixed EPLB placement.
+
+        Uses the exact same ``(w13_full, w2_full)`` shards and per-layer
+        ``(local_slot, replica_count, replica_rank)`` ownership tables as
+        ``HyV4DecodeStepGraph``, so decode graph fallback (e.g., batch > max_bucket)
+        never bypasses fixed EPLB onto canonical shards.
+        """
+        from batchgen.moe.fused_moe_bf16_resident import (
+            ResidentEPMoELayer,
+            _MAX_GLOBAL_TOKENS,
+        )
+        from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
+
         resident = self._resident_ep_moe
-        gate_adapter = _ResidentGateAdapter(self.gate)
+        resident.require_resident(
+            f"resident-EP BF16 fixed-EPLB MoE forward (layer {resident.layer_idx})"
+        )
+        ntp = ResidentEPMoELayer.num_tokens_per_rank
+        num_tokens, hidden_size = x_local.shape
+        assert ntp is not None and ntp > 0, (
+            "resident-EP decode requires the worker rank-count sync "
+            "(PSM.set_num_tokens_per_rank) before the MoE forward"
+        )
+        assert num_tokens <= ntp, (
+            f"local decode rows {num_tokens} exceed synced ntp {ntp}"
+        )
+        w13_eplb, w2_eplb = self._eplb_shards
+        layer_tables = self._eplb_layer_tables
+
+        def _run_chunk(padded: torch.Tensor) -> torch.Tensor:
+            chunk_ntp = padded.shape[0]
+            num_global = resident.world_size * chunk_ntp
+            if resident.world_size == 1:
+                all_tokens = padded
+            else:
+                all_tokens = padded.new_empty((num_global, hidden_size))
+                with resident.comm.change_state(enable=True):
+                    resident.comm.all_gather(all_tokens, padded)
+            valid_mask = torch.ones((num_global,), dtype=torch.int32, device=all_tokens.device)
+            masked_weight, local_ids = self.gate.route_local_ep(
+                all_tokens,
+                expert_start=resident.expert_start,
+                num_local_experts=resident.num_local_experts,
+                valid_mask=valid_mask,
+                eplb_tables=layer_tables,
+            )
+            if resident.swiglu_limit is not None:
+                partial = fused_moe_bf16(
+                    all_tokens,
+                    w13_eplb,
+                    w2_eplb,
+                    masked_weight,
+                    local_ids,
+                    swiglu_limit=resident.swiglu_limit,
+                )
+            else:
+                partial = fused_moe_bf16(
+                    all_tokens,
+                    w13_eplb,
+                    w2_eplb,
+                    masked_weight,
+                    local_ids,
+                )
+            if resident.world_size > 1:
+                my_slice = partial.new_empty((chunk_ntp, hidden_size))
+                with resident.comm.change_state(enable=True):
+                    resident.comm.reduce_scatter(my_slice, partial, op=ReduceOp.SUM)
+                return my_slice
+            return partial
+
+        num_global = resident.world_size * ntp
+        if num_global <= _MAX_GLOBAL_TOKENS:
+            padded = x_local.new_zeros((ntp, hidden_size))
+            if num_tokens > 0:
+                padded[:num_tokens].copy_(x_local)
+            return _run_chunk(padded)[:num_tokens]
+
+        chunk_ntp = max(1, _MAX_GLOBAL_TOKENS // resident.world_size)
+        out = x_local.new_empty((num_tokens, hidden_size))
+        for start in range(0, ntp, chunk_ntp):
+            end = min(start + chunk_ntp, ntp)
+            cur_ntp = end - start
+            padded = x_local.new_zeros((cur_ntp, hidden_size))
+            valid_end = min(end, num_tokens)
+            if valid_end > start:
+                padded[: valid_end - start].copy_(x_local[start:valid_end])
+            chunk_out = _run_chunk(padded)
+            if valid_end > start:
+                out[start:valid_end].copy_(chunk_out[: valid_end - start])
+        return out
+
+    def _forward_resident_ep(self, hidden_states):
+        if (self._eplb_shards is None) != (self._eplb_layer_tables is None):
+            raise RuntimeError(
+                "HyV4 _PhaseMoE: inconsistent EPLB state (_eplb_shards vs _eplb_layer_tables)"
+            )
+        resident = self._resident_ep_moe
+        use_eplb = self._eplb_layer_tables is not None
+        gate_adapter = None if use_eplb else _ResidentGateAdapter(self.gate)
         tp_size = self.attn_tp_size
         if tp_size > 1:
             x_local = scatter_rows(hidden_states, tp_size, self.attn_tp_rank)
-            routed_local = resident.forward(x_local, gate_adapter)
+            routed_local = (
+                self._forward_resident_ep_eplb(x_local)
+                if use_eplb
+                else resident.forward(x_local, gate_adapter)
+            )
             routed = all_gather_rows(
                 routed_local,
                 hidden_states.size(0),
@@ -205,7 +315,11 @@ class _PhaseMoE(nn.Module):
                 self.attn_tp_group,
             )
         else:
-            routed = resident.forward(hidden_states, gate_adapter)
+            routed = (
+                self._forward_resident_ep_eplb(hidden_states)
+                if use_eplb
+                else resident.forward(hidden_states, gate_adapter)
+            )
         shared = self.shared_expert(hidden_states)
         if self._shared_tp_sharded:
             torch.distributed.all_reduce(shared, group=self.attn_tp_group)
@@ -528,8 +642,34 @@ class HyV4ParallelStrategyManager:
         self.persistent_phase_instances = False
         self._attn_tp_groups = {}
         self._dp_groups = {}
+        self._world_gloo_group = None
         self._resident_ep_shards = {}
         self._resident_ep_built = False
+        self._decode_eplb_mode = str(getattr(basic, "decode_eplb_mode", "off") or "off")
+        self._decode_eplb_map = getattr(basic, "decode_eplb_map", None)
+        self._decode_eplb_plan = None
+        self._decode_eplb_shards = {}
+        self._decode_eplb_tables = None
+        self._decode_eplb_digest_verified = False
+        if self._decode_eplb_mode == "fixed":
+            if not self._can_persist_phase_instances():
+                raise UnsupportedLayoutError(
+                    "HyV4ParallelStrategyManager.__init__: --decode-eplb-mode fixed "
+                    "requires the persistent resident attention+MoE decode-graph layout "
+                    f"(prefill={layout.prefill}, decode={layout.decode})"
+                )
+            self._decode_eplb_plan = load_fixed_eplb_plan(
+                self._decode_eplb_map,
+                num_hidden_layers=loaded_model_config.num_hidden_layers,
+                first_k_dense_replace=loaded_model_config.first_k_dense_replace,
+                num_logical_experts=loaded_model_config.n_routed_experts,
+                world_size=world_size,
+            )
+        elif self._decode_eplb_mode != "off":
+            raise ValueError(
+                "HyV4ParallelStrategyManager.__init__: unsupported "
+                f"decode_eplb_mode={self._decode_eplb_mode!r}"
+            )
         self._shared_attn_gpu = {}
         self._shared_expert_gpu = {}
         self._shared_dense_mlp_gpu = {}
@@ -537,6 +677,8 @@ class HyV4ParallelStrategyManager:
         self._shared_indexer_gpu = None
         self._active_phase = None
         self._decode_graph = None
+        self._synced_max_group_batch = None
+        self._boundary_generation = 0
         self._comm = None
         self._last_decode_comm = None
         self.attn_tp_size = int(layout.decode.attention.group_size)
@@ -668,6 +810,7 @@ class HyV4ParallelStrategyManager:
             tp_rank = self.global_rank % tp_size
             tp_group = self._ensure_attn_tp_group(tp_size) if tp_size > 1 else None
             dp_group, dp_gloo_group = self._ensure_dp_groups(tp_size)
+            world_gloo_group = self._ensure_world_gloo_group()
             shared_w = {}
             for i in range(config.first_k_dense_replace, len(instance.model.model.layers)):
                 sw = instance.weights.resident_experts[f"shared_expert_{i}"]
@@ -694,8 +837,15 @@ class HyV4ParallelStrategyManager:
                 tp_group=tp_group,
                 dp_group=dp_group,
                 dp_gloo_group=dp_gloo_group,
+                world_gloo_group=world_gloo_group,
                 max_context_length=max_ctx,
                 shared_expert_weights=shared_w,
+                eplb_shards=self._decode_eplb_shards or None,
+                eplb_tables=self._decode_eplb_tables,
+            )
+            self._decode_graph.set_synced_max_group_batch(
+                self._synced_max_group_batch,
+                generation=getattr(self, "_boundary_generation", 0),
             )
         return self.model, self.weight_copy_task
 
@@ -785,10 +935,36 @@ class HyV4ParallelStrategyManager:
         """HY4 resident-EP prefill synchronizes per-chunk token counts and pads passes."""
         return True
 
+    def supports_decode_eplb(self) -> bool:
+        """HY4 supports opt-in fixed decode EPLB (--decode-eplb-mode fixed)."""
+        return True
+
     def set_num_tokens_per_rank(self, num_tokens_per_rank: int) -> None:
         from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
         ResidentEPMoELayer.set_num_tokens_per_rank(num_tokens_per_rank)
+        # Worker calls this before set_rank_token_counts at each boundary.
+        self._boundary_generation = getattr(self, "_boundary_generation", 0) + 1
+        self._synced_max_group_batch = None
+        if self._decode_graph is not None:
+            self._decode_graph.set_synced_max_group_batch(
+                None, generation=self._boundary_generation
+            )
+
+    def set_rank_token_counts(self, all_rank_counts: torch.Tensor) -> None:
+        """Cache the exact group maximum once at the scheduling boundary."""
+        if (all_rank_counts.ndim != 1 or all_rank_counts.numel() != self.world_size
+                or all_rank_counts.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("HyV4ParallelStrategyManager: invalid rank token counts")
+        if int(all_rank_counts.min().item()) < 0:
+            raise ValueError("HyV4ParallelStrategyManager: negative rank token count")
+        max_group_batch = int(all_rank_counts.max().item())
+        self._boundary_generation = getattr(self, "_boundary_generation", 0) + 1
+        self._synced_max_group_batch = max_group_batch
+        if self._decode_graph is not None:
+            self._decode_graph.set_synced_max_group_batch(
+                max_group_batch, generation=self._boundary_generation
+            )
 
     def prepare_resident_ep_prefill_output(self, num_global: int) -> None:
         # BF16 ResidentEPMoELayer allocates per-step buffers directly; hook exists
@@ -848,6 +1024,22 @@ class HyV4ParallelStrategyManager:
                 my_gloo = grp_gloo
         self._dp_groups[tp_size] = (my_nccl, my_gloo)
         return my_nccl, my_gloo
+
+    def _ensure_world_gloo_group(self):
+        if self.world_size <= 1:
+            return None
+        cached = getattr(self, "_world_gloo_group", None)
+        if cached is not None:
+            return cached
+        import torch.distributed as dist
+
+        if not dist.is_available() or not dist.is_initialized():
+            return None
+        self._world_gloo_group = dist.new_group(
+            ranks=list(range(self.world_size)),
+            backend="gloo",
+        )
+        return self._world_gloo_group
 
     def configure_prefill(self, comm=None):
         rich = self.loaded_model_config
@@ -1107,6 +1299,15 @@ class HyV4ParallelStrategyManager:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
+        if (
+            config.layout.phase == PHASE_DECODE
+            and getattr(self, "_decode_eplb_plan", None) is not None
+            and not use_resident_ep
+        ):
+            raise RuntimeError(
+                "HyV4ParallelStrategyManager._materialize_phase: "
+                "--decode-eplb-mode fixed requires resident EP decode"
+            )
         if use_resident_ep:
             from batchgen.moe.fused_moe_bf16_resident import (
                 ResidentEPMoELayer,
@@ -1124,11 +1325,19 @@ class HyV4ParallelStrategyManager:
                 alt = key.replace("routed_expert_", "expert_", 1)
                 return weights.host[alt]
 
+            if self._decode_eplb_plan is not None and not self._decode_eplb_digest_verified:
+                verify_fixed_eplb_plan_consistent(
+                    self._decode_eplb_plan,
+                    rank=self.global_rank,
+                    device=device,
+                )
+                self._decode_eplb_digest_verified = True
+
             for i in range(config.first_k_dense_replace, len(model.model.layers)):
                 if i in self._resident_ep_shards:
                     w13, w2 = self._resident_ep_shards[i]
                 else:
-                    w13, w2 = build_layer_shard(
+                    w13_base, w2_base = build_layer_shard(
                         _get_host_expert,
                         i,
                         expert_start,
@@ -1139,6 +1348,19 @@ class HyV4ParallelStrategyManager:
                         dtype=torch.bfloat16,
                         weight_keys=weight_keys,
                     )
+                    if self._decode_eplb_plan is not None:
+                        w13_full, w2_full = replicate_extra_expert_slots(
+                            w13_base,
+                            w2_base,
+                            self._decode_eplb_plan,
+                            i - config.first_k_dense_replace,
+                            rank=self.global_rank,
+                        )
+                        del w13_base, w2_base
+                        self._decode_eplb_shards[i] = (w13_full, w2_full)
+                        w13, w2 = w13_full[:num_local], w2_full[:num_local]
+                    else:
+                        w13, w2 = w13_base, w2_base
                     self._resident_ep_shards[i] = (w13, w2)
                 moe = model.model.layers[i].mlp
                 moe._resident_ep_moe = ResidentEPMoELayer(
@@ -1156,6 +1378,41 @@ class HyV4ParallelStrategyManager:
                 moe.attn_tp_group = tp_group
                 moe._shared_tp_sharded = tp_size > 1
             self._resident_ep_built = True
+            if self._decode_eplb_plan is not None and self._decode_eplb_tables is None:
+                self._decode_eplb_tables = build_rank_eplb_tables(
+                    self._decode_eplb_plan,
+                    self.global_rank,
+                    device,
+                )
+            if self._decode_eplb_plan is not None:
+                validate_rank_eplb_tables(
+                    self._decode_eplb_tables,
+                    self._decode_eplb_shards,
+                    first_k_dense_replace=config.first_k_dense_replace,
+                    num_hidden_layers=len(model.model.layers),
+                    num_logical_experts=rich.n_routed_experts,
+                    device=device,
+                    plan=self._decode_eplb_plan,
+                    rank=self.global_rank,
+                    context="HyV4ParallelStrategyManager",
+                )
+            bind_eager_eplb = (
+                config.layout.phase == PHASE_DECODE
+                and self._decode_eplb_plan is not None
+            )
+            for i in range(config.first_k_dense_replace, len(model.model.layers)):
+                moe = model.model.layers[i].mlp
+                if bind_eager_eplb:
+                    moe_l = i - config.first_k_dense_replace
+                    moe._eplb_shards = self._decode_eplb_shards[i]
+                    moe._eplb_layer_tables = (
+                        self._decode_eplb_tables[0][moe_l],
+                        self._decode_eplb_tables[1][moe_l],
+                        self._decode_eplb_tables[2][moe_l],
+                    )
+                else:
+                    moe._eplb_shards = None
+                    moe._eplb_layer_tables = None
 
             # Only materialize shared_expert_{i} in weights.resident_experts (TP-sharded);
             # routed experts live solely in the stacked _resident_ep_shards tensors.

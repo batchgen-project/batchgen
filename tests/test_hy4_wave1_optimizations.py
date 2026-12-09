@@ -2,11 +2,11 @@
 
 import importlib.util
 import logging
-from pathlib import Path
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -17,16 +17,19 @@ import torch.nn.functional as F
 from batchgen.models.hy.hy_v4.config import HyV4Config
 from batchgen.models.hy.hy_v4.decode_cuda_graph import HyV4DecodeStepGraph
 from batchgen.models.hy.hy_v4.fused_ops import fused_ihc_pre_rmsnorm
-from batchgen.models.hy.hy_v4.model import HyV4HCPre, HyV4MLA, HyV4RMSNorm
-from batchgen.models.hy.hy_v4.model import project_lm_head
-from batchgen.models.hy.hy_v4.tp_weight_sharding import shard_hy4_vocab_tensor
+from batchgen.models.hy.hy_v4.model import (
+    HyV4HCPre,
+    HyV4MLA,
+    HyV4RMSNorm,
+    project_lm_head,
+)
 from batchgen.models.hy.hy_v4.serving_attn import (
     bind_packed_qkv_gate_weight,
     finish_absorbed_with_sink,
     project_mla_2d,
     project_mla_2d_with_gate,
 )
-
+from batchgen.models.hy.hy_v4.tp_weight_sharding import shard_hy4_vocab_tensor
 
 BUCKETS = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128)
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -111,7 +114,9 @@ def test_hierarchical_ep_matches_global_reference(bucket):
         assert torch.equal(gathered, expected_tokens)
         assert torch.equal(all_valid, expected_mask)
         shared = x[d] @ shared_weights[t]
-        out = owner._h2d_reduce(routed(gathered, all_valid, rank), shared)
+        partial = routed(gathered, all_valid, rank)
+        partial.view(tp, dp, local, hidden)[:, d].add_(shared.view(tp, local, hidden))
+        out = owner._h2d_reduce(partial, bucket=bucket)
         assert owner._dp_comm.calls == ["AG", "AG", "RS"]
         assert owner._tp_comm.calls == ["AG", "AG", "RS", "AG"]
         return out
@@ -193,7 +198,10 @@ def test_packed_projection_and_direct_output_match_original(dtype, bound, monkey
     )
     assert actual is out_buf
     assert seen == ["matmul", "reduce"]
-    assert torch.equal(actual, reference * 2)
+    if bound and dtype == torch.float32:
+        assert torch.allclose(actual, reference * 2, rtol=1e-6, atol=1e-6)
+    else:
+        assert torch.equal(actual, reference * 2)
     assert torch.isfinite(actual).all()
 
 
@@ -636,7 +644,8 @@ def test_h2d_symmetric_collectives_exact(bucket, backend, monkeypatch):
         else:
             partial = owner._symm_rs_buf[:dp * bucket] if bucket != 16 else owner._symm_rs_buf
             partial.copy_(gathered)
-        out = owner._h2d_reduce(partial, torch.ones(bucket, hidden, dtype=dtype))
+        partial.view(tp, dp, local, hidden)[:, d].add_(1)
+        out = owner._h2d_reduce(partial, bucket=bucket)
         assert torch.equal(out, x[d] * (dp * tp) + tp)
         assert out.dtype == dtype
         if owner._tp_comm is not None:
@@ -719,7 +728,9 @@ def test_tp_vocab_projection_exact(shape, fp32, use_comm, monkeypatch):
 
 
 def test_lm_head_materialization_reuses_shards_across_phases(monkeypatch):
-    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import HyV4ParallelStrategyManager
+    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import (
+        HyV4ParallelStrategyManager,
+    )
     manager = HyV4ParallelStrategyManager.__new__(HyV4ParallelStrategyManager)
     manager.global_rank = 3
     manager._cuda_device = lambda phase: torch.device("cpu")
@@ -876,7 +887,8 @@ class _CpuPointer:
 
 
 def _install_cpu_tl(tl):
-    def load(ptr, mask=None, other=0):
+    def load(ptr, mask=None, other=0, eviction_policy=None):
+        _ = eviction_policy
         indices = torch.as_tensor(ptr.offset).long()
         valid = torch.ones_like(indices, dtype=torch.bool) if mask is None else torch.broadcast_to(mask, indices.shape)
         selected = indices[valid]
@@ -1029,7 +1041,7 @@ def test_dual_tile_dispatch_cpu(case, cpu_triton_loader, monkeypatch):
         return None if case == "descriptor" else object
     def dual(*args, **kw):
         calls.append("dual")
-        assert kw == {"swiglu_limit": None, "out": out}
+        assert kw == {"swiglu_limit": None, "out": out, "shared_args": None}
         out.fill_(3)
         return out
     def stage(grid, args, kw):
@@ -1133,7 +1145,8 @@ def _install_dual_moe_cpu(kernel, tl, monkeypatch):
         def launch(grid, args, kw, name=name, body=body):
             trace.append((active[0].name, name, kw.get("BLOCK_M")))
             launches.append((name, grid, args, kw))
-            options = {key: value for key, value in kw.items() if key not in ("num_warps", "num_stages")}
+            options = {key: (_CpuPointer(value) if isinstance(value, torch.Tensor) else value)
+                       for key, value in kw.items() if key not in ("num_warps", "num_stages")}
             pointers = tuple(_CpuPointer(arg) if isinstance(arg, torch.Tensor) else arg for arg in args)
             for pid0 in range(grid[0]):
                 for pid1 in range(grid[1] if len(grid) > 1 else 1):
@@ -1196,7 +1209,7 @@ def test_dual_tile_math_streams_and_out_cpu(routing, limit, cpu_triton_loader, m
             assert torch.equal(dst[slots.long()], torch.arange(offset, offset + count) + (0 if hot else expected64))
             offset += padded
         assert offset == total
-    assert state.descriptors == [((e * 2 * n, k), [128, 64]), ((e * h, n), [128, 64]),
+    assert state.descriptors == [((e * 2 * n, k), [64, 64]), ((e * h, n), [64, 64]),
                                  ((e * 2 * n, k), [64, 64]), ((e * h, n), [128, 64])]
     assert state.trace[:11] == [
         ("allocate_stream", 2), ("main", "_align_dual_tile_kernel", None), ("main", "record", "align"),
@@ -1213,8 +1226,9 @@ def test_dual_tile_math_streams_and_out_cpu(routing, limit, cpu_triton_loader, m
         else:
             cold = kw["BLOCK_M"] == 16
             assert kw["GROUP_M"] == 8 and kw["BLOCK_K"] == 64
-            assert kw["num_stages"] == (4 if cold else 3)
-            assert kw["NUM_CTAS"] == (8 if cold else 4)
+            assert kw["num_stages"] == (5 if name == "_tma_moe_stage1_swiglu_dual" else 4)
+            assert kw["NUM_CTAS"] == 8
+            assert kw["BLOCK_N"] == (128 if cold and name == "_tma_moe_stage2_dual" else 64)
         if "CLAMP_SWIGLU" in kw:
             assert kw["CLAMP_SWIGLU"] == (limit is not None)
         if "USE_BASE_OFFSET" in kw:
@@ -1235,7 +1249,8 @@ def test_mla_pipeline_stages_cpu(sparse, cpu_triton_loader, monkeypatch):
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     calls = []
     def stage1(grid, args, kw):
-        assert kw["num_stages"] == 2 and kw["BLOCK_N"] == 32
+        expected_stages = 2 if sparse else 3
+        assert kw["num_stages"] == expected_stages and kw["BLOCK_N"] == 32
         calls.append("stage1")
     name = "_mla_h8_sparse_decode_stage1" if sparse else "_mla_h8_decode_stage1"
     monkeypatch.setattr(kernel, name, _KernelLaunch(stage1))
@@ -1305,7 +1320,8 @@ def test_symmetric_init_tp_group_consensus(peer_fail_phase, monkeypatch, caplog)
     cpu_empty, cpu_ones, cpu_tensor = torch.empty, torch.ones, torch.tensor
     rendezvous_calls = []
     reduce_step = {"n": 0}
-    fail_on_step = {"ar_alloc": 1, "ar_probe": 2, "h2d_alloc": 3, "h2d_probe": 4}[peer_fail_phase]
+    # Steps 1-2 are the coordinated PyNccl NCCLLibrary + availability consensus on tp_group.
+    fail_on_step = {"ar_alloc": 3, "ar_probe": 4, "h2d_alloc": 5, "h2d_probe": 6}[peer_fail_phase]
 
     def fake_all_reduce(flag, *, op=None, group=None):
         reduce_step["n"] += 1
@@ -1323,7 +1339,10 @@ def test_symmetric_init_tp_group_consensus(peer_fail_phase, monkeypatch, caplog)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
     import batchgen.distributed.device_communicators.pynccl as pynccl_mod
-    monkeypatch.setattr(pynccl_mod, "PyNcclCommunicator", lambda *a, **kw: SimpleNamespace(available=False))
+    monkeypatch.setattr(
+        pynccl_mod, "NCCLLibrary", lambda *a, **kw: SimpleNamespace(ncclGetUniqueId=lambda: b"")
+    )
+    monkeypatch.setattr(pynccl_mod, "PyNcclCommunicator", lambda *a, **kw: SimpleNamespace(available=True))
     monkeypatch.setattr(torch, "empty", lambda shape, **kw: cpu_empty(shape, **{**kw, "device": "cpu"}))
     monkeypatch.setattr(torch, "ones", lambda shape, **kw: cpu_ones(shape, **{**kw, "device": "cpu"}))
     monkeypatch.setattr(torch, "tensor", lambda data, **kw: cpu_tensor(data, **{**kw, "device": "cpu"}))

@@ -46,6 +46,96 @@ def _warn_ihc_eager(reason: str) -> None:
 if HAS_TRITON:
 
     @triton.jit
+    def _router_logits_kernel(
+        x_ptr, w_ptr, out_ptr, M,
+        stride_xm, stride_xk, stride_we, stride_wk,
+        E: tl.constexpr, K: tl.constexpr, K_SPLIT: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+        experts = tl.program_id(1) * BLOCK_E + tl.arange(0, BLOCK_E)
+        split_id = tl.program_id(2)
+        ks = tl.arange(0, BLOCK_K)
+        acc = tl.zeros((BLOCK_M, BLOCK_E), dtype=tl.float32)
+        k_base = split_id * K_SPLIT
+        # Fixed reduction order at every batch size, including a single row.
+        for start in range(tl.cdiv(K_SPLIT, BLOCK_K)):
+            cols = k_base + start * BLOCK_K + ks
+            x = tl.load(x_ptr + rows[:, None] * stride_xm + cols[None, :] * stride_xk,
+                        (rows[:, None] < M) & (cols[None, :] < K), 0.0)
+            w = tl.load(w_ptr + experts[:, None] * stride_we + cols[None, :] * stride_wk,
+                        (experts[:, None] < E) & (cols[None, :] < K), 0.0)
+            acc = tl.dot(x, tl.trans(w), acc)
+        split_off = split_id * M * E
+        tl.store(out_ptr + split_off + rows[:, None] * E + experts[None, :], acc,
+                 (rows[:, None] < M) & (experts[None, :] < E))
+
+    @triton.jit
+    def _router_logits_reduce_kernel(
+        partials_ptr, out_ptr, M,
+        E: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK_E: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        e_offs = tl.arange(0, BLOCK_E)
+        e_mask = e_offs < E
+        acc = tl.zeros((BLOCK_E,), dtype=tl.float32)
+        me = M * E
+        for s in tl.static_range(SPLIT_K):
+            acc += tl.load(partials_ptr + s * me + row * E + e_offs, mask=e_mask, other=0.0)
+        tl.store(out_ptr + row * E + e_offs, acc, mask=e_mask)
+
+    @triton.jit
+    def _pack_router_tokens_kernel(
+        x_ptr, w_ptr, ids_ptr, out_ptr, stride_x, stride_w, stride_ids,
+        H: tl.constexpr, TOP_K: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(x_ptr + row * stride_x + col, col < H, 0.0)
+        wc = col - H
+        ic = wc - 2 * TOP_K
+        w = tl.load(w_ptr + row * stride_w + wc // 2,
+                    (wc >= 0) & (wc < 2 * TOP_K), 0.0)
+        ids = tl.load(ids_ptr + row * stride_ids + ic // 2,
+                      (ic >= 0) & (ic < 2 * TOP_K), 0)
+        shift = (col % 2) * 16
+        wb = (w.to(tl.uint32, bitcast=True) >> shift).to(tl.uint16)
+        ib = (ids.to(tl.uint32, bitcast=True) >> shift).to(tl.uint16)
+        bits = tl.where(col < H, x.to(tl.uint16, bitcast=True),
+                        tl.where(wc < 2 * TOP_K, wb,
+                                 tl.where(ic < 2 * TOP_K, ib, 0)))
+        # Metadata halves can encode BF16 NaNs. Store integers, never convert.
+        tl.store(out_ptr.to(tl.pointer_type(tl.uint16)) + row * WIDTH + col,
+                 bits, col < WIDTH)
+
+    @triton.jit
+    def _filter_router_tokens_kernel(
+        w_ptr, ids_ptr, out_w_ptr, out_ids_ptr,
+        local_slot_ptr, replica_count_ptr, replica_rank_ptr,
+        stride_w, stride_ids,
+        SLOTS: tl.constexpr, TOP_K: tl.constexpr,
+        START: tl.constexpr, COUNT: tl.constexpr,
+        NUM_EXPERTS: tl.constexpr, USE_EPLB: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        slots = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        row, k = slots // TOP_K, slots % TOP_K
+        ids = tl.load(ids_ptr + row * stride_ids + k, slots < SLOTS, -1)
+        weights = tl.load(w_ptr + row * stride_w + k, slots < SLOTS, 0.0)
+        if USE_EPLB:
+            in_range = (slots < SLOTS) & (ids >= 0) & (ids < NUM_EXPERTS)
+            safe_id = tl.where(in_range, ids, 0)
+            local = tl.load(local_slot_ptr + safe_id, mask=in_range, other=-1)
+            rc = tl.load(replica_count_ptr + safe_id, mask=in_range, other=1)
+            rr = tl.load(replica_rank_ptr + safe_id, mask=in_range, other=-1)
+            valid = in_range & (local >= 0) & ((row % rc) == rr)
+        else:
+            local = ids - START
+            valid = (local >= 0) & (local < COUNT)
+        tl.store(out_ids_ptr + slots, tl.where(valid, local, -1), slots < SLOTS)
+        tl.store(out_w_ptr + slots, tl.where(valid, weights, 0.0), slots < SLOTS)
+
+    @triton.jit
     def _ihc_pre_stage1_tiled(
         x_ptr,
         w_ptr,
@@ -83,6 +173,66 @@ if HAS_TRITON:
             wq = tl.load(w_ptr + (HC_MULT + c) * K_TOTAL + k_offs, mask=k_mask, other=0.0)
             qm = tl.sum(x * wq[None, :], axis=1)
             tl.store(out_base + 1 + HC_POW2 + c, qm, mask=m_mask)
+
+
+    @triton.jit
+    def _ihc_post_and_pre_stage1_tiled(
+        sub_ptr,
+        x_ptr,
+        post_prev_ptr,
+        w_ptr,
+        partial_ptr,
+        num_valid_ptr,
+        M,
+        stride_sm, stride_sd,
+        stride_xm, stride_xc, stride_xd,
+        stride_pm, stride_pc,
+        HIDDEN_SIZE: tl.constexpr,
+        K_TOTAL: tl.constexpr,
+        HC_MULT: tl.constexpr,
+        HC_POW2: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        PARTIAL_STRIDE: tl.constexpr,
+        HAS_VALID_TOKENS: tl.constexpr,
+    ):
+        tl.static_assert(HIDDEN_SIZE % BLOCK_K == 0)
+        split_idx = tl.program_id(1)
+        splits_per_ch = HIDDEN_SIZE // BLOCK_K
+        channel = split_idx // splits_per_ch
+        d_offs = (split_idx % splits_per_ch) * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_offs = channel * HIDDEN_SIZE + d_offs
+        rows = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        row_mask = rows < M
+        valid = row_mask
+        if HAS_VALID_TOKENS:
+            valid = valid & (rows < tl.load(num_valid_ptr).to(tl.int64))
+
+        x_addr = (x_ptr + rows[:, None] * stride_xm + channel * stride_xc
+                  + d_offs[None, :] * stride_xd)
+        residual = tl.load(x_addr, mask=row_mask[:, None], other=0.0).to(tl.float32)
+        sub = tl.load(
+            sub_ptr + rows[:, None] * stride_sm + d_offs[None, :] * stride_sd,
+            mask=valid[:, None], other=0.0,
+        ).to(tl.float32)
+        gate = tl.load(post_prev_ptr + rows * stride_pm + channel * stride_pc,
+                       mask=valid, other=0.0).to(tl.float32)
+        # Match the store/reload boundary between separate post and pre kernels.
+        updated = (residual + gate[:, None] * sub).to(x_ptr.dtype.element_ty)
+        tl.store(x_addr, updated, mask=valid[:, None])
+        x = tl.where(valid[:, None], updated.to(tl.float32), residual)
+
+        # The pre stage still processes padded rows, using their original carrier.
+        out_base = partial_ptr + (rows * NUM_SPLITS + split_idx) * PARTIAL_STRIDE
+        tl.store(out_base, tl.sum(x * x, axis=1), mask=row_mask)
+        for c in tl.static_range(HC_MULT):
+            wp = tl.load(w_ptr + c * K_TOTAL + k_offs)
+            tl.store(out_base + 1 + c, tl.sum(x * wp[None, :], axis=1), mask=row_mask)
+        for c in tl.static_range(HC_MULT):
+            wq = tl.load(w_ptr + (HC_MULT + c) * K_TOTAL + k_offs)
+            tl.store(out_base + 1 + HC_POW2 + c,
+                     tl.sum(x * wq[None, :], axis=1), mask=row_mask)
 
 
     @triton.jit
@@ -152,6 +302,10 @@ if HAS_TRITON:
         valid_mask_ptr,
         out_weights_ptr,
         out_indices_ptr,
+        local_slot_ptr,
+        replica_count_ptr,
+        replica_rank_ptr,
+        stride_ls,
         stride_lm,
         stride_wm,
         stride_im,
@@ -165,6 +319,8 @@ if HAS_TRITON:
         NORM_TOPK_PROB: tl.constexpr,
         FILTER_LOCAL: tl.constexpr,
         HAS_VALID_MASK: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        USE_EPLB: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         k_offs = tl.arange(0, TOP_K_POW2)
@@ -188,11 +344,21 @@ if HAS_TRITON:
 
         e_offs = tl.arange(0, BLOCK_E)
         e_mask = e_offs < NUM_EXPERTS
-        lg = tl.load(
-            logits_ptr + row * stride_lm + e_offs,
-            mask=e_mask,
-            other=-1e38,
-        ).to(tl.float32)
+        if SPLIT_K == 1:
+            lg = tl.load(
+                logits_ptr + row * stride_lm + e_offs,
+                mask=e_mask,
+                other=-1e38,
+            ).to(tl.float32)
+        else:
+            lg = tl.zeros((BLOCK_E,), dtype=tl.float32)
+            for s in tl.static_range(SPLIT_K):
+                lg += tl.load(
+                    logits_ptr + s * stride_ls + row * stride_lm + e_offs,
+                    mask=e_mask,
+                    other=0.0,
+                ).to(tl.float32)
+            lg = tl.where(e_mask, lg, -1e38)
         scores = tl.sigmoid(lg)
         bias = tl.load(bias_ptr + e_offs, mask=e_mask, other=0.0).to(tl.float32)
         sel = tl.where(e_mask, scores + bias, -1e38)
@@ -207,9 +373,16 @@ if HAS_TRITON:
             sel = tl.where(e_offs == best_idx, -1e38, sel)
             sum_w += best_score
             if FILTER_LOCAL:
-                local_id = best_idx - expert_start
-                is_local = (local_id >= 0) & (local_id < num_local_experts)
-                stored_id = tl.where(is_local, local_id, -1)
+                if USE_EPLB:
+                    slot = tl.load(local_slot_ptr + best_idx)
+                    rc = tl.load(replica_count_ptr + best_idx)
+                    rr = tl.load(replica_rank_ptr + best_idx)
+                    is_local = (slot >= 0) & ((row % rc) == rr)
+                    stored_id = tl.where(is_local, slot, -1)
+                else:
+                    local_id = best_idx - expert_start
+                    is_local = (local_id >= 0) & (local_id < num_local_experts)
+                    stored_id = tl.where(is_local, local_id, -1)
             else:
                 stored_id = best_idx
             tl.store(out_indices_ptr + row * stride_im + k, stored_id)
@@ -357,6 +530,209 @@ if HAS_TRITON:
         tl.store(out_ptr + n * stride_outn + offs, y, mask=mask)
 
 
+def router_metadata_columns(top_k: int) -> int:
+    """FP32 weights + int32 ids, padded to a 16-byte collective boundary."""
+    if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k <= 0:
+        raise ValueError("top_k must be a positive integer")
+    return ((4 * top_k + 7) // 8) * 8
+
+
+def _router_split_k(k: int) -> int:
+    """Fixed K-split factor depending solely on K (never on batch size M)."""
+    return 8 if (k >= 1024 and k % 512 == 0) else 1
+
+
+def _hy4_router_logits_partials(x: torch.Tensor, weight: torch.Tensor) -> Tuple[torch.Tensor, int]:
+    """Compute fixed-order BF16->FP32 router GEMM partials ``[SPLIT_K, M, E]``."""
+    m, k = x.shape
+    e = weight.shape[0]
+    split_k = _router_split_k(k)
+    k_split = k // split_k
+    block_e = 16 if split_k > 1 else 32
+    partials = torch.empty((split_k, m, e), dtype=torch.float32, device=x.device)
+    if m:
+        _router_logits_kernel[(triton.cdiv(m, 16), triton.cdiv(e, block_e), split_k)](
+            x, weight, partials, m, x.stride(0), x.stride(1), weight.stride(0), weight.stride(1),
+            E=e, K=k, K_SPLIT=k_split, BLOCK_M=16, BLOCK_E=block_e, BLOCK_K=64,
+            num_warps=4, num_stages=3,
+        )
+    return partials, split_k
+
+
+def hy4_router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """BF16 GEMM with FP32 output and a batch-size-independent reduction order.
+
+    Routing before/after a gather must use the same algorithm: a library GEMM
+    may select different split-K reductions for different numbers of rows.
+    """
+    if (x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]
+            or weight.shape[0] <= 0 or weight.shape[1] <= 0):
+        raise ValueError("Incompatible router input and weight shapes")
+    if x.device != weight.device:
+        raise ValueError("Router input and weight must share a device")
+    if not x.is_cuda:
+        return torch.nn.functional.linear(x.float(), weight.float())
+    if not HAS_TRITON or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError("The CUDA router requires Triton and BF16 inputs/weights")
+    m = x.shape[0]
+    e = weight.shape[0]
+    partials, split_k = _hy4_router_logits_partials(x, weight)
+    if split_k == 1:
+        return partials.squeeze(0)
+    out = torch.empty((m, e), dtype=torch.float32, device=x.device)
+    if m:
+        _router_logits_reduce_kernel[(m,)](
+            partials, out, m, E=e, SPLIT_K=split_k,
+            BLOCK_E=max(2, triton.next_power_of_2(e)),
+            num_warps=4,
+        )
+    return out
+
+
+def fused_hy4_router_gemm_topk(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    top_k: int,
+    norm_topk_prob: bool,
+    routed_scaling_factor: float,
+    expert_start: Optional[int] = None,
+    num_local_experts: Optional[int] = None,
+    valid_mask: Optional[torch.Tensor] = None,
+    eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused fixed-order Split-K router GEMM + sigmoid/bias/top-k/renorm (+ EP filter)."""
+    if (x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]
+            or weight.shape[0] <= 0 or weight.shape[1] <= 0):
+        raise ValueError("Incompatible router input and weight shapes")
+    if x.device != weight.device:
+        raise ValueError("Router input and weight must share a device")
+    e = weight.shape[0]
+    if (
+        not HAS_TRITON
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or e > 512
+        or top_k > 32
+    ):
+        logits = (
+            hy4_router_logits(x, weight)
+            if (x.is_cuda and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16)
+            else torch.nn.functional.linear(x.float(), weight.float())
+        )
+        return fused_hy4_router_topk(
+            logits,
+            bias,
+            top_k=top_k,
+            norm_topk_prob=norm_topk_prob,
+            routed_scaling_factor=routed_scaling_factor,
+            expert_start=expert_start,
+            num_local_experts=num_local_experts,
+            valid_mask=valid_mask,
+            eplb_tables=eplb_tables,
+        )
+    partials, split_k = _hy4_router_logits_partials(x, weight)
+    return _fused_hy4_router_topk_cuda(
+        partials,
+        bias,
+        split_k=split_k,
+        top_k=top_k,
+        norm_topk_prob=norm_topk_prob,
+        routed_scaling_factor=routed_scaling_factor,
+        expert_start=expert_start,
+        num_local_experts=num_local_experts,
+        valid_mask=valid_mask,
+        eplb_tables=eplb_tables,
+    )
+
+
+def pack_router_tokens(x, weights, ids):
+    """Pack tokens and routing metadata without converting any metadata bits."""
+    if (x.ndim != 2 or weights.ndim != 2 or ids.shape != weights.shape
+            or weights.shape[0] != x.shape[0]):
+        raise ValueError("Incompatible token/routing shapes")
+    if x.dtype != torch.bfloat16 or weights.dtype != torch.float32 or ids.dtype != torch.int32:
+        raise ValueError("Packing requires BF16 tokens, FP32 weights and int32 ids")
+    if any(t.device != x.device or t.stride(1) != 1 for t in (x, weights, ids)):
+        raise ValueError("Packing requires one device and contiguous columns")
+    m, h = x.shape
+    top_k = weights.shape[1]
+    if h <= 0 or h % 8:
+        raise ValueError("Packed token width must be aligned to 16 bytes")
+    width = h + router_metadata_columns(top_k)
+    out = torch.empty((m, width), dtype=x.dtype, device=x.device)
+    if not x.is_cuda:
+        bits = out.view(torch.int16)
+        bits.zero_()
+        bits[:, :h].copy_(x.view(torch.int16))
+        bits[:, h:h + 2 * top_k].copy_(weights.view(torch.int16))
+        bits[:, h + 2 * top_k:h + 4 * top_k].copy_(ids.view(torch.int16))
+    elif m:
+        if not HAS_TRITON:
+            raise RuntimeError("CUDA routing metadata packing requires Triton")
+        _pack_router_tokens_kernel[(m, triton.cdiv(width, 256))](
+            x, weights, ids, out, x.stride(0), weights.stride(0), ids.stride(0),
+            H=h, TOP_K=top_k, WIDTH=width, BLOCK=256,
+        )
+    return out
+
+
+def unpack_router_tokens(
+    packed,
+    hidden_size,
+    top_k,
+    *,
+    expert_start,
+    num_local_experts,
+    eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+):
+    """Return a zero-copy token view and locally filtered routing metadata."""
+    width = hidden_size + router_metadata_columns(top_k)
+    if (packed.ndim != 2 or packed.shape[1] != width or hidden_size <= 0 or hidden_size % 8
+            or packed.dtype != torch.bfloat16 or not packed.is_contiguous()):
+        raise ValueError("Invalid packed routing buffer")
+    if expert_start < 0 or num_local_experts <= 0:
+        raise ValueError("Invalid local expert range")
+    tokens = packed[:, :hidden_size]
+    w = packed[:, hidden_size:hidden_size + 2 * top_k].view(torch.float32)
+    ids = packed[:, hidden_size + 2 * top_k:hidden_size + 4 * top_k].view(torch.int32)
+    use_eplb = eplb_tables is not None
+    if use_eplb:
+        local_slot, replica_count, replica_rank = eplb_tables
+        num_e = int(local_slot.shape[0])
+    else:
+        local_slot = replica_count = replica_rank = ids
+        num_e = 0
+    if not packed.is_cuda:
+        if use_eplb:
+            in_range = (ids >= 0) & (ids < num_e)
+            safe_id = torch.where(in_range, ids, 0).long()
+            slot = local_slot[safe_id]
+            rc = replica_count[safe_id]
+            rr = replica_rank[safe_id]
+            rows = torch.arange(ids.shape[0], dtype=torch.int32, device=ids.device).unsqueeze(1)
+            valid = in_range & (slot >= 0) & ((rows % rc) == rr)
+            return tokens, torch.where(valid, w, 0.0), torch.where(valid, slot, -1)
+        local = ids - expert_start
+        valid = (local >= 0) & (local < num_local_experts)
+        return tokens, torch.where(valid, w, 0.0), torch.where(valid, local, -1)
+    if not HAS_TRITON:
+        raise RuntimeError("CUDA routing metadata unpacking requires Triton")
+    out_w = torch.empty(w.shape, dtype=torch.float32, device=packed.device)
+    out_ids = torch.empty(ids.shape, dtype=torch.int32, device=packed.device)
+    if ids.numel():
+        _filter_router_tokens_kernel[(triton.cdiv(ids.numel(), 256),)](
+            w, ids, out_w, out_ids,
+            local_slot, replica_count, replica_rank,
+            w.stride(0), ids.stride(0),
+            SLOTS=ids.numel(), TOP_K=top_k, START=expert_start, COUNT=num_local_experts,
+            NUM_EXPERTS=num_e, USE_EPLB=use_eplb, BLOCK=256,
+        )
+    return tokens, out_w, out_ids
+
+
 def fused_ihc_pre_rmsnorm(
     x: torch.Tensor,
     hc_weight: torch.Tensor,
@@ -429,6 +805,103 @@ def fused_ihc_pre_rmsnorm(
     return out, post
 
 
+def fused_ihc_post_and_pre_rmsnorm(
+    sub_out: torch.Tensor,
+    x: torch.Tensor,
+    post_prev: torch.Tensor,
+    hc_weight: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    magnitude: float,
+    hc_eps: float,
+    ihc_norm_eps: float,
+    rms_eps: float,
+    num_valid_tokens: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Update the iHC carrier in place, then reduce and normalize every row.
+
+    Equivalent to in-place ``hy4_hc_post`` followed by ``fused_ihc_pre_rmsnorm``.
+    The post update rounds to the carrier dtype before either pre reduction.
+    ``num_valid_tokens`` masks only the update, never the pre/RMSNorm outputs;
+    it is a scalar or one-element int32/int64 tensor on the carrier's device.
+    """
+    if x.ndim != 3:
+        raise ValueError("iHC expects [tokens, hc, hidden]")
+    m, hc, hidden = x.shape
+    k_total = hc * hidden
+    if hc <= 0 or hidden <= 0:
+        raise ValueError("iHC channel and hidden dimensions must be positive")
+    if sub_out.shape != (m, hidden) or post_prev.shape != (m, hc):
+        raise ValueError("iHC sub_out/post_prev shapes do not match the carrier")
+    if (hc_weight.shape != (2 * hc, k_total)
+            or hc_scale.shape != (2,) or hc_base.shape != (2 * hc,)
+            or norm_weight.shape != (hidden,)):
+        raise ValueError("iHC/RMSNorm weight shapes do not match the carrier")
+    if any(t.dtype != torch.float32 for t in (post_prev, hc_weight, hc_scale, hc_base)):
+        raise ValueError("iHC post gates, weights, scale and base must be FP32")
+    float_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+    if x.dtype not in float_dtypes or sub_out.dtype != x.dtype:
+        raise ValueError("iHC carrier and sub_out must share a BF16, FP16 or FP32 dtype")
+    if norm_weight.dtype not in float_dtypes:
+        raise ValueError("iHC RMSNorm weight must be BF16, FP16 or FP32")
+    if any(t.device != x.device for t in
+           (sub_out, post_prev, hc_weight, hc_scale, hc_base, norm_weight)):
+        raise ValueError("iHC/RMSNorm tensors must share a device")
+    if num_valid_tokens is not None:
+        if (not isinstance(num_valid_tokens, torch.Tensor)
+                or num_valid_tokens.ndim > 1 or num_valid_tokens.numel() != 1
+                or num_valid_tokens.dtype not in (torch.int32, torch.int64)
+                or num_valid_tokens.device != x.device):
+            raise ValueError("num_valid_tokens must be a scalar or one-element int32/int64 "
+                             "tensor on the carrier device")
+
+    if not HAS_TRITON or not x.is_cuda:
+        _warn_ihc_eager("Triton unavailable" if not HAS_TRITON else "non-CUDA input")
+        updated = (x.float() + post_prev.unsqueeze(-1) * sub_out.float().unsqueeze(1)).to(x.dtype)
+        if num_valid_tokens is not None:
+            valid = (torch.arange(m, device=x.device) < num_valid_tokens).view(-1, 1, 1)
+            updated = torch.where(valid, updated, x)
+        x.copy_(updated)
+        return fused_ihc_pre_rmsnorm(
+            x, hc_weight, hc_scale, hc_base, norm_weight,
+            magnitude=magnitude, hc_eps=hc_eps, ihc_norm_eps=ihc_norm_eps, rms_eps=rms_eps,
+        )
+
+    # A tile belongs to one channel, including for small/nonstandard hidden sizes.
+    block_k = min(256, hidden & -hidden)
+    hc_pow2 = triton.next_power_of_2(hc)
+    num_splits = k_total // block_k
+    partial_stride = 1 + 2 * hc_pow2
+    out = torch.empty((m, hidden), dtype=x.dtype, device=x.device)
+    post = torch.empty((m, hc), dtype=torch.float32, device=x.device)
+    if m == 0:
+        return out, post
+    partial = torch.empty((m, num_splits, partial_stride), dtype=torch.float32, device=x.device)
+    block_m = 8 if m <= 8 else 16
+    _ihc_post_and_pre_stage1_tiled[(triton.cdiv(m, block_m), num_splits)](
+        sub_out, x, post_prev, hc_weight.contiguous(), partial,
+        num_valid_tokens if num_valid_tokens is not None else x, m,
+        sub_out.stride(0), sub_out.stride(1), x.stride(0), x.stride(1), x.stride(2),
+        post_prev.stride(0), post_prev.stride(1),
+        HIDDEN_SIZE=hidden, K_TOTAL=k_total, HC_MULT=hc, HC_POW2=hc_pow2,
+        NUM_SPLITS=num_splits, BLOCK_M=block_m, BLOCK_K=block_k,
+        PARTIAL_STRIDE=partial_stride, HAS_VALID_TOKENS=num_valid_tokens is not None,
+        num_warps=4, enable_fp_fusion=False,
+    )
+    _ihc_pre_stage2_rmsnorm[(m,)](
+        x.contiguous(), partial, hc_scale.contiguous(), hc_base.contiguous(),
+        norm_weight.contiguous(), out, post,
+        HIDDEN_SIZE=hidden, K_TOTAL=k_total, HC_MULT=hc, HC_POW2=hc_pow2,
+        NUM_SPLITS=num_splits, PARTIAL_STRIDE=partial_stride,
+        BLOCK_D=triton.next_power_of_2(hidden), MAGNITUDE=float(magnitude),
+        NORM_EPS=float(ihc_norm_eps), HC_EPS=float(hc_eps), RMS_EPS=float(rms_eps),
+        num_warps=8, enable_fp_fusion=False,
+    )
+    return out, post
+
+
 def fused_hy4_router_topk(
     logits: torch.Tensor,
     bias: torch.Tensor,
@@ -439,10 +912,14 @@ def fused_hy4_router_topk(
     expert_start: Optional[int] = None,
     num_local_experts: Optional[int] = None,
     valid_mask: Optional[torch.Tensor] = None,
+    eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused FP32 sigmoid + selection bias + top-k + renorm (+ optional EP filter)."""
     m, num_experts = logits.shape
-    filter_local = expert_start is not None and num_local_experts is not None
+    filter_local = (
+        (expert_start is not None and num_local_experts is not None)
+        or eplb_tables is not None
+    )
     if (
         not HAS_TRITON
         or not logits.is_cuda
@@ -459,41 +936,98 @@ def fused_hy4_router_topk(
             )
         topk_weights = topk_weights * float(routed_scaling_factor)
         if filter_local:
-            local_ids = topk_indices - int(expert_start)
-            local_mask = (local_ids >= 0) & (local_ids < int(num_local_experts))
+            if eplb_tables is not None:
+                local_slot, replica_count, replica_rank = eplb_tables
+                slot = local_slot[topk_indices]
+                rc = replica_count[topk_indices]
+                rr = replica_rank[topk_indices]
+                rows = torch.arange(m, dtype=torch.int32, device=logits.device).unsqueeze(1)
+                local_mask = (slot >= 0) & ((rows % rc) == rr)
+                local_ids = slot
+            else:
+                local_ids = topk_indices - int(expert_start)
+                local_mask = (local_ids >= 0) & (local_ids < int(num_local_experts))
             if valid_mask is not None:
                 local_mask = local_mask & valid_mask.bool().unsqueeze(-1)
             topk_indices = torch.where(
                 local_mask, local_ids, torch.full_like(local_ids, -1)
-            )
+            ).to(torch.int32)
             topk_weights = topk_weights * local_mask.to(topk_weights.dtype)
         elif valid_mask is not None:
             vm = valid_mask.bool().unsqueeze(-1)
             topk_weights = topk_weights * vm.to(topk_weights.dtype)
         return topk_weights, topk_indices
 
-    logits_c = logits.contiguous()
+    if logits.stride(1) != 1:
+        raise ValueError("Router logits must have contiguous columns")
+    return _fused_hy4_router_topk_cuda(
+        logits.unsqueeze(0),
+        bias,
+        split_k=1,
+        top_k=top_k,
+        norm_topk_prob=norm_topk_prob,
+        routed_scaling_factor=routed_scaling_factor,
+        expert_start=expert_start,
+        num_local_experts=num_local_experts,
+        valid_mask=valid_mask,
+        eplb_tables=eplb_tables,
+    )
+
+
+def _fused_hy4_router_topk_cuda(
+    logits_or_partials: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    split_k: int,
+    top_k: int,
+    norm_topk_prob: bool,
+    routed_scaling_factor: float,
+    expert_start: Optional[int] = None,
+    num_local_experts: Optional[int] = None,
+    valid_mask: Optional[torch.Tensor] = None,
+    eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    _, m, num_experts = logits_or_partials.shape
+    use_eplb = eplb_tables is not None
+    filter_local = (
+        (expert_start is not None and num_local_experts is not None)
+        or use_eplb
+    )
     bias_c = bias.contiguous()
-    out_w = torch.empty((m, top_k), dtype=torch.float32, device=logits.device)
+    out_w = torch.empty((m, top_k), dtype=torch.float32, device=logits_or_partials.device)
     idx_dtype = torch.int32 if filter_local else torch.int64
-    out_i = torch.empty((m, top_k), dtype=idx_dtype, device=logits.device)
+    out_i = torch.empty((m, top_k), dtype=idx_dtype, device=logits_or_partials.device)
     has_vm = valid_mask is not None
-    vm_tensor = valid_mask.to(torch.uint8).contiguous() if has_vm else out_i
+    if has_vm and (valid_mask.shape != (m,) or valid_mask.stride(0) != 1):
+        raise ValueError("Router valid_mask must be a contiguous row mask")
+    vm_tensor = valid_mask if has_vm else out_i
+
+    if m == 0:
+        return out_w, out_i
+
+    if use_eplb:
+        local_slot, replica_count, replica_rank = eplb_tables
+    else:
+        local_slot = replica_count = replica_rank = out_i
 
     block_e = max(2, triton.next_power_of_2(num_experts))
     top_k_pow2 = max(2, triton.next_power_of_2(top_k))
     _hy4_router_topk_kernel[(m,)](
-        logits_c,
+        logits_or_partials,
         bias_c,
         vm_tensor,
         out_w,
         out_i,
-        logits_c.stride(0),
+        local_slot,
+        replica_count,
+        replica_rank,
+        logits_or_partials.stride(0),
+        logits_or_partials.stride(1),
         out_w.stride(0),
         out_i.stride(0),
         float(routed_scaling_factor),
-        int(expert_start) if filter_local else 0,
-        int(num_local_experts) if filter_local else 0,
+        int(expert_start) if (expert_start is not None) else 0,
+        int(num_local_experts) if (num_local_experts is not None) else 0,
         NUM_EXPERTS=num_experts,
         BLOCK_E=block_e,
         TOP_K=top_k,
@@ -501,7 +1035,9 @@ def fused_hy4_router_topk(
         NORM_TOPK_PROB=bool(norm_topk_prob),
         FILTER_LOCAL=filter_local,
         HAS_VALID_MASK=has_vm,
-        num_warps=1,
+        SPLIT_K=split_k,
+        USE_EPLB=use_eplb,
+        num_warps=4 if split_k > 1 else 1,
     )
     return out_w, out_i
 
@@ -526,27 +1062,26 @@ def fused_interleaved_rope_q_and_kv(
         and (half_rope & (half_rope - 1)) == 0
         and kv_a_raw.shape == (n, kv_lora + rope_dim)
     )
-    kv_a_c = kv_a_raw.contiguous()
-    cos_c = cos.contiguous()
-    sin_c = sin.contiguous()
+    if any(t.stride(-1) != 1 for t in (kv_a_raw, cos, sin)):
+        raise ValueError("RoPE inputs must have contiguous columns")
     q_out = torch.empty((n, h_local, rope_dim), dtype=q_rope.dtype, device=q_rope.device)
     new_kv = torch.empty(
         (n, kv_lora + rope_dim), dtype=kv_a_raw.dtype, device=kv_a_raw.device
     )
     _interleaved_rope_q_and_kv_kernel[(n,)](
         q_rope,
-        kv_a_c,
+        kv_a_raw,
         kv_norm_weight.contiguous(),
-        cos_c,
-        sin_c,
+        cos,
+        sin,
         q_out,
         new_kv,
         q_rope.stride(0),
         q_rope.stride(1),
         q_rope.stride(2),
-        kv_a_c.stride(0),
-        cos_c.stride(0),
-        sin_c.stride(0),
+        kv_a_raw.stride(0),
+        cos.stride(0),
+        sin.stride(0),
         q_out.stride(0),
         q_out.stride(1),
         new_kv.stride(0),
@@ -567,21 +1102,22 @@ def fused_sink_sigmoid_gate(
 ) -> torch.Tensor:
     """Fused FP32 learnable sink + pre-``o_proj`` elementwise sigmoid gate."""
     n, h_local, v_dim = o_v.shape
-    gate_c = gate_logits.contiguous()
+    if gate_logits.shape != (n, h_local * v_dim) or gate_logits.stride(1) != 1:
+        raise ValueError("Gate logits must have shape (N, H * V) with contiguous columns")
     out = torch.empty((n, h_local * v_dim), dtype=o_v.dtype, device=o_v.device)
     block_v = max(16, triton.next_power_of_2(v_dim))
     _sink_sigmoid_gate_kernel[(n, h_local)](
         o_v,
         lse_nh,
         sink.contiguous(),
-        gate_c,
+        gate_logits,
         out,
         o_v.stride(0),
         o_v.stride(1),
         o_v.stride(2),
         lse_nh.stride(0),
         lse_nh.stride(1),
-        gate_c.stride(0),
+        gate_logits.stride(0),
         out.stride(0),
         V_DIM=v_dim,
         BLOCK_V=block_v,

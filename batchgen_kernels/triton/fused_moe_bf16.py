@@ -205,13 +205,15 @@ def _hot64_moe_stage1_tma(
         expert = tl.load(expert_ids_ptr + pid_m)
         offs_k = tl.arange(0, BLOCK_K)
         # One accumulator for a gate OR up tile; SwiGLU runs after BF16 storage.
+        tok_rows = slots // TOP_K
+        valid = slots < num_valid_tokens
+        a_ptrs = a_ptr + tok_rows[:, None] * stride_am + offs_k[None, :] * stride_ak
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for ki in range(K // BLOCK_K):
-            a = tl.load(a_ptr + (slots[:, None] // TOP_K) * stride_am
-                        + (ki * BLOCK_K + offs_k[None, :]) * stride_ak,
-                        mask=slots[:, None] < num_valid_tokens, other=0.0)
+            a = tl.load(a_ptrs, mask=valid[:, None], other=0.0)
             b = b_desc.load([expert * (2 * N) + pid_n * BLOCK_N, ki * BLOCK_K])
             acc = tl.dot(a, tl.trans(b), acc)
+            a_ptrs += BLOCK_K * stride_ak
         cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         tl.store(c_ptr + pos[:, None] * stride_cm + cols[None, :], acc.to(c_ptr.dtype.element_ty))
 
@@ -491,18 +493,42 @@ def _compact_weighted_sum_kernel(
     H: tl.constexpr,
     TOP_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    shared_ptr,
+    shared_stride,
+    SHARED_OFFSET: tl.constexpr,
+    SHARED_ROWS: tl.constexpr,
+    SHARED_GROUP_ROWS: tl.constexpr,
+    SHARED_GROUP_STRIDE: tl.constexpr,
+    ROW_ORIGIN: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+    COMPACT: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
     h_offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h_offs < H
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
-        pos = tl.load(dst_pos_ptr + tok * TOP_K + k)
+        if COMPACT:
+            pos = tl.load(dst_pos_ptr + tok * TOP_K + k)
+        else:
+            pos = tok * TOP_K + k
         w = tl.load(topk_w_ptr + tok * TOP_K + k).to(tl.float32)
         if (pos >= 0) & (w != 0.0):
             v = tl.load(c3_ptr + pos.to(tl.int64) * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
             acc += v * w
-    tl.store(out_ptr + tok * H + h_offs, acc.to(out_ptr.dtype.element_ty), mask=h_mask)
+    result = acc.to(out_ptr.dtype.element_ty)
+    if HAS_SHARED:
+        relative = tok + ROW_ORIGIN - SHARED_OFFSET
+        group = relative // SHARED_GROUP_STRIDE
+        within = relative % SHARED_GROUP_STRIDE
+        shared_row = group * SHARED_GROUP_ROWS + within
+        selected = (relative >= 0) & (within < SHARED_GROUP_ROWS) & (shared_row < SHARED_ROWS)
+        if selected:
+            shared = tl.load(shared_ptr + shared_row * shared_stride + h_offs,
+                             mask=h_mask, other=0.0).to(tl.float32)
+            # Match a separately stored routed sum followed by BF16 add_.
+            result = (result.to(tl.float32) + shared).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + tok * H + h_offs, result, mask=h_mask)
 
 
 @triton.jit
@@ -842,6 +868,42 @@ def _stage_gemm(a, b, c, sorted_ids, expert_ids, num_post, top_k, num_valid, con
 _MAX_CHUNK_TOKENS = 4096
 
 
+def _validate_shared_add(shared, x, h, out, offset, group_rows, group_stride):
+    if shared is None:
+        if offset != 0 or group_rows is not None or group_stride is not None:
+            raise ValueError("shared_add row parameters require shared_add")
+        return None
+    if shared.ndim != 2 or shared.shape[1] != h:
+        raise ValueError("shared_add must have shape (R, H)")
+    if shared.dtype != x.dtype or shared.device != x.device:
+        raise ValueError("shared_add must match x dtype and device")
+    if shared.stride(1) != 1 or shared.stride(0) < h:
+        raise ValueError("shared_add must have contiguous columns and nonoverlapping rows")
+    rows = shared.shape[0]
+    group_rows = max(rows, 1) if group_rows is None else group_rows
+    group_stride = group_rows if group_stride is None else group_stride
+    if any(not isinstance(v, int) or isinstance(v, bool) for v in (offset, group_rows, group_stride)):
+        raise ValueError("shared_add row parameters must be integers")
+    if offset < 0 or group_rows <= 0 or group_stride < group_rows or rows % group_rows:
+        raise ValueError("Invalid shared_add row grouping")
+    end = offset + ((rows // group_rows - 1) * group_stride + group_rows if rows else 0)
+    if end > x.shape[0]:
+        raise ValueError("shared_add destination rows exceed output")
+    if out is not None and out.untyped_storage().data_ptr() == shared.untyped_storage().data_ptr():
+        raise ValueError("shared_add must not alias out")
+    return dict(shared_ptr=shared, shared_stride=shared.stride(0),
+                SHARED_OFFSET=offset, SHARED_ROWS=rows, SHARED_GROUP_ROWS=group_rows,
+                SHARED_GROUP_STRIDE=group_stride, ROW_ORIGIN=0, HAS_SHARED=rows > 0)
+
+
+def _shared_launch_args(shared_args, out):
+    if shared_args is not None:
+        return shared_args
+    return dict(shared_ptr=out, shared_stride=out.stride(0), SHARED_OFFSET=0,
+                SHARED_ROWS=0, SHARED_GROUP_ROWS=1, SHARED_GROUP_STRIDE=1,
+                ROW_ORIGIN=0, HAS_SHARED=False)
+
+
 def _validate_moe_out(out: torch.Tensor, x: torch.Tensor, h: int) -> None:
     if out.shape != (x.shape[0], h):
         raise ValueError(f"out.shape must be {(x.shape[0], h)}, got {tuple(out.shape)}")
@@ -856,6 +918,7 @@ def _validate_moe_out(out: torch.Tensor, x: torch.Tensor, h: int) -> None:
 def _fused_moe_bf16_persistent(
     x, w13, w2, topk_weights, topk_ids, *, swiglu_limit,
     out: torch.Tensor | None = None,
+    shared_args: dict | None = None,
 ):
     """Compact resident-expert execution with a device-side active tile count."""
     m, k = x.shape
@@ -873,6 +936,7 @@ def _fused_moe_bf16_persistent(
             and _has_hopper_tma(x.device) and _get_tensor_descriptor_cls() is not None):
         return _fused_moe_bf16_dual_tile_tma(
             x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit, out=out,
+            shared_args=shared_args,
         )
     top_k = topk_ids.shape[1]
     numel = m * top_k
@@ -916,6 +980,7 @@ def _fused_moe_bf16_persistent(
     _compact_weighted_sum_kernel[(m, triton.cdiv(h, 512))](
         c3, dst_pos, topk_weights.float().contiguous(), out,
         m, H=h, TOP_K=top_k, BLOCK_H=512, num_warps=4,
+        COMPACT=True, **_shared_launch_args(shared_args, out),
     )
     return out
 
@@ -923,6 +988,7 @@ def _fused_moe_bf16_persistent(
 def _fused_moe_bf16_dual_tile_tma(
     x, w13, w2, topk_weights, topk_ids, *, swiglu_limit,
     out: torch.Tensor | None = None,
+    shared_args: dict | None = None,
 ):
     """Run single-owner hot/cold experts concurrently, joining before reduction."""
     m, k = x.shape
@@ -951,14 +1017,14 @@ def _fused_moe_bf16_dual_tile_tma(
     descriptor_cls = _get_tensor_descriptor_cls()
     if descriptor_cls is None:
         raise RuntimeError("Dual-tile MoE requires Triton TensorDescriptor")
-    d13_64 = descriptor_cls.from_tensor(w13.view(e * 2 * n, k), [128, 64])
-    d2_64 = descriptor_cls.from_tensor(w2.view(e * h, n), [128, 64])
+    d13_64 = descriptor_cls.from_tensor(w13.view(e * 2 * n, k), [64, 64])
+    d2_64 = descriptor_cls.from_tensor(w2.view(e * h, n), [64, 64])
     d13_16 = descriptor_cls.from_tensor(w13.view(e * 2 * n, k), [64, 64])
     d2_16 = descriptor_cls.from_tensor(w2.view(e * h, n), [128, 64])
     num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
     aux_stream, ev_align, ev_cold = _get_moe_aux_resources(x.device)
     ms = torch.cuda.current_stream(x.device)
-    block_t, align_warps = (512, 8) if numel > 256 else (256, 4)
+    block_t, align_warps = (1024, 8) if numel >= 1024 else ((512, 8) if numel > 256 else (256, 4))
     _align_dual_tile_kernel[(1,)](
         topk_ids.reshape(-1).contiguous(), s64, s16, e64, e16, n64, n16, dst_pos, numel,
         E=e, HOT_THRESH=_DUAL_TILE_HOT_THRESH, BLOCK_E=max(2, triton.next_power_of_2(e)),
@@ -975,7 +1041,7 @@ def _fused_moe_bf16_dual_tile_tma(
             stride_am=x.stride(0), stride_ak=x.stride(1), stride_cm=c2.stride(0),
             SWIGLU_LIMIT=limit, CLAMP_SWIGLU=swiglu_limit is not None,
             BLOCK_M=16, BLOCK_N=64, BLOCK_K=64, GROUP_M=8, NUM_CTAS=cold1_ctas,
-            USE_BASE_OFFSET=True, num_warps=4, num_stages=4,
+            USE_BASE_OFFSET=True, num_warps=4, num_stages=5,
         )
         cold2_ctas = min(2 * num_sms, max_blk16 * triton.cdiv(h, 128))
         _tma_moe_stage2_dual[(cold2_ctas,)](
@@ -985,25 +1051,25 @@ def _fused_moe_bf16_dual_tile_tma(
             USE_BASE_OFFSET=True, num_warps=4, num_stages=4,
         )
         ev_cold.record(aux_stream)
-    hot1_ctas = min(num_sms, max_blk64 * triton.cdiv(2 * n, 128))
+    hot1_ctas = min(2 * num_sms, max_blk64 * triton.cdiv(2 * n, 64))
     _hot64_moe_stage1_tma[(hot1_ctas,)](
         x, d13_64, c1, s64, e64, n64,
         N=n, K=k, num_valid_tokens=numel, TOP_K=top_k,
         stride_am=x.stride(0), stride_ak=x.stride(1), stride_cm=c1.stride(0),
-        BLOCK_M=64, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, NUM_CTAS=hot1_ctas,
-        num_warps=4, num_stages=3,
+        BLOCK_M=64, BLOCK_N=64, BLOCK_K=64, GROUP_M=8, NUM_CTAS=hot1_ctas,
+        num_warps=4, num_stages=4,
     )
     act_ctas = min(2 * num_sms, max_pad64 * triton.cdiv(n, 1024))
     _hot64_swiglu_kernel[(act_ctas,)](
         c1, c2, n64, N=n, SWIGLU_LIMIT=limit, CLAMP_SWIGLU=swiglu_limit is not None,
         BLOCK_N=1024, NUM_CTAS=act_ctas, num_warps=4,
     )
-    hot2_ctas = min(num_sms, max_blk64 * triton.cdiv(h, 128))
+    hot2_ctas = min(2 * num_sms, max_blk64 * triton.cdiv(h, 64))
     _tma_moe_stage2_dual[(hot2_ctas,)](
         c2, d2_64, c3, s64, e64, n64, n64,
         N=h, K=n, num_valid_tokens=numel, stride_am=c2.stride(0), stride_cm=c3.stride(0),
-        BLOCK_M=64, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, NUM_CTAS=hot2_ctas,
-        USE_BASE_OFFSET=False, num_warps=4, num_stages=3,
+        BLOCK_M=64, BLOCK_N=64, BLOCK_K=64, GROUP_M=8, NUM_CTAS=hot2_ctas,
+        USE_BASE_OFFSET=False, num_warps=4, num_stages=4,
     )
     # ms.wait_event(ev_cold) already joins aux_stream back onto ms before any
     # local scratch tensor is freed; calling record_stream(aux_stream) here
@@ -1012,6 +1078,7 @@ def _fused_moe_bf16_dual_tile_tma(
     _compact_weighted_sum_kernel[(m, triton.cdiv(h, 512))](
         c3, dst_pos, topk_weights.float().contiguous(), out,
         m, H=h, TOP_K=top_k, BLOCK_H=512, num_warps=4,
+        COMPACT=True, **_shared_launch_args(shared_args, out),
     )
     return out
 
@@ -1024,6 +1091,7 @@ def _fused_moe_bf16_chunk(
     topk_ids: torch.Tensor,
     *,
     swiglu_limit: float | None,
+    shared_args: dict | None = None,
 ) -> torch.Tensor:
     M = x.shape[0]
     E, N2, _ = w13.shape
@@ -1060,9 +1128,17 @@ def _fused_moe_bf16_chunk(
     _stage_gemm(c2, w2, c3, sorted_ids, expert_ids, num_post, 1, M * top_k, config)
     del c2
 
-    out = moe_weighted_sum_triton(
-        c3.view(M, top_k, H), topk_weights.to(torch.float32)
-    )
+    if shared_args is None:
+        out = moe_weighted_sum_triton(
+            c3.view(M, top_k, H), topk_weights.to(torch.float32)
+        )
+    else:
+        out = torch.empty((M, H), device=x.device, dtype=x.dtype)
+        _compact_weighted_sum_kernel[(M, triton.cdiv(H, 512))](
+            c3, topk_ids, topk_weights.float().contiguous(), out,
+            M, H=H, TOP_K=top_k, BLOCK_H=512, num_warps=4,
+            COMPACT=False, **_shared_launch_args(shared_args, out),
+        )
     del c3
     return out.to(x.dtype)
 
@@ -1076,6 +1152,10 @@ def fused_moe_bf16(
     *,
     swiglu_limit: float | None = None,
     out: torch.Tensor | None = None,
+    shared_add: torch.Tensor | None = None,
+    shared_add_row_offset: int = 0,
+    shared_add_rows_per_group: int | None = None,
+    shared_add_group_stride: int | None = None,
 ) -> torch.Tensor:
     """Fused BF16 MoE forward.
 
@@ -1090,12 +1170,24 @@ def fused_moe_bf16(
         swiglu_limit: optional HY4 clamped-SwiGLU bound (gate clamped to
             ``<= limit``, up clamped to ``[-limit, limit]`` in fp32).
         out: optional contiguous (M, H) output on x's device and in x.dtype.
+        shared_add: optional (R, H) addition, after rounding the routed sum
+            to x.dtype. Must not alias out. Contiguous columns are required.
+        shared_add_row_offset: first destination row for shared_add.
+        shared_add_rows_per_group: consecutive rows per shared group (default R).
+        shared_add_group_stride: destination distance between groups (default
+            rows_per_group). Shared row s is added at offset +
+            (s // rows_per_group) * group_stride + s % rows_per_group.
+
+    Input x may have padded rows: stride(1) == 1 and stride(0) >= K.
+    No activation copy is made for this layout.
 
     Returns:
         (M, H) tensor in x.dtype: sum_k topk_weights[m, k] * expert(x[m]).
     """
     assert x.dim() == 2 and w13.dim() == 3 and w2.dim() == 3
     M, K = x.shape
+    if x.stride(1) != 1 or x.stride(0) < K:
+        raise ValueError("x must have contiguous columns and nonoverlapping rows")
     E, N2, _ = w13.shape
     N = N2 // 2
     H = w2.shape[1]
@@ -1108,6 +1200,10 @@ def fused_moe_bf16(
         raise ValueError("Routing weights and ids must share a nonempty top-k dimension")
     if swiglu_limit is not None and swiglu_limit <= 0:
         raise ValueError(f"swiglu_limit must be positive, got {swiglu_limit!r}")
+    shared_args = _validate_shared_add(
+        shared_add, x, H, out, shared_add_row_offset,
+        shared_add_rows_per_group, shared_add_group_stride,
+    )
     if M == 0:
         return out if out is not None else torch.empty((0, H), dtype=x.dtype, device=x.device)
     if (x.is_cuda and x.dtype == torch.bfloat16
@@ -1117,12 +1213,13 @@ def fused_moe_bf16(
             and N % 64 == 0 and K % 64 == 0):
         return _fused_moe_bf16_persistent(
             x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit,
-            out=out,
+            out=out, shared_args=shared_args,
         )
     _warn_nonpersistent("requires CUDA BF16, E <= 32, slots <= 8192 and N/K divisible by 64")
     if M <= _MAX_CHUNK_TOKENS:
         result = _fused_moe_bf16_chunk(
-            x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit
+            x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit,
+            **({"shared_args": shared_args} if shared_args is not None else {}),
         )
         return result if out is None else out.copy_(result)
     if out is None:
@@ -1137,6 +1234,8 @@ def fused_moe_bf16(
                 topk_weights[start:end],
                 topk_ids[start:end],
                 swiglu_limit=swiglu_limit,
+                **({"shared_args": {**shared_args, "ROW_ORIGIN": start}}
+                   if shared_args is not None else {}),
             )
         )
     return out
