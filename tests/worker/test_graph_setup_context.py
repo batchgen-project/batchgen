@@ -126,7 +126,7 @@ def _worker(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None
         "batchgen.models.openai.gpt_oss_120b.cuda_graph_segments",
         **{name: Segment for name in (
             "FullAttnSegment", "MoESegment", "MoEComputeSegment",
-            "SharedMoEBufferPool", "WholeModelSegment",
+            "SharedMoEBufferPool", "WholeModelSegment", "GroupedBF16MoESegment",
         )},
     )
     attention = SimpleNamespace(cur_batch=[7], max_seqlen=128)

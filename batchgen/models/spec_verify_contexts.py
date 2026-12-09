@@ -6,6 +6,8 @@ from contextvars import ContextVar
 
 import torch
 
+from batchgen.models.glm.glm5.releases import speculative_model_algorithms
+
 from batchgen.contracts.spec_algorithm import CaptureSpec, CapturedHiddenStates
 
 MODULE_CONTRACT = {
@@ -13,6 +15,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "phase",
     "owned_mutable_state": ("_gpt_context", "ServingVerifyContexts.last_topk"),
     "allowed_collaborators": (
+        "batchgen.models.glm.glm5.releases",
         "batchgen.contracts.spec_algorithm",
         "batchgen.models.moonshotai.kimi_linear.layer_body",
         "batchgen.models.glm.glm5.spec_seam",
@@ -224,7 +227,7 @@ class ServingVerifyContexts:
         name = self.model_name.lower().rsplit("/", 1)[-1]
         if name == "gpt-oss-120b":
             return {"verify_context": writer}
-        if name in ("glm-5.3", "glm-5.3-fp8"):
+        if name in speculative_model_algorithms():
             return dict(
                 cache_seqlens=view.state.cache_seqlens + ids.shape[1],
                 primary_slot_indices=self._slots(self.primary, b, ids.device),

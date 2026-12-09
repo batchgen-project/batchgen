@@ -159,6 +159,7 @@ def _row(*, owned, growth, completed=False, decoded_length=10):
         "decoded_length": decoded_length,
         "additional_pages_needed": 0,
         "gpu_pages_allocated": 4,
+        "exclusive_gpu_pages": 4,
         "host_pages_allocated": max(owned, 1),
         "host_owned_pages": owned,
         "kda_record_pages": 0,

@@ -694,15 +694,15 @@ PINS = {
                     "returns": "int",
                 },
                 "get_gpu_pages_for_initial_load": {
-                    "params": ["self"],
+                    "params": ["self", "max_step_tokens", "crossing_reserve_pages"],
                     "returns": "int",
                 },
                 "get_gpu_pages_for_two_page_buffer": {
-                    "params": ["self"],
+                    "params": ["self", "max_step_tokens", "crossing_reserve_pages"],
                     "returns": "int",
                 },
                 "get_additional_gpu_pages_needed": {
-                    "params": ["self"],
+                    "params": ["self", "max_step_tokens", "crossing_reserve_pages", "ctx_upper"],
                     "returns": "int",
                 },
                 "mark_initial_gpu_reservation_done": {
@@ -730,7 +730,13 @@ PINS = {
                     "returns": "None",
                 },
                 "needs_host_kv_growth": {
-                    "params": ["self", "chunk_size", "max_step_tokens", "lookahead_depth"],
+                    "params": [
+                        "self",
+                        "chunk_size",
+                        "max_step_tokens",
+                        "lookahead_depth",
+                        "crossing_reserve_pages"
+                    ],
                     "returns": "bool",
                 },
                 "get_host_growth_pages": {
@@ -738,7 +744,7 @@ PINS = {
                     "returns": "int",
                 },
                 "get_host_pages_for_initial_chunk": {
-                    "params": ["self", "chunk_size"],
+                    "params": ["self", "chunk_size", "max_step_tokens", "crossing_reserve_pages"],
                     "returns": "int",
                 },
                 "is_finished": {

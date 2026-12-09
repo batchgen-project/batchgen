@@ -236,6 +236,9 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                     + _DSA_MOE_WGMMA_EXTENSIONS),
         hopper_extensions=_DSA_FP8_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
     ),
     "glm_moe_dsa_5_2": RuntimeContract(
         modules=("flash_attn_interface", "flash_mla", "libucx"),
@@ -243,6 +246,9 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                     + _DSA_MOE_WGMMA_EXTENSIONS),
         hopper_extensions=_DSA_FP8_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
     ),
     "glm_moe_dsa_5_3": RuntimeContract(
         modules=("flash_attn_interface", "flash_mla", "libucx"),

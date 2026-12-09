@@ -30,6 +30,21 @@ REPO = Path(__file__).resolve().parents[2]
 
 # Frozen by reading the defining sources' AST.
 PINS = {
+    # Shared quantizer remains re-exported by fa3_backend.
+    "batchgen/quantization/act_quant.py": {
+        "act_quant": {
+            "kind": "function",
+            "params": [
+                "x",
+                "block_size",
+                "eps",
+                "num_valid_tokens",
+                "scale_tma_aligned",
+                "use_ue8m0"
+            ],
+            "returns": "Tuple[torch.Tensor, torch.Tensor]"
+        }
+    },
     "batchgen/attention/dsa/aux_indexer_k_writer.py": {
         "write_aux_indexer_k": {
             "kind": "function",
@@ -197,6 +212,7 @@ PINS = {
                 "sinks",
                 "softmax_scale",
                 "sliding_window",
+                "flashinfer_plan"
             ],
             "returns": "Tuple[torch.Tensor, torch.Tensor]",
         },
@@ -213,6 +229,7 @@ PINS = {
                 "sinks",
                 "softmax_scale",
                 "sliding_window",
+                "flashinfer_plan"
             ],
             "returns": "Tuple[torch.Tensor, torch.Tensor]",
         },
@@ -231,6 +248,7 @@ PINS = {
                 "sinks",
                 "softmax_scale",
                 "sliding_window",
+                "flashinfer_plan"
             ],
             "returns": "Tuple[torch.Tensor, Optional[torch.Tensor]]",
         },
@@ -249,6 +267,7 @@ PINS = {
                 "sinks",
                 "softmax_scale",
                 "sliding_window",
+                "flashinfer_plan"
             ],
             "returns": "Tuple[torch.Tensor, torch.Tensor]",
         },
@@ -277,17 +296,6 @@ PINS = {
         },
     },
     "batchgen/attention/mla/fa3_backend.py": {
-        "act_quant": {
-            "kind": "function",
-            "params": [
-                "x",
-                "block_size",
-                "eps",
-                "num_valid_tokens",
-                "scale_tma_aligned",
-            ],
-            "returns": "Tuple[torch.Tensor, torch.Tensor]",
-        },
         "mla_prefill_flashattention3": {
             "kind": "function",
             "params": ["self", "hidden_states", "attention_mask", "position_ids"],
@@ -543,3 +551,14 @@ def test_pinned_signatures_are_unchanged():
                         % (rel, name, suffix, want["returns"], have["returns"])
                     )
     assert not bad, "%r\n%s" % (bad, _RULE)
+
+
+def test_fa3_backend_reexports_the_shared_act_quant():
+    tree = ast.parse((REPO / "batchgen/attention/mla/fa3_backend.py").read_text())
+    assert any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "batchgen.quantization.act_quant"
+        and any(alias.name == "act_quant" and alias.asname is None
+                for alias in node.names)
+        for node in tree.body
+    )

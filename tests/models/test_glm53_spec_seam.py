@@ -385,9 +385,14 @@ def test_no_new_hot_path_host_syncs():
 @pytest.mark.parametrize("k", [1, 3, 15])
 @pytest.mark.parametrize("deployment_length", [128, 32768])
 def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch, k, deployment_length):
-    ns = dict(torch=torch, nn=nn, AttnWrapperBase=nn.Module)
+    class WrapperBase(nn.Module):
+        @staticmethod
+        def current_phase_state():
+            return NS(host_paged_kv_worker_view_aux=NS(is_page_split=True))
+
+    ns = dict(torch=torch, nn=nn, AttnWrapperBase=WrapperBase)
     load_classes("wrappers.py", {"GLM5AttnWrapper"}, ns,
-                 {"forward_verify", "_project_dsa_attn_heads"})
+                 {"forward_verify", "_project_dsa_attn_heads", "_indexer_applies_hadamard"})
     config = tiny_config()
     attn = model_ns["Glm5MLA"](config, 0)
     attn.rotary_emb = lambda *a, **kw: (None, None)
@@ -400,8 +405,18 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
             w8a8_deepgemm=lambda x, xs, w, ws: torch.nn.functional.linear(x, w))
     install(monkeypatch, "batchgen.attention.mla.fused_rmsnorm_rope",
             fused_rmsnorm_rope_with_q_native=lambda compressed, *a, **kw: compressed)
+    quant_tree = ast.parse((ROOT / "batchgen_kernels/attention/dsa/indexer_k_quant.py").read_text())
+    predicate = next(n for n in quant_tree.body
+                     if isinstance(n, ast.FunctionDef) and n.name == "indexer_applies_hadamard")
+    predicate_ns = {}
+    exec(compile(ast.Module(body=[predicate], type_ignores=[]), "indexer_k_quant.py", "exec"), predicate_ns)
+    predicate_inputs = []
+    def resolve_hadamard(*, page_split):
+        predicate_inputs.append(page_split)
+        return predicate_ns["indexer_applies_hadamard"](page_split=page_split)
     install(monkeypatch, "batchgen_kernels.attention.dsa.indexer_k_quant",
-            cache_is_page_split=lambda *a: True)
+            cache_is_page_split=lambda *a: True,
+            indexer_applies_hadamard=resolve_hadamard)
     install(monkeypatch, "batchgen_kernels.attention.dsa.indexer_projection",
             project=lambda x, *a: torch.zeros(x.shape[0], 4))
 
@@ -454,7 +469,11 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
     attn.indexer = nn.Module()
     attn.indexer.k_norm = nn.Identity()
     attn.indexer.index_head_dim = 4
-    attn.indexer._fused_rope_hadamard_or_fallback = lambda x, *a, **kw: x
+    rotations = []
+    def rotate(x, *args, apply_hadamard, **kwargs):
+        rotations.append(apply_hadamard)
+        return x
+    attn.indexer._fused_rope_hadamard_or_fallback = rotate
     attn.indexer.score_and_select_paged = score
     def write_aux(**kw):
         aux_writes.append(kw)
@@ -483,6 +502,8 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
     ctx.kv_callback = lambda *args: callbacks.append(args)
     hidden = torch.randn(rows, 1, 8)
     assert wrapper.forward_verify(hidden, ctx).shape == hidden.shape
+    assert predicate_inputs == [True]
+    assert rotations == [False]
     carried = ctx.topk_indices
     assert carried.dtype == torch.int32
     torch.testing.assert_close(observed_lengths[0], ctx.cache_seqlens)

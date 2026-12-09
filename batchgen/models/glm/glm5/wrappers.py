@@ -1635,7 +1635,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
             ))
             k = indexer._fused_rope_hadamard_or_fallback(
                 k.unsqueeze(1), positions, max_seqlen=context.max_seqlen,
-                apply_hadamard=False,
+                apply_hadamard=self._indexer_applies_hadamard(),
             ).unsqueeze(2)
             aux_k, aux_scales = write_aux_indexer_k(
                 aux_blocked_k=aux_cache, indexer_k=k, page_table=aux_table,

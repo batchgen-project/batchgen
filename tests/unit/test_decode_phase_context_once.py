@@ -70,6 +70,11 @@ class _Worker:
     rank_ctx = SimpleNamespace()
     torch_device = "cpu"
     PAGE_SIZE = 64
+    page_size = 64
+    max_step_tokens = 1
+    crossing_reserve_pages = 0
+    draft_kv_pages_per_seq = 0
+    decode_lifecycle_observer = None
     DECISION_INTERVAL = 128
     enable_prefix_cache = True
     enable_host_kv_eviction = True

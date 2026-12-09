@@ -148,7 +148,8 @@ def _add_seq(pool, table, uuid, global_idx, *, status, req_pages,
     seq = SequenceEntry(
         uuid=uuid,
         global_idx=global_idx,
-        prompt_length=PAGE,
+        # The exact initial budget follows context length, not host capacity.
+        prompt_length=(req_pages - 1) * PAGE,
         max_decode_length=63 * PAGE,
     )
     pool.add_sequence(seq)
@@ -332,7 +333,7 @@ def _shared_prefix_harness(monkeypatch, *, world_size=1):
 def test_local_shared_runs_are_read_from_the_host_page_ids(monkeypatch):
     h = _shared_prefix_harness(monkeypatch)
     runs = decode_entry_module._local_decode_shared_prefix_runs(h.ctx, ["a", "b"])
-    # One page of each reservation stays private even though all four Host
+    # The final writable page stays private even though all four Host
     # pages are shared, so three pages are offered per row; the expectation
     # is the pure planner on exactly those tables.
     planned = decode_entry_module.plan_shared_runs({0: [7, 8, 9], 1: [7, 8, 9]})

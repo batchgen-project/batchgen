@@ -9,6 +9,7 @@ so nothing here needs CUDA; the packer and the L^2 balancer are the real ones.
 """
 
 import ast
+from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
 import functools
 import logging
 import itertools
@@ -24,7 +25,7 @@ from batchgen.decode_dp_group import (
     assign_decode_dp_groups,
     evict_from_decode_dp_group,
 )
-from batchgen.sequence import SequenceEntry
+from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.prefix_reuse.rank_packing import (
     _feature_score,
     pack_groups_for_sharing,
@@ -40,10 +41,6 @@ WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 B = 16  # block tokens
 CHUNK = 131_072
-SequenceStatus = SimpleNamespace(
-    QUEUEING="QUEUEING", IN_PREFILL="IN_PREFILL", EVICTED="EVICTED",
-    IN_DECODE="IN_DECODE", COMPLETED="COMPLETED",
-)
 
 
 @functools.lru_cache(maxsize=1)
@@ -54,8 +51,10 @@ def _worker_class():
 
 
 def _worker_methods(*names):
-    wanted = [node for node in _worker_class().body
-              if isinstance(node, ast.FunctionDef) and node.name in names]
+    wanted = [worker_shaped_method_node(name) if name in delegated_method_names()
+              else next(node for node in _worker_class().body
+                        if isinstance(node, ast.FunctionDef) and node.name == name)
+              for name in names]
     assert len(wanted) == len(names), [node.name for node in wanted]
     module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
     namespace = {"List": List, "Optional": Optional, "torch": torch,
@@ -97,7 +96,8 @@ class _Batch:
 def _seq(uuid, tokens, *, status=SequenceStatus.QUEUEING, group=None):
     seq = SimpleNamespace(
         uuid=uuid, tokens=list(tokens), prompt_length=len(tokens), status=status,
-        decode_dp_group=group, evicted_token_ids=None, evicted_from_dp_group=None,
+        decode_dp_group=group, evicted_token_ids=None,
+        evicted_from_dp_group=group if status == SequenceStatus.EVICTED else None,
     )
     # The resource-scalar writes are owned by SequenceEntry methods; bind the
     # real ones (never re-implemented here) so the production code paths the
@@ -548,6 +548,7 @@ def test_completion_cleanup_clears_the_saved_group():
                 "self": fake,
                 "ctx": ctx,
                 "global_batch": batch,
+                "global_seq_state": {},
                 "sequences_with_gpu_kv": resident,
                 loop.iter.id: ["c"],
             },

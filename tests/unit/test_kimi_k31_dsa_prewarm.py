@@ -320,7 +320,7 @@ def test_prefill_runner_drives_the_real_serving_scorer(k31_config,
         DP._run_prefill_select(shapes, rows, "cpu", fn=_prefill_index_topk())
     seen = set()
     for shape, dtype, contiguous, kwargs in quant_inputs:
-        assert dtype == torch.bfloat16 and contiguous and kwargs == {}
+        assert dtype == torch.bfloat16 and contiguous and kwargs == {"use_ue8m0": False}
         rows = 1
         for d in shape[:-1]:
             rows *= d

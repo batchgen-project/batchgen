@@ -91,78 +91,85 @@ def test_decode_step_resolves_host_kv_metadata_from_batch_sequences():
 # -------------------------------------------------- batched trajectory append
 
 def _readback_helper():
-    tree = ast.parse(ENGINE.read_text())
-    return next(
-        n for n in tree.body
-        if isinstance(n, ast.FunctionDef)
-        and n.name == "complete_decode_step_readback"
-    )
+    tree = ast.parse((ENGINE.parent / "deferred_readback.py").read_text())
+    return next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                and n.name == "read_tokens_and_counts")
 
 
 def test_decode_step_reads_the_sampled_tokens_once_per_step():
     fn = _readback_helper()
-    assert len(_calls(fn, "new_tokens_pinned[:bs].reshape(-1).tolist")) == 1
-    # No per-row readback of the sampled tokens survives in the step loop.
-    assert not _calls(fn, "new_tokens_cpu[i].item")
-    assert not _names(fn, "new_tokens_cpu")
+    assert len(_calls(fn, "self._buffers[slot][:bs].reshape(-1).tolist")) == 1
+    assert not _attributes(fn, "item")
+    finish = _method("_finish_deferred_decode_step")
+    assert len(_calls(finish, "ring.read_tokens_and_counts")) == 1
+    assert len(_calls(finish, "self._consume_deferred_decode_tokens")) == 1
 
 
 def test_decode_step_appends_trajectory_tokens_in_one_batched_call():
-    fn = _readback_helper()
-    batched = _calls(fn, "append_trajectory_tokens")
-    assert len(batched) == 1, "the decode step must append once per step"
-    assert not _calls(fn, "self._append_trajectory_token"), (
-        "a per-row trajectory append is back in the decode step"
-    )
+    fn = _method("_consume_deferred_decode_tokens")
+    batched = _calls(fn, "self._append_trajectory_tokens")
+    assert len(batched) == 1
+    assert not _calls(fn, "self._append_trajectory_token")
+    # One batch per accepted column; vanilla has exactly one column.
+    loop = next(n for n in ast.walk(fn) if isinstance(n, ast.For)
+                and ast.unparse(n.target) == "column")
+    assert ast.unparse(loop.iter) == "range(max(clamped, default=0))"
+    assert batched[0] in list(ast.walk(loop))
 
 
 def test_decode_step_decides_each_row_once_and_keeps_the_completed_row_skip():
-    fn = _readback_helper()
-    completed = _calls(fn, "is_sequence_completed")
-    assert len(completed) == 1, (
-        "the completion predicate must be evaluated once per row, in the "
-        "row-active mask"
-    )
-
-    mask = _assign_to(fn, "row_active")
-    assert len(mask) == 1
-    value = mask[0].value
-    assert isinstance(value, ast.ListComp)
-    assert isinstance(value.elt, ast.UnaryOp)
-    assert isinstance(value.elt.op, ast.Not)
-    assert ast.unparse(value.elt.operand) == "is_sequence_completed(seq)"
-    assert ast.unparse(value.generators[0].iter) == "batch_sequences"
+    fn = _method("_begin_deferred_decode_step")
+    assert len(_calls(fn, "self._is_sequence_completed")) == 1
+    (mask,) = _assign_to(fn, "row_active")
+    assert isinstance(mask.value, ast.ListComp)
+    assert ast.unparse(mask.value.elt) == "not self._is_sequence_completed(seq)"
+    assert ast.unparse(mask.value.generators[0].iter) == "batch_sequences"
+    consume = _method("_consume_deferred_decode_tokens")
+    assert _attributes(consume, "row_active")
 
 
 def test_the_batched_append_receives_only_the_live_rows():
-    fn = _readback_helper()
-    call = _calls(fn, "append_trajectory_tokens")[0]
-    mask = _assign_to(fn, "row_active")[0]
-    assert mask.lineno < call.lineno, (
-        "rows must be classified before any token is appended"
+    fn = _method("_consume_deferred_decode_tokens")
+    (call,) = _calls(fn, "self._append_trajectory_tokens")
+    (rows,) = _assign_to(fn, "rows")
+    assert rows.lineno < call.lineno
+    assert ast.unparse(rows.value.generators[0].ifs[0]) == (
+        "column < clamped[i] and (committed or not self._is_sequence_completed(seq))"
     )
     assert len(call.args) == 2
     for argument in call.args:
-        assert isinstance(argument, ast.ListComp), (
-            "the append must be filtered at the call site, not inside the "
-            "helper"
-        )
-        condition = argument.generators[0].ifs
-        assert [ast.unparse(test) for test in condition] == ["live"]
-        assert "row_active" in ast.unparse(argument.generators[0].iter)
+        assert isinstance(argument, ast.ListComp)
+        assert ast.unparse(argument.generators[0].iter) == "rows"
 
 
 def test_the_per_row_update_loop_still_skips_retired_rows():
-    fn = _readback_helper()
-    loop = next(
-        n for n in ast.walk(fn)
-        if isinstance(n, ast.For)
-        and ast.unparse(n.iter) == "enumerate(zip(batch, batch_sequences))"
-    )
-    guard = loop.body[0]
-    assert isinstance(guard, ast.If)
-    assert ast.unparse(guard.test) == "not row_active[i]"
-    assert isinstance(guard.body[0], ast.Continue)
+    from types import SimpleNamespace
+    from batchgen.sequence import SequenceEntry
+    from tests.worker_method_source import load_worker_methods
+
+    def clamp(ctx, seq, tokens, count):
+        return count, False, None
+
+    consume = load_worker_methods(["_consume_deferred_decode_tokens"], {
+        "CompletionHandler": SimpleNamespace(clamp_accepted_tokens_for_sequence=clamp),
+    })["_consume_deferred_decode_tokens"]
+    for width in (1, 3):
+        live = SequenceEntry("live", global_idx=0, prompt_length=8, max_decode_length=10)
+        retired = SequenceEntry("retired", global_idx=1, prompt_length=8, max_decode_length=10)
+        appended, updates = [], []
+        worker = SimpleNamespace(
+            _make_completion_context=lambda: None,
+            _is_sequence_completed=lambda seq, retired=retired: seq is retired,
+            _append_trajectory_tokens=lambda rows, tokens, appended=appended: appended.append((rows, tokens)),
+            _apply_decode_row_token=lambda seq, token, row, iteration, updates=updates: updates.append((seq, token)),
+        )
+        step = SimpleNamespace(batch_sequences=[live, retired], row_active=[True, False],
+                               advanced=False, local_iteration=1)
+        consume(worker, step, [[10, 11, 12][:width], [20, 21, 22][:width]], [width, width])
+        assert appended == [([live], [token]) for token in [10, 11, 12][:width]]
+        assert updates == [(live, token) for token in [10, 11, 12][:width]]
+        assert (live.decoded_length, retired.decoded_length) == (width, 0)
+        assert step.accepted_counts == (width, 0)
 
 
 def test_the_batched_helper_does_not_decide_which_rows_are_live():

@@ -33,6 +33,11 @@ PINS = {
             "members": {
                 "REPETITION_NGRAM_CHECK_INTERVAL": "64",
                 "max_step_tokens": "1",
+                "crossing_reserve_pages": "0",
+                "draft_kv_pages_per_seq": "0",
+                "decode_lifecycle_observer": "None",
+                "draft_allocation_bytes": "0",
+                "resident_draft_allocation_bytes": "0",
             },
             "public_methods": [
                 "Init",
@@ -218,6 +223,11 @@ PINS = {
                 "enable_decode_preemption",
                 "gpu_memory_frac",
                 "max_model_len",
+                "speculative_algorithm",
+                "speculative_draft_model",
+                "speculative_num_tokens",
+                "speculative_kda_checkpoint_budget_bytes",
+                "decode_page_crossing_reserve",
                 "initial_gpu_page_buffer",
                 "extension_gpu_page_buffer",
                 "decision_frequency_pages",

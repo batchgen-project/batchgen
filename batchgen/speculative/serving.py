@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import torch
 
+from batchgen.models.glm.glm5.releases import speculative_model_algorithms
+
 from batchgen.contracts.spec_algorithm import CaptureSpec
 from batchgen.speculative.composition import (
     AcceptedKVOffload, TargetVerifyAdapter, create_spec_algorithm,
@@ -25,6 +27,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": ("ServingSpecRuntime.algorithm", "ServingSpecRuntime.executor",
                             "ServingSpecRuntime.pending_taps", "ServingSpecRuntime.sequences"),
     "allowed_collaborators": (
+        "batchgen.models.glm.glm5.releases",
         "batchgen.contracts.spec_algorithm", "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
         "batchgen.speculative.vanilla_adapter", "batchgen.speculative.algorithms.eagle3",
         "batchgen.speculative.algorithms.dflash", "batchgen.speculative.algorithms.mtp",
@@ -34,8 +37,7 @@ MODULE_CONTRACT = {
 
 _MODELS = {
     "gpt-oss-120b": ("eagle3", "dflash"),
-    "glm-5.3": ("eagle3", "dflash", "mtp"),
-    "glm-5.3-fp8": ("eagle3", "dflash", "mtp"),
+    **speculative_model_algorithms(),
     "hy4-a49b": ("eagle3", "dflash", "dfly"),
     "hy4": ("eagle3", "dflash", "dfly"),
     "hy4-fp8": ("eagle3", "dflash", "dfly"),

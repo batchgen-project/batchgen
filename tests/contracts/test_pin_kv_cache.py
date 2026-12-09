@@ -606,11 +606,13 @@ PINS = {
                 "destroy",
                 "ensure_cuda_graph_page_table",
                 "export_active_sequence_page_counts",
+                "export_cpu_page_table",
                 "export_layer_page_pointer_table",
                 "extend_pages_for_sequence",
                 "free_page_count",
                 "free_page_count_fast",
                 "free_pages_for_sequences",
+                "get_active_page_table",
                 "get_context_kv_page_ptrs",
                 "get_cuda_graph_page_table",
                 "get_cuda_graph_page_table_state",
@@ -618,6 +620,7 @@ PINS = {
                 "get_kv_tensors",
                 "get_layer_kv_cache",
                 "get_layer_kv_with_page_table",
+                "get_layer_kv_with_scoring_page_table",
                 "get_padded_3d_page_pointers",
                 "get_page_table_version",
                 "get_prefix_gpu_share_stats",
@@ -634,6 +637,7 @@ PINS = {
                 "page_table_slot_index_tensor",
                 "page_table_slot_order",
                 "pool_is_mapped",
+                "prepare_decode_token_write_plan",
                 "prepare_prefill_suffix_append",
                 "rebuild_page_table",
                 "reset_allocations",
@@ -655,7 +659,8 @@ PINS = {
                         "token_indices",
                         "valid_token_widths",
                         "num_valid_tokens",
-                        "scale_tensor"
+                        "scale_tensor",
+                        "prepared_write_plan"
                     ],
                     "returns": "None"
                 },
@@ -899,6 +904,40 @@ PINS = {
                 "page_table_slot_order": {
                     "params": ["self"],
                     "returns": "Optional[List[int]]",
+                },
+                "prepare_decode_token_write_plan": {
+                    "params": [
+                        "self",
+                        "slot_indices",
+                        "token_start_positions",
+                        "batch",
+                        "width",
+                        "token_indices",
+                        "valid_token_widths",
+                        "num_valid_tokens"
+                    ],
+                    "returns": "DecodeTokenWritePlan"
+                },
+                "get_layer_kv_with_scoring_page_table": {
+                    "params": [
+                        "self",
+                        "layer_idx"
+                    ],
+                    "returns": "Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]"
+                },
+                "export_cpu_page_table": {
+                    "params": [
+                        "self",
+                        "sequence_ids"
+                    ],
+                    "returns": "torch.Tensor"
+                },
+                "get_active_page_table": {
+                    "params": [
+                        "self",
+                        "sequence_ids"
+                    ],
+                    "returns": "torch.Tensor"
                 },
             },
         },

@@ -79,6 +79,9 @@ class Glm5Release:
     # Tokenizer type (chat template identity) in the tokenizer registry.
     tokenizer_type: str
     geometry: Glm5Geometry
+    # Release capabilities are independent of the attention geometry.
+    speculative_algorithms: Tuple[str, ...] = ()
+    blackwell_runtime: bool = False
 
     @property
     def version(self) -> str:
@@ -114,7 +117,8 @@ GLM52_GEOMETRY = Glm5Geometry(
 # Most-specific first: "GLM-5" is a substring of every "GLM-5.x", so the
 # substring-matched tables generated below must try every minor before it.
 GLM5_RELEASES: Tuple[Glm5Release, ...] = (
-    Glm5Release("3", "glm_moe_dsa_5_3", "GLM53Config", "glm_moe_dsa_5_3", GLM52_GEOMETRY),
+    Glm5Release("3", "glm_moe_dsa_5_3", "GLM53Config", "glm_moe_dsa_5_3", GLM52_GEOMETRY,
+                speculative_algorithms=("eagle3", "dflash", "mtp"), blackwell_runtime=True),
     Glm5Release("2", "glm_moe_dsa_5_2", "GLM52Config", "glm_moe_dsa_5_2", GLM52_GEOMETRY),
     # GLM-5.1 shares GLM-5's model_type and config class; only its chat
     # template differs.
@@ -266,3 +270,12 @@ def same_geometry_pairs() -> Tuple[Tuple[Glm5Release, Glm5Release], ...]:
         for b in GLM5_RELEASES[i + 1:]
         if a.geometry == b.geometry
     )
+
+
+def speculative_model_algorithms() -> Dict[str, Tuple[str, ...]]:
+    """Exact short aliases of releases with a serving speculative provider."""
+    return {
+        alias: release.speculative_algorithms
+        for release in GLM5_RELEASES if release.speculative_algorithms
+        for alias in host_kv_identifiers(release) if "/" not in alias
+    }
