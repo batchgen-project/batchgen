@@ -144,8 +144,9 @@ def target_model(shape, target):
     method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'get_spec_target_interface')
     namespace = dict(partial=partial)
     if shape is HY:
-        from batchgen.models.hy.hy_v4.model import project_lm_head
+        from batchgen.models.hy.hy_v4.model import project_lm_head, project_lm_head_greedy
         namespace['project_lm_head'] = project_lm_head
+        namespace['project_lm_head_greedy'] = project_lm_head_greedy
         head = torch.nn.Linear(shape.hidden, 23, bias=True, dtype=torch.float32)
         with torch.no_grad():
             head.weight.zero_()

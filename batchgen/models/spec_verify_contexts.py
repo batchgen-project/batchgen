@@ -72,6 +72,13 @@ class BoundedVerifyWriter:
         )
         self.capture(self.view, layer=layer, k=k, v=v, scales=scales, auxiliary=auxiliary)
 
+    def capture_graph(self, layer, k, v=None, scales=None, *, auxiliary=False):
+        """Retain replay snapshots already written with the same per-row mask."""
+        b, width = len(self.view.plan.batch_key), self.view.draft_k + 1
+        if k.shape[:2] != (b, width) or (scales is not None and scales.shape != (b, width)):
+            raise ValueError("HY4 graph KV capture must preserve [B, W] row order")
+        self.capture(self.view, layer=layer, k=k, v=v, scales=scales, auxiliary=auxiliary)
+
 
 class ServingVerifyContexts:
     def __init__(self, *, model, model_name, primary, auxiliary, capture, max_seqlen,
@@ -91,11 +98,17 @@ class ServingVerifyContexts:
             self.kda_state_manager = self.interface.kda_state_manager
         self.selection_history = {}
         self.committed_topk = {}
+        self._target_kv_query = None
+        self._target_kv_tables = {}
+        self._target_kv_buffers = {}
 
     def bind_rows(self, entries, lengths, device):
         self.last_topk.clear()
         self.selection_history.clear()
         self.committed_topk.clear()
+        self._target_kv_query = None
+        self._target_kv_tables.clear()
+        self._target_kv_buffers.clear()
         config = self.model.config
         dfly = getattr(config, "dfly_config", {})
         layers = tuple(dfly.get("dfly_target_index_layer", ()))
@@ -195,6 +208,15 @@ class ServingVerifyContexts:
     def target_kv(self, view, *, kv_layer, index_layer, query_positions):
         from batchgen.speculative.algorithms.mtp import DflyTargetKV
         config = self.model.config
+        # The five drafter layers share one query block and page-table row
+        # binding. Retain sources with the cache so tensor identities cannot
+        # be recycled, and rebuild on the very next proposal.
+        if self._target_kv_query is not query_positions:
+            self._target_kv_query = query_positions
+            self._target_kv_tables = {}
+            self._target_kv_slots = self._slots(
+                self.primary, query_positions.shape[0], query_positions.device,
+            ).long()
         selected = self.selected(view, query_positions, index_layer)
         # DFly shares the committed target selection across its query block.
         # Keep exactly that sparse context, never expand the model context length.
@@ -205,13 +227,27 @@ class ServingVerifyContexts:
         unique[:, 1:] = keys[:, 1:] != keys[:, :-1]
         valid = unique & (keys >= 0) & (keys < view.state.cache_seqlens[:, None])
         blocked, _, table = self.primary.get_layer_kv_with_page_table(kv_layer)
-        table = table.index_select(0, self._slots(self.primary, keys.shape[0], keys.device).long())
+        table_key = id(table)
+        if table_key not in self._target_kv_tables:
+            self._target_kv_tables[table_key] = (table, table.index_select(0, self._target_kv_slots))
+        table = self._target_kv_tables[table_key][1]
         safe = torch.where(valid, keys, 0)
         page_size = self.primary.config.page_size_tokens
         pages = table.gather(1, safe // page_size).long()
-        torch._assert_async(((pages >= 0) | ~valid).all(), "selected target KV page is not resident")
-        values = blocked[pages.clamp_min(0), safe % page_size, 0]
-        values = torch.where(valid[..., None], values, 0)
+        torch._assert_async((((pages >= 0) & (pages < blocked.shape[0])) | ~valid).all(),
+                            "selected target KV page is not resident")
+        shape = (*keys.shape, blocked.shape[-1])
+        buffer_key = (kv_layer, index_layer)
+        values = self._target_kv_buffers.get(buffer_key)
+        if values is None or values.shape != shape:
+            # One workspace per draft layer/cohort; the next proposal reuses
+            # it only after every draft layer has consumed the current block.
+            values = blocked.new_empty(shape)
+            self._target_kv_buffers[buffer_key] = values
+        indices = torch.where(valid, pages * page_size + safe % page_size, 0)
+        torch.index_select(blocked.view(-1, blocked.shape[-1]), 0, indices.reshape(-1),
+                           out=values.view(-1, blocked.shape[-1]))
+        values.masked_fill_(~valid[..., None], 0)
         latent, rope = values.split((config.kv_lora_rank, config.qk_rope_head_dim), -1)
         mask = valid[:, None] & (keys[:, None] <= query_positions[..., None])
         return DflyTargetKV(latent, rope, mask)
@@ -241,6 +277,15 @@ class ServingVerifyContexts:
                 kv_writer=writer.write, topk_callback=self._save_topk,
             )
         if name in ("hy4-a49b", "hy4", "hy4-fp8"):
+            if ids.is_cuda:
+                from batchgen.models.hy.hy_v4.serving_attn import HyV4VerifyGraphContext
+
+                return dict(prefix_lengths=view.state.cache_seqlens,
+                            valid_token_widths=view.write_widths,
+                            verify_context=HyV4VerifyGraphContext(
+                                self.primary, self.auxiliary, self._hy_max_active_seqlen(view),
+                                writer.capture_graph, self.last_topk,
+                            ), capture_collapse_ihc=self.collapse_ihc)
             return dict(prefix_lengths=view.state.cache_seqlens,
                         valid_token_widths=view.write_widths,
                         attention_contexts=self._hy_contexts(view, writer),
@@ -286,9 +331,10 @@ class ServingVerifyContexts:
         self.last_topk["target"] = None if indices is None else indices.to(torch.int32)
 
     def _hy_contexts(self, view, writer):
-        from batchgen.models.hy.hy_v4.serving_attn import HyV4VerifyAttentionContext
+        from batchgen.models.hy.hy_v4.serving_attn import HyV4VerifyAttentionContext, verify_causal_lengths
 
         width = view.draft_k + 1
+        positions = verify_causal_lengths(view.state.cache_seqlens, width) - 1
         result = []
         slots = self._slots(self.primary, len(view.plan.batch_key), view.state.cache_seqlens.device).long()
         cached_tables = {}
@@ -305,7 +351,8 @@ class ServingVerifyContexts:
             select = None
             if self.model.config.indexer_types[idx] == "full":
                 def select(q, hidden, cos, sin, lengths, layer_idx=idx, module=attn):
-                    return self._hy_select(view, writer, layer_idx, module, q, hidden, cos, sin, lengths)
+                    return self._hy_select(view, writer, layer_idx, module, q, hidden, cos, sin, lengths,
+                                           positions=positions)
             result.append(HyV4VerifyAttentionContext(
                 k, cached_tables[key][1],
                 write, select, getattr(layer.self_attn, "tp_comm", None),
@@ -330,20 +377,24 @@ class ServingVerifyContexts:
         page = self.auxiliary.config.page_size_tokens
         return min(self.max_seqlen, ((bound + page - 1) // page) * page)
 
-    def _hy_select(self, view, writer, idx, module, q, hidden, cos, sin, lengths):
+    def _hy_select(self, view, writer, idx, module, q, hidden, cos, sin, lengths, *, positions=None):
         from batchgen.models.hy.hy_v4.serving_indexer import (
-            ensure_rotary_tables, write_decode_index_keys_fp8, score_decode_long_rows,
+            ensure_rotary_tables, write_decode_index_keys_fp8, score_decode_long_rows, dense_causal_topk,
         )
 
         aux, _, table = self.auxiliary.get_layer_kv_with_scoring_page_table(idx)
         slots = self._slots(self.auxiliary, len(view.plan.batch_key), hidden.device).repeat_interleave(view.draft_k + 1)
         host_max_seqlen = self._hy_max_active_seqlen(view)
-        cos_table, sin_table = ensure_rotary_tables(module.rotary_emb, host_max_seqlen, hidden.device)
+        # Finished queries still have distinct rotary positions beyond their
+        # committed prefix, even though both paged writes are suppressed.
+        cos_table, sin_table = ensure_rotary_tables(
+            module.rotary_emb, self.max_seqlen + view.draft_k + 1, hidden.device,
+        )
         # Quantize through the released fused operator; -1 slots suppress its
         # store. The sole actual store below uses the per-sequence width mask.
         fp8, scales = write_decode_index_keys_fp8(
             module.indexer, hidden, cos_cache=cos_table, sin_cache=sin_table,
-            positions=(lengths - 1).clamp_min(0), aux_blocked_k=aux,
+            positions=(lengths - 1).clamp_min(0) if positions is None else positions, aux_blocked_k=aux,
             aux_page_table=table, slot_indices=torch.full_like(slots, -1),
             page_size=self.auxiliary.config.page_size_tokens,
         )
@@ -352,8 +403,7 @@ class ServingVerifyContexts:
         if host_max_seqlen <= index_topk:
             # The physical transform already selects this dense causal prefix
             # for short rows. Keep keys/scales above for later long-context steps.
-            positions = torch.arange(index_topk, dtype=torch.int32, device=hidden.device)
-            topk = torch.where(positions[None, :] < lengths[:, None], positions[None, :], -1)
+            topk = dense_causal_topk(lengths, index_topk)
         else:
             # Preserve HY's per-head dynamic Q quantization and gate scale fold.
             topk = score_decode_long_rows(

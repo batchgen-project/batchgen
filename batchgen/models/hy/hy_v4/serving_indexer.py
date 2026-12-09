@@ -68,11 +68,16 @@ def write_decode_index_keys_fp8(
     scales_out: Optional[torch.Tensor] = None,
     num_valid_tokens: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fused LayerNorm + leading-64 interleaved RoPE + FP8 e4m3 quant + page-split write."""
+    """Quantize every row; negative slots suppress only the paged store.
+
+    ``num_valid_tokens`` suppresses the padded suffix. Non-contiguous finished
+    or capped rows MUST also carry slot -1. The kernel checks that sentinel
+    before reading token indices or the page table, while still filling the
+    row-local FP8/scales outputs used by deferred host offload.
+    """
     from batchgen_kernels.attention.dsa.indexer.indexer_k_norm_rope_write_fp8 import (
         fused_indexer_k_norm_rope_write_fp8,
     )
-
     k_raw = F.linear(hidden_2d, indexer.wk.weight).to(torch.bfloat16).contiguous()
     pos_i32 = positions.to(device=k_raw.device, dtype=torch.int32).contiguous()
     return fused_indexer_k_norm_rope_write_fp8(
@@ -93,6 +98,12 @@ def write_decode_index_keys_fp8(
         scales_out=scales_out,
         num_valid_tokens=num_valid_tokens,
     )
+
+
+def dense_causal_topk(lengths: torch.Tensor, topk: int) -> torch.Tensor:
+    """Exact dense indexer contract: ascending causal prefix and int32 -1 padding."""
+    keys = torch.arange(topk, dtype=torch.int32, device=lengths.device)
+    return torch.where(keys[None] < lengths[:, None], keys[None], -1)
 
 
 def project_index_q_and_gates(
