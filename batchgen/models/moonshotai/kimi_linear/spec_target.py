@@ -15,6 +15,7 @@ import torch
 
 from batchgen.contracts.spec_algorithm import DraftParallelLayout
 from .layer_body import validate_hidden_capture
+from .spec_kda_validation import FusedVerifyValidation, bind_fused_verify_decode
 from .kda_spec_verify import (
     KDAVerifyInputs,
     kda_advance_accepted_only,
@@ -29,6 +30,8 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
         "batchgen.models.moonshotai.kimi_linear.layer_body",
+        "batchgen.models.moonshotai.kimi_linear.spec_kda_validation",
+        "batchgen.models.moonshotai.kimi_linear.verify_cuda_graph",
         "batchgen.models.moonshotai.kimi_linear.kda_spec_verify",
         "batchgen.models.moonshotai.kimi_linear.dsa_decode",
         "batchgen.models.moonshotai.kimi_linear.serving_modules",
@@ -64,7 +67,7 @@ class KimiSpecVerifyResult:
 
 
 class _VerifyContext:
-    def __init__(self, owner, manager, slots, batch, width, tier, mla_inputs, mla_fn, valid_token_widths=None):
+    def __init__(self, owner, manager, slots, batch, width, tier, mla_inputs, mla_fn, valid_token_widths=None, *, lease=True):
         self.owner = owner
         self.manager = manager
         # The runtime may refresh its static slot buffer after verify. Retain
@@ -95,29 +98,41 @@ class _VerifyContext:
         if sorted(self.layer_rows.values()) != list(range(manager.config.num_kda_layers)):
             raise ValueError("model KDA layers must cover the manager's physical rows exactly")
         self.workspace = None
+        self._validation = None
         if tier == "checkpoint":
             self.workspace = manager.get_spec_checkpoint_workspace().for_verify(batch, width)
-        manager.begin_speculative_verify(self)
+            self._validation = FusedVerifyValidation(
+                self.workspace, (manager.get_recurrent_tensors(), *manager.get_conv_tensors()),
+                batch, width)
+        self.require_fused = False
+        if lease:
+            manager.begin_speculative_verify(self)
+
+    def _fused_unavailable(self, reason):
+        if self.require_fused:
+            from .verify_cuda_graph import VerifyGraphUnavailable
+            raise VerifyGraphUnavailable(f"fused KDA coverage_gap: {reason}")
+        _warn_fused_verify_gap(reason)
 
     def _fused_checkpoint_verify(self, attn, pools, physical, mixed_qkv, g, beta, z):
         """Run AOT token steps on transaction-owned scratch, never live pools."""
         from .serving_modules import _kda_fused_conv_args, _kda_o_norm_eps
 
         if self._fused_import_error is not None:
-            _warn_fused_verify_gap(self._fused_import_error)
+            self._fused_unavailable(self._fused_import_error)
             return None
         try:
-            from batchgen_kernels.attention.kda_fused_decode import coverage_gap, kda_fused_decode
+            from batchgen_kernels.attention.kda_fused_decode import coverage_gap
         except ImportError as exc:
             self._fused_import_error = f"kda_fused_decode import: {exc}"
-            _warn_fused_verify_gap(self._fused_import_error)
+            self._fused_unavailable(self._fused_import_error)
             return None
         conv_args = tuple(_kda_fused_conv_args(conv)
                           for conv in (attn.q_conv1d, attn.k_conv1d, attn.v_conv1d))
         if any(args is None for args in conv_args):
             missing = ", ".join(name for name, args in zip(
                 ("q_conv1d", "k_conv1d", "v_conv1d"), conv_args) if args is None)
-            _warn_fused_verify_gap(f"{missing} weight/bias not in native fp32 [channels, 4] layout")
+            self._fused_unavailable(f"{missing} weight/bias not in native fp32 [channels, 4] layout")
             return None
         (wq, bq), (wk, bk), (wv, bv) = conv_args
         batch, width = self.batch, self.width
@@ -136,47 +151,50 @@ class _VerifyContext:
             self._work_slots = torch.where(
                 self.slots >= 0, torch.arange(batch, dtype=torch.int32, device=self.slots.device), -1)
             self._clamped_slots = self.slots.to(torch.long).clamp(min=0)
+            self._validation.check_sources(self._fused_work)
         elif geometry != self._fused_pool_geometry:
             raise ValueError("KDA layers must share speculative working-state geometry")
         work_rec, work_cq, work_ck, work_cv = self._fused_work
-        mixed_qkv_bw = mixed_qkv.view(batch, width, 3 * heads * dim)
-        f_bw = g.view(batch, width, heads * dim)
-        beta_bw = beta.view(batch, width, heads)
-        z_bw = z.view(batch, width, heads * dim)
-        gap = coverage_gap(
-            mixed_qkv_bw[:, 0], f_bw[:, 0], beta_bw[:, 0], work_cq, work_ck, work_cv,
-            wq, wk, wv, bq, bk, bv, attn.A_log, attn.dt_bias, z_bw[:, 0], attn.o_norm.weight,
+        # Materialize four step-major slabs once; each token view is contiguous.
+        mixed_qkv_wb = mixed_qkv.view(batch, width, 3 * heads * dim).transpose(0, 1).contiguous()
+        f_wb = g.view(batch, width, heads * dim).transpose(0, 1).contiguous()
+        beta_wb = beta.view(batch, width, heads).transpose(0, 1).contiguous()
+        z_wb = z.view(batch, width, heads * dim).transpose(0, 1).contiguous()
+        self._validation.check_sources((mixed_qkv, g, beta, z))
+        gap = self._validation.coverage_gap(coverage_gap, (
+            mixed_qkv_wb[0], f_wb[0], beta_wb[0], work_cq, work_ck, work_cv,
+            wq, wk, wv, bq, bk, bv, attn.A_log, attn.dt_bias, z_wb[0], attn.o_norm.weight,
             work_rec, self._work_slots,
-        )
+        ))
         if gap is not None:
-            _warn_fused_verify_gap(gap)
+            self._fused_unavailable(gap)
             return None
+        if self.owner._fused_verify_decode is None:
+            try:
+                self.owner._fused_verify_decode = bind_fused_verify_decode()
+            except (ImportError, AttributeError) as exc:
+                self._fused_import_error = f"kda_fused_decode extension: {exc}"
+                self._fused_unavailable(self._fused_import_error)
+                return None
         checkpoints = self.workspace.layer(physical)
-        sources = (*pools, *self._fused_work, mixed_qkv, g, beta, z)
-        for i, (checkpoint, pool) in enumerate(zip(checkpoints, pools)):
-            if any(torch._C._overlaps(checkpoint, t) for t in (*sources, *checkpoints[:i])):
-                raise ValueError("checkpoint buffers must have independent storage")
-            if (checkpoint.shape != (batch, width, *pool.shape[1:])
-                    or checkpoint.dtype != pool.dtype or checkpoint.device != pool.device):
-                raise ValueError("checkpoint workspace does not match the verify geometry")
         for pool, work in zip(pools, self._fused_work):
             torch.index_select(pool, 0, self._clamped_slots, out=work)
         out = torch.empty((batch, width, heads * dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
         onorm_eps = _kda_o_norm_eps(attn)
         for step in range(width):
             try:
-                value = kda_fused_decode(
-                    mixed_qkv_bw[:, step].contiguous(), f_bw[:, step].contiguous(),
-                    beta_bw[:, step].contiguous(), work_cq, work_ck, work_cv,
+                value = self.owner._fused_verify_decode(
+                    mixed_qkv_wb[step], f_wb[step],
+                    beta_wb[step], work_cq, work_ck, work_cv,
                     wq, wk, wv, bq, bk, bv, attn.A_log, attn.dt_bias,
-                    z_bw[:, step].contiguous(), attn.o_norm.weight, work_rec, self._work_slots,
+                    z_wb[step], attn.o_norm.weight, work_rec, self._work_slots,
                     scale=dim ** -0.5, onorm_eps=onorm_eps, lower_bound=attn.gate_lower_bound,
                 )
             except (ImportError, AttributeError) as exc:
                 # The Python wrapper loads the AOT image lazily on its first
                 # call. Live pools are still pristine, so fallback is safe.
                 self._fused_import_error = f"kda_fused_decode extension: {exc}"
-                _warn_fused_verify_gap(self._fused_import_error)
+                self._fused_unavailable(self._fused_import_error)
                 return None
             out[:, step].copy_(value)
             for checkpoint, work in zip(checkpoints, self._fused_work):
@@ -193,7 +211,8 @@ class _VerifyContext:
         if not layer.is_linear_attn:
             step = self.mla_fn(
                 attn, hidden_states, layer_idx=layer.layer_idx,
-                **self.mla_inputs[layer.layer_idx],
+                **{key: value for key, value in self.mla_inputs[layer.layer_idx].items()
+                   if key != "writer_capture"},
             )
             self.mla_outputs[layer.layer_idx] = step
             return step.attn_output
@@ -209,9 +228,12 @@ class _VerifyContext:
         pools = (self.manager.get_recurrent_tensors()[physical],
                  *(pool[physical] for pool in self.manager.get_conv_tensors()))
         out = None
-        if (self.tier == "checkpoint" and mixed_qkv is not None and hidden_states.is_cuda
+        if (self.tier == "checkpoint" and mixed_qkv is not None
+                and (hidden_states.is_cuda or self.require_fused)
                 and bool(getattr(attn, "use_full_rank_gate", False))):
             out = self._fused_checkpoint_verify(attn, pools, physical, mixed_qkv, g, beta, z)
+        if out is None and self.require_fused:
+            self._fused_unavailable(f"mixed projection or full-rank gate missing at layer {layer.layer_idx}")
         if out is None:
             out = self._tensor_verify(attn, pools, physical, q, k, v, g, beta, z)
         if self.valid_token_widths is not None:
@@ -291,6 +313,11 @@ class KimiSpecTargetInterface:
         self._pending = None
         self._ffn_ops = self._bind_ffn_ops()
         self.checkpoint_budget_bytes = 0
+        self.verify_graph = None
+        self._fused_verify_decode = None
+        self._graph_unavailable_reason = "verify graph was not prepared before readiness"
+        self._graph_warnings = set()
+        self._graph_prepare_attempted = False
 
     def reserve_speculative_state(self, *, max_batch, max_verify_width,
                                   checkpoint_budget_bytes):
@@ -312,6 +339,74 @@ class KimiSpecTargetInterface:
             raise RuntimeError("KDA checkpoint allocation disagrees with its exact byte budget")
         self.checkpoint_budget_bytes = workspace.allocated_bytes
         return workspace.allocated_bytes
+
+    def _warn_verify_graph(self, reason):
+        if reason not in self._graph_warnings:
+            logger.warning("Kimi verify CUDA graph unavailable; using eager checkpoint verify: %s", reason)
+            self._graph_warnings.add(reason)
+
+    @torch.no_grad()
+    def prewarm_verify_graphs(self, *, primary, auxiliary, width, max_batch, max_seqlen,
+                             capture_spec, buckets=(1, 2, 4, 8, 16, 32)):
+        """Called by startup after real paged storage is bound, before readiness."""
+        from .verify_cuda_graph import (KimiVerifyGraphRunner, VerifyGraphUnavailable,
+                                        startup_graph_consensus)
+
+        if self._graph_prepare_attempted:
+            return
+        self._graph_prepare_attempted = True
+        manager = self.kda_state_manager
+        if manager.device.type != "cuda":
+            return
+        graph, reason = None, None
+        try:
+            if auxiliary is None:
+                raise VerifyGraphUnavailable("DSA auxiliary KV manager is missing")
+            capacity = manager.get_spec_checkpoint_workspace().capacity_tokens // width
+            available = tuple(b for b in buckets if b <= min(max_batch, capacity))
+            if not available:
+                raise VerifyGraphUnavailable("checkpoint budget cannot hold a verify graph bucket")
+            metadata = {}
+            starts = torch.zeros(1, dtype=torch.int32, device=manager.device)
+            for layer in self.model.model.layers:
+                if layer.is_linear_attn:
+                    continue
+                idx = layer.layer_idx
+                k, _ = primary.get_layer_kv_cache(idx)
+                aux, _ = auxiliary.get_layer_kv_cache(idx)
+                table = primary.get_cuda_graph_page_table()
+                atable = auxiliary.get_cuda_graph_page_table()
+                metadata[idx] = dict(
+                    start_positions=starts, valid_token_widths=starts,
+                    num_valid_sequences=starts, page_table=table, aux_page_table=atable,
+                    blocked_k=k, aux_blocked_k=aux,
+                    page_size_tokens=primary.config.page_size_tokens,
+                    aux_page_size=auxiliary.config.page_size_tokens, max_seqlen=max_seqlen)
+            graph = KimiVerifyGraphRunner(self, width=width, buckets=available,
+                                         metadata=metadata, capture_spec=capture_spec,
+                                         context_factory=_VerifyContext)
+            graph.validate_fused_kda()
+        except VerifyGraphUnavailable as exc:
+            reason = str(exc)
+        reason = startup_graph_consensus(reason, manager.device)
+        if reason is not None:
+            if graph is not None:
+                graph.release()
+            self._graph_unavailable_reason = reason
+            self._warn_verify_graph(reason)
+            return False
+        try:
+            graph.capture()
+        except VerifyGraphUnavailable as exc:
+            reason = str(exc)
+        reason = startup_graph_consensus(reason, manager.device)
+        if reason is not None:
+            graph.release()
+            self._graph_unavailable_reason = reason
+            self._warn_verify_graph(reason)
+            return False
+        self.verify_graph = graph
+        return True
 
     def _bind_ffn_ops(self):
         """Setup-time binding: refuse unconfigured/streamed MoE before verify.
@@ -414,6 +509,8 @@ class KimiSpecTargetInterface:
         tier = manager.select_speculative_kda_tier(
             batch, width, checkpoint_budget_bytes=checkpoint_budget_bytes
         )
+        use_graph = (tier == "checkpoint" and mla_verify_fn is None
+                     and (input_ids if inputs_embeds is None else inputs_embeds).is_cuda)
         if mla_verify_fn is None:
             from .dsa_decode import dsa_verify_multi_token
 
@@ -423,12 +520,28 @@ class KimiSpecTargetInterface:
         )
         self._pending = context
         try:
-            output = self.model.model(
-                input_ids=input_ids, inputs_embeds=inputs_embeds,
-                capture_layer_indices=capture_layer_indices,
-                capture_buffers=capture_buffers, capture_spec=capture_spec, spec_verify_context=context,
-            )
-            hidden, captures = output if capture_layer_indices else (output, {})
+            graph_output = None
+            if use_graph:
+                from .verify_cuda_graph import VerifyGraphUnavailable
+
+                if self.verify_graph is None:
+                    self._warn_verify_graph(self._graph_unavailable_reason)
+                else:
+                    try:
+                        graph_output = self.verify_graph.replay(
+                            context, input_ids=input_ids, inputs_embeds=inputs_embeds,
+                            capture_spec=capture_spec, capture_buffers=capture_buffers)
+                    except VerifyGraphUnavailable as exc:
+                        self._warn_verify_graph(str(exc))
+            if graph_output is None:
+                output = self.model.model(
+                    input_ids=input_ids, inputs_embeds=inputs_embeds,
+                    capture_layer_indices=capture_layer_indices,
+                    capture_buffers=capture_buffers, capture_spec=capture_spec, spec_verify_context=context,
+                )
+                hidden, captures = output if capture_layer_indices else (output, {})
+            else:
+                hidden, captures = graph_output
             # Keep the callable module and its TP collectives/hooks. A one-token
             # row per query prevents the serving last-token hook dropping S-1.
             logits = self.lm_head(hidden.reshape(batch * width, 1, hidden.shape[-1]))

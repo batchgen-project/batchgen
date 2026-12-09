@@ -7955,7 +7955,9 @@ class BatchGenWorker:
 		# still runs that prewarm here, before readiness.
 		if capture:
 			startup_work = self._capture_startup_decode_graphs
-		elif self._spec_settings is None and self._manager_decode_prewarm_compiles_kernels():
+		elif self._spec_settings is not None:
+			startup_work = self._prewarm_startup_spec_graphs
+		elif self._manager_decode_prewarm_compiles_kernels():
 			startup_work = self._prewarm_startup_decode_jit
 		else:
 			startup_work = None
@@ -8003,7 +8005,7 @@ class BatchGenWorker:
 		the first decode configure would compile after readiness.
 		"""
 		if self._spec_settings is not None:
-			return None
+			return self._prewarm_startup_spec_graphs
 
 		graphs = (
 			self._whole_model_decode_graphs_requested()
@@ -8032,6 +8034,20 @@ class BatchGenWorker:
 		return bool(getattr(
 			self.parallel_manager, "decode_prewarm_compiles_kernels", False
 		))
+
+	def _prewarm_startup_spec_graphs(self) -> None:
+		"""Capture model-owned verification after pool binding, before readiness."""
+		self._ensure_spec_runtime()
+		manager = self.gpu_paged_kv_cache_manager
+		if isinstance(manager, DualKVCacheCoordinator):
+			primary, auxiliary = manager.primary, manager.auxiliary
+		else:
+			primary, auxiliary = manager, None
+		self._bind_decode_attention_metadata_for_graph_config([])
+		if self._spec_runtime.prewarm_verify_graphs(
+			primary=primary, auxiliary=auxiliary, max_seqlen=self.model_context_length,
+		):
+			self._record_decode_graph_capture()
 
 	def _prewarm_startup_decode_jit(self) -> None:
 		"""Run the manager's decode prewarm before readiness, with no decode

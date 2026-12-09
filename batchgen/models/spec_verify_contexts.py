@@ -53,6 +53,10 @@ class BoundedVerifyWriter:
         self.view, self.primary, self.auxiliary = view, primary, auxiliary
         self.capture = capture
 
+    def capture_only(self, layer, k, v=None, scales=None, *, auxiliary=False):
+        """Offload graph-written KV without writing the paged pools again."""
+        self.capture(self.view, layer=layer, k=k, v=v, scales=scales, auxiliary=auxiliary)
+
     def write(self, layer, k, v=None, scales=None, *, auxiliary=False):
         manager = self.auxiliary if auxiliary else self.primary
         if manager is None:
@@ -270,7 +274,7 @@ class ServingVerifyContexts:
                     blocked_k=k, aux_blocked_k=aux,
                     aux_page_size=self.auxiliary.config.page_size_tokens,
                     max_seqlen=self.max_seqlen, valid_token_widths=view.write_widths,
-                    kv_writer=writer.write,
+                    kv_writer=writer.write, writer_capture=writer.capture_only,
                 )
             return dict(slot_indices=slots,
                         checkpoint_budget_bytes=self.interface.checkpoint_budget_bytes,

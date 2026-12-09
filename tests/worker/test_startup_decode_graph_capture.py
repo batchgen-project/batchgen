@@ -535,3 +535,28 @@ def test_the_glm5_manager_declares_that_its_decode_prewarm_compiles_kernels():
         and target.id == "decode_prewarm_compiles_kernels"
     }
     assert declared.get("decode_prewarm_compiles_kernels") is True
+
+
+def test_speculative_startup_captures_through_runtime_and_counts_it():
+    events = []
+    class Dual:
+        primary, auxiliary = object(), object()
+    method = load_worker_methods(["_prewarm_startup_spec_graphs"], {
+        "DualKVCacheCoordinator": Dual,
+    })["_prewarm_startup_spec_graphs"]
+    runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: events.append(("capture", kw)) or True)
+    worker = SimpleNamespace(
+        _ensure_spec_runtime=lambda: events.append("ensure"), _spec_runtime=runtime,
+        gpu_paged_kv_cache_manager=Dual(), model_context_length=128,
+        _bind_decode_attention_metadata_for_graph_config=lambda rows: events.append(("bind", rows)),
+        _record_decode_graph_capture=lambda: events.append("record"))
+    method(worker)
+    assert events == ["ensure", ("bind", []), ("capture", dict(
+        primary=Dual.primary, auxiliary=Dual.auxiliary, max_seqlen=128)), "record"]
+
+
+def test_speculative_lifecycle_selects_only_verify_startup_capture():
+    method = _load()["_startup_decode_graph_capture"]
+    verify = lambda: None
+    worker = SimpleNamespace(_spec_settings=object(), _prewarm_startup_spec_graphs=verify)
+    assert method(worker, PhaseKey("prefill", "streamed", ())) is verify

@@ -346,6 +346,14 @@ class ServingSpecRuntime:
     def target_kv(self, *args, **kwargs):
         return self.contexts.target_kv(*args, **kwargs)
 
+    def prewarm_verify_graphs(self, *, primary, auxiliary, max_seqlen):
+        """Startup lifecycle hook; model-specific capture stays behind its interface."""
+        prewarm = getattr(self.interface, "prewarm_verify_graphs", None)
+        if prewarm is not None:
+            return prewarm(primary=primary, auxiliary=auxiliary, max_seqlen=max_seqlen,
+                    width=self.settings.num_tokens + 1, max_batch=self.max_rows,
+                    capture_spec=self.settings.capture_spec)
+
     def bind_pools(self, *, primary, auxiliary, append, record_events, max_seqlen):
         self.draft_token_budget = primary.config.num_pages * primary.config.page_size_tokens + self.draft_headroom_tokens
         if self.native_resources is not None:
