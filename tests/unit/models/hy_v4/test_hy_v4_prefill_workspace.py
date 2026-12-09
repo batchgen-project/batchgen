@@ -1,8 +1,15 @@
 """HY4 prefill workspace, exact SwiGLU math, and activation lifetimes."""
 
+import ast
 import json
+import logging
+import math
 import weakref
+from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Dict, List, Optional
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -10,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.overrides import TorchFunctionMode
 
+from batchgen.config.max_model_len import resolve_max_model_len
 from batchgen.models.hy.hy_v4 import hy_v4_initializer as init_mod
 from batchgen.models.hy.hy_v4.config import HyV4Config, load_checkpoint_config
 from batchgen.models.hy.hy_v4.hy_v4_initializer import (
@@ -26,6 +34,28 @@ from batchgen.models.hy.hy_v4.model import (
 )
 from batchgen.parallel_declaration import UnsupportedLayoutError
 from batchgen.prefix_reuse.pool import pool_pages_from_budget
+from tests.worker_method_source import load_worker_methods
+
+_WORKER_PATH = Path(__file__).resolve().parents[4] / "batchgen/batchgen_worker.py"
+
+
+def _load_worker_arg_types():
+    nodes = ast.parse(_WORKER_PATH.read_text()).body
+    selected = [
+        node for node in nodes
+        if isinstance(node, ast.ClassDef)
+        and node.name in {"InputArguments", "BatchGenWorkerArgs"}
+    ]
+    assert len(selected) == 2
+    scope = {
+        "__name__": __name__,
+        "dataclass": dataclass,
+        "Optional": Optional,
+        "Dict": Dict,
+        "List": List,
+    }
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(_WORKER_PATH), "exec"), scope)
+    return scope["BatchGenWorkerArgs"], scope["InputArguments"]
 
 
 @pytest.mark.parametrize("prefill_tp", [2, 8])
@@ -60,17 +90,17 @@ def test_planner_reserves_model_derived_chunk_workspace(
 
     batching = initializer.planner.config.Module_Batching_Config
     expected = hy4_prefill_prefix_pool_workspace_bytes(
-        load_checkpoint_config(directory), prefill_tp,
+        load_checkpoint_config(directory), prefill_tp, prefill_moe_ep=8,
     )
     assert batching.prefill_prefix_pool_workspace_bytes == expected
 
 
 def test_hy4_a49b_workspace_derivation_and_pool_budget_scaling():
     cfg = HyV4Config()
-    ws_tp8 = hy4_prefill_prefix_pool_workspace_bytes(cfg, prefill_attn_tp=8)
-    ws_tp4 = hy4_prefill_prefix_pool_workspace_bytes(cfg, prefill_attn_tp=4)
-    ws_tp2 = hy4_prefill_prefix_pool_workspace_bytes(cfg, prefill_attn_tp=2)
-    ws_tp1 = hy4_prefill_prefix_pool_workspace_bytes(cfg, prefill_attn_tp=1)
+    ws_tp8 = hy4_prefill_prefix_pool_workspace_bytes(cfg, prefill_attn_tp=8, prefill_moe_ep=32)
+    ws_tp4 = hy4_prefill_prefix_pool_workspace_bytes(cfg, prefill_attn_tp=4, prefill_moe_ep=32)
+    ws_tp2 = hy4_prefill_prefix_pool_workspace_bytes(cfg, prefill_attn_tp=2, prefill_moe_ep=32)
+    ws_tp1 = hy4_prefill_prefix_pool_workspace_bytes(cfg, prefill_attn_tp=1, prefill_moe_ep=32)
     assert ws_tp8 == 16 * (1024 ** 3)
     assert ws_tp1 > ws_tp2 > ws_tp4 > ws_tp8
 
@@ -84,7 +114,11 @@ def test_hy4_a49b_workspace_derivation_and_pool_budget_scaling():
     assert pages_new < pages_old
 
 
-def test_planner_rejects_prefix_cache_without_packed_prefill(checkpoint, monkeypatch):
+@pytest.mark.parametrize("prefill_tp", [None, 1])
+def test_planner_rejects_prefix_cache_without_packed_prefill_via_worker_startup(
+    checkpoint, monkeypatch, prefill_tp,
+):
+    """Run real BatchGenWorker._initialize_core_components -> InputArguments -> HyV4Initializer."""
     directory, _, _ = checkpoint
     config_path = directory / "config.json"
     raw = json.loads(config_path.read_text())
@@ -102,15 +136,65 @@ def test_planner_rejects_prefix_cache_without_packed_prefill(checkpoint, monkeyp
             return {"weight": torch.empty(4, 4, dtype=torch.bfloat16)}
 
     monkeypatch.setattr(init_mod, "HyV4ParameterServer", ShapeOnlyServer)
-    with pytest.raises(UnsupportedLayoutError, match="enable-prefix-cache"):
-        init_mod.HyV4Initializer(SimpleNamespace(
-            huggingface_ckpt_name="tencent/Hy4",
-            cache_dir=str(directory),
-            world_size=8,
-            prefill_attention_tp=1,
-            prefill_moe_mode="streamed",
+    BatchGenWorkerArgs, InputArguments = _load_worker_arg_types()
+
+    def _run_startup(attn_tp):
+        wargs = BatchGenWorkerArgs(
+            local_rank=0, global_rank=0, world_size=8, local_world_size=8,
+            nnode_rank=0, nnodes=1, dist_init_addr="127.0.0.1:12345",
+            model_name="tencent/Hy4", hf_cache_dir=None, cache_dir=str(directory),
+            converted_ckpt_dir=None, host_kv_cache_size=1,
+            global_host_kv_cache_size_gb=1, shm_name=None, tensor_meta_shm_name=None,
+            enable_hugetlbfs=False, weight_byte_size=0, skeleton_state_dict_file=None,
+            device=0, kv_dtype="bfloat16", gpu_arch="hopper",
             enable_prefix_cache=True,
-        ))
+            prefill_attention_tp=attn_tp,
+            prefill_moe_mode="streamed",
+        )
+        worker = Mock(
+            args=wargs, huggingface_ckpt_name="tencent/Hy4",
+            rank=0, max_input_length=128, max_decoding_length=16,
+            skeleton_state_dict=None, host_paged_kv_worker_view=None,
+        )
+        for name, value in vars(wargs).items():
+            setattr(worker, name, value)
+
+        captured_init = []
+
+        class CapturingHyV4Initializer(init_mod.HyV4Initializer):
+            def __init__(self, inputs):
+                super().__init__(inputs)
+                captured_init.append(self)
+
+            def Init(self, weights):
+                raise RuntimeError("STOP_AFTER_INIT_PLANNER")
+
+        initialize = load_worker_methods(["_initialize_core_components"], {
+            "logging": logging, "math": math, "torch": torch,
+            "config_torch_module_initializer": Mock(),
+            "load_config": lambda name: SimpleNamespace(max_position_embeddings=4096),
+            "resolve_max_model_len": resolve_max_model_len,
+            "load_tokenizer": lambda name: SimpleNamespace(eos_token_id=2),
+            "reset_query_book": Mock(),
+            "get_initializer": lambda name: CapturingHyV4Initializer,
+            "InputArguments": InputArguments,
+            "require_layer_truncation_applied": Mock(), "_WeightPasses": Mock(),
+            "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
+            "require_cuda_graph_flag_supported": Mock(),
+            "any_cuda_graph_requested": Mock(return_value=False),
+            "get_parallel_strategy_manager": lambda name: Mock(),
+            "verify_manager_model_hooks": Mock(),
+        })["_initialize_core_components"]
+        initialize(worker, 1)
+        return captured_init[0]
+
+    # Default TP=None and explicit TP=1 streamed must fail fast before Init().
+    with pytest.raises(UnsupportedLayoutError, match="enable-prefix-cache"):
+        _run_startup(prefill_tp)
+
+    # Valid packed-prefill layout (TP=8) passes planner and reaches Init().
+    with pytest.raises(RuntimeError, match="STOP_AFTER_INIT_PLANNER"):
+        _run_startup(8)
 
 
 def _small_config():

@@ -1001,6 +1001,7 @@ class InputArguments:
 	prefill_moe_ep: Optional[int] = None
 	decode_attention_tp: Optional[int] = None
 	decode_moe_ep: Optional[int] = None
+	enable_prefix_cache: bool = False
 	prefix_rank_assignment_mode: str = "packing_v2"  # --prefix-rank-assignment-mode
 	prefix_rank_cost_profile: str = "on"  # --prefix-rank-cost-profile
 	# INTERNAL (--debug-num-layers): serve only the first N layers; None = all.
@@ -3713,6 +3714,7 @@ class BatchGenWorker:
 			"prefill_moe_ep": self.args.prefill_moe_ep,
 			"decode_attention_tp": self.args.decode_attention_tp,
 			"decode_moe_ep": self.args.decode_moe_ep,
+			"enable_prefix_cache": bool(self.args.enable_prefix_cache),
 			"debug_num_layers": getattr(self.args, "debug_num_layers", None),
 		}
 		logging.info(f"kv_dtype: {input_arguments['kv_dtype']}")

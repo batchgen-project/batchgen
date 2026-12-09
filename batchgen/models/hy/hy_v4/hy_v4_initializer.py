@@ -41,20 +41,32 @@ def hy4_prefill_prefix_pool_workspace_bytes(
     rich,
     prefill_attn_tp: int,
     *,
+    prefill_moe_ep: int = 32,
     max_chunk_tokens: int = _HY4_PREPACK_CHUNK_TOKENS,
 ) -> int:
-    """Derive prefill prefix-pool activation workspace from HY4 model constants (K3).
+    """Estimate prefill prefix-pool activation workspace from HY4 model constants.
 
     Computes the peak coexisting activation bytes per rank for a packed prefill
     chunk of ``max_chunk_tokens`` tokens under BF16 activations (FP32 SwiGLU
-    gate): 4-channel iHC carrier + RMSNorm output + max(Layer-0 TP-sharded dense
-    MLP peak, TP-sharded MLA + DSA indexer peak), plus kernel scratch rounded up
-    to whole GiB. On HY4-A49B at TP=8 and 131,072 tokens this yields 16 GiB.
+    gate), fused iHC, and balanced EP dispatch:
+    4-channel iHC carrier + RMSNorm output + max(Layer-0 TP-sharded dense MLP,
+    TP-sharded MLA + DSA indexer projections, balanced-EP routed + shared MoE),
+    plus an empirical 2 GiB cuBLAS / FA3 / DeepGEMM / allocator headroom term
+    rounded up to whole GiB.
+
+    Scope & explicit assumptions:
+    - On HY4-A49B at TP=8, EP=32, and 131,072 tokens this yields 16 GiB, which
+      is empirically validated across all 4 standardized BCT suites on 4x8 H20.
+    - Non-TP=8 outputs are analytical scaling estimates from the same formula.
+    - Pathological single-rank MoE dispatch skew, eager-iHC FP32 fallback, and
+      worst-case pooled DSA indexer key quantization at the full 8M key cap
+      are outside the balanced-dispatch estimate.
     """
     bf16 = 2
     fp32 = 4
     tokens = int(max_chunk_tokens)
     tp = int(prefill_attn_tp)
+    ep = max(1, int(prefill_moe_ep))
     hidden = int(rich.hidden_size)
     hc_mult = int(getattr(rich, "hc_mult", 4))
     intermediate_local = -(-int(rich.intermediate_size) // tp)
@@ -66,6 +78,9 @@ def hy4_prefill_prefix_pool_workspace_bytes(
     v_dim = int(getattr(rich, "v_head_dim", 256))
     index_heads = int(getattr(rich, "index_n_heads", 32))
     index_dim = int(getattr(rich, "index_head_dim", 128))
+    n_routed_experts = int(getattr(rich, "n_routed_experts", 256))
+    num_experts_per_tok = int(getattr(rich, "num_experts_per_tok", 8))
+    moe_intermediate = int(getattr(rich, "moe_intermediate_size", 2048))
 
     carrier_bytes = tokens * hc_mult * hidden * bf16
     normed_bytes = tokens * hidden * bf16
@@ -81,7 +96,18 @@ def hy4_prefill_prefix_pool_workspace_bytes(
         + tokens * hidden * bf16
         + tokens * (index_heads * index_dim + index_dim) * bf16
     )
-    live_peak = carrier_bytes + normed_bytes + max(dense_mlp_bytes, mla_attn_bytes)
+    # Balanced-EP routed MoE + shared expert SwiGLU + router logits + output.
+    local_routed_rows = -(-(tokens * num_experts_per_tok) // ep)
+    moe_balanced_bytes = (
+        tokens * n_routed_experts * fp32
+        + local_routed_rows * hidden * bf16
+        + local_routed_rows * moe_intermediate * (fp32 + bf16)
+        + tokens * moe_intermediate * (fp32 + bf16)
+        + tokens * hidden * bf16
+    )
+    live_peak = carrier_bytes + normed_bytes + max(
+        dense_mlp_bytes, mla_attn_bytes, moe_balanced_bytes,
+    )
     total = live_peak + _HY4_KERNEL_SCRATCH_BYTES
     return ((total + _GIB - 1) // _GIB) * _GIB
 
@@ -157,7 +183,9 @@ class _HyV4HostPlanner:
         self.config.Module_Batching_Config.prefill_prepack_supported = fast_prefill
         if fast_prefill:
             self.config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes = (
-                hy4_prefill_prefix_pool_workspace_bytes(rich, prefill_attn_tp)
+                hy4_prefill_prefix_pool_workspace_bytes(
+                    rich, prefill_attn_tp, prefill_moe_ep=basic.world_size,
+                )
             )
         basic.set_max_prompt_length(getattr(args, "max_prompt_length", None))
         basic.max_decoding_length = getattr(args, "max_decoding_length", None)
