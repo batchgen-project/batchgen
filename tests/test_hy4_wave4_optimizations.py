@@ -571,7 +571,9 @@ def test_symmetric_readiness_consensus_across_nodes_cpu(monkeypatch):
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda buf, *, group, op:
                         group.collective.reduce(group.rank, buf))
-    monkeypatch.setattr(pynccl, "NCCLLibrary", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        pynccl, "NCCLLibrary", lambda *a, **kw: SimpleNamespace(ncclGetUniqueId=lambda: b"")
+    )
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", lambda *a, **kw: SimpleNamespace(available=True))
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())

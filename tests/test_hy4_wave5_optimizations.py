@@ -394,7 +394,9 @@ def test_one_hop_constructor_allocates_pynccl(monkeypatch, dp):
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
-    monkeypatch.setattr(pynccl, "NCCLLibrary", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        pynccl, "NCCLLibrary", lambda *a, **kw: SimpleNamespace(ncclGetUniqueId=lambda: b"")
+    )
     comm = SimpleNamespace(available=True)
     allocate = Mock(return_value=comm)
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", allocate)
@@ -437,7 +439,9 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
     allocate.assert_not_called()
 
     # Case 2: Remote peer failed NCCLLibrary() (MIN reduces 1 -> 0) -> healthy rank fails before bootstrap.
-    monkeypatch.setattr(pynccl, "NCCLLibrary", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        pynccl, "NCCLLibrary", lambda *a, **kw: SimpleNamespace(ncclGetUniqueId=lambda: b"")
+    )
     monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: t.fill_(0))
     with pytest.raises(RuntimeError, match="NCCL pre-bootstrap probe failed"):
         _graph(dp=2, tp=1, device="cuda", group=group)
@@ -452,7 +456,7 @@ def test_constructor_coordinates_nccl_probe_and_fails_fast_preserving_cause(monk
 
 @pytest.mark.parametrize(
     "fail_phase",
-    ["nccl_load", "nccl_unique_id", "dp_comm_unavailable", "tp_comm_unavailable"],
+    ["nccl_load", "nccl_unique_id", "cuda_oom", "dp_comm_unavailable", "tp_comm_unavailable"],
 )
 def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeypatch, fail_phase):
     """Single-rank failure on rank 0 aborts ALL 32 ranks across orthogonal DP4 x TP8 groups."""
@@ -480,8 +484,25 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
     ctx = threading.local()
     root_err = OSError("rank0 libnccl missing")
     uid_err = RuntimeError("rank0 ncclGetUniqueId failed")
+    oom_err = RuntimeError("rank0 persistent CUDA OOM")
     destroyed = []
+    orig_ones = torch.ones
+    orig_empty = torch.empty
     orig_tensor = torch.tensor
+
+    def fake_ones(*a, **kw):
+        return orig_ones(*a, **{**kw, "device": "cpu"})
+
+    def fake_empty(*a, **kw):
+        if fail_phase == "cuda_oom" and ctx.rank == 0 and kw.get("dtype") == torch.uint8:
+            ctx.oom_active = True
+            raise oom_err
+        return orig_empty(*a, **{**kw, "device": "cpu"})
+
+    def fake_tensor(*a, **kw):
+        if getattr(ctx, "oom_active", False):
+            raise oom_err
+        return orig_tensor(*a, **{**kw, "device": "cpu"})
 
     def fake_nccl_lib(*a, **kw):
         if fail_phase == "nccl_load" and ctx.rank == 0:
@@ -508,15 +529,19 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda grp: list(grp.ranks))
     monkeypatch.setattr(dist, "all_reduce", lambda buf, *, group=None, op=None:
                         group.collective.reduce(group.rank, buf))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
-    monkeypatch.setattr(torch, "tensor", lambda *a, **kw: orig_tensor(*a, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(torch, "ones", fake_ones)
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch, "tensor", fake_tensor)
     monkeypatch.setattr(pynccl, "NCCLLibrary", fake_nccl_lib)
     monkeypatch.setattr(pynccl, "PyNcclCommunicator", fake_pynccl)
 
     def run_rank(r):
         ctx.rank = r
+        ctx.oom_active = False
         d, t = divmod(r, 8)
         try:
             HyV4DecodeStepGraph(
@@ -545,6 +570,9 @@ def test_orthogonal_tp8_dp4_single_rank_nccl_failure_aborts_all_32_ranks(monkeyp
         assert destroyed == []
     elif fail_phase == "nccl_unique_id":
         assert results[0].__cause__ is uid_err
+        assert destroyed == []
+    elif fail_phase == "cuda_oom":
+        assert results[0].__cause__ is oom_err
         assert destroyed == []
     elif fail_phase == "dp_comm_unavailable":
         assert len(destroyed) == 32  # all 32 ranks cleaned up dp_comm and never entered tp_comm

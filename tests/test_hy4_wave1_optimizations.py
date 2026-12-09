@@ -1339,7 +1339,9 @@ def test_symmetric_init_tp_group_consensus(peer_fail_phase, monkeypatch, caplog)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
     import batchgen.distributed.device_communicators.pynccl as pynccl_mod
-    monkeypatch.setattr(pynccl_mod, "NCCLLibrary", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        pynccl_mod, "NCCLLibrary", lambda *a, **kw: SimpleNamespace(ncclGetUniqueId=lambda: b"")
+    )
     monkeypatch.setattr(pynccl_mod, "PyNcclCommunicator", lambda *a, **kw: SimpleNamespace(available=True))
     monkeypatch.setattr(torch, "empty", lambda shape, **kw: cpu_empty(shape, **{**kw, "device": "cpu"}))
     monkeypatch.setattr(torch, "ones", lambda shape, **kw: cpu_ones(shape, **{**kw, "device": "cpu"}))

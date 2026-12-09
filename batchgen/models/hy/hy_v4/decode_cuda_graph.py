@@ -1441,13 +1441,9 @@ class HyV4DecodeStepGraph:
         rows = raw_table[:, :cols]
         return rows if rows.dtype == torch.int32 else rows.to(dtype=torch.int32)
 
-    def _world_all_ok(self, local_ok: bool) -> bool:
-        """Unanimous consensus across all participating ranks (orthogonal DP x TP safe)."""
-        flag = torch.tensor(
-            [1 if local_ok else 0],
-            dtype=torch.int32,
-            device=self.device,
-        )
+    def _world_all_ok(self, local_ok: bool, flag: torch.Tensor) -> bool:
+        """Unanimous consensus across all participating ranks using a pre-allocated flag."""
+        flag.fill_(1 if local_ok else 0)
         need_dp = self.dp_size > 1 and self.dp_group is not None
         need_tp = self.tp_size > 1 and self.tp_group is not None
         real_pg = (
@@ -1472,10 +1468,12 @@ class HyV4DecodeStepGraph:
     def _init_pynccl_comms(self) -> None:
         """Coordinate pre-bootstrap NCCL readiness and DP/TP PyNccl init across all ranks.
 
-        Phase 1 probes NCCLLibrary(), ncclGetUniqueId(), and CUDA unique-id buffer allocation
-        world-wide BEFORE any subgroup bootstrap; Phases 2a/2b coordinate returned DP and TP
-        PyNcclCommunicator readiness across orthogonal groups. Faults raised mid-handshake
-        inside core PyNcclCommunicator.__init__ remain governed by core pynccl / NCCL watchdog.
+        Pre-allocates a 1-element consensus flag before Phase 1 so failure reporting needs zero
+        new device allocations even under persistent allocation failures. Phase 1 probes
+        NCCLLibrary(), ncclGetUniqueId(), and CUDA unique-id buffer allocation world-wide BEFORE
+        any subgroup bootstrap; Phases 2a/2b coordinate returned DP and TP PyNcclCommunicator
+        readiness across orthogonal groups. Faults raised mid-handshake inside core
+        PyNcclCommunicator.__init__ remain governed by core pynccl / NCCL watchdog.
         """
         need_dp = self.dp_size > 1 and self.dp_group is not None
         need_tp = self.tp_size > 1 and self.tp_group is not None
@@ -1483,12 +1481,15 @@ class HyV4DecodeStepGraph:
             return
         import batchgen.distributed.device_communicators.pynccl as pynccl_mod
 
+        # Pre-allocate the 4-byte consensus buffer ONCE before probing so failure reporting
+        # never requires a fresh CUDA allocation.
+        consensus_flag = torch.tensor([1], dtype=torch.int32, device=self.device)
+
         # Phase 1: Global NCCL library, ncclGetUniqueId, and device buffer probe BEFORE subgroup bootstrap.
         load_exc: Optional[Exception] = None
         try:
             nccl_lib = pynccl_mod.NCCLLibrary()
-            if hasattr(nccl_lib, "ncclGetUniqueId"):
-                nccl_lib.ncclGetUniqueId()
+            nccl_lib.ncclGetUniqueId()
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.empty(128, dtype=torch.uint8, device=self.device)
         except Exception as exc:
@@ -1498,7 +1499,7 @@ class HyV4DecodeStepGraph:
                 self.rank,
                 exc,
             )
-        if not self._world_all_ok(load_exc is None):
+        if not self._world_all_ok(load_exc is None, consensus_flag):
             raise RuntimeError(
                 f"HyV4DecodeStepGraph rank {self.rank}: NCCL pre-bootstrap probe failed "
                 "on one or more ranks; refusing uncoordinated DP/TP PyNccl bootstrap "
@@ -1520,7 +1521,8 @@ class HyV4DecodeStepGraph:
                     exc,
                 )
             if not self._world_all_ok(
-                dp_exc is None and dp_comm is not None and bool(dp_comm.available)
+                dp_exc is None and dp_comm is not None and bool(dp_comm.available),
+                consensus_flag,
             ):
                 if dp_comm is not None and hasattr(dp_comm, "destroy"):
                     try:
@@ -1550,7 +1552,8 @@ class HyV4DecodeStepGraph:
                     exc,
                 )
             if not self._world_all_ok(
-                tp_exc is None and tp_comm is not None and bool(tp_comm.available)
+                tp_exc is None and tp_comm is not None and bool(tp_comm.available),
+                consensus_flag,
             ):
                 for comm in (dp_comm, tp_comm):
                     if comm is not None and hasattr(comm, "destroy"):
