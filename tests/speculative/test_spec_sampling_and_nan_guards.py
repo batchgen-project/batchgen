@@ -13,12 +13,14 @@ import batchgen.sampling as sampling_module
 from batchgen.composition_root import create_decode_step_executor
 from batchgen.contracts.spec_algorithm import SpecDraftPlan, SpecVerifyResult
 from batchgen.sampling import SamplingHostDecisions, compute_filtered_sampling_probs, sample_tokens
-from batchgen.speculative.accept import greedy_chain_accept
+from batchgen.speculative.accept import greedy_chain_accept, stochastic_chain_accept
 from batchgen.speculative.algorithms.common import AlgorithmBase
 from batchgen.speculative.algorithms.dflash import DFlash2CandidateSelector
 from batchgen.speculative.algorithms.eagle3 import Eagle3DraftHead
 from batchgen.speculative.algorithms.mtp import NativeMtpHead, TargetMtpHead
 from batchgen.speculative.spec_adapter import SpeculativeDecodeStepExecutor
+from batchgen.worker.sampling_residency import DecodeSamplingResidency, resolve_sampling_values
+from tests.test_sampling_residency import FakeWorker, _plan_for, _sequences, _worker_methods
 from tests.speculative.test_stage5_algorithms import (
     build,
     compact,
@@ -426,7 +428,12 @@ def test_shared_filter_sorts_once_and_does_not_mutate_inputs(monkeypatch, apply_
         assert sort.call_args.args[0].dtype == torch.float32
         assert sort.call_args.kwargs == dict(dim=-1, descending=True, stable=True)
     else:
-        assert torch.equal(actual, F.softmax(logits.float() / params[0][:, None, None], dim=-1))
+        # Subtracting before scaling changes FP32 rounding. Check the unfiltered
+        # distribution against an independent FP64 reference, not the old order.
+        torch.testing.assert_close(
+            actual, F.softmax(logits.double() / params[0].double()[:, None, None], dim=-1).float(),
+            rtol=1e-6, atol=1e-7,
+        )
     for tensor, original in zip((logits, *params), originals):
         assert torch.equal(tensor, original)
 
@@ -464,10 +471,14 @@ def test_serving_admits_zero_top_p_and_samples_only_top_one(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("name,value", [
+    ("temperature", True), ("temperature", False), ("temperature", "1.0"),
+    ("temperature", 10 ** 400), ("temperature", []),
     ("temperature", -1.0), ("temperature", float("nan")),
     ("temperature", float("inf")), ("temperature", float("-inf")),
     ("top_p", -0.01), ("top_p", 1.01), ("top_p", float("nan")),
     ("top_p", float("inf")), ("top_p", float("-inf")),
+    ("top_p", True), ("top_p", False), ("top_p", "0.5"), ("top_p", []),
+    ("top_p", 10 ** 400),
     ("top_k", True), ("top_k", False), ("top_k", 1.5), ("top_k", 1.0),
     ("top_k", float("nan")), ("top_k", float("inf")), ("top_k", float("-inf")),
     ("top_k", "2"), ("top_k", "invalid"),
@@ -475,8 +486,207 @@ def test_serving_admits_zero_top_p_and_samples_only_top_one(tmp_path, monkeypatc
 def test_serving_rejects_invalid_sampling_parameters(tmp_path, monkeypatch, name, value):
     params = dict(temperature=1.0, top_p=1.0, top_k=0)
     params[name] = value
-    with pytest.raises(ValueError, match="sampling parameters"):
+    sequences = _sequences([params])
+    worker = FakeWorker(_worker_methods())
+    for resolve in (worker._build_sampling_tensors, worker._decode_batch_all_greedy, resolve_sampling_values):
+        with pytest.raises(ValueError, match="^invalid per-request sampling parameters$"):
+            resolve(sequences)
+    with pytest.raises(ValueError, match="^invalid per-request speculative sampling parameters$"):
         bind_sampling_parameters(tmp_path, monkeypatch, params)
+
+
+TINY_TEMPERATURES = [1e-38, 1e-40, 1e-45, 1e-46]
+TINY_LOGITS = [[9.0, 10.0], [-torch.inf, 9.0, 10.0]]
+REQUEST_CASES = [
+    pytest.param(1.0, 0.0, 0, [1.0, 0.0], id="zero-top-p"),
+    pytest.param(0.0, 1.0, 2 ** 63, [1.0, 0.0], id="int64-overflow-greedy"),
+    pytest.param(1.0, 1.0, 2 ** 63, [1.0, 0.0], id="int64-overflow-stochastic"),
+] + [
+    pytest.param(t, 1.0, 0, values, id=f"tiny-{t}-vocab-{len(values)}")
+    for t in TINY_TEMPERATURES for values in TINY_LOGITS
+]
+
+
+@pytest.mark.parametrize("temperature,top_p,top_k,values", REQUEST_CASES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_request_params_to_probabilities_match_all_three_paths(
+    tmp_path, monkeypatch, temperature, top_p, top_k, values, dtype
+):
+    params = dict(temperature=temperature, top_p=top_p, top_k=top_k)
+    runtime, _ = bind_sampling_parameters(tmp_path, monkeypatch, params)
+    worker = FakeWorker(_worker_methods())
+    sequences = _sequences([params])
+    logits = torch.tensor([values], dtype=dtype)
+    parameters = worker._build_sampling_tensors(sequences)
+    assert parameters[0].dtype == parameters[1].dtype == torch.float32
+    assert parameters[2].dtype == torch.int64
+    assert parameters[1].tolist() == [top_p]
+    assert parameters[2].tolist() == [min(top_k, (1 << 63) - 1)]
+    for vanilla, speculative in zip(parameters, runtime.algorithm.sampling_parameters):
+        assert torch.equal(vanilla, speculative)
+
+    residency = DecodeSamplingResidency(1, "cpu")
+    rows = [0]
+    plan = _plan_for(residency, worker, sequences, rows, logits=logits)
+    if not plan.all_greedy:
+        for vanilla, resident in zip(parameters, (plan.temps, plan.top_ps, plan.top_ks)):
+            assert torch.equal(vanilla, resident)
+    captured = []
+
+    def capture(probs, num_samples=1):
+        assert num_samples == 1
+        captured.append(probs.clone())
+        return probs.argmax(-1, keepdim=True)
+
+    def distribution(draw):
+        captured.clear()
+        tokens = draw()
+        if captured:
+            assert len(captured) == 1
+            return captured[0]
+        assert not (parameters[0] > 0).any()
+        return torch.zeros_like(logits, dtype=torch.float32).scatter(-1, tokens, 1)
+
+    with monkeypatch.context() as draws:
+        draws.setattr(torch, "multinomial", capture)
+        draws.setattr(sampling_module, "_draw_one_per_row", capture)
+        vanilla = distribution(lambda: sample_tokens(logits, *parameters))
+        resident = distribution(lambda: worker._select_tokens(
+            logits, sequences, residency=residency, batch_rows=rows,
+        ))
+    expected = F.one_hot(logits.argmax(-1), logits.shape[-1]).float()
+    if top_k == 2 ** 63 and temperature > 0:
+        expected = torch.softmax(logits.float(), dim=-1)
+    for probs in (vanilla, resident, runtime.algorithm._probabilities(logits)):
+        assert torch.isfinite(probs).all()
+        assert torch.equal(probs, expected)
+    assert residency.bad_row_counter.item() == 0
+
+
+@pytest.mark.parametrize("temperature", TINY_TEMPERATURES)
+@pytest.mark.parametrize("values", TINY_LOGITS)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("with_positions", [False, True], ids=["BV", "BMV"])
+@pytest.mark.parametrize("request_params", [False, True], ids=["scalar", "per-request"])
+def test_tiny_temperature_probabilities_sample_and_accept(
+    monkeypatch, temperature, values, dtype, with_positions, request_params
+):
+    logits = torch.tensor([values], dtype=dtype).expand(2, -1)
+    if with_positions:
+        logits = logits[:, None].expand(-1, 3, -1)
+    params = (torch.full((2,), temperature), torch.ones(2), torch.zeros(2, dtype=torch.int64))
+    algorithm = algorithm_for(params if request_params else None, vocab_size=len(values))
+    algorithm.temperature = temperature
+    algorithm.uniform = lambda shape, **kw: torch.full(shape, 0.5, **kw)
+    original_softmax = torch.softmax
+    original_functional_softmax = F.softmax
+
+    def checked(softmax):
+        def call(scores, *args, **kwargs):
+            assert not torch.isnan(scores).any()
+            assert not torch.isposinf(scores).any()
+            assert torch.isfinite(scores).any(-1).all()
+            return softmax(scores, *args, **kwargs)
+        return call
+
+    monkeypatch.setattr(torch, "softmax", checked(original_softmax))
+    monkeypatch.setattr(F, "softmax", checked(original_functional_softmax))
+    expected = F.one_hot(logits.argmax(-1), len(values)).float()
+    probs = algorithm._probabilities(logits)
+    tokens, sampled_probs = algorithm._sample(logits)
+    assert torch.equal(probs, expected)
+    assert torch.equal(sampled_probs, expected)
+    assert torch.equal(tokens, logits.argmax(-1))
+    chain_probs = probs if with_positions else probs[:, None].expand(-1, 3, -1)
+    result = stochastic_chain_accept(
+        chain_probs[:, :-1].argmax(-1), chain_probs[:, :-1], chain_probs,
+        uniform_samples=torch.full((2, 3), 0.5),
+        row_finished_mask=torch.zeros(2, dtype=torch.bool),
+        remaining_budget=torch.full((2,), 3, dtype=torch.int64),
+    )
+    assert torch.equal(result.tokens, torch.full((2, 3), len(values) - 1))
+    assert torch.equal(result.counts, torch.full((2,), 3))
+
+
+@pytest.mark.parametrize("temperature", [0.0, *TINY_TEMPERATURES])
+@pytest.mark.parametrize("values", TINY_LOGITS)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_selector_tiny_temperature_has_finite_exact_probabilities(monkeypatch, temperature, values, dtype):
+    selector = DFlash2CandidateSelector(SimpleNamespace(
+        selector_top_k=len(values), vocab_size=len(values), hidden_size=2, selector_rank=1,
+    ))
+    logits = torch.tensor([[values]], dtype=dtype).expand(2, 3, -1)
+    original_softmax = torch.Tensor.softmax
+
+    def checked_softmax(scores, *args, **kwargs):
+        assert not torch.isnan(scores).any()
+        assert not torch.isposinf(scores).any()
+        assert torch.isfinite(scores).any(-1).all()
+        return original_softmax(scores, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "softmax", checked_softmax)
+    tokens, probs = selector(
+        torch.ones(2, 3, 2), logits, torch.zeros(2, dtype=torch.int64),
+        temperature=torch.full((2,), temperature),
+        # The host may still classify a positive value that rounds to FP32 zero
+        # as stochastic. The selector must derive the effective greedy mask.
+        greedy=torch.zeros(2, dtype=torch.bool), sampling="stochastic",
+        uniform=lambda shape, **kw: torch.full(shape, 0.99, **kw),
+    )
+    assert torch.equal(tokens, logits.argmax(-1))
+    assert torch.equal(probs, F.one_hot(tokens, len(values)).float())
+
+
+@pytest.mark.parametrize("bad_values", [[-torch.inf, -torch.inf], [torch.nan, 1.0]])
+@pytest.mark.parametrize("sync_free", [False, True])
+def test_tiny_temperature_keeps_vanilla_invalid_row_fallback(bad_values, sync_free):
+    logits = torch.tensor([bad_values, [9.0, 10.0]])
+    params = (torch.full((2,), 1e-38), torch.ones(2), torch.zeros(2, dtype=torch.int64))
+    probabilities = compute_filtered_sampling_probs(logits, *params)
+    assert torch.isnan(probabilities[0]).all()
+    assert torch.equal(probabilities[1], torch.tensor([0.0, 1.0]))
+    decisions = SamplingHostDecisions(
+        n=2, any_greedy=False, any_sampling=True, max_top_k=0,
+        needs_top_p=False, sampling_rows=(0, 1),
+    )
+    counter = torch.zeros((), dtype=torch.int64)
+    if sync_free:
+        with NoHostReadback():
+            tokens = sample_tokens(logits, *params, host_decisions=decisions, bad_row_counter=counter)
+        assert counter.item() == 1
+    else:
+        tokens = sample_tokens(logits, *params)
+    assert torch.equal(tokens, logits.argmax(-1, keepdim=True))
+
+
+def test_tiny_request_temperatures_remain_sync_free_on_steady_decode():
+    sequences = _sequences([
+        dict(temperature=1e-45, top_p=0.0, top_k=2 ** 63),
+        dict(temperature=1e-46, top_p=1.0, top_k=0),
+    ])
+    worker = FakeWorker(_worker_methods())
+    residency = DecodeSamplingResidency(2, "cpu")
+    logits = torch.tensor([[9.0, 10.0], [9.0, 10.0]])
+    rows = [0, 1]
+    plan = _plan_for(residency, worker, sequences, rows, logits=logits)
+    algorithm = algorithm_for((plan.temps, plan.top_ps, plan.top_ks))
+    scalar_algorithm = algorithm_for()
+    scalar_algorithm.temperature = 1e-46
+    selector = DFlash2CandidateSelector(SimpleNamespace(
+        selector_top_k=2, vocab_size=2, hidden_size=2, selector_rank=1,
+    ))
+    with NoHostReadback():
+        for _ in range(2):
+            actual = worker._select_tokens(logits, sequences, residency=residency, batch_rows=rows)
+            algorithm._sample(logits)
+            scalar_algorithm._sample(logits)
+            selector(
+                torch.ones(2, 1, 2), logits[:, None], torch.zeros(2, dtype=torch.int64),
+                temperature=plan.temps, greedy=torch.zeros(2, dtype=torch.bool),
+                uniform=lambda shape, **kw: torch.full(shape, 0.5, **kw),
+            )
+    assert residency.rebuild_count == 1
+    assert torch.equal(actual, torch.ones(2, 1, dtype=torch.int64))
 
 
 DRAFT_HEADS = ["eagle-target", "eagle-mapped", "mtp-native", "mtp-target"]

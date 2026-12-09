@@ -408,13 +408,17 @@ class DFlash2CandidateSelector(nn.Module):
             if sampling == "greedy":
                 index = scores.argmax(-1)
             else:
-                safe_temp = torch.where(greedy, torch.ones_like(temperature), temperature)
-                probabilities = (scores / safe_temp[:, None]).softmax(-1)
+                row_greedy = greedy | (temperature <= 0)
+                safe_temp = torch.where(row_greedy, torch.ones_like(temperature), temperature)
+                row_max = scores.amax(dim=-1, keepdim=True)
+                safe_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+                shifted_scores = scores - safe_max
+                probabilities = (shifted_scores / safe_temp[:, None]).softmax(-1)
                 draws = uniform((batch, 1), device=logits.device)
                 index = (draws >= probabilities.cumsum(-1)).sum(-1).clamp_max(self.top_k - 1)
-                index = torch.where(greedy, scores.argmax(-1), index)
+                index = torch.where(row_greedy, scores.argmax(-1), index)
                 point_mass = torch.zeros_like(probabilities).scatter(-1, index[:, None], 1.0)
-                probabilities = torch.where(greedy[:, None], point_mass, probabilities)
+                probabilities = torch.where(row_greedy[:, None], point_mass, probabilities)
                 distributions.append(torch.zeros_like(logits[:, step], dtype=torch.float32).scatter(-1, candidates[:, step], probabilities))
             previous = candidates[:, step].gather(-1, index[:, None]).squeeze(-1)
             tokens.append(previous)

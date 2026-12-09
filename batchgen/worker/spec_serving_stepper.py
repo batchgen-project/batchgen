@@ -105,9 +105,24 @@ class SpecServingControl:
             self._gather_local_pinned[0] = value
             with cuda_mod.stream(self._gather_stream):
                 self._gather_local_dev.copy_(self._gather_local_pinned, non_blocking=True)
-                dist.all_gather(
-                    self._gather_dev_list, self._gather_local_dev, group=self.process_group
-                )
+                if deadline_check is None and shutdown_probe is None:
+                    dist.all_gather(
+                        self._gather_dev_list, self._gather_local_dev, group=self.process_group
+                    )
+                else:
+                    work = dist.all_gather(
+                        self._gather_dev_list, self._gather_local_dev,
+                        group=self.process_group, async_op=True,
+                    )
+                    if work is None:
+                        raise RuntimeError("async boundary spec gather returned no Work handle")
+                    if callable(getattr(work, "block_current_stream", None)):
+                        # Order D2H without a host wait, even with NCCL blocking wait enabled.
+                        work.block_current_stream()
+                    else:
+                        self._poll_gather(work.is_completed,
+                                          deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+                        work.wait()
                 self._gather_pinned.copy_(torch.cat(self._gather_dev_list), non_blocking=True)
                 self._gather_event.record(self._gather_stream)
             if deadline_check is None and shutdown_probe is None:

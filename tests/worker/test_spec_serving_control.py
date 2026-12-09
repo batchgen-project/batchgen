@@ -8,7 +8,7 @@ import torch
 
 from batchgen.contracts.spec_algorithm import SpecCapability
 from batchgen.speculative.serving import ServingSpecPolicy
-from batchgen.worker.spec_serving_stepper import SpecServingControl
+from batchgen.worker.spec_serving_stepper import BoundaryGatherShutdown, SpecServingControl
 
 
 def control(**kwargs):
@@ -161,6 +161,167 @@ def test_boundary_nccl_uses_borrowed_stream_and_rejects_active_step(monkeypatch)
         with pytest.raises(RuntimeError, match='during a step'):
             call()
     assert len(gathers) == 2
+
+
+@pytest.fixture
+def async_nccl_gather(monkeypatch):
+    class Group:
+        pass
+
+    group, stream = Group(), object()
+    ctl = control(process_group=group, stream=stream)
+    ctl.device = torch.device("cuda")
+    active, trace = [], []
+    work = SimpleNamespace(
+        is_completed=Mock(side_effect=AssertionError("unexpected Work polling")),
+        wait=Mock(side_effect=AssertionError("blocking NCCL wait")),
+    )
+
+    @contextmanager
+    def stream_context(selected):
+        assert selected is stream
+        active.append(selected)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def gather(out, local, *, group, async_op):
+        assert active == [stream] and group is ctl.process_group
+        assert async_op is True
+        assert local.dtype == torch.int64 and local.shape == (1,)
+        assert len(out) == ctl.world_size
+        assert all(t.dtype == torch.int64 and t.shape == (1,) for t in out)
+        trace.append("submit")
+
+        def order():
+            assert active == [stream]
+            trace.append("order")
+            for rank, result in enumerate(out):
+                result.copy_(local + rank)
+
+        work.block_current_stream = Mock(side_effect=order)
+        return work
+
+    def record(selected):
+        assert selected is stream and active == [stream]
+        assert trace[-1] == "copy"
+        trace.append("record")
+
+    def query():
+        assert not active
+        assert "record" in trace
+        trace.append("query")
+        return trace.count("query") > 1
+
+    event = SimpleNamespace(
+        record=Mock(side_effect=record), query=Mock(side_effect=query),
+        synchronize=Mock(side_effect=AssertionError("blocking event synchronize")),
+    )
+    empty, cat = torch.empty, torch.cat
+
+    def ordered_cat(tensors):
+        assert active == [stream] and trace[-1] == "order"
+        trace.append("copy")
+        return cat(tensors)
+
+    monkeypatch.setenv("TORCH_NCCL_BLOCKING_WAIT", "1")
+    monkeypatch.setattr(torch, "empty", lambda shape, **kw: empty(shape, dtype=kw["dtype"], device="cpu"))
+    monkeypatch.setattr(torch, "cat", ordered_cat)
+    monkeypatch.setattr(torch.distributed, "ProcessGroup", Group)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "nccl")
+    collective = Mock(side_effect=gather)
+    monkeypatch.setattr(torch.distributed, "all_gather", collective)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "stream", stream_context)
+    monkeypatch.setattr(torch.cuda, "Event", lambda: event)
+    return SimpleNamespace(ctl=ctl, work=work, event=event, gather=collective, trace=trace)
+
+
+@pytest.mark.parametrize("hooks", ["both", "deadline", "shutdown"])
+def test_nccl_boundary_orders_stream_without_blocking_host(async_nccl_gather, hooks):
+    case = async_nccl_gather
+    deadline, shutdown = Mock(), Mock(return_value=False)
+    kwargs = {}
+    if hooks != "shutdown":
+        kwargs["deadline_check"] = deadline
+    if hooks != "deadline":
+        kwargs["shutdown_probe"] = shutdown
+    value = 2**53 + 17
+    result = case.ctl._gather(value, **kwargs)
+    assert result == [value + rank for rank in range(4)]
+    assert all(type(value) is int for value in result)
+    assert case.gather.call_args.kwargs == dict(group=case.ctl.process_group, async_op=True)
+    case.work.block_current_stream.assert_called_once_with()
+    case.work.wait.assert_not_called()
+    case.work.is_completed.assert_not_called()
+    assert case.trace == ["submit", "order", "copy", "record", "query", "query"]
+    if hooks != "shutdown":
+        deadline.assert_called_once_with("boundary spec gather")
+    if hooks != "deadline":
+        shutdown.assert_called_once_with()
+
+
+def test_nccl_boundary_requires_async_work_handle(async_nccl_gather):
+    case = async_nccl_gather
+    case.gather.side_effect = None
+    case.gather.return_value = None
+    with pytest.raises(RuntimeError, match="^async boundary spec gather returned no Work handle$"):
+        case.ctl._gather(2, deadline_check=Mock(), shutdown_probe=Mock(return_value=False))
+    assert case.gather.call_args.kwargs == dict(group=case.ctl.process_group, async_op=True)
+    case.event.record.assert_not_called()
+    case.event.query.assert_not_called()
+    case.work.wait.assert_not_called()
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_nccl_boundary_stalled_event_obeys_wait_hooks(async_nccl_gather, shutdown):
+    case = async_nccl_gather
+    case.event.query.side_effect = None
+    case.event.query.return_value = False
+    deadline = Mock(side_effect=TimeoutError("boundary deadline"))
+    probe = Mock(return_value=shutdown)
+    expected = BoundaryGatherShutdown if shutdown else TimeoutError
+    with pytest.raises(expected, match="cohort shutdown" if shutdown else "boundary deadline"):
+        case.ctl._gather(2, deadline_check=deadline, shutdown_probe=probe)
+    case.work.block_current_stream.assert_called_once_with()
+    case.work.wait.assert_not_called()
+    case.work.is_completed.assert_not_called()
+    case.event.query.assert_called_once_with()
+    probe.assert_called_once_with()
+    if shutdown:
+        deadline.assert_not_called()
+    else:
+        deadline.assert_called_once_with("boundary spec gather")
+
+
+@pytest.mark.parametrize("abort", [None, "deadline", "shutdown"])
+def test_nccl_boundary_without_stream_block_polls_work_first(async_nccl_gather, abort):
+    case = async_nccl_gather
+    gather = case.gather.side_effect
+
+    def without_stream_block(*args, **kwargs):
+        work = gather(*args, **kwargs)
+        order = work.block_current_stream.side_effect
+        work.block_current_stream = None
+        work.is_completed.side_effect = [False, True]
+        work.wait.side_effect = order
+        return work
+
+    case.gather.side_effect = without_stream_block
+    deadline = Mock(side_effect=TimeoutError("work deadline") if abort == "deadline" else None)
+    probe = Mock(return_value=abort == "shutdown")
+    if abort:
+        with pytest.raises(TimeoutError if abort == "deadline" else BoundaryGatherShutdown):
+            case.ctl._gather(2, deadline_check=deadline, shutdown_probe=probe)
+        case.work.wait.assert_not_called()
+        case.event.record.assert_not_called()
+    else:
+        assert case.ctl._gather(2, deadline_check=deadline, shutdown_probe=probe) == [2, 3, 4, 5]
+        assert case.work.is_completed.call_count == 2
+        case.work.wait.assert_called_once_with()
+        assert case.event.query.call_count == 2
 
 
 @pytest.mark.parametrize('modes', [(0, 1, 1, 1), (0, 0, 0, 1)])

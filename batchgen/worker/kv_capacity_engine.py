@@ -3218,11 +3218,12 @@ class KVCapacityEngine:
             if cohort_shutdown_probe is not None:
                 if cohort_shutdown_probe():
                     return aborted_outcome()
-                if callable(getattr(task, "done", None)):
-                    while not task.done():
-                        if cohort_shutdown_probe():
-                            return aborted_outcome()
-                        time.sleep(0.0005)
+                if not callable(getattr(task, "done", None)):
+                    raise ValueError("bounded KV append wait requires task.done()")
+                while not task.done():
+                    if cohort_shutdown_probe():
+                        return aborted_outcome()
+                    time.sleep(0.0005)
             try:
                 task.wait()
             except Exception as e:
@@ -3289,14 +3290,18 @@ class KVCapacityEngine:
                 def _poll_dist_work(work):
                     if work is None:
                         raise RuntimeError("async KV error sync returned no Work handle")
-                    while not work.is_completed():
-                        if cohort_shutdown_probe():
-                            return False
-                        time.sleep(0.0005)
-                    work.wait()
+                    if is_cuda_comm and callable(getattr(work, "block_current_stream", None)):
+                        # Keep the host responsive even with TORCH_NCCL_BLOCKING_WAIT=1.
+                        work.block_current_stream()
+                    else:
+                        while not work.is_completed():
+                            if cohort_shutdown_probe():
+                                return False
+                            time.sleep(0.0005)
+                        work.wait()
                     if is_cuda_comm:
-                        # NCCL work.is_completed()/wait() can finish on enqueue before
-                        # the GPU collective retires; poll an event before .item()/.tolist().
+                        # Stream ordering need not mean GPU completion; poll an
+                        # event before reading collective outputs via .item()/.tolist().
                         ev = torch.cuda.Event()
                         ev.record(torch.cuda.current_stream(comm_device))
                         while not ev.query():

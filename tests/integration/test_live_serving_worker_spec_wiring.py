@@ -434,7 +434,10 @@ def boundary_gather_backend(monkeypatch, control, backend, *, stall_at=None):
         for output in outputs:
             output.copy_(local)
         if async_op:
-            work = NS(is_completed=Mock(side_effect=ready), wait=Mock())
+            work_kwargs = dict(is_completed=Mock(side_effect=ready), wait=Mock())
+            if backend == 'nccl':
+                work_kwargs['block_current_stream'] = Mock()
+            work = NS(**work_kwargs)
             works.append(work)
             return work
 

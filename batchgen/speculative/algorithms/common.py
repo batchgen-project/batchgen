@@ -768,7 +768,15 @@ class AlgorithmBase:
             # their unused distributions valid for tensor-only acceptance.
             scores = torch.where(active_mask[..., None], scores, 0.0)
         if self.sampling_parameters is None:
-            return torch.softmax(scores / self.temperature, dim=-1)
+            # Match request tensors when a positive host value rounds to FP32 zero.
+            temperature = torch.full((), self.temperature, dtype=scores.dtype, device=scores.device)
+            safe_temp = torch.where(temperature > 0, temperature, torch.ones_like(temperature))
+            row_max = scores.amax(dim=-1, keepdim=True)
+            safe_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+            shifted_scores = scores - safe_max
+            probabilities = torch.softmax(shifted_scores / safe_temp, dim=-1)
+            greedy = torch.zeros_like(scores).scatter(-1, scores.argmax(-1, keepdim=True), 1)
+            return torch.where(temperature > 0, probabilities, greedy)
         temperature, top_p, top_k = self.sampling_parameters
         filtered = compute_filtered_sampling_probs(scores, temperature, top_p, top_k)
         shape = (scores.shape[0],) + (1,) * (scores.ndim - 1)

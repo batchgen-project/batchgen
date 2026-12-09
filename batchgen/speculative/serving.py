@@ -4,13 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, replace
 import json
 import logging
-import math
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
 from batchgen.models.glm.glm5.releases import speculative_model_algorithms
+from batchgen.sampling import resolve_request_sampling_params
 
 from batchgen.contracts.spec_algorithm import CaptureSpec
 from batchgen.speculative.composition import (
@@ -30,6 +30,7 @@ MODULE_CONTRACT = {
                             "ServingSpecRuntime.sequences"),
     "allowed_collaborators": (
         "batchgen.models.glm.glm5.releases",
+        "batchgen.sampling",
         "batchgen.contracts.spec_algorithm", "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
         "batchgen.speculative.vanilla_adapter", "batchgen.speculative.algorithms.eagle3",
         "batchgen.speculative.algorithms.dflash", "batchgen.speculative.algorithms.mtp",
@@ -413,20 +414,10 @@ class ServingSpecRuntime:
             if sid in self.algorithm._rows:
                 self.algorithm._rows[sid] = (epoch, self.algorithm._rows[sid][1])
         self.sequences.update(incoming)
-        params = [getattr(seq, "sampling_params", None) or {} for seq in sequences]
         try:
-            temperatures = [float(p.get("temperature", 0) or 0) for p in params]
-            top_ps = [float(p.get("top_p", 1) if p.get("top_p") is not None else 1) for p in params]
-        except (TypeError, ValueError, OverflowError) as exc:
+            temperatures, top_ps, top_ks = resolve_request_sampling_params(sequences)
+        except ValueError as exc:
             raise ValueError("invalid per-request speculative sampling parameters") from exc
-        raw_top_ks = [p.get("top_k") for p in params]
-        if (any(not math.isfinite(t) or t < 0.0 for t in temperatures)
-                or any(not math.isfinite(p) or not 0.0 <= p <= 1.0 for p in top_ps)
-                or any(k is not None and (isinstance(k, bool) or not isinstance(k, int))
-                       for k in raw_top_ks)):
-            raise ValueError("invalid per-request speculative sampling parameters")
-        # Preserve None and legacy negative integers as disabled top-k.
-        top_ks = [max(0, k) if k is not None else 0 for k in raw_top_ks]
         self.algorithm.sampling = "stochastic" if any(t > 0 for t in temperatures) else "greedy"
         if self.control is not None:
             self.control.validate_sampling(self.algorithm.sampling,

@@ -145,6 +145,7 @@ from batchgen.sampling import (
     SamplingResidencyShapeError,
     SamplingResidencyStaleError,
     SamplingRowIndexError,
+    resolve_request_sampling_params,
 )
 
 
@@ -152,10 +153,8 @@ from batchgen.sampling import (
 # Pure helpers (torch-free): the exact semantics of the per-step rebuild.
 # --------------------------------------------------------------------------
 
-#: Defaults and the fallback semantics of the rebuild, kept in one place.
-#: ``p.get(key, default) or default`` maps a *present but falsy* value (``0``,
-#: ``0.0``, ``False``, ``None``) to the default as well, which is NOT what
-#: ``p.get(key, default)`` alone does. Reproduced character-for-character.
+#: Defaults for absent/None fields. Explicit zero top-p is preserved, and
+#: booleans are rejected by the shared request parser.
 SAMPLING_DEFAULTS: Tuple[Tuple[str, Any], ...] = (
     ("temperature", 0.0),
     ("top_p", 1.0),
@@ -197,14 +196,10 @@ def resolve_sampling_values(
 ) -> Tuple[List[float], List[float], List[int]]:
     """Per-row ``(temperatures, top_ps, top_ks)`` in ``batch`` order.
 
-    Identical expressions, identical order and identical fallback semantics to
-    ``BatchGenWorker._build_sampling_tensors``.
+    Share validation, defaults and int64 bounds with vanilla and speculative
+    sampling. Explicit zero top-p is retained.
     """
-    params = [getattr(seq, "sampling_params", None) or {} for seq in batch_sequences]
-    temps = [p.get("temperature", 0.0) or 0.0 for p in params]
-    top_ps = [p.get("top_p", 1.0) or 1.0 for p in params]
-    top_ks = [p.get("top_k", 0) or 0 for p in params]
-    return temps, top_ps, top_ks
+    return resolve_request_sampling_params(batch_sequences)
 
 
 def batch_all_greedy(temps: Sequence[float]) -> bool:

@@ -133,10 +133,8 @@ def _sequences(params_list, prefix="s"):
 # The parameter matrix
 # --------------------------------------------------------------------------
 
-#: Every shape of `sampling_params` the admission path can produce, including
-#: the falsy-but-present values that pin the `or`-fallback semantics: `.get(k,
-#: default) or default` maps a present `0` / `0.0` / `None` to the default,
-#: which `.get(k, default)` alone does not.
+#: Missing/None fields use defaults; explicit zero top-p is preserved.
+#: Booleans are invalid request values and are covered by rejection tests.
 MATRIX = {
     "all_none": [None, None, None, None],
     "all_empty_dict": [{}, {}, {}, {}],
@@ -169,7 +167,7 @@ MATRIX = {
     "falsy_but_present": [
         {"temperature": 0, "top_p": 0, "top_k": 0},
         {"temperature": None, "top_p": None, "top_k": None},
-        {"temperature": False, "top_p": False, "top_k": False},
+        {"temperature": 1.0, "top_p": 1.0, "top_k": -1},
         {"temperature": 1.0, "top_p": 0.0, "top_k": 0},
     ],
     "some_none_some_params": [
@@ -654,6 +652,25 @@ def test_an_empty_dict_is_params_and_an_absent_dict_is_not():
     assert sampling_params_present(_sequences([{}])) is True
     assert sampling_params_present(_sequences([None])) is False
     assert sampling_params_present(_sequences([None, {}])) is True
+
+
+def test_request_defaults_preserve_zero_top_p_and_clamp_top_k():
+    from batchgen.sampling import MAX_SAMPLING_TOP_K, resolve_request_sampling_params
+
+    assert MAX_SAMPLING_TOP_K == (1 << 63) - 1
+    sequences = _sequences([
+        None, {}, {"temperature": None, "top_p": None, "top_k": None},
+        {"temperature": 1, "top_p": 0, "top_k": -(1 << 100)},
+        {"temperature": 1e-45, "top_p": 0.0, "top_k": 1 << 63},
+        {"temperature": 0.0, "top_p": 1, "top_k": 1 << 100},
+    ])
+    expected = (
+        [0.0, 0.0, 0.0, 1.0, 1e-45, 0.0],
+        [1.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        [0, 0, 0, 0, MAX_SAMPLING_TOP_K, MAX_SAMPLING_TOP_K],
+    )
+    assert resolve_request_sampling_params(sequences) == expected
+    assert resolve_sampling_values(sequences) == expected
 
 
 def test_an_empty_batch_plans_like_the_rebuild():

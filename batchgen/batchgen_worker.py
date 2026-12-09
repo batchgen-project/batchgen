@@ -2827,19 +2827,21 @@ class BatchGenWorker:
 		if not has_sequence_params:
 			return None, None, None
 
+		from batchgen.sampling import resolve_request_sampling_params
+
 		device = next(self.model.parameters()).device
-		params = [getattr(seq, "sampling_params", None) or {} for seq in batch_sequences]
+		temperatures, top_ps, top_ks = resolve_request_sampling_params(batch_sequences)
 
 		temps = torch.tensor(
-			[p.get('temperature', 0.0) or 0.0 for p in params],
+			temperatures,
 			dtype=torch.float32, device=device
 		)
 		top_ps = torch.tensor(
-			[p.get('top_p', 1.0) or 1.0 for p in params],
+			top_ps,
 			dtype=torch.float32, device=device
 		)
 		top_ks = torch.tensor(
-			[p.get('top_k', 0) or 0 for p in params],
+			top_ks,
 			dtype=torch.int64, device=device
 		)
 		return temps, top_ps, top_ks
@@ -2850,11 +2852,10 @@ class BatchGenWorker:
 		check (no device sync), so an all-greedy batch can skip sample_tokens and
 		its per-token .any() syncs / H2D param builds.
 		"""
-		for seq in batch_sequences:
-			seq_params = getattr(seq, "sampling_params", None)
-			if ((seq_params or {}).get('temperature', 0.0) or 0.0) > 0:
-				return False
-		return True
+		from batchgen.sampling import resolve_request_sampling_params
+
+		temperatures, _, _ = resolve_request_sampling_params(batch_sequences)
+		return not any(t > 0 for t in temperatures)
 
 	def _select_prefill_tokens(
 		self,

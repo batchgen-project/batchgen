@@ -5,6 +5,7 @@ top_p, and top_k. Scalar params are auto-broadcast for backward compatibility.
 """
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Optional, Tuple, Union
 
@@ -12,6 +13,45 @@ import torch
 import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
+
+MODULE_CONTRACT = {
+	"purpose": "Resolve request sampling parameters and compute filtered FP32 token distributions.",
+	"state_lifetime": "process",
+	"owned_mutable_state": ("SAMPLED_DRAW_SYNC_FREE",),
+	"allowed_collaborators": (),
+}
+
+MAX_SAMPLING_TOP_K = (1 << 63) - 1
+
+
+def resolve_request_sampling_params(sequences):
+	"""Validate request values and return host lists in sequence order.
+
+	Only absent/None fields use defaults; zero top-p keeps the top token.
+	Nonpositive top-k disables filtering, and positive values fit int64.
+	This resolver uses no tensor operations or device readbacks.
+	"""
+	temperatures, top_ps, top_ks = [], [], []
+	for seq in sequences:
+		p = getattr(seq, "sampling_params", None) or {}
+		raw_t, raw_p, raw_k = p.get("temperature"), p.get("top_p"), p.get("top_k")
+		try:
+			if raw_t is not None and (isinstance(raw_t, bool) or not isinstance(raw_t, (int, float))):
+				raise ValueError("temperature must be a number")
+			if raw_p is not None and (isinstance(raw_p, bool) or not isinstance(raw_p, (int, float))):
+				raise ValueError("top_p must be a number")
+			if raw_k is not None and type(raw_k) is not int:
+				raise ValueError("top_k must be an integer")
+			t = 0.0 if raw_t is None else float(raw_t)
+			tp = 1.0 if raw_p is None else float(raw_p)
+			if not math.isfinite(t) or t < 0.0 or not math.isfinite(tp) or not 0.0 <= tp <= 1.0:
+				raise ValueError("temperature or top_p is outside its range")
+		except (TypeError, ValueError, OverflowError) as exc:
+			raise ValueError("invalid per-request sampling parameters") from exc
+		temperatures.append(t)
+		top_ps.append(tp)
+		top_ks.append(0 if raw_k is None or raw_k <= 0 else min(raw_k, MAX_SAMPLING_TOP_K))
+	return temperatures, top_ps, top_ks
 
 
 class SamplingResidencyError(RuntimeError):
@@ -319,7 +359,12 @@ def compute_filtered_sampling_probs(
 	top_ps = top_p.to(device=logits.device, dtype=torch.float32).reshape(shape)
 	top_ks = top_k.to(device=logits.device, dtype=torch.int64).reshape(shape)
 	safe_temp = torch.where(temps > 0, temps, torch.ones_like(temps))
-	scaled = scores / safe_temp
+	# Shift before division: finite positive logits can overflow at tiny temps.
+	# Keep nonfinite rows invalid so the caller's bad-row policy still sees them.
+	row_max = scores.amax(dim=-1, keepdim=True)
+	safe_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+	shifted_scores = scores - safe_max
+	scaled = shifted_scores / safe_temp
 	if apply_top_k or apply_top_p:
 		masked, indices = torch.sort(scaled, dim=-1, descending=True, stable=True)
 		if apply_top_k:

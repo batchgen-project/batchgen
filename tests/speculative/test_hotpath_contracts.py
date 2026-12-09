@@ -247,7 +247,10 @@ def selector_reference(selector, hidden, logits, anchors, temperatures, greedy):
             "br,bcr->bc", selector.predecessor_codebook[previous] * projected[:, step],
             selector.successor_codebook[candidates[:, step]],
         ).float()
-        probabilities = (scores / temperatures.clamp_min(torch.finfo(torch.float32).tiny)[:, None]).softmax(-1)
+        row_max = scores.amax(dim=-1, keepdim=True)
+        safe_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+        safe_temp = torch.where(greedy, torch.ones_like(temperatures), temperatures)
+        probabilities = ((scores - safe_max) / safe_temp[:, None]).softmax(-1)
         index = (0.42 >= probabilities.cumsum(-1)).sum(-1).clamp_max(selector.top_k - 1)
         index = torch.where(greedy, scores.argmax(-1), index)
         probabilities = torch.where(greedy[:, None], F.one_hot(index, selector.top_k).float(), probabilities)
