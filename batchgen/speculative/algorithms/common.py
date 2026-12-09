@@ -41,16 +41,18 @@ MODULE_CONTRACT = {
 
 
 _MLA_ATTENTION_WORKSPACE_BYTES = 128 * 1024 * 1024
-_MLA_SCORE_ELEMENTS = 16 * 1024 * 1024
+_MLA_SCORE_ELEMENTS = 32 * 1024 * 1024
 
 
 def absorbed_mla(q_nope, q_rope, latent, rope, weight, mask, *, scale, sink=None):
     """Attend in latent space; expand only output tokens, never cached KV.
 
     Queries are [B,W,H,D], compressed keys are [B,K,D], and weight is
-    [H,nope+value,latent]. Bound each FP32 score/probability tensor to 64 MiB,
+    [H,nope+value,latent]. Bound each FP32 score/probability tensor to 128 MiB,
     including the optional zero-valued sink. Tile heads/queries as well as
     batches so a single long-context sequence need not fit all heads at once.
+    On CUDA BF16/FP16 inputs, run QK^T and PV matmuls on native TensorCores
+    while keeping score scaling, masking, sink, and softmax in FP32.
     """
     batch, width, heads, nope_dim = q_nope.shape
     value_dim = weight.shape[1] - nope_dim
@@ -64,11 +66,16 @@ def absorbed_mla(q_nope, q_rope, latent, rope, weight, mask, *, scale, sink=None
     head_tile = min(heads, max(1, lanes // min(width, lanes)))
     query_tile = min(width, max(1, lanes // head_tile))
     w_uk, w_uv = weight.split((nope_dim, value_dim), dim=1)
+    use_lowp = q_nope.is_cuda and q_nope.dtype in (torch.bfloat16, torch.float16)
     batches = []
     for first in range(0, batch, batch_tile):
         last = min(batch, first + batch_tile)
-        latent_fp32 = latent[first:last].float().unsqueeze(1)
-        rope_fp32 = rope[first:last].float().unsqueeze(1)
+        if use_lowp:
+            latent_k = latent[first:last].unsqueeze(1)
+            rope_k = rope[first:last].unsqueeze(1)
+        else:
+            latent_fp32 = latent[first:last].float().unsqueeze(1)
+            rope_fp32 = rope[first:last].float().unsqueeze(1)
         head_outputs = []
         for h in range(0, heads, head_tile):
             end_h = min(heads, h + head_tile)
@@ -77,12 +84,21 @@ def absorbed_mla(q_nope, q_rope, latent, rope, weight, mask, *, scale, sink=None
                 stop = min(width, start + query_tile)
                 query = q_nope[first:last, start:stop, h:end_h].transpose(1, 2)
                 absorbed = torch.matmul(query, w_uk[h:end_h].unsqueeze(0))
-                scores = torch.matmul(absorbed.float(), latent_fp32.transpose(-1, -2))
-                scores = scores + torch.matmul(
-                    q_rope[first:last, start:stop, h:end_h].float().transpose(1, 2),
-                    rope_fp32.transpose(-1, -2),
-                )
-                scores = scores * scale
+                if use_lowp:
+                    scores = (
+                        torch.matmul(absorbed, latent_k.transpose(-1, -2))
+                        + torch.matmul(
+                            q_rope[first:last, start:stop, h:end_h].transpose(1, 2),
+                            rope_k.transpose(-1, -2),
+                        )
+                    ).float() * scale
+                else:
+                    scores = torch.matmul(absorbed.float(), latent_fp32.transpose(-1, -2))
+                    scores = scores + torch.matmul(
+                        q_rope[first:last, start:stop, h:end_h].float().transpose(1, 2),
+                        rope_fp32.transpose(-1, -2),
+                    )
+                    scores = scores * scale
                 visible = mask[first:last, None, start:stop]
                 scores = scores.masked_fill(~visible, -torch.inf)
                 if sink is not None:
@@ -95,11 +111,16 @@ def absorbed_mla(q_nope, q_rope, latent, rope, weight, mask, *, scale, sink=None
                     any_visible = visible.any(dim=-1, keepdim=True)
                     scores = torch.where(any_visible, scores, 0.0)
                     probs = torch.where(any_visible, torch.softmax(scores, dim=-1), 0.0)
-                # Keep the reduction and value projection in FP32, rounding
-                # once at the same output boundary as the expanded SDPA path.
-                context = torch.matmul(probs, latent_fp32)
-                output = torch.matmul(context, w_uv[h:end_h].float().transpose(-1, -2).unsqueeze(0))
-                query_outputs.append(output.transpose(1, 2).to(q_nope.dtype))
+                if use_lowp:
+                    context = torch.matmul(probs.to(latent_k.dtype), latent_k)
+                    output = torch.matmul(context, w_uv[h:end_h].transpose(-1, -2).unsqueeze(0))
+                    query_outputs.append(output.transpose(1, 2))
+                else:
+                    # Keep the reduction and value projection in FP32, rounding
+                    # once at the same output boundary as the expanded SDPA path.
+                    context = torch.matmul(probs, latent_fp32)
+                    output = torch.matmul(context, w_uv[h:end_h].float().transpose(-1, -2).unsqueeze(0))
+                    query_outputs.append(output.transpose(1, 2).to(q_nope.dtype))
             head_outputs.append(torch.cat(query_outputs, dim=1))
         batches.append(torch.cat(head_outputs, dim=2).flatten(-2))
     return torch.cat(batches, dim=0)

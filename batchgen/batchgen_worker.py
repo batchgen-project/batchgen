@@ -3266,13 +3266,14 @@ class BatchGenWorker:
 		committed = getattr(executor, "counts_already_committed", False)
 		clamped = []
 		for seq, live, tokens, raw in zip(step.batch_sequences, step.row_active, token_ids, counts):
+			already_done = self._is_sequence_completed(seq)
 			if live and step.advanced:
 				# Undo the known vanilla forecast before applying the shared clamp.
 				seq.rebase_decoded_length(seq.decoded_length - 1)
 			count, _, _ = CompletionHandler.clamp_accepted_tokens_for_sequence(
 				self._make_completion_context(), seq, tokens, raw,
 			)
-			clamped.append(raw if committed else (count if live else 0))
+			clamped.append((0 if already_done else raw) if committed else (count if live else 0))
 		accepted = [0] * len(step.batch_sequences)
 		for column in range(max(clamped, default=0)):
 			rows = [i for i, seq in enumerate(step.batch_sequences)

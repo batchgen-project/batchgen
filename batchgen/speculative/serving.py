@@ -303,6 +303,8 @@ class ServingSpecRuntime:
         if self.algorithm.capability.requires_draft_parallel_layout:
             logging.info("Speculative draft parallel layout: %s", engine.draft_parallel_layout)
         self.algorithm.load(engine, settings.draft_path)
+        if not self.algorithm.capability.has_draft_kv and hasattr(self.store, "retain_selection_history"):
+            self.store.retain_selection_history = False
         self.native_resources, native_bytes = native_resources_factory(
             settings=settings, model=model, max_rows=max_rows,
             max_cache_tokens=max_cache_tokens + settings.num_tokens, device=self.device)
@@ -507,7 +509,10 @@ class ServingSpecRuntime:
         self.pending_taps[view.plan.step_id] = (
             tuple(self.sequences[i].uuid for i in view.plan.batch_key),
             self.store.stage(verify.hidden_taps, inputs,
-                             self.contexts.accepted_selections(view, accepted.counts)),
+                             self.contexts.accepted_selections(
+                                 view, accepted.counts,
+                                 latest_only=not getattr(self.store, "retain_selection_history", True),
+                             )),
         )
 
     def retire_tokens(self, step_id, token_rows, counts):

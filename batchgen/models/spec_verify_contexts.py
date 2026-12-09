@@ -125,7 +125,7 @@ class ServingVerifyContexts:
                     keys = torch.arange(topk_width, dtype=torch.int32)[None, :]
                     selection = torch.where(keys <= torch.arange(length)[:, None], keys, -1)
                 histories.append(selection)
-                last.append(selection[length - 1])
+                last.append(selection[-1] if selection.shape[0] == 1 else selection[length - 1])
             # Full history remains host authoritative. Only the final selection
             # and bounded prefill tiles are copied to the device.
             self.selection_history[layer] = tuple(histories)
@@ -152,19 +152,20 @@ class ServingVerifyContexts:
             result = torch.where((offset >= 0)[..., None], replay, result)
         return result
 
-    def accepted_selections(self, view, counts):
+    def accepted_selections(self, view, counts, *, latest_only=False):
         batch, width = len(view.plan.batch_key), view.draft_k + 1
         selections = {}
         for layer in self.committed_topk:
             if batch == 0:
-                selections[layer] = self.committed_topk[layer].new_empty((0, width, self.committed_topk[layer].shape[-1]))
+                out_width = 1 if latest_only else width
+                selections[layer] = self.committed_topk[layer].new_empty((0, out_width, self.committed_topk[layer].shape[-1]))
                 continue
             key = "target" if layer == 77 and "target" in self.last_topk else layer
             values = self.last_topk[key].reshape(batch, width, self.last_topk[key].shape[-1])
-            selections[layer] = values
             rows = torch.arange(batch, device=counts.device)
             selected = values[rows, (counts - 1).clamp_min(0).long()]
             self.committed_topk[layer] = torch.where(counts[:, None] > 0, selected, self.committed_topk[layer])
+            selections[layer] = self.committed_topk[layer][:, None, :] if latest_only else values
         return selections
 
     def mtp_context(self, *, positions, context, metadata):

@@ -77,11 +77,13 @@ class SpecTapEntry:
 
 
 class SpecHiddenTapStore:
-    def __init__(self, capture_layer_indices=(), *, capture_spec=None, prefix_capacity_bytes=256 << 20):
+    def __init__(self, capture_layer_indices=(), *, capture_spec=None, prefix_capacity_bytes=256 << 20,
+                 retain_selection_history=True):
         self.capture_spec = capture_spec or CaptureSpec(tuple(capture_layer_indices))
         if capture_layer_indices and tuple(capture_layer_indices) != self.capture_spec.target_layer_ids:
             raise ValueError("store capture layer order differs from capture spec")
         self.capture_layer_indices = self.capture_spec.target_layer_ids
+        self.retain_selection_history = bool(retain_selection_history)
         self.entries: dict[str, SpecTapEntry] = {}
         self.staging = None
         self._staging_busy = set()
@@ -146,10 +148,16 @@ class SpecHiddenTapStore:
             if common > best_length:
                 best, best_length = entry, common
         if best_length:
+            sel = (
+                {layer: values.clone() for layer, values in best.selections.items()}
+                if not self.retain_selection_history and best_length == best.input_ids.numel()
+                else ({layer: values[:best_length].clone() for layer, values in best.selections.items()}
+                      if self.retain_selection_history else {})
+            )
             self.entries[seq_uuid] = SpecTapEntry(
                 {layer: values[:best_length].clone() for layer, values in best.hidden_history.items()},
                 best.input_ids[:best_length].clone(), int(prompt[best_length - 1]),
-                {layer: values[:best_length].clone() for layer, values in best.selections.items()},
+                sel,
                 best.capture_spec,
             )
         return best_length
@@ -249,6 +257,9 @@ class SpecHiddenTapStore:
                 if selected.shape[1] > topk_width:
                     raise ValueError("captured selection exceeds model index_topk")
                 selected = torch.nn.functional.pad(selected, (0, topk_width - selected.shape[1]), value=-1)
+                if not self.retain_selection_history:
+                    self.entries[uuid].selections[layer] = selected[-1:].clone()
+                    continue
                 if start:
                     prefix = old_selections.get(layer)
                     if prefix is None:
@@ -361,6 +372,14 @@ class SpecHiddenTapStore:
             old.input_ids = old.append("ids", old.input_ids, ids[row, :count])
             old.last_token = int(token_rows[row][count - 1])
             for layer, values in selections.items():
+                if not self.retain_selection_history:
+                    latest = values[row, -1:] if values.shape[1] == 1 else values[row, count - 1:count]
+                    existing = old.selections.get(layer)
+                    if existing is not None and existing.shape == latest.shape and existing.dtype == latest.dtype:
+                        _copy_host_bytes(existing, latest)
+                    else:
+                        old.selections[layer] = latest.clone()
+                    continue
                 prefix = old.selections.get(layer)
                 suffix = values[row, :count]
                 if prefix is None:
