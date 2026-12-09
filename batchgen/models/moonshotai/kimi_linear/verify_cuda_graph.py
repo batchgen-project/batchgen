@@ -264,10 +264,20 @@ class KimiVerifyGraphRunner:
             raise RuntimeError("verify graphs are captured once before readiness")
         before = self.reserved_before
         self.pool.setup()
+        pinned = []
         for segment in self.moe_segments.values():
             # Preserve eager router arithmetic: slab fusion changes near-tie rounding.
+            # Pin pre-fusion weight storages so a later decode-graph fusion in the
+            # same process cannot free tensors captured inside these verify graphs.
             if hasattr(segment.resident.comm, "disabled"):
                 segment.resident.comm.disabled = False
+            gate = getattr(getattr(segment, "moe", None), "gate", None)
+            if gate is not None and getattr(gate, "weight", None) is not None:
+                pinned.append(gate.weight.detach())
+            down_proj = getattr(getattr(segment, "resident", None), "down_proj", None)
+            if down_proj is not None and getattr(down_proj, "weight", None) is not None:
+                pinned.append(down_proj.weight.detach())
+        self._pinned_weights = tuple(pinned)
         self.graphs = CUDAGraphManager(BatchSizeBucketing(list(self.buckets)), device=self.device)
         self.graphs.WARMUP_ITERATIONS = self.graphs.WARMUP_ITERATIONS_SUBSEQUENT = 2
         self.graphs.register_segment("kimi_verify", self.segment)
