@@ -97,12 +97,11 @@ class _HyV4HostPlanner:
         self.config.Module_Batching_Config.MoE_prefill_micro_batch_size = 8 if fast_prefill else 1
         self.config.Module_Batching_Config.prefill_prepack_supported = fast_prefill
         if fast_prefill:
-            # Resident-EP HY4 keeps weights already resident before prefill
-            # (~26.5 GiB free on H20); 11 GiB bounds 64K-context activations,
-            # 4-channel iHC carrier, DeepGEMM logits chunks, and FA3 scratch
-            # beside the in-wave pool (~2,385–2,420 pool pages remain).
+            # Bounds a full 131,072-token HY4 prefill chunk: 4-channel iHC
+            # carrier, FA3 scratch, dense layer-0 MLP, and DeepGEMM logits,
+            # regardless of freed static weights.
             self.config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes = (
-                11 * (1024 ** 3)
+                16 * (1024 ** 3)
             )
         basic.set_max_prompt_length(getattr(args, "max_prompt_length", None))
         basic.max_decoding_length = getattr(args, "max_decoding_length", None)
