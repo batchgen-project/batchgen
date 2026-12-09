@@ -347,6 +347,7 @@ class KimiSpecTargetInterface:
         from .verify_cuda_graph import (
             KimiVerifyGraphRunner,
             VerifyGraphUnavailable,
+            prepare_startup_consensus_group,
             startup_graph_consensus,
         )
 
@@ -356,6 +357,7 @@ class KimiSpecTargetInterface:
         manager = self.kda_state_manager
         if manager.device.type != "cuda" or self.checkpoint_budget_bytes == 0:
             return False
+        consensus_group = prepare_startup_consensus_group(manager.device)
         graph, reason = None, None
         try:
             if auxiliary is None:
@@ -395,8 +397,16 @@ class KimiSpecTargetInterface:
         except Exception as exc:
             # Even rank-local allocation/extension errors must join the startup
             # agreement before peers enter graph collectives.
+            if graph is not None:
+                graph.release()
+                graph = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             reason = f"verify graph preflight {type(exc).__name__}: {exc}"
-        reason = startup_graph_consensus(reason, manager.device)
+        reason = startup_graph_consensus(
+            reason, manager.device, buckets=available if reason is None else None,
+            group=consensus_group,
+        )
         if reason is not None:
             if graph is not None:
                 graph.release()
@@ -416,10 +426,16 @@ class KimiSpecTargetInterface:
         try:
             graph.check_capture_budget()
         except Exception as exc:
+            if graph is not None:
+                graph.release()
+                graph = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             reason = f"verify graph post-capture {type(exc).__name__}: {exc}"
-        reason = startup_graph_consensus(reason, manager.device)
+        reason = startup_graph_consensus(reason, manager.device, group=consensus_group)
         if reason is not None:
-            graph.release()
+            if graph is not None:
+                graph.release()
             self._graph_unavailable_reason = reason
             raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {reason}")
         self.verify_graph = graph

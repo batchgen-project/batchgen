@@ -34,7 +34,8 @@ _RANK_SYNC_SOURCE = _ENGINE_SOURCE.with_name("rank_sync_engine.py")
 _CALLER_PREFIX = """
 if _pending_step is not None:
     _finish = self._finish_deferred_decode_step(
-        _pending_step, _readback_ring, overlapped=False
+        _pending_step, _readback_ring, overlapped=False,
+        deadline_check=_check_step_wait_deadline,
     )
     _pending_step = None
     if _finish != _DECODE_WAIT_COMPLETED:
@@ -65,7 +66,14 @@ while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
         return decode_uuids, batch
     _check_step_wait_deadline("boundary fence poll")
 _step_timer.mark("boundary")
-step_control.flush_completions()
+if step_control.flush_completions(
+    deadline_check=_check_step_wait_deadline,
+    shutdown_probe=self._cohort_shutdown_requested,
+) is False:
+    self._cohort_shutdown_observed = True
+    self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+    _step_timer.finish(_step_split)
+    return decode_uuids, batch
 _step_timer.mark("completion")
 async_dma.require_retired_offloads()
 force_host_boundary = False
@@ -518,7 +526,8 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
         require_retired_offloads=lambda **kwargs: self._wait_pending_kv_append_tasks(**kwargs) if kwargs else 0,
     )
     _control_sequences = ()
-    step_control = SimpleNamespace(flush_completions=lambda: None, begin_boundary_fence=lambda *a: None, poll_boundary_fence=lambda *a: True, bind=lambda *a, **kw: None, deliver=lambda *a: None)
+    _check_step_wait_deadline = lambda phase: None
+    step_control = SimpleNamespace(flush_completions=lambda **kw: None, begin_boundary_fence=lambda *a: None, poll_boundary_fence=lambda *a: True, bind=lambda *a, **kw: None, deliver=lambda *a: None)
     _bad_rows_drain_due = False
     local_iteration, last_boundary, force_host_boundary = 1, 0, True
     pending_async_task, pending_load_uuids, pending_load_local, pending_load_global = self.pending
@@ -587,6 +596,9 @@ class _Pool(SequenceBatch):
 
 
 class _BoundaryWorker:
+    def _cohort_shutdown_requested(self):
+        return False
+
     _spec_settings = None
     model_context_length = 10000
 

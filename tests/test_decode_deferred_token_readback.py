@@ -879,7 +879,9 @@ def test_boundary_drains_the_deferred_step_before_the_planner():
     assert ast.unparse(first.test) == "_pending_step is not None"
     call = next(c for c in ast.walk(first) if isinstance(c, ast.Call)
                 and ast.unparse(c.func) == "self._finish_deferred_decode_step")
-    assert [(k.arg, ast.unparse(k.value)) for k in call.keywords] == [("overlapped", "False")]
+    assert [(k.arg, ast.unparse(k.value)) for k in call.keywords] == [
+        ("overlapped", "False"), ("deadline_check", "_check_step_wait_deadline"),
+    ]
     planner = _call_index(boundary.body, "self._page_boundary_fast")
     assert planner > 0
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from queue import Queue
 from threading import Thread
 
@@ -97,18 +98,21 @@ class CompletionDeliveryChannel:
                 self._parts.setdefault(uuid, {}).update(delta)
                 sent.update(delta)
 
-    def advance(self, *, has_completions):
+    def advance(self, *, has_completions, deadline_check=None, shutdown_probe=None):
         """Submit only on a globally agreed payload vote, in vote order.
 
         An empty vote neither submits Gloo work nor waits for an older frame.
         Nonempty frames drain their predecessor before submission; explicit
-        recycle/exit drains also surface asynchronous errors.
+        recycle/exit drains also surface asynchronous errors. False means a
+        shutdown interrupted the wait; the old frame and staged payload remain
+        owned by this channel and no replacement frame is submitted.
         """
         if not has_completions:
             if self.has_payload:
                 raise RuntimeError("completion vote omitted staged local payload")
             return
-        self.drain()
+        if not self._wait_pending("completion delivery advance", deadline_check, shutdown_probe):
+            return False
         frame = (self._messages, self._parts)
         self._messages, self._parts = [], {}
         if self.world_size == 1:
@@ -117,8 +121,30 @@ class CompletionDeliveryChannel:
             self._pending = Future()
             self._jobs.put((frame, self._pending))
 
-    def drain(self):
-        """Finish a CPU frame at the next overlap cycle or round teardown."""
+    def drain(self, *, deadline_check=None, shutdown_probe=None):
+        """Finish a CPU frame; return False if shutdown interrupts its wait."""
+        if not self._wait_pending("completion delivery drain", deadline_check, shutdown_probe):
+            return False
+
+    def _wait_pending(self, phase, deadline_check, shutdown_probe):
+        """Keep ownership of unfinished work on timeout or cohort shutdown."""
         if self._pending is not None:
-            self._pending.result()
+            if deadline_check is None and shutdown_probe is None:
+                self._pending.result()
+            else:
+                while True:
+                    try:
+                        self._pending.result(timeout=0.05)
+                        break
+                    except FutureTimeoutError:
+                        # A completed job may itself have raised TimeoutError.
+                        # Propagate that error rather than treating it as a poll.
+                        if self._pending.done():
+                            self._pending.result()
+                            break
+                        if shutdown_probe is not None and shutdown_probe():
+                            return False
+                        if deadline_check is not None:
+                            deadline_check(phase)
             self._pending = None
+        return True

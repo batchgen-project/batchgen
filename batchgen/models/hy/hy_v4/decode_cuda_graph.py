@@ -22,10 +22,16 @@ Lifecycle:
   - Installed on the kept decode instance by ``HyV4ParallelStrategyManager``.
   - ``prewarm_decode_graphs`` compiles Triton/DeepGEMM kernels and captures
     every ``(bucket, regime)`` graph once before readiness (K1). Startup
-    prewarm is mandatory; ``forward_verify()`` raises ``RuntimeError`` if
-    the full ladder was not prewarmed.
+    prewarm is mandatory for ``verify_multi_token()``: it replays sealed
+    graphs for sequence-major ``T = B * W`` rows and raises ``RuntimeError``
+    if the full ladder is unavailable or the KV pool signature changes, and
+    ``ValueError`` for bucket overflow, width or capture-signature mismatches.
   - Subsequent decode configures verify the reserved KV pool data pointers
     have not moved and replay the sealed ladder directly.
+  - Single-token ``begin_decode_step()`` retains eager fallback with
+    rate-limited WARNING logs for bucket overflow, unexpected input shape,
+    missing positions/sequence lengths or an uninitialized graph manager.
+    KV pool signature changes still raise ``RuntimeError``.
 """
 
 from __future__ import annotations

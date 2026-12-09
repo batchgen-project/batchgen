@@ -60,7 +60,7 @@ def test_complete_decode_step_readback_signature_takes_no_worker():
     assert "self" not in sig.parameters
     for param in sig.parameters.values():
         assert param.kind is inspect.Parameter.KEYWORD_ONLY
-        if param.name not in {"new_token_counts", "record_decode_launch", "seal_decode_offloads"}:
+        if param.name not in {"new_token_counts", "record_decode_launch", "seal_decode_offloads", "deadline_check"}:
             assert param.default is inspect.Parameter.empty
 
 

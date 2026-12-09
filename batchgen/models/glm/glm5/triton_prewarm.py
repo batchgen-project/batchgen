@@ -1694,10 +1694,14 @@ def prewarm_glm5_geometry(model, config, gpu_manager, *, decode_buckets,
     if bool(getattr(config, "enable_deepep", False)):
         stacks = dg.moe_stacks(model)
         if stacks is None:
-            logger.warning(
+            logger.error(
                 "%s rank=%s enable_deepep is set but no MoE layer holds the "
-                "fused masked-GEMM stacks; the DeepEP masked GEMMs are NOT "
-                "prewarmed", LOG_TAG, rank,
+                "fused masked-GEMM stacks; geometry prewarm did not complete",
+                LOG_TAG, rank,
+            )
+            raise Glm5PrewarmIncompleteError(
+                "GLM-5 enable_deepep is set but no MoE layer holds the fused "
+                "masked-GEMM stacks; geometry prewarm did not complete"
             )
     entries += dg.geometry_entries(
         shapes, weights.q_a_norm_weight.device,

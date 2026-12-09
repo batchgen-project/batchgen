@@ -596,13 +596,113 @@ def test_graph_eligibility_refuses_exact_reason(monkeypatch, reason):
                                     capture_spec=spec, context_factory=spec_target._VerifyContext)
 
 
-def test_startup_consensus_propagates_other_rank_coverage_miss(monkeypatch):
+@pytest.fixture
+def startup_distributed(monkeypatch):
+    state = SimpleNamespace(group=object(), created=[], gathered=[], peer=(None, None))
+    monkeypatch.setattr(graph, "_startup_consensus_group", None)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
-    def gather(reasons, local):
-        reasons[:] = [local, "fused KDA extension missing"]
+    monkeypatch.setattr(torch.distributed, "group", SimpleNamespace(WORLD=object()))
+
+    def new_group(*, backend):
+        assert backend == "gloo"
+        state.created.append(state.group)
+        return state.group
+
+    def get_backend(group):
+        assert group is state.group
+        return "gloo"
+
+    def gather(payloads, local, *, group):
+        assert group is state.group
+        assert group is not torch.distributed.group.WORLD
+        state.gathered.append(local)
+        payloads[:] = [local, state.peer]
+
+    monkeypatch.setattr(torch.distributed, "new_group", new_group)
+    monkeypatch.setattr(torch.distributed, "get_backend", get_backend)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    return state
+
+
+@pytest.mark.parametrize("device,initialized,world_size", [
+    ("cpu", True, 2), ("cuda", False, 2), ("cuda", True, 1),
+])
+def test_startup_consensus_without_distributed_cuda(monkeypatch, device, initialized, world_size):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
+    def unexpected(*a, **k):
+        pytest.fail("no process group or collective needed")
+    monkeypatch.setattr(torch.distributed, "new_group", unexpected)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", unexpected)
+    device = torch.device(device)
+    assert graph.prepare_startup_consensus_group(device) is None
+    for reason in (None, "local failure"):
+        assert graph.startup_graph_consensus(reason, device, buckets=(1, 2)) == reason
+
+
+def test_startup_group_cache_tracks_default_pg_lifecycle(monkeypatch, startup_distributed):
+    state = startup_distributed
+    device = torch.device("cuda")
+    first = graph.prepare_startup_consensus_group(device)
+    assert graph.prepare_startup_consensus_group(torch.device("cuda:1")) is first
+    assert state.created == [first]
+    # Reinitializing the default PG at the same size must create a new group.
+    monkeypatch.setattr(torch.distributed.group, "WORLD", object())
+    state.group = object()
+    second = graph.prepare_startup_consensus_group(device)
+    assert second is not first
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 3)
+    state.group = object()
+    third = graph.prepare_startup_consensus_group(device)
+    assert third is not second
+    assert state.created == [first, second, third]
+
+
+def test_startup_consensus_propagates_other_rank_coverage_miss(startup_distributed):
+    startup_distributed.peer = ("fused KDA extension missing", None)
     assert graph.startup_graph_consensus(None, torch.device("cuda")) == "rank 1: fused KDA extension missing"
+    assert startup_distributed.created == [startup_distributed.group]
+    assert startup_distributed.gathered == [(None, None)]
+
+
+@pytest.mark.parametrize("explicit_group", [False, True])
+@pytest.mark.parametrize("peer_ladder", [(1, 2, 4), (1, 2), (1, 4, 2), None])
+def test_startup_consensus_compares_exact_ladders(startup_distributed, explicit_group, peer_ladder):
+    state = startup_distributed
+    state.peer = (None, peer_ladder)
+    reason = graph.startup_graph_consensus(
+        None, torch.device("cuda"), buckets=[1, 2, 4],
+        group=state.group if explicit_group else None,
+    )
+    assert state.gathered == [(None, (1, 2, 4))]
+    assert state.created == ([] if explicit_group else [state.group])
+    if peer_ladder == (1, 2, 4):
+        assert reason is None
+    else:
+        assert reason == f"divergent verify graph bucket ladders across ranks: {[(1, 2, 4), peer_ladder]}"
+
+
+@pytest.mark.parametrize("local_reason,expected", [
+    (None, "rank 1: peer OOM"), ("local OOM", "rank 0: local OOM"),
+])
+def test_startup_consensus_failures_precede_ladder_check(startup_distributed, local_reason, expected):
+    startup_distributed.peer = ("peer OOM", None)
+    assert graph.startup_graph_consensus(
+        local_reason, torch.device("cuda"), buckets=(1, 2, 4),
+    ) == expected
+
+
+@pytest.mark.parametrize("backend", [None, "nccl"])
+def test_startup_consensus_never_uses_default_nccl(monkeypatch, startup_distributed, backend):
+    monkeypatch.setattr(graph, "prepare_startup_consensus_group", lambda device: None)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: backend)
+    with pytest.raises(RuntimeError, match="requires a CPU/Gloo group"):
+        graph.startup_graph_consensus(
+            "local OOM", torch.device("cuda"),
+            group=startup_distributed.group if backend else None,
+        )
+    assert not startup_distributed.gathered
 
 
 def test_kda_preflight_finishes_before_any_moe_collective(monkeypatch):
@@ -740,23 +840,35 @@ def test_pending_offload_rows_survive_a_later_graph_replay(monkeypatch):
         second.close()
 
 
-@pytest.mark.parametrize("stage", ["constructor", "prepare", "preflight", "budget"])
-def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage):
-    events = []
+@pytest.mark.parametrize("cuda_available", [False, True])
+@pytest.mark.parametrize("stage", ["metadata", "constructor", "prepare", "preflight", "budget"])
+def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage, cuda_available):
+    events, reasons = [], []
+    consensus_group = object()
     manager = SimpleNamespace(device=torch.device("cuda"),
         get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
     owner = SimpleNamespace(_graph_prepare_attempted=False, kda_state_manager=manager,
         model=SimpleNamespace(model=SimpleNamespace(layers=[])),
-        checkpoint_budget_bytes=16)
+        verify_graph=None, checkpoint_budget_bytes=16)
     zeros = torch.zeros
-    monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
 
     def fail(where):
         if stage == where:
             raise torch.OutOfMemoryError(f"injected {where} allocation failure")
 
+    def prepare_group(device):
+        assert device == manager.device
+        events.append("group")
+        return consensus_group
+
+    def allocate(*a, **k):
+        assert events == ["group"]
+        fail("metadata")
+        return zeros(*a, **dict(k, device="cpu"))
+
     class Runner:
         def __init__(self, *a, **k):
+            assert events == ["group"]
             fail("constructor")
 
         def prepare_capture(self):
@@ -774,10 +886,23 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage):
         def release(self):
             events.append("release")
 
-    def agree(reason, device):
-        events.append(reason)
+    def agree(reason, device, *, buckets=None, group=None):
+        assert group is consensus_group
+        assert buckets == ((1, 2, 4) if not reasons and reason is None else None)
+        if reason is not None:
+            cleanup = ([] if stage in ("metadata", "constructor") else ["release"])
+            if cuda_available:
+                cleanup.append("empty_cache")
+            if cleanup:
+                assert events[-len(cleanup):] == cleanup
+        reasons.append(reason)
+        events.append("consensus")
         return reason
 
+    monkeypatch.setattr(torch, "zeros", allocate)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(graph, "prepare_startup_consensus_group", prepare_group)
     monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
     monkeypatch.setattr(graph, "startup_graph_consensus", agree)
     with pytest.raises(RuntimeError, match=f"Kimi verify CUDA graph prewarm failed: .*injected {stage}"):
@@ -785,10 +910,13 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage):
             primary=object(), auxiliary=object(), width=4, max_batch=4,
             max_seqlen=16, capture_spec=CaptureSpec(()))
     assert "using eager checkpoint verify" not in caplog.text
-    assert any(isinstance(event, str) and "OutOfMemoryError" in event for event in events)
-    assert ("release" in events) == (stage != "constructor")
-    assert (events[0] is None) == (stage == "budget")
+    assert "OutOfMemoryError" in reasons[-1]
+    assert events.count("release") == (stage not in ("metadata", "constructor"))
+    assert events.count("empty_cache") == cuda_available
+    assert len(reasons) == (2 if stage == "budget" else 1)
+    assert (reasons[0] is None) == (stage == "budget")
     assert ("capture" in events) == (stage == "budget")
+    assert owner.verify_graph is None
 
 
 @pytest.mark.parametrize("capacity_tokens,max_batch,width,expected", [
@@ -808,7 +936,7 @@ def test_startup_default_ladder_covers_exact_admitted_capacity(
     owner.checkpoint_budget_bytes = capacity_tokens
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
-    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device: reason)
+    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device, **kwargs: reason)
     def runner(owner, **kwargs):
         return SimpleNamespace(buckets=kwargs["buckets"], graphs=object(), prepare_capture=lambda: None,
             validate_fused_kda=lambda: None, capture=lambda: None, check_capture_budget=lambda: None)
@@ -837,7 +965,9 @@ def test_prewarm_skips_cpu_and_explicit_readonly_opt_in(monkeypatch, device, bud
         kda_state_manager=SimpleNamespace(device=torch.device(device)))
     owner.checkpoint_budget_bytes = budget
     monkeypatch.setattr(graph, "KimiVerifyGraphRunner", lambda *a, **k: pytest.fail("unexpected graph allocation"))
-    monkeypatch.setattr(graph, "startup_graph_consensus", lambda *a: pytest.fail("unexpected graph consensus"))
+    monkeypatch.setattr(graph, "prepare_startup_consensus_group",
+                        lambda *a: pytest.fail("unexpected group preparation"))
+    monkeypatch.setattr(graph, "startup_graph_consensus", lambda *a, **k: pytest.fail("unexpected graph consensus"))
     for _ in range(2):
         assert owner.prewarm_verify_graphs(
             primary=None, auxiliary=None, width=5, max_batch=33,
@@ -878,7 +1008,7 @@ def test_release_resets_prewarm_guard_and_allows_recapture(monkeypatch, captured
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
     monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
-    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device: reason)
+    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device, **kwargs: reason)
     args = dict(primary=object(), auxiliary=object(), width=4, max_batch=4,
                 max_seqlen=16, capture_spec=CaptureSpec(()))
     if captured:
@@ -958,6 +1088,7 @@ def test_empty_and_busy_dp_groups_select_same_tier_and_execution_path(
 @pytest.mark.parametrize("failure", [None, "peer_prepare", "peer_budget", "collective", "coverage"])
 def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, failure):
     events = []
+    consensus_group = object()
     manager = SimpleNamespace(device=torch.device("cuda"),
         get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
     owner = SimpleNamespace(_graph_prepare_attempted=False, kda_state_manager=manager,
@@ -989,8 +1120,14 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
         def release(self):
             events.append("release")
 
-    def agree(reason, device):
+    def prepare_group(device):
+        events.append("group")
+        return consensus_group
+
+    def agree(reason, device, *, buckets=None, group=None):
         assert reason is None
+        assert group is consensus_group
+        assert buckets == (None if "capture" in events else (1, 2, 4))
         events.append("consensus")
         if (failure == "peer_prepare" and "capture" not in events
                 or failure == "peer_budget" and "capture" in events):
@@ -998,13 +1135,14 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
         return None
 
     monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
+    monkeypatch.setattr(graph, "prepare_startup_consensus_group", prepare_group)
     monkeypatch.setattr(graph, "startup_graph_consensus", agree)
     def prewarm():
         return spec_target.KimiSpecTargetInterface.prewarm_verify_graphs(owner,
             primary=object(), auxiliary=object(), width=4, max_batch=4,
             max_seqlen=16, capture_spec=CaptureSpec(()))
 
-    expected = ["construct", "prepare", "validate", "consensus"]
+    expected = ["group", "construct", "prepare", "validate", "consensus"]
     if failure in ("collective", "coverage"):
         with pytest.raises(type(fatal)) as caught:
             prewarm()
@@ -1027,6 +1165,46 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
             ["release"] if failure else [])
         assert (owner.verify_graph is not None) is (failure is None)
     assert "using eager checkpoint verify" not in caplog.text
+
+
+@pytest.mark.parametrize("local_ladder,peer_ladder", [((1, 2, 4), (1, 2)), ((1, 2), (1, 2, 4))])
+def test_startup_divergent_ladders_release_before_capture(
+        monkeypatch, startup_distributed, local_ladder, peer_ladder):
+    state = startup_distributed
+    state.peer = (None, peer_ladder)
+    manager = SimpleNamespace(device=torch.device("cuda"),
+        get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
+    owner = spec_target.KimiSpecTargetInterface(
+        SimpleNamespace(model=SimpleNamespace(layers=[])), kda_state_manager=manager)
+    owner.checkpoint_budget_bytes = 16
+    events = []
+    zeros = torch.zeros
+
+    def allocate(*a, **k):
+        assert state.created == [state.group]
+        return zeros(*a, **dict(k, device="cpu"))
+
+    def runner(*a, **k):
+        assert k["buckets"] == local_ladder
+        assert state.created == [state.group]
+        return SimpleNamespace(
+            prepare_capture=lambda: events.append("prepare"),
+            validate_fused_kda=lambda: events.append("validate"),
+            capture=lambda: pytest.fail("divergent ladders must not enter capture"),
+            release=lambda: events.append("release"),
+        )
+
+    monkeypatch.setattr(torch, "zeros", allocate)
+    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", runner)
+    with pytest.raises(RuntimeError, match="divergent verify graph bucket ladders across ranks"):
+        owner.prewarm_verify_graphs(
+            primary=object(), auxiliary=object(), width=4, max_batch=4,
+            max_seqlen=16, capture_spec=CaptureSpec(()), buckets=local_ladder,
+        )
+    assert events == ["prepare", "validate", "release"]
+    assert state.gathered == [(None, local_ladder)]
+    assert owner.verify_graph is None
+    assert "divergent verify graph bucket ladders" in owner._graph_unavailable_reason
 
 
 @pytest.mark.parametrize("borrowed", [False, True])

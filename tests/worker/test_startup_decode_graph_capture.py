@@ -657,6 +657,38 @@ def test_speculative_startup_requires_bound_gpu_manager():
     assert "ready" not in worker.events and "jit_prewarm" not in worker.events
 
 
+@pytest.mark.parametrize("compiles_kernels", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_startup_respects_graph_optional_manager_prewarm_contract(compiles_kernels, raises):
+    worker = _worker(K3, retains_decode=True, graphs=False, manager_graphs_persist=True)
+    worker.parallel_manager.decode_prewarm_compiles_kernels = compiles_kernels
+    error = RuntimeError("required prewarm failed")
+
+    def prewarm(*args, **kwargs):
+        worker.events.append("prewarm")
+        if raises:
+            raise error
+        return False
+
+    worker.parallel_manager.prewarm_decode_graphs = prewarm
+    worker._prewarm_decode_jit = load_worker_methods(
+        ["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    if compiles_kernels or raises:
+        with pytest.raises(RuntimeError) as exc:
+            worker.prepare_deployment()
+            worker.events.append("ready")
+        if raises:
+            assert exc.value is error
+        else:
+            assert "prewarm reported incomplete/failure" in str(exc.value)
+        assert "ready" not in worker.events
+        assert not any(isinstance(e, tuple) and e[0] == "to_prefill" for e in worker.events)
+    else:
+        worker.prepare_deployment()
+        worker.events.append("ready")
+        assert worker.events.index("prewarm") < worker.events.index("ready")
+
+
 @pytest.mark.parametrize("state", ["decode_cache", "geometry_cache", "geometry_error",
                                    "decode_weights_missing", "geometry_weights_missing", "raises"])
 def test_glm5_real_manager_completion_or_failure_controls_startup(monkeypatch, state):

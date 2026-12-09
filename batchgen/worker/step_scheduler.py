@@ -166,11 +166,11 @@ class StepScheduler:
         if apply_depth is not None:
             apply_depth(resolution.commit.agreed_draft_k)
 
-    def exchange_completions(self, resolution):
+    def exchange_completions(self, resolution, *, deadline_check=None, shutdown_probe=None):
         if self.completions is not None:
-            self.completions.advance(has_completions=bool(
+            return self.completions.advance(has_completions=bool(
                 resolution.commit.action_flags & StepActionFlags.ANY_COMPLETIONS
-            ))
+            ), deadline_check=deadline_check, shutdown_probe=shutdown_probe)
 
     def begin_boundary_fence(self, step_id, pending_load=None):
         """All ranks re-vote after DMA retirement, before allocator collectives."""
@@ -202,11 +202,15 @@ class StepScheduler:
         self._boundary_completions = bool(commit.action_flags & StepActionFlags.ANY_COMPLETIONS)
         return True
 
-    def flush_completions(self):
+    def flush_completions(self, *, deadline_check=None, shutdown_probe=None):
         """Flush the post-drain snapshot agreed by the boundary fence."""
         if self.completions is not None:
-            self.completions.advance(has_completions=self._boundary_completions)
-            self.completions.drain()
+            if self.completions.advance(
+                has_completions=self._boundary_completions,
+                deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+            ) is False:
+                return False
+            return self.completions.drain(deadline_check=deadline_check, shutdown_probe=shutdown_probe)
 
     def plan(self, step_id):
         c = self.controller

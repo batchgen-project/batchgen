@@ -1566,6 +1566,7 @@ def complete_decode_step_readback(
     new_token_counts=None,
     record_decode_launch=None,
     seal_decode_offloads=None,
+    deadline_check=None,
 ) -> DecodeStepReadbackOutcome:
     """Launch count-aware readback and reconcile through one shared consumer."""
     bs = new_tokens.shape[0]
@@ -1580,8 +1581,10 @@ def complete_decode_step_readback(
     rb_marks = [split_t2, split_t2, split_t2]
     if pending_step is not None:
         rb_marks = []
+        wait_kwargs = {} if deadline_check is None else {"deadline_check": deadline_check}
         finish = finish_deferred_decode_step(
-            pending_step, readback_ring, overlapped=True, marks=rb_marks
+            pending_step, readback_ring, overlapped=True, marks=rb_marks,
+            **wait_kwargs,
         )
         pending_step = None
         if finish != _DECODE_WAIT_COMPLETED:

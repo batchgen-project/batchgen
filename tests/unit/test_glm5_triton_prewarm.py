@@ -787,7 +787,7 @@ def glm5_prewarm_harness(monkeypatch):
     monkeypatch.setattr(TP, "geometry_entries", Mock(return_value=[]))
     run = Mock()
     monkeypatch.setattr(TP, "_run_phase", run)
-    dg = SimpleNamespace(check_version=Mock(), deepgemm_num_sms=lambda: 1,
+    dg = SimpleNamespace(check_version=Mock(), deepgemm_num_sms=lambda: 1, moe_stacks=Mock(return_value=None),
                          decode_entries=Mock(return_value=[]), geometry_entries=Mock(return_value=[]),
                          record_baseline=Mock())
     monkeypatch.setattr(TP, "_deepgemm_prewarm", lambda: dg)
@@ -858,6 +858,59 @@ def test_geometry_error_propagates_without_caching(monkeypatch, caplog):
     assert TP._GEOMETRY_KEY is None
     h.run.assert_not_called()
     h.dg.record_baseline.assert_not_called()
+
+
+def test_missing_deepep_stacks_fail_every_attempt_until_present(monkeypatch, caplog):
+    h = glm5_prewarm_harness(monkeypatch)
+    h.manager.loaded_model_config.enable_deepep = True
+    message = (
+        "GLM-5 enable_deepep is set but no MoE layer holds the fused "
+        "masked-GEMM stacks; geometry prewarm did not complete"
+    )
+    for _ in range(2):
+        with pytest.raises(TP.Glm5PrewarmIncompleteError, match=message):
+            TP.prewarm_glm5_geometry(h.manager.model, h.manager.loaded_model_config,
+                                    object(), decode_buckets=BUCKETS)
+        assert TP._GEOMETRY_KEY is None
+        h.run.assert_not_called()
+        h.dg.geometry_entries.assert_not_called()
+        h.dg.record_baseline.assert_not_called()
+    assert any(r.levelname == "ERROR" and "fused masked-GEMM stacks" in r.message
+               for r in caplog.records)
+    stacks = object()
+    h.dg.moe_stacks.return_value = stacks
+    assert TP.prewarm_glm5_geometry(h.manager.model, h.manager.loaded_model_config,
+                                   object(), decode_buckets=BUCKETS) is True
+    assert h.dg.geometry_entries.call_args.kwargs["moe_stacks"] is stacks
+    assert TP._GEOMETRY_KEY == h.geometry.key()
+    assert TP.prewarm_glm5_geometry(h.manager.model, h.manager.loaded_model_config,
+                                   object(), decode_buckets=BUCKETS) is False
+    h.run.assert_called_once()
+
+
+def test_missing_deepep_stacks_propagate_through_manager_and_startup(monkeypatch):
+    from tests.worker.test_startup_decode_graph_capture import GLM5, _worker
+    from tests.worker_method_source import load_worker_methods
+
+    h = glm5_prewarm_harness(monkeypatch)
+    h.manager.loaded_model_config.enable_deepep = True
+    worker = _worker(GLM5, retains_decode=True, graphs=False)
+    worker._spec_settings = object()
+    worker.gpu_paged_kv_cache_manager = object()
+    worker._ensure_spec_runtime = lambda: None
+    worker.parallel_manager.decode_prewarm_compiles_kernels = True
+    worker.parallel_manager.prewarm_decode_graphs = h.manager.prewarm_decode_graphs
+    worker._spec_runtime = SimpleNamespace(
+        prewarm_verify_graphs=lambda **kw: worker.events.append("verify"))
+    worker._prewarm_decode_jit = load_worker_methods(
+        ["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    for _ in range(2):
+        with pytest.raises(TP.Glm5PrewarmIncompleteError, match="fused masked-GEMM stacks"):
+            worker.prepare_deployment()
+            worker.events.append("ready")
+        assert "ready" not in worker.events and "verify" not in worker.events
+        assert TP._GEOMETRY_KEY is None
+    h.run.assert_not_called()
 
 
 @pytest.mark.parametrize("cuda_available", [True, False])

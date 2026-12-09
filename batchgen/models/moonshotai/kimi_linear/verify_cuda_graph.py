@@ -43,6 +43,8 @@ MODULE_CONTRACT = {
 
 logger = logging.getLogger(__name__)
 GRAPH_MEMORY_LIMIT_BYTES = 4 * 1024**3
+# Retain the default PG object itself so reinitialization cannot reuse its id.
+_startup_consensus_group = None
 
 
 class VerifyGraphUnavailable(RuntimeError):
@@ -102,14 +104,43 @@ def verify_bucket(batch, width, tp_size, num_tokens_per_rank, buckets, *,
     raise VerifyGraphUnavailable(f"global verify batch bound {needed} exceeds max_bucket={max(buckets)}")
 
 
-def startup_graph_consensus(reason, device):
-    """Agree on capability misses before any rank enters captured EP collectives."""
+def prepare_startup_consensus_group(device):
+    """Create the CPU consensus transport before any risky CUDA allocation."""
+    global _startup_consensus_group
+    if device.type != "cuda" or not torch.distributed.is_initialized():
+        return None
+    world_size = torch.distributed.get_world_size()
+    if world_size <= 1:
+        return None
+    default_group = torch.distributed.group.WORLD
+    cached = _startup_consensus_group
+    if cached is None or cached[0] is not default_group or cached[1] != world_size:
+        group = torch.distributed.new_group(backend="gloo")
+        _startup_consensus_group = (default_group, world_size, group)
+    return _startup_consensus_group[2]
+
+
+def startup_graph_consensus(reason, device, *, buckets=None, group=None):
+    """Agree on failures and the exact ladder without allocating CUDA tensors."""
     if device.type == "cuda" and torch.distributed.is_initialized():
-        reasons = [None] * torch.distributed.get_world_size()
-        torch.distributed.all_gather_object(reasons, reason)
-        for rank, failure in enumerate(reasons):
+        world_size = torch.distributed.get_world_size()
+        if world_size <= 1:
+            return reason
+        if group is None:
+            group = prepare_startup_consensus_group(device)
+        if group is None or torch.distributed.get_backend(group) != "gloo":
+            raise RuntimeError("verify graph startup consensus requires a CPU/Gloo group")
+        payloads = [None] * world_size
+        torch.distributed.all_gather_object(
+            payloads, (reason, None if buckets is None else tuple(buckets)), group=group,
+        )
+        for rank, (failure, _) in enumerate(payloads):
             if failure is not None:
                 return f"rank {rank}: {failure}"
+        if buckets is not None:
+            ladders = [ladder for _, ladder in payloads]
+            if any(ladder != ladders[0] for ladder in ladders[1:]):
+                return f"divergent verify graph bucket ladders across ranks: {ladders}"
     return reason
 
 

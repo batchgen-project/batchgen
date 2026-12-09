@@ -3141,7 +3141,7 @@ class BatchGenWorker:
 	def _cohort_shutdown_requested(self) -> bool:
 		return self._rank_sync_engine._cohort_shutdown_requested()
 
-	def _wait_decode_tokens(self, event) -> str:
+	def _wait_decode_tokens(self, event, *, deadline_check=None) -> str:
 		"""Poll the readback event, including during cohort shutdown."""
 		probe = self._cohort_shutdown_probe
 		if event.query():
@@ -3152,6 +3152,8 @@ class BatchGenWorker:
 		while True:
 			if event.query():
 				return _DECODE_WAIT_COMPLETED
+			if deadline_check is not None:
+				deadline_check("decode token readback")
 			if time.perf_counter() >= spin_until:
 				break
 		while True:
@@ -3159,6 +3161,8 @@ class BatchGenWorker:
 				return _DECODE_WAIT_ABANDONED
 			if event.query():
 				return _DECODE_WAIT_COMPLETED
+			if deadline_check is not None:
+				deadline_check("decode token readback")
 			time.sleep(_DECODE_EVENT_POLL_INTERVAL_S)
 
 	def _apply_decode_row_token(self, seq, token_id: int, row: int, local_iteration: int) -> None:
@@ -3301,13 +3305,14 @@ class BatchGenWorker:
 		*,
 		overlapped: bool,
 		marks: Optional[List[float]] = None,
+		deadline_check=None,
 	) -> str:
 		"""Read a retired slot; KV completion is polled independently.
 
 		Only teardown waits for DMA. The caller guarantees the readback event
 		has retired before entering this consumer during steady decode.
 		"""
-		status = self._wait_decode_tokens(ring.event(step.slot))
+		status = self._wait_decode_tokens(ring.event(step.slot), deadline_check=deadline_check)
 		if marks is not None:
 			marks.append(time.perf_counter())
 		if status == _DECODE_WAIT_ABANDONED:
@@ -8142,6 +8147,11 @@ class BatchGenWorker:
 		capture, so the prewarm's geometry span matches the graphs. A manager
 		without the hook has no decode prewarm.
 
+		Graph-owning managers return bool/None to indicate whether graphs are
+		active and raise if required persistent graph capture fails. Kernel-
+		compiling managers raise on incomplete prewarm and must not return False;
+		their successful cache hits also count as completed prewarm.
+
 		A prewarm failure propagates: at startup it fails the launch, at a
 		decode configure it fails the batch, in both cases loudly.
 		"""
@@ -8154,7 +8164,7 @@ class BatchGenWorker:
 			else None
 		)
 		result = prewarm(self._get_cuda_graph_gpu_manager(), decode_buckets=buckets)
-		if result is False:
+		if result is False and self._manager_decode_prewarm_compiles_kernels():
 			raise RuntimeError(
 				f"Rank {self.rank}: startup decode JIT prewarm reported incomplete/failure"
 			)
@@ -12326,8 +12336,42 @@ class BatchGenWorker:
 			_hkv_last_time = _hkv_out.hkv_last_time
 
 			_step_timer.mark("loop")
+			_step_wait_start = time.monotonic()
+			_step_wait_last_warning = _step_wait_start
+			_step_wait_timeout = self.args.decode_step_timeout
+			_step_wait_rank = self.rank
+			_step_wait_id = self._cumulative_decode_iterations
+
+			def _check_step_wait_deadline(
+				phase,
+				_start=_step_wait_start,
+				_timeout=_step_wait_timeout,
+				_rank=_step_wait_rank,
+				_step_id=_step_wait_id,
+			):
+				# One deadline covers every readback, completion and control wait; moving
+				# to another wait phase must not reset a stalled step's budget.
+				nonlocal _step_wait_last_warning
+				_control_now = time.monotonic()
+				_control_elapsed = _control_now - _start
+				if _timeout is not None and _timeout > 0 and _control_elapsed > _timeout:
+					raise TimeoutError(
+						f"Rank {_rank}: {phase} timed out after "
+						f"{_control_elapsed:.1f}s at decode step {_step_id} "
+						f"(decode_step_timeout={_timeout}s)"
+					)
+				if _control_now - _step_wait_last_warning > 5.0:
+					logging.warning(
+						"Rank %s: waiting %.1fs for %s at decode step %s",
+						_rank, _control_elapsed, phase, _step_id,
+					)
+					_step_wait_last_warning = _control_now
+
 			if _pending_step is not None and getattr(_executor, "retire_before_launch", False):
-				_retired = self._finish_deferred_decode_step(_pending_step, _readback_ring, overlapped=True)
+				_retired = self._finish_deferred_decode_step(
+					_pending_step, _readback_ring, overlapped=True,
+					deadline_check=_check_step_wait_deadline,
+				)
 				_pending_step = None
 				if _retired != _DECODE_WAIT_COMPLETED:
 					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
@@ -12364,37 +12408,6 @@ class BatchGenWorker:
 			_step_timer.mark("scheduler")
 			step_control.vote(self._cumulative_decode_iterations, _flags)
 			_resolution = step_control.poll_commit()
-			_step_wait_start = time.monotonic()
-			_step_wait_last_warning = _step_wait_start
-			_step_wait_timeout = self.args.decode_step_timeout
-			_step_wait_rank = self.rank
-			_step_wait_id = self._cumulative_decode_iterations
-
-			def _check_step_wait_deadline(
-				phase,
-				_start=_step_wait_start,
-				_timeout=_step_wait_timeout,
-				_rank=_step_wait_rank,
-				_step_id=_step_wait_id,
-			):
-				# One deadline covers consensus and both boundary waits; advancing
-				# to another wait phase must not reset a stalled step's budget.
-				nonlocal _step_wait_last_warning
-				_control_now = time.monotonic()
-				_control_elapsed = _control_now - _start
-				if _timeout is not None and _timeout > 0 and _control_elapsed > _timeout:
-					raise TimeoutError(
-						f"Rank {_rank}: {phase} timed out after "
-						f"{_control_elapsed:.1f}s at decode step {_step_id} "
-						f"(decode_step_timeout={_timeout}s)"
-					)
-				if _control_now - _step_wait_last_warning > 5.0:
-					logging.warning(
-						"Rank %s: waiting %.1fs for %s at decode step %s",
-						_rank, _control_elapsed, phase, _step_id,
-					)
-					_step_wait_last_warning = _control_now
-
 			while _resolution is None:
 				if self._cohort_shutdown_requested():
 					self._cohort_shutdown_observed = True
@@ -12406,13 +12419,21 @@ class BatchGenWorker:
 				_resolution = step_control.poll_commit()
 			step_control.apply(_resolution)
 			_step_timer.mark("control")
-			step_control.exchange_completions(_resolution)
+			if step_control.exchange_completions(
+				_resolution, deadline_check=_check_step_wait_deadline,
+				shutdown_probe=self._cohort_shutdown_requested,
+			) is False:
+				self._cohort_shutdown_observed = True
+				self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+				_step_timer.finish(_step_split)
+				return decode_uuids, batch
 			_step_timer.mark("completion")
 			if _resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS:
 				# [DEFERRED_READBACK_BOUNDARY_DRAIN]
 				if _pending_step is not None:
 					_finish = self._finish_deferred_decode_step(
-						_pending_step, _readback_ring, overlapped=False
+						_pending_step, _readback_ring, overlapped=False,
+						deadline_check=_check_step_wait_deadline,
 					)
 					_pending_step = None
 					if _finish != _DECODE_WAIT_COMPLETED:
@@ -12446,7 +12467,14 @@ class BatchGenWorker:
 						return decode_uuids, batch
 					_check_step_wait_deadline("boundary fence poll")
 				_step_timer.mark("boundary")
-				step_control.flush_completions()
+				if step_control.flush_completions(
+					deadline_check=_check_step_wait_deadline,
+					shutdown_probe=self._cohort_shutdown_requested,
+				) is False:
+					self._cohort_shutdown_observed = True
+					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+					_step_timer.finish(_step_split)
+					return decode_uuids, batch
 				_step_timer.mark("completion")
 				async_dma.require_retired_offloads()
 				force_host_boundary = False
@@ -12659,6 +12687,7 @@ class BatchGenWorker:
 				fwd_ring=_fwd_ring,
 				probe=_probe,
 				finish_deferred_decode_step=self._finish_deferred_decode_step,
+				deadline_check=_check_step_wait_deadline,
 				begin_deferred_decode_step=self._begin_deferred_decode_step,
 				flush_deferred_kv_to_host=self._flush_deferred_kv_to_host,
 				poll_retired_offloads=async_dma.poll_retired_offloads,

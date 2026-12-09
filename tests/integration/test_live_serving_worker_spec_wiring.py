@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+from concurrent.futures import Future
 from dataclasses import asdict, replace
 import functools
 import json
@@ -376,6 +377,14 @@ def test_worker_constructs_independent_nccl_transports(monkeypatch):
     assert len(groups) == 2  # Transports live across decode rounds.
 
 
+def step_wait_setup(loop):
+    start = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "_step_wait_start" for t in n.targets))
+    end = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.FunctionDef)
+               and n.name == "_check_step_wait_deadline")
+    return loop.body[start:end + 1]
+
+
 def run_worker_commit_poll(worker, poll, clock, dma, *, timer=None):
     """Compile the real worker polling block without native loop setup."""
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
@@ -384,7 +393,7 @@ def run_worker_commit_poll(worker, poll, clock, dma, *, timer=None):
                  and ast.unparse(n.value) == "step_control.poll_commit()")
     end = next(i for i in range(start, len(loop.body)) if isinstance(loop.body[i], ast.While))
     wrapper = ast.parse("def poll_worker():\n    pass").body[0]
-    wrapper.body = [*loop.body[start:end + 1], ast.Return(value=ast.Name(id="_resolution", ctx=ast.Load()))]
+    wrapper.body = [*step_wait_setup(loop), *loop.body[start:end + 1], ast.Return(value=ast.Name(id="_resolution", ctx=ast.Load()))]
     namespace = dict(self=worker, step_control=NS(poll_commit=poll), async_dma=dma,
                      time=NS(monotonic=clock), logging=logging, pending_async_task=None,
                      _step_timer=timer, _step_split=None, decode_uuids=["row"], batch=[0])
@@ -435,8 +444,9 @@ def test_worker_commit_poll_fast_path_and_shutdown_do_not_wait():
     timer.finish.assert_called_once_with(None)
 
 
-def run_worker_step_waits(worker, control, clock, dma, *, pending_load=None, timer=None):
-    """Execute all three real wait loops, stopping before allocator mutation."""
+def run_worker_step_waits(worker, control, clock, dma, *, pending_load=None, timer=None,
+                          pending_step=None, ring=None, retire_before_launch=False, steady_readback=False):
+    """Execute real step waits and optional overlapped readback with CPU events."""
     from batchgen.contracts.decode_step import STEP_BOUNDARY_ACTIONS
 
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
@@ -446,16 +456,31 @@ def run_worker_step_waits(worker, control, clock, dma, *, pending_load=None, tim
     end = next(i for i in range(start, len(loop.body)) if isinstance(loop.body[i], ast.If)
                and ast.unparse(loop.body[i].test) == "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS")
     boundary = loop.body[end]
-    fence_end = next(i for i, n in enumerate(boundary.body) if isinstance(n, ast.While)
-                     and "poll_boundary_fence" in ast.unparse(n.test))
-    wrapper = ast.parse("def wait_worker():\n    _pending_step = None").body[0]
-    wrapper.body += [*loop.body[start:end], ast.If(test=boundary.test, body=boundary.body[:fence_end + 1], orelse=[])]
+    flush_end = next(i for i, n in enumerate(boundary.body) if isinstance(n, ast.If)
+                     and "step_control.flush_completions" in ast.unparse(n.test))
+    retire = next(n for n in loop.body if isinstance(n, ast.If)
+                  and "retire_before_launch" in ast.unparse(n.test))
+    assert loop.body.index(step_wait_setup(loop)[-1]) < loop.body.index(retire) < start
+    wrapper = ast.parse("def wait_worker(_pending_step):\n    pass").body[0]
+    wrapper.body = [*step_wait_setup(loop), retire, *loop.body[start:end],
+                    ast.If(test=boundary.test, body=boundary.body[:flush_end + 1], orelse=[])]
     namespace = dict(self=worker, step_control=control, async_dma=dma, time=NS(monotonic=clock),
                      logging=logging, pending_async_task=pending_load, _step_timer=timer or Mock(),
                      _step_split=None, decode_uuids=["row"], batch=[0], _control_sequences=[],
+                     _executor=NS(retire_before_launch=retire_before_launch), _readback_ring=ring,
+                     _DECODE_WAIT_COMPLETED="completed", _bad_rows_drain_due=False,
                      STEP_BOUNDARY_ACTIONS=STEP_BOUNDARY_ACTIONS)
+    if steady_readback:
+        from batchgen.worker.decode_engine import complete_decode_step_readback
+        call = next(n for n in loop.body if isinstance(n, ast.Assign)
+                    and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) == "complete_decode_step_readback")
+        wrapper.body.append(call)
+        namespace.update(complete_decode_step_readback=complete_decode_step_readback,
+                         new_tokens=torch.zeros((1, 1), dtype=torch.int64), batch_sequences=[],
+                         forward_start=0, _split_t0=0, _split_t1=0, _new_token_counts=None,
+                         _fwd_ring=Mock(), _probe=None, _step_plan=object())
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), str(SOURCE), "exec"), namespace)
-    return namespace["wait_worker"]()
+    return namespace["wait_worker"](pending_step)
 
 
 def step_wait_fakes(phase, *, timeout=10, shutdown=False):
@@ -466,7 +491,8 @@ def step_wait_fakes(phase, *, timeout=10, shutdown=False):
                 _quiesce_decode_for_cohort_shutdown=Mock(), _completion_outlet=Mock())
     resolution = NS(commit=StepControlCommit(7, StepActionFlags.PHASE_INTERRUPT_REQUESTED))
     control = NS(poll_commit=Mock(return_value=None if phase == "step control poll_commit" else resolution),
-                 apply=Mock(), exchange_completions=Mock(), deliver=Mock(), begin_boundary_fence=Mock(),
+                 apply=Mock(), exchange_completions=Mock(), flush_completions=Mock(),
+                 deliver=Mock(), begin_boundary_fence=Mock(),
                  poll_boundary_fence=Mock(return_value=phase != "boundary fence poll"))
     dma = NS(poll_retired_offloads=Mock(), has_pending_offload_slots=Mock(return_value=phase == "boundary DMA drain"))
     return worker, control, dma, resolution
@@ -534,6 +560,178 @@ def test_step_deadline_is_not_reset_between_wait_phases(last_phase):
         clock = Mock(side_effect=[100, 104, 108, 111])
     with pytest.raises(TimeoutError, match=f"{last_phase} timed out after 11.0s"):
         run_worker_step_waits(worker, control, clock, dma)
+
+
+def stalled_readback(worker, *, spin_budget=1.0, perf_counter=None):
+    clock = NS(perf_counter=perf_counter or (lambda: 0), sleep=Mock())
+    namespace = dict(time=clock, _DECODE_EVENT_SPIN_BUDGET_S=spin_budget,
+                     _DECODE_EVENT_POLL_INTERVAL_S=0.001, _DECODE_WAIT_COMPLETED="completed",
+                     _DECODE_WAIT_ABANDONED="abandoned", _DECODE_STEP_SHUTDOWN="shutdown")
+    worker._cohort_shutdown_probe = worker._cohort_shutdown_requested
+    for name in ("_wait_decode_tokens", "_finish_deferred_decode_step"):
+        setattr(worker, name, worker_method(name, **namespace).__get__(worker))
+    ring = NS(event=Mock(return_value=NS(query=Mock(return_value=False))),
+              read_tokens_and_counts=Mock(), abandon=Mock(), launch=Mock(return_value=1))
+    return ring, clock
+
+
+@pytest.mark.parametrize("path", ["retire_before_launch", "boundary", "overlapped"])
+def test_stalled_readback_uses_worker_step_deadline(monkeypatch, path):
+    worker, control, dma, _ = step_wait_fakes("readback")
+    ring, _ = stalled_readback(worker)
+    if path == "overlapped":
+        control.poll_commit.return_value.commit = NS(action_flags=0)
+        worker.torch_device = "cpu"
+        worker._begin_deferred_decode_step = Mock()
+        worker._flush_deferred_kv_to_host = Mock()
+        control.launched, control.offload = Mock(), Mock()
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    with pytest.raises(TimeoutError, match="Rank 3: decode token readback timed out after 11.0s at decode step 7"):
+        run_worker_step_waits(worker, control, Mock(side_effect=[100, 111]), dma,
+                              pending_step=NS(slot=0), ring=ring,
+                              retire_before_launch=path == "retire_before_launch",
+                              steady_readback=path == "overlapped")
+    ring.read_tokens_and_counts.assert_not_called()
+    control.begin_boundary_fence.assert_not_called()
+    if path == "retire_before_launch":
+        control.poll_commit.assert_not_called()
+    if path == "overlapped":
+        control.launched.assert_called_once()
+        worker._begin_deferred_decode_step.assert_not_called()
+
+
+@pytest.mark.parametrize("spin", [True, False])
+def test_wait_decode_tokens_checks_deadline_in_spin_and_poll(spin):
+    worker = NS(_cohort_shutdown_requested=lambda: False)
+    ring, clock = stalled_readback(worker, spin_budget=1 if spin else 0)
+    deadline = Mock(side_effect=TimeoutError("decode token readback") if spin else
+                    [None, TimeoutError("decode token readback")])
+    with pytest.raises(TimeoutError, match="decode token readback"):
+        worker._wait_decode_tokens(ring.event(0), deadline_check=deadline)
+    assert deadline.call_count == (1 if spin else 2)
+    assert all(c.args == ("decode token readback",) for c in deadline.call_args_list)
+    clock.sleep.assert_not_called()
+
+
+def stalled_completions(control, resolution, *, flush):
+    from batchgen.contracts.decode_step import StepActionFlags
+    from batchgen.worker.completion_delivery import CompletionDeliveryChannel
+
+    channel = CompletionDeliveryChannel(rank=0, world_size=1, response_queue=None)
+    future = Future()
+    channel._pending = future
+    scheduler = StepScheduler(transport=None, async_dma=None, page_size=64, completions=channel)
+    control.exchange_completions = scheduler.exchange_completions
+    control.flush_completions = scheduler.flush_completions
+    if not flush:
+        resolution.commit = replace(resolution.commit,
+                                    action_flags=resolution.commit.action_flags | StepActionFlags.ANY_COMPLETIONS)
+        channel.put({"request_id": "row"})
+    return channel, future
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_stalled_completion_future_uses_worker_step_deadline(flush):
+    worker, control, dma, resolution = step_wait_fakes("completion")
+    channel, future = stalled_completions(control, resolution, flush=flush)
+    phase = "drain" if flush else "advance"
+    with pytest.raises(TimeoutError, match=f"completion delivery {phase} timed out after 11.0s"):
+        run_worker_step_waits(worker, control, Mock(side_effect=[100, 111]), dma)
+    assert channel._pending is future and not future.done()
+    assert channel._jobs.empty()
+    assert channel.has_payload is (not flush)
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_completion_wait_keeps_deadline_started_before_consensus(flush):
+    worker, control, dma, resolution = step_wait_fakes("completion")
+    stalled_completions(control, resolution, flush=flush)
+    control.poll_commit.side_effect = [None, resolution]
+    phase = "drain" if flush else "advance"
+    with pytest.raises(TimeoutError, match=f"completion delivery {phase} timed out after 11.0s"):
+        run_worker_step_waits(worker, control, Mock(side_effect=[100, 106, 111]), dma)
+
+
+def test_consensus_keeps_deadline_started_before_retire_before_launch():
+    worker, control, dma, _ = step_wait_fakes("step control poll_commit")
+    ring, _ = stalled_readback(worker)
+    ring.event.return_value.query.side_effect = [False, False, True]
+    ring.read_tokens_and_counts.return_value = ([[7]], [1])
+    worker._ensure_async_dma = lambda: dma
+    worker._consume_deferred_decode_tokens = Mock()
+    with pytest.raises(TimeoutError, match="step control poll_commit timed out after 11.0s"):
+        run_worker_step_waits(worker, control, Mock(side_effect=[100, 106, 111]), dma,
+                              pending_step=NS(slot=0, bs=1), ring=ring, retire_before_launch=True)
+    ring.read_tokens_and_counts.assert_called_once_with(0, 1)
+    worker._consume_deferred_decode_tokens.assert_called_once()
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_completion_shutdown_exits_worker_without_replacing_pending_frame(flush):
+    worker, control, dma, resolution = step_wait_fakes("completion", shutdown=True)
+    channel, future = stalled_completions(control, resolution, flush=flush)
+    timer = Mock()
+    assert run_worker_step_waits(worker, control, Mock(side_effect=[100]), dma,
+                                 timer=timer) == (["row"], [0])
+    assert channel._pending is future and not future.done()
+    assert channel.has_payload is (not flush)
+    assert channel._jobs.empty()
+    assert worker._cohort_shutdown_observed
+    worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+    timer.finish.assert_called_once_with(None)
+    # The frame remains observable and can be retired once the daemon finishes.
+    future.set_result(None)
+    channel.drain()
+    assert channel._pending is None
+
+
+@pytest.mark.parametrize("error", [RuntimeError("collective failed"), TimeoutError("collective timed out")])
+@pytest.mark.parametrize("flush", [False, True])
+def test_completion_future_errors_are_not_swallowed_by_poll_timeout(error, flush):
+    worker, control, dma, resolution = step_wait_fakes("completion", shutdown=True)
+    channel, future = stalled_completions(control, resolution, flush=flush)
+    future.set_exception(error)
+    with pytest.raises(type(error)) as exc:
+        run_worker_step_waits(worker, control, Mock(side_effect=[100]), dma)
+    assert exc.value is error
+    assert channel._pending is future
+    worker._quiesce_decode_for_cohort_shutdown.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["advance", "drain"])
+def test_completion_polling_preserves_default_fast_path_and_can_finish(method):
+    from batchgen.worker.completion_delivery import CompletionDeliveryChannel
+
+    channel = CompletionDeliveryChannel(rank=0, world_size=1, response_queue=None)
+    call = getattr(channel, method)
+    kwargs = {"has_completions": True} if method == "advance" else {}
+    pending = Mock()
+    channel._pending = pending
+    assert call(**kwargs) is None
+    pending.result.assert_called_once_with()
+    assert channel._pending is None
+    pending = Mock()
+    pending.result.side_effect = [TimeoutError(), None]
+    pending.done.return_value = False
+    channel._pending = pending
+    deadline = Mock()
+    assert call(**kwargs, deadline_check=deadline) is None
+    assert channel._pending is None
+    assert [c.kwargs for c in pending.result.call_args_list] == [{"timeout": 0.05}, {"timeout": 0.05}]
+    deadline.assert_called_once_with(f"completion delivery {method}")
+
+
+@pytest.mark.parametrize("method", ["advance", "drain"])
+def test_completion_shutdown_probe_alone_bounds_wait(method):
+    from batchgen.worker.completion_delivery import CompletionDeliveryChannel
+
+    channel = CompletionDeliveryChannel(rank=0, world_size=1, response_queue=None)
+    future = Future()
+    channel._pending = future
+    kwargs = {"has_completions": True} if method == "advance" else {}
+    assert getattr(channel, method)(**kwargs, shutdown_probe=lambda: True) is False
+    assert channel._pending is future and not future.done()
+    assert channel._jobs.empty()
 
 
 @pytest.mark.parametrize('name', ['eagle3', 'dflash'])
