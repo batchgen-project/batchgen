@@ -32,6 +32,60 @@ from .Parallel_Strategy_Manager import (
 from .weight_map import refuse_deferred_requests
 
 
+_HY4_PREPACK_CHUNK_TOKENS = 131_072
+_HY4_KERNEL_SCRATCH_BYTES = 2 * (1024 ** 3)  # cuBLAS / FA3 / DeepGEMM scratch + allocator rounding
+_GIB = 1024 ** 3
+
+
+def hy4_prefill_prefix_pool_workspace_bytes(
+    rich,
+    prefill_attn_tp: int,
+    *,
+    max_chunk_tokens: int = _HY4_PREPACK_CHUNK_TOKENS,
+) -> int:
+    """Derive prefill prefix-pool activation workspace from HY4 model constants (K3).
+
+    Computes the peak coexisting activation bytes per rank for a packed prefill
+    chunk of ``max_chunk_tokens`` tokens under BF16 activations (FP32 SwiGLU
+    gate): 4-channel iHC carrier + RMSNorm output + max(Layer-0 TP-sharded dense
+    MLP peak, TP-sharded MLA + DSA indexer peak), plus kernel scratch rounded up
+    to whole GiB. On HY4-A49B at TP=8 and 131,072 tokens this yields 16 GiB.
+    """
+    bf16 = 2
+    fp32 = 4
+    tokens = int(max_chunk_tokens)
+    tp = int(prefill_attn_tp)
+    hidden = int(rich.hidden_size)
+    hc_mult = int(getattr(rich, "hc_mult", 4))
+    intermediate_local = -(-int(rich.intermediate_size) // tp)
+    heads_local = -(-int(rich.num_attention_heads) // tp)
+    q_lora = int(getattr(rich, "q_lora_rank", 2048))
+    kv_lora = int(getattr(rich, "kv_lora_rank", 512))
+    qk_nope = int(getattr(rich, "qk_nope_head_dim", 192))
+    qk_rope = int(getattr(rich, "qk_rope_head_dim", 64))
+    v_dim = int(getattr(rich, "v_head_dim", 256))
+    index_heads = int(getattr(rich, "index_n_heads", 32))
+    index_dim = int(getattr(rich, "index_head_dim", 128))
+
+    carrier_bytes = tokens * hc_mult * hidden * bf16
+    normed_bytes = tokens * hidden * bf16
+    # Dense MLP: gate (FP32) + up (BF16) coexist before mul_, then act + down_proj out (BF16).
+    dense_mlp_bytes = max(
+        tokens * intermediate_local * (fp32 + bf16),
+        tokens * (intermediate_local + hidden) * bf16,
+    )
+    # MLA + DSA indexer: q_a/kv_a + Q/K/V/O/gate per local head + o_proj out + indexer Q/K.
+    mla_attn_bytes = (
+        tokens * (q_lora + kv_lora + qk_rope) * bf16
+        + tokens * heads_local * (2 * (qk_nope + qk_rope) + 3 * v_dim) * bf16
+        + tokens * hidden * bf16
+        + tokens * (index_heads * index_dim + index_dim) * bf16
+    )
+    live_peak = carrier_bytes + normed_bytes + max(dense_mlp_bytes, mla_attn_bytes)
+    total = live_peak + _HY4_KERNEL_SCRATCH_BYTES
+    return ((total + _GIB - 1) // _GIB) * _GIB
+
+
 def _resolve_hy4_attention_tp(requested, world_size: int, num_heads: int, flag: str) -> int:
     if requested is None:
         return 1
@@ -94,14 +148,16 @@ class _HyV4HostPlanner:
         # resident-EP is active; default DP-streamed keeps eager single-seq
         # micro-batch compatibility unless prepack is explicitly enabled.
         fast_prefill = (prefill_attn_tp > 1) or (mode == "resident_ep")
+        if not fast_prefill and getattr(args, "enable_prefix_cache", False):
+            raise UnsupportedLayoutError(
+                "HyV4Initializer.planner: --enable-prefix-cache requires packed prefill "
+                "(--prefill-attention-tp > 1 or --prefill-moe-mode resident_ep)"
+            )
         self.config.Module_Batching_Config.MoE_prefill_micro_batch_size = 8 if fast_prefill else 1
         self.config.Module_Batching_Config.prefill_prepack_supported = fast_prefill
         if fast_prefill:
-            # Bounds a full 131,072-token HY4 prefill chunk: 4-channel iHC
-            # carrier, FA3 scratch, dense layer-0 MLP, and DeepGEMM logits,
-            # regardless of freed static weights.
             self.config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes = (
-                16 * (1024 ** 3)
+                hy4_prefill_prefix_pool_workspace_bytes(rich, prefill_attn_tp)
             )
         basic.set_max_prompt_length(getattr(args, "max_prompt_length", None))
         basic.max_decoding_length = getattr(args, "max_decoding_length", None)

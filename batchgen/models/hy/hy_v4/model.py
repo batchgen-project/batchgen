@@ -532,11 +532,13 @@ class HyV4MoE(nn.Module):
             out += w * expert_out.float()
             del gu, gate, up, act, expert_out
 
-        # FP32 multiplication promotes up without allocating an FP32 copy;
-        # only gate and one projection/cast temporary need to coexist.
+        # FP32 multiplication promotes <=32-bit up without allocating an FP32 copy;
+        # wider inputs (e.g. FP64) still narrow to FP32 to match up.float().
         gate = self.shared_gate_proj(x).float()
         F.silu(gate, inplace=True)
         up = self.shared_up_proj(x)
+        if up.dtype.itemsize > 4:
+            up = up.float()
         gate.mul_(up)
         del up
         shared_act = gate.to(x.dtype)
@@ -560,11 +562,13 @@ class HyV4MLP(nn.Module):
                                    config.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # FP32 multiplication promotes up without allocating an FP32 copy;
-        # only gate and one projection/cast temporary need to coexist.
+        # FP32 multiplication promotes <=32-bit up without allocating an FP32 copy;
+        # wider inputs (e.g. FP64) still narrow to FP32 to match up.float().
         gate = self.gate_proj(x).float()
         F.silu(gate, inplace=True)
         up = self.up_proj(x)
+        if up.dtype.itemsize > 4:
+            up = up.float()
         gate.mul_(up)
         del up
         act = gate.to(x.dtype)
