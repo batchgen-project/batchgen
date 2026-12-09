@@ -19,6 +19,30 @@ def control(**kwargs):
     ) | kwargs))
 
 
+@pytest.mark.parametrize("entry", ["bind_rows", "_gather", "history_width", "validate_sampling"])
+@pytest.mark.parametrize("missing", ["both", "deadline_check", "shutdown_probe"])
+def test_serving_gathers_require_both_wait_hooks(monkeypatch, entry, missing):
+    ctl = control(require_wait_hooks=True)
+    gather = Mock(side_effect=AssertionError("collective before hook validation"))
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    hooks = dict(deadline_check=Mock(), shutdown_probe=Mock(return_value=False))
+    if missing == "both":
+        hooks.clear()
+    else:
+        hooks.pop(missing)
+    with pytest.raises(ValueError, match="serving speculative boundary gather requires deadline_check and shutdown_probe"):
+        getattr(ctl, entry)("greedy" if entry == "validate_sampling" else 2, **hooks)
+    gather.assert_not_called()
+
+
+def test_single_rank_serving_control_needs_no_wait_hooks():
+    ctl = control(world_size=1, tp_size=1, require_wait_hooks=True)
+    ctl.bind_rows(2)
+    assert ctl._gather(2**53 + 17) == [2**53 + 17]
+    assert ctl.history_width(7) == 7
+    ctl.validate_sampling("greedy")
+
+
 def test_voted_depth_is_frozen_until_next_commit_including_empty_rank(monkeypatch):
     ctl = control()
     monkeypatch.setattr(ctl, '_gather', lambda value, **kw: [value] * 4)

@@ -13,6 +13,7 @@ MODULE_CONTRACT = {
 }
 
 import logging
+import math
 import signal
 import subprocess
 import sys
@@ -24,6 +25,13 @@ from typing import Callable, Optional
 import psutil
 
 logger = logging.getLogger(__name__)
+
+
+def _require_watchdog_number(value, name, *, allow_zero=False):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or (value < 0 if allow_zero else value <= 0)):
+        bound = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be a finite {bound} number")
 
 
 def pyspy_dump_schedulers() -> None:
@@ -54,6 +62,7 @@ class Watchdog:
         test_stuck_time: float = 0,
         dump_info: Optional[Callable[[], str]] = None,
     ) -> Watchdog:
+        _require_watchdog_number(test_stuck_time, "test_stuck_time", allow_zero=True)
         if watchdog_timeout is None:
             assert (
                 test_stuck_time == 0
@@ -93,6 +102,7 @@ class _WatchdogReal(Watchdog):
         test_stuck_time: float = 0,
         dump_info: Optional[Callable[[], str]] = None,
     ) -> None:
+        _require_watchdog_number(test_stuck_time, "test_stuck_time", allow_zero=True)
         self._counter = 0
         self._watchdog_active = True
         self._test_stuck_time = test_stuck_time
@@ -183,6 +193,7 @@ class WatchdogRaw:
         soft: bool = False,
         dump_info: Optional[Callable[[], str]] = None,
     ) -> None:
+        _require_watchdog_number(watchdog_timeout, "watchdog_timeout")
         self.debug_name = debug_name
         self.get_counter = get_counter
         self.is_active = is_active

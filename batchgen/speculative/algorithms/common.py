@@ -13,6 +13,7 @@ from torch.nn import functional as F
 
 from batchgen.contracts.spec_algorithm import SpecDraftPlan
 from batchgen.speculative.accept import (
+    assert_valid_logits,
     greedy_chain_accept,
     stochastic_chain_accept,
 )
@@ -757,19 +758,29 @@ class AlgorithmBase:
             del self._pending[seq]
         return ids
 
-    def _probabilities(self, logits):
+    def _probabilities(self, logits, *, active_mask=None):
         scores = logits.float()
+        assert_valid_logits(scores, active_mask=active_mask)
+        if active_mask is not None:
+            # Inactive verification slots may contain arbitrary padding. Keep
+            # their unused distributions valid for tensor-only acceptance.
+            scores = torch.where(active_mask[..., None], scores, 0.0)
         if self.sampling_parameters is None:
             return torch.softmax(scores / self.temperature, dim=-1)
         temperature, top_p, top_k = self.sampling_parameters
         shape = (scores.shape[0],) + (1,) * (scores.ndim - 1)
         temperature, top_p, top_k = (p.reshape(shape) for p in (temperature, top_p, top_k))
-        scaled = scores / temperature.clamp_min(torch.finfo(torch.float32).tiny)
+        safe_temp = torch.where(temperature > 0, temperature, torch.ones_like(temperature))
+        scaled = scores / safe_temp
         sorted_scores, indices = scaled.sort(dim=-1, descending=True)
         rank = torch.arange(scores.shape[-1], device=scores.device)
         masked = sorted_scores.masked_fill((top_k > 0) & (rank >= top_k), -torch.inf)
         probs = torch.softmax(masked, -1)
-        masked = masked.masked_fill(probs.cumsum(-1) - probs >= top_p, -torch.inf)
+        over = probs.cumsum(-1) > top_p
+        shifted = torch.zeros_like(over)
+        shifted[..., 1:] = over[..., :-1]
+        shifted = shifted & (top_p < 1.0)
+        masked = masked.masked_fill(shifted, -torch.inf)
         filtered = torch.zeros_like(scores).scatter(-1, indices, torch.softmax(masked, -1))
         greedy = torch.zeros_like(scores).scatter(-1, scores.argmax(-1, keepdim=True), 1)
         return torch.where(temperature > 0, filtered, greedy)
@@ -780,6 +791,7 @@ class AlgorithmBase:
                 "target lm_head must return the complete global vocabulary"
             )
         if self.sampling == "greedy":
+            assert_valid_logits(logits)
             return logits.argmax(dim=-1), None
         probs = self._probabilities(logits)
         # Inverse CDF uses resident random draws and handles empty batches.
@@ -819,10 +831,14 @@ class AlgorithmBase:
             raise ValueError(
                 "stochastic acceptance requires sampled draft probabilities"
             )
+        positions = torch.arange(verify.logits.shape[1], device=verify.logits.device)[None, :]
+        active_mask = (~view.state.row_finished_mask)[:, None] & (
+            positions < args["remaining_budget"].to(torch.int64)[:, None]
+        )
         return stochastic_chain_accept(
             proposal.tokens,
             proposal.draft_probs,
-            self._probabilities(verify.logits),
+            self._probabilities(verify.logits, active_mask=active_mask),
             uniform_samples=self.uniform(
                 verify.logits.shape[:2], device=self.device
             ),

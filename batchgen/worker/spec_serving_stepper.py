@@ -34,8 +34,10 @@ class SpecServingControl:
     Each forward derives its token counts from those rows and a shared width.
     """
     def __init__(self, *, world_size, process_group, tp_size, bind_counts,
-                 begin_forward, end_forward, max_draft_k, rank=0, tp_group=None, device="cpu", stream=None):
+                 begin_forward, end_forward, max_draft_k, rank=0, tp_group=None, device="cpu", stream=None,
+                 require_wait_hooks: bool = False):
 
+        self._require_wait_hooks = require_wait_hooks
         self.world_size, self.process_group, self.tp_size = world_size, process_group, tp_size
         self.device = torch.device(device)
         if (world_size > 1 and self.device.type == "cuda" and dist.is_initialized()
@@ -73,6 +75,8 @@ class SpecServingControl:
             raise RuntimeError("speculative boundary gather cannot run during a step")
         if self.world_size == 1:
             return [value]
+        if self._require_wait_hooks and (deadline_check is None or shutdown_probe is None):
+            raise ValueError("serving speculative boundary gather requires deadline_check and shutdown_probe")
         gather_device = "cpu"
         if (self.device.type == "cuda" and dist.is_initialized()
                 and (self.process_group is None or isinstance(self.process_group, dist.ProcessGroup))

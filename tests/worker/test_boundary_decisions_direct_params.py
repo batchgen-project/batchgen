@@ -291,8 +291,13 @@ del _step_prep
 """
 
 _ROUND_FINISH = """
-self._completion_delivery.drain()
-self._decode_step_scheduler = None
+_teardown_deadline = self._make_step_wait_deadline(self._cumulative_decode_iterations)
+if self._completion_delivery.drain(
+    deadline_check=_teardown_deadline, shutdown_probe=self._cohort_shutdown_requested,
+) is False:
+    self._cohort_shutdown_observed = True
+    self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+    return decode_uuids, batch
 finish_decode_round(
     rank=self.rank,
     pending_step=_pending_step,
@@ -313,7 +318,14 @@ finish_decode_round(
     cumulative_boundary_ms=self._cumulative_boundary_ms,
     cb_debug=BATCHGEN_CB_DEBUG,
     disable_decode_watchdog=self.disable_decode_watchdog,
+    deadline_check=_teardown_deadline,
+    shutdown_probe=self._cohort_shutdown_requested,
 )
+if self._cohort_shutdown_requested():
+    self._cohort_shutdown_observed = True
+    self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+else:
+    self._decode_step_scheduler = None
 return decode_uuids, batch
 """
 

@@ -7,6 +7,7 @@ MODULE_CONTRACT = {
         "BatchGenWorker.resident_draft_allocation_bytes",
         "BatchGenWorker._decode_step_scheduler",
         "BatchGenWorker._step_control_transport",
+        "BatchGenWorker._step_wait_timeout",
         "BatchGenWorker._step_boundary_transport",
         "BatchGenWorker._completion_delivery",
         "BatchGenWorker._admission_queue",
@@ -1295,6 +1296,7 @@ class BatchGenWorker:
 		
 		# 1. Store Arguments & Rank Information
 		self.args = args
+		self._step_wait_timeout = args.decode_step_timeout
 		self.local_rank = args.local_rank
 		self.global_rank = args.global_rank
 		self.rank = args.global_rank # Alias for compatibility
@@ -3376,8 +3378,63 @@ class BatchGenWorker:
 		)
 		os._exit(outcome.exit_code)
 
+	def _make_step_wait_deadline(self, step_id: int):
+		"""Share one monotonic budget across all waits for this step/boundary."""
+		timeout = self._step_wait_timeout
+		if timeout is not None and (
+			isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+			or not math.isfinite(timeout) or timeout <= 0
+		):
+			raise ValueError("decode_step_timeout must be a finite positive number")
+		start = last_warning = time.monotonic()
+		rank = self.rank
+
+		def check(phase):
+			nonlocal last_warning
+			now = time.monotonic()
+			elapsed = now - start
+			if timeout is not None and elapsed > timeout:
+				raise TimeoutError(
+					f"Rank {rank}: {phase} timed out after "
+					f"{elapsed:.1f}s at decode step {step_id} "
+					f"(decode_step_timeout={timeout}s)"
+				)
+			if now - last_warning > 5.0:
+				logging.warning(
+					"Rank %s: waiting %.1fs for %s at decode step %s",
+					rank, elapsed, phase, step_id,
+				)
+				last_warning = now
+
+		# Keep stall warnings and the serving wait-hook contract when disabled.
+		return check
+
 	def _quiesce_decode_for_cohort_shutdown(self, pending_async_task=None) -> None:
+		from types import SimpleNamespace
+
+		from batchgen.worker.step_control_transport import (
+			create_step_control_transport,
+		)
+
 		async_dma = self._ensure_async_dma()
+		transports = tuple(
+			(name, getattr(self, name, None))
+			for name in ("_step_control_transport", "_step_boundary_transport")
+		)
+		transport_probes = []
+		try:
+			for _, transport in transports:
+				if transport is not None and transport.stream is not None:
+					# The compute-stream quiesce event does not cover control NCCL
+					# or a speculative gather on the independent boundary stream.
+					event = torch.cuda.Event()
+					event.record(transport.stream)
+					transport_probes.append(SimpleNamespace(done=event.query))
+		except Exception as exc:
+			self._self_exit_on_quiesce_deadline((
+				f"Rank {self.rank}: cannot record control transport quiesce: {exc}",
+			))
+			return
 		effective_async_task = (
 			pending_async_task if pending_async_task is not None
 			else async_dma.pending_async_load_task
@@ -3386,7 +3443,8 @@ class BatchGenWorker:
 			self._rank_sync_engine,
 			QuiesceContext(
 				rank=self.rank, torch_device=self.torch_device,
-				pending_kv_append_tasks=async_dma.pending_kv_append_tasks + async_dma.pending_offload_tasks,
+				pending_kv_append_tasks=(async_dma.pending_kv_append_tasks
+					+ async_dma.pending_offload_tasks + tuple(transport_probes)),
 			),
 			pending_async_task=effective_async_task,
 			on_async_load_drained=async_dma.clear_async_load_tensors,
@@ -3397,6 +3455,23 @@ class BatchGenWorker:
 		)
 		if outcome.self_exit_required:
 			self._self_exit_on_quiesce_deadline(outcome.diagnostics)
+			return
+		# Discard round state only after ALL streams have quiesced. Retain the
+		# groups and streams: creating replacement NCCL groups here would leak
+		# the cached groups and require a new cross-rank rendezvous at shutdown.
+		for name, transport in transports:
+			if transport is not None:
+				kwargs = {}
+				if transport.stream is not None:
+					kwargs = dict(process_group=transport.process_group,
+						side_stream=transport.stream, device=self.torch_device)
+				setattr(self, name, create_step_control_transport(
+					transport.name, world_size=transport.world_size,
+					tp_group_ranks=transport.tp_group_ranks,
+					expected_load_holder_mask=transport.expected_load_holder_mask,
+					load_holder_masks=transport.load_holder_masks, **kwargs,
+				))
+		self._decode_step_scheduler = None
 
 	@property
 	def cohort_shutdown_observed(self) -> bool:
@@ -8368,7 +8443,7 @@ class BatchGenWorker:
 			world_size=self.world_size, device=self.torch_device,
 			rank=self.rank, tp_group=getattr(self.parallel_manager, "attn_tp_group", None),
 			process_group=getattr(self._step_boundary_transport, "process_group", None),
-			stream=self._step_boundary_transport.stream,
+			stream=self._step_boundary_transport.stream, require_wait_hooks=True,
 			tp_size=self._decode_attn_tp_size(), max_draft_k=self.max_step_tokens - 1,
 			bind_counts=functools.partial(bind_serving_spec_counts,
 				manager=self.parallel_manager, device=self.torch_device),
@@ -12330,10 +12405,18 @@ class BatchGenWorker:
 			executor=_executor,
 		)
 		self._decode_step_scheduler = step_control
-		step_control.bind(
-			[self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch],
-			model_context_length=self.model_context_length,
-		)
+		from batchgen.worker.spec_serving_stepper import BoundaryGatherShutdown
+		try:
+			step_control.bind(
+				[self.global_batch.get_sequence(self._local_to_uuid_map[i]) for i in batch],
+				model_context_length=self.model_context_length,
+				deadline_check=self._make_step_wait_deadline(self._cumulative_decode_iterations),
+				shutdown_probe=self._cohort_shutdown_requested,
+			)
+		except BoundaryGatherShutdown:
+			self._cohort_shutdown_observed = True
+			self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+			return decode_uuids, batch
 
 		# Every rank participates in the same per-step control sequence.
 		_pending_vote_step_id = None
@@ -12389,36 +12472,7 @@ class BatchGenWorker:
 			_hkv_last_time = _hkv_out.hkv_last_time
 
 			_step_timer.mark("loop")
-			_step_wait_start = time.monotonic()
-			_step_wait_last_warning = _step_wait_start
-			_step_wait_timeout = self.args.decode_step_timeout
-			_step_wait_rank = self.rank
-			_step_wait_id = self._cumulative_decode_iterations
-
-			def _check_step_wait_deadline(
-				phase,
-				_start=_step_wait_start,
-				_timeout=_step_wait_timeout,
-				_rank=_step_wait_rank,
-				_step_id=_step_wait_id,
-			):
-				# One deadline covers every readback, completion and control wait; moving
-				# to another wait phase must not reset a stalled step's budget.
-				nonlocal _step_wait_last_warning
-				_control_now = time.monotonic()
-				_control_elapsed = _control_now - _start
-				if _timeout is not None and _timeout > 0 and _control_elapsed > _timeout:
-					raise TimeoutError(
-						f"Rank {_rank}: {phase} timed out after "
-						f"{_control_elapsed:.1f}s at decode step {_step_id} "
-						f"(decode_step_timeout={_timeout}s)"
-					)
-				if _control_now - _step_wait_last_warning > 5.0:
-					logging.warning(
-						"Rank %s: waiting %.1fs for %s at decode step %s",
-						_rank, _control_elapsed, phase, _step_id,
-					)
-					_step_wait_last_warning = _control_now
+			_check_step_wait_deadline = self._make_step_wait_deadline(self._cumulative_decode_iterations)
 
 			if _pending_step is not None and getattr(_executor, "retire_before_launch", False):
 				_retired = self._finish_deferred_decode_step(
@@ -12774,8 +12828,13 @@ class BatchGenWorker:
 			_step_timer.mark("scheduler")
 			_step_timer.finish(_step_split)
 
-		self._completion_delivery.drain()
-		self._decode_step_scheduler = None
+		_teardown_deadline = self._make_step_wait_deadline(self._cumulative_decode_iterations)
+		if self._completion_delivery.drain(
+			deadline_check=_teardown_deadline, shutdown_probe=self._cohort_shutdown_requested,
+		) is False:
+			self._cohort_shutdown_observed = True
+			self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+			return decode_uuids, batch
 		finish_decode_round(
 			rank=self.rank,
 			pending_step=_pending_step,
@@ -12796,7 +12855,14 @@ class BatchGenWorker:
 			cumulative_boundary_ms=self._cumulative_boundary_ms,
 			cb_debug=BATCHGEN_CB_DEBUG,
 			disable_decode_watchdog=self.disable_decode_watchdog,
+			deadline_check=_teardown_deadline,
+			shutdown_probe=self._cohort_shutdown_requested,
 		)
+		if self._cohort_shutdown_requested():
+			self._cohort_shutdown_observed = True
+			self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+		else:
+			self._decode_step_scheduler = None
 		return decode_uuids, batch
 
 	def _wait_pending_kv_append_tasks(
@@ -12806,6 +12872,7 @@ class BatchGenWorker:
 		defer_errors: bool = False,
 		device_sync: bool = True,
 		cohort_shutdown_probe: Optional[Callable[[], bool]] = None,
+		deadline_check=None,
 	) -> "int | WaitOutcome":
 		"""Return a drain outcome to shutdown-aware callers, otherwise a count."""
 		# Resolve values and live collaborators at the worker boundary.
@@ -12815,15 +12882,26 @@ class BatchGenWorker:
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
 		async_dma = self._ensure_async_dma()
+		wait_probe = cohort_shutdown_probe
+		if deadline_check is not None:
+			def wait_probe():
+				if cohort_shutdown_probe is not None and cohort_shutdown_probe():
+					return True
+				deadline_check("decode teardown KV append")
+				return False
+		if wait_probe is not None:
+			for task in async_dma.pending_kv_append_tasks:
+				if not callable(getattr(task, "done", None)):
+					raise ValueError("bounded KV append wait requires task.done()")
 		outcome = engine._wait_pending_kv_append_tasks(
 			self._decode_phase_context(),
 			sync_distributed_errors=sync_distributed_errors,
-			defer_errors=defer_errors,
+			defer_errors=defer_errors or wait_probe is not None,
 			device_sync=device_sync,
 			async_dma=async_dma,
-			cohort_shutdown_probe=cohort_shutdown_probe,
+			cohort_shutdown_probe=wait_probe,
 		)
-		if defer_errors and cohort_shutdown_probe is not None:
+		if wait_probe is not None:
 			return outcome
 		return outcome.num_tasks
 

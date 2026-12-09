@@ -314,6 +314,8 @@ def finish_decode_round(
     cumulative_boundary_ms,
     cb_debug,
     disable_decode_watchdog,
+    deadline_check=None,
+    shutdown_probe=None,
 ) -> None:
     # Cleanup
     if pending_step is not None:
@@ -324,9 +326,30 @@ def finish_decode_round(
             f"Rank {rank}: decode loop exited with the sampled tokens of "
             f"local step {pending_step.local_iteration} still unread"
         )
-    wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    if deadline_check is not None or shutdown_probe is not None:
+        outcome = wait_pending_kv_append_tasks(
+            sync_distributed_errors=True, defer_errors=True,
+            deadline_check=deadline_check, cohort_shutdown_probe=shutdown_probe,
+        )
+        if outcome.aborted_for_shutdown:
+            return
+    else:
+        wait_pending_kv_append_tasks(sync_distributed_errors=True)
     if pending_async_task is not None:
+        if deadline_check is not None or shutdown_probe is not None:
+            if not callable(getattr(pending_async_task, "done", None)):
+                raise ValueError("bounded async load wait requires task.done()")
+            while not pending_async_task.done():
+                if shutdown_probe is not None and shutdown_probe():
+                    return
+                if deadline_check is not None:
+                    deadline_check("decode teardown async load")
+                time.sleep(0.0005)
+        if shutdown_probe is not None and shutdown_probe():
+            return
         pending_async_task.wait()
+    if shutdown_probe is not None and shutdown_probe():
+        return
     on_async_load_complete()
     _step_now_s = time.perf_counter()
     step_counters.end_round(_step_now_s)

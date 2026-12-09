@@ -7,15 +7,16 @@ from __future__ import annotations
 
 import ast
 import builtins
-from concurrent.futures import Future
-from contextlib import nullcontext
-from dataclasses import asdict, replace
 import functools
 import json
 import logging
+import math
 import os
-from pathlib import Path
 import time
+from concurrent.futures import Future
+from contextlib import nullcontext
+from dataclasses import asdict, replace
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -24,6 +25,7 @@ import torch
 from safetensors.torch import save_file
 
 from tests.triton_cpu_stub import install_triton_cpu_stub
+
 install_triton_cpu_stub()
 from batchgen import composition_root
 from batchgen.models.spec_verify_contexts import ServingVerifyContexts, BoundedVerifyWriter
@@ -45,7 +47,7 @@ WORKER = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == 
 def worker_method(name, **namespace):
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == name)
     module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), method], type_ignores=[])
-    values = dict(torch=torch, logging=logging, os=os, functools=functools)
+    values = dict(torch=torch, logging=logging, os=os, functools=functools, math=math, time=time)
     values.update(namespace)
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), 'exec'), values)
     return values[name]
@@ -380,15 +382,20 @@ def test_worker_constructs_independent_nccl_transports(monkeypatch):
 
 
 def step_wait_setup(loop):
-    start = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign)
-                 and any(isinstance(t, ast.Name) and t.id == "_step_wait_start" for t in n.targets))
-    end = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.FunctionDef)
-               and n.name == "_check_step_wait_deadline")
-    return loop.body[start:end + 1]
+    return [next(n for n in loop.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "_check_step_wait_deadline"
+                         for t in n.targets))]
+
+
+def bind_worker_deadline(worker, clock):
+    worker._step_wait_timeout = worker.args.decode_step_timeout
+    worker._make_step_wait_deadline = worker_method(
+        '_make_step_wait_deadline', time=NS(monotonic=clock)).__get__(worker)
 
 
 def run_worker_boundary_rebind(worker, control, clock, *, pending_load, timer):
     """Execute the real worker deadline setup, rebind and shutdown catch."""
+    bind_worker_deadline(worker, clock)
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef)
                   and n.name == '_run_decoupled_gpu_decode')
     loop = next(n for n in method.body if isinstance(n, ast.While))
@@ -503,6 +510,7 @@ def test_boundary_gather_preserves_large_int64_values(tmp_path, monkeypatch, bac
     _, _, _, _, runtime, _, _, _ = live_runtime(tmp_path, monkeypatch, rows=1)
     _, events, works = boundary_gather_backend(monkeypatch, runtime.control, backend)
     deadline, shutdown = Mock(), Mock(return_value=False)
+    runtime.control._require_wait_hooks = poll  # Exercise serving and legacy utility modes.
     hooks = dict(deadline_check=deadline, shutdown_probe=shutdown) if poll else {}
     for value in (2**53 + 17, -(2**53) - 9):
         assert runtime.control._gather(value, **hooks) == [value, value]
@@ -518,6 +526,7 @@ def test_boundary_gather_preserves_large_int64_values(tmp_path, monkeypatch, bac
 
 def run_worker_commit_poll(worker, poll, clock, dma, *, timer=None):
     """Compile the real worker polling block without native loop setup."""
+    bind_worker_deadline(worker, clock)
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
     loop = next(n for n in method.body if isinstance(n, ast.While))
     start = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign)
@@ -532,7 +541,7 @@ def run_worker_commit_poll(worker, poll, clock, dma, *, timer=None):
     return namespace["poll_worker"]()
 
 
-@pytest.mark.parametrize("timeout", [None, 0, -1, 30])
+@pytest.mark.parametrize("timeout", [None, 30])
 def test_worker_commit_poll_warns_periodically_and_keeps_polling(caplog, timeout):
     resolution = object()
     poll = Mock(side_effect=[None, None, None, None, resolution])
@@ -578,6 +587,7 @@ def test_worker_commit_poll_fast_path_and_shutdown_do_not_wait():
 def run_worker_step_waits(worker, control, clock, dma, *, pending_load=None, timer=None,
                           pending_step=None, ring=None, retire_before_launch=False, steady_readback=False):
     """Execute real step waits and optional overlapped readback with CPU events."""
+    bind_worker_deadline(worker, clock)
     from batchgen.contracts.decode_step import STEP_BOUNDARY_ACTIONS
 
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
@@ -652,7 +662,7 @@ def test_boundary_load_drain_uses_step_timeout_without_offload_slots():
 
 
 @pytest.mark.parametrize("phase", WAIT_PHASES)
-@pytest.mark.parametrize("timeout", [None, 0, -1, 30])
+@pytest.mark.parametrize("timeout", [None, 30])
 def test_each_step_wait_warns_periodically_and_can_finish(caplog, phase, timeout):
     worker, control, dma, resolution = step_wait_fakes(phase, timeout=timeout)
     if phase == "step control poll_commit":
@@ -1041,7 +1051,7 @@ def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=Fa
     worker.draft_kv_pages_per_seq = 0
     worker.page_size = 64
     worker.enable_decode_preemption = False
-    worker.args.decode_step_timeout = 10
+    worker.args = NS(decode_step_timeout=10)
     worker._collect_step_control_flags = worker_method(
         "_collect_step_control_flags").__get__(worker)
     worker._admission_queue = None
@@ -1136,6 +1146,7 @@ def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=Fa
     monkeypatch.setattr(scheduler_module, "StepScheduler", TracedScheduler)
 
     def run():
+        bind_worker_deadline(worker, namespace["time"].monotonic)
         return worker_method('_run_decoupled_gpu_decode', **namespace)(
             worker, [seq.uuid], [0], torch.tensor([[7]]), profile_capture=NS(log_suffix=''))
 
@@ -1177,8 +1188,8 @@ def test_worker_pipelines_next_vote_after_forward_and_delivery(tmp_path, monkeyp
         ("vote", 1, 1), *[("vote", step, step - 1) for step in range(2, steps + 1)],
     ]
     assert [e for e in events if e[0] == "poll"] == [("poll", step) for step in range(1, steps + 1)]
-    # One clock read starts each deadline; no steady-state polling wait runs.
-    assert clock.call_count == steps
+    # One read per step plus entry and teardown; no hot-path polling wait.
+    assert clock.call_count == steps + 2
     assert case.schedulers[0].controller._pending is None
 
 
@@ -1257,13 +1268,13 @@ def test_stalled_presubmitted_vote_honors_deadline_and_shutdown(tmp_path, monkey
 
     monkeypatch.setattr(transport, "poll_commit", poll)
     case.worker._cohort_shutdown_requested = lambda: shutdown and bool(stalled)
-    clock = Mock(side_effect=[100, 100, 111])
+    clock = Mock(side_effect=[100, 100, 100, 111])
     case.namespace["time"] = NS(monotonic=clock, perf_counter=time.perf_counter)
     if shutdown:
         assert case.run() == ([case.seq.uuid], [0])
         assert case.worker._cohort_shutdown_observed
         case.worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
-        assert clock.call_count == 2
+        assert clock.call_count == 3
     else:
         with pytest.raises(TimeoutError, match="step control poll_commit timed out.*decode step 2"):
             case.run()
@@ -1864,3 +1875,227 @@ def test_input_arguments_accepts_native_spec_manager_options(model_name, algorit
     args = InputArguments(huggingface_ckpt_name=model_name, **options)
     for key, value in expected.items():
         assert getattr(args, key) == value
+
+
+@pytest.mark.parametrize("backend", ["nccl", "gloo"])
+@pytest.mark.parametrize("stall_at", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_initial_bind_uses_deadline_and_clean_shutdown(tmp_path, monkeypatch, backend, stall_at, shutdown):
+    case = live_decode_loop(tmp_path, monkeypatch)
+    factory = case.worker._create_serving_decode_stepper
+    observed = []
+
+    def create(**kwargs):
+        executor = factory(**kwargs)
+        assert case.runtime.control._require_wait_hooks
+        observed.append(boundary_gather_backend(
+            monkeypatch, case.runtime.control, backend, stall_at=stall_at))
+        return executor
+
+    case.worker._create_serving_decode_stepper = create
+    case.worker._cohort_shutdown_requested = lambda: shutdown
+    case.namespace["time"] = NS(monotonic=Mock(side_effect=[100, 111]))
+    if shutdown:
+        assert case.run() == ([case.seq.uuid], [0])
+        assert case.worker._cohort_shutdown_observed
+        case.worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+    else:
+        with pytest.raises(TimeoutError, match="boundary spec gather timed out.*decode step 0"):
+            case.run()
+        case.worker._quiesce_decode_for_cohort_shutdown.assert_not_called()
+    assert not case.runtime.model.calls
+    calls, events, works = observed[0]
+    assert len(calls) == stall_at
+    for event in events:
+        event.synchronize.assert_not_called()
+    if works:
+        works[-1].wait.assert_not_called()
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_post_loop_completion_drain_is_bounded(tmp_path, monkeypatch, shutdown):
+    case = live_decode_loop(tmp_path, monkeypatch)
+    channel = case.worker._completion_delivery
+    drain = channel.drain
+    draining = []
+    pending = Future()
+    teardown = []
+    decide = case.namespace["decide_after_page_boundary"]
+
+    def decide_and_mark(**kwargs):
+        result = decide(**kwargs)
+        teardown.append(True)
+        return result
+
+    case.namespace["decide_after_page_boundary"] = decide_and_mark
+
+    def stall(**hooks):
+        if not teardown:
+            return drain(**hooks)
+        assert callable(hooks["deadline_check"]) and callable(hooks["shutdown_probe"])
+        draining.append(True)
+        channel._pending = pending
+        return drain(**hooks)
+
+    monkeypatch.setattr(channel, "drain", stall)
+    finish = Mock()
+    case.namespace["finish_decode_round"] = finish
+    case.namespace["time"] = NS(monotonic=lambda: 111 if draining else 100, perf_counter=time.perf_counter)
+    case.worker._cohort_shutdown_requested = lambda: shutdown and bool(draining)
+    if shutdown:
+        assert case.run() == ([], [])
+        case.worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+        assert case.worker._cohort_shutdown_observed
+    else:
+        with pytest.raises(TimeoutError, match="completion delivery drain timed out"):
+            case.run()
+    assert channel._pending is pending
+    finish.assert_not_called()
+
+
+def test_finish_round_receives_same_deadline_as_completion_drain(tmp_path, monkeypatch):
+    case = live_decode_loop(tmp_path, monkeypatch)
+    channel = case.worker._completion_delivery
+    drain = Mock(wraps=channel.drain)
+    monkeypatch.setattr(channel, "drain", drain)
+    finish = Mock()
+    case.namespace["finish_decode_round"] = finish
+    case.run()
+    assert finish.call_args.kwargs["deadline_check"] is drain.call_args.kwargs["deadline_check"]
+    assert finish.call_args.kwargs["shutdown_probe"] == case.worker._cohort_shutdown_requested
+    assert case.worker._decode_step_scheduler is None
+
+
+def attach_real_quiesce(worker):
+    from batchgen.worker.async_dma_channel import (
+        quiesce_decode_for_cohort_shutdown,
+    )
+    from batchgen.worker.rank_sync_engine import QuiesceContext
+    worker._rank_sync_engine = NS(
+        record_quiesce_device_event=lambda ctx: NS(query=lambda: True),
+        pending_kv_appends_done=lambda **kw: all(t.done() for t in kw["pending_tasks"]),
+        poll_until=lambda **kw: kw["ready"](),
+    )
+    worker._self_exit_on_quiesce_deadline = Mock(side_effect=AssertionError("quiesce failed"))
+    worker._quiesce_decode_for_cohort_shutdown = worker_method(
+        '_quiesce_decode_for_cohort_shutdown',
+        quiesce_decode_for_cohort_shutdown=quiesce_decode_for_cohort_shutdown,
+        QuiesceContext=QuiesceContext).__get__(worker)
+
+
+def test_shutdown_resets_presubmitted_vote_and_allows_transport_reentry(tmp_path, monkeypatch):
+    case = live_decode_loop(tmp_path, monkeypatch, budget=10)
+    attach_real_quiesce(case.worker)
+    old_control = case.worker._step_control_transport
+    old_boundary = case.worker._step_boundary_transport
+    case.worker._cohort_shutdown_requested = lambda: ("vote", 2, 1) in case.events
+    assert case.run() == ([case.seq.uuid], [0])
+    assert old_control._pending is not None
+    assert case.worker._decode_step_scheduler is None
+    assert case.worker._step_control_transport is not old_control
+    assert case.worker._step_boundary_transport is not old_boundary
+    assert case.worker._step_control_transport._pending is None
+    assert case.worker._step_boundary_transport._pending is None
+    # Re-enter the real control scheduler without discarding unretired
+    # speculative tokens: the speculative runtime independently guards those.
+    from batchgen.contracts.decode_step import StepActionFlags
+    scheduler = StepScheduler(transport=case.worker._step_control_transport,
+                              async_dma=DecodeRoundAsyncChannel(), page_size=64,
+                              boundary_transport=case.worker._step_boundary_transport)
+    scheduler.bind([case.seq], model_context_length=128)
+    scheduler.vote(2, StepActionFlags.NONE)
+    assert scheduler.poll_commit() is not None
+    scheduler.begin_boundary_fence(2)
+    assert scheduler.poll_boundary_fence(2)
+    assert case.worker._step_control_transport._pending is None
+    assert case.worker._step_boundary_transport._pending is None
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_worker_kv_wait_threads_deadline_without_losing_shutdown_outcome(shutdown):
+    from batchgen.worker.admission.context import WaitOutcome
+    from tests.worker.test_wave2_dma_quiesce import _engine_wait
+
+    dma = DecodeRoundAsyncChannel()
+    task = NS(done=lambda: False, wait=Mock(side_effect=AssertionError("blocking wait")))
+    dma.record_kv_append(task, "keepalive")
+    engine_wait = _engine_wait(dma, Mock(side_effect=AssertionError("device sync")))
+    worker = NS(_ensure_async_dma=lambda: dma, _decode_phase_context=object,
+                _kv_capacity_engine=NS(_wait_pending_kv_append_tasks=
+                    lambda ctx, async_dma, **kw: engine_wait(**kw)))
+    deadline = Mock(side_effect=TimeoutError("KV deadline"))
+    wait = worker_method('_wait_pending_kv_append_tasks')
+    if shutdown:
+        outcome = wait(worker, defer_errors=True, cohort_shutdown_probe=lambda: True,
+                       deadline_check=deadline)
+        assert outcome == WaitOutcome(0, aborted_for_shutdown=True)
+        deadline.assert_not_called()
+    else:
+        with pytest.raises(TimeoutError, match="KV deadline"):
+            wait(worker, defer_errors=True, cohort_shutdown_probe=lambda: False,
+                 deadline_check=deadline)
+    task.wait.assert_not_called()
+    assert dma.pending_kv_append_tasks == (task,)
+    assert dma.pending_kv_append_tensors == ("keepalive",)
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_shutdown_transport_reset_waits_for_both_streams_and_reuses_groups(monkeypatch, ready):
+    from batchgen.contracts.decode_step import StepControlVote
+    from batchgen.worker.step_control_transport import (
+        create_step_control_transport,
+    )
+
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    new_group = Mock(side_effect=AssertionError("new NCCL group on reset"))
+    monkeypatch.setattr(torch.distributed, "new_group", new_group)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    recorded = []
+    events = []
+
+    def event():
+        e = NS(record=lambda stream: recorded.append(stream), query=Mock(return_value=ready))
+        events.append(e)
+        return e
+
+    monkeypatch.setattr(torch.cuda, "Event", event)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda shape, **kw: empty(shape, dtype=kw['dtype'], device='cpu'))
+
+    def gather(output, local, **kwargs):
+        output.copy_(local.repeat(2))
+        return NS(block_current_stream=Mock())
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    transports = [create_step_control_transport(
+        'side_stream_nccl', world_size=2, process_group=object(), side_stream=object(),
+    ) for _ in range(2)]
+    for transport in transports:
+        transport.submit_vote(StepControlVote(2))
+    dma = DecodeRoundAsyncChannel()
+    worker = NS(rank=0, torch_device='cpu', _ensure_async_dma=lambda: dma,
+                _step_control_transport=transports[0], _step_boundary_transport=transports[1],
+                _decode_step_scheduler=object(), _wait_pending_kv_append_tasks=Mock(),
+                disable_decode_watchdog=Mock())
+    attach_real_quiesce(worker)
+    worker._self_exit_on_quiesce_deadline = Mock()
+    scheduler = worker._decode_step_scheduler
+    recorded.clear()
+    worker._quiesce_decode_for_cohort_shutdown()
+    assert recorded == [t.stream for t in transports]
+    new_group.assert_not_called()
+    if ready:
+        worker._self_exit_on_quiesce_deadline.assert_not_called()
+        assert worker._decode_step_scheduler is None
+        for old, new in zip(transports, (worker._step_control_transport, worker._step_boundary_transport)):
+            assert new is not old and new._pending is None
+            assert new.process_group is old.process_group and new.stream is old.stream
+            handle = new.submit_vote(StepControlVote(2))
+            assert new.poll_commit(handle, step_id=2, previous_step_id=-1) is not None
+    else:
+        worker._self_exit_on_quiesce_deadline.assert_called_once()
+        assert worker._decode_step_scheduler is scheduler
+        assert worker._step_control_transport is transports[0]
+        assert worker._step_boundary_transport is transports[1]
+        assert all(t._pending is not None for t in transports)

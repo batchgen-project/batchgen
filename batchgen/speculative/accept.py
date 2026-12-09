@@ -14,6 +14,28 @@ MODULE_CONTRACT = {
 }
 
 
+def assert_valid_logits(logits, active_mask=None):
+    """Reject corrupt active rows on device, allowing finite/-inf mixtures."""
+    if logits.numel() == 0:
+        return
+    active = (
+        torch.ones(logits.shape[:-1], dtype=torch.bool, device=logits.device)
+        if active_mask is None else active_mask
+    )
+    torch._assert_async(
+        (~(active & torch.isnan(logits).any(dim=-1))).all(),
+        "active logits contain NaN",
+    )
+    torch._assert_async(
+        (~(active & torch.isposinf(logits).any(dim=-1))).all(),
+        "active logits contain +inf",
+    )
+    torch._assert_async(
+        (~(active & (~torch.isfinite(logits)).all(dim=-1))).all(),
+        "active logits must contain at least one finite value",
+    )
+
+
 def _validate_chain(draft_tokens, targets, row_finished_mask, remaining_budget):
     if draft_tokens.ndim != 2 or draft_tokens.dtype != torch.int64:
         raise ValueError("draft_tokens must be int64 [B, K]")
@@ -102,6 +124,11 @@ def greedy_chain_accept(
     _validate_chain(
         draft_tokens, target_logits, row_finished_mask, remaining_budget
     )
+    positions = torch.arange(target_logits.shape[1], device=target_logits.device)[None, :]
+    active = (~row_finished_mask)[:, None] & (
+        positions < remaining_budget.to(torch.int64)[:, None]
+    )
+    assert_valid_logits(target_logits, active_mask=active)
     target_tokens = target_logits.argmax(dim=-1)
     prefix = (
         (draft_tokens == target_tokens[:, :-1]).to(torch.int64).cumprod(dim=1)

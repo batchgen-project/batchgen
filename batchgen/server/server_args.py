@@ -13,30 +13,48 @@ MODULE_CONTRACT = {
 }
 
 import argparse
+import math
 import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from batchgen.deprecation import reject_legacy_decode_options
-
 from batchgen.composition_root import (
     get_model_launch_capabilities,
     list_spec_algorithms,
+    require_cuda_graph_flag_supported,
     resolve_serving_spec_settings,
     validate_decode_options,
-    require_cuda_graph_flag_supported,
     verify_published_distributed_weight_store,
 )
 from batchgen.contracts.server_launch import (
     DistributedWeightStorePreflightRequest,
 )
+from batchgen.deprecation import reject_legacy_decode_options
 from batchgen.eventlog.process import (
     DEFAULT_LOG_LEVEL,
     add_logging_args,
     resolve_log_dir,
 )
 from batchgen.server.runtime_identity import RuntimeIdentity
+
+
+def _require_finite_number(value, name, *, allow_zero=False):
+    valid = (isinstance(value, (int, float)) and not isinstance(value, bool)
+             and math.isfinite(value))
+    if not valid or (value < 0 if allow_zero else value <= 0):
+        bound = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be a finite {bound} number")
+
+
+def _validate_timeout_numbers(args):
+    for name in ("watchdog_timeout", "watchdog_test_stuck_time",
+                 "watchdog_heartbeat_interval", "decode_step_timeout",
+                 "startup_timeout", "startup_phase_timeout_scale"):
+        value = getattr(args, name)
+        if value is not None:
+            _require_finite_number(value, name, allow_zero=name in (
+                "watchdog_timeout", "watchdog_test_stuck_time"))
 
 
 def is_port_available(port: int) -> bool:
@@ -300,6 +318,7 @@ class ServerArgs:
     runtime_identity: RuntimeIdentity = field(init=False)
 
     def __post_init__(self):
+        _validate_timeout_numbers(self)
         reject_legacy_decode_options(self)
         self.runtime_identity = RuntimeIdentity.create(
             self.instance_id,
@@ -906,6 +925,7 @@ def cluster_fail_fast_enabled(args: ServerArgs) -> bool:
 
 def validate_server_args(args: ServerArgs) -> None:
     """Validate parsed arguments."""
+    _validate_timeout_numbers(args)
     reject_legacy_decode_options(args)
     # Checked first: naming both weight sources is a contradiction whatever
     # else is wrong with the launch.
@@ -1045,33 +1065,17 @@ def validate_server_args(args: ServerArgs) -> None:
             )
     elif args.replicated_weights:
         raise WeightSourceError(launch_caps.replicated_weights_refusal_message)
-    if args.watchdog_timeout is not None and args.watchdog_timeout < 0:
-        raise ValueError("watchdog_timeout must be non-negative (0 to disable)")
-    if args.watchdog_heartbeat_interval is not None:
-        if args.watchdog_timeout is None:
-            raise ValueError(
-                "watchdog_heartbeat_interval requires watchdog_timeout"
-            )
-        if args.watchdog_heartbeat_interval <= 0:
-            raise ValueError("watchdog_heartbeat_interval must be positive")
-    if args.watchdog_test_stuck_time < 0:
-        raise ValueError("watchdog_test_stuck_time must be non-negative")
+    if args.watchdog_heartbeat_interval is not None and args.watchdog_timeout is None:
+        raise ValueError("watchdog_heartbeat_interval requires watchdog_timeout")
     if args.watchdog_test_stuck_time > 0 and args.watchdog_timeout is None:
         raise ValueError("watchdog_test_stuck_time requires watchdog_timeout")
-    if args.decode_step_timeout is not None and args.decode_step_timeout <= 0:
-        raise ValueError("decode_step_timeout must be positive")
-    if args.startup_timeout is not None and args.startup_timeout <= 0:
-        raise ValueError("startup_timeout must be positive")
-    if args.startup_phase_timeout_scale <= 0:
-        raise ValueError(
-            "startup_phase_timeout_scale must be positive: the startup phase "
-            "watchdog is not disabled by a zero or negative budget"
-        )
-    if args.host_kv_watermark < 0 or args.host_kv_watermark > 100:
+    _require_finite_number(args.host_kv_watermark, "host_kv_watermark", allow_zero=True)
+    if args.host_kv_watermark > 100:
         raise ValueError("host_kv_watermark must be between 0 and 100")
     if args.max_model_len is not None and args.max_model_len != -1 and args.max_model_len < 2:
         raise ValueError("max_model_len must be at least 2, or -1 for auto-fit")
-    if args.gpu_memory_frac <= 0 or args.gpu_memory_frac > 1.0:
+    _require_finite_number(args.gpu_memory_frac, "gpu_memory_frac")
+    if args.gpu_memory_frac > 1.0:
         raise ValueError("gpu_memory_frac must be between 0 and 1.0")
     validate_decode_options(
         speculative_algorithm=args.speculative_algorithm,
@@ -1169,6 +1173,9 @@ def prepare_server_args(argv: Optional[list[str]] = None) -> ServerArgs:
     """Parse CLI arguments and return a validated ServerArgs."""
     parser = _build_parser()
     parsed = parser.parse_args(argv)
+
+    # Reject invalid CLI numbers even when --no-watchdog overrides the budget.
+    _validate_timeout_numbers(parsed)
 
     # Handle watchdog disable options
     watchdog_timeout = parsed.watchdog_timeout
