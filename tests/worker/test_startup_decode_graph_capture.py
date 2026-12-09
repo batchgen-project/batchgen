@@ -622,3 +622,78 @@ def test_speculative_geometry_prewarm_completes_before_readiness(runtime_graphs,
     assert geometry == [("geometry_prewarm", worker._get_cuda_graph_gpu_manager(), {"decode_buckets": None}, 1)]
     assert worker.events.index(geometry[0]) < worker.events.index("verify_prewarm") < worker.events.index("ready")
     assert worker._graph.decode_graph_captures == int(runtime_graphs or manager_graphs)
+
+
+@pytest.mark.parametrize("result", [False, 0.0, None, True])
+def test_startup_prewarm_rejects_only_explicit_false(result):
+    worker = _worker(GLM5, retains_decode=True, graphs=False)
+    worker.gpu_paged_kv_cache_manager = object()
+    worker._spec_settings = object()
+    worker.parallel_manager.decode_prewarm_compiles_kernels = True
+    worker.parallel_manager.prewarm_decode_graphs = lambda *a, **kw: result
+    worker._ensure_spec_runtime = lambda: None
+    worker._spec_runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: worker.events.append("verify"))
+    worker._prewarm_decode_jit = load_worker_methods(["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    if result is False:
+        with pytest.raises(RuntimeError, match="startup decode JIT prewarm reported incomplete/failure"):
+            worker.prepare_deployment()
+            worker.events.append("ready")
+        assert "ready" not in worker.events and "verify" not in worker.events
+    else:
+        worker.prepare_deployment()
+        worker.events.append("ready")
+        assert worker.events.index("verify") < worker.events.index("ready")
+
+
+def test_speculative_startup_requires_bound_gpu_manager():
+    worker = _worker(GLM5, retains_decode=True, graphs=False)
+    worker._spec_settings = object()
+    worker.parallel_manager.decode_prewarm_compiles_kernels = True
+    worker._ensure_spec_runtime = lambda: None
+    worker._get_cuda_graph_gpu_manager = lambda: None
+    with pytest.raises(RuntimeError, match="startup decode JIT prewarm requires a bound GPU KV manager"):
+        worker.prepare_deployment()
+        worker.events.append("ready")
+    assert "ready" not in worker.events and "jit_prewarm" not in worker.events
+
+
+@pytest.mark.parametrize("state", ["decode_cache", "geometry_cache", "geometry_error",
+                                   "decode_weights_missing", "geometry_weights_missing", "raises"])
+def test_glm5_real_manager_completion_or_failure_controls_startup(monkeypatch, state):
+    from tests.unit.test_glm5_triton_prewarm import glm5_prewarm_harness
+
+    h = glm5_prewarm_harness(monkeypatch)
+    worker = _worker(GLM5, retains_decode=True, graphs=False)
+    worker._spec_settings = object()
+    worker.gpu_paged_kv_cache_manager = object()
+    worker._ensure_spec_runtime = lambda: None
+    worker.parallel_manager.decode_prewarm_compiles_kernels = True
+    worker._spec_runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: worker.events.append("verify"))
+    worker._prewarm_decode_jit = load_worker_methods(["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    worker.parallel_manager.prewarm_decode_graphs = h.manager.prewarm_decode_graphs
+    if state.startswith("decode_"):
+        worker.parallel_manager.prewarm_decode_graphs = lambda *a, **kw: h.manager._prewarm_triton_kernels(h.tp.PHASE_DECODE)
+    if state == "decode_cache":
+        h.tp._DONE_PHASES.add(h.tp.PHASE_DECODE)
+    elif state == "geometry_cache":
+        monkeypatch.setattr(h.tp, "_GEOMETRY_KEY", h.geometry.key())
+    elif state == "geometry_error":
+        h.tp.decode_geometry.side_effect = h.tp.Glm5PrewarmGeometryError("invalid startup geometry")
+    elif state.endswith("weights_missing"):
+        h.tp.decode_weights.return_value = None
+    else:
+        def fail(*a, **kw):
+            raise RuntimeError("manager compilation failed")
+        worker.parallel_manager.prewarm_decode_graphs = fail
+    if state.endswith("cache"):
+        worker.prepare_deployment()
+        worker.events.append("ready")
+        assert worker.events.index("verify") < worker.events.index("ready")
+    else:
+        expected = (h.tp.Glm5PrewarmGeometryError if state == "geometry_error" else
+                    h.tp.Glm5PrewarmIncompleteError if state.endswith("weights_missing") else RuntimeError)
+        with pytest.raises(expected):
+            worker.prepare_deployment()
+            worker.events.append("ready")
+        assert "ready" not in worker.events and "verify" not in worker.events
+    h.run.assert_not_called()

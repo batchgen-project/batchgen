@@ -555,6 +555,8 @@ class GLM5ParallelStrategyManager:
         so the worker hands it down here — nothing else sets it.
         """
         if gpu_manager is None:
+            if torch.cuda.is_available():
+                raise RuntimeError("GLM-5 decode prewarm requires a bound GPU KV manager")
             return 0.0
         if decode_buckets is not None:
             self.decode_graph_buckets = [int(b) for b in decode_buckets]

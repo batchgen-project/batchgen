@@ -596,7 +596,7 @@ def test_p1_2_host_count_staging_pins_only_at_setup(monkeypatch):
     monkeypatch.setattr(torch, 'empty', empty)
     manager = NS(set_num_tokens_per_rank=Mock(), set_rank_token_counts=Mock())
     def bind(**kwargs):
-        bind_serving_spec_counts(model_name='GLM-5.3', manager=manager, device='cpu', **kwargs)
+        bind_serving_spec_counts(manager=manager, device='cpu', **kwargs)
     control = SpecServingControl(world_size=1, process_group=None, tp_size=1, bind_counts=bind,
         begin_forward=Mock(), end_forward=Mock(), max_draft_k=15, device='cuda')
     assert allocated == [False, True]  # Gather readback, then pinned count staging.

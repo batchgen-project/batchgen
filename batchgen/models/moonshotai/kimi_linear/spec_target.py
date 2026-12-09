@@ -317,7 +317,6 @@ class KimiSpecTargetInterface:
         self.verify_graph = None
         self._fused_verify_decode = None
         self._graph_unavailable_reason = "verify graph was not prepared before readiness"
-        self._graph_warnings = set()
         self._graph_prepare_attempted = False
 
     def reserve_speculative_state(self, *, max_batch, max_verify_width,
@@ -341,14 +340,9 @@ class KimiSpecTargetInterface:
         self.checkpoint_budget_bytes = workspace.allocated_bytes
         return workspace.allocated_bytes
 
-    def _warn_verify_graph(self, reason):
-        if reason not in self._graph_warnings:
-            logger.warning("Kimi verify CUDA graph unavailable; using eager checkpoint verify: %s", reason)
-            self._graph_warnings.add(reason)
-
     @torch.no_grad()
     def prewarm_verify_graphs(self, *, primary, auxiliary, width, max_batch, max_seqlen,
-                             capture_spec, buckets=None):
+                             capture_spec, buckets=None) -> bool:
         """Called by startup after real paged storage is bound, before readiness."""
         from .verify_cuda_graph import (
             KimiVerifyGraphRunner,
@@ -357,7 +351,7 @@ class KimiSpecTargetInterface:
         )
 
         if self._graph_prepare_attempted:
-            return
+            return bool(self.has_captured_verify_graphs)
         self._graph_prepare_attempted = True
         manager = self.kda_state_manager
         if manager.device.type != "cuda" or self.checkpoint_budget_bytes == 0:
@@ -439,6 +433,8 @@ class KimiSpecTargetInterface:
         if self.verify_graph is not None:
             self.verify_graph.release()
             self.verify_graph = None
+        self._graph_prepare_attempted = False
+        self._graph_unavailable_reason = None
 
     def _bind_ffn_ops(self):
         """Setup-time binding: refuse unconfigured/streamed MoE before verify.
@@ -538,7 +534,7 @@ class KimiSpecTargetInterface:
                                                capture_spec=capture_spec)
         capture_layer_indices = capture_spec.target_layer_ids
         manager = self.kda_state_manager
-        from .verify_cuda_graph import synchronized_verify_rows
+        from .verify_cuda_graph import VerifyGraphUnavailable, synchronized_verify_rows
 
         global_rows = synchronized_verify_rows(self.model, width)
         if global_rows is None:
@@ -567,11 +563,13 @@ class KimiSpecTargetInterface:
             graph_output = None
             if use_graph:
                 if self.verify_graph is None:
-                    self._warn_verify_graph(self._graph_unavailable_reason)
-                else:
-                    graph_output = self.verify_graph.replay(
-                        context, input_ids=input_ids, inputs_embeds=inputs_embeds,
-                        capture_spec=capture_spec, capture_buffers=capture_buffers)
+                    raise VerifyGraphUnavailable(
+                        self._graph_unavailable_reason
+                        or "Kimi verify CUDA graphs were not prewarmed before checkpoint verify"
+                    )
+                graph_output = self.verify_graph.replay(
+                    context, input_ids=input_ids, inputs_embeds=inputs_embeds,
+                    capture_spec=capture_spec, capture_buffers=capture_buffers)
             if graph_output is None:
                 output = self.model.model(
                     input_ids=input_ids, inputs_embeds=inputs_embeds,

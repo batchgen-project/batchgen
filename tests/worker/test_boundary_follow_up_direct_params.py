@@ -36,6 +36,7 @@ while async_dma.has_pending_offload_slots() or (pending_async_task is not None a
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
         _step_timer.finish(_step_split)
         return decode_uuids, batch
+    _check_step_wait_deadline("boundary DMA drain")
     async_dma.poll_retired_offloads()
 step_control.begin_boundary_fence(self._cumulative_decode_iterations, pending_async_task)
 while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
@@ -44,6 +45,7 @@ while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
         self._quiesce_decode_for_cohort_shutdown(pending_async_task)
         _step_timer.finish(_step_split)
         return decode_uuids, batch
+    _check_step_wait_deadline("boundary fence poll")
 _step_timer.mark("boundary")
 step_control.flush_completions()
 _step_timer.mark("completion")

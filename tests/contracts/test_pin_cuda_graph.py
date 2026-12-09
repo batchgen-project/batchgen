@@ -428,6 +428,7 @@ PINS = {
                 "has_bucket_for_all_segments",
                 "has_graph",
                 "is_captured",
+                "prepare_static_inputs",
                 "register_segment",
                 "replay",
                 "warmup_and_capture_all",
@@ -440,6 +441,10 @@ PINS = {
                 },
                 "register_segment": {
                     "params": ["self", "name", "segment"],
+                    "returns": "None",
+                },
+                "prepare_static_inputs": {
+                    "params": ["self", "segment_name", "buckets"],
                     "returns": "None",
                 },
                 "warmup_and_capture_all": {

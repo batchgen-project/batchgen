@@ -96,7 +96,7 @@ def setup(tmp_path, checkpoint_tokens, *, cli_budget=None, monkeypatch=None):
                         mla_verify_inputs={i: {} for i, layer in enumerate(model.model.layers) if not layer.is_linear_attn},
                         mla_verify_fn=lambda module, hidden, **kw: NS(attn_output=hidden * 0.01))
 
-        def accepted_selections(self, view, counts):
+        def accepted_selections(self, view, counts, *, latest_only=False):
             return {}
 
     if cli_budget is None:

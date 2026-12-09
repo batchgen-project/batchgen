@@ -32,7 +32,7 @@ def current_gpt_verify_context():
     return _gpt_context.get()
 
 
-def bind_serving_spec_counts(*, model_name, manager, counts, device, host_counts=None,
+def bind_serving_spec_counts(*, manager, counts, device, host_counts=None,
                              width=None, max_group_rows=None):
     """Bind a host-known token layout without a device scalar readback."""
     if width is not None:

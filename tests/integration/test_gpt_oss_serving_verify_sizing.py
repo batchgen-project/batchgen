@@ -50,7 +50,7 @@ def test_cli_worker_real_runtime_depth_capacity_and_retirement(tmp_path, monkeyp
         tmp_path, monkeypatch, name, settings=settings, reserve=reserve,
     )
     runtime.control.bind_counts = lambda **kw: bind_serving_spec_counts(
-        model_name=settings.model_name, manager=manager, device='cpu', **kw)
+        manager=manager, device='cpu', **kw)
     interface = runtime.model.get_spec_target_interface()
     assert runtime.algorithm.target_embed_tokens is interface['embed_tokens']
     assert runtime.algorithm.target_lm_head is interface['lm_head']
@@ -90,6 +90,6 @@ def test_cli_worker_real_runtime_depth_capacity_and_retirement(tmp_path, monkeyp
 def test_policy_never_expands_cli_depth_to_checkpoint_capability(controlled):
     from batchgen.speculative.algorithms.eagle3 import Eagle3Algorithm
     cfg = config_for('eagle3', max_draft_k=8)
-    control = NS(choose_depth=lambda depth, active: depth) if controlled else None
+    control = NS(choose_depth=lambda depth, active: depth, agreed_depth=8) if controlled else None
     policy = ServingSpecPolicy(control, 3)
     assert policy.decide_draft_k(0, 2, Eagle3Algorithm(cfg).capability) == 3

@@ -113,6 +113,10 @@ class Glm5PrewarmGeometryError(RuntimeError):
     """The GPU KV managers do not expose the geometry the decode keys need."""
 
 
+class Glm5PrewarmIncompleteError(RuntimeError):
+    """Required decode weights are unavailable, so prewarm cannot complete."""
+
+
 # ============================================================================
 #  Shapes and integer classes (pure)
 # ============================================================================
@@ -1605,9 +1609,11 @@ def prewarm_glm5_decode(model, config, *, decode_buckets, max_rows: int,
     log_section_d(decode_section_d_predicates(model, config), rank)
     weights = decode_weights(model)
     if weights is None:
-        logger.warning("%s rank=%s decode norm weights are not resident; the "
-                       "decode phase is not prewarmed", LOG_TAG, rank)
-        return False
+        logger.error("%s rank=%s decode norm weights are not resident; the "
+                     "decode phase is not prewarmed", LOG_TAG, rank)
+        raise Glm5PrewarmIncompleteError(
+            "GLM-5 decode norm weights are not resident; decode prewarm did not complete"
+        )
     entries = decode_entries(
         shapes, weights, buckets=decode_buckets,
         deepep=bool(getattr(config, "enable_deepep", False)),
@@ -1650,16 +1656,17 @@ def prewarm_glm5_geometry(model, config, gpu_manager, *, decode_buckets,
             gpu_manager, shapes, decode_buckets)
         capacity = geometry.graph_max_seqlen
     except Glm5PrewarmGeometryError as exc:
-        logger.warning("%s rank=%s geometry phase not run: %s", LOG_TAG, rank,
-                       exc)
-        return False
+        logger.error("%s rank=%s geometry phase not run: %s", LOG_TAG, rank, exc)
+        raise
     if geometry.key() == _GEOMETRY_KEY:
         return False
     weights = decode_weights(model)
     if weights is None:
-        logger.warning("%s rank=%s decode norm weights are not resident; the "
-                       "geometry phase is not run", LOG_TAG, rank)
-        return False
+        logger.error("%s rank=%s decode norm weights are not resident; the "
+                     "geometry phase is not run", LOG_TAG, rank)
+        raise Glm5PrewarmIncompleteError(
+            "GLM-5 decode norm weights are not resident; geometry prewarm did not complete"
+        )
     previous = _GEOMETRY_KEY
     logger.info(
         "%s rank=%s geometry primary_width=%d aux_width=%d page_sizes=%d/%d "

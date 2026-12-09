@@ -314,9 +314,10 @@ class StepActionFlags(IntFlag):
     PHASE_INTERRUPT_REQUESTED = 1 << 4
     ANY_OFFLOAD_OR_ALLOC_ERROR = 1 << 5
     ANY_COMPLETIONS = 1 << 6
+    SPECULATIVE_DECODE = 1 << 7
 
 
-# Payload delivery participates in consensus but does not change membership.
+# Payload delivery and executor capability do not change membership.
 STEP_BOUNDARY_ACTIONS = StepActionFlags(63)
 
 
@@ -354,7 +355,7 @@ def _validate_control(
         _nonnegative(name, value)
         if value >= 1 << 63:
             raise ValueError(f"{name} must fit signed int64")
-    if action_flags & ~127:
+    if action_flags & ~255:
         raise ValueError("unknown step action flags")
     if type(compact_flag) is not bool:
         raise ValueError("compact_flag must be a boolean")
@@ -493,10 +494,13 @@ class StepControlCommit:
                 "a commit requires votes, including from empty ranks"
             )
         flags = StepActionFlags.NONE
+        speculative = bool(votes[0].action_flags & StepActionFlags.SPECULATIVE_DECODE)
         for vote in votes:
             vote.validate_after(previous_step_id)
             if vote.step_id != self.step_id:
                 raise ValueError("all ranks must vote for the committed step")
+            if bool(vote.action_flags & StepActionFlags.SPECULATIVE_DECODE) != speculative:
+                raise ValueError("heterogeneous speculative executor state across ranks")
             flags |= vote.action_flags
         if flags != self.action_flags:
             raise ValueError(

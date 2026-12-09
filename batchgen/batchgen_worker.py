@@ -8061,6 +8061,10 @@ class BatchGenWorker:
 		self._ensure_spec_runtime()
 		prewarmed = self._manager_decode_prewarm_compiles_kernels()
 		if prewarmed:
+			if self._get_cuda_graph_gpu_manager() is None:
+				raise RuntimeError(
+					f"Rank {self.rank}: startup decode JIT prewarm requires a bound GPU KV manager"
+				)
 			self._prewarm_startup_decode_jit()
 		manager = self.gpu_paged_kv_cache_manager
 		if isinstance(manager, DualKVCacheCoordinator):
@@ -8149,7 +8153,11 @@ class BatchGenWorker:
 			if self._whole_model_decode_graphs_requested()
 			else None
 		)
-		prewarm(self._get_cuda_graph_gpu_manager(), decode_buckets=buckets)
+		result = prewarm(self._get_cuda_graph_gpu_manager(), decode_buckets=buckets)
+		if result is False:
+			raise RuntimeError(
+				f"Rank {self.rank}: startup decode JIT prewarm reported incomplete/failure"
+			)
 
 	def arm_late_compile_guard_at_readiness(self) -> None:
 		"""Arm the strategy manager's late-compile guard as this worker's rank
@@ -8335,7 +8343,7 @@ class BatchGenWorker:
 			stream=self._step_boundary_transport.stream,
 			tp_size=self._decode_attn_tp_size(), max_draft_k=self.max_step_tokens - 1,
 			bind_counts=functools.partial(bind_serving_spec_counts,
-				model_name=self._spec_settings.model_name, manager=self.parallel_manager, device=self.torch_device),
+				manager=self.parallel_manager, device=self.torch_device),
 			begin_forward=self._weight_passes.begin, end_forward=self._weight_passes.end,
 		)
 		if isinstance(gpu_manager, DualKVCacheCoordinator):
@@ -12356,29 +12364,44 @@ class BatchGenWorker:
 			_step_timer.mark("scheduler")
 			step_control.vote(self._cumulative_decode_iterations, _flags)
 			_resolution = step_control.poll_commit()
-			_control_wait_start = time.monotonic() if _resolution is None else None
-			_control_last_warning = _control_wait_start
+			_step_wait_start = time.monotonic()
+			_step_wait_last_warning = _step_wait_start
+			_step_wait_timeout = self.args.decode_step_timeout
+			_step_wait_rank = self.rank
+			_step_wait_id = self._cumulative_decode_iterations
+
+			def _check_step_wait_deadline(
+				phase,
+				_start=_step_wait_start,
+				_timeout=_step_wait_timeout,
+				_rank=_step_wait_rank,
+				_step_id=_step_wait_id,
+			):
+				# One deadline covers consensus and both boundary waits; advancing
+				# to another wait phase must not reset a stalled step's budget.
+				nonlocal _step_wait_last_warning
+				_control_now = time.monotonic()
+				_control_elapsed = _control_now - _start
+				if _timeout is not None and _timeout > 0 and _control_elapsed > _timeout:
+					raise TimeoutError(
+						f"Rank {_rank}: {phase} timed out after "
+						f"{_control_elapsed:.1f}s at decode step {_step_id} "
+						f"(decode_step_timeout={_timeout}s)"
+					)
+				if _control_now - _step_wait_last_warning > 5.0:
+					logging.warning(
+						"Rank %s: waiting %.1fs for %s at decode step %s",
+						_rank, _control_elapsed, phase, _step_id,
+					)
+					_step_wait_last_warning = _control_now
+
 			while _resolution is None:
 				if self._cohort_shutdown_requested():
 					self._cohort_shutdown_observed = True
 					self._quiesce_decode_for_cohort_shutdown(pending_async_task)
 					_step_timer.finish(_step_split)
 					return decode_uuids, batch
-				_control_now = time.monotonic()
-				_control_elapsed = _control_now - _control_wait_start
-				_control_timeout = self.args.decode_step_timeout
-				if _control_timeout is not None and _control_timeout > 0 and _control_elapsed > _control_timeout:
-					raise TimeoutError(
-						f"Rank {self.rank}: step control poll_commit timed out after "
-						f"{_control_elapsed:.1f}s at decode step {self._cumulative_decode_iterations} "
-						f"(decode_step_timeout={_control_timeout}s)"
-					)
-				if _control_now - _control_last_warning > 5.0:
-					logging.warning(
-						"Rank %s: waiting %.1fs for step control poll_commit at decode step %s",
-						self.rank, _control_elapsed, self._cumulative_decode_iterations,
-					)
-					_control_last_warning = _control_now
+				_check_step_wait_deadline("step control poll_commit")
 				async_dma.poll_retired_offloads()
 				_resolution = step_control.poll_commit()
 			step_control.apply(_resolution)
@@ -12412,6 +12435,7 @@ class BatchGenWorker:
 						self._quiesce_decode_for_cohort_shutdown(pending_async_task)
 						_step_timer.finish(_step_split)
 						return decode_uuids, batch
+					_check_step_wait_deadline("boundary DMA drain")
 					async_dma.poll_retired_offloads()
 				step_control.begin_boundary_fence(self._cumulative_decode_iterations, pending_async_task)
 				while not step_control.poll_boundary_fence(self._cumulative_decode_iterations):
@@ -12420,6 +12444,7 @@ class BatchGenWorker:
 						self._quiesce_decode_for_cohort_shutdown(pending_async_task)
 						_step_timer.finish(_step_split)
 						return decode_uuids, batch
+					_check_step_wait_deadline("boundary fence poll")
 				_step_timer.mark("boundary")
 				step_control.flush_completions()
 				_step_timer.mark("completion")

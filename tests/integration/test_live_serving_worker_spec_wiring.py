@@ -421,14 +421,119 @@ def test_worker_commit_poll_times_out_dead_peer():
 
 def test_worker_commit_poll_fast_path_and_shutdown_do_not_wait():
     resolution = object()
-    clock = Mock(side_effect=AssertionError("fast path clock"))
-    assert run_worker_commit_poll(NS(), Mock(return_value=resolution), clock, NS()) is resolution
-    worker = NS(_cohort_shutdown_requested=lambda: True, _quiesce_decode_for_cohort_shutdown=Mock())
+    clock = Mock(return_value=100)
+    worker = NS(rank=3, _cumulative_decode_iterations=7, args=NS(decode_step_timeout=10))
+    assert run_worker_commit_poll(worker, Mock(return_value=resolution), clock, NS()) is resolution
+    clock.assert_called_once_with()
+    worker = NS(rank=3, _cumulative_decode_iterations=7, args=NS(decode_step_timeout=10),
+                _cohort_shutdown_requested=lambda: True,
+                _quiesce_decode_for_cohort_shutdown=Mock())
     timer = Mock()
     assert run_worker_commit_poll(worker, Mock(return_value=None), Mock(side_effect=[100]), NS(), timer=timer) == (["row"], [0])
     assert worker._cohort_shutdown_observed
     worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
     timer.finish.assert_called_once_with(None)
+
+
+def run_worker_step_waits(worker, control, clock, dma, *, pending_load=None, timer=None):
+    """Execute all three real wait loops, stopping before allocator mutation."""
+    from batchgen.contracts.decode_step import STEP_BOUNDARY_ACTIONS
+
+    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
+    loop = next(n for n in method.body if isinstance(n, ast.While))
+    start = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign)
+                 and ast.unparse(n.value) == "step_control.poll_commit()")
+    end = next(i for i in range(start, len(loop.body)) if isinstance(loop.body[i], ast.If)
+               and ast.unparse(loop.body[i].test) == "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS")
+    boundary = loop.body[end]
+    fence_end = next(i for i, n in enumerate(boundary.body) if isinstance(n, ast.While)
+                     and "poll_boundary_fence" in ast.unparse(n.test))
+    wrapper = ast.parse("def wait_worker():\n    _pending_step = None").body[0]
+    wrapper.body += [*loop.body[start:end], ast.If(test=boundary.test, body=boundary.body[:fence_end + 1], orelse=[])]
+    namespace = dict(self=worker, step_control=control, async_dma=dma, time=NS(monotonic=clock),
+                     logging=logging, pending_async_task=pending_load, _step_timer=timer or Mock(),
+                     _step_split=None, decode_uuids=["row"], batch=[0], _control_sequences=[],
+                     STEP_BOUNDARY_ACTIONS=STEP_BOUNDARY_ACTIONS)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), str(SOURCE), "exec"), namespace)
+    return namespace["wait_worker"]()
+
+
+def step_wait_fakes(phase, *, timeout=10, shutdown=False):
+    from batchgen.contracts.decode_step import StepActionFlags, StepControlCommit
+
+    worker = NS(rank=3, args=NS(decode_step_timeout=timeout), _cumulative_decode_iterations=7,
+                _cohort_shutdown_requested=lambda: shutdown,
+                _quiesce_decode_for_cohort_shutdown=Mock(), _completion_outlet=Mock())
+    resolution = NS(commit=StepControlCommit(7, StepActionFlags.PHASE_INTERRUPT_REQUESTED))
+    control = NS(poll_commit=Mock(return_value=None if phase == "step control poll_commit" else resolution),
+                 apply=Mock(), exchange_completions=Mock(), deliver=Mock(), begin_boundary_fence=Mock(),
+                 poll_boundary_fence=Mock(return_value=phase != "boundary fence poll"))
+    dma = NS(poll_retired_offloads=Mock(), has_pending_offload_slots=Mock(return_value=phase == "boundary DMA drain"))
+    return worker, control, dma, resolution
+
+
+WAIT_PHASES = ["step control poll_commit", "boundary DMA drain", "boundary fence poll"]
+
+
+@pytest.mark.parametrize("phase", WAIT_PHASES)
+def test_each_stalled_step_phase_times_out(phase):
+    worker, control, dma, _ = step_wait_fakes(phase)
+    with pytest.raises(TimeoutError, match=f"Rank 3: {phase} timed out after 11.0s at decode step 7"):
+        run_worker_step_waits(worker, control, Mock(side_effect=[100, 111]), dma)
+    dma.poll_retired_offloads.assert_not_called()
+    if phase != "boundary fence poll":
+        control.begin_boundary_fence.assert_not_called()
+
+
+def test_boundary_load_drain_uses_step_timeout_without_offload_slots():
+    worker, control, dma, _ = step_wait_fakes("boundary DMA drain")
+    dma.has_pending_offload_slots.return_value = False
+    load = NS(done=Mock(return_value=False))
+    with pytest.raises(TimeoutError, match="boundary DMA drain timed out"):
+        run_worker_step_waits(worker, control, Mock(side_effect=[100, 111]), dma, pending_load=load)
+    control.begin_boundary_fence.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", WAIT_PHASES)
+@pytest.mark.parametrize("timeout", [None, 0, -1, 30])
+def test_each_step_wait_warns_periodically_and_can_finish(caplog, phase, timeout):
+    worker, control, dma, resolution = step_wait_fakes(phase, timeout=timeout)
+    if phase == "step control poll_commit":
+        control.poll_commit.side_effect = [None, None, None, resolution]
+    elif phase == "boundary DMA drain":
+        dma.has_pending_offload_slots.side_effect = [True, True, True, False]
+    else:
+        control.poll_boundary_fence.side_effect = [False, False, False, True]
+    with caplog.at_level(logging.WARNING):
+        run_worker_step_waits(worker, control, Mock(side_effect=[100, 106, 107, 112]), dma)
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Rank 3: waiting 6.0s for {phase} at decode step 7",
+        f"Rank 3: waiting 12.0s for {phase} at decode step 7",
+    ]
+
+
+@pytest.mark.parametrize("phase", WAIT_PHASES)
+def test_each_wait_honors_shutdown_before_deadline(phase):
+    worker, control, dma, _ = step_wait_fakes(phase, shutdown=True)
+    timer = Mock()
+    assert run_worker_step_waits(worker, control, Mock(side_effect=[100]), dma, timer=timer) == (["row"], [0])
+    assert worker._cohort_shutdown_observed
+    worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+    timer.finish.assert_called_once_with(None)
+    dma.poll_retired_offloads.assert_not_called()
+
+
+@pytest.mark.parametrize("last_phase", ["boundary DMA drain", "boundary fence poll"])
+def test_step_deadline_is_not_reset_between_wait_phases(last_phase):
+    worker, control, dma, resolution = step_wait_fakes(last_phase)
+    control.poll_commit.side_effect = [None, resolution]
+    if last_phase == "boundary DMA drain":
+        clock = Mock(side_effect=[100, 106, 111])
+    else:
+        dma.has_pending_offload_slots.side_effect = [True, False]
+        clock = Mock(side_effect=[100, 104, 108, 111])
+    with pytest.raises(TimeoutError, match=f"{last_phase} timed out after 11.0s"):
+        run_worker_step_waits(worker, control, clock, dma)
 
 
 @pytest.mark.parametrize('name', ['eagle3', 'dflash'])

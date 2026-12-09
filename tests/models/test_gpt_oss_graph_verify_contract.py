@@ -103,7 +103,7 @@ def test_manager_binds_flat_verify_tokens_without_reallocation(k, local_rows, mo
         counts = (5 * width, local_rows * width, 0, 0, 0, 0, 0, 0)
         inputs = torch.randn(local_rows, width, 8).bfloat16()
         with no_host_reads(monkeypatch):
-            bind_serving_spec_counts(model_name='openai/gpt-oss-120b', manager=manager,
+            bind_serving_spec_counts(manager=manager,
                                      counts=counts, device='cpu')
             output = layer(inputs)
         assert output.shape == inputs.shape

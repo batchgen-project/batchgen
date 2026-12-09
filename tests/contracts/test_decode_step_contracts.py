@@ -292,7 +292,7 @@ def test_commit_rejects_missing_votes_mismatched_steps_and_reordered_collectives
     "changes",
     [
         dict(step_id=-1),
-        dict(action_flags=128),
+        dict(action_flags=256),
         dict(admit_count=-1),
         dict(evict_count=-1),
         dict(compact_flag=1),
@@ -431,3 +431,26 @@ def test_protocols_require_complete_lifecycle_and_allow_opaque_results():
     assert SpecDraftPlan(15, marker).tokens is marker
     assert SpecVerifyResult(marker, {7: marker}).hidden_taps[7] is marker
     assert SpecAcceptResult(marker, marker).counts is marker
+
+
+@pytest.mark.parametrize("spec_rank", [0, 1])
+@pytest.mark.parametrize("depth", [0, 3])
+def test_commit_rejects_heterogeneous_executor_capability(spec_rank, depth):
+    votes = [StepControlVote(1), StepControlVote(1)]
+    votes[spec_rank] = StepControlVote(1, Flags.SPECULATIVE_DECODE, proposed_draft_k=depth)
+    with pytest.raises(ValueError, match="heterogeneous speculative executor state across ranks"):
+        StepControlCommit(1, Flags.SPECULATIVE_DECODE).validate_votes(votes, previous_step_id=0)
+
+
+@pytest.mark.parametrize("flags", [Flags.NONE, Flags.SPECULATIVE_DECODE,
+                                  Flags.SPECULATIVE_DECODE | Flags.ANY_COMPLETIONS])
+def test_executor_capability_preserves_wire_shape_and_is_not_a_boundary(flags):
+    from batchgen.contracts.decode_step import STEP_BOUNDARY_ACTIONS, STEP_CONTROL_VOTE_WORDS
+    votes = [StepControlVote(1, flags, proposed_draft_k=k) for k in (0, 3)]
+    StepControlCommit(1, flags).validate_votes(votes, previous_step_id=0)
+    for vote in votes:
+        assert STEP_CONTROL_VOTE_WORDS == len(vote.to_words()) == 9
+        assert all(0 <= word < 1 << 63 for word in vote.to_words())
+        assert StepControlVote.from_words(vote.to_words()) == vote
+    assert STEP_BOUNDARY_ACTIONS == 63
+    assert not flags & STEP_BOUNDARY_ACTIONS

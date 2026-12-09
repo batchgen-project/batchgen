@@ -57,7 +57,7 @@ def bind_counts(monkeypatch, model, group_rows, *, width, tp_size=8, **kwargs):
 
     manager = SimpleNamespace(model=model, attn_tp_size=tp_size, set_num_tokens_per_rank=set_count)
     counts = tuple(rows * width for rows in group_rows for _ in range(tp_size))
-    bind_serving_spec_counts(model_name="Kimi-K3.1-Pro", manager=manager,
+    bind_serving_spec_counts(manager=manager,
                              counts=counts, device="cpu", **kwargs)
     return manager
 
@@ -78,7 +78,7 @@ def test_real_serving_counts_choose_exact_tp8_bucket(monkeypatch, width, group_r
     manager = SimpleNamespace(model=runner.owner.model, attn_tp_size=8,
         set_num_tokens_per_rank=lambda n: monkeypatch.setattr(graph.ResidentEPMXFP4MoELayer,
                                                              "num_tokens_per_rank", n))
-    bind_serving_spec_counts(model_name="Kimi-K3.1-Pro", manager=manager,
+    bind_serving_spec_counts(manager=manager,
                              counts=counts, device="cpu", **kwargs)
     assert graph.ResidentEPMXFP4MoELayer.num_tokens_per_rank == (max(counts) + 7) // 8
     for batch in group_rows:
@@ -113,8 +113,7 @@ def test_serving_control_binds_narrow_widths_without_tp_rounding_slack(monkeypat
         set_num_tokens_per_rank=lambda n: monkeypatch.setattr(graph.ResidentEPMXFP4MoELayer,
                                                              "num_tokens_per_rank", n))
     control = SpecServingControl(world_size=16, process_group=None, tp_size=8,
-        bind_counts=lambda **kw: bind_serving_spec_counts(model_name="Kimi-K3.1-Pro",
-            manager=manager, device="cpu", **kw),
+        bind_counts=lambda **kw: bind_serving_spec_counts(manager=manager, device="cpu", **kw),
         begin_forward=lambda: None, end_forward=lambda: None, max_draft_k=4,
         rank=rank, tp_group=object())
     for maximum in (32, 1):
@@ -133,7 +132,7 @@ def test_serving_counts_publish_exact_rows_to_manager_hook():
     rows = []
     manager = SimpleNamespace(set_spec_verify_group_rows=rows.append)
     for kwargs in ({"width": 3}, {"width": 3, "max_group_rows": 9}, {"max_group_rows": 0}, {}):
-        bind_serving_spec_counts(model_name="Kimi-K3.1-Pro", manager=manager,
+        bind_serving_spec_counts(manager=manager,
                                  counts=(0, 21), device="cpu", **kwargs)
     assert rows == [7, 9, 0]
 
@@ -143,7 +142,7 @@ def test_serving_counts_reject_invalid_width_before_binding(width):
     manager = SimpleNamespace(model=SimpleNamespace(),
         set_spec_verify_group_rows=lambda rows: pytest.fail("invalid counts were published"))
     with pytest.raises(ValueError, match="verify width must be a positive int"):
-        bind_serving_spec_counts(model_name="unused", manager=manager,
+        bind_serving_spec_counts(manager=manager,
                                  counts=(0, 6), device="cpu", width=width)
     assert not hasattr(manager.model, "_spec_verify_counts")
 
@@ -153,7 +152,7 @@ def test_serving_counts_reject_any_ragged_rank_before_binding(rows):
     manager = SimpleNamespace(model=SimpleNamespace(),
         set_spec_verify_group_rows=lambda rows: pytest.fail("ragged counts were published"))
     with pytest.raises(ValueError, match="rank token counts must be exact multiples"):
-        bind_serving_spec_counts(model_name="unused", manager=manager,
+        bind_serving_spec_counts(manager=manager,
             counts=(0, 4, 9), device="cpu", width=3, max_group_rows=rows)
     assert not hasattr(manager.model, "_spec_verify_counts")
 
@@ -165,14 +164,13 @@ def test_legacy_ragged_counts_are_rejected_when_verify_width_is_known():
 
 
 @pytest.mark.parametrize("capability", [None, False, True])
-@pytest.mark.parametrize("model_name", ["Kimi-K3.1-Pro", "unrelated-model"])
-def test_rank_count_device_depends_on_manager_capability(capability, model_name):
+def test_rank_count_device_depends_on_manager_capability(capability):
     published = []
     manager = SimpleNamespace(set_rank_token_counts=published.append)
     if capability is not None:
         manager.rank_token_counts_on_cpu = capability
     host = torch.tensor([0, 6], dtype=torch.int64)
-    bind_serving_spec_counts(model_name=model_name, manager=manager,
+    bind_serving_spec_counts(manager=manager,
         counts=(0, 6), device="meta", host_counts=host, width=3)
     assert published[0].device.type == ("cpu" if capability else "meta")
     if capability:
@@ -446,14 +444,12 @@ def test_capture_only_writer_never_updates_device_pages():
     assert events[1][1]["auxiliary"] is True
 
 
-def test_coverage_gap_and_graph_fallback_are_warned_once(monkeypatch, caplog):
+def test_capture_coverage_gap_is_fatal(monkeypatch, caplog):
     f = graph_fixture(monkeypatch)
     monkeypatch.setattr(f.fused, "coverage_gap", lambda *a: "test unsupported layout")
     with pytest.raises(graph.VerifyGraphUnavailable, match="coverage_gap: test unsupported layout"):
         capture_graph(f.runner)
-    for _ in range(2):
-        f.interface._warn_verify_graph("coverage_gap: test unsupported layout")
-    assert sum("coverage_gap: test unsupported layout" in r.message for r in caplog.records) == 1
+    assert "using eager checkpoint verify" not in caplog.text
 
 
 def test_interface_uses_prepared_graph_without_calling_eager_model(monkeypatch):
@@ -508,25 +504,31 @@ def test_interface_replay_refusal_is_fatal_and_closes_transaction(monkeypatch, c
     assert "using eager checkpoint verify" not in caplog.text
 
 
-def test_interface_logs_unprepared_graph_once_and_uses_eager(monkeypatch, caplog):
-    from batchgen.models.moonshotai.kimi_linear import dsa_decode
+@pytest.mark.parametrize("reason", [None, "verify graph was not prepared before readiness",
+                                    "coverage_gap: test unsupported layout"])
+@pytest.mark.parametrize("input_kind", ["input_ids", "inputs_embeds"])
+def test_interface_unprepared_graph_is_fatal_and_closes_transaction(
+        monkeypatch, caplog, reason, input_kind):
     f = graph_fixture(monkeypatch)
-    ids = torch.tensor([[1, 2, 3]])
+    inputs = torch.tensor([[1, 2, 3]]) if input_kind == "input_ids" else torch.zeros(1, 3, 8)
     previous = torch.Tensor.is_cuda
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is ids or previous.fget(t)))
-    monkeypatch.setattr(dsa_decode, "dsa_verify_multi_token", f.dsa)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is inputs or previous.fget(t)))
+    monkeypatch.setattr(f.model.model, "forward", lambda *a, **k: pytest.fail("eager model invoked"))
+    f.interface._graph_unavailable_reason = reason
+    expected = reason or "Kimi verify CUDA graphs were not prewarmed before checkpoint verify"
+    before = snapshot(f.mgr)
     for _ in range(2):
-        ctx, _ = transaction(f, 1)
+        ctx, seen = transaction(f, 1)
         slots, metadata = ctx.slots, ctx.mla_inputs
         ctx.close()
-        for row in metadata.values():
-            row["kv_writer"] = None
-        result = f.interface.verify_multi_token(input_ids=ids, slot_indices=slots,
-            checkpoint_budget_bytes=10**9, mla_verify_inputs=metadata)
-        assert result.logits.shape == (1, 3, 24)
-        result.abort()
-    warnings = [r.message for r in caplog.records if "Kimi verify CUDA graph unavailable" in r.message]
-    assert len(warnings) == 1 and "before readiness" in warnings[0]
+        with pytest.raises(graph.VerifyGraphUnavailable) as caught:
+            f.interface.verify_multi_token(**{input_kind: inputs}, slot_indices=slots,
+                checkpoint_budget_bytes=10**9, mla_verify_inputs=metadata)
+        assert str(caught.value) == expected
+        assert f.interface._pending is None
+        assert not seen
+    assert all(torch.equal(a, b) for a, b in zip(before, pools(f.mgr)))
+    assert not caplog.records
 
 
 @pytest.mark.parametrize("failure", ["width", "bucket", "writer", "moved_pool", "capture_spec"])
@@ -739,12 +741,12 @@ def test_pending_offload_rows_survive_a_later_graph_replay(monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["constructor", "prepare", "preflight", "budget"])
-def test_startup_runtime_errors_reach_consensus(monkeypatch, stage):
-    events, warnings = [], []
+def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage):
+    events = []
     manager = SimpleNamespace(device=torch.device("cuda"),
         get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
     owner = SimpleNamespace(_graph_prepare_attempted=False, kda_state_manager=manager,
-        model=SimpleNamespace(model=SimpleNamespace(layers=[])), _warn_verify_graph=warnings.append,
+        model=SimpleNamespace(model=SimpleNamespace(layers=[])),
         checkpoint_budget_bytes=16)
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
@@ -782,7 +784,7 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, stage):
         spec_target.KimiSpecTargetInterface.prewarm_verify_graphs(owner,
             primary=object(), auxiliary=object(), width=4, max_batch=4,
             max_seqlen=16, capture_spec=CaptureSpec(()))
-    assert not warnings
+    assert "using eager checkpoint verify" not in caplog.text
     assert any(isinstance(event, str) and "OutOfMemoryError" in event for event in events)
     assert ("release" in events) == (stage != "constructor")
     assert (events[0] is None) == (stage == "budget")
@@ -801,19 +803,23 @@ def test_startup_default_ladder_covers_exact_admitted_capacity(
         monkeypatch, capacity_tokens, max_batch, width, expected):
     manager = SimpleNamespace(device=torch.device("cuda"),
         get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=capacity_tokens))
-    owner = SimpleNamespace(_graph_prepare_attempted=False, kda_state_manager=manager,
-        model=SimpleNamespace(model=SimpleNamespace(layers=[])), checkpoint_budget_bytes=capacity_tokens)
+    owner = spec_target.KimiSpecTargetInterface(
+        SimpleNamespace(model=SimpleNamespace(layers=[])), kda_state_manager=manager)
+    owner.checkpoint_budget_bytes = capacity_tokens
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
     monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device: reason)
     def runner(owner, **kwargs):
-        return SimpleNamespace(buckets=kwargs["buckets"], prepare_capture=lambda: None,
+        return SimpleNamespace(buckets=kwargs["buckets"], graphs=object(), prepare_capture=lambda: None,
             validate_fused_kda=lambda: None, capture=lambda: None, check_capture_budget=lambda: None)
     monkeypatch.setattr(graph, "KimiVerifyGraphRunner", runner)
     prewarm = spec_target.KimiSpecTargetInterface.prewarm_verify_graphs
     args = dict(primary=object(), auxiliary=object(), width=width,
                 max_batch=max_batch, max_seqlen=16, capture_spec=CaptureSpec(()))
     assert prewarm(owner, **args) is True
+    captured = owner.verify_graph
+    assert prewarm(owner, **args) is True
+    assert owner.verify_graph is captured
     assert owner.verify_graph.buckets == expected
     upper = min(max_batch, capacity_tokens // width)
     for batch in range(upper + 1):
@@ -826,13 +832,78 @@ def test_startup_default_ladder_covers_exact_admitted_capacity(
 
 @pytest.mark.parametrize("device,budget", [("cpu", 16), ("cpu", 0), ("cuda", 0)])
 def test_prewarm_skips_cpu_and_explicit_readonly_opt_in(monkeypatch, device, budget):
-    owner = SimpleNamespace(_graph_prepare_attempted=False,
-        kda_state_manager=SimpleNamespace(device=torch.device(device)), checkpoint_budget_bytes=budget)
+    owner = spec_target.KimiSpecTargetInterface(
+        SimpleNamespace(model=SimpleNamespace(layers=[])),
+        kda_state_manager=SimpleNamespace(device=torch.device(device)))
+    owner.checkpoint_budget_bytes = budget
     monkeypatch.setattr(graph, "KimiVerifyGraphRunner", lambda *a, **k: pytest.fail("unexpected graph allocation"))
     monkeypatch.setattr(graph, "startup_graph_consensus", lambda *a: pytest.fail("unexpected graph consensus"))
-    assert spec_target.KimiSpecTargetInterface.prewarm_verify_graphs(owner,
-        primary=None, auxiliary=None, width=5, max_batch=33,
-        max_seqlen=16, capture_spec=CaptureSpec(())) is False
+    for _ in range(2):
+        assert owner.prewarm_verify_graphs(
+            primary=None, auxiliary=None, width=5, max_batch=33,
+            max_seqlen=16, capture_spec=CaptureSpec(())) is False
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_release_resets_prewarm_guard_and_allows_recapture(monkeypatch, captured):
+    manager = SimpleNamespace(device=torch.device("cuda"),
+        get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
+    owner = spec_target.KimiSpecTargetInterface(
+        SimpleNamespace(model=SimpleNamespace(layers=[])), kda_state_manager=manager)
+    owner.checkpoint_budget_bytes = 16
+    events = []
+
+    class Runner:
+        def __init__(self, *a, **kw):
+            self.graphs = None
+            events.append("construct")
+
+        def prepare_capture(self):
+            events.append("prepare")
+
+        def validate_fused_kda(self):
+            events.append("validate")
+
+        def capture(self):
+            self.graphs = object()
+            events.append("capture")
+
+        def check_capture_budget(self):
+            events.append("budget")
+
+        def release(self):
+            self.graphs = None
+            events.append("release")
+
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
+    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
+    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device: reason)
+    args = dict(primary=object(), auxiliary=object(), width=4, max_batch=4,
+                max_seqlen=16, capture_spec=CaptureSpec(()))
+    if captured:
+        assert owner.prewarm_verify_graphs(**args) is True
+    else:
+        with pytest.raises(RuntimeError, match="DSA auxiliary KV manager is missing"):
+            owner.prewarm_verify_graphs(**dict(args, auxiliary=None))
+    original = owner.verify_graph
+    assert owner._graph_prepare_attempted is True
+    assert owner.prewarm_verify_graphs(**args) is captured
+    events.clear()
+
+    owner.release_verify_graphs()
+    assert events == (["release"] if captured else [])
+    assert owner.verify_graph is None
+    assert owner._graph_prepare_attempted is False
+    assert owner._graph_unavailable_reason is None
+    owner.release_verify_graphs()
+    events.clear()
+
+    assert owner.prewarm_verify_graphs(**args) is True
+    assert owner.verify_graph is not original
+    assert owner.has_captured_verify_graphs is True
+    assert owner._graph_prepare_attempted is True
+    assert events == ["construct", "prepare", "validate", "capture", "budget"]
 
 
 @pytest.mark.parametrize("rows,width,capacity_tokens,buckets,expected", [
@@ -886,11 +957,11 @@ def test_empty_and_busy_dp_groups_select_same_tier_and_execution_path(
 
 @pytest.mark.parametrize("failure", [None, "peer_prepare", "peer_budget", "collective", "coverage"])
 def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, failure):
-    events, warnings = [], []
+    events = []
     manager = SimpleNamespace(device=torch.device("cuda"),
         get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
     owner = SimpleNamespace(_graph_prepare_attempted=False, kda_state_manager=manager,
-        model=SimpleNamespace(model=SimpleNamespace(layers=[])), _warn_verify_graph=warnings.append,
+        model=SimpleNamespace(model=SimpleNamespace(layers=[])),
         verify_graph=None, checkpoint_budget_bytes=16)
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
@@ -940,12 +1011,12 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
         assert caught.value is fatal
         assert events == expected + ["capture", "release"]
         assert "Fatal distributed Kimi verify graph capture failure" in caplog.text
-        assert not warnings and owner.verify_graph is None
+        assert owner.verify_graph is None
     elif failure == "peer_prepare":
         with pytest.raises(RuntimeError, match="Kimi verify CUDA graph prewarm failed: rank 1: peer_prepare"):
             prewarm()
         assert events == expected + ["release"]
-        assert not warnings and owner.verify_graph is None
+        assert owner.verify_graph is None
     else:
         if failure == "peer_budget":
             with pytest.raises(RuntimeError, match="Kimi verify CUDA graph prewarm failed: rank 1: peer_budget"):
@@ -955,7 +1026,7 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
         assert events == expected + ["capture", "budget", "consensus"] + (
             ["release"] if failure else [])
         assert (owner.verify_graph is not None) is (failure is None)
-        assert not warnings
+    assert "using eager checkpoint verify" not in caplog.text
 
 
 @pytest.mark.parametrize("borrowed", [False, True])

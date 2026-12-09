@@ -174,12 +174,15 @@ class _ConsensusTransport:
             votes = tuple(StepControlVote.from_words(row) for row in words)
             if len(votes) != self.world_size:
                 raise ValueError("one vote is required from every rank")
+            speculative = bool(votes[0].action_flags & StepActionFlags.SPECULATIVE_DECODE)
             flags = StepActionFlags.NONE
             ready = 0
             for rank, vote in enumerate(votes):
                 vote.validate_after(previous_step_id)
                 if vote.step_id != step_id:
                     raise ValueError("all ranks must vote for the same step_id")
+                if bool(vote.action_flags & StepActionFlags.SPECULATIVE_DECODE) != speculative:
+                    raise ValueError("heterogeneous speculative executor state across ranks")
                 if vote.load_ready_mask & ~self.load_holder_masks[rank]:
                     raise ValueError(
                         "rank reported readiness for an unowned load holder"

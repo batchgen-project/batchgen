@@ -142,6 +142,8 @@ class StepScheduler:
         if self.completions is not None and self.completions.has_payload:
             flags |= StepActionFlags.ANY_COMPLETIONS
         propose = getattr(self.executor, "propose_next_draft_k", None)
+        if propose is not None:
+            flags |= StepActionFlags.SPECULATIVE_DECODE
         draft_k = 0 if propose is None else propose(step_id)
         return c.submit_vote(step_id=step_id, batch_key=c.batch_key,
                              row_epochs=c.row_epochs, action_flags=flags, propose_compaction=False,
@@ -153,6 +155,9 @@ class StepScheduler:
 
     def apply(self, resolution):
         c = self.controller
+        speculative = getattr(self.executor, "propose_next_draft_k", None) is not None
+        if speculative != bool(resolution.commit.action_flags & StepActionFlags.SPECULATIVE_DECODE):
+            raise ValueError("speculative executor capability does not match committed step")
         # A vote is a snapshot. Later DMA errors enter the next vote; they
         # must never make one rank skip a collective accepted by its peers.
         c.apply_commit(resolution, batch_key=c.batch_key, row_epochs=c.row_epochs,
