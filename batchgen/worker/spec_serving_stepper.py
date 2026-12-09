@@ -122,10 +122,11 @@ class SpecServingControl:
             dist.all_gather(gathered, local, group=self.process_group)
         else:
             work = dist.all_gather(gathered, local, group=self.process_group, async_op=True)
-            if work is not None:
-                self._poll_gather(work.is_completed,
-                                  deadline_check=deadline_check, shutdown_probe=shutdown_probe)
-                work.wait()
+            if work is None:
+                raise RuntimeError("async boundary spec gather returned no Work handle")
+            self._poll_gather(work.is_completed,
+                              deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+            work.wait()
         # Host-visible agreement is required before launching model collectives.
         self._gather_host.copy_(torch.cat(gathered))
         return [int(v) for v in self._gather_host.tolist()]

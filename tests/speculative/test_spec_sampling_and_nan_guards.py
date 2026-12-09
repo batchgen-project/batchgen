@@ -5,16 +5,24 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 
+import batchgen.sampling as sampling_module
 from batchgen.composition_root import create_decode_step_executor
 from batchgen.contracts.spec_algorithm import SpecDraftPlan, SpecVerifyResult
-from batchgen.sampling import sample_tokens
+from batchgen.sampling import SamplingHostDecisions, compute_filtered_sampling_probs, sample_tokens
 from batchgen.speculative.accept import greedy_chain_accept
 from batchgen.speculative.algorithms.common import AlgorithmBase
+from batchgen.speculative.algorithms.dflash import DFlash2CandidateSelector
+from batchgen.speculative.algorithms.eagle3 import Eagle3DraftHead
+from batchgen.speculative.algorithms.mtp import NativeMtpHead, TargetMtpHead
 from batchgen.speculative.spec_adapter import SpeculativeDecodeStepExecutor
 from tests.speculative.test_stage5_algorithms import (
     build,
     compact,
+    config_for,
     cpu_only as cpu_only,
     events,
     make_state,
@@ -55,7 +63,7 @@ def vanilla_distribution(logits, parameters, monkeypatch):
     with monkeypatch.context() as oracle:
         oracle.setattr(torch, "multinomial", capture)
         tokens = sample_tokens(flat, temperature, top_p, top_k)
-    expected = torch.zeros_like(flat).scatter(-1, tokens, 1)
+    expected = torch.zeros_like(flat, dtype=torch.float32).scatter(-1, tokens, 1)
     sampled = temperature > 0
     if sampled.any():
         assert len(captured) == 1
@@ -122,7 +130,7 @@ def test_greedy_temperature_never_overflows_softmax_inputs(monkeypatch):
     maximum = torch.finfo(torch.float32).max
     logits = torch.tensor([[maximum, -maximum], [-maximum, maximum], [0.0, 0.0]])
     parameters = (torch.tensor([0.0, -1.0, 1.0]), torch.ones(3), torch.zeros(3))
-    softmax = torch.softmax
+    softmax = F.softmax
 
     def checked_softmax(scores, *args, **kwargs):
         assert not torch.isnan(scores).any()
@@ -130,7 +138,7 @@ def test_greedy_temperature_never_overflows_softmax_inputs(monkeypatch):
         assert torch.isfinite(scores).any(-1).all()
         return softmax(scores, *args, **kwargs)
 
-    monkeypatch.setattr(torch, "softmax", checked_softmax)
+    monkeypatch.setattr(F, "softmax", checked_softmax)
     actual = algorithm_for(parameters)._probabilities(logits)
     assert torch.equal(actual, torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]]))
 
@@ -338,3 +346,311 @@ def test_sampling_and_validation_never_read_tensors_on_host(monkeypatch):
         algorithm.sampling = "greedy"
         algorithm._sample(logits)
         greedy_accept(logits)
+
+
+COUNTEREXAMPLES = [
+    pytest.param((torch.arange(32) % 4)[None].float(), 16, 0.5,
+                 [3, 7, 11, 15, 19, 23], id="fp32-top-k-ties"),
+    pytest.param(torch.zeros(1, 4, dtype=torch.bfloat16), 0, 0.4995,
+                 [0, 1], id="bf16-four-way-tie"),
+    pytest.param(torch.zeros(1, 2, dtype=torch.bfloat16), 0, 0.4999,
+                 [0], id="bf16-two-way-tie"),
+    pytest.param(torch.zeros(1, 2, dtype=torch.float16), 0, 0.49999,
+                 [0], id="fp16-two-way-tie"),
+]
+
+
+@pytest.mark.parametrize("logits,top_k,top_p,support", COUNTEREXAMPLES)
+@pytest.mark.parametrize("with_positions", [False, True], ids=["BV", "BMV"])
+@pytest.mark.parametrize("sync_free", [False, True])
+@pytest.mark.parametrize("scalar_params", [False, True])
+def test_pinned_counterexamples_have_bitwise_identical_distributions(
+    monkeypatch, logits, top_k, top_p, support, with_positions, sync_free, scalar_params
+):
+    if with_positions:
+        logits = logits[:, None].expand(-1, 3, -1)
+    params = (torch.ones(1), torch.tensor([top_p]), torch.tensor([top_k]))
+    expected = torch.zeros_like(logits, dtype=torch.float32)
+    expected[..., support] = 1.0 / len(support)
+    shared = compute_filtered_sampling_probs(logits, *params)
+    speculative = algorithm_for(params, vocab_size=logits.shape[-1])._probabilities(logits)
+    flat = logits.reshape(-1, logits.shape[-1])
+    rows = flat.shape[0]
+    captured = []
+
+    def capture(probs, num_samples=1):
+        assert num_samples == 1
+        captured.append(probs.clone())
+        return probs.argmax(-1, keepdim=True)
+
+    decisions = SamplingHostDecisions(
+        n=rows, any_greedy=False, any_sampling=True,
+        max_top_k=top_k, needs_top_p=True, sampling_rows=tuple(range(rows)),
+    ) if sync_free else None
+    vanilla_params = (1.0, top_p, top_k) if scalar_params else tuple(p.repeat(rows) for p in params)
+    with monkeypatch.context() as draw:
+        draw.setattr(torch, "multinomial", capture)
+        draw.setattr(sampling_module, "_draw_one_per_row", capture)
+        sample_tokens(flat, *vanilla_params, host_decisions=decisions)
+    assert len(captured) == 1
+    for actual in (shared, speculative, captured[0].reshape_as(expected)):
+        assert actual.dtype == torch.float32
+        assert torch.equal(actual > 0, expected > 0)
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("logits,top_k,top_p,support", COUNTEREXAMPLES)
+def test_pinned_counterexamples_real_draw_distribution(logits, top_k, top_p, support):
+    rows = 4096
+    torch.manual_seed(932)
+    tokens = sample_tokens(logits.expand(rows, -1), 1.0, top_p, top_k)
+    empirical = torch.bincount(tokens.flatten(), minlength=logits.shape[-1]).float() / rows
+    expected = torch.zeros(logits.shape[-1])
+    expected[support] = 1.0 / len(support)
+    assert torch.equal(empirical > 0, expected > 0)
+    torch.testing.assert_close(empirical, expected, rtol=0, atol=0.03)
+
+
+@pytest.mark.parametrize("apply_top_k,apply_top_p", [(False, False), (True, False), (False, True), (True, True)])
+def test_shared_filter_sorts_once_and_does_not_mutate_inputs(monkeypatch, apply_top_k, apply_top_p):
+    logits = torch.tensor([[[2.0, 0.0, 3.0, 1.0]], [[1.0, 2.0, 0.0, 3.0]]], dtype=torch.float16)
+    params = (torch.tensor([0.7, 1.0]), torch.tensor([0.5, 1.0]), torch.tensor([2, 0]))
+    originals = [t.clone() for t in (logits, *params)]
+    sort = Mock(wraps=torch.sort)
+    monkeypatch.setattr(torch, "sort", sort)
+    actual = compute_filtered_sampling_probs(
+        logits, *params, apply_top_k=apply_top_k, apply_top_p=apply_top_p,
+    )
+    assert sort.call_count == int(apply_top_k or apply_top_p)
+    if sort.call_count:
+        assert sort.call_args.args[0].dtype == torch.float32
+        assert sort.call_args.kwargs == dict(dim=-1, descending=True, stable=True)
+    else:
+        assert torch.equal(actual, F.softmax(logits.float() / params[0][:, None, None], dim=-1))
+    for tensor, original in zip((logits, *params), originals):
+        assert torch.equal(tensor, original)
+
+
+def bind_sampling_parameters(tmp_path, monkeypatch, params):
+    # Reuse the CPU serving fixture: the real worker stepper calls bind_rows,
+    # with actual host history, draft weights and a target projection.
+    from tests.integration.test_live_serving_worker_spec_wiring import live_runtime
+
+    _, control, sequences, _, runtime, *_ = live_runtime(tmp_path, monkeypatch, rows=1)
+    sequences[0].sampling_params = params
+    control.bind(sequences, model_context_length=128)
+    return runtime, control
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize("top_k", [-1, 0, None, 2])
+def test_serving_admits_zero_top_p_and_samples_only_top_one(tmp_path, monkeypatch, temperature, top_k):
+    runtime, control = bind_sampling_parameters(
+        tmp_path, monkeypatch, dict(temperature=temperature, top_p=0.0, top_k=top_k),
+    )
+    algorithm = runtime.algorithm
+    assert algorithm.sampling == ("greedy" if temperature == 0 else "stochastic")
+    assert algorithm.sampling_parameters[2].tolist() == [max(0, top_k or 0)]
+    logits = torch.zeros(1, 2, algorithm.cfg.vocab_size)
+    logits[..., 5] = 2.0
+    probs = algorithm._probabilities(logits)
+    assert torch.equal(probs, F.one_hot(torch.full((1, 2), 5), logits.shape[-1]).float())
+    tokens, _ = algorithm._sample(logits)
+    assert torch.equal(tokens, torch.full((1, 2), 5))
+    # Exercise proposal, target verification and acceptance after admission.
+    outcome = control.execute(control.plan(0))
+    assert (outcome.device_token_counts > 0).all()
+    assert (outcome.device_tokens[:, 0] >= 0).all()
+
+
+@pytest.mark.parametrize("name,value", [
+    ("temperature", -1.0), ("temperature", float("nan")),
+    ("temperature", float("inf")), ("temperature", float("-inf")),
+    ("top_p", -0.01), ("top_p", 1.01), ("top_p", float("nan")),
+    ("top_p", float("inf")), ("top_p", float("-inf")),
+    ("top_k", True), ("top_k", False), ("top_k", 1.5), ("top_k", 1.0),
+    ("top_k", float("nan")), ("top_k", float("inf")), ("top_k", float("-inf")),
+    ("top_k", "2"), ("top_k", "invalid"),
+])
+def test_serving_rejects_invalid_sampling_parameters(tmp_path, monkeypatch, name, value):
+    params = dict(temperature=1.0, top_p=1.0, top_k=0)
+    params[name] = value
+    with pytest.raises(ValueError, match="sampling parameters"):
+        bind_sampling_parameters(tmp_path, monkeypatch, params)
+
+
+DRAFT_HEADS = ["eagle-target", "eagle-mapped", "mtp-native", "mtp-target"]
+
+
+def draft_greedy_projection(kind, logits, monkeypatch):
+    cfg = config_for("eagle3" if kind.startswith("eagle") else "mtp", vocab_size=7,
+                     **({"draft_vocab_size": 3} if kind == "eagle-mapped" else {}))
+    if kind.startswith("eagle"):
+        head = Eagle3DraftHead(cfg)
+        if kind == "eagle-mapped":
+            head.d2t.copy_(torch.tensor([5, 1, 3]))
+            monkeypatch.setattr(head.lm_head, "forward", lambda hidden: logits)
+    elif kind == "mtp-native":
+        head = NativeMtpHead(cfg, nn.Identity())
+    else:
+        head = TargetMtpHead(cfg, nn.Identity(), None)
+    hidden = torch.ones(*logits.shape[:-1], cfg.hidden_size)
+    return lambda: head.greedy_project(
+        hidden, lambda hidden: logits.reshape(*hidden.shape[:-1], logits.shape[-1]),
+    )
+
+
+@pytest.mark.parametrize("kind", DRAFT_HEADS)
+@pytest.mark.parametrize("bad_row,message", CORRUPT_ROWS)
+def test_greedy_draft_heads_reject_corrupt_logits(monkeypatch, kind, bad_row, message):
+    vocab = 3 if kind == "eagle-mapped" else 7
+    logits = torch.zeros(2, 2, vocab)
+    logits[1, 1] = -torch.inf
+    logits[1, 1, :2] = torch.tensor(bad_row)
+    project = draft_greedy_projection(kind, logits, monkeypatch)
+    with pytest.raises(RuntimeError, match=message):
+        project()
+
+
+@pytest.mark.parametrize("kind", DRAFT_HEADS)
+def test_greedy_draft_heads_allow_partial_negative_inf_and_target_id_ties(monkeypatch, kind):
+    vocab = 3 if kind == "eagle-mapped" else 7
+    logits = torch.full((2, 2, vocab), -torch.inf)
+    logits[..., :2] = 2.0
+    tokens = draft_greedy_projection(kind, logits, monkeypatch)()
+    assert torch.equal(tokens, torch.full((2, 2), 1 if kind == "eagle-mapped" else 0))
+
+
+SELECTOR_MODES = [
+    pytest.param("greedy", [0.0, 0.0], id="greedy"),
+    pytest.param("stochastic", [1.0, 0.5], id="stochastic"),
+    pytest.param("stochastic", [0.0, 1.0], id="mixed"),
+]
+
+
+def selector_inputs(sampling, temperatures):
+    selector = DFlash2CandidateSelector(SimpleNamespace(
+        selector_top_k=2, vocab_size=3, hidden_size=2, selector_rank=1,
+    ))
+    hidden = torch.ones(2, 2, 2)
+    logits = torch.tensor([[[3.0, 1.0, -torch.inf]]]).expand(2, 2, -1).clone()
+    temperature = torch.tensor(temperatures)
+    kwargs = dict(temperature=temperature, greedy=temperature <= 0, sampling=sampling,
+                  uniform=lambda shape, **kw: torch.full(shape, 0.2, **kw))
+    return selector, hidden, logits, torch.zeros(2, dtype=torch.int64), kwargs
+
+
+@pytest.mark.parametrize("sampling,temperatures", SELECTOR_MODES)
+@pytest.mark.parametrize("bad_row,message", CORRUPT_ROWS)
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("row", [0, 1])
+def test_selector_rejects_raw_corrupt_logits_before_topk(
+    monkeypatch, sampling, temperatures, bad_row, message, position, row
+):
+    selector, hidden, logits, anchors, kwargs = selector_inputs(sampling, temperatures)
+    logits[row, position] = -torch.inf
+    logits[row, position, :2] = torch.tensor(bad_row)
+    topk = Mock(side_effect=AssertionError("raw corruption reached topk"))
+    monkeypatch.setattr(torch.Tensor, "topk", topk)
+    with pytest.raises(RuntimeError, match=message):
+        selector(hidden, logits, anchors, **kwargs)
+    topk.assert_not_called()
+
+
+@pytest.mark.parametrize("sampling,temperatures", SELECTOR_MODES)
+@pytest.mark.parametrize("bad_row,message", CORRUPT_ROWS)
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("row", [0, 1])
+def test_selector_rejects_corrupt_conditional_scores(
+    monkeypatch, sampling, temperatures, bad_row, message, position, row
+):
+    selector, hidden, logits, anchors, kwargs = selector_inputs(sampling, temperatures)
+    # Valid raw logits become corrupt only in the learned conditional update.
+    einsum = torch.einsum
+    calls = 0
+
+    def corrupt_update(*args, **kw):
+        nonlocal calls
+        update = einsum(*args, **kw)
+        if calls == position:
+            update[row] = torch.tensor(bad_row)
+        calls += 1
+        return update
+
+    monkeypatch.setattr(torch, "einsum", corrupt_update)
+    with pytest.raises(RuntimeError, match=message):
+        selector(hidden, logits, anchors, **kwargs)
+    assert calls == position + 1
+
+
+@pytest.mark.parametrize("sampling,temperatures", SELECTOR_MODES)
+def test_selector_allows_partial_negative_inf(monkeypatch, sampling, temperatures):
+    selector, hidden, logits, anchors, kwargs = selector_inputs(sampling, temperatures)
+    # Include -inf in the retained candidates, not only outside top-k.
+    logits[..., 1] = -torch.inf
+    tokens, probs = selector(hidden, logits, anchors, **kwargs)
+    assert torch.equal(tokens, torch.zeros(2, 2, dtype=torch.int64))
+    if sampling == "greedy":
+        assert probs is None
+    else:
+        assert torch.equal(probs, F.one_hot(tokens, 3).float())
+
+
+def test_selector_mixed_zero_temperature_never_overflows_softmax(monkeypatch):
+    selector, hidden, logits, anchors, kwargs = selector_inputs("stochastic", [0.0, 1.0])
+    logits[0, :, 0] = torch.finfo(torch.float32).max
+    softmax = torch.Tensor.softmax
+    calls = []
+
+    def checked_softmax(scores, *args, **kw):
+        assert not torch.isnan(scores).any()
+        assert not torch.isposinf(scores).any()
+        assert torch.isfinite(scores).any(-1).all()
+        calls.append(scores)
+        return softmax(scores, *args, **kw)
+
+    monkeypatch.setattr(torch.Tensor, "softmax", checked_softmax)
+    tokens, probs = selector(hidden, logits, anchors, **kwargs)
+    assert len(calls) == logits.shape[1]
+    assert torch.equal(tokens[0], torch.zeros(2, dtype=torch.int64))
+    assert torch.isfinite(probs).all()
+    assert torch.equal(probs[0], F.one_hot(tokens[0], 3).float())
+
+
+class NoHostReadback(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        assert func._schema.name not in {
+            "aten::_local_scalar_dense", "aten::item", "aten::is_nonzero",
+            "aten::nonzero", "aten::masked_select", "aten::multinomial",
+        }, f"unexpected host readback: {func}"
+        return func(*args, **(kwargs or {}))
+
+
+def test_shared_filter_and_sync_free_sampler_do_not_read_back(monkeypatch):
+    logits = torch.tensor([[2.0, 0.0, -1.0], [0.0, 3.0, 3.0]], dtype=torch.bfloat16)
+    parameters = (torch.tensor([0.0, 1.0]), torch.tensor([0.0, 0.4999]), torch.tensor([0, 2]))
+    decisions = SamplingHostDecisions(
+        n=2, any_greedy=True, any_sampling=True, max_top_k=2, needs_top_p=True,
+        greedy_rows=(0,), sampling_rows=(1,), greedy_index=torch.tensor([0]), sampling_index=torch.tensor([1]),
+    )
+    with NoHostReadback():
+        compute_filtered_sampling_probs(logits, *parameters)
+        algorithm_for(parameters, vocab_size=3)._probabilities(logits)
+        actual = sample_tokens(logits, *parameters, host_decisions=decisions)
+    assert torch.equal(actual, torch.tensor([[0], [1]]))
+
+
+@pytest.mark.parametrize("kind", DRAFT_HEADS)
+def test_draft_head_validation_does_not_read_back(monkeypatch, kind):
+    vocab = 3 if kind == "eagle-mapped" else 7
+    logits = torch.zeros(2, 2, vocab)
+    project = draft_greedy_projection(kind, logits, monkeypatch)
+    with NoHostReadback():
+        project()
+
+
+@pytest.mark.parametrize("sampling,temperatures", SELECTOR_MODES)
+def test_selector_validation_does_not_read_back(sampling, temperatures):
+    selector, hidden, logits, anchors, kwargs = selector_inputs(sampling, temperatures)
+    with NoHostReadback():
+        selector(hidden, logits, anchors, **kwargs)

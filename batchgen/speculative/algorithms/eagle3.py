@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from batchgen.contracts.spec_algorithm import SpecCapability
+from batchgen.speculative.accept import assert_valid_logits
 from batchgen.speculative.algorithms.common import (
     Attention,
     AutoregressiveAlgorithm,
@@ -28,6 +29,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
+        "batchgen.speculative.accept",
         "batchgen.speculative.algorithms.common",
     ),
 }
@@ -156,16 +158,14 @@ class Eagle3DraftHead(nn.Module):
         """Global argmax without a global-vocabulary allocation, including ties."""
         hidden = self.norm(hidden)
         if self.lm_head is None:
-            return project_target_logits(hidden, target_lm_head, self.cfg.vocab_size).argmax(-1)
+            logits = project_target_logits(hidden, target_lm_head, self.cfg.vocab_size)
+            assert_valid_logits(logits)
+            return logits.argmax(-1)
         logits = self.lm_head(hidden)
+        assert_valid_logits(logits)
         maximum = logits.amax(-1, keepdim=True)
-        # Full-vocabulary argmax breaks ties by target ID, not draft ID. NaN
-        # logits have the same priority as torch.argmax's first NaN entry.
-        nan = logits.isnan()
-        winners = torch.where(nan.any(-1, keepdim=True), nan, logits == maximum)
-        tokens = torch.where(winners, self.d2t, self.cfg.vocab_size).amin(-1)
-        # If every logit is -inf, absent target entries tie as well.
-        return torch.where(maximum.squeeze(-1) == -torch.inf, 0, tokens)
+        # Full-vocabulary argmax breaks ties by target ID, not draft ID.
+        return torch.where(logits == maximum, self.d2t, self.cfg.vocab_size).amin(-1)
 
     def forward(
         self,

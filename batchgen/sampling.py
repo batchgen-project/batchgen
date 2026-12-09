@@ -51,8 +51,8 @@ class SamplingRowIndexError(SamplingResidencyError):
 class SamplingHostDecisions:
 	"""Branch decisions ``sample_tokens`` would otherwise read back from device.
 
-	Every field is derived from the **cast** parameter values, i.e. from the
-	same numbers the device tensors hold after ``.to(logits.dtype)``.
+	Every field is derived from the parameter values supplied to the sampler.
+	Floating parameters are retained in FP32, independently of logits dtype.
 
 	``greedy_rows`` / ``sampling_rows`` are the ascending row ids of the two
 	halves of the split, i.e. exactly the rows ``greedy_mask`` /
@@ -292,6 +292,51 @@ def greedy_decode(logits: torch.Tensor) -> torch.Tensor:
 	return torch.argmax(logits.float(), dim=-1, keepdim=True)
 
 
+def compute_filtered_sampling_probs(
+	logits: torch.Tensor,
+	temperature: torch.Tensor,
+	top_p: torch.Tensor,
+	top_k: torch.Tensor,
+	*,
+	apply_top_k: bool = True,
+	apply_top_p: bool = True,
+) -> torch.Tensor:
+	"""Build FP32 sampling probabilities without reading tensors on the host.
+
+	Accept [B,V] or [B,M,V] logits and [B] parameters. A single stable sort
+	breaks ties by vocabulary ID, applies top-k, then applies nucleus filtering
+	to the retained mass. The token crossing top-p is kept, including rank 0
+	when top-p is zero. Nonpositive top-k and top-p >= 1 disable their filters.
+	The optional flags let callers skip filters using known host decisions.
+
+	Nonpositive temperatures use a safe divisor of one; callers select their
+	greedy result separately. Logit validation and invalid-row policy likewise
+	remain with the caller. Inputs are never mutated.
+	"""
+	scores = logits.float()
+	shape = (scores.shape[0],) + (1,) * (scores.ndim - 1)
+	temps = temperature.to(device=logits.device, dtype=torch.float32).reshape(shape)
+	top_ps = top_p.to(device=logits.device, dtype=torch.float32).reshape(shape)
+	top_ks = top_k.to(device=logits.device, dtype=torch.int64).reshape(shape)
+	safe_temp = torch.where(temps > 0, temps, torch.ones_like(temps))
+	scaled = scores / safe_temp
+	if apply_top_k or apply_top_p:
+		masked, indices = torch.sort(scaled, dim=-1, descending=True, stable=True)
+		if apply_top_k:
+			rank = torch.arange(scores.shape[-1], device=scores.device)
+			masked = masked.masked_fill((top_ks > 0) & (rank >= top_ks), -torch.inf)
+		if apply_top_p:
+			probs = F.softmax(masked, dim=-1)
+			over = probs.cumsum(dim=-1) > top_ps
+			shifted = torch.zeros_like(over)
+			shifted[..., 1:] = over[..., :-1]
+			masked = masked.masked_fill(shifted & (top_ps < 1.0), -torch.inf)
+		filtered = torch.zeros_like(scores).scatter(-1, indices, F.softmax(masked, dim=-1))
+	else:
+		filtered = F.softmax(scaled, dim=-1)
+	return filtered
+
+
 @torch.inference_mode()
 def sample_tokens(
 	logits: torch.Tensor,
@@ -352,16 +397,16 @@ def sample_tokens(
 
 	# Convert scalars to [B] tensors for uniform code path
 	if isinstance(temperature, (int, float)):
-		temps = torch.full((B,), temperature, device=logits.device, dtype=logits.dtype)
+		temps = torch.full((B,), temperature, device=logits.device, dtype=torch.float32)
 	else:
-		temps = temperature.to(device=logits.device, dtype=logits.dtype)
+		temps = temperature.to(device=logits.device, dtype=torch.float32)
 
 	if isinstance(top_p, (int, float)):
-		top_ps = torch.full((B,), top_p if top_p is not None else 1.0, device=logits.device, dtype=logits.dtype)
+		top_ps = torch.full((B,), top_p, device=logits.device, dtype=torch.float32)
 	elif top_p is None:
-		top_ps = torch.ones(B, device=logits.device, dtype=logits.dtype)
+		top_ps = torch.ones(B, device=logits.device, dtype=torch.float32)
 	else:
-		top_ps = top_p.to(device=logits.device, dtype=logits.dtype)
+		top_ps = top_p.to(device=logits.device, dtype=torch.float32)
 
 	if isinstance(top_k, int):
 		top_ks = torch.full((B,), top_k, device=logits.device, dtype=torch.int64)
@@ -403,64 +448,26 @@ def sample_tokens(
 	# The invalid-probability fallback below is an argmax over the UNSCALED
 	# masked logits. On the sync-free path it has to be available without
 	# knowing yet whether any row needs it, so take it here, off the masked
-	# copy that already exists, and keep only the [B_s, 1] result. The copy
-	# itself is dropped right after the temperature divide, exactly as before,
-	# so peak memory is unchanged.
+	# copy that already exists, and keep only the [B_s, 1] result. Release the
+	# logits after probability construction.
 	fallback_tokens_all = None
 	if host_decisions is not None:
 		fallback_tokens_all = s_raw_logits.argmax(dim=-1, keepdim=True)
 
-	# --- Temperature scaling ---
-	s_logits = s_raw_logits / s_temps.unsqueeze(-1)  # [B_s, V] / [B_s, 1]
-	del s_raw_logits
-
-	# --- Top-k filtering (vectorized per-sequence k) ---
+	# --- Shared FP32 temperature scaling and top-k/top-p filtering ---
 	if host_decisions is None:
 		max_k = s_top_ks.max().item()
 	else:
 		max_k = host_decisions.max_top_k
-	if max_k > 0:
-		max_k = min(max_k, V)
-		# Sort descending to get ranks
-		sorted_logits, sorted_indices = torch.sort(s_logits, dim=-1, descending=True)
-		# Create rank tensor [1, V] and compare with per-seq top_k [B_s, 1]
-		ranks = torch.arange(V, device=logits.device).unsqueeze(0)  # [1, V]
-		# For sequences with top_k=0, set effective_k=V (no filtering)
-		effective_k = s_top_ks.clone()
-		effective_k[effective_k <= 0] = V
-		effective_k = effective_k.clamp(max=V)
-		topk_mask = ranks >= effective_k.unsqueeze(-1)  # [B_s, V]
-		sorted_logits[topk_mask] = float('-inf')
-		# Scatter back to original order
-		s_logits = torch.zeros_like(s_logits).scatter(1, sorted_indices, sorted_logits)
-
-	# --- Top-p (nucleus) filtering (vectorized per-sequence threshold) ---
 	if host_decisions is None:
 		needs_top_p = (s_top_ps < 1.0).any()
 	else:
 		needs_top_p = host_decisions.needs_top_p
-	if needs_top_p:
-		sorted_logits, sorted_indices = torch.sort(s_logits, dim=-1, descending=True)
-		cumulative_probs = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
-
-		# Remove tokens with cumulative prob above threshold, but keep at least one.
-		# Same logic as original scalar code: shift right so the token that
-		# crosses the threshold is kept, but everything after is removed.
-		sorted_mask = cumulative_probs > s_top_ps.unsqueeze(-1)  # [B_s, V]
-		# Shift: position i gets mask from position i-1
-		sorted_mask[:, 1:] = sorted_mask[:, :-1].clone()
-		sorted_mask[:, 0] = False  # always keep top-1
-
-		# For sequences with top_p >= 1.0, disable filtering entirely
-		no_filter = (s_top_ps >= 1.0).unsqueeze(-1)
-		sorted_mask[no_filter.expand_as(sorted_mask)] = False
-
-		# Scatter mask back to original indices and apply
-		mask = sorted_mask.scatter(1, sorted_indices, sorted_mask)
-		s_logits = s_logits.masked_fill(mask, float('-inf'))
-
-	# --- Sample ---
-	probs = F.softmax(s_logits, dim=-1)
+	probs = compute_filtered_sampling_probs(
+		s_raw_logits, s_temps, s_top_ps, s_top_ks,
+		apply_top_k=max_k > 0, apply_top_p=needs_top_p,
+	)
+	del s_raw_logits
 
 	# Per-sequence NaN fallback: if filtering removed all tokens, use argmax
 	bad_rows = torch.isnan(probs).any(dim=-1) | (probs.sum(dim=-1) < 1e-10)

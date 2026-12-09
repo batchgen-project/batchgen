@@ -43,6 +43,17 @@ def test_single_rank_serving_control_needs_no_wait_hooks():
     ctl.validate_sampling("greedy")
 
 
+@pytest.mark.parametrize("hook", ["deadline_check", "shutdown_probe"])
+def test_async_boundary_gather_requires_work_handle(monkeypatch, hook):
+    ctl = control()
+    gather = Mock(return_value=None)
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    with pytest.raises(RuntimeError, match="^async boundary spec gather returned no Work handle$"):
+        ctl._gather(2, **{hook: Mock(return_value=False)})
+    assert gather.call_count == 1
+    assert gather.call_args.kwargs == dict(group=ctl.process_group, async_op=True)
+
+
 def test_voted_depth_is_frozen_until_next_commit_including_empty_rank(monkeypatch):
     ctl = control()
     monkeypatch.setattr(ctl, '_gather', lambda value, **kw: [value] * 4)

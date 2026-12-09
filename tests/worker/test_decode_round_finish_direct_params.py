@@ -1,13 +1,23 @@
+from __future__ import annotations
+
+import ast
+import json
 import logging
+from functools import partial
 from inspect import Parameter, signature
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+import torch
 
 from batchgen.worker import decode_engine
+from batchgen.worker.admission.context import WaitOutcome
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.decode_engine import finish_decode_round
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
+from tests.kv_capacity_source import SOURCE as KV_SOURCE, method_node
+from tests.worker_method_source import load_worker_methods
 
 
 @pytest.fixture
@@ -220,3 +230,370 @@ def test_finish_round_ready_tasks_keep_normal_cleanup(finish_inputs, actions):
     actions.teardown_decode_model_state.assert_called_once_with()
     actions.disable_decode_watchdog.assert_called_once_with()
     deadline.assert_not_called()
+
+
+@pytest.fixture
+def real_kv_wait():
+    # Compile the production engine body verbatim, avoiding native CUDA imports.
+    # Only CUDA events and the distributed transport are replaced; tensors,
+    # the DMA channel, the worker delegator and finish_decode_round are real.
+    channel = DecodeRoundAsyncChannel()
+    ctx = SimpleNamespace(facts=SimpleNamespace(rank=0, world_size=2, device="cuda:3"))
+    event = SimpleNamespace(record=Mock(), query=Mock(return_value=True))
+    cuda = SimpleNamespace(
+        Event=Mock(return_value=event), current_stream=Mock(return_value=object()),
+        synchronize=Mock(),
+    )
+    dist = SimpleNamespace(
+        is_initialized=Mock(return_value=True), get_backend=Mock(return_value="gloo"),
+        all_gather=Mock(side_effect=AssertionError("unexpected tensor gather")),
+        all_gather_object=Mock(side_effect=AssertionError("unexpected object gather")),
+    )
+    tensor_api = SimpleNamespace(
+        cuda=cuda, tensor=torch.tensor, empty=torch.empty, zeros=torch.zeros,
+        int64=torch.int64, uint8=torch.uint8,
+    )
+    sleep = Mock()
+    namespace = dict(torch=tensor_api, dist=dist, json=json, WaitOutcome=WaitOutcome,
+                     time=SimpleNamespace(sleep=sleep))
+    node = method_node("_wait_pending_kv_append_tasks")
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(KV_SOURCE), "exec"), namespace)
+    engine_wait = partial(namespace[node.name], None)
+    worker = SimpleNamespace(
+        _ensure_async_dma=lambda: channel, _decode_phase_context=lambda: ctx,
+        _kv_capacity_engine=SimpleNamespace(_wait_pending_kv_append_tasks=engine_wait),
+    )
+    worker_wait = load_worker_methods([node.name], {})[node.name].__get__(worker)
+    return SimpleNamespace(
+        channel=channel, ctx=ctx, cuda=cuda, event=event, dist=dist, sleep=sleep,
+        tensor_api=tensor_api, wait=partial(engine_wait, ctx, async_dma=channel),
+        worker_wait=worker_wait,
+    )
+
+
+def _append_task(case, *, error=None):
+    task = SimpleNamespace(done=Mock(return_value=True), wait=Mock(side_effect=error))
+    case.channel.record_kv_append(task, "source")
+    return task
+
+
+def _error_exchange(case, payloads, *, stalled_phase=None, missing_phase=None):
+    """Check the wire format and publish results only when Work.wait runs."""
+    encoded = [json.dumps(p).encode("utf-8") if p is not None else b"" for p in payloads]
+    works = []
+
+    def gather(out, local, *, async_op):
+        assert async_op is True
+        phase = len(works) + 1
+        assert phase <= 2
+        assert len(out) == len(payloads)
+        expected_dtype = torch.int64 if phase == 1 else torch.uint8
+        expected_size = 1 if phase == 1 else max(map(len, encoded))
+        assert local.dtype == expected_dtype and local.shape == (expected_size,)
+        assert all(t.dtype == expected_dtype and t.shape == local.shape for t in out)
+        local_bytes = encoded[case.ctx.facts.rank]
+        if phase == 1:
+            assert local.tolist() == [len(local_bytes)]
+        else:
+            assert local.tolist() == list(local_bytes) + [0] * (expected_size - len(local_bytes))
+
+        def complete():
+            assert phase != stalled_phase, "wait on an unfinished collective"
+            for result, data in zip(out, encoded):
+                if phase == 1:
+                    result.fill_(len(data))
+                else:
+                    result.zero_()
+                    if data:
+                        result[:len(data)].copy_(torch.tensor(list(data), dtype=torch.uint8))
+
+        work = SimpleNamespace(is_completed=Mock(return_value=phase != stalled_phase),
+                               wait=Mock(side_effect=complete))
+        works.append(work)
+        return None if phase == missing_phase else work
+
+    case.dist.all_gather.side_effect = gather
+    return works
+
+
+@pytest.mark.parametrize("defer_errors", [False, True])
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_real_kv_device_poll_preserves_keepalives(real_kv_wait, defer_errors, shutdown):
+    case = real_kv_wait
+    task = _append_task(case)
+    case.event.query.return_value = False
+    deadline = Mock(side_effect=TimeoutError("device deadline"))
+
+    def probe():
+        if case.sleep.called:
+            if shutdown:
+                return True
+            deadline()
+        return False
+
+    if shutdown:
+        assert case.wait(defer_errors=defer_errors, cohort_shutdown_probe=probe) == WaitOutcome(
+            1, aborted_for_shutdown=True,
+        )
+        deadline.assert_not_called()
+    else:
+        with pytest.raises(TimeoutError, match="device deadline"):
+            case.wait(defer_errors=defer_errors, cohort_shutdown_probe=probe)
+    task.wait.assert_called_once_with()
+    case.cuda.current_stream.assert_called_once_with(case.ctx.facts.device)
+    case.event.record.assert_called_once_with(case.cuda.current_stream.return_value)
+    case.cuda.synchronize.assert_not_called()
+    case.sleep.assert_called_once_with(0.0005)
+    assert case.channel.pending_kv_append_tasks == (task,)
+    assert case.channel.pending_kv_append_tensors == ("source",)
+    assert case.channel.deferred_kv_append_wait_errors == ()
+
+
+@pytest.mark.parametrize("defer_errors", [False, True])
+@pytest.mark.parametrize("stage", ["task", "before_sync", "device"])
+def test_real_kv_probe_exception_propagates(real_kv_wait, defer_errors, stage):
+    case = real_kv_wait
+    task = _append_task(case)
+    task.done.return_value = stage != "task"
+    case.event.query.return_value = False
+    failure = ValueError("probe itself failed")
+
+    def probe():
+        if ((stage == "task" and task.done.called)
+                or (stage == "before_sync" and task.wait.called)
+                or (stage == "device" and case.event.query.called)):
+            raise failure
+        return False
+
+    with pytest.raises(ValueError) as exc_info:
+        case.wait(defer_errors=defer_errors, cohort_shutdown_probe=probe)
+    assert exc_info.value is failure
+    assert case.channel.pending_kv_append_tasks == (task,)
+    assert case.channel.pending_kv_append_tensors == ("source",)
+    assert case.channel.deferred_kv_append_wait_errors == ()
+    case.cuda.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize("defer_errors", [False, True])
+@pytest.mark.parametrize("stage", ["task", "before_sync"])
+def test_real_kv_shutdown_before_device_sync_preserves_channel(real_kv_wait, defer_errors, stage):
+    case = real_kv_wait
+    task = _append_task(case)
+    task.done.return_value = stage != "task"
+
+    def probe():
+        return task.done.called if stage == "task" else task.wait.called
+
+    assert case.wait(defer_errors=defer_errors, cohort_shutdown_probe=probe) == WaitOutcome(
+        int(stage == "before_sync"), aborted_for_shutdown=True,
+    )
+    assert case.channel.pending_kv_append_tasks == (task,)
+    assert case.channel.pending_kv_append_tensors == ("source",)
+    case.cuda.Event.assert_not_called()
+    case.cuda.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize("defer_errors", [False, True])
+@pytest.mark.parametrize("num_tasks", [0, 1])
+@pytest.mark.parametrize("shutdown", [False, True])
+@pytest.mark.parametrize("phase", [1, 2])
+def test_real_kv_error_sync_is_bounded(real_kv_wait, defer_errors, num_tasks, shutdown, phase):
+    case = real_kv_wait
+    errors = ["prior failure"]
+    case.channel.record_deferred_wait_errors(errors)
+    if num_tasks:
+        _append_task(case, error=RuntimeError("append failed"))
+        errors.append("RuntimeError: append failed")
+    works = _error_exchange(case, [{"rank": 0, "errors": errors}, None], stalled_phase=phase)
+    deadline = Mock(side_effect=TimeoutError("error sync deadline"))
+
+    def probe():
+        if case.sleep.called:
+            if shutdown:
+                return True
+            deadline()
+        return False
+
+    if shutdown:
+        outcome = case.wait(sync_distributed_errors=True, defer_errors=defer_errors,
+                            cohort_shutdown_probe=probe)
+        assert outcome == WaitOutcome(num_tasks, tuple(errors), aborted_for_shutdown=True)
+        deadline.assert_not_called()
+    else:
+        with pytest.raises(TimeoutError, match="error sync deadline"):
+            case.wait(sync_distributed_errors=True, defer_errors=defer_errors,
+                      cohort_shutdown_probe=probe)
+    assert case.channel.deferred_kv_append_wait_errors == tuple(errors)
+    assert len(works) == phase
+    works[-1].wait.assert_not_called()
+    case.dist.all_gather_object.assert_not_called()
+    case.sleep.assert_called_once_with(0.0005)
+
+
+@pytest.mark.parametrize("phase", [1, 2])
+def test_real_kv_error_sync_requires_work_handle(real_kv_wait, phase):
+    case = real_kv_wait
+    case.channel.record_deferred_wait_errors(["append failed"])
+    _error_exchange(case, [{"rank": 0, "errors": ["append failed"]}, None], missing_phase=phase)
+    with pytest.raises(RuntimeError, match="^async KV error sync returned no Work handle$"):
+        case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
+    assert case.channel.deferred_kv_append_wait_errors == ("append failed",)
+
+
+@pytest.mark.parametrize("num_tasks", [0, 1])
+def test_real_kv_zero_errors_needs_only_length_gather(real_kv_wait, num_tasks):
+    case = real_kv_wait
+    if num_tasks:
+        task = _append_task(case)
+    works = _error_exchange(case, [None, None])
+    assert case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False) == WaitOutcome(num_tasks)
+    assert len(works) == 1
+    works[0].wait.assert_called_once_with()
+    case.dist.all_gather_object.assert_not_called()
+    case.cuda.synchronize.assert_not_called()
+    case.sleep.assert_not_called()
+    assert not case.channel.has_pending_kv_appends()
+    assert case.channel.deferred_kv_append_wait_errors == ()
+    if num_tasks:
+        task.wait.assert_called_once_with()
+
+
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_real_kv_remote_error_uses_two_phase_json(real_kv_wait, local_failure):
+    case = real_kv_wait
+    local = None
+    if local_failure:
+        _append_task(case, error=ValueError("local failure"))
+        local = {"rank": 0, "errors": ["ValueError: local failure"]}
+    remote = {"rank": 1, "errors": ["RuntimeError: rank 1 DMA failed: 数据未写完"]}
+    works = _error_exchange(case, [local, remote])
+    with pytest.raises(RuntimeError) as exc_info:
+        case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
+    expected = [local, remote] if local_failure else [remote]
+    assert str(exc_info.value) == f"KV append/offload failed on at least one rank: {expected}"
+    assert len(works) == 2
+    for work in works:
+        work.wait.assert_called_once_with()
+    case.dist.all_gather_object.assert_not_called()
+    assert case.channel.deferred_kv_append_wait_errors == ()
+
+
+@pytest.mark.parametrize("initialized,backend,device", [
+    (False, "nccl", "cpu"), (True, "gloo", "cpu"), (True, "nccl", "cuda:3"),
+])
+def test_real_kv_error_sync_uses_backend_device(real_kv_wait, initialized, backend, device):
+    case = real_kv_wait
+    case.dist.is_initialized.return_value = initialized
+    case.dist.get_backend.return_value = backend
+    allocations = []
+
+    def allocate(factory, *args, **kwargs):
+        allocations.append(kwargs["device"])
+        return factory(*args, **(kwargs | {"device": "cpu"}))
+
+    for name in ("tensor", "empty", "zeros"):
+        setattr(case.tensor_api, name, partial(allocate, getattr(torch, name)))
+    case.channel.record_deferred_wait_errors(["local failure"])
+    _error_exchange(case, [{"rank": 0, "errors": ["local failure"]}, None])
+    with pytest.raises(RuntimeError, match="local failure"):
+        case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
+    assert allocations and set(allocations) == {device}
+    if not initialized:
+        case.dist.get_backend.assert_not_called()
+
+
+def test_real_kv_error_report_limits_failing_ranks(real_kv_wait):
+    case = real_kv_wait
+    case.ctx.facts.world_size = 10
+    errors = [{"rank": rank, "errors": [f"failure {rank}"]} for rank in range(10)]
+    case.channel.record_deferred_wait_errors(errors[0]["errors"])
+    _error_exchange(case, errors)
+    with pytest.raises(RuntimeError) as exc_info:
+        case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
+    assert str(exc_info.value) == f"KV append/offload failed on at least one rank: {errors[:8]}"
+
+
+@pytest.mark.parametrize("world_size", [0, 1])
+@pytest.mark.parametrize("with_errors", [False, True])
+def test_real_kv_single_rank_consumes_errors_without_collective(real_kv_wait, world_size, with_errors):
+    case = real_kv_wait
+    case.ctx.facts.world_size = world_size
+    errors = tuple(f"failure {i}" for i in range(6))
+    if with_errors:
+        case.channel.record_deferred_wait_errors(errors)
+        with pytest.raises(RuntimeError) as exc_info:
+            case.wait(sync_distributed_errors=True, defer_errors=True, cohort_shutdown_probe=lambda: False)
+        assert str(exc_info.value) == f"Rank 0: KV append/offload failed: {errors[:4]}"
+    else:
+        assert case.wait(sync_distributed_errors=True, defer_errors=True,
+                         cohort_shutdown_probe=lambda: False) == WaitOutcome(0)
+    case.dist.all_gather.assert_not_called()
+    case.dist.all_gather_object.assert_not_called()
+    assert case.channel.deferred_kv_append_wait_errors == ()
+
+
+@pytest.mark.parametrize("operation", ["Event", "current_stream", "record", "query"])
+@pytest.mark.parametrize("defer_errors", [False, True])
+def test_real_kv_device_errors_keep_error_reporting(real_kv_wait, operation, defer_errors):
+    case = real_kv_wait
+    _append_task(case)
+    target = getattr(case.cuda if operation in ("Event", "current_stream") else case.event, operation)
+    target.side_effect = RuntimeError("CUDA failed")
+    if defer_errors:
+        assert case.wait(defer_errors=True, cohort_shutdown_probe=lambda: False) == WaitOutcome(
+            1, ("RuntimeError: CUDA failed",),
+        )
+    else:
+        with pytest.raises(RuntimeError, match="Rank 0: KV append/offload failed"):
+            case.wait(cohort_shutdown_probe=lambda: False)
+    assert not case.channel.has_pending_kv_appends()
+
+
+def test_real_kv_unbounded_caller_preserves_blocking_sync(real_kv_wait):
+    case = real_kv_wait
+    task = _append_task(case)
+    case.dist.all_gather_object.side_effect = lambda out, payload: None
+    assert case.wait(sync_distributed_errors=True) == WaitOutcome(1)
+    task.done.assert_not_called()
+    task.wait.assert_called_once_with()
+    case.cuda.synchronize.assert_called_once_with(case.ctx.facts.device)
+    case.cuda.Event.assert_not_called()
+    case.dist.all_gather_object.assert_called_once_with([None, None], None)
+    case.dist.all_gather.assert_not_called()
+
+
+@pytest.mark.parametrize("phase,num_tasks", [("task", 1), ("device", 1), ("gather", 0), ("gather", 1)])
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_finish_round_reaches_real_bounded_kv_wait(
+    real_kv_wait, finish_inputs, actions, phase, num_tasks, shutdown,
+):
+    case = real_kv_wait
+    if num_tasks:
+        task = _append_task(case)
+        task.done.return_value = phase != "task"
+    if phase == "device":
+        case.event.query.return_value = False
+    if phase == "gather":
+        _error_exchange(case, [None, None], stalled_phase=1)
+
+    def deadline(where):
+        assert where == "decode teardown KV append"
+        if case.sleep.called:
+            raise TimeoutError("finish deadline")
+
+    finish_inputs.update(
+        wait_pending_kv_append_tasks=case.worker_wait,
+        deadline_check=deadline, shutdown_probe=lambda: shutdown and case.sleep.called,
+    )
+    if shutdown:
+        assert finish_decode_round(**finish_inputs) is None
+    else:
+        with pytest.raises(TimeoutError, match="finish deadline"):
+            finish_decode_round(**finish_inputs)
+    actions.pending_async_task.wait.assert_not_called()
+    actions.on_async_load_complete.assert_not_called()
+    actions.teardown_decode_model_state.assert_not_called()
+    actions.disable_decode_watchdog.assert_not_called()
+    if phase != "gather":
+        assert case.channel.pending_kv_append_tasks == (task,)
+        assert case.channel.pending_kv_append_tensors == ("source",)

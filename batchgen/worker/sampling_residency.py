@@ -71,21 +71,18 @@ matrix rather than per step.
 
 dtype policy
 ------------
-The resident tensors are fp32/fp32/int64 -- the dtypes
-``_build_sampling_tensors`` produced -- and ``sample_tokens`` keeps casting them
-to ``logits.dtype`` exactly as before. Storing them pre-cast (e.g. bf16) would
-change ``greedy_mask`` and the ``top_p`` comparisons from "fp32 value, rounded
-once at use" to "bf16 value stored", a different answer for any non-representable
-``top_p``, bought for two kernel launches. Caching the cast *result* is a valid
-follow-up; it is not done here.
+The resident tensors and their host mirrors are fp32/fp32/int64, matching
+``_build_sampling_tensors`` and the parameter precision retained by
+``sample_tokens`` / ``compute_filtered_sampling_probs`` regardless of logits
+dtype. Casting parameters to bf16 or fp16 would lose request precision before
+the shared FP32 probability computation could use it.
 
 The host-side branch decisions this module publishes
-(``SamplingHostDecisions``) must, however, be derived from the **cast** values,
-because the device predicates they replace run on the cast tensor: bf16 rounding
-can drive a tiny positive temperature to zero, flipping a row from sampling to
-greedy, and can round a ``top_p`` just under 1.0 up to 1.0. The residency
-therefore keeps a cast host mirror alongside the fp32 one and evaluates the
-predicates on it, so predicate and tensor agree by construction.
+(``SamplingHostDecisions``) are derived directly from the **FP32 host mirror**,
+so they agree with the device predicates they replace. Casting that mirror to
+logits dtype could round ``top_p=0.999`` to 1.0 on bf16 and skip nucleus
+filtering, or round a tiny positive temperature to zero and force greedy
+sampling. Reading the CPU mirror requires no device readback.
 
 The greedy/sampling split is part of those decisions. Splitting with the
 device boolean mask (``logits[sampling_mask]``) is an implicit ``nonzero`` and
@@ -105,7 +102,7 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": (
         "Maintain device-resident per-request sampling parameter tensors and "
-        "cast host branch decisions across decode steps, rebuilding only on "
+        "FP32 host branch decisions across decode steps, rebuilding only on "
         "composition or row-epoch changes."
     ),
     "state_lifetime": "round",
@@ -213,10 +210,10 @@ def resolve_sampling_values(
 def batch_all_greedy(temps: Sequence[float]) -> bool:
     """True iff no row has a positive effective temperature.
 
-    Evaluated on the **fp32 host values**, which is what
-    ``_decode_batch_all_greedy`` does. The ``greedy_mask`` inside
-    ``sample_tokens`` is a different predicate on the *cast* values; the two are
-    deliberately kept distinct so neither changes behaviour.
+    Evaluated on the resolved host values, just as
+    ``_decode_batch_all_greedy`` does, before building parameter tensors.
+    ``sample_tokens`` evaluates its row predicates on FP32 parameters; the
+    decisions below use the FP32 mirror to match that conversion exactly.
     """
     for t in temps:
         if t > 0:
@@ -230,6 +227,10 @@ def host_decisions_from_cast(
     top_ks: Sequence[int],
 ) -> SamplingHostDecisions:
     """Compute the host-side branch decisions for one row set.
+
+    The existing helper name refers to conversion to the sampler's parameter
+    dtype, FP32, not logits dtype. Callers pass values from the CPU mirror;
+    never read a CUDA tensor back to construct these decisions.
 
     Mirrors, in order, ``sampling.py``'s ``greedy_mask.any()``,
     ``sampling_mask.any()``, ``s_top_ks.max().item()`` and
@@ -433,7 +434,7 @@ class DecodeSamplingResidency:
 
         key = (membership_epoch, row_epoch, str(self._device), logits.dtype, n)
         if self._key != key or self._rows is not batch_rows:
-            self._rebuild(batch_sequences, key, batch_rows, logits.dtype)
+            self._rebuild(batch_sequences, key, batch_rows)
         elif verify:
             # A fresh rebuild is correct by construction, so only the fast path
             # is worth re-verifying -- that is where staleness could hide.
@@ -447,7 +448,6 @@ class DecodeSamplingResidency:
         batch_sequences: Sequence[Any],
         key: Tuple[Any, ...],
         batch_rows: Sequence[int],
-        dtype: torch.dtype,
     ) -> None:
         assert_rows_resolved(batch_sequences, batch_rows)
         n = len(batch_sequences)
@@ -491,13 +491,13 @@ class DecodeSamplingResidency:
         self._h_top_ps[:n].copy_(torch.tensor(top_ps, dtype=torch.float32))
         self._h_top_ks[:n].copy_(torch.tensor(top_ks, dtype=torch.int64))
 
-        # Branch decisions come from the cast mirror, never from the fp32
-        # values: the device predicates they replace run on the cast tensor.
+        # Branch decisions use the FP32 CPU mirror, matching the parameters
+        # sample_tokens retains even when logits are bf16/fp16. No device read.
         # Taken before the uploads because a mixed batch's row partition is
         # part of what gets uploaded.
-        cast_temps = self._h_temps[:n].to(dtype).tolist()
-        cast_top_ps = self._h_top_ps[:n].to(dtype).tolist()
-        decisions = host_decisions_from_cast(cast_temps, cast_top_ps, top_ks)
+        decisions = host_decisions_from_cast(
+            self._h_temps[:n].tolist(), self._h_top_ps[:n].tolist(), top_ks
+        )
         n_greedy = len(decisions.greedy_rows)
         n_sampling = len(decisions.sampling_rows)
         if decisions.mixed:

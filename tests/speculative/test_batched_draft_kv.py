@@ -245,7 +245,7 @@ def test_mla_attention_after_batched_rollback_and_overwrite(dtype):
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('special', ['random', 'ties', 'nan', 'negative_inf', 'positive_inf'])
 @pytest.mark.parametrize('batch', [0, 3])
-def test_eagle_greedy_mapping_matches_scattered_argmax(dtype, special, batch):
+def test_eagle_greedy_mapping_matches_argmax_or_rejects_corruption(dtype, special, batch):
     cfg = config_for('eagle3', vocab_size=201088, draft_vocab_size=7)
     head = Eagle3DraftHead(cfg).to(dtype)
     head.d2t.copy_(torch.tensor([88, 2, 900, 7, 42, 1000, 0]))
@@ -260,6 +260,11 @@ def test_eagle_greedy_mapping_matches_scattered_argmax(dtype, special, batch):
         logits[..., 0] = logits[..., 3] = torch.inf
     hidden = torch.randn(batch, 1, cfg.hidden_size, dtype=dtype)
     with patch.object(head.lm_head, 'forward', return_value=logits):
+        if batch and special in ('nan', 'negative_inf', 'positive_inf'):
+            message = {'nan': 'NaN', 'negative_inf': 'finite', 'positive_inf': r'\+inf'}[special]
+            with pytest.raises(RuntimeError, match=message):
+                head.greedy_project(hidden, None)
+            return
         expected = head.project(hidden, None).argmax(-1)
         with patch.object(head, 'project', side_effect=AssertionError('global vocabulary scatter')):
             actual = head.greedy_project(hidden, None)

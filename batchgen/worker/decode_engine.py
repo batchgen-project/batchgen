@@ -326,15 +326,20 @@ def finish_decode_round(
             f"Rank {rank}: decode loop exited with the sampled tokens of "
             f"local step {pending_step.local_iteration} still unread"
         )
-    if deadline_check is not None or shutdown_probe is not None:
-        outcome = wait_pending_kv_append_tasks(
-            sync_distributed_errors=True, defer_errors=True,
-            deadline_check=deadline_check, cohort_shutdown_probe=shutdown_probe,
-        )
-        if outcome.aborted_for_shutdown:
-            return
-    else:
-        wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    drain_kwargs = (
+        {
+            "defer_errors": True,
+            "deadline_check": deadline_check,
+            "cohort_shutdown_probe": shutdown_probe,
+        }
+        if (deadline_check is not None or shutdown_probe is not None)
+        else {}
+    )
+    outcome = wait_pending_kv_append_tasks(
+        sync_distributed_errors=True, **drain_kwargs
+    )
+    if drain_kwargs and outcome.aborted_for_shutdown:
+        return
     if pending_async_task is not None:
         if deadline_check is not None or shutdown_probe is not None:
             if not callable(getattr(pending_async_task, "done", None)):

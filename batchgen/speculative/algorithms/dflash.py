@@ -8,6 +8,7 @@ from torch import nn
 from batchgen.contracts.spec_algorithm import (
     CaptureSpec, DraftParallelLayout, SpecCapability, SpecDraftPlan,
 )
+from batchgen.speculative.accept import assert_valid_logits
 from batchgen.speculative.algorithms.common import (
     AlgorithmBase,
     Attention,
@@ -32,6 +33,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
+        "batchgen.speculative.accept",
         "batchgen.speculative.algorithms.common",
         "batchgen.speculative.algorithms.draft_kv",
     ),
@@ -393,6 +395,7 @@ class DFlash2CandidateSelector(nn.Module):
         batch, width = logits.shape[:2]
         if logits.shape != (batch, width, self.vocab_size) or hidden.shape[:2] != (batch, width):
             raise ValueError("selector requires global logits and one hidden vector per position")
+        assert_valid_logits(logits)
         unary, candidates = logits.float().topk(self.top_k, dim=-1)
         projected = self.hidden_projection(hidden)
         previous = anchors
@@ -401,14 +404,17 @@ class DFlash2CandidateSelector(nn.Module):
             successor = self.successor_codebook[candidates[:, step]]
             predecessor = self.predecessor_codebook[previous] * projected[:, step]
             scores = unary[:, step] + torch.einsum("br,bcr->bc", predecessor, successor).float()
+            assert_valid_logits(scores)
             if sampling == "greedy":
                 index = scores.argmax(-1)
             else:
-                probabilities = (scores / temperature.clamp_min(torch.finfo(torch.float32).tiny)[:, None]).softmax(-1)
+                safe_temp = torch.where(greedy, torch.ones_like(temperature), temperature)
+                probabilities = (scores / safe_temp[:, None]).softmax(-1)
                 draws = uniform((batch, 1), device=logits.device)
                 index = (draws >= probabilities.cumsum(-1)).sum(-1).clamp_max(self.top_k - 1)
                 index = torch.where(greedy, scores.argmax(-1), index)
-                probabilities = torch.where(greedy[:, None], torch.nn.functional.one_hot(index, self.top_k).float(), probabilities)
+                point_mass = torch.zeros_like(probabilities).scatter(-1, index[:, None], 1.0)
+                probabilities = torch.where(greedy[:, None], point_mass, probabilities)
                 distributions.append(torch.zeros_like(logits[:, step], dtype=torch.float32).scatter(-1, candidates[:, step], probabilities))
             previous = candidates[:, step].gather(-1, index[:, None]).squeeze(-1)
             tokens.append(previous)

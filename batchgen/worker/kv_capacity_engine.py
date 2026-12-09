@@ -278,6 +278,7 @@ MODULE_CONTRACT = {
 
 import dataclasses as _dataclasses
 import gc
+import json
 import logging
 import math
 import os
@@ -3197,8 +3198,9 @@ class KVCapacityEngine:
 
         Deferred readback and bounded shutdown use each task's completion
         event without waiting for unrelated work on the device.
-        With a shutdown probe and deferred errors, poll unfinished tasks before
-        waiting. An aborted drain retains the entire channel for bounded quiesce.
+        With a shutdown probe, poll unfinished tasks, the current CUDA stream,
+        and error consensus regardless of whether errors are deferred. Retain
+        source keepalives until task and stream completion for bounded quiesce.
         """
         pending_tasks = async_dma.pending_kv_append_tasks
         num_tasks = len(pending_tasks)
@@ -3213,7 +3215,7 @@ class KVCapacityEngine:
             )
 
         for task in pending_tasks:
-            if cohort_shutdown_probe is not None and defer_errors:
+            if cohort_shutdown_probe is not None:
                 if cohort_shutdown_probe():
                     return aborted_outcome()
                 if callable(getattr(task, "done", None)):
@@ -3229,38 +3231,117 @@ class KVCapacityEngine:
 
         # Shutdown may also arrive during the final completed task's wait.
         # Do not enter the device-wide sync or release keepalives in that case.
-        if cohort_shutdown_probe is not None and defer_errors and cohort_shutdown_probe():
+        if cohort_shutdown_probe is not None and cohort_shutdown_probe():
             return aborted_outcome()
     
-        # CRITICAL FIX: Sync CUDA after waiting for tasks
-        # The async tasks use a separate CUDA stream for D2H copies.
-        # Even though each task internally syncs its stream via cudaEventSynchronize,
-        # we need a full device sync to ensure ALL pending operations complete
-        # before we allow GPU pages to be freed/reused.
+        # Native task completion includes its private D2H stream's event sync
+        # (also for each child of DualAsyncKVTask). Only the issuing thread's
+        # current stream remains to drain here; no task exposes a .stream.
         if device_sync and num_tasks > 0 and not local_errors:
-            try:
-                torch.cuda.synchronize(ctx.facts.device)
-            except Exception as e:
-                local_errors.append(f"{type(e).__name__}: {e}")
+            if cohort_shutdown_probe is None:
+                try:
+                    torch.cuda.synchronize(ctx.facts.device)
+                except Exception as e:
+                    local_errors.append(f"{type(e).__name__}: {e}")
+            else:
+                try:
+                    event = torch.cuda.Event()
+                    event.record(torch.cuda.current_stream(ctx.facts.device))
+                except Exception as e:
+                    local_errors.append(f"{type(e).__name__}: {e}")
+                else:
+                    while True:
+                        try:
+                            ready = event.query()
+                        except Exception as e:
+                            local_errors.append(f"{type(e).__name__}: {e}")
+                            break
+                        if ready:
+                            break
+                        # Probe failures (including deadlines) must propagate,
+                        # without releasing the channel's source keepalives.
+                        if cohort_shutdown_probe():
+                            return aborted_outcome()
+                        time.sleep(0.0005)
     
         # Keep all source tensors alive through the task waits and device sync.
         async_dma.clear_pending_kv_appends()
         async_dma.record_deferred_wait_errors(local_errors)
-        if sync_distributed_errors:
+        # An error-sync abort must not record these same errors twice.
+        local_errors.clear()
+        if sync_distributed_errors and ctx.facts.world_size > 1:
             wait_errors = async_dma.deferred_kv_append_wait_errors
             error_payload = {
                 "rank": ctx.facts.rank,
                 "errors": wait_errors,
             } if wait_errors else None
             all_errors = [None] * ctx.facts.world_size
-            dist.all_gather_object(all_errors, error_payload)
+            if cohort_shutdown_probe is None:
+                dist.all_gather_object(all_errors, error_payload)
+            else:
+                comm_device = (
+                    ctx.facts.device
+                    if dist.is_initialized() and dist.get_backend() == "nccl"
+                    else "cpu"
+                )
+                is_cuda_comm = str(comm_device).startswith("cuda")
+
+                def _poll_dist_work(work):
+                    if work is None:
+                        raise RuntimeError("async KV error sync returned no Work handle")
+                    while not work.is_completed():
+                        if cohort_shutdown_probe():
+                            return False
+                        time.sleep(0.0005)
+                    work.wait()
+                    if is_cuda_comm:
+                        # NCCL work.is_completed()/wait() can finish on enqueue before
+                        # the GPU collective retires; poll an event before .item()/.tolist().
+                        ev = torch.cuda.Event()
+                        ev.record(torch.cuda.current_stream(comm_device))
+                        while not ev.query():
+                            if cohort_shutdown_probe():
+                                return False
+                            time.sleep(0.0005)
+                    return True
+                payload_bytes = json.dumps(error_payload).encode("utf-8") if error_payload is not None else b""
+                local_len = torch.tensor([len(payload_bytes)], dtype=torch.int64, device=comm_device)
+                gathered_lens = [
+                    torch.empty(1, dtype=torch.int64, device=comm_device)
+                    for _ in range(ctx.facts.world_size)
+                ]
+                work = dist.all_gather(gathered_lens, local_len, async_op=True)
+                if not _poll_dist_work(work):
+                    return aborted_outcome()
+                lengths = [int(t.item()) for t in gathered_lens]
+                max_len = max(lengths, default=0)
+                if max_len == 0:
+                    async_dma.take_deferred_wait_errors()
+                    return WaitOutcome(num_tasks)
+
+                local_buf = torch.zeros(max_len, dtype=torch.uint8, device=comm_device)
+                if payload_bytes:
+                    local_buf[:len(payload_bytes)].copy_(
+                        torch.tensor(list(payload_bytes), dtype=torch.uint8, device=comm_device)
+                    )
+                gathered_bufs = [
+                    torch.empty(max_len, dtype=torch.uint8, device=comm_device)
+                    for _ in range(ctx.facts.world_size)
+                ]
+                work = dist.all_gather(gathered_bufs, local_buf, async_op=True)
+                if not _poll_dist_work(work):
+                    return aborted_outcome()
+                all_errors = [
+                    json.loads(bytes(buf[:n].tolist()).decode("utf-8")) if n else None
+                    for buf, n in zip(gathered_bufs, lengths)
+                ]
             async_dma.take_deferred_wait_errors()
             flat_errors = [e for e in all_errors if e is not None]
             if flat_errors:
                 raise RuntimeError(
                     f"KV append/offload failed on at least one rank: {flat_errors[:8]}"
                 )
-        elif defer_errors:
+        elif defer_errors and not sync_distributed_errors:
             return WaitOutcome(num_tasks, async_dma.deferred_kv_append_wait_errors or None)
         else:
             wait_errors = async_dma.take_deferred_wait_errors()

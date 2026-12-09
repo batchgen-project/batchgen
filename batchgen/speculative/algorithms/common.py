@@ -12,6 +12,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from batchgen.contracts.spec_algorithm import SpecDraftPlan
+from batchgen.sampling import compute_filtered_sampling_probs
 from batchgen.speculative.accept import (
     assert_valid_logits,
     greedy_chain_accept,
@@ -34,6 +35,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
+        "batchgen.sampling",
         "batchgen.speculative.accept",
         "batchgen.speculative.algorithms.draft_kv",
         "batchgen.utils",
@@ -768,20 +770,9 @@ class AlgorithmBase:
         if self.sampling_parameters is None:
             return torch.softmax(scores / self.temperature, dim=-1)
         temperature, top_p, top_k = self.sampling_parameters
+        filtered = compute_filtered_sampling_probs(scores, temperature, top_p, top_k)
         shape = (scores.shape[0],) + (1,) * (scores.ndim - 1)
-        temperature, top_p, top_k = (p.reshape(shape) for p in (temperature, top_p, top_k))
-        safe_temp = torch.where(temperature > 0, temperature, torch.ones_like(temperature))
-        scaled = scores / safe_temp
-        sorted_scores, indices = scaled.sort(dim=-1, descending=True)
-        rank = torch.arange(scores.shape[-1], device=scores.device)
-        masked = sorted_scores.masked_fill((top_k > 0) & (rank >= top_k), -torch.inf)
-        probs = torch.softmax(masked, -1)
-        over = probs.cumsum(-1) > top_p
-        shifted = torch.zeros_like(over)
-        shifted[..., 1:] = over[..., :-1]
-        shifted = shifted & (top_p < 1.0)
-        masked = masked.masked_fill(shifted, -torch.inf)
-        filtered = torch.zeros_like(scores).scatter(-1, indices, torch.softmax(masked, -1))
+        temperature = temperature.to(device=scores.device, dtype=torch.float32).reshape(shape)
         greedy = torch.zeros_like(scores).scatter(-1, scores.argmax(-1, keepdim=True), 1)
         return torch.where(temperature > 0, filtered, greedy)
 

@@ -13,6 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from batchgen.contracts.spec_algorithm import SpecCapability, SpecDraftPlan
+from batchgen.speculative.accept import assert_valid_logits
 from batchgen.speculative.algorithms.common import (
     AlgorithmBase,
     AutoregressiveAlgorithm,
@@ -39,6 +40,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
+        "batchgen.speculative.accept",
         "batchgen.speculative.algorithms.common",
     ),
 }
@@ -117,6 +119,7 @@ class NativeMtpHead(nn.Module):
         logits = self.project(hidden, target_lm_head)
         if logits.shape[-1] != self.cfg.vocab_size:
             raise ValueError("target lm_head must return the complete global vocabulary")
+        assert_valid_logits(logits)
         return logits.argmax(-1)
 
     def project(self, hidden, target_lm_head):
@@ -252,6 +255,7 @@ class TargetMtpHead(nn.Module):
         logits = self.project(hidden, target_lm_head)
         if logits.shape[-1] != self.cfg.vocab_size:
             raise ValueError("target lm_head must return the complete global vocabulary")
+        assert_valid_logits(logits)
         return logits.argmax(-1)
 
     def project(self, hidden, target_lm_head):

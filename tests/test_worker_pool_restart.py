@@ -4096,7 +4096,7 @@ def test_the_token_wait_polls_without_logging_or_allocating():
     fn = _worker_method("_wait_decode_tokens")
     loops = [node for node in ast.walk(fn) if isinstance(node, ast.While)]
     assert len(loops) == 2, "the spin phase and the poll phase"
-    allowed = {"event.query", "time.perf_counter", "probe", "time.sleep"}
+    allowed = {"event.query", "time.perf_counter", "probe", "time.sleep", "deadline_check"}
     for loop in loops:
         for node in ast.walk(loop):
             if isinstance(node, ast.Call):

@@ -217,8 +217,11 @@ def test_quiesce_requests_self_exit_after_a_ready_drain_raises(failed_drain):
 def _engine_wait(channel, synchronize, sleep=None):
     # Exercise the production wait with a CPU stand-in for the CUDA device.
     node = method_node("_wait_pending_kv_append_tasks")
+    event = SimpleNamespace(record=lambda stream: synchronize(stream), query=lambda: True)
     ns = {"WaitOutcome": WaitOutcome,
-          "torch": SimpleNamespace(cuda=SimpleNamespace(synchronize=synchronize)),
+          "torch": SimpleNamespace(cuda=SimpleNamespace(
+              synchronize=synchronize, Event=lambda: event, current_stream=lambda device: device,
+          )),
           "time": SimpleNamespace(sleep=sleep or (lambda _: pytest.fail("unexpected sleep")))}
     exec(compile(ast.Module(body=[node], type_ignores=[]), node.name, "exec"), ns)
     ctx = SimpleNamespace(facts=SimpleNamespace(rank=0, device="cpu"))
