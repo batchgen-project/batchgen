@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from batchgen.contracts.decode_step import (
+    STEP_CONTROL_VOTE_WORDS,
     StepActionFlags,
     StepControlCommit,
     StepControlVote,
@@ -216,6 +217,7 @@ class _ConsensusTransport:
                 compact_flag=False
                 if abort
                 else any(v.compact_flag for v in leaders),
+                agreed_draft_k=min(v.proposed_draft_k for v in votes),
             )
             commit.validate_votes(votes, previous_step_id=previous_step_id)
         except Exception:
@@ -300,14 +302,14 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
         )()
         factory = torch.empty if tensor_factory is None else tensor_factory
         self._send_host = factory(
-            (8,), dtype=torch.int64, device="cpu", pin_memory=True
+            (STEP_CONTROL_VOTE_WORDS,), dtype=torch.int64, device="cpu", pin_memory=True
         )
-        self._send_device = factory((8,), dtype=torch.int64, device=device)
+        self._send_device = factory((STEP_CONTROL_VOTE_WORDS,), dtype=torch.int64, device=device)
         self._gather_device = factory(
-            (world_size, 8), dtype=torch.int64, device=device
+            (world_size, STEP_CONTROL_VOTE_WORDS), dtype=torch.int64, device=device
         )
         self._gather_host = factory(
-            (world_size, 8), dtype=torch.int64, device="cpu", pin_memory=True
+            (world_size, STEP_CONTROL_VOTE_WORDS), dtype=torch.int64, device="cpu", pin_memory=True
         )
         self._gather_flat = self._gather_device.view(-1)
 

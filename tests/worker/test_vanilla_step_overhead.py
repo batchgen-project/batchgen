@@ -113,7 +113,7 @@ def test_empty_completion_vote_submits_and_waits_for_nothing(monkeypatch):
     assert channel._pending is pending
 
 
-def test_remote_payload_vote_uses_eight_words_without_a_boundary(monkeypatch):
+def test_remote_payload_vote_uses_nine_words_without_a_boundary(monkeypatch):
     world = GatherWorld(2)
     transports = [nccl(world, rank, tp_group_ranks=((0,), (1,))) for rank in range(2)]
     votes = [StepControlVote(1), StepControlVote(1, StepActionFlags.ANY_COMPLETIONS)]
@@ -122,7 +122,7 @@ def test_remote_payload_vote_uses_eight_words_without_a_boundary(monkeypatch):
         commit = transport.poll_commit(handle, step_id=1, previous_step_id=-1)
         assert commit.action_flags == StepActionFlags.ANY_COMPLETIONS
         assert not commit.action_flags & STEP_BOUNDARY_ACTIONS
-    assert all(len(vote.to_words()) == 8 for vote in votes)
+    assert all(len(vote.to_words()) == 9 for vote in votes)
     assert StepControlVote.from_words(votes[1].to_words()) == votes[1]
 
 

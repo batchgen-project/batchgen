@@ -335,6 +335,8 @@ STEP_CONTROL_ORDER = (
     "phase_exit",
 )
 
+STEP_CONTROL_VOTE_WORDS = 9
+
 
 def _validate_control(
     step_id: int,
@@ -362,10 +364,12 @@ def _validate_control(
 
 @dataclass(frozen=True)
 class StepControlVote:
-    """One rank's fixed 8-int64 (64-byte) vote; flags reduce by bitwise OR.
+    """One rank's fixed 9-int64 (72-byte) vote; flags reduce by bitwise OR.
 
     Wire order: flags, step, active rows, ready-holder mask, TP checksum,
-    proposed admissions, proposed evictions, compaction. Counts are proposals,
+    proposed admissions, proposed evictions, compaction, proposed draft depth.
+    Draft depths reduce by minimum; empty speculative ranks propose the
+    configured maximum and vanilla ranks propose zero. Counts are proposals,
     never blindly summed over replicated ranks. A non-holder contributes zero
     to the ready-holder mask; all readiness requires the explicit expected
     holder mask, including both pools. An empty rank uses zero local counts
@@ -381,6 +385,7 @@ class StepControlVote:
     admit_count: int = 0
     evict_count: int = 0
     compact_flag: bool = False
+    proposed_draft_k: int = 0
 
     def __post_init__(self) -> None:
         _validate_control(
@@ -405,13 +410,14 @@ class StepControlVote:
             self.admit_count,
             self.evict_count,
             int(self.compact_flag),
+            self.proposed_draft_k,
         )
 
     @classmethod
     def from_words(cls, words: Sequence[int]) -> StepControlVote:
-        if len(words) != 8 or words[7] not in (0, 1):
+        if len(words) != STEP_CONTROL_VOTE_WORDS or words[7] not in (0, 1):
             raise ValueError(
-                "a vote requires eight int64 words and a boolean compact word"
+                "a vote requires nine int64 words and a boolean compact word"
             )
         for word in words:
             _nonnegative("vote word", word)
@@ -424,6 +430,7 @@ class StepControlVote:
             words[5],
             words[6],
             bool(words[7]),
+            words[8],
         )
 
     def validate_after(self, previous_step_id: int) -> None:
@@ -448,6 +455,7 @@ class StepControlCommit:
     evict_count: int = 0
     compact_flag: bool = False
     collective_order: tuple[str, ...] = STEP_CONTROL_ORDER
+    agreed_draft_k: int = 0
 
     def __post_init__(self) -> None:
         _validate_control(
@@ -461,6 +469,9 @@ class StepControlCommit:
             raise ValueError(
                 "step control must use the fixed collective ordering"
             )
+        _nonnegative("agreed_draft_k", self.agreed_draft_k)
+        if self.agreed_draft_k >= 1 << 63:
+            raise ValueError("agreed_draft_k must fit signed int64")
         if self.must_abort and (
             self.admit_count or self.evict_count or self.compact_flag
         ):
@@ -491,6 +502,8 @@ class StepControlCommit:
             raise ValueError(
                 "commit must preserve all vote flags, including errors"
             )
+        if self.agreed_draft_k != min(vote.proposed_draft_k for vote in votes):
+            raise ValueError("commit draft depth must be the minimum of all votes")
 
 
 @runtime_checkable

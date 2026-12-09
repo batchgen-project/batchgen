@@ -221,7 +221,7 @@ def test_all_action_bit_combinations_propagate_and_empty_ranks_are_neutral():
             mask & Flags.ANY_OFFLOAD_OR_ALLOC_ERROR
         )
         assert StepControlVote.from_words(votes[1].to_words()) == votes[1]
-        assert len(votes[1].to_words()) == 8
+        assert len(votes[1].to_words()) == 9
     # No local rows does not hide a node's interrupt or offload failure.
     votes = [
         StepControlVote(10),
@@ -239,6 +239,23 @@ def test_vote_union_preserves_independent_node_actions():
     )
     votes = [StepControlVote(4, flag) for flag in flags]
     StepControlCommit(4, Flags(22)).validate_votes(votes, previous_step_id=3)
+
+
+def test_draft_depth_wire_roundtrip_and_exact_minimum():
+    votes = [StepControlVote(1, proposed_draft_k=k) for k in (9, 3, 0, 9)]
+    for vote in votes:
+        assert StepControlVote.from_words(vote.to_words()) == vote
+    StepControlCommit(1, agreed_draft_k=0).validate_votes(votes, previous_step_id=0)
+    with pytest.raises(ValueError, match="minimum"):
+        StepControlCommit(1, agreed_draft_k=3).validate_votes(votes, previous_step_id=0)
+
+
+@pytest.mark.parametrize("depth", [-1, True, 1.5, 1 << 63])
+def test_draft_depth_requires_nonnegative_int64(depth):
+    with pytest.raises(ValueError):
+        StepControlVote(1, proposed_draft_k=depth)
+    with pytest.raises(ValueError):
+        StepControlCommit(1, agreed_draft_k=depth)
 
 
 @pytest.mark.parametrize("previous", [7, 8])
@@ -298,7 +315,7 @@ def test_error_commit_refuses_mutation_and_vote_wire_is_bounded():
             StepControlCommit(1, Flags.ANY_OFFLOAD_OR_ALLOC_ERROR, **changes)
     with pytest.raises(ValueError, match="int64"):
         StepControlVote(1 << 63)
-    for words in ((0,) * 7, (0,) * 7 + (2,), (0,) * 6 + (-1, 0)):
+    for words in ((0,) * 8, (0,) * 7 + (2, 0), (0,) * 8 + (-1,)):
         with pytest.raises(ValueError):
             StepControlVote.from_words(words)
 

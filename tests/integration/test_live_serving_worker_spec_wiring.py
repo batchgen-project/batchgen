@@ -200,6 +200,7 @@ def live_runtime(tmp_path, monkeypatch, name='eagle3', rows=2, *, settings=None,
     worker.parallel_manager = NS()
     worker._weight_passes = NS(begin=Mock(), end=Mock())
     worker._step_control_transport = LocalSingleRankStepControlTransport()
+    worker._step_boundary_transport = LocalSingleRankStepControlTransport()
     worker._decode_attn_tp_size = lambda: 1
     worker.host_paged_kv_worker_view, worker.model_context_length = host, 128
     # Actual worker factory injects its runtime and event channel into the stepper.
@@ -224,6 +225,98 @@ def retire_step(worker, control, seqs, step):
     tokens, counts = ring.read_tokens_and_counts(slot, len(seqs))
     worker._consume_deferred_decode_tokens(pending, tokens, counts)
     return counts
+
+
+def test_committed_four_token_block_stops_at_first_cpu_repetition(tmp_path, monkeypatch):
+    worker, control, seqs, store, runtime, _, host, dma = live_runtime(tmp_path, monkeypatch, rows=1)
+    seq = seqs[0]
+    seq.ignore_eos = False
+    seq._rep_last_token, seq._rep_count = 9, 31
+    monkeypatch.setattr(runtime.algorithm.head, 'greedy_project',
+                        lambda hidden, head: torch.full(hidden.shape[:-1], 9, dtype=torch.int64))
+    before_tokens = worker._trajectory_decoded_tokens(seq).numel()
+    before_length = seq.decoded_length
+    applied = Mock(wraps=worker._apply_decode_row_token)
+    worker._apply_decode_row_token = applied
+    # This runs the real retire_tokens + control.harvested after a device
+    # commit of four tokens, with repetition triggered by the first one.
+    assert retire_step(worker, control, seqs, 0) == [4]
+    assert seq._rep_detected and seq.eos_reached
+    assert seq.decoded_length == before_length + 1
+    assert worker._trajectory_decoded_tokens(seq).numel() == before_tokens + 1
+    assert applied.call_count == 1
+    assert host.calls[-1]['token_counts'] == (1,)
+    assert runtime.offload.positions[seq.global_idx] == 8
+    assert store.entries[seq.uuid].input_ids.numel() == 8
+    assert store.entries[seq.uuid].last_token == 9
+    assert control.controller.rows[0].decoded_confirmed == seq.decoded_length
+    assert control.controller.rows[0].ctx_confirmed == seq.current_context_length
+    assert runtime.executor.state.cache_seqlens.tolist() == [8]
+    assert runtime.executor.state.row_finished_mask.tolist() == [True]
+    assert not control._pending_readbacks and not runtime.pending_taps
+    assert not control.executor._launches and not runtime.offload.pending
+    dma.poll_retired_offloads()
+    dma.require_retired_offloads()
+    control.bind([], model_context_length=128)
+    assert not control.controller.rows
+
+
+def test_live_scheduler_applies_voted_depth_without_a_second_collective(tmp_path, monkeypatch):
+    from batchgen.contracts.decode_step import StepActionFlags
+    worker, control, seqs, _, runtime, _, _, _ = live_runtime(tmp_path, monkeypatch, rows=1)
+    monkeypatch.setattr(runtime.control, '_gather', Mock(side_effect=AssertionError('steady gather')))
+    for step, depth in ((0, 3), (1, 0)):
+        if step:
+            runtime.executor.policy.policy.acceptance_ema = 0
+        vote = control.vote(step, StepActionFlags.NONE)
+        assert vote.proposed_draft_k == depth
+        resolution = control.poll_commit()
+        control.apply(resolution)
+        assert runtime.control.agreed_depth == depth
+        assert retire_step(worker, control, seqs, step) == [depth + 1]
+        assert runtime.model.calls[-1].shape[1] == depth + 1
+
+
+def test_cpu_stop_discards_an_already_launched_lookahead_block(tmp_path, monkeypatch):
+    worker, control, seqs, store, runtime, _, host, dma = live_runtime(tmp_path, monkeypatch, rows=1)
+    seq = seqs[0]
+    seq.ignore_eos = False
+    seq._rep_last_token, seq._rep_count = 9, 31
+    monkeypatch.setattr(runtime.algorithm.head, 'greedy_project',
+                        lambda hidden, head: torch.full(hidden.shape[:-1], 9, dtype=torch.int64))
+    assert not control.executor.retire_before_launch
+    pending = []
+    for step in (0, 1):
+        plan = control.plan(step)
+        outcome = control.execute(plan)
+        ring = ring_for(1, 4)
+        slot = ring.launch(outcome.device_tokens, 1, None, outcome.device_token_counts)
+        control.launched(plan, ring.event(slot))
+        control.offload(step)
+        retired = worker._begin_deferred_decode_step([0], seqs, slot, 1, step)
+        pending.append((retired, ring.read_tokens_and_counts(slot, 1)))
+    for retired, (tokens, counts) in pending:
+        worker._consume_deferred_decode_tokens(retired, tokens, counts)
+    assert [step.accepted_counts for step, _ in pending] == [(1,), (0,)]
+    assert [call['token_counts'] for call in host.calls] == [(1,), (0,)]
+    assert seq.decoded_length == control.controller.rows[0].decoded_confirmed == 2
+    assert store.entries[seq.uuid].input_ids.numel() == 8
+    assert runtime.executor.state.cache_seqlens.tolist() == [8]
+    assert not control._pending_readbacks and not runtime.pending_taps
+    dma.poll_retired_offloads()
+    control.bind([], model_context_length=128)
+
+
+def test_worker_spec_factory_borrows_only_boundary_group_and_stream(tmp_path, monkeypatch):
+    worker, _, _, _, runtime, pool, _, dma = live_runtime(tmp_path, monkeypatch, rows=1)
+    worker._step_control_transport = NS(process_group=object(), _stream=object())
+    worker._step_boundary_transport = NS(process_group=object(), _stream=object())
+    factory = worker_method('_create_serving_decode_stepper', DualKVCacheCoordinator=type('DualGPU', (), {}),
+                            DualHostKVCoordinator=type('DualHost', (), {}))
+    factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=pool, async_dma=dma)
+    assert runtime.control.process_group is worker._step_boundary_transport.process_group
+    assert runtime.control._gather_stream is worker._step_boundary_transport._stream
+    assert runtime.control.process_group is not worker._step_control_transport.process_group
 
 
 @pytest.mark.parametrize('name', ['eagle3', 'dflash'])
@@ -321,7 +414,8 @@ def test_surviving_rank_joins_remote_prefill_without_replaying_local_rows(tmp_pa
     before = {sid: record.lengths.clone() for sid, record in records.items()}
     # A peer admits four rows with a 600-token history. This rank retains all
     # local rows and must join the same tiled native collective schedule.
-    runtime.control = NS(uniform=torch.rand, history_width=Mock(side_effect=[600, 4]), bind_rows=Mock())
+    runtime.control = NS(uniform=torch.rand, history_width=Mock(side_effect=[600, 4]),
+                         bind_rows=Mock(), validate_sampling=Mock())
     run = Mock(wraps=runtime.algorithm._run)
     monkeypatch.setattr(runtime.algorithm, '_run', run)
     native = NS(bind_slots=Mock())
@@ -585,8 +679,13 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
     assert collectives.count("logits") >= 2
     assert seqs[2]._rep_detected
     assert runtime.executor.state.row_finished_mask.tolist() == [True, True, True]
-    # Independent sequential recurrence for exactly the retired count, including
-    # the already-committed tail of the chain in which CPU repetition trips.
+    # KDA storage retains its device-committed prefix until reclamation.
+    # CPU repetition truncates only the visible/host prefix of the finished row.
+    assert host.calls[-1]["token_counts"] == auxhost.calls[-1]["token_counts"] == (1, 2, 2)
+    assert seqs[2].decoded_length == 3
+    assert control.controller.rows[2].decoded_confirmed == 3
+    assert store.entries[seqs[2].uuid].input_ids.numel() == 9
+    assert runtime.executor.state.cache_seqlens[2] == 9
     assert len(transactions[0][1]) == 69
     for layer, inputs in enumerate(transactions[0][1]):
         for row, count in enumerate(counts):
@@ -841,6 +940,7 @@ def test_spec_control_agrees_depth_token_layout_and_tp_random_draws(monkeypatch)
     control = SpecServingControl(world_size=4, process_group=object(), tp_size=2,
         bind_counts=lambda **kw: bindings.append(kw['counts']), begin_forward=Mock(), end_forward=Mock(),
         max_draft_k=3, rank=1, tp_group=object())
+    control.apply_agreed_draft_k(1)
     assert control.choose_depth(3,2) == 1
     gathered[:] = [4,4,6,6]
     control.bind_rows(4)

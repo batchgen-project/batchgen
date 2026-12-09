@@ -141,8 +141,11 @@ class StepScheduler:
         c = self.controller
         if self.completions is not None and self.completions.has_payload:
             flags |= StepActionFlags.ANY_COMPLETIONS
+        propose = getattr(self.executor, "propose_next_draft_k", None)
+        draft_k = 0 if propose is None else propose(step_id)
         return c.submit_vote(step_id=step_id, batch_key=c.batch_key,
-                             row_epochs=c.row_epochs, action_flags=flags, propose_compaction=False)
+                             row_epochs=c.row_epochs, action_flags=flags, propose_compaction=False,
+                             proposed_draft_k=draft_k)
 
     def poll_commit(self):
         c = self.controller
@@ -154,6 +157,9 @@ class StepScheduler:
         # must never make one rank skip a collective accepted by its peers.
         c.apply_commit(resolution, batch_key=c.batch_key, row_epochs=c.row_epochs,
                        poll_offloads=False)
+        apply_depth = getattr(self.executor, "apply_agreed_draft_k", None)
+        if apply_depth is not None:
+            apply_depth(resolution.commit.agreed_draft_k)
 
     def exchange_completions(self, resolution):
         if self.completions is not None:

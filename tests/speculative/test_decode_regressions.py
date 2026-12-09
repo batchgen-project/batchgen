@@ -6,7 +6,10 @@ import pytest
 import torch
 
 from batchgen.speculative.algorithms.common import Attention, attend
-from batchgen.speculative.algorithms.draft_kv import DraftKVCacheStore, DraftKVSlice
+from batchgen.speculative.algorithms.draft_kv import (
+    DraftKVCacheStore,
+    DraftKVSlice,
+)
 from tests.speculative.test_stage5_algorithms import build, config_for
 
 
@@ -33,6 +36,56 @@ def test_greedy_sampling_never_builds_full_vocab_probabilities(name, monkeypatch
     tokens, probabilities = algorithm._sample(logits)
     assert probabilities is None
     torch.testing.assert_close(tokens, torch.full((4, 10), algorithm.cfg.vocab_size - 1))
+
+
+@pytest.mark.parametrize("name", ["eagle3", "dflash", "mtp", "dfly"])
+def test_mixed_temperature_dp_groups_keep_sampling_collectives_within_tp(name, monkeypatch):
+    from batchgen.worker.spec_serving_stepper import SpecServingControl
+    from tests.speculative.test_stage5_algorithms import (
+        DEPTH,
+        make_state,
+        make_view,
+        prime,
+        verified,
+    )
+
+    groups, calls, results = [object(), object()], [], []
+    def broadcast(samples, *, src, group):
+        assert group is groups[1] and src == 2
+        calls.append((src, group))
+        samples.fill_(0.42)
+    monkeypatch.setattr(torch.distributed, 'broadcast', broadcast)
+    monkeypatch.setattr(torch.distributed, 'all_gather',
+                        lambda *a, **kw: pytest.fail('world sampling collective'))
+    for rank in range(4):
+        mode = 'greedy' if rank < 2 else 'stochastic'
+        algorithm, _ = build(name, sampling=mode)
+        ctl = SpecServingControl(world_size=4, process_group=object(), tp_size=2,
+            tp_group=groups[rank // 2], rank=rank, max_draft_k=DEPTH[name],
+            bind_counts=lambda **kw: None, begin_forward=lambda: None, end_forward=lambda: None)
+        algorithm.uniform = ctl.uniform
+        # DP group 0 is wholly greedy; group 1 includes both a greedy row
+        # and a stochastic row. Replicas of each group use identical draws.
+        algorithm.sampling_parameters = (
+            torch.tensor([0., 0.] if rank < 2 else [0., 0.7]),
+            torch.ones(2), torch.zeros(2, dtype=torch.int64),
+        )
+        state = make_state(algorithm.cfg, b=2)
+        prime(algorithm, state)
+        view = make_view(state, DEPTH[name])
+        proposal = algorithm.propose(view, state.hidden_taps, state.last_tokens)
+        verify = verified(algorithm.cfg, proposal)
+        accepted = algorithm.accept(proposal, verify, view)
+        algorithm.on_commit(view, accepted, verify)
+        if rank < 2:
+            assert not calls
+        else:
+            assert calls
+            assert (proposal.draft_probs[0] > 0).sum(-1).tolist() == [1] * DEPTH[name]
+        results.append((proposal.tokens, accepted.tokens, accepted.counts))
+    for left, right in ((0, 1), (2, 3)):
+        for a, b in zip(results[left], results[right], strict=True):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("width", [1, 4, 10])

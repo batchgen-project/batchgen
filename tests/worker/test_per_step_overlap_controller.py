@@ -109,7 +109,7 @@ class GatherWorld:
             @staticmethod
             def all_gather_into_tensor(output, tensor, *, group, async_op):
                 assert group == "dedicated" and async_op is True
-                assert tensor.data.dtype == torch.int64 and tensor.data.shape == (8,)
+                assert tensor.data.dtype == torch.int64 and tensor.data.shape == (9,)
                 assert rank not in world.pending
 
                 class SideWork(Work):
@@ -134,7 +134,7 @@ class GatherWorld:
         for stream in self.streams.values():
             stream.queue.pop(0)()
         for output, _, work in self.pending.values():
-            for rank, dst in enumerate(output.view(self.size, 8)):
+            for rank, dst in enumerate(output.view(self.size, 9)):
                 dst.copy_(self.pending[rank][1])
             work.ready = True
         for stream in self.streams.values():
@@ -634,6 +634,38 @@ def test_nccl_explicit_boundary_wait():
     event.allow_boundary = True
     assert t.wait_commit(h, step_id=0, previous_step_id=-1).step_id == 0
     assert event.boundary_waits == 1 and h.work.waits == 0
+
+
+@pytest.mark.parametrize("proposals,expected", [((9, 9, 3, 3, 9, 9), 3), ((9, 9, 0, 0, 9, 9), 0)])
+def test_scheduler_draft_agreement_uses_one_nonblocking_collective(proposals, expected):
+    from batchgen.worker.step_scheduler import StepScheduler
+    world = GatherWorld(6)
+    world.auto_complete = False
+    schedulers, applied = [], [[] for _ in proposals]
+    for rank, depth in enumerate(proposals):
+        scheduler = StepScheduler(
+            transport=nccl(world, rank, tp_group_ranks=((0, 1), (2, 3), (4, 5))),
+            async_dma=DecodeRoundAsyncChannel(), page_size=64,
+            executor=SimpleNamespace(
+                propose_next_draft_k=lambda step, depth=depth: depth,
+                apply_agreed_draft_k=applied[rank].append,
+            ),
+        )
+        scheduler.controller = PerStepOverlapController(
+            transport=scheduler.transport, rows=() if rank >= 4 else (row(),),
+        )
+        schedulers.append(scheduler)
+    for scheduler in schedulers:
+        scheduler.vote(0, Flags.NONE)
+        assert scheduler.poll_commit() is None
+    world.complete()
+    for scheduler in schedulers:
+        resolution = scheduler.poll_commit()
+        assert resolution.commit.agreed_draft_k == expected
+        scheduler.apply(resolution)
+        assert scheduler.transport._event.boundary_waits == 0
+    assert applied == [[expected]] * 6
+    assert world.submissions == [1] * 6
 
 
 @pytest.mark.parametrize(

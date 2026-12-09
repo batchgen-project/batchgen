@@ -5,12 +5,26 @@ import pytest
 import torch
 
 from tests.models.test_kimi_k31_spec_and_kda_rollback import (
-    fused_verify_fixture, pools, snapshot, cpu_threads as cpu_threads,
+    cpu_threads as cpu_threads,
 )
+from tests.models.test_kimi_k31_spec_and_kda_rollback import (
+    fused_verify_fixture,
+    pools,
+    snapshot,
+)
+
+# The shared CPU fixture installs Triton/FLA import shims before model imports.
+# isort: split
 from batchgen.contracts.spec_algorithm import CaptureSpec
-from batchgen.models.moonshotai.kimi_linear import spec_target, verify_cuda_graph as graph
-from batchgen.models.moonshotai.kimi_linear import verify_graph_segment as segment_module
-from batchgen.models.spec_verify_contexts import BoundedVerifyWriter
+from batchgen.models.moonshotai.kimi_linear import spec_target
+from batchgen.models.moonshotai.kimi_linear import verify_cuda_graph as graph
+from batchgen.models.moonshotai.kimi_linear import (
+    verify_graph_segment as segment_module,
+)
+from batchgen.models.spec_verify_contexts import (
+    BoundedVerifyWriter,
+    bind_serving_spec_counts,
+)
 
 pytestmark = pytest.mark.usefixtures("cpu_threads")
 
@@ -32,6 +46,117 @@ def test_invalid_global_bucket_is_explicit():
         graph.verify_bucket(0, 4, 8, 8, (1, 2))
     with pytest.raises(ValueError, match="exceeds synchronized"):
         graph.verify_bucket(3, 4, 8, 1, (1, 2, 4))
+
+
+def bind_counts(monkeypatch, model, group_rows, *, width, tp_size=8, **kwargs):
+    """Use the production binder and its parallel-manager -> model boundary."""
+    def set_count(count):
+        monkeypatch.setattr(graph.ResidentEPMXFP4MoELayer, "num_tokens_per_rank", count)
+
+    manager = SimpleNamespace(model=model, attn_tp_size=tp_size, set_num_tokens_per_rank=set_count)
+    counts = tuple(rows * width for rows in group_rows for _ in range(tp_size))
+    bind_serving_spec_counts(model_name="Kimi-K3.1-Pro", manager=manager,
+                             counts=counts, device="cpu", **kwargs)
+    return manager
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("group_rows,expected", [((0, 32), 32), ((1, 7, 0, 2), 8),
+                                                ((0, 1), 1), ((0, 0), 1)])
+@pytest.mark.parametrize("binding", ["legacy", "width", "rows"])
+def test_real_serving_counts_choose_exact_tp8_bucket(monkeypatch, width, group_rows, expected, binding):
+    runner = graph.KimiVerifyGraphRunner.__new__(graph.KimiVerifyGraphRunner)
+    runner.width, runner.tp_size, runner.buckets = 5, 8, (1, 2, 4, 8, 16, 32)
+    runner.owner = SimpleNamespace(model=SimpleNamespace())
+    kwargs = {"width": width} if binding == "width" else {}
+    if binding == "rows":
+        kwargs["max_group_rows"] = max(group_rows)
+    # width here builds the raw counts; kwargs exercise the optional binder API.
+    counts = tuple(rows * width for rows in group_rows for _ in range(8))
+    manager = SimpleNamespace(model=runner.owner.model, attn_tp_size=8,
+        set_num_tokens_per_rank=lambda n: monkeypatch.setattr(graph.ResidentEPMXFP4MoELayer,
+                                                             "num_tokens_per_rank", n))
+    bind_serving_spec_counts(model_name="Kimi-K3.1-Pro", manager=manager,
+                             counts=counts, device="cpu", **kwargs)
+    assert graph.ResidentEPMXFP4MoELayer.num_tokens_per_rank == (max(counts) + 7) // 8
+    for batch in group_rows:
+        assert runner.bucket_for_step(batch, active_width=width) == expected
+        assert graph.verify_bucket(batch, 5, 8, graph.ResidentEPMXFP4MoELayer.num_tokens_per_rank,
+            runner.buckets, active_width=width, max_group_rows=max(group_rows)) == (
+                expected, expected * 5, (expected * 5 + 7) // 8)
+
+
+def test_serving_count_binding_replaces_previous_width_and_overflow(monkeypatch):
+    runner = graph.KimiVerifyGraphRunner.__new__(graph.KimiVerifyGraphRunner)
+    runner.width, runner.tp_size, runner.buckets = 5, 8, (1, 2, 4, 8, 16, 32)
+    runner.owner = SimpleNamespace(model=SimpleNamespace())
+    for width, rows in ((5, 32), (1, 1), (3, 7), (2, 33)):
+        bind_counts(monkeypatch, runner.owner.model, (0, rows), width=width)
+        if rows == 33:
+            for batch in (0, rows):
+                with pytest.raises(graph.VerifyGraphUnavailable, match="bound 33 exceeds max_bucket=32"):
+                    runner.bucket_for_step(batch, active_width=width)
+        else:
+            assert runner.bucket_for_step(0, active_width=width) == (32 if rows == 32 else 1 if rows == 1 else 8)
+
+
+@pytest.mark.parametrize("rank", [0, 8])
+def test_serving_control_binds_narrow_widths_without_tp_rounding_slack(monkeypatch, rank):
+    from batchgen.worker.spec_serving_stepper import SpecServingControl
+
+    runner = graph.KimiVerifyGraphRunner.__new__(graph.KimiVerifyGraphRunner)
+    runner.width, runner.tp_size, runner.buckets = 5, 8, (1, 2, 4, 8, 16, 32)
+    runner.owner = SimpleNamespace(model=SimpleNamespace())
+    manager = SimpleNamespace(model=runner.owner.model, attn_tp_size=8,
+        set_num_tokens_per_rank=lambda n: monkeypatch.setattr(graph.ResidentEPMXFP4MoELayer,
+                                                             "num_tokens_per_rank", n))
+    control = SpecServingControl(world_size=16, process_group=None, tp_size=8,
+        bind_counts=lambda **kw: bind_serving_spec_counts(model_name="Kimi-K3.1-Pro",
+            manager=manager, device="cpu", **kw),
+        begin_forward=lambda: None, end_forward=lambda: None, max_draft_k=4,
+        rank=rank, tp_group=object())
+    for maximum in (32, 1):
+        batch = maximum if rank else 0
+        monkeypatch.setattr(control, "_gather", lambda n, m=maximum: [0] * 8 + [m] * 8)
+        control.bind_rows(batch)
+        monkeypatch.setattr(control, "_gather", lambda n: pytest.fail("per-forward host collective"))
+        for width in (5, 1, 2, 3, 4):
+            control.begin_step()
+            control.bind_tokens(batch * width, width=width)
+            assert runner.bucket_for_step(batch, active_width=width) == maximum
+            control.end_step()
+
+
+def test_serving_counts_publish_exact_rows_to_manager_hook():
+    rows = []
+    manager = SimpleNamespace(set_spec_verify_group_rows=rows.append)
+    for kwargs in ({"width": 3}, {"width": 3, "max_group_rows": 9}, {"max_group_rows": 0}, {}):
+        bind_serving_spec_counts(model_name="Kimi-K3.1-Pro", manager=manager,
+                                 counts=(0, 21), device="cpu", **kwargs)
+    assert rows == [7, 9, 0]
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5])
+def test_legacy_tp_rounded_counts_use_active_width(width):
+    assert graph.verify_bucket(32, 5, 8, (32 * width + 7) // 8, (1, 2, 4, 8, 16, 32),
+                                active_width=width) == (32, 160, 20)
+
+
+@pytest.mark.parametrize("active_width", [0, 6, -1, 1.5, True])
+def test_invalid_active_width_is_refused(active_width):
+    with pytest.raises(ValueError, match="active verify width"):
+        graph.verify_bucket(0, 5, 8, 1, (1, 2), active_width=active_width)
+
+
+@pytest.mark.parametrize("rows", [-1, 1.5, True])
+def test_invalid_exact_group_rows_are_refused(rows):
+    with pytest.raises(ValueError, match="nonnegative int"):
+        graph.verify_bucket(0, 5, 8, 1, (1, 2), max_group_rows=rows)
+
+
+def test_local_batch_cannot_exceed_exact_group_rows():
+    with pytest.raises(ValueError, match="exceeds synchronized"):
+        graph.verify_bucket(2, 5, 8, 1, (1, 2), active_width=1, max_group_rows=1)
 
 
 class CpuGraphs:
@@ -64,6 +189,12 @@ class CpuGraphs:
     def drop_bucket(self, bucket):
         for g in self._graphs.values():
             g.pop(bucket, None)
+
+
+def capture_graph(runner):
+    runner.prepare_capture()
+    runner.capture()
+    runner.check_capture_budget()
 
 
 def graph_fixture(monkeypatch, *, stream_kind="post_layer_partial_sum"):
@@ -172,7 +303,7 @@ def test_capture_replay_padding_commit_and_offload(monkeypatch, batch, stream_ki
     before = snapshot(f.mgr)
     kv_before = [(m["blocked_k"].clone(), m["aux_blocked_k"].clone()) for m in r.metadata.values()]
     with torch.no_grad():
-        r.capture()
+        capture_graph(r)
         assert all(torch.equal(a, b) for a, b in zip(before, pools(f.mgr)))
         for row, (p, a) in zip(r.metadata.values(), kv_before):
             assert torch.equal(row["blocked_k"], p) and torch.equal(row["aux_blocked_k"], a)
@@ -223,7 +354,7 @@ def test_graph_body_matches_eager_hidden_taps_and_callable_lm_head(monkeypatch, 
     f = graph_fixture(monkeypatch, stream_kind=stream_kind)
     r = f.runner
     with torch.no_grad():
-        r.capture()
+        capture_graph(r)
         ctx, _ = transaction(f, 3)
         ids = torch.tensor([[1, 3, 4], [2, 5, 6], [8, 7, 1]])
         hidden, taps = r.replay(ctx, input_ids=ids, inputs_embeds=None,
@@ -267,7 +398,7 @@ def test_coverage_gap_and_graph_fallback_are_warned_once(monkeypatch, caplog):
     f = graph_fixture(monkeypatch)
     monkeypatch.setattr(f.fused, "coverage_gap", lambda *a: "test unsupported layout")
     with pytest.raises(graph.VerifyGraphUnavailable, match="coverage_gap: test unsupported layout"):
-        f.runner.capture()
+        capture_graph(f.runner)
     for _ in range(2):
         f.interface._warn_verify_graph("coverage_gap: test unsupported layout")
     assert sum("coverage_gap: test unsupported layout" in r.message for r in caplog.records) == 1
@@ -276,7 +407,7 @@ def test_coverage_gap_and_graph_fallback_are_warned_once(monkeypatch, caplog):
 def test_interface_uses_prepared_graph_without_calling_eager_model(monkeypatch):
     f = graph_fixture(monkeypatch)
     with torch.no_grad():
-        f.runner.capture()
+        capture_graph(f.runner)
     ctx, seen = transaction(f, 3)
     slots, metadata = ctx.slots, ctx.mla_inputs
     ctx.close()
@@ -291,6 +422,38 @@ def test_interface_uses_prepared_graph_without_calling_eager_model(monkeypatch):
     assert result.logits.shape == (3, 3, 24)
     assert len(seen) == 2 * len(metadata)
     result.abort()
+
+
+@pytest.mark.parametrize("failure", ["bucket", "capture_spec", "writer"])
+def test_interface_replay_refusal_is_fatal_and_closes_transaction(monkeypatch, caplog, failure):
+    f = graph_fixture(monkeypatch)
+    with torch.no_grad():
+        capture_graph(f.runner)
+    ctx, seen = transaction(f, 1)
+    slots, metadata = ctx.slots, ctx.mla_inputs
+    ctx.close()
+    spec = f.capture_spec
+    if failure == "bucket":
+        monkeypatch.setattr(graph.ResidentEPMXFP4MoELayer, "num_tokens_per_rank", 50)
+    elif failure == "capture_spec":
+        spec = CaptureSpec((1,))
+    else:
+        for row in metadata.values():
+            row.pop("writer_capture")
+    ids = torch.tensor([[1, 2, 3]])
+    previous = torch.Tensor.is_cuda
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is ids or previous.fget(t)))
+    monkeypatch.setattr(f.model.model, "forward", lambda *a, **k: pytest.fail("eager model invoked"))
+    f.interface.verify_graph = f.runner
+    before = snapshot(f.mgr)
+    for _ in range(2):
+        with pytest.raises(graph.VerifyGraphUnavailable):
+            f.interface.verify_multi_token(input_ids=ids, slot_indices=slots,
+                checkpoint_budget_bytes=10**9, mla_verify_inputs=metadata, capture_spec=spec)
+        assert f.interface._pending is None
+    assert not seen
+    assert all(torch.equal(a, b) for a, b in zip(before, pools(f.mgr)))
+    assert "using eager checkpoint verify" not in caplog.text
 
 
 def test_interface_logs_unprepared_graph_once_and_uses_eager(monkeypatch, caplog):
@@ -318,7 +481,7 @@ def test_interface_logs_unprepared_graph_once_and_uses_eager(monkeypatch, caplog
 def test_replay_refuses_before_mutating_state(monkeypatch, failure):
     f = graph_fixture(monkeypatch)
     with torch.no_grad():
-        f.runner.capture()
+        capture_graph(f.runner)
     ctx, seen = transaction(f, 1)
     before = snapshot(f.mgr)
     spec = f.capture_spec
@@ -344,7 +507,7 @@ def test_replay_refuses_before_mutating_state(monkeypatch, failure):
 def test_static_memory_estimate_matches_cpu_allocations(monkeypatch):
     f = graph_fixture(monkeypatch)
     with torch.no_grad():
-        f.runner.capture()
+        capture_graph(f.runner)
     assert f.runner.estimated_static_bytes == f.runner.allocated_bytes
 
 
@@ -402,10 +565,77 @@ def test_kda_preflight_finishes_before_any_moe_collective(monkeypatch):
     assert not f.moe_calls
 
 
+def test_prepare_allocates_every_bucket_before_collective_capture(monkeypatch):
+    f = graph_fixture(monkeypatch)
+    r = f.runner
+    with torch.no_grad():
+        r.prepare_capture()
+        r.validate_fused_kda()
+    assert not f.moe_calls
+    assert set(r.segment.contexts) == set(r.buckets)
+    assert set(r.segment.banks) == set(r.buckets)
+    assert set(r.segment.maps) == set(r.buckets)
+    assert set(r.segment.captures) == set(r.buckets)
+    contexts = dict(r.segment.contexts)
+    monkeypatch.setattr(r.pool, "setup", lambda: pytest.fail("late pool allocation"))
+    with torch.no_grad():
+        r.capture()
+        r.check_capture_budget()
+    assert r.segment.contexts == contexts
+    with pytest.raises(RuntimeError, match="captured once"):
+        r.capture()
+
+
+@pytest.mark.parametrize("stage", ["pool", "small_bucket", "registration", "budget"])
+def test_prepare_failures_remain_before_collectives_and_release(monkeypatch, stage):
+    f = graph_fixture(monkeypatch)
+    r = f.runner
+    def fail(*args, **kwargs):
+        raise torch.OutOfMemoryError("injected pre-collective allocation failure")
+
+    if stage == "pool":
+        monkeypatch.setattr(r.pool, "setup", fail)
+    elif stage == "small_bucket":
+        setup = r.segment.setup_static_buffers
+        def setup_bucket(bucket):
+            if bucket < max(r.buckets):
+                fail()
+            return setup(bucket)
+        monkeypatch.setattr(r.segment, "setup_static_buffers", setup_bucket)
+    elif stage == "registration":
+        monkeypatch.setattr(CpuGraphs, "register_segment", fail)
+    else:
+        monkeypatch.setattr(graph, "GRAPH_MEMORY_LIMIT_BYTES", 1)
+    with pytest.raises((torch.OutOfMemoryError, graph.VerifyGraphUnavailable)):
+        r.prepare_capture()
+    assert not f.moe_calls
+    r.release()
+    assert not r.segment.contexts and not r.pool._base
+    assert not f.mgr.has_sequence_state_item(graph.GRAPH_SCRATCH_SEQ_ID)
+
+
+def test_capture_requires_preparation(monkeypatch):
+    f = graph_fixture(monkeypatch)
+    with pytest.raises(RuntimeError, match="prepare verify graph capture"):
+        f.runner.capture()
+    assert not f.moe_calls
+
+
+def test_post_capture_reserved_budget_is_checked_separately(monkeypatch):
+    f = graph_fixture(monkeypatch)
+    r = f.runner
+    r.prepare_capture()
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *args: graph.GRAPH_MEMORY_LIMIT_BYTES)
+    with torch.no_grad():
+        r.capture()
+    with pytest.raises(graph.VerifyGraphUnavailable, match="additional CUDA reserved"):
+        r.check_capture_budget()
+
+
 def test_pending_offload_rows_survive_a_later_graph_replay(monkeypatch):
     f = graph_fixture(monkeypatch)
     with torch.no_grad():
-        f.runner.capture()
+        capture_graph(f.runner)
         first, seen = transaction(f, 3)
         hidden, taps = f.runner.replay(first, input_ids=torch.tensor([[1, 2, 3]] * 3), inputs_embeds=None,
                                       capture_spec=f.capture_spec, capture_buffers=None)
@@ -428,7 +658,7 @@ def test_pending_offload_rows_survive_a_later_graph_replay(monkeypatch):
         second.close()
 
 
-@pytest.mark.parametrize("stage", ["constructor", "preflight", "capture"])
+@pytest.mark.parametrize("stage", ["constructor", "prepare", "preflight", "budget"])
 def test_startup_runtime_errors_reach_consensus(monkeypatch, stage):
     events, warnings = [], []
     manager = SimpleNamespace(device=torch.device("cuda"),
@@ -446,11 +676,17 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, stage):
         def __init__(self, *a, **k):
             fail("constructor")
 
+        def prepare_capture(self):
+            fail("prepare")
+
         def validate_fused_kda(self):
             fail("preflight")
 
         def capture(self):
-            fail("capture")
+            events.append("capture")
+
+        def check_capture_budget(self):
+            fail("budget")
 
         def release(self):
             events.append("release")
@@ -467,7 +703,77 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, stage):
     assert len(warnings) == 1 and f"injected {stage}" in warnings[0]
     assert any(isinstance(event, str) and "OutOfMemoryError" in event for event in events)
     assert ("release" in events) == (stage != "constructor")
-    assert (events[0] is None) == (stage == "capture")
+    assert (events[0] is None) == (stage == "budget")
+    assert ("capture" in events) == (stage == "budget")
+
+
+@pytest.mark.parametrize("failure", [None, "peer_prepare", "peer_budget", "collective", "coverage"])
+def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, failure):
+    events, warnings = [], []
+    manager = SimpleNamespace(device=torch.device("cuda"),
+        get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
+    owner = SimpleNamespace(_graph_prepare_attempted=False, kda_state_manager=manager,
+        model=SimpleNamespace(model=SimpleNamespace(layers=[])), _warn_verify_graph=warnings.append,
+        verify_graph=None)
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
+    fatal = (graph.VerifyGraphUnavailable("coverage failure inside warmup") if failure == "coverage"
+             else RuntimeError("injected EP collective failure"))
+
+    class Runner:
+        def __init__(self, *a, **k):
+            events.append("construct")
+
+        def prepare_capture(self):
+            events.append("prepare")
+
+        def validate_fused_kda(self):
+            events.append("validate")
+
+        def capture(self):
+            events.append("capture")
+            if failure in ("collective", "coverage"):
+                raise fatal
+
+        def check_capture_budget(self):
+            events.append("budget")
+
+        def release(self):
+            events.append("release")
+
+    def agree(reason, device):
+        assert reason is None
+        events.append("consensus")
+        if (failure == "peer_prepare" and "capture" not in events
+                or failure == "peer_budget" and "capture" in events):
+            return f"rank 1: {failure}"
+        return None
+
+    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
+    monkeypatch.setattr(graph, "startup_graph_consensus", agree)
+    def prewarm():
+        return spec_target.KimiSpecTargetInterface.prewarm_verify_graphs(owner,
+            primary=object(), auxiliary=object(), width=4, max_batch=4,
+            max_seqlen=16, capture_spec=CaptureSpec(()))
+
+    expected = ["construct", "prepare", "validate", "consensus"]
+    if failure in ("collective", "coverage"):
+        with pytest.raises(type(fatal)) as caught:
+            prewarm()
+        assert caught.value is fatal
+        assert events == expected + ["capture", "release"]
+        assert "Fatal distributed Kimi verify graph capture failure" in caplog.text
+        assert not warnings and owner.verify_graph is None
+    elif failure == "peer_prepare":
+        assert prewarm() is False
+        assert events == expected + ["release"]
+        assert warnings == ["rank 1: peer_prepare"] and owner.verify_graph is None
+    else:
+        assert prewarm() is (failure is None)
+        assert events == expected + ["capture", "budget", "consensus"] + (
+            ["release"] if failure else [])
+        assert (owner.verify_graph is not None) is (failure is None)
+        assert warnings == (["rank 1: peer_budget"] if failure else [])
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
@@ -498,7 +804,7 @@ def test_worker_phase_switch_guard_recognizes_captured_spec_verify_graphs(monkey
 
     f = graph_fixture(monkeypatch)
     with torch.no_grad():
-        f.runner.capture()
+        capture_graph(f.runner)
     f.interface.verify_graph = f.runner
     assert f.interface.has_captured_verify_graphs is True
 
@@ -524,17 +830,20 @@ def test_worker_phase_switch_guard_recognizes_captured_spec_verify_graphs(monkey
         methods["_assert_decode_graph_state_kept"](worker, "prefill->decode")
 
 
-def test_verify_graph_replays_narrower_width_without_eager_fallback(monkeypatch):
+@pytest.mark.parametrize("width", [1, 2])
+@pytest.mark.parametrize("batch", [0, 2])
+def test_verify_graph_replays_narrower_width_without_eager_fallback(monkeypatch, width, batch):
     f = graph_fixture(monkeypatch)
     r = f.runner  # captured width=3
     with torch.no_grad():
-        r.capture()
-        ctx, _ = transaction(f, 2, width=1)
-        ids = torch.tensor([[3], [5]])
+        capture_graph(r)
+        bind_counts(monkeypatch, f.interface.model, (0, 2), width=width, tp_size=r.tp_size)
+        ctx, _ = transaction(f, batch, width=width)
+        ids = torch.arange(batch * width).reshape(batch, width)
         hidden, taps = r.replay(ctx, input_ids=ids, inputs_embeds=None,
                                 capture_spec=f.capture_spec, capture_buffers=None)
-        assert hidden.shape == (2, 1, 8)
-        assert all(t.shape == (2, 1, 8) for t in taps.values())
-        bucket = r.bucket_for_step(2)
-        assert r.segment.contexts[bucket].valid_token_widths[:2].tolist() == [1, 1]
+        assert hidden.shape == (batch, width, 8)
+        assert all(t.shape == (batch, width, 8) for t in taps.values())
+        bucket = r.bucket_for_step(batch, active_width=width)
+        assert r.segment.contexts[bucket].valid_token_widths[:batch].tolist() == [width] * batch
         ctx.close()

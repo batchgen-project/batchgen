@@ -40,13 +40,17 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed import ReduceOp
 
-from batchgen.attention.mla.paged_decode import decode_schedule, mla_paged_decode
+from batchgen.attention.mla.paged_decode import (
+    decode_schedule,
+    mla_paged_decode,
+)
 from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode
 from batchgen.cuda_graph.graph_manager import (
     BatchSizeBucketing,
     CUDAGraphManager,
     TensorSpec,
 )
+from batchgen.models.hy.hy_v4.fused_ops import fused_ihc_pre_rmsnorm
 from batchgen.models.hy.hy_v4.model import (
     hc_prepare_input,
     hy4_hc_post,
@@ -54,7 +58,6 @@ from batchgen.models.hy.hy_v4.model import (
     validate_capture_layers,
 )
 from batchgen.models.hy.hy_v4.moe_tp_reshard import balanced_row_split
-from batchgen.models.hy.hy_v4.fused_ops import fused_ihc_pre_rmsnorm
 from batchgen.models.hy.hy_v4.serving_attn import (
     absorb_q,
     bind_absorbed_kv_weights,
@@ -64,8 +67,8 @@ from batchgen.models.hy.hy_v4.serving_attn import (
     verify_row_metadata,
 )
 from batchgen.models.hy.hy_v4.serving_indexer import (
-    ensure_rotary_tables,
     dense_causal_topk,
+    ensure_rotary_tables,
     project_index_q_and_gates,
     quantize_index_q_and_fold_gates,
     write_decode_index_keys_fp8,
@@ -923,7 +926,9 @@ class HyV4DecodeStepGraph:
         from batchgen_kernels.attention.dsa.selected_page_table import (
             transform_selected_positions_out,
         )
-        from batchgen_kernels.triton.kv_cache import run_paged_kv_token_update_fused
+        from batchgen_kernels.triton.kv_cache import (
+            run_paged_kv_token_update_fused,
+        )
 
         bucket = st.bucket
         inner = self.model.model
@@ -1126,7 +1131,9 @@ class HyV4DecodeStepGraph:
                     num_splits=fa3_splits,
                 )
             elif use_triton_mla:
-                from batchgen_kernels.triton.mla_h8_decode import triton_mla_h8_decode
+                from batchgen_kernels.triton.mla_h8_decode import (
+                    triton_mla_h8_decode,
+                )
 
                 q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
                 o_latent, lse = triton_mla_h8_decode(
@@ -1373,12 +1380,7 @@ class HyV4DecodeStepGraph:
             raise ValueError("HY4 verify local rows exceed the agreed group token count")
         bucket = self.bucketing.get_padded_size(max(1, group_rows))
         if not self._ladder_captured:
-            logger.warning(
-                "HY4 verify graph was not prewarmed at startup; capturing the complete "
-                "dense+sparse ladder now (buckets=%s, max_width=%d)",
-                self.bucketing.bucket_sizes, self.verify_max_width,
-            )
-            self.prewarm_decode_graphs(primary_mgr=context.primary, aux_mgr=context.auxiliary)
+            raise RuntimeError("HY4 verify graph was not prewarmed before readiness (K1)")
         if not self._ladder_captured or self._graph_manager is None:
             raise RuntimeError("HY4 verify graph prewarm did not capture the complete ladder")
         self._require_signature(context.primary, context.auxiliary)

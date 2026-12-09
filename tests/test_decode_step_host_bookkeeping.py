@@ -134,7 +134,7 @@ def test_the_batched_append_receives_only_the_live_rows():
     (rows,) = _assign_to(fn, "rows")
     assert rows.lineno < call.lineno
     assert ast.unparse(rows.value.generators[0].ifs[0]) == (
-        "column < clamped[i] and (committed or not self._is_sequence_completed(seq))"
+        "column < clamped[i] and (not self._is_sequence_completed(seq))"
     )
     assert len(call.args) == 2
     for argument in call.args:

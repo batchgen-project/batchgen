@@ -7,21 +7,22 @@ invokes the single-token wrapper that mutates live recurrent state.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
-import logging
 
 import torch
 
 from batchgen.contracts.spec_algorithm import DraftParallelLayout
-from .layer_body import validate_hidden_capture
-from .spec_kda_validation import FusedVerifyValidation, bind_fused_verify_decode
+
 from .kda_spec_verify import (
     KDAVerifyInputs,
     kda_advance_accepted_only,
     kda_verify_step_readonly,
     kda_verify_step_with_checkpoints,
 )
+from .layer_body import validate_hidden_capture
+from .spec_kda_validation import FusedVerifyValidation, bind_fused_verify_decode
 
 MODULE_CONTRACT = {
     "purpose": "Compose Kimi speculative KDA and paged DSA verification behind the model seam.",
@@ -349,8 +350,11 @@ class KimiSpecTargetInterface:
     def prewarm_verify_graphs(self, *, primary, auxiliary, width, max_batch, max_seqlen,
                              capture_spec, buckets=(1, 2, 4, 8, 16, 32)):
         """Called by startup after real paged storage is bound, before readiness."""
-        from .verify_cuda_graph import (KimiVerifyGraphRunner, VerifyGraphUnavailable,
-                                        startup_graph_consensus)
+        from .verify_cuda_graph import (
+            KimiVerifyGraphRunner,
+            VerifyGraphUnavailable,
+            startup_graph_consensus,
+        )
 
         if self._graph_prepare_attempted:
             return
@@ -385,6 +389,7 @@ class KimiSpecTargetInterface:
             graph = KimiVerifyGraphRunner(self, width=width, buckets=available,
                                          metadata=metadata, capture_spec=capture_spec,
                                          context_factory=_VerifyContext)
+            graph.prepare_capture()
             graph.validate_fused_kda()
         except Exception as exc:
             # Even rank-local allocation/extension errors must join the startup
@@ -399,8 +404,19 @@ class KimiSpecTargetInterface:
             return False
         try:
             graph.capture()
+        except Exception:
+            # A peer may still be inside EP warmup. Reusing that communicator
+            # for refusal consensus can deadlock; let the worker pool fail.
+            logger.exception("Fatal distributed Kimi verify graph capture failure; aborting startup")
+            try:
+                graph.release()
+            except Exception:
+                logger.exception("Failed to release Kimi verify graph after fatal capture failure")
+            raise
+        try:
+            graph.check_capture_budget()
         except Exception as exc:
-            reason = f"verify graph capture {type(exc).__name__}: {exc}"
+            reason = f"verify graph post-capture {type(exc).__name__}: {exc}"
         reason = startup_graph_consensus(reason, manager.device)
         if reason is not None:
             graph.release()
@@ -533,17 +549,12 @@ class KimiSpecTargetInterface:
         try:
             graph_output = None
             if use_graph:
-                from .verify_cuda_graph import VerifyGraphUnavailable
-
                 if self.verify_graph is None:
                     self._warn_verify_graph(self._graph_unavailable_reason)
                 else:
-                    try:
-                        graph_output = self.verify_graph.replay(
-                            context, input_ids=input_ids, inputs_embeds=inputs_embeds,
-                            capture_spec=capture_spec, capture_buffers=capture_buffers)
-                    except VerifyGraphUnavailable as exc:
-                        self._warn_verify_graph(str(exc))
+                    graph_output = self.verify_graph.replay(
+                        context, input_ids=input_ids, inputs_embeds=inputs_embeds,
+                        capture_spec=capture_spec, capture_buffers=capture_buffers)
             if graph_output is None:
                 output = self.model.model(
                     input_ids=input_ids, inputs_embeds=inputs_embeds,

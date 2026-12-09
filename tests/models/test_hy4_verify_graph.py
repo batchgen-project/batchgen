@@ -11,13 +11,28 @@ import torch
 from torch import nn
 
 from batchgen.models.hy.hy_v4 import decode_cuda_graph as graphs
-from batchgen.models.hy.hy_v4 import serving_attn as sa, serving_indexer as si
+from batchgen.models.hy.hy_v4 import serving_attn as sa
+from batchgen.models.hy.hy_v4 import serving_indexer as si
 from batchgen.models.hy.hy_v4.model import HyV4IndexerProjections
-from batchgen.models.spec_verify_contexts import BoundedVerifyWriter, ServingVerifyContexts
-from batchgen.speculative.composition import AcceptedKVOffload, TargetVerifyAdapter
-from tests.models.test_hy4_spec_seam import tiny_config, bf16_model, install_page_transform, stub_module
-from tests.test_gpu_page_table_stability import GPUPagedKVCacheManager, GPUPagedKVConfig
+from batchgen.models.spec_verify_contexts import (
+    BoundedVerifyWriter,
+    ServingVerifyContexts,
+)
+from batchgen.speculative.composition import (
+    AcceptedKVOffload,
+    TargetVerifyAdapter,
+)
+from tests.models.test_hy4_spec_seam import (
+    bf16_model,
+    install_page_transform,
+    stub_module,
+    tiny_config,
+)
 from tests.speculative.test_hotpath_contracts import forbid_host_readback
+from tests.test_gpu_page_table_stability import (
+    GPUPagedKVCacheManager,
+    GPUPagedKVConfig,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -133,7 +148,9 @@ def native_doubles(monkeypatch, cfg):
         logical = si.dense_causal_topk(lengths, cfg.index_topk)
         physical, valid = torch.empty_like(logical), torch.empty_like(lengths)
         # Execute the same address transform used by sparse attention.
-        from batchgen_kernels.attention.dsa.selected_page_table import transform_selected_positions_out
+        from batchgen_kernels.attention.dsa.selected_page_table import (
+            transform_selected_positions_out,
+        )
         transform_selected_positions_out(table, lengths, logical, physical, valid, page_size=64)
         return attention(query[..., latent:], query[..., :latent], blocked, physical, valid, scale)
 
@@ -428,6 +445,7 @@ def test_prewarm_seals_both_regimes_and_never_reduces_ladder(monkeypatch, oom):
 @pytest.mark.parametrize("tap", [None, 0, 2])
 def test_manager_derives_verify_ladder_without_changing_vanilla(monkeypatch, dfly, tap):
     import importlib
+
     from batchgen.phase_lifecycle import PhaseEnterContext, PhaseKey
     from batchgen.speculative.algorithms.mtp import HyV4DflyConfig
     from batchgen.speculative.serving import native_config
@@ -472,24 +490,19 @@ def test_manager_derives_verify_ladder_without_changing_vanilla(monkeypatch, dfl
     assert manager._decode_graph.verify_group_tokens == 224
 
 
-def test_first_verify_captures_full_ladder_once_then_only_replays(monkeypatch, caplog):
+def test_first_verify_refuses_unprewarmed_ladder_without_capturing(monkeypatch):
     _, model, graph, primary, auxiliary, calls = graph_fixture(monkeypatch)
     graph._ladder_captured = False
-    def capture(**kwargs):
-        assert kwargs == dict(primary_mgr=primary, aux_mgr=auxiliary)
-        graph._ladder_captured = True
-        return True
-    prewarm = Mock(side_effect=capture)
+    prewarm = Mock(side_effect=AssertionError("late graph capture"))
     monkeypatch.setattr(graph, "prewarm_decode_graphs", prewarm)
     context = sa.HyV4VerifyGraphContext(primary, auxiliary, 8, Mock(), {})
-    for _ in range(2):
-        with torch.no_grad():
-            model.verify_forward(torch.ones(2, 7, dtype=torch.int64),
-                prefix_lengths=torch.tensor([0, 1], dtype=torch.int32),
-                verify_context=context, capture_layer_indices=(0, 2))
-    assert prewarm.call_count == 1
-    assert len(calls) == 2
-    assert caplog.text.count("capturing the complete dense+sparse ladder now") == 1
+    with torch.no_grad(), pytest.raises(RuntimeError, match=r"not prewarmed before readiness \(K1\)"):
+        model.verify_forward(torch.ones(2, 7, dtype=torch.int64),
+            prefix_lengths=torch.tensor([0, 1], dtype=torch.int32),
+            verify_context=context, capture_layer_indices=(0, 2))
+    prewarm.assert_not_called()
+    assert not calls
+    assert not graph._ladder_captured
 
 
 def test_vanilla_body_uses_fixed_slots_without_staging_verify_masks(monkeypatch):

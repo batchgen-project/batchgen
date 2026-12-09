@@ -72,10 +72,17 @@ class ServingSpecPolicy:
         self.control = control
         self.max_draft_k = max_draft_k
 
-    def decide_draft_k(self, step_id, active_count, capability):
+    def propose_draft_k(self, step_id, active_count, capability):
         capability = replace(capability, max_draft_k=min(capability.max_draft_k, self.max_draft_k))
         depth = self.policy.decide_draft_k(step_id, active_count, capability)
-        return depth if self.control is None else self.control.choose_depth(depth, active_count)
+        return depth if active_count else capability.max_draft_k
+
+    def decide_draft_k(self, step_id, active_count, capability):
+        if self.control is None:
+            return self.propose_draft_k(step_id, active_count, capability)
+        # Freeze the voted decision. Retirement between vote and launch must
+        # not run the adaptive policy again and diverge across DP groups.
+        return min(capability.max_draft_k, self.max_draft_k, self.control.agreed_depth)
 
     def on_step_retired(self, *args):
         self.policy.on_step_retired(*args)
@@ -268,6 +275,8 @@ class ServingSpecRuntime:
         with torch.inference_mode(False):
             self._completion_staging = tuple(torch.empty(max_rows, dtype=torch.bool, device="cpu",
                                                          pin_memory=self.device.type == "cuda") for _ in range(2))
+            self._completion_lengths = tuple(torch.empty(max_rows, dtype=torch.int32, device="cpu",
+                                                         pin_memory=self.device.type == "cuda") for _ in range(2))
         self._completion_slot = 0
         self.contexts_factory = contexts_factory
         self.contexts = None
@@ -404,6 +413,8 @@ class ServingSpecRuntime:
         if any(not 0 < p <= 1 for p in top_ps):
             raise ValueError("invalid per-request speculative sampling parameters")
         self.algorithm.sampling = "stochastic" if any(t > 0 for t in temperatures) else "greedy"
+        if self.control is not None:
+            self.control.validate_sampling(self.algorithm.sampling)
         self.algorithm.sampling_parameters = (
             torch.tensor(temperatures, dtype=torch.float32, device=self.device),
             torch.tensor(top_ps, dtype=torch.float32, device=self.device),
@@ -531,12 +542,20 @@ class ServingSpecRuntime:
     def publish_cpu_completion(self, flags):
         state = self.executor.state
         host = self._completion_staging[self._completion_slot][:len(flags)]
+        lengths = self._completion_lengths[self._completion_slot][:len(flags)]
         self._completion_slot = (self._completion_slot + 1) % 2
-        for row, flag in enumerate(flags):
+        for row, (sid, flag) in enumerate(zip(state.batch_key, flags, strict=True)):
             host[row] = flag
+            lengths[row] = self.sequences[sid].current_context_length - 1
         mask = host.to(self.device, non_blocking=True)
         finished = state.row_finished_mask | mask
+        # A CPU stop can shorten an already committed device block. Its KV
+        # and recurrent storage will be reclaimed, not resumed. Close the
+        # logical bounds at the visible prefix, including for an already
+        # launched lookahead step that must retire with zero visible tokens.
+        cache_seqlens = torch.where(mask, lengths.to(self.device, non_blocking=True), state.cache_seqlens)
         self.executor.state = replace(state, row_finished_mask=finished,
+                                      cache_seqlens=cache_seqlens,
                                       remaining_budget=torch.where(finished, 0, state.remaining_budget))
 
     def on_sequences_evicted(self, ids):

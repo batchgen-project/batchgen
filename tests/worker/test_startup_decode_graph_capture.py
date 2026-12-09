@@ -72,6 +72,7 @@ _METHOD_NAMES = [
     "_record_decode_graph_capture",
     "_whole_model_decode_graphs_requested",
     "_manager_decode_graphs_persist",
+    "_manager_verify_graphs_persist",
     "_manager_decode_prewarm_compiles_kernels",
     "_prewarm_startup_decode_jit",
 ]

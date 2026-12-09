@@ -743,6 +743,7 @@ class PerStepOverlapController:
         admit_count=0,
         evict_count=0,
         propose_compaction=True,
+        proposed_draft_k=0,
     ) -> StepControlVote:
         self._guard(batch_key, row_epochs)
         if self._pending is not None:
@@ -772,6 +773,7 @@ class PerStepOverlapController:
             admit_count,
             evict_count,
             compaction is not None,
+            proposed_draft_k=proposed_draft_k,
         )
         handle = self.transport.submit_vote(vote)
         self._pending = (handle, vote, batch_key, row_epochs, compaction)

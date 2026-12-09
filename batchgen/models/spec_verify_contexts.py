@@ -6,12 +6,11 @@ from contextvars import ContextVar
 
 import torch
 
+from batchgen.contracts.spec_algorithm import CapturedHiddenStates, CaptureSpec
 from batchgen.models.glm.glm5.releases import speculative_model_algorithms
 
-from batchgen.contracts.spec_algorithm import CaptureSpec, CapturedHiddenStates
-
 MODULE_CONTRACT = {
-    "purpose": "Bind target verification to bounded primary and auxiliary paged KV writes.",
+    "purpose": "Bind synchronized verify counts and bounded primary and auxiliary paged KV writes.",
     "state_lifetime": "phase",
     "owned_mutable_state": ("_gpt_context", "ServingVerifyContexts.last_topk"),
     "allowed_collaborators": (
@@ -33,8 +32,19 @@ def current_gpt_verify_context():
     return _gpt_context.get()
 
 
-def bind_serving_spec_counts(*, model_name, manager, counts, device, host_counts=None):
+def bind_serving_spec_counts(*, model_name, manager, counts, device, host_counts=None,
+                             width=None, max_group_rows=None):
     """Bind a host-known token layout without a device scalar readback."""
+    rows = max_group_rows if max_group_rows is not None else (max(counts, default=0) // width if width else None)
+    if rows is not None and hasattr(manager, "set_spec_verify_group_rows"):
+        manager.set_spec_verify_group_rows(rows)
+    model = getattr(manager, "model", None)
+    if model is not None:
+        # The model seam and parallel manager share this model, not their KDA
+        # storage manager. Preserve unrounded host counts for legacy callers
+        # that do not pass width; replay supplies the active transaction width.
+        # Replace both fields on every binding so an earlier width cannot leak.
+        model._spec_verify_counts = (tuple(counts), rows)
     group_size = getattr(manager, "attn_tp_size", 1)
     if hasattr(manager, "set_num_tokens_per_rank"):
         manager.set_num_tokens_per_rank((max(counts, default=0) + group_size - 1) // group_size)
@@ -280,7 +290,9 @@ class ServingVerifyContexts:
             )
         if name in ("hy4-a49b", "hy4", "hy4-fp8"):
             if ids.is_cuda:
-                from batchgen.models.hy.hy_v4.serving_attn import HyV4VerifyGraphContext
+                from batchgen.models.hy.hy_v4.serving_attn import (
+                    HyV4VerifyGraphContext,
+                )
 
                 return dict(prefix_lengths=view.state.cache_seqlens,
                             valid_token_widths=view.write_widths,
@@ -333,7 +345,10 @@ class ServingVerifyContexts:
         self.last_topk["target"] = None if indices is None else indices.to(torch.int32)
 
     def _hy_contexts(self, view, writer):
-        from batchgen.models.hy.hy_v4.serving_attn import HyV4VerifyAttentionContext, verify_causal_lengths
+        from batchgen.models.hy.hy_v4.serving_attn import (
+            HyV4VerifyAttentionContext,
+            verify_causal_lengths,
+        )
 
         width = view.draft_k + 1
         positions = verify_causal_lengths(view.state.cache_seqlens, width) - 1
@@ -381,7 +396,10 @@ class ServingVerifyContexts:
 
     def _hy_select(self, view, writer, idx, module, q, hidden, cos, sin, lengths, *, positions=None):
         from batchgen.models.hy.hy_v4.serving_indexer import (
-            ensure_rotary_tables, write_decode_index_keys_fp8, score_decode_long_rows, dense_causal_topk,
+            dense_causal_topk,
+            ensure_rotary_tables,
+            score_decode_long_rows,
+            write_decode_index_keys_fp8,
         )
 
         aux, _, table = self.auxiliary.get_layer_kv_with_scoring_page_table(idx)
@@ -432,7 +450,10 @@ class NativePagedDraftCache:
         self._cursor_metadata = {}
 
     def configure_capacity(self, tokens):
-        from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager, GPUPagedKVConfig
+        from batchgen.kv_cache.gpu_paged_kv_manager import (
+            GPUPagedKVCacheManager,
+            GPUPagedKVConfig,
+        )
         if self.manager is not None:
             return
         page = 64
@@ -578,7 +599,10 @@ def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_inpu
     spec = layer_indices if isinstance(layer_indices, CaptureSpec) else CaptureSpec(tuple(layer_indices))
     layer_indices = spec.target_layer_ids
     if spec.stream_kind == "attn_res":
-        from batchgen.models.moonshotai.kimi_linear.layer_body import capture_kimi_hidden, validate_hidden_capture
+        from batchgen.models.moonshotai.kimi_linear.layer_body import (
+            capture_kimi_hidden,
+            validate_hidden_capture,
+        )
 
         validate_hidden_capture(len(model.model.layers), layer_indices, capture_spec=spec)
         if not getattr(model.model, "use_attn_residuals", False):

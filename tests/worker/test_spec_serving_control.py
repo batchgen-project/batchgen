@@ -1,0 +1,125 @@
+"""CPU checks of speculative boundary ownership and host-only depth choices."""
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from batchgen.contracts.spec_algorithm import SpecCapability
+from batchgen.speculative.serving import ServingSpecPolicy
+from batchgen.worker.spec_serving_stepper import SpecServingControl
+
+
+def control(**kwargs):
+    return SpecServingControl(**(dict(
+        world_size=4, process_group=object(), tp_size=2, tp_group=object(),
+        bind_counts=lambda counts, host_counts: None,
+        begin_forward=Mock(), end_forward=Mock(), max_draft_k=9,
+    ) | kwargs))
+
+
+def test_voted_depth_is_frozen_until_next_commit_including_empty_rank(monkeypatch):
+    ctl = control()
+    monkeypatch.setattr(ctl, '_gather', lambda value: [value] * 4)
+    ctl.bind_rows(2)
+    assert ctl.agreed_depth == 9
+    policy = ServingSpecPolicy(ctl, 9)
+    capability = SpecCapability(9)
+    assert policy.propose_draft_k(0, 2, capability) == 9
+    ctl.apply_agreed_draft_k(3)
+    policy.policy.acceptance_ema = 0
+    monkeypatch.setattr(ctl, '_gather', Mock(side_effect=AssertionError('hot-path collective')))
+    ctl.begin_step()
+    assert policy.decide_draft_k(0, 2, capability) == 3
+    assert policy.decide_draft_k(0, 0, capability) == 3
+    assert ctl.choose_depth(9, 2) == 3
+    assert policy.propose_draft_k(1, 2, capability) == 0
+    assert policy.propose_draft_k(2, 0, capability) == 9
+    ctl.end_step()
+    monkeypatch.setattr(ctl, '_gather', lambda value: [value] * 4)
+    ctl.bind_rows(0)
+    assert ctl.agreed_depth == 9
+
+
+@pytest.mark.parametrize('extra', [(), ('width',), ('max_group_rows',), ('width', 'max_group_rows')])
+def test_bind_tokens_passes_only_supported_geometry(extra):
+    seen = []
+    # Real keyword-only signatures, including the legacy two-argument stub.
+    args = ', '.join(('counts', 'host_counts', *extra))
+    namespace = {'seen': seen}
+    exec(f'def bind(*, {args}):\n    seen.append(locals())', namespace)
+    ctl = control(bind_counts=namespace['bind'])
+    ctl._gather = lambda value: [2, 2, 5, 5]
+    ctl.bind_rows(2)
+    ctl.begin_step()
+    ctl.bind_tokens(8, width=4)
+    assert seen[0]['counts'] == (8, 8, 20, 20)
+    assert seen[0]['host_counts'].tolist() == [8, 8, 20, 20]
+    if 'width' in extra:
+        assert seen[0]['width'] == 4
+    if 'max_group_rows' in extra:
+        assert seen[0]['max_group_rows'] == 5
+
+
+def test_boundary_nccl_uses_borrowed_stream_and_rejects_active_step(monkeypatch):
+    class Group:
+        pass
+    group = Group()
+    active, gathers, waits = [], [], []
+    stream = SimpleNamespace(synchronize=lambda: waits.append('boundary'))
+
+    @contextmanager
+    def stream_context(selected):
+        assert selected is stream
+        active.append(selected)
+        yield
+        active.pop()
+
+    def gather(out, value, *, group):
+        assert active == [stream]
+        gathers.append(group)
+        for result in out:
+            result.copy_(value)
+
+    ctl = control(process_group=group, stream=stream)
+    ctl.device = torch.device('cuda')
+    empty = torch.empty
+    monkeypatch.setattr(torch, 'empty', lambda shape, **kw: empty(shape, dtype=kw['dtype'], device='cpu'))
+    monkeypatch.setattr(torch.distributed, 'ProcessGroup', Group)
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'get_backend', lambda group: 'nccl')
+    monkeypatch.setattr(torch.distributed, 'all_gather', gather)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'stream', stream_context)
+    monkeypatch.setattr(torch.cuda, 'Stream', Mock(side_effect=AssertionError('new stream')))
+    ctl.bind_rows(2)
+    assert ctl.history_width(7) == 7
+    assert gathers == [group, group] and waits == ['boundary', 'boundary']
+    ctl.begin_step()
+    for call in (lambda: ctl.bind_rows(2), lambda: ctl.history_width(7), lambda: ctl._gather(1)):
+        with pytest.raises(RuntimeError, match='during a step'):
+            call()
+    assert len(gathers) == 2
+
+
+@pytest.mark.parametrize('modes', [(0, 1, 1, 1), (0, 0, 0, 1)])
+def test_sampling_rejects_disagreement_within_any_tp_group(modes):
+    ctl = control()
+    ctl._gather = lambda value: modes
+    with pytest.raises(ValueError, match='TP peers disagree on sampling mode'):
+        ctl.validate_sampling('greedy')
+
+
+def test_sampling_allows_different_dp_groups_and_broadcasts_only_to_tp(monkeypatch):
+    groups = [object(), object()]
+    broadcasts = []
+    monkeypatch.setattr(torch.distributed, 'broadcast', lambda samples, **kw: broadcasts.append(kw))
+    for rank in range(4):
+        ctl = control(rank=rank, tp_group=groups[rank // 2])
+        ctl._gather = lambda value: [0, 0, 1, 1]
+        ctl.validate_sampling('greedy' if rank < 2 else 'stochastic')
+        if rank >= 2:
+            ctl.uniform((2, 4), device='cpu')
+            ctl.uniform((0, 4), device='cpu')
+    assert broadcasts == [dict(src=2, group=groups[1])] * 2

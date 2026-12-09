@@ -3263,21 +3263,19 @@ class BatchGenWorker:
 			raise ValueError("readback count rows do not match tokens")
 		control = getattr(self, "_decode_step_scheduler", None)
 		executor = None if control is None else control.executor
-		committed = getattr(executor, "counts_already_committed", False)
 		clamped = []
 		for seq, live, tokens, raw in zip(step.batch_sequences, step.row_active, token_ids, counts):
-			already_done = self._is_sequence_completed(seq)
 			if live and step.advanced:
 				# Undo the known vanilla forecast before applying the shared clamp.
 				seq.rebase_decoded_length(seq.decoded_length - 1)
 			count, _, _ = CompletionHandler.clamp_accepted_tokens_for_sequence(
 				self._make_completion_context(), seq, tokens, raw,
 			)
-			clamped.append((0 if already_done else raw) if committed else (count if live else 0))
+			clamped.append(count if live else 0)
 		accepted = [0] * len(step.batch_sequences)
 		for column in range(max(clamped, default=0)):
 			rows = [i for i, seq in enumerate(step.batch_sequences)
-				if column < clamped[i] and (committed or not self._is_sequence_completed(seq))]
+				if column < clamped[i] and not self._is_sequence_completed(seq)]
 			self._append_trajectory_tokens(
 				[step.batch_sequences[i] for i in rows],
 				[token_ids[i][column] for i in rows],
@@ -8328,7 +8326,8 @@ class BatchGenWorker:
 		self._spec_runtime.control = SpecServingControl(
 			world_size=self.world_size, device=self.torch_device,
 			rank=self.rank, tp_group=getattr(self.parallel_manager, "attn_tp_group", None),
-			process_group=getattr(self._step_control_transport, "process_group", None),
+			process_group=getattr(self._step_boundary_transport, "process_group", None),
+			stream=getattr(self._step_boundary_transport, "_stream", None),
 			tp_size=self._decode_attn_tp_size(), max_draft_k=self.max_step_tokens - 1,
 			bind_counts=functools.partial(bind_serving_spec_counts,
 				model_name=self._spec_settings.model_name, manager=self.parallel_manager, device=self.torch_device),

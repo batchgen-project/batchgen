@@ -1,12 +1,17 @@
 """Serving protocol adapter with externally retired token/count readback."""
 from __future__ import annotations
 
+import inspect
 from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
-from batchgen.worker.async_dma_channel import NativeTaskResult, TaskCompletionEvent
+
+from batchgen.worker.async_dma_channel import (
+    NativeTaskResult,
+    TaskCompletionEvent,
+)
 
 MODULE_CONTRACT = {
     "purpose": "Connect a composed multi-token runtime to serving row rebinding and CPU readback retirement.",
@@ -19,25 +24,29 @@ MODULE_CONTRACT = {
 class SpecServingControl:
     """Agree on host-known launch geometry before model collectives execute.
 
-    Row counts cross the control group only at membership boundaries.
-    Draft depth is agreed by every rank before each step's model collectives.
+    Row counts cross the boundary group only at drained membership boundaries.
+    Draft depth arrives from the scheduler's existing asynchronous step vote.
     Each forward derives its token counts from those rows and a shared width.
     """
     def __init__(self, *, world_size, process_group, tp_size, bind_counts,
-                 begin_forward, end_forward, max_draft_k, rank=0, tp_group=None, device="cpu"):
+                 begin_forward, end_forward, max_draft_k, rank=0, tp_group=None, device="cpu", stream=None):
 
         self.world_size, self.process_group, self.tp_size = world_size, process_group, tp_size
         self.device = torch.device(device)
         with torch.inference_mode(False):
             self._gather_host = torch.empty((world_size,), dtype=torch.int64, device="cpu")
-        self._gather_stream = None
+        self._gather_stream = stream
         self._gather_pinned = None
         self._gather_local_pinned = None
         self._gather_local_dev = None
         self._gather_dev_list = None
         self.bind_counts = bind_counts
+        parameters = inspect.signature(bind_counts).parameters
+        self._bind_geometry = tuple(name for name in ("width", "max_group_rows")
+            if name in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()))
         self.begin_forward, self.end_forward = begin_forward, end_forward
         self.max_draft_k = max_draft_k
+        self.agreed_depth = max_draft_k
         self.rank, self.tp_group = rank, tp_group
         with torch.inference_mode(False):
             self._count_staging = torch.empty((2, 2 * max_draft_k + 4, world_size), dtype=torch.int64,
@@ -50,6 +59,8 @@ class SpecServingControl:
             raise ValueError("speculative sampling requires the attention TP group")
 
     def _gather(self, value):
+        if self._decode_active:
+            raise RuntimeError("speculative boundary gather cannot run during a step")
         if self.world_size == 1:
             return [value]
         gather_device = "cpu"
@@ -59,8 +70,9 @@ class SpecServingControl:
             gather_device = self.device
         cuda_mod = getattr(torch, "cuda", None)
         if gather_device != "cpu" and cuda_mod is not None and cuda_mod.is_available():
-            if self._gather_stream is None:
-                self._gather_stream = cuda_mod.Stream(device=self.device)
+            if self._gather_stream is None or self.process_group is None:
+                raise ValueError("NCCL speculative boundaries require the boundary transport's group and stream")
+            if self._gather_pinned is None:
                 with torch.inference_mode(False):
                     self._gather_pinned = torch.empty(
                         (self.world_size,), dtype=torch.int64, device="cpu", pin_memory=True
@@ -100,11 +112,24 @@ class SpecServingControl:
             if len(set(counts[start:start + self.tp_size])) != 1:
                 raise ValueError("speculative TP peers disagree on model input rows")
         self._row_counts = counts
+        self.agreed_depth = self.max_draft_k
 
     def choose_depth(self, depth, active_count):
-        # Called on every step, including empty ranks: abstain with the maximum
-        # depth so all peers execute the same target and native collectives.
-        return min(self._gather(depth if active_count else self.max_draft_k))
+        return min(depth if active_count else self.max_draft_k, self.agreed_depth)
+
+    def apply_agreed_draft_k(self, depth):
+        if type(depth) is not int or not 0 <= depth <= self.max_draft_k:
+            raise ValueError("agreed draft depth exceeds the serving capability")
+        self.agreed_depth = depth
+
+    def validate_sampling(self, mode):
+        """Only TP peers share random draws; different DP groups may differ."""
+        if mode not in ("greedy", "stochastic"):
+            raise ValueError("invalid speculative sampling mode")
+        modes = self._gather(int(mode == "stochastic"))
+        for start in range(0, len(modes), self.tp_size):
+            if len(set(modes[start:start + self.tp_size])) != 1:
+                raise ValueError("speculative TP peers disagree on sampling mode")
 
     def history_width(self, width):
         return max(self._gather(width))
@@ -133,7 +158,9 @@ class SpecServingControl:
             self._count_call += 1
             for rank, value in enumerate(counts):
                 host[rank] = value
-        self.bind_counts(counts=tuple(counts), host_counts=host)
+        geometry = dict(width=width, max_group_rows=max(self._row_counts, default=0))
+        self.bind_counts(counts=tuple(counts), host_counts=host,
+                         **{name: geometry[name] for name in self._bind_geometry})
 
     def uniform(self, shape, *, device):
         samples = torch.rand(shape, device=device)
@@ -145,8 +172,6 @@ class SpecServingControl:
 class SpecServingStepper:
     # A CPU repetition verdict must precede the following KDA commit. The
     # caller polls the existing copy event before launching that next step.
-    counts_already_committed = True
-
     def __init__(self, *, runtime, inputs, max_step_tokens):
         self.runtime, self.inputs = runtime, inputs
         self.max_step_tokens = max_step_tokens
@@ -161,6 +186,14 @@ class SpecServingStepper:
             sequences, batch_key=batch_key, row_epochs=row_epochs,
             model_context_length=model_context_length,
         )
+
+    def propose_next_draft_k(self, step_id):
+        return self.executor.policy.propose_draft_k(
+            step_id, len(self.executor.state.batch_key), self.executor.algorithm.capability,
+        )
+
+    def apply_agreed_draft_k(self, depth):
+        self.runtime.control.apply_agreed_draft_k(depth)
 
     def prepare_step(self, plan):
         if self.executor is None:

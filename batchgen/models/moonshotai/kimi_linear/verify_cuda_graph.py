@@ -6,12 +6,20 @@ import logging
 import torch
 
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates
-from batchgen.cuda_graph.graph_manager import BatchSizeBucketing, CUDAGraphManager
+from batchgen.cuda_graph.graph_manager import (
+    BatchSizeBucketing,
+    CUDAGraphManager,
+)
 from batchgen.moe.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
+
 from .cuda_graph_segments import GRAPH_SCRATCH_SEQ_ID, KimiLinearDecodeGraph
 from .dsa_decode import KimiDsaGraphStep
 from .layer_body import validate_capture_buffers, validate_hidden_capture
-from .moe_cuda_graph_segments import K3MoEGraphBufferPool, K3MoEGraphSegment, k3_moe_graph_buckets
+from .moe_cuda_graph_segments import (
+    K3MoEGraphBufferPool,
+    K3MoEGraphSegment,
+    k3_moe_graph_buckets,
+)
 from .spec_kda_validation import storage_id
 from .verify_graph_segment import KimiVerifyGraphSegment
 
@@ -38,7 +46,7 @@ GRAPH_MEMORY_LIMIT_BYTES = 4 * 1024**3
 
 
 class VerifyGraphUnavailable(RuntimeError):
-    """A named capability/shape miss, reported before choosing eager verify."""
+    """A startup capability miss or a fatal captured-graph runtime violation."""
 
 
 def tensor_signature(tensor):
@@ -46,18 +54,27 @@ def tensor_signature(tensor):
     return KimiLinearDecodeGraph._tensor_signature(tensor)
 
 
-def verify_bucket(batch, width, tp_size, num_tokens_per_rank, buckets):
+def verify_bucket(batch, width, tp_size, num_tokens_per_rank, buckets, *,
+                  active_width=None, max_group_rows=None):
     """Choose from the synchronized EP maximum, including empty local groups.
 
-    The host count has already been rounded up by TP. Its product with TP is
-    an upper bound on the largest replicated token batch, so round that bound
-    up to whole sequences as well. Local batch sizes must never pick the rung.
+    Exact group rows avoid TP rounding slack. Legacy callers only providing
+    the rounded TP token count use the active width to recover an upper bound.
+    Captured token geometry always uses the full graph width.
     """
-    if num_tokens_per_rank is None or num_tokens_per_rank <= 0:
+    w_active = width if active_width is None else active_width
+    if type(w_active) is not int or not 1 <= w_active <= width:
+        raise ValueError("active verify width must lie within the captured width")
+    if max_group_rows is not None:
+        if type(max_group_rows) is not int or max_group_rows < 0:
+            raise ValueError("max_group_rows must be a nonnegative int")
+        needed = max_group_rows
+    elif num_tokens_per_rank is None or num_tokens_per_rank <= 0:
         # A skipped count binding is a rank-local protocol failure. Falling
         # back here could mix eager and graph EP collective shapes.
         raise RuntimeError("missing synchronized num_tokens_per_rank")
-    needed = (num_tokens_per_rank * tp_size + width - 1) // width
+    else:
+        needed = (num_tokens_per_rank * tp_size + w_active - 1) // w_active
     if batch > needed:
         raise ValueError("local verify batch exceeds synchronized EP token capacity")
     for bucket in buckets:
@@ -221,6 +238,7 @@ class KimiVerifyGraphRunner:
                                               dtype=self.dtype, device=self.device)
         self.segment = KimiVerifyGraphSegment(self, context_factory)
         self.graphs = None
+        self._capture_started = False
         self.storage_signature = self._storage_signature(metadata)
         self.allocated_bytes = 0
         self.cuda_reserved_bytes = 0
@@ -259,11 +277,13 @@ class KimiVerifyGraphRunner:
             ctx._fused_checkpoint_verify(attn, tuple(p[physical] for p in self.pools),
                                          physical, mixed, g, beta, z)
 
-    def capture(self):
+    def prepare_capture(self):
+        """Allocate every local static bucket before startup EP consensus."""
         if self.graphs is not None:
-            raise RuntimeError("verify graphs are captured once before readiness")
-        before = self.reserved_before
+            raise RuntimeError("verify graph capture is prepared once before readiness")
         self.pool.setup()
+        for bucket in self.buckets:
+            self.segment.setup_static_buffers(bucket)
         pinned = []
         for segment in self.moe_segments.values():
             # Preserve eager router arithmetic: slab fusion changes near-tie rounding.
@@ -281,11 +301,27 @@ class KimiVerifyGraphRunner:
         self.graphs = CUDAGraphManager(BatchSizeBucketing(list(self.buckets)), device=self.device)
         self.graphs.WARMUP_ITERATIONS = self.graphs.WARMUP_ITERATIONS_SUBSEQUENT = 2
         self.graphs.register_segment("kimi_verify", self.segment)
+        self.allocated_bytes = self.static_bytes()
+        if self.allocated_bytes + self.result_bytes >= GRAPH_MEMORY_LIMIT_BYTES:
+            raise VerifyGraphUnavailable(
+                f"verify static buffers and one result require "
+                f"{self.allocated_bytes + self.result_bytes} bytes; limit is 4 GiB")
+
+    def capture(self):
+        """Run the collective phase; any exception here is fatal to startup."""
+        if self.graphs is None:
+            raise RuntimeError("prepare verify graph capture before startup consensus")
+        if self._capture_started:
+            raise RuntimeError("verify graphs are captured once before readiness")
+        self._capture_started = True
         # Every EP rank captures the same ordered ladder; the shared graph pool
         # may reuse memory because only one verify transaction can be live.
         self.graphs.warmup_and_capture_buckets(list(reversed(self.buckets)))
+
+    def check_capture_budget(self):
+        """Check local overhead after collective capture returned successfully."""
         self.allocated_bytes = self.static_bytes()
-        self.cuda_reserved_bytes = max(0, torch.cuda.memory_reserved(self.device) - before)
+        self.cuda_reserved_bytes = max(0, torch.cuda.memory_reserved(self.device) - self.reserved_before)
         if max(self.allocated_bytes, self.cuda_reserved_bytes) + self.result_bytes >= GRAPH_MEMORY_LIMIT_BYTES:
             raise VerifyGraphUnavailable(
                 f"verify graph overhead exceeds 4 GiB: static={self.allocated_bytes} bytes, "
@@ -309,6 +345,7 @@ class KimiVerifyGraphRunner:
         self.segment.captures.clear()
         self.work = self.staging = ()
         self.attention_staging = None
+        self._pinned_weights = ()
         if self._owns_scratch_slot:
             self.owner.kda_state_manager.release_sequence_states([GRAPH_SCRATCH_SEQ_ID])
             self._owns_scratch_slot = False
@@ -330,21 +367,30 @@ class KimiVerifyGraphRunner:
                 tensors.extend(graph.static_inputs.values())
         return sum({storage_id(t): t.untyped_storage().nbytes() for t in tensors}.values())
 
-    def bucket_for_step(self, batch):
+    def bucket_for_step(self, batch, active_width=None):
+        binding = getattr(self.owner.model, "_spec_verify_counts", None)
+        max_group_rows = None
+        if binding is not None:
+            counts, max_group_rows = binding
+            if max_group_rows is None:
+                w_active = self.width if active_width is None else active_width
+                if type(w_active) is not int or not 1 <= w_active <= self.width:
+                    raise ValueError("active verify width must lie within the captured width")
+                max_group_rows = max(counts, default=0) // w_active
         return verify_bucket(batch, self.width, self.tp_size,
-                             ResidentEPMXFP4MoELayer.num_tokens_per_rank, self.buckets)[0]
+                             ResidentEPMXFP4MoELayer.num_tokens_per_rank, self.buckets,
+                             active_width=active_width, max_group_rows=max_group_rows)[0]
 
     def replay(self, context, *, input_ids, inputs_embeds, capture_spec, capture_buffers):
-        # Capability fallbacks must be rank-uniform: width/capture/table/writer
-        # configuration is shared, and the bucket uses synchronized EP counts.
-        # Rank-local storage/count protocol violations are hard errors.
+        # A captured graph is a startup-wide decision. Every replay violation
+        # is fatal; no rank may switch to eager while peers replay collectives.
         if self.graphs is None:
             raise VerifyGraphUnavailable("verify graphs were not captured before readiness")
         if not 1 <= context.width <= self.width:
             raise VerifyGraphUnavailable(f"verify width {context.width} exceeds captured width {self.width}")
         if capture_spec != self.capture_spec:
             raise VerifyGraphUnavailable("hidden capture specification differs from startup capture")
-        bucket = self.bucket_for_step(context.batch)
+        bucket = self.bucket_for_step(context.batch, active_width=context.width)
         if self._storage_signature(context.mla_inputs) != self.storage_signature:
             raise RuntimeError("verify graph KV/KDA storage or geometry changed after startup capture")
         for idx, inputs in context.mla_inputs.items():
