@@ -23,6 +23,13 @@ from .kda_spec_verify import (
 )
 from .layer_body import validate_hidden_capture
 from .spec_kda_validation import FusedVerifyValidation, bind_fused_verify_decode
+from .verify_cuda_graph import (
+    KimiVerifyGraphRunner,
+    VerifyGraphUnavailable,
+    prepare_startup_consensus_group,
+    startup_graph_consensus,
+    synchronized_verify_rows,
+)
 
 MODULE_CONTRACT = {
     "purpose": "Compose Kimi speculative KDA and paged DSA verification behind the model seam.",
@@ -158,7 +165,6 @@ class _VerifyContext:
 
     def _fused_unavailable(self, reason, *, cause=None):
         if self.require_fused:
-            from .verify_cuda_graph import VerifyGraphUnavailable
             raise VerifyGraphUnavailable(f"fused KDA {reason}") from cause
         detail = f"{reason}: {_safe_format_exc(cause)}" if cause is not None else reason
         _warn_fused_verify_gap(detail)
@@ -396,13 +402,6 @@ class KimiSpecTargetInterface:
     def prewarm_verify_graphs(self, *, primary, auxiliary, width, max_batch, max_seqlen,
                              capture_spec, buckets=None) -> bool:
         """Called by startup after real paged storage is bound, before readiness."""
-        from .verify_cuda_graph import (
-            KimiVerifyGraphRunner,
-            VerifyGraphUnavailable,
-            prepare_startup_consensus_group,
-            startup_graph_consensus,
-        )
-
         if self._graph_prepare_attempted:
             return bool(self.has_captured_verify_graphs)
         self._graph_prepare_attempted = True
@@ -592,7 +591,6 @@ class KimiSpecTargetInterface:
                                                capture_spec=capture_spec)
         capture_layer_indices = capture_spec.target_layer_ids
         manager = self.kda_state_manager
-        from .verify_cuda_graph import VerifyGraphUnavailable, synchronized_verify_rows
 
         global_rows = synchronized_verify_rows(self.model, width)
         if global_rows is None:

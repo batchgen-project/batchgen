@@ -903,6 +903,7 @@ def server_worker_main(
 		)
 		# Do not enter distributed teardown after a rank fatal: peers may already
 		# be stuck in a collective. The two launchers own process-tree cleanup.
+		eventlog_process.flush_failed_startup_logs(timeout_s=0.05)
 		eventlog_process.exit_process(1, "unhandled worker exception")
 
 
@@ -1147,95 +1148,106 @@ def _server_worker_main_impl(
 				local_rank=args.local_rank,
 				global_rank=args.global_rank,
 			)
+
+			# 2.6. Arm the watchdogs AT THE READINESS BOUNDARY — after the all-rank
+			# barrier and the ready signal above — never at worker spawn. Weight
+			# loading legitimately runs longer than watchdog_timeout with no
+			# heartbeats (a real 4-node start was killed mid-load by a watchdog armed
+			# at spawn), and startup has its own independent guards: the server-side
+			# startup-phase watchdog, the --startup-timeout whole-startup deadline,
+			# and the restart coordinator's peer heartbeats. The hang watchdog's job
+			# is the SERVING phase only. Every cohort respawn — initial start,
+			# /v1/workers/restart, debug-state rewarm — re-runs this function, so a
+			# restart window is a new startup window: not armed until the pool
+			# serves again.
+			watchdog_timeout = getattr(args, 'watchdog_timeout', None)
+			watchdog_test_stuck_time = getattr(args, 'watchdog_test_stuck_time', 0.0)
+			watchdog = Watchdog.create(
+				debug_name=f"worker-{args.global_rank}",
+				watchdog_timeout=watchdog_timeout,
+				soft=False,  # Hard mode: kill parent process on timeout
+				test_stuck_time=watchdog_test_stuck_time,
+				dump_info=recorder.watchdog_dump_info(f"worker-{args.global_rank}"),
+			)
+			if watchdog_timeout:
+				eventlog_process.emit_or_defer_startup_log(
+					lambda r=args.global_rank, t=watchdog_timeout: logging.info(
+						"Rank %s: Watchdog armed at readiness with timeout=%ss", r, t,
+					)
+				)
+			# Pass watchdog to worker for fine-grained feeding during inference.
+			# Until here worker._watchdog is None and every feed/disable path is
+			# None-safe, so the whole startup runs unwatched by design.
+			worker.set_watchdog(watchdog)
+
+			# The decode-step watchdog likewise only exists from readiness — and it
+			# additionally starts disabled (set_decode_watchdog): enabled only inside
+			# decode loops, so it never counts worker init, CUDA graph capture, or
+			# NCCL warmup.
+			decode_step_timeout = getattr(args, 'decode_step_timeout', None)
+			decode_watchdog = Watchdog.create(
+				debug_name=f"decode-{args.global_rank}",
+				watchdog_timeout=decode_step_timeout,
+				soft=False,  # Hard mode: kill parent process on timeout
+				dump_info=recorder.watchdog_dump_info(f"decode-{args.global_rank}"),
+			)
+			if decode_step_timeout:
+				eventlog_process.emit_or_defer_startup_log(
+					lambda r=args.global_rank, t=decode_step_timeout: logging.info(
+						"Rank %s: Decode watchdog initialized with timeout=%ss", r, t,
+					)
+				)
+			worker.set_decode_watchdog(decode_watchdog)
+
+			# 2.7. Let the decode loop see this cohort's teardown.
+			#
+			# The loop boundary below is reached only between batches; a worker inside
+			# generate_persistent() spends its life in the decode loop and would never
+			# test the flag there.  That matters because the abort's release is silent
+			# and finite: the freed rank resumes stepping and then re-wedges, so the
+			# only code that can retire it is the decode loop itself.
+			#
+			# The seam is a zero-argument probe set on the worker, matching the watchdog
+			# setters above, and it is deliberately a callable rather than the flag: the
+			# flag's shape (lock-free shared byte, plain load, no handshake) is this
+			# module's contract with WorkerManager and stays here, while the worker only
+			# ever asks a yes/no question.  Set before the loop and never cleared, so
+			# the probe cannot be missing on any path that reaches decode.
+			worker.set_cohort_shutdown_probe(lambda: _shutdown_requested(shutdown_flag))
+
+			# 3. Long-lived server loop
+			global_rank = args.global_rank
+
+			# NCCL timeout prevention strategy:
+			# The problem: NCCL watchdog times out if a collective operation doesn't complete within timeout.
+			# When Rank 0 is blocking on request_queue.get() while other ranks wait on broadcast,
+			# NCCL will timeout if no work arrives.
+			#
+			# Solution: Rank 0 uses non-blocking queue.get with timeout, then all ranks periodically
+			# perform a lightweight collective to keep NCCL alive (heartbeat pattern).
+			QUEUE_POLL_TIMEOUT = 30.0  # Rank 0 polls queue every 30 seconds
+
+			eventlog_process.emit_or_defer_startup_log(
+				lambda r=global_rank: logging.info("Entering main server loop on rank %s.", r)
+			)
+
+			# The abort watchdog is armed with the loop and reacts to the cohort
+			# shutdown flag alone, so arming it here cannot affect serving.
+			loop_exited = threading.Event()
+			aborted = threading.Event()
+			teardown_lock = threading.Lock()
+			_start_shutdown_abort_watchdog(
+				global_rank,
+				shutdown_flag,
+				loop_exited,
+				aborted,
+				teardown_lock=teardown_lock,
+			)
 	except BaseException:
-		eventlog_process.discard_deferred_startup_logs()
+		eventlog_process.discard_deferred_startup_logs(retain_diagnostics=True)
 		raise
 	eventlog_process.flush_deferred_startup_logs(timeout_s=0.05)
 
-	# 2.6. Arm the watchdogs AT THE READINESS BOUNDARY — after the all-rank
-	# barrier and the ready signal above — never at worker spawn. Weight
-	# loading legitimately runs longer than watchdog_timeout with no
-	# heartbeats (a real 4-node start was killed mid-load by a watchdog armed
-	# at spawn), and startup has its own independent guards: the server-side
-	# startup-phase watchdog, the --startup-timeout whole-startup deadline,
-	# and the restart coordinator's peer heartbeats. The hang watchdog's job
-	# is the SERVING phase only. Every cohort respawn — initial start,
-	# /v1/workers/restart, debug-state rewarm — re-runs this function, so a
-	# restart window is a new startup window: not armed until the pool
-	# serves again.
-	watchdog_timeout = getattr(args, 'watchdog_timeout', None)
-	watchdog_test_stuck_time = getattr(args, 'watchdog_test_stuck_time', 0.0)
-	watchdog = Watchdog.create(
-		debug_name=f"worker-{args.global_rank}",
-		watchdog_timeout=watchdog_timeout,
-		soft=False,  # Hard mode: kill parent process on timeout
-		test_stuck_time=watchdog_test_stuck_time,
-		dump_info=recorder.watchdog_dump_info(f"worker-{args.global_rank}"),
-	)
-	if watchdog_timeout:
-		logging.info(f"Rank {args.global_rank}: Watchdog armed at readiness with timeout={watchdog_timeout}s")
-	# Pass watchdog to worker for fine-grained feeding during inference.
-	# Until here worker._watchdog is None and every feed/disable path is
-	# None-safe, so the whole startup runs unwatched by design.
-	worker.set_watchdog(watchdog)
-
-	# The decode-step watchdog likewise only exists from readiness — and it
-	# additionally starts disabled (set_decode_watchdog): enabled only inside
-	# decode loops, so it never counts worker init, CUDA graph capture, or
-	# NCCL warmup.
-	decode_step_timeout = getattr(args, 'decode_step_timeout', None)
-	decode_watchdog = Watchdog.create(
-		debug_name=f"decode-{args.global_rank}",
-		watchdog_timeout=decode_step_timeout,
-		soft=False,  # Hard mode: kill parent process on timeout
-		dump_info=recorder.watchdog_dump_info(f"decode-{args.global_rank}"),
-	)
-	if decode_step_timeout:
-		logging.info(f"Rank {args.global_rank}: Decode watchdog initialized with timeout={decode_step_timeout}s")
-	worker.set_decode_watchdog(decode_watchdog)
-
-	# 2.7. Let the decode loop see this cohort's teardown.
-	#
-	# The loop boundary below is reached only between batches; a worker inside
-	# generate_persistent() spends its life in the decode loop and would never
-	# test the flag there.  That matters because the abort's release is silent
-	# and finite: the freed rank resumes stepping and then re-wedges, so the
-	# only code that can retire it is the decode loop itself.
-	#
-	# The seam is a zero-argument probe set on the worker, matching the watchdog
-	# setters above, and it is deliberately a callable rather than the flag: the
-	# flag's shape (lock-free shared byte, plain load, no handshake) is this
-	# module's contract with WorkerManager and stays here, while the worker only
-	# ever asks a yes/no question.  Set before the loop and never cleared, so
-	# the probe cannot be missing on any path that reaches decode.
-	worker.set_cohort_shutdown_probe(lambda: _shutdown_requested(shutdown_flag))
-
-	# 3. Long-lived server loop
-	global_rank = args.global_rank
-
-	# NCCL timeout prevention strategy:
-	# The problem: NCCL watchdog times out if a collective operation doesn't complete within timeout.
-	# When Rank 0 is blocking on request_queue.get() while other ranks wait on broadcast, 
-	# NCCL will timeout if no work arrives.
-	#
-	# Solution: Rank 0 uses non-blocking queue.get with timeout, then all ranks periodically 
-	# perform a lightweight collective to keep NCCL alive (heartbeat pattern).
-	QUEUE_POLL_TIMEOUT = 30.0  # Rank 0 polls queue every 30 seconds
-
-	logging.info(f"Entering main server loop on rank {global_rank}.")
-
-	# The abort watchdog is armed with the loop and reacts to the cohort
-	# shutdown flag alone, so arming it here cannot affect serving.
-	loop_exited = threading.Event()
-	aborted = threading.Event()
-	teardown_lock = threading.Lock()
-	_start_shutdown_abort_watchdog(
-		global_rank,
-		shutdown_flag,
-		loop_exited,
-		aborted,
-		teardown_lock=teardown_lock,
-	)
 	exit_path = EXIT_PATH_SENTINEL
 	try:
 		while True:

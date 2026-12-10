@@ -192,3 +192,49 @@ def test_prepare_oom_releases_partial_kv_before_consensus_and_capture(monkeypatc
     summary = record.getMessage()
     assert ":__init__ -> " in summary and ":fail_v_cache)" in summary
     assert "CUDA out of memory" not in summary and record.exc_info is None
+
+
+def test_single_rank_eager_failure_releases_tensor_and_preserves_outer_logs(caplog):
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    from batchgen.eventlog import process
+    from batchgen.worker import startup_transient as st
+    from tests.unit.test_startup_transient import FakeCuda, _worker_probe, _worker
+
+    refs = []
+    exceptions = []
+
+    def fail_forward(padding_bsz):
+        tensor = torch.empty(padding_bsz)
+        refs.append(weakref.ref(tensor))
+        process.emit_or_defer_startup_log(lambda: st.logger.error("failed probe tensor %s", tensor))
+        try:
+            raise MemoryError()
+        except MemoryError as cause:
+            failure = RuntimeError("CUDA out of memory")
+            exceptions.append(failure)
+            raise failure from cause
+
+    def capture():
+        gc.collect()
+        assert len(refs) == 1 and refs[0]() is None
+        assert exceptions[0].__traceback__ is None
+        assert exceptions[0].__cause__.__traceback__ is None
+        assert not caplog.records
+
+    worker = _worker(world_size=1, parallel_manager=SimpleNamespace(startup_decode_probe_step=fail_forward))
+    probe = _worker_probe(cuda_available=True, cuda=FakeCuda())
+    with process.defer_startup_logs():
+        process.emit_or_defer_startup_log(lambda: st.logger.warning("outer deployment log"))
+        probe(worker, seam="startup", capture=capture)
+    assert process.flush_deferred_startup_logs()
+    eager, captured = worker.startup_transient
+    assert eager["unavailable"] == "probe step failed (RuntimeError)"
+    assert captured["unavailable"] is None
+    assert caplog.messages[0] == "outer deployment log"
+    assert all("failed probe tensor" not in message for message in caplog.messages)
+    record, = [record for record in caplog.records if "eager probe step failed" in record.getMessage()]
+    assert "RuntimeError:" in record.getMessage() and ":fail_forward)" in record.getMessage()
+    assert "CUDA out of memory" not in record.getMessage() and record.exc_info is None

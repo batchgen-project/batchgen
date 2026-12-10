@@ -3,10 +3,12 @@ import builtins
 import importlib.util
 import json
 import logging
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from queue import Queue
+from textwrap import dedent
 from threading import Barrier, Event, Thread, local
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -737,6 +739,49 @@ def test_startup_consensus_never_uses_default_nccl(monkeypatch, startup_distribu
     assert not startup_distributed.gathered
 
 
+def test_fresh_spec_target_import_precedes_prewarm_with_logging_lock_held(tmp_path):
+    # Collection imports both modules for the CPU graph fixtures. Start a new
+    # interpreter so an earlier test cannot hide a first-use logger lookup.
+    script = dedent("""
+        import logging
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+
+        import pytest
+        import torch
+        from tests.triton_cpu_stub import install_triton_cpu_stub
+        from tests.kimi_k31_dsa_refs import install_fla_shim
+        install_triton_cpu_stub()
+        install_fla_shim()
+
+        from tests.integration.test_live_serving_worker_spec_wiring import checkpoint, startup
+        package = "batchgen.models.moonshotai.kimi_linear"
+        modules = [f"{package}.{name}" for name in ("spec_target", "verify_cuda_graph", "moe_cuda_graph_segments")]
+        assert all(name not in sys.modules for name in modules)
+        with pytest.MonkeyPatch.context() as patch:
+            startup(patch, algorithm="eagle3", model="moonshotai/Kimi-K3.1-Pro",
+                    path=checkpoint(Path(sys.argv[1]), "eagle3"))
+        for name in modules:
+            assert sys.modules[name].logger is logging.Logger.manager.loggerDict[name]
+
+        from batchgen.eventlog import process
+        from tests.models.test_kimi_verify_graph import prewarm_cpu_graph
+        torch.set_num_threads(1)
+        with pytest.MonkeyPatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+            fixture, args = prewarm_cpu_graph(patch)
+            with process.defer_startup_logs():
+                logging._acquireLock()
+                try:
+                    prewarm = pool.submit(fixture.interface.prewarm_verify_graphs, **args)
+                    assert prewarm.result(timeout=5)
+                finally:
+                    logging._releaseLock()
+            assert process.flush_deferred_startup_logs()
+    """)
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True, timeout=45)
+
+
 def prewarm_cpu_graph(monkeypatch):
     f = graph_fixture(monkeypatch)
     metadata = f.runner.metadata
@@ -827,7 +872,7 @@ def test_prewarm_logs_only_after_both_ranks_pass_budget(
             events[rank.index].append(record.getMessage().partition(":")[0])
         return True
 
-    monkeypatch.setattr(graph, "startup_graph_consensus", agree)
+    monkeypatch.setattr(spec_target, "startup_graph_consensus", agree)
     caplog.set_level(logging.DEBUG)
     root.addFilter(record_root)
     caplog.handler.addFilter(record_log)
@@ -915,7 +960,7 @@ def test_real_prewarm_formats_original_cause_after_consensus(monkeypatch, stage,
         events.append("consensus")
         return result
 
-    monkeypatch.setattr(graph, "startup_graph_consensus", agree)
+    monkeypatch.setattr(spec_target, "startup_graph_consensus", agree)
     with pytest.raises(RuntimeError) as caught:
         f.interface.prewarm_verify_graphs(**args)
     assert events == ["consensus", "format cause"]
@@ -1120,9 +1165,9 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage, cuda
     monkeypatch.setattr(torch, "zeros", allocate)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
-    monkeypatch.setattr(graph, "prepare_startup_consensus_group", prepare_group)
-    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
-    monkeypatch.setattr(graph, "startup_graph_consensus", agree)
+    monkeypatch.setattr(spec_target, "prepare_startup_consensus_group", prepare_group)
+    monkeypatch.setattr(spec_target, "KimiVerifyGraphRunner", Runner)
+    monkeypatch.setattr(spec_target, "startup_graph_consensus", agree)
     with pytest.raises(RuntimeError, match=f"Kimi verify CUDA graph prewarm failed: .*injected {stage}"):
         spec_target.KimiSpecTargetInterface.prewarm_verify_graphs(owner,
             primary=object(), auxiliary=object(), width=4, max_batch=4,
@@ -1216,7 +1261,7 @@ def test_cleanup_failures_reach_both_ranks(monkeypatch, startup_distributed, sta
     for runner in runners:
         runner.release.side_effect = release
     monkeypatch.setattr(spec_target.logger, "exception", log_exception)
-    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", lambda *a, **k: runners[rank.index])
+    monkeypatch.setattr(spec_target, "KimiVerifyGraphRunner", lambda *a, **k: runners[rank.index])
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -1279,12 +1324,12 @@ def test_startup_default_ladder_covers_exact_admitted_capacity(
     owner.checkpoint_budget_bytes = capacity_tokens
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
-    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device, **kwargs: reason)
+    monkeypatch.setattr(spec_target, "startup_graph_consensus", lambda reason, device, **kwargs: reason)
     def runner(owner, **kwargs):
         return SimpleNamespace(buckets=kwargs["buckets"], graphs=object(), prepare_capture=lambda: None,
             validate_fused_kda=lambda: None, capture=lambda: None, check_capture_budget=lambda: None,
             log_capture_summary=lambda: None)
-    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", runner)
+    monkeypatch.setattr(spec_target, "KimiVerifyGraphRunner", runner)
     prewarm = spec_target.KimiSpecTargetInterface.prewarm_verify_graphs
     args = dict(primary=object(), auxiliary=object(), width=width,
                 max_batch=max_batch, max_seqlen=16, capture_spec=CaptureSpec(()))
@@ -1308,10 +1353,10 @@ def test_prewarm_skips_cpu_and_explicit_readonly_opt_in(monkeypatch, device, bud
         SimpleNamespace(model=SimpleNamespace(layers=[])),
         kda_state_manager=SimpleNamespace(device=torch.device(device)))
     owner.checkpoint_budget_bytes = budget
-    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", lambda *a, **k: pytest.fail("unexpected graph allocation"))
-    monkeypatch.setattr(graph, "prepare_startup_consensus_group",
+    monkeypatch.setattr(spec_target, "KimiVerifyGraphRunner", lambda *a, **k: pytest.fail("unexpected graph allocation"))
+    monkeypatch.setattr(spec_target, "prepare_startup_consensus_group",
                         lambda *a: pytest.fail("unexpected group preparation"))
-    monkeypatch.setattr(graph, "startup_graph_consensus", lambda *a, **k: pytest.fail("unexpected graph consensus"))
+    monkeypatch.setattr(spec_target, "startup_graph_consensus", lambda *a, **k: pytest.fail("unexpected graph consensus"))
     for _ in range(2):
         assert owner.prewarm_verify_graphs(
             primary=None, auxiliary=None, width=5, max_batch=33,
@@ -1354,8 +1399,8 @@ def test_release_resets_prewarm_guard_and_allows_recapture(monkeypatch, captured
 
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
-    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
-    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device, **kwargs: reason)
+    monkeypatch.setattr(spec_target, "KimiVerifyGraphRunner", Runner)
+    monkeypatch.setattr(spec_target, "startup_graph_consensus", lambda reason, device, **kwargs: reason)
     args = dict(primary=object(), auxiliary=object(), width=4, max_batch=4,
                 max_seqlen=16, capture_spec=CaptureSpec(()))
     if captured:
@@ -1488,9 +1533,9 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
             return f"rank 1: {failure}"
         return None
 
-    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", Runner)
-    monkeypatch.setattr(graph, "prepare_startup_consensus_group", prepare_group)
-    monkeypatch.setattr(graph, "startup_graph_consensus", agree)
+    monkeypatch.setattr(spec_target, "KimiVerifyGraphRunner", Runner)
+    monkeypatch.setattr(spec_target, "prepare_startup_consensus_group", prepare_group)
+    monkeypatch.setattr(spec_target, "startup_graph_consensus", agree)
     def prewarm():
         return spec_target.KimiSpecTargetInterface.prewarm_verify_graphs(owner,
             primary=object(), auxiliary=object(), width=4, max_batch=4,
@@ -1551,7 +1596,7 @@ def test_startup_divergent_ladders_release_before_capture(
         )
 
     monkeypatch.setattr(torch, "zeros", allocate)
-    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", runner)
+    monkeypatch.setattr(spec_target, "KimiVerifyGraphRunner", runner)
     with pytest.raises(RuntimeError, match="divergent verify graph bucket ladders across ranks"):
         owner.prewarm_verify_graphs(
             primary=object(), auxiliary=object(), width=4, max_batch=4,
@@ -1695,8 +1740,8 @@ def test_collective_capture_notifies_worker_supervisor_with_paused_handler(monke
         store.compare_set.side_effect = OSError("store closed")
     release, exit_process = Mock(), Mock()
     monkeypatch.setattr(loop, "_server_worker_main_impl", lambda *a: f.interface.prewarm_verify_graphs(**args))
-    monkeypatch.setattr(graph, "prepare_startup_consensus_group", lambda *a: None)
-    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, *a, **kw: reason)
+    monkeypatch.setattr(spec_target, "prepare_startup_consensus_group", lambda *a: None)
+    monkeypatch.setattr(spec_target, "startup_graph_consensus", lambda reason, *a, **kw: reason)
     monkeypatch.setattr(CpuGraphs, "warmup_and_capture_buckets", Mock(side_effect=RuntimeError("EP failed")))
     monkeypatch.setattr(graph.KimiVerifyGraphRunner, "release", release)
     monkeypatch.setattr(c10d, "_get_default_store", lambda: store)
@@ -1792,6 +1837,7 @@ def test_situ_fallback_warning_can_retry_after_discard(monkeypatch, caplog):
 
 
 def test_readiness_passes_paused_root_handler(monkeypatch, fatal_worker_loop, caplog):
+    from batchgen.server import watchdog as watchdog_module
     from tests.unit.test_startup_transient import _worker, _worker_probe
 
     loop = fatal_worker_loop
@@ -1847,17 +1893,37 @@ def test_readiness_passes_paused_root_handler(monkeypatch, fatal_worker_loop, ca
 
     monkeypatch.setattr(loop, "dist", Mock(barrier=barrier))
 
-    class EnteredServing(Exception):
+    # Queue timeouts are caught as Exception. Exit on the first poll.
+    class EnteredServing(BaseException):
         pass
 
-    monkeypatch.setattr(loop.Watchdog, "create", Mock(side_effect=EnteredServing()))
+    start_watchdog = loop._start_shutdown_abort_watchdog
+    abort_watchdogs = []
+
+    def install_watchdog(*args, **kwargs):
+        abort_watchdogs.append(start_watchdog(*args, **kwargs))
+        order.append("shutdown watchdog")
+
+    def poll(*, timeout):
+        assert len(abort_watchdogs) == 1 and abort_watchdogs[0].is_alive()
+        order.append("poll")
+        raise EnteredServing
+
+    requests = SimpleNamespace(get=poll)
+    monkeypatch.setattr(watchdog_module, "WatchdogRaw", SimpleNamespace)
+    worker.set_watchdog = lambda watchdog: order.append("worker watchdog")
+    worker.set_decode_watchdog = lambda watchdog: order.append("decode watchdog")
+    worker.set_cohort_shutdown_probe = lambda probe: order.append("shutdown probe")
+    worker._ensure_async_dma = lambda: SimpleNamespace(needs_shutdown_quiesce=lambda: False)
+    monkeypatch.setattr(loop, "_start_shutdown_abort_watchdog", install_watchdog)
     args = SimpleNamespace(local_world_size=1, nnode_rank=0, world_size=1, log_cohort=0,
                            run_id="0" * 32, run_started_at=0, log_dir=None, log_level="INFO",
                            dist_init_addr="localhost:1234", runtime_dir=".", debug_state={},
-                           model_name="test")
+                           model_name="test", watchdog_timeout=10, decode_step_timeout=7)
     try:
         with ThreadPoolExecutor(max_workers=1) as thread:
-            task = thread.submit(loop._server_worker_main_impl, 0, None, capacity, args, ready)
+            task = thread.submit(loop._server_worker_main_impl, 0, requests, capacity, args, ready,
+                                 shutdown_flag=SimpleNamespace(value=False))
             try:
                 with pytest.raises(EnteredServing):
                     task.result(timeout=5)
@@ -1865,7 +1931,8 @@ def test_readiness_passes_paused_root_handler(monkeypatch, fatal_worker_loop, ca
                 published = capacity.get_nowait()
                 assert published["type"] == "deployment_capacity"
                 assert published["startup_transient"] == worker.startup_transient
-                assert order == ["barrier", "armed"]
+                assert order == ["barrier", "armed", "worker watchdog", "decode watchdog",
+                                 "shutdown probe", "shutdown watchdog", "poll"]
                 assert not records
             finally:
                 release.set()
@@ -1875,10 +1942,17 @@ def test_readiness_passes_paused_root_handler(monkeypatch, fatal_worker_loop, ca
         assert eventlog_process.wait_deferred_startup_log_flushes()
         root.removeHandler(handler)
 
-    prepare_log, capture, rank, deployment, prepared, waiting, all_ready, signaled = records
+    prepare_log, capture, rank, deployment, prepared, waiting, all_ready, signaled, *serving = records
     assert (prepare_log, capture, prepared) == ("prepare deployment", "capture", "deployment prepared")
     assert rank.startswith("[STARTUP_TRANSIENT] rank=0 ")
     assert deployment.startswith("[STARTUP_TRANSIENT] deployment ")
     assert waiting == "Rank 0: Worker initialized, waiting for all ranks at barrier..."
     assert all_ready == "Rank 0: All ranks ready, entering main loop."
     assert signaled == "Rank 0: Signaled node-local ready event to WorkerManager"
+    assert serving == [
+        "Watchdog worker-0 initialized.",
+        "Rank 0: Watchdog armed at readiness with timeout=10s",
+        "Watchdog decode-0 initialized.",
+        "Rank 0: Decode watchdog initialized with timeout=7s",
+        "Entering main server loop on rank 0.",
+    ]

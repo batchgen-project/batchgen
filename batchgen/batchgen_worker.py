@@ -1219,7 +1219,7 @@ class BatchGenWorker:
 		self.page_size = kv_catalog.resolve_primary(args.model_name).page_size
 
 		from batchgen.composition_root import (
-			create_decode_admission_config, resolve_serving_spec_settings,
+			create_decode_admission_config, preload_spec_target, resolve_serving_spec_settings,
 		)
 		admission = create_decode_admission_config(
 			page_size=self.page_size,
@@ -1233,6 +1233,8 @@ class BatchGenWorker:
 			draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
 			kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
 		)
+		if self._spec_settings is not None:
+			preload_spec_target(self._spec_settings.model_name)
 		from batchgen.worker.spec_tap_store import SpecHiddenTapStore
 		self.spec_tap_store = SpecHiddenTapStore(
 			() if self._spec_settings is None else self._spec_settings.capture_layer_indices,
@@ -8483,6 +8485,7 @@ class BatchGenWorker:
 								local_error, world_size=self.world_size, group=probe_group,
 							)
 						if consensus_error is None:
+							eager_log_mark = eventlog_process.startup_log_checkpoint()
 							try:
 								eager = transient.measure_eager(
 									run_step, cuda=cuda, device=self.local_rank, seam=seam, padding_bsz=padding_bsz,
@@ -8490,14 +8493,16 @@ class BatchGenWorker:
 							except Exception as exc:
 								if multi_rank:
 									raise
-								eventlog_process.discard_deferred_startup_logs()
+								eventlog_process.discard_deferred_startup_logs_since(eager_log_mark)
+								tag, trace_summary = _summarize_and_clear_exception(exc)
 								eventlog_process.emit_or_defer_startup_log(
-									lambda err=exc: transient.logger.error(
-										"[STARTUP_TRANSIENT] rank=%s eager probe step failed", self.rank, exc_info=err,
+									lambda rank=self.rank, tag=tag, trace=trace_summary: transient.logger.error(
+										"[STARTUP_TRANSIENT] rank=%s eager probe step failed (%s: %s)",
+										rank, tag, trace,
 									)
 								)
 								eager = transient.StartupTransient.missing(
-									transient.FLAVOR_EAGER, seam, padding_bsz, f"probe step failed: {type(exc).__name__}: {exc}",
+									transient.FLAVOR_EAGER, seam, padding_bsz, f"probe step failed ({tag})",
 								)
 					if consensus_error is not None:
 						eventlog_process.emit_or_defer_startup_log(
@@ -8543,7 +8548,7 @@ class BatchGenWorker:
 						lambda items=deployment: transient.log_ledger_line("deployment", items)
 					)
 		except BaseException:
-			eventlog_process.discard_deferred_startup_logs()
+			eventlog_process.discard_deferred_startup_logs(retain_diagnostics=True)
 			raise
 		eventlog_process.flush_deferred_startup_logs(timeout_s=0.05)
 

@@ -295,7 +295,7 @@ def test_probe_with_cuda_survives_a_failing_step_and_names_the_failure(caplog):
     with caplog.at_level(_logging.ERROR, logger=st.__name__):
         probe(worker, seam=st.SEAM_DEPLOYMENT_PREPARE, capture=None)
     eager, captured = worker.startup_transient
-    assert eager["unavailable"] == "probe step failed: RuntimeError: synthetic step blew up"
+    assert eager["unavailable"] == "probe step failed (RuntimeError)"
     assert eager["allocator_gib"] is None
     assert captured["unavailable"] == "this lifecycle captures no decode graph at startup"
     assert any("eager probe step failed" in r.message for r in caplog.records)

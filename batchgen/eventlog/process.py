@@ -190,6 +190,7 @@ _STARTUP_LOG_DEFER_LOCK = threading.Lock()
 _STARTUP_LOG_DEFER_DEPTH: int = 0
 _STANDARD_LOG_LEVELS = (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL)
 _DEFERRED_STARTUP_LOGS: list[tuple[Callable[[], None], Optional[Callable[[], None]], Optional[str]]] = []
+_FAILED_STARTUP_LOGS: list[Callable[[], None]] = []
 _DEFERRED_FLUSH_QUEUE: queue.Queue[tuple[list[Callable[[], None]], threading.Event]] = queue.Queue()
 _DEFERRED_FLUSH_THREAD: Optional[threading.Thread] = None
 _DEFERRED_FLUSH_LOCK = threading.Lock()
@@ -219,6 +220,7 @@ def defer_startup_logs() -> Iterator[None]:
     global _STARTUP_LOG_DEFER_DEPTH
     with _STARTUP_LOG_DEFER_LOCK:
         if _STARTUP_LOG_DEFER_DEPTH == 0:
+            _FAILED_STARTUP_LOGS.clear()
             root = logging.getLogger()
             existing_loggers = [
                 v for v in list(logging.Logger.manager.loggerDict.values())
@@ -266,15 +268,15 @@ def _run_deferred_emits(emits: list[Callable[[], None]]) -> None:
     for fn in emits:
         try:
             fn()
-        except Exception:
-            # A broken diagnostic must not suppress the rest of the batch.
+        except BaseException:
+            # Even SystemExit from a sink must leave the FIFO drainer alive.
             pass
 
 
-def _ensure_deferred_flush_worker_locked() -> None:
+def _ensure_deferred_flush_worker_locked() -> bool:
     global _DEFERRED_FLUSH_THREAD
     if _DEFERRED_FLUSH_THREAD is not None and _DEFERRED_FLUSH_THREAD.is_alive():
-        return
+        return True
 
     def drain() -> None:
         while True:
@@ -285,31 +287,70 @@ def _ensure_deferred_flush_worker_locked() -> None:
                 emits.clear()
                 done.set()
 
-    _DEFERRED_FLUSH_THREAD = threading.Thread(
+    thread = threading.Thread(
         target=drain, name="batchgen-startup-log-flush", daemon=True,
     )
-    _DEFERRED_FLUSH_THREAD.start()
+    try:
+        thread.start()
+    except RuntimeError:
+        _DEFERRED_FLUSH_THREAD = None
+        return False
+    _DEFERRED_FLUSH_THREAD = thread
+    return True
+
+
+def _dispatch_deferred_batch(
+    pending: list[Callable[[], None]], *, timeout_s: Optional[float],
+    restore_on_start_failure: Optional[tuple[list, list]] = None,
+) -> bool:
+    """Queue behind earlier batches and restore original entries if startup fails."""
+    global _LAST_DEFERRED_FLUSH_EVENT
+    if not pending:
+        return True
+    done = None
+    with _DEFERRED_FLUSH_LOCK:
+        previous = _LAST_DEFERRED_FLUSH_EVENT
+        in_flight = previous is not None and not previous.is_set()
+        if (timeout_s is not None or in_flight) and _ensure_deferred_flush_worker_locked():
+            done = threading.Event()
+            _DEFERRED_FLUSH_QUEUE.put((pending, done))
+            _LAST_DEFERRED_FLUSH_EVENT = done
+
+    if done is not None:
+        return done.wait(None if timeout_s is None else max(0.0, float(timeout_s)))
+    if timeout_s is None:
+        if in_flight:
+            previous.wait()
+        _run_deferred_emits(pending)
+        return True
+    if restore_on_start_failure is not None:
+        destination, entries = restore_on_start_failure
+        with _STARTUP_LOG_DEFER_LOCK:
+            destination[:0] = entries
+    return False
 
 
 def flush_deferred_startup_logs(*, timeout_s: Optional[float] = None) -> bool:
-    global _LAST_DEFERRED_FLUSH_EVENT
     with _STARTUP_LOG_DEFER_LOCK:
         if _STARTUP_LOG_DEFER_DEPTH:
             return False
-        pending = [fn for fn, _, _ in _DEFERRED_STARTUP_LOGS]
+        entries = list(_DEFERRED_STARTUP_LOGS)
         _DEFERRED_STARTUP_LOGS.clear()
-    if not pending:
-        return True
-    if timeout_s is None:
-        _run_deferred_emits(pending)
-        return True
+    return _dispatch_deferred_batch(
+        [fn for fn, _, _ in entries], timeout_s=timeout_s,
+        restore_on_start_failure=(_DEFERRED_STARTUP_LOGS, entries),
+    )
 
-    done = threading.Event()
-    with _DEFERRED_FLUSH_LOCK:
-        _ensure_deferred_flush_worker_locked()
-        _LAST_DEFERRED_FLUSH_EVENT = done
-        _DEFERRED_FLUSH_QUEUE.put((pending, done))
-    return done.wait(timeout=max(0.0, float(timeout_s)))
+
+def flush_failed_startup_logs(*, timeout_s: float = 0.05) -> bool:
+    """Emit diagnostics saved during startup failure after notifying the supervisor."""
+    with _STARTUP_LOG_DEFER_LOCK:
+        pending = list(_FAILED_STARTUP_LOGS)
+        _FAILED_STARTUP_LOGS.clear()
+    return _dispatch_deferred_batch(
+        pending, timeout_s=timeout_s,
+        restore_on_start_failure=(_FAILED_STARTUP_LOGS, pending),
+    )
 
 
 def wait_deferred_startup_log_flushes(timeout_s: float = 5.0) -> bool:
@@ -318,11 +359,33 @@ def wait_deferred_startup_log_flushes(timeout_s: float = 5.0) -> bool:
     return evt is None or evt.wait(timeout=timeout_s)
 
 
-def discard_deferred_startup_logs(*, tag: Optional[str] = None) -> None:
+def startup_log_checkpoint() -> int:
+    with _STARTUP_LOG_DEFER_LOCK:
+        return len(_DEFERRED_STARTUP_LOGS)
+
+
+def discard_deferred_startup_logs_since(checkpoint: int) -> None:
+    """Roll back only entries appended since an attempted startup operation."""
+    with _STARTUP_LOG_DEFER_LOCK:
+        idx = max(0, min(int(checkpoint), len(_DEFERRED_STARTUP_LOGS)))
+        removed = _DEFERRED_STARTUP_LOGS[idx:]
+        del _DEFERRED_STARTUP_LOGS[idx:]
+    for _, on_discard, _ in reversed(removed):
+        if on_discard is not None:
+            on_discard()
+
+
+def discard_deferred_startup_logs(
+    *, tag: Optional[str] = None, retain_diagnostics: bool = False,
+) -> None:
     with _STARTUP_LOG_DEFER_LOCK:
         if tag is None:
             removed = list(_DEFERRED_STARTUP_LOGS)
             _DEFERRED_STARTUP_LOGS.clear()
+            if retain_diagnostics:
+                _FAILED_STARTUP_LOGS.extend(
+                    fn for fn, on_discard, _ in removed if on_discard is None
+                )
         else:
             removed, kept = [], []
             for entry in _DEFERRED_STARTUP_LOGS:

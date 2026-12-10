@@ -18,6 +18,7 @@ from batchgen.models.composition import (
     get_model_byte_size,
     get_model_launch_capabilities,
     load_distributed_weight_store_config,
+    preload_spec_target,
     require_cuda_graph_flag_supported,
     verify_published_distributed_weight_store,
 )
@@ -172,6 +173,7 @@ __all__ = [
     "get_model_byte_size",
     "get_model_launch_capabilities",
     "load_distributed_weight_store_config",
+    "preload_spec_target",
     "require_cuda_graph_flag_supported",
     "verify_published_distributed_weight_store",
 ]
