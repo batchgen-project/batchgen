@@ -16,7 +16,7 @@ def _ihc_pre(carrier, hc, norm, use_fused):
         return fused_ihc_pre_rmsnorm(
             carrier, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
             magnitude=hc.magnitude, hc_eps=hc.hc_eps,
-            ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.eps,
+            ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
         )
     x, gate = hc(carrier)
     return norm(x), gate
@@ -27,7 +27,7 @@ def _ihc_post_and_pre(sub_out, carrier, prev_gate, hc, norm, use_fused):
         return fused_ihc_post_and_pre_rmsnorm(
             sub_out, carrier, prev_gate, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
             magnitude=hc.magnitude, hc_eps=hc.hc_eps,
-            ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.eps,
+            ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.variance_epsilon,
         )
     carrier.copy_(hy4_hc_post(sub_out, carrier, prev_gate))
     x, gate = hc(carrier)

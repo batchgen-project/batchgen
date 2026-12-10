@@ -917,3 +917,26 @@ def test_hopper_dense_to_sparse_index_state(tiny):
         assert (results[0][1] == -1).all()
         assert torch.equal(switched.data, reference.data)
         assert torch.equal(switched.tail.device, reference.tail.device)
+
+
+def test_fused_ihc_wrappers_match_eager_with_real_rmsnorm(tiny):
+    from batchgen.models.hy.hy_v4.model import HyV4HCPre, HyV4RMSNorm
+    from batchgen.models.hy.hy_v4_flash.wrappers import _ihc_post_and_pre, _ihc_pre
+
+    torch.manual_seed(42)
+    hc = HyV4HCPre(tiny)
+    norm = HyV4RMSNorm(tiny.hidden_size, eps=tiny.rms_norm_eps)
+    carrier = torch.randn(4, 4, tiny.hidden_size, dtype=torch.bfloat16)
+    x_eager, gate_eager = _ihc_pre(carrier, hc, norm, use_fused=False)
+    x_fused, gate_fused = _ihc_pre(carrier, hc, norm, use_fused=True)
+    torch.testing.assert_close(x_fused, x_eager, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(gate_fused, gate_eager, rtol=1e-4, atol=1e-4)
+
+    sub_out = torch.randn(4, tiny.hidden_size, dtype=torch.bfloat16)
+    c_eager = carrier.clone()
+    c_fused = carrier.clone()
+    x2_eager, g2_eager = _ihc_post_and_pre(sub_out, c_eager, gate_eager, hc, norm, use_fused=False)
+    x2_fused, g2_fused = _ihc_post_and_pre(sub_out, c_fused, gate_fused, hc, norm, use_fused=True)
+    torch.testing.assert_close(c_fused, c_eager, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(x2_fused, x2_eager, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(g2_fused, g2_eager, rtol=1e-4, atol=1e-4)
