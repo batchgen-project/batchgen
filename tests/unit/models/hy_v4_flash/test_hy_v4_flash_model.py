@@ -91,7 +91,12 @@ def _check_gloo_decode_shape(rank, rendezvous):
         for left, right, expected in (((0, 0), (3, 2048), (4, "dense")),
                                       ((5, 4), (1, 2049), (8, "sparse")),
                                       ((0, 0), (0, 0), (1, "dense"))):
+            worker.mark_decode_boundary()
             assert worker._decode_shape(*(left, right)[rank]) == expected
+        # Steady step after (0, 0) / (3, 2048) advances to sparse without Gloo.
+        worker.mark_decode_boundary()
+        assert worker._decode_shape(*((0, 0), (3, 2048))[rank]) == (4, "dense")
+        assert worker._decode_shape(*((0, 0), (3, 2049))[rank]) == (4, "sparse")
     finally:
         dist.destroy_process_group()
 

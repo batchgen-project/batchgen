@@ -36,6 +36,19 @@ class FlashWorkerModel(nn.Module):
         self.widths = ()
         self.kv_manager = None
         self.seq_lengths = None
+        self._boundary_dirty = True
+        self._synced_max_n = None
+        self._boundary_max_seqlen = 0
+        self._steps_since_boundary = 0
+
+    def mark_decode_boundary(self, max_n=None):
+        """Force a single Gloo shape/seqlen sync on the next decode step."""
+        self._boundary_dirty = True
+        if max_n is not None:
+            self._synced_max_n = int(max_n)
+        else:
+            self._synced_max_n = None
+        self._steps_since_boundary = 0
 
     @property
     def model(self):
@@ -120,6 +133,7 @@ class FlashWorkerModel(nn.Module):
 
     def start_admission(self):
         self.finish_phase()
+        self.mark_decode_boundary(None)
 
     def retire_decode_rows(self, active_sids):
         """Release slots and compressed pages for sequences removed at a boundary."""
@@ -145,17 +159,37 @@ class FlashWorkerModel(nn.Module):
         host_tables = view.build_page_table([sid for _, sid in fresh])
         if self.seq_lengths is None or len(self.seq_lengths) < self.widths[-1]:
             self.seq_lengths = torch.zeros(self.widths[-1], dtype=torch.int32, device=self.device)
-        for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
-            length = int(positions[row])
-            seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[])
-            saved = host.load(pages, length) if length else None
-            self._allocate_groups(seq, length)
-            if saved is not None:
-                self.state.restore(slot, seq.pages, saved)
-            else:
-                self.state.history.restore(slot, [])
-            self.seq_lengths[slot] = length
-            self.bound[sid] = seq
+        if self.device.type == "cuda" and hasattr(host, "address"):
+            fresh_host_tables = []
+            fresh_group_tables = []
+            fresh_lengths = []
+            fresh_slots = []
+            for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
+                length = int(positions[row])
+                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[])
+                self._allocate_groups(seq, length)
+                self.seq_lengths[slot] = length
+                self.bound[sid] = seq
+                fresh_host_tables.append(pages)
+                fresh_group_tables.append(seq.pages)
+                fresh_lengths.append(length)
+                fresh_slots.append(slot)
+            host.restore_batch_cuda(
+                self.state, fresh_host_tables, fresh_group_tables,
+                fresh_lengths, fresh_slots, self.device,
+            )
+        else:
+            for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
+                length = int(positions[row])
+                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[])
+                saved = host.load(pages, length) if length else None
+                self._allocate_groups(seq, length)
+                if saved is not None:
+                    self.state.restore(slot, seq.pages, saved)
+                else:
+                    self.state.history.restore(slot, [])
+                self.seq_lengths[slot] = length
+                self.bound[sid] = seq
 
     def finish_phase(self):
         if self.phase.layout.phase == "prefill":
@@ -171,17 +205,30 @@ class FlashWorkerModel(nn.Module):
         for seq in self.bound.values():
             self.free_pages.extend(seq.pages)
         self.bound.clear()
+        self.mark_decode_boundary(None)
 
     def _decode_shape(self, n, max_seqlen):
         if type(max_seqlen) is not int or max_seqlen < 0:
             raise ValueError("Flash decode requires the worker's nonnegative CPU max_seqlen")
         if self.owner.world_size > 1:
-            # Both values come from worker CPU metadata, including on idle ranks.
-            self.step_maxima[0] = n
-            self.step_maxima[1] = max_seqlen
-            torch.distributed.all_reduce(self.step_maxima, op=torch.distributed.ReduceOp.MAX,
-                                         group=self.decode_gloo)
-            n, max_seqlen = self.step_maxima.tolist()
+            if self._boundary_dirty or self._synced_max_n is None:
+                # Sync once per scheduling boundary across all ranks (never per step).
+                self.step_maxima[0] = n
+                self.step_maxima[1] = max_seqlen
+                torch.distributed.all_reduce(self.step_maxima, op=torch.distributed.ReduceOp.MAX,
+                                             group=self.decode_gloo)
+                synced_n, synced_max_seqlen = self.step_maxima.tolist()
+                self._synced_max_n = int(synced_n)
+                self._boundary_max_seqlen = int(synced_max_seqlen)
+                self._steps_since_boundary = 0
+                self._boundary_dirty = False
+            elif n > self._synced_max_n:
+                raise RuntimeError(
+                    f"Flash local batch {n} exceeded boundary-synced max {self._synced_max_n}"
+                )
+            n = self._synced_max_n
+            max_seqlen = self._boundary_max_seqlen + self._steps_since_boundary
+            self._steps_since_boundary += 1
         for width in self.widths:
             if n <= width:
                 return width, "sparse" if max_seqlen > self.config.index_topk else "dense"
@@ -305,6 +352,7 @@ class FlashWorkerModel(nn.Module):
         page_size = kv[0].size(1)
         physical = table[plan.slots.long(), plan.positions.long()//page_size] * page_size + plan.positions%page_size
         host_tables = view.build_page_table(sids)
+        restore_sources, restore_gpages, restore_lengths, restore_slots = [], [], [], []
         for i, start in enumerate(starts):
             if start:
                 ancestors = rows.items[i].prefix_segments
@@ -318,7 +366,18 @@ class FlashWorkerModel(nn.Module):
                 else:
                     from batchgen.models.wrappers.phase_state import materialized_prefix_host_pages
                     source = materialized_prefix_host_pages(ps.prefill_pool, ancestors)
-                state.restore(i, group_pages[i], host.load(source, start))
+                if self.device.type == "cuda" and hasattr(host, "address"):
+                    restore_sources.append(source)
+                    restore_gpages.append(group_pages[i])
+                    restore_lengths.append(start)
+                    restore_slots.append(i)
+                else:
+                    state.restore(i, group_pages[i], host.load(source, start))
+        if restore_slots:
+            host.restore_batch_cuda(
+                state, restore_sources, restore_gpages,
+                restore_lengths, restore_slots, self.device,
+            )
         tp = self.phase.layout.attention.group_size
         ntp = self.owner._rows_per_rank if self.phase.layout.moe.group_size > 1 else _ceil(len(input_ids), tp)
         if tail_rows is None:
@@ -343,11 +402,16 @@ class FlashWorkerModel(nn.Module):
                                dense_cu_seqlens=cu if dense else None,
                                max_fresh_length=max(counts) if dense else None, layer_probe=layer_probe)
         if self.owner.rank % tp == 0:
-            from_host = input_ids.detach().cpu().split(counts)
-            for i, ids in enumerate(from_host):
-                state.history.commit(i, ids)
-                saved = state.checkpoint(i, ends[i], group_pages[i])
-                host.store(host_tables[i], starts[i], ids, saved, destination_start=offsets[i])
+            from_host = list(input_ids.detach().cpu().split(counts))
+            if self.device.type == "cuda" and hasattr(host, "address"):
+                host.store_prefill_batch_cuda(
+                    state, host_tables, group_pages, starts, ends, offsets, from_host, self.device,
+                )
+            else:
+                for i, ids in enumerate(from_host):
+                    state.history.commit(i, ids)
+                    saved = state.checkpoint(i, ends[i], group_pages[i])
+                    host.store(host_tables[i], starts[i], ids, saved, destination_start=offsets[i])
         if tp > 1:
             # Every rank in the next chunk must see the leader's published prefix.
             torch.distributed.barrier(group=self.phase.tp_group)

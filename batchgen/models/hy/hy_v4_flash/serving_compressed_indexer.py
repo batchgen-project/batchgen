@@ -112,13 +112,14 @@ class IndexTailState:
         self.device[:, slot].copy_(self.host[:, slot])
 
 
-def prepare_decode_index(regime, positions, slots, page_table):
+def prepare_decode_index(regime, positions, slots, page_table, sample_cache=None):
     """All DSA layers share logical rows or one DeepGEMM schedule for this step."""
     if regime == "dense":
         tokens = torch.arange(2048, dtype=torch.int32, device=positions.device)
         return torch.where(tokens <= positions[:, None], tokens, -1), None
     if regime != "sparse":
         raise ValueError(f"Unknown Flash decode regime {regime!r}")
+    from batchgen_kernels.attention.dsa.paged_mqa_logits import plan_paged_mqa_logits
     from batchgen_kernels.attention.dsa.paged_mqa_scorer import paged_mqa_step_prologue_out
     lengths = (positions.clamp_min(0) // 4).int()
     table = torch.empty_like(page_table)
@@ -127,7 +128,16 @@ def prepare_decode_index(regime, positions, slots, page_table):
     meta = paged_mqa_step_prologue_out(
         aux_page_table=page_table, aux_slot_indices=slots, cache_seqlens=lengths,
         block_table=table, context_lens=contexts, deep_gemm_context_lens=guarded, page_size=64)
-    return None, (lengths, table, guarded, meta)
+    plan = None
+    if sample_cache is not None:
+        width = table.size(1) * 64
+        b = len(positions)
+        dummy_q = torch.empty((b, 32, 128), dtype=torch.float8_e4m3fn, device=positions.device)
+        dummy_w = torch.empty((b, 32), dtype=torch.float32, device=positions.device)
+        plan = plan_paged_mqa_logits(q=dummy_q, aux_blocked_k=sample_cache, head_gates=dummy_w,
+                                     cache_seqlens=lengths, max_pages_per_seq=table.size(1),
+                                     topk=min(511, width), max_seqlen=width, index_head_dim=128, page_size=64)
+    return None, (lengths, table, guarded, meta, plan)
 
 
 class CompressedPool:
@@ -199,7 +209,7 @@ class CompressedPool:
                 positions, slots, state_slots, page_table, page_table.stride(0))
             if dense_rows is not None:
                 return dense_rows
-            lengths, table, guarded, meta = scorer
+            lengths, table, guarded, meta, plan = scorer
             width = table.size(1) * 64
             q = indexer.query_projection(latent).view(-1, 16, 128)
             q8, qs = transform(q, positions, indexer.rope)
@@ -207,9 +217,10 @@ class CompressedPool:
             w = indexer.head_weight_projection(hidden).float() * qs.squeeze(-1) / math.sqrt(16*128)
             w = F.pad(w, (0, 16)).contiguous()
             cache = self.data.view(-1, 64, 1, 132)
-            plan = plan_paged_mqa_logits(q=padded, aux_blocked_k=cache, head_gates=w,
-                                         cache_seqlens=lengths, max_pages_per_seq=table.size(1),
-                                         topk=min(511, width), max_seqlen=width, index_head_dim=128, page_size=64)
+            if plan is None:
+                plan = plan_paged_mqa_logits(q=padded, aux_blocked_k=cache, head_gates=w,
+                                             cache_seqlens=lengths, max_pages_per_seq=table.size(1),
+                                             topk=min(511, width), max_seqlen=width, index_head_dim=128, page_size=64)
             logits = deep_gemm_paged_mqa_logits(padded[:, None], cache, w, guarded, table, plan, meta)
             return select_rows(logits, positions)
         return rows

@@ -683,17 +683,33 @@ def test_global_decode_bucket_and_regime(worker_manager, monkeypatch):
     with pytest.raises(ValueError, match="capacity"):
         model._decode_shape(14, 0)
 
-    # The longest sequence and fullest bucket can come from different ranks.
+    # The longest sequence and fullest bucket can come from different ranks,
+    # synced once per scheduling boundary (zero Gloo calls on steady steps).
     pm.world_size = 2
     model.decode_gloo = object()
     model.step_maxima = torch.empty(2, dtype=torch.int64)
+    gloo_calls = 0
+    remote = [6, 2047]
     def remote_max(tensor, *, op, group):
+        nonlocal gloo_calls
+        gloo_calls += 1
         assert group is model.decode_gloo and op == torch.distributed.ReduceOp.MAX
         assert tensor.device.type == "cpu" and tensor.dtype == torch.int64
-        torch.maximum(tensor, torch.tensor([6, 2049]), out=tensor)
+        torch.maximum(tensor, torch.tensor(remote, dtype=torch.int64), out=tensor)
     monkeypatch.setattr(torch.distributed, "all_reduce", remote_max)
+    assert model._decode_shape(0, 0) == (8, "dense")
+    assert gloo_calls == 1
+    # Steady decode steps advance max_seqlen deterministically without Gloo.
+    assert model._decode_shape(0, 0) == (8, "dense")
     assert model._decode_shape(0, 0) == (8, "sparse")
+    assert gloo_calls == 1
+    with pytest.raises(RuntimeError, match="boundary-synced max"):
+        model._decode_shape(10, 2048)
+    # Boundary update via set_rank_token_counts triggers one resync.
+    remote[:] = [6, 2049]
+    pm.set_rank_token_counts(torch.tensor([10, 6]))
     assert model._decode_shape(10, 2048) == (13, "sparse")
+    assert gloo_calls == 2
 
 
 def test_compressed_decode_transition_updates_before_selection(monkeypatch):

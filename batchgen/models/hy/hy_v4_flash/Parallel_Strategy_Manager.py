@@ -289,6 +289,16 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
     def set_num_tokens_per_rank(self, num_tokens_per_rank):
         self._rows_per_rank = int(num_tokens_per_rank)
 
+    def set_rank_token_counts(self, all_rank_counts):
+        """Record boundary-synced per-rank decode batch counts across all ranks."""
+        if isinstance(all_rank_counts, torch.Tensor):
+            max_n = int(all_rank_counts.max().item()) if all_rank_counts.numel() else 0
+        else:
+            counts = list(all_rank_counts)
+            max_n = int(max(counts)) if counts else 0
+        if self._active is not None and self._active.phase == "decode" and self.model is not None:
+            self.model.mark_decode_boundary(max_n)
+
     def prepare_resident_ep_prefill_output(self, num_global):
         # Each Flash EP layer allocates the output in its collective.
         if num_global < 0:

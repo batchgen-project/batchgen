@@ -3,41 +3,104 @@ from dataclasses import dataclass
 
 import torch
 
+from ..hy_v4.fused_ops import fused_ihc_post_and_pre_rmsnorm, fused_ihc_pre_rmsnorm
 from ..hy_v4.model import hy4_hc_post, project_lm_head
 from .serving_attn import attention
 from .serving_engram import packed_hash, update_carrier
 from .serving_moe import latent_moe
+from .serving_swa import swa_rows
+
+
+def _ihc_pre(carrier, hc, norm, use_fused):
+    if use_fused:
+        return fused_ihc_pre_rmsnorm(
+            carrier, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
+            magnitude=hc.magnitude, hc_eps=hc.hc_eps,
+            ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.eps,
+        )
+    x, gate = hc(carrier)
+    return norm(x), gate
+
+
+def _ihc_post_and_pre(sub_out, carrier, prev_gate, hc, norm, use_fused):
+    if use_fused:
+        return fused_ihc_post_and_pre_rmsnorm(
+            sub_out, carrier, prev_gate, hc.hc_fn.weight, hc.hc_scale, hc.hc_base, norm.weight,
+            magnitude=hc.magnitude, hc_eps=hc.hc_eps,
+            ihc_norm_eps=hc.layernorm_epsilon, rms_eps=norm.eps,
+        )
+    carrier.copy_(hy4_hc_post(sub_out, carrier, prev_gate))
+    x, gate = hc(carrier)
+    return norm(x), gate
 
 
 def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                    predecessors, external, kv_stores, index_rows, embeddings, moe_weights,
-                   decode, dense_cu_seqlens=None, max_fresh_length=None, logit_rows=None, offload=None, layer_probe=None):
+                   decode, dense_cu_seqlens=None, max_fresh_length=None, logit_rows=None, offload=None,
+                   layer_probe=None, dense_dsa_cached=None):
     """moe_weights(layer) is a context manager leasing the expert shard for this phase."""
     carrier = model.model.embed_tokens(input_ids)[:, None].expand(-1, 4, -1).contiguous()
     live_mask = positions >= 0 if decode else None
+    use_fused_ihc = carrier.is_cuda and carrier.dtype in (torch.bfloat16, torch.float16) and len(carrier) > 0
+    # Hoist step-invariant rotary tables (two unique rope_thetas: DSA vs SWA)
+    # and SWA physical row maps across all 42 layers.
+    rotary_dsa = None
+    rotary_swa = None
+    for layer in model.model.layers:
+        if layer.self_attn.compressed_indexer is not None:
+            if rotary_dsa is None:
+                rotary_dsa = layer.self_attn.rotary_emb(positions)
+        elif rotary_swa is None:
+            rotary_swa = layer.self_attn.rotary_emb(positions)
+        if rotary_dsa is not None and rotary_swa is not None:
+            break
+    swa_cached = None
+    if decode and rotary_swa is not None and len(kv_stores):
+        swa_cached = swa_rows(positions, slots, block_table, kv_stores[0].size(1))
+    pending_out = None
+    pending_gate = None
     for i, layer in enumerate(model.model.layers):
         eng = layer.engram_layer
         if eng is not None:
+            if pending_out is not None:
+                carrier = hy4_hc_post(pending_out, carrier, pending_gate)
+                pending_out = pending_gate = None
             hashes = packed_hash(input_ids, predecessors, external, eng.mapped_vocab,
                                  eng.multipliers, eng.primes, eng.pad_id, eng.skip_ids)
             carrier = update_carrier(eng, carrier, hashes, *embeddings[i])
-        x, gate = layer.hc_attn_layer(carrier)
-        out = attention(layer.self_attn, layer.input_layernorm(x), positions, slots, block_table,
+        if pending_out is not None:
+            x, gate = _ihc_post_and_pre(
+                pending_out, carrier, pending_gate,
+                layer.hc_attn_layer, layer.input_layernorm, use_fused_ihc,
+            )
+            pending_out = pending_gate = None
+        else:
+            x, gate = _ihc_pre(carrier, layer.hc_attn_layer, layer.input_layernorm, use_fused_ihc)
+        is_dsa = layer.self_attn.compressed_indexer is not None
+        out = attention(layer.self_attn, x, positions, slots, block_table,
                         kv_slots, kv_stores[i], decode=decode, index_rows=index_rows.get(i),
-                        dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length)
+                        dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length,
+                        rotary_pair=rotary_dsa if is_dsa else rotary_swa,
+                        swa_cached=None if is_dsa else swa_cached,
+                        dense_dsa_cached=dense_dsa_cached if is_dsa else None)
         if offload is not None:
             offload(i, kv_stores[i])
-        carrier = hy4_hc_post(out, carrier, gate)
-        x, gate = layer.hc_mlp_layer(carrier)
-        x = layer.post_attention_layernorm(x)
+        x, gate = _ihc_post_and_pre(
+            out, carrier, gate,
+            layer.hc_mlp_layer, layer.post_attention_layernorm, use_fused_ihc,
+        )
         if layer.dense:
             out = layer.mlp.post_fc2_norm(layer.mlp(x))
         else:
             with moe_weights(i) as kwargs:
                 out = latent_moe(layer.mlp, x, live_mask=live_mask, **kwargs)
-        carrier = hy4_hc_post(out, carrier, gate)
         if layer_probe is not None:
+            carrier = hy4_hc_post(out, carrier, gate)
             layer_probe(i, layer, None)
+        else:
+            pending_out, pending_gate = out, gate
+    if pending_out is not None:
+        carrier = hy4_hc_post(pending_out, carrier, pending_gate)
     if logit_rows is not None and not logit_rows.numel():
         return None
     if logit_rows is not None:
@@ -142,7 +205,15 @@ class PagedFlashBatch:
         state_slots = slots if state_slots is None else state_slots
         predecessor = self.history.device[state_slots.clamp_min(0).long()].flip(1)
         from .serving_compressed_indexer import prepare_decode_index
-        dense_rows, scorer = prepare_decode_index(regime, positions, slots, group_table)
+        sample_cache = next(iter(self.pools.values())).data.view(-1, 64, 1, 132) if self.pools else None
+        dense_rows, scorer = prepare_decode_index(regime, positions, slots, group_table, sample_cache=sample_cache)
+        dense_dsa_cached = None
+        if dense_rows is not None:
+            page_size = self.kv_stores[0].size(1)
+            pages = block_table[slots.clamp_min(0).long()[:, None], dense_rows.clamp_min(0).long() // page_size]
+            physical = torch.where(dense_rows >= 0, pages * page_size + dense_rows % page_size, -1).int()
+            lengths = (physical >= 0).sum(-1, dtype=torch.int32)
+            dense_dsa_cached = (physical, lengths)
         rows = {i: pool.bind_decode(positions, slots, group_table, state_slots, dense_rows, scorer)
                 for i, pool in self.pools.items()}
         # All DP groups replay the same globally selected bucket.
@@ -150,7 +221,8 @@ class PagedFlashBatch:
         logits = phase.forward(input_ids, positions=positions, slots=slots, predecessors=predecessor,
                              external=torch.ones_like(predecessor, dtype=torch.bool), kv_stores=self.kv_stores,
                              index_rows=rows, kv_slots=kv_slots, block_table=block_table,
-                             rows_per_rank=(len(input_ids) + tp - 1) // tp)
+                             rows_per_rank=(len(input_ids) + tp - 1) // tp,
+                             dense_dsa_cached=dense_dsa_cached)
         if host_pages is not None:
             self.host_arena.commit_decode(self, input_ids, positions, state_slots, host_pages, group_table,
                                           phase.rank % tp == 0)

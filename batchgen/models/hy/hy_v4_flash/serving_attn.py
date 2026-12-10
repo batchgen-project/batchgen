@@ -29,9 +29,11 @@ class BlockFP8Linear(nn.Module):
 
 
 def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store, *,
-              decode, index_rows=None, dense_cu_seqlens=None, max_fresh_length=None):
+              decode, index_rows=None, dense_cu_seqlens=None, max_fresh_length=None,
+              rotary_pair=None, swa_cached=None, dense_dsa_cached=None):
     """index_rows updates the compressed group state and returns logical indices."""
-    qc, nope, rope, new_kv = project_mla_2d(module, hidden, *module.rotary_emb(positions))
+    cos, sin = module.rotary_emb(positions) if rotary_pair is None else rotary_pair
+    qc, nope, rope, new_kv = project_mla_2d(module, hidden, cos, sin)
     page_size = kv_store.size(1)
     if decode:
         from batchgen_kernels.triton.hy4_flash import append_mla_kernel
@@ -50,11 +52,17 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
                                       max_fresh_length)
     else:
         if dsa:
-            pages = block_table[slots.clamp_min(0).long()[:, None], logical.clamp_min(0).long() // page_size]
-            physical = torch.where(logical >= 0, pages * page_size + logical % page_size, -1).int()
-            lengths = (physical >= 0).sum(-1, dtype=torch.int32)
+            if dense_dsa_cached is not None:
+                physical, lengths = dense_dsa_cached
+            else:
+                pages = block_table[slots.clamp_min(0).long()[:, None], logical.clamp_min(0).long() // page_size]
+                physical = torch.where(logical >= 0, pages * page_size + logical % page_size, -1).int()
+                lengths = (physical >= 0).sum(-1, dtype=torch.int32)
         else:
-            physical, lengths = swa_rows(positions, slots, block_table, page_size)
+            if swa_cached is not None:
+                physical, lengths = swa_cached
+            else:
+                physical, lengths = swa_rows(positions, slots, block_table, page_size)
         run = sparse_mla_decode if decode else sparse_mla_prefill
         kv = kv_store if decode else kv_store.view(-1, 576)
         ctx, lse = run(rope.unsqueeze(1).contiguous(), absorb_q(module, nope).unsqueeze(1), kv,

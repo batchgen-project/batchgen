@@ -111,3 +111,247 @@ def commit_raw_history_kernel(ARENA, HISTORY, IDS, POS, STATE_SLOT, HOST_PAGE,
                 tl.store(base + 1, previous)
                 tl.store(base + 2, token)
                 tl.store(base, p + 1)
+
+
+@triton.jit
+def restore_index_groups_kernel(ARENA, POOL, HOST_TABLE, GROUP_TABLE, LENGTHS,
+                                HOST_COLS: tl.constexpr, GROUP_COLS: tl.constexpr,
+                                PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr,
+                                LAYER: tl.constexpr):
+    """Restore one DSA layer's compressed groups directly from zero-copy host arena."""
+    seq = tl.program_id(0)
+    g = tl.program_id(1)
+    n_groups = tl.load(LENGTHS + seq) // 4
+    if g >= n_groups:
+        return
+    hp = tl.load(HOST_TABLE + seq * HOST_COLS + g // PAGE_GROUPS).to(tl.int64)
+    dp = tl.load(GROUP_TABLE + seq * GROUP_COLS + g // 64).to(tl.int64)
+    if hp < 0 or dp < 0:
+        return
+    src = ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + (LAYER * PAGE_GROUPS + g % PAGE_GROUPS) * 132
+    dst = POOL + dp * (64 * 132)
+    col = tl.arange(0, 128)
+    tl.store(dst + (g % 64) * 128 + col, tl.load(src + col))
+    scale = tl.load((src + 128).to(tl.pointer_type(tl.float32)))
+    tl.store((dst + 8192).to(tl.pointer_type(tl.float32)) + g % 64, scale)
+
+
+@triton.jit
+def restore_index_tail_kernel(ARENA, RING, HOST_TABLE, LENGTHS, STATE_SLOTS,
+                              HOST_COLS: tl.constexpr, PAGE_TOKENS: tl.constexpr,
+                              PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr,
+                              LAYERS: tl.constexpr, LAYER: tl.constexpr):
+    """Restore one DSA layer's 4-row partial tail directly from zero-copy host arena."""
+    seq = tl.program_id(0)
+    slot = tl.load(STATE_SLOTS + seq).to(tl.int64)
+    if slot < 0:
+        return
+    length = tl.load(LENGTHS + seq)
+    k = tl.arange(0, 1024)
+    mask = k < 524
+    if length > 0 and (length % 4) != 0:
+        last_idx = (length - 1) // PAGE_TOKENS
+        hp = tl.load(HOST_TABLE + seq * HOST_COLS + last_idx).to(tl.int64)
+        tails = (ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + LAYERS * PAGE_GROUPS * 132).to(tl.pointer_type(tl.float32))
+        val = tl.load(tails + LAYER * 524 + k, mask=mask, other=0.0)
+    else:
+        val = tl.zeros((1024,), dtype=tl.float32)
+    tl.store(RING + slot * 524 + k, val, mask=mask)
+
+
+@triton.jit
+def restore_raw_history_kernel(ARENA, HISTORY, HOST_TABLE, LENGTHS, STATE_SLOTS,
+                               HOST_COLS: tl.constexpr, PAGE_TOKENS: tl.constexpr,
+                               RECORD: tl.constexpr, PAD_ID: tl.constexpr):
+    """Restore 2-token raw Engram history for all fresh sequences in one launch."""
+    seq = tl.program_id(0)
+    slot = tl.load(STATE_SLOTS + seq).to(tl.int64)
+    if slot < 0:
+        return
+    length = tl.load(LENGTHS + seq)
+    if length > 0:
+        last_idx = (length - 1) // PAGE_TOKENS
+        hp = tl.load(HOST_TABLE + seq * HOST_COLS + last_idx).to(tl.int64)
+        base = (ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD).to(tl.pointer_type(tl.int64))
+        id0 = tl.load(base + 1)
+        id1 = tl.load(base + 2)
+    else:
+        id0 = PAD_ID
+        id1 = PAD_ID
+    tl.store(HISTORY + 2 * slot, id0)
+    tl.store(HISTORY + 2 * slot + 1, id1)
+
+
+@triton.jit
+def store_prefill_index_groups_kernel(ARENA, POOL, HOST_TABLE, GROUP_TABLE,
+                                      STARTS, ENDS, SHIFTS,
+                                      HOST_COLS: tl.constexpr, GROUP_COLS: tl.constexpr,
+                                      PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr,
+                                      LAYER: tl.constexpr):
+    """Store one DSA layer's newly computed prefill groups directly into host arena."""
+    seq = tl.program_id(0)
+    rel_g = tl.program_id(1)
+    start_g = tl.load(STARTS + seq) // 4
+    end_g = tl.load(ENDS + seq) // 4
+    g = start_g + rel_g
+    if g >= end_g:
+        return
+    shift_g = tl.load(SHIFTS + seq) // 4
+    dst_g = g - shift_g
+    hp = tl.load(HOST_TABLE + seq * HOST_COLS + dst_g // PAGE_GROUPS).to(tl.int64)
+    dp = tl.load(GROUP_TABLE + seq * GROUP_COLS + g // 64).to(tl.int64)
+    if hp < 0 or dp < 0:
+        return
+    src = POOL + dp * (64 * 132)
+    dst = ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + (LAYER * PAGE_GROUPS + dst_g % PAGE_GROUPS) * 132
+    col = tl.arange(0, 128)
+    tl.store(dst + col, tl.load(src + (g % 64) * 128 + col))
+    scale = tl.load((src + 8192).to(tl.pointer_type(tl.float32)) + g % 64)
+    tl.store((dst + 128).to(tl.pointer_type(tl.float32)), scale)
+
+
+@triton.jit
+def store_prefill_index_tail_kernel(ARENA, RING, HOST_TABLE, ENDS, SHIFTS,
+                                    HOST_COLS: tl.constexpr, PAGE_TOKENS: tl.constexpr,
+                                    PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr,
+                                    LAYERS: tl.constexpr, LAYER: tl.constexpr):
+    """Store one DSA layer's partial prefill endpoint tail directly into host arena."""
+    seq = tl.program_id(0)
+    end = tl.load(ENDS + seq)
+    if end <= 0 or (end % 4) == 0:
+        return
+    shift = tl.load(SHIFTS + seq)
+    last_idx = (end - shift - 1) // PAGE_TOKENS
+    hp = tl.load(HOST_TABLE + seq * HOST_COLS + last_idx).to(tl.int64)
+    if hp < 0:
+        return
+    k = tl.arange(0, 1024)
+    mask = k < 524
+    raw = tl.load(RING + seq.to(tl.int64) * 524 + k, mask=mask, other=0.0)
+    tails = (ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + LAYERS * PAGE_GROUPS * 132).to(tl.pointer_type(tl.float32))
+    tl.store(tails + LAYER * 524 + k, raw, mask=mask)
+
+
+@triton.jit
+def fp8_masked_route_kernel(IDS, MASKED_M, POSITIONS, SOURCES, SLOTS,
+                            EXPERTS: tl.constexpr, TOPK: tl.constexpr,
+                            MAX_M: tl.constexpr, TILE: tl.constexpr):
+    """Assign each local (token, slot) to (expert, local_row) for masked DeepGEMM."""
+    idx = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    mask = idx < SLOTS
+    e = tl.load(IDS + idx, mask=mask, other=-1)
+    live = mask & (e >= 0) & (e < EXPERTS)
+    row = tl.atomic_add(MASKED_M + e, 1, mask=live, sem="relaxed")
+    flat = e * MAX_M + row
+    tl.store(POSITIONS + idx, tl.where(live, flat, -1), mask=mask)
+    tl.store(SOURCES + flat, idx // TOPK, mask=live)
+
+
+@triton.jit
+def fp8_masked_gather_quant_kernel(X, SOURCES, MASKED_M, OUT_FP8, OUT_SCALE,
+                                   STRIDE_XM, H: tl.constexpr, MAX_M: tl.constexpr,
+                                   NUM_GROUPS: tl.constexpr,
+                                   FP8_MAX: tl.constexpr, FP8_MIN: tl.constexpr,
+                                   BLOCK_K: tl.constexpr):
+    """Gather BF16 tokens and quantize to FP8 + MN-major scales for live rows only."""
+    g = tl.program_id(0)
+    row_blk = tl.program_id(1)
+    e = tl.program_id(2)
+    row_step = tl.num_programs(1)
+    live_rows = tl.load(MASKED_M + e)
+    offs_k = g * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = offs_k < H
+    src_base = SOURCES + e.to(tl.int64) * MAX_M
+    out_base = OUT_FP8 + e.to(tl.int64) * MAX_M * H + offs_k
+    # MN-major scale layout: [E, NUM_GROUPS, MAX_M] contiguous -> viewed [E, MAX_M, NUM_GROUPS]
+    scale_base = OUT_SCALE + (e.to(tl.int64) * NUM_GROUPS + g) * MAX_M
+    for r in tl.range(row_blk, live_rows, row_step):
+        tok = tl.load(src_base + r).to(tl.int64)
+        val = tl.load(X + tok * STRIDE_XM + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(val), axis=0), 1e-10)
+        scale = amax / FP8_MAX
+        q = tl.clamp(val / scale, FP8_MIN, FP8_MAX).to(OUT_FP8.dtype.element_ty)
+        tl.store(out_base + r.to(tl.int64) * H, q, mask=k_mask)
+        tl.store(scale_base + r, scale)
+
+
+@triton.jit
+def fp8_masked_clamped_swiglu_quant_kernel(PAIR, MASKED_M, OUT_FP8, OUT_SCALE,
+                                           N: tl.constexpr, MAX_M: tl.constexpr,
+                                           NUM_GROUPS: tl.constexpr,
+                                           LIMIT: tl.constexpr,
+                                           FP8_MAX: tl.constexpr, FP8_MIN: tl.constexpr,
+                                           BLOCK_K: tl.constexpr):
+    """Fused clamped SwiGLU (limit=10) + 128-group FP8 quant over live rows only."""
+    g = tl.program_id(0)
+    row_blk = tl.program_id(1)
+    e = tl.program_id(2)
+    row_step = tl.num_programs(1)
+    live_rows = tl.load(MASKED_M + e)
+    offs_k = g * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = offs_k < N
+    pair_base = PAIR + e.to(tl.int64) * MAX_M * (2 * N) + offs_k
+    out_base = OUT_FP8 + e.to(tl.int64) * MAX_M * N + offs_k
+    scale_base = OUT_SCALE + (e.to(tl.int64) * NUM_GROUPS + g) * MAX_M
+    for r in tl.range(row_blk, live_rows, row_step):
+        row_off = r.to(tl.int64) * (2 * N)
+        gate = tl.load(pair_base + row_off, mask=k_mask, other=0.0).to(tl.float32)
+        up = tl.load(pair_base + row_off + N, mask=k_mask, other=0.0).to(tl.float32)
+        gate = tl.minimum(gate, LIMIT)
+        up = tl.maximum(-LIMIT, tl.minimum(up, LIMIT))
+        act = (gate * tl.sigmoid(gate) * up).to(tl.bfloat16).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(act), axis=0), 1e-10)
+        scale = amax / FP8_MAX
+        q = tl.clamp(act / scale, FP8_MIN, FP8_MAX).to(OUT_FP8.dtype.element_ty)
+        tl.store(out_base + r.to(tl.int64) * N, q, mask=k_mask)
+        tl.store(scale_base + r, scale)
+
+
+@triton.jit
+def fp8_contig_count_kernel(IDS, COUNTS, SLOTS, EXPERTS: tl.constexpr, TILE: tl.constexpr):
+    idx = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    e = tl.load(IDS + idx, idx < SLOTS, -1)
+    tl.atomic_add(COUNTS + e, 1, mask=(e >= 0) & (e < EXPERTS), sem="relaxed")
+
+
+@triton.jit
+def fp8_contig_offsets_kernel(COUNTS, CURSOR, EXPERTS: tl.constexpr, ALIGN: tl.constexpr, BLOCK: tl.constexpr):
+    idx = tl.arange(0, BLOCK)
+    count = tl.load(COUNTS + idx, idx < EXPERTS, 0)
+    length = tl.cdiv(count, ALIGN) * ALIGN
+    tl.store(CURSOR + idx, tl.cumsum(length) - length, idx < EXPERTS)
+
+
+@triton.jit
+def fp8_contig_route_kernel(IDS, CURSOR, POSITIONS, LAYOUT, SOURCES, SLOTS,
+                            EXPERTS: tl.constexpr, TOPK: tl.constexpr, TILE: tl.constexpr):
+    idx = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    e = tl.load(IDS + idx, idx < SLOTS, -1)
+    live = (e >= 0) & (e < EXPERTS)
+    row = tl.atomic_add(CURSOR + e, 1, mask=live, sem="relaxed")
+    tl.store(POSITIONS + idx, tl.where(live, row, -1), idx < SLOTS)
+    tl.store(LAYOUT + row, e, live)
+    tl.store(SOURCES + row, idx // TOPK, live)
+
+
+@triton.jit
+def fp8_contig_gather_kernel(X, SOURCES, LAYOUT, RESULT, STRIDE_X, H: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    live = tl.load(LAYOUT + row) >= 0
+    src = tl.load(SOURCES + row)
+    val = tl.load(X + src.to(tl.int64) * STRIDE_X + col, live & (col < H), 0.0)
+    tl.store(RESULT + row.to(tl.int64) * H + col, val, col < H)
+
+
+@triton.jit
+def fp8_contig_clamped_swiglu_kernel(PAIR, LAYOUT, OUT, N: tl.constexpr, LIMIT: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(LAYOUT + row) < 0:
+        return
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < N
+    gate = tl.minimum(tl.load(PAIR + row * (2 * N) + col, mask, 0.0).to(tl.float32), LIMIT)
+    up = tl.load(PAIR + row * (2 * N) + N + col, mask, 0.0).to(tl.float32)
+    up = tl.maximum(-LIMIT, tl.minimum(up, LIMIT))
+    tl.store(OUT + row * N + col, (gate * tl.sigmoid(gate) * up).to(OUT.dtype.element_ty), mask)

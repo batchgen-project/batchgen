@@ -134,3 +134,161 @@ class FlashHostPages:
                          else torch.zeros_like(self.tails[used[-1], i]))
                  for i, layer in enumerate(self.layers)}
         return FlashPrefixState(length, self.raw_ids[used[-1]].clone(), groups, tails)
+
+    def restore_batch_cuda(self, state, host_tables, group_tables, lengths, state_slots, device):
+        """Restore compressed groups, partial tails, and raw history on GPU from zero-copy arena."""
+        from batchgen_kernels.triton.hy4_flash import (
+            restore_index_groups_kernel,
+            restore_index_tail_kernel,
+            restore_raw_history_kernel,
+        )
+
+        n = len(lengths)
+        if not n:
+            return
+        if not hasattr(self, "address"):
+            raise RuntimeError("Flash host arena must be device-mapped before CUDA restore")
+        page_tokens = self.page_tokens
+        page_groups = page_tokens // 4
+        # Vectorized host-side length verification (no per-page .item() loop or tensor clones).
+        flat_pages = []
+        flat_expected = []
+        used_host_rows = []
+        max_hcols = 1
+        max_gcols = 1
+        max_groups = 0
+        for pages, gpages, length in zip(host_tables, group_tables, lengths, strict=True):
+            used = self._pages(pages, length) if length > 0 else []
+            used_host_rows.append(used)
+            if used:
+                max_hcols = max(max_hcols, len(used))
+                for j, p in enumerate(used):
+                    flat_pages.append(p)
+                    flat_expected.append(min(length, (j + 1) * page_tokens))
+            if gpages:
+                max_gcols = max(max_gcols, len(gpages))
+            max_groups = max(max_groups, length // 4)
+        if flat_pages:
+            idx_t = torch.tensor(flat_pages, dtype=torch.long)
+            exp_t = torch.tensor(flat_expected, dtype=torch.int64)
+            if not torch.equal(self.lengths[idx_t], exp_t):
+                raise ValueError("Missing Flash side state at a host page during batch restore")
+        host_mat = torch.full((n, max_hcols), -1, dtype=torch.int32)
+        group_mat = torch.full((n, max_gcols), -1, dtype=torch.int32)
+        for row, (used, gpages) in enumerate(zip(used_host_rows, group_tables, strict=True)):
+            if used:
+                host_mat[row, :len(used)] = torch.tensor(used, dtype=torch.int32)
+                state.history.host[state_slots[row]].copy_(self.raw_ids[used[-1]])
+            else:
+                state.history.host[state_slots[row]].fill_(state.history.pad_id)
+            if gpages:
+                group_mat[row, :len(gpages)] = torch.tensor(gpages, dtype=torch.int32)
+        host_dev = host_mat.pin_memory().to(device, non_blocking=True)
+        group_dev = group_mat.pin_memory().to(device, non_blocking=True)
+        len_dev = torch.tensor(lengths, dtype=torch.int32).pin_memory().to(device, non_blocking=True)
+        slot_dev = torch.tensor(state_slots, dtype=torch.int32).pin_memory().to(device, non_blocking=True)
+        num_layers = len(self.layers)
+        for i, layer in enumerate(self.layers):
+            pool = state.pools[layer]
+            if max_groups > 0:
+                restore_index_groups_kernel[(n, max_groups)](
+                    self.address, pool.data, host_dev, group_dev, len_dev,
+                    HOST_COLS=max_hcols, GROUP_COLS=max_gcols,
+                    PAGE_GROUPS=page_groups, RECORD=self.record_bytes, LAYER=i,
+                )
+            restore_index_tail_kernel[(n,)](
+                self.address, pool.tail.device, host_dev, len_dev, slot_dev,
+                HOST_COLS=max_hcols, PAGE_TOKENS=page_tokens,
+                PAGE_GROUPS=page_groups, RECORD=self.record_bytes,
+                LAYERS=num_layers, LAYER=i,
+            )
+        restore_raw_history_kernel[(n,)](
+            self.address, state.history.device, host_dev, len_dev, slot_dev,
+            HOST_COLS=max_hcols, PAGE_TOKENS=page_tokens,
+            RECORD=self.record_bytes, PAD_ID=int(state.history.pad_id),
+        )
+
+    def store_prefill_batch_cuda(self, state, host_tables, group_tables, starts, ends,
+                                 dest_starts, cpu_ids_list, device):
+        """Publish prefill compressed groups and tails to zero-copy host arena in one GPU pass."""
+        from batchgen_kernels.triton.hy4_flash import (
+            store_prefill_index_groups_kernel,
+            store_prefill_index_tail_kernel,
+        )
+
+        n = len(starts)
+        if not n:
+            return
+        if not hasattr(self, "address"):
+            raise RuntimeError("Flash host arena must be device-mapped before CUDA store")
+        page_tokens = self.page_tokens
+        page_groups = page_tokens // 4
+        shifts = []
+        used_host_rows = []
+        max_hcols = 1
+        max_gcols = 1
+        max_new_groups = 0
+        for pages, gpages, start, end, dest, ids in zip(
+            host_tables, group_tables, starts, ends, dest_starts, cpu_ids_list, strict=True
+        ):
+            if ids.device.type != "cpu" or ids.numel() != end - start or not ids.numel():
+                raise ValueError("Flash prefix publication requires the committed raw token IDs")
+            shift = start - dest
+            if shift % page_tokens:
+                raise ValueError("A Flash segment must begin on a host KV page boundary")
+            used = self._pages(pages, end - shift)
+            shifts.append(shift)
+            used_host_rows.append(used)
+            max_hcols = max(max_hcols, len(used))
+            if gpages:
+                max_gcols = max(max_gcols, len(gpages))
+            max_new_groups = max(max_new_groups, (end // 4) - (start // 4))
+        host_mat = torch.full((n, max_hcols), -1, dtype=torch.int32)
+        group_mat = torch.full((n, max_gcols), -1, dtype=torch.int32)
+        for row, (used, gpages) in enumerate(zip(used_host_rows, group_tables, strict=True)):
+            host_mat[row, :len(used)] = torch.tensor(used, dtype=torch.int32)
+            if gpages:
+                group_mat[row, :len(gpages)] = torch.tensor(gpages, dtype=torch.int32)
+        host_dev = host_mat.pin_memory().to(device, non_blocking=True)
+        group_dev = group_mat.pin_memory().to(device, non_blocking=True)
+        starts_dev = torch.tensor(starts, dtype=torch.int32).pin_memory().to(device, non_blocking=True)
+        ends_dev = torch.tensor(ends, dtype=torch.int32).pin_memory().to(device, non_blocking=True)
+        shifts_dev = torch.tensor(shifts, dtype=torch.int32).pin_memory().to(device, non_blocking=True)
+        num_layers = len(self.layers)
+        for i, layer in enumerate(self.layers):
+            pool = state.pools[layer]
+            if max_new_groups > 0:
+                store_prefill_index_groups_kernel[(n, max_new_groups)](
+                    self.address, pool.data, host_dev, group_dev,
+                    starts_dev, ends_dev, shifts_dev,
+                    HOST_COLS=max_hcols, GROUP_COLS=max_gcols,
+                    PAGE_GROUPS=page_groups, RECORD=self.record_bytes, LAYER=i,
+                )
+            store_prefill_index_tail_kernel[(n,)](
+                self.address, pool.tail.device, host_dev, ends_dev, shifts_dev,
+                HOST_COLS=max_hcols, PAGE_TOKENS=page_tokens,
+                PAGE_GROUPS=page_groups, RECORD=self.record_bytes,
+                LAYERS=num_layers, LAYER=i,
+            )
+        # Single stream sync makes all zero-copy GPU->host writes visible before
+        # updating host page raw_ids and lengths.
+        torch.cuda.current_stream(device).synchronize()
+        for row, (used, start, end, dest, shift, ids) in enumerate(
+            zip(used_host_rows, starts, ends, dest_starts, shifts, cpu_ids_list, strict=True)
+        ):
+            state.history.commit(row, ids)
+            end_history = state.history.host[row]
+            for j in range(dest // page_tokens, len(used)):
+                p = used[j]
+                base = shift + j * page_tokens
+                stop = min(base + page_tokens, end)
+                if stop == end:
+                    history = end_history
+                elif stop - start == 1:
+                    history = torch.stack((self.raw_ids[p, 1], ids[0]))
+                else:
+                    history = ids[stop - start - 2:stop - start]
+                if history.numel() != 2:
+                    raise ValueError("Missing raw IDs at a Flash host page boundary")
+                self.raw_ids[p].copy_(history)
+                self.lengths[p] = stop
