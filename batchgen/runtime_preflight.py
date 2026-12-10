@@ -320,11 +320,20 @@ _CONTRACTS: dict[str, RuntimeContract] = {
         ),
         require_deepgemm=True,
     ),
-    # The Flash scaffold needs the generic worker dependencies. Require its own
-    # model package explicitly so a partial install fails before worker startup.
+    # Flash serving uses FA3, DeepGEMM page-split indexer scoring, and fused
+    # RMSNorm just like A49B. Require its model package explicitly so a partial
+    # install fails before worker startup.
     "hy_v4_flash": RuntimeContract(
-        modules=("libucx", "batchgen.models.hy.hy_v4_flash.config"),
-        extensions=_COMMON_EXTENSIONS,
+        modules=(
+            "flash_attn_interface",
+            "libucx",
+            "batchgen.models.hy.hy_v4_flash.config",
+        ),
+        extensions=(
+            _COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+            + _ext("common._C_mgn_ops")
+        ),
+        require_deepgemm=True,
     ),
 }
 

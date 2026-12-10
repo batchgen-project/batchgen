@@ -73,8 +73,12 @@ def test_unknown_hy4_release_is_refused(identifier, resolve, error):
 def test_flash_hopper_contract():
     contract = runtime_preflight._contract_for_capability("hy_v4_flash", (9, 0))
     assert "batchgen.models.hy.hy_v4_flash.config" in contract.modules
+    assert "flash_attn_interface" in contract.modules
     assert "libucx" in contract.modules
+    assert contract.require_deepgemm is True
     assert set(runtime_preflight._COMMON_EXTENSIONS) <= set(contract.extensions)
+    assert set(runtime_preflight._DSA_PAGE_SPLIT_INDEXER_EXTENSIONS) <= set(contract.extensions)
+    assert "batchgen_kernels.common._C_mgn_ops" in contract.extensions
 
 
 def test_hy4_parent_directory_does_not_override_other_releases():

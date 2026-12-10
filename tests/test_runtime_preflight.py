@@ -298,6 +298,7 @@ def test_every_contract_extension_is_built_ahead_of_time():
 #: extensions each requires beyond its dense set.
 _PAGE_SPLIT_DSA_CONTRACTS = {
     "hy_v4_vl": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
+    "hy_v4_flash": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
     "glm_moe_dsa": "_GLM5_DSA_EXTENSIONS",
     "glm_moe_dsa_5_2": "_GLM5_DSA_EXTENSIONS",
     "glm_moe_dsa_5_3": "_GLM5_DSA_EXTENSIONS",
