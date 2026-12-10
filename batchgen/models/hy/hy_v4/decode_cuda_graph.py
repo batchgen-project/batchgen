@@ -28,10 +28,12 @@ Lifecycle:
     ``ValueError`` for bucket overflow, width or capture-signature mismatches.
   - Subsequent decode configures verify the reserved KV pool data pointers
     have not moved and replay the sealed ladder directly.
-  - Single-token ``begin_decode_step()`` retains eager fallback with
-    rate-limited WARNING logs for bucket overflow, unexpected input shape,
-    missing positions/sequence lengths or an uninitialized graph manager.
-    KV pool signature changes still raise ``RuntimeError``.
+  - Single-token ``begin_decode_step()`` fails fast on rank-local state,
+    metadata, ladder or manager violations, including KV pool signature
+    changes and unbound multi-DP ``num_tokens_per_rank``. It returns ``False``
+    only for cohort-identical conditions: a non-decode phase, an empty cohort
+    or a group size above the largest bucket (with rate-limited WARNING).
+    Bucket selection reuses control-plane token counts without per-step Gloo.
 """
 
 from __future__ import annotations
@@ -1426,9 +1428,11 @@ class HyV4DecodeStepGraph:
             # The control plane already synchronized the post-TP-scatter count.
             group_size = max(int(local_bsz), self.tp_size * ntp)
         elif self.dp_gloo_group is not None:
-            max_bsz_t = torch.tensor([int(local_bsz)], dtype=torch.int64)
-            dist.all_reduce(max_bsz_t, op=ReduceOp.MAX, group=self.dp_gloo_group)
-            group_size = int(max_bsz_t.item())
+            raise RuntimeError(
+                "HY4 decode graph requires control-plane synchronized "
+                "ResidentEPMoELayer.num_tokens_per_rank > 0 on multi-DP; "
+                "refusing unbounded per-step Gloo collective"
+            )
         else:
             group_size = int(local_bsz)
         return self._bucket_for_group_size(group_size)
@@ -1449,41 +1453,33 @@ class HyV4DecodeStepGraph:
         ps = AttnWrapperBase.current_phase_state()
         if ps.phase != "decode":
             return False
-        from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
-
-        ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
+        if not self._ladder_captured:
+            raise RuntimeError(
+                "HY4 decode graph ladder not captured; refusing per-rank eager fallback"
+            )
+        if self._graph_manager is None:
+            raise RuntimeError(
+                "HY4 decode graph manager not initialized; refusing per-rank eager fallback"
+            )
         primary_mgr = ps.gpu_paged_kv_manager
         aux_mgr = ps.gpu_paged_kv_manager_aux
-        local_ready = bool(self._ladder_captured and primary_mgr is not None and aux_mgr is not None)
-        reason = None
-        if not self._ladder_captured:
-            reason = "decode graph ladder not captured"
-        elif primary_mgr is None or aux_mgr is None:
-            reason = "missing primary or auxiliary KV manager"
-        sync_readiness = ntp <= 0 and self.dp_gloo_group is not None
-        if not sync_readiness and not local_ready:
-            self._warn_fallback(reason)
-            return False
+        if primary_mgr is None or aux_mgr is None:
+            raise RuntimeError(
+                "HY4 decode graph missing primary or auxiliary KV manager; "
+                "refusing per-rank eager fallback"
+            )
 
         seq_ids = list(ps.cur_batch or [])
         bsz = len(seq_ids)
-        if sync_readiness:
-            # Every DP rank must enter the same collective even when its local
-            # graph is unavailable. Agree on readiness and size in one round.
-            state_t = torch.tensor([0 if local_ready else 1, int(bsz)], dtype=torch.int64)
-            dist.all_reduce(state_t, op=ReduceOp.MAX, group=self.dp_gloo_group)
-            if int(state_t[0].item()) != 0:
-                self._warn_fallback(reason or "peer DP rank not graph-ready")
-                return False
-            bucket = self._bucket_for_group_size(int(state_t[1].item()))
-        else:
-            bucket = self._synced_bucket(bsz)
+        bucket = self._synced_bucket(bsz)
         if bucket is None:
             return False
 
         if bsz > bucket:
-            self._warn_fallback(f"local bsz {bsz} > synced bucket {bucket}")
-            return False
+            raise RuntimeError(
+                f"HY4 decode graph local bsz {bsz} > synced bucket {bucket}; "
+                "refusing per-rank eager fallback"
+            )
 
         self._require_signature(primary_mgr, aux_mgr)
         st = self._statics[bucket]
@@ -1492,9 +1488,6 @@ class HyV4DecodeStepGraph:
             st.write_slot_indices[bsz:].fill_(-1)
         max_seqlen = int(ps.max_seqlen or 0)
         regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
-        if self._graph_manager is None:
-            self._warn_fallback("graph manager not initialized")
-            return False
 
         if bsz > 0:
             if (
@@ -1502,13 +1495,17 @@ class HyV4DecodeStepGraph:
                 or input_ids.ndim != 2
                 or input_ids.shape != (bsz, 1)
             ):
-                self._warn_fallback("unexpected decode input_ids shape")
-                return False
+                raise RuntimeError(
+                    "HY4 decode graph unexpected decode input_ids shape: "
+                    f"{getattr(input_ids, 'shape', type(input_ids))} != ({bsz}, 1)"
+                )
             positions = ps.position_ids
             seqlens = ps.cache_seqlens
             if positions is None or seqlens is None:
-                self._warn_fallback("missing position_ids or cache_seqlens")
-                return False
+                raise RuntimeError(
+                    "HY4 decode graph missing position_ids or cache_seqlens; "
+                    "refusing per-rank eager fallback"
+                )
 
             st.input_ids[:bsz].copy_(input_ids, non_blocking=True)
             if bsz < bucket:

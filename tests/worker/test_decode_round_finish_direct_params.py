@@ -436,6 +436,7 @@ def interval_cleanup(real_kv_wait, wave_inputs, monkeypatch):
         _async_dma=case.channel, _wait_pending_kv_append_tasks=case.worker_wait,
         _decode_readback_stream=SimpleNamespace(cuda_stream=3),
         _step_control_transport=SimpleNamespace(stream=SimpleNamespace(cuda_stream=4)),
+        _step_boundary_transport=SimpleNamespace(stream=SimpleNamespace(cuda_stream=5)),
         _step_control=SimpleNamespace(stream=SimpleNamespace(cuda_stream=4)),
     )
     methods = load_worker_methods(["_finish_decode_interval", "deep_free_model_memory"], dict(
@@ -487,12 +488,12 @@ def test_real_interval_cleanup_checks_before_entry(interval_cleanup, entry, abor
         deadline.assert_not_called()
 
 
-@pytest.mark.parametrize("stream_index", range(5))
+@pytest.mark.parametrize("stream_index", range(6))
 @pytest.mark.parametrize("abort", ["shutdown", "deadline"])
 def test_real_interval_cleanup_stream_abort_keeps_model(interval_cleanup, stream_index, abort):
     test = interval_cleanup
     worker, case = test.worker, test.case
-    worker._step_control.stream = SimpleNamespace(cuda_stream=5)
+    worker._step_control.stream = SimpleNamespace(cuda_stream=6)
     case.event.query.side_effect = lambda: case.event.record.call_count <= stream_index
 
     def stalled():
@@ -527,7 +528,8 @@ def test_real_interval_cleanup_drains_all_streams_before_free(interval_cleanup, 
         # No CUDA handle: deduplication must fall back to object identity.
         worker._step_control.stream = object()
     streams = [case.cuda.current_stream.return_value, case.cuda.default_stream.return_value,
-               worker._decode_readback_stream, worker._step_control_transport.stream]
+               worker._decode_readback_stream, worker._step_control_transport.stream,
+               worker._step_boundary_transport.stream]
     if distinct_control:
         streams.append(worker._step_control.stream)
     task = _append_task(case)
@@ -564,6 +566,72 @@ def test_real_interval_cleanup_drains_all_streams_before_free(interval_cleanup, 
     case.cuda.default_stream.assert_called_once_with(worker.torch_device)
     case.cuda.synchronize.assert_not_called()
     test.actions.disable_decode_watchdog.assert_called_once_with()
+
+
+@pytest.mark.parametrize("abort", ["shutdown", "deadline"])
+def test_deep_free_boundary_stream_abort_keeps_model(interval_cleanup, abort):
+    test = interval_cleanup
+    worker, case = test.worker, test.case
+    boundary = worker._step_boundary_transport.stream
+
+    def query():
+        assert worker.model is test.model
+        return case.event.record.call_args != call(boundary)
+
+    def stalled():
+        return case.event.record.call_args == call(boundary) and case.event.query.called
+
+    def deadline(phase):
+        if stalled() and abort == "deadline":
+            assert phase == "deep_free_model_memory"
+            raise TimeoutError("boundary stream deadline")
+
+    case.event.query.side_effect = query
+    with pytest.raises(BoundedCollectiveShutdown if abort == "shutdown" else TimeoutError,
+                       match="deep_free_model_memory stream drain" if abort == "shutdown"
+                       else "boundary stream deadline"):
+        worker.deep_free_model_memory(deadline_check=deadline,
+                                      shutdown_probe=lambda: abort == "shutdown" and stalled())
+    assert case.event.record.call_args == call(boundary)
+    assert worker.model is test.model and worker.parallel_manager.model is test.model
+    worker.parallel_manager.release_class_level_buffers.assert_not_called()
+    worker._release_decode_graph_state.assert_not_called()
+    case.cuda.synchronize.assert_not_called()
+    case.cuda.empty_cache.assert_not_called()
+
+
+@pytest.mark.parametrize("wait_source", ["errors", "outcome", "native"])
+@pytest.mark.parametrize("hooks", ["deadline", "shutdown"])
+def test_deep_free_kv_errors_raise_before_model_release(interval_cleanup, wait_source, hooks):
+    test = interval_cleanup
+    worker, case = test.worker, test.case
+    task = _append_task(case, error=RuntimeError("native copy failed"))
+    kwargs = dict(deadline_check=Mock()) if hooks == "deadline" else dict(shutdown_probe=lambda: False)
+    if wait_source != "native":
+        # WaitOutcome names this field new_deferred_errors; also cover the
+        # errors-bearing return shape specified by the teardown contract.
+        outcome = (SimpleNamespace(num_tasks=1, errors=["RuntimeError: native copy failed"])
+                   if wait_source == "errors" else
+                   WaitOutcome(1, new_deferred_errors=("RuntimeError: native copy failed",)))
+        worker._wait_pending_kv_append_tasks = Mock(return_value=outcome)
+    with pytest.raises(RuntimeError, match="Rank 0: KV append/offload failed during deep_free_model_memory:") as exc:
+        worker.deep_free_model_memory(**kwargs)
+    assert "RuntimeError: native copy failed" in str(exc.value)
+    if wait_source != "native":
+        worker._wait_pending_kv_append_tasks.assert_called_once_with(
+            sync_distributed_errors=False, defer_errors=True, device_sync=False,
+            deadline_check=kwargs.get("deadline_check"), cohort_shutdown_probe=kwargs.get("shutdown_probe"),
+        )
+    else:
+        task.wait.assert_called_once_with()
+        assert case.channel._failed_offload_keepalives == ["source", task]
+    assert worker.model is test.model and worker.parallel_manager.model is test.model
+    worker.parallel_manager.release_class_level_buffers.assert_not_called()
+    worker._release_decode_graph_state.assert_not_called()
+    case.cuda.Event.assert_not_called()
+    case.cuda.synchronize.assert_not_called()
+    case.cuda.empty_cache.assert_not_called()
+    case.dist.all_gather.assert_not_called()
 
 
 @pytest.mark.parametrize("abort", ["shutdown", "deadline"])
@@ -611,7 +679,8 @@ def test_real_interval_cleanup_legacy_device_sync(interval_cleanup):
 def test_real_interval_cleanup_without_optional_streams(interval_cleanup, hooks, cuda_available):
     test = interval_cleanup
     worker, case = test.worker, test.case
-    for attr in ("_async_dma", "_decode_readback_stream", "_step_control_transport", "_step_control"):
+    for attr in ("_async_dma", "_decode_readback_stream", "_step_control_transport",
+                 "_step_boundary_transport", "_step_control"):
         delattr(worker, attr)
     del case.cuda.default_stream
     case.cuda.is_available = lambda: cuda_available
@@ -630,6 +699,7 @@ def test_real_interval_cleanup_deduplicates_current_default_and_side_streams(int
     worker, case = test.worker, test.case
     case.cuda.default_stream.return_value = SimpleNamespace(cuda_stream=1)
     worker._decode_readback_stream = worker._step_control_transport.stream
+    worker._step_boundary_transport.stream = SimpleNamespace(cuda_stream=4)
     finalize_decode_wave_interval(**test.inputs, shutdown_probe=lambda: False)
     assert case.event.record.call_args_list == [call(case.cuda.current_stream.return_value),
                                                call(worker._decode_readback_stream)]

@@ -13252,12 +13252,22 @@ class BatchGenWorker:
 				)
 				if getattr(outcome, "aborted_for_shutdown", False):
 					raise BoundedCollectiveShutdown("cohort shutdown during deep_free_model_memory KV append drain")
+				deferred_errors = getattr(outcome, "errors", None)
+				if not deferred_errors:
+					# The native KV wait returns WaitOutcome.new_deferred_errors.
+					deferred_errors = getattr(outcome, "new_deferred_errors", None)
+				if deferred_errors:
+					raise RuntimeError(
+						f"Rank {self.rank}: KV append/offload failed during "
+						f"deep_free_model_memory: {deferred_errors[:4]}"
+					)
 			if torch.cuda.is_available():
 				streams = [
 					torch.cuda.current_stream(self.torch_device),
 					torch.cuda.default_stream(self.torch_device) if hasattr(torch.cuda, "default_stream") else None,
 					getattr(self, "_decode_readback_stream", None),
 					getattr(getattr(self, "_step_control_transport", None), "stream", None),
+					getattr(getattr(self, "_step_boundary_transport", None), "stream", None),
 					getattr(getattr(self, "_step_control", None), "stream", None),
 				]
 				seen = set()
