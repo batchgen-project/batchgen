@@ -10,10 +10,14 @@ Use this process whenever `README.md` changes.
    (standardized public benchmarks with exact-length replay, including the
    prefix-caching grouped row) and a **Deployment Guideline** section (setup,
    launch commands, and benchmark reproduction).
-3. Add the new News bullet directly below `## News`, linking to the release
-   article (`docs/articles/<YYYY-MM>-<model-slug>.md`). Keep all previous
-   bullets unchanged and in their existing order. Dates use `YYYY/MM` and News
-   remains newest-first.
+3. Add the new News bullet directly below `## News`. Keep every News bullet to
+   **at most 2–3 lines** (`<= 3` source lines and `<= 320` visible characters,
+   excluding link URLs): briefly state what is newly introduced and include doc
+   URL(s) (such as `docs/articles/<YYYY-MM>-<model-slug>.md` or a deployment
+   guide) to direct interested readers. Keep architecture breakdowns, flags, and
+   detailed benchmark numbers in the linked docs rather than in News. Keep all
+   previous bullets unchanged and in their existing order. Dates use `YYYY/MM`
+   and News remains newest-first.
 4. Update the performance matrix only when the result has a fixed workload,
    hardware, baseline, timing boundary, and provenance. Use speedup wording
    such as `1.5× faster`.
@@ -27,9 +31,9 @@ Use this process whenever `README.md` changes.
    ```
 
 7. Review the rendered diff. Confirm that the new item is at the top of News,
-   the old history is still present, links resolve, every linked release article
-   has Performance and Deployment sections, and the performance matrix and
-   support matrix agree.
+   each News entry is at most 2–3 lines with working doc links, the old history
+   is still present, every linked release article has Performance and Deployment
+   sections, and the performance matrix and support matrix agree.
 
 The `README Update` GitHub check runs this same command for every pull request
 that changes `README.md`. A PR that drops or rewrites an old News bullet fails

@@ -25,49 +25,19 @@
 <!-- news-rewrite-ack 2026/12: retract premature HY4-A49B headline numbers and "Full serving support" wording pending formal baseline tuning sweep, accuracy gate, and release closeout -->
 <!-- news-rewrite-ack 2026/12: publish verified 4x8 H20 BF16 text HY4-A49B results on release commit 5ea8a212 with distributed host-weight storage (1,024 GiB/node Host KV) against the completed tuned vLLM 0.35 sweep -->
 <!-- news-rewrite-ack 2026/12: refresh HY4-A49B 4-suite BCT, MMLU-Pro, and Clause C4 results to main + PR #957 (a31743634) after merging Wave 4-5b decode optimizations -->
-- **2026/12 — [HY4-A49B (`tencent/Hy4`) on 4×8 H20 (BF16 text, v1.1.3 release candidate)](docs/articles/2026-12-hy4-a49b.md).**
-  4×8 H20 BF16 text serving support for [tencent/Hy4](https://huggingface.co/tencent/Hy4)
-  (78-layer BF16 sparse MoE with MLA, 21 full / 57 shared DSA sparse indexer
-  `index_topk=2048`, and 4-channel iHC) with multi-node distributed host-weight
-  storage (`~395 GiB/node` local shard, `1,024 GiB/node` = `4.0 TiB` cluster-wide
-  Host KV, zero runtime cross-node weight transfers under `resident_ep`), unified
-  DP=4 × TP=8 × EP=32 resident execution, dual-region paged KV cache (78L MLA
-  latent + 21L page-split FP8 index keys), in-wave & cross-wave prefix caching
-  (`--enable-prefix-cache`), single-stream `PyNccl` 1-hop DP4 P2P & symmetric-memory
-  TP8 collectives, fused tiled iHC / split-K router / dual-tile TMA MoE, optional
-  `--decode-eplb-mode`, and pre-readiness whole-model decode CUDA graphs.
-  On identical exact-length replay sets vs a recorded tuned vLLM 0.35 sweep on
-  4×8 H20 (`a31743634`): **1.86× faster** on LiveCodeBench (1,024), **1.89× faster**
-  on MMLU-Pro + LongBench (2,048), **2.35× faster** (completed-row rate) on
-  NarrativeQA-64K Distinct (312), and **6.50× faster** (completed-row rate,
-  87.48% DP-group-0 prompt tokens saved in-wave with zero NarrativeQA books
-  pre-cached) on NarrativeQA-64K Grouped (512); matched-concurrency (`B=384`,
-  `ctx=1024`) pure decode reached `63.4 ms/step` (**1.44× faster** than vLLM
-  `91.42 ms/step`, 2-run mean `63.65 ms/step`) and MMLU-Pro
-  `n=128` scored `81.25%` (`185.5 s`) vs vLLM `80.47%` (`551.0 s`). See the
-  [release article](docs/articles/2026-12-hy4-a49b.md),
-  [deployment guide](docs/deploy-hy4-h20.md), and [`benchmarks/`](benchmarks/).
-- **2026/11 — Kimi-K3.1-Pro support (release pending).** Support for
-  [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) — Kimi-K3 with a
-  gated sparse-attention indexer on its 24 full-attention layers — served on
-  4×8 H20 through a dual-region KV cache (MLA latent + page-split FP8 index
-  keys), sparse long-prompt prefill and CUDA-graph sparse decode, validated
-  end to end (MMLU-Pro smoke and a 512-request mixed eval batch to
-  completion). Ships in v1.1.2 together with prefix-cache support for this
-  model and the formal benchmark refresh. See the
-  [deployment guide](docs/deploy-kimi-k3.1-h20.md).
-- **2026/11 — BatchGen v1.1.1.** Kimi-K3 multi-node serving on a compact
-  distributed weight store; GLM-5 with no runtime compilation (ahead-of-time
-  kernels plus a startup prewarm covering every reachable Triton and DeepGEMM
-  kernel); page-level prefix reuse; cluster fail-fast and a restartable worker
-  pool; prebuilt Hopper (sm90a) wheels; published end-to-end batch-completion
-  results with the [`benchmarks/`](benchmarks/) reproduction suite.
-- **2026/09 — GLM-5.2-FP8 and GLM-5.3-FP8 on 8×H200.** One-node deployment
-  guides, the dedicated GLM-5.3 chat template, reasoning parser and request
-  controls, and source-qualified `8×1M` plus `32×256K` accumulated-token
-  prefill. On the matched `8×1M` workload, BatchGen reached 20,648 prompt
-  tok/s, **1.71× faster** than the best completed point in the recorded
-  SGLang 0.5.18 tuning sweep.
+<!-- news-rewrite-ack 2026/12: tighten README News entries to 2-3 lines max with doc links per revised News template -->
+- **2026/12 — [HY4-A49B (`tencent/Hy4`)](docs/articles/2026-12-hy4-a49b.md) on 4×8 H20.**
+  Adds BF16 text serving with distributed host-weight storage, prefix caching, and whole-model decode CUDA graphs.
+  See the [release article](docs/articles/2026-12-hy4-a49b.md), [deployment guide](docs/deploy-hy4-h20.md), and [`benchmarks/`](benchmarks/).
+- **2026/11 — Kimi-K3.1-Pro support (v1.1.2).**
+  Adds 4×8 H20 serving for [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) with a gated sparse-attention indexer, dual-region KV cache, and prefix caching.
+  See the [deployment guide](docs/deploy-kimi-k3.1-h20.md).
+- **2026/11 — BatchGen v1.1.1.**
+  Introduces compact distributed weight storage for Kimi-K3, AOT-prewarmed GLM-5 serving, page-level prefix reuse, restartable workers, and prebuilt Hopper wheels.
+  See the [support matrix](docs/support-matrix.md) and [`benchmarks/`](benchmarks/).
+- **2026/09 — GLM-5.2-FP8 and GLM-5.3-FP8 on 8×H200.**
+  Adds single-node FP8 serving, long-context prefill, and dedicated GLM-5.3 chat and reasoning support.
+  See the [GLM-5.2](docs/deploy-glm-5.2-h200.md) and [GLM-5.3](docs/deploy-glm-5.3-h200.md) deployment guides.
 - **2026/09 — Kimi-K3** (2.8T-parameter, 896-expert MXFP4, top-16) support —
   multi-node deployment on [2×8 H200](docs/deploy-kimi-k3-h200.md) or
   [4×8 H20](docs/deploy-kimi-k3-h20.md).

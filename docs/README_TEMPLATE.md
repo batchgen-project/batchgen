@@ -8,8 +8,9 @@ stable editing template and defines the order of its sections.
 
 ## News
 
-- **YYYY/MM — Newest release or result.** One or two sentences with a link to
-  the canonical guide or support-matrix row.
+- **YYYY/MM — <New model, feature, or release>.**
+  One concise sentence stating what is newly introduced (at most 2–3 lines total).
+  See the [release article](docs/articles/YYYY-MM-example.md) and [deployment guide](docs/deploy-example.md).
 - **YYYY/MM — Previous entry.** Preserve every existing entry below the new one.
 
 ## What is BatchGen?
@@ -41,5 +42,9 @@ Keep this short and current.
 ```
 
 News is an append-only history. Add the newest dated bullet immediately below
-`## News`; never replace or reorder older bullets. Run the repository checker
+`## News`; never replace or reorder older bullets. Keep every News bullet to
+**at most 2–3 lines** (`<= 3` source lines and `<= 320` visible characters,
+excluding link URLs): state only what is newly introduced and link to the docs
+or release article for interested readers (leave architecture details, flags,
+and full benchmark tables in the linked documents). Run the repository checker
 before opening the PR.

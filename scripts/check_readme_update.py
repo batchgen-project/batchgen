@@ -11,6 +11,69 @@ from pathlib import Path
 
 DATE_RE = re.compile(r"(?<!\d)(20\d{2}/(?:0[1-9]|1[0-2]))(?!\d)")
 ARTICLE_LINK_RE = re.compile(r"\((docs/articles/[^)\s]+\.md)\)")
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+COMMENT_RE = re.compile(r"^\s*<!--.*-->\s*$")
+
+MAX_NEWS_ENTRY_LINES = 3
+MAX_NEWS_ENTRY_VISIBLE_CHARS = 320
+DOC_LINK_REQUIRED_SINCE = "2026/09"
+
+
+def parse_news_entries(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """Group non-comment News lines into (YYYY/MM date, bullet lines) entries."""
+    entries: list[tuple[str, list[str]]] = []
+    for line in lines:
+        if COMMENT_RE.match(line):
+            continue
+        if line.lstrip().startswith("-"):
+            match = DATE_RE.search(line)
+            if not match:
+                raise ValueError(f"News bullet has no YYYY/MM date: {line}")
+            entries.append((match.group(1), [line]))
+        elif entries:
+            entries[-1][1].append(line)
+    return entries
+
+
+def _visible_text(entry_lines: list[str]) -> str:
+    joined = " ".join(line.strip() for line in entry_lines)
+    # Strip markdown link URLs so long paths/URLs do not penalize brevity.
+    return MD_LINK_RE.sub(r"\1", joined)
+
+
+def verify_news_entries(readme_path: Path, lines: list[str]) -> int:
+    """Enforce concise 2-3 line News entries with valid doc links."""
+    repo_root = readme_path.resolve().parent
+    entries = parse_news_entries(lines)
+    for date, entry_lines in entries:
+        if len(entry_lines) > MAX_NEWS_ENTRY_LINES:
+            raise SystemExit(
+                f"README News entry ({date}) has {len(entry_lines)} lines "
+                f"(max {MAX_NEWS_ENTRY_LINES}); keep News to 2-3 concise lines "
+                f"and move details to linked docs:\n  " + "\n  ".join(entry_lines)
+            )
+        visible = _visible_text(entry_lines)
+        if len(visible) > MAX_NEWS_ENTRY_VISIBLE_CHARS:
+            raise SystemExit(
+                f"README News entry ({date}) has {len(visible)} visible chars "
+                f"(max {MAX_NEWS_ENTRY_VISIBLE_CHARS}); keep News to 2-3 concise "
+                f"lines and link to docs:\n  " + "\n  ".join(entry_lines)
+            )
+        links = [url for _, url in MD_LINK_RE.findall("\n".join(entry_lines))]
+        if date >= DOC_LINK_REQUIRED_SINCE and not links:
+            raise SystemExit(
+                f"README News entry ({date}) must include at least one doc/article link:\n  "
+                + "\n  ".join(entry_lines)
+            )
+        for url in links:
+            if url.startswith(("http://", "https://", "#")):
+                continue
+            target = (repo_root / url.split("#", 1)[0]).resolve()
+            if not target.exists():
+                raise SystemExit(
+                    f"README News entry ({date}) links to missing local path: {url}"
+                )
+    return len(entries)
 
 
 def verify_linked_articles(readme_path: Path, lines: list[str]) -> int:
@@ -122,6 +185,7 @@ def main() -> int:
                 f"{len(missing)} historical line(s) rewritten"
             )
 
+    verify_news_entries(Path(args.readme), current_lines)
     linked_articles = verify_linked_articles(Path(args.readme), current_lines)
     print(f"README News OK: {len(dates)} entries, newest-first ({linked_articles} linked article(s) verified)")
     if args.base_ref and not missing:
