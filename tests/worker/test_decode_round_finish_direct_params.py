@@ -601,12 +601,13 @@ def test_deep_free_boundary_stream_abort_keeps_model(interval_cleanup, abort):
 
 
 @pytest.mark.parametrize("wait_source", ["errors", "outcome", "native"])
-@pytest.mark.parametrize("hooks", ["deadline", "shutdown"])
+@pytest.mark.parametrize("hooks", ["deadline", "shutdown", "none"])
 def test_deep_free_kv_errors_raise_before_model_release(interval_cleanup, wait_source, hooks):
     test = interval_cleanup
     worker, case = test.worker, test.case
     task = _append_task(case, error=RuntimeError("native copy failed"))
-    kwargs = dict(deadline_check=Mock()) if hooks == "deadline" else dict(shutdown_probe=lambda: False)
+    kwargs = dict(deadline_check=Mock() if hooks == "deadline" else None,
+                  shutdown_probe=(lambda: False) if hooks == "shutdown" else None)
     if wait_source != "native":
         # WaitOutcome names this field new_deferred_errors; also cover the
         # errors-bearing return shape specified by the teardown contract.
@@ -614,7 +615,7 @@ def test_deep_free_kv_errors_raise_before_model_release(interval_cleanup, wait_s
                    if wait_source == "errors" else
                    WaitOutcome(1, new_deferred_errors=("RuntimeError: native copy failed",)))
         worker._wait_pending_kv_append_tasks = Mock(return_value=outcome)
-    with pytest.raises(RuntimeError, match="Rank 0: KV append/offload failed during deep_free_model_memory:") as exc:
+    with pytest.raises(RuntimeError, match="Rank 0: KV append/offload failed before deep_free_model_memory:") as exc:
         worker.deep_free_model_memory(**kwargs)
     assert "RuntimeError: native copy failed" in str(exc.value)
     if wait_source != "native":
@@ -632,6 +633,68 @@ def test_deep_free_kv_errors_raise_before_model_release(interval_cleanup, wait_s
     case.cuda.synchronize.assert_not_called()
     case.cuda.empty_cache.assert_not_called()
     case.dist.all_gather.assert_not_called()
+
+
+@pytest.mark.parametrize("hooks", [False, True])
+def test_deep_free_rejects_deferred_kv_error_after_queue_drained(interval_cleanup, hooks):
+    test = interval_cleanup
+    worker, case = test.worker, test.case
+    task = _append_task(case, error=RuntimeError("previous copy failed"))
+    # Exercise the real engine drain: the pending queue is cleared, while the
+    # error and failed DMA keepalives remain owned by the async channel.
+    outcome = case.wait(defer_errors=True, device_sync=False)
+    assert outcome.new_deferred_errors == ("RuntimeError: previous copy failed",)
+    assert case.channel.pending_kv_append_tasks == ()
+    assert case.channel.deferred_kv_append_wait_errors == outcome.new_deferred_errors
+    worker._wait_pending_kv_append_tasks = Mock(wraps=case.worker_wait)
+    with pytest.raises(RuntimeError, match="KV append/offload failed before deep_free_model_memory") as exc:
+        worker.deep_free_model_memory(
+            deadline_check=Mock() if hooks else None,
+            shutdown_probe=(lambda: False) if hooks else None,
+        )
+    assert "previous copy failed" in str(exc.value)
+    worker._wait_pending_kv_append_tasks.assert_not_called()
+    task.wait.assert_called_once_with()
+    assert case.channel.failed_offload_keepalives == ("source", task)
+    assert case.channel.deferred_kv_append_wait_errors == outcome.new_deferred_errors
+    assert worker.model is test.model and worker.parallel_manager.model is test.model
+    worker.parallel_manager.release_class_level_buffers.assert_not_called()
+    worker._release_decode_graph_state.assert_not_called()
+    case.cuda.Event.assert_not_called()
+    case.cuda.synchronize.assert_not_called()
+    case.cuda.empty_cache.assert_not_called()
+
+
+@pytest.mark.parametrize("hooks", [False, True])
+def test_deep_free_rejects_failed_offload_epochs_with_empty_queue(interval_cleanup, hooks):
+    test = interval_cleanup
+    worker, case = test.worker, test.case
+    task = SimpleNamespace(done=lambda: True, exception=lambda timeout: RuntimeError("offload failed"))
+    case.channel.record_offload_events(
+        step_id=0, batch_key=(0, 1), row_epochs=(7, 2),
+        primary_event=SimpleNamespace(query=lambda: True), tasks=(task,),
+    )
+    case.channel.poll_retired_offloads()
+    assert case.channel.take_deferred_wait_errors()
+    assert case.channel.failed_offload_epochs == frozenset((7, 2))
+    assert case.channel.pending_kv_append_tasks == ()
+    assert case.channel.deferred_kv_append_wait_errors == ()
+    worker._wait_pending_kv_append_tasks = Mock(wraps=case.worker_wait)
+    with pytest.raises(RuntimeError, match="offload failed before deep_free_model_memory") as exc:
+        worker.deep_free_model_memory(
+            deadline_check=Mock() if hooks else None,
+            shutdown_probe=(lambda: False) if hooks else None,
+        )
+    assert str(exc.value) == (
+        "Rank 0: offload failed before deep_free_model_memory (failed_epochs=[2, 7])"
+    )
+    worker._wait_pending_kv_append_tasks.assert_not_called()
+    assert worker.model is test.model and worker.parallel_manager.model is test.model
+    worker.parallel_manager.release_class_level_buffers.assert_not_called()
+    worker._release_decode_graph_state.assert_not_called()
+    case.cuda.Event.assert_not_called()
+    case.cuda.synchronize.assert_not_called()
+    case.cuda.empty_cache.assert_not_called()
 
 
 @pytest.mark.parametrize("abort", ["shutdown", "deadline"])

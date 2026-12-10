@@ -30,9 +30,11 @@ Lifecycle:
     have not moved and replay the sealed ladder directly.
   - Single-token ``begin_decode_step()`` fails fast on rank-local state,
     metadata, ladder or manager violations, including KV pool signature
-    changes and unbound multi-DP ``num_tokens_per_rank``. It returns ``False``
-    only for cohort-identical conditions: a non-decode phase, an empty cohort
-    or a group size above the largest bucket (with rate-limited WARNING).
+    changes, ``local_bsz > tp_size * ntp`` when ``ntp > 0``, and unbound
+    multi-DP ``num_tokens_per_rank <= 0`` (including an empty multi-DP cohort).
+    It returns ``False`` only for cohort-identical conditions: a non-decode
+    phase, a single-DP empty cohort (``group_size <= 0``), or a synchronized
+    ``group_size > max_bucket`` (with rate-limited WARNING).
     Bucket selection reuses control-plane token counts without per-step Gloo.
 """
 
@@ -1426,7 +1428,14 @@ class HyV4DecodeStepGraph:
         ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
         if ntp > 0:
             # The control plane already synchronized the post-TP-scatter count.
-            group_size = max(int(local_bsz), self.tp_size * ntp)
+            synced_cap = self.tp_size * ntp
+            if int(local_bsz) > synced_cap:
+                raise RuntimeError(
+                    f"HY4 decode graph local bsz {local_bsz} exceeds control-plane "
+                    f"synced capacity {synced_cap} (tp_size={self.tp_size}, ntp={ntp}); "
+                    "refusing per-rank bucket divergence"
+                )
+            group_size = synced_cap
         elif self.dp_gloo_group is not None:
             raise RuntimeError(
                 "HY4 decode graph requires control-plane synchronized "
@@ -1483,30 +1492,42 @@ class HyV4DecodeStepGraph:
 
         self._require_signature(primary_mgr, aux_mgr)
         st = self._statics[bucket]
-        if self.verify_enabled:
-            st.write_slot_indices.copy_(st.slot_indices)
-            st.write_slot_indices[bsz:].fill_(-1)
         max_seqlen = int(ps.max_seqlen or 0)
         regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
 
+        # Validate all metadata and prepare both page tables before writing
+        # any captured buffer, including the verification write-slot mask.
         if bsz > 0:
-            if (
-                not isinstance(input_ids, torch.Tensor)
-                or input_ids.ndim != 2
-                or input_ids.shape != (bsz, 1)
-            ):
-                raise RuntimeError(
-                    "HY4 decode graph unexpected decode input_ids shape: "
-                    f"{getattr(input_ids, 'shape', type(input_ids))} != ({bsz}, 1)"
-                )
             positions = ps.position_ids
             seqlens = ps.cache_seqlens
-            if positions is None or seqlens is None:
-                raise RuntimeError(
-                    "HY4 decode graph missing position_ids or cache_seqlens; "
-                    "refusing per-rank eager fallback"
-                )
+            integer_dtypes = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+            for name, tensor, shape in (
+                ("input_ids", input_ids, (bsz, 1)),
+                ("position_ids", positions, (bsz, 1)),
+                ("cache_seqlens", seqlens, (bsz,)),
+            ):
+                if (
+                    not isinstance(tensor, torch.Tensor)
+                    or tensor.ndim != len(shape)
+                    or tensor.shape != shape
+                    or tensor.dtype not in integer_dtypes
+                ):
+                    raise RuntimeError(
+                        f"HY4 decode graph unexpected decode {name} shape/dtype: "
+                        f"{getattr(tensor, 'shape', type(tensor))}, "
+                        f"{getattr(tensor, 'dtype', None)}; "
+                        f"expected integer tensor with shape {shape}"
+                    )
+            pt_rows = self._aligned_page_table_slice(primary_mgr, seq_ids, self._max_pages)
+            cols = int(pt_rows.shape[1])
+            aux_rows = self._aligned_page_table_slice(aux_mgr, seq_ids, self._max_aux_pages)
+            aux_cols = int(aux_rows.shape[1])
 
+        if self.verify_enabled:
+            st.write_slot_indices.copy_(st.slot_indices)
+            st.write_slot_indices[bsz:].fill_(-1)
+
+        if bsz > 0:
             st.input_ids[:bsz].copy_(input_ids, non_blocking=True)
             if bsz < bucket:
                 st.input_ids[bsz:].zero_()
@@ -1518,14 +1539,10 @@ class HyV4DecodeStepGraph:
                 st.cache_seqlens[bsz:].fill_(1)
             st.num_valid_tokens.fill_(bsz)
 
-            pt_rows = self._aligned_page_table_slice(primary_mgr, seq_ids, self._max_pages)
-            cols = int(pt_rows.shape[1])
             st.page_table[:bsz, :cols].copy_(pt_rows, non_blocking=True)
             if bsz < bucket:
                 st.page_table[bsz:, :cols].zero_()
 
-            aux_rows = self._aligned_page_table_slice(aux_mgr, seq_ids, self._max_aux_pages)
-            aux_cols = int(aux_rows.shape[1])
             st.aux_page_table[:bsz, :aux_cols].copy_(aux_rows, non_blocking=True)
             if bsz < bucket:
                 st.aux_page_table[bsz:, :aux_cols].zero_()

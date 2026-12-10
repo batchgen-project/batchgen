@@ -13198,8 +13198,10 @@ class BatchGenWorker:
 		2. Deletes model reference directly
 		3. Releases memory back to CUDA allocator
 
-		With wait hooks, drain pending KV appends and every known worker stream
-		under the caller's deadline/shutdown probe before releasing the model.
+		Always drain pending KV appends and reject deferred errors or failed
+		offload epochs before releasing the model. With wait hooks, bound the
+		KV drain and every known worker stream by the caller's deadline/shutdown
+		probe; otherwise synchronize the device before releasing the model.
 		"""
 		# D5: teardown composition root, the mirror of Init/prepare_deployment,
 		# so the body lives on the worker. Its `del self.model` must drop the
@@ -13235,32 +13237,51 @@ class BatchGenWorker:
 		# node 1 (r29), intermittently, with nothing logged.
 		_df_t0 = time.perf_counter()
 		# Ensure all GPU operations complete before deletion
+		from batchgen.worker.bounded_collective import (
+			BoundedCollectiveShutdown, drain_cuda_stream_bounded, make_wait_probe,
+		)
+		probe = None
 		if deadline_check is not None or shutdown_probe is not None:
-			from batchgen.worker.bounded_collective import (
-				BoundedCollectiveShutdown, drain_cuda_stream_bounded, make_wait_probe,
-			)
 			probe = make_wait_probe(
 				"deep_free_model_memory", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
 			)
 			if probe():
 				raise BoundedCollectiveShutdown("cohort shutdown before deep_free_model_memory")
-			async_dma = getattr(self, "_async_dma", None)
-			if async_dma is not None and bool(async_dma.pending_kv_append_tasks):
+
+		# Deferred failures survive an earlier drain, including an empty queue.
+		# Enforce them on retirement paths even when no wait hooks were supplied.
+		async_dma = getattr(self, "_async_dma", None)
+		if async_dma is not None:
+			pending = getattr(async_dma, "pending_kv_append_tasks", ())
+			drain_errors = None
+			if isinstance(pending, (list, tuple)) and pending:
 				outcome = self._wait_pending_kv_append_tasks(
 					sync_distributed_errors=False, defer_errors=True, device_sync=False,
 					deadline_check=deadline_check, cohort_shutdown_probe=shutdown_probe,
 				)
 				if getattr(outcome, "aborted_for_shutdown", False):
 					raise BoundedCollectiveShutdown("cohort shutdown during deep_free_model_memory KV append drain")
-				deferred_errors = getattr(outcome, "errors", None)
-				if not deferred_errors:
-					# The native KV wait returns WaitOutcome.new_deferred_errors.
-					deferred_errors = getattr(outcome, "new_deferred_errors", None)
-				if deferred_errors:
-					raise RuntimeError(
-						f"Rank {self.rank}: KV append/offload failed during "
-						f"deep_free_model_memory: {deferred_errors[:4]}"
-					)
+				# The native KV wait returns WaitOutcome.new_deferred_errors.
+				drain_errors = getattr(outcome, "errors", None) or getattr(outcome, "new_deferred_errors", None)
+			channel_errors = getattr(async_dma, "deferred_kv_append_wait_errors", ())
+			failed_epochs = getattr(async_dma, "failed_offload_epochs", ())
+			err_list = (
+				list(drain_errors) if isinstance(drain_errors, (list, tuple)) and drain_errors
+				else list(channel_errors) if isinstance(channel_errors, (list, tuple)) and channel_errors
+				else []
+			)
+			if err_list:
+				raise RuntimeError(
+					f"Rank {self.rank}: KV append/offload failed before "
+					f"deep_free_model_memory: {err_list[:4]}"
+				)
+			if isinstance(failed_epochs, (set, frozenset, list, tuple)) and failed_epochs:
+				raise RuntimeError(
+					f"Rank {self.rank}: offload failed before deep_free_model_memory "
+					f"(failed_epochs={sorted(failed_epochs)[:4]})"
+				)
+
+		if probe is not None:
 			if torch.cuda.is_available():
 				streams = [
 					torch.cuda.current_stream(self.torch_device),

@@ -523,7 +523,7 @@ def test_vanilla_body_uses_fixed_slots_without_staging_verify_masks(monkeypatch)
 
 
 @pytest.mark.parametrize("local_bsz,ntp,expected", [
-    (0, 1, 8), (3, 2, 16), (16, 2, 16), (17, 2, 24), (2, 3, 24),
+    (0, 1, 8), (3, 2, 16), (16, 2, 16), (2, 3, 24),
 ])
 def test_synced_bucket_reuses_resident_rank_count(monkeypatch, local_bsz, ntp, expected):
     graph = graphs.HyV4DecodeStepGraph.__new__(graphs.HyV4DecodeStepGraph)
@@ -584,6 +584,8 @@ def decode_step_case(monkeypatch):
         num_valid_tokens=torch.zeros(1, dtype=torch.int32),
         page_table=torch.zeros(bucket, 2, dtype=torch.int32),
         aux_page_table=torch.zeros(bucket, 2, dtype=torch.int32),
+        slot_indices=torch.arange(bucket, dtype=torch.int64),
+        write_slot_indices=torch.full((bucket,), -2, dtype=torch.int64),
     ) for bucket in (8, 16, 24, 32)}
     phase = NS(phase="decode", gpu_paged_kv_manager=object(), gpu_paged_kv_manager_aux=object(),
                cur_batch=[0, 1, 2], max_seqlen=3, position_ids=torch.ones(3, 1, dtype=torch.int32),
@@ -595,6 +597,29 @@ def decode_step_case(monkeypatch):
     monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
     yield graph, phase, resident
     all_reduce.assert_not_called()
+
+
+@pytest.mark.parametrize("local_bsz", [17, 33])
+@pytest.mark.parametrize("entry", ["_synced_bucket", "begin_decode_step"])
+@pytest.mark.parametrize("with_group", [False, True])
+def test_synced_capacity_overflow_raises(decode_step_case, local_bsz, entry, with_group):
+    graph, phase, resident = decode_step_case
+    resident.num_tokens_per_rank = 2
+    if not with_group:
+        graph.dp_gloo_group = None
+    phase.cur_batch = list(range(local_bsz))
+    argument = local_bsz if entry == "_synced_bucket" else torch.ones(local_bsz, 1, dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="refusing per-rank bucket divergence") as exc:
+        getattr(graph, entry)(argument)
+    assert str(exc.value) == (
+        f"HY4 decode graph local bsz {local_bsz} exceeds control-plane synced capacity 16 "
+        "(tp_size=8, ntp=2); refusing per-rank bucket divergence"
+    )
+    graph._warn_fallback.assert_not_called()
+    graph._require_signature.assert_not_called()
+    graph._aligned_page_table_slice.assert_not_called()
+    if entry == "begin_decode_step":
+        assert not graph._step_active
 
 
 @pytest.mark.parametrize("ntp,with_group", [(0, False), (0, True), (2, True)])
@@ -650,13 +675,19 @@ def test_begin_decode_step_refuses_unbound_multi_dp(decode_step_case, ntp, bsz):
     ("extra_dim", "unexpected decode input_ids shape"),
     ("wrong_batch", "unexpected decode input_ids shape"),
     ("wrong_width", "unexpected decode input_ids shape"),
-    ("positions", "missing position_ids or cache_seqlens; refusing per-rank eager fallback"),
-    ("seqlens", "missing position_ids or cache_seqlens; refusing per-rank eager fallback"),
+    ("positions", "unexpected decode position_ids shape"),
+    ("seqlens", "unexpected decode cache_seqlens shape"),
     ("signature", "KV pool signature changed"),
 ])
 @pytest.mark.parametrize("with_group", [False, True])
-def test_begin_decode_step_invalid_local_state_raises(decode_step_case, invalid, reason, with_group):
+@pytest.mark.parametrize("verify_enabled", [False, True])
+def test_begin_decode_step_invalid_local_state_raises(
+    decode_step_case, invalid, reason, with_group, verify_enabled,
+):
     graph, phase, resident = decode_step_case
+    graph.verify_enabled = verify_enabled
+    before = {bucket: {name: tensor.clone() for name, tensor in vars(st).items()}
+              for bucket, st in graph._statics.items()}
     resident.num_tokens_per_rank = 2 if with_group else 0
     if not with_group:
         graph.dp_gloo_group = None
@@ -679,6 +710,66 @@ def test_begin_decode_step_invalid_local_state_raises(decode_step_case, invalid,
     graph._warn_fallback.assert_not_called()
     graph._aligned_page_table_slice.assert_not_called()
     assert not graph._step_active
+    for bucket, tensors in before.items():
+        for name, tensor in tensors.items():
+            assert torch.equal(getattr(graph._statics[bucket], name), tensor), name
+
+
+@pytest.mark.parametrize("field,shape,dtype", [
+    ("position_ids", (1, 1), torch.int32),
+    ("position_ids", (3,), torch.int32),
+    ("position_ids", (3, 2), torch.int32),
+    ("position_ids", (), torch.int32),
+    ("cache_seqlens", (1,), torch.int32),
+    ("cache_seqlens", (3, 1), torch.int32),
+    ("cache_seqlens", (), torch.int32),
+    ("input_ids", (1, 1), torch.int64),
+    ("input_ids", (3,), torch.int64),
+] + [
+    (field, shape, dtype)
+    for field, shape in (("input_ids", (3, 1)), ("position_ids", (3, 1)), ("cache_seqlens", (3,)))
+    for dtype in (torch.float32, torch.bool, torch.complex64)
+])
+@pytest.mark.parametrize("verify_enabled", [False, True])
+def test_begin_decode_step_validates_metadata_before_static_writes(
+    decode_step_case, field, shape, dtype, verify_enabled,
+):
+    graph, phase, resident = decode_step_case
+    resident.num_tokens_per_rank = 2
+    graph.verify_enabled = verify_enabled
+    st = graph._statics[16]
+    before = {name: tensor.clone() for name, tensor in vars(st).items()}
+    input_ids = torch.full((3, 1), 7, dtype=torch.int64)
+    invalid = torch.ones(shape, dtype=dtype)
+    if field == "input_ids":
+        input_ids = invalid
+    else:
+        setattr(phase, field, invalid)
+    with pytest.raises(RuntimeError, match=f"unexpected decode {field} shape"):
+        graph.begin_decode_step(input_ids)
+    assert not graph._step_active
+    graph._warn_fallback.assert_not_called()
+    graph._aligned_page_table_slice.assert_not_called()
+    for name, tensor in before.items():
+        assert torch.equal(getattr(st, name), tensor), name
+
+
+@pytest.mark.parametrize("failed_manager", ["primary", "auxiliary"])
+def test_begin_decode_step_prepares_page_tables_before_static_writes(decode_step_case, failed_manager):
+    graph, _, resident = decode_step_case
+    resident.num_tokens_per_rank = 2
+    graph.verify_enabled = True
+    st = graph._statics[16]
+    before = {name: tensor.clone() for name, tensor in vars(st).items()}
+    failure = RuntimeError("invalid page table")
+    graph._aligned_page_table_slice.side_effect = (
+        [failure] if failed_manager == "primary" else [torch.ones(3, 2, dtype=torch.int32), failure]
+    )
+    with pytest.raises(RuntimeError, match="invalid page table"):
+        graph.begin_decode_step(torch.full((3, 1), 7, dtype=torch.int64))
+    assert not graph._step_active
+    for name, tensor in before.items():
+        assert torch.equal(getattr(st, name), tensor), name
 
 
 def test_non_decode_phase_does_not_warn(decode_step_case):
@@ -717,7 +808,7 @@ def test_begin_decode_step_overflow_warns_at_rate_limit(
     graph.rank = 0
     warn = Mock(wraps=graphs.HyV4DecodeStepGraph._warn_fallback.__get__(graph))
     monkeypatch.setattr(graph, "_warn_fallback", warn)
-    group_size = max(bsz, graph.tp_size * ntp)
+    group_size = graph.tp_size * ntp if ntp > 0 else bsz
     reason = f"group batch {group_size} exceeds top bucket 32"
     for _ in range(11):
         assert graph.begin_decode_step(torch.ones(bsz, 1, dtype=torch.int64)) is False
