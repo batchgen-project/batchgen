@@ -29,7 +29,9 @@ start disabled and count only inside decode loops.
 
 import ast
 import importlib.util
+import io
 import logging
+import os
 import signal
 import subprocess
 import sys
@@ -44,6 +46,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
 WATCHDOG = ROOT / "batchgen" / "server" / "watchdog.py"
+HTTP_SERVER = ROOT / "batchgen" / "server" / "http_server.py"
 
 # Small enough for fast tests, large enough that scheduler jitter on a loaded
 # CI host cannot starve a feeding loop past it.
@@ -602,8 +605,10 @@ def test_diagnostic_failure_cannot_block_sigquit(monkeypatch, caplog, diagnostic
         assert diagnostic_threads
         assert all(thread.daemon for thread in diagnostic_threads)
         assert all(thread.name.startswith("watchdog-diag-") for thread in diagnostic_threads)
-        assert ("timed out after 0.03s; proceeding" if failure == "hang"
-                else "exploded") in caplog.text
+        if failure == "hang":
+            assert any(thread.is_alive() for thread in raw._active_diag_threads.values())
+        else:
+            assert "exploded" in caplog.text
         # Polling sleeps use timeout / 2; only the termination grace uses timeout.
         assert (raw.watchdog_timeout in sleeps) == (failure == "raise")
     finally:
@@ -721,13 +726,14 @@ def test_reporting_or_grace_failure_still_sends_sigquit(monkeypatch, failure):
         streams = SimpleNamespace(stderr=Mock(), stdout=Mock())
         getattr(streams, failure).flush.side_effect = ValueError("closed stream")
         monkeypatch.setattr(wd, "sys", streams)
-    if failure in ("logger", "grace"):
+    if failure == "grace":
         with pytest.raises(RuntimeError, match="failed"):
             raw._watchdog_once()
     else:
         raw._watchdog_once()
-        streams.stderr.flush.assert_called_once_with()
-        streams.stdout.flush.assert_called_once_with()
+        if failure in ("stderr", "stdout"):
+            streams.stderr.flush.assert_called_once_with()
+            streams.stdout.flush.assert_called_once_with()
     raw.parent_process.send_signal.assert_called_once_with(signal.SIGQUIT)
 
 
@@ -747,3 +753,304 @@ def test_soft_watchdog_and_already_exited_parent(monkeypatch, soft):
         raw.parent_process.send_signal.assert_not_called()
     else:
         raw.parent_process.send_signal.assert_called_once_with(signal.SIGQUIT)
+
+
+@pytest.mark.parametrize("lock_owner", ["other_thread", "diagnostic_thread"])
+@pytest.mark.parametrize("dump_raises", [False, True])
+def test_real_logging_handler_lock_cannot_block_sigquit(
+    monkeypatch, lock_owner, dump_raises,
+):
+    wd = _load_watchdog_module()
+    held = threading.Event()
+    release = threading.Event()
+
+    class StuckHandler(logging.StreamHandler):
+        def emit(self, record):
+            # Handler.handle() already acquired the real Handler RLock.
+            held.set()
+            release.wait()
+            super().emit(record)
+
+    handler_type = StuckHandler if lock_owner == "diagnostic_thread" else logging.StreamHandler
+    handler = handler_type(io.StringIO())
+    test_logger = logging.Logger("watchdog-lock", level=logging.ERROR)
+    test_logger.addHandler(handler)
+    monkeypatch.setattr(wd, "logger", test_logger)
+
+    def hold_lock():
+        with handler.lock:
+            held.set()
+            release.wait()
+
+    def dump_info():
+        if dump_raises:
+            raise RuntimeError("diagnostic failed with the handler locked")
+        return "diagnostic output"
+
+    holder = None
+    raw = _raw_without_thread(wd, monkeypatch, diagnostic_timeout=0.03, dump_info=dump_info)
+    # The second diagnostic must contend with the first on the SAME handler.
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers", lambda: test_logger.error("pyspy output"))
+    try:
+        if lock_owner == "other_thread":
+            holder = threading.Thread(target=hold_lock, daemon=True)
+            holder.start()
+            assert held.wait(timeout=1)
+        _assert_sigquit_bounded(raw)
+        assert held.is_set()
+        assert not release.is_set()
+        acquired = handler.lock.acquire(blocking=False)
+        if acquired:
+            handler.lock.release()
+        assert not acquired, "SIGQUIT must arrive while the real handler lock is held"
+        assert len(raw._active_diag_threads) == 2
+        assert all(thread.is_alive() for thread in raw._active_diag_threads.values())
+    finally:
+        release.set()
+        threads = list(raw._active_diag_threads.values())
+        if holder is not None:
+            threads.append(holder)
+        for thread in threads:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+        handler.close()
+
+
+@pytest.mark.parametrize("stream_name", ["stdout", "stderr"])
+def test_real_full_pipe_flush_cannot_block_sigquit(monkeypatch, stream_name):
+    wd = _load_watchdog_module()
+    read_fd, write_fd = os.pipe()
+    write_started = threading.Event()
+    write_finished = threading.Event()
+
+    class ObservedFileIO(io.FileIO):
+        def write(self, data):
+            write_started.set()
+            result = super().write(data)  # A real blocking write to the full pipe.
+            write_finished.set()
+            return result
+
+    os.set_blocking(write_fd, False)
+    for chunk in (b"x" * 4096, b"x"):
+        while True:
+            try:
+                os.write(write_fd, chunk)
+            except BlockingIOError:
+                break
+    os.set_blocking(write_fd, True)
+    stream = io.TextIOWrapper(io.BufferedWriter(ObservedFileIO(write_fd, "w")))
+    stream.write("buffered watchdog output")
+    assert not write_started.is_set(), "the bytes must remain buffered until flush"
+    raw = _raw_without_thread(wd, monkeypatch, diagnostic_timeout=0.03)
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers", lambda: None)
+    # Keep the logger independent of the deliberately blocked standard stream.
+    test_logger = logging.Logger("watchdog-pipe", level=logging.ERROR)
+    handler = logging.StreamHandler(io.StringIO())
+    test_logger.addHandler(handler)
+    monkeypatch.setattr(wd, "logger", test_logger)
+
+    def drain():
+        while os.read(read_fd, 65536):
+            pass
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, stream_name, stream)
+            _assert_sigquit_bounded(raw)
+            assert write_started.is_set()
+            assert not write_finished.is_set(), "flush must still be blocked when SIGQUIT arrives"
+            assert raw._active_diag_threads["timeout_report"].is_alive()
+    finally:
+        # Only now drain the pipe so the daemon can finish its actual os.write.
+        drainer = threading.Thread(target=drain, daemon=True)
+        drainer.start()
+        try:
+            for thread in raw._active_diag_threads.values():
+                thread.join(timeout=1)
+                assert not thread.is_alive()
+            stream.close()
+            drainer.join(timeout=1)
+            assert not drainer.is_alive()
+        finally:
+            os.close(read_fd)
+            handler.close()
+
+
+def test_production_shutdown_handler_unwinds_under_real_sigquit_with_logging_locked():
+    # Load the actual nested function without importing the GPU/HTTP stack.
+    # os._exit avoids logging.shutdown() at interpreter exit: this test proves
+    # the handler's unwind, not the subsequent HTTP teardown's logging policy.
+    script = r'''
+import ast
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+tree = ast.parse(Path(sys.argv[1]).read_text())
+launch = next(node for node in tree.body
+              if isinstance(node, ast.FunctionDef) and node.name == "launch_server")
+handler_node = next(node for node in launch.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "shutdown_handler")
+wrapper = ast.parse("""
+def exercise():
+    shutdown_requested = False
+    shutdown_signal_name = None
+    def placeholder():
+        pass
+    signal.signal(signal.SIGQUIT, shutdown_handler)
+    started = time.monotonic()
+    try:
+        os.kill(os.getpid(), signal.SIGQUIT)
+    except KeyboardInterrupt:
+        assert shutdown_requested is True
+        assert shutdown_signal_name == "SIGQUIT"
+        assert time.monotonic() - started < 1.0
+        assert held.is_set() and holder.is_alive()
+        os._exit(0)
+    os._exit(4)
+""")
+wrapper.body[0].body[2] = handler_node
+ast.fix_missing_locations(wrapper)
+logger = logging.getLogger("production-shutdown-handler")
+logger.setLevel(logging.INFO)
+handler = logging.StreamHandler()
+logger.addHandler(handler)
+logging.getLogger("uvicorn.error").addHandler(handler)
+logging.getLogger("uvicorn.error").setLevel(logging.INFO)
+held = threading.Event()
+
+def hold_lock():
+    with handler.lock:
+        held.set()
+        threading.Event().wait()  # Never released; only process exit ends it.
+
+holder = threading.Thread(target=hold_lock, daemon=True)
+holder.start()
+assert held.wait(timeout=1)
+exec(compile(wrapper, sys.argv[1], "exec"))
+exercise()
+'''
+    started = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, "-c", script, str(HTTP_SERVER)],
+        capture_output=True, text=True, timeout=2,
+    )
+    assert time.monotonic() - started < 2
+    assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)
+
+
+@pytest.mark.parametrize("hung_label", ["dump_info", "pyspy_dump_schedulers", "timeout_report", "both"])
+def test_soft_watchdog_repeated_timeouts_do_not_leak_diagnostic_threads(monkeypatch, hung_label):
+    wd = _load_watchdog_module()
+    release = threading.Event()
+    entered = []
+
+    def hang(label):
+        entered.append(threading.current_thread())
+        release.wait()
+
+    dump = (lambda: hang("dump_info")) if hung_label in ("dump_info", "both") else None
+    pyspy = (lambda: hang("pyspy_dump_schedulers")) if hung_label in (
+        "pyspy_dump_schedulers", "both",
+    ) else lambda: None
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers", pyspy)
+    if hung_label == "timeout_report":
+        monkeypatch.setattr(wd, "logger", Mock(error=lambda *args: hang("timeout_report")))
+    raw = _raw_without_thread(wd, monkeypatch, soft=True, diagnostic_timeout=0.02, dump_info=dump)
+    expected = 2 if hung_label == "both" else 1
+    try:
+        for _ in range(6):
+            raw._watchdog_once()
+            assert len(entered) == expected
+            assert all(thread.is_alive() and thread.daemon for thread in entered)
+            assert sum(thread.is_alive() for thread in raw._active_diag_threads.values()) == expected
+            assert len(raw._active_diag_threads) <= 2
+        raw.parent_process.send_signal.assert_not_called()
+    finally:
+        release.set()
+        for thread in raw._active_diag_threads.values():
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+
+
+def test_diagnostic_thread_registry_caps_skips_and_prunes(monkeypatch):
+    wd = _load_watchdog_module()
+    release = threading.Event()
+    active = {}
+    skipped = Mock(side_effect=AssertionError("skipped diagnostic ran"))
+    try:
+        for label in ("first", "second"):
+            assert wd._run_bounded_diagnostic(
+                "cap", label, release.wait, timeout=0.02, active_threads=active,
+            ) == (None, True)
+        original = dict(active)
+        for label in ("first", "third"):
+            assert wd._run_bounded_diagnostic(
+                "cap", label, skipped, timeout=0.02, active_threads=active,
+            ) == (None, True)
+        assert active == original
+        skipped.assert_not_called()
+    finally:
+        release.set()
+        for thread in active.values():
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+    assert wd._run_bounded_diagnostic(
+        "cap", "recovered", lambda: "ok", timeout=0.1, active_threads=active,
+    ) == ("ok", False)
+    assert set(active) == {"recovered"}
+
+
+@pytest.mark.parametrize("failure", ["access_denied", "os_error"])
+def test_parent_signal_failure_terminates_current_worker(monkeypatch, failure):
+    wd = _load_watchdog_module()
+    raw = _raw_without_thread(wd, monkeypatch, diagnostic_timeout=0.03)
+    raw.parent_process.send_signal.side_effect = (
+        wd.psutil.AccessDenied(123) if failure == "access_denied" else OSError("parent inaccessible")
+    )
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers", lambda: None)
+    kill = Mock()
+    monkeypatch.setattr(wd.os, "kill", kill)
+    _assert_sigquit_bounded(raw)
+    kill.assert_called_once_with(os.getpid(), signal.SIGQUIT)
+
+
+def test_pyspy_subprocess_timeout_finishes_within_outer_join_epsilon(monkeypatch, caplog):
+    wd = _load_watchdog_module()
+    budget = 0.2
+    inner_finished = threading.Event()
+
+    def subprocess_timeout(*args, timeout, **kwargs):
+        time.sleep(timeout)
+        inner_finished.set()
+        raise subprocess.TimeoutExpired(args[0], timeout)
+
+    run = Mock(side_effect=subprocess_timeout)
+    monkeypatch.setattr(wd.subprocess, "run", run)
+    raw = _raw_without_thread(wd, monkeypatch, diagnostic_timeout=budget)
+    real_runner = wd._run_bounded_diagnostic
+    outcomes = {}
+
+    def observe(debug_name, label, fn, *, timeout, active_threads=None):
+        result = real_runner(debug_name, label, fn, timeout=timeout, active_threads=active_threads)
+        outcomes[label] = (timeout, result[1], inner_finished.is_set())
+        return result
+
+    monkeypatch.setattr(wd, "_run_bounded_diagnostic", observe)
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        time.sleep(seconds)
+
+    monkeypatch.setattr(wd, "time", SimpleNamespace(perf_counter=time.perf_counter, sleep=sleep))
+    with caplog.at_level(logging.ERROR):
+        _assert_sigquit_bounded(raw)
+    assert run.call_args.kwargs["timeout"] == budget
+    assert outcomes["pyspy_dump_schedulers"] == (budget + min(0.5, budget * 0.25), False, True)
+    assert "Pyspy dump timed out" in caplog.text
+    assert raw.watchdog_timeout in sleeps, "normal inner timeout must retain the termination grace"

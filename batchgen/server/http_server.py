@@ -22,7 +22,6 @@ MODULE_CONTRACT = {
 
 import asyncio
 import hashlib
-import json
 import logging
 import re
 import threading
@@ -851,6 +850,7 @@ def launch_server(server_args: ServerArgs) -> None:
     health_state = ServerHealthState()
     app = create_app(server_args, worker_exit_state, health_state)
     shutdown_requested = False
+    shutdown_signal_name = None
 
     # Startup timeout: if the server doesn't become ready in time, log error
     # and force-exit the process with exit code 1. The caller (shell, systemd,
@@ -878,13 +878,9 @@ def launch_server(server_args: ServerArgs) -> None:
         t.start()
 
     def shutdown_handler(signum, frame):
-        nonlocal shutdown_requested
-        sig_name = signal.Signals(signum).name
-        logger.info(f"Received {sig_name}, initiating graceful shutdown...")
-        logging.getLogger("uvicorn.error").info(
-            "[shutdown] server received %s", sig_name
-        )
+        nonlocal shutdown_requested, shutdown_signal_name
         shutdown_requested = True
+        shutdown_signal_name = signal.Signals(signum).name
         # Re-raise to let uvicorn handle shutdown
         raise KeyboardInterrupt()
 
@@ -916,6 +912,10 @@ def launch_server(server_args: ServerArgs) -> None:
         )
     except KeyboardInterrupt:
         if shutdown_requested:
+            logger.info("Received %s, initiating graceful shutdown...", shutdown_signal_name)
+            logging.getLogger("uvicorn.error").info(
+                "[shutdown] server received %s", shutdown_signal_name
+            )
             logger.info("Graceful shutdown initiated by signal.")
     finally:
         # Restore original signal handlers

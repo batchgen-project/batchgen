@@ -8,6 +8,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (
         "_WatchdogReal._watchdog_active",
         "_WatchdogReal._counter",
+        "WatchdogRaw._active_diag_threads",
     ),
     "allowed_collaborators": (),
 }
@@ -15,6 +16,7 @@ MODULE_CONTRACT = {
 import inspect
 import logging
 import math
+import os
 import signal
 import subprocess
 import sys
@@ -74,39 +76,45 @@ def _invoke_pyspy_dump(timeout: float) -> None:
 
 def _run_bounded_diagnostic(
     debug_name: str, label: str, fn: Callable[[], object], *, timeout: float,
+    active_threads: Optional[dict[str, threading.Thread]] = None,
 ) -> tuple[object, bool]:
-    """Return (result, timed_out); a stuck diagnostic must not hold up SIGQUIT."""
+    """Bound diagnostics without logging or doing I/O on the calling thread.
+
+    The watchdog thread alone owns active_threads; workers never mutate it.
+    A skipped diagnostic counts as timed out so termination needs no grace.
+    """
     _require_watchdog_number(timeout, "timeout")
+    if active_threads is not None:
+        for name, thread in list(active_threads.items()):
+            if not thread.is_alive():
+                del active_threads[name]
+        if label in active_threads or len(active_threads) >= 2:
+            return None, True
     result = None
-    error = None
 
     def run() -> None:
-        nonlocal result, error
+        nonlocal result
         try:
             result = fn()
         except BaseException as exc:
             # Even a diagnostic's SystemExit must not escape its daemon thread.
-            error = exc
+            try:
+                logger.error(
+                    "%s watchdog diagnostic '%s' failed: %s",
+                    debug_name, label, exc, exc_info=True,
+                )
+            except BaseException:
+                # A broken handler cannot be used to report its own failure.
+                pass
 
     thread = threading.Thread(
         target=run, name=f"watchdog-diag-{label}", daemon=True,
     )
     thread.start()
+    if active_threads is not None:
+        active_threads[label] = thread
     thread.join(timeout=timeout)
-    if thread.is_alive():
-        logger.error(
-            "%s watchdog diagnostic '%s' timed out after %.2fs; proceeding",
-            debug_name, label, timeout,
-        )
-        return None, True
-    if error is not None:
-        logger.error(
-            "%s watchdog diagnostic '%s' failed: %s",
-            debug_name, label, error,
-            exc_info=(type(error), error, error.__traceback__),
-        )
-        return None, False
-    return result, False
+    return result, thread.is_alive()
 
 
 class Watchdog:
@@ -273,6 +281,7 @@ class WatchdogRaw:
         )
         self.soft = soft
         self.dump_info = dump_info
+        self._active_diag_threads: dict[str, threading.Thread] = {}
 
         parent = psutil.Process().parent()
         self.parent_process = parent or psutil.Process()
@@ -310,33 +319,46 @@ class WatchdogRaw:
         diagnostics_timed_out = False
         try:
             diag_budget = self.diagnostic_timeout
+            pyspy_join_budget = diag_budget + min(0.5, diag_budget * 0.25)
             if self.dump_info is not None:
-                info_msg, diagnostics_timed_out = _run_bounded_diagnostic(
-                    self.debug_name, "dump_info", self.dump_info,
-                    timeout=diag_budget,
+                def dump_debug_info():
+                    info_msg = self.dump_info()
+                    if info_msg:
+                        logger.error("%s debug info:\n%s", self.debug_name, info_msg)
+
+                _, diagnostics_timed_out = _run_bounded_diagnostic(
+                    self.debug_name, "dump_info", dump_debug_info,
+                    timeout=diag_budget, active_threads=self._active_diag_threads,
                 )
-                if info_msg:
-                    logger.error("%s debug info:\n%s", self.debug_name, info_msg)
 
             _, pyspy_timed_out = _run_bounded_diagnostic(
                 self.debug_name, "pyspy_dump_schedulers",
-                lambda: _invoke_pyspy_dump(diag_budget), timeout=diag_budget,
+                lambda: _invoke_pyspy_dump(diag_budget), timeout=pyspy_join_budget,
+                active_threads=self._active_diag_threads,
             )
             diagnostics_timed_out |= pyspy_timed_out
-            logger.error(
-                "%s watchdog timeout (watchdog_timeout=%s, soft=%s)",
-                self.debug_name,
-                self.watchdog_timeout,
-                self.soft,
+
+            def report_timeout():
+                logger.error(
+                    "%s watchdog timeout (watchdog_timeout=%s, soft=%s)",
+                    self.debug_name,
+                    self.watchdog_timeout,
+                    self.soft,
+                )
+                for stream in (sys.stderr, sys.stdout):
+                    try:
+                        stream.flush()
+                    except Exception as exc:
+                        logger.error(
+                            "%s watchdog stream flush failed: %s",
+                            self.debug_name, exc, exc_info=True,
+                        )
+
+            _, report_timed_out = _run_bounded_diagnostic(
+                self.debug_name, "timeout_report", report_timeout,
+                timeout=diag_budget, active_threads=self._active_diag_threads,
             )
-            for stream in (sys.stderr, sys.stdout):
-                try:
-                    stream.flush()
-                except Exception as exc:
-                    logger.error(
-                        "%s watchdog stream flush failed: %s",
-                        self.debug_name, exc, exc_info=True,
-                    )
+            diagnostics_timed_out |= report_timed_out
         finally:
             if not self.soft:
                 try:
@@ -345,7 +367,13 @@ class WatchdogRaw:
                             DEFAULT_TERMINATION_GRACE_S, self.watchdog_timeout,
                         ))
                 finally:
-                    try:
-                        self.parent_process.send_signal(signal.SIGQUIT)
-                    except psutil.NoSuchProcess:
-                        return
+                    self._deliver_termination_signal()
+
+    def _deliver_termination_signal(self) -> None:
+        try:
+            self.parent_process.send_signal(signal.SIGQUIT)
+        except psutil.NoSuchProcess:
+            return
+        except (psutil.AccessDenied, OSError):
+            # If the parent cannot be signalled, terminate this hung worker.
+            os.kill(os.getpid(), signal.SIGQUIT)
