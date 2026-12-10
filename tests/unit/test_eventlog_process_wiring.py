@@ -461,7 +461,56 @@ def test_exit_process_unconfigured_exits_with_code():
     assert "process.exit code=5 reason=early exit" in done.stderr
 
 
-@pytest.mark.parametrize("code, expected", [(None, 0), (0, 0), (3, 3), ("error", 1)])
+@pytest.mark.parametrize("abort_at", ["before_record", "after_record", None])
+def test_exit_process_checks_abort_before_and_after_record(monkeypatch, abort_at):
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append("record")
+
+    def abort():
+        return abort_at == ("after_record" if calls else "before_record")
+
+    monkeypatch.setattr(ls, "record_exit", record)
+    monkeypatch.setattr(ls.os, "_exit", lambda code: calls.append(("exit", code)))
+    ls.exit_process(1, "startup timeout", abort_if=abort)
+    assert calls == {
+        "before_record": [],
+        "after_record": ["record"],
+        None: ["record", ("exit", 1)],
+    }[abort_at]
+
+
+@pytest.mark.parametrize("int_subclass", [False, True])
+def test_recording_exit_never_calls_payload_methods(monkeypatch, int_subclass):
+    class BadPayload:
+        def __eq__(self, other):
+            raise AssertionError("must not compare an exit payload")
+
+        def __int__(self):
+            raise AssertionError("must not convert an exit payload")
+
+        def __str__(self):
+            raise AssertionError("must not format an exit payload")
+
+    class BadInt(BadPayload, int):
+        pass
+
+    payload = BadInt(0) if int_subclass else BadPayload()
+    records = []
+    monkeypatch.setattr(ls, "record_exit", lambda *args, **kwargs: records.append(args))
+    with pytest.raises(SystemExit) as raised:
+        with ls.recording_exit():
+            raise SystemExit(payload)
+    assert raised.value.code is payload
+    assert type(ls.last_recorded_exit_code()) is int
+    assert ls.last_recorded_exit_code() == 1
+    assert records == [(1, "exit with an error")]
+
+
+@pytest.mark.parametrize("code, expected", [
+    (None, 0), (0, 0), (3, 3), ("error", 1), (True, 1), (False, 0),
+])
 def test_recording_exit_retains_status_and_resets_on_entry(monkeypatch, code, expected):
     monkeypatch.setattr(ls, "record_exit", lambda *args, **kwargs: None)
     with pytest.raises(SystemExit):
@@ -469,6 +518,7 @@ def test_recording_exit_retains_status_and_resets_on_entry(monkeypatch, code, ex
             assert ls.last_recorded_exit_code() is None
             raise SystemExit(code)
     assert ls.last_recorded_exit_code() == expected
+    assert type(ls.last_recorded_exit_code()) is int
     with ls.recording_exit():
         assert ls.last_recorded_exit_code() is None
     assert ls.last_recorded_exit_code() is None

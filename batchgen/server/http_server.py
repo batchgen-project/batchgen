@@ -71,7 +71,7 @@ from batchgen.deprecation import (
 )
 from batchgen.server.health import ServerHealthState
 from batchgen.eventlog.process import (
-    exit_process,
+    record_exit,
     last_recorded_exit_code,
     install_bounded_exit_finalizer,
 )
@@ -912,12 +912,20 @@ def launch_server(server_args: ServerArgs) -> None:
     shutdown_signum = 0
     shutdown_monotonic = 0.0
     teardown_started = False
+    teardown_lock = threading.Lock()
     server_exited = False
     launch_exit_code: Optional[int] = None
+    server_ref: list[Optional[uvicorn.Server]] = [None]
+
+    def _startup_complete() -> bool:
+        active_server = server_ref[0]
+        return health_state.is_startup_complete() and bool(
+            active_server is not None and active_server.started
+        )
 
     def _startup_watchdog_should_stop() -> bool:
         return (
-            health_state.is_startup_complete() or shutdown_requested
+            _startup_complete() or shutdown_requested
             or teardown_started or server_exited
         )
 
@@ -934,7 +942,7 @@ def launch_server(server_args: ServerArgs) -> None:
             ))
             while True:
                 if _startup_watchdog_should_stop():
-                    if health_state.is_startup_complete():
+                    if _startup_complete():
                         _emit_shutdown_log(lambda: logger.info("Startup completed successfully."))
                     return
                 remaining = startup_deadline - time.monotonic()
@@ -950,7 +958,7 @@ def launch_server(server_args: ServerArgs) -> None:
                 finally:
                     # Teardown may start while the timeout diagnostic waits.
                     if not _startup_watchdog_should_stop():
-                        exit_process(
+                        record_exit(
                             1,
                             "startup timeout",
                             logger=logger,
@@ -958,6 +966,12 @@ def launch_server(server_args: ServerArgs) -> None:
                                 2.0, max(_SHUTDOWN_LOG_TIMEOUT_S, server_args.startup_timeout),
                             ),
                         )
+                    # Flush without holding the lock so teardown can cancel
+                    # this exit. Serialize only the final decision and exit
+                    # with the main thread's teardown marker.
+                    with teardown_lock:
+                        if not _startup_watchdog_should_stop():
+                            os._exit(1)
 
         t = threading.Thread(target=_startup_watchdog, daemon=True)
         t.start()
@@ -975,9 +989,11 @@ def launch_server(server_args: ServerArgs) -> None:
 
     def _mark_teardown_started() -> None:
         nonlocal teardown_started, shutdown_monotonic
-        teardown_started = True
-        if shutdown_monotonic == 0.0:
-            shutdown_monotonic = time.monotonic()
+        # Main-thread finally blocks only; signal handlers remain lock-free.
+        with teardown_lock:
+            teardown_started = True
+            if shutdown_monotonic == 0.0:
+                shutdown_monotonic = time.monotonic()
 
     app.state._on_teardown_start = _mark_teardown_started
 
@@ -1038,6 +1054,7 @@ def launch_server(server_args: ServerArgs) -> None:
             loop="uvloop",
         )
         server = uvicorn.Server(config)
+        server_ref[0] = server
         original_handle_exit = server.handle_exit
 
         def handle_exit(sig, frame):
@@ -1058,7 +1075,9 @@ def launch_server(server_args: ServerArgs) -> None:
     except KeyboardInterrupt:
         pass
     except SystemExit as exc:
-        launch_exit_code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        launch_exit_code = (
+            0 if exc.code is None else int(exc.code) if type(exc.code) in (int, bool) else 1
+        )
         raise
     except BaseException:
         launch_exit_code = 1

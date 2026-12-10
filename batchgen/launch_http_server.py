@@ -106,7 +106,7 @@ def main():
         with recording_exit():
             _serve(server_args)
     except SystemExit as exc:
-        if exc.code is None or isinstance(exc.code, int):
+        if exc.code is None or type(exc.code) in (int, bool):
             code = 0 if exc.code is None else int(exc.code)
             record_exit_code(code)
             raise SystemExit(code) from None

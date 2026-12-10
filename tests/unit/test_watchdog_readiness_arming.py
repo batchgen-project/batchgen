@@ -1845,7 +1845,53 @@ def hold_logging_lock():
     assert held.wait(timeout=1)
     (markers / "logging-lock-held").write_text("held")
 
-if failure.startswith("bad_message_"):
+if failure.startswith("serve_payload_"):
+    kind = failure.removeprefix("serve_payload_")
+
+    class BlockedEqAndStrPayload:
+        def __eq__(self, other):
+            (markers / "eq-entered").write_text(threading.current_thread().name)
+            threading.Event().wait()
+
+        def __int__(self):
+            (markers / "int-entered").write_text(threading.current_thread().name)
+            threading.Event().wait()
+
+        def __str__(self):
+            (markers / "str-entered").write_text(threading.current_thread().name)
+            os.write(2, b"payload formatting into full stderr")
+            raise AssertionError("stderr must remain full")
+
+    class BlockedIntPayload(BlockedEqAndStrPayload, int):
+        pass
+
+    payload = {"object": BlockedEqAndStrPayload(), "int_subclass": BlockedIntPayload(0),
+               "true": True, "false": False}[kind]
+    args = SimpleNamespace(node_rank=0, log_dir=str(markers), log_level="INFO",
+                           runtime_identity=SimpleNamespace(run_id="a" * 32),
+                           model="test", listen_ip="127.0.0.1", listen_port=0,
+                           watchdog_timeout=None)
+    entry.prepare_server_args = lambda: args
+
+    def fail_inside_serve(_):
+        # The real _serve is already inside main's recording_exit context.
+        assert process.last_recorded_exit_code() is None
+        fill_stderr()
+        (markers / "sink-ready").write_text("full unread stderr")
+        (markers / "injected").write_text(failure)
+        raise SystemExit(payload)
+
+    entry.run_launch_readiness = fail_inside_serve
+    try:
+        entry.main()
+    except SystemExit as exc:
+        expected = 0 if kind == "false" else 1
+        assert type(exc.code) is int
+        assert type(process.last_recorded_exit_code()) is int
+        assert exc.code == process.last_recorded_exit_code() == expected
+        (markers / "body-code").write_text(str(exc.code))
+        raise
+elif failure.startswith("bad_message_"):
     _, _, exception_kind, behavior = failure.split("_")
     fill_stderr()
     (markers / "sink-ready").write_text("full unread stderr")
@@ -1971,11 +2017,18 @@ raise AssertionError("entrypoint must not return")
     ("bad_message_runtimeerror_raising", 1),
     ("bad_message_systemexit_blocking", 1),
     ("bad_message_systemexit_raising", 1),
+    ("serve_payload_object", 1),
+    ("serve_payload_int_subclass", 1),
+    ("serve_payload_true", 1),
+    ("serve_payload_false", 0),
 ])
 def test_real_entrypoint_failure_exits_with_blocked_output(tmp_path, failure, expected):
     started = time.monotonic()
+    # Payload cases keep the real stderr pipe full, with unbuffered stdio so
+    # the 3 s bound does not also include a buffered-stream lock flush budget.
+    python_flags = ["-u"] if failure.startswith("serve_payload_") else []
     proc = subprocess.Popen(
-        [sys.executable, "-c", _REAL_ENTRYPOINT_SCRIPT, str(Path(__file__).parent),
+        [sys.executable, *python_flags, "-c", _REAL_ENTRYPOINT_SCRIPT, str(Path(__file__).parent),
          str(tmp_path), failure],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -1990,6 +2043,11 @@ def test_real_entrypoint_failure_exits_with_blocked_output(tmp_path, failure, ex
         assert (tmp_path / "body-code").read_text() == str(expected)
         if failure.startswith("bad_message_"):
             assert (tmp_path / "str-entered").read_text() == "process-stdio"
+        if failure.startswith("serve_payload_"):
+            assert not (tmp_path / "eq-entered").exists()
+            assert not (tmp_path / "int-entered").exists()
+            if failure in ("serve_payload_object", "serve_payload_int_subclass"):
+                assert (tmp_path / "str-entered").read_text() == "process-stdio"
         if failure.startswith("readiness_logging_lock_"):
             assert (tmp_path / "logging-lock-held").exists()
         if not failure.startswith("readiness_"):
@@ -2011,7 +2069,7 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -2031,6 +2089,37 @@ def stall_worker():
 http.WorkerManager = Mock(return_value=Mock(start=stall_worker))
 http.StorageManager = Mock(return_value=Mock(fail_orphaned_batches=lambda _: []))
 http.BatchScheduler = Mock(return_value=Mock())
+
+if blocked_log == "application_startup":
+    http.WorkerManager = Mock(return_value=Mock())
+    http.BatchScheduler = Mock(return_value=Mock(
+        start=AsyncMock(), wait_for_deployment=AsyncMock(), stop=AsyncMock(), max_model_len=128,
+    ))
+    servers = []
+    real_server = http.uvicorn.Server
+
+    def capture_server(config):
+        server = real_server(config)
+        servers.append(server)
+        return server
+
+    http.uvicorn.Server = capture_server
+
+    class BlockApplicationStartup(logging.Handler):
+        def emit(self, event):
+            if event.getMessage() == "Application startup complete.":
+                server = servers[0]
+                (markers / "health-started").write_text(
+                    str(server.config.app.state.health.is_startup_complete()))
+                (markers / "listener-started").write_text(str(server.started))
+                record("application-startup-log")
+                os.write(2, b"uvicorn startup log into full stderr")
+                raise AssertionError("stderr must remain full")
+
+    uvicorn_logger = logging.getLogger("uvicorn.error")
+    uvicorn_logger.handlers = [BlockApplicationStartup()]
+    uvicorn_logger.propagate = False
+    uvicorn_logger.setLevel(logging.INFO)
 
 class TraceLogs(logging.Filter):
     def filter(self, event):
@@ -2078,8 +2167,10 @@ record("pipes-full")
 args = SimpleNamespace(startup_timeout=0.3, listen_ip="127.0.0.1", listen_port=0,
                        storage_path=str(markers), node_rank=0, incremental_output_dir=None,
                        prefix_cache_debug_stats=False, model="test", watchdog_timeout=None)
+if blocked_log == "application_startup":
+    args.startup_timeout = 0.2
 # Real FastAPI/uvicorn/lifespan, watchdog timing, bounded diagnostics and
-# exit_process; no signal, test-side os._exit, or shortened diagnostic budget.
+# process exit; no signal, test-side os._exit, or shortened diagnostic budget.
 http.launch_server(args)
 raise AssertionError("stalled startup must not return")
 '''
@@ -2105,6 +2196,119 @@ def test_real_startup_watchdog_exits_with_blocked_log_and_full_stderr(tmp_path, 
         # registry's nonblocking lock. At least one must actually hit the sink.
         assert (tmp_path / "initial-log").exists() or (tmp_path / "pre-serve-log").exists()
         assert (tmp_path / ("handler-held" if blocked_log == "initial" else "timeout-log")).exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=2)
+
+
+def test_real_startup_watchdog_waits_for_http_listener_with_full_stderr(tmp_path):
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _STARTUP_TIMEOUT_SCRIPT, str(Path(__file__).resolve()),
+         str(tmp_path), "application_startup"],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        proc.wait(timeout=4)  # Keep stderr full until production exits.
+        elapsed = time.monotonic() - started
+        stdout, stderr = proc.communicate(timeout=1)
+        assert proc.returncode == 1, (proc.returncode, stdout, stderr)
+        assert elapsed < 4
+        assert (tmp_path / "health-started").read_text() == "True"
+        assert (tmp_path / "listener-started").read_text() == "False"
+        for marker in ("pipes-full", "application-startup-log", "timeout-log"):
+            assert (tmp_path / marker).exists(), marker
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=2)
+
+
+_STARTUP_FLUSH_RACE_SCRIPT = r'''
+import asyncio
+import logging
+import runpy
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+test_file, marker_dir = sys.argv[1:]
+markers = Path(marker_dir)
+namespace = runpy.run_path(test_file)
+patch = pytest.MonkeyPatch()
+http = namespace["_load_http_server_module"](patch)
+from batchgen.eventlog import process
+
+flushing = threading.Event()
+release_flush = threading.Event()
+watchdogs = []
+original_record_exit = process.record_exit
+
+def delayed_record_exit(code, reason, **kwargs):
+    if reason == "startup timeout":
+        watchdogs.append(threading.current_thread())
+        (markers / "flush-entered").write_text(str(code))
+        flushing.set()
+        assert release_flush.wait(timeout=2), "teardown must finish while flush waits"
+        original_record_exit(code, reason, **kwargs)
+        (markers / "flush-returned").write_text("done")
+    else:
+        original_record_exit(code, reason, **kwargs)
+
+# Patch the shared implementation as well to exercise the previous
+# exit_process -> record_exit -> os._exit call chain when reproducing the bug.
+process.record_exit = delayed_record_exit
+http.record_exit = delayed_record_exit
+
+async def fail_during_flush():
+    while not flushing.is_set():
+        await asyncio.sleep(0.005)
+    (markers / "startup-failed").write_text("during watchdog flush")
+    raise RuntimeError("startup failed during timeout flush")
+
+http.BatchScheduler = Mock(return_value=Mock(
+    start=AsyncMock(side_effect=fail_during_flush), wait_for_deployment=AsyncMock(),
+    stop=AsyncMock(), max_model_len=128,
+))
+http.WorkerManager = Mock(return_value=Mock())
+http.StorageManager = Mock(return_value=Mock(fail_orphaned_batches=lambda _: []))
+logging.getLogger().handlers = [logging.NullHandler()]
+args = SimpleNamespace(startup_timeout=0.2, listen_ip="127.0.0.1", listen_port=0,
+                       storage_path=str(markers), node_rank=0, incremental_output_dir=None,
+                       prefix_cache_debug_stats=False, model="test", watchdog_timeout=None)
+with process.recording_exit():
+    try:
+        http.launch_server(args)  # Real uvicorn startup and lifespan failure.
+    except SystemExit as exc:
+        assert exc.code == http.STARTUP_FAILURE == 3
+        (markers / "teardown-finished").write_text(str(exc.code))
+        release_flush.set()
+        watchdogs[0].join(timeout=2)
+        assert not watchdogs[0].is_alive(), "cancelled watchdog must return"
+        (markers / "watchdog-aborted").write_text("done")
+        raise
+raise AssertionError("failed startup must raise SystemExit")
+'''
+
+
+def test_real_startup_watchdog_aborts_after_flush_when_teardown_started(tmp_path):
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _STARTUP_FLUSH_RACE_SCRIPT, str(Path(__file__).resolve()),
+         str(tmp_path)],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        proc.wait(timeout=4)
+        stdout, stderr = proc.communicate(timeout=1)
+        assert proc.returncode == 3, (proc.returncode, stdout, stderr)
+        for marker in ("flush-entered", "startup-failed", "teardown-finished",
+                       "flush-returned", "watchdog-aborted"):
+            assert (tmp_path / marker).exists(), marker
     finally:
         if proc.poll() is None:
             proc.kill()

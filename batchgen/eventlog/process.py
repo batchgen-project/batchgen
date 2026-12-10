@@ -28,7 +28,7 @@ import threading
 import time
 import types
 from dataclasses import dataclass
-from typing import Callable, Iterable, Iterator, NoReturn, Optional, Tuple
+from typing import Callable, Iterable, Iterator, Optional, Tuple
 
 from batchgen import eventlog
 from batchgen.eventlog import schema
@@ -634,8 +634,11 @@ def exit_process(
     logger: Optional[logging.Logger] = None,
     exc_info: bool = False,
     flush_timeout_s: float = 2.0,
-) -> NoReturn:
-    """:func:`record_exit`, then ``os._exit(code)`` whatever happened."""
+    abort_if: Optional[Callable[[], bool]] = None,
+) -> None:
+    """Record and exit, unless cancelled before recording or after the flush."""
+    if abort_if is not None and abort_if():
+        return
     record_exit(
         code,
         reason,
@@ -644,7 +647,20 @@ def exit_process(
         flush_timeout_s=flush_timeout_s,
         stacklevel=3,
     )
+    if abort_if is not None and abort_if():
+        return
     os._exit(code)
+
+
+def _normalize_exit_code(code: object) -> int:
+    """Classify SystemExit without invoking arbitrary payload methods."""
+    if code is None:
+        return 0
+    if type(code) is int:
+        return code
+    if type(code) is bool:
+        return int(code)
+    return 1
 
 
 @contextlib.contextmanager
@@ -659,11 +675,10 @@ def recording_exit() -> Iterator[None]:
     try:
         yield
     except SystemExit as exc:
-        record_exit_code(
-            exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
-        )
-        if exc.code not in (None, 0):
-            record_exit(_last_exit_code, "exit with an error", stacklevel=3)
+        code = _normalize_exit_code(exc.code)
+        record_exit_code(code)
+        if code != 0:
+            record_exit(code, "exit with an error", stacklevel=3)
         raise
     except Exception:
         record_exit_code(1)
