@@ -133,6 +133,10 @@ class FlashWorkerModel(nn.Module):
             self.bound[sid] = seq
 
     def finish_phase(self):
+        if self.phase.layout.phase == "prefill":
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            return
         if not self.bound:
             return
         # Commit D2H writes before pages or slots can be recycled. This runs

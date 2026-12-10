@@ -546,8 +546,16 @@ def test_select_rows_int32_positions_with_padding():
 
 def test_resident_ep_prefill_requires_matching_attention_tp():
     from batchgen.parallel_declaration import UnsupportedLayoutError
+    from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import FlashPhase
     layout = plan_layout(SimpleNamespace(world_size=8, prefill_moe_mode="resident_ep"))
     assert layout.prefill.attention.group_size == 1 and layout.decode.attention.group_size == 1
     with pytest.raises(UnsupportedLayoutError, match="matching prefill_attention_tp and decode_attention_tp"):
         plan_layout(SimpleNamespace(world_size=8, prefill_moe_mode="resident_ep",
                                     prefill_attention_tp=1, decode_attention_tp=8))
+    stub = SimpleNamespace(
+        config=object(), layout=layout.decode, rank=0, tp_group=None, ep_group=object(),
+        device=torch.device("cpu"), streamed=False, expert_start=0,
+        embeddings={0: object()}, experts={1: {}}, model=object(),
+    )
+    peer = FlashPhase.alias(stub, layout.prefill)
+    assert peer.layout is layout.prefill and peer.model is stub.model and peer.experts is stub.experts

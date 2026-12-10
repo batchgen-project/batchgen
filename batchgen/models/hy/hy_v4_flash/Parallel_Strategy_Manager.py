@@ -126,6 +126,28 @@ class FlashPhase:
             self._consumed = [torch.cuda.Event(), torch.cuda.Event()]
             self._used = [False, False]
 
+    @classmethod
+    def alias(cls, source, layout):
+        """Reuse identical GPU weights/experts/embeddings for the peer phase."""
+        if (source.layout.attention != layout.attention or source.layout.moe != layout.moe
+                or source.layout.world_size != layout.world_size):
+            raise ValueError("FlashPhase.alias requires identical attention and MoE layouts")
+        if source.streamed:
+            raise ValueError("FlashPhase.alias requires resident expert residency")
+        phase = cls.__new__(cls)
+        phase.config = source.config
+        phase.layout = layout
+        phase.rank = source.rank
+        phase.tp_group = source.tp_group
+        phase.ep_group = source.ep_group
+        phase.device = source.device
+        phase.streamed = False
+        phase.expert_start = source.expert_start
+        phase.embeddings = source.embeddings
+        phase.experts = source.experts
+        phase.model = source.model
+        return phase
+
     def _prefetch(self, i):
         b = i % 2
         if self._used[b]:
@@ -219,8 +241,12 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
         resident = None
         if layout.moe.residency == RESIDENCY_RESIDENT:
             for _, model in self._instances.values():
-                if model.phase.layout.moe == layout.moe:
-                    resident = model.phase.experts
+                peer = model.phase
+                if (peer.layout.attention == layout.attention and peer.layout.moe == layout.moe
+                        and peer.layout.world_size == layout.world_size and not peer.streamed):
+                    return FlashPhase.alias(peer, layout)
+                if peer.layout.moe == layout.moe:
+                    resident = peer.experts
                     break
         return FlashPhase(self.config, layout, self.rank, weights, self.device,
                           tp_group, ep_group, resident_experts=resident)
