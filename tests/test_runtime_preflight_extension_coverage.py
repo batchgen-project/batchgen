@@ -26,6 +26,8 @@ _EXT = re.compile(r"^batchgen_kernels\.\w+\._C_\w+$")
 
 # The model packages that implement each contract's generation path.
 _MODEL_PACKAGES = {
+    "hy_v4_vl": ("batchgen.models.hy.hy_v4",),
+    "hy_v4_flash": ("batchgen.models.hy.hy_v4_flash",),
     "gpt_oss": ("batchgen.models.openai.gpt_oss_120b",),
     "glm_moe_dsa": ("batchgen.models.glm.glm5",),
     "glm_moe_dsa_5_2": ("batchgen.models.glm.glm5",),
@@ -71,6 +73,9 @@ _K31_ONLY_INDEXER = {
     "batchgen_kernels.attention._C_dsa_fast_topk",
 }
 _OFF_PATH = {
+    # A49B uses the page-split writer and scorer from the shared DSA package.
+    # Its indexer applies tail RoPE and does not call the GLM projection/writers.
+    "hy_v4_vl": _GLM5_ONLY_INDEXER,
     "kimi_linear": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER,
     "kimi_k3": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER,
     "kimi_k31": _GLM5_ONLY_INDEXER,

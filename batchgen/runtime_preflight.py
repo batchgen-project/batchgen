@@ -48,12 +48,6 @@ _KNOWN_IDENTIFIER_PATTERNS = (
     ("Kimi-Linear", "kimi_linear"),
     ("Kimi-K3.1", "kimi_k31"),
     ("Kimi-K3", "kimi_k3"),
-    # Exact HY4 identifiers only: a bare "Hy4" substring would also match
-    # hy4-flash, a different architecture with its own package.  A local
-    # checkpoint directory resolves through its config.json model_type,
-    # which is the same "hy_v4_vl" key.
-    ("tencent/Hy4", "hy_v4_vl"),
-    ("hy4-a49b", "hy_v4_vl"),
 )
 
 
@@ -65,12 +59,19 @@ def _detect_model_type_from_identifier(model_identifier: str):
     prevent the gate from reporting the selected model's own contract.
     """
 
-    for pattern, model_type in _KNOWN_IDENTIFIER_PATTERNS:
-        if pattern.lower() in model_identifier.lower():
-            return model_type
-    from batchgen.config.model_registry import detect_model_type_from_identifier as detect
+    normalized = model_identifier.lower()
+    common_type = next((kind for pattern, kind in _KNOWN_IDENTIFIER_PATTERNS
+                        if pattern.lower() in normalized), None)
+    if common_type and "hy4" not in normalized and "hy_v4" not in normalized:
+        return common_type
 
-    return detect(model_identifier)
+    from batchgen.config import model_registry
+
+    if common_type:
+        # An HY4 release (including an unknown one) takes precedence over a
+        # substring in its path. A parent named HY4 does not change its child.
+        return model_registry.resolve_hy4_model_type(model_identifier) or common_type
+    return model_registry.detect_model_type_from_identifier(model_identifier)
 
 
 def load_config(model_identifier: str):
@@ -310,13 +311,19 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             "attention._C_fused_q_split",
         ),
     ),
-    # HY4 A49B (text model of the hy_v4_vl checkpoint).  The current model
-    # package is the reference/eager path and imports no model-specific
-    # native kernels or flash modules; the contract therefore demands only
-    # the generic worker set.  The HY4 kernel slice (indexer scoring/top-k,
-    # sinks, pre-o_proj gate, vendored iHC) extends this entry when it lands.
+    # A49B serving uses FA3, DeepGEMM page-split indexer scoring and fused RMSNorm.
     "hy_v4_vl": RuntimeContract(
-        modules=("libucx",),
+        modules=("flash_attn_interface", "libucx"),
+        extensions=(
+            _COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+            + _ext("common._C_mgn_ops")
+        ),
+        require_deepgemm=True,
+    ),
+    # The Flash scaffold needs the generic worker dependencies. Require its own
+    # model package explicitly so a partial install fails before worker startup.
+    "hy_v4_flash": RuntimeContract(
+        modules=("libucx", "batchgen.models.hy.hy_v4_flash.config"),
         extensions=_COMMON_EXTENSIONS,
     ),
 }
@@ -617,14 +624,14 @@ def _check_tokenizer(model: str) -> None:
 
 
 def _resolve_model_type(model: str) -> str:
-    model_type = _detect_model_type_from_identifier(model)
-    if model_type is None:
-        try:
+    try:
+        model_type = _detect_model_type_from_identifier(model)
+        if model_type is None:
             model_type = load_config(model).model_type
-        except Exception as exc:  # noqa: BLE001 - preserve model resolution cause
-            raise RuntimePreflightError(
-                f"cannot resolve an exact runtime contract for model {model!r}: {exc}"
-            ) from exc
+    except Exception as exc:  # noqa: BLE001 - preserve model resolution cause
+        raise RuntimePreflightError(
+            f"cannot resolve an exact runtime contract for model {model!r}: {exc}"
+        ) from exc
     if model_type not in _CONTRACTS:
         raise RuntimePreflightError(
             f"model type {model_type!r} has no declared runtime contract; "

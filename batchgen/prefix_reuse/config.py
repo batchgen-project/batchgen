@@ -106,6 +106,8 @@ def require_prefix_cache_model_support(model_name: str) -> str:
         raise ValueError("prefix cache model name must be a string")
     from batchgen.config.model_registry import detect_model_type_from_identifier
 
+    # Reuse the exact model registry decision: only A49B implements the HY4
+    # dual-region cache layout. Flash must go through the unsupported-type gate.
     model_type = detect_model_type_from_identifier(model_name.strip())
     if (
         model_type
