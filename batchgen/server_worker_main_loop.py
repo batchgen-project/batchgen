@@ -8,6 +8,7 @@ MODULE_CONTRACT = {
         "batchgen.batchgen_worker",
         "batchgen.composition_root",
         "batchgen.deprecation",
+        "batchgen.eventlog.process",
         "batchgen.kernel_compat",
         "batchgen.server.process_utils",
         "batchgen.server.runtime_locks",
@@ -1099,47 +1100,57 @@ def _server_worker_main_impl(
 	# Any failure propagates and the worker never signals ready.
 	if runs_startup_before_readiness(args.model_name):
 		worker.prepare_pre_readiness_startup()
-	worker.prepare_deployment()
-	# Every node's scheduler receives its local rank-zero worker's resolved
-	# length, including after restart. Publish before the readiness signal.
-	# The startup decode transient rides the same publication; it is already
-	# reduced over every rank, and is report-only. So does the code identity,
-	# with the restart epoch that spawned this cohort, which names its
-	# generation.
-	if args.local_rank == 0:
-		response_queue.put({
-			"type": "deployment_capacity",
-			"max_model_len": worker.model_context_length,
-			"startup_transient": worker.startup_transient,
-			"code_identity": code_identity.as_dict(),
-			"server_config": worker.server_config,
-			"cohort": args.log_cohort,
-		})
+	try:
+		with eventlog_process.defer_startup_logs():
+			worker.prepare_deployment()
+			# Every node's scheduler receives its local rank-zero worker's resolved
+			# length, including after restart. Publish before the readiness signal.
+			# The startup decode transient rides the same publication; it is already
+			# reduced over every rank, and is report-only. So does the code identity,
+			# with the restart epoch that spawned this cohort, which names its
+			# generation.
+			if args.local_rank == 0:
+				response_queue.put({
+					"type": "deployment_capacity",
+					"max_model_len": worker.model_context_length,
+					"startup_transient": worker.startup_transient,
+					"code_identity": code_identity.as_dict(),
+					"server_config": worker.server_config,
+					"cohort": args.log_cohort,
+				})
 
-	# CRITICAL: Barrier after worker init to ensure all ranks complete cudaHostRegister
-	# The Host KV pinned memory registration can take 200+ seconds and varies per rank.
-	# Without this barrier, faster ranks will start the main loop and attempt collective
-	# operations while slower ranks are still initializing, causing NCCL errors.
-	logging.info(f"Rank {args.global_rank}: Worker initialized, waiting for all ranks at barrier...")
-	phase_reporter.enter(PHASE_COMMUNICATOR_INIT)
-	dist.barrier()
-	logging.info(f"Rank {args.global_rank}: All ranks ready, entering main loop.")
-	# Past every tracked phase: this rank is about to report itself ready, and
-	# an idle slot carries no budget, so nothing below is watched by it.
-	phase_reporter.leave()
+			# CRITICAL: Barrier after worker init to ensure all ranks complete cudaHostRegister
+			# The Host KV pinned memory registration can take 200+ seconds and varies per rank.
+			# Without this barrier, faster ranks will start the main loop and attempt collective
+			# operations while slower ranks are still initializing, causing NCCL errors.
+			eventlog_process.emit_or_defer_startup_log(
+				lambda r=args.global_rank: logging.info(f"Rank {r}: Worker initialized, waiting for all ranks at barrier...")
+			)
+			phase_reporter.enter(PHASE_COMMUNICATOR_INIT)
+			dist.barrier()
+			eventlog_process.emit_or_defer_startup_log(
+				lambda r=args.global_rank: logging.info(f"Rank {r}: All ranks ready, entering main loop.")
+			)
+			# Past every tracked phase: this rank is about to report itself ready, and
+			# an idle slot carries no budget, so nothing below is watched by it.
+			phase_reporter.leave()
 
-	# Ready means fully warm: every deliberate compile and capture ran above,
-	# so the late-compile guard arms before the ready signal and reports any
-	# later compile as a defect.
-	worker.arm_late_compile_guard_at_readiness()
+			# Ready means fully warm: every deliberate compile and capture ran above,
+			# so the late-compile guard arms before the ready signal and reports any
+			# later compile as a defect.
+			worker.arm_late_compile_guard_at_readiness()
 
-	# Each launcher owns a node-local event, so local rank 0 must signal its own
-	# WorkerManager. The global barrier above proves all workers are ready first.
-	_signal_local_worker_manager_ready(
-		ready_event,
-		local_rank=args.local_rank,
-		global_rank=args.global_rank,
-	)
+			# Each launcher owns a node-local event, so local rank 0 must signal its own
+			# WorkerManager. The global barrier above proves all workers are ready first.
+			_signal_local_worker_manager_ready(
+				ready_event,
+				local_rank=args.local_rank,
+				global_rank=args.global_rank,
+			)
+	except BaseException:
+		eventlog_process.discard_deferred_startup_logs()
+		raise
+	eventlog_process.flush_deferred_startup_logs(timeout_s=0.05)
 
 	# 2.6. Arm the watchdogs AT THE READINESS BOUNDARY — after the all-rank
 	# barrier and the ready signal above — never at worker spawn. Weight

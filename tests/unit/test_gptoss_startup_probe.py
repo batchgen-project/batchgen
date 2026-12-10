@@ -130,3 +130,65 @@ def test_startup_probe_exercises_verify_width_and_restores_state(monkeypatch, k)
     assert layer.mlp.num_tokens_per_rank == 1
     assert layer.cuda_graph_manager is graph
     assert vars(state) == saved
+
+
+def test_prepare_oom_releases_partial_kv_before_consensus_and_capture(monkeypatch, caplog):
+    import gc
+    import importlib
+    import weakref
+    from types import SimpleNamespace
+
+    from batchgen.eventlog import process
+    from batchgen.worker import startup_transient as st
+    from tests.unit.test_startup_transient import FakeCuda, _worker_probe, _worker
+
+    module = importlib.import_module(GptOssParallelStrategyManager.__module__)
+    manager, *_ = _build_probe_manager(monkeypatch, k=3, world_size=2)
+    refs = []
+    exceptions = []
+    order = []
+    gloo = object()
+
+    def fail_v_cache(k_cache):
+        refs.append(weakref.ref(k_cache))
+        try:
+            raise MemoryError()
+        except MemoryError as cause:
+            failure = RuntimeError("CUDA out of memory")
+            exceptions.append(failure)
+            raise failure from cause
+
+    monkeypatch.setattr(module.torch, "zeros_like", fail_v_cache)
+
+    def assert_released():
+        gc.collect()
+        assert len(refs) == 1 and refs[0]() is None
+        assert exceptions[0].__traceback__ is None
+        assert exceptions[0].__cause__.__traceback__ is None
+
+    def gather(out, payload, *, group):
+        assert group is gloo and not caplog.messages
+        if isinstance(payload, list):
+            order.append("gather")
+        else:
+            assert payload == "probe prepare failed (RuntimeError)"
+            assert_released()
+            order.append("consensus")
+        out[:] = [payload, payload]
+
+    def capture():
+        assert_released()
+        order.append("capture")
+
+    dist = SimpleNamespace(is_initialized=lambda: True, group=SimpleNamespace(WORLD=gloo),
+                           get_backend=lambda group: "gloo", all_gather_object=gather)
+    monkeypatch.setattr(st, "dist", dist)
+    probe = _worker_probe(cuda_available=True, cuda=FakeCuda(), dist=dist)
+    worker = _worker(world_size=2, _decode_padding_bsz=2, parallel_manager=manager)
+    probe(worker, seam="startup", capture=capture)
+    assert process.wait_deferred_startup_log_flushes()
+    assert order == ["consensus", "capture", "gather"]
+    record, = [record for record in caplog.records if "local_trace=" in record.getMessage()]
+    summary = record.getMessage()
+    assert ":__init__ -> " in summary and ":fail_v_cache)" in summary
+    assert "CUDA out of memory" not in summary and record.exc_info is None

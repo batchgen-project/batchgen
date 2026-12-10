@@ -452,6 +452,8 @@ def test_worker_fatal_boundary_notifies_before_diagnostics_and_exit():
 
     namespace = {
         "_server_worker_main_impl": _impl,
+        "threading": threading,
+        "_WORKER_FATAL_STORE_TIMEOUT_S": 1.0,
         "logging": logging,
         "sys": sys,
         "_bounded_worker_fatal": lambda *a: "message",
@@ -475,10 +477,70 @@ def test_worker_fatal_boundary_notifies_before_diagnostics_and_exit():
     args = SimpleNamespace(global_rank=3)
     namespace["server_worker_main"](0, None, None, args)
 
-    assert calls == [
-        "publish",
-        "send_local",
+    # Store publication runs concurrently with the local notification.
+    assert sorted(calls[:2]) == ["publish", "send_local"]
+    assert calls[2:] == [
         "log_critical",
         ("dump", "exception", "injected worker fault"),
         ("exit", 1),
     ]
+
+
+@pytest.mark.parametrize("timeout_s", [None, 1.0])
+def test_deferred_flush_continues_after_callback_failure(timeout_s):
+    from batchgen.eventlog import process
+
+    emitted = []
+
+    def broken():
+        emitted.append("broken")
+        raise ValueError("format failed")
+
+    with process.defer_startup_logs():
+        process.emit_or_defer_startup_log(broken)
+        process.emit_or_defer_startup_log(lambda: emitted.append("good"))
+    assert process.flush_deferred_startup_logs(timeout_s=timeout_s)
+    assert emitted == ["broken", "good"]
+
+
+def test_wait_for_last_flush_covers_prior_batches_in_order():
+    from batchgen.eventlog import process
+
+    started, release = threading.Event(), threading.Event()
+    emitted = []
+
+    def paused():
+        started.set()
+        release.wait()
+        emitted.append(1)
+
+    try:
+        with process.defer_startup_logs():
+            process.emit_or_defer_startup_log(paused)
+        assert not process.flush_deferred_startup_logs(timeout_s=0)
+        assert started.wait(2)
+        with process.defer_startup_logs():
+            process.emit_or_defer_startup_log(lambda: emitted.append(2))
+        assert not process.flush_deferred_startup_logs(timeout_s=0)
+        assert not process.wait_deferred_startup_log_flushes(timeout_s=0)
+    finally:
+        release.set()
+        assert process.wait_deferred_startup_log_flushes()
+    assert emitted == [1, 2]
+
+
+def test_new_handler_survives_nested_defer():
+    from batchgen.eventlog import process
+
+    logger = logging.getLogger("test.startup.handlers")
+    original, extra = logging.NullHandler(), logging.NullHandler()
+    logger.addHandler(original)
+    try:
+        with process.defer_startup_logs():
+            with process.defer_startup_logs():
+                logger.addHandler(extra)
+            assert not process.flush_deferred_startup_logs()
+        assert logger.handlers == [original, extra] and logger.propagate
+    finally:
+        logger.removeHandler(extra)
+        logger.removeHandler(original)

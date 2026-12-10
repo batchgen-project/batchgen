@@ -481,7 +481,7 @@ def test_the_startup_pass_phases_wrap_their_own_steps():
     assert "preload_model_extensions" in wrapped["extension-preload"]
     assert "_ensure_pynccl_communicator" in wrapped["communicator-init"]
     assert "_load_decode_model" in wrapped["decode-shard-build"]
-    assert "configure_prefill" in wrapped["prefill-configure"]
+    assert {"_transition_phase", "set_phase", "_install_prefill_weight_copy_pipeline"} <= wrapped["prefill-configure"]
 
 
 def test_the_watchdog_is_armed_before_the_first_long_phase():

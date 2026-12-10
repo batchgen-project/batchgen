@@ -23,6 +23,7 @@ import io
 import json
 import logging
 import os
+import queue
 import sys
 import threading
 import time
@@ -187,12 +188,18 @@ _exit_finalizer_config: Optional[Tuple[
 ]] = None
 _STARTUP_LOG_DEFER_LOCK = threading.Lock()
 _STARTUP_LOG_DEFER_DEPTH: int = 0
-_DEFERRED_STARTUP_LOGS: list[tuple[Callable[[], None], Optional[Callable[[], None]]]] = []
+_STANDARD_LOG_LEVELS = (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL)
+_DEFERRED_STARTUP_LOGS: list[tuple[Callable[[], None], Optional[Callable[[], None]], Optional[str]]] = []
+_DEFERRED_FLUSH_QUEUE: queue.Queue[tuple[list[Callable[[], None]], threading.Event]] = queue.Queue()
+_DEFERRED_FLUSH_THREAD: Optional[threading.Thread] = None
+_DEFERRED_FLUSH_LOCK = threading.Lock()
+_LAST_DEFERRED_FLUSH_EVENT: Optional[threading.Event] = None
 _SAVED_STARTUP_LOGGERS: list[tuple[logging.Logger, list[logging.Handler], bool]] = []
 
 
 class _DeferredStartupLogSink:
-    """Zero-lock in-memory sink deferring LogRecord formatting and emission."""
+    """In-memory sink deferring LogRecord formatting and handler I/O without acquiring
+    logging._lock or handler locks (uses only the private _STARTUP_LOG_DEFER_LOCK)."""
 
     level = logging.NOTSET
 
@@ -202,7 +209,7 @@ class _DeferredStartupLogSink:
     def handle(self, record: logging.LogRecord) -> bool:
         target = self._target_logger
         with _STARTUP_LOG_DEFER_LOCK:
-            _DEFERRED_STARTUP_LOGS.append((lambda t=target, r=record: t.callHandlers(r), None))
+            _DEFERRED_STARTUP_LOGS.append((lambda t=target, r=record: t.callHandlers(r), None, None))
         return True
 
 
@@ -213,15 +220,23 @@ def defer_startup_logs() -> Iterator[None]:
     with _STARTUP_LOG_DEFER_LOCK:
         if _STARTUP_LOG_DEFER_DEPTH == 0:
             root = logging.getLogger()
-            candidates: list[logging.Logger] = [root]
-            for obj in list(logging.Logger.manager.loggerDict.values()):
-                if isinstance(obj, logging.Logger) and obj.handlers:
-                    candidates.append(obj)
-            for lg in candidates:
-                _SAVED_STARTUP_LOGGERS.append((lg, list(lg.handlers), lg.propagate))
-                lg.handlers = [_DeferredStartupLogSink(lg)]
-                if lg is not root:
-                    lg.propagate = False
+            existing_loggers = [
+                v for v in list(logging.Logger.manager.loggerDict.values())
+                if isinstance(v, logging.Logger)
+            ]
+            for lg in [root, *existing_loggers]:
+                # A cold isEnabledFor() takes logging._lock, even on a child
+                # logger that simply propagates its records to the root.
+                dis = lg.manager.disable
+                eff = lg.getEffectiveLevel()
+                for lvl in _STANDARD_LOG_LEVELS:
+                    if lvl not in lg._cache:
+                        lg._cache[lvl] = False if dis >= lvl else (lvl >= eff)
+                if lg is root or lg.handlers:
+                    _SAVED_STARTUP_LOGGERS.append((lg, list(lg.handlers), lg.propagate))
+                    lg.handlers = [_DeferredStartupLogSink(lg)]
+                    if lg is not root:
+                        lg.propagate = False
         _STARTUP_LOG_DEFER_DEPTH += 1
     try:
         yield
@@ -231,35 +246,89 @@ def defer_startup_logs() -> Iterator[None]:
             if _STARTUP_LOG_DEFER_DEPTH == 0:
                 while _SAVED_STARTUP_LOGGERS:
                     lg, orig_handlers, orig_propagate = _SAVED_STARTUP_LOGGERS.pop()
-                    lg.handlers = orig_handlers
+                    extra = [h for h in lg.handlers if not isinstance(h, _DeferredStartupLogSink)]
+                    lg.handlers = orig_handlers + extra
                     lg.propagate = orig_propagate
 
 
 def emit_or_defer_startup_log(
     emit_fn: Callable[[], None], *, on_discard: Optional[Callable[[], None]] = None,
+    tag: Optional[str] = None,
 ) -> None:
     with _STARTUP_LOG_DEFER_LOCK:
         if _STARTUP_LOG_DEFER_DEPTH:
-            _DEFERRED_STARTUP_LOGS.append((emit_fn, on_discard))
+            _DEFERRED_STARTUP_LOGS.append((emit_fn, on_discard, tag))
             return
     emit_fn()
 
 
-def flush_deferred_startup_logs() -> None:
+def _run_deferred_emits(emits: list[Callable[[], None]]) -> None:
+    for fn in emits:
+        try:
+            fn()
+        except Exception:
+            # A broken diagnostic must not suppress the rest of the batch.
+            pass
+
+
+def _ensure_deferred_flush_worker_locked() -> None:
+    global _DEFERRED_FLUSH_THREAD
+    if _DEFERRED_FLUSH_THREAD is not None and _DEFERRED_FLUSH_THREAD.is_alive():
+        return
+
+    def drain() -> None:
+        while True:
+            emits, done = _DEFERRED_FLUSH_QUEUE.get()
+            try:
+                _run_deferred_emits(emits)
+            finally:
+                emits.clear()
+                done.set()
+
+    _DEFERRED_FLUSH_THREAD = threading.Thread(
+        target=drain, name="batchgen-startup-log-flush", daemon=True,
+    )
+    _DEFERRED_FLUSH_THREAD.start()
+
+
+def flush_deferred_startup_logs(*, timeout_s: Optional[float] = None) -> bool:
+    global _LAST_DEFERRED_FLUSH_EVENT
     with _STARTUP_LOG_DEFER_LOCK:
         if _STARTUP_LOG_DEFER_DEPTH:
-            return
-        pending = list(_DEFERRED_STARTUP_LOGS)
+            return False
+        pending = [fn for fn, _, _ in _DEFERRED_STARTUP_LOGS]
         _DEFERRED_STARTUP_LOGS.clear()
-    for emit_fn, _ in pending:
-        emit_fn()
+    if not pending:
+        return True
+    if timeout_s is None:
+        _run_deferred_emits(pending)
+        return True
+
+    done = threading.Event()
+    with _DEFERRED_FLUSH_LOCK:
+        _ensure_deferred_flush_worker_locked()
+        _LAST_DEFERRED_FLUSH_EVENT = done
+        _DEFERRED_FLUSH_QUEUE.put((pending, done))
+    return done.wait(timeout=max(0.0, float(timeout_s)))
 
 
-def discard_deferred_startup_logs() -> None:
+def wait_deferred_startup_log_flushes(timeout_s: float = 5.0) -> bool:
+    with _DEFERRED_FLUSH_LOCK:
+        evt = _LAST_DEFERRED_FLUSH_EVENT
+    return evt is None or evt.wait(timeout=timeout_s)
+
+
+def discard_deferred_startup_logs(*, tag: Optional[str] = None) -> None:
     with _STARTUP_LOG_DEFER_LOCK:
-        pending = list(_DEFERRED_STARTUP_LOGS)
-        _DEFERRED_STARTUP_LOGS.clear()
-    for _, on_discard in reversed(pending):
+        if tag is None:
+            removed = list(_DEFERRED_STARTUP_LOGS)
+            _DEFERRED_STARTUP_LOGS.clear()
+        else:
+            removed, kept = [], []
+            for entry in _DEFERRED_STARTUP_LOGS:
+                (removed if entry[2] == tag else kept).append(entry)
+            _DEFERRED_STARTUP_LOGS[:] = kept
+    for _, on_discard, _ in reversed(removed):
         if on_discard is not None:
             on_discard()
 

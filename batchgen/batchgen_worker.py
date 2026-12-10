@@ -8408,6 +8408,35 @@ class BatchGenWorker:
 
 		from batchgen.eventlog import process as eventlog_process
 
+		def _summarize_and_clear_exception(exc: BaseException) -> tuple[str, str]:
+			import traceback
+
+			name = type(exc).__name__ if type(type(exc)) is type else "Exception"
+			tag = name if type(name) is str and name.isascii() else "Exception"
+			frames = []
+			tb = exc.__traceback__
+			while tb is not None and len(frames) < 16:
+				code = tb.tb_frame.f_code
+				frames.append(f"{code.co_filename}:{tb.tb_lineno}:{code.co_name}")
+				tb = tb.tb_next
+
+			# A failed allocation can leave the preceding buffers reachable
+			# from the constructor frame, including via a chained exception.
+			pending = [exc]
+			seen = set()
+			while pending:
+				cur = pending.pop()
+				if id(cur) in seen:
+					continue
+				seen.add(id(cur))
+				if cur.__traceback__ is not None:
+					traceback.clear_frames(cur.__traceback__)
+					cur.__traceback__ = None
+				for linked in (cur.__cause__, cur.__context__):
+					if linked is not None:
+						pending.append(linked)
+			return tag, " -> ".join(frames)
+
 		padding_bsz = getattr(self, "_decode_padding_bsz", None)
 		if getattr(self, "_phase", None) != "decode" or not padding_bsz:
 			raise RuntimeError(
@@ -8438,7 +8467,7 @@ class BatchGenWorker:
 					)
 				else:
 					consensus_error = None
-					local_exc = None
+					local_trace_summary: Optional[str] = None
 					with ExitStack() as preparation:
 						if prepare_probe is None:
 							def run_step():
@@ -8448,9 +8477,7 @@ class BatchGenWorker:
 							try:
 								run_step = preparation.enter_context(prepare_probe(padding_bsz))
 							except Exception as exc:
-								local_exc = exc
-								name = type(exc).__name__ if type(type(exc)) is type else "Exception"
-								tag = name if type(name) is str and name.isascii() else "Exception"
+								tag, local_trace_summary = _summarize_and_clear_exception(exc)
 								local_error = f"probe prepare failed ({tag})"
 							consensus_error = transient.probe_prepare_consensus(
 								local_error, world_size=self.world_size, group=probe_group,
@@ -8474,10 +8501,11 @@ class BatchGenWorker:
 								)
 					if consensus_error is not None:
 						eventlog_process.emit_or_defer_startup_log(
-							lambda msg=consensus_error, exc=local_exc:
-								transient.logger.warning("[STARTUP_TRANSIENT] %s", msg, exc_info=exc)
+							lambda msg=consensus_error, trace=local_trace_summary: (
+								transient.logger.warning("[STARTUP_TRANSIENT] %s (local_trace=%s)", msg, trace)
+								if trace is not None else transient.logger.warning("[STARTUP_TRANSIENT] %s", msg)
+							)
 						)
-						del local_exc
 						eager = transient.StartupTransient.missing(transient.FLAVOR_EAGER, seam, padding_bsz, consensus_error)
 				if capture is None:
 					captured = transient.StartupTransient.missing(
@@ -8495,7 +8523,7 @@ class BatchGenWorker:
 						padding_bsz=padding_bsz,
 					)
 				local = [eager, captured]
-				if cuda is not None and dist.is_initialized():
+				if cuda is not None and multi_rank:
 					gathered = [None] * self.world_size
 					if probe_group is None:
 						dist.all_gather_object(gathered, local)
@@ -8504,16 +8532,20 @@ class BatchGenWorker:
 					deployment = transient.reduce_across_ranks(gathered)
 				else:
 					deployment = local
-			self.startup_transient = [item.as_dict() for item in deployment]
-			# Snapshot while the pool and captured graphs are still resident.
-			self._snapshot_server_config()
+				self.startup_transient = [item.as_dict() for item in deployment]
+				# Snapshot while the pool and captured graphs are still resident.
+				self._snapshot_server_config()
+				eventlog_process.emit_or_defer_startup_log(
+					lambda lbl=f"rank={self.rank}", items=local: transient.log_ledger_line(lbl, items)
+				)
+				if self.rank == 0:
+					eventlog_process.emit_or_defer_startup_log(
+						lambda items=deployment: transient.log_ledger_line("deployment", items)
+					)
 		except BaseException:
 			eventlog_process.discard_deferred_startup_logs()
 			raise
-		eventlog_process.flush_deferred_startup_logs()
-		transient.log_ledger_line(f"rank={self.rank}", local)
-		if self.rank == 0:
-			transient.log_ledger_line("deployment", deployment)
+		eventlog_process.flush_deferred_startup_logs(timeout_s=0.05)
 
 	def _mark_phase_end(self, phase: str) -> None:
 		# D2: the phase-switch clock lives on the engine.

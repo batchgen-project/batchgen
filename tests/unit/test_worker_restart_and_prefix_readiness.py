@@ -183,6 +183,7 @@ def test_hy4_decode_graph_release_destroys_pynccl_communicators():
         fake_ns,
     )
     graph = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="cpu"),
         _graph_manager=None,
         bucketing=types.SimpleNamespace(bucket_sizes=[]),
         _statics={},

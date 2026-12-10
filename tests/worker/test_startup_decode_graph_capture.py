@@ -43,6 +43,7 @@ from batchgen.config.cuda_graph_flag_policy import (
     whole_model_cuda_graph_requested,
 )
 from batchgen.cuda_graph import BatchSizeBucketing
+from batchgen.eventlog import process as eventlog_process
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
 from batchgen.models.wrappers import AttnWrapperBase
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
@@ -369,11 +370,9 @@ def test_real_setup_refuses_to_recapture_a_torn_down_retained_instance():
 
 def test_capture_flavor_is_measured_on_the_default_lifecycle():
     cuda = FakeCuda()
-    gathered = []
 
-    def all_gather_object(out, local):
-        gathered.append(local)
-        out[:] = [local]
+    def all_gather_object(*args, **kwargs):
+        pytest.fail("single rank entered all_gather_object")
 
     worker = _worker(
         GLM5, retains_decode=True, graphs=True, cuda=cuda,
@@ -389,7 +388,7 @@ def test_capture_flavor_is_measured_on_the_default_lifecycle():
     worker._warmup_cuda_graphs = capture_with_footprint
     worker.prepare_deployment()
     eager, captured = worker.startup_transient
-    assert len(gathered) == 1
+    assert worker.world_size == 1
     assert captured["flavor"] == st.FLAVOR_CAPTURE
     assert captured["seam"] == st.SEAM_DEPLOYMENT_PREPARE
     assert captured["padding_bsz"] == 8
@@ -842,12 +841,13 @@ def test_probe_publishes_before_paused_root_handler(monkeypatch, caplog, refused
                 assert gather_done.wait(timeout=2.0)
                 assert paused.wait(timeout=2.0)
                 assert captured.is_set()
+                task.result(timeout=2.0)
                 eager, graph = worker.startup_transient
                 assert (eager["unavailable"] is not None) == refused
                 assert graph["unavailable"] is None
             finally:
                 unblock.set()
-            task.result(timeout=2.0)
+            assert eventlog_process.wait_deferred_startup_log_flushes()
     finally:
         root.removeHandler(handler)
 
@@ -856,7 +856,8 @@ def test_probe_publishes_before_paused_root_handler(monkeypatch, caplog, refused
     diagnostic, buckets, sparse, glm, pool, memory, rank, deployment = [r.getMessage() for r, _ in records]
     if refused:
         assert "rank 0: probe prepare failed (RuntimeError)" in diagnostic
-        assert str(records[0][0].exc_info[1]) == "local preparation refused"
+        assert "local_trace=" in diagnostic and ":prepare)" in diagnostic
+        assert records[0][0].exc_info is None
     else:
         assert "eager probe is not deterministic" in diagnostic
     assert buckets == "CUDA graph bucket sizes: [1, 2, 4]"
@@ -961,3 +962,59 @@ def test_model_probe_negotiates_prepare_but_propagates_forward_failure(tmp_path,
     from torch.multiprocessing import spawn
 
     spawn(_run_model_probe_rank, args=((tmp_path / "rendezvous").as_uri(), model_name), nprocs=2)
+
+
+def test_cold_loggers_do_not_block_capture_or_gloo_gather(monkeypatch, caplog):
+    from batchgen.cuda_graph import graph_manager
+
+    gloo = object()
+    captured, gathered, held, release = Event(), Event(), Event(), Event()
+
+    def gather(out, local, *, group):
+        assert group is gloo and captured.is_set()
+        out[:] = [local, local]
+        gathered.set()
+
+    dist = SimpleNamespace(is_initialized=lambda: True, group=SimpleNamespace(WORLD=gloo),
+                           get_backend=lambda group: "gloo", all_gather_object=gather)
+    monkeypatch.setattr(st, "dist", dist)
+    worker = _worker(K3, retains_decode=True, graphs=True, cuda=FakeCuda(), dist=dist)
+    worker.world_size, worker._phase, worker._decode_padding_bsz = 2, "decode", 4
+    monkeypatch.setattr(graph_manager.torch.cuda, "graph_pool_handle", lambda: None)
+    manager = graph_manager.CUDAGraphManager(BatchSizeBucketing([1]))
+    manager.register_segment("test", object())
+    monkeypatch.setattr(manager, "_capture_one", lambda *args, **kwargs: None)
+    child = logging.getLogger("batchgen.test.cold_startup")
+    caplog.set_level(logging.INFO)
+    graph_manager.logger._cache.clear()
+    child._cache.clear()
+
+    def capture():
+        manager.warmup_and_capture_all()
+        child.info("uninstrumented capture")
+        captured.set()
+
+    def hold_lock():
+        logging._acquireLock()
+        try:
+            held.set()
+            release.wait()
+        finally:
+            logging._releaseLock()
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        holder = threads.submit(hold_lock)
+        try:
+            assert held.wait(2)
+            task = threads.submit(worker._probe_startup_transient, seam="startup", capture=capture)
+            task.result(timeout=2)
+            assert captured.is_set() and gathered.is_set() and not holder.done()
+        finally:
+            release.set()
+            assert eventlog_process.wait_deferred_startup_log_flushes()
+
+    graph, uninstrumented, rank, deployment = caplog.messages
+    assert graph == "CUDA graph capture [█] 1/1 BS=1"
+    assert uninstrumented == "uninstrumented capture"
+    assert rank.startswith("[STARTUP_TRANSIENT] rank=0 ")
+    assert deployment.startswith("[STARTUP_TRANSIENT] deployment ")

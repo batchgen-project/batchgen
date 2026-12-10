@@ -255,7 +255,7 @@ def flush_deferred_announcements() -> None:
 
 
 def discard_deferred_announcements() -> None:
-    eventlog_process.discard_deferred_startup_logs()
+    eventlog_process.discard_deferred_startup_logs(tag="sparse_dispatch")
 
 
 def _announce(phase: str, q_latent: torch.Tensor, token_rows: torch.Tensor) -> None:
@@ -273,7 +273,7 @@ def _announce(phase: str, q_latent: torch.Tensor, token_rows: torch.Tensor) -> N
         _DEFERRED_ANNOUNCES.remove(entry)
         _ANNOUNCED.discard(phase)
 
-    eventlog_process.emit_or_defer_startup_log(emit, on_discard=discard)
+    eventlog_process.emit_or_defer_startup_log(emit, on_discard=discard, tag="sparse_dispatch")
 
 
 def sparse_mla_decode(

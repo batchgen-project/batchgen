@@ -1757,3 +1757,128 @@ def test_worker_fatal_falls_back_when_formatting_fails(fatal_worker_loop, blocke
             resume.set()
     assert payload == dict(rank_idx=1, global_rank=3, error_type="BrokenError",
                            error="worker fatal (BrokenError)", traceback="")
+
+
+def test_release_discards_only_sparse_dispatch_announcements(monkeypatch, caplog):
+    runner = graph_fixture(monkeypatch).runner
+    monkeypatch.setattr(sparse_dispatch, "_ANNOUNCED", set())
+    monkeypatch.setattr(sparse_dispatch, "_DEFERRED_ANNOUNCES", [])
+    monkeypatch.setattr(sparse_dispatch, "_BACKEND", "fa3")
+    caplog.set_level(logging.INFO)
+    with eventlog_process.defer_startup_logs():
+        logging.info("unrelated startup record")
+        sparse_dispatch._announce("decode", torch.empty(1, 1, 2, 4), torch.empty(1, 3))
+        assert sparse_dispatch._ANNOUNCED == {"decode"}
+        runner.release()
+    assert eventlog_process.flush_deferred_startup_logs()
+    assert not sparse_dispatch._ANNOUNCED and not sparse_dispatch._DEFERRED_ANNOUNCES
+    assert caplog.messages == ["unrelated startup record"]
+
+
+def test_situ_fallback_warning_can_retry_after_discard(monkeypatch, caplog):
+    from batchgen.models.moonshotai.kimi_linear import situ_triton
+
+    monkeypatch.setattr(situ_triton, "_FALLBACK_WARNED", False)
+    with eventlog_process.defer_startup_logs():
+        situ_triton.warn_situ_eager_fallback_once()
+        assert situ_triton._FALLBACK_WARNED
+        eventlog_process.discard_deferred_startup_logs()
+        assert not situ_triton._FALLBACK_WARNED
+    assert eventlog_process.flush_deferred_startup_logs()
+    assert not caplog.messages
+    situ_triton.warn_situ_eager_fallback_once()
+    situ_triton.warn_situ_eager_fallback_once()
+    assert len(caplog.messages) == 1 and "Triton situ_and_mul unavailable" in caplog.messages[0]
+
+
+def test_readiness_passes_paused_root_handler(monkeypatch, fatal_worker_loop, caplog):
+    from tests.unit.test_startup_transient import _worker, _worker_probe
+
+    loop = fatal_worker_loop
+    root = logging.getLogger()
+    paused, release, ready = Event(), Event(), Event()
+    capacity = Queue()
+    records = []
+    order = []
+
+    class PausedHandler(logging.Handler):
+        def emit(self, record):
+            if record.msg == "pause before readiness":
+                paused.set()
+                release.wait()
+            else:
+                records.append(record.getMessage())
+
+    handler = PausedHandler()
+    holder = Thread(target=root.info, args=("pause before readiness",))
+    caplog.set_level(logging.INFO)
+
+    def pause_before_deployment(_reporter):
+        root.addHandler(handler)
+        holder.start()
+        assert paused.wait(2)
+
+    probe = _worker_probe(cuda_available=False)
+    worker = _worker(model_context_length=8192, server_config={"rank": 0})
+    worker.set_startup_phase_reporter = pause_before_deployment
+    worker.arm_late_compile_guard_at_readiness = lambda: order.append("armed")
+
+    def prepare():
+        logging.info("prepare deployment")
+        probe(worker, seam="startup", capture=lambda: logging.info("capture"))
+        logging.info("deployment prepared")
+
+    worker.prepare_deployment = prepare
+    monkeypatch.setattr(loop, "BatchGenWorker", lambda args: worker)
+    monkeypatch.setattr(loop, "runs_startup_before_readiness", lambda name: False)
+    for name in ("die_with_parent", "hold_run_lock", "install_worker_signal_handlers",
+                 "_setup_nccl_env", "_start_worker_fatal_monitor"):
+        monkeypatch.setattr(loop, name, Mock())
+    monkeypatch.setattr(loop.eventlog_process, "configure_process", Mock())
+    monkeypatch.setattr(loop.flight_recorder, "install", Mock())
+    monkeypatch.setattr(loop, "compute_code_identity", lambda: SimpleNamespace(as_dict=lambda: {}))
+    monkeypatch.setattr(loop, "torch", SimpleNamespace(cuda=Mock(device_count=lambda: 1),
+                                                       ones=lambda *a, **kw: torch.ones(1)))
+
+    def barrier():
+        if paused.is_set():
+            assert not capacity.empty() and not ready.is_set()
+            order.append("barrier")
+
+    monkeypatch.setattr(loop, "dist", Mock(barrier=barrier))
+
+    class EnteredServing(Exception):
+        pass
+
+    monkeypatch.setattr(loop.Watchdog, "create", Mock(side_effect=EnteredServing()))
+    args = SimpleNamespace(local_world_size=1, nnode_rank=0, world_size=1, log_cohort=0,
+                           run_id="0" * 32, run_started_at=0, log_dir=None, log_level="INFO",
+                           dist_init_addr="localhost:1234", runtime_dir=".", debug_state={},
+                           model_name="test")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as thread:
+            task = thread.submit(loop._server_worker_main_impl, 0, None, capacity, args, ready)
+            try:
+                with pytest.raises(EnteredServing):
+                    task.result(timeout=5)
+                assert paused.is_set() and holder.is_alive() and ready.is_set()
+                published = capacity.get_nowait()
+                assert published["type"] == "deployment_capacity"
+                assert published["startup_transient"] == worker.startup_transient
+                assert order == ["barrier", "armed"]
+                assert not records
+            finally:
+                release.set()
+    finally:
+        if holder.ident is not None:
+            holder.join(2)
+        assert eventlog_process.wait_deferred_startup_log_flushes()
+        root.removeHandler(handler)
+
+    prepare_log, capture, rank, deployment, prepared, waiting, all_ready, signaled = records
+    assert (prepare_log, capture, prepared) == ("prepare deployment", "capture", "deployment prepared")
+    assert rank.startswith("[STARTUP_TRANSIENT] rank=0 ")
+    assert deployment.startswith("[STARTUP_TRANSIENT] deployment ")
+    assert waiting == "Rank 0: Worker initialized, waiting for all ranks at barrier..."
+    assert all_ready == "Rank 0: All ranks ready, entering main loop."
+    assert signaled == "Rank 0: Signaled node-local ready event to WorkerManager"
