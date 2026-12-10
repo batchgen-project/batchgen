@@ -38,7 +38,7 @@ The savepoint covers a charge-only window: no ``release()`` may occur between
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Shared-prefix-aware refcounted capacity accounting ledger for prefill and decode admission.',
+    "purpose": "Account for shared prefix pages and export per-reader admission charges.",
     "state_lifetime": 'phase',
     "owned_mutable_state": (
         "SharedPrefixLedger._refcounts",
@@ -143,6 +143,69 @@ class SharedPrefixLedger:
     def charged_pages(self) -> int:
         """Pages this ledger has handed out, counting each segment once."""
         return sum(self._pages[key] for key in self._refcounts)
+
+    def export_prefix_columns(
+        self, reader_keys: Mapping[int, Sequence[int]]
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        """Return (reader sequence IDs, physical keys, page counts), in ID/key order.
+
+        Admission supplies each reader's distinct keys because charges record
+        only aggregate counts. Each reader reference must be accounted for
+        exactly once. A resident holder contributes no row of its own.
+        """
+        if not isinstance(reader_keys, Mapping):
+            raise TypeError("reader_keys must map sequence IDs to prefix keys")
+        if not self._resident.issubset(self._refcounts):
+            raise SharedPrefixChargeError(
+                "resident prefix key missing from ledger refcounts"
+            )
+        rows: list[tuple[int, int]] = []
+        counts = dict.fromkeys(self._resident, 1)
+        for seq_id, keys in reader_keys.items():
+            if type(seq_id) is not int or seq_id < 0:
+                raise SharedPrefixChargeError(f"invalid prefix reader ID: {seq_id!r}")
+            if not isinstance(keys, Sequence) or isinstance(keys, (str, bytes, bytearray)):
+                raise TypeError(f"prefix keys for reader {seq_id} must be a sequence of integers")
+            seen = set()
+            for key in keys:
+                if (
+                    type(key) is not int
+                    or key < 0
+                    or key not in self._refcounts
+                    or key not in self._pages
+                ):
+                    raise SharedPrefixChargeError(f"invalid or uncharged prefix key: {key!r}")
+                if key in seen:
+                    raise SharedPrefixChargeError(f"duplicate prefix key {key} for reader {seq_id}")
+                seen.add(key)
+                rows.append((seq_id, key))
+                counts[key] = counts.get(key, 0) + 1
+        for key, refcount in self._refcounts.items():
+            if type(key) is not int or key < 0:
+                raise SharedPrefixChargeError(f"invalid physical prefix key: {key!r}")
+            if type(refcount) is not int or refcount <= 0:
+                raise SharedPrefixChargeError(
+                    f"invalid refcount {refcount!r} for prefix key {key}"
+                )
+            count = counts.get(key, 0)
+            if count != refcount:
+                raise SharedPrefixChargeError(
+                    f"prefix key {key} has {count} supplied references including "
+                    f"resident holders, ledger has {refcount}"
+                )
+            if key not in self._pages:
+                raise SharedPrefixChargeError(
+                    f"missing page count for charged prefix key {key}"
+                )
+            pages = self._pages[key]
+            if type(pages) is not int or pages <= 0:
+                raise SharedPrefixChargeError(f"invalid page count {pages!r} for prefix key {key}")
+        rows.sort()
+        return (
+            tuple(seq_id for seq_id, _ in rows),
+            tuple(key for _, key in rows),
+            tuple(self._pages[key] for _, key in rows),
+        )
 
     def preview(
         self,
