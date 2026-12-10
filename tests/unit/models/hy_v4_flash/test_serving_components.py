@@ -1002,13 +1002,20 @@ def test_hopper_arena_batch_store_restore_parity(tiny):
         )
         for row in range(2):
             saved = src.checkpoint(row, lengths[row], group_tables[row])
-            host_cpu.store(host_tables[row], 0, lengths[row], 0, saved, cpu_ids[row])
+            host_cpu.store(host_tables[row], 0, cpu_ids[row], saved, destination_start=0)
         assert torch.equal(host_gpu.data, host_cpu.data)
         # Restore all 3 sequences (partial-tail, 4-aligned, empty) via GPU zero-copy path
         dst_group_tables = [[2], [3], []]
         host_gpu.restore_batch_cuda(dst, host_tables, dst_group_tables, lengths, [0, 1, 2], device)
         torch.cuda.synchronize()
         for row, length in enumerate(lengths):
+            if length == 0:
+                pad_pair = torch.full((2,), dst.history.pad_id, dtype=torch.long)
+                assert torch.equal(dst.history.device[row].cpu(), pad_pair)
+                assert torch.equal(dst.history.host[row], pad_pair)
+                for layer in layers:
+                    assert (dst.pools[layer].tail.device[:, row] == 0).all()
+                continue
             expected = host_cpu.load(host_tables[row], length)
             assert torch.equal(dst.history.device[row].cpu(), expected.raw_ids)
             assert torch.equal(dst.history.host[row], expected.raw_ids)
