@@ -559,3 +559,55 @@ def test_resident_ep_prefill_requires_matching_attention_tp():
     )
     peer = FlashPhase.alias(stub, layout.prefill)
     assert peer.layout is layout.prefill and peer.model is stub.model and peer.experts is stub.experts
+
+
+def test_decode_completed_row_skip_and_boundary_retire(worker_manager, monkeypatch):
+    from batchgen.phase_lifecycle import AdmitContext, PhaseKey, PhaseEnterContext
+    from batchgen.models.wrappers.attention import AttnWrapperBase
+    from batchgen.models.hy.hy_v4_flash.host_prefix import FlashHostPages
+    from batchgen.models.hy.hy_v4_flash.wrappers import FlashPrefixState, PagedFlashBatch
+    pm = worker_manager
+    pm.engine_config.Basic_Config.enable_cuda_graphs = False
+    key = PhaseKey("decode", "streamed")
+    model, _ = pm.phase_enter(key, PhaseEnterContext(max_num_seq=2))
+    kv = [torch.empty(3, 64, pm.config.compressed_kv_dim, dtype=torch.bfloat16) for _ in pm.config.layer_types]
+    state = PagedFlashBatch(pm.config, kv, 4, 2, "cpu")
+    model.widths, model.free_pages, model.state = (2,), [0, 1, 2, 3], state
+    model.group_table = torch.zeros(2, 4, dtype=torch.int32)
+    page_table = torch.zeros(2, 4, dtype=torch.int32)
+    model.kv_manager = SimpleNamespace(
+        config=SimpleNamespace(page_size_tokens=64),
+        get_cuda_graph_page_table_storage=lambda: page_table,
+        get_cuda_graph_page_table=lambda: page_table,
+        _gpu_page_table_manager=SimpleNamespace(seq_id_to_slot={10: 0, 20: 1}),
+    )
+    host = FlashHostPages.create(6, 8, state.pools, 1, 0)
+    groups = {i: torch.full((1, 132), i + 1, dtype=torch.uint8) for i in state.pools}
+    tails = {i: torch.full((1, 4, 131), float(i + 1)) for i in state.pools}
+    host.store([4], 0, torch.arange(5), FlashPrefixState(5, torch.tensor([3, 4]), groups, tails))
+    host.store([2], 0, torch.arange(5), FlashPrefixState(5, torch.tensor([1, 2]), groups, tails))
+    host_tables = {10: [4], 20: [2]}
+    view = SimpleNamespace(build_page_table=lambda sids: [host_tables[s] for s in sids])
+    monkeypatch.setattr(model, "_host", lambda: (view, host))
+    recorded = []
+    monkeypatch.setattr(state, "decode", lambda phase, **kw: (recorded.append(kw), torch.zeros(2, 30))[1])
+    ps = SimpleNamespace(cur_batch=[10], position_ids=torch.tensor([[5]]), kv_append_callback=None)
+    monkeypatch.setattr(AttnWrapperBase, "current_phase_state", lambda: ps)
+    pm.admit(key, AdmitContext(["seq10"], [0]))
+    pm.on_decode_step_metadata(None, 2048)
+    # Advance live steps 5 -> 6 -> 7, then freeze position at 7 past host page capacity (8 tokens).
+    for pos in (5, 6, 7, 7, 7, 7):
+        model._decode(torch.tensor([1]), torch.tensor([[pos]]), [10])
+    assert recorded[0]["positions"][0].item() == 5 and recorded[0]["host_pages"][0].item() == 4
+    assert recorded[2]["positions"][0].item() == 7 and recorded[2]["host_pages"][0].item() == 4
+    # Completed-row skip: frozen position must be masked to -1 and never index page 1.
+    for step_kw in recorded[3:]:
+        assert step_kw["positions"][0].item() == -1
+        assert step_kw["host_pages"][0].item() == -1
+        assert step_kw["kv_slots"][0].item() == -1
+        assert step_kw["state_slots"][0].item() == -1
+    # Mid-round page boundary retires seq 10 and integrates seq 20 into freed slot 0.
+    ps.cur_batch = [20]
+    ps.position_ids = torch.tensor([[5]])
+    pm.on_decode_step_metadata(None, 2048)
+    assert 10 not in model.bound and 20 in model.bound and model.bound[20].slot == 0

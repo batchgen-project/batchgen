@@ -401,13 +401,20 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
         self._sealed = True
 
     def on_decode_step_metadata(self, cache_seqlens, index_topk):
-        if self._admission_pending:
-            from batchgen.models.wrappers.attention import AttnWrapperBase
-            ps = AttnWrapperBase.current_phase_state()
-            # The worker first binds this wave during configure, before
-            # building the step driver. No host readback on subsequent steps.
-            self.model.restore_decode_rows(list(ps.cur_batch), ps.position_ids.reshape(-1).cpu().tolist())
-            self._admission_pending = False
+        from batchgen.models.wrappers.attention import AttnWrapperBase
+        ps = AttnWrapperBase.current_phase_state()
+        sids = list(ps.cur_batch)
+        if not self._admission_pending and len(sids) == len(self.model.bound) and all(
+            sid in self.model.bound for sid in sids
+        ):
+            return
+        # Admission or a page-boundary batch change (retired completed rows
+        # and/or newly integrated async-loaded rows). No host readback runs on
+        # steady-state decode steps.
+        self.model.retire_decode_rows(sids)
+        if any(sid not in self.model.bound for sid in sids):
+            self.model.restore_decode_rows(sids, ps.position_ids.reshape(-1).cpu().tolist())
+        self._admission_pending = False
 
     def on_decode_round_cleanup(self):
         if self._active is not None and self._active.phase == "decode":

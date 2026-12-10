@@ -34,6 +34,7 @@ class FlashWorkerModel(nn.Module):
         self.bound = {}
         self.widths = ()
         self.kv_manager = None
+        self.seq_lengths = None
 
     @property
     def model(self):
@@ -78,6 +79,7 @@ class FlashWorkerModel(nn.Module):
         state = PagedFlashBatch(self.config, kv, pages, cap, self.device)
         state.host_arena = self.owner.host_pages
         self.group_table = torch.zeros((cap, group_cols), dtype=torch.int32, device=self.device)
+        self.seq_lengths = torch.zeros(cap, dtype=torch.int32, device=self.device)
         self.free_pages = list(reversed(range(pages)))
         examples = {}
         for width in widths:
@@ -111,6 +113,18 @@ class FlashWorkerModel(nn.Module):
     def start_admission(self):
         self.finish_phase()
 
+    def retire_decode_rows(self, active_sids):
+        """Release slots and compressed pages for sequences removed at a boundary."""
+        active = set(active_sids)
+        dropped = [sid for sid in list(self.bound) if sid not in active]
+        if not dropped:
+            return
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+        for sid in dropped:
+            seq = self.bound.pop(sid)
+            self.free_pages.extend(seq.pages)
+
     def restore_decode_rows(self, sids, positions):
         """Restore the accepted host prefix once, at the admission boundary."""
         fresh = [(i, sid) for i, sid in enumerate(sids) if sid not in self.bound]
@@ -121,6 +135,8 @@ class FlashWorkerModel(nn.Module):
         if len(fresh) > len(free_slots):
             raise ValueError("Flash admission exceeds the decode slot capacity")
         host_tables = view.build_page_table([sid for _, sid in fresh])
+        if self.seq_lengths is None or len(self.seq_lengths) < self.widths[-1]:
+            self.seq_lengths = torch.zeros(self.widths[-1], dtype=torch.int32, device=self.device)
         for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
             length = int(positions[row])
             seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[])
@@ -130,6 +146,7 @@ class FlashWorkerModel(nn.Module):
                 self.state.restore(slot, seq.pages, saved)
             else:
                 self.state.history.restore(slot, [])
+            self.seq_lengths[slot] = length
             self.bound[sid] = seq
 
     def finish_phase(self):
@@ -159,8 +176,15 @@ class FlashWorkerModel(nn.Module):
         if pad < 0:
             raise ValueError("Flash step is larger than the captured decode capacity")
         rows = [self.bound[s] for s in sids]
-        for seq in rows:
-            self._allocate_groups(seq, seq.length + 1)
+        view, host = self._host()
+        host_table = view.build_page_table(sids) if n else []
+        host_pages = []
+        for seq, pages in zip(rows, host_table, strict=True):
+            max_tokens = len(pages) * host.page_tokens
+            if max_tokens > 0:
+                self._allocate_groups(seq, min(seq.length + 1, max_tokens))
+            page_idx = seq.length // host.page_tokens
+            host_pages.append(pages[page_idx] if page_idx < len(pages) else -1)
         slots = _device_rows([s.slot for s in rows], self.device).long()
         pg = self.kv_manager
         max_cols = pg.get_cuda_graph_page_table_storage().size(1)
@@ -174,29 +198,40 @@ class FlashWorkerModel(nn.Module):
         idx = torch.arange(n, device=self.device)
         page_size = pg.config.page_size_tokens
         physical = block[idx, position.long() // page_size] * page_size + position % page_size
-        view, host = self._host()
-        host_table = view.build_page_table(sids) if n else []
-        host_pages = [pages[seq.length // host.page_tokens] for pages, seq in zip(host_table, rows, strict=True)]
+        # Completed rows remain in the batch until the next page boundary with
+        # frozen position_ids ([COMPLETED_ROW_SKIP]). Mask them on GPU so they
+        # neither mutate KV/indexer/host state nor advance past host capacity.
+        expected = self.seq_lengths[slots]
+        live = (position >= expected) & (position >= 0)
+        eff_pos = torch.where(live, position, -1)
+        eff_slots = torch.where(live, idx.int(), -1)
+        eff_state_slots = torch.where(live, slots.int(), -1)
+        eff_kv_slots = torch.where(live, physical.int(), -1)
+        eff_host_pages = torch.where(live, _device_rows(host_pages, self.device), -1)
         inputs = dict(
-            host_pages=F.pad(_device_rows(host_pages, self.device), (0, pad), value=-1),
-            input_ids=F.pad(ids, (0, pad)), positions=F.pad(position, (0, pad), value=-1),
-            slots=F.pad(idx.int(), (0, pad), value=-1),
-            state_slots=F.pad(slots.int(), (0, pad), value=-1),
+            host_pages=F.pad(eff_host_pages, (0, pad), value=-1),
+            input_ids=F.pad(ids, (0, pad)), positions=F.pad(eff_pos, (0, pad), value=-1),
+            slots=F.pad(eff_slots, (0, pad), value=-1),
+            state_slots=F.pad(eff_state_slots, (0, pad), value=-1),
             block_table=F.pad(block, (0, 0, 0, pad)),
             group_table=F.pad(self.group_table[slots], (0, 0, 0, pad)),
-            kv_slots=F.pad(physical.int(), (0, pad), value=-1))
+            kv_slots=F.pad(eff_kv_slots, (0, pad), value=-1))
         if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
             out = self.owner.graphs.replay(**inputs)
         else:
             out = self.state.decode(self.phase, **inputs)
         if n:
-            for seq in rows:
-                seq.length += 1
+            self.seq_lengths[slots] = torch.where(live, position + 1, expected)
+            for seq, pages in zip(rows, host_table, strict=True):
+                if seq.length < len(pages) * host.page_tokens:
+                    seq.length += 1
             callback = AttnWrapperBase.current_phase_state().kv_append_callback
             if callback is not None:
                 for i, cache in enumerate(self.state.kv_stores):
                     callback(i, cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
                              .reshape(n, 1, 1, -1), None)
+        elif self.bound:
+            self.retire_decode_rows(())
         return out[:n].unsqueeze(1)
 
     def empty_prefill(self, rows_per_rank):
