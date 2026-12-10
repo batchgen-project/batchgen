@@ -58,7 +58,10 @@ def routed_shard(x, weights, local, experts):
     if experts.gate_up_proj.dtype != torch.bfloat16 or experts.down_proj.dtype != torch.bfloat16:
         raise ValueError("LatentMoE requires native BF16 or block-FP8 projections")
     from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
-    return fused_moe_bf16(x, experts.gate_up_proj, experts.down_proj, weights, local,
+    # The chunked GEMM leaves non-local slots unwritten; zero weights mask their loads.
+    local_mask = (local >= 0) & (local < len(experts.down_proj))
+    local_weights = torch.where(local_mask, weights, 0.0)
+    return fused_moe_bf16(x, experts.gate_up_proj, experts.down_proj, local_weights, local,
                           swiglu_limit=10.0)
 
 

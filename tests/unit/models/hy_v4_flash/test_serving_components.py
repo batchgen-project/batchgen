@@ -818,6 +818,34 @@ def test_single_gather_ep_matches_separate_fields(monkeypatch, n, rows_per_rank,
     assert calls == ["gather", "scatter"]
 
 
+def test_bf16_routed_shard_masks_nonlocal_and_padded_weights(release, monkeypatch):
+    import sys
+    from unittest.mock import Mock
+    from batchgen.models.hy.hy_v4_flash.serving_moe import routed_shard
+
+    e = release.n_routed_experts // 8
+    k = release.num_experts_per_tok
+    local = torch.arange(k, dtype=torch.int32).repeat(2, 1)
+    local[0, :5] = torch.tensor([-1, -e, e, e + 1, e - 1])
+    local[1].fill_(-1)  # Padded or frozen row.
+    weights = torch.arange(1, 2 * k + 1, dtype=torch.float32).view(2, k)
+    expected = weights.clone()
+    expected[0, :4] = 0
+    expected[1].zero_()
+
+    x = torch.zeros(2, release.routed_expert_hidden_size, dtype=torch.bfloat16)
+    experts = SimpleNamespace(gate_up_proj=x.new_empty(e, 2, 1), down_proj=x.new_empty(e, 1, 1))
+    kernel = Mock(return_value=x)
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.fused_moe_bf16",
+                        SimpleNamespace(fused_moe_bf16=kernel))
+    routed_shard(x, weights, local, experts)
+    kernel.assert_called_once()
+    _, _, _, actual, ids = kernel.call_args.args
+    assert actual.dtype == weights.dtype and torch.equal(actual, expected)
+    assert torch.equal(ids, local)
+    assert kernel.call_args.kwargs == {"swiglu_limit": 10.0}
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Hopper expert kernels require CUDA")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("local_experts, k", [(16, 6), (64, 16)])
