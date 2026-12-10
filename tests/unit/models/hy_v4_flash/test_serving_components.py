@@ -986,39 +986,42 @@ def test_hopper_arena_batch_store_restore_parity(tiny):
     layers = sorted(src.pools)
     assert layers, "tiny config must include at least one DSA layer"
     host_gpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
-    host_gpu.map_to_device(0)
-    host_cpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
-    for idx_i, layer in enumerate(layers):
-        src.pools[layer].data.copy_(torch.randint(1, 200, src.pools[layer].data.shape, dtype=torch.uint8, device=device))
-        src.pools[layer].tail.device.uniform_(-1.0, 1.0)
-    lengths = [67, 64, 0]
-    host_tables = [[0, 1], [2], []]
-    group_tables = [[0], [1], []]
-    cpu_ids = [torch.arange(10, 10 + l, dtype=torch.long) for l in lengths]
-    # Store non-empty sequences on both GPU and CPU paths
-    host_gpu.store_prefill_batch_cuda(
-        src, host_tables[:2], group_tables[:2], [0, 0], lengths[:2], [0, 0], cpu_ids[:2], device,
-    )
-    for row in range(2):
-        saved = src.checkpoint(row, lengths[row], group_tables[row])
-        host_cpu.store(host_tables[row], 0, lengths[row], 0, saved, cpu_ids[row])
-    assert torch.equal(host_gpu.data, host_cpu.data)
-    # Restore all 3 sequences (partial-tail, 4-aligned, empty) via GPU zero-copy path
-    dst_group_tables = [[2], [3], []]
-    host_gpu.restore_batch_cuda(dst, host_tables, dst_group_tables, lengths, [0, 1, 2], device)
-    torch.cuda.synchronize()
-    for row, length in enumerate(lengths):
-        expected = host_cpu.load(host_tables[row], length)
-        assert torch.equal(dst.history.device[row].cpu(), expected.raw_ids)
-        assert torch.equal(dst.history.host[row], expected.raw_ids)
+    host_gpu.map_device(0)
+    try:
+        host_cpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
         for layer in layers:
-            pool = dst.pools[layer]
-            torch.testing.assert_close(pool.tail.device[:, row].cpu(), expected.tails[layer])
-            if length >= 4:
-                n_groups = length // 4
-                gpage = dst_group_tables[row][0]
-                got_keys = pool.keys[gpage, :n_groups].view(torch.uint8).cpu()
-                got_scales = pool.scales[gpage, :n_groups].cpu()
-                exp_bytes = expected.groups[layer][:n_groups]
-                assert torch.equal(got_keys, exp_bytes[:, :128])
-                assert torch.equal(got_scales.view(torch.uint8), exp_bytes[:, 128:])
+            src.pools[layer].data.copy_(torch.randint(1, 200, src.pools[layer].data.shape, dtype=torch.uint8, device=device))
+            src.pools[layer].tail.device.uniform_(-1.0, 1.0)
+        lengths = [67, 64, 0]
+        host_tables = [[0, 1], [2], []]
+        group_tables = [[0], [1], []]
+        cpu_ids = [torch.arange(10, 10 + l, dtype=torch.long) for l in lengths]
+        # Store non-empty sequences on both GPU and CPU paths
+        host_gpu.store_prefill_batch_cuda(
+            src, host_tables[:2], group_tables[:2], [0, 0], lengths[:2], [0, 0], cpu_ids[:2], device,
+        )
+        for row in range(2):
+            saved = src.checkpoint(row, lengths[row], group_tables[row])
+            host_cpu.store(host_tables[row], 0, lengths[row], 0, saved, cpu_ids[row])
+        assert torch.equal(host_gpu.data, host_cpu.data)
+        # Restore all 3 sequences (partial-tail, 4-aligned, empty) via GPU zero-copy path
+        dst_group_tables = [[2], [3], []]
+        host_gpu.restore_batch_cuda(dst, host_tables, dst_group_tables, lengths, [0, 1, 2], device)
+        torch.cuda.synchronize()
+        for row, length in enumerate(lengths):
+            expected = host_cpu.load(host_tables[row], length)
+            assert torch.equal(dst.history.device[row].cpu(), expected.raw_ids)
+            assert torch.equal(dst.history.host[row], expected.raw_ids)
+            for layer in layers:
+                pool = dst.pools[layer]
+                torch.testing.assert_close(pool.tail.device[:, row].cpu(), expected.tails[layer])
+                if length >= 4:
+                    n_groups = length // 4
+                    gpage = dst_group_tables[row][0]
+                    got_keys = pool.keys[gpage, :n_groups].view(torch.uint8).cpu()
+                    got_scales = pool.scales[gpage, :n_groups].cpu()
+                    exp_bytes = expected.groups[layer][:n_groups]
+                    assert torch.equal(got_keys, exp_bytes[:, :128])
+                    assert torch.equal(got_scales.view(torch.uint8), exp_bytes[:, 128:])
+    finally:
+        host_gpu.close()
