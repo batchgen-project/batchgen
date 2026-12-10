@@ -184,6 +184,7 @@ class CUDAGraphManager:
             "BATCHGEN_CUDA_GRAPH_MEMORY_DIAG", ""
         ).lower() in {"1", "true", "yes", "on"}
         self._capture_memory_stats: List[Dict[str, Any]] = []
+        self._log_capture: bool = True
 
     @property
     def is_captured(self) -> bool:
@@ -267,12 +268,13 @@ class CUDAGraphManager:
                 self._capture_one(
                     seg_name, segment, bucket_size, warmup_iters=warmup_iters
                 )
-            done = i + 1
-            bar = "█" * done + "░" * (num_buckets - done)
-            logger.info(
-                f"CUDA graph capture [{bar}] {done}/{num_buckets} "
-                f"BS={bucket_size}"
-            )
+            if self._log_capture:
+                done = i + 1
+                bar = "█" * done + "░" * (num_buckets - done)
+                logger.info(
+                    f"CUDA graph capture [{bar}] {done}/{num_buckets} "
+                    f"BS={bucket_size}"
+                )
 
         elapsed_ms = (time.perf_counter() - total_start) * 1000
         self._total_capture_time_ms += elapsed_ms
@@ -335,10 +337,11 @@ class CUDAGraphManager:
                 static_outputs = segment.forward(**static_inputs)
         torch.cuda.synchronize(self.device)
         _capture_s = time.perf_counter() - _capture_start
-        logger.info(
-            "  capture %s BS=%d: warmup=%.2fs (%d iters) graph_capture=%.2fs",
-            name, bucket_size, _warmup_s, warmup_iters, _capture_s,
-        )
+        if self._log_capture:
+            logger.info(
+                "  capture %s BS=%d: warmup=%.2fs (%d iters) graph_capture=%.2fs",
+                name, bucket_size, _warmup_s, warmup_iters, _capture_s,
+            )
         phase_start = self._record_capture_memory_phase(
             memory_record, "graph_capture", phase_start
         )
@@ -510,18 +513,19 @@ class CUDAGraphManager:
                 "delta": delta,
             }
         )
-        logger.info(
-            "[CUDA_GRAPH_MEMORY] segment=%s bucket=%s phase=%s "
-            "used_delta=%.2fMiB allocated_delta=%.2fMiB "
-            "reserved_delta=%.2fMiB free_delta=%.2fMiB",
-            record["segment"],
-            record["bucket_size"],
-            phase,
-            delta["used_delta_bytes"] / (1024 ** 2),
-            delta["allocated_delta_bytes"] / (1024 ** 2),
-            delta["reserved_delta_bytes"] / (1024 ** 2),
-            delta["free_delta_bytes"] / (1024 ** 2),
-        )
+        if self._log_capture:
+            logger.info(
+                "[CUDA_GRAPH_MEMORY] segment=%s bucket=%s phase=%s "
+                "used_delta=%.2fMiB allocated_delta=%.2fMiB "
+                "reserved_delta=%.2fMiB free_delta=%.2fMiB",
+                record["segment"],
+                record["bucket_size"],
+                phase,
+                delta["used_delta_bytes"] / (1024 ** 2),
+                delta["allocated_delta_bytes"] / (1024 ** 2),
+                delta["reserved_delta_bytes"] / (1024 ** 2),
+                delta["free_delta_bytes"] / (1024 ** 2),
+            )
         return after
 
     def _finish_capture_memory_record(

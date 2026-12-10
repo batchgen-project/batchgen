@@ -97,13 +97,14 @@ class SpecServingControl:
                     self._gather_local_pinned = torch.empty(
                         (1,), dtype=torch.int64, device="cpu", pin_memory=True
                     )
-                    self._gather_local_dev = torch.empty(
-                        (1,), dtype=torch.int64, device=gather_device
-                    )
-                    self._gather_dev_list = [
-                        torch.empty((1,), dtype=torch.int64, device=gather_device)
-                        for _ in range(self.world_size)
-                    ]
+                    with cuda_mod.stream(self._gather_stream):
+                        self._gather_local_dev = torch.empty(
+                            (1,), dtype=torch.int64, device=gather_device
+                        )
+                        self._gather_dev_list = [
+                            torch.empty((1,), dtype=torch.int64, device=gather_device)
+                            for _ in range(self.world_size)
+                        ]
                 self._gather_event = cuda_mod.Event()
             self._gather_local_pinned[0] = value
             with cuda_mod.stream(self._gather_stream):

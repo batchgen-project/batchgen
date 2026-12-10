@@ -325,14 +325,15 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
         self._send_host = factory(
             (STEP_CONTROL_VOTE_WORDS,), dtype=torch.int64, device="cpu", pin_memory=True
         )
-        self._send_device = factory((STEP_CONTROL_VOTE_WORDS,), dtype=torch.int64, device=device)
-        self._gather_device = factory(
-            (world_size, STEP_CONTROL_VOTE_WORDS), dtype=torch.int64, device=device
-        )
         self._gather_host = factory(
             (world_size, STEP_CONTROL_VOTE_WORDS), dtype=torch.int64, device="cpu", pin_memory=True
         )
-        self._gather_flat = self._gather_device.view(-1)
+        with self._stream_context(self._stream):
+            self._send_device = factory((STEP_CONTROL_VOTE_WORDS,), dtype=torch.int64, device=device)
+            self._gather_device = factory(
+                (world_size, STEP_CONTROL_VOTE_WORDS), dtype=torch.int64, device=device
+            )
+            self._gather_flat = self._gather_device.view(-1)
 
     def submit_vote(self, vote):
         handle = self._begin(vote)

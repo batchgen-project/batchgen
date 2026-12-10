@@ -1,5 +1,5 @@
 """Fixed-width consensus rejects mixed executor capabilities before execution."""
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -40,15 +40,40 @@ def nccl_transport(monkeypatch):
         get_backend=Mock(return_value="nccl"), get_world_size=Mock(return_value=2),
         all_gather_into_tensor=Mock(side_effect=gather),
     )
+    active, allocations = [], []
+
+    @contextmanager
+    def stream_context(selected):
+        active.append(selected)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def allocate(shape, *, dtype, device, pin_memory=False):
+        tensor = torch.empty(shape, dtype=dtype)
+        allocations.append((id(tensor), device, pin_memory, tuple(active)))
+        return tensor
+
     transport = SideStreamNcclStepControlTransport(
         world_size=2, dist=dist, process_group=group, side_stream=stream,
-        stream_context=lambda selected: nullcontext(), event_factory=lambda: event,
-        tensor_factory=lambda shape, **kwargs: torch.empty(shape, dtype=kwargs["dtype"]),
+        stream_context=stream_context, event_factory=lambda: event, tensor_factory=allocate,
     )
     device_sync = Mock(side_effect=AssertionError("host device wait"))
     monkeypatch.setattr(torch.cuda, "synchronize", device_sync)
     return SimpleNamespace(transport=transport, dist=dist, work=work, event=event,
-                           stream=stream, device_sync=device_sync)
+                           stream=stream, device_sync=device_sync, allocations=allocations)
+
+
+def test_control_buffer_allocation_stream(nccl_transport):
+    case = nccl_transport
+    transport = case.transport
+    assert case.allocations == [
+        (id(transport._send_host), "cpu", True, ()),
+        (id(transport._gather_host), "cpu", True, ()),
+        (id(transport._send_device), "cuda", False, (case.stream,)),
+        (id(transport._gather_device), "cuda", False, (case.stream,)),
+    ]
 
 
 def assert_transport_refuses_retries(case, handle):

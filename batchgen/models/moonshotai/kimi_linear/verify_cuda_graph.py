@@ -270,7 +270,7 @@ class KimiVerifyGraphRunner:
             self.moe_segments = {idx: K3MoEGraphSegment(moe, op, self.pool, device=self.device)
                                  for idx, moe, op in moes}
         except (ValueError, RuntimeError) as exc:
-            raise VerifyGraphUnavailable(f"resident MoE graph: {exc}") from exc
+            raise VerifyGraphUnavailable("resident MoE graph setup failed") from exc
         maximum = self.buckets[-1]
         self.work = tuple(p.new_empty((maximum, *p.shape[2:])) for p in self.pools)
         self.work_rows = torch.arange(maximum, dtype=torch.int32, device=self.device)
@@ -331,7 +331,7 @@ class KimiVerifyGraphRunner:
         """Allocate every local static bucket before startup EP consensus."""
         if self.graphs is not None:
             raise RuntimeError("verify graph capture is prepared once before readiness")
-        self.pool.setup()
+        self.pool.setup(log=False)
         for bucket in self.buckets:
             self.segment.setup_static_buffers(bucket)
         pinned = []
@@ -349,6 +349,7 @@ class KimiVerifyGraphRunner:
                 pinned.append(down_proj.weight.detach())
         self._pinned_weights = tuple(pinned)
         self.graphs = CUDAGraphManager(BatchSizeBucketing(list(self.buckets)), device=self.device)
+        self.graphs._log_capture = False  # Defer logging until all ranks pass the budget check.
         self.graphs.WARMUP_ITERATIONS = self.graphs.WARMUP_ITERATIONS_SUBSEQUENT = 2
         self.graphs.register_segment("kimi_verify", self.segment)
         self.graphs.prepare_static_inputs("kimi_verify", self.buckets)
@@ -378,6 +379,9 @@ class KimiVerifyGraphRunner:
                 f"verify graph overhead exceeds 4 GiB: static={self.allocated_bytes} bytes, "
                 f"additional CUDA reserved={self.cuda_reserved_bytes} bytes, "
                 f"one result={self.result_bytes} bytes")
+
+    def log_capture_summary(self) -> None:
+        self.pool.log_allocation()
         logger.info("Kimi verify graph memory: static=%d bytes (%.2f MiB); additional CUDA reserved=%d bytes "
                     "(%.3f GiB); one result=%d bytes; pre-reserved checkpoints excluded", self.allocated_bytes,
                     self.allocated_bytes / 2**20, self.cuda_reserved_bytes, self.cuda_reserved_bytes / 2**30,

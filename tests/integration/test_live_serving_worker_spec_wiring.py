@@ -361,8 +361,13 @@ def test_worker_constructs_independent_nccl_transports(monkeypatch):
     monkeypatch.setattr(torch.distributed, "new_group", new_group)
     monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "nccl")
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    entered_streams = []
+    def fake_stream_ctx(s):
+        entered_streams.append(s)
+        return nullcontext()
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(torch.cuda, "stream", fake_stream_ctx)
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda shape, **kw: empty(shape, dtype=kw["dtype"], device="cpu"))
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
@@ -376,6 +381,7 @@ def test_worker_constructs_independent_nccl_transports(monkeypatch):
     assert groups == [worker._step_control_transport.process_group, worker._step_boundary_transport.process_group]
     assert groups[0] is not groups[1]
     assert worker._step_control_transport.stream is not worker._step_boundary_transport.stream
+    assert entered_streams == [worker._step_control_transport.stream, worker._step_boundary_transport.stream]
     assert LocalSingleRankStepControlTransport().stream is None
     exec(code, namespace)
     assert len(groups) == 2  # Transports live across decode rounds.

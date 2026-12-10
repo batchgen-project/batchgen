@@ -1,7 +1,10 @@
 """Stateless, probe-driven collective waits at decode boundaries.
 
 Host staging follows a bounded current-stream drain. Collective outputs become
-host-readable only after Work completion and, on CUDA, an ordered event.
+host-readable after the ordered CUDA event completes or CPU Work.wait() returns.
+On CUDA, block_current_stream() orders the event after the collective. Errors
+are checked before or at the host read. An async error arriving just after
+event.query() reports completion can surface on the next collective.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ MODULE_CONTRACT = {
     "orderings": (
         "the current CUDA stream drains under the probe before staging host data onto the device.",
         "an explicitly supplied CUDA stream drains under the same probe before its owner frees resources.",
-        "async Work errors and stream completion are checked before collective outputs are read on the host.",
+        "stream completion precedes the host read; async errors can surface at the read or on the next collective.",
     ),
 }
 

@@ -142,7 +142,14 @@ def test_boundary_nccl_uses_borrowed_stream_and_rejects_active_step(monkeypatch)
     ctl = control(process_group=group, stream=stream)
     ctl.device = torch.device('cuda')
     empty = torch.empty
-    monkeypatch.setattr(torch, 'empty', lambda shape, **kw: empty(shape, dtype=kw['dtype'], device='cpu'))
+    allocations = []
+
+    def allocate(shape, *, dtype, device, pin_memory=False):
+        tensor = empty(shape, dtype=dtype)
+        allocations.append((id(tensor), str(device), pin_memory, tuple(active)))
+        return tensor
+
+    monkeypatch.setattr(torch, 'empty', allocate)
     monkeypatch.setattr(torch.distributed, 'ProcessGroup', Group)
     monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
     monkeypatch.setattr(torch.distributed, 'get_backend', lambda group: 'nccl')
@@ -153,6 +160,12 @@ def test_boundary_nccl_uses_borrowed_stream_and_rejects_active_step(monkeypatch)
     monkeypatch.setattr(torch.cuda, 'Event', lambda: event)
     ctl.bind_rows(2)
     assert ctl.history_width(7) == 7
+    assert allocations == [
+        (id(ctl._gather_pinned), "cpu", True, ()),
+        (id(ctl._gather_local_pinned), "cpu", True, ()),
+        *((id(tensor), "cuda", False, (stream,))
+          for tensor in [ctl._gather_local_dev, *ctl._gather_dev_list]),
+    ]
     assert event.record.call_count == 2
     event.record.assert_called_with(stream)
     assert gathers == [group, group] and waits == ['boundary', 'boundary']

@@ -155,24 +155,27 @@ class _VerifyContext:
         if lease:
             manager.begin_speculative_verify(self)
 
-    def _fused_unavailable(self, reason):
+    def _fused_unavailable(self, reason, *, cause=None):
         if self.require_fused:
             from .verify_cuda_graph import VerifyGraphUnavailable
-            raise VerifyGraphUnavailable(f"fused KDA coverage_gap: {reason}")
-        _warn_fused_verify_gap(reason)
+            raise VerifyGraphUnavailable(f"fused KDA {reason}") from cause
+        detail = f"{reason}: {_safe_format_exc(cause)}" if cause is not None else reason
+        _warn_fused_verify_gap(detail)
 
     def _fused_checkpoint_verify(self, attn, pools, physical, mixed_qkv, g, beta, z):
         """Run AOT token steps on transaction-owned scratch, never live pools."""
         from .serving_modules import _kda_fused_conv_args, _kda_o_norm_eps
 
         if self._fused_import_error is not None:
-            self._fused_unavailable(self._fused_import_error)
+            reason, cause = self._fused_import_error
+            self._fused_unavailable(reason, cause=cause)
             return None
         try:
             from batchgen_kernels.attention.kda_fused_decode import coverage_gap
         except ImportError as exc:
-            self._fused_import_error = f"kda_fused_decode import: {exc}"
-            self._fused_unavailable(self._fused_import_error)
+            reason = "kda_fused_decode import failed"
+            self._fused_import_error = (reason, exc)
+            self._fused_unavailable(reason, cause=exc)
             return None
         conv_args = tuple(_kda_fused_conv_args(conv)
                           for conv in (attn.q_conv1d, attn.k_conv1d, attn.v_conv1d))
@@ -220,8 +223,9 @@ class _VerifyContext:
             try:
                 self.owner._fused_verify_decode = bind_fused_verify_decode()
             except (ImportError, AttributeError) as exc:
-                self._fused_import_error = f"kda_fused_decode extension: {exc}"
-                self._fused_unavailable(self._fused_import_error)
+                reason = "kda_fused_decode extension bind failed"
+                self._fused_import_error = (reason, exc)
+                self._fused_unavailable(reason, cause=exc)
                 return None
         checkpoints = self.workspace.layer(physical)
         for pool, work in zip(pools, self._fused_work):
@@ -240,8 +244,9 @@ class _VerifyContext:
             except (ImportError, AttributeError) as exc:
                 # The Python wrapper loads the AOT image lazily on its first
                 # call. Live pools are still pristine, so fallback is safe.
-                self._fused_import_error = f"kda_fused_decode extension: {exc}"
-                self._fused_unavailable(self._fused_import_error)
+                reason = "kda_fused_decode extension call failed"
+                self._fused_import_error = (reason, exc)
+                self._fused_unavailable(reason, cause=exc)
                 return None
             out[:, step].copy_(value)
             for checkpoint, work in zip(checkpoints, self._fused_work):
@@ -470,6 +475,8 @@ class KimiSpecTargetInterface:
             detail = reason
             if local_exc is not None:
                 detail += f"; local detail: {_safe_format_exc(local_exc)}"
+                if local_exc.__cause__ is not None:
+                    detail += f"; cause: {_safe_format_exc(local_exc.__cause__)}"
             detail = _cleanup_failed_verify_graph(
                 graph, detail, empty_cache=(local_exc is not None or graph is not None),
             )
@@ -477,6 +484,7 @@ class KimiSpecTargetInterface:
             if local_exc is not None:
                 raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {detail}") from local_exc
             raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {detail}")
+        graph.log_capture_summary()
         self.verify_graph = graph
         return True
 

@@ -1,4 +1,6 @@
 """CPU execution of the verify graph's real segment and transaction boundaries."""
+import builtins
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from threading import Barrier, local
@@ -450,7 +452,7 @@ def test_capture_only_writer_never_updates_device_pages():
 def test_capture_coverage_gap_is_fatal(monkeypatch, caplog):
     f = graph_fixture(monkeypatch)
     monkeypatch.setattr(f.fused, "coverage_gap", lambda *a: "test unsupported layout")
-    with pytest.raises(graph.VerifyGraphUnavailable, match="coverage_gap: test unsupported layout"):
+    with pytest.raises(graph.VerifyGraphUnavailable, match="fused KDA test unsupported layout"):
         capture_graph(f.runner)
     assert "using eager checkpoint verify" not in caplog.text
 
@@ -706,6 +708,156 @@ def test_startup_consensus_never_uses_default_nccl(monkeypatch, startup_distribu
             group=startup_distributed.group if backend else None,
         )
     assert not startup_distributed.gathered
+
+
+def prewarm_cpu_graph(monkeypatch):
+    f = graph_fixture(monkeypatch)
+    metadata = f.runner.metadata
+
+    def kv_cache(key, table):
+        return SimpleNamespace(
+            config=SimpleNamespace(page_size_tokens=8),
+            get_layer_kv_cache=lambda idx: (metadata[idx][key], None),
+            get_cuda_graph_page_table_storage=lambda: next(iter(metadata.values()))[table],
+        )
+
+    # Enter the CUDA startup path with CPU-backed model, KV and scratch tensors.
+    f.mgr.device = torch.device("cuda")
+    f.interface.checkpoint_budget_bytes = 10**9
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: zeros(*a, **dict(kw, device="cpu")))
+    args = dict(primary=kv_cache("blocked_k", "page_table"),
+                auxiliary=kv_cache("aux_blocked_k", "aux_page_table"),
+                width=3, max_batch=1, max_seqlen=16, capture_spec=f.capture_spec)
+    return f, args
+
+
+@pytest.mark.parametrize("over_budget", [False, True])
+def test_prewarm_logs_only_after_both_ranks_pass_budget(
+        monkeypatch, startup_distributed, caplog, over_budget):
+    ranks = [prewarm_cpu_graph(monkeypatch) for _ in range(2)]
+    # Exercise the production capture manager, including optional memory diagnostics.
+    monkeypatch.setattr(graph, "CUDAGraphManager", CUDAGraphManager)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setenv("BATCHGEN_CUDA_GRAPH_MEMORY_DIAG", "1")
+    snapshot = dict(free_bytes=1, total_bytes=2, used_bytes=1, allocated_bytes=1, reserved_bytes=1)
+    monkeypatch.setattr(CUDAGraphManager, "_capture_memory_snapshot", lambda self: snapshot)
+
+    rank = local()
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device:
+                        graph.GRAPH_MEMORY_LIMIT_BYTES if over_budget and rank.index == 1 else 0)
+    graph.prepare_startup_consensus_group(torch.device("cuda"))
+    rendezvous = Barrier(2, timeout=10)
+    votes, events = [[], []], [[], []]
+
+    def gather(payloads, payload, *, group):
+        current = votes[rank.index]
+        current.append(payload)
+        index = len(current) - 1
+        rendezvous.wait()
+        payloads[:] = [peer[index] for peer in votes]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    consensus = graph.startup_graph_consensus
+
+    def agree(reason, device, **kwargs):
+        result = consensus(reason, device, **kwargs)
+        events[rank.index].append("preflight" if kwargs.get("buckets") else "budget")
+        return result
+
+    def record_log(record):
+        if record.name.startswith("batchgen."):
+            events[rank.index].append(record.getMessage().partition(":")[0])
+        return True
+
+    monkeypatch.setattr(graph, "startup_graph_consensus", agree)
+    caplog.set_level(logging.DEBUG, logger="batchgen")
+    caplog.handler.addFilter(record_log)
+
+    def prewarm(index):
+        rank.index = index
+        f, args = ranks[index]
+        with torch.no_grad():
+            if over_budget:
+                with pytest.raises(RuntimeError, match="rank 1: verify graph post-capture budget"):
+                    f.interface.prewarm_verify_graphs(**args)
+                assert f.interface.verify_graph is None
+            else:
+                assert f.interface.prewarm_verify_graphs(**args)
+                assert f.interface.verify_graph.graphs.get_capture_stats()["capture_memory_stats"]
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(prewarm, (0, 1)))
+    finally:
+        caplog.handler.removeFilter(record_log)
+    expected = ["preflight", "budget"]
+    if not over_budget:
+        expected += ["K3MoEGraphBufferPool", "Kimi verify graph memory"]
+    assert events == [expected, expected]
+    assert votes[0] == [(None, (1,)), (None, None)]
+    assert (votes[1][1][0] is not None) == over_budget
+
+
+@pytest.mark.parametrize("stage,tag", [
+    ("import", "fused KDA kda_fused_decode import failed"),
+    ("bind", "fused KDA kda_fused_decode extension bind failed"),
+    ("call", "fused KDA kda_fused_decode extension call failed"),
+    ("resident", "resident MoE graph setup failed"),
+])
+@pytest.mark.parametrize("broken_str", [False, True])
+def test_real_prewarm_formats_original_cause_after_consensus(monkeypatch, stage, tag, broken_str):
+    f, args = prewarm_cpu_graph(monkeypatch)
+    events = []
+
+    class Cause(RuntimeError if stage == "resident" else ImportError):
+        def __str__(self):
+            events.append("format cause")
+            if broken_str:
+                raise ValueError("broken formatter")
+            return "original detail"
+
+    original = Cause()
+
+    def fail(*args, **kwargs):
+        raise original
+
+    if stage == "import":
+        original_import = builtins.__import__
+
+        def import_module(name, *args, **kwargs):
+            if name == "batchgen_kernels.attention.kda_fused_decode":
+                raise original
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", import_module)
+    elif stage == "bind":
+        monkeypatch.setattr(spec_target, "bind_fused_verify_decode", fail)
+    elif stage == "call":
+        monkeypatch.setattr(f.fused, "kda_fused_decode", fail)
+    else:
+        monkeypatch.setattr(graph, "K3MoEGraphSegment", fail)
+
+    consensus = graph.startup_graph_consensus
+
+    def agree(reason, device, **kwargs):
+        result = consensus(reason, device, **kwargs)
+        events.append("consensus")
+        return result
+
+    monkeypatch.setattr(graph, "startup_graph_consensus", agree)
+    with pytest.raises(RuntimeError) as caught:
+        f.interface.prewarm_verify_graphs(**args)
+    assert events == ["consensus", "format cause"]
+    unavailable = caught.value.__cause__
+    assert isinstance(unavailable, graph.VerifyGraphUnavailable)
+    assert str(unavailable) == tag
+    assert unavailable.__cause__ is original
+    expected = "<unformattable>" if broken_str else "original detail"
+    assert str(caught.value).endswith(f"local detail: VerifyGraphUnavailable: {tag}; cause: Cause: {expected}")
 
 
 def test_kda_preflight_finishes_before_any_moe_collective(monkeypatch):
@@ -1063,7 +1215,8 @@ def test_startup_default_ladder_covers_exact_admitted_capacity(
     monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, device, **kwargs: reason)
     def runner(owner, **kwargs):
         return SimpleNamespace(buckets=kwargs["buckets"], graphs=object(), prepare_capture=lambda: None,
-            validate_fused_kda=lambda: None, capture=lambda: None, check_capture_budget=lambda: None)
+            validate_fused_kda=lambda: None, capture=lambda: None, check_capture_budget=lambda: None,
+            log_capture_summary=lambda: None)
     monkeypatch.setattr(graph, "KimiVerifyGraphRunner", runner)
     prewarm = spec_target.KimiSpecTargetInterface.prewarm_verify_graphs
     args = dict(primary=object(), auxiliary=object(), width=width,
@@ -1125,6 +1278,9 @@ def test_release_resets_prewarm_guard_and_allows_recapture(monkeypatch, captured
         def check_capture_budget(self):
             events.append("budget")
 
+        def log_capture_summary(self):
+            events.append("summary")
+
         def release(self):
             self.graphs = None
             events.append("release")
@@ -1157,7 +1313,7 @@ def test_release_resets_prewarm_guard_and_allows_recapture(monkeypatch, captured
     assert owner.verify_graph is not original
     assert owner.has_captured_verify_graphs is True
     assert owner._graph_prepare_attempted is True
-    assert events == ["construct", "prepare", "validate", "capture", "budget"]
+    assert events == ["construct", "prepare", "validate", "capture", "budget", "summary"]
 
 
 @pytest.mark.parametrize("rows,width,capacity_tokens,buckets,expected", [
@@ -1243,6 +1399,9 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
         def check_capture_budget(self):
             events.append("budget")
 
+        def log_capture_summary(self):
+            events.append("summary")
+
         def release(self):
             events.append("release")
             if failure == "broken_log":
@@ -1293,7 +1452,7 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
         else:
             assert prewarm() is True
         assert events == expected + ["capture", "budget", "consensus"] + (
-            ["release"] if failure else [])
+            ["release"] if failure else ["summary"])
         assert (owner.verify_graph is not None) is (failure is None)
     assert "using eager checkpoint verify" not in caplog.text
 
