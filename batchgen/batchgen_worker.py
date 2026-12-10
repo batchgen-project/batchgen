@@ -6753,23 +6753,55 @@ class BatchGenWorker:
 						break
 
 					# D. Cleanup & watermark prefill check
-					_wave_exit = finalize_decode_wave_interval(
-						rank=self.rank,
-						decode_uuids=decode_uuids,
-						decode_group_idx=self._decode_group_idx,
-						global_batch=self.global_batch,
-						admission_queue=self._admission_queue,
-						enable_host_kv_eviction=self.enable_host_kv_eviction,
-						multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG,
-						finish_decode_interval=self._finish_decode_interval,
-						poll_admissions=self._poll_admissions,
-						check_host_kv_watermark_trigger=self._check_host_kv_watermark_trigger,
-						put_sequences_on_hold=self._put_sequences_on_hold,
-					)
+					from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+					def check_watermark(*, deadline_check=None, shutdown_probe=None):
+						from batchgen.worker.kv_capacity_engine import KVCapacityEngine, GPU_KV_UNCHANGED
+						engine = self._kv_capacity_engine
+						if engine is None:
+							engine = KVCapacityEngine()
+							self._kv_capacity_engine = engine
+						should_trigger, result = engine._check_host_kv_watermark_trigger(
+							self._host_kv_watermark_context(),
+							_get_host_kv_utilization=self._get_host_kv_utilization,
+							_credit_reclaimable_prefix_pages=self._credit_reclaimable_prefix_pages,
+							device=self.torch_device,
+							deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+						)
+						if result._host_kv_page_stats is not GPU_KV_UNCHANGED:
+							self._host_kv_page_stats = result._host_kv_page_stats
+						if result._watermark_check_counter is not GPU_KV_UNCHANGED:
+							self._watermark_check_counter = result._watermark_check_counter
+						return should_trigger
+
+					# finish_decode_round disarms its watchdog; keep finalization bounded too.
+					self.enable_decode_watchdog()
+					self.feed_decode_watchdog()
+					try:
+						_wave_exit = finalize_decode_wave_interval(
+							rank=self.rank,
+							torch_device=self.torch_device,
+							deadline_check=self._make_step_wait_deadline(self._cumulative_decode_iterations),
+							shutdown_probe=self._cohort_shutdown_requested,
+							decode_uuids=decode_uuids,
+							decode_group_idx=self._decode_group_idx,
+							global_batch=self.global_batch,
+							admission_queue=self._admission_queue,
+							enable_host_kv_eviction=self.enable_host_kv_eviction,
+							multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG,
+							finish_decode_interval=self._finish_decode_interval,
+							poll_admissions=self._poll_admissions,
+							check_host_kv_watermark_trigger=check_watermark,
+							put_sequences_on_hold=self._put_sequences_on_hold,
+						)
+					except BoundedCollectiveShutdown:
+						self._cohort_shutdown_observed = True
+						self._quiesce_decode_for_cohort_shutdown()
+						break
 					if _wave_exit.break_for_prefill:
 						self._decode_group_idx += 1
 						break
 				finally:
+					self.disable_decode_watchdog()
 					self._exit_decode_phase_context()
 		
 		# Log timing stats

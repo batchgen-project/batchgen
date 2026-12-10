@@ -16,10 +16,128 @@ import torch
 from batchgen.worker import decode_engine
 from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.worker.decode_engine import finish_decode_round
+from batchgen.sequence import SequenceStatus
+from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+from batchgen.worker.decode_engine import finish_decode_round, finalize_decode_wave_interval
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
 from tests.kv_capacity_source import SOURCE as KV_SOURCE, method_node
 from tests.worker_method_source import load_worker_methods
+
+
+@pytest.fixture
+def wave_inputs(monkeypatch):
+    actions = Mock()
+    actions.global_batch.has_queueing.return_value = True
+    actions.global_batch.get_sequence.return_value.status = SequenceStatus.IN_DECODE
+    actions.check_host_kv_watermark_trigger.return_value = True
+    actions.poll_admissions.return_value = False
+    monkeypatch.setattr(decode_engine.dist, "barrier", actions.barrier)
+    return dict(
+        rank=1, decode_uuids=["live"], decode_group_idx=0,
+        global_batch=actions.global_batch, admission_queue=object(),
+        enable_host_kv_eviction=False, multi_batch_diag=False,
+        finish_decode_interval=actions.finish_decode_interval,
+        poll_admissions=actions.poll_admissions,
+        check_host_kv_watermark_trigger=actions.check_host_kv_watermark_trigger,
+        put_sequences_on_hold=actions.put_sequences_on_hold,
+        disable_decode_watchdog=actions.disable_decode_watchdog,
+    ), actions
+
+
+def test_wave_finalizer_preserves_legacy_calls(wave_inputs):
+    inputs, actions = wave_inputs
+    outcome = finalize_decode_wave_interval(**inputs)
+    assert outcome == decode_engine.DecodeWaveExitOutcome(break_for_prefill=True)
+    actions.barrier.assert_called_once_with()
+    actions.poll_admissions.assert_called_once_with()
+    actions.check_host_kv_watermark_trigger.assert_called_once_with()
+    actions.put_sequences_on_hold.assert_called_once_with(["live"])
+    assert actions.mock_calls[-1] == call.disable_decode_watchdog()
+
+
+@pytest.mark.parametrize("hooks", ["deadline", "shutdown", "both"])
+@pytest.mark.parametrize("device", [None, "cuda:3"])
+def test_wave_finalizer_forwards_wait_hooks(wave_inputs, monkeypatch, hooks, device):
+    inputs, actions = wave_inputs
+    deadline = Mock() if hooks != "shutdown" else None
+    shutdown = Mock(return_value=False) if hooks != "deadline" else None
+    barrier = Mock(return_value=True)
+    monkeypatch.setattr(decode_engine, "bounded_barrier", barrier)
+    outcome = finalize_decode_wave_interval(
+        **inputs, torch_device=device, deadline_check=deadline, shutdown_probe=shutdown,
+    )
+    assert outcome.break_for_prefill
+    actions.barrier.assert_not_called()
+    assert barrier.call_args.kwargs["device"] == (device or "cpu")
+    assert barrier.call_args.kwargs["probe"]() is False
+    actions.poll_admissions.assert_called_once_with(deadline_check=deadline, shutdown_probe=shutdown)
+    actions.check_host_kv_watermark_trigger.assert_called_once_with(
+        deadline_check=deadline, shutdown_probe=shutdown,
+    )
+    actions.put_sequences_on_hold.assert_called_once_with(
+        ["live"], deadline_check=deadline, shutdown_probe=shutdown,
+    )
+    actions.disable_decode_watchdog.assert_called_once_with()
+
+
+def test_wave_shutdown_during_finish_never_enters_barrier(wave_inputs, monkeypatch):
+    inputs, actions = wave_inputs
+    shutdown = Mock(return_value=False)
+    actions.finish_decode_interval.side_effect = lambda: setattr(shutdown, "return_value", True)
+    bounded_barrier = Mock()
+    monkeypatch.setattr(decode_engine, "bounded_barrier", bounded_barrier)
+    deadline = Mock()
+    with pytest.raises(BoundedCollectiveShutdown, match="cohort shutdown after finish_decode_interval"):
+        finalize_decode_wave_interval(**inputs, deadline_check=deadline, shutdown_probe=shutdown)
+    actions.barrier.assert_not_called()
+    bounded_barrier.assert_not_called()
+    actions.poll_admissions.assert_not_called()
+    actions.put_sequences_on_hold.assert_not_called()
+    deadline.assert_not_called()
+    actions.disable_decode_watchdog.assert_called_once_with()
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_wave_final_barrier_stalled_peer_is_bounded(wave_inputs, monkeypatch, shutdown):
+    from batchgen.worker import bounded_collective as bounded
+
+    inputs, actions = wave_inputs
+    work = SimpleNamespace(is_completed=Mock(return_value=False), wait=Mock())
+    actions.barrier.return_value = work
+    monkeypatch.setattr(bounded.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(bounded.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(bounded.dist, "get_backend", lambda group: "gloo")
+
+    def deadline(phase):
+        assert phase == "finalize decode wave interval"
+        if actions.barrier.called:
+            raise TimeoutError("final barrier deadline")
+
+    with pytest.raises(BoundedCollectiveShutdown if shutdown else TimeoutError,
+                       match="decode wave finalize barrier" if shutdown else "final barrier deadline"):
+        finalize_decode_wave_interval(
+            **inputs, deadline_check=deadline,
+            shutdown_probe=lambda: shutdown and actions.barrier.called,
+        )
+    actions.barrier.assert_called_once_with(group=None, async_op=True)
+    work.wait.assert_not_called()
+    actions.poll_admissions.assert_not_called()
+    actions.put_sequences_on_hold.assert_not_called()
+    actions.disable_decode_watchdog.assert_called_once_with()
+
+
+@pytest.mark.parametrize("stage", [
+    "finish_decode_interval", "poll_admissions", "check_host_kv_watermark_trigger", "put_sequences_on_hold",
+])
+@pytest.mark.parametrize("error", [RuntimeError, BoundedCollectiveShutdown])
+def test_wave_finalizer_disables_watchdog_on_callback_failure(wave_inputs, monkeypatch, stage, error):
+    inputs, actions = wave_inputs
+    monkeypatch.setattr(decode_engine, "bounded_barrier", Mock(return_value=True))
+    inputs[stage].side_effect = error("callback failure")
+    with pytest.raises(error, match="callback failure"):
+        finalize_decode_wave_interval(**inputs, deadline_check=Mock(), shutdown_probe=lambda: False)
+    assert actions.mock_calls[-1] == call.disable_decode_watchdog()
+    actions.disable_decode_watchdog.assert_called_once_with()
 
 
 @pytest.fixture
@@ -801,7 +919,7 @@ def test_failed_append_drains_stream_and_retains_keepalives(real_kv_wait, with_p
         task.done.assert_not_called()
     gc.collect()
     assert ref() is not None
-    assert case.channel.failed_offload_keepalives == (ref(),)
+    assert case.channel.failed_offload_keepalives == (ref(), task)
     assert not case.channel.has_pending_kv_appends()
     case.channel.take_deferred_wait_errors()
     assert case.channel.needs_shutdown_quiesce()
@@ -817,14 +935,15 @@ def test_device_sync_error_retains_successful_append_sources(real_kv_wait):
 
     source = Tensor()
     ref = weakref.ref(source)
-    case.channel.record_kv_append(SimpleNamespace(wait=Mock()), source)
+    task = SimpleNamespace(wait=Mock())
+    case.channel.record_kv_append(task, source)
     del source
     case.cuda.synchronize.side_effect = RuntimeError("stream drain failed")
     assert case.wait(defer_errors=True) == WaitOutcome(1, ("RuntimeError: stream drain failed",))
     case.cuda.synchronize.assert_called_once_with(case.ctx.facts.device)
     gc.collect()
     assert ref() is not None
-    assert case.channel.failed_offload_keepalives == (ref(),)
+    assert case.channel.failed_offload_keepalives == (ref(), task)
     assert not case.channel.has_pending_kv_appends()
 
 

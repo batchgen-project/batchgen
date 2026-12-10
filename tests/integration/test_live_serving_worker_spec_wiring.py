@@ -2298,3 +2298,220 @@ def test_page_collectives_complete_and_forward_same_hooks(monkeypatch):
     sync_hooks = worker._sync_decode_moe_rank_counts.call_args.kwargs
     assert sync_hooks['deadline_check'] is hooks['deadline_check']
     assert sync_hooks['shutdown_probe'] is hooks['shutdown_probe']
+
+
+@pytest.mark.parametrize('boundary', ['dispatch_page_boundary', 'decide_after_page_boundary'])
+@pytest.mark.parametrize('shutdown', [False, True])
+def test_boundary_real_worker_kv_drain_aborts_before_collectives(monkeypatch, boundary, shutdown):
+    from inspect import Parameter, signature
+    from batchgen.worker import decode_engine as engine
+    from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+    from tests.worker.test_wave2_dma_quiesce import _engine_wait
+
+    dma = DecodeRoundAsyncChannel()
+    task = NS(done=lambda: False, wait=Mock(side_effect=AssertionError('blocking wait')))
+    dma.record_kv_append(task, 'keepalive')
+    engine_wait = _engine_wait(dma, Mock(side_effect=AssertionError('device sync')))
+    worker = NS(_ensure_async_dma=lambda: dma, _decode_phase_context=object,
+                _kv_capacity_engine=NS(_wait_pending_kv_append_tasks=
+                    lambda ctx, async_dma, **kw: engine_wait(**kw)))
+    wait = Mock(wraps=worker_method('_wait_pending_kv_append_tasks').__get__(worker))
+    deadline = Mock(side_effect=TimeoutError('KV deadline'))
+    probe = Mock(return_value=shutdown)
+    helper = getattr(engine, boundary)
+    # The stalled drain must prevent every subsequent collaborator from running.
+    inputs = {name: Mock(side_effect=AssertionError(f'unexpected {name}'))
+              for name, param in signature(helper).parameters.items()
+              if param.default is Parameter.empty}
+    inputs.update(wait_pending_kv_append_tasks=wait, deadline_check=deadline, shutdown_probe=probe)
+    if boundary == 'dispatch_page_boundary':
+        inputs.update(require_decode_tokens_read=Mock(), timing=NS(), world_size=2)
+    else:
+        inputs['watermark_triggered'] = True
+    gather = Mock(side_effect=AssertionError('collective after aborted drain'))
+    monkeypatch.setattr(engine.dist, 'all_gather_object', gather)
+    monkeypatch.setattr(engine, 'bounded_all_gather_object', gather)
+
+    with pytest.raises(BoundedCollectiveShutdown if shutdown else TimeoutError,
+                       match='cohort shutdown during KV append drain' if shutdown else 'KV deadline'):
+        helper(**inputs)
+
+    wait.assert_called_once_with(sync_distributed_errors=True, defer_errors=True,
+                                 deadline_check=deadline, cohort_shutdown_probe=probe)
+    gather.assert_not_called()
+    task.wait.assert_not_called()
+    assert dma.pending_kv_append_tasks == (task,)
+    assert dma.pending_kv_append_tensors == ('keepalive',)
+    if shutdown:
+        deadline.assert_not_called()
+
+
+def _wave_finalize_scope():
+    return next(node for node in ast.walk(WORKER) if isinstance(node, ast.Try)
+                and any(isinstance(call, ast.Call)
+                        and ast.unparse(call.func) == 'self._exit_decode_phase_context'
+                        for statement in node.finalbody for call in ast.walk(statement)))
+
+
+def test_worker_wave_finalizer_watchdog_and_shutdown_wiring():
+    scope = _wave_finalize_scope()
+    finalizer = next(node for node in ast.walk(scope) if isinstance(node, ast.Call)
+                     and ast.unparse(node.func) == 'finalize_decode_wave_interval')
+    kwargs = {kw.arg: ast.unparse(kw.value) for kw in finalizer.keywords}
+    assert kwargs['torch_device'] == 'self.torch_device'
+    assert kwargs['deadline_check'] == 'self._make_step_wait_deadline(self._cumulative_decode_iterations)'
+    assert kwargs['shutdown_probe'] == 'self._cohort_shutdown_requested'
+    calls_before = [ast.unparse(node.value.func) for node in scope.body
+                    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and node.lineno < finalizer.lineno]
+    assert calls_before[-2:] == ['self.enable_decode_watchdog', 'self.feed_decode_watchdog']
+    assert [ast.unparse(node) for node in scope.finalbody] == [
+        'self.disable_decode_watchdog()', 'self._exit_decode_phase_context()',
+    ]
+    handler = next(node for node in ast.walk(scope) if isinstance(node, ast.ExceptHandler)
+                   and ast.unparse(node.type) == 'BoundedCollectiveShutdown')
+    assert [ast.unparse(node) for node in handler.body] == [
+        'self._cohort_shutdown_observed = True', 'self._quiesce_decode_for_cohort_shutdown()', 'break',
+    ]
+
+
+@pytest.mark.parametrize('exit_mode', ['normal', 'prefill', 'shutdown', 'timeout', 'error', 'prior_shutdown'])
+def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit_mode):
+    import sys
+    from types import ModuleType
+    from batchgen.sequence import SequenceStatus
+    from batchgen.worker import decode_engine as engine
+
+    scope = _wave_finalize_scope()
+    start = next(i for i, node in enumerate(scope.body) if isinstance(node, ast.If)
+                 and ast.unparse(node.test) == 'self._cohort_shutdown_observed')
+    # Execute the production latch, finalizer, catch and finally inside a real loop.
+    wrapper = ast.parse('def run(self, decode_uuids):\n    while True:\n        pass').body[0]
+    wrapper.body[0].body = [ast.Try(body=scope.body[start:], handlers=[], orelse=[],
+                                  finalbody=scope.finalbody), ast.Break()]
+    events = []
+    state = NS(active=False, shutdown=False)
+
+    def enable():
+        state.active = True
+        events.append('enable')
+
+    def feed():
+        assert state.active
+        events.append('feed')
+
+    def disable():
+        state.active = False
+        events.append('disable')
+
+    def finish():
+        assert state.active and events == ['enable', 'feed']
+        events.append('finish')
+        if exit_mode == 'error':
+            raise RuntimeError('finish failure')
+        state.shutdown = exit_mode == 'shutdown'
+
+    def deadline(phase):
+        assert state.active
+        if exit_mode == 'timeout':
+            raise TimeoutError('wave deadline')
+
+    def barrier(**kwargs):
+        assert state.active
+        events.append('barrier')
+        return True
+
+    def quiesce():
+        assert state.active
+        events.append('quiesce')
+
+    pool = Mock()
+    pool.has_queueing.return_value = exit_mode == 'prefill'
+    pool.get_sequence.return_value.status = SequenceStatus.IN_DECODE
+    kv_module = ModuleType('batchgen.worker.kv_capacity_engine')
+    kv_module.GPU_KV_UNCHANGED = object()
+    kv_module.KVCapacityEngine = Mock(side_effect=AssertionError('unexpected engine construction'))
+    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
+    watermark = Mock(return_value=(True, NS(_host_kv_page_stats=kv_module.GPU_KV_UNCHANGED,
+                                           _watermark_check_counter=kv_module.GPU_KV_UNCHANGED)))
+    worker = NS(rank=1, torch_device='cpu', global_batch=pool, _admission_queue=object(),
+                enable_host_kv_eviction=False, _decode_group_idx=0, _cumulative_decode_iterations=7,
+                _cohort_shutdown_observed=exit_mode == 'prior_shutdown',
+                _cohort_shutdown_requested=lambda: state.shutdown,
+                _make_step_wait_deadline=Mock(return_value=deadline),
+                enable_decode_watchdog=enable, feed_decode_watchdog=feed, disable_decode_watchdog=disable,
+                _finish_decode_interval=finish, _poll_admissions=Mock(return_value=False),
+                _kv_capacity_engine=NS(_check_host_kv_watermark_trigger=watermark),
+                _host_kv_watermark_context=object, _get_host_kv_utilization=Mock(),
+                _credit_reclaimable_prefix_pages=Mock(), _put_sequences_on_hold=Mock(),
+                _quiesce_decode_for_cohort_shutdown=Mock(side_effect=quiesce),
+                _exit_decode_phase_context=lambda: events.append('exit'))
+    namespace = dict(finalize_decode_wave_interval=engine.finalize_decode_wave_interval,
+                     BATCHGEN_MULTI_BATCH_DIAG=False)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
+                 str(SOURCE), 'exec'), namespace)
+    monkeypatch.setattr(engine, 'bounded_barrier', barrier)
+    if exit_mode in ('timeout', 'error'):
+        with pytest.raises(TimeoutError if exit_mode == 'timeout' else RuntimeError):
+            namespace['run'](worker, ['live'])
+    else:
+        namespace['run'](worker, ['live'])
+    assert events[-2:] == ['disable', 'exit']
+    assert not state.active
+    assert worker._decode_group_idx == (1 if exit_mode == 'prefill' else 0)
+    if exit_mode == 'shutdown':
+        assert worker._cohort_shutdown_observed
+        worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with()
+        assert 'barrier' not in events
+    else:
+        worker._quiesce_decode_for_cohort_shutdown.assert_not_called()
+    if exit_mode in ('normal', 'prefill'):
+        worker._make_step_wait_deadline.assert_called_once_with(7)
+        hooks = dict(deadline_check=deadline, shutdown_probe=worker._cohort_shutdown_requested)
+        worker._poll_admissions.assert_called_once_with(**hooks)
+        if exit_mode == 'prefill':
+            worker._put_sequences_on_hold.assert_called_once_with(['live'], **hooks)
+            assert watermark.call_args.kwargs == dict(
+                **hooks, device=worker.torch_device,
+                _get_host_kv_utilization=worker._get_host_kv_utilization,
+                _credit_reclaimable_prefix_pages=worker._credit_reclaimable_prefix_pages,
+            )
+    else:
+        worker._poll_admissions.assert_not_called()
+        worker._put_sequences_on_hold.assert_not_called()
+
+
+@pytest.mark.parametrize('shutdown', [False, True])
+def test_wave_watermark_collective_uses_finalizer_deadline(monkeypatch, shutdown):
+    from batchgen.worker import decode_engine as engine
+    from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+
+    # This fixture loads the production KV watermark method with CPU transports.
+    worker, state, clock = page_collective_case(monkeypatch, 'watermark length', shutdown)
+    bind_worker_deadline(worker, clock)
+    callback = next(node for node in _wave_finalize_scope().body
+                    if isinstance(node, ast.FunctionDef) and node.name == 'check_watermark')
+    namespace = dict(self=worker)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[callback], type_ignores=[])),
+                 str(SOURCE), 'exec'), namespace)
+    worker.global_batch.has_queueing = lambda: True
+    state.gathers = 7  # The fixture labels the next gather as the watermark length exchange.
+    finish, poll, hold, disable = Mock(), Mock(return_value=False), Mock(), Mock()
+    with pytest.raises(BoundedCollectiveShutdown if shutdown else TimeoutError,
+                       match='watermark gather' if shutdown else 'decode step 7'):
+        engine.finalize_decode_wave_interval(
+            rank=worker.rank, decode_uuids=['row-0'], decode_group_idx=0,
+            global_batch=worker.global_batch, admission_queue=object(),
+            enable_host_kv_eviction=False, multi_batch_diag=False,
+            finish_decode_interval=finish, poll_admissions=poll,
+            check_host_kv_watermark_trigger=namespace['check_watermark'], put_sequences_on_hold=hold,
+            torch_device=worker.torch_device,
+            deadline_check=worker._make_step_wait_deadline(worker._cumulative_decode_iterations),
+            shutdown_probe=worker._cohort_shutdown_requested, disable_decode_watchdog=disable,
+        )
+    assert state.stalled and state.gathers == 8 and state.barriers == 1
+    state.works[-1].wait.assert_not_called()
+    finish.assert_called_once_with()
+    assert poll.call_count == 1
+    hold.assert_not_called()
+    disable.assert_called_once_with()

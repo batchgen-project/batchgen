@@ -16,7 +16,9 @@ from batchgen.sequence import SequenceStatus
 from batchgen.continuous_batching import FastBoundaryTimingStats
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
+from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.admission.plan import StatusEdge
+from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
 from batchgen.worker.decode_engine import (
     PageBoundaryOutcome,
     dispatch_page_boundary,
@@ -108,6 +110,56 @@ def test_dispatch_inputs_are_required_and_wait_hooks_optional(inputs):
     assert parameters["deadline_check"].default is None
     assert parameters["shutdown_probe"].default is None
     assert PageBoundaryOutcome.__dataclass_params__.frozen
+
+
+@pytest.mark.parametrize("hooks", ["deadline", "shutdown", "both"])
+@pytest.mark.parametrize("outcome", [3, WaitOutcome(3)])
+def test_dispatch_bounded_kv_drain_accepts_counts_and_outcomes(inputs, actions, hooks, outcome):
+    deadline = Mock() if hooks != "shutdown" else None
+    shutdown = Mock(return_value=False) if hooks != "deadline" else None
+    actions.wait_pending_kv_append_tasks.return_value = outcome
+    inputs.update(decode_uuids=[], batch=[], world_size=1,
+                  deadline_check=deadline, shutdown_probe=shutdown)
+
+    result = dispatch_page_boundary(**inputs)
+
+    assert result.timing.num_kv_append_tasks == 3
+    actions.wait_pending_kv_append_tasks.assert_called_once_with(
+        sync_distributed_errors=True, defer_errors=True,
+        deadline_check=deadline, cohort_shutdown_probe=shutdown,
+    )
+
+
+def test_dispatch_bounded_kv_drain_accepts_retired_offload_channel(inputs):
+    inputs.update(decode_uuids=[], batch=[], world_size=1,
+                  wait_pending_kv_append_tasks=DecodeRoundAsyncChannel().require_retired_offloads,
+                  deadline_check=Mock(), shutdown_probe=Mock(return_value=False))
+    assert dispatch_page_boundary(**inputs).timing.num_kv_append_tasks == 0
+
+
+@pytest.mark.parametrize("abort", ["shutdown", "deadline"])
+def test_dispatch_kv_drain_abort_precedes_all_collectives(inputs, actions, monkeypatch, abort):
+    deadline = Mock()
+    shutdown = Mock(return_value=False)
+    gather = Mock(side_effect=AssertionError("gather after aborted drain"))
+    monkeypatch.setattr(decode_engine, "bounded_all_gather_object", gather)
+    if abort == "shutdown":
+        actions.wait_pending_kv_append_tasks.return_value = WaitOutcome(2, aborted_for_shutdown=True)
+        error, message = BoundedCollectiveShutdown, "cohort shutdown during KV append drain"
+    else:
+        actions.wait_pending_kv_append_tasks.side_effect = TimeoutError("KV deadline")
+        error, message = TimeoutError, "KV deadline"
+
+    with pytest.raises(error, match=message):
+        dispatch_page_boundary(**inputs, deadline_check=deadline, shutdown_probe=shutdown)
+
+    actions.wait_pending_kv_append_tasks.assert_called_once_with(
+        sync_distributed_errors=True, defer_errors=True,
+        deadline_check=deadline, cohort_shutdown_probe=shutdown,
+    )
+    actions.all_gather_object.assert_not_called()
+    gather.assert_not_called()
+    actions.plan_boundary.assert_not_called()
 
 
 def test_unread_tokens_raise_before_timing_or_any_other_effect(

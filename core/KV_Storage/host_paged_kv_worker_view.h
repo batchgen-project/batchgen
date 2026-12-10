@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <sstream>
@@ -49,6 +50,78 @@ void RegisterPinnedRange(void* base, std::size_t bytes, int device_index,
                          const std::shared_ptr<spdlog::logger>& logger);
 void UnregisterPinnedRange(void* base, int device_index,
                            const std::shared_ptr<spdlog::logger>& logger);
+
+inline void RetainUndrainedCopyResources(
+    std::vector<std::shared_ptr<void>> resources) {
+    if (resources.empty()) return;
+    static std::mutex mu;
+    // Intentional process-lifetime leak: a failed drain cannot prove DMA ended.
+    static auto* pinned = new std::vector<std::shared_ptr<void>>();
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto& res : resources) {
+        if (res) pinned->push_back(std::move(res));
+    }
+}
+
+struct CopyStreamDrainGuard {
+    cudaStream_t stream;
+    bool armed = false;
+    std::vector<std::shared_ptr<void>> pin_on_undrained;
+
+    explicit CopyStreamDrainGuard(cudaStream_t s) : stream(s) {}
+    CopyStreamDrainGuard(const CopyStreamDrainGuard&) = delete;
+    CopyStreamDrainGuard& operator=(const CopyStreamDrainGuard&) = delete;
+
+    void arm() { armed = true; }
+    void disarm() {
+        armed = false;
+        pin_on_undrained.clear();
+    }
+    template <typename T>
+    void track(const std::shared_ptr<T>& ptr) {
+        if (ptr) pin_on_undrained.push_back(std::static_pointer_cast<void>(ptr));
+    }
+    ~CopyStreamDrainGuard() noexcept {
+        if (!armed) return;
+        const cudaError_t err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) {
+            RetainUndrainedCopyResources(std::move(pin_on_undrained));
+        }
+    }
+};
+
+// A copy must keep both the host mapping and its CUDA registrations alive.
+// Sharing this lease lets an undrained task outlive the worker view itself.
+struct PinnedHostMapping {
+    std::shared_ptr<HostPagedKVBackend> backend;
+    std::vector<void*> segments;
+    int device_index;
+    std::shared_ptr<spdlog::logger> logger;
+
+    PinnedHostMapping(std::shared_ptr<HostPagedKVBackend> owner, int device,
+                      std::shared_ptr<spdlog::logger> log)
+        : backend(std::move(owner)),
+          device_index(device),
+          logger(std::move(log)) {}
+
+    void Unregister() {
+        while (!segments.empty()) {
+            UnregisterPinnedRange(segments.back(), device_index, logger);
+            segments.pop_back();
+        }
+    }
+
+    ~PinnedHostMapping() noexcept {
+        try {
+            Unregister();
+        } catch (const std::exception& ex) {
+            // Do not unmap a range whose CUDA registration is still live.
+            RetainUndrainedCopyResources({backend});
+            logger->error("Failed to unregister host KV mapping: {}",
+                          ex.what());
+        }
+    }
+};
 
 class ScopedCudaEvent final {
    public:
@@ -222,8 +295,10 @@ class HostPagedKVWorkerView : private LayerMapper {
           config_(std::move(config)),
           geometry_(config_),
           layout_(config_),
-          backend_(config_, layout_.DataSectionBytes(), layout_.Fingerprint(),
-                   Layout::kHasVCache),
+          backend_owner_(std::make_shared<HostPagedKVBackend>(
+              config_, layout_.DataSectionBytes(), layout_.Fingerprint(),
+              Layout::kHasVCache)),
+          backend_(*backend_owner_),
           logger_(init_logger(config_.log_level,
                               config_.logger_name.empty()
                                   ? "HostPagedKVWorkerView"
@@ -445,7 +520,8 @@ class HostPagedKVWorkerView : private LayerMapper {
             kHasVCache && batch.v_device_ptrs.has_value() ? 2 : 1,
             copy_entries);
         auto producer_event = RecordProducerEvent();
-        return LaunchAsyncTask([this, batch = std::move(batch),
+        return LaunchAsyncTask([this, host_mapping = pinned_mapping_,
+                                batch = std::move(batch),
                                 pointer_slots = std::move(pointer_slots),
                                 page_table = std::move(page_table),
                                 sequence_offsets = std::move(sequence_offsets),
@@ -455,6 +531,12 @@ class HostPagedKVWorkerView : private LayerMapper {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
             worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kHostToDevice);
+            worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
+            drain_guard.track(host_mapping);
+            drain_guard.track(
+                std::make_shared<decltype(pointer_slots)>(pointer_slots));
+            drain_guard.track(
+                std::make_shared<decltype(batch)>(batch));
             this->WaitForProducerEvent(cuda_stream, *producer_event);
             const std::size_t k_page_bytes = layout_.KPageBytes();
             if (k_page_bytes == 0) {
@@ -506,6 +588,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 }
             }
 
+            drain_guard.arm();
             LaunchPlanFromPinned(k_plan, pointer_slots, 0, copy_entries,
                                  k_page_bytes, cuda_stream);
 
@@ -522,7 +605,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 "total_pages={}, "
                 "k_page_bytes={})",
                 num_layers, total_pages, k_page_bytes);
-            this->SynchronizeWithEvent(cuda_stream, done_event);
+            this->SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
         });
     }
 
@@ -957,13 +1040,21 @@ class HostPagedKVWorkerView : private LayerMapper {
         auto producer_event = RecordProducerEvent();
 
         return LaunchAsyncTask([
-            this, physical_layer_idx,
+            this, host_mapping = pinned_mapping_, physical_layer_idx,
             sequence_ids = std::move(sequence_ids),
             packed_lengths = std::move(packed_lengths), prepared_k, prepared_v,
             prepared_scales, producer_event]() {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
             worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kDeviceToHost);
+            worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
+            drain_guard.track(host_mapping);
+            drain_guard.track(
+                std::make_shared<decltype(prepared_k)>(prepared_k));
+            drain_guard.track(
+                std::make_shared<decltype(prepared_v)>(prepared_v));
+            drain_guard.track(
+                std::make_shared<decltype(prepared_scales)>(prepared_scales));
             this->WaitForProducerEvent(cuda_stream, *producer_event);
 
             const auto* k_base =
@@ -1015,6 +1106,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                             page_offset_tokens);
                         const std::byte* src =
                             seq_k_src + relative_token_offset * k_token_bytes;
+                        drain_guard.arm();
                         EnqueueCopy(src, dst, chunk_tokens * k_token_bytes,
                                     CopyDirection::kDeviceToHost, cuda_stream);
                         if (seq_scale_src != nullptr) {
@@ -1060,7 +1152,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 packed_token_offset += tokens_to_copy;
             }
 
-            this->SynchronizeWithEvent(cuda_stream, done_event);
+            this->SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
         });
     }
 
@@ -1103,7 +1195,8 @@ class HostPagedKVWorkerView : private LayerMapper {
         }
         auto producer_event = RecordProducerEvent();
 
-        return LaunchAsyncTask([this, physical_layer_idx,
+        return LaunchAsyncTask([this, host_mapping = pinned_mapping_,
+                                 physical_layer_idx,
                                  sequence_ids = std::move(sequence_ids),
                                  sequence_lengths = std::move(sequence_lengths),
                                  prepared_k, prepared_v, prepared_scales,
@@ -1111,6 +1204,14 @@ class HostPagedKVWorkerView : private LayerMapper {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
             worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kDeviceToHost);
+            worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
+            drain_guard.track(host_mapping);
+            drain_guard.track(
+                std::make_shared<decltype(prepared_k)>(prepared_k));
+            drain_guard.track(
+                std::make_shared<decltype(prepared_v)>(prepared_v));
+            drain_guard.track(
+                std::make_shared<decltype(prepared_scales)>(prepared_scales));
             this->WaitForProducerEvent(cuda_stream, *producer_event);
 
             const auto* k_base =
@@ -1157,6 +1258,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 std::byte* k_dst = layout_.KDataTokenAddress(
                     host_base, physical_layer_idx, location.page_idx,
                     location.page_offset_tokens);
+                drain_guard.arm();
                 EnqueueCopy(seq_k_src, k_dst, k_token_bytes,
                             CopyDirection::kDeviceToHost, cuda_stream);
 
@@ -1185,7 +1287,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 }
             }
 
-            this->SynchronizeWithEvent(cuda_stream, done_event);
+            this->SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
         });
     }
 
@@ -1406,18 +1508,26 @@ class HostPagedKVWorkerView : private LayerMapper {
         }
         // Record on the issuing thread after any scale/source preparation.
         auto producer_event = RecordProducerEvent();
-        return LaunchAsyncTask([this, pointer_slots = std::move(pointer_slots),
+        return LaunchAsyncTask([this, host_mapping = pinned_mapping_,
+                                 pointer_slots = std::move(pointer_slots),
                                  entries = std::move(entries), src_host,
                                  dst_host, copy_sizes, capacity,
                                  producer_event]() mutable {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
             worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kDeviceToHost);
+            worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
+            drain_guard.track(host_mapping);
+            drain_guard.track(
+                std::make_shared<decltype(pointer_slots)>(pointer_slots));
+            drain_guard.track(
+                std::make_shared<decltype(entries)>(entries));
             this->WaitForProducerEvent(cuda_stream, *producer_event);
+            drain_guard.arm();
             worker_detail::LaunchUvaPageCopyKernel(
                 src_host, dst_host, 0, static_cast<int>(capacity), cuda_stream,
                 copy_sizes);
-            this->SynchronizeWithEvent(cuda_stream, done_event);
+            this->SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
         });
     }
 
@@ -1693,7 +1803,8 @@ class HostPagedKVWorkerView : private LayerMapper {
         std::string op_name_string(op_name);
 
         return LaunchAsyncTask(
-            [this, physical_layer_idx, sequence_ids = std::move(sequence_ids),
+            [this, host_mapping = pinned_mapping_, physical_layer_idx,
+             sequence_ids = std::move(sequence_ids),
              raw_start_positions = std::move(raw_start_positions),
              token_counts = std::move(token_counts), prepared_k, prepared_v,
              prepared_scales, tokens_per_sequence, producer_event,
@@ -1702,6 +1813,14 @@ class HostPagedKVWorkerView : private LayerMapper {
                 worker_detail::ScopedCudaEvent done_event(logger_);
                 const auto cuda_stream =
                     CopyStream(CopyDirection::kDeviceToHost);
+                worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
+                drain_guard.track(host_mapping);
+                drain_guard.track(
+                    std::make_shared<decltype(prepared_k)>(prepared_k));
+                drain_guard.track(
+                    std::make_shared<decltype(prepared_v)>(prepared_v));
+                drain_guard.track(
+                    std::make_shared<decltype(prepared_scales)>(prepared_scales));
                 this->WaitForProducerEvent(cuda_stream, *producer_event);
 
                 const auto* k_base =
@@ -1774,6 +1893,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                             const std::byte* src =
                                 seq_k_src +
                                 relative_token_offset * k_token_bytes;
+                            drain_guard.arm();
                             EnqueueCopy(
                                 src, dst, chunk_tokens * k_token_bytes,
                                 CopyDirection::kDeviceToHost, cuda_stream);
@@ -1818,7 +1938,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                         }
                     }
                 }
-                this->SynchronizeWithEvent(cuda_stream, done_event);
+                this->SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
             });
     }
 
@@ -1892,30 +2012,23 @@ class HostPagedKVWorkerView : private LayerMapper {
             std::move(extents), static_cast<int64_t>(bytes),
             ::kMaxHostRegistrationBytes,
             static_cast<int64_t>(sysconf(_SC_PAGESIZE)));
-        pinned_segments_.clear();
-        pinned_segments_.reserve(segments.size());
-        try {
-            for (const auto& [seg_begin, seg_end] : segments) {
-                void* seg_base = static_cast<void*>(base + seg_begin);
-                worker_detail::RegisterPinnedRange(
-                    seg_base, static_cast<std::size_t>(seg_end - seg_begin),
-                    device_index_, logger_);
-                pinned_segments_.push_back(seg_base);
-            }
-        } catch (...) {
-            for (auto it = pinned_segments_.rbegin();
-                 it != pinned_segments_.rend(); ++it) {
-                worker_detail::UnregisterPinnedRange(*it, device_index_,
-                                                     logger_);
-            }
-            pinned_segments_.clear();
-            throw;
+        auto mapping = std::make_shared<worker_detail::PinnedHostMapping>(
+            backend_owner_, device_index_, logger_);
+        mapping->segments.reserve(segments.size());
+        // The lease unregisters any segments registered before an error.
+        for (const auto& [seg_begin, seg_end] : segments) {
+            void* seg_base = static_cast<void*>(base + seg_begin);
+            worker_detail::RegisterPinnedRange(
+                seg_base, static_cast<std::size_t>(seg_end - seg_begin),
+                device_index_, logger_);
+            mapping->segments.push_back(seg_base);
         }
         logger_->info(
             "Host KV registered {:.3f} GiB with CUDA in {} segment(s) of at "
             "most {} GiB",
             static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0),
             segments.size(), ::kMaxHostRegistrationBytes >> 30);
+        pinned_mapping_ = std::move(mapping);
         pinned_registered_ = true;
         pinned_base_ = static_cast<void*>(base);
         pinned_bytes_ = bytes;
@@ -1925,11 +2038,11 @@ class HostPagedKVWorkerView : private LayerMapper {
         if (!pinned_registered_) {
             return;
         }
-        for (auto it = pinned_segments_.rbegin(); it != pinned_segments_.rend();
-             ++it) {
-            worker_detail::UnregisterPinnedRange(*it, device_index_, logger_);
+        if (pinned_mapping_ && pinned_mapping_.use_count() == 1) {
+            // Preserve explicit shutdown errors when no task owns this lease.
+            pinned_mapping_->Unregister();
         }
-        pinned_segments_.clear();
+        pinned_mapping_.reset();
         pinned_registered_ = false;
         pinned_base_ = nullptr;
         pinned_bytes_ = 0;
@@ -2466,7 +2579,7 @@ class HostPagedKVWorkerView : private LayerMapper {
             kHasVCache && flattened_v_ptrs.has_value() ? 2 : 1, copy_entries);
         auto producer_event = RecordProducerEvent();
         return LaunchAsyncTask([
-            this,
+            this, host_mapping = pinned_mapping_,
             pointer_slots = std::move(pointer_slots),
             page_table = std::move(page_table),
             sequence_offsets = std::move(sequence_offsets),
@@ -2482,6 +2595,14 @@ class HostPagedKVWorkerView : private LayerMapper {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
             worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kHostToDevice);
+            worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
+            drain_guard.track(host_mapping);
+            drain_guard.track(
+                std::make_shared<decltype(pointer_slots)>(pointer_slots));
+            drain_guard.track(
+                std::make_shared<decltype(k_tensor)>(k_tensor));
+            drain_guard.track(
+                std::make_shared<decltype(v_tensor)>(v_tensor));
             this->WaitForProducerEvent(cuda_stream, *producer_event);
             const std::size_t k_page_bytes = layout_.KPageBytes();
             if (k_page_bytes == 0) {
@@ -2535,6 +2656,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 }
             }
 
+            drain_guard.arm();
             LaunchPlanFromPinned(k_plan, pointer_slots, 0, copy_entries,
                                  k_page_bytes, cuda_stream);
 
@@ -2550,7 +2672,7 @@ class HostPagedKVWorkerView : private LayerMapper {
             logger_->debug(
                 "{} completed (num_layers={}, total_pages={}, k_page_bytes={})",
                 op_name, num_layers, total_pages, k_page_bytes);
-            this->SynchronizeWithEvent(cuda_stream, done_event);
+            this->SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
         });
     }
 
@@ -3114,19 +3236,13 @@ class HostPagedKVWorkerView : private LayerMapper {
     }
 
     void SynchronizeWithEvent(
-        cudaStream_t stream, worker_detail::ScopedCudaEvent& event) const {
+        cudaStream_t stream, worker_detail::ScopedCudaEvent& event,
+        worker_detail::CopyStreamDrainGuard& drain_guard) const {
         // The caller creates the event before enqueue. On event failure,
         // drain the copy stream before the future can report an exception.
-        cudaError_t rec_err = cudaEventRecord(event.get(), stream);
-        if (rec_err != cudaSuccess) {
-            (void)cudaStreamSynchronize(stream);
-            CUDA_CHECK(rec_err);
-        }
-        cudaError_t sync_err = cudaEventSynchronize(event.get());
-        if (sync_err != cudaSuccess) {
-            (void)cudaStreamSynchronize(stream);
-            CUDA_CHECK(sync_err);
-        }
+        CUDA_CHECK(cudaEventRecord(event.get(), stream));
+        CUDA_CHECK(cudaEventSynchronize(event.get()));
+        drain_guard.disarm();
     }
 
     // Record the calling thread's current stream position so a copy stream
@@ -3158,12 +3274,13 @@ class HostPagedKVWorkerView : private LayerMapper {
     HostPagedKVConfig config_;
     HostPagedKVGeometry geometry_;
     Layout layout_;
-    HostPagedKVBackend backend_;
+    std::shared_ptr<HostPagedKVBackend> backend_owner_;
+    HostPagedKVBackend& backend_;
     std::shared_ptr<spdlog::logger> logger_;
     bool pinned_registered_ = false;
     void* pinned_base_ = nullptr;
     std::size_t pinned_bytes_ = 0;
-    std::vector<void*> pinned_segments_;
+    std::shared_ptr<worker_detail::PinnedHostMapping> pinned_mapping_;
     int device_index_ = -1;
     bool copy_streams_ready_ = false;
     std::optional<at::cuda::CUDAStream> h2d_stream_;

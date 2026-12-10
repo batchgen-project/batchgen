@@ -657,6 +657,23 @@ class PageBoundaryOutcome:
     watermark_triggered: bool
 
 
+def _drain_kv_append_tasks_bounded(
+    wait_pending_kv_append_tasks, *, deadline_check, shutdown_probe,
+) -> int:
+    """Drain with caller-owned bounds while preserving the unprobed count API."""
+    if deadline_check is not None or shutdown_probe is not None:
+        outcome = wait_pending_kv_append_tasks(
+            sync_distributed_errors=True,
+            defer_errors=True,
+            deadline_check=deadline_check,
+            cohort_shutdown_probe=shutdown_probe,
+        )
+        if getattr(outcome, "aborted_for_shutdown", False):
+            raise BoundedCollectiveShutdown("cohort shutdown during KV append drain")
+        return int(outcome.num_tasks) if hasattr(outcome, "num_tasks") else int(outcome)
+    return wait_pending_kv_append_tasks(sync_distributed_errors=True)
+
+
 def dispatch_page_boundary(
     *,
     decode_uuids,
@@ -700,7 +717,11 @@ def dispatch_page_boundary(
 
     # ========== PHASE 0: Wait for pending async operations ==========
     t0 = time.perf_counter()
-    timing.num_kv_append_tasks = wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    timing.num_kv_append_tasks = _drain_kv_append_tasks_bounded(
+        wait_pending_kv_append_tasks,
+        deadline_check=deadline_check,
+        shutdown_probe=shutdown_probe,
+    )
     timing.wait_kv_append_ms = (time.perf_counter() - t0) * 1000
 
     # Validate the entry UUID set before any conditional pending-load/empty
@@ -994,7 +1015,11 @@ def decide_after_page_boundary(
         # CRITICAL FIX: Wait for pending KV append tasks BEFORE going ON_HOLD!
         # Without this, KV data may not be fully written to host when sequences
         # are later resumed, causing KV corruption and gibberish output.
-        num_waited = wait_pending_kv_append_tasks(sync_distributed_errors=True)
+        num_waited = _drain_kv_append_tasks_bounded(
+            wait_pending_kv_append_tasks,
+            deadline_check=deadline_check,
+            shutdown_probe=shutdown_probe,
+        )
         if num_waited > 0:
             logging.info(
                 f"[WATERMARK-KV-SYNC] Rank {rank}: Waited for {num_waited} pending KV append tasks "
@@ -1883,55 +1908,72 @@ def finalize_decode_wave_interval(
     enable_host_kv_eviction: bool,
     multi_batch_diag: bool,
     finish_decode_interval: Callable[[], None],
-    poll_admissions: Callable[[], Any],
-    check_host_kv_watermark_trigger: Callable[[], bool],
-    put_sequences_on_hold: Callable[[List[str]], None],
+    poll_admissions: Callable[..., Any],
+    check_host_kv_watermark_trigger: Callable[..., bool],
+    put_sequences_on_hold: Callable[..., None],
+    torch_device=None,
+    deadline_check=None,
+    shutdown_probe=None,
+    disable_decode_watchdog=None,
 ) -> DecodeWaveExitOutcome:
     """Slot 16: finish decode interval, poll admissions, and break for prefill if triggered."""
-    finish_decode_interval()
-    dist.barrier()
-
-    if admission_queue is not None:
-        admitted = poll_admissions()
-        if admitted and rank == 0:
-            logging.info(f"[DECODE] Mid-cycle admission, total in batch: {len(global_batch)}")
-
-    has_pending = global_batch.has_queueing() or (
-        enable_host_kv_eviction and global_batch.has_evicted()
+    probe = make_wait_probe(
+        "finalize decode wave interval", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
     )
-    needs_prefill = has_pending and check_host_kv_watermark_trigger()
-    if needs_prefill:
-        if rank == 0:
-            num_queued = len(global_batch.get_sequences_by_status(SequenceStatus.QUEUEING))
-            num_evicted = (
-                len(global_batch.get_sequences_by_status(SequenceStatus.EVICTED))
-                if enable_host_kv_eviction
-                else 0
-            )
-            logging.info(
-                f"[DECODE] Breaking for prefill (watermark) - {num_queued} queued, {num_evicted} evicted"
-            )
-        in_decode_uuids = [
-            u for u in decode_uuids
-            if global_batch.get_sequence(u).status == SequenceStatus.IN_DECODE
-        ]
-        if multi_batch_diag and rank == 0 and in_decode_uuids:
-            sample = in_decode_uuids[:5]
-            for u in sample:
-                s = global_batch.get_sequence(u)
-                logging.info(
-                    f"[MULTI_DIAG] ON_HOLD transition: {u[:8]} gid={s.global_idx} "
-                    f"decoded={s.decoded_length} ctx={s.current_context_length} "
-                    f"prompt={s.prompt_length} gpu_pages={s.gpu_pages_allocated}"
-                )
-            logging.info(
-                f"[MULTI_DIAG] Putting {len(in_decode_uuids)} seqs ON_HOLD (decode_group={decode_group_idx})"
-            )
-        if in_decode_uuids:
-            put_sequences_on_hold(in_decode_uuids)
-        return DecodeWaveExitOutcome(break_for_prefill=True)
+    wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
+    try:
+        finish_decode_interval()
+        if probe is not None and probe():
+            raise BoundedCollectiveShutdown("cohort shutdown after finish_decode_interval")
+        if probe is None:
+            dist.barrier()
+        elif not bounded_barrier(device=torch_device or "cpu", probe=probe):
+            raise BoundedCollectiveShutdown("cohort shutdown during decode wave finalize barrier")
 
-    return DecodeWaveExitOutcome(break_for_prefill=False)
+        if admission_queue is not None:
+            admitted = poll_admissions(**wait_kwargs)
+            if admitted and rank == 0:
+                logging.info(f"[DECODE] Mid-cycle admission, total in batch: {len(global_batch)}")
+
+        has_pending = global_batch.has_queueing() or (
+            enable_host_kv_eviction and global_batch.has_evicted()
+        )
+        needs_prefill = has_pending and check_host_kv_watermark_trigger(**wait_kwargs)
+        if needs_prefill:
+            if rank == 0:
+                num_queued = len(global_batch.get_sequences_by_status(SequenceStatus.QUEUEING))
+                num_evicted = (
+                    len(global_batch.get_sequences_by_status(SequenceStatus.EVICTED))
+                    if enable_host_kv_eviction
+                    else 0
+                )
+                logging.info(
+                    f"[DECODE] Breaking for prefill (watermark) - {num_queued} queued, {num_evicted} evicted"
+                )
+            in_decode_uuids = [
+                u for u in decode_uuids
+                if global_batch.get_sequence(u).status == SequenceStatus.IN_DECODE
+            ]
+            if multi_batch_diag and rank == 0 and in_decode_uuids:
+                sample = in_decode_uuids[:5]
+                for u in sample:
+                    s = global_batch.get_sequence(u)
+                    logging.info(
+                        f"[MULTI_DIAG] ON_HOLD transition: {u[:8]} gid={s.global_idx} "
+                        f"decoded={s.decoded_length} ctx={s.current_context_length} "
+                        f"prompt={s.prompt_length} gpu_pages={s.gpu_pages_allocated}"
+                    )
+                logging.info(
+                    f"[MULTI_DIAG] Putting {len(in_decode_uuids)} seqs ON_HOLD (decode_group={decode_group_idx})"
+                )
+            if in_decode_uuids:
+                put_sequences_on_hold(in_decode_uuids, **wait_kwargs)
+            return DecodeWaveExitOutcome(break_for_prefill=True)
+
+        return DecodeWaveExitOutcome(break_for_prefill=False)
+    finally:
+        if disable_decode_watchdog is not None:
+            disable_decode_watchdog()
 
 
 def resolve_decode_step_rank_batch_size(

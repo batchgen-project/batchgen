@@ -382,7 +382,11 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
         )
 
     def wait_commit(self, handle, *, step_id, previous_step_id):
-        """Synchronize the side event only at an explicit boundary/teardown."""
+        """Blocking helper for tests; synchronizes the side event.
+
+        Production serving loops MUST use non-blocking ``poll_commit()`` under
+        ``_make_step_wait_deadline`` and a ``shutdown_probe``.
+        """
         self._check(handle, step_id, previous_step_id)
         if handle.commit is None:
             self._check_work_error(handle)

@@ -13,14 +13,15 @@ Verifies:
 from __future__ import annotations
 
 import ast
+import gc
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker import async_dma_channel
+from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.async_dma_channel import (
     DecodeRoundAsyncChannel,
     quiesce_decode_for_cohort_shutdown,
@@ -229,6 +230,7 @@ def _engine_wait(channel, synchronize, sleep=None):
           )),
           "time": SimpleNamespace(sleep=sleep or (lambda _: pytest.fail("unexpected sleep")))}
     import inspect
+
     from batchgen.worker.bounded_collective import drain_cuda_stream_bounded
     # Run the shared production drain against this fixture's CUDA event API.
     exec(compile(ast.parse(inspect.getsource(drain_cuda_stream_bounded)),
@@ -259,6 +261,54 @@ def test_engine_releases_append_sources_only_after_wait_and_device_sync():
     assert events == ["wait", "sync"]
     assert ref() is None
     assert not channel.has_pending_kv_appends()
+
+
+@pytest.mark.parametrize("failure", [None, "task", "sync"])
+def test_engine_append_drain_preserves_failed_tasks_and_native_resources(failure):
+    class Resource:
+        pass
+
+    class NativeTask:
+        def __init__(self):
+            self.native_resource = Resource()
+
+        def wait(self):
+            if failure == "task":
+                raise RuntimeError("native append failed")
+
+    channel = DecodeRoundAsyncChannel()
+    source = Resource()
+    task = NativeTask()
+    source_ref = weakref.ref(source)
+    task_ref = weakref.ref(task)
+    native_ref = weakref.ref(task.native_resource)
+    channel.record_kv_append(task, source, None)
+    del task, source
+
+    def synchronize(_device):
+        assert all(ref() is not None for ref in (source_ref, task_ref, native_ref))
+        if failure == "sync":
+            raise RuntimeError("device drain failed")
+
+    outcome = _engine_wait(channel, synchronize)(defer_errors=True)
+    assert outcome.num_tasks == 1
+    assert not channel.has_pending_kv_appends()
+    gc.collect()
+    if failure is None:
+        assert all(ref() is None for ref in (source_ref, task_ref, native_ref))
+        assert channel.failed_offload_keepalives == ()
+        channel.reset_round()
+    else:
+        assert all(ref() is not None for ref in (source_ref, task_ref, native_ref))
+        assert len(channel.failed_offload_keepalives) == 2
+        assert channel.failed_offload_keepalives[0] is source_ref()
+        assert channel.failed_offload_keepalives[1] is task_ref()
+        assert task_ref().native_resource is native_ref()
+        assert channel.take_deferred_wait_errors() == outcome.new_deferred_errors
+        with pytest.raises(RuntimeError, match="failed offload keepalives"):
+            channel.reset_round()
+        gc.collect()
+        assert all(ref() is not None for ref in (source_ref, task_ref, native_ref))
 
 
 def test_shutdown_reports_an_error_deferred_by_the_real_append_drain(caplog):

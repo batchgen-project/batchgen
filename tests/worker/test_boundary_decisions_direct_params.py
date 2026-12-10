@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 from queue import Empty
 from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -19,7 +20,7 @@ from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
-from batchgen.worker.bounded_collective import make_wait_probe
+from batchgen.worker.bounded_collective import BoundedCollectiveShutdown, make_wait_probe
 from batchgen.worker.admission.context import MoeCountsOutcome, WaitOutcome
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
 
@@ -471,6 +472,11 @@ def _outcome_return(control):
 class _BoundaryBody(ast.NodeTransformer):
     def visit_Call(self, node):
         node = self.generic_visit(node)
+        if ast.unparse(node.func) == "wait_pending_kv_append_tasks":
+            return ast.parse("""_drain_kv_append_tasks_bounded(
+                wait_pending_kv_append_tasks,
+                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+            """).body[0].value
         if ast.unparse(node.func) in {
             "integrate_pending_async_load", "put_sequences_on_hold", "poll_admissions",
             "sync_decode_moe_rank_counts", "host_capacity_due_all_ranks",
@@ -546,6 +552,66 @@ wait_kwargs = (dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe
 
 def test_boundary_decision_caller_order_and_wiring():
     _assert_caller(_tree(_WORKER_SOURCE))
+
+
+@pytest.fixture
+def watermark_inputs():
+    return dict(
+        watermark_triggered=True, timing=FastBoundaryTimingStats(),
+        decode_uuids=["live"], batch=[0], pending_async_task=None,
+        pending_load_uuids=[], pending_load_local=[], pending_load_global=[],
+        gpu_manager=None, force_host_boundary=False, new_tokens=torch.empty((1, 1)),
+        rank=1, global_batch_size=1, admission_queue=None, global_batch=Mock(),
+        host_kv_page_stats=None, cumulative_decode_iterations=1, cumulative_decode_boundaries=1,
+        wait_pending_kv_append_tasks=Mock(), integrate_pending_async_load=Mock(),
+        put_sequences_on_hold=Mock(), poll_admissions=Mock(), rebuild_page_table_for_batch=Mock(),
+        sync_decode_moe_rank_counts=Mock(), rebuild_input_tokens=Mock(),
+        host_capacity_due_all_ranks=Mock(),
+    )
+
+
+@pytest.mark.parametrize("hooks", ["deadline", "shutdown", "both"])
+@pytest.mark.parametrize("outcome", [3, WaitOutcome(3)])
+def test_watermark_bounded_kv_drain_extracts_task_count(watermark_inputs, caplog, hooks, outcome):
+    deadline = Mock() if hooks != "shutdown" else None
+    shutdown = Mock(return_value=False) if hooks != "deadline" else None
+    watermark_inputs["wait_pending_kv_append_tasks"].return_value = outcome
+    with caplog.at_level(logging.INFO):
+        result = decode_engine.decide_after_page_boundary(
+            **watermark_inputs, deadline_check=deadline, shutdown_probe=shutdown,
+        )
+    assert result.control == decode_engine._BOUNDARY_BREAK
+    assert "Waited for 3 pending KV append tasks" in caplog.text
+    watermark_inputs["wait_pending_kv_append_tasks"].assert_called_once_with(
+        sync_distributed_errors=True, defer_errors=True,
+        deadline_check=deadline, cohort_shutdown_probe=shutdown,
+    )
+    watermark_inputs["put_sequences_on_hold"].assert_called_once_with(
+        ["live"], deadline_check=deadline, shutdown_probe=shutdown,
+    )
+
+
+@pytest.mark.parametrize("abort", ["shutdown", "deadline"])
+def test_watermark_kv_drain_abort_precedes_hold_and_collectives(watermark_inputs, monkeypatch, abort):
+    wait = watermark_inputs["wait_pending_kv_append_tasks"]
+    deadline, shutdown = Mock(), Mock(return_value=False)
+    gather = Mock(side_effect=AssertionError("gather after aborted drain"))
+    monkeypatch.setattr(decode_engine.dist, "all_gather_object", gather)
+    if abort == "shutdown":
+        wait.return_value = WaitOutcome(2, aborted_for_shutdown=True)
+        error, message = BoundedCollectiveShutdown, "cohort shutdown during KV append drain"
+    else:
+        wait.side_effect = TimeoutError("KV deadline")
+        error, message = TimeoutError, "KV deadline"
+    with pytest.raises(error, match=message):
+        decode_engine.decide_after_page_boundary(
+            **watermark_inputs, deadline_check=deadline, shutdown_probe=shutdown,
+        )
+    wait.assert_called_once_with(sync_distributed_errors=True, defer_errors=True,
+                                 deadline_check=deadline, cohort_shutdown_probe=shutdown)
+    gather.assert_not_called()
+    for name in ("integrate_pending_async_load", "put_sequences_on_hold", "poll_admissions"):
+        watermark_inputs[name].assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["hold", "pending", "admission", "active"])
@@ -1408,7 +1474,8 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
         if mutation == "drop append drain":
             # Leave a valid mutant so the comparison fails on the missing drain.
             site, index = _statement_site(
-                helper, "num_waited = wait_pending_kv_append_tasks(sync_distributed_errors=True)"
+                helper, "num_waited = _drain_kv_append_tasks_bounded(wait_pending_kv_append_tasks, "
+                "deadline_check=deadline_check, shutdown_probe=shutdown_probe)"
             )
             site[index] = ast.parse("num_waited = 0").body[0]
         elif mutation == "make X3 conditional on vote":

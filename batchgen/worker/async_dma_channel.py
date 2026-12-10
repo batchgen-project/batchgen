@@ -214,6 +214,9 @@ class DecodeRoundAsyncChannel:
                 self._failed_offload_keepalives.extend(
                     tensor for tensor in slot.keepalive_tensors if tensor is not None
                 )
+                self._failed_offload_keepalives.extend(
+                    task for task in slot.tasks if task is not None
+                )
                 self.record_deferred_wait_errors(errors)
                 self._failed_offload_epochs.update(slot.row_epochs)
             else:
@@ -287,9 +290,12 @@ class DecodeRoundAsyncChannel:
         return len(self._pending_kv_append_tasks)
 
     def retain_failed_kv_append_keepalives(self) -> int:
-        """Pin failed append sources before clearing the pending queues."""
+        """Pin failed append sources and tasks; return the source tensor count."""
         tensors = [tensor for tensor in self._pending_kv_append_tensors if tensor is not None]
         self._failed_offload_keepalives.extend(tensors)
+        self._failed_offload_keepalives.extend(
+            task for task in self._pending_kv_append_tasks if task is not None
+        )
         return len(tensors)
 
     def clear_pending_kv_appends(self) -> None:

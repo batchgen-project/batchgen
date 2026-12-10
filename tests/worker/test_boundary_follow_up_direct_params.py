@@ -201,7 +201,8 @@ def _assert_caller_order(tree):
     assert isinstance(watermark, ast.If)
     assert ast.unparse(watermark.test) == "watermark_triggered"
     assert ast.unparse(watermark.body[0]) == (
-        "num_waited = wait_pending_kv_append_tasks(sync_distributed_errors=True)"
+        "num_waited = _drain_kv_append_tasks_bounded(wait_pending_kv_append_tasks, "
+        "deadline_check=deadline_check, shutdown_probe=shutdown_probe)"
     )
 
 
@@ -409,8 +410,13 @@ class _BoundaryWorker:
         if self.failure is not None:
             raise self.failure
 
-    def _wait_pending_kv_append_tasks(self, *, sync_distributed_errors):
+    def _wait_pending_kv_append_tasks(
+        self, *, sync_distributed_errors, defer_errors, deadline_check, cohort_shutdown_probe,
+    ):
         assert sync_distributed_errors is True
+        assert defer_errors is True
+        assert callable(deadline_check)
+        assert cohort_shutdown_probe == self._cohort_shutdown_requested
         self.events.append("watermark")
         return 0
 
