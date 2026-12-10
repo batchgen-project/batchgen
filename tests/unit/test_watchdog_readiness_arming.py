@@ -1691,6 +1691,7 @@ def test_direct_serve_preflight_failure_with_held_handler_and_full_stderr(tmp_pa
 
 
 _REAL_ENTRYPOINT_SCRIPT = r'''
+import contextlib
 import importlib
 import io
 import logging
@@ -1715,7 +1716,15 @@ def stub(name, **attrs):
 stub("batchgen", __path__=[str(tu.REPO_ROOT / "batchgen")])
 stub("batchgen.server", __path__=[str(tu.REPO_ROOT / "batchgen" / "server")])
 stub("torch")
-stub("batchgen.kernel_compat", check_kernels_version=lambda: None,
+def check_kernels_version():
+    assert process._exit_finalizer_config is not None
+    assert "batchgen.server.server_args" not in sys.modules
+    (markers / "kernel-checked").write_text("bounded finalizer armed before native imports")
+    if failure == "check_kernels_version":
+        (markers / "injected").write_text(failure)
+        raise RuntimeError("stale kernels")
+
+stub("batchgen.kernel_compat", check_kernels_version=check_kernels_version,
      check_flashinfer_version=lambda: None)
 stub("batchgen.composition_root", ensure_kv_catalog_initialized=lambda: None,
      list_spec_algorithms=lambda: (), get_model_launch_capabilities=lambda _: None,
@@ -1723,8 +1732,11 @@ stub("batchgen.composition_root", ensure_kv_catalog_initialized=lambda: None,
      resolve_serving_spec_settings=lambda *a: None,
      validate_decode_options=lambda *a: None,
      verify_published_distributed_weight_store=lambda *a: None)
-entry = importlib.import_module("batchgen.launch_http_server")
 process = importlib.import_module("batchgen.eventlog.process")
+entry = importlib.import_module("batchgen.launch_http_server")
+assert entry.prepare_server_args is None
+assert "batchgen.server.server_args" not in sys.modules
+assert not (markers / "kernel-checked").exists()
 
 def hold_handler(name):
     target = logging.getLogger(name)
@@ -1753,14 +1765,27 @@ def fill_stderr():
     finally:
         os.set_blocking(2, True)
 
+def hold_logging_lock():
+    held = threading.Event()
+
+    def hold():
+        logging._lock.acquire()
+        held.set()
+        threading.Event().wait()  # Intentionally never released, even at exit.
+
+    threading.Thread(target=hold, daemon=True).start()
+    assert held.wait(timeout=1)
+    (markers / "logging-lock-held").write_text("held")
+
 if failure == "argparse":
-    assert entry.prepare_server_args.__module__ == "batchgen.server.server_args"
     sys.argv = ["launch_http_server"]
     fill_stderr()
     (markers / "sink-ready").write_text("full stderr")
     try:
         entry.main()
     except SystemExit as exc:
+        parser = sys.modules["batchgen.server.server_args"].prepare_server_args
+        assert parser.__module__ == "batchgen.server.server_args"
         (markers / "body-code").write_text(str(exc.code))
         raise
 elif failure.startswith("readiness_"):
@@ -1768,8 +1793,37 @@ elif failure.startswith("readiness_"):
     # No GPUs or nvidia-smi are needed; the real probe reports the missing
     # executable, while a missing checkpoint path guarantees a refusal.
     os.environ["PATH"] = str(markers)
-    name = "batchgen.launch_readiness" if failure.endswith("local") else ""
-    hold_handler(name)
+    readiness = sys.modules["batchgen.launch_readiness"]
+    original_logger = readiness.logger
+    if failure.startswith("readiness_logging_lock_"):
+        # Keep the launcher's earlier INFO emissions healthy, with a warm
+        # root cache. The preflight must exercise the proxy's own daemon
+        # dispatch rather than merely skip an already exhausted thread cap.
+        root = logging.getLogger()
+        root.handlers = [logging.NullHandler()]
+        root.setLevel(logging.INFO)
+        assert root.isEnabledFor(logging.INFO)
+        original_logger.setLevel(logging.INFO)
+        original_logger._cache.clear()
+        assert root.isEnabledFor(logging.INFO)
+        if failure.endswith("before"):
+            hold_logging_lock()
+        else:
+            original_bound = entry.bound_logger_emissions
+
+            @contextlib.contextmanager
+            def bound_then_hold(*args, **kwargs):
+                with original_bound(*args, **kwargs):
+                    assert isinstance(readiness.logger, process._BoundedLoggerProxy)
+                    assert not any(thread.is_alive() for thread in process._bounded_log_threads)
+                    assert logging.INFO not in original_logger._cache
+                    hold_logging_lock()
+                    yield
+
+            entry.bound_logger_emissions = bound_then_hold
+    else:
+        name = "batchgen.launch_readiness" if failure.endswith("local") else ""
+        hold_handler(name)
     fill_stderr()
     (markers / "sink-ready").write_text("held handler and full stderr")
     args = SimpleNamespace(model="test", listen_ip="127.0.0.1", listen_port=None,
@@ -1777,26 +1831,32 @@ elif failure.startswith("readiness_"):
     try:
         entry._serve(args)
     except SystemExit as exc:
+        assert readiness.logger is original_logger
         (markers / "body-code").write_text(str(exc.code))
         raise
 else:
-    # Leave stderr readable for the real unhandled traceback. A permanently
-    # held handler forces the bounded atexit finalizer to use its saved code.
+    # Both the traceback printer and finalization face real blocked sinks.
     hold_handler("")
-    (markers / "sink-ready").write_text("held handler")
+    fill_stderr()
+    (markers / "sink-ready").write_text("held handler and full stderr")
     args = SimpleNamespace(node_rank=0, log_dir=str(markers), log_level="INFO",
                            runtime_identity=SimpleNamespace(run_id="a" * 32))
     entry.prepare_server_args = lambda: args
 
     def fail(*args, **kwargs):
         (markers / "injected").write_text(failure)
+        if failure == "non_int_system_exit":
+            raise SystemExit("bad startup config")
         raise PermissionError("initialization denied")
 
-    setattr(entry, failure, fail)
+    if failure != "check_kernels_version":
+        setattr(entry, "ensure_kv_catalog_initialized" if failure == "non_int_system_exit"
+                else failure, fail)
     try:
         entry.main()
-    except PermissionError:
-        (markers / "body-code").write_text(str(process.last_recorded_exit_code()))
+    except SystemExit as exc:
+        assert exc.code == process.last_recorded_exit_code() == 1
+        (markers / "body-code").write_text(str(exc.code))
         raise
 raise AssertionError("entrypoint must not return")
 '''
@@ -1806,6 +1866,10 @@ raise AssertionError("entrypoint must not return")
     ("argparse", 2),
     ("readiness_local", 1),
     ("readiness_root", 1),
+    ("readiness_logging_lock_before", 1),
+    ("readiness_logging_lock_after", 1),
+    ("check_kernels_version", 1),
+    ("non_int_system_exit", 1),
     ("ensure_kv_catalog_initialized", 1),
     ("new_run_identity", 1),
     ("configure_process", 1),
@@ -1826,9 +1890,121 @@ def test_real_entrypoint_failure_exits_with_blocked_output(tmp_path, failure, ex
         assert elapsed < 3
         assert (tmp_path / "sink-ready").exists()
         assert (tmp_path / "body-code").read_text() == str(expected)
-        if failure in ("ensure_kv_catalog_initialized", "new_run_identity", "configure_process"):
+        if failure.startswith("readiness_logging_lock_"):
+            assert (tmp_path / "logging-lock-held").exists()
+        if not failure.startswith("readiness_"):
+            assert (tmp_path / "kernel-checked").exists()
+        if failure not in ("argparse",) and not failure.startswith("readiness_"):
             assert (tmp_path / "injected").read_text() == failure
-            assert b"PermissionError: initialization denied" in stderr
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=2)
+
+
+_STARTUP_TIMEOUT_SCRIPT = r'''
+import io
+import logging
+import os
+import runpy
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+test_file, marker_dir, blocked_log = sys.argv[1:]
+markers = Path(marker_dir)
+namespace = runpy.run_path(test_file)
+patch = pytest.MonkeyPatch()
+http = namespace["_load_http_server_module"](patch)
+
+def record(name):
+    (markers / name).write_text("done")
+
+def stall_worker():
+    record("worker-started")
+    threading.Event().wait()  # The real watchdog must end this process.
+
+http.WorkerManager = Mock(return_value=Mock(start=stall_worker))
+http.StorageManager = Mock(return_value=Mock(fail_orphaned_batches=lambda _: []))
+http.BatchScheduler = Mock(return_value=Mock())
+
+class TraceLogs(logging.Filter):
+    def filter(self, event):
+        if event.msg.startswith("Startup watchdog started"):
+            record("initial-log")
+        elif event.msg == "Starting BatchGen HTTP server.":
+            record("pre-serve-log")
+        return True
+
+class BlockError(logging.Handler):
+    def emit(self, event):
+        if event.levelno >= logging.ERROR:
+            record("timeout-log")
+            os.write(2, b"timeout error into full stderr")
+            raise AssertionError("stderr must remain full")
+
+handler = logging.StreamHandler(io.StringIO()) if blocked_log == "initial" else BlockError()
+handler.addFilter(TraceLogs())
+http.logger.handlers = [handler]
+http.logger.propagate = False
+http.logger.setLevel(logging.INFO)
+if blocked_log == "initial":
+    held = threading.Event()
+
+    def hold():
+        with handler.lock:
+            held.set()
+            threading.Event().wait()  # Never released, including at exit.
+
+    threading.Thread(target=hold, daemon=True).start()
+    assert held.wait(timeout=1)
+    record("handler-held")
+
+os.set_blocking(2, False)
+try:
+    for chunk in (b"x" * 4096, b"x"):
+        while True:
+            try:
+                os.write(2, chunk)
+            except BlockingIOError:
+                break
+finally:
+    os.set_blocking(2, True)
+record("pipes-full")
+args = SimpleNamespace(startup_timeout=0.3, listen_ip="127.0.0.1", listen_port=0,
+                       storage_path=str(markers), node_rank=0, incremental_output_dir=None,
+                       prefix_cache_debug_stats=False, model="test", watchdog_timeout=None)
+# Real FastAPI/uvicorn/lifespan, watchdog timing, bounded diagnostics and
+# exit_process; no signal, test-side os._exit, or shortened diagnostic budget.
+http.launch_server(args)
+raise AssertionError("stalled startup must not return")
+'''
+
+
+@pytest.mark.parametrize("blocked_log", ["initial", "timeout"])
+def test_real_startup_watchdog_exits_with_blocked_log_and_full_stderr(tmp_path, blocked_log):
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _STARTUP_TIMEOUT_SCRIPT, str(Path(__file__).resolve()),
+         str(tmp_path), blocked_log],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        proc.wait(timeout=5)  # No pipe reader or external termination signal.
+        elapsed = time.monotonic() - started
+        stdout, stderr = proc.communicate(timeout=1)
+        assert proc.returncode == 1, (proc.returncode, stdout, stderr)
+        assert elapsed < 5
+        for marker in ("pipes-full", "worker-started"):
+            assert (tmp_path / marker).exists(), marker
+        # Concurrent startup emissions may skip one diagnostic under the
+        # registry's nonblocking lock. At least one must actually hit the sink.
+        assert (tmp_path / "initial-log").exists() or (tmp_path / "pre-serve-log").exists()
+        assert (tmp_path / ("handler-held" if blocked_log == "initial" else "timeout-log")).exists()
     finally:
         if proc.poll() is None:
             proc.kill()

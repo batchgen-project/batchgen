@@ -578,16 +578,21 @@ def test_stream_and_preflight_logging_share_thread_cap_and_restore_dispatch(monk
     monkeypatch.setattr(logger, "propagate", False)
     logger.setLevel(logging.INFO)
     original = logger.callHandlers
+    module = types.ModuleType(logger.name)
+    module.logger = logger
+    monkeypatch.setitem(sys.modules, module.__name__, module)
     try:
         assert not ls.write_stream_bounded(BlockedStream(), "stderr", timeout_s=0.01)
         with pytest.raises(RuntimeError, match="preflight failed"):
-            with ls.bound_logger_emissions((logger.name,), timeout_s=0.01):
-                logger.error("refusal")
+            with ls.bound_logger_emissions((module.__name__,), timeout_s=0.01):
+                assert isinstance(module.logger, ls._BoundedLoggerProxy)
+                module.logger.error("refusal")
                 # The blocked stream and logger have used both slots.
                 assert not ls.log_bounded(logging.ERROR, "third emission", timeout_s=0.01)
                 raise RuntimeError("preflight failed")
         assert logger.callHandlers == original
         assert "callHandlers" not in logger.__dict__
+        assert module.logger is logger
         assert len(entered) == 2
         assert all(thread.daemon and thread.is_alive() for thread in entered)
     finally:
@@ -602,18 +607,144 @@ def test_stream_and_preflight_logging_share_thread_cap_and_restore_dispatch(monk
 
 
 def test_bound_logger_emissions_restores_each_custom_dispatch(monkeypatch):
-    targets = [logging.getLogger(f"batchgen.test.preflight.{index}") for index in range(2)]
+    targets = [types.ModuleType(f"batchgen.test.preflight.{index}") for index in range(2)]
     records = [[], []]
     originals = [records[0].append, records[1].append]
+    loggers = []
     for target, original in zip(targets, originals):
-        monkeypatch.setattr(target, "callHandlers", original)
-    with ls.bound_logger_emissions(tuple(target.name for target in targets)):
+        target.logger = logging.getLogger(target.__name__)
+        loggers.append(target.logger)
+        monkeypatch.setattr(target.logger, "callHandlers", original)
+        monkeypatch.setitem(sys.modules, target.__name__, target)
+    # Accept both module objects and names; unloaded/logger-less modules do
+    # not require lookup in the logging registry.
+    with ls.bound_logger_emissions((targets[0], targets[1].__name__,
+                                    "batchgen.test.unloaded", types.ModuleType("no_logger"))):
+        proxies = [target.logger for target in targets]
+        assert all(isinstance(proxy, ls._BoundedLoggerProxy) for proxy in proxies)
+        with ls.bound_logger_emissions(targets):
+            assert all(target.logger is not proxy for target, proxy in zip(targets, proxies))
+        assert all(target.logger is proxy for target, proxy in zip(targets, proxies))
         for target in targets:
-            target.warning("refused by %s", target.name)
+            target.logger.warning("refused by %s", target.__name__)
     assert [[record.name for record in group] for group in records] == [
-        [target.name] for target in targets
+        [target.__name__] for target in targets
     ]
-    assert [target.callHandlers for target in targets] == originals
+    assert all(target.logger is original for target, original in zip(targets, loggers))
+    assert [target.logger.callHandlers for target in targets] == originals
+
+
+@pytest.mark.parametrize("hold_when", ["before", "after"])
+def test_bound_logger_emissions_never_waits_for_logging_lock(monkeypatch, hold_when):
+    monkeypatch.setattr(ls, "_bounded_log_threads", [])
+    module = types.ModuleType(f"batchgen.test.locked-preflight.{hold_when}")
+    original = module.logger = logging.getLogger(module.__name__)
+    original.setLevel(logging.INFO)
+    monkeypatch.setattr(original, "handlers", [logging.NullHandler()])
+    monkeypatch.setattr(original, "propagate", False)
+    assert logging.INFO not in original._cache
+    acquire, held, release, done = (threading.Event() for _ in range(4))
+    errors = []
+
+    def hold():
+        acquire.wait()
+        logging._lock.acquire()
+        try:
+            held.set()
+            release.wait()
+        finally:
+            logging._lock.release()
+
+    def call():
+        try:
+            with ls.bound_logger_emissions((module,), timeout_s=0.02):
+                if hold_when == "after":
+                    acquire.set()
+                    assert held.wait(timeout=1)
+                module.logger.info("first INFO with an empty level cache")
+                assert module.logger.isEnabledFor(logging.INFO) is False
+                module.logger.exception("no free diagnostic slot")
+            assert module.logger is original
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    caller = threading.Thread(target=call, daemon=True)
+    holder.start()
+    try:
+        if hold_when == "before":
+            acquire.set()
+            assert held.wait(timeout=1)
+        started = time.monotonic()
+        caller.start()
+        assert done.wait(timeout=0.5), "caller blocked on logging._lock"
+        assert time.monotonic() - started < 0.5
+        assert not errors
+        assert held.is_set() and holder.is_alive()
+        assert module.logger is original
+    finally:
+        # Even a regression/assertion failure must release the real global
+        # lock before pytest or its own logging cleanup tries to acquire it.
+        acquire.set()
+        release.set()
+        for thread in (holder, caller):
+            if thread.ident is not None:
+                thread.join(timeout=1)
+                assert not thread.is_alive()
+        for thread in ls._bounded_log_threads:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+        original.setLevel(logging.NOTSET)
+
+
+def test_bounded_logger_methods_and_exception_context(monkeypatch):
+    module = types.ModuleType("batchgen.test.proxy-methods")
+    original = module.logger = logging.getLogger(module.__name__)
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    monkeypatch.setattr(original, "handlers", [Capture()])
+    monkeypatch.setattr(original, "propagate", False)
+    original.setLevel(logging.DEBUG)
+    try:
+        with ls.bound_logger_emissions((module,)):
+            assert module.logger.isEnabledFor(logging.DEBUG) is True
+            assert module.logger.isEnabledFor(logging.NOTSET) is False
+            for method in ("debug", "info", "warning", "error", "critical"):
+                getattr(module.logger, method)("%s message", method, extra={"probe": method})
+            module.logger.log(logging.INFO, "generic %s", "message")
+            try:
+                raise ValueError("active preflight error")
+            except ValueError as exc:
+                snapshot = sys.exc_info()
+                module.logger.exception("default")
+                module.logger.exception("true", exc_info=True)
+                module.logger.exception("tuple", exc_info=snapshot)
+                module.logger.exception("instance", exc_info=exc)
+                module.logger.exception("false", exc_info=False)
+                module.logger.error("error with traceback", exc_info=True)
+        assert module.logger is original
+        assert [record.levelno for record in records[:6]] == [10, 20, 30, 40, 50, 20]
+        assert [record.probe for record in records[:5]] == [
+            "debug", "info", "warning", "error", "critical",
+        ]
+        assert records[5].getMessage() == "generic message"
+        for record in [*records[6:10], records[11]]:
+            assert record.exc_info == snapshot
+            assert "ValueError: active preflight error" in logging.Formatter().format(record)
+        assert records[10].exc_info is False
+        assert all(record.thread != threading.get_ident() for record in records)
+        # A failed level check must not look like an enabled logger.
+        monkeypatch.setattr(original, "isEnabledFor", lambda _: 1 / 0)
+        with ls.bound_logger_emissions((module,)):
+            assert module.logger.isEnabledFor(logging.INFO) is False
+    finally:
+        original.setLevel(logging.NOTSET)
 
 
 @pytest.mark.parametrize("failure", ["callback", "thread_start", "registry_lock"])

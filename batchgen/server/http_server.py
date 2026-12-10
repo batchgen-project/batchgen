@@ -919,23 +919,36 @@ def launch_server(server_args: ServerArgs) -> None:
     # and force-exit the process with exit code 1. The caller (shell, systemd,
     # K8s) sees the non-zero exit code and error logs.
     if server_args.startup_timeout is not None:
+        startup_deadline = time.monotonic() + server_args.startup_timeout
+
         def _startup_watchdog():
-            logger.info(
+            _emit_shutdown_log(lambda: logger.info(
                 "Startup watchdog started (timeout=%ss, pid=%s).",
                 server_args.startup_timeout, os.getpid(),
-            )
-            deadline = time.monotonic() + server_args.startup_timeout
-            while time.monotonic() < deadline:
+            ))
+            while True:
                 if health_state.is_startup_complete():
-                    logger.info("Startup completed successfully.")
+                    _emit_shutdown_log(lambda: logger.info("Startup completed successfully."))
                     return
-                time.sleep(1.0)
+                remaining = startup_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(1.0, remaining))
             if not health_state.is_startup_complete():
-                logger.error(
-                    "Server failed to start within %ss. Exiting with code 1.",
-                    server_args.startup_timeout,
-                )
-                exit_process(1, "startup timeout", logger=logger)
+                try:
+                    _emit_shutdown_log(lambda: logger.error(
+                        "Server failed to start within %ss. Exiting with code 1.",
+                        server_args.startup_timeout,
+                    ))
+                finally:
+                    exit_process(
+                        1,
+                        "startup timeout",
+                        logger=logger,
+                        flush_timeout_s=min(
+                            2.0, max(_SHUTDOWN_LOG_TIMEOUT_S, server_args.startup_timeout),
+                        ),
+                    )
 
         t = threading.Thread(target=_startup_watchdog, daemon=True)
         t.start()
@@ -996,7 +1009,7 @@ def launch_server(server_args: ServerArgs) -> None:
         threading.Thread(
             target=_shutdown_escalation_guard, name="shutdown-escalation", daemon=True,
         ).start()
-        logger.info("Starting BatchGen HTTP server.")
+        _emit_shutdown_log(lambda: logger.info("Starting BatchGen HTTP server."))
         config = uvicorn.Config(
             app,
             host=server_args.listen_ip,

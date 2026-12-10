@@ -26,8 +26,9 @@ import os
 import sys
 import threading
 import time
+import types
 from dataclasses import dataclass
-from typing import Callable, Iterator, NoReturn, Optional, Tuple
+from typing import Callable, Iterable, Iterator, NoReturn, Optional, Tuple
 
 from batchgen import eventlog
 from batchgen.eventlog import schema
@@ -273,28 +274,70 @@ def capture_and_flush_stdio_bounded(*, timeout_s: float = 0.25) -> Iterator[None
                 write_stream_bounded(stream, text, timeout_s=timeout_s)
 
 
+class _BoundedLoggerProxy:
+    """Keep all logging locks, including logger lookup and level caches, off callers."""
+
+    def __init__(self, logger_name: str, *, timeout_s: float = 0.25):
+        self._name = logger_name
+        self._timeout_s = max(0.0, timeout_s)
+
+    def _emit(self, method_name: str, *args, **kwargs) -> None:
+        # Exception state is thread-local. Preserve explicit tuples/instances
+        # and capture True here, before moving the emission to a daemon.
+        if kwargs.get("exc_info") is True:
+            kwargs = {**kwargs, "exc_info": sys.exc_info()}
+        _emit_bounded_task(
+            lambda: getattr(logging.getLogger(self._name), method_name)(*args, **kwargs),
+            name="preflight-log", timeout_s=self._timeout_s,
+        )
+
+    def log(self, level, msg, *args, **kwargs) -> None:
+        self._emit("log", level, msg, *args, **kwargs)
+
+    def debug(self, msg, *args, **kwargs) -> None:
+        self._emit("debug", msg, *args, **kwargs)
+
+    def info(self, msg, *args, **kwargs) -> None:
+        self._emit("info", msg, *args, **kwargs)
+
+    def warning(self, msg, *args, **kwargs) -> None:
+        self._emit("warning", msg, *args, **kwargs)
+
+    def error(self, msg, *args, **kwargs) -> None:
+        self._emit("error", msg, *args, **kwargs)
+
+    def critical(self, msg, *args, **kwargs) -> None:
+        self._emit("critical", msg, *args, **kwargs)
+
+    def exception(self, msg, *args, **kwargs) -> None:
+        kwargs.setdefault("exc_info", True)
+        self._emit("exception", msg, *args, **kwargs)
+
+    def isEnabledFor(self, level) -> bool:
+        enabled = False
+
+        def check() -> None:
+            nonlocal enabled
+            enabled = logging.getLogger(self._name).isEnabledFor(level)
+
+        completed = _emit_bounded_task(
+            check, name="preflight-log", timeout_s=self._timeout_s,
+        )
+        return enabled if completed else False
+
+
 @contextlib.contextmanager
 def bound_logger_emissions(
-    logger_names: Tuple[str, ...], *, timeout_s: float = 0.25,
+    targets: Iterable[types.ModuleType | str], *, timeout_s: float = 0.25,
 ) -> Iterator[None]:
-    """Bound preflight handler dispatch, including handlers on ancestor loggers."""
+    """Temporarily bound each loaded preflight module's entire logging operation."""
     with contextlib.ExitStack() as restore:
-        for name in logger_names:
-            target = logging.getLogger(name)
-            orig_call = target.callHandlers
-            # Preserve whether dispatch was inherited or overridden on this
-            # instance, including when these scopes nest.
-            if "callHandlers" in target.__dict__:
-                restore.callback(setattr, target, "callHandlers", orig_call)
-            else:
-                restore.callback(delattr, target, "callHandlers")
-
-            def call_handlers(record, orig_call=orig_call):
-                _emit_bounded_task(
-                    lambda: orig_call(record), name="preflight-log", timeout_s=timeout_s,
-                )
-
-            target.callHandlers = call_handlers
+        for target in targets:
+            module = target if isinstance(target, types.ModuleType) else sys.modules.get(target)
+            if module is None or "logger" not in module.__dict__:
+                continue
+            restore.callback(setattr, module, "logger", module.logger)
+            module.logger = _BoundedLoggerProxy(module.__name__, timeout_s=timeout_s)
         yield
 
 

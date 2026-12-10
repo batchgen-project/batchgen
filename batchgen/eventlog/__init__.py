@@ -358,6 +358,13 @@ def shutdown(timeout_s: float | None = None) -> bool:
         _run_bounded_close("eventlog-handler-close", state.handler.close, deadline)
         return False
 
+    # Close the local JSONL sink before console_handler so a wedged stderr pipe
+    # does not consume the shared deadline before buffered file records flush.
+    jsonl_ok = True
+    if state.jsonl_handler is not None:
+        jsonl_ok = _run_bounded_close(
+            "eventlog-jsonl-close", state.jsonl_handler.close, deadline,
+        )
     console_ok = True
     if state.console_handler is not None:
         def close_console() -> None:
@@ -366,11 +373,6 @@ def shutdown(timeout_s: float | None = None) -> bool:
 
         console_ok = _run_bounded_close(
             "eventlog-console-close", close_console, deadline,
-        )
-    jsonl_ok = True
-    if state.jsonl_handler is not None:
-        jsonl_ok = _run_bounded_close(
-            "eventlog-jsonl-close", state.jsonl_handler.close, deadline,
         )
     handler_ok = _run_bounded_close(
         "eventlog-handler-close", state.handler.close, deadline,

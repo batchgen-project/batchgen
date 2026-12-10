@@ -26,12 +26,9 @@ MODULE_CONTRACT = {
 
 import logging
 import sys
+import traceback
 
 from batchgen.kernel_compat import check_kernels_version
-
-# Before the imports below: server_args already loads batchgen_kernels
-# extensions, and a stale kernels package must fail on its version check.
-check_kernels_version()
 
 from batchgen.composition_root import ensure_kv_catalog_initialized
 from batchgen.eventlog.process import (
@@ -43,8 +40,8 @@ from batchgen.eventlog.process import (
     record_exit_code,
     new_run_identity,
     recording_exit,
+    write_stream_bounded,
 )
-from batchgen.server.server_args import prepare_server_args
 from batchgen.host_memory_preflight import (
     HostMemoryPlanError,
     run_host_memory_preflight,
@@ -53,15 +50,30 @@ from batchgen.launch_readiness import LaunchReadinessError, run_launch_readiness
 from batchgen.runtime_preflight import RuntimePreflightError, run_runtime_preflight
 
 
+# Keep argument parsing injectable without importing native extensions before
+# main() arms bounded exit handling and checks the kernels package version.
+prepare_server_args = None
+
+
+def _load_prepare_server_args():
+    from batchgen.server.server_args import prepare_server_args
+
+    return prepare_server_args
+
+
 def main():
-    install_bounded_exit_finalizer(timeout_s=0.25)
     try:
+        install_bounded_exit_finalizer(timeout_s=0.25)
+        check_kernels_version()
+        prepare_server_args_fn = (
+            prepare_server_args if prepare_server_args is not None else _load_prepare_server_args()
+        )
         ensure_kv_catalog_initialized()
         # argparse prints before raising SystemExit. Capture its output so a
         # full pipe cannot prevent status recording and bounded finalization.
         try:
             with capture_and_flush_stdio_bounded(timeout_s=0.25):
-                server_args = prepare_server_args()
+                server_args = prepare_server_args_fn()
         except ValueError as exc:
             record_exit_code(1)
             log_bounded(logging.ERROR, "Invalid arguments: %s", exc)
@@ -94,12 +106,17 @@ def main():
         with recording_exit():
             _serve(server_args)
     except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-        record_exit_code(code)
-        raise
+        if exc.code is None or isinstance(exc.code, int):
+            code = 0 if exc.code is None else int(exc.code)
+            record_exit_code(code)
+            raise SystemExit(code) from None
+        record_exit_code(1)
+        write_stream_bounded(sys.stderr, f"{exc.code}\n", timeout_s=0.25)
+        raise SystemExit(1) from None
     except BaseException:
         record_exit_code(1)
-        raise
+        write_stream_bounded(sys.stderr, traceback.format_exc(), timeout_s=0.25)
+        raise SystemExit(1) from None
 
 
 def _serve(server_args) -> None:
