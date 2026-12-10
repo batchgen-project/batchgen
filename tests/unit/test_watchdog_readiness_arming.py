@@ -28,6 +28,8 @@ start disabled and count only inside decode loops.
 """
 
 import ast
+import asyncio
+import importlib
 import importlib.util
 import io
 import logging
@@ -38,7 +40,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -411,6 +413,74 @@ def test_disable_restores_activity_when_the_body_raises():
     with pytest.raises(ValueError, match="body failure"):
         with watchdog.disable():
             raise ValueError("body failure")
+    assert watchdog.is_active
+
+
+@pytest.mark.parametrize("body_raises", [False, True])
+def test_disable_rearms_real_monitor_after_long_silence(monkeypatch, body_raises):
+    wd = _load_watchdog_module()
+    parent = Mock()
+    monkeypatch.setattr(wd.psutil, "Process", lambda: SimpleNamespace(parent=lambda: parent))
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers", lambda: None)
+    # Remove diagnostic grace so a stale re-arm fires inside the observation
+    # window, rather than concealing the defect until another timeout passes.
+    monkeypatch.setattr(wd, "DEFAULT_TERMINATION_GRACE_S", 0)
+    stop = threading.Event()
+    polling = threading.Event()
+    monitor = []
+
+    class StopMonitor(BaseException):
+        pass
+
+    def sleep(seconds):
+        polling.set()
+        if stop.wait(seconds):
+            raise StopMonitor()
+
+    def run(raw):
+        monitor.append(threading.current_thread())
+        try:
+            raw._watchdog_once()
+        except StopMonitor:
+            pass
+
+    monkeypatch.setattr(wd, "time", SimpleNamespace(perf_counter=time.perf_counter, sleep=sleep))
+    monkeypatch.setattr(wd.WatchdogRaw, "_watchdog_thread", run)
+    watchdog = wd.Watchdog.create("rearm", TIMEOUT)
+    try:
+        assert polling.wait(timeout=1)
+        try:
+            with watchdog.disable():
+                time.sleep(1.5 * TIMEOUT)
+                parent.send_signal.assert_not_called()
+                if body_raises:
+                    raise ValueError("body failure")
+        except ValueError:
+            assert body_raises
+        assert watchdog.is_active
+        time.sleep(0.75 * TIMEOUT)
+        parent.send_signal.assert_not_called()
+    finally:
+        stop.set()
+        for thread in monitor:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+
+
+def test_set_active_feeds_before_publishing_activity():
+    wd = _stubbed_watchdog_module()
+
+    class ObservedWatchdog(wd._WatchdogReal):
+        def feed(self):
+            assert not self.is_active
+            super().feed()
+            assert not self.is_active
+
+    watchdog = ObservedWatchdog("activation-order", TIMEOUT)
+    watchdog.set_active(False)
+    previous = watchdog._counter
+    watchdog.set_active(True)
+    assert watchdog._counter == previous + 1
     assert watchdog.is_active
 
 
@@ -899,6 +969,8 @@ wrapper = ast.parse("""
 def exercise():
     shutdown_requested = False
     shutdown_signal_name = None
+    shutdown_signum = 0
+    shutdown_monotonic = 0.0
     def placeholder():
         pass
     signal.signal(signal.SIGQUIT, shutdown_handler)
@@ -908,12 +980,14 @@ def exercise():
     except KeyboardInterrupt:
         assert shutdown_requested is True
         assert shutdown_signal_name == "SIGQUIT"
+        assert shutdown_signum == signal.SIGQUIT
+        assert started <= shutdown_monotonic <= time.monotonic()
         assert time.monotonic() - started < 1.0
         assert held.is_set() and holder.is_alive()
         os._exit(0)
     os._exit(4)
 """)
-wrapper.body[0].body[2] = handler_node
+wrapper.body[0].body[4] = handler_node
 ast.fix_missing_locations(wrapper)
 logger = logging.getLogger("production-shutdown-handler")
 logger.setLevel(logging.INFO)
@@ -941,6 +1015,290 @@ exercise()
     )
     assert time.monotonic() - started < 2
     assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)
+
+
+def _load_http_server_module(monkeypatch):
+    """Import the entire production HTTP module with CPU-only collaborators.
+
+    FastAPI, uvicorn, logging and the actual create_app/lifespan/launch_server
+    remain real. Only model/worker/scheduler wiring and storage are replaced.
+    """
+    from fastapi.dependencies import utils
+
+    # File-upload routes are registered but never exercised here; the optional
+    # multipart parser is unrelated to lifespan and may be absent on CPU CI.
+    monkeypatch.setattr(utils, "ensure_multipart_is_installed", lambda: None)
+    package = ModuleType("batchgen.server")
+    package.__path__ = [str(HTTP_SERVER.parent)]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    # Restore even modules imported as a consequence of loading http_server.
+    for name in ("http_server", "health", "io_struct", "restart_coordinator"):
+        dotted = f"batchgen.server.{name}"
+        monkeypatch.setitem(sys.modules, dotted, None)
+        del sys.modules[dotted]
+
+    def stub(name, **attrs):
+        module = ModuleType(name)
+        module.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    stub("batchgen.config.model_registry", CONFIG_REGISTRY={"test": object()},
+         DEBUG_KEY_REGISTRY=SimpleNamespace(empty=None),
+         detect_model_type_from_identifier=lambda _: "test")
+    stub("batchgen.server.batch_scheduler", BatchScheduler=Mock, parse_batch_file=Mock())
+    stub("batchgen.server.worker_manager", WorkerManager=Mock,
+         WorkerExitState=lambda: Mock(is_failed=lambda: False))
+    stub("batchgen.server.server_args", ServerArgs=SimpleNamespace,
+         validate_shared_runtime_capability=lambda _: None)
+    stub("batchgen.server.storage", StorageManager=Mock)
+    stub("batchgen.server.turn_api", register_turn_routes=lambda _: None)
+    return importlib.import_module("batchgen.server.http_server")
+
+
+@pytest.fixture
+def http_server(monkeypatch):
+    policy = asyncio.get_event_loop_policy()
+    try:
+        yield _load_http_server_module(monkeypatch)
+    finally:
+        asyncio.set_event_loop_policy(policy)
+
+
+def test_shutdown_log_threads_are_bounded_under_concurrent_calls(http_server):
+    release = threading.Event()
+    callers_ready = threading.Barrier(9)
+    entered = []
+    results = []
+
+    def hang():
+        entered.append(threading.current_thread())
+        release.wait()
+
+    def emit():
+        callers_ready.wait(timeout=2)
+        results.append(http_server._emit_shutdown_log(hang, timeout=0.03))
+
+    callers = [threading.Thread(target=emit) for _ in range(8)]
+    try:
+        for thread in callers:
+            thread.start()
+        callers_ready.wait(timeout=2)
+        for thread in callers:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+        assert results == [False] * len(callers)
+        # Fill any slot skipped because the registry was concurrently busy.
+        for _ in range(2):
+            assert not http_server._emit_shutdown_log(hang, timeout=0.03)
+        assert len(entered) == 2
+        assert all(thread.daemon and thread.is_alive() for thread in entered)
+        skipped = Mock()
+        assert not http_server._emit_shutdown_log(skipped, timeout=0.03)
+        skipped.assert_not_called()
+    finally:
+        release.set()
+        for thread in [*callers, *http_server._shutdown_log_threads]:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+    recovered = Mock()
+    assert http_server._emit_shutdown_log(recovered, timeout=0.1)
+    recovered.assert_called_once_with()
+    assert len(http_server._shutdown_log_threads) == 1
+
+
+@pytest.mark.parametrize("failure", ["callback", "thread_start", "registry_lock"])
+def test_shutdown_log_failures_cannot_escape_or_block(http_server, monkeypatch, failure):
+    def fail(*args):
+        raise SystemExit("broken log sink")
+
+    if failure == "callback":
+        assert http_server._emit_shutdown_log(fail, timeout=0.1)
+    elif failure == "thread_start":
+        monkeypatch.setattr(http_server.threading.Thread, "start", fail)
+        assert not http_server._emit_shutdown_log(lambda: None, timeout=0.1)
+        assert http_server._shutdown_log_lock.acquire(blocking=False)
+        http_server._shutdown_log_lock.release()
+    else:
+        with http_server._shutdown_log_lock:
+            skipped = Mock()
+            assert not http_server._emit_shutdown_log(skipped, timeout=0.1)
+            skipped.assert_not_called()
+
+
+_LAUNCH_SHUTDOWN_SCRIPT = r'''
+import asyncio
+import io
+import logging
+import os
+import runpy
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+test_file, marker_dir, sink, wedge = sys.argv[1:]
+markers = Path(marker_dir)
+namespace = runpy.run_path(test_file)
+patch = pytest.MonkeyPatch()
+http = namespace["_load_http_server_module"](patch)
+from batchgen.server.http_server import launch_server
+
+
+def record(name):
+    (markers / name).write_text("done")
+
+
+async def stop_scheduler():
+    record("scheduler")
+    if wedge == "scheduler":
+        threading.Event().wait()
+
+
+def stop_worker():
+    record("worker")
+    if wedge == "worker":
+        threading.Event().wait()
+
+
+scheduler = Mock(start=AsyncMock(), wait_for_deployment=AsyncMock(),
+                 stop=AsyncMock(side_effect=stop_scheduler), max_model_len=128)
+worker = Mock(stop=Mock(side_effect=stop_worker))
+http.BatchScheduler = Mock(return_value=scheduler)
+http.WorkerManager = Mock(return_value=worker)
+http.StorageManager = Mock(return_value=Mock(fail_orphaned_batches=lambda _: []))
+args = SimpleNamespace(startup_timeout=None, listen_ip="127.0.0.1", listen_port=8000,
+                       storage_path=str(markers), node_rank=0, incremental_output_dir=None,
+                       prefix_cache_debug_stats=False, model="test")
+held = threading.Event()
+holder = None
+
+
+def wedge_logging():
+    global holder, handler
+    if sink == "lock":
+        handler = logging.StreamHandler(io.StringIO())
+
+        def hold():
+            with handler.lock:
+                held.set()
+                threading.Event().wait()  # Never released, including at exit.
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        assert held.wait(timeout=1)
+    else:
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(write_fd, False)
+        for chunk in (b"x" * 4096, b"x"):
+            while True:
+                try:
+                    os.write(write_fd, chunk)
+                except BlockingIOError:
+                    break
+        os.set_blocking(write_fd, True)
+
+        class FullPipeHandler(logging.Handler):
+            def emit(self, record):
+                held.set()
+                os.write(write_fd, b"shutdown log")
+                raise AssertionError("the full pipe must never be drained")
+
+        handler = FullPipeHandler()
+    for log in (http.logger, logging.getLogger("uvicorn.error")):
+        log.setLevel(logging.INFO)
+        log.addHandler(handler)
+
+
+def run(app, **kwargs):
+    loop = asyncio.new_event_loop()
+    context = app.router.lifespan_context(app)
+    loop.run_until_complete(context.__aenter__())
+    assert kwargs["timeout_graceful_shutdown"] == http._GRACEFUL_SHUTDOWN_TIMEOUT_S
+    if wedge == "none":
+        wedge_logging()
+    record("ready")
+    try:
+        while True:
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        record("signal")
+        if wedge == "uvicorn":
+            threading.Event().wait()
+        raise
+    finally:
+        loop.run_until_complete(context.__aexit__(None, None, None))
+        loop.close()
+
+
+if wedge != "none":
+    http._SHUTDOWN_HARD_EXIT_TIMEOUT_S = 0.4
+    http._SHUTDOWN_ESCALATION_POLL_S = 0.05
+http.uvicorn.run = run
+original_handlers = {sig: signal.getsignal(sig)
+                     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)}
+launch_server(args)
+assert wedge == "none", "the guard must exit instead of returning from a wedged server"
+assert held.is_set()
+if holder is not None:
+    assert holder.is_alive()
+acquired = handler.lock.acquire(blocking=False)
+if acquired:
+    handler.lock.release()
+assert not acquired, "logging must remain wedged through launch_server's return"
+assert all(signal.getsignal(sig) == original for sig, original in original_handlers.items())
+record("returned")
+# Natural interpreter exit: no os._exit, lock release, or logging.shutdown
+# bypass in the test. The production shutdown policy must cover atexit too.
+'''
+
+
+def _run_launch_shutdown(tmp_path, *, sink="lock", wedge="none", exit_budget):
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _LAUNCH_SHUTDOWN_SCRIPT, str(Path(__file__).resolve()),
+         str(tmp_path), sink, wedge],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while not (tmp_path / "ready").exists():
+            if proc.poll() is not None:
+                pytest.fail(f"launch failed: {proc.communicate(timeout=1)}")
+            assert time.monotonic() < deadline, "server never became ready"
+            time.sleep(0.01)
+        started = time.monotonic()
+        proc.send_signal(signal.SIGQUIT)
+        stdout, stderr = proc.communicate(timeout=exit_budget)
+        assert time.monotonic() - started < exit_budget
+        assert (tmp_path / "signal").exists()
+        return proc.returncode, stdout, stderr
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=2)
+
+
+@pytest.mark.parametrize("sink", ["lock", "full_pipe"])
+def test_production_launch_server_exits_with_logging_still_wedged(tmp_path, sink):
+    result = _run_launch_shutdown(tmp_path, sink=sink, exit_budget=3)
+    assert result[0] == 0, result
+    for name in ("scheduler", "worker", "returned"):
+        assert (tmp_path / name).read_text() == "done"
+
+
+@pytest.mark.parametrize("wedge", ["uvicorn", "scheduler", "worker"])
+def test_shutdown_guard_hard_exits_after_one_real_sigquit(tmp_path, wedge):
+    result = _run_launch_shutdown(tmp_path, wedge=wedge, exit_budget=2)
+    assert result[0] == 128 + signal.SIGQUIT, result
+    assert not (tmp_path / "returned").exists()
+    if wedge != "uvicorn":
+        assert (tmp_path / "scheduler").exists()
+    if wedge == "worker":
+        assert (tmp_path / "worker").exists()
 
 
 @pytest.mark.parametrize("hung_label", ["dump_info", "pyspy_dump_schedulers", "timeout_report", "both"])

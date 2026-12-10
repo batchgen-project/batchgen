@@ -3404,6 +3404,8 @@ class BatchGenWorker:
 
 	def _make_step_wait_deadline(self, step_id: int):
 		"""Share one monotonic budget across all waits for this step/boundary."""
+		from threading import Thread
+
 		timeout = self._step_wait_timeout
 		if timeout is not None and (
 			isinstance(timeout, bool) or not isinstance(timeout, (int, float))
@@ -3412,9 +3414,20 @@ class BatchGenWorker:
 			raise ValueError("decode_step_timeout must be a finite positive number")
 		start = last_warning = time.monotonic()
 		rank = self.rank
+		warn_thread = None
+
+		def _emit_stall_warning(rank, elapsed, phase, step_id):
+			try:
+				logging.warning(
+					"Rank %s: waiting %.1fs for %s at decode step %s",
+					rank, elapsed, phase, step_id,
+				)
+			except BaseException:
+				# Diagnostics must never disable deadline or shutdown polling.
+				pass
 
 		def check(phase):
-			nonlocal last_warning
+			nonlocal last_warning, warn_thread
 			now = time.monotonic()
 			elapsed = now - start
 			if timeout is not None and elapsed > timeout:
@@ -3424,11 +3437,15 @@ class BatchGenWorker:
 					f"(decode_step_timeout={timeout}s)"
 				)
 			if now - last_warning > 5.0:
-				logging.warning(
-					"Rank %s: waiting %.1fs for %s at decode step %s",
-					rank, elapsed, phase, step_id,
-				)
 				last_warning = now
+				if warn_thread is None or not warn_thread.is_alive():
+					warn_thread = Thread(
+						target=_emit_stall_warning,
+						args=(rank, elapsed, phase, step_id), daemon=True,
+					)
+					warn_thread.start()
+					# Preserve immediate logs on healthy sinks, but bound a wedged one.
+					warn_thread.join(timeout=0.05)
 
 		# Keep stall warnings and the serving wait-hook contract when disabled.
 		return check

@@ -2,6 +2,10 @@
 import importlib.util
 import logging
 import math
+import threading
+import time
+from concurrent.futures import Future
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -93,6 +97,112 @@ def test_deadline_is_monotonic_and_freezes_rank_step_and_budget():
         "Rank 3: second phase timed out after 11.0s at decode step 7 "
         "(decode_step_timeout=10s)"
     )
+
+
+@pytest.mark.parametrize("timeout", [None, 20])
+def test_deadline_and_shutdown_survive_locked_logging_handler(monkeypatch, timeout):
+    from batchgen.worker.completion_delivery import CompletionDeliveryChannel
+
+    logger = logging.getLogger()
+    handler = logging.StreamHandler(StringIO())
+    locked = threading.Event()
+    release = threading.Event()
+    warning_attempted = threading.Event()
+    finished = Future()
+    real_thread = threading.Thread
+    warning_threads = []
+
+    def record_warning(record):
+        warning_attempted.set()
+        return True
+
+    handler.addFilter(record_warning)
+
+    def hold_handler_lock():
+        handler.acquire()
+        try:
+            locked.set()
+            release.wait()
+        finally:
+            handler.release()
+
+    def warning_thread(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        warning_threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(threading, "Thread", warning_thread)
+    clock = Mock(return_value=100)
+    check = deadline_method(clock)(NS(_step_wait_timeout=timeout, rank=3), 7)
+
+    def poll_while_locked():
+        try:
+            clock.return_value = 106
+            started = time.perf_counter()
+            check("warning tick")
+            assert time.perf_counter() - started < 0.3
+            assert warning_attempted.wait(timeout=0.3)
+            clock.return_value = 112
+            check("next warning tick")
+            assert len(warning_threads) == 1
+            assert warning_threads[0].daemon and warning_threads[0].is_alive()
+
+            # Exercise a real serving poll loop while its logging sink is wedged.
+            channel = CompletionDeliveryChannel(rank=3, world_size=1, response_queue=None)
+            channel._pending = Future()
+            shutdown_probe = Mock(side_effect=[False, True])
+            clock.return_value = 118
+            assert channel.drain(deadline_check=check, shutdown_probe=shutdown_probe) is False
+            assert shutdown_probe.call_count == 2
+            assert len(warning_threads) == 1
+
+            clock.return_value = 121
+            if timeout is not None:
+                with pytest.raises(TimeoutError, match="decode_step_timeout=20s"):
+                    check("expired")
+            else:
+                check("timeout disabled")
+            assert not release.is_set() and holder.is_alive()
+        except BaseException as exc:
+            finished.set_exception(exc)
+        else:
+            finished.set_result(None)
+
+    holder = real_thread(target=hold_handler_lock, daemon=True)
+    poller = real_thread(target=poll_while_locked, daemon=True)
+    logger.addHandler(handler)
+    try:
+        holder.start()
+        assert locked.wait(timeout=1)
+        poller.start()
+        # Bound the regression test itself if check() still blocks on logging.
+        finished.result(timeout=1)
+    finally:
+        release.set()
+        holder.join(timeout=1)
+        if poller.ident is not None:
+            poller.join(timeout=1)
+        for thread in warning_threads:
+            thread.join(timeout=1)
+        logger.removeHandler(handler)
+        handler.close()
+    assert not holder.is_alive() and not poller.is_alive()
+    assert all(not thread.is_alive() for thread in warning_threads)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, SystemExit, KeyboardInterrupt])
+def test_stall_warning_errors_do_not_escape_or_disable_deadline(monkeypatch, error):
+    warning = Mock(side_effect=error("logging failed"))
+    monkeypatch.setattr(logging, "warning", warning)
+    clock = Mock(side_effect=[100, 106, 111])
+    check = deadline_method(clock)(NS(_step_wait_timeout=10, rank=3), 7)
+    check("warning tick")
+    warning.assert_called_once_with(
+        "Rank %s: waiting %.1fs for %s at decode step %s", 3, 6, "warning tick", 7,
+    )
+    with pytest.raises(TimeoutError, match="decode_step_timeout=10s"):
+        check("expired")
+    assert warning.call_count == 1
 
 
 @pytest.mark.parametrize("factory", ["raw", "create", "real"])

@@ -5,7 +5,9 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": 'FastAPI HTTP server exposing OpenAI-compatible batch, turn, admin debug-state, and health endpoints.',
     "state_lifetime": 'process',
-    "owned_mutable_state": ('app.state',),
+    "owned_mutable_state": (
+        'app.state', '_shutdown_log_threads', '_shutdown_log_lock',
+    ),
     "allowed_collaborators": (
         'batchgen.config.model_registry',
         'batchgen.deprecation',
@@ -21,6 +23,7 @@ MODULE_CONTRACT = {
 }
 
 import asyncio
+import atexit
 import hashlib
 import logging
 import re
@@ -29,7 +32,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import uvicorn
 import uvloop
@@ -82,6 +85,50 @@ logger = logging.getLogger(__name__)
 # request but a worker restart is short; a restart is cancelled here and
 # aborted by WorkerManager.stop() at its next phase boundary.
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 5
+_SHUTDOWN_LOG_TIMEOUT_S: float = 0.25
+_SHUTDOWN_HARD_EXIT_TIMEOUT_S: float = _GRACEFUL_SHUTDOWN_TIMEOUT_S + 10.0
+_SHUTDOWN_ESCALATION_POLL_S: float = 0.2
+
+_shutdown_log_threads: list[threading.Thread] = []
+_shutdown_log_lock = threading.Lock()
+
+
+def _emit_shutdown_log(
+    fn: Callable[[], None], *, timeout: Optional[float] = None,
+) -> bool:
+    """Bound shutdown logging, including contention for the thread registry.
+
+    Log daemons never own the registry lock. Concurrent callers skip logging
+    when it is busy or two previous calls are still running.
+    """
+    try:
+        if not _shutdown_log_lock.acquire(blocking=False):
+            return False
+        try:
+            _shutdown_log_threads[:] = [
+                thread for thread in _shutdown_log_threads if thread.is_alive()
+            ]
+            if len(_shutdown_log_threads) >= 2:
+                return False
+
+            def run() -> None:
+                try:
+                    fn()
+                except BaseException:
+                    # A failing sink cannot safely report its own failure.
+                    pass
+
+            thread = threading.Thread(target=run, name="shutdown-log", daemon=True)
+            _shutdown_log_threads.append(thread)
+            thread.start()
+        finally:
+            _shutdown_log_lock.release()
+        thread.join(timeout=timeout if timeout is not None else _SHUTDOWN_LOG_TIMEOUT_S)
+        return not thread.is_alive()
+    except BaseException:
+        # Logging must not interrupt teardown, even if thread startup fails.
+        return False
+
 
 # Routes that read or change batch state. Only global rank 0, which runs on node
 # 0, reads the request queue, so a batch accepted by any other node's server is
@@ -293,24 +340,26 @@ def create_app(
             yield
         finally:
             shutdown_start = time.monotonic()
-            logging.getLogger("uvicorn.error").info("[shutdown] scheduler stop begin")
+            _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
+                "[shutdown] scheduler stop begin",
+            ))
             try:
                 if scheduler_started:
                     await scheduler.stop()
             finally:
                 scheduler_stop_end = time.monotonic()
-                logging.getLogger("uvicorn.error").info(
+                _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
                     "[shutdown] scheduler stop elapsed=%.3fs",
                     scheduler_stop_end - shutdown_start,
-                )
+                ))
                 try:
                     worker.stop()
                 finally:
-                    logging.getLogger("uvicorn.error").info(
+                    _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
                         "[shutdown] worker stop elapsed=%.3fs total=%.3fs",
                         time.monotonic() - scheduler_stop_end,
                         time.monotonic() - shutdown_start,
-                    )
+                    ))
 
     app = FastAPI(title="BatchGen OpenAI-Compatible API", lifespan=lifespan)
     app.state.worker_exit_state = worker_exit_state
@@ -851,6 +900,9 @@ def launch_server(server_args: ServerArgs) -> None:
     app = create_app(server_args, worker_exit_state, health_state)
     shutdown_requested = False
     shutdown_signal_name = None
+    shutdown_signum = 0
+    shutdown_monotonic = 0.0
+    server_exited = False
 
     # Startup timeout: if the server doesn't become ready in time, log error
     # and force-exit the process with exit code 1. The caller (shell, systemd,
@@ -878,11 +930,21 @@ def launch_server(server_args: ServerArgs) -> None:
         t.start()
 
     def shutdown_handler(signum, frame):
-        nonlocal shutdown_requested, shutdown_signal_name
+        nonlocal shutdown_requested, shutdown_signal_name, shutdown_signum, shutdown_monotonic
         shutdown_requested = True
+        shutdown_signum = signum
         shutdown_signal_name = signal.Signals(signum).name
+        if shutdown_monotonic == 0.0:
+            shutdown_monotonic = time.monotonic()
         # Re-raise to let uvicorn handle shutdown
         raise KeyboardInterrupt()
+
+    def _shutdown_escalation_guard():
+        while not server_exited:
+            time.sleep(_SHUTDOWN_ESCALATION_POLL_S)
+            if (not server_exited and shutdown_requested and shutdown_monotonic > 0.0
+                    and time.monotonic() - shutdown_monotonic >= _SHUTDOWN_HARD_EXIT_TIMEOUT_S):
+                os._exit(128 + (shutdown_signum or int(signal.SIGQUIT)))
 
     # Install signal handlers for graceful shutdown
     # SIGQUIT is sent by watchdog when worker timeout occurs
@@ -891,6 +953,9 @@ def launch_server(server_args: ServerArgs) -> None:
     original_sigquit = signal.signal(signal.SIGQUIT, shutdown_handler)
 
     try:
+        threading.Thread(
+            target=_shutdown_escalation_guard, name="shutdown-escalation", daemon=True,
+        ).start()
         logger.info("Starting BatchGen HTTP server.")
         uvicorn.run(
             app,
@@ -912,19 +977,29 @@ def launch_server(server_args: ServerArgs) -> None:
         )
     except KeyboardInterrupt:
         if shutdown_requested:
-            logger.info("Received %s, initiating graceful shutdown...", shutdown_signal_name)
-            logging.getLogger("uvicorn.error").info(
+            _emit_shutdown_log(lambda: logger.info(
+                "Received %s, initiating graceful shutdown...", shutdown_signal_name,
+            ))
+            _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
                 "[shutdown] server received %s", shutdown_signal_name
-            )
-            logger.info("Graceful shutdown initiated by signal.")
+            ))
+            _emit_shutdown_log(lambda: logger.info("Graceful shutdown initiated by signal."))
     finally:
-        # Restore original signal handlers
-        signal.signal(signal.SIGINT, original_sigint)
-        signal.signal(signal.SIGTERM, original_sigterm)
-        signal.signal(signal.SIGQUIT, original_sigquit)
+        try:
+            # Restore original signal handlers
+            signal.signal(signal.SIGINT, original_sigint)
+            signal.signal(signal.SIGTERM, original_sigterm)
+            signal.signal(signal.SIGQUIT, original_sigquit)
 
-        logger.info("HTTP server stopped.")
+            _emit_shutdown_log(lambda: logger.info("HTTP server stopped."))
 
-        if worker_exit_state.is_failed():
-            reason = worker_exit_state.reason or "Worker process exited."
-            raise RuntimeError(reason)
+            if worker_exit_state.is_failed():
+                reason = worker_exit_state.reason or "Worker process exited."
+                raise RuntimeError(reason)
+        finally:
+            if shutdown_requested:
+                # Interpreter exit would otherwise reacquire every handler lock
+                # in logging.shutdown(), undoing the bounds above.
+                atexit.unregister(logging.shutdown)
+                _emit_shutdown_log(logging.shutdown)
+            server_exited = True

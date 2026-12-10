@@ -197,9 +197,9 @@ class _WatchdogReal(Watchdog):
             )
 
     def set_active(self, active: bool) -> None:
-        self._watchdog_active = active
         if active:
             self.feed()
+        self._watchdog_active = active
 
     @property
     def is_active(self) -> bool:
@@ -236,6 +236,7 @@ class _WatchdogReal(Watchdog):
                     f"Watchdog {self._raw.debug_name}: reactivated inside a "
                     "disable() context; only disable() may restore it."
                 )
+            self._counter += 1
             self._watchdog_active = True
 
 

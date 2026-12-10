@@ -608,6 +608,8 @@ def test_synced_capacity_overflow_raises(decode_step_case, local_bsz, entry, wit
     if not with_group:
         graph.dp_gloo_group = None
     phase.cur_batch = list(range(local_bsz))
+    phase.position_ids = torch.ones(local_bsz, 1, dtype=torch.int32)
+    phase.cache_seqlens = torch.ones(local_bsz, dtype=torch.int32)
     argument = local_bsz if entry == "_synced_bucket" else torch.ones(local_bsz, 1, dtype=torch.int64)
     with pytest.raises(RuntimeError, match="refusing per-rank bucket divergence") as exc:
         getattr(graph, entry)(argument)
@@ -616,10 +618,14 @@ def test_synced_capacity_overflow_raises(decode_step_case, local_bsz, entry, wit
         "(tp_size=8, ntp=2); refusing per-rank bucket divergence"
     )
     graph._warn_fallback.assert_not_called()
-    graph._require_signature.assert_not_called()
     graph._aligned_page_table_slice.assert_not_called()
     if entry == "begin_decode_step":
+        graph._require_signature.assert_called_once_with(
+            phase.gpu_paged_kv_manager, phase.gpu_paged_kv_manager_aux,
+        )
         assert not graph._step_active
+    else:
+        graph._require_signature.assert_not_called()
 
 
 @pytest.mark.parametrize("ntp,with_group", [(0, False), (0, True), (2, True)])
@@ -664,7 +670,9 @@ def test_begin_decode_step_refuses_unbound_multi_dp(decode_step_case, ntp, bsz):
     with pytest.raises(RuntimeError, match="refusing unbounded per-step Gloo collective"):
         graph.begin_decode_step(torch.ones(bsz, 1, dtype=torch.int64))
     graph._warn_fallback.assert_not_called()
-    graph._require_signature.assert_not_called()
+    graph._require_signature.assert_called_once_with(
+        phase.gpu_paged_kv_manager, phase.gpu_paged_kv_manager_aux,
+    )
     assert not graph._step_active
 
 
@@ -731,14 +739,15 @@ def test_begin_decode_step_invalid_local_state_raises(
     for dtype in (torch.float32, torch.bool, torch.complex64)
 ])
 @pytest.mark.parametrize("verify_enabled", [False, True])
+@pytest.mark.parametrize("ntp", [2, 5], ids=["within_bucket", "over_bucket"])
 def test_begin_decode_step_validates_metadata_before_static_writes(
-    decode_step_case, field, shape, dtype, verify_enabled,
+    decode_step_case, field, shape, dtype, verify_enabled, ntp,
 ):
     graph, phase, resident = decode_step_case
-    resident.num_tokens_per_rank = 2
+    resident.num_tokens_per_rank = ntp
     graph.verify_enabled = verify_enabled
-    st = graph._statics[16]
-    before = {name: tensor.clone() for name, tensor in vars(st).items()}
+    before = {bucket: {name: tensor.clone() for name, tensor in vars(st).items()}
+              for bucket, st in graph._statics.items()}
     input_ids = torch.full((3, 1), 7, dtype=torch.int64)
     invalid = torch.ones(shape, dtype=dtype)
     if field == "input_ids":
@@ -750,8 +759,87 @@ def test_begin_decode_step_validates_metadata_before_static_writes(
     assert not graph._step_active
     graph._warn_fallback.assert_not_called()
     graph._aligned_page_table_slice.assert_not_called()
-    for name, tensor in before.items():
-        assert torch.equal(getattr(st, name), tensor), name
+    for bucket, tensors in before.items():
+        for name, tensor in tensors.items():
+            assert torch.equal(getattr(graph._statics[bucket], name), tensor), name
+
+
+@pytest.mark.parametrize("moved", ["primary", "auxiliary"])
+@pytest.mark.parametrize("bsz,ntp,with_group", [(33, 0, False), (3, 5, True), (0, 5, True)])
+def test_begin_decode_step_moved_kv_pool_raises_before_overflow(
+    decode_step_case, moved, bsz, ntp, with_group,
+):
+    graph, phase, resident = decode_step_case
+    resident.num_tokens_per_rank = ntp
+    if not with_group:
+        graph.dp_gloo_group = None
+    phase.cur_batch = list(range(bsz))
+    phase.position_ids = torch.ones(bsz, 1, dtype=torch.int32)
+    phase.cache_seqlens = torch.ones(bsz, dtype=torch.int32)
+    graph.rank = 0
+    graph.num_layers = 1
+    graph.full_layers = [0]
+    primary = NS(config=NS(page_size_tokens=64),
+                 get_layer_kv_cache=Mock(return_value=(torch.zeros(2, 64, 4), None)))
+    auxiliary = NS(config=NS(page_size_tokens=64),
+                   get_layer_kv_cache=Mock(return_value=(torch.zeros(2, 64, 4), None)))
+    phase.gpu_paged_kv_manager = primary
+    phase.gpu_paged_kv_manager_aux = auxiliary
+    graph._kv_signature = graph._kv_pool_signature(primary, auxiliary)
+    graph._require_signature = graphs.HyV4DecodeStepGraph._require_signature.__get__(graph)
+    manager = primary if moved == "primary" else auxiliary
+    old_cache, _ = manager.get_layer_kv_cache(0)
+    manager.get_layer_kv_cache.return_value = (old_cache.clone(), None)
+    before = {bucket: {name: tensor.clone() for name, tensor in vars(st).items()}
+              for bucket, st in graph._statics.items()}
+
+    with pytest.raises(RuntimeError, match="GPU KV pool addresses changed"):
+        graph.begin_decode_step(torch.ones(bsz, 1, dtype=torch.int64))
+    assert not graph._step_active
+    graph._warn_fallback.assert_not_called()
+    graph._aligned_page_table_slice.assert_not_called()
+    for bucket, tensors in before.items():
+        for name, tensor in tensors.items():
+            assert torch.equal(getattr(graph._statics[bucket], name), tensor), name
+
+
+@pytest.mark.parametrize("field", ["input_ids", "position_ids", "cache_seqlens"])
+def test_begin_decode_step_missing_metadata_raises_before_overflow(decode_step_case, field):
+    graph, phase, resident = decode_step_case
+    resident.num_tokens_per_rank = 5
+    input_ids = torch.ones(3, 1, dtype=torch.int64)
+    if field == "input_ids":
+        input_ids = None
+    else:
+        setattr(phase, field, None)
+    with pytest.raises(RuntimeError, match=f"unexpected decode {field} shape/dtype"):
+        graph.begin_decode_step(input_ids)
+    assert not graph._step_active
+    graph._warn_fallback.assert_not_called()
+    graph._aligned_page_table_slice.assert_not_called()
+
+
+@pytest.mark.parametrize("verify_enabled", [False, True])
+def test_begin_decode_step_empty_replay_clears_stale_buffers(decode_step_case, verify_enabled):
+    graph, phase, resident = decode_step_case
+    resident.num_tokens_per_rank = 2
+    phase.cur_batch = []
+    phase.position_ids = phase.cache_seqlens = None
+    graph.verify_enabled = verify_enabled
+    st = graph._statics[16]
+    zeroed = ("input_ids", "positions", "num_valid_tokens", "page_table", "aux_page_table")
+    for name in (*zeroed, "cache_seqlens"):
+        getattr(st, name).fill_(7)
+
+    assert graph.begin_decode_step(torch.empty(0, 1, dtype=torch.int64)) is True
+    assert graph._step_active and graph._step_bsz == 0
+    assert graph._step_bucket == 16 and graph._step_regime == "dense"
+    for name in zeroed:
+        assert torch.count_nonzero(getattr(st, name)) == 0, name
+    assert torch.equal(st.cache_seqlens, torch.ones_like(st.cache_seqlens))
+    if verify_enabled:
+        assert torch.equal(st.write_slot_indices, torch.full_like(st.write_slot_indices, -1))
+    graph._aligned_page_table_slice.assert_not_called()
 
 
 @pytest.mark.parametrize("failed_manager", ["primary", "auxiliary"])
@@ -792,7 +880,9 @@ def test_begin_decode_step_empty_single_dp_does_not_warn(decode_step_case, ntp):
     assert graph.begin_decode_step(torch.empty(0, 1, dtype=torch.int64)) is False
     assert not graph._step_active
     graph._warn_fallback.assert_not_called()
-    graph._require_signature.assert_not_called()
+    graph._require_signature.assert_called_once_with(
+        phase.gpu_paged_kv_manager, phase.gpu_paged_kv_manager_aux,
+    )
 
 
 @pytest.mark.parametrize("bsz,ntp,with_group", [(33, 0, False), (3, 5, True), (0, 5, True)])
@@ -801,6 +891,8 @@ def test_begin_decode_step_overflow_warns_at_rate_limit(
 ):
     graph, phase, resident = decode_step_case
     phase.cur_batch = list(range(bsz))
+    phase.position_ids = torch.ones(bsz, 1, dtype=torch.int32)
+    phase.cache_seqlens = torch.ones(bsz, dtype=torch.int32)
     resident.num_tokens_per_rank = ntp
     if not with_group:
         graph.dp_gloo_group = None
@@ -819,7 +911,10 @@ def test_begin_decode_step_overflow_warns_at_rate_limit(
     assert len(records) == 2
     assert all(record.levelname == "WARNING" for record in records)
     assert "(x1)" in records[0].message and "(x10)" in records[1].message
-    graph._require_signature.assert_not_called()
+    assert graph._require_signature.call_count == 11
+    graph._require_signature.assert_called_with(
+        phase.gpu_paged_kv_manager, phase.gpu_paged_kv_manager_aux,
+    )
 
 
 @pytest.mark.parametrize("ntp,with_group,expected", [(0, False, 8), (2, False, 16), (2, True, 16)])

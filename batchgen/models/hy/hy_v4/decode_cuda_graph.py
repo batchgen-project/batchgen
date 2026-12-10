@@ -32,6 +32,10 @@ Lifecycle:
     metadata, ladder or manager violations, including KV pool signature
     changes, ``local_bsz > tp_size * ntp`` when ``ntp > 0``, and unbound
     multi-DP ``num_tokens_per_rank <= 0`` (including an empty multi-DP cohort).
+    KV signatures and nonempty inputs' exact integer shapes/dtypes are checked
+    before bucket-overflow fallback and before any static buffer mutation.
+    Empty-rank replay zeroes static input and metadata buffers, including both
+    page tables, while retaining safe cache lengths of one and masked write slots.
     It returns ``False`` only for cohort-identical conditions: a non-decode
     phase, a single-DP empty cohort (``group_size <= 0``), or a synchronized
     ``group_size > max_bucket`` (with rate-limited WARNING).
@@ -1480,23 +1484,9 @@ class HyV4DecodeStepGraph:
 
         seq_ids = list(ps.cur_batch or [])
         bsz = len(seq_ids)
-        bucket = self._synced_bucket(bsz)
-        if bucket is None:
-            return False
-
-        if bsz > bucket:
-            raise RuntimeError(
-                f"HY4 decode graph local bsz {bsz} > synced bucket {bucket}; "
-                "refusing per-rank eager fallback"
-            )
-
         self._require_signature(primary_mgr, aux_mgr)
-        st = self._statics[bucket]
-        max_seqlen = int(ps.max_seqlen or 0)
-        regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
 
-        # Validate all metadata and prepare both page tables before writing
-        # any captured buffer, including the verification write-slot mask.
+        # Invalid rank-local state must not escape through bucket-overflow fallback.
         if bsz > 0:
             positions = ps.position_ids
             seqlens = ps.cache_seqlens
@@ -1518,10 +1508,28 @@ class HyV4DecodeStepGraph:
                         f"{getattr(tensor, 'dtype', None)}; "
                         f"expected integer tensor with shape {shape}"
                     )
+
+        bucket = self._synced_bucket(bsz)
+        if bucket is None:
+            return False
+
+        if bsz > bucket:
+            raise RuntimeError(
+                f"HY4 decode graph local bsz {bsz} > synced bucket {bucket}; "
+                "refusing per-rank eager fallback"
+            )
+
+        st = self._statics[bucket]
+        # Prepare both page tables before writing any captured buffer,
+        # including the verification write-slot mask.
+        if bsz > 0:
             pt_rows = self._aligned_page_table_slice(primary_mgr, seq_ids, self._max_pages)
             cols = int(pt_rows.shape[1])
             aux_rows = self._aligned_page_table_slice(aux_mgr, seq_ids, self._max_aux_pages)
             aux_cols = int(aux_rows.shape[1])
+
+        max_seqlen = int(ps.max_seqlen or 0)
+        regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
 
         if self.verify_enabled:
             st.write_slot_indices.copy_(st.slot_indices)
@@ -1552,6 +1560,8 @@ class HyV4DecodeStepGraph:
             st.positions.zero_()
             st.cache_seqlens.fill_(1)
             st.num_valid_tokens.zero_()
+            st.page_table.zero_()
+            st.aux_page_table.zero_()
 
         self._step_bucket = bucket
         self._step_regime = regime
