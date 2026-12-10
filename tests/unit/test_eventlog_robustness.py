@@ -239,6 +239,46 @@ def test_shutdown_deadline_includes_state_lock_and_preserves_state(tmp_path):
     assert ev.shutdown() is True
 
 
+def test_shutdown_bounds_real_logging_lock_without_holding_state_lock(tmp_path):
+    _configure(tmp_path)
+    state = ev._state
+    # Keep this test focused on detachment, even after its deadline expires.
+    assert state.listener.stop()
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with logging._lock:
+            held.set()
+            release.wait()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    workers = []
+    try:
+        assert held.wait(timeout=1)
+        started = time.monotonic()
+        assert ev.shutdown(timeout_s=0.05) is False
+        assert time.monotonic() - started < 0.3
+        assert ev._LOCK.acquire(blocking=False)
+        ev._LOCK.release()
+        assert ev._state is None
+        workers = [thread for thread in threading.enumerate()
+                   if thread.name.startswith("eventlog-")]
+        detach = [thread for thread in workers
+                  if thread.name == "eventlog-detach-logging"]
+        assert len(detach) == 1
+        assert detach[0].is_alive()
+    finally:
+        release.set()
+        holder.join(timeout=1)
+        for thread in workers:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+    assert not holder.is_alive()
+    assert state.handler not in logging.getLogger().handlers
+    assert state.handler._closed
+
+
 def test_shutdown_deadline_includes_jsonl_stream_flush(tmp_path, monkeypatch):
     _configure(tmp_path)
     state = ev._state

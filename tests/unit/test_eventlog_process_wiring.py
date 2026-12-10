@@ -12,6 +12,7 @@ import argparse
 import ast
 import importlib
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -266,6 +267,23 @@ def test_ensure_run_bound_is_a_noop_without_configuration():
     assert ls.current_run() is None
 
 
+@pytest.mark.parametrize("run, settings, fallback", [
+    (RUN, ("unused", "INFO"), FALLBACK_ID),
+    (None, None, FALLBACK_ID),
+    (None, ("unused", "INFO"), None),
+])
+def test_ensure_run_bound_bounded_noop_creates_no_thread(monkeypatch, run, settings, fallback):
+    monkeypatch.setattr(ls, "_run", run)
+    monkeypatch.setattr(ls, "_settings", settings)
+    monkeypatch.setattr(ls, "_fallback_run_id", fallback)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("already bound or unconfigured processes must not start I/O")
+
+    monkeypatch.setattr(ls, "_run_bounded_io", unexpected)
+    assert ls.ensure_run_bound_bounded()
+
+
 # ------------------------------------------------------------ exit path
 
 
@@ -279,13 +297,13 @@ ls = t.ls
 """
 
 
-def _run_exit_script(body: str) -> subprocess.CompletedProcess:
+def _run_exit_script(body: str, *, timeout_s: float = 120) -> subprocess.CompletedProcess:
     script = _EXIT_SCRIPT.format(tests=str(tu.TESTS_DIR), body=body)
     return subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=timeout_s,
     )
 
 
@@ -373,6 +391,51 @@ def test_recording_exit_records_an_unhandled_exception(tmp_path):
     assert last["event"] == "process.exit"
     assert last["data"] == {"code": 1, "reason": "unhandled exception"}
     assert "ValueError: boom" in last["exc"]
+
+
+def test_recording_exit_bounds_fallback_binding_blocked_inside_record_exit(tmp_path):
+    body = r'''
+import threading
+import time
+from pathlib import Path
+
+root = Path(sys.argv[0])  # Replaced below with the test's private directory.
+ls.configure_process("server", node=1, run=None, log_dir=str(root), level="INFO",
+                     fallback_run_id=t.FALLBACK_ID)
+entered = threading.Event()
+
+def blocked_mkdir(self, *args, **kwargs):
+    assert threading.current_thread().name == "record-exit-flush"
+    assert t.ev._LOCK._is_owned()
+    entered.set()
+    threading.Event().wait()
+
+Path.mkdir = blocked_mkdir
+
+def resolve_exit_code():
+    code = ls.last_recorded_exit_code()
+    (root / "finalizer-code").write_text(str(code))
+    return code
+
+ls.install_bounded_exit_finalizer(exit_code_resolver=resolve_exit_code, timeout_s=0.05)
+started = time.monotonic()
+try:
+    with ls.recording_exit():
+        raise RuntimeError("node 0 never answered")
+except RuntimeError:
+    assert entered.is_set()
+    assert ls.last_recorded_exit_code() == 1
+    assert time.monotonic() - started < 3
+    (root / "recording-exit-returned").write_text("done")
+    raise SystemExit(1)
+'''
+    body = body.replace('Path(sys.argv[0])', f'Path({str(tmp_path)!r})')
+    started = time.monotonic()
+    done = _run_exit_script(body, timeout_s=5)
+    assert done.returncode == 1, done.stderr
+    assert time.monotonic() - started < 5
+    assert (tmp_path / "recording-exit-returned").read_text() == "done"
+    assert (tmp_path / "finalizer-code").read_text() == "1"
 
 
 def test_recording_exit_clean_exit_writes_no_exit_record(tmp_path):
@@ -479,6 +542,78 @@ def test_log_bounded_caps_concurrent_threads_and_recovers(monkeypatch):
     monkeypatch.setattr(logging, "log", lambda *args: calls.append(args))
     assert ls.log_bounded(logging.ERROR, "recovered %s", "sink")
     assert calls == [(logging.ERROR, "recovered %s", "sink")]
+
+
+def test_capture_stdio_restores_streams_and_flushes_before_propagating(monkeypatch):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    with pytest.raises(SystemExit) as raised:
+        with ls.capture_and_flush_stdio_bounded():
+            print("usage")
+            print("missing --model", file=sys.stderr)
+            assert stdout.getvalue() == stderr.getvalue() == ""
+            raise SystemExit(2)
+    assert raised.value.code == 2
+    assert sys.stdout is stdout and sys.stderr is stderr
+    assert stdout.getvalue() == "usage\n"
+    assert stderr.getvalue() == "missing --model\n"
+
+
+def test_stream_and_preflight_logging_share_thread_cap_and_restore_dispatch(monkeypatch):
+    monkeypatch.setattr(ls, "_bounded_log_threads", [])
+    release = threading.Event()
+    entered = []
+
+    class BlockedStream:
+        def write(self, text):
+            entered.append(threading.current_thread())
+            release.wait()
+
+        def flush(self):
+            pass
+
+    logger = logging.getLogger("batchgen.test.bounded-preflight")
+    monkeypatch.setattr(logger, "handlers", [logging.StreamHandler(BlockedStream())])
+    monkeypatch.setattr(logger, "propagate", False)
+    logger.setLevel(logging.INFO)
+    original = logger.callHandlers
+    try:
+        assert not ls.write_stream_bounded(BlockedStream(), "stderr", timeout_s=0.01)
+        with pytest.raises(RuntimeError, match="preflight failed"):
+            with ls.bound_logger_emissions((logger.name,), timeout_s=0.01):
+                logger.error("refusal")
+                # The blocked stream and logger have used both slots.
+                assert not ls.log_bounded(logging.ERROR, "third emission", timeout_s=0.01)
+                raise RuntimeError("preflight failed")
+        assert logger.callHandlers == original
+        assert "callHandlers" not in logger.__dict__
+        assert len(entered) == 2
+        assert all(thread.daemon and thread.is_alive() for thread in entered)
+    finally:
+        release.set()
+        for thread in ls._bounded_log_threads:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+        logger.setLevel(logging.NOTSET)
+    stream = io.StringIO()
+    assert ls.write_stream_bounded(stream, "recovered")
+    assert stream.getvalue() == "recovered"
+
+
+def test_bound_logger_emissions_restores_each_custom_dispatch(monkeypatch):
+    targets = [logging.getLogger(f"batchgen.test.preflight.{index}") for index in range(2)]
+    records = [[], []]
+    originals = [records[0].append, records[1].append]
+    for target, original in zip(targets, originals):
+        monkeypatch.setattr(target, "callHandlers", original)
+    with ls.bound_logger_emissions(tuple(target.name for target in targets)):
+        for target in targets:
+            target.warning("refused by %s", target.name)
+    assert [[record.name for record in group] for group in records] == [
+        [target.name] for target in targets
+    ]
+    assert [target.callHandlers for target in targets] == originals
 
 
 @pytest.mark.parametrize("failure", ["callback", "thread_start", "registry_lock"])

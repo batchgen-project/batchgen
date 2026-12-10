@@ -35,6 +35,8 @@ check_kernels_version()
 
 from batchgen.composition_root import ensure_kv_catalog_initialized
 from batchgen.eventlog.process import (
+    bound_logger_emissions,
+    capture_and_flush_stdio_bounded,
     configure_process,
     install_bounded_exit_finalizer,
     log_bounded,
@@ -53,46 +55,51 @@ from batchgen.runtime_preflight import RuntimePreflightError, run_runtime_prefli
 
 def main():
     install_bounded_exit_finalizer(timeout_s=0.25)
-    ensure_kv_catalog_initialized()
-    # Nothing is configured yet: a parse failure reaches stderr through
-    # logging.lastResort, and the event log starts once the args are known.
     try:
-        server_args = prepare_server_args()
+        ensure_kv_catalog_initialized()
+        # argparse prints before raising SystemExit. Capture its output so a
+        # full pipe cannot prevent status recording and bounded finalization.
+        try:
+            with capture_and_flush_stdio_bounded(timeout_s=0.25):
+                server_args = prepare_server_args()
+        except ValueError as exc:
+            record_exit_code(1)
+            log_bounded(logging.ERROR, "Invalid arguments: %s", exc)
+            sys.exit(1)
+        except Exception as exc:
+            record_exit_code(1)
+            log_bounded(logging.ERROR, "Failed to parse arguments: %s", exc)
+            sys.exit(1)
+
+        # Node 0 names the run directory; every other node buffers its records
+        # until it learns that name from node 0 over the restart control store.
+        node_rank = server_args.node_rank
+        run = (
+            new_run_identity(server_args.runtime_identity.run_id)
+            if node_rank == 0
+            else None
+        )
+        configure_process(
+            "server",
+            node=node_rank,
+            run=run,
+            log_dir=server_args.log_dir,
+            level=server_args.log_level,
+            fallback_run_id=server_args.runtime_identity.run_id,
+        )
+
+        # A failed startup (uvicorn exits 3) leaves a process.exit record, and a
+        # node other than 0 that ends before node 0 names the run still writes its
+        # buffered records, under a run of its own.
+        with recording_exit():
+            _serve(server_args)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
         record_exit_code(code)
         raise
-    except ValueError as exc:
+    except BaseException:
         record_exit_code(1)
-        log_bounded(logging.ERROR, "Invalid arguments: %s", exc)
-        sys.exit(1)
-    except Exception as exc:
-        record_exit_code(1)
-        log_bounded(logging.ERROR, "Failed to parse arguments: %s", exc)
-        sys.exit(1)
-
-    # Node 0 names the run directory; every other node buffers its records
-    # until it learns that name from node 0 over the restart control store.
-    node_rank = server_args.node_rank
-    run = (
-        new_run_identity(server_args.runtime_identity.run_id)
-        if node_rank == 0
-        else None
-    )
-    configure_process(
-        "server",
-        node=node_rank,
-        run=run,
-        log_dir=server_args.log_dir,
-        level=server_args.log_level,
-        fallback_run_id=server_args.runtime_identity.run_id,
-    )
-
-    # A failed startup (uvicorn exits 3) leaves a process.exit record, and a
-    # node other than 0 that ends before node 0 names the run still writes its
-    # buffered records, under a run of its own.
-    with recording_exit():
-        _serve(server_args)
+        raise
 
 
 def _serve(server_args) -> None:
@@ -102,20 +109,25 @@ def _serve(server_args) -> None:
     log_bounded(logging.INFO, f"Watchdog timeout: {server_args.watchdog_timeout}s")
 
     try:
-        # First of the three startup gates: the node-level environment this
-        # launch depends on -- mount flags, kernel watermarks, port ownership
-        # and a bounded read of every path it names. Each of those used to be
-        # discovered minutes in, from inside a staging copy or a rendezvous,
-        # after the whole group had already committed its GPUs to the start.
-        run_launch_readiness(server_args)
-        # Run before importing worker_manager/http_server so missing native
-        # dependencies fail before workers, SHM, ports, or model weights exist.
-        run_runtime_preflight(server_args)
-        # Same stage, same contract: the host memory this launch commits is
-        # printed and checked against MemTotal before the first memfd, SHM
-        # region or weight byte exists, so an overcommitted budget is refused
-        # here instead of by the kernel OOM killer during warmup.
-        run_host_memory_preflight(server_args)
+        with bound_logger_emissions((
+            "batchgen.launch_readiness",
+            "batchgen.runtime_preflight",
+            "batchgen.host_memory_preflight",
+        ), timeout_s=0.25):
+            # First of the three startup gates: the node-level environment this
+            # launch depends on -- mount flags, kernel watermarks, port ownership
+            # and a bounded read of every path it names. Each of those used to be
+            # discovered minutes in, from inside a staging copy or a rendezvous,
+            # after the whole group had already committed its GPUs to the start.
+            run_launch_readiness(server_args)
+            # Run before importing worker_manager/http_server so missing native
+            # dependencies fail before workers, SHM, ports, or model weights exist.
+            run_runtime_preflight(server_args)
+            # Same stage, same contract: the host memory this launch commits is
+            # printed and checked against MemTotal before the first memfd, SHM
+            # region or weight byte exists, so an overcommitted budget is refused
+            # here instead of by the kernel OOM killer during warmup.
+            run_host_memory_preflight(server_args)
         from batchgen.server.http_server import launch_server
 
         launch_server(server_args)

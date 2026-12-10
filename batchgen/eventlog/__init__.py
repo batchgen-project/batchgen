@@ -336,11 +336,16 @@ def shutdown(timeout_s: float | None = None) -> bool:
         state, _state = _state, None
         if state is None:
             return True
-        logging.getLogger().removeHandler(state.handler)
-        logging.captureWarnings(False)
     finally:
         _LOCK.release()
 
+    def detach_logging() -> None:
+        logging.getLogger().removeHandler(state.handler)
+        logging.captureWarnings(False)
+
+    detach_ok = _run_bounded_close(
+        "eventlog-detach-logging", detach_logging, deadline,
+    )
     stopped = state.listener.stop(max(0.0, deadline - time.monotonic()))
     if not stopped:
         _report_internal_error(
@@ -370,7 +375,7 @@ def shutdown(timeout_s: float | None = None) -> bool:
     handler_ok = _run_bounded_close(
         "eventlog-handler-close", state.handler.close, deadline,
     )
-    return bool(console_ok and jsonl_ok and handler_ok)
+    return bool(detach_ok and console_ok and jsonl_ok and handler_ok)
 
 
 def jsonl_path() -> Path | None:

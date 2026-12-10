@@ -29,6 +29,7 @@ start disabled and count only inside decode loops.
 
 import ast
 import asyncio
+import gc
 import importlib
 import importlib.util
 import io
@@ -41,7 +42,7 @@ import threading
 import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -1070,6 +1071,40 @@ def http_server(monkeypatch):
         asyncio.set_event_loop_policy(policy)
 
 
+def test_lifespan_retains_real_storage_ownership_after_gc(http_server, monkeypatch, tmp_path):
+    monkeypatch.delitem(sys.modules, "batchgen.server.storage")
+    storage_module = importlib.import_module("batchgen.server.storage")
+    monkeypatch.setattr(http_server, "StorageManager", storage_module.StorageManager)
+    monkeypatch.setattr(http_server, "WorkerManager", Mock(return_value=Mock()))
+    scheduler = Mock(
+        start=AsyncMock(), stop=AsyncMock(), wait_for_deployment=AsyncMock(),
+        max_model_len=128,
+    )
+    monkeypatch.setattr(http_server, "BatchScheduler", Mock(return_value=scheduler))
+    args = SimpleNamespace(
+        storage_path=tmp_path, node_rank=0, incremental_output_dir=None,
+        prefix_cache_debug_stats=False, model="test",
+    )
+    app = http_server.create_app(args)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            gc.collect()
+            assert isinstance(app.state.storage, storage_module.StorageManager)
+            assert http_server.BatchScheduler.call_args.args[0] is app.state.storage
+            contender = storage_module.StorageManager(tmp_path)
+            with pytest.raises(RuntimeError, match="owned by a live server process"):
+                contender.acquire_storage_ownership()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        storage = getattr(app.state, "storage", None)
+        handle = getattr(storage, "_owner_lock_handle", None)
+        if handle is not None:
+            handle.close()
+
+
 def test_shutdown_log_threads_are_bounded_under_concurrent_calls(http_server):
     release = threading.Event()
     callers_ready = threading.Barrier(9)
@@ -1323,6 +1358,7 @@ entry_tree = ast.parse(entrypoint.read_text())
 entry_tree.body = [node for node in entry_tree.body if isinstance(node, ast.FunctionDef)
                    and node.name == "_serve"]
 entry_globals = dict(logging=logging, sys=sys,
+                     bound_logger_emissions=process.bound_logger_emissions,
                      log_bounded=process.log_bounded,
                      record_exit_code=process.record_exit_code,
                      install_bounded_exit_finalizer=process.install_bounded_exit_finalizer)
@@ -1652,6 +1688,151 @@ def test_main_argument_failure_with_full_stderr_and_buffered_stdout(tmp_path, fa
 @pytest.mark.parametrize("failure", ["readiness", "runtime", "host_memory"])
 def test_direct_serve_preflight_failure_with_held_handler_and_full_stderr(tmp_path, failure):
     _run_early_exit(tmp_path, failure, 1)
+
+
+_REAL_ENTRYPOINT_SCRIPT = r'''
+import importlib
+import io
+import logging
+import os
+import sys
+import threading
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+tests_dir, marker_dir, failure = sys.argv[1:]
+sys.path.insert(0, tests_dir)
+import eventlog_testutil as tu
+markers = Path(marker_dir)
+
+def stub(name, **attrs):
+    module = ModuleType(name)
+    module.__dict__.update(attrs)
+    sys.modules[name] = module
+
+# Only native/model discovery dependencies are replaced. The CLI parser,
+# readiness probe, eventlog, entrypoint and interpreter cleanup are real.
+stub("batchgen", __path__=[str(tu.REPO_ROOT / "batchgen")])
+stub("batchgen.server", __path__=[str(tu.REPO_ROOT / "batchgen" / "server")])
+stub("torch")
+stub("batchgen.kernel_compat", check_kernels_version=lambda: None,
+     check_flashinfer_version=lambda: None)
+stub("batchgen.composition_root", ensure_kv_catalog_initialized=lambda: None,
+     list_spec_algorithms=lambda: (), get_model_launch_capabilities=lambda _: None,
+     require_cuda_graph_flag_supported=lambda *a: None,
+     resolve_serving_spec_settings=lambda *a: None,
+     validate_decode_options=lambda *a: None,
+     verify_published_distributed_weight_store=lambda *a: None)
+entry = importlib.import_module("batchgen.launch_http_server")
+process = importlib.import_module("batchgen.eventlog.process")
+
+def hold_handler(name):
+    target = logging.getLogger(name)
+    target.setLevel(logging.INFO)
+    handler = logging.StreamHandler(io.StringIO())
+    target.addHandler(handler)
+    held = threading.Event()
+
+    def hold():
+        with handler.lock:
+            held.set()
+            threading.Event().wait()
+
+    threading.Thread(target=hold, daemon=True).start()
+    assert held.wait(timeout=1)
+
+def fill_stderr():
+    os.set_blocking(2, False)
+    try:
+        for chunk in (b"x" * 4096, b"x"):
+            while True:
+                try:
+                    os.write(2, chunk)
+                except BlockingIOError:
+                    break
+    finally:
+        os.set_blocking(2, True)
+
+if failure == "argparse":
+    assert entry.prepare_server_args.__module__ == "batchgen.server.server_args"
+    sys.argv = ["launch_http_server"]
+    fill_stderr()
+    (markers / "sink-ready").write_text("full stderr")
+    try:
+        entry.main()
+    except SystemExit as exc:
+        (markers / "body-code").write_text(str(exc.code))
+        raise
+elif failure.startswith("readiness_"):
+    assert entry.run_launch_readiness.__module__ == "batchgen.launch_readiness"
+    # No GPUs or nvidia-smi are needed; the real probe reports the missing
+    # executable, while a missing checkpoint path guarantees a refusal.
+    os.environ["PATH"] = str(markers)
+    name = "batchgen.launch_readiness" if failure.endswith("local") else ""
+    hold_handler(name)
+    fill_stderr()
+    (markers / "sink-ready").write_text("held handler and full stderr")
+    args = SimpleNamespace(model="test", listen_ip="127.0.0.1", listen_port=None,
+                           watchdog_timeout=None, converted_ckpt_dir=markers / "missing")
+    try:
+        entry._serve(args)
+    except SystemExit as exc:
+        (markers / "body-code").write_text(str(exc.code))
+        raise
+else:
+    # Leave stderr readable for the real unhandled traceback. A permanently
+    # held handler forces the bounded atexit finalizer to use its saved code.
+    hold_handler("")
+    (markers / "sink-ready").write_text("held handler")
+    args = SimpleNamespace(node_rank=0, log_dir=str(markers), log_level="INFO",
+                           runtime_identity=SimpleNamespace(run_id="a" * 32))
+    entry.prepare_server_args = lambda: args
+
+    def fail(*args, **kwargs):
+        (markers / "injected").write_text(failure)
+        raise PermissionError("initialization denied")
+
+    setattr(entry, failure, fail)
+    try:
+        entry.main()
+    except PermissionError:
+        (markers / "body-code").write_text(str(process.last_recorded_exit_code()))
+        raise
+raise AssertionError("entrypoint must not return")
+'''
+
+
+@pytest.mark.parametrize("failure, expected", [
+    ("argparse", 2),
+    ("readiness_local", 1),
+    ("readiness_root", 1),
+    ("ensure_kv_catalog_initialized", 1),
+    ("new_run_identity", 1),
+    ("configure_process", 1),
+])
+def test_real_entrypoint_failure_exits_with_blocked_output(tmp_path, failure, expected):
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _REAL_ENTRYPOINT_SCRIPT, str(Path(__file__).parent),
+         str(tmp_path), failure],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        # Reading stderr here would conceal the actual argparse/preflight hang.
+        proc.wait(timeout=3)
+        elapsed = time.monotonic() - started
+        stdout, stderr = proc.communicate(timeout=1)
+        assert proc.returncode == expected, (proc.returncode, stdout, stderr)
+        assert elapsed < 3
+        assert (tmp_path / "sink-ready").exists()
+        assert (tmp_path / "body-code").read_text() == str(expected)
+        if failure in ("ensure_kv_catalog_initialized", "new_run_identity", "configure_process"):
+            assert (tmp_path / "injected").read_text() == failure
+            assert b"PermissionError: initialization denied" in stderr
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=2)
 
 
 @pytest.mark.parametrize("hung_label", ["dump_info", "pyspy_dump_schedulers", "timeout_report", "both"])

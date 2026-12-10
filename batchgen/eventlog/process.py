@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import io
 import json
 import logging
 import os
@@ -204,16 +205,16 @@ def unregister_eventlog_atexit() -> None:
     atexit.unregister(eventlog.shutdown)
 
 
-def log_bounded(
-    level: int, message: str, *args, timeout_s: float = 0.25,
+def _emit_bounded_task(
+    fn: Callable[[], None], *, name: str, timeout_s: float = 0.25,
 ) -> bool:
-    """Emit an exit diagnostic with at most two live, bounded log daemons."""
+    """Run diagnostic I/O with at most two live, bounded daemon threads."""
     completed = False
 
     def emit() -> None:
         nonlocal completed
         try:
-            logging.log(level, message, *args)
+            fn()
             completed = True
         except BaseException:
             pass  # A failing sink cannot safely report itself.
@@ -227,7 +228,7 @@ def log_bounded(
             ]
             if len(_bounded_log_threads) >= 2:
                 return False
-            thread = threading.Thread(target=emit, name="process-exit-log", daemon=True)
+            thread = threading.Thread(target=emit, name=name, daemon=True)
             _bounded_log_threads.append(thread)
             thread.start()
         finally:
@@ -236,6 +237,65 @@ def log_bounded(
         return completed and not thread.is_alive()
     except BaseException:
         return False
+
+
+def log_bounded(
+    level: int, message: str, *args, timeout_s: float = 0.25,
+) -> bool:
+    """Emit an exit diagnostic within the shared diagnostic thread cap."""
+    return _emit_bounded_task(
+        lambda: logging.log(level, message, *args),
+        name="process-exit-log", timeout_s=timeout_s,
+    )
+
+
+def write_stream_bounded(stream, text: str, *, timeout_s: float = 0.25) -> bool:
+    """Write and flush a diagnostic without waiting forever on its stream."""
+    def write() -> None:
+        stream.write(text)
+        stream.flush()
+
+    return _emit_bounded_task(write, name="process-stdio", timeout_s=timeout_s)
+
+
+@contextlib.contextmanager
+def capture_and_flush_stdio_bounded(*, timeout_s: float = 0.25) -> Iterator[None]:
+    """Capture startup CLI output, then restore and flush streams boundedly."""
+    stdout, stderr = sys.stdout, sys.stderr
+    captured_out, captured_err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(captured_out), contextlib.redirect_stderr(captured_err):
+            yield
+    finally:
+        for stream, captured in ((stdout, captured_out), (stderr, captured_err)):
+            text = captured.getvalue()
+            if text:
+                write_stream_bounded(stream, text, timeout_s=timeout_s)
+
+
+@contextlib.contextmanager
+def bound_logger_emissions(
+    logger_names: Tuple[str, ...], *, timeout_s: float = 0.25,
+) -> Iterator[None]:
+    """Bound preflight handler dispatch, including handlers on ancestor loggers."""
+    with contextlib.ExitStack() as restore:
+        for name in logger_names:
+            target = logging.getLogger(name)
+            orig_call = target.callHandlers
+            # Preserve whether dispatch was inherited or overridden on this
+            # instance, including when these scopes nest.
+            if "callHandlers" in target.__dict__:
+                restore.callback(setattr, target, "callHandlers", orig_call)
+            else:
+                restore.callback(delattr, target, "callHandlers")
+
+            def call_handlers(record, orig_call=orig_call):
+                _emit_bounded_task(
+                    lambda: orig_call(record), name="preflight-log", timeout_s=timeout_s,
+                )
+
+            target.callHandlers = call_handlers
+        yield
 
 
 def _run_bounded_io(name: str, fn: Callable[[], None], timeout_s: float) -> bool:
@@ -384,6 +444,17 @@ def ensure_run_bound(fallback_run_id: Optional[str] = None) -> None:
             _logger.exception("Binding a fallback log run failed")
         except BaseException:
             pass
+
+
+def ensure_run_bound_bounded(
+    fallback_run_id: Optional[str] = None, *, timeout_s: float = 2.0,
+) -> bool:
+    """Bound fallback binding when a failing node has not learned the run ID."""
+    if _run is not None or _settings is None or (fallback_run_id or _fallback_run_id) is None:
+        return True
+    return _run_bounded_io(
+        "ensure-run-bound", lambda: ensure_run_bound(fallback_run_id), timeout_s,
+    )
 
 
 def current_run() -> Optional[RunIdentity]:
@@ -541,4 +612,4 @@ def recording_exit() -> Iterator[None]:
         record_exit(1, "unhandled exception", exc_info=True, stacklevel=3)
         raise
     finally:
-        ensure_run_bound()
+        ensure_run_bound_bounded(timeout_s=0.5 if _last_exit_code not in (None, 0) else 2.0)

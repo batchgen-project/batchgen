@@ -297,7 +297,6 @@ def create_app(
             app.state.server_args = server_args
             app.state.worker = worker
             worker._acquire_runtime_admission()
-            storage = StorageManager(server_args.storage_path)
             scheduler = BatchScheduler(storage, worker, server_args)
             worker.set_lifecycle_hooks(
                 quiesce=scheduler.quiesce,
