@@ -1131,11 +1131,9 @@ def test_shutdown_log_failures_cannot_escape_or_block(http_server, monkeypatch, 
             skipped.assert_not_called()
 
 
-def test_entrypoint_exit_logging_is_bounded_without_eventlog():
-    entrypoint = ROOT / "batchgen" / "launch_http_server.py"
-    tree = ast.parse(entrypoint.read_text())
-    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name == "_log_server_exit"]
+def test_entrypoint_exit_logging_is_bounded_without_eventlog(monkeypatch):
+    import eventlog_testutil as tu
+    process = tu.import_under_stub_packages("batchgen.eventlog.process")
     logger = logging.Logger("entrypoint-fallback", logging.INFO)
     handler = logging.StreamHandler(io.StringIO())
     logger.addHandler(handler)
@@ -1149,11 +1147,10 @@ def test_entrypoint_exit_logging_is_bounded_without_eventlog():
     holder = threading.Thread(target=hold, daemon=True)
     holder.start()
     assert held.wait(timeout=1)
-    namespace = {"logging": SimpleNamespace(log=logger.log), "threading": threading}
-    exec(compile(tree, str(entrypoint), "exec"), namespace)
+    monkeypatch.setattr(process.logging, "log", logger.log)
     try:
         started = time.monotonic()
-        namespace["_log_server_exit"](logging.ERROR, "server error: %s", "failure")
+        assert not process.log_bounded(logging.ERROR, "server error: %s", "failure")
         assert time.monotonic() - started < 1
         assert holder.is_alive()
     finally:
@@ -1313,7 +1310,7 @@ def create_app(*args):
 
 http.create_app = create_app
 if wedge == "eventlog_false":
-    http.shutdown_eventlog = lambda timeout_s: False
+    eventlog.shutdown = lambda timeout_s: False
 if wedge not in ("none", "eventlog_false"):
     http._SHUTDOWN_HARD_EXIT_TIMEOUT_S = 0.4
     http._SHUTDOWN_ESCALATION_POLL_S = 0.05
@@ -1324,8 +1321,11 @@ original_handlers = {sig: signal.getsignal(sig)
 entrypoint = Path(http.__file__).parents[1] / "launch_http_server.py"
 entry_tree = ast.parse(entrypoint.read_text())
 entry_tree.body = [node for node in entry_tree.body if isinstance(node, ast.FunctionDef)
-                   and node.name in ("_serve", "_log_server_exit")]
-entry_globals = dict(logging=logging, sys=sys, threading=threading)
+                   and node.name == "_serve"]
+entry_globals = dict(logging=logging, sys=sys,
+                     log_bounded=process.log_bounded,
+                     record_exit_code=process.record_exit_code,
+                     install_bounded_exit_finalizer=process.install_bounded_exit_finalizer)
 for name in ("run_launch_readiness", "run_runtime_preflight", "run_host_memory_preflight"):
     entry_globals[name] = lambda _: None
 for name in ("LaunchReadinessError", "RuntimePreflightError", "HostMemoryPlanError"):
@@ -1478,6 +1478,180 @@ def test_false_eventlog_drain_preserves_recorded_exit_status(tmp_path):
     assert result[0] == 3, result
     assert (tmp_path / "worker").exists()
     assert not (tmp_path / "natural_exit").exists()
+
+
+_EARLY_EXIT_SCRIPT = r'''
+import atexit
+import importlib
+import io
+import logging
+import os
+import runpy
+import sys
+import threading
+import time
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+test_file, marker_dir, failure = sys.argv[1:]
+markers = Path(marker_dir)
+namespace = runpy.run_path(test_file)
+patch = pytest.MonkeyPatch()
+http = namespace["_load_http_server_module"](patch)
+from batchgen import eventlog
+
+
+def record(name):
+    (markers / name).write_text("done")
+
+
+atexit.register(lambda: record("natural_exit"))
+
+
+def fill_pipe(fd):
+    os.set_blocking(fd, False)
+    try:
+        for chunk in (b"x" * 4096, b"x"):
+            while True:
+                try:
+                    os.write(fd, chunk)
+                except BlockingIOError:
+                    break
+    finally:
+        os.set_blocking(fd, True)
+
+
+def fail(*args, **kwargs):
+    record("failed")
+    raise RuntimeError("early lifespan failure")
+
+
+args = SimpleNamespace(startup_timeout=None, listen_ip="127.0.0.1", listen_port=0,
+                       storage_path=str(markers), node_rank=0, incremental_output_dir=None,
+                       prefix_cache_debug_stats=False, model="test", watchdog_timeout=None)
+if failure in ("validate", "storage_init", "storage_ownership", "orphaned", "worker_init"):
+    eventlog.configure("server", node=0, run_id="a" * 32, run_started_at=time.time(),
+                       log_dir=markers / "logs")
+    assert eventlog.flush(1)
+    storage = Mock(fail_orphaned_batches=lambda _: [])
+    http.StorageManager = Mock(return_value=storage)
+    http.WorkerManager = Mock(side_effect=AssertionError("worker must not be reached"))
+    if failure == "validate":
+        http.validate_shared_runtime_capability = fail
+    elif failure == "storage_init":
+        http.StorageManager.side_effect = fail
+    elif failure == "storage_ownership":
+        storage.acquire_storage_ownership.side_effect = fail
+    elif failure == "orphaned":
+        storage.fail_orphaned_batches = fail
+    else:
+        http.WorkerManager.side_effect = fail
+    fill_pipe(2)
+    record("pipes_full")
+    # Real FastAPI, uvicorn.Server, lifespan, eventlog and interpreter exit.
+    http.launch_server(args)
+else:
+    # Import the entire entrypoint and real preflight exception types. Stub
+    # only native/GPU initialization and the argument source.
+    def stub(name, **attrs):
+        module = ModuleType(name)
+        module.__dict__.update(attrs)
+        patch.setitem(sys.modules, name, module)
+
+    stub("torch")
+    stub("batchgen.kernel_compat", check_kernels_version=lambda: None,
+         check_flashinfer_version=lambda: None)
+    stub("batchgen.composition_root", ensure_kv_catalog_initialized=lambda: None)
+    sys.modules["batchgen.server.server_args"].prepare_server_args = lambda: args
+    entry = importlib.import_module("batchgen.launch_http_server")
+    entry.run_launch_readiness = lambda _: None
+    entry.run_runtime_preflight = lambda _: None
+    entry.run_host_memory_preflight = lambda _: None
+    fill_pipe(2)
+    if failure.startswith("parse_"):
+        fill_pipe(1)
+        assert not sys.stdout.write_through
+        sys.stdout.write("pending buffered stdout")
+
+        def parse():
+            record("failed")
+            error = ValueError if failure == "parse_value" else OSError
+            raise error("invalid arguments")
+
+        entry.prepare_server_args = parse
+        record("pipes_full")
+        entry.main()
+    else:
+        handler = logging.StreamHandler(io.StringIO())
+        logging.getLogger().addHandler(handler)
+        logging.getLogger().setLevel(logging.INFO)
+        held = threading.Event()
+
+        def hold():
+            with handler.lock:
+                held.set()
+                threading.Event().wait()  # Never released, including at exit.
+
+        threading.Thread(target=hold, daemon=True).start()
+        assert held.wait(timeout=1)
+        errors = {
+            "readiness": ("run_launch_readiness", entry.LaunchReadinessError),
+            "runtime": ("run_runtime_preflight", entry.RuntimePreflightError),
+            "host_memory": ("run_host_memory_preflight", entry.HostMemoryPlanError),
+        }
+        gate, error = errors[failure]
+
+        def preflight(_):
+            record("failed")
+            raise error("preflight refused launch")
+
+        setattr(entry, gate, preflight)
+        record("pipes_full")
+        entry._serve(args)  # Deliberately bypass main() and recording_exit().
+raise AssertionError("failure must exit")
+'''
+
+
+def _run_early_exit(tmp_path, failure, expected):
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _EARLY_EXIT_SCRIPT, str(Path(__file__).resolve()),
+         str(tmp_path), failure],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        # Draining either pipe before death would hide the logging and
+        # Py_FinalizeEx deadlocks. The budget includes interpreter startup.
+        proc.wait(timeout=3)
+        elapsed = time.monotonic() - started
+        stdout, stderr = proc.communicate(timeout=1)
+        assert proc.returncode == expected, (proc.returncode, stdout, stderr)
+        assert elapsed < 3
+        assert (tmp_path / "pipes_full").exists()
+        assert (tmp_path / "failed").exists()
+        assert not (tmp_path / "natural_exit").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=2)
+
+
+@pytest.mark.parametrize("failure", ["validate", "storage_init", "storage_ownership", "orphaned", "worker_init"])
+def test_real_uvicorn_early_lifespan_failure_with_full_stderr(tmp_path, failure):
+    _run_early_exit(tmp_path, failure, 3)
+
+
+@pytest.mark.parametrize("failure", ["parse_value", "parse_exception"])
+def test_main_argument_failure_with_full_stderr_and_buffered_stdout(tmp_path, failure):
+    _run_early_exit(tmp_path, failure, 1)
+
+
+@pytest.mark.parametrize("failure", ["readiness", "runtime", "host_memory"])
+def test_direct_serve_preflight_failure_with_held_handler_and_full_stderr(tmp_path, failure):
+    _run_early_exit(tmp_path, failure, 1)
 
 
 @pytest.mark.parametrize("hung_label", ["dump_info", "pyspy_dump_schedulers", "timeout_report", "both"])

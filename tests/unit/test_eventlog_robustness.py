@@ -213,6 +213,64 @@ def test_shutdown_returns_true_for_stopped_and_unconfigured_logs(tmp_path):
     assert ev.shutdown(timeout_s=0.05) is True
 
 
+def test_shutdown_deadline_includes_state_lock_and_preserves_state(tmp_path):
+    _configure(tmp_path)
+    state = ev._state
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with ev._LOCK:
+            held.set()
+            release.wait()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(timeout=1)
+        started = time.monotonic()
+        assert ev.shutdown(timeout_s=0.05) is False
+        assert time.monotonic() - started < 0.3
+        assert ev._state is state
+        assert state.handler in logging.getLogger().handlers
+    finally:
+        release.set()
+        holder.join(timeout=1)
+    assert not holder.is_alive()
+    assert ev.shutdown() is True
+
+
+def test_shutdown_deadline_includes_jsonl_stream_flush(tmp_path, monkeypatch):
+    _configure(tmp_path)
+    state = ev._state
+    assert ev.flush()
+    assert state.listener.stop()
+    entered, release, closed = (threading.Event() for _ in range(3))
+    stream = state.jsonl_handler._stream
+    original_close = stream.close
+
+    def flush():
+        entered.set()
+        release.wait()
+
+    def close():
+        original_close()
+        closed.set()
+
+    monkeypatch.setattr(stream, "flush", flush)
+    monkeypatch.setattr(stream, "close", close)
+    try:
+        started = time.monotonic()
+        assert ev.shutdown(timeout_s=0.05) is False
+        assert time.monotonic() - started < 0.3
+        assert entered.is_set()
+        # A blocked sink must no longer own the state lock.
+        assert ev._LOCK.acquire(blocking=False)
+        ev._LOCK.release()
+    finally:
+        release.set()
+        assert closed.wait(timeout=1)
+
+
 def test_internal_error_threads_are_capped_and_recover(monkeypatch):
     release = threading.Event()
     entered = []

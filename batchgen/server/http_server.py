@@ -23,7 +23,6 @@ MODULE_CONTRACT = {
 }
 
 import asyncio
-import atexit
 import hashlib
 import logging
 import re
@@ -74,8 +73,7 @@ from batchgen.server.health import ServerHealthState
 from batchgen.eventlog.process import (
     exit_process,
     last_recorded_exit_code,
-    shutdown_eventlog,
-    unregister_eventlog_atexit,
+    install_bounded_exit_finalizer,
 )
 from batchgen.server.restart_coordinator import PeerRestartError
 from batchgen.server.server_args import (
@@ -259,44 +257,45 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        e2e_start = time.monotonic()
-        validate_shared_runtime_capability(server_args)
-        # A previous server process may have died with batches still active in
-        # the shared storage; fail them now so their input files are reusable.
-        storage = StorageManager(server_args.storage_path)
-        # Only node 0 owns batch state: every other node refuses the batch
-        # routes, so it never writes a batch. Its recovery sweep would instead
-        # fail node 0's live batches whenever the nodes share a storage path,
-        # and the ownership flock does not exclude across nodes on a network
-        # filesystem.
-        if server_args.node_rank == 0:
-            # Exclusive cross-process ownership first: recovery must never
-            # fail batches that belong to a live server sharing this path.
-            storage.acquire_storage_ownership()
-            orphaned = storage.fail_orphaned_batches(
-                server_args.incremental_output_dir
-            )
-            if orphaned:
-                logger.warning(
-                    "Failed %d batch(es) left active by a previous server "
-                    "process: %s",
-                    len(orphaned), orphaned,
-                )
-        initial_debug_state = (
-            DEBUG_KEY_REGISTRY.empty.changed(set={"prefix_cache_debug_stats": True})
-            if server_args.prefix_cache_debug_stats
-            else DEBUG_KEY_REGISTRY.empty
-        )
-        worker = WorkerManager(
-            server_args,
-            worker_exit_state=worker_exit_state,
-            debug_state=initial_debug_state,
-        )
-        app.state.server_args = server_args
-        app.state.worker = worker
+        worker = None
         scheduler = None
         scheduler_started = False
         try:
+            e2e_start = time.monotonic()
+            validate_shared_runtime_capability(server_args)
+            # A previous server process may have died with batches still active in
+            # the shared storage; fail them now so their input files are reusable.
+            storage = StorageManager(server_args.storage_path)
+            # Only node 0 owns batch state: every other node refuses the batch
+            # routes, so it never writes a batch. Its recovery sweep would instead
+            # fail node 0's live batches whenever the nodes share a storage path,
+            # and the ownership flock does not exclude across nodes on a network
+            # filesystem.
+            if server_args.node_rank == 0:
+                # Exclusive cross-process ownership first: recovery must never
+                # fail batches that belong to a live server sharing this path.
+                storage.acquire_storage_ownership()
+                orphaned = storage.fail_orphaned_batches(
+                    server_args.incremental_output_dir
+                )
+                if orphaned:
+                    logger.warning(
+                        "Failed %d batch(es) left active by a previous server "
+                        "process: %s",
+                        len(orphaned), orphaned,
+                    )
+            initial_debug_state = (
+                DEBUG_KEY_REGISTRY.empty.changed(set={"prefix_cache_debug_stats": True})
+                if server_args.prefix_cache_debug_stats
+                else DEBUG_KEY_REGISTRY.empty
+            )
+            worker = WorkerManager(
+                server_args,
+                worker_exit_state=worker_exit_state,
+                debug_state=initial_debug_state,
+            )
+            app.state.server_args = server_args
+            app.state.worker = worker
             worker._acquire_runtime_admission()
             storage = StorageManager(server_args.storage_path)
             scheduler = BatchScheduler(storage, worker, server_args)
@@ -354,7 +353,7 @@ def create_app(
                 "[shutdown] scheduler stop begin",
             ))
             try:
-                if scheduler_started:
+                if scheduler is not None and scheduler_started:
                     await scheduler.stop()
             finally:
                 scheduler_stop_end = time.monotonic()
@@ -363,7 +362,8 @@ def create_app(
                     scheduler_stop_end - shutdown_start,
                 ))
                 try:
-                    worker.stop()
+                    if worker is not None:
+                        worker.stop()
                 finally:
                     _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
                         "[shutdown] worker stop elapsed=%.3fs total=%.3fs",
@@ -914,6 +914,7 @@ def launch_server(server_args: ServerArgs) -> None:
     shutdown_monotonic = 0.0
     teardown_started = False
     server_exited = False
+    launch_exit_code: Optional[int] = None
 
     # Startup timeout: if the server doesn't become ready in time, log error
     # and force-exit the process with exit code 1. The caller (shell, systemd,
@@ -964,41 +965,27 @@ def launch_server(server_args: ServerArgs) -> None:
         _record_shutdown_signal(signum)
         raise KeyboardInterrupt()
 
+    def _resolve_exit_code() -> int:
+        if worker_exit_state.is_failed():
+            return 1
+        recorded = last_recorded_exit_code()
+        if recorded is not None:
+            return recorded
+        if launch_exit_code is not None:
+            return launch_exit_code
+        return 0
+
+    def _mark_server_exited() -> None:
+        nonlocal server_exited
+        server_exited = True
+
     def _shutdown_escalation_guard():
         while not server_exited:
             time.sleep(_SHUTDOWN_ESCALATION_POLL_S)
             if (not server_exited and (shutdown_requested or teardown_started)
                     and shutdown_monotonic > 0.0
                     and time.monotonic() - shutdown_monotonic >= _SHUTDOWN_HARD_EXIT_TIMEOUT_S):
-                os._exit(128 + shutdown_signum if shutdown_signum else 1)
-
-    def _finalize_shutdown_io() -> None:
-        nonlocal server_exited
-        eventlog_result = False
-
-        def drain_eventlog() -> None:
-            nonlocal eventlog_result
-            eventlog_result = shutdown_eventlog(_SHUTDOWN_LOG_TIMEOUT_S)
-
-        eventlog_ok = (
-            _emit_shutdown_log(
-                drain_eventlog, timeout=_SHUTDOWN_LOG_TIMEOUT_S * 2 + 0.3,
-            )
-            and eventlog_result
-        )
-        logging_ok = _emit_shutdown_log(logging.shutdown)
-        stdout_ok = _emit_shutdown_log(sys.stdout.flush)
-        stderr_ok = _emit_shutdown_log(sys.stderr.flush)
-        recorded = last_recorded_exit_code()
-        exit_code = 1 if worker_exit_state.is_failed() else (
-            recorded if recorded is not None else 0
-        )
-        if eventlog_ok and logging_ok and stdout_ok and stderr_ok:
-            server_exited = True
-            return
-        # A timed-out sink may still hold a buffered-stream lock. CPython's
-        # final stdio flush would wait on it again, after atexit has returned.
-        os._exit(exit_code)
+                os._exit(128 + shutdown_signum if shutdown_signum else (_resolve_exit_code() or 1))
 
     # Install signal handlers for graceful shutdown
     # SIGQUIT is sent by watchdog when worker timeout occurs
@@ -1049,6 +1036,12 @@ def launch_server(server_args: ServerArgs) -> None:
             sys.exit(STARTUP_FAILURE)
     except KeyboardInterrupt:
         pass
+    except SystemExit as exc:
+        launch_exit_code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        raise
+    except BaseException:
+        launch_exit_code = 1
+        raise
     finally:
         try:
             # Restore original signal handlers
@@ -1071,11 +1064,13 @@ def launch_server(server_args: ServerArgs) -> None:
                 reason = worker_exit_state.reason or "Worker process exited."
                 raise RuntimeError(reason)
         finally:
-            if shutdown_requested or teardown_started:
-                # Keep the guard and event log alive through the entrypoint's
-                # exit recording, then drain every sink once at interpreter exit.
-                atexit.unregister(logging.shutdown)
-                unregister_eventlog_atexit()
-                atexit.register(_finalize_shutdown_io)
-            else:
-                server_exited = True
+            # Arm every exit, including failures before lifespan creates a
+            # worker. Only successful interpreter I/O cleanup disarms the guard.
+            if shutdown_monotonic == 0.0:
+                shutdown_monotonic = time.monotonic()
+            teardown_started = True
+            install_bounded_exit_finalizer(
+                exit_code_resolver=_resolve_exit_code,
+                on_clean_exit=_mark_server_exited,
+                timeout_s=_SHUTDOWN_LOG_TIMEOUT_S,
+            )

@@ -26,7 +26,6 @@ MODULE_CONTRACT = {
 
 import logging
 import sys
-import threading
 
 from batchgen.kernel_compat import check_kernels_version
 
@@ -37,6 +36,9 @@ check_kernels_version()
 from batchgen.composition_root import ensure_kv_catalog_initialized
 from batchgen.eventlog.process import (
     configure_process,
+    install_bounded_exit_finalizer,
+    log_bounded,
+    record_exit_code,
     new_run_identity,
     recording_exit,
 )
@@ -50,16 +52,23 @@ from batchgen.runtime_preflight import RuntimePreflightError, run_runtime_prefli
 
 
 def main():
+    install_bounded_exit_finalizer(timeout_s=0.25)
     ensure_kv_catalog_initialized()
     # Nothing is configured yet: a parse failure reaches stderr through
     # logging.lastResort, and the event log starts once the args are known.
     try:
         server_args = prepare_server_args()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        record_exit_code(code)
+        raise
     except ValueError as exc:
-        logging.error(f"Invalid arguments: {exc}")
+        record_exit_code(1)
+        log_bounded(logging.ERROR, "Invalid arguments: %s", exc)
         sys.exit(1)
     except Exception as exc:
-        logging.error(f"Failed to parse arguments: {exc}")
+        record_exit_code(1)
+        log_bounded(logging.ERROR, "Failed to parse arguments: %s", exc)
         sys.exit(1)
 
     # Node 0 names the run directory; every other node buffers its records
@@ -86,26 +95,11 @@ def main():
         _serve(server_args)
 
 
-def _log_server_exit(level: int, message: str, *args) -> None:
-    """Bound entrypoint diagnostics even before the event log is configured."""
-    def emit() -> None:
-        try:
-            logging.log(level, message, *args)
-        except BaseException:
-            pass  # A failing sink cannot safely report itself.
-
-    try:
-        thread = threading.Thread(target=emit, name="server-exit-log", daemon=True)
-        thread.start()
-        thread.join(timeout=0.25)
-    except BaseException:
-        pass
-
-
 def _serve(server_args) -> None:
-    logging.info(f"Starting BatchGen HTTP server for model: {server_args.model}")
-    logging.info(f"Listen address: {server_args.listen_ip}:{server_args.listen_port}")
-    logging.info(f"Watchdog timeout: {server_args.watchdog_timeout}s")
+    install_bounded_exit_finalizer(timeout_s=0.25)
+    log_bounded(logging.INFO, f"Starting BatchGen HTTP server for model: {server_args.model}")
+    log_bounded(logging.INFO, f"Listen address: {server_args.listen_ip}:{server_args.listen_port}")
+    log_bounded(logging.INFO, f"Watchdog timeout: {server_args.watchdog_timeout}s")
 
     try:
         # First of the three startup gates: the node-level environment this
@@ -126,18 +120,25 @@ def _serve(server_args) -> None:
 
         launch_server(server_args)
     except LaunchReadinessError as exc:
-        logging.error("Launch readiness failed: %s", exc)
+        install_bounded_exit_finalizer(timeout_s=0.25)
+        record_exit_code(1)
+        log_bounded(logging.ERROR, "Launch readiness failed: %s", exc)
         sys.exit(1)
     except RuntimePreflightError as exc:
-        logging.error("Runtime preflight failed: %s", exc)
+        install_bounded_exit_finalizer(timeout_s=0.25)
+        record_exit_code(1)
+        log_bounded(logging.ERROR, "Runtime preflight failed: %s", exc)
         sys.exit(1)
     except HostMemoryPlanError as exc:
-        logging.error("Host memory preflight failed: %s", exc)
+        install_bounded_exit_finalizer(timeout_s=0.25)
+        record_exit_code(1)
+        log_bounded(logging.ERROR, "Host memory preflight failed: %s", exc)
         sys.exit(1)
     except KeyboardInterrupt:
-        _log_server_exit(logging.INFO, "Server shutdown requested")
+        log_bounded(logging.INFO, "Server shutdown requested")
     except RuntimeError as exc:
-        _log_server_exit(logging.ERROR, "Server error: %s", exc)
+        record_exit_code(1)
+        log_bounded(logging.ERROR, "Server error: %s", exc)
         sys.exit(1)
 
 

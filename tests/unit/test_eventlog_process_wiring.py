@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -427,6 +428,177 @@ def test_process_shutdown_helpers_forward_timeout_and_atexit_owner(monkeypatch):
         assert ls.shutdown_eventlog(0.05) is False
         ls.unregister_eventlog_atexit()
     assert calls == [0.05, shutdown]
+
+
+@pytest.mark.parametrize("code", [None, 0, 1, 3, 143])
+def test_record_exit_code_publishes_without_io(monkeypatch, code):
+    def unexpected(*args, **kwargs):
+        pytest.fail("status recording must not log or flush")
+
+    monkeypatch.setattr(logging, "log", unexpected)
+    monkeypatch.setattr(ev, "flush", unexpected)
+    ls.record_exit_code(code)
+    assert ls.last_recorded_exit_code() == code
+
+
+def test_log_bounded_caps_concurrent_threads_and_recovers(monkeypatch):
+    monkeypatch.setattr(ls, "_bounded_log_threads", [])
+    release = threading.Event()
+    ready = threading.Barrier(9)
+    entered, results = [], []
+
+    def blocked(*args):
+        entered.append(threading.current_thread())
+        release.wait()
+
+    monkeypatch.setattr(logging, "log", blocked)
+
+    def call():
+        ready.wait(timeout=2)
+        results.append(ls.log_bounded(logging.ERROR, "blocked", timeout_s=0.02))
+
+    callers = [threading.Thread(target=call, daemon=True) for _ in range(8)]
+    try:
+        for caller in callers:
+            caller.start()
+        ready.wait(timeout=2)
+        for caller in callers:
+            caller.join(timeout=1)
+            assert not caller.is_alive()
+        assert results == [False] * 8
+        for _ in range(3):
+            assert not ls.log_bounded(logging.ERROR, "blocked", timeout_s=0.02)
+        assert len(entered) == 2
+        assert all(thread.daemon and thread.is_alive() for thread in entered)
+    finally:
+        release.set()
+        for thread in [*callers, *ls._bounded_log_threads]:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+    calls = []
+    monkeypatch.setattr(logging, "log", lambda *args: calls.append(args))
+    assert ls.log_bounded(logging.ERROR, "recovered %s", "sink")
+    assert calls == [(logging.ERROR, "recovered %s", "sink")]
+
+
+@pytest.mark.parametrize("failure", ["callback", "thread_start", "registry_lock"])
+def test_log_bounded_catches_baseexception_and_skips_busy_lock(monkeypatch, failure):
+    monkeypatch.setattr(ls, "_bounded_log_threads", [])
+
+    def fail(*args):
+        raise SystemExit("broken sink")
+
+    if failure == "registry_lock":
+        with ls._bounded_log_lock:
+            assert not ls.log_bounded(logging.ERROR, "busy")
+        assert not ls._bounded_log_threads
+    else:
+        if failure == "callback":
+            monkeypatch.setattr(logging, "log", fail)
+        else:
+            monkeypatch.setattr(threading.Thread, "start", fail)
+        assert not ls.log_bounded(logging.ERROR, "broken")
+    assert ls._bounded_log_lock.acquire(blocking=False)
+    ls._bounded_log_lock.release()
+
+
+@pytest.fixture
+def finalizer(monkeypatch):
+    """Capture registration without installing cleanup in the pytest process."""
+    registered, unregistered, exits = [], [], []
+    monkeypatch.setattr(ls, "_exit_finalizer_config", None)
+    monkeypatch.setattr(ls.atexit, "register", registered.append)
+    monkeypatch.setattr(ls.atexit, "unregister", unregistered.append)
+    monkeypatch.setattr(ls.os, "_exit", exits.append)
+    return registered, unregistered, exits
+
+
+def test_exit_finalizer_install_updates_one_callback_without_exiting(finalizer):
+    registered, unregistered, exits = finalizer
+    first, second, clean = lambda: 1, lambda: 3, lambda: None
+    ls.install_bounded_exit_finalizer(exit_code_resolver=first)
+    ls.install_bounded_exit_finalizer(
+        exit_code_resolver=second, on_clean_exit=clean, timeout_s=0.05,
+    )
+    assert registered == [ls._finalize_process_io_at_exit]
+    assert unregistered == [logging.shutdown, ev.shutdown] * 2
+    assert ls._exit_finalizer_config == (second, clean, 0.05)
+    assert exits == []
+
+
+def test_configure_after_finalizer_keeps_raw_eventlog_hook_unregistered(
+    tmp_path, monkeypatch, finalizer,
+):
+    registered, unregistered, _ = finalizer
+    monkeypatch.setattr(ev, "_atexit_registered", False)
+    monkeypatch.setattr(ev.os, "register_at_fork", lambda **kwargs: None)
+    ls.install_bounded_exit_finalizer()
+    ls.configure_process("server", node=0, run=RUN, log_dir=str(tmp_path), level="INFO")
+    assert registered == [ls._finalize_process_io_at_exit, ev.shutdown]
+    assert unregistered[-1] is ev.shutdown
+
+
+@pytest.mark.parametrize("sink,failure", [
+    (sink, failure)
+    for sink in ("eventlog", "logging", "stdout", "stderr", None)
+    for failure in ("timeout", "exception")
+] + [("eventlog", "false")])
+def test_exit_finalizer_bounds_each_sink_and_preserves_code(
+    monkeypatch, finalizer, sink, failure,
+):
+    registered, _, exits = finalizer
+    calls, clean, entered = [], [], []
+    release = threading.Event()
+
+    def action(name):
+        def run(*, timeout_s=None):
+            calls.append((name, timeout_s))
+            if name == sink:
+                entered.append(threading.current_thread())
+                if failure == "timeout":
+                    release.wait()
+                elif failure == "exception":
+                    raise SystemExit("broken sink")
+                else:
+                    return False
+            return True
+        return run
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ev, "shutdown", action("eventlog"))
+        patch.setattr(logging, "shutdown", action("logging"))
+        patch.setattr(ls, "sys", types.SimpleNamespace(
+            stdout=types.SimpleNamespace(flush=action("stdout")),
+            stderr=types.SimpleNamespace(flush=action("stderr")),
+        ))
+        ls.record_exit_code(3)
+        ls.install_bounded_exit_finalizer(on_clean_exit=lambda: clean.append(True), timeout_s=0.02)
+        assert not calls and not exits and not clean
+        try:
+            started = time.monotonic()
+            registered[0]()  # Simulate atexit; os._exit is intercepted by the fixture.
+            assert time.monotonic() - started < 0.5
+            assert calls == [("eventlog", 0.02), ("logging", None), ("stdout", None), ("stderr", None)]
+            assert exits == ([] if sink is None else [3])
+            assert clean == ([True] if sink is None else [])
+        finally:
+            release.set()
+            for thread in entered:
+                thread.join(timeout=1)
+
+
+@pytest.mark.parametrize("recorded,resolved,expected", [(None, None, 0), (1, None, 1), (3, 1, 1)])
+def test_exit_finalizer_resolver_precedes_recorded_and_default_code(
+    monkeypatch, finalizer, recorded, resolved, expected,
+):
+    registered, _, exits = finalizer
+    monkeypatch.setattr(ls, "_run_bounded_io", lambda *args: False)
+    ls.record_exit_code(recorded)
+    ls.install_bounded_exit_finalizer(
+        exit_code_resolver=None if resolved is None else lambda: resolved,
+    )
+    registered[0]()
+    assert exits == [expected]
 
 
 # ----------------------------------------------------- source invariants

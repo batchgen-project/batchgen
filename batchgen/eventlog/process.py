@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Iterator, NoReturn, Optional, Tuple
+from typing import Callable, Iterator, NoReturn, Optional, Tuple
 
 from batchgen import eventlog
 from batchgen.eventlog import schema
@@ -176,6 +176,17 @@ _run: Optional[RunIdentity] = None
 _settings: Optional[Tuple[str, str]] = None
 _fallback_run_id: Optional[str] = None
 _last_exit_code: Optional[int] = None
+_bounded_log_threads: list[threading.Thread] = []
+_bounded_log_lock = threading.Lock()
+_exit_finalizer_config: Optional[Tuple[
+    Optional[Callable[[], int]], Optional[Callable[[], None]], float,
+]] = None
+
+
+def record_exit_code(code: Optional[int]) -> None:
+    """Publish the process body's status without touching any log sink."""
+    global _last_exit_code
+    _last_exit_code = code
 
 
 def last_recorded_exit_code() -> Optional[int]:
@@ -191,6 +202,118 @@ def shutdown_eventlog(timeout_s: float) -> bool:
 def unregister_eventlog_atexit() -> None:
     """Transfer event-log cleanup to the server's bounded exit callback."""
     atexit.unregister(eventlog.shutdown)
+
+
+def log_bounded(
+    level: int, message: str, *args, timeout_s: float = 0.25,
+) -> bool:
+    """Emit an exit diagnostic with at most two live, bounded log daemons."""
+    completed = False
+
+    def emit() -> None:
+        nonlocal completed
+        try:
+            logging.log(level, message, *args)
+            completed = True
+        except BaseException:
+            pass  # A failing sink cannot safely report itself.
+
+    try:
+        if not _bounded_log_lock.acquire(blocking=False):
+            return False
+        try:
+            _bounded_log_threads[:] = [
+                thread for thread in _bounded_log_threads if thread.is_alive()
+            ]
+            if len(_bounded_log_threads) >= 2:
+                return False
+            thread = threading.Thread(target=emit, name="process-exit-log", daemon=True)
+            _bounded_log_threads.append(thread)
+            thread.start()
+        finally:
+            _bounded_log_lock.release()
+        thread.join(timeout=max(0.0, timeout_s))
+        return completed and not thread.is_alive()
+    except BaseException:
+        return False
+
+
+def _run_bounded_io(name: str, fn: Callable[[], None], timeout_s: float) -> bool:
+    """Return true only when cleanup finishes successfully within its bound."""
+    completed = False
+
+    def run() -> None:
+        nonlocal completed
+        try:
+            fn()
+            completed = True
+        except BaseException:
+            pass  # No reliable diagnostic sink remains during finalization.
+
+    try:
+        thread = threading.Thread(target=run, name=name, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout_s)
+        return completed and not thread.is_alive()
+    except BaseException:
+        return False
+
+
+def install_bounded_exit_finalizer(
+    *, exit_code_resolver: Optional[Callable[[], int]] = None,
+    on_clean_exit: Optional[Callable[[], None]] = None, timeout_s: float = 0.25,
+) -> None:
+    """Own interpreter I/O cleanup; repeated installs update one exit callback.
+
+    Installation never finalizes or hard-exits a live interpreter. The private
+    callback is invoked only by atexit, after the process body records its code.
+    """
+    global _exit_finalizer_config
+    atexit.unregister(logging.shutdown)
+    unregister_eventlog_atexit()
+    prev = _exit_finalizer_config
+    if prev is None:
+        atexit.register(_finalize_process_io_at_exit)
+        merged_on_clean = on_clean_exit
+    else:
+        prev_on_clean = prev[1]
+        if on_clean_exit is None:
+            merged_on_clean = prev_on_clean
+        elif prev_on_clean is None or prev_on_clean is on_clean_exit:
+            merged_on_clean = on_clean_exit
+        else:
+            def merged_on_clean() -> None:
+                prev_on_clean()
+                on_clean_exit()
+    _exit_finalizer_config = (exit_code_resolver, merged_on_clean, max(0.0, timeout_s))
+
+
+def _finalize_process_io_at_exit() -> None:
+    """Finish I/O or exit before CPython retries a wedged buffered-stream lock."""
+    exit_code_resolver, on_clean_exit, timeout_s = _exit_finalizer_config
+    eventlog_result = False
+
+    def drain_eventlog() -> None:
+        nonlocal eventlog_result
+        eventlog_result = eventlog.shutdown(timeout_s=timeout_s)
+
+    eventlog_ok = (
+        _run_bounded_io("process-eventlog-shutdown", drain_eventlog, timeout_s + 0.15)
+        and eventlog_result
+    )
+    logging_ok = _run_bounded_io("process-logging-shutdown", logging.shutdown, timeout_s)
+    stdout_ok = _run_bounded_io("process-stdout-flush", sys.stdout.flush, timeout_s)
+    stderr_ok = _run_bounded_io("process-stderr-flush", sys.stderr.flush, timeout_s)
+    recorded = last_recorded_exit_code()
+    exit_code = (
+        exit_code_resolver() if exit_code_resolver is not None
+        else recorded if recorded is not None else 0
+    )
+    if eventlog_ok and logging_ok and stdout_ok and stderr_ok:
+        if on_clean_exit is not None:
+            on_clean_exit()
+        return
+    os._exit(exit_code)
 
 
 def configure_process(
@@ -224,6 +347,10 @@ def configure_process(
         log_dir=resolved,
         level=level,
     )
+    if _exit_finalizer_config is not None:
+        # configure() may register its first raw hook after main() has already
+        # installed protection for argument parsing. Keep the unified owner.
+        unregister_eventlog_atexit()
     _settings = (resolved, level)
     _run = run
     _fallback_run_id = fallback_run_id
@@ -399,19 +526,18 @@ def recording_exit() -> Iterator[None]:
     before it propagates. Either way, a process that never bound a run binds
     its fallback run, so its buffered records reach disk.
     """
-    global _last_exit_code
-    _last_exit_code = None
+    record_exit_code(None)
     try:
         yield
     except SystemExit as exc:
-        _last_exit_code = (
+        record_exit_code(
             exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
         )
         if exc.code not in (None, 0):
             record_exit(_last_exit_code, "exit with an error", stacklevel=3)
         raise
     except Exception:
-        _last_exit_code = 1
+        record_exit_code(1)
         record_exit(1, "unhandled exception", exc_info=True, stacklevel=3)
         raise
     finally:
