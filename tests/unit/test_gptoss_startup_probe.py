@@ -49,9 +49,7 @@ def test_probe_refuses_without_cuda(monkeypatch):
         manager.startup_decode_probe_step(8)
 
 
-@pytest.mark.parametrize('k', [0, 3, 9])
-def test_startup_probe_exercises_verify_width_and_restores_state(monkeypatch, k):
-    """Execute the real startup method with CPU allocation and kernel boundaries."""
+def _build_probe_manager(monkeypatch, k, world_size=8):
     import importlib
     from types import SimpleNamespace as NS
     from torch import nn
@@ -83,7 +81,7 @@ def test_startup_probe_exercises_verify_width_and_restores_state(monkeypatch, k)
     import batchgen.sampling as sampling
     monkeypatch.setattr(sampling, 'sample_tokens', lambda logits, **kw: logits.argmax(-1))
     layer = nn.Module()
-    layer.mlp = moe()
+    layer.mlp = moe(world=world_size)
     layer.mlp.init_num_tokens(2 * (k + 1))
     layer.mlp.set_num_tokens_per_rank(1)
     layer.self_attn = NS(num_kv_heads=1, head_dim=4, sinks=None)
@@ -97,11 +95,16 @@ def test_startup_probe_exercises_verify_width_and_restores_state(monkeypatch, k)
             self.model = nn.Module()
             self.model.layers = nn.ModuleList([layer])
         def forward(self, *, input_ids, position_ids, verify, **kwargs):
+            assert torch.is_inference_mode_enabled()
             calls.append(input_ids.shape)
             assert input_ids.shape == (2, k + 1)
             assert verify == (k > 0)
             assert state.cache_seqlens_cpu == (k + 2,) * 2
             assert layer.mlp.num_tokens_per_rank == 2 * (k + 1)
+            logits = layer.mlp.router(layer.mlp.all_tokens_buffer)
+            assert logits.shape == (2 * (k + 1) * world_size, layer.mlp.total_experts)
+            assert logits.dtype == layer.mlp.all_tokens_buffer.dtype
+            assert torch.all((logits > 0).sum(-1) == layer.mlp.num_experts_per_tok)
             manager = state.gpu_paged_kv_manager
             table = manager.export_cpu_page_table(state.cur_batch)
             assert manager.config.page_size_tokens == 4
@@ -113,8 +116,14 @@ def test_startup_probe_exercises_verify_width_and_restores_state(monkeypatch, k)
                 valid_token_widths=torch.full((2,), k + 1, dtype=torch.int32))
             return NS(logits=torch.zeros(2, k + 1, 3))
     manager = GptOssParallelStrategyManager(None, NS(Device_Paged_KV_Config=NS(page_size=4)),
-        NS(num_hidden_layers=1), None, None, 0, 0, 8, max_draft_k=k)
+        NS(num_hidden_layers=1), None, None, 0, 0, world_size, max_draft_k=k)
     manager.model, manager.padding_bsz, manager.comm = Probe(), 2, object()
+    return manager, calls, writes, layer, graph, state, saved
+
+
+@pytest.mark.parametrize('k', [0, 3, 9])
+def test_startup_probe_exercises_verify_width_and_restores_state(monkeypatch, k):
+    manager, calls, writes, layer, graph, state, saved = _build_probe_manager(monkeypatch, k)
     manager.startup_decode_probe_step(2)
     assert calls == [(2, k + 1)]
     assert writes[0]['k_tokens'].shape == (2 * (k + 1), 4)

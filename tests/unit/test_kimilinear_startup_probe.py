@@ -642,3 +642,72 @@ def test_measure_eager_reuses_prepared_inputs_and_restores_slots(monkeypatch):
     assert worker.startup_transient[0]["unavailable"] is None
     assert slots.snapshot() == initial_slots
     assert "forward" not in gate.__dict__
+
+
+@pytest.mark.parametrize("outcome", ["no_graph", "captured", "refused", "forward_error", "capture_error", "gather_error"])
+def test_cold_sparse_probe_announces_only_after_startup_collectives(monkeypatch, caplog, outcome):
+    import logging
+    from batchgen.attention.mla import sparse_dispatch
+    from tests.models.test_kimi_verify_graph import capture_graph, graph_fixture
+    from tests.unit.test_startup_transient import FakeCuda, _worker, _worker_probe
+
+    runner = graph_fixture(monkeypatch).runner
+    manager, _, _, _ = _build_probe_manager(monkeypatch, indexer=_dsa_indexer())
+    manager.world_size, manager._comm = 2, object()
+    monkeypatch.setattr(sparse_dispatch, "_ANNOUNCED", set())
+    monkeypatch.setattr(sparse_dispatch, "_DEFERRED_ANNOUNCES", [])
+    monkeypatch.setattr(sparse_dispatch, "_BACKEND", "fa3")
+    monkeypatch.setattr(sparse_dispatch, "_fa3_sparse", lambda *a, **kw: None)
+    caplog.set_level(logging.INFO)
+    events = []
+
+    def announcements():
+        return [r for r in caplog.records if r.name == "root" and r.getMessage().startswith("[sparse-mla]")]
+
+    def forward():
+        state = AttnWrapperBase.current_phase_state()
+        assert state.max_seqlen == DSA_TOPK + 1
+        blocked_k, _, _ = state.gpu_paged_kv_manager.get_layer_kv_with_page_table(0)
+        sparse_dispatch.sparse_mla_decode(
+            torch.zeros(4, 1, 1, 4), torch.zeros(4, 1, 1, 16), blocked_k,
+            torch.zeros(4, DSA_TOPK, dtype=torch.int32), state.cache_seqlens - 1, 1.0,
+        )
+        assert not announcements()
+        events.append("forward")
+        if outcome == "forward_error":
+            raise RuntimeError(outcome)
+
+    def capture():
+        assert not announcements()
+        events.append("capture")
+        if outcome == "capture_error":
+            raise RuntimeError(outcome)
+        with torch.no_grad():
+            capture_graph(runner)
+        if outcome == "refused":
+            runner.release()
+        else:
+            runner.log_capture_summary()
+
+    def gather(output, local):
+        assert not announcements()
+        events.append("gather")
+        if outcome == "gather_error":
+            raise RuntimeError(outcome)
+        output[:] = [local, local]
+
+    manager.model.probe_recorder = forward
+    dist = SimpleNamespace(is_initialized=lambda: True, all_gather_object=gather)
+    probe = _worker_probe(cuda_available=True, cuda=FakeCuda(), dist=dist)
+    worker = _worker(world_size=2, _decode_padding_bsz=4, parallel_manager=manager)
+    if outcome.endswith("_error"):
+        with pytest.raises(RuntimeError, match=outcome):
+            probe(worker, seam="startup", capture=capture)
+        assert worker.startup_transient is None
+    else:
+        probe(worker, seam="startup", capture=None if outcome == "no_graph" else capture)
+        assert events == ["forward"] * 3 + ([] if outcome == "no_graph" else ["capture"]) + ["gather"]
+    published = outcome in ("captured", "no_graph")
+    assert len(announcements()) == int(published)
+    assert ("decode" in sparse_dispatch._ANNOUNCED) == published
+    assert not sparse_dispatch._DEFERRED_ANNOUNCES

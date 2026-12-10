@@ -172,6 +172,7 @@ MODULE_CONTRACT = {
         "_WeightPasses.totals",
     ),
     "allowed_collaborators": (
+        "batchgen.attention.mla.sparse_dispatch",
         "batchgen.worker.bounded_collective",
         "batchgen.composition_root",
         "batchgen.config.cuda_graph_flag_policy",
@@ -8405,6 +8406,8 @@ class BatchGenWorker:
 		"""
 		from contextlib import ExitStack
 
+		from batchgen.attention.mla import sparse_dispatch
+
 		padding_bsz = getattr(self, "_decode_padding_bsz", None)
 		if getattr(self, "_phase", None) != "decode" or not padding_bsz:
 			raise RuntimeError(
@@ -8418,81 +8421,88 @@ class BatchGenWorker:
 		step = getattr(pm, "startup_decode_probe_step", None)
 		prepare_probe = getattr(pm, "prepare_startup_decode_probe", None)
 		multi_rank = dist.is_initialized() and self.world_size > 1
-		if cuda is None:
-			eager = transient.StartupTransient.missing(
-				transient.FLAVOR_EAGER, seam, padding_bsz, "CUDA is unavailable"
-			)
-		elif step is None and prepare_probe is None:
-			eager = transient.StartupTransient.missing(
-				transient.FLAVOR_EAGER, seam, padding_bsz,
-				f"{type(pm).__name__} provides no cap-sized synthetic decode step",
-			)
-		else:
-			consensus_error = None
-			local_exc = None
-			with ExitStack() as preparation:
-				if prepare_probe is None:
-					def run_step():
-						step(padding_bsz)
-				else:
-					probe_group = transient.prepare_probe_consensus_group(world_size=self.world_size)
-					local_error = None
-					try:
-						run_step = preparation.enter_context(prepare_probe(padding_bsz))
-					except Exception as exc:
-						local_exc = exc
-						name = type(exc).__name__ if type(type(exc)) is type else "Exception"
-						tag = name if type(name) is str and name.isascii() else "Exception"
-						local_error = f"probe prepare failed ({tag})"
-					consensus_error = transient.probe_prepare_consensus(
-						local_error, world_size=self.world_size, group=probe_group,
+		try:
+			with sparse_dispatch.defer_announcements():
+				if cuda is None:
+					eager = transient.StartupTransient.missing(
+						transient.FLAVOR_EAGER, seam, padding_bsz, "CUDA is unavailable"
 					)
-				if consensus_error is None:
-					try:
-						eager = transient.measure_eager(
-							run_step, cuda=cuda, device=self.local_rank, seam=seam, padding_bsz=padding_bsz,
-						)
-					except Exception as exc:
-						if multi_rank:
-							raise
-						transient.logger.exception("[STARTUP_TRANSIENT] rank=%s eager probe step failed", self.rank)
-						eager = transient.StartupTransient.missing(
-							transient.FLAVOR_EAGER, seam, padding_bsz, f"probe step failed: {type(exc).__name__}: {exc}",
-						)
-			if consensus_error is not None:
-				transient.logger.warning("[STARTUP_TRANSIENT] %s", consensus_error, exc_info=local_exc)
-				del local_exc
-				eager = transient.StartupTransient.missing(transient.FLAVOR_EAGER, seam, padding_bsz, consensus_error)
-		if capture is None:
-			captured = transient.StartupTransient.missing(
-				transient.FLAVOR_CAPTURE, seam, padding_bsz,
-				"this lifecycle captures no decode graph at startup",
-			)
-		elif cuda is None:
-			capture()
-			captured = transient.StartupTransient.missing(
-				transient.FLAVOR_CAPTURE, seam, padding_bsz, "CUDA is unavailable"
-			)
-		else:
-			captured = transient.measure_capture(
-				capture, cuda=cuda, device=self.local_rank, seam=seam,
-				padding_bsz=padding_bsz,
-			)
-		local = [eager, captured]
-		transient.log_ledger_line(f"rank={self.rank}", local)
-		if cuda is not None and dist.is_initialized():
-			gathered = [None] * self.world_size
-			dist.all_gather_object(gathered, local)
-			deployment = transient.reduce_across_ranks(gathered)
-		else:
-			deployment = local
-		if self.rank == 0:
-			transient.log_ledger_line("deployment", deployment)
-		self.startup_transient = [item.as_dict() for item in deployment]
-		# Residency is complete and still live here (pool sized, startup
-		# graphs captured): snapshot [SERVER_CONFIG] before either lifecycle
-		# switches to prefill and retires the decode pool.
-		self._snapshot_server_config()
+				elif step is None and prepare_probe is None:
+					eager = transient.StartupTransient.missing(
+						transient.FLAVOR_EAGER, seam, padding_bsz,
+						f"{type(pm).__name__} provides no cap-sized synthetic decode step",
+					)
+				else:
+					consensus_error = None
+					local_exc = None
+					with ExitStack() as preparation:
+						if prepare_probe is None:
+							def run_step():
+								step(padding_bsz)
+						else:
+							probe_group = transient.prepare_probe_consensus_group(world_size=self.world_size)
+							local_error = None
+							try:
+								run_step = preparation.enter_context(prepare_probe(padding_bsz))
+							except Exception as exc:
+								local_exc = exc
+								name = type(exc).__name__ if type(type(exc)) is type else "Exception"
+								tag = name if type(name) is str and name.isascii() else "Exception"
+								local_error = f"probe prepare failed ({tag})"
+							consensus_error = transient.probe_prepare_consensus(
+								local_error, world_size=self.world_size, group=probe_group,
+							)
+						if consensus_error is None:
+							try:
+								eager = transient.measure_eager(
+									run_step, cuda=cuda, device=self.local_rank, seam=seam, padding_bsz=padding_bsz,
+								)
+							except Exception as exc:
+								if multi_rank:
+									raise
+								sparse_dispatch.discard_deferred_announcements()
+								transient.logger.exception("[STARTUP_TRANSIENT] rank=%s eager probe step failed", self.rank)
+								eager = transient.StartupTransient.missing(
+									transient.FLAVOR_EAGER, seam, padding_bsz, f"probe step failed: {type(exc).__name__}: {exc}",
+								)
+					if consensus_error is not None:
+						transient.logger.warning("[STARTUP_TRANSIENT] %s", consensus_error, exc_info=local_exc)
+						del local_exc
+						eager = transient.StartupTransient.missing(transient.FLAVOR_EAGER, seam, padding_bsz, consensus_error)
+				if capture is None:
+					captured = transient.StartupTransient.missing(
+						transient.FLAVOR_CAPTURE, seam, padding_bsz,
+						"this lifecycle captures no decode graph at startup",
+					)
+				elif cuda is None:
+					capture()
+					captured = transient.StartupTransient.missing(
+						transient.FLAVOR_CAPTURE, seam, padding_bsz, "CUDA is unavailable"
+					)
+				else:
+					captured = transient.measure_capture(
+						capture, cuda=cuda, device=self.local_rank, seam=seam,
+						padding_bsz=padding_bsz,
+					)
+				local = [eager, captured]
+				transient.log_ledger_line(f"rank={self.rank}", local)
+				if cuda is not None and dist.is_initialized():
+					gathered = [None] * self.world_size
+					dist.all_gather_object(gathered, local)
+					deployment = transient.reduce_across_ranks(gathered)
+				else:
+					deployment = local
+				if self.rank == 0:
+					transient.log_ledger_line("deployment", deployment)
+				self.startup_transient = [item.as_dict() for item in deployment]
+				# Residency is complete and still live here (pool sized, startup
+				# graphs captured): snapshot [SERVER_CONFIG] before either lifecycle
+				# switches to prefill and retires the decode pool.
+				self._snapshot_server_config()
+		except BaseException:
+			sparse_dispatch.discard_deferred_announcements()
+			raise
+		sparse_dispatch.flush_deferred_announcements()
 
 	def _mark_phase_end(self, phase: str) -> None:
 		# D2: the phase-switch clock lives on the engine.

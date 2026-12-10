@@ -26,7 +26,9 @@ import gc
 import logging
 import operator
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from typing import Dict, List, Tuple
 
 import torch
@@ -1658,9 +1660,13 @@ class GptOssParallelStrategyManager:
             self.decode_instance = (self.model, self.weight_copy_task)
         return self.model, self.weight_copy_task
 
-    @torch.inference_mode()
     def startup_decode_probe_step(self, padding_bsz: int) -> None:
-        """Run one cap-width synthetic decode step for startup accounting.
+        with self.prepare_startup_decode_probe(padding_bsz) as run_step:
+            run_step()
+
+    @contextmanager
+    def prepare_startup_decode_probe(self, padding_bsz: int):
+        """Prepare a reusable cap-width synthetic decode step for startup accounting.
 
         The worker owns real sequence admission and paged-KV pool pages.  At
         this seam those rows do not exist yet, so the probe creates a tiny
@@ -1707,6 +1713,12 @@ class GptOssParallelStrategyManager:
         if not decode_moes:
             raise StartupDecodeProbeError(
                 "startup decode probe found no configured decode MoE layers"
+            )
+
+        if any(moe.non_persistent_expert_indices for moe in decode_moes):
+            raise StartupDecodeProbeError(
+                "startup decode probe requires resident decode experts; "
+                "offloaded experts require the worker's weight streamer"
             )
 
         saved_moe_counts = [(moe, moe.num_tokens_per_rank) for moe in decode_moes]
@@ -1874,31 +1886,20 @@ class GptOssParallelStrategyManager:
 
             # Make the routed workload uniform without changing any router
             # parameters or retaining a probe-only module attribute.
+            @cache
+            def uniform_logits(rows, num_experts, top_k, dtype):
+                assignments = uniform_expert_assignment(rows, num_experts, top_k, device=device)
+                logits = torch.full((rows, num_experts), -1.0, dtype=dtype, device=device)
+                return logits.scatter_(1, assignments, 1.0)
+
             for moe in decode_moes:
                 router = moe.router
-                num_experts = int(moe.total_experts)
-                top_k = int(moe.num_experts_per_tok)
+                rows = plan_bsz * query_length * moe.world_size
+                logits = uniform_logits(rows, moe.total_experts, moe.num_experts_per_tok, router.weight.dtype)
                 original = router.__dict__.get("forward", None)
 
-                def _uniform_router_forward(
-                    hidden_states,
-                    *,
-                    _num_experts=num_experts,
-                    _top_k=top_k,
-                ):
-                    assignments = uniform_expert_assignment(
-                        hidden_states.shape[0],
-                        _num_experts,
-                        _top_k,
-                        device=hidden_states.device,
-                    )
-                    logits = torch.full(
-                        (hidden_states.shape[0], _num_experts),
-                        -1.0,
-                        dtype=hidden_states.dtype,
-                        device=hidden_states.device,
-                    )
-                    return logits.scatter(1, assignments, 1.0)
+                def _uniform_router_forward(hidden_states, *, _logits=logits):
+                    return _logits
 
                 router.__dict__["forward"] = _uniform_router_forward
                 patched_routers.append((router, original))
@@ -1907,22 +1908,27 @@ class GptOssParallelStrategyManager:
                 (plan_bsz, query_length), dtype=torch.long, device=device
             )
             position_ids = (torch.arange(query_length, device=device) + plan.past_tokens)[None, :].expand(plan_bsz, -1)
-            outputs = model(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                past_key_values=None,
-                use_cache=False,
-                return_dict=True,
-                verify=query_length > 1,
-            )
-            logits = outputs.logits[:, -1, :]
             from batchgen.sampling import sample_tokens
-            sampled_tokens = sample_tokens(
-                logits, temperature=1.0, top_p=1.0, top_k=0
-            )
-            del sampled_tokens, logits, outputs, synthetic_kv
-            del position_ids, input_ids
+
+            @torch.inference_mode()
+            def run_step():
+                outputs = model(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    past_key_values=None,
+                    use_cache=False,
+                    return_dict=True,
+                    verify=query_length > 1,
+                )
+                logits = outputs.logits[:, -1, :]
+                sampled_tokens = sample_tokens(
+                    logits, temperature=1.0, top_p=1.0, top_k=0
+                )
+                del sampled_tokens, logits, outputs
+
+            yield run_step
         finally:
+            input_ids = position_ids = None
             for moe, count in saved_moe_counts:
                 if count is not None:
                     moe.set_num_tokens_per_rank(count)

@@ -258,6 +258,8 @@ def defer_announcements():
 
 
 def flush_deferred_announcements() -> None:
+    if _DEFER_ANNOUNCE:
+        return  # An enclosing startup probe still has collectives to run.
     while _DEFERRED_ANNOUNCES:
         logging.info(_ANNOUNCE_FORMAT, *_DEFERRED_ANNOUNCES.pop(0))
 

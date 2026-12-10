@@ -56,6 +56,26 @@ def manager(*, layers=3, slots=9, dtype=torch.bfloat16, mapping=None):
     return result
 
 
+def test_reset_failure_returns_unpublished_state_slot(monkeypatch):
+    mgr = manager(slots=4)
+    epoch = mgr._state_slot_epoch
+
+    def fail_reset(slots):
+        raise RuntimeError("OOM")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mgr, "reset_state_items", fail_reset)
+        with pytest.raises(RuntimeError, match="OOM"):
+            mgr.allocate_state_item(99)
+
+    assert mgr.get_stats().num_free_state_items == 4
+    assert not mgr.has_sequence_state_item(99)
+    assert mgr._state_slot_epoch == epoch
+    slots = mgr.allocate_state_items_for_sequences([10, 11, 12, 13])
+    assert sorted(slots.values()) == [0, 1, 2, 3]
+    assert mgr.get_stats().num_free_state_items == 0
+
+
 def pools(mgr):
     return (mgr.get_recurrent_tensors(), *mgr.get_conv_tensors())
 

@@ -1632,8 +1632,8 @@ def fatal_worker_loop(monkeypatch):
     return loop
 
 
-@pytest.mark.parametrize("store_failed", [False, True])
-def test_collective_capture_notifies_worker_supervisor_with_paused_handler(monkeypatch, fatal_worker_loop, store_failed):
+@pytest.mark.parametrize("store_status", ["published", "failed", "blocked"])
+def test_collective_capture_notifies_worker_supervisor_with_paused_handler(monkeypatch, fatal_worker_loop, store_status):
     import torch.distributed.distributed_c10d as c10d
 
     loop = fatal_worker_loop
@@ -1648,8 +1648,28 @@ def test_collective_capture_notifies_worker_supervisor_with_paused_handler(monke
     handler = PausedHandler()
     root = logging.getLogger()
     queue = Queue()
+    queue.put = Mock(wraps=queue.put)
     store = Mock()
-    if store_failed:
+    store_entered, store_resume, store_done = Event(), Event(), Event()
+
+    def block_publish(*args):
+        store_entered.set()
+        store_resume.wait()
+        store_done.set()
+
+    if store_status == "blocked":
+        monkeypatch.setattr(loop, "_WORKER_FATAL_STORE_TIMEOUT_S", 0.05)
+        store.compare_set.side_effect = block_publish
+        log_bounded = loop.eventlog_process.log_bounded
+        timeout_after_enqueue = []
+
+        def log(level, message, *args, **kwargs):
+            if message == "Timed out publishing worker fatal through TCPStore":
+                timeout_after_enqueue.append(queue.put.called)
+            return log_bounded(level, message, *args, **kwargs)
+
+        monkeypatch.setattr(loop.eventlog_process, "log_bounded", log)
+    elif store_status == "failed":
         store.compare_set.side_effect = OSError("store closed")
     release, exit_process = Mock(), Mock()
     monkeypatch.setattr(loop, "_server_worker_main_impl", lambda *a: f.interface.prewarm_verify_graphs(**args))
@@ -1676,12 +1696,20 @@ def test_collective_capture_notifies_worker_supervisor_with_paused_handler(monke
         payload = json.loads(notice["error"])
         assert payload["error"] == "Kimi verify CUDA graph collective capture failed"
         assert "EP failed" in payload["traceback"]
-        store.compare_set.assert_called_once_with(loop._WORKER_FATAL_STORE_KEY, "", notice["error"])
+        if store_status == "blocked":
+            assert store_entered.wait(3)
         worker.join(3)
+        store.compare_set.assert_called_once_with(loop._WORKER_FATAL_STORE_KEY, "", notice["error"])
+        if store_status == "blocked":
+            assert timeout_after_enqueue == [True]
+            assert not store_done.is_set()
         assert not worker.is_alive()
         exit_process.assert_called_once_with(1, "unhandled worker exception")
         release.assert_not_called()
     finally:
+        store_resume.set()
+        if store_entered.is_set():
+            assert store_done.wait(3)
         resume.set()
         root.removeHandler(handler)
         holder.join(3)

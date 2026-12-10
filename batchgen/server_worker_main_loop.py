@@ -76,6 +76,7 @@ from batchgen.worker.startup_phases import (
 
 _WORKER_FATAL_STORE_KEY = "batchgen_worker_fatal_v1"
 _WORKER_FATAL_ACK_TIMEOUT_S = 5.0
+_WORKER_FATAL_STORE_TIMEOUT_S = 1.0
 
 # How long the shutdown watchdog lets the graceful path finish before it aborts
 # this worker's communicators.  A worker that is NOT stuck leaves the main loop
@@ -864,14 +865,31 @@ def server_worker_main(
 	except Exception as e:
 		global_rank = getattr(args, "global_rank", None)
 		message = _bounded_worker_fatal(rank_idx, global_rank, e)
+		publisher = None
+		publisher_error = None
 		if dist.is_available() and dist.is_initialized():
-			_publish_worker_fatal_to_store(message)
+			try:
+				publisher = threading.Thread(
+					target=_publish_worker_fatal_to_store, args=(message,),
+					name="worker-fatal-store", daemon=True,
+				)
+				publisher.start()
+			except Exception:
+				publisher_error = sys.exc_info()
 		_send_worker_fatal_to_local_server(
 			response_queue,
 			message,
 			ready_event,
 			fatal_ack_event,
 		)
+		if publisher_error is not None:
+			eventlog_process.log_bounded(
+				logging.ERROR, "Failed to start worker fatal TCPStore publisher", exc_info=publisher_error,
+			)
+		elif publisher is not None:
+			publisher.join(timeout=_WORKER_FATAL_STORE_TIMEOUT_S)
+			if publisher.is_alive():
+				eventlog_process.log_bounded(logging.ERROR, "Timed out publishing worker fatal through TCPStore")
 		eventlog_process.log_bounded(
 			logging.CRITICAL, "[FATAL] Unhandled exception in worker rank_idx=%s, global_rank=%s: %s",
 			rank_idx, global_rank, e, exc_info=sys.exc_info(),

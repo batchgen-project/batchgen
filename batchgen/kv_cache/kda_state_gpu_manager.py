@@ -684,14 +684,13 @@ class KDAStateGPUManager:
         if self._free_state_items.size <= 0:
             raise RuntimeError("Insufficient free KDA state items")
         state_item = self._free_state_items.pop(1)
-        state_item_id = int(state_item[0].item())
-        # F4 fix: zero the (possibly recycled) slot across every layer's
-        # conv + recurrent pool on FRESH alloc — a recycled slot must not
-        # leak the previous sequence's state, and layers > 0 seeing
-        # has_initial_state=True for a just-allocated sequence stays
-        # harmless (zero state == no state). Idempotent re-allocs return
-        # above and never re-zero live state.
-        self.reset_state_items([state_item_id])
+        try:
+            state_item_id = int(state_item[0].item())
+            # Recycled slots must be zero across all layers before publication.
+            self.reset_state_items([state_item_id])
+        except BaseException:
+            self._free_state_items.push(state_item)
+            raise
         self._sequence_state_items[sequence_id] = state_item_id
         self._state_slot_epoch += 1
         return state_item_id

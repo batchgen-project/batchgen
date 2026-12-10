@@ -789,3 +789,70 @@ def test_probe_prepare_consensus_reuses_cpu_group_with_nccl_default(monkeypatch)
     with pytest.raises(RuntimeError, match="CPU/Gloo"):
         st.probe_prepare_consensus(None, world_size=3, group=world)
     assert creations == ["gloo"] and gathers == [tag] * 3
+
+
+def _run_model_probe_rank(rank, rendezvous, model_name):
+    from datetime import timedelta
+    import torch.distributed as dist
+    from tests.unit.test_glm5_startup_probe import _build_probe_manager as glm_manager
+    from tests.unit.test_gptoss_startup_probe import _build_probe_manager as gpt_manager
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            if model_name == GLM5:
+                manager, model, moes = glm_manager(patch, cap=2, world_size=2, comm=object())
+                moes[0].enable_ep_offloading = rank == 1
+            else:
+                manager, calls, _, layer, graph, _, _ = gpt_manager(patch, k=3, world_size=2)
+                if rank == 1:
+                    layer.mlp.non_persistent_expert_indices = [0]
+
+            worker = _worker(model_name, retains_decode=True, graphs=True, cuda=FakeCuda(), dist=dist)
+            worker.parallel_manager = manager
+            worker.rank, worker.world_size = rank, 2
+            worker._phase, worker._decode_padding_bsz = "decode", 2
+            captures = []
+
+            def capture():
+                captures.append(True)
+
+            worker._probe_startup_transient(seam="startup", capture=capture)
+            eager, captured = worker.startup_transient
+            assert eager["unavailable"] == "rank 1: probe prepare failed (StartupDecodeProbeError)"
+            assert eager["allocator_gib"] is None
+            assert captured["unavailable"] is None and captures == [True]
+
+            if model_name == GLM5:
+                assert model.calls == 0
+                assert "_gate_decode" not in moes[0].__dict__
+                moes[0].enable_ep_offloading = False
+            else:
+                assert not calls and layer.cuda_graph_manager is graph
+                layer.mlp.non_persistent_expert_indices = []
+
+            worker._probe_startup_transient(seam="startup", capture=capture)
+            assert worker.startup_transient[0]["unavailable"] is None
+            assert (model.calls if model_name == GLM5 else len(calls)) == 3
+
+            def fail_forward(*args, **kwargs):
+                raise RuntimeError("injected EP forward failure")
+
+            if model_name == GLM5:
+                model.probe_recorder = fail_forward
+            else:
+                patch.setattr(manager.model, "forward", fail_forward)
+            worker.startup_transient = None
+            with pytest.raises(RuntimeError, match="injected EP forward failure"):
+                worker._probe_startup_transient(seam="startup", capture=capture)
+            assert worker.startup_transient is None and captures == [True, True]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("model_name", [GLM5, GPT_OSS])
+def test_model_probe_negotiates_prepare_but_propagates_forward_failure(tmp_path, model_name):
+    from torch.multiprocessing import spawn
+
+    spawn(_run_model_probe_rank, args=((tmp_path / "rendezvous").as_uri(), model_name), nprocs=2)

@@ -86,6 +86,7 @@ class FakeMoE:
     def __init__(self, *, num_experts=8, top_k=2, world_size=1,
                  resident=True, offloading=False, comm=None,
                  ep_configured=True):
+        self.world_size = world_size
         self.gate = FakeGate(num_experts, top_k)
         self.num_experts_per_tok = top_k
         per_rank = num_experts // world_size
@@ -126,6 +127,7 @@ class FakeDecodeModel:
         yield torch.zeros(1, dtype=torch.float32)
 
     def __call__(self, input_ids=None, position_ids=None, **kwargs):
+        assert torch.is_inference_mode_enabled()
         assert input_ids is not None and input_ids.shape[1] == 1
         assert position_ids is not None and position_ids.shape == input_ids.shape
         if self.probe_recorder is not None:
@@ -136,11 +138,12 @@ class FakeDecodeModel:
             moe = getattr(layer, "mlp", None)
             if moe is None or getattr(moe, "gate", None) is None:
                 continue
-            topk_idx, topk_weight = moe._gate_decode(hidden)
+            gathered = hidden.repeat(moe.world_size, 1)
+            topk_idx, topk_weight = moe._gate_decode(gathered)
             assert topk_idx.dtype is torch.int32
             assert topk_weight.dtype is torch.float32
-            assert topk_idx.shape == (bsz, moe.gate.num_experts_per_tok)
-            assert topk_weight.shape == (bsz, moe.gate.num_experts_per_tok)
+            assert topk_idx.shape == (gathered.shape[0], moe.gate.num_experts_per_tok)
+            assert topk_weight.shape == (gathered.shape[0], moe.gate.num_experts_per_tok)
             assert int(topk_idx.max()) < moe.gate.num_experts
         self.calls += 1
         return SimpleNamespace(logits=torch.zeros(bsz, 1, self.vocab))

@@ -23,7 +23,9 @@ import operator
 import os
 import time
 import types
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -1061,7 +1063,12 @@ class GLM5ParallelStrategyManager:
         Glm5MoE._rank_token_counts = counts
 
     def startup_decode_probe_step(self, padding_bsz: int) -> None:
-        """Run one cap-width synthetic DSA decode step for startup accounting.
+        with self.prepare_startup_decode_probe(padding_bsz) as run_step:
+            run_step()
+
+    @contextmanager
+    def prepare_startup_decode_probe(self, padding_bsz: int):
+        """Prepare a reusable cap-width synthetic DSA decode step for startup accounting.
 
         The worker owns sequence admission, paged-KV pool pages and the
         per-step decode metadata for real rows; at this startup seam none of
@@ -1525,32 +1532,20 @@ class GLM5ParallelStrategyManager:
             # parameter or retaining a probe-only module attribute: the
             # decode gate seam is the layer's ``_gate_decode`` (the gate
             # module's ``forward`` serves prefill only).
+            @cache
+            def uniform_routes(num_experts, top_k):
+                rows = plan_bsz * self.world_size
+                indices = uniform_expert_assignment(rows, num_experts, top_k, device=device)
+                weights = torch.full((rows, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
+                return indices.to(torch.int32), weights
+
             for moe in moe_blocks:
                 gate = moe.gate
-                num_experts = int(gate.num_experts)
-                top_k = int(gate.num_experts_per_tok)
+                routes = uniform_routes(int(gate.num_experts), int(gate.num_experts_per_tok))
                 original = moe.__dict__.get("_gate_decode", None)
 
-                def _uniform_gate_decode(
-                    x,
-                    *,
-                    _num_experts=num_experts,
-                    _top_k=top_k,
-                ):
-                    rows = x.reshape(-1, x.shape[-1]).shape[0]
-                    topk_idx = uniform_expert_assignment(
-                        rows,
-                        _num_experts,
-                        _top_k,
-                        device=x.device,
-                    ).to(torch.int32)
-                    topk_weight = torch.full(
-                        (rows, _top_k),
-                        1.0 / _top_k,
-                        dtype=torch.float32,
-                        device=x.device,
-                    )
-                    return topk_idx, topk_weight
+                def _uniform_gate_decode(x, *, _routes=routes):
+                    return _routes
 
                 moe.__dict__["_gate_decode"] = _uniform_gate_decode
                 patched_gates.append((moe, original))
@@ -1563,26 +1558,33 @@ class GLM5ParallelStrategyManager:
                 dtype=torch.long,
                 device=device,
             )
-            outputs = model(
-                input_ids=input_ids,
-                position_ids=position_ids,
-            )
-            logits = outputs.logits[:, -1, :]
             from batchgen.sampling import sample_tokens
 
-            sampled_tokens = sample_tokens(
-                logits, temperature=1.0, top_p=1.0, top_k=0
-            )
-            del sampled_tokens, logits, outputs
-            del position_ids, input_ids
+            @torch.inference_mode()
+            def run_step():
+                outputs = model(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                )
+                logits = outputs.logits[:, -1, :]
+                sampled_tokens = sample_tokens(
+                    logits, temperature=1.0, top_p=1.0, top_k=0
+                )
+                del sampled_tokens, logits, outputs
+                GLM5AttnWrapper._dsa_prev_topk_indices = None
+
+            yield run_step
         finally:
+            input_ids = position_ids = None
             for moe, original in reversed(patched_gates):
                 if original is None:
                     moe.__dict__.pop("_gate_decode", None)
                 else:
                     moe.__dict__["_gate_decode"] = original
             for moe, ntp in saved_moe_ntp:
-                if ntp is not None and hasattr(moe, "set_num_tokens_per_rank"):
+                if ntp is None:
+                    moe.num_tokens_per_rank = None
+                elif hasattr(moe, "set_num_tokens_per_rank"):
                     moe.set_num_tokens_per_rank(ntp)
             Glm5MoE._rank_token_counts = saved_rank_token_counts
             for name, value in saved_glm5_wrapper_state.items():
