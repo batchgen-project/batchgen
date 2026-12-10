@@ -26,6 +26,7 @@ MODULE_CONTRACT = {
 
 import logging
 import sys
+import threading
 
 from batchgen.kernel_compat import check_kernels_version
 
@@ -85,6 +86,22 @@ def main():
         _serve(server_args)
 
 
+def _log_server_exit(level: int, message: str, *args) -> None:
+    """Bound entrypoint diagnostics even before the event log is configured."""
+    def emit() -> None:
+        try:
+            logging.log(level, message, *args)
+        except BaseException:
+            pass  # A failing sink cannot safely report itself.
+
+    try:
+        thread = threading.Thread(target=emit, name="server-exit-log", daemon=True)
+        thread.start()
+        thread.join(timeout=0.25)
+    except BaseException:
+        pass
+
+
 def _serve(server_args) -> None:
     logging.info(f"Starting BatchGen HTTP server for model: {server_args.model}")
     logging.info(f"Listen address: {server_args.listen_ip}:{server_args.listen_port}")
@@ -118,9 +135,9 @@ def _serve(server_args) -> None:
         logging.error("Host memory preflight failed: %s", exc)
         sys.exit(1)
     except KeyboardInterrupt:
-        logging.info("Server shutdown requested")
+        _log_server_exit(logging.INFO, "Server shutdown requested")
     except RuntimeError as exc:
-        logging.error(f"Server error: {exc}")
+        _log_server_exit(logging.ERROR, "Server error: %s", exc)
         sys.exit(1)
 
 

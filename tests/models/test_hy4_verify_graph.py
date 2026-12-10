@@ -764,6 +764,42 @@ def test_begin_decode_step_validates_metadata_before_static_writes(
             assert torch.equal(getattr(graph._statics[bucket], name), tensor), name
 
 
+@pytest.mark.parametrize("max_seqlen", [None, 0, -1, True, False, 1.5])
+@pytest.mark.parametrize("verify_enabled", [False, True])
+@pytest.mark.parametrize("bsz,ntp,with_group", [
+    (3, 2, True), (33, 0, False), (33, 5, True), (17, 2, True),
+], ids=["within_bucket", "local_overflow", "synced_overflow", "synced_capacity_overflow"])
+def test_begin_decode_step_validates_max_seqlen_before_bucket_and_static_writes(
+    decode_step_case, max_seqlen, verify_enabled, bsz, ntp, with_group,
+):
+    graph, phase, resident = decode_step_case
+    resident.num_tokens_per_rank = ntp
+    graph.verify_enabled = verify_enabled
+    if not with_group:
+        graph.dp_gloo_group = None
+    phase.cur_batch = list(range(bsz))
+    phase.position_ids = torch.ones(bsz, 1, dtype=torch.int32)
+    phase.cache_seqlens = torch.ones(bsz, dtype=torch.int32)
+    phase.max_seqlen = max_seqlen
+    graph._synced_bucket = Mock(wraps=graph._synced_bucket)
+    before = {bucket: {name: tensor.clone() for name, tensor in vars(st).items()}
+              for bucket, st in graph._statics.items()}
+
+    with pytest.raises(RuntimeError, match="requires positive int max_seqlen") as error:
+        graph.begin_decode_step(torch.full((bsz, 1), 7, dtype=torch.int64))
+    assert str(error.value) == (
+        f"HY4 decode graph requires positive int max_seqlen for bsz={bsz}, "
+        f"got {max_seqlen!r}"
+    )
+    assert not graph._step_active
+    graph._synced_bucket.assert_not_called()
+    graph._warn_fallback.assert_not_called()
+    graph._aligned_page_table_slice.assert_not_called()
+    for bucket, tensors in before.items():
+        for name, tensor in tensors.items():
+            assert torch.equal(getattr(graph._statics[bucket], name), tensor), name
+
+
 @pytest.mark.parametrize("moved", ["primary", "auxiliary"])
 @pytest.mark.parametrize("bsz,ntp,with_group", [(33, 0, False), (3, 5, True), (0, 5, True)])
 def test_begin_decode_step_moved_kv_pool_raises_before_overflow(
@@ -820,11 +856,15 @@ def test_begin_decode_step_missing_metadata_raises_before_overflow(decode_step_c
 
 
 @pytest.mark.parametrize("verify_enabled", [False, True])
-def test_begin_decode_step_empty_replay_clears_stale_buffers(decode_step_case, verify_enabled):
+@pytest.mark.parametrize("max_seqlen", [None, 0])
+def test_begin_decode_step_empty_replay_clears_stale_buffers(
+    decode_step_case, verify_enabled, max_seqlen,
+):
     graph, phase, resident = decode_step_case
     resident.num_tokens_per_rank = 2
     phase.cur_batch = []
     phase.position_ids = phase.cache_seqlens = None
+    phase.max_seqlen = max_seqlen
     graph.verify_enabled = verify_enabled
     st = graph._statics[16]
     zeroed = ("input_ids", "positions", "num_valid_tokens", "page_table", "aux_page_table")

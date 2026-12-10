@@ -17,6 +17,7 @@ so it loads without the server stack and without torch.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import logging
@@ -174,6 +175,22 @@ def resolve_log_dir(value: Optional[str]) -> str:
 _run: Optional[RunIdentity] = None
 _settings: Optional[Tuple[str, str]] = None
 _fallback_run_id: Optional[str] = None
+_last_exit_code: Optional[int] = None
+
+
+def last_recorded_exit_code() -> Optional[int]:
+    """The current process body's exit status, before interpreter cleanup."""
+    return _last_exit_code
+
+
+def shutdown_eventlog(timeout_s: float) -> bool:
+    """Drain the event log within the caller's shutdown policy."""
+    return eventlog.shutdown(timeout_s=timeout_s)
+
+
+def unregister_eventlog_atexit() -> None:
+    """Transfer event-log cleanup to the server's bounded exit callback."""
+    atexit.unregister(eventlog.shutdown)
 
 
 def configure_process(
@@ -382,14 +399,19 @@ def recording_exit() -> Iterator[None]:
     before it propagates. Either way, a process that never bound a run binds
     its fallback run, so its buffered records reach disk.
     """
+    global _last_exit_code
+    _last_exit_code = None
     try:
         yield
     except SystemExit as exc:
+        _last_exit_code = (
+            exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
+        )
         if exc.code not in (None, 0):
-            code = exc.code if isinstance(exc.code, int) else 1
-            record_exit(code, "exit with an error", stacklevel=3)
+            record_exit(_last_exit_code, "exit with an error", stacklevel=3)
         raise
     except Exception:
+        _last_exit_code = 1
         record_exit(1, "unhandled exception", exc_info=True, stacklevel=3)
         raise
     finally:

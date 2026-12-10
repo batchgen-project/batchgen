@@ -373,8 +373,6 @@ class WatchdogRaw:
     def _deliver_termination_signal(self) -> None:
         try:
             self.parent_process.send_signal(signal.SIGQUIT)
-        except psutil.NoSuchProcess:
-            return
-        except (psutil.AccessDenied, OSError):
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
             # If the parent cannot be signalled, terminate this hung worker.
             os.kill(os.getpid(), signal.SIGQUIT)

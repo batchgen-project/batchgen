@@ -30,6 +30,8 @@ from . import console, schema
 DEFAULT_BUFFER_LIMIT = 50_000
 _STOP_TIMEOUT_S = 5.0
 _FORMATTER = logging.Formatter()
+_error_threads: list[threading.Thread] = []
+_error_lock = threading.Lock()
 
 
 def run_dir_name(run_id: str, run_started_at: datetime | float) -> str:
@@ -292,8 +294,29 @@ class EventListener(logging.handlers.QueueListener):
         return True
 
 
-def _report_internal_error(exc: BaseException) -> None:
+def _report_internal_error(exc: BaseException, *, timeout_s: float = 0.25) -> None:
+    """Report sink failures without waiting forever on stderr or its lock."""
     try:
-        sys.stderr.write(f"batchgen.eventlog: listener error: {exc!r}\n")
-    except Exception:
+        if not _error_lock.acquire(blocking=False):
+            return
+        try:
+            _error_threads[:] = [t for t in _error_threads if t.is_alive()]
+            if len(_error_threads) >= 2:
+                return
+
+            def report() -> None:
+                try:
+                    sys.stderr.write(f"batchgen.eventlog: listener error: {exc!r}\n")
+                except BaseException:
+                    pass  # A broken stderr cannot report its own failure.
+
+            thread = threading.Thread(
+                target=report, name="eventlog-error", daemon=True,
+            )
+            _error_threads.append(thread)
+            thread.start()
+        finally:
+            _error_lock.release()
+        thread.join(timeout=timeout_s)
+    except BaseException:
         pass

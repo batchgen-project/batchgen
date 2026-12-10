@@ -73,6 +73,7 @@ def _isolated(monkeypatch):
     monkeypatch.setattr(ls, "_run", None)
     monkeypatch.setattr(ls, "_settings", None)
     monkeypatch.setattr(ls, "_fallback_run_id", None)
+    monkeypatch.setattr(ls, "_last_exit_code", None)
     with tu.isolated_logging(ev):
         yield
 
@@ -396,6 +397,38 @@ def test_exit_process_unconfigured_exits_with_code():
     assert "process.exit code=5 reason=early exit" in done.stderr
 
 
+@pytest.mark.parametrize("code, expected", [(None, 0), (0, 0), (3, 3), ("error", 1)])
+def test_recording_exit_retains_status_and_resets_on_entry(monkeypatch, code, expected):
+    monkeypatch.setattr(ls, "record_exit", lambda *args, **kwargs: None)
+    with pytest.raises(SystemExit):
+        with ls.recording_exit():
+            assert ls.last_recorded_exit_code() is None
+            raise SystemExit(code)
+    assert ls.last_recorded_exit_code() == expected
+    with ls.recording_exit():
+        assert ls.last_recorded_exit_code() is None
+    assert ls.last_recorded_exit_code() is None
+
+
+def test_recording_exit_retains_unhandled_exception_status(monkeypatch):
+    monkeypatch.setattr(ls, "record_exit", lambda *args, **kwargs: None)
+    with pytest.raises(RuntimeError, match="failed"):
+        with ls.recording_exit():
+            raise RuntimeError("failed")
+    assert ls.last_recorded_exit_code() == 1
+
+
+def test_process_shutdown_helpers_forward_timeout_and_atexit_owner(monkeypatch):
+    calls = []
+    shutdown = lambda *, timeout_s: calls.append(timeout_s) or False
+    with monkeypatch.context() as patch:
+        patch.setattr(ev, "shutdown", shutdown)
+        patch.setattr(ls.atexit, "unregister", calls.append)
+        assert ls.shutdown_eventlog(0.05) is False
+        ls.unregister_eventlog_atexit()
+    assert calls == [0.05, shutdown]
+
+
 # ----------------------------------------------------- source invariants
 
 
@@ -421,7 +454,7 @@ def test_runtime_modules_have_no_basicconfig_and_uvicorn_log_config_none():
     for path, tree in trees.items():
         assert not _calls(tree, "logging.basicConfig"), path
 
-    (run_call,) = _calls(trees["batchgen/server/http_server.py"], "uvicorn.run")
+    (run_call,) = _calls(trees["batchgen/server/http_server.py"], "uvicorn.Config")
     keywords = {kw.arg: kw.value for kw in run_call.keywords}
     for name in ("log_config", "log_level"):
         value = keywords[name]

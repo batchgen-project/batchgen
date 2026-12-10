@@ -3439,13 +3439,19 @@ class BatchGenWorker:
 			if now - last_warning > 5.0:
 				last_warning = now
 				if warn_thread is None or not warn_thread.is_alive():
-					warn_thread = Thread(
-						target=_emit_stall_warning,
-						args=(rank, elapsed, phase, step_id), daemon=True,
-					)
-					warn_thread.start()
-					# Preserve immediate logs on healthy sinks, but bound a wedged one.
-					warn_thread.join(timeout=0.05)
+					try:
+						candidate = Thread(
+							target=_emit_stall_warning,
+							args=(rank, elapsed, phase, step_id),
+							daemon=True,
+						)
+						candidate.start()
+						warn_thread = candidate
+						# Preserve immediate logs on healthy sinks, but bound a wedged one.
+						warn_thread.join(timeout=0.05)
+					except BaseException:
+						# Diagnostics must never break deadline polling (e.g. thread exhaustion).
+						pass
 
 		# Keep stall warnings and the serving wait-hook contract when disabled.
 		return check

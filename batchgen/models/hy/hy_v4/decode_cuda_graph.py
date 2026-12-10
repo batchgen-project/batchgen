@@ -1508,6 +1508,15 @@ class HyV4DecodeStepGraph:
                         f"{getattr(tensor, 'dtype', None)}; "
                         f"expected integer tensor with shape {shape}"
                     )
+            if (
+                isinstance(ps.max_seqlen, bool)
+                or not isinstance(ps.max_seqlen, int)
+                or ps.max_seqlen <= 0
+            ):
+                raise RuntimeError(
+                    f"HY4 decode graph requires positive int max_seqlen for bsz={bsz}, "
+                    f"got {ps.max_seqlen!r}"
+                )
 
         bucket = self._synced_bucket(bsz)
         if bucket is None:
@@ -1528,7 +1537,7 @@ class HyV4DecodeStepGraph:
             aux_rows = self._aligned_page_table_slice(aux_mgr, seq_ids, self._max_aux_pages)
             aux_cols = int(aux_rows.shape[1])
 
-        max_seqlen = int(ps.max_seqlen or 0)
+        max_seqlen = ps.max_seqlen if bsz > 0 else 0
         regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
 
         if self.verify_enabled:

@@ -169,7 +169,7 @@ PINS = {
                     "returns": None,
                 },
                 "deep_free_model_memory": {
-                    "params": ["self"],
+                    "params": ["self", "deadline_check", "shutdown_probe"],
                     "returns": None,
                 },
                 "arm_late_compile_guard_at_readiness": {

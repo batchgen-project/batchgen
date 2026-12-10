@@ -205,6 +205,27 @@ def test_stall_warning_errors_do_not_escape_or_disable_deadline(monkeypatch, err
     assert warning.call_count == 1
 
 
+def test_stall_warning_thread_start_failure_does_not_disable_deadline(monkeypatch):
+    start = Mock(side_effect=RuntimeError("can't start new thread"))
+    join = Mock()
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(threading.Thread, "join", join)
+    clock = Mock(side_effect=[100, 106, 112, 113, 121])
+    check = deadline_method(clock)(NS(_step_wait_timeout=20, rank=3), 7)
+
+    check("warning tick")
+    start.assert_called_once_with()
+    check("next warning tick")
+    assert start.call_count == 2
+    check("still polling")
+    assert start.call_count == 2
+    with pytest.raises(TimeoutError, match="decode_step_timeout=20s"):
+        check("expired")
+    assert start.call_count == 2
+    join.assert_not_called()
+    assert clock.call_count == 5
+
+
 @pytest.mark.parametrize("factory", ["raw", "create", "real"])
 @pytest.mark.parametrize("value", [*INVALID, 0, -1])
 def test_watchdog_rejects_bad_timeout_before_thread_creation(monkeypatch, factory, value):

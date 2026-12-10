@@ -295,16 +295,19 @@ def flush(timeout_s: float = 2.0) -> bool:
     return request.done.wait(timeout_s)
 
 
-def shutdown() -> None:
-    """Drain and stop the listener, close the file, remove the handler."""
+def shutdown(timeout_s: float | None = None) -> bool:
+    """Drain the listener and close sinks; report an incomplete console drain."""
     global _state
     with _LOCK:
         state, _state = _state, None
         if state is None:
-            return
+            return True
         logging.getLogger().removeHandler(state.handler)
         logging.captureWarnings(False)
-        stopped = state.listener.stop()
+        stopped = (
+            state.listener.stop(timeout_s) if timeout_s is not None
+            else state.listener.stop()
+        )
         if not stopped:
             _report_internal_error(
                 RuntimeError(
@@ -312,13 +315,35 @@ def shutdown() -> None:
                     "be lost and sinks were left open"
                 )
             )
-        else:
-            if state.console_handler is not None:
-                state.console_handler.flush()
-                state.console_handler.close()
-            if state.jsonl_handler is not None:
-                state.jsonl_handler.close()
+            state.handler.close()
+            return False
+
+        console_closed = state.console_handler is None
+        console_ok = console_closed
+        if state.console_handler is not None:
+            def close_console() -> None:
+                nonlocal console_closed
+                try:
+                    state.console_handler.flush()
+                    state.console_handler.close()
+                    console_closed = True
+                except BaseException as exc:
+                    _report_internal_error(exc)
+
+            try:
+                closer = threading.Thread(
+                    target=close_console, name="eventlog-console-close", daemon=True,
+                )
+                closer.start()
+                closer.join(timeout=timeout_s if timeout_s is not None else 0.5)
+                console_ok = console_closed and not closer.is_alive()
+            except BaseException as exc:
+                _report_internal_error(exc)
+                console_ok = False
+        if state.jsonl_handler is not None:
+            state.jsonl_handler.close()
         state.handler.close()
+        return console_ok
 
 
 def jsonl_path() -> Path | None:
