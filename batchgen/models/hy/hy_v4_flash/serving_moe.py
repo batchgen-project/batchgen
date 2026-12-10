@@ -2,6 +2,7 @@
 import torch
 import torch.distributed as dist
 
+from ..hy_v4.fused_ops import pack_router_tokens, unpack_router_tokens
 from ..hy_v4.model import clamped_swiglu
 from ..hy_v4.moe_tp_reshard import all_gather_rows, scatter_rows
 
@@ -45,8 +46,7 @@ def _grouped_fp8(x, weights, ids, experts):
     return (ordered[:-1].view(*ids.shape, -1).float() * weights.unsqueeze(-1)).sum(1).bfloat16()
 
 
-def routed_shard(x, weights, ids, experts, expert_start):
-    local = (ids - expert_start).int()
+def routed_shard(x, weights, local, experts):
     if experts.gate_up_proj.dtype == torch.float8_e4m3fn:
         if len(x) <= EXPERT_CHUNK_ROWS:
             return _grouped_fp8(x, weights, local, experts)
@@ -63,26 +63,39 @@ def routed_shard(x, weights, ids, experts, expert_start):
 
 
 def latent_moe(module, hidden, *, ep_group, tp_group, tp_size, tp_rank, expert_start,
-               rows_per_rank, experts):
+               rows_per_rank, experts, live_mask=None):
     """Fixed-size rank buckets support zero-work DP ranks during capture and replay."""
     local = scatter_rows(hidden, tp_size, tp_rank)
     weights, ids = module.gate(local)
     x = module.routed_expert_down_proj(local)
+    ids = ids.int()
+    if live_mask is not None:
+        valid = scatter_rows(live_mask, tp_size, tp_rank)[:, None]
+        weights = weights.masked_fill(~valid, 0)
+        ids = ids.masked_fill(~valid, -1)
     world = dist.get_world_size(ep_group) if ep_group is not None else 1
     if world > 1:
-        if rows_per_rank < len(local):
+        pad = rows_per_rank - len(local)
+        if pad < 0:
             raise ValueError("EP exchange row capacity is smaller than the local shard")
-        def gather(tensor):
-            send = torch.nn.functional.pad(tensor, (0, 0, 0, rows_per_rank - len(local)))
-            out = tensor.new_empty((world * rows_per_rank, tensor.size(1)))
-            dist.all_gather_into_tensor(out, send.contiguous(), group=ep_group)
-            return out
-        partial = routed_shard(gather(x), gather(weights), gather(ids), experts, expert_start)
+        if pad:
+            padding = (0, 0, 0, pad)
+            x = torch.nn.functional.pad(x, padding)
+            weights = torch.nn.functional.pad(weights, padding)
+            ids = torch.nn.functional.pad(ids, padding, value=-1)
+        send = pack_router_tokens(x, weights, ids).view(torch.uint8)
+        recv = send.new_empty((world * rows_per_rank, send.size(1)))
+        dist.all_gather_into_tensor(recv, send, group=ep_group)
+        del send
+        tokens, weights, local_ids = unpack_router_tokens(
+            recv.view(x.dtype), x.size(1), ids.size(1), expert_start=expert_start,
+            num_local_experts=experts.gate_up_proj.size(0))
+        partial = routed_shard(tokens, weights, local_ids, experts)
         combined = x.new_empty((rows_per_rank, x.size(1)))
-        dist.reduce_scatter_tensor(combined, partial.contiguous(), group=ep_group)
+        dist.reduce_scatter_tensor(combined, partial, group=ep_group)
         combined = combined[:len(local)]
     else:
-        combined = routed_shard(x, weights, ids, experts, expert_start)
+        combined = routed_shard(x, weights, ids - expert_start, experts)
     result = module.routed_expert_up_proj(combined) + module.shared_experts(local)
     if tp_size > 1:
         result = all_gather_rows(result, len(hidden), tp_size, tp_rank, tp_group)

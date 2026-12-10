@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from batchgen.models.wrappers.attention import AttnWrapperBase
+from .decode_cuda_graph import DECODE_REGIMES
 from .host_prefix import FlashHostPages
 from .serving_compressed_indexer import PackedIndexPlan
 from .wrappers import PagedFlashBatch
@@ -70,6 +71,12 @@ class FlashWorkerModel(nn.Module):
             return
         if self.owner._sealed:
             raise RuntimeError("Flash refuses graph capture after readiness")
+        if self.owner.world_size > 1:
+            dist = torch.distributed
+            if not dist.is_initialized() or dist.get_world_size() != self.owner.world_size:
+                raise RuntimeError("Flash decode requires the planned distributed world before prewarm")
+            self.decode_gloo = dist.new_group(backend="gloo")
+            self.step_maxima = torch.empty(2, dtype=torch.int64, device="cpu")
         self._host()
         cap = widths[-1]
         table = primary.get_cuda_graph_page_table_storage()
@@ -94,7 +101,8 @@ class FlashWorkerModel(nn.Module):
         else:
             with torch.inference_mode():
                 for inputs in examples.values():
-                    state.decode(self.phase, **inputs)
+                    for regime in DECODE_REGIMES:
+                        state.decode(self.phase, regime=regime, **inputs)
         self.pool_signature, self.widths, self.kv_manager = signature, widths, primary
         self.state = self.owner._decode_state = state
 
@@ -164,17 +172,29 @@ class FlashWorkerModel(nn.Module):
             self.free_pages.extend(seq.pages)
         self.bound.clear()
 
-    def _decode(self, ids, positions, sids):
+    def _decode_shape(self, n, max_seqlen):
+        if type(max_seqlen) is not int or max_seqlen < 0:
+            raise ValueError("Flash decode requires the worker's nonnegative CPU max_seqlen")
+        if self.owner.world_size > 1:
+            # Both values come from worker CPU metadata, including on idle ranks.
+            self.step_maxima[0] = n
+            self.step_maxima[1] = max_seqlen
+            torch.distributed.all_reduce(self.step_maxima, op=torch.distributed.ReduceOp.MAX,
+                                         group=self.decode_gloo)
+            n, max_seqlen = self.step_maxima.tolist()
+        for width in self.widths:
+            if n <= width:
+                return width, "sparse" if max_seqlen > self.config.index_topk else "dense"
+        raise ValueError("Flash step is larger than the captured decode capacity")
+
+    def _decode(self, ids, positions, sids, max_seqlen):
         if not self.widths:
             raise RuntimeError("Flash decode was not prewarmed")
         if len(ids) != len(sids) or any(sid not in self.bound for sid in sids):
             raise RuntimeError("Flash decode received a sequence without restored admission state")
-        # The default ladder contains the planned maximum. All ranks use that
-        # bucket even when a DP rank has zero live rows.
-        width = self.widths[-1]
-        n, pad = len(ids), width - len(ids)
-        if pad < 0:
-            raise ValueError("Flash step is larger than the captured decode capacity")
+        n = len(ids)
+        width, regime = self._decode_shape(n, max_seqlen)
+        pad = width - n
         rows = [self.bound[s] for s in sids]
         view, host = self._host()
         host_table = view.build_page_table(sids) if n else []
@@ -217,9 +237,9 @@ class FlashWorkerModel(nn.Module):
             group_table=F.pad(self.group_table[slots], (0, 0, 0, pad)),
             kv_slots=F.pad(eff_kv_slots, (0, pad), value=-1))
         if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
-            out = self.owner.graphs.replay(**inputs)
+            out = self.owner.graphs.replay(regime=regime, **inputs)
         else:
-            out = self.state.decode(self.phase, **inputs)
+            out = self.state.decode(self.phase, regime=regime, **inputs)
         if n:
             self.seq_lengths[slots] = torch.where(live, position + 1, expected)
             for seq, pages in zip(rows, host_table, strict=True):
@@ -346,5 +366,5 @@ class FlashWorkerModel(nn.Module):
             cu = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
             logits = self._prefill(input_ids[mask], cu[1:].long()-1, counts, cu, None, ps)
             return SimpleNamespace(logits=logits.unsqueeze(1))
-        logits = self._decode(input_ids.reshape(-1).long(), ps.position_ids, list(ps.cur_batch))
+        logits = self._decode(input_ids.reshape(-1).long(), ps.position_ids, list(ps.cur_batch), ps.max_seqlen)
         return SimpleNamespace(logits=logits)

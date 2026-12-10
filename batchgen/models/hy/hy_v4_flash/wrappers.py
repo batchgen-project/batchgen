@@ -14,6 +14,7 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                    decode, dense_cu_seqlens=None, max_fresh_length=None, logit_rows=None, offload=None, layer_probe=None):
     """moe_weights(layer) is a context manager leasing the expert shard for this phase."""
     carrier = model.model.embed_tokens(input_ids)[:, None].expand(-1, 4, -1).contiguous()
+    live_mask = positions >= 0 if decode else None
     for i, layer in enumerate(model.model.layers):
         eng = layer.engram_layer
         if eng is not None:
@@ -33,7 +34,7 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
             out = layer.mlp.post_fc2_norm(layer.mlp(x))
         else:
             with moe_weights(i) as kwargs:
-                out = latent_moe(layer.mlp, x, **kwargs)
+                out = latent_moe(layer.mlp, x, live_mask=live_mask, **kwargs)
         carrier = hy4_hc_post(out, carrier, gate)
         if layer_probe is not None:
             layer_probe(i, layer, None)
@@ -135,12 +136,15 @@ class PagedFlashBatch:
                              dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length, offload=offload,
                              layer_probe=layer_probe)
 
-    def decode(self, phase, *, input_ids, positions, slots, block_table, group_table, kv_slots, state_slots=None, host_pages=None):
+    def decode(self, phase, *, input_ids, positions, slots, block_table, group_table, kv_slots, regime, state_slots=None, host_pages=None):
         if phase.layout.phase != "decode":
             raise ValueError("Paged decode requires a decode phase")
         state_slots = slots if state_slots is None else state_slots
         predecessor = self.history.device[state_slots.clamp_min(0).long()].flip(1)
-        rows = {i: pool.bind_decode(positions, slots, group_table, state_slots) for i, pool in self.pools.items()}
+        from .serving_compressed_indexer import prepare_decode_index
+        dense_rows, scorer = prepare_decode_index(regime, positions, slots, group_table)
+        rows = {i: pool.bind_decode(positions, slots, group_table, state_slots, dense_rows, scorer)
+                for i, pool in self.pools.items()}
         # All DP groups replay the same globally selected bucket.
         tp = phase.layout.attention.group_size
         logits = phase.forward(input_ids, positions=positions, slots=slots, predecessors=predecessor,

@@ -7,6 +7,9 @@ import torch.nn.functional as F
 from .engram import EPS
 
 
+CARRIER_CHUNK_ROWS = 4096
+
+
 class TokenHistory:
     """Two committed raw predecessor IDs per slot. Restore/reset at admission boundaries."""
 
@@ -87,21 +90,56 @@ class MappedEmbedding:
                                                 out, heads, 96, 128)
         return out
 
-def update_carrier(module, carrier, buckets, embedding, norm_weights, projection, bias, first_head=0, tp_group=None):
+
+def stack_carrier_weights(module):
+    key = torch.stack([norm.weight for norm in module.norm_key])
+    query = torch.stack([norm.weight for norm in module.norm_query])
+    scales = torch.stack(list(module.unified_per_hc_scales))[None]
+    unit = torch.ones(key.size(-1), device=key.device, dtype=torch.float32)
+    return key, query, scales, unit
+
+
+def _channel_norm(x, weights, unit):
+    x = x.float()
+    if x.is_cuda:
+        # Use the original CUDA RMS reduction tree across all B*C rows.
+        # The FP32 unit weight keeps the normalized value unrounded until
+        # the per-channel gamma is applied, as in the BF16 RMSNorm kernel.
+        from batchgen_kernels.common.mgn import fused_rmsnorm
+        x = fused_rmsnorm(x, unit, EPS)
+    else:
+        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
+    return (x * weights).bfloat16()
+
+
+def update_carrier(module, carrier, buckets, embedding, norm_weights, projection, bias,
+                   carrier_weights, first_head=0, tp_group=None):
     """projection and bias stack the four key projections, then the value projection."""
     buckets = buckets[:, first_head:first_head + len(norm_weights)]
     looked_up = embedding.gather_norm(buckets, norm_weights)
     projected = F.linear(looked_up, projection, bias).unflatten(-1, (5, -1))
     if tp_group is not None:
         torch.distributed.all_reduce(projected, group=tp_group)
+    active = (buckets >= 0).any(1)[:, None, None]
+    if len(carrier) <= CARRIER_CHUNK_ROWS:
+        return _apply_carrier(module, carrier, projected, active, carrier_weights)
+    # Bound FP32 channel temporaries for long packed prefill waves. The
+    # projection and TP reduction above still run once for the whole wave.
+    result = torch.empty_like(carrier)
+    for start in range(0, len(carrier), CARRIER_CHUNK_ROWS):
+        rows = slice(start, start + CARRIER_CHUNK_ROWS)
+        result[rows].copy_(_apply_carrier(module, carrier[rows], projected[rows], active[rows], carrier_weights))
+    return result
+
+
+def _apply_carrier(module, carrier, projected, active, carrier_weights):
     value = projected[:, 4].float()
     signal = module.unified_pre_gamma * value * torch.rsqrt(value.square().mean(-1, keepdim=True) + EPS)
-    deltas = []
-    for c in range(4):
-        key = module.norm_key[c](projected[:, c]).bfloat16()
-        query = module.norm_query[c](carrier[:, c]).bfloat16()
-        dot = ((key * query).sum(-1).float() / math.sqrt(key.size(-1))).bfloat16()
-        root = (dot.sign() * dot.float().abs().clamp_min(1e-6).sqrt()).bfloat16()
-        gate = root.sigmoid().float().unsqueeze(-1)
-        deltas.append(((gate + module.unified_per_hc_scales[c]) * signal).bfloat16())
-    return torch.where((buckets >= 0).any(1)[:, None, None], carrier + torch.stack(deltas, 1), carrier)
+    key_weight, query_weight, scales, unit = carrier_weights
+    key = _channel_norm(projected[:, :4], key_weight, unit)
+    query = _channel_norm(carrier, query_weight, unit)
+    dot = ((key * query).sum(-1).float() / math.sqrt(key.size(-1))).bfloat16()
+    root = (dot.sign() * dot.float().abs().clamp_min(1e-6).sqrt()).bfloat16()
+    gate = root.sigmoid().float().unsqueeze(-1)
+    delta = ((gate + scales) * signal[:, None]).bfloat16()
+    return torch.where(active, carrier + delta, carrier)

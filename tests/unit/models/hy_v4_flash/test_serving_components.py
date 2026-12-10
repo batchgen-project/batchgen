@@ -167,7 +167,7 @@ def test_precision_and_graph_refusal():
     with pytest.raises(ValueError, match="128x128"):
         BlockFP8Linear(torch.empty(256, 128, dtype=torch.bfloat16), torch.ones(2, 1))
     with pytest.raises(ValueError, match="Uncaptured"):
-        FlashDecodeGraphs().replay(input_ids=torch.ones(1, dtype=torch.long))
+        FlashDecodeGraphs().replay(regime="dense", input_ids=torch.ones(1, dtype=torch.long))
 
 
 def test_multisequence_packed_state():
@@ -278,7 +278,7 @@ def test_capture_replay_input_contract(monkeypatch):
     with pytest.raises(RuntimeError, match="after readiness"):
         g.capture({}, None)
     with pytest.raises(ValueError, match="metadata"):
-        g.replay(input_ids=torch.ones(1, dtype=torch.int32))
+        g.replay(regime="dense", input_ids=torch.ones(1, dtype=torch.int32))
     g.manager.replay.assert_not_called()
     layout = plan_layout(SimpleNamespace(world_size=8))
     manager = HyV4FlashParallelStrategyManager(None, SimpleNamespace(Basic_Config=SimpleNamespace(server_layout=layout)),
@@ -411,12 +411,18 @@ def test_mapped_embedding_uses_registered_host_pointer(monkeypatch):
     assert all(call.args == (host.data_ptr(), 0) for call in runtime.cudaHostGetDevicePointer.call_args_list)
 
 
-def test_startup_prewarm_and_rebind(worker_manager, monkeypatch):
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_startup_prewarm_and_rebind(worker_manager, monkeypatch, world_size):
     from batchgen.phase_lifecycle import PhaseKey, PhaseEnterContext
     from unittest.mock import Mock
     pm = worker_manager
     key = PhaseKey("decode", "streamed")
     model, _ = pm.phase_enter(key, PhaseEnterContext(max_num_seq=2))
+    pm.world_size = world_size
+    new_group = Mock()
+    monkeypatch.setattr(torch.distributed, "new_group", new_group)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     kv = [torch.empty(4, 64, 1, pm.config.compressed_kv_dim, dtype=torch.bfloat16) for _ in pm.config.layer_types]
     pg = SimpleNamespace(config=SimpleNamespace(page_size_tokens=64),
                          get_layer_kv_cache=lambda i: (kv[i], None),
@@ -434,6 +440,11 @@ def test_startup_prewarm_and_rebind(worker_manager, monkeypatch):
     pm.arm_late_compile_guard()
     pm.prewarm_decode_graphs(pg, decode_buckets=[1, 2])
     assert capturer.call_count == 1
+    if world_size == 1:
+        new_group.assert_not_called()
+    else:
+        new_group.assert_called_once_with(backend="gloo")
+        assert model.decode_gloo is new_group.return_value
     kv[0] = kv[0].clone()
     with pytest.raises(ValueError, match="addresses"):
         pm.prewarm_decode_graphs(pg, decode_buckets=[1, 2])
@@ -597,7 +608,7 @@ def test_decode_completed_row_skip_and_boundary_retire(worker_manager, monkeypat
     pm.on_decode_step_metadata(None, 2048)
     # Advance live steps 5 -> 6 -> 7, then freeze position at 7 past host page capacity (8 tokens).
     for pos in (5, 6, 7, 7, 7, 7):
-        model._decode(torch.tensor([1]), torch.tensor([[pos]]), [10])
+        model._decode(torch.tensor([1]), torch.tensor([[pos]]), [10], pos + 1)
     assert recorded[0]["positions"][0].item() == 5 and recorded[0]["host_pages"][0].item() == 4
     assert recorded[2]["positions"][0].item() == 7 and recorded[2]["host_pages"][0].item() == 4
     # Completed-row skip: frozen position must be masked to -1 and never index page 1.
@@ -611,3 +622,254 @@ def test_decode_completed_row_skip_and_boundary_retire(worker_manager, monkeypat
     ps.position_ids = torch.tensor([[5]])
     pm.on_decode_step_metadata(None, 2048)
     assert 10 not in model.bound and 20 in model.bound and model.bound[20].slot == 0
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA RMSNorm requires a GPU"))])
+@pytest.mark.parametrize("hidden", [3072, 4096])
+def test_vectorized_carrier_matches_channel_loop(device, hidden, tiny, monkeypatch):
+    import math
+    from batchgen.models.hy.hy_v4_flash.engram import EPS, Engram
+    from batchgen.models.hy.hy_v4_flash.serving_engram import stack_carrier_weights, update_carrier
+
+    torch.manual_seed(29)
+    module = Engram(replace(tiny, hidden_size=hidden), 2).bfloat16().to(device)
+    for norm in [*module.norm_key, *module.norm_query]:
+        norm.weight.data.normal_()
+    for scale in module.unified_per_hc_scales:
+        scale.data.normal_()
+    def rand(*size):
+        return torch.randn(size, dtype=torch.bfloat16, device=device)
+    carrier, lookup = rand(7, 4, hidden), rand(7, 32)
+    projection, bias = rand(5 * hidden, 32), rand(5 * hidden)
+    buckets = torch.zeros(7, 16, device=device, dtype=torch.int32)
+    buckets[2] = -1
+    buckets[5, :8] = -1
+    binding = SimpleNamespace(gather_norm=lambda *_: lookup)
+    projected = torch.nn.functional.linear(lookup, projection, bias).unflatten(-1, (5, hidden))
+    value = projected[:, 4].float()
+    signal = module.unified_pre_gamma * value * torch.rsqrt(value.square().mean(-1, keepdim=True) + EPS)
+    reference = carrier.clone()
+    for c in range(4):
+        key = module.norm_key[c](projected[:, c]).bfloat16()
+        query = module.norm_query[c](carrier[:, c]).bfloat16()
+        dot = ((key * query).sum(-1).float() / math.sqrt(hidden)).bfloat16()
+        root = (dot.sign() * dot.float().abs().clamp_min(1e-6).sqrt()).bfloat16()
+        delta = ((root.sigmoid().float()[:, None] + module.unified_per_hc_scales[c]) * signal).bfloat16()
+        reference[:, c] = torch.where((buckets >= 0).any(1)[:, None], carrier[:, c] + delta, carrier[:, c])
+    actual = update_carrier(module, carrier, buckets, binding, rand(16, 2), projection, bias,
+                            stack_carrier_weights(module))
+    assert torch.equal(actual, reference)
+    monkeypatch.setattr("batchgen.models.hy.hy_v4_flash.serving_engram.CARRIER_CHUNK_ROWS", 3)
+    chunked = update_carrier(module, carrier, buckets, binding, rand(16, 2), projection, bias,
+                             stack_carrier_weights(module))
+    assert torch.equal(chunked, reference)
+
+
+def test_global_decode_bucket_and_regime(worker_manager, monkeypatch):
+    from batchgen.phase_lifecycle import PhaseEnterContext, PhaseKey
+    from unittest.mock import Mock
+    pm = worker_manager
+    model, _ = pm.phase_enter(PhaseKey("decode", "streamed"), PhaseEnterContext(max_num_seq=13))
+    bind = Mock()
+    monkeypatch.setattr(model, "bind_decode_pool", bind)
+    pm.prewarm_decode_graphs(None)
+    model.widths = bind.call_args.args[1]
+    assert model.widths == (1, 2, 4, 8, 13)
+    model.config.index_topk = 2048
+    for n, expected in ((0, 1), (1, 1), (2, 2), (3, 4), (8, 8), (9, 13), (13, 13)):
+        assert model._decode_shape(n, 2048) == (expected, "dense")
+        assert model._decode_shape(n, 2049) == (expected, "sparse")
+    with pytest.raises(ValueError, match="capacity"):
+        model._decode_shape(14, 0)
+
+    # The longest sequence and fullest bucket can come from different ranks.
+    pm.world_size = 2
+    model.decode_gloo = object()
+    model.step_maxima = torch.empty(2, dtype=torch.int64)
+    def remote_max(tensor, *, op, group):
+        assert group is model.decode_gloo and op == torch.distributed.ReduceOp.MAX
+        assert tensor.device.type == "cpu" and tensor.dtype == torch.int64
+        torch.maximum(tensor, torch.tensor([6, 2049]), out=tensor)
+    monkeypatch.setattr(torch.distributed, "all_reduce", remote_max)
+    assert model._decode_shape(0, 0) == (8, "sparse")
+    assert model._decode_shape(10, 2048) == (13, "sparse")
+
+
+def test_compressed_decode_transition_updates_before_selection(monkeypatch):
+    import sys
+    from unittest.mock import MagicMock, Mock
+    from batchgen.models.hy.hy_v4_flash import serving_compressed_indexer as index
+
+    pool = index.CompressedPool(9, 1, "cpu")
+    group_table = torch.arange(9, dtype=torch.int32)[None]
+    slots = torch.tensor([0, -1], dtype=torch.int32)
+    table = group_table.expand(2, -1).contiguous()
+    write = MagicMock()
+    calls = []
+    def write_state(data, tail, raw, keys, scales, pos, *args):
+        calls.append("write")
+        # CPU stand-in for the Triton store. Verify source buffers and the
+        # handoff at the last completed group before sparse decoding.
+        assert data is pool.data and tail is pool.tail.device and pos[1] == -1
+        tail[0, 0, pos[0] % 4, :128].copy_(raw[0])
+        if pos[0] % 4 == 3:
+            pool.keys.view(torch.uint8)[7, 63].copy_(keys[0, 0])
+    write.__getitem__.return_value.side_effect = write_state
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.hy4_flash",
+                        SimpleNamespace(index_decode_write_kernel=write))
+    def plan(**kwargs):
+        return SimpleNamespace(topk=kwargs["topk"], max_context_len=kwargs["max_seqlen"])
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.attention.dsa.paged_mqa_logits",
+                        SimpleNamespace(plan_paged_mqa_logits=plan))
+    def logits(q, cache, weights, guarded, blocks, plan, meta):
+        calls.append("score")
+        assert plan.topk == 511 and cache.data_ptr() == pool.data.data_ptr()
+        return torch.arange(plan.max_context_len).float().expand(2, -1)
+    scorer = SimpleNamespace(paged_mqa_step_prologue_out=Mock(return_value=object()),
+                             deep_gemm_paged_mqa_logits=logits)
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.attention.dsa.paged_mqa_scorer", scorer)
+    def transform(x, pos, rope):
+        return x.to(torch.float8_e4m3fn), torch.ones_like(x[..., :1], dtype=torch.float32)
+    monkeypatch.setattr(index, "transform", transform)
+    hidden = torch.ones(2, 128, dtype=torch.bfloat16)
+    query = Mock(return_value=torch.ones(2, 16 * 128))
+    indexer = SimpleNamespace(token_key_norm=lambda x: x, token_key_projection=lambda x: x,
+                              pool=lambda x: x[:, -1], rope=None, query_projection=query,
+                              head_weight_projection=lambda x: x.new_ones((2, 16)))
+    for regime, last in (("dense", 2047), ("sparse", 2048)):
+        pos = torch.tensor([last, -1], dtype=torch.int32)
+        dense, prepared = index.prepare_decode_index(regime, pos, slots, table)
+        rows = pool.bind_decode(pos, slots, table, slots, dense, prepared)(indexer, hidden, hidden)
+        assert (rows[1] == -1).all()
+        if regime == "dense":
+            query.assert_not_called()
+            scorer.paged_mqa_step_prologue_out.assert_not_called()
+            assert torch.equal(rows[0], torch.arange(2048))
+            assert (pool.keys[7, 63].float() == 1).all()
+        else:
+            query.assert_called_once()
+            scorer.paged_mqa_step_prologue_out.assert_called_once()
+            assert torch.equal(rows[0, :2045], torch.arange(4, 2049))
+            assert (rows[0, 2045:] == -1).all()
+    assert calls == ["write", "write", "score"]
+
+
+@pytest.mark.parametrize("n, rows_per_rank, tp_size, tp_rank", [(3, 4, 1, 0), (0, 2, 1, 0),
+                                                                 (5, 3, 2, 1)])
+@pytest.mark.parametrize("k, row_bytes", [(6, 3120), (16, 3200)])
+def test_single_gather_ep_matches_separate_fields(monkeypatch, n, rows_per_rank, tp_size, tp_rank, k, row_bytes):
+    from batchgen.models.hy.hy_v4_flash import serving_moe as moe
+    from batchgen.models.hy.hy_v4.moe_tp_reshard import scatter_rows
+    from batchgen.models.hy.hy_v4.fused_ops import pack_router_tokens
+
+    # Distinct peer payload and mixed local/nonlocal routes exercise byte
+    # offsets, rank order, padding, and both signs of the local-ID filter.
+    torch.manual_seed(15)
+    h, expert_start = 1536, 3
+    hidden = torch.randn(n, h).bfloat16()
+    live = torch.arange(n) % 2 == 0
+    local = scatter_rows(hidden, tp_size, tp_rank)
+    valid = scatter_rows(live, tp_size, tp_rank)
+    weights = torch.randn(len(local), k)
+    ids = torch.arange(k).expand(len(local), k).contiguous()
+    module = SimpleNamespace(gate=lambda _: (weights, ids), routed_expert_down_proj=lambda x: x,
+                             routed_expert_up_proj=lambda x: x, shared_experts=lambda x: x,
+                             combine_output_norm=lambda x: x)
+    peer = torch.randn(rows_per_rank, h).bfloat16()
+    peer_w = torch.randn(rows_per_rank, k)
+    peer_ids = torch.arange(k - 1, -1, -1).expand(rows_per_rank, k).contiguous().int()
+    pad = (0, 0, 0, rows_per_rank - len(local))
+    ref_x = torch.cat((torch.nn.functional.pad(local, pad), peer))
+    ref_w = torch.cat((torch.nn.functional.pad(weights.masked_fill(~valid[:, None], 0), pad), peer_w))
+    ref_ids = torch.cat((torch.nn.functional.pad(ids.masked_fill(~valid[:, None], -1), pad, value=-1),
+                         peer_ids))
+    owned = (ref_ids >= expert_start) & (ref_ids < expert_start + 2)
+    ref_local = torch.where(owned, ref_ids - expert_start, -1)
+    ref_w = ref_w.masked_fill(~owned, 0)
+    def evaluate(x, w, routes):
+        return (x.float() * ((routes + 1) * w).sum(1, keepdim=True)).bfloat16()
+    expected = evaluate(ref_x, ref_w, ref_local)
+    group = object()
+    calls = []
+    def gather(dst, send, *, group):
+        calls.append("gather")
+        assert send.is_contiguous() and send.dtype == torch.uint8 and send.shape == (rows_per_rank, row_bytes)
+        # Inspect the wire IDs before the receiver can filter them.
+        wire_ids = send[:, h * 2 + k * 4:].view(torch.int32)
+        assert torch.equal(wire_ids, ref_ids[:rows_per_rank])
+        dst.copy_(torch.cat((send, pack_router_tokens(peer, peer_w, peer_ids).view(torch.uint8))))
+    def routed(x, w, routes, experts):
+        assert torch.equal(x, ref_x) and torch.equal(w, ref_w) and torch.equal(routes, ref_local)
+        return evaluate(x, w, routes)
+    def scatter(dst, partial, *, group):
+        calls.append("scatter")
+        assert torch.equal(partial, expected)
+        dst.copy_(partial[:rows_per_rank])
+    monkeypatch.setattr(moe.dist, "get_world_size", lambda _: 2)
+    monkeypatch.setattr(moe.dist, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(moe.dist, "reduce_scatter_tensor", scatter)
+    monkeypatch.setattr(moe, "routed_shard", routed)
+    monkeypatch.setattr(moe, "all_gather_rows", lambda local, *args: local)
+    actual = moe.latent_moe(module, hidden, experts=SimpleNamespace(gate_up_proj=torch.empty(2)),
+                            ep_group=group, tp_group=None, tp_size=tp_size, tp_rank=tp_rank,
+                            expert_start=expert_start, rows_per_rank=rows_per_rank, live_mask=live)
+    assert torch.equal(actual, expected[:len(local)] + local)
+    assert calls == ["gather", "scatter"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Hopper expert kernels require CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("local_experts, k", [(16, 6), (64, 16)])
+def test_routed_shard_skips_masked_experts(dtype, local_experts, k):
+    from batchgen.models.hy.hy_v4_flash.serving_moe import routed_shard
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("Hopper expert kernels require SM90")
+    torch.manual_seed(19)
+    def matrix(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16).to(dtype)
+    experts = SimpleNamespace(gate_up_proj=matrix(local_experts, 256, 128),
+                              down_proj=matrix(local_experts, 128, 128),
+                              gate_up_proj_scale_inv=torch.ones(local_experts, 2, 1, device="cuda"),
+                              down_proj_scale_inv=torch.ones(local_experts, 1, 1, device="cuda"))
+    x = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(len(x) * k, device="cuda", dtype=torch.int32).view(len(x), k) % local_experts
+    weights = torch.rand(32, k, device="cuda")
+    baseline = routed_shard(x, weights, ids, experts)
+    live = torch.arange(len(x), device="cuda") % 3 != 1
+    masked = routed_shard(x, weights.masked_fill(~live[:, None], 0),
+                          ids.masked_fill(~live[:, None], -1), experts)
+    assert torch.equal(masked[live], baseline[live])
+    assert (masked[~live] == 0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="paged FP8 scorer requires Hopper")
+def test_hopper_dense_to_sparse_index_state(tiny):
+    from batchgen.models.hy.hy_v4_flash.serving_compressed_indexer import CompressedPool, prepare_decode_index
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("paged FP8 scorer requires SM90")
+    torch.manual_seed(31)
+    cfg = replace(tiny, index_n_heads=16, index_topk=2048,
+                  compressed_indexer=dict(tiny.compressed_indexer, num_attention_heads=16,
+                                          group_topk=512, candidate_topk=2048))
+    indexer = CompressedIndexer(cfg).cuda()
+    table = torch.arange(9, device="cuda", dtype=torch.int32)[None].repeat(2, 1)
+    slots = torch.tensor([0, -1], device="cuda", dtype=torch.int32)
+    switched, reference = (CompressedPool(9, 2, "cuda") for _ in range(2))
+    for pool in (switched, reference):
+        pool.data.zero_()
+        pool.scales.fill_(1)
+    for position in (2047, 2048):
+        pos = torch.tensor([position, -1], device="cuda", dtype=torch.int32)
+        hidden = torch.randn(2, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+        latent = torch.randn(2, cfg.q_lora_rank, device="cuda", dtype=torch.bfloat16)
+        results = []
+        for pool, regime in ((switched, "dense" if position == 2047 else "sparse"), (reference, "sparse")):
+            metadata = prepare_decode_index(regime, pos, slots, table)
+            results.append(pool.bind_decode(pos, slots, table, slots, *metadata)(indexer, hidden, latent))
+        assert torch.equal(*results)
+        assert (results[0][1] == -1).all()
+        assert torch.equal(switched.data, reference.data)
+        assert torch.equal(switched.tail.device, reference.tail.device)

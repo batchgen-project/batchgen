@@ -112,6 +112,24 @@ class IndexTailState:
         self.device[:, slot].copy_(self.host[:, slot])
 
 
+def prepare_decode_index(regime, positions, slots, page_table):
+    """All DSA layers share logical rows or one DeepGEMM schedule for this step."""
+    if regime == "dense":
+        tokens = torch.arange(2048, dtype=torch.int32, device=positions.device)
+        return torch.where(tokens <= positions[:, None], tokens, -1), None
+    if regime != "sparse":
+        raise ValueError(f"Unknown Flash decode regime {regime!r}")
+    from batchgen_kernels.attention.dsa.paged_mqa_scorer import paged_mqa_step_prologue_out
+    lengths = (positions.clamp_min(0) // 4).int()
+    table = torch.empty_like(page_table)
+    contexts = torch.empty_like(lengths[:, None])
+    guarded = torch.empty_like(contexts)
+    meta = paged_mqa_step_prologue_out(
+        aux_page_table=page_table, aux_slot_indices=slots, cache_seqlens=lengths,
+        block_table=table, context_lens=contexts, deep_gemm_context_lens=guarded, page_size=64)
+    return None, (lengths, table, guarded, meta)
+
+
 class CompressedPool:
     """One DSA layer's physical group pages and host-authoritative tail mirror."""
 
@@ -165,13 +183,11 @@ class CompressedPool:
             return selected
         return rows
 
-    def bind_decode(self, positions, slots, page_table, state_slots):
+    def bind_decode(self, positions, slots, page_table, state_slots, dense_rows, scorer):
         """Use the same fixed launches for all four group residues in a decode bucket."""
         from batchgen_kernels.triton.hy4_flash import index_decode_write_kernel
         from batchgen_kernels.attention.dsa.paged_mqa_logits import plan_paged_mqa_logits
-        from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
-            deep_gemm_paged_mqa_logits, paged_mqa_step_prologue_out,
-        )
+        from batchgen_kernels.attention.dsa.paged_mqa_scorer import deep_gemm_paged_mqa_logits
         def rows(indexer, hidden, latent):
             raw = indexer.token_key_norm(indexer.token_key_projection(hidden)).bfloat16()
             prior = self.tail.device[0, state_slots.clamp_min(0).long(), :3, :128]
@@ -181,26 +197,19 @@ class CompressedPool:
             index_decode_write_kernel[(len(hidden),)](
                 self.data, self.tail.device, raw.contiguous(), keys.view(torch.uint8), scales,
                 positions, slots, state_slots, page_table, page_table.stride(0))
-            width = page_table.size(1) * 64
-            if width <= 511:
-                tokens = torch.arange(2048, device=hidden.device)
-                return torch.where(tokens <= positions[:, None], tokens, -1).int()
+            if dense_rows is not None:
+                return dense_rows
+            lengths, table, guarded, meta = scorer
+            width = table.size(1) * 64
             q = indexer.query_projection(latent).view(-1, 16, 128)
             q8, qs = transform(q, positions, indexer.rope)
             padded = F.pad(q8.view(torch.uint8), (0, 0, 0, 16)).view(torch.float8_e4m3fn)
             w = indexer.head_weight_projection(hidden).float() * qs.squeeze(-1) / math.sqrt(16*128)
             w = F.pad(w, (0, 16)).contiguous()
-            lengths = (positions.clamp_min(0) // 4).int()
             cache = self.data.view(-1, 64, 1, 132)
-            table = torch.empty((len(hidden), page_table.size(1)), dtype=torch.int32, device=hidden.device)
-            contexts = torch.empty_like(lengths[:, None])
-            guarded = torch.empty_like(contexts)
-            meta = paged_mqa_step_prologue_out(
-                aux_page_table=page_table, aux_slot_indices=slots, cache_seqlens=lengths,
-                block_table=table, context_lens=contexts, deep_gemm_context_lens=guarded, page_size=64)
             plan = plan_paged_mqa_logits(q=padded, aux_blocked_k=cache, head_gates=w,
                                          cache_seqlens=lengths, max_pages_per_seq=table.size(1),
-                                         topk=511, max_seqlen=width, index_head_dim=128, page_size=64)
+                                         topk=min(511, width), max_seqlen=width, index_head_dim=128, page_size=64)
             logits = deep_gemm_paged_mqa_logits(padded[:, None], cache, w, guarded, table, plan, meta)
             return select_rows(logits, positions)
         return rows

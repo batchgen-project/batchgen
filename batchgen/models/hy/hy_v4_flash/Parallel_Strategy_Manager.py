@@ -21,7 +21,7 @@ from .engram import hash_parameters
 from .hy_v4_flash_publication import text_schema
 from .model import HyV4FlashForCausalLM
 from .serving_attn import BlockFP8Linear
-from .serving_engram import MappedEmbedding
+from .serving_engram import MappedEmbedding, stack_carrier_weights
 from .weights import _module_name
 from .wrappers import forward_packed
 
@@ -113,7 +113,7 @@ class FlashPhase:
                 gamma = torch.stack([n.weight for n in eng.lookup_per_head_norms[first:first+heads]])
                 bias = torch.cat([p.bias for p in projections]) if rank % tp == 0 else None
                 self.embeddings[i] = (self.embeddings[i], gamma, torch.cat([p.weight for p in projections]),
-                                      bias, first, tp_group if tp > 1 else None)
+                                      bias, stack_carrier_weights(eng), first, tp_group)
 
         if self.streamed:
             self._copy_stream = torch.cuda.Stream(device=self.device)
@@ -389,7 +389,10 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
     def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
         if self._active is None or self._active.phase != "decode":
             raise RuntimeError("Flash prewarm requires the active decode phase")
-        widths = tuple(sorted(set(decode_buckets or (self._decode_width,))))
+        if decode_buckets is None:
+            cap = self._decode_width
+            decode_buckets = [w for w in (1, 2, 4, 8, 16, 32, 64, 128) if w < cap] + [cap]
+        widths = tuple(sorted(set(decode_buckets)))
         if not widths or widths[0] < 1 or widths[-1] < self._decode_width:
             raise ValueError("Flash graph ladder must cover the planned decode width")
         self.model.bind_decode_pool(gpu_manager, widths)

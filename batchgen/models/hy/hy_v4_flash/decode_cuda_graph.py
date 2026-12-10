@@ -4,6 +4,9 @@ import torch
 from batchgen.cuda_graph.graph_manager import BatchSizeBucketing, CUDAGraphManager, TensorSpec
 
 
+DECODE_REGIMES = ("dense", "sparse")
+
+
 class FlashDecodeGraphs:
     """Every capture uses reserved warm-up sequence slots and stable model/cache views."""
 
@@ -25,6 +28,9 @@ class FlashDecodeGraphs:
             specs[size] = {k: TensorSpec(tuple(v.shape), v.dtype) for k, v in buffers.items()}
 
         class Segment:
+            def __init__(self, regime):
+                self.regime = regime
+
             def get_static_input_specs(self, bucket_size):
                 return specs[bucket_size]
 
@@ -33,19 +39,20 @@ class FlashDecodeGraphs:
                     buf.copy_(examples[bucket_size][name])
 
             def forward(self, **inputs):
-                logits = forward(**inputs)
+                logits = forward(regime=self.regime, **inputs)
                 if logits.dtype != torch.float32 or logits.shape != (inputs["input_ids"].numel(), 120832):
                     raise ValueError("HY4 Flash graph requires FP32 full-vocabulary logits")
                 return {"logits": logits}
 
         manager = CUDAGraphManager(BatchSizeBucketing(sorted(examples)), device=device)
-        manager.register_segment("decoder", Segment())
+        for regime in DECODE_REGIMES:
+            manager.register_segment(regime, Segment(regime))
         manager.warmup_and_capture_all()
-        if not all(manager.has_graph("decoder", n) for n in examples):
+        if not all(manager.has_graph(regime, n) for regime in DECODE_REGIMES for n in examples):
             raise RuntimeError("Flash whole-model graph ladder is incomplete")
         self.manager, self.device, self._specs = manager, device, specs
 
-    def replay(self, **inputs):
+    def replay(self, *, regime, **inputs):
         size = inputs["input_ids"].numel()
         if self.manager is None or size not in self._specs:
             raise ValueError(f"Uncaptured hy_v4_flash decode bucket {size}")
@@ -55,4 +62,4 @@ class FlashDecodeGraphs:
             for k, t in inputs.items()
         ):
             raise ValueError(f"Decode metadata disagrees with captured bucket {size}")
-        return self.manager.replay("decoder", size, **inputs)["logits"]
+        return self.manager.replay(regime, size, **inputs)["logits"]
