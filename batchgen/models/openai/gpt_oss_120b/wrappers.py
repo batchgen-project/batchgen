@@ -1265,7 +1265,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         gpu_kv_manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
         cache_seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 
-        from batchgen.models.spec_verify_contexts import current_gpt_verify_context
+        from batchgen.models.openai.gpt_oss_120b.verify_context import current_gpt_verify_context
         verify_context = current_gpt_verify_context() if verify else None
         if verify_context is not None:
             gpu_kv_manager = verify_context.primary

@@ -9,7 +9,7 @@ import torch
 from packaging.requirements import Requirement
 
 from batchgen import runtime_preflight
-from batchgen.attention.gqa import flashinfer_gqa
+from batchgen.other_kernels import flashinfer_plan
 from batchgen.kernel_compat import check_flashinfer_version
 
 
@@ -20,10 +20,10 @@ def test_unfixed_backend_is_rejected_before_plan_allocation(monkeypatch, version
         pytest.fail("an unsafe FlashInfer runtime must fail before allocating or launching")
 
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__=version))
-    monkeypatch.setattr(flashinfer_gqa, "workspace", unexpected)
+    monkeypatch.setattr(flashinfer_plan, "workspace", unexpected)
     monkeypatch.setattr(torch.cuda, "_lazy_init", unexpected)
     with pytest.raises(RuntimeError, match="FlashInfer"):
-        flashinfer_gqa.prepare_paged(
+        flashinfer_plan.prepare_paged(
             torch.arange(4, dtype=torch.int32), torch.zeros(3, 2, dtype=torch.int32),
             torch.ones(3, dtype=torch.int32), page_size=64, num_q_heads=64,
             num_kv_heads=8, head_dim=64, dtype=torch.bfloat16, device="cpu",

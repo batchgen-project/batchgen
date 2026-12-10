@@ -104,7 +104,7 @@ def test_blackwell_missing_flashinfer_fails_fast(monkeypatch):
 
 @pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
 def test_native_ragged_plan_cpu_lengths_and_reuse(monkeypatch, capability):
-    from batchgen.attention.gqa import flashinfer_gqa
+    from batchgen.other_kernels import flashinfer_plan
     plans, runs = [], []
     class Wrapper:
         def __init__(self, workspace, **kw):
@@ -121,7 +121,7 @@ def test_native_ragged_plan_cpu_lengths_and_reuse(monkeypatch, capability):
                                  self.kw['sm_scale'], self.kw['causal'])
     monkeypatch.setitem(sys.modules, "flashinfer", types.SimpleNamespace(
         BatchPrefillWithRaggedKVCacheWrapper=Wrapper))
-    monkeypatch.setattr(flashinfer_gqa, "workspace", lambda device: object())
+    monkeypatch.setattr(flashinfer_plan, "workspace", lambda device: object())
     monkeypatch.setattr(varlen_dispatch, "_detect_capability", lambda: capability)
     # Any scalar/list read would fail: the dispatch may inspect only shapes.
     monkeypatch.setattr(torch.Tensor, "tolist", lambda *a: pytest.fail("device bounds read"))

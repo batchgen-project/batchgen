@@ -826,11 +826,18 @@ def _error_exchange(case, payloads, *, stalled_phase=None, missing_phase=None, s
                     if data:
                         result[:len(data)].copy_(torch.tensor(list(data), dtype=torch.uint8))
 
-        work = SimpleNamespace(is_completed=Mock(return_value=phase != stalled_phase),
-                               wait=Mock(side_effect=complete))
+        work = SimpleNamespace(
+            is_completed=Mock(return_value=phase != stalled_phase),
+            is_success=Mock(side_effect=NotImplementedError("WorkNCCL::isSuccess() is deprecated")),
+            exception=Mock(side_effect=TypeError("Unable to convert std::exception_ptr")),
+            wait=Mock(side_effect=complete),
+        )
         if stream_ordered:
             work.block_current_stream = Mock()
-            work.wait.side_effect = AssertionError("blocking NCCL wait")
+            def wait_stream_ordered():
+                assert phase != stalled_phase, "blocking NCCL wait"
+                return True
+            work.wait.side_effect = wait_stream_ordered
 
             def query():
                 work.block_current_stream.assert_called_once_with()
@@ -895,7 +902,9 @@ def test_nccl_kv_error_sync_orders_stream_without_work_wait(nccl_kv_wait, with_e
     for work in works:
         work.block_current_stream.assert_called_once_with()
         assert work.is_completed.called
-        work.wait.assert_not_called()
+        work.wait.assert_called_once_with()
+        work.is_success.assert_not_called()
+        work.exception.assert_not_called()
     case.cuda.synchronize.assert_not_called()
     case.dist.all_gather_object.assert_not_called()
     assert case.channel.deferred_kv_append_wait_errors == ()
@@ -933,11 +942,16 @@ def test_nccl_kv_stalled_error_sync_event_is_bounded(nccl_kv_wait, phase, shutdo
         deadline.assert_called_once_with()
     assert len(works) == phase
     assert case.event.query.call_count == 2 * phase + 1
-    for work in works:
+    for idx, work in enumerate(works, start=1):
         if stream_ordered:
             work.block_current_stream.assert_called_once_with()
-            work.wait.assert_not_called()
             assert work.is_completed.called
+            if idx == phase:
+                work.wait.assert_not_called()
+            else:
+                work.wait.assert_called_once_with()
+            work.is_success.assert_not_called()
+            work.exception.assert_not_called()
         else:
             assert work.is_completed.called
             work.wait.assert_called_once_with()
@@ -1335,11 +1349,18 @@ def test_device_sync_error_retains_successful_append_sources(real_kv_wait):
 @pytest.mark.parametrize("ready", [False, True])
 def test_kv_nccl_work_exception_surfaces_during_event(nccl_kv_wait, ready):
     case = nccl_kv_wait
-    work = SimpleNamespace(block_current_stream=Mock(), is_completed=Mock(return_value=True),
-                           exception=Mock(return_value=RuntimeError("NCCL failed")), wait=Mock())
+    work = SimpleNamespace(
+        block_current_stream=Mock(),
+        is_completed=Mock(return_value=True),
+        is_success=Mock(side_effect=NotImplementedError("WorkNCCL::isSuccess() is deprecated")),
+        exception=Mock(side_effect=TypeError("Unable to convert std::exception_ptr")),
+        wait=Mock(side_effect=RuntimeError("NCCL failed")),
+    )
     case.dist.all_gather.side_effect = lambda *args, **kwargs: work
     case.event.query.side_effect = lambda: ready if case.dist.all_gather.called else True
     with pytest.raises(RuntimeError, match="^NCCL failed$"):
         case.wait(sync_distributed_errors=True, cohort_shutdown_probe=lambda: False)
-    work.wait.assert_not_called()
+    work.wait.assert_called_once_with()
+    work.is_success.assert_not_called()
+    work.exception.assert_not_called()
     case.sleep.assert_not_called()

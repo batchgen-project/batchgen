@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import fields, is_dataclass
 
 import torch
 
@@ -405,11 +406,16 @@ class KimiVerifyGraphRunner:
                    self.attention_staging, self.work_rows, self.num_valid_sequences,
                    *self.segment.banks.values()]
         for bufs in self.pool._views.values():
-            tensors.extend(t for t in vars(bufs).values() if isinstance(t, torch.Tensor))
+            if is_dataclass(bufs):
+                tensors.extend(t for f in fields(bufs) if isinstance((t := getattr(bufs, f.name)), torch.Tensor))
         for b, ctx in self.segment.contexts.items():
             tensors.extend((ctx.slots, ctx._work_slots, ctx.valid_token_widths))
             tensors.extend(self.segment.captures[b].values())
-            tensors.extend(t for t in vars(self.segment.maps[b]).values() if isinstance(t, torch.Tensor))
+            bucket_map = self.segment.maps[b]
+            if is_dataclass(bucket_map):
+                tensors.extend(
+                    t for f in fields(bucket_map) if isinstance((t := getattr(bucket_map, f.name)), torch.Tensor)
+                )
             for row in ctx.mla_inputs.values():
                 tensors.extend(row[k] for k in ("start_positions", "valid_token_widths", "page_table", "aux_page_table"))
         if self.graphs is not None:

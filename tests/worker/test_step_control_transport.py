@@ -1,6 +1,5 @@
 """Fixed-width consensus rejects mixed executor capabilities before execution."""
-from contextlib import nullcontext
-from datetime import timedelta
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,8 +22,11 @@ def nccl_transport(monkeypatch):
     stream = SimpleNamespace(synchronize=Mock(side_effect=AssertionError("host stream wait")))
     event = SimpleNamespace(record=Mock(), query=Mock(return_value=False), synchronize=Mock())
     work = SimpleNamespace(
-        is_completed=Mock(return_value=False), exception=Mock(return_value=None),
-        block_current_stream=Mock(), wait=Mock(side_effect=AssertionError("host Work wait")),
+        is_completed=Mock(return_value=False), wait=Mock(return_value=True),
+        block_current_stream=Mock(),
+        is_success=Mock(side_effect=NotImplementedError("WorkNCCL::isSuccess() is deprecated")),
+        exception=Mock(side_effect=TypeError(
+            "Unable to convert function return value to a Python type! ... -> std::exception_ptr")),
     )
 
     def gather(output, source, **kwargs):
@@ -49,18 +51,26 @@ def nccl_transport(monkeypatch):
                            stream=stream, device_sync=device_sync)
 
 
+def assert_transport_refuses_retries(case, handle):
+    with pytest.raises(RuntimeError, match="control transport failed"):
+        case.transport.submit_vote(StepControlVote(2))
+    for retry in (case.transport.poll_commit, case.transport.wait_commit):
+        with pytest.raises(RuntimeError, match="control transport failed"):
+            retry(handle, step_id=1, previous_step_id=0)
+
+
 @pytest.mark.parametrize("method", ["poll_commit", "wait_commit"])
 @pytest.mark.parametrize("ready", [False, True])
-def test_nccl_work_error_precedes_event_and_latches_failure(nccl_transport, method, ready):
+def test_work_nccl_29_wait_error_precedes_event_and_latches_failure(nccl_transport, method, ready):
     case = nccl_transport
     handle = case.transport.submit_vote(StepControlVote(1))
     case.event.query.return_value = ready
     case.work.is_completed.return_value = True
-    error = RuntimeError("nccl error")
-    case.work.exception.return_value = error
+    error = RuntimeError("NCCL peer aborted")
+    case.work.wait.side_effect = error
     assert case.transport._gather_host.tolist() == [list(handle.vote.to_words())] * 2
 
-    with pytest.raises(RuntimeError, match="^nccl error$") as caught:
+    with pytest.raises(RuntimeError, match="^NCCL peer aborted$") as caught:
         getattr(case.transport, method)(handle, step_id=1, previous_step_id=0)
     assert caught.value is error
     assert case.transport._failed is True
@@ -68,12 +78,10 @@ def test_nccl_work_error_precedes_event_and_latches_failure(nccl_transport, meth
     assert handle.commit is None and handle.votes == ()
     case.event.query.assert_not_called()
     case.event.synchronize.assert_not_called()
-    case.work.wait.assert_not_called()
-    with pytest.raises(RuntimeError, match="control transport failed"):
-        case.transport.submit_vote(StepControlVote(2))
-    for retry in (case.transport.poll_commit, case.transport.wait_commit):
-        with pytest.raises(RuntimeError, match="control transport failed"):
-            retry(handle, step_id=1, previous_step_id=0)
+    case.work.wait.assert_called_once_with()
+    case.work.is_success.assert_not_called()
+    case.work.exception.assert_not_called()
+    assert_transport_refuses_retries(case, handle)
     assert case.dist.all_gather_into_tensor.call_count == 1
 
 
@@ -82,7 +90,7 @@ def test_nccl_work_error_after_event_query_prevents_commit(nccl_transport, metho
     case = nccl_transport
     handle = case.transport.submit_vote(StepControlVote(1))
     error = RuntimeError("nccl error")
-    case.work.exception.return_value = error
+    case.work.wait.side_effect = error
 
     def ready_with_error():
         case.work.is_completed.return_value = True
@@ -95,13 +103,13 @@ def test_nccl_work_error_after_event_query_prevents_commit(nccl_transport, metho
     assert case.transport._failed is True and case.transport._pending is None
     assert handle.commit is None and handle.votes == ()
     case.event.query.assert_called_once_with()
-    case.work.wait.assert_not_called()
+    case.work.wait.assert_called_once_with()
 
 
 def test_nccl_wait_rechecks_work_after_synchronize(nccl_transport):
     case = nccl_transport
     handle = case.transport.submit_vote(StepControlVote(1))
-    case.work.exception.return_value = RuntimeError("nccl error")
+    case.work.wait.side_effect = RuntimeError("nccl error")
 
     def fail_during_synchronize():
         case.work.is_completed.return_value = True
@@ -116,15 +124,30 @@ def test_nccl_wait_rechecks_work_after_synchronize(nccl_transport):
     assert handle.commit is None
 
 
-def test_nccl_healthy_polls_never_wait_on_host(nccl_transport):
+def test_work_nccl_29_poll_verifies_once_on_side_stream(nccl_transport, monkeypatch):
     case = nccl_transport
-    case.work.is_success = Mock(return_value=True)
-    case.work.exception.side_effect = TypeError(
-        "Unable to convert function return value to a Python type! ... -> std::exception_ptr")
+    trace = []
+
+    @contextmanager
+    def stream_context(selected):
+        assert selected is case.stream
+        trace.append("enter")
+        try:
+            yield
+        finally:
+            trace.append("exit")
+
     handle = case.transport.submit_vote(StepControlVote(1, Flags.PHASE_INTERRUPT_REQUESTED))
+    monkeypatch.setattr(case.transport, "_stream_context", stream_context)
+
+    def is_completed():
+        trace.append("is_completed")
+        return case.work.is_completed.call_count > 1
+
+    case.work.is_completed.side_effect = is_completed
+    case.work.wait.side_effect = lambda: trace.append("wait")
     assert case.transport.poll_commit(handle, step_id=1, previous_step_id=0) is None
-    case.work.exception.assert_not_called()
-    case.work.is_completed.return_value = True
+    case.work.wait.assert_not_called()
     assert case.transport.poll_commit(handle, step_id=1, previous_step_id=0) is None
     case.event.query.return_value = True
     commit = case.transport.poll_commit(handle, step_id=1, previous_step_id=0)
@@ -134,28 +157,43 @@ def test_nccl_healthy_polls_never_wait_on_host(nccl_transport):
     assert case.transport.wait_commit(handle, step_id=1, previous_step_id=0) is commit
     assert case.transport._failed is False and case.transport._pending is None
     case.work.exception.assert_not_called()
+    assert trace == ["enter", "is_completed", "exit", "enter", "is_completed", "wait", "exit"]
+    case.work.is_success.assert_not_called()
     case.work.block_current_stream.assert_called_once_with()
-    case.work.wait.assert_not_called()
+    case.work.wait.assert_called_once_with()
     case.event.synchronize.assert_not_called()
     case.stream.synchronize.assert_not_called()
     case.device_sync.assert_not_called()
 
 
-def test_nccl_poll_latches_backend_wait_error(nccl_transport):
+@pytest.mark.parametrize("operation,message", [
+    ("query", "CUDA event query error"),
+    ("synchronize", "CUDA event sync error"),
+    ("tolist", "host readback error"),
+])
+def test_nccl_event_and_readback_errors_latch_failure(nccl_transport, operation, message):
     case = nccl_transport
     handle = case.transport.submit_vote(StepControlVote(1))
     case.work.is_completed.return_value = True
-    case.work.is_success = Mock(return_value=False)
-    case.work.wait.side_effect = RuntimeError("NCCL failure")
-    case.work.exception.side_effect = TypeError(
-        "Unable to convert function return value to a Python type! ... -> std::exception_ptr")
-    with pytest.raises(RuntimeError, match="^NCCL failure$") as caught:
-        case.transport.poll_commit(handle, step_id=1, previous_step_id=0)
-    assert caught.value is case.work.wait.side_effect
+    case.event.query.return_value = True
+    if operation == "tolist":
+        case.transport._gather_host = Mock()
+        failing_call = case.transport._gather_host.tolist
+    else:
+        failing_call = getattr(case.event, operation)
+    error = RuntimeError(message)
+    failing_call.side_effect = error
+
+    commit = case.transport.wait_commit if operation == "synchronize" else case.transport.poll_commit
+    with pytest.raises(RuntimeError) as caught:
+        commit(handle, step_id=1, previous_step_id=0)
+    assert caught.value is error
     assert case.transport._failed is True and case.transport._pending is None
-    assert handle.commit is None
-    case.work.wait.assert_called_once_with(timedelta(0))
-    case.work.exception.assert_not_called()
+    assert handle.work_verified is False and handle.commit is None
+    assert_transport_refuses_retries(case, handle)
+    failing_call.assert_called_once_with()
+    case.work.wait.assert_called_once_with()
+    case.dist.all_gather_into_tensor.assert_called_once()
 
 
 @pytest.mark.parametrize("boundary", [False, True], ids=["per_step", "boundary_fence"])
@@ -176,7 +214,7 @@ def test_scheduler_propagates_nccl_work_error(nccl_transport, boundary, failure)
         poll = scheduler.poll_commit
     handle = case.transport._pending
     error = RuntimeError("nccl error")
-    case.work.exception.return_value = error
+    case.work.wait.side_effect = error
     case.work.is_completed.return_value = failure != "during_event_query"
     case.event.query.return_value = failure != "pending_event"
     if failure == "during_event_query":
@@ -195,7 +233,7 @@ def test_scheduler_propagates_nccl_work_error(nccl_transport, boundary, failure)
     assert scheduler._last_boundary == -1
     with pytest.raises(RuntimeError, match="control transport failed"):
         poll()
-    case.work.wait.assert_not_called()
+    case.work.wait.assert_called_once_with()
     case.event.synchronize.assert_not_called()
 
 

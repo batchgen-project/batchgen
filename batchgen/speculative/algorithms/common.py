@@ -566,7 +566,19 @@ def strict_load(module, state):
                 f"expected shape={tuple(expected[name].shape)} dtype={expected[name].dtype}"
             )
     module.load_state_dict(state, strict=True)
-    module.eval().requires_grad_(False)
+    module.train(False).requires_grad_(False)
+
+
+class _PrefillChunkView:
+    __slots__ = ("_view", "prefill_start", "prefill_width")
+
+    def __init__(self, view, start: int, width: int):
+        self._view = view
+        self.prefill_start = start
+        self.prefill_width = width
+
+    def __getattr__(self, name: str):
+        return getattr(self._view, name)
 
 
 class AlgorithmBase:
@@ -936,8 +948,7 @@ class AutoregressiveAlgorithm(AlgorithmBase):
                 local_taps = {layer: value.expand(0, count, *value.shape[2:]) for layer, value in taps.items()}
             positions = torch.arange(start, end, device=self.device)[None].expand(batch, -1)
             # Model context may read only this host-known sparse-selection tile.
-            from types import SimpleNamespace
-            chunk_view = SimpleNamespace(**vars(view), prefill_start=start, prefill_width=count)
+            chunk_view = _PrefillChunkView(view, start, count)
             self._run(chunk_view, local_taps, tokens, positions,
                       counts=(counts - start).clamp(min=0, max=count))
 

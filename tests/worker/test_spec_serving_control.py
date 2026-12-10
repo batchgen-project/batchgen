@@ -172,9 +172,19 @@ def async_nccl_gather(monkeypatch):
     ctl = control(process_group=group, stream=stream)
     ctl.device = torch.device("cuda")
     active, trace = [], []
+    work_completed = {"done": False}
+
+    def wait_completed():
+        assert active == [stream], "completed Work.wait() must execute on the boundary side stream"
+        assert work_completed["done"], "blocking NCCL wait called while Work is still in flight"
+        trace.append("wait")
+        return True
+
     work = SimpleNamespace(
-        is_completed=Mock(return_value=True),
-        wait=Mock(side_effect=AssertionError("blocking NCCL wait")),
+        is_completed=Mock(side_effect=lambda: work_completed["done"]),
+        is_success=Mock(side_effect=NotImplementedError("WorkNCCL::isSuccess() is deprecated")),
+        exception=Mock(side_effect=TypeError("Unable to convert std::exception_ptr")),
+        wait=Mock(side_effect=wait_completed),
     )
 
     @contextmanager
@@ -212,7 +222,10 @@ def async_nccl_gather(monkeypatch):
         assert not active
         assert "record" in trace
         trace.append("query")
-        return trace.count("query") > 1
+        ready = trace.count("query") > 1
+        if ready:
+            work_completed["done"] = True
+        return ready
 
     event = SimpleNamespace(
         record=Mock(side_effect=record), query=Mock(side_effect=query),
@@ -236,7 +249,9 @@ def async_nccl_gather(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "stream", stream_context)
     monkeypatch.setattr(torch.cuda, "Event", lambda: event)
-    return SimpleNamespace(ctl=ctl, work=work, event=event, gather=collective, trace=trace)
+    return SimpleNamespace(
+        ctl=ctl, work=work, event=event, gather=collective, trace=trace, work_completed=work_completed,
+    )
 
 
 @pytest.mark.parametrize("hooks", ["both", "deadline", "shutdown"])
@@ -254,9 +269,11 @@ def test_nccl_boundary_orders_stream_without_blocking_host(async_nccl_gather, ho
     assert all(type(value) is int for value in result)
     assert case.gather.call_args.kwargs == dict(group=case.ctl.process_group, async_op=True)
     case.work.block_current_stream.assert_called_once_with()
-    case.work.wait.assert_not_called()
+    case.work.wait.assert_called_once_with()
+    case.work.is_success.assert_not_called()
+    case.work.exception.assert_not_called()
     assert case.work.is_completed.called
-    assert case.trace == ["submit", "order", "copy", "record", "query", "query"]
+    assert case.trace == ["submit", "order", "copy", "record", "query", "query", "wait"]
     if hooks != "shutdown":
         deadline.assert_called_once_with("boundary spec gather")
     if hooks != "deadline":
@@ -349,15 +366,18 @@ def test_sampling_allows_different_dp_groups_and_broadcasts_only_to_tp(monkeypat
 @pytest.mark.parametrize("ready", [False, True])
 def test_nccl_boundary_work_error_surfaces_during_event(async_nccl_gather, ready):
     case = async_nccl_gather
+    case.work_completed["done"] = True
     case.event.query.side_effect = None
     case.event.query.return_value = ready
     failure = RuntimeError("NCCL boundary peer failed")
-    case.work.exception = Mock(return_value=failure)
+    case.work.wait.side_effect = failure
     deadline = Mock(side_effect=AssertionError("Work error must precede deadline"))
     with pytest.raises(RuntimeError) as caught:
         case.ctl._gather(2, deadline_check=deadline, shutdown_probe=lambda: False)
     assert caught.value is failure
-    case.work.wait.assert_not_called()
+    case.work.wait.assert_called_once_with()
+    case.work.is_success.assert_not_called()
+    case.work.exception.assert_not_called()
     case.work.block_current_stream.assert_called_once_with()
     case.event.query.assert_called_once_with()
     deadline.assert_not_called()

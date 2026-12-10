@@ -893,11 +893,7 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage, cuda
         assert group is consensus_group
         assert buckets == ((1, 2, 4) if not reasons and reason is None else None)
         if reason is not None:
-            cleanup = ([] if stage in ("metadata", "constructor") else ["release"])
-            if cuda_available:
-                cleanup.append("empty_cache")
-            if cleanup:
-                assert events[-len(cleanup):] == cleanup
+            assert "release" not in events and "empty_cache" not in events
         reasons.append(reason)
         events.append("consensus")
         return reason
@@ -922,11 +918,26 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage, cuda
     assert owner.verify_graph is None
 
 
+def test_refusal_type_name_skips_custom_metaclass_and_returns_plain_ascii():
+    class Meta(type):
+        @property
+        def __name__(cls):
+            raise ValueError("bad name")
+
+    class Refusal(Exception, metaclass=Meta):
+        pass
+
+    assert spec_target._safe_exc_type_name(Refusal()) == "Exception"
+    assert spec_target._safe_exc_type_name(RuntimeError("boom")) == "RuntimeError"
+    assert spec_target._safe_exc_type_name(type("Réfus", (Exception,), {})()) == "Exception"
+
+
 @pytest.mark.parametrize("stage,method", [
-    ("preflight", "validate_fused_kda"), ("post-capture", "check_capture_budget"),
+    ("preflight", "validate_fused_kda"), ("post-capture budget", "check_capture_budget"),
 ])
 @pytest.mark.parametrize("failures", [
     ("release",), ("cache",), ("release", "cache", "peer release"),
+    ("release", "broken log"), ("release", "peer release", "bad str", "bad cleanup str"),
 ])
 def test_cleanup_failures_reach_both_ranks(monkeypatch, startup_distributed, stage, method, failures):
     manager = SimpleNamespace(device=torch.device("cuda"),
@@ -934,6 +945,7 @@ def test_cleanup_failures_reach_both_ranks(monkeypatch, startup_distributed, sta
     expected_group = graph.prepare_startup_consensus_group(manager.device)
     rank = local()
     rounds = [[], []]
+    events = [[], []]
     rendezvous = Barrier(2, timeout=5)
 
     def gather(payloads, payload, *, group):
@@ -943,19 +955,52 @@ def test_cleanup_failures_reach_both_ranks(monkeypatch, startup_distributed, sta
         index = len(votes) - 1
         rendezvous.wait()
         payloads[:] = [peer[index] for peer in rounds]
+        if payloads[0][0] is not None:
+            events[rank.index].append("refusal consensus")
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     runners = [Mock(), Mock()]
-    getattr(runners[0], method).side_effect = ValueError("original refusal")
-    if "release" in failures:
-        runners[0].release.side_effect = RuntimeError("release boom")
-    if "peer release" in failures:
-        runners[1].release.side_effect = RuntimeError("peer release boom")
+
+    class OriginalError(ValueError):
+        def __str__(self):
+            events[rank.index].append("original str")
+            if "bad str" in failures:
+                raise ValueError("bad str")
+            return super().__str__()
+
+    class ReleaseError(RuntimeError):
+        def __str__(self):
+            events[rank.index].append("cleanup str")
+            if "bad cleanup str" in failures:
+                raise ValueError("bad cleanup str")
+            return super().__str__()
+
+    original = OriginalError("original refusal")
+    getattr(runners[0], method).side_effect = original
+
+    def release():
+        events[rank.index].append("release")
+        label = "peer release" if rank.index else "release"
+        if label in failures:
+            raise ReleaseError(f"{label} boom")
+
+    def empty_cache():
+        events[rank.index].append("empty_cache")
+        if rank.index == 0 and "cache" in failures:
+            raise RuntimeError("cache boom")
+
+    def log_exception(*args):
+        events[rank.index].append("log")
+        if "broken log" in failures:
+            raise OSError("broken log sink")
+
+    for runner in runners:
+        runner.release.side_effect = release
+    monkeypatch.setattr(spec_target.logger, "exception", log_exception)
     monkeypatch.setattr(graph, "KimiVerifyGraphRunner", lambda *a, **k: runners[rank.index])
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    empty_cache = Mock(side_effect=RuntimeError("cache boom") if "cache" in failures else None)
     monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
 
     def prewarm(index):
@@ -969,6 +1014,7 @@ def test_cleanup_failures_reach_both_ranks(monkeypatch, startup_distributed, sta
                 max_seqlen=16, capture_spec=CaptureSpec(()))
         reason = owner._graph_unavailable_reason
         assert str(caught.value) == f"Kimi verify CUDA graph prewarm failed: {reason}"
+        assert caught.value.__cause__ is (original if index == 0 else None)
         assert owner.verify_graph is None
         return reason
 
@@ -977,18 +1023,24 @@ def test_cleanup_failures_reach_both_ranks(monkeypatch, startup_distributed, sta
     assert len(rounds[0]) == len(rounds[1]) == (1 if stage == "preflight" else 2)
     refusal, ladder = rounds[0][-1]
     assert ladder is None and rounds[1][-1][0] is None
-    assert refusal.startswith(f"verify graph {stage} ValueError: original refusal; cleanup errors: ")
-    for failure in ("release", "cache"):
-        assert (f"RuntimeError: {failure} boom" in refusal) == (failure in failures)
-    assert reasons[0] == f"rank 0: {refusal}"
+    assert refusal == f"verify graph {stage} failed (OriginalError)"
+    original_text = "<unformattable>" if "bad str" in failures else "original refusal"
+    shared_reason = f"rank 0: {refusal}"
+    assert reasons[0].startswith(f"{shared_reason}; local detail: OriginalError: {original_text}; cleanup errors: ")
+    if "release" in failures:
+        release_text = "<unformattable>" if "bad cleanup str" in failures else "release boom"
+        assert f"graph.release() ReleaseError: {release_text}" in reasons[0]
+    assert ("CUDA cache cleanup RuntimeError: cache boom" in reasons[0]) == ("cache" in failures)
     if "peer release" in failures:
-        assert reasons[1].startswith(reasons[0] + "; cleanup errors: ")
-        assert "RuntimeError: peer release boom" in reasons[1]
+        peer_text = "<unformattable>" if "bad cleanup str" in failures else "peer release boom"
+        assert reasons[1] == f"{shared_reason}; cleanup errors: graph.release() ReleaseError: {peer_text}"
     else:
-        assert reasons[1] == reasons[0]
-    empty_cache.assert_called_once_with()
-    for runner in runners:
-        runner.release.assert_called_once_with()
+        assert reasons[1] == shared_reason
+    for rank_events in events:
+        assert rank_events[0] == "refusal consensus"
+        assert rank_events.count("release") == rank_events.count("empty_cache") == 1
+    assert "original str" in events[0] and "log" in events[0]
+    assert ("cleanup str" in events[0]) == ("release" in failures)
 
 
 @pytest.mark.parametrize("capacity_tokens,max_batch,width,expected", [
@@ -1157,7 +1209,7 @@ def test_empty_and_busy_dp_groups_select_same_tier_and_execution_path(
     assert executions == ["graph" if expected == "checkpoint" else "eager"] * 2
 
 
-@pytest.mark.parametrize("failure", [None, "peer_prepare", "peer_budget", "collective", "coverage"])
+@pytest.mark.parametrize("failure", [None, "peer_prepare", "peer_budget", "collective", "coverage", "broken_log"])
 def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, failure):
     events = []
     consensus_group = object()
@@ -1170,6 +1222,8 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
     fatal = (graph.VerifyGraphUnavailable("coverage failure inside warmup") if failure == "coverage"
              else RuntimeError("injected EP collective failure"))
+    if failure == "broken_log":
+        monkeypatch.setattr(spec_target.logger, "exception", Mock(side_effect=OSError("broken log sink")))
 
     class Runner:
         def __init__(self, *a, **k):
@@ -1183,7 +1237,7 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
 
         def capture(self):
             events.append("capture")
-            if failure in ("collective", "coverage"):
+            if failure in ("collective", "coverage", "broken_log"):
                 raise fatal
 
         def check_capture_budget(self):
@@ -1191,6 +1245,8 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
 
         def release(self):
             events.append("release")
+            if failure == "broken_log":
+                raise RuntimeError("release boom")
 
     def prepare_group(device):
         events.append("group")
@@ -1215,12 +1271,15 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
             max_seqlen=16, capture_spec=CaptureSpec(()))
 
     expected = ["group", "construct", "prepare", "validate", "consensus"]
-    if failure in ("collective", "coverage"):
+    if failure in ("collective", "coverage", "broken_log"):
         with pytest.raises(type(fatal)) as caught:
             prewarm()
         assert caught.value is fatal
         assert events == expected + ["capture", "release"]
-        assert "Fatal distributed Kimi verify graph capture failure" in caplog.text
+        if failure == "broken_log":
+            assert spec_target.logger.exception.call_count == 2
+        else:
+            assert "Fatal distributed Kimi verify graph capture failure" in caplog.text
         assert owner.verify_graph is None
     elif failure == "peer_prepare":
         with pytest.raises(RuntimeError, match="Kimi verify CUDA graph prewarm failed: rank 1: peer_prepare"):

@@ -511,7 +511,7 @@ def load_dflash2_weights(head, *, path=None, state=None):
             if value.shape != target.shape:
                 raise ValueError(f"checkpoint TP shape mismatch for {key}")
             target.copy_(value)
-    head.eval().requires_grad_(False)
+    head.train(False).requires_grad_(False)
 
 
 class DFlash2Algorithm(DFlashAlgorithm):

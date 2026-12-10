@@ -31,6 +31,7 @@ MODULE_CONTRACT = {
         "_VoteHandle.votes",
         "_VoteHandle.commit",
         "_VoteHandle.work",
+        "_VoteHandle.work_verified",
         "_VoteHandle.event",
         "SideStreamNcclStepControlTransport._send_host",
         "SideStreamNcclStepControlTransport._send_device",
@@ -68,6 +69,7 @@ class _VoteHandle:
     owner: Any
     vote: StepControlVote
     work: Any = None
+    work_verified: bool = False
     event: Any = None
     votes: tuple[StepControlVote, ...] = ()
     commit: StepControlCommit | None = None
@@ -355,31 +357,45 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
                 self._event.record(self._stream)
                 handle.event = self._event
         except Exception:
-            self._failed = True
-            self._pending = None
+            self._latch_failure(handle)
             raise
         return handle
 
+    def _latch_failure(self, handle) -> None:
+        self._failed = True
+        if self._pending is handle:
+            self._pending = None
+        if handle is not None:
+            handle.work_verified = False
+
     def _check_work_error(self, handle) -> None:
+        if handle.work_verified:
+            return
         try:
-            check_dist_work_error(handle.work)
+            # A completed NCCL wait orders the current stream against NCCL.
+            with self._stream_context(self._stream):
+                verified = check_dist_work_error(handle.work)
+            if verified:
+                handle.work_verified = True
         except Exception:
-            self._failed = True
-            if self._pending is handle:
-                self._pending = None
+            self._latch_failure(handle)
             raise
 
     def poll_commit(self, handle, *, step_id, previous_step_id):
         self._check(handle, step_id, previous_step_id)
         if handle.commit is not None:
             return handle.commit
-        self._check_work_error(handle)
-        if not handle.event.query():
-            return None
-        self._check_work_error(handle)
-        return self._assemble(
-            handle, self._gather_host.tolist(), step_id, previous_step_id
-        )
+        try:
+            self._check_work_error(handle)
+            if not handle.event.query():
+                return None
+            self._check_work_error(handle)
+            return self._assemble(
+                handle, self._gather_host.tolist(), step_id, previous_step_id
+            )
+        except Exception:
+            self._latch_failure(handle)
+            raise
 
     def wait_commit(self, handle, *, step_id, previous_step_id):
         """Blocking helper for tests; synchronizes the side event.
@@ -390,7 +406,11 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
         self._check(handle, step_id, previous_step_id)
         if handle.commit is None:
             self._check_work_error(handle)
-            handle.event.synchronize()
+            try:
+                handle.event.synchronize()
+            except Exception:
+                self._latch_failure(handle)
+                raise
         return self.poll_commit(
             handle, step_id=step_id, previous_step_id=previous_step_id
         )

@@ -292,7 +292,9 @@ def model_planning(monkeypatch, flashinfer_mock):
         @classmethod
         def current_phase_state(cls):
             return phase_state.get_phase_state(cls)
-    monkeypatch.setattr(ap, 'AttnWrapperBase', Attention)
+        @classmethod
+        def bind_step_state(cls, **fields):
+            phase_state.bind_step(cls, **fields)
     model = SimpleNamespace(layers=[SimpleNamespace(self_attn=Attention(128 if i % 2 == 0 else None)) for i in range(36)])
     ps = Attention.current_phase_state()
     table = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)

@@ -12,7 +12,7 @@ MODULE_CONTRACT = {
     "purpose": "Dispatch packed prefill attention and plan native kernels from host-owned lengths.",
     "state_lifetime": "process",
     "owned_mutable_state": ("_BACKEND_CACHE", "_BACKEND_CAPABILITY", "_FLASHINFER_PLAN"),
-    "allowed_collaborators": ("batchgen.attention.gqa.flashinfer_gqa",),
+    "allowed_collaborators": ("batchgen.other_kernels.flashinfer_plan",),
 }
 
 _BACKEND_CACHE: Optional[Callable[..., torch.Tensor]] = None
@@ -98,7 +98,7 @@ def _flashinfer_varlen_prefill(
     capability 10.x; it is selected explicitly, with no dependency fallback.
     """
     from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
-    from batchgen.attention.gqa.flashinfer_gqa import workspace
+    from batchgen.other_kernels.flashinfer_plan import workspace
 
     global _FLASHINFER_PLAN
     if sequence_lengths_q is None or sequence_lengths_k is None:

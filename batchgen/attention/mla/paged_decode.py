@@ -158,7 +158,7 @@ def mla_paged_decode(
     batch, q_len, num_heads, head_dim = query.shape
     assert q_len == 1, "dense paged MLA decode takes one query token per sequence"
     if _backend() == "flashinfer-trtllm-gen" and return_lse:
-        from batchgen.attention.mla.flashinfer_decode import run_mla_decode
+        from batchgen.other_kernels.flashinfer_plan import run_mla_decode
 
         return run_mla_decode(query, blocked_k, head_dim_v, softmax_scale, flashinfer_plan)
     if schedule is None:

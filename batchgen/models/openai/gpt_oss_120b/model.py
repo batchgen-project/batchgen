@@ -1638,7 +1638,7 @@ class GptOssModel(nn.Module):
         hidden_states = inputs_embeds
 
         from batchgen.models.attention_plans import prepare_gqa
-        from batchgen.models.spec_verify_contexts import current_gpt_verify_context
+        from batchgen.models.openai.gpt_oss_120b.verify_context import current_gpt_verify_context
         prepare_gqa(
             self, device=hidden_states.device, dtype=hidden_states.dtype,
             batch=batch_size, query_length=seq_length,
@@ -1790,7 +1790,7 @@ class GptOss(nn.Module):
         """
         if input_ids.ndim != 2 or input_ids.shape[1] < 1:
             raise ValueError("verify_forward expects input_ids with shape [B, K+1]")
-        from batchgen.models.spec_verify_contexts import bind_gpt_verify_context
+        from batchgen.models.openai.gpt_oss_120b.verify_context import bind_gpt_verify_context
         with bind_gpt_verify_context(verify_context):
             outputs = self(
                 input_ids=input_ids,

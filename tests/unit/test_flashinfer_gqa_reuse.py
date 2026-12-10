@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from batchgen.attention.gqa import flashinfer_gqa as fi
+from batchgen.other_kernels import flashinfer_plan as fi
 from tests.unit.test_flashinfer_gqa_blackwell import (
     _forbid_host_reads,
     flashinfer_mock as flashinfer_mock,

@@ -964,7 +964,9 @@ def test_verify_rope_uses_launch_bound_with_unretired_page_crossing(
 @pytest.mark.parametrize("k", [3, 9])
 def test_verify_twelve_steps_share_two_plans_across_all_layers(monkeypatch, cpu_ops, k):
     from batchgen.models import attention_plans
+    from batchgen.models.wrappers import phase_state
     from batchgen.attention.gqa import flashinfer_gqa as fi
+    from batchgen.other_kernels import flashinfer_plan as fi_plan
     from batchgen.models.spec_verify_contexts import BoundedVerifyWriter
 
     wrappers = []
@@ -981,15 +983,15 @@ def test_verify_twelve_steps_share_two_plans_across_all_layers(monkeypatch, cpu_
 
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(
         __version__="0.7.1", BatchPrefillWithPagedKVCacheWrapper=PagedWrapper))
-    monkeypatch.setattr(fi, "is_blackwell", lambda: True)
-    monkeypatch.setattr(fi, "workspace", lambda device: torch.empty(1, dtype=torch.uint8))
+    monkeypatch.setattr(fi_plan, "is_blackwell", lambda: True)
+    monkeypatch.setattr(fi_plan, "workspace", lambda device: torch.empty(1, dtype=torch.uint8))
     state, _ = phase(monkeypatch, 4, k + 1)
     table = torch.arange(4 * 32, dtype=torch.int32).reshape(4, 32)
     manager = state.gpu_paged_kv_manager
     manager.export_cpu_page_table = lambda ids: table
     manager.get_active_page_table = lambda ids: table
     model = SimpleNamespace(layers=[SimpleNamespace(self_attn=wrapper(layer)) for layer in range(36)])
-    monkeypatch.setattr(attention_plans.phase_state, "bind_step", lambda owner, **kw: vars(state).update(kw))
+    monkeypatch.setattr(phase_state, "bind_step", lambda owner, **kw: vars(state).update(kw))
     starts = torch.tensor([1036, 1060, 1276, 1348], dtype=torch.int32)
     cache = torch.zeros(128, 64, 2, 4, dtype=torch.bfloat16)
     q = torch.zeros(4 * (k + 1), 4, 4, dtype=torch.bfloat16)

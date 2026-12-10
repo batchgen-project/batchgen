@@ -6,8 +6,6 @@ host-readable only after Work completion and, on CUDA, an ordered event.
 
 from __future__ import annotations
 
-import datetime
-import inspect
 import json
 import pickle
 import time
@@ -22,8 +20,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (),
     "reads": (
         "host_tensor.to", "host_tensor.pin_memory", "input_tensor.device", "tensor.device",
-        "work.block_current_stream", "work.exception", "work.is_completed", "work.is_success",
-        "work.wait",
+        "work.block_current_stream", "work.is_completed", "work.wait",
     ),
     "writes": ("object_list[]",),
     "writes_via_local": (),
@@ -54,41 +51,14 @@ def make_wait_probe(phase, *, deadline_check=None, shutdown_probe=None):
     return probe
 
 
-def check_dist_work_error(work) -> None:
+def check_dist_work_error(work) -> bool:
+    """Return False while work is in flight, then verify completion via wait()."""
     if not callable(getattr(work, "is_completed", None)) or not work.is_completed():
-        return
-    if not callable(getattr(work, "is_success", None)):
-        if callable(getattr(work, "exception", None)):
-            exc = work.exception()
-            if exc is not None:
-                raise exc
-        return
-    # PyTorch 2.9 cannot convert Work.exception()'s std::exception_ptr to Python.
-    if work.is_success():
-        return
-    if callable(getattr(work, "wait", None)):
-        try:
-            work.wait(datetime.timedelta(0))
-        except TypeError as wait_error:
-            if hasattr(dist, "Work") and isinstance(work, dist.Work):
-                raise
-            # Only retry doubles whose wait cannot accept a positional timeout.
-            try:
-                params = inspect.signature(work.wait).parameters.values()
-            except (TypeError, ValueError):
-                raise wait_error from None
-            if any(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
-                   for p in params):
-                raise
-            work.wait()
-    if callable(getattr(work, "exception", None)):
-        try:
-            exc = work.exception()
-        except TypeError as exc:
-            raise RuntimeError("distributed collective work failed") from exc
-        if isinstance(exc, BaseException):
-            raise exc
-    raise RuntimeError("distributed collective work failed")
+        return False
+    if not callable(getattr(work, "wait", None)):
+        raise RuntimeError("distributed Work handle does not support wait()")
+    work.wait()
+    return True
 
 
 def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None) -> bool:
@@ -106,27 +76,30 @@ def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None) -> 
 def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005) -> bool:
     if work is None:
         raise RuntimeError("async collective returned no Work handle")
+    work_verified = False
     is_cuda = str(comm_device).startswith("cuda")
     if is_cuda and callable(getattr(work, "block_current_stream", None)):
         work.block_current_stream()
     else:
         while not work.is_completed():
-            check_dist_work_error(work)
             if probe is not None and probe():
                 return False
             time.sleep(sleep_s)
-        check_dist_work_error(work)
-        work.wait()
-        check_dist_work_error(work)
+        work_verified = check_dist_work_error(work)
+        if not work_verified:
+            work.wait()
+            work_verified = True
     if is_cuda:
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream(comm_device))
         while not event.query():
-            check_dist_work_error(work)
+            if not work_verified:
+                work_verified = check_dist_work_error(work)
             if probe is not None and probe():
                 return False
             time.sleep(sleep_s)
-        check_dist_work_error(work)
+        if not work_verified:
+            work_verified = check_dist_work_error(work)
     return True
 
 

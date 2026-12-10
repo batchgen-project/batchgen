@@ -43,7 +43,7 @@ def cuda(monkeypatch):
 
 
 def done_work():
-    return NS(is_completed=Mock(return_value=True), exception=Mock(return_value=None), wait=Mock())
+    return NS(is_completed=Mock(return_value=True), wait=Mock(return_value=True))
 
 
 def _gloo_work_rank(rank, store_path):
@@ -59,7 +59,7 @@ def _gloo_work_rank(rank, store_path):
         work = dist.all_reduce(value, async_op=True)
         work.wait()
         assert isinstance(work, dist.Work) and work.is_completed()
-        assert bc.check_dist_work_error(work) is None
+        assert bc.check_dist_work_error(work) is True
         assert bc.poll_dist_work_bounded(work, comm_device="cpu", probe=None)
         assert value.item() == 3
 
@@ -72,7 +72,6 @@ def _gloo_work_rank(rank, store_path):
         while not work.is_completed():
             assert time.monotonic() < deadline, "failed Gloo Work never completed"
             time.sleep(0.001)
-        assert not work.is_success()
         with pytest.raises(RuntimeError) as caught:
             bc.check_dist_work_error(work)
         with pytest.raises(RuntimeError) as backend:
@@ -88,57 +87,56 @@ def test_real_gloo_work_success_and_peer_failure(tmp_path):
     torch.multiprocessing.spawn(_gloo_work_rank, args=(str(tmp_path / "store"),), nprocs=2)
 
 
-def _work_with_success_status(success, *, completed=True):
-    work = done_work()
-    work.is_completed.return_value = completed
-    work.is_success = Mock(return_value=success)
-    work.exception.side_effect = TypeError(
-        "Unable to convert function return value to a Python type! ... -> std::exception_ptr")
-    return work
+@pytest.fixture
+def work_nccl_29():
+    return NS(
+        is_completed=Mock(return_value=True),
+        wait=Mock(return_value=True),
+        block_current_stream=Mock(),
+        is_success=Mock(side_effect=NotImplementedError("WorkNCCL::isSuccess() is deprecated")),
+        exception=Mock(side_effect=TypeError(
+            "Unable to convert function return value to a Python type! ... -> std::exception_ptr")),
+    )
 
 
 @pytest.mark.parametrize("completed", [False, True])
-def test_work_only_checks_success_after_completion(completed):
-    work = _work_with_success_status(True, completed=completed)
-    assert bc.check_dist_work_error(work) is None
-    assert work.is_success.call_count == int(completed)
-    work.wait.assert_not_called()
+def test_work_nccl_29_wait_only_after_completion(work_nccl_29, completed):
+    work = work_nccl_29
+    work.is_completed.return_value = completed
+    assert bc.check_dist_work_error(work) is completed
+    if completed:
+        work.wait.assert_called_once_with()
+    else:
+        work.wait.assert_not_called()
+    work.is_success.assert_not_called()
     work.exception.assert_not_called()
 
 
-@pytest.mark.parametrize("error", [RuntimeError("NCCL failure"), TypeError("wait body failed")])
-def test_failed_work_propagates_wait_error(error):
-    work = _work_with_success_status(False)
+@pytest.mark.parametrize("error", [RuntimeError("NCCL peer aborted"), TypeError("wait body failed")])
+def test_work_nccl_29_propagates_wait_error(work_nccl_29, error):
+    work = work_nccl_29
     work.wait.side_effect = error
     with pytest.raises(type(error)) as caught:
         bc.check_dist_work_error(work)
     assert caught.value is error
-    work.wait.assert_called_once_with(timedelta(0))
+    work.wait.assert_called_once_with()
+    work.is_success.assert_not_called()
     work.exception.assert_not_called()
 
 
-def test_failed_work_preserves_exception_binding_error():
-    work = _work_with_success_status(False)
-    with pytest.raises(RuntimeError, match="^distributed collective work failed$") as caught:
-        bc.check_dist_work_error(work)
-    assert caught.value.__cause__ is work.exception.side_effect
-    work.wait.assert_called_once_with(timedelta(0))
+def test_completed_work_requires_wait():
+    with pytest.raises(RuntimeError, match=r"^distributed Work handle does not support wait\(\)$"):
+        bc.check_dist_work_error(NS(is_completed=lambda: True))
 
 
-@pytest.mark.parametrize("error", [RuntimeError("mock err"), TypeError("backend type error"), None])
-def test_failed_work_with_zero_arg_wait(error):
-    work = _work_with_success_status(False)
-    waited = Mock()
-    work.wait = lambda: waited()
-    work.exception = Mock(return_value=error)
-    with pytest.raises(type(error) if error is not None else RuntimeError) as caught:
-        bc.check_dist_work_error(work)
-    if error is None:
-        assert str(caught.value) == "distributed collective work failed"
-    else:
-        assert caught.value is error
-    waited.assert_called_once_with()
-    work.exception.assert_called_once_with()
+def test_work_nccl_29_bounded_poll_verifies_once(cuda, work_nccl_29):
+    cuda.event.query.side_effect = [False, False, True]
+    assert bc.poll_dist_work_bounded(work_nccl_29, comm_device="cuda:3", probe=None) is True
+    assert cuda.event.query.call_count == 3
+    work_nccl_29.block_current_stream.assert_called_once_with()
+    work_nccl_29.wait.assert_called_once_with()
+    work_nccl_29.is_success.assert_not_called()
+    work_nccl_29.exception.assert_not_called()
 
 
 def test_wait_probe_shutdown_precedes_deadline():
@@ -198,13 +196,13 @@ def test_nccl_work_error_raises_during_or_after_event(cuda, ready):
     error = RuntimeError("NCCL peer failed")
     work = done_work()
     work.block_current_stream = Mock()
-    work.exception.return_value = error
+    work.wait.side_effect = error
     probe = Mock(side_effect=AssertionError("must surface Work error first"))
     with pytest.raises(RuntimeError) as caught:
         bc.poll_dist_work_bounded(work, comm_device="cuda:3", probe=probe)
     assert caught.value is error
     work.block_current_stream.assert_called_once_with()
-    work.wait.assert_not_called()
+    work.wait.assert_called_once_with()
     probe.assert_not_called()
 
 

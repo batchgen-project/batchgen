@@ -78,7 +78,7 @@ class Work:
         return self.ready
 
     def wait(self):
-        assert self.allow_boundary, "unexpected blocking work wait"
+        assert self.allow_boundary or self.ready, "unexpected blocking work wait"
         self.waits += 1
         self.ready = True
 
@@ -121,8 +121,11 @@ class GatherWorld:
                     def is_completed(self):
                         return self.ready
 
+                    def is_success(self):
+                        raise NotImplementedError("WorkNCCL::isSuccess() is deprecated")
+
                     def exception(self):
-                        return None
+                        raise TypeError("Unable to convert std::exception_ptr")
 
                 work = SideWork()
                 world.pending[rank] = (output.data, tensor.data, work)
@@ -481,6 +484,7 @@ def test_nccl_multirank_pending_ready_and_preallocated_buffer_reuse():
             )
             is None
         )
+        assert h0.work.waits == 0
         h1 = transports[1].submit_vote(StepControlVote(step))
         for t, h in zip(transports, (h0, h1)):
             assert (
@@ -489,7 +493,7 @@ def test_nccl_multirank_pending_ready_and_preallocated_buffer_reuse():
                 ).step_id
                 == step
             )
-            assert h.work.waits == 0
+            assert h.work.waits == 1
     assert pointers == [
         tuple(b.data.data_ptr() for b in (t._send_host, t._send_device, t._gather_device, t._gather_host)) for t in transports
     ]
@@ -503,7 +507,7 @@ def test_nccl_multirank_wait_is_only_at_explicit_boundary():
     handle.event.allow_boundary = True
     result = t.wait_commit(handle, step_id=0, previous_step_id=-1)
     assert result.step_id == 0 and handle.event.boundary_waits == 1
-    assert handle.work.waits == 0
+    assert handle.work.waits == 1
 
 
 class FakeSideStream:
@@ -592,8 +596,11 @@ def nccl_fixture():
                 def is_completed(self):
                     return False
 
+                def is_success(self):
+                    raise NotImplementedError("WorkNCCL::isSuccess() is deprecated")
+
                 def exception(self):
-                    return None
+                    raise TypeError("Unable to convert std::exception_ptr")
 
             return SideWork()
 

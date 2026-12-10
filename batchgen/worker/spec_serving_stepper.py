@@ -119,21 +119,24 @@ class SpecServingControl:
                     )
                     if work is None:
                         raise RuntimeError("async boundary spec gather returned no Work handle")
+                    work_verified = False
                     if callable(getattr(work, "block_current_stream", None)):
                         # Order D2H without a host wait, even with NCCL blocking wait enabled.
                         work.block_current_stream()
                     else:
-                        self._poll_gather(work.is_completed,
-                                          deadline_check=deadline_check, shutdown_probe=shutdown_probe, work=work)
-                        work.wait()
+                        if not self._poll_gather(work.is_completed,
+                                                 deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+                                                 work=work):
+                            work.wait()
+                        work_verified = True
                 self._gather_pinned.copy_(torch.cat(self._gather_dev_list), non_blocking=True)
                 self._gather_event.record(self._gather_stream)
             if deadline_check is None and shutdown_probe is None:
                 self._gather_event.synchronize()
             else:
                 self._poll_gather(self._gather_event.query,
-                                  deadline_check=deadline_check, shutdown_probe=shutdown_probe, work=work)
-                check_dist_work_error(work)
+                                  deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+                                  work=None if work_verified else work, stream=self._gather_stream)
             return [int(v) for v in self._gather_pinned.tolist()]
         local = torch.tensor([value], dtype=torch.int64, device=gather_device)
         gathered = [torch.empty_like(local) for _ in range(self.world_size)]
@@ -143,20 +146,30 @@ class SpecServingControl:
             work = dist.all_gather(gathered, local, group=self.process_group, async_op=True)
             if work is None:
                 raise RuntimeError("async boundary spec gather returned no Work handle")
-            self._poll_gather(work.is_completed,
-                              deadline_check=deadline_check, shutdown_probe=shutdown_probe, work=work)
-            work.wait()
-            check_dist_work_error(work)
+            if not self._poll_gather(work.is_completed,
+                                     deadline_check=deadline_check, shutdown_probe=shutdown_probe, work=work):
+                work.wait()
         # Host-visible agreement is required before launching model collectives.
         self._gather_host.copy_(torch.cat(gathered))
         return [int(v) for v in self._gather_host.tolist()]
 
     @staticmethod
-    def _poll_gather(ready, *, deadline_check, shutdown_probe, work=None):
+    def _poll_gather(ready, *, deadline_check, shutdown_probe, work=None, stream=None) -> bool:
+        work_verified = False
+
+        def verify_work() -> None:
+            nonlocal work_verified
+            if work is None or work_verified:
+                return
+            if stream is not None:
+                with torch.cuda.stream(stream):
+                    work_verified = check_dist_work_error(work)
+            else:
+                work_verified = check_dist_work_error(work)
+
         spins = 0
         while not ready():
-            if work is not None:
-                check_dist_work_error(work)
+            verify_work()
             if shutdown_probe is not None and shutdown_probe():
                 raise BoundaryGatherShutdown("cohort shutdown during boundary spec gather")
             if deadline_check is not None:
@@ -164,8 +177,8 @@ class SpecServingControl:
             spins += 1
             if spins >= 64:
                 time.sleep(0.0005)
-        if work is not None:
-            check_dist_work_error(work)
+        verify_work()
+        return work_verified
 
     def bind_rows(self, count, *, deadline_check=None, shutdown_probe=None):
         """Exchange host-known membership before any native forward calls."""

@@ -44,6 +44,31 @@ MODULE_CONTRACT = {
 logger = logging.getLogger(__name__)
 
 
+def _safe_exc_type_name(exc: BaseException) -> str:
+    # Read built-in __name__ only on plain type subclasses, never invoking a custom metaclass.
+    exc_type = type(exc)
+    if type(exc_type) is not type:
+        return "Exception"
+    name = exc_type.__name__
+    return name if type(name) is str and name.isascii() else "Exception"
+
+
+def _safe_format_exc(exc: BaseException) -> str:
+    name = _safe_exc_type_name(exc)
+    try:
+        return f"{name}: {exc}"
+    except Exception:
+        return f"{name}: <unformattable>"
+
+
+def _safe_log_exception(msg: str, *args) -> None:
+    try:
+        logger.exception(msg, *args)
+    except Exception:
+        # A handler failure must not replace the startup error or interrupt cleanup.
+        pass
+
+
 def _cleanup_failed_verify_graph(graph, reason: str, *, empty_cache: bool) -> str:
     """Preserve the startup refusal even if either cleanup operation fails."""
     errors = []
@@ -51,15 +76,15 @@ def _cleanup_failed_verify_graph(graph, reason: str, *, empty_cache: bool) -> st
         try:
             graph.release()
         except Exception as exc:
-            logger.exception("Failed to release Kimi verify graph after %s", reason)
-            errors.append(f"graph.release() {type(exc).__name__}: {exc}")
+            _safe_log_exception("Failed to release Kimi verify graph after %s", reason)
+            errors.append(f"graph.release() {_safe_format_exc(exc)}")
     if empty_cache:
         try:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         except Exception as exc:
-            logger.exception("Failed to clear CUDA cache after %s", reason)
-            errors.append(f"CUDA cache cleanup {type(exc).__name__}: {exc}")
+            _safe_log_exception("Failed to clear CUDA cache after %s", reason)
+            errors.append(f"CUDA cache cleanup {_safe_format_exc(exc)}")
     if errors:
         return f"{reason}; cleanup errors: {'; '.join(errors)}"
     return reason
@@ -380,6 +405,7 @@ class KimiSpecTargetInterface:
             return False
         consensus_group = prepare_startup_consensus_group(manager.device)
         graph, reason = None, None
+        local_exc: Exception | None = None
         try:
             if auxiliary is None:
                 raise VerifyGraphUnavailable("DSA auxiliary KV manager is missing")
@@ -416,41 +442,41 @@ class KimiSpecTargetInterface:
             graph.prepare_capture()
             graph.validate_fused_kda()
         except Exception as exc:
-            # Even rank-local allocation/extension errors must join the startup
-            # agreement before peers enter graph collectives.
-            reason = f"verify graph preflight {type(exc).__name__}: {exc}"
-            reason = _cleanup_failed_verify_graph(graph, reason, empty_cache=True)
-            graph = None
+            local_exc = exc
+            reason = f"verify graph preflight failed ({_safe_exc_type_name(exc)})"
         reason = startup_graph_consensus(
             reason, manager.device, buckets=available if reason is None else None,
             group=consensus_group,
         )
-        if reason is not None:
-            reason = _cleanup_failed_verify_graph(graph, reason, empty_cache=False)
-            self._graph_unavailable_reason = reason
-            raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {reason}")
-        try:
-            graph.capture()
-        except Exception:
-            # A peer may still be inside EP warmup. Reusing that communicator
-            # for refusal consensus can deadlock; let the worker pool fail.
-            logger.exception("Fatal distributed Kimi verify graph capture failure; aborting startup")
+        if reason is None:
             try:
-                graph.release()
+                graph.capture()
             except Exception:
-                logger.exception("Failed to release Kimi verify graph after fatal capture failure")
-            raise
-        try:
-            graph.check_capture_budget()
-        except Exception as exc:
-            reason = f"verify graph post-capture {type(exc).__name__}: {exc}"
-            reason = _cleanup_failed_verify_graph(graph, reason, empty_cache=True)
-            graph = None
-        reason = startup_graph_consensus(reason, manager.device, group=consensus_group)
+                # A peer may still be inside EP warmup. Reusing that communicator
+                # for refusal consensus can deadlock; let the worker pool fail.
+                _safe_log_exception("Fatal distributed Kimi verify graph capture failure; aborting startup")
+                try:
+                    graph.release()
+                except Exception:
+                    _safe_log_exception("Failed to release Kimi verify graph after fatal capture failure")
+                raise
+            try:
+                graph.check_capture_budget()
+            except Exception as exc:
+                local_exc = exc
+                reason = f"verify graph post-capture budget failed ({_safe_exc_type_name(exc)})"
+            reason = startup_graph_consensus(reason, manager.device, group=consensus_group)
         if reason is not None:
-            reason = _cleanup_failed_verify_graph(graph, reason, empty_cache=False)
-            self._graph_unavailable_reason = reason
-            raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {reason}")
+            detail = reason
+            if local_exc is not None:
+                detail += f"; local detail: {_safe_format_exc(local_exc)}"
+            detail = _cleanup_failed_verify_graph(
+                graph, detail, empty_cache=(local_exc is not None or graph is not None),
+            )
+            self._graph_unavailable_reason = detail
+            if local_exc is not None:
+                raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {detail}") from local_exc
+            raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {detail}")
         self.verify_graph = graph
         return True
 

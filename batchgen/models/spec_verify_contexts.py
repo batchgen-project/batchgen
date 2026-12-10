@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
 
 import torch
 
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates, CaptureSpec
 from batchgen.models.glm.glm5.releases import speculative_model_algorithms
+from batchgen.models.openai.gpt_oss_120b.verify_context import (
+    bind_gpt_verify_context as bind_gpt_verify_context,
+    current_gpt_verify_context as current_gpt_verify_context,
+)
 
 MODULE_CONTRACT = {
     "purpose": "Bind synchronized verify counts and bounded primary and auxiliary paged KV writes.",
     "state_lifetime": "phase",
-    "owned_mutable_state": ("_gpt_context", "ServingVerifyContexts.last_topk"),
+    "owned_mutable_state": ("ServingVerifyContexts.last_topk",),
     "allowed_collaborators": (
         "batchgen.models.glm.glm5.releases",
+        "batchgen.models.openai.gpt_oss_120b.verify_context",
         "batchgen.contracts.spec_algorithm",
         "batchgen.models.moonshotai.kimi_linear.layer_body",
         "batchgen.models.glm.glm5.spec_seam",
@@ -24,12 +28,6 @@ MODULE_CONTRACT = {
         "batchgen.kv_cache.gpu_paged_kv_manager",
     ),
 }
-
-_gpt_context = ContextVar("gpt_verify_context", default=None)
-
-
-def current_gpt_verify_context():
-    return _gpt_context.get()
 
 
 def bind_serving_spec_counts(*, manager, counts, device, host_counts=None,
@@ -571,8 +569,19 @@ class NativePagedDraftCache:
     def reserved_bytes(self):
         if self.manager is None:
             return 0
-        tensors = [value for owner in (self.manager, self.manager._gpu_page_table_manager)
-                   for value in vars(owner).values() if isinstance(value, torch.Tensor)]
+        tensor_attrs = (
+            "_k_cache", "_v_cache", "_k_scale_cache", "_v_scale_cache", "_scale_cache",
+            "_cuda_graph_table", "_slot_index_tensor", "_slot_to_seq_id_tensor",
+            "_slot_index_storage", "_slot_to_seq_id_storage", "_buffer",
+        )
+        tensors = []
+        for owner in (self.manager, getattr(self.manager, "_gpu_page_table_manager", None)):
+            if owner is None:
+                continue
+            for attr in tensor_attrs:
+                value = getattr(owner, attr, None)
+                if isinstance(value, torch.Tensor):
+                    tensors.append(value)
         return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tensors}.values())
 
     def stats(self):
@@ -586,15 +595,6 @@ def create_native_spec_resources(*, settings, model, max_rows, max_cache_tokens,
         return None, 0
     return NativePagedDraftCache(model=model, max_rows=max_rows,
                                 max_tokens=max_cache_tokens, device=device), 0
-
-
-@contextmanager
-def bind_gpt_verify_context(context):
-    token = _gpt_context.set(context)
-    try:
-        yield
-    finally:
-        _gpt_context.reset(token)
 
 
 @contextmanager

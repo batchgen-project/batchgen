@@ -2,17 +2,14 @@
 
 import torch
 
-from batchgen.attention.gqa import flashinfer_gqa as fi
-from batchgen.models.wrappers import AttnWrapperBase, phase_state
+from batchgen.other_kernels import flashinfer_plan as fi
 
 MODULE_CONTRACT = {
     "purpose": "Prepare shared attention plans before model layer loops, preserving device-only verify lengths.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        "batchgen.attention.gqa.flashinfer_gqa", "batchgen.models.wrappers",
-        "batchgen.models.wrappers.phase_state",
-        "batchgen.attention.mla.flashinfer_decode",
+        "batchgen.other_kernels.flashinfer_plan",
         "batchgen.kv_cache.gpu_paged_kv_manager",
     ),
 }
@@ -28,9 +25,9 @@ def prepare_gqa(model, *, device, dtype, batch, query_length, verify_context=Non
     if not fi.is_blackwell() or not model.layers or batch * query_length == 0:
         return
     first = model.layers[0].self_attn
-    if not isinstance(first, AttnWrapperBase):
+    if not (hasattr(first, "current_phase_state") and hasattr(first, "bind_step_state")):
         return
-    ps = AttnWrapperBase.current_phase_state()
+    ps = first.current_phase_state()
     previous = ps.flashinfer_plans or {}
     windows = {layer.self_attn.sliding_window for layer in model.layers}
     common = dict(device=device, dtype=dtype, num_q_heads=first.num_heads,
@@ -131,7 +128,7 @@ def prepare_gqa(model, *, device, dtype, batch, query_length, verify_context=Non
             )
         for window in windows:
             plans[window].refresh_paged(live_table, live_lengths.flatten())
-    phase_state.bind_step(AttnWrapperBase, flashinfer_plans=plans)
+    first.bind_step_state(flashinfer_plans=plans)
 
 
 def prepare_mla_prefill(model, *, device, dtype):
@@ -139,7 +136,7 @@ def prepare_mla_prefill(model, *, device, dtype):
     if not fi.is_blackwell() or not model.layers:
         return
     first = model.layers[0].self_attn
-    if not isinstance(first, AttnWrapperBase):
+    if not (hasattr(first, "phase_state") and hasattr(first, "bind_step_state")):
         return
     ps = first.phase_state
     if ps.phase != "prefill" or not ps.prepack_mode or ps.prefill_pool_batch is not None:
@@ -156,7 +153,7 @@ def prepare_mla_prefill(model, *, device, dtype):
         head_dim_vo=attn.v_head_dim, softmax_scale=float(attn.softmax_scale),
         dtype=dtype, device=device, previous=(ps.flashinfer_plans or {}).get("dense_mla"),
     )
-    phase_state.bind_step(AttnWrapperBase, flashinfer_plans={"dense_mla": plan})
+    first.bind_step_state(flashinfer_plans={"dense_mla": plan})
 
 
 def prepare_decode_graph_plans(attentions, *, batch, max_pages, page_size, device, cache):
@@ -194,22 +191,21 @@ def prepare_mla_decode(model, *, device, dtype):
     if not fi.is_blackwell() or not model.layers:
         return
     first = model.layers[0].self_attn
-    if not isinstance(first, AttnWrapperBase):
+    if not (hasattr(first, "phase_state") and hasattr(first, "bind_step_state")):
         return
     ps = first.phase_state
     if ps.phase != "decode" or not ps.cur_batch or ps.max_seqlen > model.config.index_topk:
         return
     if ps.cache_seqlens_cpu is None:
         raise ValueError("Blackwell MLA decode requires CPU cache lengths at the step boundary")
-    from batchgen.attention.mla.flashinfer_decode import prepare_mla_decode as prepare
 
     attn = first.module
     manager = ps.gpu_paged_kv_manager
-    plan = prepare(
+    plan = fi.prepare_mla_decode(
         manager.export_cpu_page_table(ps.cur_batch), torch.tensor(ps.cache_seqlens_cpu, dtype=torch.int32),
         page_size=manager.config.page_size_tokens, num_heads=attn.num_heads,
         head_dim_ckv=attn.config.kv_lora_rank, head_dim_kpe=attn.qk_rope_head_dim,
         dtype=dtype, device=device, softmax_scale=float(attn.softmax_scale),
         previous=(ps.flashinfer_plans or {}).get("dense_mla_decode"),
     )
-    phase_state.bind_step(AttnWrapperBase, flashinfer_plans={"dense_mla_decode": plan})
+    first.bind_step_state(flashinfer_plans={"dense_mla_decode": plan})

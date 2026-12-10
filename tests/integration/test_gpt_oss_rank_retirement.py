@@ -158,7 +158,8 @@ def test_rank_local_attention_plan_retirement(monkeypatch, cpu_ops, flashinfer_m
     KV row order, flattened verify queries and output masking remain real.
     """
     from batchgen.models import attention_plans
-    from batchgen.attention.gqa import flashinfer_gqa as fi
+    from batchgen.models.wrappers import phase_state
+    from batchgen.other_kernels import flashinfer_plan as fi
     from batchgen.models.openai.gpt_oss_120b import wrappers
 
     # cpu_ops substitutes the older decode kernel; restore the real dispatcher
@@ -181,7 +182,7 @@ def test_rank_local_attention_plan_retirement(monkeypatch, cpu_ops, flashinfer_m
             manager = state.gpu_paged_kv_manager
             manager.export_cpu_page_table = lambda ids, table=pages: table.flip(0)
             manager.get_active_page_table = lambda ids, table=pages: table.flip(0)
-            monkeypatch.setattr(attention_plans.phase_state, 'bind_step',
+            monkeypatch.setattr(phase_state, 'bind_step',
                                 lambda target, state=state, **fields: vars(state).update(fields))
             before = len(flashinfer_mock)
             attention_plans.prepare_gqa(model, device='cpu', dtype=torch.bfloat16,
