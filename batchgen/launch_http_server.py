@@ -40,7 +40,7 @@ from batchgen.eventlog.process import (
     record_exit_code,
     new_run_identity,
     recording_exit,
-    write_stream_bounded,
+    write_formatted_stream_bounded,
 )
 from batchgen.host_memory_preflight import (
     HostMemoryPlanError,
@@ -111,12 +111,24 @@ def main():
             record_exit_code(code)
             raise SystemExit(code) from None
         record_exit_code(1)
-        write_stream_bounded(sys.stderr, f"{exc.code}\n", timeout_s=0.25)
-        raise SystemExit(1) from None
+        payload = exc.code
+        try:
+            write_formatted_stream_bounded(
+                sys.stderr, lambda: f"{payload}\n", timeout_s=0.25,
+            )
+        finally:
+            raise SystemExit(1) from None
     except BaseException:
         record_exit_code(1)
-        write_stream_bounded(sys.stderr, traceback.format_exc(), timeout_s=0.25)
-        raise SystemExit(1) from None
+        exc_info = sys.exc_info()
+        try:
+            write_formatted_stream_bounded(
+                sys.stderr,
+                lambda: "".join(traceback.format_exception(*exc_info)),
+                timeout_s=0.25,
+            )
+        finally:
+            raise SystemExit(1) from None
 
 
 def _serve(server_args) -> None:

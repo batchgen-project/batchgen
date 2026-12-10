@@ -1289,13 +1289,17 @@ async def stop_scheduler():
 
 def stop_worker():
     record("worker")
+    if wedge == "startup_race":
+        # Teardown must cancel the startup watchdog before this slow cleanup.
+        time.sleep(0.4)
+        record("slow-teardown-finished")
     if wedge in ("worker", "startup_worker"):
         threading.Event().wait()
 
 
 scheduler = Mock(start=AsyncMock(), wait_for_deployment=AsyncMock(),
                  stop=AsyncMock(side_effect=stop_scheduler), max_model_len=128)
-if wedge in ("startup", "startup_worker"):
+if wedge in ("startup", "startup_worker", "startup_race"):
     scheduler.start.side_effect = RuntimeError("startup failed")
 worker = Mock(stop=Mock(side_effect=stop_worker))
 http.BatchScheduler = Mock(return_value=scheduler)
@@ -1306,6 +1310,10 @@ if failed == "yes":
 args = SimpleNamespace(startup_timeout=None, listen_ip="127.0.0.1", listen_port=int(port),
                        storage_path=str(markers), node_rank=0, incremental_output_dir=None,
                        prefix_cache_debug_stats=False, model="test", watchdog_timeout=None)
+if wedge == "startup_race":
+    args.startup_timeout = 0.2
+elif sink in ("ready_lock", "ready_pipe"):
+    args.startup_timeout = 2
 if sink in ("stdio", "eventlog"):
     eventlog.configure("server", node=0, run_id="a" * 32, run_started_at=time.time(),
                        log_dir=markers / "logs")
@@ -1316,6 +1324,34 @@ original_create_app = http.create_app
 def create_app(*args):
     app = original_create_app(*args)
 
+    if sink in ("ready_lock", "ready_pipe"):
+        class ReadyLogFilter(logging.Filter):
+            def filter(self, event):
+                if not event.msg.startswith("[startup] End-to-end server ready"):
+                    return False
+                (markers / "ready-log-startup-complete").write_text(
+                    str(app.state.health.is_startup_complete()))
+                record("ready-log-entered")
+                return True
+
+        handler = logging.StreamHandler(sys.stderr)
+        handler.addFilter(ReadyLogFilter())
+        http.logger.handlers = [handler]
+        http.logger.propagate = False
+        http.logger.setLevel(logging.INFO)
+        if sink == "ready_lock":
+            def hold_ready_handler():
+                with handler.lock:
+                    held.set()
+                    threading.Event().wait()
+
+            threading.Thread(target=hold_ready_handler, daemon=True).start()
+            assert held.wait(timeout=1)
+            record("ready-handler-held")
+        else:
+            fill_pipe(sys.stderr.fileno())
+            record("ready-pipe-full")
+
     @app.get("/test/prepare")
     async def prepare():
         # This endpoint runs only after the real Server has bound its socket
@@ -1324,6 +1360,10 @@ def create_app(*args):
         assert signal.getsignal(signal.SIGTERM).__name__ == "handle_exit"
         assert signal.getsignal(signal.SIGQUIT).__name__ == "handle_exit"
         record("capturing")
+        if sink in ("ready_lock", "ready_pipe"):
+            assert app.state.health.is_startup_complete()
+            assert any(thread.is_alive() for thread in http._shutdown_log_threads)
+            record("ready-with-log-blocked")
         if sink == "stdio":
             assert eventlog.flush(1)
             fill_pipe(sys.stderr.fileno())
@@ -1346,7 +1386,7 @@ def create_app(*args):
 http.create_app = create_app
 if wedge == "eventlog_false":
     eventlog.shutdown = lambda timeout_s: False
-if wedge not in ("none", "eventlog_false"):
+if wedge not in ("none", "eventlog_false", "startup_race"):
     http._SHUTDOWN_HARD_EXIT_TIMEOUT_S = 0.4
     http._SHUTDOWN_ESCALATION_POLL_S = 0.05
 original_handlers = {sig: signal.getsignal(sig)
@@ -1368,7 +1408,14 @@ for name in ("LaunchReadinessError", "RuntimePreflightError", "HostMemoryPlanErr
     entry_globals[name] = type(name, (Exception,), {})
 exec(compile(entry_tree, str(entrypoint), "exec"), entry_globals)
 with process.recording_exit():
-    entry_globals["_serve"](args)
+    try:
+        entry_globals["_serve"](args)
+    finally:
+        if wedge == "startup_race":
+            # Keep the interpreter alive past the deadline after launch exits too.
+            assert sys.exc_info()[1].code == 3
+            time.sleep(0.4)
+            record("post-failure-wait-finished")
     if wedge == "eventlog_false":
         sys.exit(3)  # The failed drain must preserve the recorded status.
 assert wedge in ("none", "post_return"), "the guard must exit instead of returning from a wedged server"
@@ -1390,7 +1437,7 @@ if wedge == "post_return":
 
 
 def _run_launch_shutdown(tmp_path, *, sink="lock", wedge="none", exit_budget,
-                         sig=signal.SIGQUIT, failed=False):
+                         sig=signal.SIGQUIT, failed=False, ready_budget=15):
     import socket
     import urllib.error
     import urllib.request
@@ -1405,7 +1452,7 @@ def _run_launch_shutdown(tmp_path, *, sink="lock", wedge="none", exit_budget,
     )
     try:
         if sig is not None:
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + ready_budget
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             while not (tmp_path / "ready").exists():
                 if proc.poll() is not None:
@@ -1475,6 +1522,27 @@ def test_real_uvicorn_healthy_sinks_exit_naturally(tmp_path, sig):
     result = _run_launch_shutdown(tmp_path, sink="eventlog", sig=sig, exit_budget=4)
     assert result[0] == 0, result
     assert (tmp_path / "natural_exit").exists()
+
+
+@pytest.mark.parametrize("sink", ["ready_lock", "ready_pipe"])
+def test_real_uvicorn_ready_log_is_bounded_before_readiness(tmp_path, sink):
+    result = _run_launch_shutdown(
+        tmp_path, sink=sink, sig=signal.SIGTERM, ready_budget=3, exit_budget=3,
+    )
+    assert result[0] == 0, result
+    assert (tmp_path / "ready-log-startup-complete").read_text() == "False"
+    for name in ("ready-log-entered", "ready-with-log-blocked", "scheduler", "worker", "returned"):
+        assert (tmp_path / name).exists(), name
+    assert (tmp_path / ("ready-handler-held" if sink == "ready_lock" else "ready-pipe-full")).exists()
+
+
+def test_real_uvicorn_startup_failure_cancels_watchdog_during_teardown(tmp_path):
+    result = _run_launch_shutdown(
+        tmp_path, sink="eventlog", wedge="startup_race", sig=None, exit_budget=3,
+    )
+    assert result[0] == 3, result
+    for name in ("worker", "slow-teardown-finished", "post-failure-wait-finished", "natural_exit"):
+        assert (tmp_path / name).exists(), name
 
 
 def test_real_uvicorn_preserves_startup_failure_exit_code(tmp_path):
@@ -1777,7 +1845,33 @@ def hold_logging_lock():
     assert held.wait(timeout=1)
     (markers / "logging-lock-held").write_text("held")
 
-if failure == "argparse":
+if failure.startswith("bad_message_"):
+    _, _, exception_kind, behavior = failure.split("_")
+    fill_stderr()
+    (markers / "sink-ready").write_text("full unread stderr")
+
+    class BadMessage:
+        def __str__(self):
+            (markers / "str-entered").write_text(threading.current_thread().name)
+            if behavior == "blocking":
+                os.write(2, b"__str__ writing to full stderr")
+                raise AssertionError("stderr must never be drained while alive")
+            raise RuntimeError("boom in __str__")
+
+    def fail_with_bad_message():
+        (markers / "injected").write_text(failure)
+        if exception_kind == "systemexit":
+            raise SystemExit(BadMessage())
+        raise RuntimeError(BadMessage())
+
+    entry.ensure_kv_catalog_initialized = fail_with_bad_message
+    try:
+        entry.main()
+    except SystemExit as exc:
+        assert exc.code == process.last_recorded_exit_code() == 1
+        (markers / "body-code").write_text(str(exc.code))
+        raise
+elif failure == "argparse":
     sys.argv = ["launch_http_server"]
     fill_stderr()
     (markers / "sink-ready").write_text("full stderr")
@@ -1873,6 +1967,10 @@ raise AssertionError("entrypoint must not return")
     ("ensure_kv_catalog_initialized", 1),
     ("new_run_identity", 1),
     ("configure_process", 1),
+    ("bad_message_runtimeerror_blocking", 1),
+    ("bad_message_runtimeerror_raising", 1),
+    ("bad_message_systemexit_blocking", 1),
+    ("bad_message_systemexit_raising", 1),
 ])
 def test_real_entrypoint_failure_exits_with_blocked_output(tmp_path, failure, expected):
     started = time.monotonic()
@@ -1890,6 +1988,8 @@ def test_real_entrypoint_failure_exits_with_blocked_output(tmp_path, failure, ex
         assert elapsed < 3
         assert (tmp_path / "sink-ready").exists()
         assert (tmp_path / "body-code").read_text() == str(expected)
+        if failure.startswith("bad_message_"):
+            assert (tmp_path / "str-entered").read_text() == "process-stdio"
         if failure.startswith("readiness_logging_lock_"):
             assert (tmp_path / "logging-lock-held").exists()
         if not failure.startswith("readiness_"):

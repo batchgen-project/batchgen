@@ -544,6 +544,46 @@ def test_log_bounded_caps_concurrent_threads_and_recovers(monkeypatch):
     assert calls == [(logging.ERROR, "recovered %s", "sink")]
 
 
+@pytest.mark.parametrize("behavior", ["blocking", "raising", "healthy", "empty"])
+def test_write_formatted_stream_bounds_formatting(monkeypatch, behavior):
+    monkeypatch.setattr(ls, "_bounded_log_threads", [])
+    release = threading.Event()
+    entered = threading.Event()
+    calls = []
+
+    class Stream(io.StringIO):
+        def flush(self):
+            calls.append("flush")
+            super().flush()
+
+    stream = Stream()
+
+    def formatter():
+        calls.append(threading.current_thread())
+        entered.set()
+        if behavior == "blocking":
+            release.wait()
+        elif behavior == "raising":
+            raise RuntimeError("formatter failed")
+        return "" if behavior == "empty" else "diagnostic\n"
+
+    try:
+        started = time.monotonic()
+        result = ls.write_formatted_stream_bounded(stream, formatter, timeout_s=0.05)
+        assert time.monotonic() - started < 1
+        assert entered.wait(timeout=1)
+        assert calls[0] is not threading.current_thread()
+        assert calls[0].daemon and calls[0].name == "process-stdio"
+        assert result is (behavior in ("healthy", "empty"))
+        assert stream.getvalue() == ("diagnostic\n" if behavior == "healthy" else "")
+        assert calls[1:] == (["flush"] if behavior == "healthy" else [])
+    finally:
+        release.set()
+        for thread in ls._bounded_log_threads:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+
+
 def test_capture_stdio_restores_streams_and_flushes_before_propagating(monkeypatch):
     stdout, stderr = io.StringIO(), io.StringIO()
     monkeypatch.setattr(sys, "stdout", stdout)

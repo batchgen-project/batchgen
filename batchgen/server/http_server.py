@@ -279,11 +279,11 @@ def create_app(
                     server_args.incremental_output_dir
                 )
                 if orphaned:
-                    logger.warning(
+                    _emit_shutdown_log(lambda: logger.warning(
                         "Failed %d batch(es) left active by a previous server "
                         "process: %s",
                         len(orphaned), orphaned,
-                    )
+                    ))
             initial_debug_state = (
                 DEBUG_KEY_REGISTRY.empty.changed(set={"prefix_cache_debug_stats": True})
                 if server_args.prefix_cache_debug_stats
@@ -337,11 +337,11 @@ def create_app(
                 max_context_length=scheduler.max_model_len,
                 max_model_len=scheduler.max_model_len,
             )
-            health_state.mark_startup_complete()
             e2e_elapsed = time.monotonic() - e2e_start
-            logger.info(
+            _emit_shutdown_log(lambda: logger.info(
                 "[startup] End-to-end server ready in %.2fs", e2e_elapsed,
-            )
+            ))
+            health_state.mark_startup_complete()
             yield
         finally:
             on_teardown_start = getattr(app.state, "_on_teardown_start", None)
@@ -915,6 +915,12 @@ def launch_server(server_args: ServerArgs) -> None:
     server_exited = False
     launch_exit_code: Optional[int] = None
 
+    def _startup_watchdog_should_stop() -> bool:
+        return (
+            health_state.is_startup_complete() or shutdown_requested
+            or teardown_started or server_exited
+        )
+
     # Startup timeout: if the server doesn't become ready in time, log error
     # and force-exit the process with exit code 1. The caller (shell, systemd,
     # K8s) sees the non-zero exit code and error logs.
@@ -927,28 +933,31 @@ def launch_server(server_args: ServerArgs) -> None:
                 server_args.startup_timeout, os.getpid(),
             ))
             while True:
-                if health_state.is_startup_complete():
-                    _emit_shutdown_log(lambda: logger.info("Startup completed successfully."))
+                if _startup_watchdog_should_stop():
+                    if health_state.is_startup_complete():
+                        _emit_shutdown_log(lambda: logger.info("Startup completed successfully."))
                     return
                 remaining = startup_deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 time.sleep(min(1.0, remaining))
-            if not health_state.is_startup_complete():
+            if not _startup_watchdog_should_stop():
                 try:
                     _emit_shutdown_log(lambda: logger.error(
                         "Server failed to start within %ss. Exiting with code 1.",
                         server_args.startup_timeout,
                     ))
                 finally:
-                    exit_process(
-                        1,
-                        "startup timeout",
-                        logger=logger,
-                        flush_timeout_s=min(
-                            2.0, max(_SHUTDOWN_LOG_TIMEOUT_S, server_args.startup_timeout),
-                        ),
-                    )
+                    # Teardown may start while the timeout diagnostic waits.
+                    if not _startup_watchdog_should_stop():
+                        exit_process(
+                            1,
+                            "startup timeout",
+                            logger=logger,
+                            flush_timeout_s=min(
+                                2.0, max(_SHUTDOWN_LOG_TIMEOUT_S, server_args.startup_timeout),
+                            ),
+                        )
 
         t = threading.Thread(target=_startup_watchdog, daemon=True)
         t.start()
@@ -1055,6 +1064,8 @@ def launch_server(server_args: ServerArgs) -> None:
         launch_exit_code = 1
         raise
     finally:
+        # Cancel startup timeout before any exit-path logging or cleanup.
+        _mark_teardown_started()
         try:
             # Restore original signal handlers
             signal.signal(signal.SIGINT, original_sigint)
@@ -1078,9 +1089,6 @@ def launch_server(server_args: ServerArgs) -> None:
         finally:
             # Arm every exit, including failures before lifespan creates a
             # worker. Only successful interpreter I/O cleanup disarms the guard.
-            if shutdown_monotonic == 0.0:
-                shutdown_monotonic = time.monotonic()
-            teardown_started = True
             install_bounded_exit_finalizer(
                 exit_code_resolver=_resolve_exit_code,
                 on_clean_exit=_mark_server_exited,

@@ -259,6 +259,21 @@ def write_stream_bounded(stream, text: str, *, timeout_s: float = 0.25) -> bool:
     return _emit_bounded_task(write, name="process-stdio", timeout_s=timeout_s)
 
 
+def write_formatted_stream_bounded(
+    stream, formatter: Callable[[], str], *, timeout_s: float = 0.25,
+) -> bool:
+    """Format and write a diagnostic without blocking the caller."""
+    def format_and_write() -> None:
+        text = formatter()
+        if text:
+            stream.write(text)
+            stream.flush()
+
+    return _emit_bounded_task(
+        format_and_write, name="process-stdio", timeout_s=timeout_s,
+    )
+
+
 @contextlib.contextmanager
 def capture_and_flush_stdio_bounded(*, timeout_s: float = 0.25) -> Iterator[None]:
     """Capture startup CLI output, then restore and flush streams boundedly."""
