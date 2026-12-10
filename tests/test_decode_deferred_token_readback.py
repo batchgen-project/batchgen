@@ -950,7 +950,7 @@ def test_planner_and_input_rebuild_guard_on_unread_tokens():
     assert ast.unparse(dispatch.body[0]) == "require_decode_tokens_read('_page_boundary_fast')"
     (dispatch_call,) = [
         n for n in ast.walk(_method_node("_page_boundary_fast"))
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "dispatch_page_boundary"
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "page_boundary_fast"
     ]
     assert [ast.unparse(kw.value) for kw in dispatch_call.keywords
             if kw.arg == "require_decode_tokens_read"] == ["self._require_decode_tokens_read"]

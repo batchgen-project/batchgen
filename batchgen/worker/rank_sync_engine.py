@@ -14,9 +14,7 @@ from __future__ import annotations
 
 MODULE_CONTRACT = {
     "purpose": (
-        "Own cross-rank synchronization primitives for a worker rank: cohort "
-        "shutdown probe, bounded local decode quiesce, Gloo/PyNccl/NVSHMEM "
-        "communicators, SyncCoordinator facade, and per-step MoE count sync."
+        'Own rank synchronization, communicator lifecycle, and reconciliation of replicated sequence metadata.'
     ),
     "state_lifetime": "process",
     "owned_mutable_state": (
@@ -35,8 +33,10 @@ MODULE_CONTRACT = {
         "batchgen.worker.admission.context",
         "batchgen.worker.decode_engine",
         "batchgen.worker.sync",
+        "batchgen.lifespan",
     ),
     "reads": (
+        "collective.all_gather_object",
         "context.global_batch",
         "context.local_rank",
         "context.parallel_manager",
@@ -54,15 +54,49 @@ MODULE_CONTRACT = {
         "decode_all_rank_counts.tolist",
         "decode_local_count_tensor.fill_",
         "pending_tasks[].done",
+        "pool.get_sequence",
+        "pool.get_sequence().current_context_length",
+        "pool.get_sequence().decode_dp_group",
+        "pool.get_sequence().decoded_length",
+        "pool.get_sequence().eos_reached",
+        "pool.get_sequence().gpu_pages_allocated",
+        "pool.get_sequence().host_owned_pages",
+        "pool.get_sequence().host_pages_allocated",
+        "pool.get_sequence().host_token_capacity",
+        "pool.get_sequence().kda_record_pages",
+        "pool.get_sequence().log_event",
+        "pool.get_sequence().max_decode_length",
+        "pool.get_sequence().mirror_decode_state",
+        "pool.get_sequence().mirror_host_counters",
+        "pool.get_sequence().mirror_prompt_length",
+        "pool.get_sequence().original_max_decode_length",
+        "pool.get_sequence().original_prompt_length",
+        "pool.get_sequence().prompt_length",
+        "pool.get_sequence().reentry_decoded_baseline",
+        "pool.get_sequence().repair_context_identity",
+        "pool.get_sequence().total_decoded_before_eviction",
+        "pool.get_sequence().validate_metadata",
+        "trajectories.has_sequence",
+        "trajectories.metadata",
+        "trajectories.slot_for",
     ),
     "writes": (),
-    "writes_via_local": (),
+    "writes_via_local": (
+        "pool.get_sequence()._rep_detected",
+        "pool.get_sequence().eos_reached",
+        "pool.get_sequence().kda_record_pages",
+        "pool.get_sequence().max_decode_length",
+        "pool.get_sequence().original_max_decode_length",
+        "pool.get_sequence().reentry_decoded_baseline",
+        "pool.get_sequence().total_decoded_before_eviction",
+    ),
     "mutates": (
         "decode_local_count_tensor.fill_()",
     ),
     "orderings": (
         "every rank issues the same collective in the same order; communicator cleanup and its barrier precede collective recreation.",
         "quiesce polls task completion and the device event before ordered teardown; a missed deadline returns a self-exit outcome to the caller.",
+        "Gather sequence reports before merging host counters from the host-KV owner.",
     ),
 }
 
@@ -814,3 +848,167 @@ class RankSyncEngine:
                 moe_ntp,
             )
         return moe_ntp
+
+
+def sync_sequence_metadata(
+    decode_uuids, pool, uuid_to_local, trajectories, rank, world_size, *,
+    decode_group_size, sync_trajectory_metadata, owns_host_kv, collective, owner_reports,
+):
+    """Exchange sequence metadata and reconcile host counters from their owning rank."""
+    from batchgen.lifespan import SeqEvent
+
+    if not decode_uuids:
+        return
+
+    # Step 1: Each rank reports state for sequences it owns
+    # CRITICAL FIX: Also compute and send prompt_length so receivers can validate ctx_len
+    local_state = {}
+    for uuid in decode_uuids:
+        if uuid in uuid_to_local:
+            seq = pool.get_sequence(uuid)
+            # CRITICAL: Ensure current_context_length is consistent before sending
+            # The invariant is: current_context_length = prompt_length + decoded_length
+            expected_ctx = seq.original_prompt_length + seq.decoded_length
+            if seq.current_context_length != expected_ctx:
+                logging.warning(
+                    f"Rank {rank}: Correcting ctx_len for {uuid[:8]} before sync: "
+                    f"{seq.current_context_length} → {expected_ctx}"
+                )
+                seq.log_event(SeqEvent.CTX_REPAIR, rank,
+                    f"old={seq.current_context_length}, new={expected_ctx}")
+                seq.repair_context_identity()
+            seq.validate_metadata(f"rank {rank} _sync_sequence_metadata/send")
+
+            metadata = (
+                trajectories.metadata(trajectories.slot_for(uuid))
+                if trajectories.has_sequence(uuid) else None
+            )
+            local_state[uuid] = {
+                'decoded_length': seq.decoded_length,
+                'current_context_length': seq.current_context_length,
+                'gpu_pages_allocated': seq.gpu_pages_allocated,
+                'eos_reached': seq.eos_reached,
+                'rep_detected': getattr(seq, '_rep_detected', False),
+                'prompt_length': seq.prompt_length,  # Include for validation
+                'reentry_decoded_baseline': seq.reentry_decoded_baseline,
+                'max_decode_length': seq.max_decode_length,
+                'original_max_decode_length': seq.original_max_decode_length,
+                'host_pages_allocated': seq.host_pages_allocated,
+                'host_owned_pages': seq.host_owned_pages,
+                # KDA state record pages in the combined host budget
+                # (表 B); a Host chain counter like host_owned_pages,
+                # with the same single writer (the host-KV owner).
+                'kda_record_pages': seq.kda_record_pages,
+                'host_token_capacity': seq.host_token_capacity,
+                # G>1: names the serve group, whose leader's Host counters
+                # are the canonical ones (host_kv_owner_reports).
+                'decode_dp_group': seq.decode_dp_group,
+                # QueryBook metadata is process-local even though its token
+                # pages are node-shared.  Publish the owner's lengths so
+                # non-owning ranks can repair their mirror before re-entry.
+                'trajectory_token_length': (
+                    metadata.token_length if metadata is not None else None
+                ),
+                'trajectory_decoded_length': (
+                    metadata.decoded_length if metadata is not None else None
+                ),
+                # total_decoded_before_eviction: needed so non-owning ranks
+                # sort eviction candidates consistently in _prepare_prefill_batch.
+                'total_decoded_before_eviction': seq.total_decoded_before_eviction,
+            }
+
+    # Step 2: All-gather state from all ranks
+    all_states = [None] * world_size
+    collective.all_gather_object(all_states, local_state)
+
+    # Host chain counters have ONE writer per sequence, its host-KV owner.
+    # At G>1 every rank of the serve group holds and reports the row, but
+    # only the leader deducts attached and retained prefix pages from
+    # host_owned_pages, so every other rank -- followers included -- takes
+    # the counters from the leader's report, never from whichever group
+    # rank merged last. At G==1 the single reporter is the owner.
+    host_kv_reports = owner_reports(
+        all_states, group_size=decode_group_size()
+    )
+
+    # Step 3: Merge and update local SequenceEntry objects
+    for rank_state in all_states:
+        if rank_state:
+            for uuid, state in rank_state.items():
+                if uuid not in uuid_to_local:
+                    # This sequence belongs to another rank - update our local copy
+                    seq = pool.get_sequence(uuid)
+                    if seq is not None:
+                        seq.mirror_decode_state(
+                            state['decoded_length'],
+                            state['current_context_length'],
+                            state['gpu_pages_allocated'],
+                        )
+                        seq.eos_reached = state['eos_reached']
+                        if state.get('rep_detected', False):
+                            seq._rep_detected = True
+                        # Sync prompt_length too. For EVICTED sequences the
+                        # owner rewrites prompt_length at eviction time to
+                        # the reconstructed re-entry length; non-owners must
+                        # pick that up or prefill selection under-counts.
+                        if 'prompt_length' in state:
+                            seq.mirror_prompt_length(state['prompt_length'])
+                        if 'reentry_decoded_baseline' in state:
+                            seq.reentry_decoded_baseline = state['reentry_decoded_baseline']
+                        if 'max_decode_length' in state:
+                            seq.max_decode_length = state['max_decode_length']
+                        if 'original_max_decode_length' in state:
+                            seq.original_max_decode_length = state['original_max_decode_length']
+                        # Sync host KV fields for consistent migration planning
+                        host_state = host_kv_reports[uuid]
+                        seq.mirror_host_counters(
+                            host_state['host_pages_allocated'],
+                            host_state['host_owned_pages'],
+                            host_state['host_token_capacity'],
+                        )
+                        seq.kda_record_pages = host_state['kda_record_pages']
+                        # Eviction-related fields
+                        if 'total_decoded_before_eviction' in state:
+                            seq.total_decoded_before_eviction = state['total_decoded_before_eviction']
+
+                        # VALIDATION: Ensure received ctx_len is consistent
+                        expected_ctx = seq.original_prompt_length + seq.decoded_length
+                        if seq.current_context_length != expected_ctx:
+                            logging.error(
+                                f"Rank {rank}: [SYNC-VALIDATE] Received inconsistent ctx_len for {uuid[:8]}: "
+                                f"received={seq.current_context_length}, expected={expected_ctx} "
+                                f"(prompt={seq.prompt_length}, decoded={seq.decoded_length})"
+                            )
+                            seq.log_event(SeqEvent.CTX_REPAIR, rank,
+                                f"sync_recv old={seq.current_context_length}, new={expected_ctx}")
+                            seq.repair_context_identity()
+                        seq.validate_metadata(
+                            f"rank {rank} _sync_sequence_metadata/recv",
+                            require_owner_tensors=False,
+                        )
+                # Keep the local QueryBook mirror aligned with the owner even
+                # when this rank also holds a replicated decode entry.
+                seq = pool.get_sequence(uuid)
+                if seq is not None:
+                    sync_trajectory_metadata(seq, state)
+
+    # A G>1 follower holds the row locally, so the merge above skipped it;
+    # it still never writes the Host chain, so it adopts the leader's
+    # counters here. This is what carries the leader's prefix attach and
+    # commit-retain deductions to the followers before the decode boundary
+    # requires the group to agree. A no-op on the owner and at G==1.
+    for uuid, host_state in host_kv_reports.items():
+        if uuid not in uuid_to_local:
+            continue
+        seq = pool.get_sequence(uuid)
+        if seq is None or owns_host_kv(seq):
+            continue
+        seq.mirror_host_counters(
+            host_state['host_pages_allocated'],
+            host_state['host_owned_pages'],
+            host_state['host_token_capacity'],
+        )
+        seq.kda_record_pages = host_state['kda_record_pages']
+        seq.validate_metadata(
+            f"rank {rank} _sync_sequence_metadata/host_kv_owner"
+        )

@@ -34,10 +34,37 @@ startup; a capture runs once per process, so it is measured once.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Measure and represent startup decode transient device memory overhead above steady state.',
+    "purpose": 'Measure startup decode memory overhead and publish the deployment result before the phase switch.',
     "state_lifetime": 'process',
-    "owned_mutable_state": (),
+    "owned_mutable_state": (
+        "StartupProbe.deployment",
+    ),
     "allowed_collaborators": (),
+    "reads": (
+        "after.peak_allocated",
+        "before.allocated",
+        "cuda.max_memory_allocated",
+        "cuda.mem_get_info",
+        "cuda.memory_allocated",
+        "cuda.memory_reserved",
+        "cuda.reset_peak_memory_stats",
+        "cuda.synchronize",
+        "dist.all_gather_object",
+        "dist.is_initialized",
+        "torch.cuda",
+        "transients[].allocator_gib",
+        "transients[].deterministic",
+        "transients[].external_gib",
+        "transients[].flavor",
+        "transients[].retained_gib",
+        "transients[].unavailable",
+    ),
+    "writes": (),
+    "writes_via_local": (),
+    "mutates": (),
+    "orderings": (
+        "Publish the reduced measurements before taking the server configuration snapshot.",
+    ),
 }
 
 import dataclasses
@@ -300,3 +327,79 @@ def format_ledger_line(scope: str, transients: Sequence[StartupTransient]) -> st
 
 def log_ledger_line(scope: str, transients: Sequence[StartupTransient]) -> None:
     logger.info("%s", format_ledger_line(scope, transients))
+
+
+class StartupProbe:
+    """Publish the most recent startup measurement for the deployment."""
+
+    def __init__(self):
+        self.deployment = None
+
+    def measure(self, phase, padding_bsz, pm, rank, local_rank, world_size, *,
+                seam, capture, snapshot_server_config, torch, dist):
+        if phase != "decode" or not padding_bsz:
+            raise RuntimeError(
+                f"Rank {rank}: startup transient probe requires the decode "
+                f"phase configured at its padding; phase={phase!r} "
+                f"padding_bsz={padding_bsz!r}"
+            )
+        cuda = torch.cuda if torch.cuda.is_available() else None
+        step = getattr(pm, "startup_decode_probe_step", None)
+        if cuda is None:
+            eager = StartupTransient.missing(
+                FLAVOR_EAGER, seam, padding_bsz, "CUDA is unavailable"
+            )
+        elif step is None:
+            eager = StartupTransient.missing(
+                FLAVOR_EAGER, seam, padding_bsz,
+                f"{type(pm).__name__} provides no cap-sized synthetic decode step",
+            )
+        else:
+            try:
+                eager = measure_eager(
+                    lambda: step(padding_bsz),
+                    cuda=cuda, device=local_rank, seam=seam, padding_bsz=padding_bsz,
+                )
+            except Exception as exc:
+                # The synthetic step is a measurement, not startup work: while
+                # the value is report-only, a probe defect on one model must
+                # not kill every deployment of it. Published by name instead;
+                # once the reservation feeds the pool budget, this becomes a
+                # startup failure.
+                logger.exception(
+                    "[STARTUP_TRANSIENT] rank=%s eager probe step failed", rank
+                )
+                eager = StartupTransient.missing(
+                    FLAVOR_EAGER, seam, padding_bsz,
+                    f"probe step failed: {type(exc).__name__}: {exc}",
+                )
+        if capture is None:
+            captured = StartupTransient.missing(
+                FLAVOR_CAPTURE, seam, padding_bsz,
+                "this lifecycle captures no decode graph at startup",
+            )
+        elif cuda is None:
+            capture()
+            captured = StartupTransient.missing(
+                FLAVOR_CAPTURE, seam, padding_bsz, "CUDA is unavailable"
+            )
+        else:
+            captured = measure_capture(
+                capture, cuda=cuda, device=local_rank, seam=seam,
+                padding_bsz=padding_bsz,
+            )
+        local = [eager, captured]
+        log_ledger_line(f"rank={rank}", local)
+        if cuda is not None and dist.is_initialized():
+            gathered = [None] * world_size
+            dist.all_gather_object(gathered, local)
+            deployment = reduce_across_ranks(gathered)
+        else:
+            deployment = local
+        if rank == 0:
+            log_ledger_line("deployment", deployment)
+        self.deployment = [item.as_dict() for item in deployment]
+        # Residency is complete and still live here (pool sized, startup
+        # graphs captured): snapshot [SERVER_CONFIG] before either lifecycle
+        # switches to prefill and retires the decode pool.
+        snapshot_server_config()

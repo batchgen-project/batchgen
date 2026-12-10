@@ -380,15 +380,12 @@ def test_context_is_frozen_and_declares_exactly_the_install_reads(
     }
 
 
-def test_engine_file_never_names_self_or_worker():
-    """D1 permanence: the engine reads a context, never a worker.
-
-    The boundary checker enforces the same property repo-wide; this local
-    guard fails the suite the moment a ``self``/``worker`` parameter or a
-    ``self = worker`` rebinding comes back to this file.
-    """
+def test_replica_install_never_receives_the_worker():
     tree = ast.parse(TRANSPORT_ENGINE.read_text())
-    for node in ast.walk(tree):
+    assert not any(isinstance(node, ast.arg) and node.arg == "worker" for node in ast.walk(tree))
+    install = next(node for node in tree.body
+                   if isinstance(node, ast.FunctionDef) and node.name == "_install_replica_transport")
+    for node in ast.walk(install):
         if isinstance(node, ast.arg):
             assert node.arg not in {"self", "worker"}, ast.dump(node)
         if isinstance(node, ast.Name):

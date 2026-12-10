@@ -225,6 +225,8 @@ EXTRA_MODULES = tuple(
     ROOT / "batchgen" / "worker" / name
     for name in (
         "sync.py",
+        "completion.py",
+        "startup_transient.py",
         "decode_engine.py",
         "graph_runtime.py",
         "kv_capacity_engine.py",
@@ -332,6 +334,8 @@ def test_each_module_has_only_its_named_write_surface():
     explicit claim too, not an exemption from this guard.
     """
     sibling_surfaces = {
+        "completion.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
+        "startup_transient.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
         "sync.py": {
             "writes": set(),
             "writes_via_local": {"ctx.global_batch.get_sequence().eos_reached"},
@@ -409,7 +413,16 @@ def test_each_module_has_only_its_named_write_surface():
             "mutates": set(),
         },
         "rank_sync_engine.py": {
-            "writes": set(), "writes_via_local": set(),
+            "writes": set(),
+            "writes_via_local": {
+                "pool.get_sequence()._rep_detected",
+                "pool.get_sequence().eos_reached",
+                "pool.get_sequence().kda_record_pages",
+                "pool.get_sequence().max_decode_length",
+                "pool.get_sequence().original_max_decode_length",
+                "pool.get_sequence().reentry_decoded_baseline",
+                "pool.get_sequence().total_decoded_before_eviction",
+            },
             "mutates": {"decode_local_count_tensor.fill_()"},
         },
         "replica_transport_engine.py": {

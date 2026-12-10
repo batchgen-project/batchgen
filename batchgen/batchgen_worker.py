@@ -15,9 +15,7 @@ MODULE_CONTRACT = {
         "BatchGenWorker._criticality_probe",
         "BatchGenWorker._criticality_probe_recapture",
         "BatchGenWorker._criticality_probe_request",
-        "BatchGenWorker._cross_comm_stop",
-        "BatchGenWorker._cross_comm_thread",
-        "BatchGenWorker._cross_node_broadcast_plan",
+        "BatchGenWorker._cross_transport",
         "BatchGenWorker._cumulative_boundary_ms",
         "BatchGenWorker._cumulative_decode_boundaries",
         "BatchGenWorker._cumulative_decode_iterations",
@@ -149,7 +147,7 @@ MODULE_CONTRACT = {
         "BatchGenWorker.seq_table",
         "BatchGenWorker.server_config",
         "BatchGenWorker.shared_prefix_admission",
-        "BatchGenWorker.startup_transient",
+        "BatchGenWorker._startup_probe",
         "BatchGenWorker.token_k_cache_byte_size",
         "BatchGenWorker.tokenizer",
         "BatchGenWorker.torch_device",
@@ -460,7 +458,6 @@ from batchgen.worker.decode_engine import (
 	advance_decode_step_counts,
 	complete_decode_step_readback,
 	decide_after_page_boundary,
-	dispatch_page_boundary,
 	execute_decode_step_forward_and_sample,
 	finish_decode_round,
 	initialize_decode_round_observability,
@@ -522,6 +519,7 @@ from batchgen.worker.completion import (
     CompletionContext,
     CompletionHandler,
     CompletionOutlet,
+    finish_prefill_completed_sequences,
 )
 from batchgen.worker.sync import (
 	SyncContext,
@@ -1593,6 +1591,8 @@ class BatchGenWorker:
 		# is installed in the core engine for the live prefill phase.
 		self._replica_plan_installed = False
 		self._replica_block_cache = {}
+		from batchgen.worker.replica_transport_engine import CrossNodeTransport
+		self._cross_transport = CrossNodeTransport()
 		self.model = None
 		self.model_config = None
 		self.loaded_model_config = None
@@ -1661,7 +1661,7 @@ class BatchGenWorker:
 		# Deployment-wide startup decode transient, one dict per flavor, set
 		# by _probe_startup_transient before readiness and published with the
 		# deployment capacity. Report-only: nothing sizes from it.
-		self.startup_transient: Optional[List[dict]] = None
+		self._startup_probe = _startup_transient.StartupProbe()
 		# The [SERVER_CONFIG] snapshot (batchgen.worker.server_config), taken
 		# by _snapshot_server_config while the decode pool and captured graphs
 		# are live, published with the deployment capacity. Report-only.
@@ -2054,68 +2054,12 @@ class BatchGenWorker:
 				self._batch_logprobs[uuid] = TokenLogprobHistory(params["logprobs_k"])
 
 	def _assign_admitted_sequences_to_ranks(self, uuids: List[str]) -> None:
-		"""Assign newly admitted sequences to ranks.
-
-		Default (BATCHGEN_L2_BALANCE=1, default): least-sum(L²) argmin with
-		FFD ordering (longest first). Attention is O(L²) so balancing on L²
-		minimizes the wall-clock spread between fastest and slowest rank
-		during prefill — without this, all LongBench long-context seqs land
-		on rank 14-15 under round-robin and stall the per-iteration barrier.
-
-		Fallback (BATCHGEN_L2_BALANCE=0): least-count argmin (legacy).
-		"""
-		if self._prefill_prefix_pool_enabled():
-			self._assign_ranks_for_prefix_sharing(uuids)
-			return
-		import os as _os
-		use_l2 = _os.environ.get("BATCHGEN_L2_BALANCE", "1") == "1"
-
-		if use_l2:
-			# Per-rank load = sum of (prompt_length ** 2) over already-assigned seqs.
-			rank_load = [0.0] * self.world_size
-			for seq in self.global_batch:
-				if seq.uuid in uuids or seq.assigned_rank is None:
-					continue
-				L = getattr(seq, "prompt_length", 0) or 0
-				rank_load[seq.assigned_rank] += float(L) * float(L)
-
-			# Resolve uuids → seqs and sort by length DESC (FFD).
-			pending = []
-			for uuid in uuids:
-				seq = self.global_batch.get_sequence(uuid)
-				if seq is None:
-					continue
-				L = getattr(seq, "prompt_length", 0) or 0
-				pending.append((L, uuid))
-			pending.sort(key=lambda t: -t[0])
-
-			for L, uuid in pending:
-				min_rank = min(range(self.world_size), key=lambda r: rank_load[r])
-				self.global_batch.assign_rank(uuid, min_rank)
-				rank_load[min_rank] += float(L) * float(L)
-
-			if self.rank == 0 and rank_load:
-				lo = min(rank_load); hi = max(rank_load)
-				ratio = (hi / lo) if lo > 0 else float("inf")
-				logging.info(
-					f"[L2_BALANCE] per-rank sum(L^2): min={lo:.3e} max={hi:.3e} "
-					f"ratio={ratio:.2f} ranks={[f'{x:.2e}' for x in rank_load]}"
-				)
-			return
-
-		# Legacy: round-robin / least-count
-		rank_counts = [0] * self.world_size
-		for seq in self.global_batch:
-			if seq.uuid not in uuids and seq.assigned_rank is not None:
-				rank_counts[seq.assigned_rank] += 1
-
-		for uuid in uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None:
-				continue
-			min_rank = rank_counts.index(min(rank_counts))
-			self.global_batch.assign_rank(uuid, min_rank)
-			rank_counts[min_rank] += 1
+		from batchgen.worker.admission.intake import assign_admitted_sequences_to_ranks
+		assign_admitted_sequences_to_ranks(
+			uuids, self.global_batch, self.rank, self.world_size,
+			prefix_enabled=self._prefill_prefix_pool_enabled,
+			assign_for_sharing=self._assign_ranks_for_prefix_sharing,
+		)
 
 	def _check_planned_server_layout(self, manager_class) -> None:
 		"""Take the layout the family's planner resolved and check it before
@@ -2353,115 +2297,13 @@ class BatchGenWorker:
 		)
 
 	def _assign_decode_dp_groups(self, uuids: List[str]) -> None:
-		"""Stamp ``seq.decode_dp_group`` (Option 1: at admission / prefill config,
-		BEFORE the group-predicate binding — not at the decode transition).
-
-		ADDITIVE — ``assigned_rank`` is untouched. For G==1 the group equals the
-		rank and nothing keys on this field, so we skip entirely: the validated
-		pure-DP path never carries a group id. For G>1 the G ranks of a group own
-		the SAME sequences from prefill onward, so the assignment is over
-		``num_dp = world_size // G`` groups, L^2-balanced against the sequences
-		already grouped (mirrors ``_assign_admitted_sequences_to_ranks``).
-		Idempotent (skips already-grouped seqs) and deterministic across ranks:
-		identical inputs -> identical map.
-
-		A wave served through the in-wave prefix pool with more than one group
-		instead packs by predicted prefill seconds, so a prefix family shares
-		one group's pool (``_pack_decode_dp_groups_for_sharing``). That is the
-		default; ``prefix_rank_assignment_mode: "global_idx"`` takes the
-		L^2 assignment above instead.
-
-		A committed trajectory contributes resident leading tokens on its owning
-		group to that same objective, even without ``packing_v2``. The packer
-		may place a continuation elsewhere when recomputing the prefix lowers
-		the busiest group's cost. Evicted re-entries remain hard-pinned.
-		"""
-		G = self._decode_attn_tp_size()
-		if G <= 1 or not uuids:
-			return
-		from batchgen.decode_dp_group import (
-			assign_decode_dp_groups,
-			count_rows_per_group,
-			format_decode_group_plan_line,
-			num_decode_dp_groups,
+		from batchgen.worker.admission.decode_entry import assign_decode_dp_groups
+		assign_decode_dp_groups(
+			uuids, self.global_batch, self.rank, self.world_size, self._decode_attn_tp_size(),
+			self._traj, session_residency=self._trajectory_session_residency,
+			prefix_enabled=self._prefill_prefix_pool_enabled, packing_mode=self._prefix_rank_packing_mode,
+			pack_for_sharing=self._pack_decode_dp_groups_for_sharing,
 		)
-		num_dp = num_decode_dp_groups(self.world_size, G)
-		# Free and byte-identical whenever no session map exists, which is
-		# every run that never turned the trajectory flag on.
-		residency = self._trajectory_session_residency(uuids, num_groups=num_dp)
-		prior = [0.0] * num_dp
-		to_assign = set(uuids)
-		for seq in self.global_batch:
-			if seq.uuid in to_assign or seq.decode_dp_group is None:
-				continue
-			L = getattr(seq, "prompt_length", 0) or 0
-			prior[seq.decode_dp_group] += float(L) * float(L)
-		lengths, seqs = [], []
-		for uuid in uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			# Idempotent: only FIRST entry (PREFILLED->IN_DECODE). A re-entry
-			# (ON_HOLD->IN_DECODE) keeps its group — its head-sharded KDA state
-			# already lives on that group's ranks, so re-grouping would strand it.
-			if seq is None or seq.decode_dp_group is not None:
-				continue
-			lengths.append(getattr(seq, "prompt_length", 0) or 0)
-			seqs.append(seq)
-		if not seqs:
-			return
-		if (
-			num_dp > 1
-			and (
-				residency
-				or (self._prefill_prefix_pool_enabled() and self._prefix_rank_packing_mode(seqs))
-			)
-		):
-			if residency:
-				seqs.sort(key=lambda seq: seq.uuid)
-			placement = "packer"
-			groups = self._pack_decode_dp_groups_for_sharing(seqs, num_dp, residency)
-		else:
-			placement = "l2"
-			# An evicted re-entry returns to the group it decoded on: its
-			# decoded suffix lives only in that group's node's trajectory book.
-			# It loads that group like any grouped sequence; the rest balance.
-			groups = [seq.evicted_from_dp_group for seq in seqs]
-			fresh = [i for i, g in enumerate(groups) if g is None]
-			for i, g in enumerate(groups):
-				if g is not None:
-					prior[g] += float(lengths[i]) * float(lengths[i])
-			placed = assign_decode_dp_groups(
-				[lengths[i] for i in fresh], num_dp, prior_load=prior
-			)
-			for i, g in zip(fresh, placed):
-				groups[i] = g
-		for seq, g in zip(seqs, groups):
-			# Grouped again: the eviction record has served its purpose, and
-			# a later eviction records the then-current group afresh.
-			seq.assign_decode_group(g)
-		if self.rank == 0:
-			# Rows per group after this stamp: the rows just placed and every
-			# grouped row still to decode. The fullest group sets the decode
-			# graph bucket, so equal totals can decode on different buckets.
-			logging.info(format_decode_group_plan_line(
-				placement,
-				count_rows_per_group(groups, num_dp),
-				count_rows_per_group(
-					(other.decode_dp_group for other in self.global_batch
-					 if other.status != SequenceStatus.COMPLETED),
-					num_dp,
-				),
-			))
-		for uuid in sorted(residency):
-			owner, boundary = residency[uuid]
-			seq = self.global_batch.get_sequence(uuid)
-			honored = seq.decode_dp_group == owner
-			self._traj.trajectory_session_groups.record_pin(placed_on_owner=honored)
-			logging.info(
-				"[TRAJECTORY_FRONTIER] Rank %s sequence %s owner_group=%s "
-				"placed_group=%s boundary=%s honored_on_owner=%s placed_offgroup=%s",
-				self.rank, seq.uuid, owner, seq.decode_dp_group, boundary,
-				honored, not honored,
-			)
 
 	def _pack_decode_dp_groups_for_sharing(self, seqs, num_dp: int, residency=None) -> List[int]:
 		"""Delegate prefix-sharing decode DP group packing to ``IntakePolicy``."""
@@ -2494,83 +2336,10 @@ class BatchGenWorker:
 		)
 
 	def _check_decode_dp_group_plan_identical(self, uuids: List[str]) -> None:
-		"""All ranks must have stamped the SAME serve-group map. Collective.
-
-		``rank_in_decode_group`` resolves ownership from each rank's own copy of
-		the map, so the map is not a hint: it decides which ranks bind a
-		sequence, run its prefill and allocate its head-sharded KDA state. A
-		rank that derived a different group for one sequence binds a row whose
-		state another group created, and the mismatch first appears far away —
-		``KeyError: Sequence <global_idx> has no KDA state item`` at the decode
-		entry, on a rank that never prefilled it.
-
-		Both stampers are deterministic functions of replicated inputs: the
-		admission list (broadcast from rank 0), prompt lengths, and the prompts
-		themselves read through the node-shared trajectory book, which every
-		rank wrote before grouping. So agreement is derivable, not hoped for,
-		and a divergence means one of those inputs was not in fact replicated —
-		which is a bug to name here, at the stamp, rather than to debug three
-		phases later. The rank packer already carries this check
-		(``_assign_ranks_for_prefix_sharing``); the group packer did not.
-
-		Cheap: one int64 all_gather of two values per wave, plus a second one
-		only on the failing path to name the first diverging sequence.
-		"""
-		if self._decode_attn_tp_size() <= 1 or self.world_size <= 1:
-			return
-		from batchgen.decode_dp_group import (
-			decode_group_plan_digest,
-			first_group_disagreement,
-		)
-
-		pairs = []
-		for uuid in uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None:
-				continue
-			pairs.append((int(seq.global_idx), seq.decode_dp_group))
-		pairs.sort(key=lambda item: item[0])
-		check = torch.tensor(
-			[decode_group_plan_digest(pairs), len(pairs)],
-			dtype=torch.int64, device=self.torch_device,
-		)
-		gathered = [torch.zeros_like(check) for _ in range(self.world_size)]
-		dist.all_gather(gathered, check)
-		# This rank's own digest joins the comparison explicitly rather than
-		# through ``gathered[self.rank]``: the check must hold on what this
-		# rank actually stamped, not on the slot the collective happened to
-		# fill for it.
-		digests = {int(item[0].item()) for item in gathered}
-		digests.add(int(check[0].item()))
-		if len(digests) == 1:
-			return
-		counts = {int(item[1].item()) for item in gathered}
-		counts.add(len(pairs))
-		named = None
-		if len(counts) == 1:
-			# Same sequences everywhere, so the group vectors are comparable
-			# column by column. Every rank reaches this second collective: they
-			# all saw the same differing digests.
-			groups = torch.tensor(
-				[-1 if group is None else int(group) for _, group in pairs],
-				dtype=torch.int64, device=self.torch_device,
-			)
-			views = [torch.zeros_like(groups) for _ in range(self.world_size)]
-			dist.all_gather(views, groups)
-			named = first_group_disagreement(
-				[global_idx for global_idx, _ in pairs],
-				# This rank's own vector is compared explicitly, for the same
-				# reason its digest is.
-				[groups.tolist()] + [view.tolist() for view in views],
-			)
-		raise RuntimeError(
-			"decode serve-group map diverged across ranks: rank "
-			f"{self.rank} digest {int(check[0].item())} over {len(pairs)} "
-			f"sequences; per-rank sequence counts {sorted(counts)}"
-			+ (
-				f"; first disagreement global_idx={named[0]} "
-				f"groups_by_rank={named[1]}" if named is not None else ""
-			)
+		from batchgen.worker.admission.decode_entry import check_decode_dp_group_plan_identical
+		check_decode_dp_group_plan_identical(
+			uuids, self.global_batch, self.rank, self.world_size, self._decode_attn_tp_size(),
+			self.torch_device, dist,
 		)
 
 	def _check_local_binding_matches_group(
@@ -4416,172 +4185,14 @@ class BatchGenWorker:
 		return update_batch_status(self.global_batch, self.rank, uuids, new_status, edge)
 
 	def _sync_sequence_metadata(self, decode_uuids: List[str]) -> None:
-		"""
-		Synchronize sequence metadata (decoded_length, current_context_length, 
-		gpu_pages_allocated) across all ranks.
-		
-		Each rank reports its local sequences' state, and all ranks update their 
-		local SequenceEntry objects with the gathered info.
-		
-		CRITICAL: Must be called at page boundaries to maintain consistent view.
-		"""
-		if not decode_uuids:
-			return
-		
-		# Step 1: Each rank reports state for sequences it owns
-		# CRITICAL FIX: Also compute and send prompt_length so receivers can validate ctx_len
-		local_state = {}
-		for uuid in decode_uuids:
-			if uuid in self._uuid_to_local_map:
-				seq = self.global_batch.get_sequence(uuid)
-				# CRITICAL: Ensure current_context_length is consistent before sending
-				# The invariant is: current_context_length = prompt_length + decoded_length
-				expected_ctx = seq.original_prompt_length + seq.decoded_length
-				if seq.current_context_length != expected_ctx:
-					logging.warning(
-						f"Rank {self.rank}: Correcting ctx_len for {uuid[:8]} before sync: "
-						f"{seq.current_context_length} → {expected_ctx}"
-					)
-					seq.log_event(SeqEvent.CTX_REPAIR, self.rank,
-						f"old={seq.current_context_length}, new={expected_ctx}")
-					seq.repair_context_identity()
-				seq.validate_metadata(f"rank {self.rank} _sync_sequence_metadata/send")
-
-				local_state[uuid] = {
-					'decoded_length': seq.decoded_length,
-					'current_context_length': seq.current_context_length,
-					'gpu_pages_allocated': seq.gpu_pages_allocated,
-					'eos_reached': seq.eos_reached,
-					'rep_detected': getattr(seq, '_rep_detected', False),
-					'prompt_length': seq.prompt_length,  # Include for validation
-					'reentry_decoded_baseline': seq.reentry_decoded_baseline,
-					'max_decode_length': seq.max_decode_length,
-					'original_max_decode_length': seq.original_max_decode_length,
-					'host_pages_allocated': seq.host_pages_allocated,
-					'host_owned_pages': seq.host_owned_pages,
-					# KDA state record pages in the combined host budget
-					# (表 B); a Host chain counter like host_owned_pages,
-					# with the same single writer (the host-KV owner).
-					'kda_record_pages': seq.kda_record_pages,
-					'host_token_capacity': seq.host_token_capacity,
-					# G>1: names the serve group, whose leader's Host counters
-					# are the canonical ones (host_kv_owner_reports).
-					'decode_dp_group': seq.decode_dp_group,
-					# QueryBook metadata is process-local even though its token
-					# pages are node-shared.  Publish the owner's lengths so
-					# non-owning ranks can repair their mirror before re-entry.
-					'trajectory_token_length': (
-						self._traj.trajectory_book.metadata(self._trajectory_slot(seq)).token_length
-						if self._traj.trajectory_book is not None
-						and self._traj.trajectory_book.has_sequence(uuid)
-						else None
-					),
-					'trajectory_decoded_length': (
-						self._traj.trajectory_book.metadata(self._trajectory_slot(seq)).decoded_length
-						if self._traj.trajectory_book is not None
-						and self._traj.trajectory_book.has_sequence(uuid)
-						else None
-					),
-					# total_decoded_before_eviction: needed so non-owning ranks
-					# sort eviction candidates consistently in _prepare_prefill_batch.
-					'total_decoded_before_eviction': seq.total_decoded_before_eviction,
-				}
-		
-		# Step 2: All-gather state from all ranks
-		all_states = [None] * self.world_size
-		dist.all_gather_object(all_states, local_state)
-		
-		# Host chain counters have ONE writer per sequence, its host-KV owner.
-		# At G>1 every rank of the serve group holds and reports the row, but
-		# only the leader deducts attached and retained prefix pages from
-		# host_owned_pages, so every other rank -- followers included -- takes
-		# the counters from the leader's report, never from whichever group
-		# rank merged last. At G==1 the single reporter is the owner.
-		host_kv_reports = host_kv_owner_reports(
-			all_states, group_size=self._decode_attn_tp_size()
+		from batchgen.worker.rank_sync_engine import sync_sequence_metadata
+		sync_sequence_metadata(
+			decode_uuids, self.global_batch, self._uuid_to_local_map, self._traj, self.rank,
+			self.world_size, decode_group_size=self._decode_attn_tp_size,
+			collective=dist, owner_reports=host_kv_owner_reports,
+			sync_trajectory_metadata=self._sync_trajectory_metadata,
+			owns_host_kv=self._owns_host_kv,
 		)
-
-		# Step 3: Merge and update local SequenceEntry objects
-		for rank_state in all_states:
-			if rank_state:
-				for uuid, state in rank_state.items():
-					if uuid not in self._uuid_to_local_map:
-						# This sequence belongs to another rank - update our local copy
-						seq = self.global_batch.get_sequence(uuid)
-						if seq is not None:
-							seq.mirror_decode_state(
-								state['decoded_length'],
-								state['current_context_length'],
-								state['gpu_pages_allocated'],
-							)
-							seq.eos_reached = state['eos_reached']
-							if state.get('rep_detected', False):
-								seq._rep_detected = True
-							# Sync prompt_length too. For EVICTED sequences the
-							# owner rewrites prompt_length at eviction time to
-							# the reconstructed re-entry length; non-owners must
-							# pick that up or prefill selection under-counts.
-							if 'prompt_length' in state:
-								seq.mirror_prompt_length(state['prompt_length'])
-							if 'reentry_decoded_baseline' in state:
-								seq.reentry_decoded_baseline = state['reentry_decoded_baseline']
-							if 'max_decode_length' in state:
-								seq.max_decode_length = state['max_decode_length']
-							if 'original_max_decode_length' in state:
-								seq.original_max_decode_length = state['original_max_decode_length']
-							# Sync host KV fields for consistent migration planning
-							host_state = host_kv_reports[uuid]
-							seq.mirror_host_counters(
-								host_state['host_pages_allocated'],
-								host_state['host_owned_pages'],
-								host_state['host_token_capacity'],
-							)
-							seq.kda_record_pages = host_state['kda_record_pages']
-							# Eviction-related fields
-							if 'total_decoded_before_eviction' in state:
-								seq.total_decoded_before_eviction = state['total_decoded_before_eviction']
-							
-							# VALIDATION: Ensure received ctx_len is consistent
-							expected_ctx = seq.original_prompt_length + seq.decoded_length
-							if seq.current_context_length != expected_ctx:
-								logging.error(
-									f"Rank {self.rank}: [SYNC-VALIDATE] Received inconsistent ctx_len for {uuid[:8]}: "
-									f"received={seq.current_context_length}, expected={expected_ctx} "
-									f"(prompt={seq.prompt_length}, decoded={seq.decoded_length})"
-								)
-								seq.log_event(SeqEvent.CTX_REPAIR, self.rank,
-									f"sync_recv old={seq.current_context_length}, new={expected_ctx}")
-								seq.repair_context_identity()
-							seq.validate_metadata(
-								f"rank {self.rank} _sync_sequence_metadata/recv",
-								require_owner_tensors=False,
-							)
-					# Keep the local QueryBook mirror aligned with the owner even
-					# when this rank also holds a replicated decode entry.
-					seq = self.global_batch.get_sequence(uuid)
-					if seq is not None:
-						self._sync_trajectory_metadata(seq, state)
-
-		# A G>1 follower holds the row locally, so the merge above skipped it;
-		# it still never writes the Host chain, so it adopts the leader's
-		# counters here. This is what carries the leader's prefix attach and
-		# commit-retain deductions to the followers before the decode boundary
-		# requires the group to agree. A no-op on the owner and at G==1.
-		for uuid, host_state in host_kv_reports.items():
-			if uuid not in self._uuid_to_local_map:
-				continue
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None or self._owns_host_kv(seq):
-				continue
-			seq.mirror_host_counters(
-				host_state['host_pages_allocated'],
-				host_state['host_owned_pages'],
-				host_state['host_token_capacity'],
-			)
-			seq.kda_record_pages = host_state['kda_record_pages']
-			seq.validate_metadata(
-				f"rank {self.rank} _sync_sequence_metadata/host_kv_owner"
-			)
 
 	# Thin delegations to `batchgen.worker.sync.SyncCoordinator`. The worker
 	# owns the canonical state; `_make_sync_context` snapshots it into a
@@ -5344,209 +4955,6 @@ class BatchGenWorker:
 			)
 
 		return decode_batch
-
-	def _check_and_handle_completions(
-		self, 
-		decode_uuids: List[str], 
-		local_decode_indices: List[int],
-		new_token_idx: int
-	) -> Tuple[List[str], List[int], List[str]]:
-		"""
-		Check for completed sequences at page boundaries.
-		A per-request ignore_eos is already honoured at the source: it keeps
-		seq.eos_reached unset, so the EOS column below never fires for it.
-		"""
-		n = len(decode_uuids)
-		if n == 0:
-			return [], [], []
-
-		# Vectorized completion check: build tensors once, compare in batch
-		decoded_lens = torch.empty(n, dtype=torch.int64)
-		max_lens = torch.empty(n, dtype=torch.int64)
-		ctx_lens = torch.empty(n, dtype=torch.int64)
-		eos_flags = torch.empty(n, dtype=torch.bool)
-
-		seqs = []
-		for i, uuid in enumerate(decode_uuids):
-			seq = self.global_batch.get_sequence(uuid)
-			seqs.append(seq)
-			decoded_lens[i] = seq.decoded_length
-			max_lens[i] = seq.max_decode_length
-			ctx_lens[i] = seq.current_context_length
-			eos_flags[i] = seq.eos_reached
-
-		# Variable-length N-gram repetition detection at decision boundary
-		# Catches repeating patterns of length 2-100 tokens (32 repetitions required)
-		if REP_DETECTION:
-			for i in range(n):
-				seq = seqs[i]
-				if (seq.decoded_length >= 64 and not seq._rep_detected
-						and _repetition_check_enabled(seq)):
-					uuid = decode_uuids[i]
-					local_idx = self._uuid_to_local_map.get(uuid)
-					if local_idx is not None and local_idx in self.query_book:
-						dl = seq.decoded_length
-						tokens = self._trajectory_decoded_tokens(seq)
-						if _check_repeating_pattern(tokens, dl):
-							seq._rep_detected = True
-							seq.eos_reached = True
-							logging.warning(
-								f"Rank {self.rank}: REPETITION (ngram) {seq.uuid} "
-								f"gid={seq.global_idx} at decoded_len={dl}"
-							)
-
-		rep_flags = torch.tensor([seqs[i]._rep_detected for i in range(n)], dtype=torch.bool)
-		completed_mask = (
-			(decoded_lens >= max_lens)
-			| (ctx_lens >= self.model_context_length)
-			| eos_flags
-			| rep_flags
-		)
-
-		completed_uuids = []
-		active_uuids = []
-		active_local_indices = []
-		for i in range(n):
-			uuid = decode_uuids[i]
-			if completed_mask[i]:
-				completed_uuids.append(uuid)
-				seq = seqs[i]
-				logging.info(
-					f"Rank {self.rank}: Sequence {uuid} completed at token {new_token_idx} "
-					f"(decoded_length={seq.decoded_length}, eos_reached={seq.eos_reached})"
-				)
-			else:
-				active_uuids.append(uuid)
-				if uuid in self._uuid_to_local_map:
-					active_local_indices.append(self._uuid_to_local_map[uuid])
-
-		return active_uuids, active_local_indices, completed_uuids
-
-	def _finish_prefill_completed_sequences(self, prefill_uuids: List[str]) -> List[str]:
-		"""Complete the sequences whose budget is satisfied by the prefill token.
-
-		Prefill already samples the first token and appends it through the
-		unified trajectory book at the current tail (then increments
-		``decoded_length``; see the writeback loop at the end of
-		``prefill``/``prefill_prepacked``). For a
-		``max_tokens=1`` request that token IS the whole completion, so the
-		sequence is finished before decode starts. Previously every prefilled
-		sequence was handed to the decode phase unconditionally, which
-		 - loaded the decode model and configured decoding for nothing, and
-		 - on a prefill-only model (Kimi-K3 ``stream_all_modules``, M-PR-6)
-		   replaced the answer with decode's ``NotImplementedError`` text.
-
-		Only the length budget is checked here: that is exactly the first test
-		decode's own boundary check makes (``CompletionHandler`` /
-		``_check_and_handle_completions``: ``decoded_length >=
-		max_decode_length``), and it is also the test that wins in
-		``get_finish_reason``, so these sequences report the same
-		length-capped ``finish_reason`` they report today. Sequences that
-		stop for any other reason (EOS, context limit) are left PREFILLED and
-		reach decode exactly as before — ``max_tokens > 1`` behaviour is
-		unchanged.
-
-		Rank alignment: ``decoded_length`` is advanced only on the owning
-		rank, so the set is derived AFTER ``_sync_sequence_metadata``
-		replicates it to every rank. Every rank then computes the identical
-		set from identical batch-global state — required both for the
-		collectives below and because the resulting PREFILLED -> COMPLETED
-		transition is what makes the decode ``while`` loop's
-		``has_prefilled()`` false. A rank-divergent set would deadlock the
-		next collective.
-
-		Returns the list of completed uuids (identical on every rank).
-		"""
-		if not prefill_uuids:
-			return []
-
-		# Replicate owner-side decoded_length / current_context_length to all
-		# ranks. Also required by _report_completion, which reads those fields
-		# on rank 0 for sequences owned elsewhere.
-		self._sync_sequence_metadata(prefill_uuids)
-
-		completed_uuids = []
-		for uuid in prefill_uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None or seq.status != SequenceStatus.PREFILLED:
-				continue
-			if seq.decoded_length >= seq.max_decode_length:
-				completed_uuids.append(uuid)
-
-		if not completed_uuids:
-			return []
-
-		if self.rank == 0:
-			logging.info(
-				f"[PREFILL] {len(completed_uuids)}/{len(prefill_uuids)} sequences "
-				f"completed at prefill (decode budget satisfied by the first "
-				f"sampled token); they skip the decode phase"
-			)
-			if getattr(self, "_replica_plan_installed", False):
-				# Cumulative over the phase; per-wave deltas come from
-				# consecutive lines. The uninstall log never fires on
-				# prefill-only workloads, so this is the only readout.
-				status = self.core_engine.weight_stream_status()
-				logging.info(
-					"[REPLICA] wave status rank=%d producer_seconds=%s "
-					"counters=%s",
-					self.rank,
-					status.get("producer_seconds"),
-					{
-						module_type: {
-							"copied": entry.get("copied", 0),
-							"replica_pulled": entry.get("replica_pulled", 0),
-						}
-						for module_type, entry in status.get(
-							"by_type", {}
-						).items()
-					},
-				)
-
-		# Same order as the decode-phase completion handling in generate():
-		# gather text -> release KV -> scalar cleanup -> status -> report.
-		# _gather_completed_tokens is a collective; every rank calls it with
-		# the identical uuid list.
-		gathered_texts = self._gather_completed_tokens(completed_uuids)
-
-		my_completed = [u for u in completed_uuids if u in self._uuid_to_local_map]
-		if my_completed:
-			# prefill_prepacked writes KV straight to host, so most of these
-			# never registered with the GPU paged manager.
-			gpu_allocated = [u for u in my_completed if u in self._sequences_with_gpu_kv]
-			kda_only = [u for u in my_completed if u not in self._sequences_with_gpu_kv]
-			if gpu_allocated:
-				self._release_gpu_kv_pages(self._get_local_indices_for_uuids(gpu_allocated))
-			if kda_only:
-				self._release_recurrent_state_slots([
-					self.global_batch.get_sequence(uuid).global_idx
-					for uuid in kda_only
-				])
-			# These rows complete out of PREFILLED, so this release removes
-			# nothing from decode: the rows remaining in decode are exactly
-			# the ones in decode right now.
-			self._release_host_kv_pages_for_batch(
-				my_completed,
-				remaining_decode_uuids=self.global_batch.get_sequences_by_status(
-					SequenceStatus.IN_DECODE
-				),
-			)
-		for uuid in completed_uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is not None:
-				seq.finish_and_release()
-				self._sequences_with_gpu_kv.drop(uuid)
-
-		self._update_batch_status(
-			completed_uuids, SequenceStatus.COMPLETED, StatusEdge.COMPLETION
-		)
-
-		# Runs LAST: _report_completion pops the local-index map and frees the
-		# buffer-pool slot.
-		for uuid in completed_uuids:
-			self._report_completion(uuid, gathered_text=gathered_texts.get(uuid))
-
-		return completed_uuids
 
 	def _try_load_new_sequences(
 		self,
@@ -6497,7 +5905,12 @@ class BatchGenWorker:
 					# check) keeps the decode phase — and its decode-model load
 					# — off the critical path for max_tokens=1, and is the only
 					# way a prefill-only model can answer at all.
-					self._finish_prefill_completed_sequences(prefill_uuids)
+					finish_prefill_completed_sequences(
+						prefill_uuids, self.global_batch,
+						sync_metadata=self._sync_sequence_metadata,
+						completion_outlet=self._completion_outlet,
+						replica_installed=self._replica_plan_installed,
+					)
 
 				# After prefill completes, poll for newly arrived sequences.
 				# If more QUEUEING sequences exist, loop back to the prefill
@@ -6743,226 +6156,6 @@ class BatchGenWorker:
 		self.core_engine.uninstall_replica_plan()
 		self._replica_plan_installed = False
 
-	def _install_cross_node_broadcast_plan(self) -> None:
-		"""Declare this member's cross-node transport plan (replica seam S3).
-
-		Runs on the streamed hierarchical path only: it derives the member's
-		cross-node group, record kinds and frame-ordered broadcast plan from
-		the installed weight-copy task and keeps them on the worker, where the
-		producer binding (engine side, validated on the node) picks them up.
-		The seam is the only cross-node payload transport (S4): a streamed
-		hierarchical multi-node member that cannot derive a plan fails the
-		launch instead of falling back to a model-layer path.
-		"""
-		self._cross_node_broadcast_plan = None
-		transport = getattr(
-			self.parallel_manager, "_distributed_weight_transport", None
-		)
-		if transport != "hierarchical_gdr":
-			return
-		if self.world_size % self.local_world_size:
-			logging.info(
-				"[XREPLICA] no cross-node plan: world %d is not a whole "
-				"number of %d-rank nodes", self.world_size,
-				self.local_world_size,
-			)
-			return
-		num_nodes = self.world_size // self.local_world_size
-		if num_nodes < 2:
-			return
-		from batchgen.weight_replica_transport import build_cross_node_plan
-
-		try:
-			plan = build_cross_node_plan(
-				self.weight_copy_task,
-				num_nodes=num_nodes,
-				local_world=self.local_world_size,
-				rank=self.rank,
-				num_experts=int(self.parallel_manager.num_experts),
-			)
-		except ValueError as error:
-			raise RuntimeError(
-				"hierarchical_gdr requires a cross-node seam plan; "
-				f"derivation failed: {error}"
-			) from error
-		self._cross_node_broadcast_plan = plan
-		if self.rank == plan.group.source_root or self.local_rank == 0:
-			logging.info(
-				"[XREPLICA] cross-node plan: slot=%d group=%s source_root=%d "
-				"frames=%d cross_records=%d",
-				plan.group.local_slot, list(plan.group.ranks),
-				plan.group.source_root, len(plan.broadcast.frames),
-				sum(1 for kind in plan.kinds.values()
-					if kind == "CrossReplica"),
-			)
-
-	def _start_cross_comm_thread(self) -> None:
-		"""Bind the engine-bound cross-node transport to the K3 layer (S3b).
-
-		The NCCL collective of each frame is issued by the layer at its
-		deterministic launch point (the model thread's gate, see
-		``StreamedSP8LayerBuffer.seam_broadcaster``), never from a free-running
-		thread: ``NCCL_LAUNCH_ORDER_IMPLICIT`` turns each GPU's host launch
-		order into completion edges, so a cross-node launch issued out of that
-		order deadlocks against the TP8 collectives. This thread only waits
-		for each launched frame's CUDA event and feeds the engine: receiver
-		completions through the mailbox, and the source reclaim gate.
-		"""
-		import queue as _queue
-
-		from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8LayerBuffer
-		from batchgen.weight_replica_group import derive_frame_plan
-
-		plan = self._cross_node_broadcast_plan
-		group, root, is_source = self.parallel_manager.cross_seam_transport()
-		frame_plan = derive_frame_plan(self.weight_copy_task)
-		if plan is None or group is None or frame_plan is None:
-			raise RuntimeError(
-				"seam broadcaster needs a declared plan, a cross group and a "
-				"frame plan"
-			)
-		layer_position = {
-			int(layer): position
-			for position, layer in enumerate(frame_plan.layer_sequence)
-		}
-		layers_per_pass = len(frame_plan.layer_sequence)
-		expected = {
-			frame.frame % layers_per_pass: len(frame.records)
-			for frame in plan.broadcast.frames
-		}
-		engine = self.core_engine
-		rank = self.rank
-		comm_stream = torch.cuda.Stream(device=self.local_rank)
-		done = _queue.Queue()
-		stop_event = threading.Event()
-
-		class _SeamBroadcaster:
-			"""Issue one frame's cross-node collective at the layer's gate."""
-
-			def __init__(self):
-				self.last_flat = None
-
-			def _next_flat(self, position: int) -> int:
-				if self.last_flat is None:
-					return position
-				last = self.last_flat % layers_per_pass
-				step = position - last
-				if step <= 0:
-					step += layers_per_pass
-				return self.last_flat + step
-
-			def enqueue(self, layer_idx: int) -> None:
-				position = layer_position.get(int(layer_idx))
-				if position is None or position not in expected:
-					raise RuntimeError(
-						f"Rank {rank}: layer {layer_idx} has no cross-node frame"
-					)
-				flat = self._next_flat(position)
-				want = expected[position]
-				staged = engine.replica_cross_wait_staged(
-					flat, want, int(PREFETCH_TIMEOUT_MS)
-				)
-				if len(staged) < want:
-					raise RuntimeError(
-						f"Rank {rank}: frame {flat} (layer {layer_idx}) staged "
-						f"{len(staged)}/{want} records before the launch timeout"
-					)
-				staged = sorted(staged)
-				# The collective runs on the process group's own internal
-				# stream; an event recorded on the ambient stream completes
-				# immediately and does NOT cover the NCCL work, so completion
-				# is tracked through the Work handles the group returns.
-				# One NCCL group per frame: the frame's records x tensors are
-				# issued as a single coalesced launch. Issued one by one, these
-				# per-record messages serialize on the stream and stay far
-				# below large-message RDMA bandwidth, so receivers stall on
-				# ring landings. The whole frame is ring-resident (two frames
-				# of slots), so completing it as one unit cannot starve the
-				# producer.
-				records = []
-				with torch.cuda.stream(comm_stream):
-					with dist._coalescing_manager(
-						group=group, device=comm_stream.device, async_ops=True,
-					) as coalesced:
-						for _index, mtype, mname, _source in staged:
-							# Resolve by the record's (frame, index) key: a
-							# (type, name) scan can land on another in-flight
-							# frame's slot (name recurs across passes).
-							views = engine.replica_cross_slot_views(flat, _index)
-							for tensor_name in sorted(views):
-								dist.broadcast(
-									views[tensor_name], root,
-									group=group, async_op=True,
-								)
-							records.append(_index)
-				self.last_flat = flat
-				done.put((flat, list(coalesced.works), records))
-
-		PREFETCH_TIMEOUT_MS = 300_000
-
-		def _complete() -> None:
-			while not stop_event.is_set():
-				try:
-					flat, works, records = done.get(timeout=1.0)
-				except _queue.Empty:
-					continue
-				try:
-					# The frame's coalesced group completes as one unit; every
-					# record is then released (source) or reported landed
-					# (receiver) through the same per-record seam calls.
-					for work in works:
-						while not work.is_completed():
-							if stop_event.is_set():
-								return
-							time.sleep(0.001)
-					for record_index in records:
-						if is_source:
-							engine.replica_cross_source_done(
-								flat, record_index
-							)
-						else:
-							engine.replica_cross_complete(flat, record_index)
-					engine.replica_cross_frame_done(flat)
-				except RuntimeError as error:
-					if stop_event.is_set():
-						return
-					logging.error(
-						"[XREPLICA] rank %d completion of frame %d failed: %s",
-						rank, flat, error,
-					)
-					return
-
-		StreamedSP8LayerBuffer.seam_broadcaster = _SeamBroadcaster()
-		thread = threading.Thread(
-			target=_complete, name="xreplica-complete", daemon=True
-		)
-		thread.start()
-		self._cross_comm_stop = stop_event
-		self._cross_comm_thread = thread
-		if is_source or self.local_rank == 0:
-			logging.info(
-				"[XREPLICA] seam broadcaster bound: source=%s root=%d "
-				"frames/pass=%d (launch at the layer gate)",
-				is_source, root, len(expected),
-			)
-
-	def _stop_cross_comm_thread(self) -> None:
-		from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8LayerBuffer
-
-		StreamedSP8LayerBuffer.seam_broadcaster = None
-		stop_event = getattr(self, "_cross_comm_stop", None)
-		thread = getattr(self, "_cross_comm_thread", None)
-		if stop_event is None or thread is None:
-			return
-		stop_event.set()
-		thread.join(timeout=10.0)
-		if thread.is_alive():
-			logging.warning(
-				"[XREPLICA] comm thread did not stop within 10 s"
-			)
-		self._cross_comm_stop = None
-		self._cross_comm_thread = None
-
 	def _install_replica_transport(self) -> None:
 		# The engine reads a frozen context and returns what to bind (D1):
 		# this delegator resolves the worker-computed values into the
@@ -6981,9 +6174,7 @@ class BatchGenWorker:
 			daemon_weight_source=bool(
 				getattr(self.args, "distributed_weight_config", None)
 			),
-			cross_node_broadcast_plan=getattr(
-				self, "_cross_node_broadcast_plan", None
-			),
+			cross_node_broadcast_plan=self._cross_transport.plan,
 			weight_copy_task=self.weight_copy_task,
 			weight_copy_fingerprint=str(
 				self._weight_copy_task_fingerprint(
@@ -7033,7 +6224,7 @@ class BatchGenWorker:
 		sp8_reentry = streamed_sp8 and self._streamed_sp8_h2d_installed
 		self._weight_passes.close()
 		self.core_engine.stop_h2d_worker()
-		self._stop_cross_comm_thread()
+		self._cross_transport.stop()
 		self._uninstall_replica_transport()
 		fingerprint = self._weight_copy_task_fingerprint(self.weight_copy_task)
 		if sp8_reentry:
@@ -7053,9 +6244,12 @@ class BatchGenWorker:
 		if not streamed_sp8 and any(self.weight_copy_task.values()):
 			self._install_replica_transport()
 		if streamed_sp8 and any(self.weight_copy_task.values()):
-			self._install_cross_node_broadcast_plan()
+			self._cross_transport.install_plan(
+				self.parallel_manager, self.weight_copy_task, self.rank, self.world_size,
+				self.local_rank, self.local_world_size,
+			)
 			if (
-				self._cross_node_broadcast_plan is not None
+				self._cross_transport.plan is not None
 				and getattr(
 					self.parallel_manager, "cross_seam_enabled", None
 				) is not None
@@ -7068,7 +6262,10 @@ class BatchGenWorker:
 				self._install_replica_transport()
 				if self._replica_plan_installed:
 					self.core_engine.replica_cross_enable()
-					self._start_cross_comm_thread()
+					self._cross_transport.start(
+						self.parallel_manager, self.weight_copy_task, self.core_engine,
+						self.rank, self.local_rank,
+					)
 		if any(self.weight_copy_task.values()):
 			self.core_engine.start_h2d_worker()
 		self._streamed_sp8_h2d_installed = streamed_sp8
@@ -8124,102 +7321,16 @@ class BatchGenWorker:
 			arm()
 		post_readiness.arm(self.rank)
 
-	def _probe_startup_transient(
-		self, *, seam: str, capture: Optional[Callable[[], None]]
-	) -> None:
-		"""Measure the startup decode transient at the per-rank cap; publish it.
+	@property
+	def startup_transient(self):
+		return self._startup_probe.deployment
 
-		Runs at the startup decode configure on every rank: after
-		``configure_decoding`` at the cap and after the GPU KV pool is sized,
-		while decode is the live phase, before readiness. Collective when CUDA
-		and torch.distributed are up (one ``all_gather_object``).
-
-		Flavors:
-		- eager: the cap-sized synthetic decode step the parallel strategy
-		  manager provides as ``startup_decode_probe_step(padding_bsz)``. The
-		  eager decode step is otherwise inline in the decode loop and needs
-		  admitted rows, so a manager without the hook is reported, by name,
-		  as unavailable rather than approximated.
-		- capture: ``capture`` is the decode graph capture this lifecycle
-		  performs at startup (None when it captures none). It is invoked
-		  exactly once, measured or not.
-
-		Report-only: the result is logged and stored in
-		``self.startup_transient`` for the deployment-capacity publication;
-		nothing reads it for sizing. As the final act of this seam step the
-		[SERVER_CONFIG] values are snapshotted (``_snapshot_server_config``)
-		while the sized decode pool and any startup-captured graphs are
-		still live; the lifecycle's switch to prefill next may retire them.
-		"""
-		padding_bsz = getattr(self, "_decode_padding_bsz", None)
-		if getattr(self, "_phase", None) != "decode" or not padding_bsz:
-			raise RuntimeError(
-				f"Rank {self.rank}: startup transient probe requires the decode "
-				f"phase configured at its padding; phase={getattr(self, '_phase', None)!r} "
-				f"padding_bsz={padding_bsz!r}"
-			)
-		transient = _startup_transient
-		cuda = torch.cuda if torch.cuda.is_available() else None
-		pm = self.parallel_manager
-		step = getattr(pm, "startup_decode_probe_step", None)
-		if cuda is None:
-			eager = transient.StartupTransient.missing(
-				transient.FLAVOR_EAGER, seam, padding_bsz, "CUDA is unavailable"
-			)
-		elif step is None:
-			eager = transient.StartupTransient.missing(
-				transient.FLAVOR_EAGER, seam, padding_bsz,
-				f"{type(pm).__name__} provides no cap-sized synthetic decode step",
-			)
-		else:
-			try:
-				eager = transient.measure_eager(
-					lambda: step(padding_bsz),
-					cuda=cuda, device=self.local_rank, seam=seam, padding_bsz=padding_bsz,
-				)
-			except Exception as exc:
-				# The synthetic step is a measurement, not startup work: while
-				# the value is report-only, a probe defect on one model must
-				# not kill every deployment of it. Published by name instead;
-				# once the reservation feeds the pool budget, this becomes a
-				# startup failure.
-				transient.logger.exception(
-					"[STARTUP_TRANSIENT] rank=%s eager probe step failed", self.rank
-				)
-				eager = transient.StartupTransient.missing(
-					transient.FLAVOR_EAGER, seam, padding_bsz,
-					f"probe step failed: {type(exc).__name__}: {exc}",
-				)
-		if capture is None:
-			captured = transient.StartupTransient.missing(
-				transient.FLAVOR_CAPTURE, seam, padding_bsz,
-				"this lifecycle captures no decode graph at startup",
-			)
-		elif cuda is None:
-			capture()
-			captured = transient.StartupTransient.missing(
-				transient.FLAVOR_CAPTURE, seam, padding_bsz, "CUDA is unavailable"
-			)
-		else:
-			captured = transient.measure_capture(
-				capture, cuda=cuda, device=self.local_rank, seam=seam,
-				padding_bsz=padding_bsz,
-			)
-		local = [eager, captured]
-		transient.log_ledger_line(f"rank={self.rank}", local)
-		if cuda is not None and dist.is_initialized():
-			gathered = [None] * self.world_size
-			dist.all_gather_object(gathered, local)
-			deployment = transient.reduce_across_ranks(gathered)
-		else:
-			deployment = local
-		if self.rank == 0:
-			transient.log_ledger_line("deployment", deployment)
-		self.startup_transient = [item.as_dict() for item in deployment]
-		# Residency is complete and still live here (pool sized, startup
-		# graphs captured): snapshot [SERVER_CONFIG] before either lifecycle
-		# switches to prefill and retires the decode pool.
-		self._snapshot_server_config()
+	def _probe_startup_transient(self, *, seam: str, capture: Optional[Callable[[], None]]) -> None:
+		self._startup_probe.measure(
+			getattr(self, "_phase", None), getattr(self, "_decode_padding_bsz", None),
+			self.parallel_manager, self.rank, self.local_rank, self.world_size, seam=seam,
+			capture=capture, snapshot_server_config=self._snapshot_server_config, torch=torch, dist=dist,
+		)
 
 	def _mark_phase_end(self, phase: str) -> None:
 		# D2: the phase-switch clock lives on the engine.
@@ -11033,71 +10144,19 @@ class BatchGenWorker:
 			decode_uuids, gpu_manager, timing, t0,
 		)
 
-	def _page_boundary_fast(
-		self,
-		decode_uuids: List[str],
-		batch: List[int],
-		gpu_manager: GPUPagedKVCacheManager,
-		pending_async_load_task: Optional[object],
-		pending_load_uuids: List[str],
-		pending_load_local_indices: List[int],
-		pending_load_global_ids: List[int],
-		cumulative_completed: int = 0,  # Track total completed so far
-	) -> Tuple[List[str], List[int], Optional[object], List[str], List[int], List[int], FastBoundaryTimingStats, bool]:
-		"""
-		OPTIMIZED page boundary with consolidated collective operations.
-
-		Reduces 10+ collectives to 2-3 by batching:
-		1. Single all_gather_object for: sequence metadata + completion status + extension info + free pages
-		2. One final barrier
-
-		CRITICAL INVARIANTS FOR RANK ALIGNMENT:
-		- All ranks must compute IDENTICAL decode_uuids, completed_uuids, onhold_uuids, new_load_uuids
-		- Local operations (GPU page allocation, KV release) are rank-specific but globally coordinated
-		- All decisions are based on gathered global state, not local state
-
-		Returns:
-			(decode_uuids, batch, new_async_task, new_load_uuids, new_load_local, new_load_global, timing, watermark_triggered)
-		"""
-		# STAYS on the worker: moves with the admission-policy seam (sub-project admission-policy-seam).
-		outcome = dispatch_page_boundary(
-			decode_uuids=decode_uuids,
-			batch=batch,
-			gpu_manager=gpu_manager,
-			pending_async_load_task=pending_async_load_task,
-			pending_load_uuids=pending_load_uuids,
-			pending_load_local_indices=pending_load_local_indices,
-			pending_load_global_ids=pending_load_global_ids,
-			rank=self.rank,
-			world_size=self.world_size,
-			torch_device=self.torch_device,
-			core_engine=self.core_engine,
-			global_batch=self.global_batch,
-			local_to_uuid_map=self._local_to_uuid_map,
-			cb_debug=BATCHGEN_CB_DEBUG,
-			require_decode_tokens_read=self._require_decode_tokens_read,
-			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
-			finalize_async_load_minimal=self._finalize_async_load_minimal,
-			rebuild_page_table_for_batch=self._rebuild_page_table_for_batch,
-			local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
+	def _page_boundary_fast(self, decode_uuids, batch, gpu_manager, pending_async_load_task,
+	                        pending_load_uuids, pending_load_local_indices, pending_load_global_ids, cumulative_completed=0):
+		from batchgen.worker.admission.boundary_executor import page_boundary_fast
+		return page_boundary_fast(
+			self._decode_phase_context(), decode_uuids, batch, gpu_manager, pending_async_load_task,
+			pending_load_uuids, pending_load_local_indices, pending_load_global_ids,
+			kv_capacity_engine=self._kv_capacity_engine, timing=FastBoundaryTimingStats(),
+			require_decode_tokens_read=self._require_decode_tokens_read, wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+			finalize_async_load_minimal=self._finalize_async_load_minimal, rebuild_page_table_for_batch=self._rebuild_page_table_for_batch,
 			plan_boundary=self._plan_boundary,
-			apply_boundary_decisions=self._apply_boundary_decisions,
-			sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
-			get_local_indices_for_uuids=self._get_local_indices_for_uuids,
+			apply_boundary_decisions=self._apply_boundary_decisions, sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
 			advance_boundary_count=self._advance_boundary_count,
-			get_effective_chunk_size=self._get_effective_chunk_size,
 			check_host_kv_watermark_trigger=self._check_host_kv_watermark_trigger,
-			timing=FastBoundaryTimingStats(),
-		)
-		return (
-			outcome.decode_uuids,
-			outcome.batch,
-			outcome.new_async_task,
-			outcome.new_load_uuids,
-			outcome.new_load_local,
-			outcome.new_load_global,
-			outcome.timing,
-			outcome.watermark_triggered,
 		)
 
 	def _advance_boundary_count(self) -> int:

@@ -191,7 +191,7 @@ def _worker_probe(*, cuda_available, cuda=None, dist=None):
 def _worker(**kwargs):
     values = dict(rank=0, local_rank=0, world_size=1, _phase="decode",
                   _decode_padding_bsz=8, parallel_manager=SimpleNamespace(),
-                  startup_transient=None,
+                  _startup_probe=st.StartupProbe(),
                   _snapshot_server_config=lambda: None)
     values.update(kwargs)
     return SimpleNamespace(**values)
@@ -204,7 +204,7 @@ def test_probe_without_cuda_publishes_unavailable_and_still_captures(caplog):
     with caplog.at_level(logging.INFO, logger=st.__name__):
         probe(worker, seam=st.SEAM_PERSISTENT_BUILD, capture=lambda: calls.append(1))
     assert calls == [1]
-    assert worker.startup_transient == [
+    assert worker._startup_probe.deployment == [
         {"flavor": "eager", "seam": st.SEAM_PERSISTENT_BUILD, "padding_bsz": 8,
          "allocator_gib": None, "external_gib": None, "retained_gib": None,
          "deterministic": None, "unavailable": "CUDA is unavailable"},
@@ -226,7 +226,7 @@ def test_probe_snapshots_server_config_last_while_residency_is_live():
     worker = _worker()
     order = []
     worker._snapshot_server_config = lambda: order.append(
-        worker.startup_transient is not None)
+        worker._startup_probe.deployment is not None)
     probe(worker, seam=st.SEAM_DEPLOYMENT_PREPARE, capture=None)
     assert order == [True]
 
@@ -235,7 +235,7 @@ def test_probe_names_a_lifecycle_without_startup_capture():
     probe = _worker_probe(cuda_available=False)
     worker = _worker()
     probe(worker, seam=st.SEAM_DEPLOYMENT_PREPARE, capture=None)
-    assert worker.startup_transient[1]["unavailable"] == (
+    assert worker._startup_probe.deployment[1]["unavailable"] == (
         "this lifecycle captures no decode graph at startup")
 
 
@@ -273,7 +273,7 @@ def test_probe_with_cuda_measures_the_model_step_and_reduces_over_ranks():
     worker = _worker(world_size=2, parallel_manager=Manager())
     probe(worker, seam=st.SEAM_DEPLOYMENT_PREPARE, capture=None)
     assert seen == [8, 8, 8]
-    eager, captured = worker.startup_transient
+    eager, captured = worker._startup_probe.deployment
     assert eager["allocator_gib"] * st.GIB == 2 * 64 * MiB
     assert eager["deterministic"] is True and eager["unavailable"] is None
     assert captured["unavailable"] == "this lifecycle captures no decode graph at startup"
@@ -294,7 +294,7 @@ def test_probe_with_cuda_survives_a_failing_step_and_names_the_failure(caplog):
     import logging as _logging
     with caplog.at_level(_logging.ERROR, logger=st.__name__):
         probe(worker, seam=st.SEAM_DEPLOYMENT_PREPARE, capture=None)
-    eager, captured = worker.startup_transient
+    eager, captured = worker._startup_probe.deployment
     assert eager["unavailable"] == "probe step failed: RuntimeError: synthetic step blew up"
     assert eager["allocator_gib"] is None
     assert captured["unavailable"] == "this lifecycle captures no decode graph at startup"
@@ -308,7 +308,7 @@ def test_probe_with_cuda_names_a_manager_without_the_step():
     probe = _worker_probe(cuda_available=True, cuda=FakeCuda())
     worker = _worker(parallel_manager=GptOssManager())
     probe(worker, seam=st.SEAM_DEPLOYMENT_PREPARE, capture=None)
-    assert worker.startup_transient[0]["unavailable"] == (
+    assert worker._startup_probe.deployment[0]["unavailable"] == (
         "GptOssManager provides no cap-sized synthetic decode step")
 
 

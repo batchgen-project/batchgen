@@ -24,7 +24,7 @@ from batchgen.decode_dp_group import (
     assign_decode_dp_groups,
     evict_from_decode_dp_group,
 )
-from batchgen.sequence import SequenceEntry
+from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.prefix_reuse.rank_packing import (
     _feature_score,
     pack_groups_for_sharing,
@@ -33,6 +33,7 @@ from batchgen.prefix_reuse.rank_packing import (
 )
 from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.prefix_reuse.wave_plan import _build_tree
+from tests.worker_method_source import load_prefill_engine_methods
 from tests.worker.worker_fakes import attach_trajectory_state
 
 
@@ -40,10 +41,6 @@ WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 B = 16  # block tokens
 CHUNK = 131_072
-SequenceStatus = SimpleNamespace(
-    QUEUEING="QUEUEING", IN_PREFILL="IN_PREFILL", EVICTED="EVICTED",
-    IN_DECODE="IN_DECODE", COMPLETED="COMPLETED",
-)
 
 
 @functools.lru_cache(maxsize=1)
@@ -70,11 +67,6 @@ _METHODS = (
     # session map, so it returns nothing and assignment is unchanged.
     "_trajectory_session_residency",
     "_pack_decode_dp_groups_for_sharing",
-    "_prefix_rank_packing_mode",
-    "_cached_prefix_rank_cost_profile",
-    # The A/B arm is a launch parameter; these fakes run the default (profile)
-    # arm.
-    "_prefix_rank_cost_profile_disabled",
     # Placement scores with the server mode's prefill token cap.
     "_server_prefill_token_cap",
     "_server_prefill_moe_mode",
@@ -130,10 +122,7 @@ def _worker(seqs, *, world_size=16, G=8, packing=True, pool=True, profile=None):
         rank=0,
         world_size=world_size,
         global_batch=_Batch(seqs),
-        # Preset: the cached lookup never reaches the CUDA device query.
-        # Pre-seeded cache (keyed by the A/B arm, False = profile arm),
-        # so no fake needs a CUDA device query.
-        _prefix_rank_cost_profiles={False: profile},
+        _cached_prefix_rank_cost_profile=lambda disabled: None if disabled else profile,
         prefix_cache_runtime_config=SimpleNamespace(
             group_specs=[SimpleNamespace(raw_page_tokens=B)]),
         engine_config=SimpleNamespace(
@@ -153,7 +142,11 @@ def _worker(seqs, *, world_size=16, G=8, packing=True, pool=True, profile=None):
         ),
     )
     attach_trajectory_state(worker, trajectory_session_groups=None)
-    for name, method in _worker_methods(*_METHODS).items():
+    methods = _worker_methods(*_METHODS)
+    methods.update(load_prefill_engine_methods(
+        ["_prefix_rank_packing_mode", "_prefix_rank_cost_profile_disabled"], {},
+    ))
+    for name, method in methods.items():
         setattr(worker, name, MethodType(method, worker))
     return worker
 
@@ -506,15 +499,15 @@ def test_redundant_eviction_keeps_the_saved_group():
 def _completion_cleanup_loops():
     """Every all-ranks scalar cleanup loop over completed sequences."""
     loops = []
-    # Prefill completions live in the worker, decode-entry completions in
-    # decode_engine, and page-boundary completions in boundary_executor.
+    # Exercise the cleanup on prefill completion, decode entry and the page boundary.
     decode_engine_tree = ast.parse(
         (WORKER.parent / "worker" / "decode_engine.py").read_text()
     )
     executor = ast.parse(
         (WORKER.parent / "worker" / "admission" / "boundary_executor.py").read_text()
     )
-    for node in [*ast.walk(_worker_class()), *ast.walk(decode_engine_tree), *ast.walk(executor)]:
+    completion = ast.parse((WORKER.parent / "worker" / "completion.py").read_text())
+    for node in [*ast.walk(completion), *ast.walk(decode_engine_tree), *ast.walk(executor)]:
         if (
             isinstance(node, ast.For)
             and isinstance(node.iter, ast.Name)
@@ -537,17 +530,15 @@ def test_completion_cleanup_clears_the_saved_group():
         resident = GpuResidencySet()
         resident.mark_resident("c")
         batch = _Batch([seq])
-        # The worker's loop reads self.*, decode_engine reads explicit params,
-        # and the executor's loop reads the context.
-        fake = SimpleNamespace(global_batch=batch, _sequences_with_gpu_kv=resident)
         ctx = SimpleNamespace(sched=SimpleNamespace(pool=batch), gpu_resident=resident)
         module = ast.fix_missing_locations(ast.Module(body=[loop], type_ignores=[]))
         exec(
             compile(module, str(WORKER), "exec"),
             {
-                "self": fake,
                 "ctx": ctx,
                 "global_batch": batch,
+                "pool": batch,
+                "gpu_resident": resident,
                 "sequences_with_gpu_kv": resident,
                 loop.iter.id: ["c"],
             },

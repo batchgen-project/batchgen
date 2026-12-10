@@ -831,16 +831,17 @@ def _install_worker(trace, *, streamed_sp8=True, task=None):
             close=lambda: trace.append(("close_weight_passes",))
         ),
         # Every install parks the cross-node transports before rebuilding.
-        _stop_cross_comm_thread=lambda: trace.append(("stop_cross_comm",)),
+        world_size=1, local_rank=0, local_world_size=1,
+        _cross_transport=SimpleNamespace(
+            stop=lambda: trace.append(("stop_cross_comm",)),
+            install_plan=lambda *args: trace.append(("install_cross_node_broadcast_plan",)),
+            plan=None,
+        ),
         _uninstall_replica_transport=lambda: trace.append(
             ("uninstall_replica_transport",)
         ),
         # The streamed path declares the cross-node plan; without a seam-aware
         # parallel manager the plan stays None and no transport installs.
-        _install_cross_node_broadcast_plan=lambda: trace.append(
-            ("install_cross_node_broadcast_plan",)
-        ),
-        _cross_node_broadcast_plan=None,
         _install_replica_transport=lambda: trace.append(
             ("install_replica_transport",)
         ),

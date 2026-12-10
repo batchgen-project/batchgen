@@ -63,6 +63,8 @@ PINS = {
                 # startup phases through for the server's startup watchdog.
                 "set_startup_phase_reporter",
                 "set_watchdog",
+                # Read-only view of the startup probe's deployment measurement.
+                "startup_transient",
                 "update_new_token",
             ],
             "methods": {
@@ -75,6 +77,7 @@ PINS = {
                     ],
                     "returns": None,
                 },
+                "startup_transient": {"params": ["self"], "returns": None},
                 "set_admission_queue": {
                     "params": ["self", "queue"],
                     "returns": "None",

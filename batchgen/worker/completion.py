@@ -11,18 +11,14 @@ call consumes, and ``CompletionHandler`` is a namespace of stateless
 static methods. The worker remains the canonical owner of the underlying
 configuration; ``CompletionContext`` is a typed view, not a state copy.
 
-Out of scope for this slice: ``_check_and_handle_completions`` (vectorized
-boundary-time decision + repetition-flag mutation) and the cross-rank
-``_sync_completion_status_*`` collectives, which remain on the worker.
+Prefill completion synchronizes owner lengths before releasing and reporting rows.
 """
 
 from __future__ import annotations
 
 MODULE_CONTRACT = {
     "purpose": (
-        "Single owner of sequence completion predicates, token detokenization, "
-        "cross-rank completed-token gather, and ordered completion "
-        "release/reporting."
+        'Detect sequence completion and release and report completed prefill and decode rows.'
     ),
     "state_lifetime": "phase",
     "owned_mutable_state": (),
@@ -33,6 +29,37 @@ MODULE_CONTRACT = {
         "batchgen.worker.kv_capacity_engine",
         "batchgen.worker.step_observability_engine",
         "batchgen.worker.trajectory_store",
+        "batchgen.worker.admission.plan",
+    ),
+    "reads": (
+        "ctx.eos_token_ids",
+        "ctx.model_context_length",
+        "ctx.rank",
+        "pool.get_sequence",
+        "pool.get_sequence().decoded_length",
+        "pool.get_sequence().finish_and_release",
+        "pool.get_sequence().max_decode_length",
+        "pool.get_sequence().status",
+        "pool.get_sequences_by_status",
+        "seq._lifespan_log",
+        "seq._rep_detected",
+        "seq.current_context_length",
+        "seq.decoded_length",
+        "seq.eos_reached",
+        "seq.global_idx",
+        "seq.log_event",
+        "seq.max_decode_length",
+        "seq.uuid",
+        "tokenizer.decode",
+        "tokens.dim",
+        "tokens.squeeze",
+        "tokens.tolist",
+    ),
+    "writes": (),
+    "writes_via_local": (),
+    "mutates": (),
+    "orderings": (
+        "Synchronize owner lengths before testing budgets. Gather tokens before freeing slots and reporting completion.",
     ),
 }
 
@@ -356,3 +383,108 @@ class CompletionOutlet:
             "completed_at": time.time(),
             **fields,
         })
+
+
+def finish_prefill_completed_sequences(
+    prefill_uuids, pool, *, sync_metadata, completion_outlet, replica_installed,
+):
+    """Synchronize prefill lengths, release rows that exhausted their budget, then report them."""
+    from batchgen.sequence import SequenceStatus
+    from batchgen.worker.admission.plan import StatusEdge, update_batch_status
+
+    if not prefill_uuids:
+        return []
+
+    # Replicate owner-side decoded_length / current_context_length to all
+    # ranks. Also required by _report_completion, which reads those fields
+    # on rank 0 for sequences owned elsewhere.
+    sync_metadata(prefill_uuids)
+
+    completed_uuids = []
+    for uuid in prefill_uuids:
+        seq = pool.get_sequence(uuid)
+        if seq is None or seq.status != SequenceStatus.PREFILLED:
+            continue
+        if seq.decoded_length >= seq.max_decode_length:
+            completed_uuids.append(uuid)
+
+    if not completed_uuids:
+        return []
+
+    outlet = completion_outlet()
+    ctx = outlet.decode_ctx
+    rank = ctx.facts.rank
+    uuid_to_local = ctx.sched.seq_table.uuid_to_local
+    gpu_resident = ctx.gpu_resident
+    kv = outlet.kv_capacity_engine
+    if rank == 0:
+        logging.info(
+            f"[PREFILL] {len(completed_uuids)}/{len(prefill_uuids)} sequences "
+            f"completed at prefill (decode budget satisfied by the first "
+            f"sampled token); they skip the decode phase"
+        )
+        if replica_installed:
+            # Cumulative over the phase; per-wave deltas come from
+            # consecutive lines. The uninstall log never fires on
+            # prefill-only workloads, so this is the only readout.
+            status = ctx.core_engine.weight_stream_status()
+            logging.info(
+                "[REPLICA] wave status rank=%d producer_seconds=%s "
+                "counters=%s",
+                rank,
+                status.get("producer_seconds"),
+                {
+                    module_type: {
+                        "copied": entry.get("copied", 0),
+                        "replica_pulled": entry.get("replica_pulled", 0),
+                    }
+                    for module_type, entry in status.get(
+                        "by_type", {}
+                    ).items()
+                },
+            )
+
+    # Same order as the decode-phase completion handling in generate():
+    # gather text -> release KV -> scalar cleanup -> status -> report.
+    # _gather_completed_tokens is a collective; every rank calls it with
+    # the identical uuid list.
+    gathered_texts = outlet.gather_completed_tokens(completed_uuids)
+
+    my_completed = [u for u in completed_uuids if u in uuid_to_local]
+    if my_completed:
+        # prefill_prepacked writes KV straight to host, so most of these
+        # never registered with the GPU paged manager.
+        gpu_allocated = [u for u in my_completed if u in gpu_resident]
+        kda_only = [u for u in my_completed if u not in gpu_resident]
+        if gpu_allocated:
+            kv._release_gpu_kv_pages(ctx, [uuid_to_local[uuid] for uuid in gpu_allocated])
+        if kda_only:
+            kv._release_kda_state_slots(ctx, [
+                pool.get_sequence(uuid).global_idx
+                for uuid in kda_only
+            ])
+        # These rows complete out of PREFILLED, so this release removes
+        # nothing from decode: the rows remaining in decode are exactly
+        # the ones in decode right now.
+        kv._release_host_kv_pages_for_batch(
+            ctx, my_completed,
+            remaining_decode_uuids=pool.get_sequences_by_status(
+                SequenceStatus.IN_DECODE
+            ),
+        )
+    for uuid in completed_uuids:
+        seq = pool.get_sequence(uuid)
+        if seq is not None:
+            seq.finish_and_release()
+            gpu_resident.drop(uuid)
+
+    update_batch_status(
+        pool, rank, completed_uuids, SequenceStatus.COMPLETED, StatusEdge.COMPLETION
+    )
+
+    # Runs LAST: _report_completion pops the local-index map and frees the
+    # buffer-pool slot.
+    for uuid in completed_uuids:
+        outlet.report_completion(uuid, gathered_text=gathered_texts.get(uuid))
+
+    return completed_uuids

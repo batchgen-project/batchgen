@@ -317,11 +317,12 @@ def test_page_boundary_fast_dispatches_before_any_other_statement():
         if isinstance(method, ast.FunctionDef) and method.name == "_page_boundary_fast"
     ]
     body = wrapper.body[1:] if ast.get_docstring(wrapper) is not None else wrapper.body
+    body = [statement for statement in body if not isinstance(statement, ast.ImportFrom)]
     assert (
         body
         and isinstance(body[0], (ast.Assign, ast.AnnAssign, ast.Return))
         and isinstance(body[0].value, ast.Call)
-        and ast.unparse(body[0].value.func) == "dispatch_page_boundary"
+        and ast.unparse(body[0].value.func) == "page_boundary_fast"
     ), "_page_boundary_fast must assign or return the dispatch call in its first executable statement"
 
     guard = "self._require_decode_tokens_read"
