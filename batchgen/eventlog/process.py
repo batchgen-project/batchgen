@@ -190,7 +190,7 @@ _exit_finalizer_config: Optional[Tuple[
 def record_exit_code(code: Optional[int]) -> None:
     """Publish the process body's status without touching any log sink."""
     global _last_exit_code
-    _last_exit_code = code
+    _last_exit_code = None if code is None else normalize_exit_code(code)
 
 
 def last_recorded_exit_code() -> Optional[int]:
@@ -641,8 +641,9 @@ def exit_process(
     """Record and exit, unless cancelled before recording or after the flush."""
     if abort_if is not None and abort_if():
         return
+    normalized = normalize_exit_code(code)
     record_exit(
-        code,
+        normalized,
         reason,
         logger=logger,
         exc_info=exc_info,
@@ -651,7 +652,7 @@ def exit_process(
     )
     if abort_if is not None and abort_if():
         return
-    os._exit(normalize_exit_code(code))
+    os._exit(normalized)
 
 
 def is_plain_exit_code(code: object) -> bool:
@@ -677,6 +678,14 @@ def normalize_exit_code(code: object) -> int:
 
 
 _normalize_exit_code = normalize_exit_code
+
+
+def normalize_failure_exit_code(code: object) -> int:
+    """Normalize a forced-failure exit code so POSIX waitpid sees a nonzero status."""
+    normalized = normalize_exit_code(code)
+    if (normalized & 0xFF) == 0:
+        return 1
+    return normalized
 
 
 @contextlib.contextmanager

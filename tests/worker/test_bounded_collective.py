@@ -1,6 +1,8 @@
 """Deterministic CPU transport and CUDA-event regressions for bounded waits."""
 import json
 import pickle
+import time
+from datetime import timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -42,6 +44,101 @@ def cuda(monkeypatch):
 
 def done_work():
     return NS(is_completed=Mock(return_value=True), exception=Mock(return_value=None), wait=Mock())
+
+
+def _gloo_work_rank(rank, store_path):
+    dist = torch.distributed
+    store = dist.FileStore(store_path, 2)
+    # Keep interpreter startup outside the short collective timeout.
+    store.set(f"ready/{rank}", "1")
+    store.wait([f"ready/{1 - rank}"], timedelta(seconds=15))
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=2,
+                            timeout=timedelta(milliseconds=300))
+    try:
+        value = torch.tensor([rank + 1])
+        work = dist.all_reduce(value, async_op=True)
+        work.wait()
+        assert isinstance(work, dist.Work) and work.is_completed()
+        assert bc.check_dist_work_error(work) is None
+        assert bc.poll_dist_work_bounded(work, comm_device="cpu", probe=None)
+        assert value.item() == 3
+
+        if rank == 1:
+            store.wait(["second reduction submitted"], timedelta(seconds=2))
+            return  # Leave the group without participating in the second reduction.
+        work = dist.all_reduce(value, async_op=True)
+        store.set("second reduction submitted", "1")
+        deadline = time.monotonic() + 2
+        while not work.is_completed():
+            assert time.monotonic() < deadline, "failed Gloo Work never completed"
+            time.sleep(0.001)
+        assert not work.is_success()
+        with pytest.raises(RuntimeError) as caught:
+            bc.check_dist_work_error(work)
+        with pytest.raises(RuntimeError) as backend:
+            work.wait()
+        assert type(caught.value) is type(backend.value)
+        assert str(caught.value) == str(backend.value)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_real_gloo_work_success_and_peer_failure(tmp_path):
+    # Fresh interpreters isolate both default process groups from pytest.
+    torch.multiprocessing.spawn(_gloo_work_rank, args=(str(tmp_path / "store"),), nprocs=2)
+
+
+def _work_with_success_status(success, *, completed=True):
+    work = done_work()
+    work.is_completed.return_value = completed
+    work.is_success = Mock(return_value=success)
+    work.exception.side_effect = TypeError(
+        "Unable to convert function return value to a Python type! ... -> std::exception_ptr")
+    return work
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_work_only_checks_success_after_completion(completed):
+    work = _work_with_success_status(True, completed=completed)
+    assert bc.check_dist_work_error(work) is None
+    assert work.is_success.call_count == int(completed)
+    work.wait.assert_not_called()
+    work.exception.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [RuntimeError("NCCL failure"), TypeError("wait body failed")])
+def test_failed_work_propagates_wait_error(error):
+    work = _work_with_success_status(False)
+    work.wait.side_effect = error
+    with pytest.raises(type(error)) as caught:
+        bc.check_dist_work_error(work)
+    assert caught.value is error
+    work.wait.assert_called_once_with(timedelta(0))
+    work.exception.assert_not_called()
+
+
+def test_failed_work_preserves_exception_binding_error():
+    work = _work_with_success_status(False)
+    with pytest.raises(RuntimeError, match="^distributed collective work failed$") as caught:
+        bc.check_dist_work_error(work)
+    assert caught.value.__cause__ is work.exception.side_effect
+    work.wait.assert_called_once_with(timedelta(0))
+
+
+@pytest.mark.parametrize("error", [RuntimeError("mock err"), TypeError("backend type error"), None])
+def test_failed_work_with_zero_arg_wait(error):
+    work = _work_with_success_status(False)
+    waited = Mock()
+    work.wait = lambda: waited()
+    work.exception = Mock(return_value=error)
+    with pytest.raises(type(error) if error is not None else RuntimeError) as caught:
+        bc.check_dist_work_error(work)
+    if error is None:
+        assert str(caught.value) == "distributed collective work failed"
+    else:
+        assert caught.value is error
+    waited.assert_called_once_with()
+    work.exception.assert_called_once_with()
 
 
 def test_wait_probe_shutdown_precedes_deadline():

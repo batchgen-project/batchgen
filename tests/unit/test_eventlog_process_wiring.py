@@ -517,6 +517,8 @@ def test_exit_code_helpers_never_call_metaclass_or_payload_methods(
     assert ls.is_plain_exit_code(payload) is False
     code = ls.normalize_exit_code(payload)
     assert type(code) is int and code == 1
+    failure = ls.normalize_failure_exit_code(payload)
+    assert type(failure) is int and failure == 1
     assert calls == []
 
 
@@ -536,14 +538,52 @@ def test_exit_code_helpers_preserve_only_c_int_safe_builtin_values(code, plain, 
     assert ls._normalize_exit_code is ls.normalize_exit_code
 
 
-@pytest.mark.parametrize("code", [1 << 100, -(1 << 100), 1 << 31, -(1 << 31) - 1])
-def test_exit_process_normalizes_overflow_before_os_exit(monkeypatch, code):
+@pytest.mark.parametrize("code, expected", [
+    (0, 1), (None, 1), (False, 1), (256, 1), (-256, 1), (512, 1), (-(1 << 31), 1),
+    (1, 1), (2, 2), (130, 130), (131, 131), (143, 143), (-1, -1),
+    (1 << 100, 1), (-(1 << 100), 1), (True, 1), ("err", 1),
+])
+def test_normalize_failure_exit_code(code, expected):
+    result = ls.normalize_failure_exit_code(code)
+    assert type(result) is int
+    assert result == expected
+    assert (result & 0xFF) != 0
+
+
+class BadBoolInt(int):
+    def __bool__(self):
+        raise AssertionError("must not call __bool__")
+
+    def __int__(self):
+        raise AssertionError("must not call __int__")
+
+    def __eq__(self, other):
+        raise AssertionError("must not call __eq__")
+
+
+@pytest.mark.parametrize("code", [
+    1 << 100, -(1 << 100), 1 << 31, -(1 << 31) - 1,
+    pytest.param(BadBoolInt(7), id="int-subclass"),
+])
+def test_exit_process_normalizes_before_record_and_os_exit(monkeypatch, code):
+    records = []
     exits = []
-    monkeypatch.setattr(ls, "record_exit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ls, "record_exit", lambda value, *args, **kwargs: records.append(value))
     monkeypatch.setattr(ls.os, "_exit", exits.append)
-    ls.exit_process(code, "out-of-range SystemExit")
-    assert exits == [1]
+    ls.exit_process(code, "overflow")
+    assert type(records[0]) is int
     assert type(exits[0]) is int
+    assert records == exits == [1]
+
+
+def test_record_exit_code_normalizes_and_resets():
+    for code in (BadBoolInt(2), 1 << 100):
+        ls.record_exit_code(code)
+        recorded = ls.last_recorded_exit_code()
+        assert type(recorded) is int
+        assert recorded == 1
+    ls.record_exit_code(None)
+    assert ls.last_recorded_exit_code() is None
 
 
 @pytest.mark.parametrize("int_subclass", [False, True])

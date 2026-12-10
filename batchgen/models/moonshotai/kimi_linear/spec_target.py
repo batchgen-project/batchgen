@@ -44,6 +44,27 @@ MODULE_CONTRACT = {
 logger = logging.getLogger(__name__)
 
 
+def _cleanup_failed_verify_graph(graph, reason: str, *, empty_cache: bool) -> str:
+    """Preserve the startup refusal even if either cleanup operation fails."""
+    errors = []
+    if graph is not None:
+        try:
+            graph.release()
+        except Exception as exc:
+            logger.exception("Failed to release Kimi verify graph after %s", reason)
+            errors.append(f"graph.release() {type(exc).__name__}: {exc}")
+    if empty_cache:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as exc:
+            logger.exception("Failed to clear CUDA cache after %s", reason)
+            errors.append(f"CUDA cache cleanup {type(exc).__name__}: {exc}")
+    if errors:
+        return f"{reason}; cleanup errors: {'; '.join(errors)}"
+    return reason
+
+
 @lru_cache(maxsize=32)
 def _warn_fused_verify_gap(reason):
     logger.warning("Kimi fused KDA verify unavailable; using checkpoint tensor path: %s", reason)
@@ -397,19 +418,15 @@ class KimiSpecTargetInterface:
         except Exception as exc:
             # Even rank-local allocation/extension errors must join the startup
             # agreement before peers enter graph collectives.
-            if graph is not None:
-                graph.release()
-                graph = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
             reason = f"verify graph preflight {type(exc).__name__}: {exc}"
+            reason = _cleanup_failed_verify_graph(graph, reason, empty_cache=True)
+            graph = None
         reason = startup_graph_consensus(
             reason, manager.device, buckets=available if reason is None else None,
             group=consensus_group,
         )
         if reason is not None:
-            if graph is not None:
-                graph.release()
+            reason = _cleanup_failed_verify_graph(graph, reason, empty_cache=False)
             self._graph_unavailable_reason = reason
             raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {reason}")
         try:
@@ -426,16 +443,12 @@ class KimiSpecTargetInterface:
         try:
             graph.check_capture_budget()
         except Exception as exc:
-            if graph is not None:
-                graph.release()
-                graph = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
             reason = f"verify graph post-capture {type(exc).__name__}: {exc}"
+            reason = _cleanup_failed_verify_graph(graph, reason, empty_cache=True)
+            graph = None
         reason = startup_graph_consensus(reason, manager.device, group=consensus_group)
         if reason is not None:
-            if graph is not None:
-                graph.release()
+            reason = _cleanup_failed_verify_graph(graph, reason, empty_cache=False)
             self._graph_unavailable_reason = reason
             raise RuntimeError(f"Kimi verify CUDA graph prewarm failed: {reason}")
         self.verify_graph = graph

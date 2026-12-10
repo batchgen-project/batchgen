@@ -1,6 +1,9 @@
 """CPU execution of the verify graph's real segment and transaction boundaries."""
-from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from threading import Barrier, local
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -917,6 +920,75 @@ def test_startup_runtime_errors_reach_consensus(monkeypatch, caplog, stage, cuda
     assert (reasons[0] is None) == (stage == "budget")
     assert ("capture" in events) == (stage == "budget")
     assert owner.verify_graph is None
+
+
+@pytest.mark.parametrize("stage,method", [
+    ("preflight", "validate_fused_kda"), ("post-capture", "check_capture_budget"),
+])
+@pytest.mark.parametrize("failures", [
+    ("release",), ("cache",), ("release", "cache", "peer release"),
+])
+def test_cleanup_failures_reach_both_ranks(monkeypatch, startup_distributed, stage, method, failures):
+    manager = SimpleNamespace(device=torch.device("cuda"),
+        get_spec_checkpoint_workspace=lambda: SimpleNamespace(capacity_tokens=16))
+    expected_group = graph.prepare_startup_consensus_group(manager.device)
+    rank = local()
+    rounds = [[], []]
+    rendezvous = Barrier(2, timeout=5)
+
+    def gather(payloads, payload, *, group):
+        assert group is expected_group
+        votes = rounds[rank.index]
+        votes.append(payload)
+        index = len(votes) - 1
+        rendezvous.wait()
+        payloads[:] = [peer[index] for peer in rounds]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    runners = [Mock(), Mock()]
+    getattr(runners[0], method).side_effect = ValueError("original refusal")
+    if "release" in failures:
+        runners[0].release.side_effect = RuntimeError("release boom")
+    if "peer release" in failures:
+        runners[1].release.side_effect = RuntimeError("peer release boom")
+    monkeypatch.setattr(graph, "KimiVerifyGraphRunner", lambda *a, **k: runners[rank.index])
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, **dict(k, device="cpu")))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    empty_cache = Mock(side_effect=RuntimeError("cache boom") if "cache" in failures else None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+
+    def prewarm(index):
+        rank.index = index
+        owner = SimpleNamespace(_graph_prepare_attempted=False, kda_state_manager=manager,
+            model=SimpleNamespace(model=SimpleNamespace(layers=[])),
+            verify_graph=None, checkpoint_budget_bytes=16)
+        with pytest.raises(RuntimeError) as caught:
+            spec_target.KimiSpecTargetInterface.prewarm_verify_graphs(owner,
+                primary=object(), auxiliary=object(), width=4, max_batch=4,
+                max_seqlen=16, capture_spec=CaptureSpec(()))
+        reason = owner._graph_unavailable_reason
+        assert str(caught.value) == f"Kimi verify CUDA graph prewarm failed: {reason}"
+        assert owner.verify_graph is None
+        return reason
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reasons = list(pool.map(prewarm, (0, 1)))
+    assert len(rounds[0]) == len(rounds[1]) == (1 if stage == "preflight" else 2)
+    refusal, ladder = rounds[0][-1]
+    assert ladder is None and rounds[1][-1][0] is None
+    assert refusal.startswith(f"verify graph {stage} ValueError: original refusal; cleanup errors: ")
+    for failure in ("release", "cache"):
+        assert (f"RuntimeError: {failure} boom" in refusal) == (failure in failures)
+    assert reasons[0] == f"rank 0: {refusal}"
+    if "peer release" in failures:
+        assert reasons[1].startswith(reasons[0] + "; cleanup errors: ")
+        assert "RuntimeError: peer release boom" in reasons[1]
+    else:
+        assert reasons[1] == reasons[0]
+    empty_cache.assert_called_once_with()
+    for runner in runners:
+        runner.release.assert_called_once_with()
 
 
 @pytest.mark.parametrize("capacity_tokens,max_batch,width,expected", [

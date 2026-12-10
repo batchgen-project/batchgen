@@ -1,5 +1,6 @@
 """Fixed-width consensus rejects mixed executor capabilities before execution."""
 from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -117,6 +118,9 @@ def test_nccl_wait_rechecks_work_after_synchronize(nccl_transport):
 
 def test_nccl_healthy_polls_never_wait_on_host(nccl_transport):
     case = nccl_transport
+    case.work.is_success = Mock(return_value=True)
+    case.work.exception.side_effect = TypeError(
+        "Unable to convert function return value to a Python type! ... -> std::exception_ptr")
     handle = case.transport.submit_vote(StepControlVote(1, Flags.PHASE_INTERRUPT_REQUESTED))
     assert case.transport.poll_commit(handle, step_id=1, previous_step_id=0) is None
     case.work.exception.assert_not_called()
@@ -129,11 +133,29 @@ def test_nccl_healthy_polls_never_wait_on_host(nccl_transport):
     assert case.transport.poll_commit(handle, step_id=1, previous_step_id=0) is commit
     assert case.transport.wait_commit(handle, step_id=1, previous_step_id=0) is commit
     assert case.transport._failed is False and case.transport._pending is None
+    case.work.exception.assert_not_called()
     case.work.block_current_stream.assert_called_once_with()
     case.work.wait.assert_not_called()
     case.event.synchronize.assert_not_called()
     case.stream.synchronize.assert_not_called()
     case.device_sync.assert_not_called()
+
+
+def test_nccl_poll_latches_backend_wait_error(nccl_transport):
+    case = nccl_transport
+    handle = case.transport.submit_vote(StepControlVote(1))
+    case.work.is_completed.return_value = True
+    case.work.is_success = Mock(return_value=False)
+    case.work.wait.side_effect = RuntimeError("NCCL failure")
+    case.work.exception.side_effect = TypeError(
+        "Unable to convert function return value to a Python type! ... -> std::exception_ptr")
+    with pytest.raises(RuntimeError, match="^NCCL failure$") as caught:
+        case.transport.poll_commit(handle, step_id=1, previous_step_id=0)
+    assert caught.value is case.work.wait.side_effect
+    assert case.transport._failed is True and case.transport._pending is None
+    assert handle.commit is None
+    case.work.wait.assert_called_once_with(timedelta(0))
+    case.work.exception.assert_not_called()
 
 
 @pytest.mark.parametrize("boundary", [False, True], ids=["per_step", "boundary_fence"])

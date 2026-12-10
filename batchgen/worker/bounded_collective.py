@@ -6,6 +6,8 @@ host-readable only after Work completion and, on CUDA, an ordered event.
 
 from __future__ import annotations
 
+import datetime
+import inspect
 import json
 import pickle
 import time
@@ -20,7 +22,8 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (),
     "reads": (
         "host_tensor.to", "host_tensor.pin_memory", "input_tensor.device", "tensor.device",
-        "work.block_current_stream", "work.exception", "work.is_completed", "work.wait",
+        "work.block_current_stream", "work.exception", "work.is_completed", "work.is_success",
+        "work.wait",
     ),
     "writes": ("object_list[]",),
     "writes_via_local": (),
@@ -52,11 +55,40 @@ def make_wait_probe(phase, *, deadline_check=None, shutdown_probe=None):
 
 
 def check_dist_work_error(work) -> None:
-    if (callable(getattr(work, "is_completed", None)) and work.is_completed()
-            and callable(getattr(work, "exception", None))):
-        exc = work.exception()
-        if exc is not None:
+    if not callable(getattr(work, "is_completed", None)) or not work.is_completed():
+        return
+    if not callable(getattr(work, "is_success", None)):
+        if callable(getattr(work, "exception", None)):
+            exc = work.exception()
+            if exc is not None:
+                raise exc
+        return
+    # PyTorch 2.9 cannot convert Work.exception()'s std::exception_ptr to Python.
+    if work.is_success():
+        return
+    if callable(getattr(work, "wait", None)):
+        try:
+            work.wait(datetime.timedelta(0))
+        except TypeError as wait_error:
+            if hasattr(dist, "Work") and isinstance(work, dist.Work):
+                raise
+            # Only retry doubles whose wait cannot accept a positional timeout.
+            try:
+                params = inspect.signature(work.wait).parameters.values()
+            except (TypeError, ValueError):
+                raise wait_error from None
+            if any(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+                   for p in params):
+                raise
+            work.wait()
+    if callable(getattr(work, "exception", None)):
+        try:
+            exc = work.exception()
+        except TypeError as exc:
+            raise RuntimeError("distributed collective work failed") from exc
+        if isinstance(exc, BaseException):
             raise exc
+    raise RuntimeError("distributed collective work failed")
 
 
 def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None) -> bool:

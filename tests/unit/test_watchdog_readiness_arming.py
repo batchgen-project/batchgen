@@ -1085,6 +1085,10 @@ def test_launch_server_normalizes_payload_and_shutdown_escalation(http_server, m
             calls.append("payload.__int__")
             raise AssertionError("must not convert an exit payload")
 
+        def __bool__(self):
+            calls.append("payload.__bool__")
+            raise AssertionError("must not call __bool__")
+
     payload = {"huge_positive": 1 << 100, "huge_negative": -(1 << 100),
                "status_3": 3}.get(kind, Payload())
     expected = 3 if kind == "status_3" else 1
@@ -1111,8 +1115,8 @@ def test_launch_server_normalizes_payload_and_shutdown_escalation(http_server, m
     resolved = finalizer.call_args.kwargs["exit_code_resolver"]()
     assert type(resolved) is int and resolved == expected
 
-    # Exercise the actual guard even if another caller recorded an unsafe int.
-    monkeypatch.setattr(http_server, "last_recorded_exit_code", lambda: 1 << 100)
+    # Exercise the guard even if the resolver returns an unnormalized payload.
+    monkeypatch.setattr(http_server, "last_recorded_exit_code", lambda: payload)
     monkeypatch.setattr(http_server, "_SHUTDOWN_HARD_EXIT_TIMEOUT_S", 0)
     monkeypatch.setattr(http_server, "_SHUTDOWN_ESCALATION_POLL_S", 0)
 
@@ -1123,7 +1127,8 @@ def test_launch_server_normalizes_payload_and_shutdown_escalation(http_server, m
     with pytest.raises(SystemExit) as escalated:
         threads.call_args.kwargs["target"]()
     assert type(escalated.value.code) is int
-    assert escalated.value.code == 1
+    assert escalated.value.code == expected
+    assert calls == []
 
 
 def test_lifespan_retains_real_storage_ownership_after_gc(http_server, monkeypatch, tmp_path):
@@ -1266,7 +1271,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-test_file, marker_dir, sink, wedge, port, failed = sys.argv[1:]
+test_file, marker_dir, sink, wedge, port, failed, candidate = sys.argv[1:]
 markers = Path(marker_dir)
 namespace = runpy.run_path(test_file)
 patch = pytest.MonkeyPatch()
@@ -1441,7 +1446,10 @@ def create_app(*args):
 http.create_app = create_app
 if wedge == "eventlog_false":
     eventlog.shutdown = lambda timeout_s: False
-if wedge not in ("none", "eventlog_false", "startup_race"):
+if candidate:
+    http._SHUTDOWN_HARD_EXIT_TIMEOUT_S = 0.2
+    http._SHUTDOWN_ESCALATION_POLL_S = 0.02
+elif wedge not in ("none", "eventlog_false", "startup_race"):
     http._SHUTDOWN_HARD_EXIT_TIMEOUT_S = 0.4
     http._SHUTDOWN_ESCALATION_POLL_S = 0.05
 original_handlers = {sig: signal.getsignal(sig)
@@ -1463,6 +1471,12 @@ for name in ("LaunchReadinessError", "RuntimePreflightError", "HostMemoryPlanErr
     entry_globals[name] = type(name, (Exception,), {})
 exec(compile(entry_tree, str(entrypoint), "exec"), entry_globals)
 with process.recording_exit():
+    if candidate:
+        class BadBoolInt(int):
+            def __bool__(self):
+                raise AssertionError("must not call __bool__")
+
+        process.record_exit_code(BadBoolInt(7) if candidate == "bad-bool" else int(candidate))
     try:
         entry_globals["_serve"](args)
     finally:
@@ -1492,7 +1506,7 @@ if wedge == "post_return":
 
 
 def _run_launch_shutdown(tmp_path, *, sink="lock", wedge="none", exit_budget,
-                         sig=signal.SIGQUIT, failed=False, ready_budget=15):
+                         sig=signal.SIGQUIT, failed=False, ready_budget=15, candidate=""):
     import socket
     import urllib.error
     import urllib.request
@@ -1502,7 +1516,7 @@ def _run_launch_shutdown(tmp_path, *, sink="lock", wedge="none", exit_budget,
         port = reservation.getsockname()[1]
     proc = subprocess.Popen(
         [sys.executable, "-c", _LAUNCH_SHUTDOWN_SCRIPT, str(Path(__file__).resolve()),
-         str(tmp_path), sink, wedge, str(port), "yes" if failed else "no"],
+         str(tmp_path), sink, wedge, str(port), "yes" if failed else "no", candidate],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
@@ -1612,6 +1626,19 @@ def test_non_signal_teardown_hang_arms_shutdown_guard(tmp_path):
     result = _run_launch_shutdown(tmp_path, sink="eventlog", wedge="startup_worker",
                                   sig=None, exit_budget=5)
     assert result[0] == 1, result
+    assert (tmp_path / "worker").exists()
+    assert not (tmp_path / "natural_exit").exists()
+
+
+@pytest.mark.parametrize("candidate, expected", [
+    ("256", 1), ("-256", 1), (str(-(1 << 31)), 1), ("0", 1), ("7", 7), ("bad-bool", 1),
+])
+def test_non_signal_shutdown_escalation_parent_status(tmp_path, candidate, expected):
+    status, _, stderr = _run_launch_shutdown(
+        tmp_path, sink="eventlog", wedge="startup_worker", sig=None,
+        exit_budget=5, candidate=candidate,
+    )
+    assert status == expected, stderr
     assert (tmp_path / "worker").exists()
     assert not (tmp_path / "natural_exit").exists()
 
