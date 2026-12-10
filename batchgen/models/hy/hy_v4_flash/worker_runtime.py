@@ -226,8 +226,13 @@ class FlashWorkerModel(nn.Module):
                 raise RuntimeError(
                     f"Flash local batch {n} exceeded boundary-synced max {self._synced_max_n}"
                 )
+            synthesized_max = self._boundary_max_seqlen + self._steps_since_boundary
+            if max_seqlen > synthesized_max:
+                raise RuntimeError(
+                    f"Flash local max_seqlen {max_seqlen} exceeded boundary-synced max {synthesized_max}"
+                )
             n = self._synced_max_n
-            max_seqlen = self._boundary_max_seqlen + self._steps_since_boundary
+            max_seqlen = synthesized_max
             self._steps_since_boundary += 1
         for width in self.widths:
             if n <= width:

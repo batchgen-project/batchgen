@@ -148,6 +148,8 @@ class FlashHostPages:
             return
         if not hasattr(self, "address"):
             raise RuntimeError("Flash host arena must be device-mapped before CUDA restore")
+        if self.record_bytes % 8 != 0:
+            raise ValueError(f"Flash CUDA arena record_bytes={self.record_bytes} must be 8-byte aligned")
         page_tokens = self.page_tokens
         page_groups = page_tokens // 4
         # Vectorized host-side length verification (no per-page .item() loop or tensor clones).
@@ -193,19 +195,20 @@ class FlashHostPages:
             if max_groups > 0:
                 restore_index_groups_kernel[(n, max_groups)](
                     self.address, pool.data, host_dev, group_dev, len_dev,
-                    HOST_COLS=max_hcols, GROUP_COLS=max_gcols,
-                    PAGE_GROUPS=page_groups, RECORD=self.record_bytes, LAYER=i,
+                    max_hcols, max_gcols, i,
+                    PAGE_GROUPS=page_groups, RECORD=self.record_bytes,
                 )
             restore_index_tail_kernel[(n,)](
                 self.address, pool.tail.device, host_dev, len_dev, slot_dev,
-                HOST_COLS=max_hcols, PAGE_TOKENS=page_tokens,
-                PAGE_GROUPS=page_groups, RECORD=self.record_bytes,
-                LAYERS=num_layers, LAYER=i,
+                max_hcols, i,
+                PAGE_TOKENS=page_tokens, PAGE_GROUPS=page_groups,
+                RECORD=self.record_bytes, LAYERS=num_layers,
             )
         restore_raw_history_kernel[(n,)](
             self.address, state.history.device, host_dev, len_dev, slot_dev,
-            HOST_COLS=max_hcols, PAGE_TOKENS=page_tokens,
-            RECORD=self.record_bytes, PAD_ID=int(state.history.pad_id),
+            max_hcols,
+            PAGE_TOKENS=page_tokens, RECORD=self.record_bytes,
+            PAD_ID=int(state.history.pad_id),
         )
 
     def store_prefill_batch_cuda(self, state, host_tables, group_tables, starts, ends,
@@ -221,6 +224,8 @@ class FlashHostPages:
             return
         if not hasattr(self, "address"):
             raise RuntimeError("Flash host arena must be device-mapped before CUDA store")
+        if self.record_bytes % 8 != 0:
+            raise ValueError(f"Flash CUDA arena record_bytes={self.record_bytes} must be 8-byte aligned")
         page_tokens = self.page_tokens
         page_groups = page_tokens // 4
         shifts = []
@@ -261,14 +266,14 @@ class FlashHostPages:
                 store_prefill_index_groups_kernel[(n, max_new_groups)](
                     self.address, pool.data, host_dev, group_dev,
                     starts_dev, ends_dev, shifts_dev,
-                    HOST_COLS=max_hcols, GROUP_COLS=max_gcols,
-                    PAGE_GROUPS=page_groups, RECORD=self.record_bytes, LAYER=i,
+                    max_hcols, max_gcols, i,
+                    PAGE_GROUPS=page_groups, RECORD=self.record_bytes,
                 )
             store_prefill_index_tail_kernel[(n,)](
                 self.address, pool.tail.device, host_dev, ends_dev, shifts_dev,
-                HOST_COLS=max_hcols, PAGE_TOKENS=page_tokens,
-                PAGE_GROUPS=page_groups, RECORD=self.record_bytes,
-                LAYERS=num_layers, LAYER=i,
+                max_hcols, i,
+                PAGE_TOKENS=page_tokens, PAGE_GROUPS=page_groups,
+                RECORD=self.record_bytes, LAYERS=num_layers,
             )
         # Single stream sync makes all zero-copy GPU->host writes visible before
         # updating host page raw_ids and lengths.

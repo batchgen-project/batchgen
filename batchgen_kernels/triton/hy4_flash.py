@@ -115,20 +115,19 @@ def commit_raw_history_kernel(ARENA, HISTORY, IDS, POS, STATE_SLOT, HOST_PAGE,
 
 @triton.jit
 def restore_index_groups_kernel(ARENA, POOL, HOST_TABLE, GROUP_TABLE, LENGTHS,
-                                HOST_COLS: tl.constexpr, GROUP_COLS: tl.constexpr,
-                                PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr,
-                                LAYER: tl.constexpr):
+                                host_cols, group_cols, layer,
+                                PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr):
     """Restore one DSA layer's compressed groups directly from zero-copy host arena."""
     seq = tl.program_id(0)
     g = tl.program_id(1)
     n_groups = tl.load(LENGTHS + seq) // 4
     if g >= n_groups:
         return
-    hp = tl.load(HOST_TABLE + seq * HOST_COLS + g // PAGE_GROUPS).to(tl.int64)
-    dp = tl.load(GROUP_TABLE + seq * GROUP_COLS + g // 64).to(tl.int64)
+    hp = tl.load(HOST_TABLE + seq * host_cols + g // PAGE_GROUPS).to(tl.int64)
+    dp = tl.load(GROUP_TABLE + seq * group_cols + g // 64).to(tl.int64)
     if hp < 0 or dp < 0:
         return
-    src = ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + (LAYER * PAGE_GROUPS + g % PAGE_GROUPS) * 132
+    src = ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + (layer * PAGE_GROUPS + g % PAGE_GROUPS) * 132
     dst = POOL + dp * (64 * 132)
     col = tl.arange(0, 128)
     tl.store(dst + (g % 64) * 128 + col, tl.load(src + col))
@@ -138,9 +137,9 @@ def restore_index_groups_kernel(ARENA, POOL, HOST_TABLE, GROUP_TABLE, LENGTHS,
 
 @triton.jit
 def restore_index_tail_kernel(ARENA, RING, HOST_TABLE, LENGTHS, STATE_SLOTS,
-                              HOST_COLS: tl.constexpr, PAGE_TOKENS: tl.constexpr,
-                              PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr,
-                              LAYERS: tl.constexpr, LAYER: tl.constexpr):
+                              host_cols, layer,
+                              PAGE_TOKENS: tl.constexpr, PAGE_GROUPS: tl.constexpr,
+                              RECORD: tl.constexpr, LAYERS: tl.constexpr):
     """Restore one DSA layer's 4-row partial tail directly from zero-copy host arena."""
     seq = tl.program_id(0)
     slot = tl.load(STATE_SLOTS + seq).to(tl.int64)
@@ -149,35 +148,36 @@ def restore_index_tail_kernel(ARENA, RING, HOST_TABLE, LENGTHS, STATE_SLOTS,
     length = tl.load(LENGTHS + seq)
     k = tl.arange(0, 1024)
     mask = k < 524
+    val = tl.zeros((1024,), dtype=tl.float32)
     if length > 0 and (length % 4) != 0:
         last_idx = (length - 1) // PAGE_TOKENS
-        hp = tl.load(HOST_TABLE + seq * HOST_COLS + last_idx).to(tl.int64)
-        tails = (ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + LAYERS * PAGE_GROUPS * 132).to(tl.pointer_type(tl.float32))
-        val = tl.load(tails + LAYER * 524 + k, mask=mask, other=0.0)
-    else:
-        val = tl.zeros((1024,), dtype=tl.float32)
+        hp = tl.load(HOST_TABLE + seq * host_cols + last_idx).to(tl.int64)
+        if hp >= 0:
+            tails = (ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + LAYERS * PAGE_GROUPS * 132).to(tl.pointer_type(tl.float32))
+            val = tl.load(tails + layer * 524 + k, mask=mask, other=0.0)
     tl.store(RING + slot * 524 + k, val, mask=mask)
 
 
 @triton.jit
 def restore_raw_history_kernel(ARENA, HISTORY, HOST_TABLE, LENGTHS, STATE_SLOTS,
-                               HOST_COLS: tl.constexpr, PAGE_TOKENS: tl.constexpr,
-                               RECORD: tl.constexpr, PAD_ID: tl.constexpr):
+                               host_cols,
+                               PAGE_TOKENS: tl.constexpr, RECORD: tl.constexpr,
+                               PAD_ID: tl.constexpr):
     """Restore 2-token raw Engram history for all fresh sequences in one launch."""
     seq = tl.program_id(0)
     slot = tl.load(STATE_SLOTS + seq).to(tl.int64)
     if slot < 0:
         return
     length = tl.load(LENGTHS + seq)
+    id0 = tl.full((), PAD_ID, dtype=tl.int64)
+    id1 = tl.full((), PAD_ID, dtype=tl.int64)
     if length > 0:
         last_idx = (length - 1) // PAGE_TOKENS
-        hp = tl.load(HOST_TABLE + seq * HOST_COLS + last_idx).to(tl.int64)
-        base = (ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD).to(tl.pointer_type(tl.int64))
-        id0 = tl.load(base + 1)
-        id1 = tl.load(base + 2)
-    else:
-        id0 = PAD_ID
-        id1 = PAD_ID
+        hp = tl.load(HOST_TABLE + seq * host_cols + last_idx).to(tl.int64)
+        if hp >= 0:
+            base = (ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD).to(tl.pointer_type(tl.int64))
+            id0 = tl.load(base + 1)
+            id1 = tl.load(base + 2)
     tl.store(HISTORY + 2 * slot, id0)
     tl.store(HISTORY + 2 * slot + 1, id1)
 
@@ -185,9 +185,8 @@ def restore_raw_history_kernel(ARENA, HISTORY, HOST_TABLE, LENGTHS, STATE_SLOTS,
 @triton.jit
 def store_prefill_index_groups_kernel(ARENA, POOL, HOST_TABLE, GROUP_TABLE,
                                       STARTS, ENDS, SHIFTS,
-                                      HOST_COLS: tl.constexpr, GROUP_COLS: tl.constexpr,
-                                      PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr,
-                                      LAYER: tl.constexpr):
+                                      host_cols, group_cols, layer,
+                                      PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr):
     """Store one DSA layer's newly computed prefill groups directly into host arena."""
     seq = tl.program_id(0)
     rel_g = tl.program_id(1)
@@ -198,12 +197,12 @@ def store_prefill_index_groups_kernel(ARENA, POOL, HOST_TABLE, GROUP_TABLE,
         return
     shift_g = tl.load(SHIFTS + seq) // 4
     dst_g = g - shift_g
-    hp = tl.load(HOST_TABLE + seq * HOST_COLS + dst_g // PAGE_GROUPS).to(tl.int64)
-    dp = tl.load(GROUP_TABLE + seq * GROUP_COLS + g // 64).to(tl.int64)
+    hp = tl.load(HOST_TABLE + seq * host_cols + dst_g // PAGE_GROUPS).to(tl.int64)
+    dp = tl.load(GROUP_TABLE + seq * group_cols + g // 64).to(tl.int64)
     if hp < 0 or dp < 0:
         return
     src = POOL + dp * (64 * 132)
-    dst = ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + (LAYER * PAGE_GROUPS + dst_g % PAGE_GROUPS) * 132
+    dst = ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + (layer * PAGE_GROUPS + dst_g % PAGE_GROUPS) * 132
     col = tl.arange(0, 128)
     tl.store(dst + col, tl.load(src + (g % 64) * 128 + col))
     scale = tl.load((src + 8192).to(tl.pointer_type(tl.float32)) + g % 64)
@@ -212,9 +211,9 @@ def store_prefill_index_groups_kernel(ARENA, POOL, HOST_TABLE, GROUP_TABLE,
 
 @triton.jit
 def store_prefill_index_tail_kernel(ARENA, RING, HOST_TABLE, ENDS, SHIFTS,
-                                    HOST_COLS: tl.constexpr, PAGE_TOKENS: tl.constexpr,
-                                    PAGE_GROUPS: tl.constexpr, RECORD: tl.constexpr,
-                                    LAYERS: tl.constexpr, LAYER: tl.constexpr):
+                                    host_cols, layer,
+                                    PAGE_TOKENS: tl.constexpr, PAGE_GROUPS: tl.constexpr,
+                                    RECORD: tl.constexpr, LAYERS: tl.constexpr):
     """Store one DSA layer's partial prefill endpoint tail directly into host arena."""
     seq = tl.program_id(0)
     end = tl.load(ENDS + seq)
@@ -222,14 +221,14 @@ def store_prefill_index_tail_kernel(ARENA, RING, HOST_TABLE, ENDS, SHIFTS,
         return
     shift = tl.load(SHIFTS + seq)
     last_idx = (end - shift - 1) // PAGE_TOKENS
-    hp = tl.load(HOST_TABLE + seq * HOST_COLS + last_idx).to(tl.int64)
+    hp = tl.load(HOST_TABLE + seq * host_cols + last_idx).to(tl.int64)
     if hp < 0:
         return
     k = tl.arange(0, 1024)
     mask = k < 524
-    raw = tl.load(RING + seq.to(tl.int64) * 524 + k, mask=mask, other=0.0)
+    raw = tl.load(RING + seq * 524 + k, mask=mask, other=0.0)
     tails = (ARENA.to(tl.pointer_type(tl.uint8)) + hp * RECORD + 24 + LAYERS * PAGE_GROUPS * 132).to(tl.pointer_type(tl.float32))
-    tl.store(tails + LAYER * 524 + k, raw, mask=mask)
+    tl.store(tails + layer * 524 + k, raw, mask=mask)
 
 
 @triton.jit
@@ -319,7 +318,7 @@ def fp8_contig_offsets_kernel(COUNTS, CURSOR, EXPERTS: tl.constexpr, ALIGN: tl.c
     idx = tl.arange(0, BLOCK)
     count = tl.load(COUNTS + idx, idx < EXPERTS, 0)
     length = tl.cdiv(count, ALIGN) * ALIGN
-    tl.store(CURSOR + idx, tl.cumsum(length) - length, idx < EXPERTS)
+    tl.store(CURSOR + idx, tl.cumsum(length, axis=0) - length, idx < EXPERTS)
 
 
 @triton.jit
@@ -347,10 +346,11 @@ def fp8_contig_gather_kernel(X, SOURCES, LAYOUT, RESULT, STRIDE_X, H: tl.constex
 @triton.jit
 def fp8_contig_clamped_swiglu_kernel(PAIR, LAYOUT, OUT, N: tl.constexpr, LIMIT: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    if tl.load(LAYOUT + row) < 0:
-        return
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = col < N
+    if tl.load(LAYOUT + row) < 0:
+        tl.store(OUT + row * N + col, tl.zeros((BLOCK,), dtype=OUT.dtype.element_ty), mask)
+        return
     gate = tl.minimum(tl.load(PAIR + row * (2 * N) + col, mask, 0.0).to(tl.float32), LIMIT)
     up = tl.load(PAIR + row * (2 * N) + N + col, mask, 0.0).to(tl.float32)
     up = tl.maximum(-LIMIT, tl.minimum(up, LIMIT))

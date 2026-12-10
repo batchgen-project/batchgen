@@ -75,9 +75,10 @@ def _grouped_fp8_masked(x, weights, ids, experts):
     fp8_min = float(torch.finfo(torch.float8_e4m3fn).min)
     x_fp8 = torch.empty((e_local, max_m, h), dtype=torch.float8_e4m3fn, device=x.device)
     x_scale_mn = torch.empty((e_local, h // 128, max_m), dtype=torch.float32, device=x.device)
+    x_c = x.contiguous()
     fp8_masked_gather_quant_kernel[(h // 128, rows_per_launch, e_local)](
-        x.contiguous(), sources, masked_m, x_fp8, x_scale_mn,
-        x.stride(0), H=h, MAX_M=max_m, NUM_GROUPS=h // 128,
+        x_c, sources, masked_m, x_fp8, x_scale_mn,
+        x_c.stride(0), H=h, MAX_M=max_m, NUM_GROUPS=h // 128,
         FP8_MAX=fp8_max, FP8_MIN=fp8_min, BLOCK_K=128, num_warps=4,
     )
     pair = torch.empty((e_local, max_m, 2 * n), dtype=torch.bfloat16, device=x.device)
@@ -141,9 +142,10 @@ def _grouped_fp8_contiguous(x, weights, ids, experts):
                                     BLOCK=max(2, triton.next_power_of_2(e_local)))
     fp8_contig_route_kernel[grid](ids_c, cursor, positions, layout, sources, slots,
                                   EXPERTS=e_local, TOPK=topk, TILE=128)
+    x_c = x.contiguous()
     gathered = torch.empty((rows, h), dtype=x.dtype, device=x.device)
     fp8_contig_gather_kernel[(rows, triton.cdiv(h, 256))](
-        x.contiguous(), sources, layout, gathered, x.stride(0), H=h, BLOCK=256,
+        x_c, sources, layout, gathered, x_c.stride(0), H=h, BLOCK=256,
     )
     gemm = deep_gemm.m_grouped_fp8_gemm_nt_contiguous
     aq = act_quant(gathered, block_size=align, scale_tma_aligned=True)

@@ -940,3 +940,84 @@ def test_fused_ihc_wrappers_match_eager_with_real_rmsnorm(tiny):
     torch.testing.assert_close(c_fused, c_eager, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(x2_fused, x2_eager, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(g2_fused, g2_eager, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Hopper FP8 masked vs contiguous parity requires CUDA")
+def test_hopper_fp8_masked_matches_contiguous():
+    from types import SimpleNamespace
+    from batchgen.models.hy.hy_v4_flash.serving_moe import _grouped_fp8_contiguous, _grouped_fp8_masked
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("DeepGEMM FP8 requires SM90")
+    torch.manual_seed(7)
+    e_local, h, n, m, k = 8, 256, 256, 24, 4
+    w13 = (torch.randn(e_local, 2 * n, h, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    w2 = (torch.randn(e_local, h, n, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    s13 = torch.full((e_local, (2 * n) // 128, h // 128), 0.25, device="cuda", dtype=torch.float32)
+    s2 = torch.full((e_local, h // 128, n // 128), 0.25, device="cuda", dtype=torch.float32)
+    experts = SimpleNamespace(
+        gate_up_proj=w13, gate_up_proj_scale_inv=s13,
+        down_proj=w2, down_proj_scale_inv=s2,
+    )
+    x = torch.randn(m, h, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(e_local, device="cuda")[:k] for _ in range(m)]).to(torch.int32)
+    weights = torch.softmax(torch.randn(m, k, device="cuda"), dim=-1)
+    out_masked = _grouped_fp8_masked(x, weights, ids, experts)
+    out_contig = _grouped_fp8_contiguous(x, weights, ids, experts)
+    torch.testing.assert_close(out_masked, out_contig, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Hopper CUDA arena round-trip requires CUDA")
+def test_hopper_arena_batch_store_restore_parity(tiny):
+    from batchgen.models.hy.hy_v4_flash.host_prefix import FlashHostPages
+    from batchgen.models.hy.hy_v4_flash.wrappers import PagedFlashBatch
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("Zero-copy arena kernels require SM90")
+    torch.manual_seed(11)
+    page_tokens = 64
+    layers = [i for i, kind in enumerate(tiny.layer_types) if kind == "dsa"]
+    device = torch.device("cuda:0")
+    src = PagedFlashBatch(tiny, [torch.empty((4, page_tokens, tiny.compressed_kv_dim),
+                                             dtype=torch.bfloat16, device=device)
+                                 for _ in tiny.layer_types], 4, 3, device)
+    dst = PagedFlashBatch(tiny, [torch.empty((4, page_tokens, tiny.compressed_kv_dim),
+                                             dtype=torch.bfloat16, device=device)
+                                 for _ in tiny.layer_types], 4, 3, device)
+    host_gpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
+    host_gpu.map_to_device(0)
+    host_cpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
+    for idx_i, layer in enumerate(layers):
+        src.pools[layer].data.copy_(torch.randint(1, 200, src.pools[layer].data.shape, dtype=torch.uint8, device=device))
+        src.pools[layer].tail.device.uniform_(-1.0, 1.0)
+    lengths = [67, 64, 0]
+    host_tables = [[0, 1], [2], []]
+    group_tables = [[0], [1], []]
+    cpu_ids = [torch.arange(10, 10 + l, dtype=torch.long) for l in lengths]
+    # Store non-empty sequences on both GPU and CPU paths
+    host_gpu.store_prefill_batch_cuda(
+        src, host_tables[:2], group_tables[:2], [0, 0], lengths[:2], [0, 0], cpu_ids[:2], device,
+    )
+    for row in range(2):
+        saved = src.checkpoint(row, lengths[row], group_tables[row])
+        host_cpu.store(host_tables[row], 0, lengths[row], 0, saved, cpu_ids[row])
+    assert torch.equal(host_gpu.data, host_cpu.data)
+    # Restore all 3 sequences (partial-tail, 4-aligned, empty) via GPU zero-copy path
+    dst_group_tables = [[2], [3], []]
+    host_gpu.restore_batch_cuda(dst, host_tables, dst_group_tables, lengths, [0, 1, 2], device)
+    torch.cuda.synchronize()
+    for row, length in enumerate(lengths):
+        expected = host_cpu.load(host_tables[row], length)
+        assert torch.equal(dst.history.device[row].cpu(), expected.raw_ids)
+        assert torch.equal(dst.history.host[row], expected.raw_ids)
+        for layer in layers:
+            pool = dst.pools[layer]
+            torch.testing.assert_close(pool.tail.device[:, row].cpu(), expected.tails[layer])
+            if length >= 4:
+                n_groups = length // 4
+                gpage = dst_group_tables[row][0]
+                got_keys = pool.keys[gpage, :n_groups].view(torch.uint8).cpu()
+                got_scales = pool.scales[gpage, :n_groups].cpu()
+                exp_bytes = expected.groups[layer][:n_groups]
+                assert torch.equal(got_keys, exp_bytes[:, :128])
+                assert torch.equal(got_scales.view(torch.uint8), exp_bytes[:, 128:])
