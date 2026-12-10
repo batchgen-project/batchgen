@@ -30,10 +30,14 @@ start disabled and count only inside decode loops.
 import ast
 import importlib.util
 import logging
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -44,8 +48,8 @@ WATCHDOG = ROOT / "batchgen" / "server" / "watchdog.py"
 # Small enough for fast tests, large enough that scheduler jitter on a loaded
 # CI host cannot starve a feeding loop past it.
 TIMEOUT = 0.5
-# The watchdog sleeps 5s between logging the timeout and signalling the
-# parent (watchdog.py), so a fire takes ~ TIMEOUT * 1.5 + 5s end to end.
+# Keep the original generous subprocess budget: diagnostics now have their
+# own deadline and the pre-kill grace is capped by the watchdog timeout.
 FIRE_BUDGET_S = TIMEOUT * 1.5 + 5.0 + 2.0
 
 
@@ -187,7 +191,7 @@ cohort.kill()
 cohort.wait()
 cohort = None
 
-# Restart window: longer than timeout + the watchdog's 5s pre-kill sleep, so
+# Restart window: longer than the watchdog's detection and diagnostic budgets, so
 # a watchdog that survived the teardown would land its SIGQUIT here (exit 9).
 time.sleep({window})
 
@@ -362,6 +366,7 @@ class _StubWatchdogRaw:
         watchdog_timeout,
         soft=False,
         dump_info=None,
+        diagnostic_timeout=None,
     ):
         self.debug_name = debug_name
         self.get_counter = get_counter
@@ -369,6 +374,7 @@ class _StubWatchdogRaw:
         self.watchdog_timeout = watchdog_timeout
         self.soft = soft
         self.dump_info = dump_info
+        self.diagnostic_timeout = diagnostic_timeout
 
 
 def _stubbed_watchdog_module():
@@ -453,7 +459,7 @@ spec.loader.exec_module(wd)
 
 class _StubRaw:
     def __init__(self, debug_name, get_counter, is_active, watchdog_timeout,
-                 soft=False, dump_info=None):
+                 soft=False, dump_info=None, diagnostic_timeout=None):
         self.debug_name = debug_name
 
 
@@ -492,3 +498,252 @@ def test_disable_checks_survive_python_O(tmp_path):
     )
 
     assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)
+
+
+# --------------------------------------------------------------------------- #
+#  diagnostics cannot prevent a hard watchdog from terminating its parent
+# --------------------------------------------------------------------------- #
+
+
+def _raw_without_thread(wd, monkeypatch, **kwargs):
+    # Only suppress the perpetual watchdog loop; diagnostic threads remain real.
+    with monkeypatch.context() as patch:
+        patch.setattr(wd.threading.Thread, "start", lambda self: None)
+        raw = wd.WatchdogRaw(
+            "bounded", lambda: 0, lambda: True,
+            kwargs.pop("watchdog_timeout", 0.02), **kwargs,
+        )
+    raw.parent_process = Mock()
+    return raw
+
+
+def _assert_sigquit_bounded(raw):
+    errors = []
+
+    def run():
+        try:
+            raw._watchdog_once()
+        except BaseException as exc:
+            errors.append(exc)
+
+    # A regression must fail the test within a second, not hang pytest itself.
+    runner = threading.Thread(target=run, daemon=True)
+    started = time.monotonic()
+    runner.start()
+    runner.join(timeout=0.9)
+    assert not runner.is_alive(), "watchdog failed to terminate within its budget"
+    assert time.monotonic() - started < 1.0
+    assert not errors, errors
+    raw.parent_process.send_signal.assert_called_once_with(signal.SIGQUIT)
+
+
+@pytest.mark.parametrize("failure", [
+    None,
+    subprocess.TimeoutExpired("py-spy", 0.03),
+    FileNotFoundError("py-spy missing"),
+    subprocess.CalledProcessError(1, "py-spy", stderr="permission denied"),
+    RuntimeError("pyspy exploded"),
+])
+def test_pyspy_uses_direct_argv_and_bounded_subprocess(monkeypatch, caplog, failure):
+    wd = _load_watchdog_module()
+    monkeypatch.setattr(wd.psutil, "Process", Mock(return_value=SimpleNamespace(pid=123)))
+    run = Mock(return_value=SimpleNamespace(stdout="stack trace"), side_effect=failure)
+    monkeypatch.setattr(wd.subprocess, "run", run)
+
+    with caplog.at_level(logging.ERROR):
+        wd.pyspy_dump_schedulers(timeout=0.03)
+
+    run.assert_called_once_with(
+        ["py-spy", "dump", "--native", "--pid", "123"],
+        shell=False, capture_output=True, text=True, check=True, timeout=0.03,
+    )
+    assert caplog.records
+    assert all(record.levelno == logging.ERROR for record in caplog.records)
+    assert (str(failure) if failure else "stack trace") in caplog.text or (
+        isinstance(failure, subprocess.CalledProcessError)
+        and failure.stderr in caplog.text
+    )
+
+
+@pytest.mark.parametrize("diagnostic", ["pyspy_dump_schedulers", "dump_info", "both"])
+@pytest.mark.parametrize("failure", ["hang", "raise"])
+def test_diagnostic_failure_cannot_block_sigquit(monkeypatch, caplog, diagnostic, failure):
+    wd = _load_watchdog_module()
+    release = threading.Event()
+    diagnostic_threads = []
+
+    def broken():
+        diagnostic_threads.append(threading.current_thread())
+        if failure == "raise":
+            raise RuntimeError("pyspy exploded" if diagnostic == "pyspy_dump_schedulers"
+                               else "dump_info exploded")
+        release.wait()  # No timeout: only test cleanup can release this diagnostic.
+
+    monkeypatch.setattr(
+        wd, "pyspy_dump_schedulers",
+        broken if diagnostic in ("pyspy_dump_schedulers", "both") else lambda: None,
+    )
+    raw = _raw_without_thread(
+        wd, monkeypatch, diagnostic_timeout=0.03,
+        dump_info=broken if diagnostic in ("dump_info", "both") else None,
+    )
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        time.sleep(seconds)
+
+    monkeypatch.setattr(wd, "time", SimpleNamespace(
+        perf_counter=time.perf_counter, sleep=sleep,
+    ))
+    try:
+        with caplog.at_level(logging.ERROR):
+            _assert_sigquit_bounded(raw)
+        assert diagnostic_threads
+        assert all(thread.daemon for thread in diagnostic_threads)
+        assert all(thread.name.startswith("watchdog-diag-") for thread in diagnostic_threads)
+        assert ("timed out after 0.03s; proceeding" if failure == "hang"
+                else "exploded") in caplog.text
+        # Polling sleeps use timeout / 2; only the termination grace uses timeout.
+        assert (raw.watchdog_timeout in sleeps) == (failure == "raise")
+    finally:
+        release.set()
+        for thread in diagnostic_threads:
+            thread.join(timeout=1)
+
+
+@pytest.mark.parametrize("value", [
+    float("nan"), float("inf"), float("-inf"), 0, -1, True, False, "0.1",
+])
+@pytest.mark.parametrize("factory", ["raw", "create", "real", "disabled", "pyspy", "runner"])
+def test_diagnostic_timeout_rejected_before_side_effects(monkeypatch, factory, value):
+    wd = _load_watchdog_module()
+    thread = Mock(side_effect=AssertionError("thread created before validation"))
+    run = Mock(side_effect=AssertionError("subprocess started before validation"))
+    monkeypatch.setattr(wd.threading, "Thread", thread)
+    monkeypatch.setattr(wd.subprocess, "run", run)
+    field = "timeout" if factory in ("pyspy", "runner") else "diagnostic_timeout"
+    with pytest.raises(ValueError, match=field):
+        if factory == "raw":
+            wd.WatchdogRaw("invalid", lambda: 0, lambda: True, 1,
+                           diagnostic_timeout=value)
+        elif factory == "pyspy":
+            wd.pyspy_dump_schedulers(timeout=value)
+        elif factory == "runner":
+            wd._run_bounded_diagnostic("invalid", "test", lambda: None, timeout=value)
+        else:
+            create = wd._WatchdogReal if factory == "real" else wd.Watchdog.create
+            create("invalid", None if factory == "disabled" else 1,
+                   diagnostic_timeout=value)
+    thread.assert_not_called()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("watchdog_timeout,diagnostic_timeout,expected", [
+    (0.02, None, 0.02), (30, None, 5.0), (0.02, 0.1, 0.1),
+])
+@pytest.mark.parametrize("factory", ["raw", "create", "real"])
+def test_diagnostic_budget_defaults_and_forwarding(
+    monkeypatch, factory, watchdog_timeout, diagnostic_timeout, expected,
+):
+    wd = _load_watchdog_module()
+    monkeypatch.setattr(wd.threading.Thread, "start", lambda self: None)
+    dump = lambda: "debug info"
+    if factory == "raw":
+        raw = wd.WatchdogRaw("budget", lambda: 0, lambda: True,
+                             watchdog_timeout, True, dump,
+                             diagnostic_timeout=diagnostic_timeout)
+    else:
+        create = wd.Watchdog.create if factory == "create" else wd._WatchdogReal
+        raw = create("budget", watchdog_timeout, True, 0, dump,
+                     diagnostic_timeout=diagnostic_timeout)._raw
+    assert raw.diagnostic_timeout == expected
+    assert isinstance(raw.diagnostic_timeout, float)
+    assert raw.dump_info is dump
+    assert raw.soft
+
+
+@pytest.mark.parametrize("accepts_timeout", [False, True])
+def test_pyspy_internal_typeerror_is_logged_without_retry(monkeypatch, caplog, accepts_timeout):
+    wd = _load_watchdog_module()
+    calls = []
+
+    def with_timeout(*, timeout):
+        calls.append(timeout)
+        raise TypeError("inside pyspy")
+
+    def without_timeout():
+        calls.append(None)
+        raise TypeError("inside pyspy")
+
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers",
+                        with_timeout if accepts_timeout else without_timeout)
+    raw = _raw_without_thread(wd, monkeypatch, diagnostic_timeout=0.03)
+    with caplog.at_level(logging.ERROR):
+        _assert_sigquit_bounded(raw)
+    assert calls == [0.03 if accepts_timeout else None]
+    assert "inside pyspy" in caplog.text
+
+
+@pytest.mark.parametrize("watchdog_timeout,grace", [(0.02, 0.02), (30, 5.0)])
+def test_successful_diagnostics_log_result_and_keep_capped_grace(
+    monkeypatch, caplog, watchdog_timeout, grace,
+):
+    wd = _load_watchdog_module()
+    raw = _raw_without_thread(wd, monkeypatch, watchdog_timeout=watchdog_timeout,
+                              dump_info=lambda: "saved diagnostic info")
+    pyspy = Mock()
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers", pyspy)
+    sleep = Mock()
+    monkeypatch.setattr(wd, "time", SimpleNamespace(
+        perf_counter=iter([0, watchdog_timeout + 1]).__next__, sleep=sleep,
+    ))
+    with caplog.at_level(logging.ERROR):
+        raw._watchdog_once()
+    pyspy.assert_called_once_with(timeout=raw.diagnostic_timeout)
+    assert "saved diagnostic info" in caplog.text
+    sleep.assert_called_once_with(grace)
+    raw.parent_process.send_signal.assert_called_once_with(signal.SIGQUIT)
+
+
+@pytest.mark.parametrize("failure", ["logger", "stderr", "stdout", "grace"])
+def test_reporting_or_grace_failure_still_sends_sigquit(monkeypatch, failure):
+    wd = _load_watchdog_module()
+    raw = _raw_without_thread(wd, monkeypatch)
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers", lambda: None)
+    sleep = Mock(side_effect=RuntimeError("grace failed") if failure == "grace" else None)
+    monkeypatch.setattr(wd, "time", SimpleNamespace(
+        perf_counter=iter([0, 1]).__next__, sleep=sleep,
+    ))
+    if failure == "logger":
+        monkeypatch.setattr(wd, "logger", Mock(error=Mock(side_effect=RuntimeError("log failed"))))
+    elif failure in ("stderr", "stdout"):
+        streams = SimpleNamespace(stderr=Mock(), stdout=Mock())
+        getattr(streams, failure).flush.side_effect = ValueError("closed stream")
+        monkeypatch.setattr(wd, "sys", streams)
+    if failure in ("logger", "grace"):
+        with pytest.raises(RuntimeError, match="failed"):
+            raw._watchdog_once()
+    else:
+        raw._watchdog_once()
+        streams.stderr.flush.assert_called_once_with()
+        streams.stdout.flush.assert_called_once_with()
+    raw.parent_process.send_signal.assert_called_once_with(signal.SIGQUIT)
+
+
+@pytest.mark.parametrize("soft", [False, True])
+def test_soft_watchdog_and_already_exited_parent(monkeypatch, soft):
+    wd = _load_watchdog_module()
+    raw = _raw_without_thread(wd, monkeypatch, soft=soft)
+    raw.parent_process.send_signal.side_effect = wd.psutil.NoSuchProcess(123)
+    monkeypatch.setattr(wd, "pyspy_dump_schedulers", lambda: None)
+    sleep = Mock()
+    monkeypatch.setattr(wd, "time", SimpleNamespace(
+        perf_counter=iter([0, 1]).__next__, sleep=sleep,
+    ))
+    raw._watchdog_once()
+    if soft:
+        sleep.assert_not_called()
+        raw.parent_process.send_signal.assert_not_called()
+    else:
+        raw.parent_process.send_signal.assert_called_once_with(signal.SIGQUIT)
