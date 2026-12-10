@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import logging
 import os
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from threading import Event
 from types import SimpleNamespace
 from typing import Callable, Optional
 
@@ -761,6 +763,109 @@ def test_multirank_probe_forward_failure_propagates_before_capture(monkeypatch, 
     assert events == (["consensus", "forward"] if prepared else ["forward"])
     assert slots.snapshot() == initial_slots
     assert worker.startup_transient is None
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_probe_publishes_before_paused_root_handler(monkeypatch, caplog, refused):
+    from batchgen.attention.mla import sparse_dispatch
+    from tests.models.test_kimi_verify_graph import graph_fixture
+    from tests.unit.test_glm5_startup_probe import glm_moe_first_gather
+
+    runner = graph_fixture(monkeypatch).runner
+    runner.prepare_capture()
+    glm_forward = glm_moe_first_gather(monkeypatch)
+    monkeypatch.setattr(sparse_dispatch, "_ANNOUNCED", set())
+    monkeypatch.setattr(sparse_dispatch, "_BACKEND", "fa3")
+    query = SimpleNamespace(shape=(1, 1, 2, 4))
+    rows = SimpleNamespace(shape=(1, 3))
+
+    def warmup(buckets):
+        sparse_dispatch._announce("decode", query, rows)
+        glm_forward()
+
+    monkeypatch.setattr(runner.graphs, "warmup_and_capture_buckets", warmup)
+    captured, gather_done, paused, unblock = Event(), Event(), Event(), Event()
+    world, gloo = object(), object()
+    groups = []
+
+    def new_group(*, backend):
+        groups.append(backend)
+        return gloo
+
+    def gather(out, payload, *, group):
+        assert group is gloo
+        out[:] = [payload, payload]
+        if isinstance(payload, list):
+            assert captured.is_set()
+            gather_done.set()
+
+    dist = SimpleNamespace(
+        is_initialized=lambda: True, group=SimpleNamespace(WORLD=world), new_group=new_group,
+        get_backend=lambda group: "nccl" if group is world else "gloo", all_gather_object=gather,
+    )
+    monkeypatch.setattr(st, "dist", dist)
+    monkeypatch.setattr(st, "_probe_gloo_group", None)
+    cuda = FakeCuda()
+    peaks = iter((0, 0, 4 * MiB))
+
+    @contextmanager
+    def prepare(padding_bsz):
+        if refused:
+            raise RuntimeError("local preparation refused")
+        yield lambda: cuda.transient(next(peaks))
+
+    def capture():
+        logging.info("CUDA graph bucket sizes: [1, 2, 4]")
+        runner.capture()
+        runner.log_capture_summary()
+        captured.set()
+
+    worker = _worker(K3, retains_decode=True, graphs=True, cuda=cuda, dist=dist)
+    worker.world_size, worker._phase, worker._decode_padding_bsz = 2, "decode", 4
+    worker.parallel_manager.prepare_startup_decode_probe = prepare
+    records = []
+
+    class PausedHandler(logging.Handler):
+        def emit(self, record):
+            records.append((record, gather_done.is_set()))
+            paused.set()
+            unblock.wait()
+
+    caplog.set_level(logging.INFO)
+    root = logging.getLogger()
+    handler = PausedHandler()
+    root.addHandler(handler)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as thread:
+            task = thread.submit(worker._probe_startup_transient, seam="startup", capture=capture)
+            try:
+                assert gather_done.wait(timeout=2.0)
+                assert paused.wait(timeout=2.0)
+                assert captured.is_set()
+                eager, graph = worker.startup_transient
+                assert (eager["unavailable"] is not None) == refused
+                assert graph["unavailable"] is None
+            finally:
+                unblock.set()
+            task.result(timeout=2.0)
+    finally:
+        root.removeHandler(handler)
+
+    assert groups == ["gloo"]
+    assert all(after_gather for _, after_gather in records)
+    diagnostic, buckets, sparse, glm, pool, memory, rank, deployment = [r.getMessage() for r, _ in records]
+    if refused:
+        assert "rank 0: probe prepare failed (RuntimeError)" in diagnostic
+        assert str(records[0][0].exc_info[1]) == "local preparation refused"
+    else:
+        assert "eager probe is not deterministic" in diagnostic
+    assert buckets == "CUDA graph bucket sizes: [1, 2, 4]"
+    assert sparse.startswith("[sparse-mla] first sparse decode")
+    assert glm.startswith("[Glm5MoE] HOT PATH: dispatch_scatter_ragged")
+    assert pool.startswith("K3MoEGraphBufferPool: allocated")
+    assert memory.startswith("Kimi verify graph memory:")
+    assert rank.startswith("[STARTUP_TRANSIENT] rank=0 ")
+    assert deployment.startswith("[STARTUP_TRANSIENT] deployment ")
 
 
 def test_probe_prepare_consensus_reuses_cpu_group_with_nccl_default(monkeypatch):

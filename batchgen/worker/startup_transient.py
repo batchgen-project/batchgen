@@ -37,7 +37,7 @@ MODULE_CONTRACT = {
     "purpose": 'Measure and represent startup decode transient device memory overhead above steady state.',
     "state_lifetime": 'process',
     "owned_mutable_state": ("_probe_gloo_group",),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen.eventlog.process",),
 }
 
 import dataclasses
@@ -46,6 +46,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Sequence
 
 import torch.distributed as dist
+
+from batchgen.eventlog import process as eventlog_process
 
 logger = logging.getLogger(__name__)
 
@@ -219,12 +221,12 @@ def measure_eager(
     second = allocator_transient_bytes(second_before, second_after)
     agree = transient_runs_agree(first, second)
     if not agree:
-        logger.error(
+        eventlog_process.emit_or_defer_startup_log(lambda: logger.error(
             "[STARTUP_TRANSIENT] eager probe is not deterministic at seam=%s "
             "padding_bsz=%d: allocator peaks %d B and %d B differ by more than "
             "one allocator block (%d B); report-only, startup continues",
             seam, padding_bsz, first, second, ALLOCATOR_BLOCK_BYTES,
-        )
+        ))
     return StartupTransient(
         flavor=FLAVOR_EAGER,
         seam=seam,

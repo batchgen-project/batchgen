@@ -37,18 +37,17 @@ Anything else fails loud.
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
 from typing import Dict, Optional, Tuple
 
 import torch
 
 from batchgen.attention.mla import trtllm_gen_mla
+from batchgen.eventlog import process as eventlog_process
 
 _BACKEND: Optional[str] = None
 #: Phases already announced in this process (one INFO line each, so a log
 #: shows which sparse kernel served a run without per-call logging).
 _ANNOUNCED: set = set()
-_DEFER_ANNOUNCE: int = 0
 _DEFERRED_ANNOUNCES: list[tuple[str, str, int, int, int]] = []
 _ANNOUNCE_FORMAT = "[sparse-mla] first sparse %s on backend %s: rows=%d heads=%d topk=%d"
 #: flash_mla sparse prefill runs only 64- or 128-head query tiles.
@@ -247,27 +246,16 @@ def _flashmla_sparse_prefill(q_pe, q_latent, kv_rows, token_rows, lengths, softm
 # --------------------------------------------------------------------------- #
 
 
-@contextmanager
 def defer_announcements():
-    global _DEFER_ANNOUNCE
-    _DEFER_ANNOUNCE += 1
-    try:
-        yield
-    finally:
-        _DEFER_ANNOUNCE -= 1
+    return eventlog_process.defer_startup_logs()
 
 
 def flush_deferred_announcements() -> None:
-    if _DEFER_ANNOUNCE:
-        return  # An enclosing startup probe still has collectives to run.
-    while _DEFERRED_ANNOUNCES:
-        logging.info(_ANNOUNCE_FORMAT, *_DEFERRED_ANNOUNCES.pop(0))
+    eventlog_process.flush_deferred_startup_logs()
 
 
 def discard_deferred_announcements() -> None:
-    while _DEFERRED_ANNOUNCES:
-        phase, *_ = _DEFERRED_ANNOUNCES.pop()
-        _ANNOUNCED.discard(phase)
+    eventlog_process.discard_deferred_startup_logs()
 
 
 def _announce(phase: str, q_latent: torch.Tensor, token_rows: torch.Tensor) -> None:
@@ -275,10 +263,17 @@ def _announce(phase: str, q_latent: torch.Tensor, token_rows: torch.Tensor) -> N
         return
     _ANNOUNCED.add(phase)
     entry = (phase, _backend(), q_latent.shape[0], q_latent.shape[2], token_rows.shape[1])
-    if _DEFER_ANNOUNCE > 0:
-        _DEFERRED_ANNOUNCES.append(entry)
-    else:
+    _DEFERRED_ANNOUNCES.append(entry)
+
+    def emit():
+        _DEFERRED_ANNOUNCES.remove(entry)
         logging.info(_ANNOUNCE_FORMAT, *entry)
+
+    def discard():
+        _DEFERRED_ANNOUNCES.remove(entry)
+        _ANNOUNCED.discard(phase)
+
+    eventlog_process.emit_or_defer_startup_log(emit, on_discard=discard)
 
 
 def sparse_mla_decode(

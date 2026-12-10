@@ -185,6 +185,83 @@ _bounded_log_lock = threading.Lock()
 _exit_finalizer_config: Optional[Tuple[
     Optional[Callable[[], int]], Optional[Callable[[], None]], float,
 ]] = None
+_STARTUP_LOG_DEFER_LOCK = threading.Lock()
+_STARTUP_LOG_DEFER_DEPTH: int = 0
+_DEFERRED_STARTUP_LOGS: list[tuple[Callable[[], None], Optional[Callable[[], None]]]] = []
+_SAVED_STARTUP_LOGGERS: list[tuple[logging.Logger, list[logging.Handler], bool]] = []
+
+
+class _DeferredStartupLogSink:
+    """Zero-lock in-memory sink deferring LogRecord formatting and emission."""
+
+    level = logging.NOTSET
+
+    def __init__(self, target_logger: logging.Logger) -> None:
+        self._target_logger = target_logger
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        target = self._target_logger
+        with _STARTUP_LOG_DEFER_LOCK:
+            _DEFERRED_STARTUP_LOGS.append((lambda t=target, r=record: t.callHandlers(r), None))
+        return True
+
+
+@contextlib.contextmanager
+def defer_startup_logs() -> Iterator[None]:
+    """Hold all startup diagnostics (explicit and arbitrary loggers) until flush/discard."""
+    global _STARTUP_LOG_DEFER_DEPTH
+    with _STARTUP_LOG_DEFER_LOCK:
+        if _STARTUP_LOG_DEFER_DEPTH == 0:
+            root = logging.getLogger()
+            candidates: list[logging.Logger] = [root]
+            for obj in list(logging.Logger.manager.loggerDict.values()):
+                if isinstance(obj, logging.Logger) and obj.handlers:
+                    candidates.append(obj)
+            for lg in candidates:
+                _SAVED_STARTUP_LOGGERS.append((lg, list(lg.handlers), lg.propagate))
+                lg.handlers = [_DeferredStartupLogSink(lg)]
+                if lg is not root:
+                    lg.propagate = False
+        _STARTUP_LOG_DEFER_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _STARTUP_LOG_DEFER_LOCK:
+            _STARTUP_LOG_DEFER_DEPTH -= 1
+            if _STARTUP_LOG_DEFER_DEPTH == 0:
+                while _SAVED_STARTUP_LOGGERS:
+                    lg, orig_handlers, orig_propagate = _SAVED_STARTUP_LOGGERS.pop()
+                    lg.handlers = orig_handlers
+                    lg.propagate = orig_propagate
+
+
+def emit_or_defer_startup_log(
+    emit_fn: Callable[[], None], *, on_discard: Optional[Callable[[], None]] = None,
+) -> None:
+    with _STARTUP_LOG_DEFER_LOCK:
+        if _STARTUP_LOG_DEFER_DEPTH:
+            _DEFERRED_STARTUP_LOGS.append((emit_fn, on_discard))
+            return
+    emit_fn()
+
+
+def flush_deferred_startup_logs() -> None:
+    with _STARTUP_LOG_DEFER_LOCK:
+        if _STARTUP_LOG_DEFER_DEPTH:
+            return
+        pending = list(_DEFERRED_STARTUP_LOGS)
+        _DEFERRED_STARTUP_LOGS.clear()
+    for emit_fn, _ in pending:
+        emit_fn()
+
+
+def discard_deferred_startup_logs() -> None:
+    with _STARTUP_LOG_DEFER_LOCK:
+        pending = list(_DEFERRED_STARTUP_LOGS)
+        _DEFERRED_STARTUP_LOGS.clear()
+    for _, on_discard in reversed(pending):
+        if on_discard is not None:
+            on_discard()
 
 
 def record_exit_code(code: Optional[int]) -> None:

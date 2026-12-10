@@ -1,7 +1,9 @@
 """CUDA-free contracts for the GLM-5 startup decode probe."""
 
 import gc
+import logging
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +29,7 @@ from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (  # noqa: E402
     uniform_expert_assignment,
 )
 from batchgen.models.glm.glm5.model import Glm5MoE  # noqa: E402
+from batchgen.eventlog import process as eventlog_process  # noqa: E402
 from batchgen.models.glm.glm5.wrappers import (  # noqa: E402
     GLM5AttnWrapper,
     GLM5ExpertWrapper,
@@ -37,6 +40,49 @@ from batchgen.models.wrappers import AttnWrapperBase  # noqa: E402
 # --------------------------------------------------------------------------- #
 #  plan / assignment helpers
 # --------------------------------------------------------------------------- #
+
+
+def glm_moe_first_gather(monkeypatch):
+    """Run the real ragged forward through its first EP call on CPU buffers."""
+    class GatherReached(Exception):
+        pass
+
+    def gather(*args, **kwargs):
+        raise GatherReached
+
+    monkeypatch.setattr(Glm5MoE, "_warned_k25_path", False)
+    monkeypatch.setattr(Glm5MoE, "_3d_buf", SimpleNamespace(
+        ensure_resident=lambda: None, resize_if_needed=lambda n: None,
+        all_tokens=torch.empty(2, 1), padded=torch.empty(1, 1),
+    ))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    moe = SimpleNamespace(
+        num_tokens_per_rank=1, world_size=2, num_experts_per_tok=1, device="cpu",
+        comm=SimpleNamespace(change_state=lambda **kwargs: nullcontext(), all_gather=gather),
+    )
+
+    def forward():
+        with pytest.raises(GatherReached):
+            Glm5MoE._forward_decode_3d(moe, torch.ones(1, 1))
+
+    return forward
+
+
+def test_hot_path_announcement_retries_after_discard(monkeypatch, caplog):
+    forward = glm_moe_first_gather(monkeypatch)
+    caplog.set_level(logging.INFO)
+    with eventlog_process.defer_startup_logs():
+        forward()
+        assert Glm5MoE._warned_k25_path
+        eventlog_process.discard_deferred_startup_logs()
+        assert not Glm5MoE._warned_k25_path
+        forward()
+        forward()
+        assert not caplog.records
+    eventlog_process.flush_deferred_startup_logs()
+    assert len(caplog.messages) == 1
+    assert caplog.messages[0].startswith("[Glm5MoE] HOT PATH: dispatch_scatter_ragged")
+    assert Glm5MoE._warned_k25_path
 
 
 def test_probe_shape_plan_uses_requested_width_and_one_past_token():

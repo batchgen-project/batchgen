@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from batchgen.eventlog import process as eventlog_process
 from batchgen.models.wrappers.expert import skip_idle_streamed_experts
 
 from .decode_utils import clamp_token_indices_to_seqlens
@@ -2442,10 +2443,14 @@ class Glm5MoE(nn.Module):
         buf.resize_if_needed(num_global)
 
         if not getattr(Glm5MoE, '_warned_k25_path', False):
-            logging.info(
-                "[Glm5MoE] HOT PATH: dispatch_scatter_ragged + reduce_weighted_scatter "
-                "(compact ragged MoE)")
             Glm5MoE._warned_k25_path = True
+            eventlog_process.emit_or_defer_startup_log(
+                lambda: logging.info(
+                    "[Glm5MoE] HOT PATH: dispatch_scatter_ragged + reduce_weighted_scatter "
+                    "(compact ragged MoE)"
+                ),
+                on_discard=lambda: setattr(Glm5MoE, "_warned_k25_path", False),
+            )
 
         # 1) AllGather
         all_tokens = buf.all_tokens[:num_global]
@@ -2552,10 +2557,15 @@ class Glm5MoE(nn.Module):
             native_grouped_decode(self, buf, expert_counts[:self.experts_per_rank], cu_seqlens)
             return
         if not getattr(Glm5MoE, '_warned_gemm_3d', False):
-            logging.info(
-                "[Glm5MoE] HOT PATH: _fp8_blockwise_gemm_3d (compact ragged, "
-                f"capacity={buf.capacity} rows)")
             Glm5MoE._warned_gemm_3d = True
+            cap = buf.capacity
+            eventlog_process.emit_or_defer_startup_log(
+                lambda c=cap: logging.info(
+                    "[Glm5MoE] HOT PATH: _fp8_blockwise_gemm_3d (compact ragged, "
+                    f"capacity={c} rows)"
+                ),
+                on_discard=lambda: setattr(Glm5MoE, "_warned_gemm_3d", False),
+            )
 
         E = self.experts_per_rank
         seqlens = expert_counts[:E]

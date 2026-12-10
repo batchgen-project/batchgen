@@ -12,6 +12,7 @@ from batchgen.cuda_graph.graph_manager import (
     BatchSizeBucketing,
     CUDAGraphManager,
 )
+from batchgen.eventlog import process as eventlog_process
 from batchgen.moe.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
 
 from .cuda_graph_segments import GRAPH_SCRATCH_SEQ_ID, KimiLinearDecodeGraph
@@ -33,6 +34,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.attention.mla.sparse_dispatch",
         "batchgen.contracts.spec_algorithm", "batchgen.cuda_graph.graph_manager",
+        "batchgen.eventlog.process",
         "batchgen.moe.fused_moe_mxfp4_resident",
         "batchgen.models.moonshotai.kimi_linear.cuda_graph_segments",
         "batchgen.models.moonshotai.kimi_linear.dsa_decode",
@@ -370,6 +372,7 @@ class KimiVerifyGraphRunner:
         self._capture_started = True
         # Every EP rank captures the same ordered ladder; the shared graph pool
         # may reuse memory because only one verify transaction can be live.
+        # Capture failure is fatal; process exit reclaims the capture state.
         with sparse_dispatch.defer_announcements():
             self.graphs.warmup_and_capture_buckets(list(reversed(self.buckets)))
 
@@ -385,11 +388,13 @@ class KimiVerifyGraphRunner:
 
     def log_capture_summary(self) -> None:
         sparse_dispatch.flush_deferred_announcements()
-        self.pool.log_allocation()
-        logger.info("Kimi verify graph memory: static=%d bytes (%.2f MiB); additional CUDA reserved=%d bytes "
-                    "(%.3f GiB); one result=%d bytes; pre-reserved checkpoints excluded", self.allocated_bytes,
-                    self.allocated_bytes / 2**20, self.cuda_reserved_bytes, self.cuda_reserved_bytes / 2**30,
-                    self.result_bytes)
+        allocated, reserved, result = self.allocated_bytes, self.cuda_reserved_bytes, self.result_bytes
+        eventlog_process.emit_or_defer_startup_log(self.pool.log_allocation)
+        eventlog_process.emit_or_defer_startup_log(lambda: logger.info(
+            "Kimi verify graph memory: static=%d bytes (%.2f MiB); additional CUDA reserved=%d bytes "
+            "(%.3f GiB); one result=%d bytes; pre-reserved checkpoints excluded",
+            allocated, allocated / 2**20, reserved, reserved / 2**30, result,
+        ))
 
     def release(self):
         """Drop a refused startup capture without retaining its static storage."""

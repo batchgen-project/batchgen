@@ -28,6 +28,7 @@ from tests.models.test_kimi_k31_spec_and_kda_rollback import (
 from batchgen.attention.mla import sparse_dispatch
 from batchgen.contracts.spec_algorithm import CaptureSpec
 from batchgen.cuda_graph.graph_manager import CUDAGraphManager
+from batchgen.eventlog import process as eventlog_process
 from batchgen.models.moonshotai.kimi_linear import spec_target
 from batchgen.models.moonshotai.kimi_linear import verify_cuda_graph as graph
 from batchgen.models.moonshotai.kimi_linear import (
@@ -566,6 +567,27 @@ def test_replay_refuses_before_mutating_state(monkeypatch, failure):
     assert not seen
     assert all(torch.equal(a, b) for a, b in zip(before, pools(f.mgr)))
     ctx.close()
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_capture_summary_keeps_capture_time_values(monkeypatch, caplog, defer):
+    runner = graph_fixture(monkeypatch).runner
+    runner.prepare_capture()
+    runner.allocated_bytes, runner.cuda_reserved_bytes, runner.result_bytes = 101, 202, 303
+    caplog.set_level(logging.INFO)
+    with eventlog_process.defer_startup_logs() if defer else nullcontext():
+        runner.log_capture_summary()
+        if defer:
+            assert not caplog.records
+            runner.allocated_bytes = runner.cuda_reserved_bytes = runner.result_bytes = 0
+        else:
+            assert len(caplog.records) == 2
+    eventlog_process.flush_deferred_startup_logs()
+    pool, memory = caplog.messages
+    assert pool.startswith("K3MoEGraphBufferPool: allocated")
+    assert "static=101 bytes" in memory
+    assert "reserved=202 bytes" in memory
+    assert "one result=303 bytes" in memory
 
 
 def test_static_memory_estimate_matches_cpu_allocations(monkeypatch):
