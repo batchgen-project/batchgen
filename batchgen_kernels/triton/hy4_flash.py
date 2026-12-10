@@ -82,15 +82,15 @@ def commit_index_state_kernel(ARENA, POOL, RING, PAGE_TABLE, HOST_PAGE,
             src = tl.load(PAGE_TABLE + row * COLS + group // 64).to(tl.int64)
             packed = POOL + src * (64 * 132)
             dst = base + 24 + (LAYER * groups + group % groups) * 132
-            k = tl.arange(0, 128)
-            tl.store(dst + k, tl.load(packed + (group % 64) * 128 + k))
+            k_group = tl.arange(0, 128)
+            tl.store(dst + k_group, tl.load(packed + (group % 64) * 128 + k_group))
             scale = tl.load((packed + 8192).to(tl.pointer_type(tl.float32)) + group % 64)
             tl.store((dst + 128).to(tl.pointer_type(tl.float32)), scale)
         else:
-            k = tl.arange(0, 1024)
+            k_tail = tl.arange(0, 1024)
             tails = (base + 24 + LAYERS * groups * 132).to(tl.pointer_type(tl.float32))
-            raw = tl.load(RING + slot * 524 + k, k < 524, 0)
-            tl.store(tails + LAYER * 524 + k, raw, k < 524)
+            raw = tl.load(RING + slot * 524 + k_tail, k_tail < 524, 0.0)
+            tl.store(tails + LAYER * 524 + k_tail, raw, k_tail < 524)
 
 
 @triton.jit
@@ -99,14 +99,15 @@ def commit_raw_history_kernel(ARENA, HISTORY, IDS, POS, STATE_SLOT, HOST_PAGE,
     row = tl.program_id(0)
     slot = tl.load(STATE_SLOT + row).to(tl.int64)
     if slot >= 0:
-        p = tl.load(POS + row)
+        p = tl.load(POS + row).to(tl.int64)
         previous = tl.load(HISTORY + 2 * slot + 1)
-        token = tl.load(IDS + row)
+        token = tl.load(IDS + row).to(tl.int64)
         tl.store(HISTORY + 2 * slot, previous)
         tl.store(HISTORY + 2 * slot + 1, token)
         if PUBLISH:
             page = tl.load(HOST_PAGE + row).to(tl.int64)
-            base = (ARENA.to(tl.pointer_type(tl.uint8)) + page * RECORD).to(tl.pointer_type(tl.int64))
-            tl.store(base + 1, previous)
-            tl.store(base + 2, token)
-            tl.store(base, p + 1)
+            if page >= 0:
+                base = (ARENA.to(tl.pointer_type(tl.uint8)) + page * RECORD).to(tl.pointer_type(tl.int64))
+                tl.store(base + 1, previous)
+                tl.store(base + 2, token)
+                tl.store(base, p + 1)
