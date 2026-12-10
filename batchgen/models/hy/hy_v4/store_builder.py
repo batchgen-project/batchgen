@@ -262,6 +262,10 @@ def build_hy4_store_plan(
             f"HY4 routed expert module_bytes are not uniform: {sorted(module_bytes_set)}"
         )
     module_bytes = next(iter(module_bytes_set))
+    # BF16 expert payloads are exact 4096-byte multiples; FP8 adds compact FP32
+    # block-scale tails (e.g. 9,216 B) that are not 4096-aligned, which is safe
+    # because the native Weights_Storage / distributed_weight_daemon mmap reader
+    # indexes offsets byte-granularly without O_DIRECT alignment requirements.
     if cfg.quantization == "bf16" and module_bytes % STORE_PAGE_BYTES != 0:
         raise K3StoreBuilderError(
             f"HY4 routed expert module_bytes={module_bytes} must be a multiple of "

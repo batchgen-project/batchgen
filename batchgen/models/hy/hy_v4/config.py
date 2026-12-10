@@ -32,6 +32,10 @@ _HANDLED_IDENTITY_KEYS = {"model_type", "architectures"}
 # Absent/null means a truncated or wrong config.json; fail loud instead of
 # backfilling the A49B defaults onto an incompatible checkpoint.
 _REQUIRED_HF_KEYS = (
+    "hidden_size",
+    "vocab_size",
+    "intermediate_size",
+    "moe_intermediate_size",
     "num_hidden_layers",
     "num_attention_heads",
     "num_key_value_heads",
