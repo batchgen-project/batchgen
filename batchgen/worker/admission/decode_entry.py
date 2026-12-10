@@ -19,8 +19,7 @@ from __future__ import annotations
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
     "purpose": (
-        "Select the initial decode wave batch from replicated sequence "
-        "statuses and live collective GPU-KV capacity snapshots."
+        'Assign and verify decode serve groups and select the initial decode wave against collective GPU-KV capacity.'
     ),
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
@@ -29,10 +28,12 @@ MODULE_CONTRACT = {
         "batchgen.worker.decode",
         "batchgen.worker.kv_capacity_engine",
         "batchgen.worker.shared_prefix_charge",
+        "batchgen.decode_dp_group",
     ),
     "reads": (
         "capacity.free_pages",
         "capacity.total_pages",
+        "collective.all_gather",
         "ctx.facts",
         "ctx.gpu_kv",
         "ctx.gpu_kv.is_initialized",
@@ -42,18 +43,34 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
         "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
+        "pool.get_sequence",
+        "pool.get_sequence().assign_decode_group",
+        "pool.get_sequence().decode_dp_group",
+        "pool.get_sequence().evicted_from_dp_group",
+        "pool.get_sequence().global_idx",
+        "pool.get_sequence().uuid",
+        "pool[].assign_decode_group",
+        "pool[].decode_dp_group",
+        "pool[].evicted_from_dp_group",
+        "pool[].status",
+        "pool[].uuid",
         "shared_segments.get",
+        "trajectories.trajectory_session_groups",
     ),
     "writes": (),
     "writes_via_local": (),
     "mutates": (),
     "orderings": (
         "the candidate list is sorted before it is cut, so the batch is a prefix of one order and not of whichever order arrived.",
+        "Stamp group assignments before checking agreement across ranks.",
     ),
 }
 
 from typing import Dict, List, Optional, Tuple
 
+import logging
+
+import torch
 import torch.distributed as dist
 
 from batchgen.sequence import SequenceStatus
@@ -63,7 +80,6 @@ from batchgen.worker.decode import (
     DecodeCapacitySnapshot,
     DecodeScheduler,
 )
-from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.shared_prefix_charge import plan_shared_runs
 
 
@@ -88,6 +104,7 @@ def _decode_shared_prefix_credit_enabled(ctx) -> bool:
     manager = ctx.gpu_kv
     if manager is None or not manager.is_initialized:
         return False
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     return KVCapacityEngine()._shared_page_identity_sources(ctx, manager) is not None
 
 
@@ -113,6 +130,7 @@ def _local_decode_shared_prefix_runs(
     counted in primary-pool pages, so one pool's identity describes the
     credit for both.
     """
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     sources = KVCapacityEngine()._shared_page_identity_sources(
         ctx, ctx.gpu_kv
     )
@@ -259,6 +277,7 @@ class DecodeEntry:
         # Get a collective live capacity snapshot.  The old implementation used
         # only one rank's total_pages and a metadata-derived resident count, which
         # could admit against stale state or strand a candidate at the 90% guard.
+        from batchgen.worker.kv_capacity_engine import KVCapacityEngine
         capacity = KVCapacityEngine()._snapshot_decode_capacity(ctx)
         if not all_candidates:
             return []
@@ -280,3 +299,156 @@ class DecodeEntry:
         )
 
         return decode_batch
+
+
+def assign_decode_dp_groups(
+    uuids, pool, rank, world_size, group_size, trajectories, *,
+    session_residency, prefix_enabled, packing_mode, pack_for_sharing,
+):
+    """Assign ungrouped rows before prefill, preserving eviction and trajectory affinity."""
+    G = group_size
+    if G <= 1 or not uuids:
+        return
+    from batchgen.decode_dp_group import (
+        assign_decode_dp_groups as balance_groups,
+        count_rows_per_group,
+        format_decode_group_plan_line,
+        num_decode_dp_groups,
+    )
+    num_dp = num_decode_dp_groups(world_size, G)
+    # Free and byte-identical whenever no session map exists, which is
+    # every run that never turned the trajectory flag on.
+    residency = session_residency(uuids, num_groups=num_dp)
+    prior = [0.0] * num_dp
+    to_assign = set(uuids)
+    for seq in pool:
+        if seq.uuid in to_assign or seq.decode_dp_group is None:
+            continue
+        L = getattr(seq, "prompt_length", 0) or 0
+        prior[seq.decode_dp_group] += float(L) * float(L)
+    lengths, seqs = [], []
+    for uuid in uuids:
+        seq = pool.get_sequence(uuid)
+        # Idempotent: only FIRST entry (PREFILLED->IN_DECODE). A re-entry
+        # (ON_HOLD->IN_DECODE) keeps its group — its head-sharded KDA state
+        # already lives on that group's ranks, so re-grouping would strand it.
+        if seq is None or seq.decode_dp_group is not None:
+            continue
+        lengths.append(getattr(seq, "prompt_length", 0) or 0)
+        seqs.append(seq)
+    if not seqs:
+        return
+    if (
+        num_dp > 1
+        and (
+            residency
+            or (prefix_enabled() and packing_mode(seqs))
+        )
+    ):
+        if residency:
+            seqs.sort(key=lambda seq: seq.uuid)
+        placement = "packer"
+        groups = pack_for_sharing(seqs, num_dp, residency)
+    else:
+        placement = "l2"
+        # An evicted re-entry returns to the group it decoded on: its
+        # decoded suffix lives only in that group's node's trajectory book.
+        # It loads that group like any grouped sequence; the rest balance.
+        groups = [seq.evicted_from_dp_group for seq in seqs]
+        fresh = [i for i, g in enumerate(groups) if g is None]
+        for i, g in enumerate(groups):
+            if g is not None:
+                prior[g] += float(lengths[i]) * float(lengths[i])
+        placed = balance_groups(
+            [lengths[i] for i in fresh], num_dp, prior_load=prior
+        )
+        for i, g in zip(fresh, placed):
+            groups[i] = g
+    for seq, g in zip(seqs, groups):
+        # Grouped again: the eviction record has served its purpose, and
+        # a later eviction records the then-current group afresh.
+        seq.assign_decode_group(g)
+    if rank == 0:
+        # Rows per group after this stamp: the rows just placed and every
+        # grouped row still to decode. The fullest group sets the decode
+        # graph bucket, so equal totals can decode on different buckets.
+        logging.info(format_decode_group_plan_line(
+            placement,
+            count_rows_per_group(groups, num_dp),
+            count_rows_per_group(
+                (other.decode_dp_group for other in pool
+                 if other.status != SequenceStatus.COMPLETED),
+                num_dp,
+            ),
+        ))
+    for uuid in sorted(residency):
+        owner, boundary = residency[uuid]
+        seq = pool.get_sequence(uuid)
+        honored = seq.decode_dp_group == owner
+        trajectories.trajectory_session_groups.record_pin(placed_on_owner=honored)
+        logging.info(
+            "[TRAJECTORY_FRONTIER] Rank %s sequence %s owner_group=%s "
+            "placed_group=%s boundary=%s honored_on_owner=%s placed_offgroup=%s",
+            rank, seq.uuid, owner, seq.decode_dp_group, boundary,
+            honored, not honored,
+        )
+
+
+def check_decode_dp_group_plan_identical(uuids, pool, rank, world_size, group_size, device, collective):
+    """Check replicated serve-group assignments before any group binds its rows."""
+    if group_size <= 1 or world_size <= 1:
+        return
+    from batchgen.decode_dp_group import (
+        decode_group_plan_digest,
+        first_group_disagreement,
+    )
+
+    pairs = []
+    for uuid in uuids:
+        seq = pool.get_sequence(uuid)
+        if seq is None:
+            continue
+        pairs.append((int(seq.global_idx), seq.decode_dp_group))
+    pairs.sort(key=lambda item: item[0])
+    check = torch.tensor(
+        [decode_group_plan_digest(pairs), len(pairs)],
+        dtype=torch.int64, device=device,
+    )
+    gathered = [torch.zeros_like(check) for _ in range(world_size)]
+    collective.all_gather(gathered, check)
+    # This rank's own digest joins the comparison explicitly rather than
+    # through ``gathered[rank]``: the check must hold on what this
+    # rank actually stamped, not on the slot the collective happened to
+    # fill for it.
+    digests = {int(item[0].item()) for item in gathered}
+    digests.add(int(check[0].item()))
+    if len(digests) == 1:
+        return
+    counts = {int(item[1].item()) for item in gathered}
+    counts.add(len(pairs))
+    named = None
+    if len(counts) == 1:
+        # Same sequences everywhere, so the group vectors are comparable
+        # column by column. Every rank reaches this second collective: they
+        # all saw the same differing digests.
+        groups = torch.tensor(
+            [-1 if group is None else int(group) for _, group in pairs],
+            dtype=torch.int64, device=device,
+        )
+        views = [torch.zeros_like(groups) for _ in range(world_size)]
+        collective.all_gather(views, groups)
+        named = first_group_disagreement(
+            [global_idx for global_idx, _ in pairs],
+            # This rank's own vector is compared explicitly, for the same
+            # reason its digest is.
+            [groups.tolist()] + [view.tolist() for view in views],
+        )
+    raise RuntimeError(
+        "decode serve-group map diverged across ranks: rank "
+        f"{rank} digest {int(check[0].item())} over {len(pairs)} "
+        f"sequences; per-rank sequence counts {sorted(counts)}"
+        + (
+            f"; first disagreement global_idx={named[0]} "
+            f"groups_by_rank={named[1]}" if named is not None else ""
+        )
+    )

@@ -287,23 +287,12 @@ def test_every_completion_site_releases_before_reporting():
     released the completed sequences' Host pages (which drops their prefix
     attachments) before its report loop, so the drain row sees the released
     state."""
-    callers = {
-        node.name: node for node in ast.walk(TREE)
-        if isinstance(node, ast.FunctionDef)
-        and node.name != "_report_completion"
-        and _calls(node, "_report_completion")
-    }
-    assert set(callers) == {
-        "_finish_prefill_completed_sequences",
-    }
-    for name, node in callers.items():
-        releases = _calls(node, "_release_host_kv_pages_for_batch")
-        previous_report = 0
-        for report in _calls(node, "_report_completion"):
-            assert any(previous_report < line < report for line in releases), (
-                name, report,
-            )
-            previous_report = report
+    completion = ast.parse((WORKER.parent / "worker" / "completion.py").read_text())
+    finish = next(node for node in completion.body if isinstance(node, ast.FunctionDef)
+                  and node.name == "finish_prefill_completed_sequences")
+    (release,) = _calls(finish, "_release_host_kv_pages_for_batch")
+    (report,) = _calls(finish, "report_completion")
+    assert release < report
 
     # The decode-wave site was extracted into decode_engine.
     decode_engine_tree = ast.parse(

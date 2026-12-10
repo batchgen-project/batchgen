@@ -1,7 +1,7 @@
 """Unit tests for per-sequence max_completion_tokens (T27).
 
 Tests the full data flow: parse_batch_file → _convert_requests_to_worker_inputs →
-sequence admission → _is_sequence_completed → _check_and_handle_completions.
+sequence admission → per-sequence completion checks.
 
 NOTE: These are pure unit tests that run without GPU or server.
 """
@@ -10,42 +10,11 @@ import json
 import torch
 import pytest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
-
-import sys
-from unittest.mock import MagicMock
-
-# Stub heavy modules to avoid CUDA/JIT/server deps on dev machine
-_mock = MagicMock()
-_heavy_mods = [
-    "uvicorn", "uvloop",
-    "fastapi", "fastapi.responses", "fastapi.middleware", "fastapi.middleware.cors",
-    "starlette", "starlette.middleware", "starlette.middleware.base", "starlette.responses",
-    "ninja",
-    "batchgen.server.http_server", "batchgen.server.watchdog",
-    "batchgen.server.worker_manager",
-    "batchgen.core_engine",
-    "batchgen.op_builder", "batchgen.op_builder.builder",
-    "batchgen.native_loader",
-]
-for mod in _heavy_mods:
-    sys.modules.setdefault(mod, _mock)
-
-# Also stub batchgen_worker and the config model registry to avoid CUDA/model
-# imports. We only need parse_batch_file (standalone function) and io_struct
-# (pydantic models). Stub only the model_registry leaf, never the
-# batchgen.config package itself: a MagicMock has no __path__, so replacing the
-# package breaks every real submodule import beneath it (e.g. server_args
-# imports batchgen.config.cuda_graph_flag_policy at module level).
-sys.modules.setdefault("batchgen.batchgen_worker", _mock)
-sys.modules.setdefault("batchgen.config.model_registry", _mock)
-
-from batchgen.server.batch_scheduler import parse_batch_file
-from batchgen.server.io_struct import (
-    BatchRequestItem,
-    ChatCompletionRequest,
-)
 from batchgen.sequence import SequenceEntry, SequenceBatch
+from tests.test_pool_request_identity import bs
+
+parse_batch_file = bs.parse_batch_file
+ChatCompletionRequest = bs.ChatCompletionRequest
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +289,7 @@ class TestVectorizedCompletionCheck:
     """Test the vectorized torch completion check logic."""
 
     def _vectorized_check(self, seqs, ignore_eos=False, model_context_length=131072):
-        """Reproduce the vectorized completion logic from _check_and_handle_completions."""
+        """Reproduce the vectorized completion logic for per-sequence decode budgets."""
         n = len(seqs)
         if n == 0:
             return [], []

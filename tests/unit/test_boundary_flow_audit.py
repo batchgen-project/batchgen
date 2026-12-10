@@ -712,7 +712,7 @@ def _assert_wrapper_binds_boundary_step(name: str) -> None:
     ]
     assert len(direct_calls) == 0, f"_page_boundary_fast must not call {method} directly"
 
-    (dispatch,) = _calls(wrapper, "dispatch_page_boundary")
+    (dispatch,) = _calls(wrapper, "page_boundary_fast")
     bound_values = [kw.value for kw in dispatch.keywords if kw.arg == name]
     assert [ast.unparse(value) for value in bound_values] == [method]
     references = [

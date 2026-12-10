@@ -19,9 +19,7 @@ from __future__ import annotations
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
     "purpose": (
-        "Carry out rank-0 broadcast page-boundary decisions on one worker rank: "
-        "completion/eviction release, host growth, status application, GPU page "
-        "extension, on-hold, and async host-to-GPU KV load."
+        'Dispatch the page boundary and carry out the broadcast decisions and KV transfers on each rank.'
     ),
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
@@ -41,6 +39,7 @@ MODULE_CONTRACT = {
         "completion.gather_completed_tokens",
         "completion.report_completion",
         "ctx.chunk_sizer",
+        "ctx.core_engine",
         "ctx.facts",
         "ctx.gpu_resident",
         "ctx.sched",
@@ -74,6 +73,20 @@ MODULE_CONTRACT = {
         "gpu_manager.get_stats",
         "gpu_manager.is_initialized",
         "gpu_manager.rebuild_page_table",
+        "kv_capacity_engine._allocate_gpu_pages_with_host_identity",
+        "kv_capacity_engine._collective_gpu_kv_allocation_preflight",
+        "kv_capacity_engine._collective_host_kv_growth_capacity_ok",
+        "kv_capacity_engine._extend_gpu_kv_allocation",
+        "kv_capacity_engine._get_effective_chunk_size",
+        "kv_capacity_engine._host_views_by_group",
+        "kv_capacity_engine._launch_dual_host_kv_load",
+        "kv_capacity_engine._mirror_group_host_page_tables",
+        "kv_capacity_engine._prepare_dual_kv_load_pointers",
+        "kv_capacity_engine._reclaim_host_prefix_pages_for_growth",
+        "kv_capacity_engine._release_gpu_kv_pages",
+        "kv_capacity_engine._release_host_kv_pages_for_batch",
+        "kv_capacity_engine._release_kda_state_slots",
+        "kv_capacity_engine._release_prefix_cache_attachments",
         "worker_view.async_load_layer_paged_kv_to_device",
         "worker_view.grow_pages_for_sequences",
         "worker_view.release_sequence_pages",
@@ -101,15 +114,14 @@ MODULE_CONTRACT = {
 import logging
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from functools import partial
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 import torch.distributed as dist
 
-from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
 from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
-from batchgen.worker.admission.boundary_planner import _trajectory_slot
 from batchgen.worker.admission.plan import (
     StatusEdge,
     Transition,
@@ -119,7 +131,10 @@ from batchgen.worker.admission.plan import (
 )
 from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
-from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+
+
+if TYPE_CHECKING:
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
 
 @dataclass(frozen=True)
@@ -179,11 +194,10 @@ class BoundaryExecutor:
         With ``upgrade_async_load``, register the primary half before launching
         the auxiliary half, then replace the task with the completed pair.
         """
-        kv = (
-            kv_capacity_engine
-            if kv_capacity_engine is not None
-            else KVCapacityEngine()
-        )
+        kv = kv_capacity_engine
+        if kv is None:
+            from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+            kv = KVCapacityEngine()
         async_load_tensors = None
         # ========== PHASE 4: EXECUTE DECISIONS LOCALLY ==========
         # All ranks execute the same decisions, but only operate on locally-owned sequences
@@ -341,6 +355,7 @@ class BoundaryExecutor:
                 if gpu_allocated:
                     kv._release_gpu_kv_pages(ctx, IndexManager.get_local_indices_for_uuids(_index_request(ctx), gpu_allocated))
                 if BATCHGEN_CB_DEBUG:
+                    from batchgen.worker.admission.boundary_planner import _trajectory_slot
                     for uuid in my_evicted:
                         seq = ctx.sched.pool.get_sequence(uuid)
                         logging.debug(
@@ -798,6 +813,7 @@ class BoundaryExecutor:
                 t_launch = time.perf_counter()
                 if worker_view is not None:
                     existing_global_ids = IndexManager.local_indices_to_global_seq_ids(_index_request(ctx), batch)
+                    from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
                     if isinstance(gpu_manager, DualKVCacheCoordinator):
                         pointers = kv._prepare_dual_kv_load_pointers(
                             ctx,
@@ -842,3 +858,56 @@ class BoundaryExecutor:
             decode_uuids, batch, new_async_task, new_load_uuids,
             new_load_local, new_load_global, False, async_load_tensors,
         )
+
+
+def page_boundary_fast(
+    ctx, decode_uuids, batch, gpu_manager, pending_async_load_task,
+    pending_load_uuids, pending_load_local_indices, pending_load_global_ids, *,
+    timing, kv_capacity_engine, require_decode_tokens_read, wait_pending_kv_append_tasks,
+    finalize_async_load_minimal, rebuild_page_table_for_batch,
+    plan_boundary, apply_boundary_decisions, sync_decode_moe_rank_counts,
+    advance_boundary_count, check_host_kv_watermark_trigger,
+):
+    """Dispatch a boundary using the phase's index maps and capacity engine."""
+    from batchgen.worker.decode_engine import dispatch_page_boundary
+
+    indices = _index_request(ctx)
+    outcome = dispatch_page_boundary(
+        decode_uuids=decode_uuids,
+        batch=batch,
+        gpu_manager=gpu_manager,
+        pending_async_load_task=pending_async_load_task,
+        pending_load_uuids=pending_load_uuids,
+        pending_load_local_indices=pending_load_local_indices,
+        pending_load_global_ids=pending_load_global_ids,
+        rank=ctx.facts.rank,
+        world_size=ctx.facts.world_size,
+        torch_device=ctx.facts.device,
+        core_engine=ctx.core_engine,
+        global_batch=ctx.sched.pool,
+        local_to_uuid_map=ctx.sched.seq_table.local_to_uuid,
+        cb_debug=BATCHGEN_CB_DEBUG,
+        require_decode_tokens_read=require_decode_tokens_read,
+        wait_pending_kv_append_tasks=wait_pending_kv_append_tasks,
+        finalize_async_load_minimal=finalize_async_load_minimal,
+        rebuild_page_table_for_batch=rebuild_page_table_for_batch,
+        local_indices_to_global_seq_ids=partial(IndexManager.local_indices_to_global_seq_ids, indices),
+        plan_boundary=plan_boundary,
+        apply_boundary_decisions=apply_boundary_decisions,
+        sync_decode_moe_rank_counts=sync_decode_moe_rank_counts,
+        get_local_indices_for_uuids=partial(IndexManager.get_local_indices_for_uuids, indices),
+        advance_boundary_count=advance_boundary_count,
+        get_effective_chunk_size=partial(kv_capacity_engine._get_effective_chunk_size, ctx),
+        check_host_kv_watermark_trigger=check_host_kv_watermark_trigger,
+        timing=timing,
+    )
+    return (
+        outcome.decode_uuids,
+        outcome.batch,
+        outcome.new_async_task,
+        outcome.new_load_uuids,
+        outcome.new_load_local,
+        outcome.new_load_global,
+        outcome.timing,
+        outcome.watermark_triggered,
+    )

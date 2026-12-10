@@ -3,28 +3,22 @@
 from __future__ import annotations
 
 import ast
-import logging
 import sys
-import time
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from batchgen.sequence import SequenceStatus
+from batchgen.worker.admission.boundary_executor import BoundaryExecutor
 from batchgen.worker.async_dma_channel import (
     DecodeRoundAsyncChannel,
     quiesce_decode_for_cohort_shutdown,
 )
-from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.rank_sync_engine import QuiesceContext
 from tests.kv_capacity_source import method_node
 from tests.test_dual_host_kv_coordinator import _load_coordinator_type
 from tests.worker_method_source import load_worker_methods
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def _launch_runtime(*, aux_failure, registered):
@@ -77,23 +71,16 @@ def _launch_runtime(*, aux_failure, registered):
 
 def _boundary_call(runtime, monkeypatch, *, upgrade):
     """Run the real facade, executor and engine launch with CPU allocators."""
-    source = ROOT / "batchgen/worker/admission/boundary_executor.py"
-    tree = ast.parse(source.read_text())
-    nodes = [n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))
-             and n.name in {"BoundaryExecutor", "_index_request"}]
-
     class DualGPU:
         is_initialized = True
 
         def get_stats(self):
             return SimpleNamespace(num_free_pages=8)
 
-    ns = dict(
-        time=time, logging=logging, IndexLookupRequest=IndexLookupRequest,
-        IndexManager=IndexManager, SequenceStatus=SequenceStatus,
-        DualKVCacheCoordinator=DualGPU, BATCHGEN_CB_DEBUG=False,
+    monkeypatch.setitem(
+        sys.modules, "batchgen.kv_cache.dual_kv_cache_coordinator",
+        SimpleNamespace(DualKVCacheCoordinator=DualGPU),
     )
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), ns)
     seqs = {
         "live": SimpleNamespace(global_idx=11),
         "pending": SimpleNamespace(global_idx=17, get_gpu_pages_for_two_page_buffer=lambda: 2),
@@ -119,14 +106,12 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
     engine._allocate_gpu_pages_with_host_identity = Mock()
     args = (decisions, ["live"], [0], DualGPU(), runtime.host, {}, 64, SimpleNamespace(), 0., 0.)
     if not upgrade:
-        return ns["BoundaryExecutor"]().apply(
+        return BoundaryExecutor().apply(
             ctx, object(), *args,
             register_async_load=runtime.channel.register_async_load,
             kv_capacity_engine=engine,
         )
 
-    monkeypatch.setitem(sys.modules, "batchgen.worker.admission.boundary_executor",
-                        SimpleNamespace(BoundaryExecutor=ns["BoundaryExecutor"], CompletionIO=SimpleNamespace))
     worker = SimpleNamespace(
         _ensure_async_dma=lambda: runtime.channel,
         _decode_phase_context=lambda: ctx,

@@ -10,7 +10,6 @@ from types import MethodType, SimpleNamespace
 import pytest
 
 from batchgen.sequence import SequenceEntry
-from batchgen.worker.admission.plan import StatusEdge
 from batchgen.worker.gpu_residency import GpuResidencySet
 
 
@@ -290,114 +289,46 @@ def test_kda_prefill_capacity_is_scoped_to_the_tp8_node():
     assert method() == {"max_sequences_per_rank": 32}
 
 
-def test_prefill_only_completion_releases_kda_without_paged_gpu_kv():
-    path = ROOT / "batchgen" / "batchgen_worker.py"
-    prefilled = object()
+@pytest.mark.parametrize("gpu_allocated", [False, True])
+def test_prefill_completion_releases_each_resource_once(gpu_allocated):
+    from batchgen.sequence import SequenceStatus
+    from batchgen.worker.completion import finish_prefill_completed_sequences
+
     seq = _with_owner_methods(SimpleNamespace(
-        uuid="u",
-        global_idx=17,
-        status=prefilled,
-        decoded_length=1,
-        max_decode_length=1,
-        gpu_pages_allocated=0,
-        host_pages_allocated=1,
-        host_token_capacity=64,
+        uuid="u", global_idx=17, status=SequenceStatus.PREFILLED,
+        decoded_length=1, max_decode_length=1,
+        gpu_pages_allocated=int(gpu_allocated), host_pages_allocated=1, host_token_capacity=64,
     ))
-    batch = SimpleNamespace(
-        get_sequence=lambda uuid: seq if uuid == "u" else None,
+    pool = SimpleNamespace(
+        get_sequence=lambda uuid: seq,
         get_sequences_by_status=lambda status: [],
+        plan_transitions=lambda uuids, status: ((), ()),
+        apply=lambda plan: [],
     )
-    calls = SimpleNamespace(kda=[], gpu=[], host=[], report=[])
-    worker = SimpleNamespace(
-        rank=1,
-        global_batch=batch,
-        _uuid_to_local_map={"u": 0},
-        _sequences_with_gpu_kv=GpuResidencySet(),
-        _response_queue=object(),
-        _sync_sequence_metadata=lambda uuids: None,
-        _gather_completed_tokens=lambda uuids: {"u": "<|sep|>"},
-        _release_gpu_kv_pages=lambda local_ids: calls.gpu.append(local_ids),
-        _get_local_indices_for_uuids=lambda uuids: [0],
-        _release_recurrent_state_slots=lambda global_ids: calls.kda.append(global_ids),
-        _release_host_kv_pages_for_batch=(
-            lambda uuids, *, remaining_decode_uuids: calls.host.append(uuids)
-        ),
-        _update_batch_status=lambda uuids, status, edge: None,
-        _report_completion=lambda uuid, gathered_text=None: calls.report.append(
-            (uuid, gathered_text)
+    events = []
+    ctx = SimpleNamespace(
+        facts=SimpleNamespace(rank=1),
+        sched=SimpleNamespace(seq_table=SimpleNamespace(uuid_to_local={"u": 0})),
+        gpu_resident=_residency("u") if gpu_allocated else GpuResidencySet(),
+    )
+    outlet = SimpleNamespace(
+        decode_ctx=ctx,
+        gather_completed_tokens=lambda uuids: {"u": "<|sep|>"},
+        report_completion=lambda uuid, gathered_text: events.append(("report", uuid, gathered_text)),
+        kv_capacity_engine=SimpleNamespace(
+            _release_gpu_kv_pages=lambda ctx, ids: events.append(("gpu", ids)),
+            _release_kda_state_slots=lambda ctx, ids: events.append(("kda", ids)),
+            _release_host_kv_pages_for_batch=lambda ctx, ids, remaining_decode_uuids: events.append(("host", ids)),
         ),
     )
-    method = _isolated_method(
-        path,
-        "BatchGenWorker",
-        "_finish_prefill_completed_sequences",
-        {
-            "List": list,
-            "SequenceStatus": SimpleNamespace(
-                PREFILLED=prefilled, COMPLETED=object(), IN_DECODE=object()
-            ),
-            "StatusEdge": StatusEdge,
-        },
-    ).__get__(worker)
-
-    assert method(["u"]) == ["u"]
-    assert calls.gpu == []
-    assert calls.kda == [[17]]
-    assert calls.host == [["u"]]
-    assert calls.report == [("u", "<|sep|>")]
-
-
-def test_prefill_completion_does_not_double_release_kda_with_gpu_kv():
-    path = ROOT / "batchgen" / "batchgen_worker.py"
-    prefilled = object()
-    seq = _with_owner_methods(SimpleNamespace(
-        uuid="u",
-        global_idx=17,
-        status=prefilled,
-        decoded_length=1,
-        max_decode_length=1,
-        gpu_pages_allocated=1,
-        host_pages_allocated=1,
-        host_token_capacity=64,
-    ))
-    batch = SimpleNamespace(
-        get_sequence=lambda uuid: seq if uuid == "u" else None,
-        get_sequences_by_status=lambda status: [],
-    )
-    calls = SimpleNamespace(kda=[], gpu=[])
-    worker = SimpleNamespace(
-        rank=1,
-        global_batch=batch,
-        _uuid_to_local_map={"u": 0},
-        _sequences_with_gpu_kv=_residency("u"),
-        _response_queue=object(),
-        _sync_sequence_metadata=lambda uuids: None,
-        _gather_completed_tokens=lambda uuids: {"u": "<|sep|>"},
-        _release_gpu_kv_pages=lambda local_ids: calls.gpu.append(local_ids),
-        _get_local_indices_for_uuids=lambda uuids: [0],
-        _release_recurrent_state_slots=lambda global_ids: calls.kda.append(global_ids),
-        _release_host_kv_pages_for_batch=(
-            lambda uuids, *, remaining_decode_uuids: None
-        ),
-        _update_batch_status=lambda uuids, status, edge: None,
-        _report_completion=lambda uuid, gathered_text=None: None,
-    )
-    method = _isolated_method(
-        path,
-        "BatchGenWorker",
-        "_finish_prefill_completed_sequences",
-        {
-            "List": list,
-            "SequenceStatus": SimpleNamespace(
-                PREFILLED=prefilled, COMPLETED=object(), IN_DECODE=object()
-            ),
-            "StatusEdge": StatusEdge,
-        },
-    ).__get__(worker)
-
-    assert method(["u"]) == ["u"]
-    assert calls.gpu == [[0]]
-    assert calls.kda == []
+    assert finish_prefill_completed_sequences(
+        ["u"], pool, sync_metadata=lambda ids: events.append(("sync", ids)),
+        completion_outlet=lambda: outlet, replica_installed=False,
+    ) == ["u"]
+    assert events == [
+        ("sync", ["u"]), ("gpu", [0]) if gpu_allocated else ("kda", [17]),
+        ("host", ["u"]), ("report", "u", "<|sep|>"),
+    ]
 
 
 def test_distributed_store_requires_boolean_worker_sharding(tmp_path):

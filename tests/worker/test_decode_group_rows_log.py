@@ -353,6 +353,7 @@ def _plan_worker(seqs, *, packer_groups=None, rank=0, G=2, world_size=8):
         world_size=world_size,
         global_batch=_Batch(seqs),
         _decode_attn_tp_size=lambda: G,
+        _traj=SimpleNamespace(trajectory_session_groups=None),
         _trajectory_session_residency=lambda uuids, num_groups: {},
         _prefill_prefix_pool_enabled=lambda: packer_groups is not None,
         _prefix_rank_packing_mode=lambda seqs: packer_groups is not None,

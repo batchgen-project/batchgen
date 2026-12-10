@@ -225,7 +225,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
         parallel_manager=Manager(retains_decode, probe_step=probe_step,
                                  graphs_persist=manager_graphs_persist),
-        torch_device="cpu", model_context_length=4096, startup_transient=None,
+        torch_device="cpu", model_context_length=4096, _startup_probe=st.StartupProbe(),
         enable_prefix_cache=False,
         _core_initialized=True, _live_phase_key=None, _phase=None,
         _decode_padding_bsz=None,
@@ -307,9 +307,9 @@ def test_retained_instance_captures_inside_the_probe_before_the_prefill_switch()
     assert worker._graph.cuda_graph_manager is not None
     # No CUDA here: the capture still ran exactly once, and the flavor names why
     # it carries no value.
-    assert worker.startup_transient[1]["flavor"] == st.FLAVOR_CAPTURE
-    assert worker.startup_transient[1]["seam"] == st.SEAM_DEPLOYMENT_PREPARE
-    assert worker.startup_transient[1]["unavailable"] == "CUDA is unavailable"
+    assert worker._startup_probe.deployment[1]["flavor"] == st.FLAVOR_CAPTURE
+    assert worker._startup_probe.deployment[1]["seam"] == st.SEAM_DEPLOYMENT_PREPARE
+    assert worker._startup_probe.deployment[1]["unavailable"] == "CUDA is unavailable"
 
 
 def test_first_two_decode_intervals_reuse_the_startup_graphs():
@@ -381,7 +381,7 @@ def test_capture_flavor_is_measured_on_the_default_lifecycle():
 
     worker._warmup_cuda_graphs = capture_with_footprint
     worker.prepare_deployment()
-    eager, captured = worker.startup_transient
+    eager, captured = worker._startup_probe.deployment
     assert len(gathered) == 1
     assert captured["flavor"] == st.FLAVOR_CAPTURE
     assert captured["seam"] == st.SEAM_DEPLOYMENT_PREPARE
@@ -433,7 +433,7 @@ def test_no_startup_capture_without_a_retained_instance_and_requested_graphs(
     assert worker.setup_calls == 0
     assert worker._graph.decode_graph_captures == 0
     assert worker._graph.cuda_graph_manager is None
-    assert worker.startup_transient[1] == st.StartupTransient.missing(
+    assert worker._startup_probe.deployment[1] == st.StartupTransient.missing(
         st.FLAVOR_CAPTURE, st.SEAM_DEPLOYMENT_PREPARE, 8, NO_STARTUP_CAPTURE,
     ).as_dict()
 

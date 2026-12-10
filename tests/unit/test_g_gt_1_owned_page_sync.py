@@ -357,16 +357,12 @@ def test_post_prefill_sync_follows_the_prefix_commit():
     generate = generate[: generate.index("\n\tdef ", 1)]
     commit = generate.index("self._commit_prefix_cache_for_prefill(")
     finish = generate.index(
-        "self._finish_prefill_completed_sequences(prefill_uuids)"
+        "finish_prefill_completed_sequences("
     )
     assert commit < finish
 
-    finish_src = source[
-        source.index("\tdef _finish_prefill_completed_sequences("):
-    ]
-    finish_src = finish_src[: finish_src.index("\n\tdef ", 1)]
-    body = finish_src[finish_src.index('"""', finish_src.index('"""') + 3) + 3:]
-    # The sync is the first collective, ahead of any branch on its result.
-    assert body.index("self._sync_sequence_metadata(prefill_uuids)") < body.index(
-        "completed_uuids = []"
-    )
+    from batchgen.worker.completion import finish_prefill_completed_sequences
+    import inspect
+
+    body = inspect.getsource(finish_prefill_completed_sequences)
+    assert body.index("sync_metadata(prefill_uuids)") < body.index("completed_uuids = []")

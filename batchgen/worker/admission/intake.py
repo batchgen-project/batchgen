@@ -66,13 +66,19 @@ MODULE_CONTRACT = {
         "ctx.traj",
         "ctx.traj.trajectory_book",
         "ctx.traj.trajectory_book._records",
-        "dist_module.all_gather",
         "ctx.traj.trajectory_book.bind_batch",
         "ctx.traj.trajectory_book.release",
         "ctx.traj.trajectory_book.write_prompt",
         "ctx.world_size",
+        "dist_module.all_gather",
         "entry.get",
         "msg.get",
+        "pool.assign_rank",
+        "pool.get_sequence",
+        "pool.get_sequence().assigned_rank",
+        "pool.get_sequence().uuid",
+        "pool[].assigned_rank",
+        "pool[].uuid",
         "prompt_ids[].numel",
         "response_queue.put",
         "seq.prompt_length",
@@ -89,12 +95,14 @@ MODULE_CONTRACT = {
         "admit_sequences_from_message validates every entry's max_tokens before creating any SequenceEntry and binds prompts before updating max_input_length and local QueryBook bindings.",
         "bind_admitted_prompts runs deterministically on every rank with zero collectives, writes prompts to the trajectory book before stamping prefix prefill order or assigning ranks/DP groups, and releases all newly reserved slots if any write raises.",
         "assign_ranks_for_prefix_sharing runs verify_rank_assignment_determinism across all ranks before mutating local QueryBook bindings or calling pool.assign_rank.",
+        "Rank placement accounts for existing assigned rows before placing admitted rows.",
     ),
 }
 
 from dataclasses import dataclass
 import hashlib
 import logging
+import os
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -635,3 +643,58 @@ class IntakePolicy:
                     "[PREFIX_POOL] %s rank assignment: %d sequences, per-rank %s",
                     "wave" if current_wave else "sharing-aware", len(seqs), counts,
                 )
+
+
+def assign_admitted_sequences_to_ranks(uuids, pool, rank, world_size, *, prefix_enabled, assign_for_sharing):
+    """Assign pending sequences by prefix sharing, squared prompt length or row count."""
+    if prefix_enabled():
+        assign_for_sharing(uuids)
+        return
+    use_l2 = os.environ.get("BATCHGEN_L2_BALANCE", "1") == "1"
+
+    if use_l2:
+        # Per-rank load = sum of (prompt_length ** 2) over already-assigned seqs.
+        rank_load = [0.0] * world_size
+        for seq in pool:
+            if seq.uuid in uuids or seq.assigned_rank is None:
+                continue
+            L = getattr(seq, "prompt_length", 0) or 0
+            rank_load[seq.assigned_rank] += float(L) * float(L)
+
+        # Resolve uuids → seqs and sort by length DESC (FFD).
+        pending = []
+        for uuid in uuids:
+            seq = pool.get_sequence(uuid)
+            if seq is None:
+                continue
+            L = getattr(seq, "prompt_length", 0) or 0
+            pending.append((L, uuid))
+        pending.sort(key=lambda t: -t[0])
+
+        for L, uuid in pending:
+            min_rank = min(range(world_size), key=lambda r: rank_load[r])
+            pool.assign_rank(uuid, min_rank)
+            rank_load[min_rank] += float(L) * float(L)
+
+        if rank == 0 and rank_load:
+            lo, hi = min(rank_load), max(rank_load)
+            ratio = (hi / lo) if lo > 0 else float("inf")
+            logging.info(
+                f"[L2_BALANCE] per-rank sum(L^2): min={lo:.3e} max={hi:.3e} "
+                f"ratio={ratio:.2f} ranks={[f'{x:.2e}' for x in rank_load]}"
+            )
+        return
+
+    # Legacy: round-robin / least-count
+    rank_counts = [0] * world_size
+    for seq in pool:
+        if seq.uuid not in uuids and seq.assigned_rank is not None:
+            rank_counts[seq.assigned_rank] += 1
+
+    for uuid in uuids:
+        seq = pool.get_sequence(uuid)
+        if seq is None:
+            continue
+        min_rank = rank_counts.index(min(rank_counts))
+        pool.assign_rank(uuid, min_rank)
+        rank_counts[min_rank] += 1

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 import logging
-import sys
 from inspect import Parameter, signature
 from itertools import count
 from types import SimpleNamespace
@@ -297,11 +296,13 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     pending_uuids, pending_local, pending_global = ["pending"], [3], [17]
     pointer_bundle = object()
     pending_seq = Mock(assigned_rank=0, global_idx=17)
+    worker._kv_capacity_engine = actions.kv_capacity_engine
     context = SimpleNamespace(
-        facts=SimpleNamespace(rank=0, attn_tp_size=1),
+        facts=SimpleNamespace(rank=0, attn_tp_size=1, world_size=1, device="cpu"),
+        core_engine=inputs["core_engine"],
         sched=SimpleNamespace(
-            seq_table=SimpleNamespace(local_to_uuid=worker._local_to_uuid_map),
-            pool=SimpleNamespace(get_sequence={"live": SimpleNamespace(global_idx=11),
+            seq_table=SimpleNamespace(local_to_uuid=worker._local_to_uuid_map, uuid_to_local={"live": 1, "pending": 3}),
+            pool=SimpleNamespace(get_sequences_by_status=lambda status: [], get_sequence={"live": SimpleNamespace(global_idx=11),
                                                "pending": pending_seq}.get),
         ),
         gpu_resident=actions.gpu_resident,
@@ -314,13 +315,8 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
                 pending_global, False, pointer_bundle)
 
     actions.apply.side_effect = apply
-    monkeypatch.setitem(
-        sys.modules, "batchgen.worker.admission.boundary_executor",
-        SimpleNamespace(
-            BoundaryExecutor=Mock(return_value=SimpleNamespace(apply=actions.apply)),
-            CompletionIO=SimpleNamespace,
-        ),
-    )
+    from batchgen.worker.admission import boundary_executor
+    monkeypatch.setattr(boundary_executor.BoundaryExecutor, "apply", actions.apply)
 
     def check_load_at_barrier():
         assert channel.pending_async_load_task is task

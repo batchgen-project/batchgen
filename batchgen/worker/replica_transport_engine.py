@@ -11,25 +11,27 @@ the worker's same-name delegator; it reads no worker attribute and writes
 none. Everything the historic worker method wrote comes back in a
 ``ReplicaTransportInstallOutcome`` (``replica_plan_installed`` and the
 member's staggered weight-copy schedule), and the delegator performs the
-binds. The uninstall path, the cross-node broadcast plan and the comm
-thread stay on the worker: they are shared with the prefill weight-copy
-pipeline's lifecycle.
+binds. CrossNodeTransport owns the cross-node plan and the completion thread.
 """
 
 from __future__ import annotations
 
 MODULE_CONTRACT = {
     "purpose": (
-        "Install the node-local replica weight transport plan, cohort control "
-        "block, and peer ring segments for a prefill phase."
+        'Install replica weight transport and own the cross-node broadcast plan and completion thread.'
     ),
     "state_lifetime": "phase",
-    "owned_mutable_state": (),
+    "owned_mutable_state": (
+        "CrossNodeTransport.plan",
+        "CrossNodeTransport.thread",
+        "CrossNodeTransport.stop_event",
+    ),
     "allowed_collaborators": (
         "batchgen.native_loader",
         "batchgen.weight_replica_group",
         "batchgen.weight_replica_transport",
         "batchgen.worker.node_memory_allocator",
+        "batchgen.moe.streamed_sp8_mxfp4",
     ),
     "reads": (
         "ctx.core_engine",
@@ -46,6 +48,11 @@ MODULE_CONTRACT = {
         "ctx.weight_copy_task",
         "ctx.weight_copy_task.values",
         "ctx.world_size",
+        "engine.replica_cross_complete",
+        "engine.replica_cross_frame_done",
+        "engine.replica_cross_source_done",
+        "manager.cross_seam_transport",
+        "manager.num_experts",
     ),
     "writes": (
         "ctx.replica_block_cache[]",
@@ -55,12 +62,14 @@ MODULE_CONTRACT = {
     "orderings": (
         "topology and the installed weight-copy task determine the group and frame plan before transport installation.",
         "the control block is initialized and all ranks pass the barrier before peer ring segments are exchanged and the core plan is installed.",
+        "The layer enqueues each collective at its gate. Completion waits for every work handle before releasing the frame.",
     ),
 }
 
 import logging
 import os
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Tuple
@@ -518,3 +527,208 @@ def _install_replica_transport(
         replica_plan_installed=True,
         staggered_weight_copy_task=staggered_task,
     )
+
+
+class CrossNodeTransport:
+    """Own the installed broadcast plan and its completion thread."""
+
+    def __init__(self):
+        self.plan = None
+        self.stop_event = None
+        self.thread = None
+
+    def install_plan(self, manager, task, rank, world_size, local_rank, local_world_size):
+        """Derive the broadcast plan for a streamed hierarchical member."""
+        self.plan = None
+        transport = getattr(
+            manager, "_distributed_weight_transport", None
+        )
+        if transport != "hierarchical_gdr":
+            return
+        if world_size % local_world_size:
+            logging.info(
+                "[XREPLICA] no cross-node plan: world %d is not a whole "
+                "number of %d-rank nodes", world_size,
+                local_world_size,
+            )
+            return
+        num_nodes = world_size // local_world_size
+        if num_nodes < 2:
+            return
+        from batchgen.weight_replica_transport import build_cross_node_plan
+
+        try:
+            plan = build_cross_node_plan(
+                task,
+                num_nodes=num_nodes,
+                local_world=local_world_size,
+                rank=rank,
+                num_experts=int(manager.num_experts),
+            )
+        except ValueError as error:
+            raise RuntimeError(
+                "hierarchical_gdr requires a cross-node seam plan; "
+                f"derivation failed: {error}"
+            ) from error
+        self.plan = plan
+        if rank == plan.group.source_root or local_rank == 0:
+            logging.info(
+                "[XREPLICA] cross-node plan: slot=%d group=%s source_root=%d "
+                "frames=%d cross_records=%d",
+                plan.group.local_slot, list(plan.group.ranks),
+                plan.group.source_root, len(plan.broadcast.frames),
+                sum(1 for kind in plan.kinds.values()
+                    if kind == "CrossReplica"),
+            )
+
+    def start(self, manager, task, engine, rank, local_rank):
+        """Launch collectives at the layer gate and reap completed frames on a thread."""
+        import queue as _queue
+
+        from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8LayerBuffer
+        from batchgen.weight_replica_group import derive_frame_plan
+
+        plan = self.plan
+        group, root, is_source = manager.cross_seam_transport()
+        frame_plan = derive_frame_plan(task)
+        if plan is None or group is None or frame_plan is None:
+            raise RuntimeError(
+                "seam broadcaster needs a declared plan, a cross group and a "
+                "frame plan"
+            )
+        layer_position = {
+            int(layer): position
+            for position, layer in enumerate(frame_plan.layer_sequence)
+        }
+        layers_per_pass = len(frame_plan.layer_sequence)
+        expected = {
+            frame.frame % layers_per_pass: len(frame.records)
+            for frame in plan.broadcast.frames
+        }
+        comm_stream = torch.cuda.Stream(device=local_rank)
+        done = _queue.Queue()
+        stop_event = threading.Event()
+
+        last_flat = None
+
+        class _SeamBroadcaster:
+            """Issue one frame's cross-node collective at the layer's gate."""
+
+            @staticmethod
+            def enqueue(layer_idx: int) -> None:
+                nonlocal last_flat
+                position = layer_position.get(int(layer_idx))
+                if position is None or position not in expected:
+                    raise RuntimeError(
+                        f"Rank {rank}: layer {layer_idx} has no cross-node frame"
+                    )
+                flat = position
+                if last_flat is not None:
+                    step = position - last_flat % layers_per_pass
+                    if step <= 0:
+                        step += layers_per_pass
+                    flat = last_flat + step
+                want = expected[position]
+                staged = engine.replica_cross_wait_staged(
+                    flat, want, int(PREFETCH_TIMEOUT_MS)
+                )
+                if len(staged) < want:
+                    raise RuntimeError(
+                        f"Rank {rank}: frame {flat} (layer {layer_idx}) staged "
+                        f"{len(staged)}/{want} records before the launch timeout"
+                    )
+                staged = sorted(staged)
+                # The collective runs on the process group's own internal
+                # stream; an event recorded on the ambient stream completes
+                # immediately and does NOT cover the NCCL work, so completion
+                # is tracked through the Work handles the group returns.
+                # One NCCL group per frame: the frame's records x tensors are
+                # issued as a single coalesced launch. Issued one by one, these
+                # per-record messages serialize on the stream and stay far
+                # below large-message RDMA bandwidth, so receivers stall on
+                # ring landings. The whole frame is ring-resident (two frames
+                # of slots), so completing it as one unit cannot starve the
+                # producer.
+                records = []
+                with torch.cuda.stream(comm_stream):
+                    with dist._coalescing_manager(
+                        group=group, device=comm_stream.device, async_ops=True,
+                    ) as coalesced:
+                        for _index, mtype, mname, _source in staged:
+                            # Resolve by the record's (frame, index) key: a
+                            # (type, name) scan can land on another in-flight
+                            # frame's slot (name recurs across passes).
+                            views = engine.replica_cross_slot_views(flat, _index)
+                            for tensor_name in sorted(views):
+                                dist.broadcast(
+                                    views[tensor_name], root,
+                                    group=group, async_op=True,
+                                )
+                            records.append(_index)
+                last_flat = flat
+                done.put((flat, list(coalesced.works), records))
+
+        PREFETCH_TIMEOUT_MS = 300_000
+
+        def _complete() -> None:
+            while not stop_event.is_set():
+                try:
+                    flat, works, records = done.get(timeout=1.0)
+                except _queue.Empty:
+                    continue
+                try:
+                    # The frame's coalesced group completes as one unit; every
+                    # record is then released (source) or reported landed
+                    # (receiver) through the same per-record seam calls.
+                    for work in works:
+                        while not work.is_completed():
+                            if stop_event.is_set():
+                                return
+                            time.sleep(0.001)
+                    for record_index in records:
+                        if is_source:
+                            engine.replica_cross_source_done(
+                                flat, record_index
+                            )
+                        else:
+                            engine.replica_cross_complete(flat, record_index)
+                    engine.replica_cross_frame_done(flat)
+                except RuntimeError as error:
+                    if stop_event.is_set():
+                        return
+                    logging.error(
+                        "[XREPLICA] rank %d completion of frame %d failed: %s",
+                        rank, flat, error,
+                    )
+                    return
+
+        StreamedSP8LayerBuffer.seam_broadcaster = _SeamBroadcaster()
+        thread = threading.Thread(
+            target=_complete, name="xreplica-complete", daemon=True
+        )
+        thread.start()
+        self.stop_event = stop_event
+        self.thread = thread
+        if is_source or local_rank == 0:
+            logging.info(
+                "[XREPLICA] seam broadcaster bound: source=%s root=%d "
+                "frames/pass=%d (launch at the layer gate)",
+                is_source, root, len(expected),
+            )
+
+    def stop(self) -> None:
+        from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8LayerBuffer
+
+        StreamedSP8LayerBuffer.seam_broadcaster = None
+        stop_event = self.stop_event
+        thread = self.thread
+        if stop_event is None or thread is None:
+            return
+        stop_event.set()
+        thread.join(timeout=10.0)
+        if thread.is_alive():
+            logging.warning(
+                "[XREPLICA] comm thread did not stop within 10 s"
+            )
+        self.stop_event = None
+        self.thread = None

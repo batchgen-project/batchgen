@@ -977,6 +977,9 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
     worker.world_size = 2
     worker._decode_attn_tp_size = lambda: 1
     worker._uuid_to_local_map = {}  # No owned metadata payload is needed for the hold gather.
+    worker._traj = SimpleNamespace(trajectory_book=None)
+    worker._owns_host_kv = worker.unexpected
+    worker._sync_trajectory_metadata = worker.unexpected
     worker._is_sequence_completed = worker.unexpected
     added_uuids = [*uuids, "loaded"]
     failure = RuntimeError("finalize failed")
