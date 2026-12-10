@@ -27,9 +27,10 @@ import logging
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 from enum import IntEnum
-from typing import Any, Dict, Deque, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple, cast
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,156 @@ class IntakeBatchInfo:
     total_requests: int
     remaining_in_intake: int      # How many are still in the intake pool
     priority: Priority
+
+
+def _require_type(name: str, value: Any, expected: type) -> None:
+    if type(value) is not expected:
+        raise TypeError(
+            f"{name} must be {expected.__name__}, got {type(value).__name__}"
+        )
+
+
+def _require_non_negative_int(name: str, value: Any) -> None:
+    _require_type(name, value, int)
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value}")
+
+
+def _require_non_empty_str(name: str, value: Any) -> None:
+    _require_type(name, value, str)
+    if not value:
+        raise ValueError(f"{name} must be a non-empty string")
+
+
+def _wire_object(cls: type, data: Any) -> Dict[str, Any]:
+    if not isinstance(data, Mapping):
+        raise TypeError(f"{cls.__name__} requires a mapping")
+    raw = cast(Mapping[Any, Any], data)
+    values: Dict[Any, Any] = dict(raw)
+    expected = {f.name for f in fields(cls)}
+    if values.keys() != expected:
+        raise ValueError(
+            f"{cls.__name__}: missing {sorted(expected - values.keys())}, "
+            f"unexpected {sorted(str(k) for k in (values.keys() - expected))}"
+        )
+    return cast(Dict[str, Any], values)
+
+
+def _wire_list(name: str, value: Any) -> list[Any]:
+    _require_type(name, value, list)
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class IntakeBatchSnapshot:
+    """Immutable pure-data snapshot of one batch's IntakePool counters."""
+
+    batch_id: str
+    priority: Priority
+    total_requests: int
+    remaining_in_intake: int
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str("batch_id", self.batch_id)
+        _require_type("priority", self.priority, Priority)
+        _require_non_negative_int("total_requests", self.total_requests)
+        _require_non_negative_int("remaining_in_intake", self.remaining_in_intake)
+        if self.remaining_in_intake > self.total_requests:
+            raise ValueError(
+                f"remaining_in_intake ({self.remaining_in_intake}) cannot exceed "
+                f"total_requests ({self.total_requests})"
+            )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "batch_id": self.batch_id,
+            "priority": self.priority.value,
+            "total_requests": self.total_requests,
+            "remaining_in_intake": self.remaining_in_intake,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IntakeBatchSnapshot:
+        v = _wire_object(cls, data)
+        raw_priority = v["priority"]
+        _require_type("priority", raw_priority, int)
+        return cls(
+            batch_id=v["batch_id"],
+            priority=Priority(raw_priority),
+            total_requests=v["total_requests"],
+            remaining_in_intake=v["remaining_in_intake"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IntakePoolSnapshot:
+    """Immutable pure-data snapshot of IntakePool queues and batch counters.
+
+    ``max_capacity == 0`` matches ``IntakePool``'s unlimited mode; positive
+    values strictly bound ``len(high_queue_request_ids) + len(normal_queue_request_ids)``.
+    """
+
+    max_capacity: int
+    high_queue_request_ids: Tuple[str, ...]
+    normal_queue_request_ids: Tuple[str, ...]
+    batches: Tuple[IntakeBatchSnapshot, ...]
+
+    def __post_init__(self) -> None:
+        _require_non_negative_int("max_capacity", self.max_capacity)
+        _require_type("high_queue_request_ids", self.high_queue_request_ids, tuple)
+        _require_type("normal_queue_request_ids", self.normal_queue_request_ids, tuple)
+        _require_type("batches", self.batches, tuple)
+
+        seen_requests: set[str] = set()
+        for queue_name, queue in (
+            ("high_queue_request_ids", self.high_queue_request_ids),
+            ("normal_queue_request_ids", self.normal_queue_request_ids),
+        ):
+            for req_id in queue:
+                _require_non_empty_str(queue_name, req_id)
+                if req_id in seen_requests:
+                    raise ValueError(f"duplicate request_id in intake queues: {req_id!r}")
+                seen_requests.add(req_id)
+
+        seen_batches: set[str] = set()
+        total_remaining = 0
+        for batch in self.batches:
+            _require_type("batches item", batch, IntakeBatchSnapshot)
+            if batch.batch_id in seen_batches:
+                raise ValueError(f"duplicate batch_id in intake snapshot: {batch.batch_id!r}")
+            seen_batches.add(batch.batch_id)
+            total_remaining += batch.remaining_in_intake
+
+        total_queued = len(self.high_queue_request_ids) + len(self.normal_queue_request_ids)
+        if self.max_capacity > 0 and total_queued > self.max_capacity:
+            raise ValueError(
+                f"queued requests ({total_queued}) exceed max_capacity ({self.max_capacity})"
+            )
+        if total_remaining != total_queued:
+            raise ValueError(
+                f"sum(remaining_in_intake) ({total_remaining}) != queued requests ({total_queued})"
+            )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "max_capacity": self.max_capacity,
+            "high_queue_request_ids": list(self.high_queue_request_ids),
+            "normal_queue_request_ids": list(self.normal_queue_request_ids),
+            "batches": [batch.to_dict() for batch in self.batches],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IntakePoolSnapshot:
+        v = _wire_object(cls, data)
+        high_ids = _wire_list("high_queue_request_ids", v["high_queue_request_ids"])
+        normal_ids = _wire_list("normal_queue_request_ids", v["normal_queue_request_ids"])
+        raw_batches = _wire_list("batches", v["batches"])
+        return cls(
+            max_capacity=v["max_capacity"],
+            high_queue_request_ids=tuple(high_ids),
+            normal_queue_request_ids=tuple(normal_ids),
+            batches=tuple(IntakeBatchSnapshot.from_dict(item) for item in raw_batches),
+        )
 
 
 class IntakePool:
@@ -206,6 +357,27 @@ class IntakePool:
             if info is not None:
                 info.remaining_in_intake = 0
             return removed
+
+    def export_snapshot(self) -> IntakePoolSnapshot:
+        """Return an immutable, invariant-checked pure-data snapshot of pool state."""
+        with self._lock:
+            high_ids = tuple(entry.request_id for entry in self._high)
+            normal_ids = tuple(entry.request_id for entry in self._normal)
+            batches = tuple(
+                IntakeBatchSnapshot(
+                    batch_id=info.batch_id,
+                    priority=info.priority,
+                    total_requests=info.total_requests,
+                    remaining_in_intake=info.remaining_in_intake,
+                )
+                for _, info in sorted(self._batch_info.items())
+            )
+            return IntakePoolSnapshot(
+                max_capacity=self._max_capacity,
+                high_queue_request_ids=high_ids,
+                normal_queue_request_ids=normal_ids,
+                batches=batches,
+            )
 
     # -------------------- Internal --------------------
 
