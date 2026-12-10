@@ -115,12 +115,31 @@ def test_missing_work_fails_loudly():
         bc.poll_dist_work_bounded(None, comm_device="cpu", probe=lambda: False)
 
 
-@pytest.mark.parametrize("initialized,size", [(False, 2), (True, 1)])
-def test_barrier_skips_without_peers(transport, initialized, size):
+@pytest.mark.parametrize("initialized,size", [(False, 2), (True, 0), (True, 1)])
+@pytest.mark.parametrize("device", ["cpu", "cuda:3"])
+@pytest.mark.parametrize("abort", [None, False, "shutdown", "deadline"])
+def test_barrier_skips_without_peers_but_honors_probe(transport, cuda, initialized, size, device, abort):
     transport.is_initialized.return_value = initialized
     transport.get_world_size.return_value = size
-    assert bc.bounded_barrier(device="cpu", probe=lambda: False)
+    probe = None if abort is None else Mock(return_value=abort == "shutdown")
+    group = object()
+    if abort == "deadline":
+        error = TimeoutError("barrier deadline")
+        probe.side_effect = error
+        with pytest.raises(TimeoutError, match="^barrier deadline$") as caught:
+            bc.bounded_barrier(device=device, probe=probe, group=group)
+        assert caught.value is error
+    else:
+        assert bc.bounded_barrier(device=device, probe=probe, group=group) is (abort != "shutdown")
+    if probe is not None:
+        probe.assert_called_once_with()
+    if initialized:
+        transport.get_world_size.assert_called_once_with(group)
+    else:
+        transport.get_world_size.assert_not_called()
     transport.barrier.assert_not_called()
+    transport.get_backend.assert_not_called()
+    cuda.api.Event.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["barrier", "all_reduce", "all_gather"])

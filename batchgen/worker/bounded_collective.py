@@ -117,6 +117,8 @@ def _comm_device(device, group):
 
 def bounded_barrier(*, device, probe, group=None) -> bool:
     if not dist.is_initialized() or dist.get_world_size(group) <= 1:
+        if probe is not None and probe():
+            return False
         return True
     comm_device = _comm_device(device, group)
     if str(device).startswith("cuda"):

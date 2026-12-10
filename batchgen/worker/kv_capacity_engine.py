@@ -31,7 +31,8 @@ an explicit value argument beside it. D6.4's decode append-to-host and
 host-to-GPU load operations take the decode phase context, except the deferred
 flush, whose five-attribute handoff channel from the decode forward is neither
 rank facts nor phase state and so declares its own value context. The round DMA
-channel retains tensors at launch and releases them after the drain.
+channel retains tensors at launch, releases them after a successful drain, and
+pins failed sources even after their pending tasks are cleared.
 
 D6.5 converted the last seven operations, so NO operation in this file
 receives the worker any more. The prefill-admission transaction's three
@@ -101,6 +102,7 @@ MODULE_CONTRACT = {
         "async_dma.pending_kv_append_tasks[].wait",
         "async_dma.record_deferred_wait_errors",
         "async_dma.record_kv_append",
+        "async_dma.retain_failed_kv_append_keepalives",
         "async_dma.take_deferred_wait_errors",
         "ctx._aux_layers_with_slots_cache",
         "ctx._deployment_length_verified",
@@ -275,6 +277,7 @@ MODULE_CONTRACT = {
     "orderings": (
         "the provisional pool exists throughout graph capture; final sizing is read after capture and cached for the next pool creation.",
         "pending append tasks finish before tensor references are cleared or pages are reused; collective allocation preflight completes on every rank before its allocator mutation.",
+        "failed append sources stay pinned in the round DMA channel before pending queues are cleared, even after deferred errors are consumed.",
         "completed or evicted host pages are released before host growth, and on-hold GPU pages before extension; loads use the remaining budget.",
     ),
 }
@@ -3339,7 +3342,7 @@ class KVCapacityEngine:
         # Native task completion includes its private D2H stream's event sync
         # (also for each child of DualAsyncKVTask). Only the issuing thread's
         # current stream remains to drain here; no task exposes a .stream.
-        if device_sync and num_tasks > 0 and (cohort_shutdown_probe is not None or not local_errors):
+        if device_sync and num_tasks > 0:
             if cohort_shutdown_probe is None:
                 try:
                     torch.cuda.synchronize(ctx.facts.device)
@@ -3352,6 +3355,8 @@ class KVCapacityEngine:
                     return aborted_outcome()
 
         # Keep all source tensors alive through the task waits and device sync.
+        if local_errors:
+            async_dma.retain_failed_kv_append_keepalives()
         async_dma.clear_pending_kv_appends()
         async_dma.record_deferred_wait_errors(local_errors)
         # An error-sync abort must not record these same errors twice.

@@ -119,7 +119,10 @@ class GatherWorld:
                         world.streams[rank].queue.append(dependency)
 
                     def is_completed(self):
-                        pytest.fail("NCCL completion must be polled through the side event")
+                        return self.ready
+
+                    def exception(self):
+                        return None
 
                 work = SideWork()
                 world.pending[rank] = (output.data, tensor.data, work)
@@ -587,7 +590,10 @@ def nccl_fixture():
                     stream.queue.append(lambda: output.data.copy_(source.data))
 
                 def is_completed(self):
-                    pytest.fail("NCCL poll must use only the side event")
+                    return False
+
+                def exception(self):
+                    return None
 
             return SideWork()
 

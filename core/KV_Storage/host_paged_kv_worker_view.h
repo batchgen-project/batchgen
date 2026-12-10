@@ -453,6 +453,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                                 copy_entries, producer_event]() mutable {
             const auto start = std::chrono::high_resolution_clock::now();
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
+            worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kHostToDevice);
             this->WaitForProducerEvent(cuda_stream, *producer_event);
             const std::size_t k_page_bytes = layout_.KPageBytes();
@@ -521,7 +522,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 "total_pages={}, "
                 "k_page_bytes={})",
                 num_layers, total_pages, k_page_bytes);
-            this->SynchronizeWithEvent(cuda_stream);
+            this->SynchronizeWithEvent(cuda_stream, done_event);
         });
     }
 
@@ -961,6 +962,7 @@ class HostPagedKVWorkerView : private LayerMapper {
             packed_lengths = std::move(packed_lengths), prepared_k, prepared_v,
             prepared_scales, producer_event]() {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
+            worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kDeviceToHost);
             this->WaitForProducerEvent(cuda_stream, *producer_event);
 
@@ -1058,7 +1060,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 packed_token_offset += tokens_to_copy;
             }
 
-            this->SynchronizeWithEvent(cuda_stream);
+            this->SynchronizeWithEvent(cuda_stream, done_event);
         });
     }
 
@@ -1107,6 +1109,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                                  prepared_k, prepared_v, prepared_scales,
                                  producer_event]() mutable {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
+            worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kDeviceToHost);
             this->WaitForProducerEvent(cuda_stream, *producer_event);
 
@@ -1182,7 +1185,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                 }
             }
 
-            this->SynchronizeWithEvent(cuda_stream);
+            this->SynchronizeWithEvent(cuda_stream, done_event);
         });
     }
 
@@ -1408,12 +1411,13 @@ class HostPagedKVWorkerView : private LayerMapper {
                                  dst_host, copy_sizes, capacity,
                                  producer_event]() mutable {
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
+            worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kDeviceToHost);
             this->WaitForProducerEvent(cuda_stream, *producer_event);
             worker_detail::LaunchUvaPageCopyKernel(
                 src_host, dst_host, 0, static_cast<int>(capacity), cuda_stream,
                 copy_sizes);
-            this->SynchronizeWithEvent(cuda_stream);
+            this->SynchronizeWithEvent(cuda_stream, done_event);
         });
     }
 
@@ -1695,6 +1699,7 @@ class HostPagedKVWorkerView : private LayerMapper {
              prepared_scales, tokens_per_sequence, producer_event,
              op_name = std::move(op_name_string)]() {
                 c10::cuda::OptionalCUDAGuard device_guard(device_index_);
+                worker_detail::ScopedCudaEvent done_event(logger_);
                 const auto cuda_stream =
                     CopyStream(CopyDirection::kDeviceToHost);
                 this->WaitForProducerEvent(cuda_stream, *producer_event);
@@ -1813,7 +1818,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                         }
                     }
                 }
-                this->SynchronizeWithEvent(cuda_stream);
+                this->SynchronizeWithEvent(cuda_stream, done_event);
             });
     }
 
@@ -2475,6 +2480,7 @@ class HostPagedKVWorkerView : private LayerMapper {
         ]() mutable {
             const auto start = std::chrono::high_resolution_clock::now();
             c10::cuda::OptionalCUDAGuard device_guard(device_index_);
+            worker_detail::ScopedCudaEvent done_event(logger_);
             const auto cuda_stream = CopyStream(CopyDirection::kHostToDevice);
             this->WaitForProducerEvent(cuda_stream, *producer_event);
             const std::size_t k_page_bytes = layout_.KPageBytes();
@@ -2544,7 +2550,7 @@ class HostPagedKVWorkerView : private LayerMapper {
             logger_->debug(
                 "{} completed (num_layers={}, total_pages={}, k_page_bytes={})",
                 op_name, num_layers, total_pages, k_page_bytes);
-            this->SynchronizeWithEvent(cuda_stream);
+            this->SynchronizeWithEvent(cuda_stream, done_event);
         });
     }
 
@@ -3107,10 +3113,20 @@ class HostPagedKVWorkerView : private LayerMapper {
         return KVAsyncTask{id, std::move(future)};
     }
 
-    void SynchronizeWithEvent(cudaStream_t stream) const {
-        worker_detail::ScopedCudaEvent event(logger_);
-        CUDA_CHECK(cudaEventRecord(event.get(), stream));
-        CUDA_CHECK(cudaEventSynchronize(event.get()));
+    void SynchronizeWithEvent(
+        cudaStream_t stream, worker_detail::ScopedCudaEvent& event) const {
+        // The caller creates the event before enqueue. On event failure,
+        // drain the copy stream before the future can report an exception.
+        cudaError_t rec_err = cudaEventRecord(event.get(), stream);
+        if (rec_err != cudaSuccess) {
+            (void)cudaStreamSynchronize(stream);
+            CUDA_CHECK(rec_err);
+        }
+        cudaError_t sync_err = cudaEventSynchronize(event.get());
+        if (sync_err != cudaSuccess) {
+            (void)cudaStreamSynchronize(stream);
+            CUDA_CHECK(sync_err);
+        }
     }
 
     // Record the calling thread's current stream position so a copy stream

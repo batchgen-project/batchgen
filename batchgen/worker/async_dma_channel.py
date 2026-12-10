@@ -3,7 +3,8 @@
 ``DecodeRoundAsyncChannel`` is the single owner of one decode round's in-flight
 host-KV append tasks, tensor keepalives, deferred append-wait errors, and
 the async host-to-GPU load task and its pointer bundle. The channel retains
-buffers until the corresponding drain finishes.
+buffers until the corresponding drain finishes; failed offload sources remain
+pinned to the channel even after their errors have been reported.
 
 ``quiesce_decode_for_cohort_shutdown`` coordinates non-blocking readiness
 probes (through ``RankSyncEngine``) with local KV append and async load drains
@@ -30,6 +31,7 @@ MODULE_CONTRACT = {
         "DecodeRoundAsyncChannel._last_offload_step",
         "DecodeRoundAsyncChannel._retired_offload_watermarks",
         "DecodeRoundAsyncChannel._failed_offload_epochs",
+        "DecodeRoundAsyncChannel._failed_offload_keepalives",
     ),
     "allowed_collaborators": (
         "batchgen.worker.rank_sync_engine",
@@ -125,6 +127,7 @@ class DecodeRoundAsyncChannel:
         "_last_offload_step",
         "_retired_offload_watermarks",
         "_failed_offload_epochs",
+        "_failed_offload_keepalives",
     )
 
     def __init__(self) -> None:
@@ -137,6 +140,12 @@ class DecodeRoundAsyncChannel:
         self._last_offload_step = -1
         self._retired_offload_watermarks: dict[int, int] = {}
         self._failed_offload_epochs: set[int] = set()
+        self._failed_offload_keepalives: list[Any] = []
+
+    @property
+    def failed_offload_keepalives(self) -> tuple[Any, ...]:
+        """Failed DMA sources cannot be released or reused in a later round."""
+        return tuple(self._failed_offload_keepalives)
 
     @property
     def failed_offload_epochs(self) -> frozenset[int]:
@@ -202,6 +211,9 @@ class DecodeRoundAsyncChannel:
                 if error is not None:
                     errors.append(f"offload step {slot.step_id}: {error}")
             if errors:
+                self._failed_offload_keepalives.extend(
+                    tensor for tensor in slot.keepalive_tensors if tensor is not None
+                )
                 self.record_deferred_wait_errors(errors)
                 self._failed_offload_epochs.update(slot.row_epochs)
             else:
@@ -265,6 +277,7 @@ class DecodeRoundAsyncChannel:
             or self.has_pending_offload_slots()
             or self.has_pending_async_load()
             or self.has_deferred_kv_append_wait_errors()
+            or bool(self._failed_offload_keepalives)
         )
 
     def record_kv_append(self, task: Any, *tensors: Any) -> int:
@@ -272,6 +285,12 @@ class DecodeRoundAsyncChannel:
         if task is not None:
             self._pending_kv_append_tasks.append(task)
         return len(self._pending_kv_append_tasks)
+
+    def retain_failed_kv_append_keepalives(self) -> int:
+        """Pin failed append sources before clearing the pending queues."""
+        tensors = [tensor for tensor in self._pending_kv_append_tensors if tensor is not None]
+        self._failed_offload_keepalives.extend(tensors)
+        return len(tensors)
 
     def clear_pending_kv_appends(self) -> None:
         self._pending_kv_append_tasks.clear()
@@ -304,6 +323,10 @@ class DecodeRoundAsyncChannel:
             raise RuntimeError("Cannot start a decode round with undrained KV appends")
         if self._pending_async_load_task is not None:
             raise RuntimeError("Cannot start a decode round with an undrained async KV load")
+        if self._deferred_kv_append_wait_errors:
+            raise RuntimeError("Cannot start a decode round with deferred KV append errors")
+        if self._failed_offload_keepalives:
+            raise RuntimeError("Cannot start a decode round with failed offload keepalives")
         self.clear_async_load_tensors()
         self._last_offload_step = -1
         self._retired_offload_watermarks.clear()

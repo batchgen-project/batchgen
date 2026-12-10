@@ -39,6 +39,7 @@ def test_async_dma_channel_declares_k15_round_contract():
     assert contract["state_lifetime"] == "round"
     assert "DecodeRoundAsyncChannel._pending_kv_append_tasks" in contract["owned_mutable_state"]
     assert "DecodeRoundAsyncChannel._pending_async_load_task" in contract["owned_mutable_state"]
+    assert "DecodeRoundAsyncChannel._failed_offload_keepalives" in contract["owned_mutable_state"]
     assert "batchgen.worker.rank_sync_engine" in contract["allowed_collaborators"]
 
 
@@ -70,16 +71,20 @@ def test_channel_retains_sources_and_exposes_read_only_snapshots():
     assert channel.async_load_tensors == ("key", "value")
     channel.record_deferred_wait_errors(["first", "second"])
     for name in ("pending_kv_append_tasks", "pending_kv_append_tensors",
-                 "async_load_tensors", "deferred_kv_append_wait_errors"):
+                 "async_load_tensors", "deferred_kv_append_wait_errors",
+                 "failed_offload_keepalives"):
         assert isinstance(getattr(channel, name), tuple)
         with pytest.raises(AttributeError):
             setattr(channel, name, ())
     channel.clear_pending_kv_appends()
     assert channel.pending_kv_append_tasks == channel.pending_kv_append_tensors == ()
-    channel.reset_round()
-    assert channel.async_load_tensors is None
+    with pytest.raises(RuntimeError, match="deferred KV append errors"):
+        channel.reset_round()
+    assert channel.async_load_tensors == ("key", "value")
     assert channel.take_deferred_wait_errors() == ("first", "second")
     assert channel.take_deferred_wait_errors() == ()
+    channel.reset_round()
+    assert channel.async_load_tensors is None
     channel.hold_async_load_tensors(object())
     channel.clear_async_load_tensors()
     assert channel.async_load_tensors is None

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import gc
 import json
 import logging
+import weakref
 from functools import partial
 from inspect import Parameter, signature
 from types import SimpleNamespace
@@ -756,17 +758,73 @@ def test_nccl_stalled_stream_before_error_staging(nccl_kv_wait, shutdown, local_
         assert case.channel.pending_kv_append_tensors == ("source",)
 
 
-def test_failed_append_drains_stream_before_keepalive_release(real_kv_wait):
+@pytest.mark.parametrize("with_probe", [False, True])
+@pytest.mark.parametrize("defer_errors", [False, True])
+def test_failed_append_drains_stream_and_retains_keepalives(real_kv_wait, with_probe, defer_errors):
     case = real_kv_wait
-    task = _append_task(case, error=RuntimeError("append failed"))
+
+    class Tensor:
+        pass
+
+    source = Tensor()
+    ref = weakref.ref(source)
+    task = SimpleNamespace(done=Mock(return_value=True), wait=Mock(side_effect=RuntimeError("append failed")))
+    case.channel.record_kv_append(task, source)
+    del source
+
     def ready():
+        gc.collect()
+        assert ref() is not None
         assert case.channel.pending_kv_append_tasks == (task,)
-        assert case.channel.pending_kv_append_tensors == ("source",)
-        return True
+        assert case.channel.pending_kv_append_tensors == (ref(),)
+        return case.sleep.called
+
     case.event.query.side_effect = ready
-    with pytest.raises(RuntimeError, match="append failed"):
-        case.wait(cohort_shutdown_probe=lambda: False)
-    case.event.query.assert_called_once_with()
+    case.cuda.synchronize.side_effect = lambda device: ready()
+    kwargs = dict(device_sync=True, defer_errors=defer_errors,
+                  cohort_shutdown_probe=(lambda: False) if with_probe else None)
+    if defer_errors:
+        assert case.wait(**kwargs) == WaitOutcome(1, ("RuntimeError: append failed",))
+    else:
+        with pytest.raises(RuntimeError, match="append failed"):
+            case.wait(**kwargs)
+    task.wait.assert_called_once_with()
+    if with_probe:
+        assert case.event.query.call_count == 2
+        case.event.record.assert_called_once_with(case.cuda.current_stream.return_value)
+        case.cuda.current_stream.assert_called_once_with(case.ctx.facts.device)
+        case.sleep.assert_called_once_with(0.0005)
+        case.cuda.synchronize.assert_not_called()
+    else:
+        case.cuda.synchronize.assert_called_once_with(case.ctx.facts.device)
+        case.cuda.Event.assert_not_called()
+        task.done.assert_not_called()
+    gc.collect()
+    assert ref() is not None
+    assert case.channel.failed_offload_keepalives == (ref(),)
+    assert not case.channel.has_pending_kv_appends()
+    case.channel.take_deferred_wait_errors()
+    assert case.channel.needs_shutdown_quiesce()
+    with pytest.raises(RuntimeError, match="failed offload keepalives"):
+        case.channel.reset_round()
+
+
+def test_device_sync_error_retains_successful_append_sources(real_kv_wait):
+    case = real_kv_wait
+
+    class Tensor:
+        pass
+
+    source = Tensor()
+    ref = weakref.ref(source)
+    case.channel.record_kv_append(SimpleNamespace(wait=Mock()), source)
+    del source
+    case.cuda.synchronize.side_effect = RuntimeError("stream drain failed")
+    assert case.wait(defer_errors=True) == WaitOutcome(1, ("RuntimeError: stream drain failed",))
+    case.cuda.synchronize.assert_called_once_with(case.ctx.facts.device)
+    gc.collect()
+    assert ref() is not None
+    assert case.channel.failed_offload_keepalives == (ref(),)
     assert not case.channel.has_pending_kv_appends()
 
 

@@ -19,6 +19,7 @@ from batchgen.contracts.decode_step import (
     StepControlCommit,
     StepControlVote,
 )
+from batchgen.worker.bounded_collective import check_dist_work_error
 
 MODULE_CONTRACT = {
     "purpose": "Transport and validate exact per-step control votes without host waits during polling.",
@@ -36,7 +37,9 @@ MODULE_CONTRACT = {
         "SideStreamNcclStepControlTransport._gather_device",
         "SideStreamNcclStepControlTransport._gather_host",
     ),
-    "allowed_collaborators": ("batchgen.contracts.decode_step",),
+    "allowed_collaborators": (
+        "batchgen.contracts.decode_step", "batchgen.worker.bounded_collective",
+    ),
 }
 
 
@@ -342,6 +345,8 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
                     group=self.process_group,
                     async_op=True,
                 )
+                if handle.work is None:
+                    raise RuntimeError("async step control all_gather returned no Work handle")
                 # NCCL owns an internal stream. This enqueues a GPU dependency
                 # on the current side stream WITHOUT a host wait. Merely recording
                 # an event after async all_gather does not order the D2H copy.
@@ -351,15 +356,27 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
                 handle.event = self._event
         except Exception:
             self._failed = True
+            self._pending = None
             raise
         return handle
+
+    def _check_work_error(self, handle) -> None:
+        try:
+            check_dist_work_error(handle.work)
+        except Exception:
+            self._failed = True
+            if self._pending is handle:
+                self._pending = None
+            raise
 
     def poll_commit(self, handle, *, step_id, previous_step_id):
         self._check(handle, step_id, previous_step_id)
         if handle.commit is not None:
             return handle.commit
+        self._check_work_error(handle)
         if not handle.event.query():
             return None
+        self._check_work_error(handle)
         return self._assemble(
             handle, self._gather_host.tolist(), step_id, previous_step_id
         )
@@ -368,6 +385,7 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
         """Synchronize the side event only at an explicit boundary/teardown."""
         self._check(handle, step_id, previous_step_id)
         if handle.commit is None:
+            self._check_work_error(handle)
             handle.event.synchronize()
         return self.poll_commit(
             handle, step_id=step_id, previous_step_id=previous_step_id
