@@ -206,7 +206,7 @@ class HyV4FlashInitializer:
         if weights_storage is None and (skeleton is not None or getattr(self.args, "shm_name", None)):
             raise ValueError("hy_v4_flash native publication requires attached weights_storage")
         if weights_storage is not None:
-            if not skeleton:
+            if skeleton is None:
                 raise ValueError("hy_v4_flash requires the published skeleton_state_dict")
             basic = self.engine_config.Basic_Config
             basic.device_torch = torch.device("cuda", basic.device)

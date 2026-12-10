@@ -375,7 +375,7 @@ def test_native_engine_binding(release, monkeypatch):
     monkeypatch.setattr(module, "initialize_engine", native)
     owner_tensor = torch.randn(12, 96).bfloat16()
     storage = SimpleNamespace(get_tensor=lambda key: {"weight": owner_tensor})
-    args = SimpleNamespace(world_size=8, rank=3, device=3, cache_dir="", skeleton_state_dict={"model": ()})
+    args = SimpleNamespace(world_size=8, rank=3, device=3, cache_dir="", skeleton_state_dict={})
     init = module.HyV4FlashInitializer(args)
     with pytest.raises(ValueError, match="weights_storage"):
         init.Init(None)
@@ -384,6 +384,11 @@ def test_native_engine_binding(release, monkeypatch):
     assert core is native.return_value
     assert rich.parameter_server.get_weights("engram")["weight"].data_ptr() == owner_tensor.data_ptr()
     assert engine.Basic_Config.device_torch == torch.device("cuda:3")
+    no_skeleton = module.HyV4FlashInitializer(
+        SimpleNamespace(world_size=8, rank=3, device=3, cache_dir="", skeleton_state_dict=None)
+    )
+    with pytest.raises(ValueError, match="skeleton_state_dict"):
+        no_skeleton.Init(storage)
 
 
 def test_mapped_embedding_uses_registered_host_pointer(monkeypatch):
