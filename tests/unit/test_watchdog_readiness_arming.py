@@ -1071,6 +1071,61 @@ def http_server(monkeypatch):
         asyncio.set_event_loop_policy(policy)
 
 
+@pytest.mark.parametrize("kind", ["object", "intsubclass", "huge_positive", "huge_negative", "status_3"])
+def test_launch_server_normalizes_payload_and_shutdown_escalation(http_server, monkeypatch, kind):
+    calls = []
+
+    class ExitMeta(type):
+        def __eq__(cls, other):
+            calls.append("metaclass.__eq__")
+            raise AssertionError("must not compare the payload's type")
+
+    class Payload(int if kind == "intsubclass" else object, metaclass=ExitMeta):
+        def __int__(self):
+            calls.append("payload.__int__")
+            raise AssertionError("must not convert an exit payload")
+
+    payload = {"huge_positive": 1 << 100, "huge_negative": -(1 << 100),
+               "status_3": 3}.get(kind, Payload())
+    expected = 3 if kind == "status_3" else 1
+
+    def run():
+        raise SystemExit(payload)
+
+    server = SimpleNamespace(run=run, handle_exit=Mock())
+    threads = Mock()
+    finalizer = Mock()
+    monkeypatch.setattr(http_server, "create_app", lambda *args: SimpleNamespace(state=SimpleNamespace()))
+    monkeypatch.setattr(http_server.uvicorn, "Config", Mock())
+    monkeypatch.setattr(http_server.uvicorn, "Server", lambda _: server)
+    monkeypatch.setattr(http_server, "_emit_shutdown_log", lambda *args: None)
+    monkeypatch.setattr(http_server, "last_recorded_exit_code", lambda: None)
+    monkeypatch.setattr(http_server, "install_bounded_exit_finalizer", finalizer)
+    monkeypatch.setattr(threading, "Thread", threads)
+    monkeypatch.setattr(signal, "signal", Mock())
+    args = SimpleNamespace(startup_timeout=None, listen_ip="127.0.0.1", listen_port=0)
+    with pytest.raises(SystemExit) as raised:
+        http_server.launch_server(args)
+    assert raised.value.code is payload
+    assert calls == []
+    resolved = finalizer.call_args.kwargs["exit_code_resolver"]()
+    assert type(resolved) is int and resolved == expected
+
+    # Exercise the actual guard even if another caller recorded an unsafe int.
+    monkeypatch.setattr(http_server, "last_recorded_exit_code", lambda: 1 << 100)
+    monkeypatch.setattr(http_server, "_SHUTDOWN_HARD_EXIT_TIMEOUT_S", 0)
+    monkeypatch.setattr(http_server, "_SHUTDOWN_ESCALATION_POLL_S", 0)
+
+    def exit_(code):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(os, "_exit", exit_)
+    with pytest.raises(SystemExit) as escalated:
+        threads.call_args.kwargs["target"]()
+    assert type(escalated.value.code) is int
+    assert escalated.value.code == 1
+
+
 def test_lifespan_retains_real_storage_ownership_after_gc(http_server, monkeypatch, tmp_path):
     monkeypatch.delitem(sys.modules, "batchgen.server.storage")
     storage_module = importlib.import_module("batchgen.server.storage")
@@ -1865,8 +1920,31 @@ if failure.startswith("serve_payload_"):
     class BlockedIntPayload(BlockedEqAndStrPayload, int):
         pass
 
-    payload = {"object": BlockedEqAndStrPayload(), "int_subclass": BlockedIntPayload(0),
-               "true": True, "false": False}[kind]
+    if kind.startswith("meta_"):
+        _, base, eq_behavior, int_behavior = kind.split("_")
+
+        class ExitMeta(type):
+            def __eq__(cls, other):
+                (markers / "meta-eq-entered").write_text(threading.current_thread().name)
+                if eq_behavior == "true":
+                    return True
+                if eq_behavior == "blocking":
+                    threading.Event().wait()
+                raise AssertionError("must not compare the payload's type")
+
+        class MetaPayload(BlockedEqAndStrPayload, int if base == "intsubclass" else object,
+                          metaclass=ExitMeta):
+            def __int__(self):
+                (markers / "int-entered").write_text(threading.current_thread().name)
+                if int_behavior == "blocking":
+                    threading.Event().wait()
+                raise AssertionError("must not convert an exit payload")
+
+        payload = MetaPayload()
+    else:
+        payload = {"object": BlockedEqAndStrPayload(), "int_subclass": BlockedIntPayload(0),
+                   "true": True, "false": False,
+                   "huge_positive": 1 << 100, "huge_negative": -(1 << 100)}[kind]
     args = SimpleNamespace(node_rank=0, log_dir=str(markers), log_level="INFO",
                            runtime_identity=SimpleNamespace(run_id="a" * 32),
                            model="test", listen_ip="127.0.0.1", listen_port=0,
@@ -1877,6 +1955,10 @@ if failure.startswith("serve_payload_"):
         # The real _serve is already inside main's recording_exit context.
         assert process.last_recorded_exit_code() is None
         fill_stderr()
+        if kind.startswith("huge_"):
+            assert not sys.stdout.write_through
+            sys.stdout.write("pending buffered stdout")
+            (markers / "stdout-buffered").write_text("pending")
         (markers / "sink-ready").write_text("full unread stderr")
         (markers / "injected").write_text(failure)
         raise SystemExit(payload)
@@ -2021,12 +2103,21 @@ raise AssertionError("entrypoint must not return")
     ("serve_payload_int_subclass", 1),
     ("serve_payload_true", 1),
     ("serve_payload_false", 0),
+    ("serve_payload_huge_positive", 1),
+    ("serve_payload_huge_negative", 1),
+] + [
+    (f"serve_payload_meta_{base}_{eq_behavior}_{int_behavior}", 1)
+    for base in ("object", "intsubclass")
+    for eq_behavior in ("true", "blocking", "raising")
+    for int_behavior in ("blocking", "raising")
 ])
 def test_real_entrypoint_failure_exits_with_blocked_output(tmp_path, failure, expected):
     started = time.monotonic()
-    # Payload cases keep the real stderr pipe full, with unbuffered stdio so
-    # the 3 s bound does not also include a buffered-stream lock flush budget.
-    python_flags = ["-u"] if failure.startswith("serve_payload_") else []
+    # Object payloads use unbuffered stdio so the 3 s bound does not also
+    # include a buffered-stream lock flush budget. Huge ints explicitly keep
+    # buffered stdout; all cases leave the full stderr pipe unread until exit.
+    huge_int = failure.startswith("serve_payload_huge_")
+    python_flags = ["-u"] if failure.startswith("serve_payload_") and not huge_int else []
     proc = subprocess.Popen(
         [sys.executable, *python_flags, "-c", _REAL_ENTRYPOINT_SCRIPT, str(Path(__file__).parent),
          str(tmp_path), failure],
@@ -2039,15 +2130,21 @@ def test_real_entrypoint_failure_exits_with_blocked_output(tmp_path, failure, ex
         stdout, stderr = proc.communicate(timeout=1)
         assert proc.returncode == expected, (proc.returncode, stdout, stderr)
         assert elapsed < 3
+        assert b"OverflowError" not in stderr
         assert (tmp_path / "sink-ready").exists()
         assert (tmp_path / "body-code").read_text() == str(expected)
         if failure.startswith("bad_message_"):
             assert (tmp_path / "str-entered").read_text() == "process-stdio"
         if failure.startswith("serve_payload_"):
+            assert not (tmp_path / "meta-eq-entered").exists()
             assert not (tmp_path / "eq-entered").exists()
             assert not (tmp_path / "int-entered").exists()
-            if failure in ("serve_payload_object", "serve_payload_int_subclass"):
+            if (failure in ("serve_payload_object", "serve_payload_int_subclass")
+                    or failure.startswith("serve_payload_meta_")):
                 assert (tmp_path / "str-entered").read_text() == "process-stdio"
+            if huge_int:
+                assert (tmp_path / "stdout-buffered").read_text() == "pending"
+                assert stdout == b"pending buffered stdout"
         if failure.startswith("readiness_logging_lock_"):
             assert (tmp_path / "logging-lock-held").exists()
         if not failure.startswith("readiness_"):

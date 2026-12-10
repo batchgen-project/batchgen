@@ -51,6 +51,8 @@ _NATIVE_LEVEL_BY_PYTHON_LEVEL = (
 )
 
 EXIT_EVENT = "process.exit"
+_C_INT_MIN = -(1 << 31)
+_C_INT_MAX = (1 << 31) - 1
 
 # ---- the worker exit protocol (shared by the worker supervisor in
 # server_worker_main_loop and the worker's own quiesce self-exit) ----------
@@ -431,7 +433,7 @@ def _finalize_process_io_at_exit() -> None:
         if on_clean_exit is not None:
             on_clean_exit()
         return
-    os._exit(exit_code)
+    os._exit(normalize_exit_code(exit_code))
 
 
 def configure_process(
@@ -649,18 +651,32 @@ def exit_process(
     )
     if abort_if is not None and abort_if():
         return
-    os._exit(code)
+    os._exit(normalize_exit_code(code))
 
 
-def _normalize_exit_code(code: object) -> int:
-    """Classify SystemExit without invoking arbitrary payload methods."""
+def is_plain_exit_code(code: object) -> bool:
+    """True only for None, exact built-in int, or exact built-in bool (pure identity checks)."""
+    code_type = type(code)
+    return code is None or code_type is int or code_type is bool
+
+
+def normalize_exit_code(code: object) -> int:
+    """Normalize any SystemExit payload to a C-int-safe exit code via pure identity checks."""
     if code is None:
         return 0
-    if type(code) is int:
-        return code
-    if type(code) is bool:
-        return int(code)
+    code_type = type(code)
+    if code_type is bool:
+        return 1 if code else 0
+    if code_type is int:
+        if code == 0:
+            return 0
+        if _C_INT_MIN <= code <= _C_INT_MAX:
+            return code
+        return 1
     return 1
+
+
+_normalize_exit_code = normalize_exit_code
 
 
 @contextlib.contextmanager

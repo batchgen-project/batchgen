@@ -36,7 +36,9 @@ from batchgen.eventlog.process import (
     capture_and_flush_stdio_bounded,
     configure_process,
     install_bounded_exit_finalizer,
+    is_plain_exit_code,
     log_bounded,
+    normalize_exit_code,
     record_exit_code,
     new_run_identity,
     recording_exit,
@@ -106,8 +108,8 @@ def main():
         with recording_exit():
             _serve(server_args)
     except SystemExit as exc:
-        if exc.code is None or type(exc.code) in (int, bool):
-            code = 0 if exc.code is None else int(exc.code)
+        code = normalize_exit_code(exc.code)
+        if is_plain_exit_code(exc.code):
             record_exit_code(code)
             raise SystemExit(code) from None
         record_exit_code(1)

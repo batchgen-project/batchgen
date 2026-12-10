@@ -74,6 +74,7 @@ from batchgen.eventlog.process import (
     record_exit,
     last_recorded_exit_code,
     install_bounded_exit_finalizer,
+    normalize_exit_code,
 )
 from batchgen.server.restart_coordinator import PeerRestartError
 from batchgen.server.server_args import (
@@ -1022,7 +1023,9 @@ def launch_server(server_args: ServerArgs) -> None:
             if (not server_exited and (shutdown_requested or teardown_started)
                     and shutdown_monotonic > 0.0
                     and time.monotonic() - shutdown_monotonic >= _SHUTDOWN_HARD_EXIT_TIMEOUT_S):
-                os._exit(128 + shutdown_signum if shutdown_signum else (_resolve_exit_code() or 1))
+                os._exit(normalize_exit_code(
+                    128 + shutdown_signum if shutdown_signum else (_resolve_exit_code() or 1)
+                ))
 
     # Install signal handlers for graceful shutdown
     # SIGQUIT is sent by watchdog when worker timeout occurs
@@ -1075,9 +1078,7 @@ def launch_server(server_args: ServerArgs) -> None:
     except KeyboardInterrupt:
         pass
     except SystemExit as exc:
-        launch_exit_code = (
-            0 if exc.code is None else int(exc.code) if type(exc.code) in (int, bool) else 1
-        )
+        launch_exit_code = normalize_exit_code(exc.code)
         raise
     except BaseException:
         launch_exit_code = 1

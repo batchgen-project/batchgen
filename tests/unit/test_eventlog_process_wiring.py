@@ -482,6 +482,71 @@ def test_exit_process_checks_abort_before_and_after_record(monkeypatch, abort_at
 
 
 @pytest.mark.parametrize("int_subclass", [False, True])
+@pytest.mark.parametrize("eq_behavior", ["true", "blocking", "raising"])
+@pytest.mark.parametrize("int_behavior", ["blocking", "raising"])
+def test_exit_code_helpers_never_call_metaclass_or_payload_methods(
+    int_subclass, eq_behavior, int_behavior,
+):
+    calls = []
+
+    class ExitMeta(type):
+        def __eq__(cls, other):
+            calls.append("metaclass.__eq__")
+            if eq_behavior == "true":
+                return True
+            if eq_behavior == "blocking":
+                threading.Event().wait(timeout=0.05)
+            raise AssertionError("must not compare the payload's type")
+
+    class Payload(int if int_subclass else object, metaclass=ExitMeta):
+        def __int__(self):
+            calls.append("payload.__int__")
+            if int_behavior == "blocking":
+                threading.Event().wait(timeout=0.05)
+            raise AssertionError("must not convert an exit payload")
+
+        def __eq__(self, other):
+            calls.append("payload.__eq__")
+            raise AssertionError("must not compare an exit payload")
+
+        def __bool__(self):
+            calls.append("payload.__bool__")
+            raise AssertionError("must not test an exit payload's truth value")
+
+    payload = Payload()
+    assert ls.is_plain_exit_code(payload) is False
+    code = ls.normalize_exit_code(payload)
+    assert type(code) is int and code == 1
+    assert calls == []
+
+
+@pytest.mark.parametrize("code, plain, expected", [
+    (None, True, 0), (False, True, 0), (True, True, 1),
+    (-(1 << 31), True, -(1 << 31)), ((1 << 31) - 1, True, (1 << 31) - 1),
+    (0, True, 0), (1, True, 1), (2, True, 2), (3, True, 3), (-1, True, -1),
+    (1 << 100, True, 1), (-(1 << 100), True, 1),
+    (1 << 31, True, 1), (-(1 << 31) - 1, True, 1),
+    (0.0, False, 1), ("", False, 1), (b"", False, 1), (object(), False, 1),
+])
+def test_exit_code_helpers_preserve_only_c_int_safe_builtin_values(code, plain, expected):
+    assert ls.is_plain_exit_code(code) is plain
+    normalized = ls.normalize_exit_code(code)
+    assert type(normalized) is int
+    assert normalized == expected
+    assert ls._normalize_exit_code is ls.normalize_exit_code
+
+
+@pytest.mark.parametrize("code", [1 << 100, -(1 << 100), 1 << 31, -(1 << 31) - 1])
+def test_exit_process_normalizes_overflow_before_os_exit(monkeypatch, code):
+    exits = []
+    monkeypatch.setattr(ls, "record_exit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ls.os, "_exit", exits.append)
+    ls.exit_process(code, "out-of-range SystemExit")
+    assert exits == [1]
+    assert type(exits[0]) is int
+
+
+@pytest.mark.parametrize("int_subclass", [False, True])
 def test_recording_exit_never_calls_payload_methods(monkeypatch, int_subclass):
     class BadPayload:
         def __eq__(self, other):
@@ -510,6 +575,8 @@ def test_recording_exit_never_calls_payload_methods(monkeypatch, int_subclass):
 
 @pytest.mark.parametrize("code, expected", [
     (None, 0), (0, 0), (3, 3), ("error", 1), (True, 1), (False, 0),
+    (1 << 100, 1), (-(1 << 100), 1), (1 << 31, 1), (-(1 << 31) - 1, 1),
+    (-(1 << 31), -(1 << 31)), ((1 << 31) - 1, (1 << 31) - 1),
 ])
 def test_recording_exit_retains_status_and_resets_on_entry(monkeypatch, code, expected):
     monkeypatch.setattr(ls, "record_exit", lambda *args, **kwargs: None)
@@ -943,7 +1010,13 @@ def test_exit_finalizer_bounds_each_sink_and_preserves_code(
                 thread.join(timeout=1)
 
 
-@pytest.mark.parametrize("recorded,resolved,expected", [(None, None, 0), (1, None, 1), (3, 1, 1)])
+@pytest.mark.parametrize("recorded,resolved,expected", [
+    (None, None, 0), (1, None, 1), (3, 1, 1),
+    (1 << 100, None, 1), (-(1 << 100), None, 1),
+    (3, 1 << 100, 1), (3, -(1 << 100), 1),
+    (1 << 31, None, 1), (3, -(1 << 31) - 1, 1),
+    (-(1 << 31), None, -(1 << 31)), (3, (1 << 31) - 1, (1 << 31) - 1),
+])
 def test_exit_finalizer_resolver_precedes_recorded_and_default_code(
     monkeypatch, finalizer, recorded, resolved, expected,
 ):
