@@ -319,7 +319,10 @@ def test_signed_coarse_scores(tiny):
         hist = state.keys[:p//4].float() * state.scales[:p//4]
         dots = torch.einsum("hd,gd->hg", q[p], hist).relu()
         scores = (coef[p, :, None] * dots / 16).sum(0)
-        assert rows[p, 0].item() == 4 * scores.argmax().item()
+        top_row = rows[p, 0].item()
+        assert top_row % 4 == 0
+        # Ties at the maximum score (e.g. multiple 0.0 groups) may break differently across CPU architectures.
+        assert scores[top_row // 4].item() == pytest.approx(scores.max().item(), abs=1e-6)
 
 
 def test_real_decoder_metadata(release):
