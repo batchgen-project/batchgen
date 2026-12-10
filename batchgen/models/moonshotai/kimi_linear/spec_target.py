@@ -151,6 +151,7 @@ class _VerifyContext:
             self._validation = FusedVerifyValidation(
                 self.workspace, (manager.get_recurrent_tensors(), *manager.get_conv_tensors()),
                 batch, width)
+        # Only post-startup runtime transactions allow fallback. Preflight sets require_fused=True.
         self.require_fused = False
         if lease:
             manager.begin_speculative_verify(self)
@@ -456,15 +457,9 @@ class KimiSpecTargetInterface:
         if reason is None:
             try:
                 graph.capture()
-            except Exception:
-                # A peer may still be inside EP warmup. Reusing that communicator
-                # for refusal consensus can deadlock; let the worker pool fail.
-                _safe_log_exception("Fatal distributed Kimi verify graph capture failure; aborting startup")
-                try:
-                    graph.release()
-                except Exception:
-                    _safe_log_exception("Failed to release Kimi verify graph after fatal capture failure")
-                raise
+            except Exception as exc:
+                # A peer may still be in EP. Notify the supervisor before diagnostics or CUDA teardown.
+                raise RuntimeError("Kimi verify CUDA graph collective capture failed") from exc
             try:
                 graph.check_capture_budget()
             except Exception as exc:

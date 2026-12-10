@@ -208,7 +208,7 @@ def unregister_eventlog_atexit() -> None:
     atexit.unregister(eventlog.shutdown)
 
 
-def _emit_bounded_task(
+def run_bounded_diagnostic(
     fn: Callable[[], None], *, name: str, timeout_s: float = 0.25,
 ) -> bool:
     """Run diagnostic I/O with at most two live, bounded daemon threads."""
@@ -243,11 +243,11 @@ def _emit_bounded_task(
 
 
 def log_bounded(
-    level: int, message: str, *args, timeout_s: float = 0.25,
+    level: int, message: str, *args, timeout_s: float = 0.25, **kwargs,
 ) -> bool:
     """Emit an exit diagnostic within the shared diagnostic thread cap."""
-    return _emit_bounded_task(
-        lambda: logging.log(level, message, *args),
+    return run_bounded_diagnostic(
+        lambda: logging.log(level, message, *args, **kwargs),
         name="process-exit-log", timeout_s=timeout_s,
     )
 
@@ -258,7 +258,7 @@ def write_stream_bounded(stream, text: str, *, timeout_s: float = 0.25) -> bool:
         stream.write(text)
         stream.flush()
 
-    return _emit_bounded_task(write, name="process-stdio", timeout_s=timeout_s)
+    return run_bounded_diagnostic(write, name="process-stdio", timeout_s=timeout_s)
 
 
 def write_formatted_stream_bounded(
@@ -271,7 +271,7 @@ def write_formatted_stream_bounded(
             stream.write(text)
             stream.flush()
 
-    return _emit_bounded_task(
+    return run_bounded_diagnostic(
         format_and_write, name="process-stdio", timeout_s=timeout_s,
     )
 
@@ -303,7 +303,7 @@ class _BoundedLoggerProxy:
         # and capture True here, before moving the emission to a daemon.
         if kwargs.get("exc_info") is True:
             kwargs = {**kwargs, "exc_info": sys.exc_info()}
-        _emit_bounded_task(
+        run_bounded_diagnostic(
             lambda: getattr(logging.getLogger(self._name), method_name)(*args, **kwargs),
             name="preflight-log", timeout_s=self._timeout_s,
         )
@@ -337,7 +337,7 @@ class _BoundedLoggerProxy:
             nonlocal enabled
             enabled = logging.getLogger(self._name).isEnabledFor(level)
 
-        completed = _emit_bounded_task(
+        completed = run_bounded_diagnostic(
             check, name="preflight-log", timeout_s=self._timeout_s,
         )
         return enabled if completed else False

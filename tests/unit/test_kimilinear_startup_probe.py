@@ -577,3 +577,68 @@ def test_two_dsa_probe_calls_free_aux_and_leave_pool_identical(monkeypatch):
     assert layer_pool.cur_batch_ids == []
     for name, value in saved_attention.items():
         assert getattr(AttnWrapperBase.current_phase_state(), name) is value
+
+
+def _probe_rank_with_allocation_failure(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from tests.unit.test_startup_transient import FakeCuda, _worker, _worker_probe
+
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30),
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            manager, slots, gate, _ = _build_probe_manager(patch, indexer=_dsa_indexer())
+            manager.world_size, manager._comm = 2, object()
+            initial_slots = slots.snapshot()
+            zeros = torch.zeros
+            allocations = []
+
+            def allocate(shape, *args, **kwargs):
+                if shape == (2, 5, PAGE_SIZE, 1, 20):
+                    allocations.append(shape)
+                    if rank == 0:
+                        raise torch.OutOfMemoryError("synthetic latent cache")
+                return zeros(shape, *args, **kwargs)
+
+            patch.setattr(torch, "zeros", allocate)
+            probe = _worker_probe(cuda_available=True, cuda=FakeCuda(), dist=dist)
+            worker = _worker(rank=rank, world_size=2, _decode_padding_bsz=4, parallel_manager=manager)
+            probe(worker, seam="startup", capture=None)
+            eager = worker.startup_transient[0]
+            assert allocations == [(2, 5, PAGE_SIZE, 1, 20)]
+            assert eager["unavailable"] == "rank 0: probe prepare failed (OutOfMemoryError)"
+            assert eager["allocator_gib"] is None
+            assert manager.model.calls == 0
+            assert slots.snapshot() == initial_slots
+            assert "forward" not in gate.__dict__
+    finally:
+        dist.destroy_process_group()
+
+
+def test_probe_allocation_failure_skips_forward_on_both_gloo_ranks(tmp_path):
+    torch.multiprocessing.spawn(
+        _probe_rank_with_allocation_failure, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2,
+    )
+
+
+def test_measure_eager_reuses_prepared_inputs_and_restores_slots(monkeypatch):
+    from tests.unit.test_startup_transient import FakeCuda, _worker, _worker_probe
+
+    manager, slots, gate, _ = _build_probe_manager(monkeypatch)
+    snapshots = []
+    manager.model.probe_recorder = lambda: snapshots.append((
+        slots.snapshot(), AttnWrapperBase.current_phase_state().gpu_paged_kv_manager,
+    ))
+    initial_slots = slots.snapshot()
+    probe = _worker_probe(cuda_available=True, cuda=FakeCuda())
+    worker = _worker(_decode_padding_bsz=4, parallel_manager=manager)
+    probe(worker, seam="startup", capture=None)
+    assert len(snapshots) == 3 and snapshots[0][0] != initial_slots
+    assert snapshots == [snapshots[0]] * 3
+    assert worker.startup_transient[0]["unavailable"] is None
+    assert slots.snapshot() == initial_slots
+    assert "forward" not in gate.__dict__

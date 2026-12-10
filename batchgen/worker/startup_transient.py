@@ -36,7 +36,7 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": 'Measure and represent startup decode transient device memory overhead above steady state.',
     "state_lifetime": 'process',
-    "owned_mutable_state": (),
+    "owned_mutable_state": ("_probe_gloo_group",),
     "allowed_collaborators": (),
 }
 
@@ -44,6 +44,8 @@ import dataclasses
 import logging
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Sequence
+
+import torch.distributed as dist
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,40 @@ FLAVORS = (FLAVOR_EAGER, FLAVOR_CAPTURE)
 # in which lifecycle reached it.
 SEAM_PERSISTENT_BUILD = "startup-persistent-phase-build"
 SEAM_DEPLOYMENT_PREPARE = "startup-deployment-prepare"
+
+
+_probe_gloo_group = None
+
+
+def prepare_probe_consensus_group(*, world_size: int, group: Any = None) -> Any:
+    """Create or return the CPU/Gloo group before local probe CUDA allocations."""
+    global _probe_gloo_group
+    if world_size <= 1 or not dist.is_initialized():
+        return None
+    if group is None:
+        world = dist.group.WORLD
+        if dist.get_backend(world) == "gloo":
+            group = world
+        else:
+            if _probe_gloo_group is None or _probe_gloo_group[0] is not world:
+                _probe_gloo_group = (world, dist.new_group(backend="gloo"))
+            group = _probe_gloo_group[1]
+    if dist.get_backend(group) != "gloo":
+        raise RuntimeError("startup probe preparation consensus requires a CPU/Gloo group")
+    return group
+
+
+def probe_prepare_consensus(
+    local_error: Optional[str], *, world_size: int, group: Any = None,
+) -> Optional[str]:
+    """Agree on local preparation failures before any rank enters the model."""
+    if world_size <= 1 or not dist.is_initialized():
+        return local_error
+    group = prepare_probe_consensus_group(world_size=world_size, group=group)
+    gathered = [None] * world_size
+    dist.all_gather_object(gathered, local_error, group=group)
+    failures = [f"rank {rank}: {error}" for rank, error in enumerate(gathered) if error is not None]
+    return "; ".join(failures) if failures else None
 
 
 @dataclass(frozen=True)

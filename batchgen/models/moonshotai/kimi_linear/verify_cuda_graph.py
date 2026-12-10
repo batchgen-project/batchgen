@@ -6,6 +6,7 @@ from dataclasses import fields, is_dataclass
 
 import torch
 
+from batchgen.attention.mla import sparse_dispatch
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates
 from batchgen.cuda_graph.graph_manager import (
     BatchSizeBucketing,
@@ -30,6 +31,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": ("KimiVerifyGraphRunner.graphs", "KimiVerifyGraphRunner.pool",
                             "KimiVerifyGraphRunner.segment"),
     "allowed_collaborators": (
+        "batchgen.attention.mla.sparse_dispatch",
         "batchgen.contracts.spec_algorithm", "batchgen.cuda_graph.graph_manager",
         "batchgen.moe.fused_moe_mxfp4_resident",
         "batchgen.models.moonshotai.kimi_linear.cuda_graph_segments",
@@ -368,7 +370,8 @@ class KimiVerifyGraphRunner:
         self._capture_started = True
         # Every EP rank captures the same ordered ladder; the shared graph pool
         # may reuse memory because only one verify transaction can be live.
-        self.graphs.warmup_and_capture_buckets(list(reversed(self.buckets)))
+        with sparse_dispatch.defer_announcements():
+            self.graphs.warmup_and_capture_buckets(list(reversed(self.buckets)))
 
     def check_capture_budget(self):
         """Check local overhead after collective capture returned successfully."""
@@ -381,6 +384,7 @@ class KimiVerifyGraphRunner:
                 f"one result={self.result_bytes} bytes")
 
     def log_capture_summary(self) -> None:
+        sparse_dispatch.flush_deferred_announcements()
         self.pool.log_allocation()
         logger.info("Kimi verify graph memory: static=%d bytes (%.2f MiB); additional CUDA reserved=%d bytes "
                     "(%.3f GiB); one result=%d bytes; pre-reserved checkpoints excluded", self.allocated_bytes,
@@ -389,6 +393,7 @@ class KimiVerifyGraphRunner:
 
     def release(self):
         """Drop a refused startup capture without retaining its static storage."""
+        sparse_dispatch.discard_deferred_announcements()
         if self.graphs is not None:
             for bucket in self.buckets:
                 self.graphs.drop_bucket(bucket)

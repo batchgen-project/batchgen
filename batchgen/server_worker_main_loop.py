@@ -197,6 +197,25 @@ def _format_worker_fatal(
 	}, ensure_ascii=False)
 
 
+def _bounded_worker_fatal(rank_idx: int, global_rank: Optional[int], error: BaseException) -> str:
+	# A custom metaclass or exception formatter must not hold up fatal delivery.
+	name = type(error).__name__ if type(type(error)) is type else "Exception"
+	safe_type = name if type(name) is str and name.isascii() else "Exception"
+	message = ""
+
+	def format_message():
+		nonlocal message
+		traceback_text = "".join(traceback.format_exception(error))
+		message = _format_worker_fatal(rank_idx, global_rank, error, traceback_text)
+
+	if eventlog_process.run_bounded_diagnostic(format_message, name="worker-fatal-format") and message:
+		return message
+	return json.dumps({
+		"rank_idx": rank_idx, "global_rank": global_rank, "error_type": safe_type,
+		"error": f"worker fatal ({safe_type})", "traceback": "",
+	})
+
+
 def _publish_worker_fatal_to_store(message: str) -> None:
 	"""Publish the first Python fatal without using an NCCL collective."""
 	try:
@@ -204,7 +223,9 @@ def _publish_worker_fatal_to_store(message: str) -> None:
 		store = _get_default_store()
 		store.compare_set(_WORKER_FATAL_STORE_KEY, "", message)
 	except Exception:
-		logging.exception("Failed to publish worker fatal through TCPStore")
+		eventlog_process.log_bounded(
+			logging.ERROR, "Failed to publish worker fatal through TCPStore", exc_info=sys.exc_info(),
+		)
 
 
 def _send_worker_fatal_to_local_server(
@@ -217,7 +238,9 @@ def _send_worker_fatal_to_local_server(
 	try:
 		response_queue.put({"type": "pool_shutdown", "error": message})
 	except Exception:
-		logging.exception("Failed to enqueue worker fatal for the local server")
+		eventlog_process.log_bounded(
+			logging.ERROR, "Failed to enqueue worker fatal for the local server", exc_info=sys.exc_info(),
+		)
 		return
 
 	# During startup the scheduler does not exist yet, so WorkerManager must
@@ -229,8 +252,8 @@ def _send_worker_fatal_to_local_server(
 		and fatal_ack_event is not None
 	):
 		if not fatal_ack_event.wait(timeout=_WORKER_FATAL_ACK_TIMEOUT_S):
-			logging.error(
-				"Timed out waiting for local server to acknowledge worker fatal"
+			eventlog_process.log_bounded(
+				logging.ERROR, "Timed out waiting for local server to acknowledge worker fatal"
 			)
 
 
@@ -252,13 +275,13 @@ def _start_worker_fatal_monitor(
 			while True:
 				if store.check([_WORKER_FATAL_STORE_KEY]):
 					message = store.get(_WORKER_FATAL_STORE_KEY).decode("utf-8")
-					logging.error("Remote worker Python fatal: %s", message)
 					_send_worker_fatal_to_local_server(
 						response_queue,
 						message,
 						ready_event,
 						fatal_ack_event,
 					)
+					eventlog_process.log_bounded(logging.ERROR, "Remote worker Python fatal: %s", message)
 					eventlog_process.exit_process(1, "remote worker fatal relayed")
 				time.sleep(0.1)
 		except Exception:
@@ -840,25 +863,7 @@ def server_worker_main(
 		)
 	except Exception as e:
 		global_rank = getattr(args, "global_rank", None)
-		logging.critical(
-			"[FATAL] Unhandled exception in worker rank_idx=%s, global_rank=%s: %s",
-			rank_idx,
-			global_rank,
-			e,
-			exc_info=True,
-		)
-		# Before the fatal leaves this process: once it is published the
-		# launcher may tear this worker down.  Bounded, and never raises.
-		flight_recorder.dump(
-			flight_recorder.TRIGGER_EXCEPTION, "unhandled worker exception", e
-		)
-		traceback_text = traceback.format_exc()
-		message = _format_worker_fatal(
-			rank_idx,
-			global_rank,
-			e,
-			traceback_text,
-		)
+		message = _bounded_worker_fatal(rank_idx, global_rank, e)
 		if dist.is_available() and dist.is_initialized():
 			_publish_worker_fatal_to_store(message)
 		_send_worker_fatal_to_local_server(
@@ -866,6 +871,16 @@ def server_worker_main(
 			message,
 			ready_event,
 			fatal_ack_event,
+		)
+		eventlog_process.log_bounded(
+			logging.CRITICAL, "[FATAL] Unhandled exception in worker rank_idx=%s, global_rank=%s: %s",
+			rank_idx, global_rank, e, exc_info=sys.exc_info(),
+		)
+		eventlog_process.run_bounded_diagnostic(
+			lambda error=e: flight_recorder.dump(
+				flight_recorder.TRIGGER_EXCEPTION, "unhandled worker exception", error
+			),
+			name="worker-fatal-dump",
 		)
 		# Do not enter distributed teardown after a rank fatal: peers may already
 		# be stuck in a collective. The two launchers own process-tree cleanup.

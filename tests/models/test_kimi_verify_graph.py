@@ -1,9 +1,13 @@
 """CPU execution of the verify graph's real segment and transaction boundaries."""
 import builtins
+import importlib.util
+import json
 import logging
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from threading import Barrier, local
+from queue import Queue
+from threading import Barrier, Event, Thread, local
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,6 +25,7 @@ from tests.models.test_kimi_k31_spec_and_kda_rollback import (
 
 # The shared CPU fixture installs Triton/FLA import shims before model imports.
 # isort: split
+from batchgen.attention.mla import sparse_dispatch
 from batchgen.contracts.spec_algorithm import CaptureSpec
 from batchgen.cuda_graph.graph_manager import CUDAGraphManager
 from batchgen.models.moonshotai.kimi_linear import spec_target
@@ -768,13 +773,41 @@ def test_prewarm_logs_only_after_both_ranks_pass_budget(
         events[rank.index].append("preflight" if kwargs.get("buckets") else "budget")
         return result
 
+    # Both simulated ranks share a process, including its once-per-phase announcement.
+    monkeypatch.setattr(sparse_dispatch, "_ANNOUNCED", set())
+    monkeypatch.setattr(sparse_dispatch, "_DEFERRED_ANNOUNCES", [])
+    monkeypatch.setattr(sparse_dispatch, "_BACKEND", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    kernel = Mock(return_value=None)
+    monkeypatch.setattr(sparse_dispatch, "_fa3_sparse", kernel)
+    query = torch.zeros(1, 1, 2, 4)
+    rows = torch.zeros(1, 3, dtype=torch.int32)
+    lengths = torch.ones(1, dtype=torch.int32)
+
+    def sparse_decode():
+        sparse_dispatch.sparse_mla_decode(query, query, query, rows, lengths, 1.0)
+
+    fixture_dsa = segment_module.dsa_verify_multi_token
+
+    def dsa(*args, **kwargs):
+        sparse_decode()
+        return fixture_dsa(*args, **kwargs)
+
+    monkeypatch.setattr(segment_module, "dsa_verify_multi_token", dsa)
+    root = logging.getLogger()
+
+    def record_root(record):
+        events[rank.index].append(record.getMessage())
+        return True
+
     def record_log(record):
         if record.name.startswith("batchgen."):
             events[rank.index].append(record.getMessage().partition(":")[0])
         return True
 
     monkeypatch.setattr(graph, "startup_graph_consensus", agree)
-    caplog.set_level(logging.DEBUG, logger="batchgen")
+    caplog.set_level(logging.DEBUG)
+    root.addFilter(record_root)
     caplog.handler.addFilter(record_log)
 
     def prewarm(index):
@@ -793,7 +826,19 @@ def test_prewarm_logs_only_after_both_ranks_pass_budget(
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(prewarm, (0, 1)))
     finally:
+        root.removeFilter(record_root)
         caplog.handler.removeFilter(record_log)
+    assert kernel.called
+    announcement = "[sparse-mla] first sparse decode on backend fa3: rows=1 heads=2 topk=3"
+    assert sum(trace.count(announcement) for trace in events) == (0 if over_budget else 1)
+    for trace in events:
+        if announcement in trace:
+            assert trace.index(announcement) > trace.index("budget")
+            trace.remove(announcement)
+    if over_budget:
+        assert "decode" not in sparse_dispatch._ANNOUNCED
+        sparse_decode()
+        assert caplog.messages.count(announcement) == 1
     expected = ["preflight", "budget"]
     if not over_budget:
         expected += ["K3MoEGraphBufferPool", "Kimi verify graph memory"]
@@ -1431,14 +1476,13 @@ def test_startup_consensus_phase_order_and_fatal_capture(monkeypatch, caplog, fa
 
     expected = ["group", "construct", "prepare", "validate", "consensus"]
     if failure in ("collective", "coverage", "broken_log"):
-        with pytest.raises(type(fatal)) as caught:
+        with pytest.raises(RuntimeError, match="Kimi verify CUDA graph collective capture failed") as caught:
             prewarm()
-        assert caught.value is fatal
-        assert events == expected + ["capture", "release"]
+        assert caught.value.__cause__ is fatal
+        assert events == expected + ["capture"]
+        assert not caplog.records
         if failure == "broken_log":
-            assert spec_target.logger.exception.call_count == 2
-        else:
-            assert "Fatal distributed Kimi verify graph capture failure" in caplog.text
+            spec_target.logger.exception.assert_not_called()
         assert owner.verify_graph is None
     elif failure == "peer_prepare":
         with pytest.raises(RuntimeError, match="Kimi verify CUDA graph prewarm failed: rank 1: peer_prepare"):
@@ -1568,3 +1612,98 @@ def test_verify_graph_replays_narrower_width_without_eager_fallback(monkeypatch,
         bucket = r.bucket_for_step(batch, active_width=width)
         assert r.segment.contexts[bucket].valid_token_widths[:batch].tolist() == [width] * batch
         ctx.close()
+
+
+@pytest.fixture
+def fatal_worker_loop(monkeypatch):
+    # Replace the native worker dependency at import. The entrypoint, payload
+    # formatter, store publisher and local queue sender all run as shipped.
+    monkeypatch.setitem(sys.modules, "batchgen.batchgen_worker", SimpleNamespace(
+        BatchGenWorker=object, BatchGenWorkerArgs=object, release_process_phase_state=Mock(),
+        runs_startup_before_readiness=Mock(),
+    ))
+    # Skip the HTTP package initializer, which also imports the native engine.
+    if "batchgen.server" not in sys.modules:
+        server = importlib.util.module_from_spec(importlib.util.find_spec("batchgen.server"))
+        monkeypatch.setitem(sys.modules, "batchgen.server", server)
+    spec = importlib.util.find_spec("batchgen.server_worker_main_loop")
+    loop = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loop)
+    return loop
+
+
+@pytest.mark.parametrize("store_failed", [False, True])
+def test_collective_capture_notifies_worker_supervisor_with_paused_handler(monkeypatch, fatal_worker_loop, store_failed):
+    import torch.distributed.distributed_c10d as c10d
+
+    loop = fatal_worker_loop
+    f, args = prewarm_cpu_graph(monkeypatch)
+    entered, resume = Event(), Event()
+
+    class PausedHandler(logging.Handler):
+        def emit(self, record):
+            entered.set()
+            resume.wait()
+
+    handler = PausedHandler()
+    root = logging.getLogger()
+    queue = Queue()
+    store = Mock()
+    if store_failed:
+        store.compare_set.side_effect = OSError("store closed")
+    release, exit_process = Mock(), Mock()
+    monkeypatch.setattr(loop, "_server_worker_main_impl", lambda *a: f.interface.prewarm_verify_graphs(**args))
+    monkeypatch.setattr(graph, "prepare_startup_consensus_group", lambda *a: None)
+    monkeypatch.setattr(graph, "startup_graph_consensus", lambda reason, *a, **kw: reason)
+    monkeypatch.setattr(CpuGraphs, "warmup_and_capture_buckets", Mock(side_effect=RuntimeError("EP failed")))
+    monkeypatch.setattr(graph.KimiVerifyGraphRunner, "release", release)
+    monkeypatch.setattr(c10d, "_get_default_store", lambda: store)
+    monkeypatch.setattr(loop.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(loop.eventlog_process, "exit_process", exit_process)
+    from batchgen import composition_root
+    monkeypatch.setattr(composition_root, "ensure_kv_catalog_initialized", lambda: None)
+
+    root.addHandler(handler)
+    holder = Thread(target=root.error, args=("pause handler",), daemon=True)
+    worker = Thread(target=loop.server_worker_main, args=(0, None, queue, SimpleNamespace(global_rank=1)),
+                    daemon=True)
+    try:
+        holder.start()
+        assert entered.wait(3)
+        worker.start()
+        notice = queue.get(timeout=5)
+        assert notice["type"] == "pool_shutdown"
+        payload = json.loads(notice["error"])
+        assert payload["error"] == "Kimi verify CUDA graph collective capture failed"
+        assert "EP failed" in payload["traceback"]
+        store.compare_set.assert_called_once_with(loop._WORKER_FATAL_STORE_KEY, "", notice["error"])
+        worker.join(3)
+        assert not worker.is_alive()
+        exit_process.assert_called_once_with(1, "unhandled worker exception")
+        release.assert_not_called()
+    finally:
+        resume.set()
+        root.removeHandler(handler)
+        holder.join(3)
+        if worker.ident is not None:
+            worker.join(3)
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+def test_worker_fatal_falls_back_when_formatting_fails(fatal_worker_loop, blocked):
+    resume = Event()
+
+    class BrokenError(RuntimeError):
+        def __str__(self):
+            if blocked:
+                resume.wait()
+            raise ValueError("cannot format")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(fatal_worker_loop._bounded_worker_fatal, 1, 3, BrokenError())
+        try:
+            payload = json.loads(task.result(timeout=3))
+        finally:
+            resume.set()
+    assert payload == dict(rank_idx=1, global_rank=3, error_type="BrokenError",
+                           error="worker fatal (BrokenError)", traceback="")

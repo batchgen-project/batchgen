@@ -729,3 +729,63 @@ def test_glm5_real_manager_completion_or_failure_controls_startup(monkeypatch, s
             worker.events.append("ready")
         assert "ready" not in worker.events and "verify" not in worker.events
     h.run.assert_not_called()
+
+
+@pytest.mark.parametrize("prepared", [True, False])
+def test_multirank_probe_forward_failure_propagates_before_capture(monkeypatch, prepared):
+    from tests.unit.test_kimilinear_startup_probe import _build_probe_manager
+
+    manager, slots, _, _ = _build_probe_manager(monkeypatch)
+    initial_slots = slots.snapshot()
+    manager.world_size, manager._comm = 2, object()
+    events = []
+
+    def forward():
+        events.append("forward")
+        raise RuntimeError("injected collective failure")
+
+    manager.model.probe_recorder = forward
+    dist = SimpleNamespace(is_initialized=lambda: True)
+    worker = _worker(K3, retains_decode=True, graphs=True, cuda=FakeCuda(), dist=dist)
+    worker.world_size, worker._phase, worker._decode_padding_bsz = 2, "decode", 4
+    worker.parallel_manager = manager if prepared else SimpleNamespace(
+        startup_decode_probe_step=manager.startup_decode_probe_step)
+
+    def consensus(local_error, *, world_size, group=None):
+        assert local_error is None and world_size == 2
+        events.append("consensus")
+
+    monkeypatch.setattr(st, "probe_prepare_consensus", consensus)
+    with pytest.raises(RuntimeError, match="injected collective failure"):
+        worker._probe_startup_transient(seam="startup", capture=lambda: events.append("capture"))
+    assert events == (["consensus", "forward"] if prepared else ["forward"])
+    assert slots.snapshot() == initial_slots
+    assert worker.startup_transient is None
+
+
+def test_probe_prepare_consensus_reuses_cpu_group_with_nccl_default(monkeypatch):
+    world, gloo = object(), object()
+    creations = []
+    gathers = []
+
+    def new_group(*, backend):
+        creations.append(backend)
+        return gloo
+
+    def gather(output, tag, *, group):
+        assert group is gloo
+        gathers.append(tag)
+        output[:] = [tag, None, "probe prepare failed (RuntimeError)"]
+
+    monkeypatch.setattr(st, "_probe_gloo_group", None)
+    monkeypatch.setattr(st, "dist", SimpleNamespace(
+        is_initialized=lambda: True, group=SimpleNamespace(WORLD=world), new_group=new_group,
+        get_backend=lambda group: "gloo" if group is gloo else "nccl", all_gather_object=gather,
+    ))
+    tag = "probe prepare failed (OutOfMemoryError)"
+    for group in (None, None, gloo):
+        assert st.probe_prepare_consensus(tag, world_size=3, group=group) == (
+            f"rank 0: {tag}; rank 2: probe prepare failed (RuntimeError)")
+    with pytest.raises(RuntimeError, match="CPU/Gloo"):
+        st.probe_prepare_consensus(None, world_size=3, group=world)
+    assert creations == ["gloo"] and gathers == [tag] * 3

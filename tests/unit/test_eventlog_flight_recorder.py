@@ -444,7 +444,7 @@ def test_shutdown_self_exit_dumps_before_the_log_flush():
         "self_exit(WORKER_SELF_EXIT_CODE)")
 
 
-def test_worker_fatal_boundary_dumps_before_the_fatal_leaves_the_process():
+def test_worker_fatal_boundary_notifies_before_diagnostics_and_exit():
     calls = []
 
     def _impl(*args):
@@ -452,10 +452,9 @@ def test_worker_fatal_boundary_dumps_before_the_fatal_leaves_the_process():
 
     namespace = {
         "_server_worker_main_impl": _impl,
-        "logging": SimpleNamespace(
-            critical=lambda *a, **k: calls.append("log_critical")),
-        "traceback": SimpleNamespace(format_exc=lambda: "tb"),
-        "_format_worker_fatal": lambda *a: "message",
+        "logging": logging,
+        "sys": sys,
+        "_bounded_worker_fatal": lambda *a: "message",
         "dist": SimpleNamespace(is_available=lambda: True,
                                 is_initialized=lambda: True),
         "_publish_worker_fatal_to_store": lambda m: calls.append("publish"),
@@ -466,6 +465,8 @@ def test_worker_fatal_boundary_dumps_before_the_fatal_leaves_the_process():
             dump=lambda trigger, reason, exc: calls.append(
                 ("dump", trigger, str(exc)))),
         "eventlog_process": SimpleNamespace(
+            log_bounded=lambda *a, **kw: calls.append("log_critical"),
+            run_bounded_diagnostic=lambda fn, **kw: fn(),
             exit_process=lambda code, reason: calls.append(("exit", code))),
     }
     module = ast.Module(body=[_function("server_worker_main")],
@@ -475,9 +476,9 @@ def test_worker_fatal_boundary_dumps_before_the_fatal_leaves_the_process():
     namespace["server_worker_main"](0, None, None, args)
 
     assert calls == [
-        "log_critical",
-        ("dump", "exception", "injected worker fault"),
         "publish",
         "send_local",
+        "log_critical",
+        ("dump", "exception", "injected worker fault"),
         ("exit", 1),
     ]

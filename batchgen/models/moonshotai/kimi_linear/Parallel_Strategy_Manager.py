@@ -40,6 +40,7 @@ import operator
 import os
 import time
 import types
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -1954,9 +1955,13 @@ class KimiLinearParallelStrategyManager:
             )
         return captured
 
-    @torch.inference_mode()
     def startup_decode_probe_step(self, padding_bsz: int) -> None:
-        """Run one cap-width synthetic decode step for startup accounting.
+        with self.prepare_startup_decode_probe(padding_bsz) as run_step:
+            run_step()
+
+    @contextmanager
+    def prepare_startup_decode_probe(self, padding_bsz: int):
+        """Prepare a reusable cap-width synthetic decode step for startup accounting.
 
         The worker owns sequence admission, paged-KV pool pages, and KDA slot
         lifetime for real rows; at this startup seam none of those rows exist
@@ -1966,8 +1971,7 @@ class KimiLinearParallelStrategyManager:
           ``KDAStateGPUManager`` under reserved synthetic sequence ids
           (``_KDA_PROBE_SEQ_ID_BASE`` downward) and releases every one of
           them in ``finally``, so the pool's free count and sequence map end
-          exactly as they began (the caller runs this step three times —
-          warm + two measured — and the two measured runs must agree);
+          exactly as they began after warmup and both measured forwards;
         - installs a tiny synthetic paged-KV surface for the NoPE-MLA layers
           at the deployment page size (never a guessed one), holding the MLA
           LATENT geometry (``kv_lora_rank + qk_rope_head_dim`` per token, one
@@ -2438,19 +2442,18 @@ class KimiLinearParallelStrategyManager:
                 dtype=torch.long,
                 device=device,
             )
-            outputs = model(
-                input_ids=input_ids,
-                position_ids=position_ids,
-            )
-            logits = outputs.logits[:, -1, :]
             from batchgen.sampling import sample_tokens
 
-            sampled_tokens = sample_tokens(
-                logits, temperature=1.0, top_p=1.0, top_k=0
-            )
-            del sampled_tokens, logits, outputs
-            del position_ids, input_ids
+            @torch.inference_mode()
+            def run_step():
+                outputs = model(input_ids=input_ids, position_ids=position_ids)
+                logits = outputs.logits[:, -1, :]
+                sampled_tokens = sample_tokens(logits, temperature=1.0, top_p=1.0, top_k=0)
+                del sampled_tokens, logits, outputs
+
+            yield run_step
         finally:
+            input_ids = position_ids = None
             for gate, original in reversed(patched_gates):
                 if original is None:
                     gate.__dict__.pop("forward", None)

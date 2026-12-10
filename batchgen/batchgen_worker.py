@@ -8384,7 +8384,7 @@ class BatchGenWorker:
 		Runs at the startup decode configure on every rank: after
 		``configure_decoding`` at the cap and after the GPU KV pool is sized,
 		while decode is the live phase, before readiness. Collective when CUDA
-		and torch.distributed are up (one ``all_gather_object``).
+		and torch.distributed are up.
 
 		Flavors:
 		- eager: the cap-sized synthetic decode step the parallel strategy
@@ -8403,6 +8403,8 @@ class BatchGenWorker:
 		while the sized decode pool and any startup-captured graphs are
 		still live; the lifecycle's switch to prefill next may retire them.
 		"""
+		from contextlib import ExitStack
+
 		padding_bsz = getattr(self, "_decode_padding_bsz", None)
 		if getattr(self, "_phase", None) != "decode" or not padding_bsz:
 			raise RuntimeError(
@@ -8414,34 +8416,53 @@ class BatchGenWorker:
 		cuda = torch.cuda if torch.cuda.is_available() else None
 		pm = self.parallel_manager
 		step = getattr(pm, "startup_decode_probe_step", None)
+		prepare_probe = getattr(pm, "prepare_startup_decode_probe", None)
+		multi_rank = dist.is_initialized() and self.world_size > 1
 		if cuda is None:
 			eager = transient.StartupTransient.missing(
 				transient.FLAVOR_EAGER, seam, padding_bsz, "CUDA is unavailable"
 			)
-		elif step is None:
+		elif step is None and prepare_probe is None:
 			eager = transient.StartupTransient.missing(
 				transient.FLAVOR_EAGER, seam, padding_bsz,
 				f"{type(pm).__name__} provides no cap-sized synthetic decode step",
 			)
 		else:
-			try:
-				eager = transient.measure_eager(
-					lambda: step(padding_bsz),
-					cuda=cuda, device=self.local_rank, seam=seam, padding_bsz=padding_bsz,
-				)
-			except Exception as exc:
-				# The synthetic step is a measurement, not startup work: while
-				# the value is report-only, a probe defect on one model must
-				# not kill every deployment of it. Published by name instead;
-				# once the reservation feeds the pool budget, this becomes a
-				# startup failure.
-				transient.logger.exception(
-					"[STARTUP_TRANSIENT] rank=%s eager probe step failed", self.rank
-				)
-				eager = transient.StartupTransient.missing(
-					transient.FLAVOR_EAGER, seam, padding_bsz,
-					f"probe step failed: {type(exc).__name__}: {exc}",
-				)
+			consensus_error = None
+			local_exc = None
+			with ExitStack() as preparation:
+				if prepare_probe is None:
+					def run_step():
+						step(padding_bsz)
+				else:
+					probe_group = transient.prepare_probe_consensus_group(world_size=self.world_size)
+					local_error = None
+					try:
+						run_step = preparation.enter_context(prepare_probe(padding_bsz))
+					except Exception as exc:
+						local_exc = exc
+						name = type(exc).__name__ if type(type(exc)) is type else "Exception"
+						tag = name if type(name) is str and name.isascii() else "Exception"
+						local_error = f"probe prepare failed ({tag})"
+					consensus_error = transient.probe_prepare_consensus(
+						local_error, world_size=self.world_size, group=probe_group,
+					)
+				if consensus_error is None:
+					try:
+						eager = transient.measure_eager(
+							run_step, cuda=cuda, device=self.local_rank, seam=seam, padding_bsz=padding_bsz,
+						)
+					except Exception as exc:
+						if multi_rank:
+							raise
+						transient.logger.exception("[STARTUP_TRANSIENT] rank=%s eager probe step failed", self.rank)
+						eager = transient.StartupTransient.missing(
+							transient.FLAVOR_EAGER, seam, padding_bsz, f"probe step failed: {type(exc).__name__}: {exc}",
+						)
+			if consensus_error is not None:
+				transient.logger.warning("[STARTUP_TRANSIENT] %s", consensus_error, exc_info=local_exc)
+				del local_exc
+				eager = transient.StartupTransient.missing(transient.FLAVOR_EAGER, seam, padding_bsz, consensus_error)
 		if capture is None:
 			captured = transient.StartupTransient.missing(
 				transient.FLAVOR_CAPTURE, seam, padding_bsz,
