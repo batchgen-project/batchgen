@@ -59,7 +59,7 @@ class StepControlTransport(Protocol):
     def wait_commit(
         self, handle: Any, *, step_id: int, previous_step_id: int
     ) -> StepControlCommit:
-        """Explicit boundary/teardown only; never call from steady decode."""
+        """Blocking helper for tests; production serving loops MUST use non-blocking poll_commit() under _make_step_wait_deadline and a shutdown_probe."""
         ...
 
 

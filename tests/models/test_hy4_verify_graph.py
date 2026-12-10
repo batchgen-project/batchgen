@@ -528,12 +528,18 @@ def test_vanilla_body_uses_fixed_slots_without_staging_verify_masks(monkeypatch)
     (True, True, False, "missing primary or auxiliary KV manager"),
     (True, False, False, "missing primary or auxiliary KV manager"),
 ])
-def test_decode_graph_unavailable_warns(monkeypatch, caplog, captured, primary, auxiliary, reason):
+@pytest.mark.parametrize("ntp", [0, 2])
+def test_decode_graph_unavailable_warns(monkeypatch, caplog, captured, primary, auxiliary, reason, ntp):
     graph = graphs.HyV4DecodeStepGraph.__new__(graphs.HyV4DecodeStepGraph)
     graph._step_active = True
     graph._ladder_captured = captured
     graph._fallbacks_logged = {}
     graph.rank = 0
+    graph.dp_gloo_group = object() if ntp > 0 else None
+    stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident",
+                ResidentEPMoELayer=NS(num_tokens_per_rank=ntp))
+    all_reduce = Mock(side_effect=AssertionError("unexpected Gloo collective"))
+    monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
     warn = Mock(wraps=graph._warn_fallback)
     monkeypatch.setattr(graph, "_warn_fallback", warn)
     monkeypatch.setattr(graphs.AttnWrapperBase, "current_phase_state", lambda: NS(
@@ -543,6 +549,7 @@ def test_decode_graph_unavailable_warns(monkeypatch, caplog, captured, primary, 
     assert graph.begin_decode_step(torch.ones(1, 1, dtype=torch.long)) is False
     assert graph._step_active is False
     warn.assert_called_once_with(reason)
+    all_reduce.assert_not_called()
     assert any(record.levelname == "WARNING" and reason in record.message
                for record in caplog.records)
 
@@ -587,6 +594,7 @@ def test_synced_bucket_reduces_when_rank_count_unbound(monkeypatch, ntp):
 
     def reduce_max(tensor, *, op, group):
         assert tensor.device.type == "cpu"
+        assert tensor.dtype == torch.int64 and tensor.shape == (1,)
         assert tensor.tolist() == [3]
         assert op == graphs.ReduceOp.MAX
         assert group is graph.dp_gloo_group
@@ -596,3 +604,116 @@ def test_synced_bucket_reduces_when_rank_count_unbound(monkeypatch, ntp):
     monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
     assert graph._synced_bucket(3) == 24
     all_reduce.assert_called_once()
+
+
+@pytest.fixture
+def decode_step_case(monkeypatch):
+    graph = graphs.HyV4DecodeStepGraph.__new__(graphs.HyV4DecodeStepGraph)
+    graph._step_active = True
+    graph._ladder_captured = True
+    graph.tp_size = 8
+    graph.dp_gloo_group = object()
+    graph.bucketing = graphs.BatchSizeBucketing((8, 16, 24, 32))
+    graph.max_bucket = 32
+    graph._warn_fallback = Mock()
+    graph._require_signature = Mock()
+    graph._graph_manager = object()
+    graph.verify_enabled = False
+    graph.index_topk = 8
+    graph._max_pages = graph._max_aux_pages = 2
+    graph._aligned_page_table_slice = Mock(return_value=torch.zeros(3, 2, dtype=torch.int32))
+    graph._statics = {bucket: NS(
+        input_ids=torch.zeros(bucket, 1, dtype=torch.int64),
+        positions=torch.zeros(bucket, dtype=torch.int32),
+        cache_seqlens=torch.ones(bucket, dtype=torch.int32),
+        num_valid_tokens=torch.zeros(1, dtype=torch.int32),
+        page_table=torch.zeros(bucket, 2, dtype=torch.int32),
+        aux_page_table=torch.zeros(bucket, 2, dtype=torch.int32),
+    ) for bucket in (8, 16, 24, 32)}
+    phase = NS(phase="decode", gpu_paged_kv_manager=object(), gpu_paged_kv_manager_aux=object(),
+               cur_batch=[0, 1, 2], max_seqlen=3, position_ids=torch.ones(3, 1, dtype=torch.int32),
+               cache_seqlens=torch.full((3,), 2, dtype=torch.int32))
+    monkeypatch.setattr(graphs.AttnWrapperBase, "current_phase_state", lambda: phase)
+    resident = NS(num_tokens_per_rank=0)
+    stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident", ResidentEPMoELayer=resident)
+    return graph, phase, resident
+
+
+@pytest.mark.parametrize("ntp", [None, 0, -1])
+@pytest.mark.parametrize("bsz", [0, 3])
+@pytest.mark.parametrize("unready", ["ladder", "primary", "auxiliary", "both", "peer"])
+def test_begin_decode_step_agrees_readiness_before_fallback(
+    decode_step_case, monkeypatch, ntp, bsz, unready,
+):
+    graph, phase, resident = decode_step_case
+    resident.num_tokens_per_rank = ntp
+    phase.cur_batch = list(range(bsz))
+    if unready == "ladder":
+        graph._ladder_captured = False
+    if unready in ("primary", "both"):
+        phase.gpu_paged_kv_manager = None
+    if unready in ("auxiliary", "both"):
+        phase.gpu_paged_kv_manager_aux = None
+
+    def reduce_max(state, *, op, group):
+        assert state.device.type == "cpu" and state.dtype == torch.int64
+        assert state.shape == (2,)
+        assert state.tolist() == [0 if unready == "peer" else 1, bsz]
+        assert op == graphs.ReduceOp.MAX and group is graph.dp_gloo_group
+        graph._warn_fallback.assert_not_called()
+        state.copy_(torch.tensor([1, max(bsz, 19)], dtype=torch.int64))
+
+    all_reduce = Mock(side_effect=reduce_max)
+    monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
+    assert graph.begin_decode_step(torch.ones(bsz, 1, dtype=torch.int64)) is False
+    all_reduce.assert_called_once()
+    reason = ("decode graph ladder not captured" if unready == "ladder" else
+              "peer DP rank not graph-ready" if unready == "peer" else
+              "missing primary or auxiliary KV manager")
+    graph._warn_fallback.assert_called_once_with(reason)
+    graph._require_signature.assert_not_called()
+    assert not graph._step_active
+
+
+@pytest.mark.parametrize("bsz,group_bsz,bucket", [(0, 0, None), (0, 19, 24), (3, 19, 24), (3, 33, None)])
+def test_begin_decode_step_uses_one_combined_size_collective(
+    decode_step_case, monkeypatch, bsz, group_bsz, bucket,
+):
+    graph, phase, _ = decode_step_case
+    phase.cur_batch = list(range(bsz))
+
+    def reduce_max(state, *, op, group):
+        assert state.shape == (2,) and state.dtype == torch.int64 and state.device.type == "cpu"
+        assert state.tolist() == [0, bsz]
+        assert op == graphs.ReduceOp.MAX and group is graph.dp_gloo_group
+        state[1] = group_bsz
+
+    all_reduce = Mock(side_effect=reduce_max)
+    monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
+    assert graph.begin_decode_step(torch.ones(bsz, 1, dtype=torch.int64)) is (bucket is not None)
+    all_reduce.assert_called_once()
+    assert graph._step_active is (bucket is not None)
+    if bucket is not None:
+        assert graph._step_bucket == bucket and graph._step_bsz == bsz
+        assert graph._statics[bucket].num_valid_tokens.item() == bsz
+        graph._warn_fallback.assert_not_called()
+    elif group_bsz > 32:
+        graph._warn_fallback.assert_called_once_with("group batch 33 exceeds top bucket 32")
+    else:
+        graph._warn_fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("ntp,with_group,expected", [(0, False, 8), (2, False, 16), (2, True, 16)])
+def test_begin_decode_step_fast_or_local_path_has_no_gloo(
+    decode_step_case, monkeypatch, ntp, with_group, expected,
+):
+    graph, _, resident = decode_step_case
+    resident.num_tokens_per_rank = ntp
+    if not with_group:
+        graph.dp_gloo_group = None
+    all_reduce = Mock(side_effect=AssertionError("unexpected per-step Gloo collective"))
+    monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
+    assert graph.begin_decode_step(torch.ones(3, 1, dtype=torch.int64)) is True
+    assert graph._step_bucket == expected
+    all_reduce.assert_not_called()
+    graph._warn_fallback.assert_not_called()

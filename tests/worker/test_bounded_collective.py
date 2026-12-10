@@ -57,7 +57,10 @@ def test_wait_probe_shutdown_precedes_deadline():
 
 
 @pytest.mark.parametrize("abort", [None, "shutdown", "deadline"])
-def test_stream_drain_polls_without_synchronize(cuda, abort):
+@pytest.mark.parametrize("stream_arg", ["omitted", "none", "custom"])
+def test_stream_drain_polls_without_synchronize(cuda, abort, stream_arg):
+    custom_stream = object()
+    kwargs = {} if stream_arg == "omitted" else dict(stream=custom_stream if stream_arg == "custom" else None)
     cuda.event.query.side_effect = [False, True]
     def probe():
         if cuda.event.query.called and abort:
@@ -67,11 +70,29 @@ def test_stream_drain_polls_without_synchronize(cuda, abort):
         return False
     if abort == "deadline":
         with pytest.raises(TimeoutError, match="stream deadline"):
-            bc.drain_cuda_stream_bounded("cuda:3", probe=probe)
+            bc.drain_cuda_stream_bounded("cuda:3", probe=probe, **kwargs)
     else:
-        assert bc.drain_cuda_stream_bounded("cuda:3", probe=probe) is (abort is None)
-    cuda.event.record.assert_called_once_with(cuda.stream)
-    cuda.api.current_stream.assert_called_once_with("cuda:3")
+        assert bc.drain_cuda_stream_bounded("cuda:3", probe=probe, **kwargs) is (abort is None)
+    cuda.event.record.assert_called_once_with(custom_stream if stream_arg == "custom" else cuda.stream)
+    if stream_arg == "custom":
+        cuda.api.current_stream.assert_not_called()
+    else:
+        cuda.api.current_stream.assert_called_once_with("cuda:3")
+
+
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("abort", ["shutdown", "deadline"])
+def test_stream_drain_pre_entry_abort_does_not_record(cuda, custom, abort):
+    probe = Mock(return_value=True, side_effect=TimeoutError("deadline") if abort == "deadline" else None)
+    kwargs = dict(probe=probe, stream=object() if custom else None)
+    if abort == "deadline":
+        with pytest.raises(TimeoutError, match="deadline"):
+            bc.drain_cuda_stream_bounded("cuda:3", **kwargs)
+    else:
+        assert bc.drain_cuda_stream_bounded("cuda:3", **kwargs) is False
+    cuda.api.Event.assert_not_called()
+    cuda.api.current_stream.assert_not_called()
+    cuda.event.record.assert_not_called()
 
 
 @pytest.mark.parametrize("ready", [False, True])

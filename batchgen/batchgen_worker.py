@@ -7992,7 +7992,7 @@ class BatchGenWorker:
 		return False
 
 
-	def _finish_decode_interval(self) -> None:
+	def _finish_decode_interval(self, *, deadline_check=None, shutdown_probe=None) -> None:
 		"""End-of-interval cleanup for the decode model that just ran.
 
 		The rebuild path unregisters the model's FP8 weight pointers and
@@ -8005,8 +8005,18 @@ class BatchGenWorker:
 		"""
 		if self._persistent_phase_enabled() or self.parallel_manager.holds_instance("decode"):
 			return
-		self._unregister_fp8_weights()
-		self.deep_free_model_memory()
+		if deadline_check is not None or shutdown_probe is not None:
+			from batchgen.worker.bounded_collective import BoundedCollectiveShutdown, make_wait_probe
+			probe = make_wait_probe(
+				"decode interval cleanup", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+			)
+			if probe():
+				raise BoundedCollectiveShutdown("cohort shutdown before decode interval cleanup")
+			self._unregister_fp8_weights()
+			self.deep_free_model_memory(deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+		else:
+			self._unregister_fp8_weights()
+			self.deep_free_model_memory()
 
 	def _assert_decode_graph_state_kept(self, context: str) -> None:
 		"""A reused instance's captured graphs outlive every phase switch."""
@@ -13179,7 +13189,7 @@ class BatchGenWorker:
 		# The probe's spin nodes live in the graphs dropped above.
 		self._criticality_probe = outcome.criticality_probe
 
-	def deep_free_model_memory(self):
+	def deep_free_model_memory(self, *, deadline_check=None, shutdown_probe=None):
 		"""Release model memory without CPU transfer overhead.
 
 		Previous implementation moved model to CPU before deletion, causing
@@ -13187,6 +13197,9 @@ class BatchGenWorker:
 		1. Synchronizes CUDA to ensure pending ops complete
 		2. Deletes model reference directly
 		3. Releases memory back to CUDA allocator
+
+		With wait hooks, drain pending KV appends and every known worker stream
+		under the caller's deadline/shutdown probe before releasing the model.
 		"""
 		# D5: teardown composition root, the mirror of Init/prepare_deployment,
 		# so the body lives on the worker. Its `del self.model` must drop the
@@ -13222,7 +13235,42 @@ class BatchGenWorker:
 		# node 1 (r29), intermittently, with nothing logged.
 		_df_t0 = time.perf_counter()
 		# Ensure all GPU operations complete before deletion
-		if torch.cuda.is_available():
+		if deadline_check is not None or shutdown_probe is not None:
+			from batchgen.worker.bounded_collective import (
+				BoundedCollectiveShutdown, drain_cuda_stream_bounded, make_wait_probe,
+			)
+			probe = make_wait_probe(
+				"deep_free_model_memory", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+			)
+			if probe():
+				raise BoundedCollectiveShutdown("cohort shutdown before deep_free_model_memory")
+			async_dma = getattr(self, "_async_dma", None)
+			if async_dma is not None and bool(async_dma.pending_kv_append_tasks):
+				outcome = self._wait_pending_kv_append_tasks(
+					sync_distributed_errors=False, defer_errors=True, device_sync=False,
+					deadline_check=deadline_check, cohort_shutdown_probe=shutdown_probe,
+				)
+				if getattr(outcome, "aborted_for_shutdown", False):
+					raise BoundedCollectiveShutdown("cohort shutdown during deep_free_model_memory KV append drain")
+			if torch.cuda.is_available():
+				streams = [
+					torch.cuda.current_stream(self.torch_device),
+					torch.cuda.default_stream(self.torch_device) if hasattr(torch.cuda, "default_stream") else None,
+					getattr(self, "_decode_readback_stream", None),
+					getattr(getattr(self, "_step_control_transport", None), "stream", None),
+					getattr(getattr(self, "_step_control", None), "stream", None),
+				]
+				seen = set()
+				for stream in streams:
+					if stream is None:
+						continue
+					stream_id = getattr(stream, "cuda_stream", id(stream))
+					if stream_id in seen:
+						continue
+					seen.add(stream_id)
+					if not drain_cuda_stream_bounded(self.torch_device, probe=probe, stream=stream):
+						raise BoundedCollectiveShutdown("cohort shutdown during deep_free_model_memory stream drain")
+		elif torch.cuda.is_available():
 			torch.cuda.synchronize(self.torch_device)
 		_df_t1 = time.perf_counter()
 

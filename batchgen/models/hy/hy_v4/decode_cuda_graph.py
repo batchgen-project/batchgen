@@ -1431,6 +1431,9 @@ class HyV4DecodeStepGraph:
             group_size = int(max_bsz_t.item())
         else:
             group_size = int(local_bsz)
+        return self._bucket_for_group_size(group_size)
+
+    def _bucket_for_group_size(self, group_size: int) -> Optional[int]:
         if group_size <= 0:
             return None
         try:
@@ -1446,18 +1449,35 @@ class HyV4DecodeStepGraph:
         ps = AttnWrapperBase.current_phase_state()
         if ps.phase != "decode":
             return False
-        if not self._ladder_captured:
-            self._warn_fallback("decode graph ladder not captured")
-            return False
+        from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+
+        ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
         primary_mgr = ps.gpu_paged_kv_manager
         aux_mgr = ps.gpu_paged_kv_manager_aux
-        if primary_mgr is None or aux_mgr is None:
-            self._warn_fallback("missing primary or auxiliary KV manager")
+        local_ready = bool(self._ladder_captured and primary_mgr is not None and aux_mgr is not None)
+        reason = None
+        if not self._ladder_captured:
+            reason = "decode graph ladder not captured"
+        elif primary_mgr is None or aux_mgr is None:
+            reason = "missing primary or auxiliary KV manager"
+        sync_readiness = ntp <= 0 and self.dp_gloo_group is not None
+        if not sync_readiness and not local_ready:
+            self._warn_fallback(reason)
             return False
 
         seq_ids = list(ps.cur_batch or [])
         bsz = len(seq_ids)
-        bucket = self._synced_bucket(bsz)
+        if sync_readiness:
+            # Every DP rank must enter the same collective even when its local
+            # graph is unavailable. Agree on readiness and size in one round.
+            state_t = torch.tensor([0 if local_ready else 1, int(bsz)], dtype=torch.int64)
+            dist.all_reduce(state_t, op=ReduceOp.MAX, group=self.dp_gloo_group)
+            if int(state_t[0].item()) != 0:
+                self._warn_fallback(reason or "peer DP rank not graph-ready")
+                return False
+            bucket = self._bucket_for_group_size(int(state_t[1].item()))
+        else:
+            bucket = self._synced_bucket(bsz)
         if bucket is None:
             return False
 

@@ -1907,7 +1907,7 @@ def finalize_decode_wave_interval(
     admission_queue: Any,
     enable_host_kv_eviction: bool,
     multi_batch_diag: bool,
-    finish_decode_interval: Callable[[], None],
+    finish_decode_interval: Callable[..., None],
     poll_admissions: Callable[..., Any],
     check_host_kv_watermark_trigger: Callable[..., bool],
     put_sequences_on_hold: Callable[..., None],
@@ -1922,7 +1922,12 @@ def finalize_decode_wave_interval(
     )
     wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
     try:
-        finish_decode_interval()
+        if probe is not None and probe():
+            raise BoundedCollectiveShutdown("cohort shutdown before decode wave interval cleanup")
+        if wait_kwargs:
+            finish_decode_interval(**wait_kwargs)
+        else:
+            finish_decode_interval()
         if probe is not None and probe():
             raise BoundedCollectiveShutdown("cohort shutdown after finish_decode_interval")
         if probe is None:

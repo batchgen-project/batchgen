@@ -2404,8 +2404,10 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
         state.active = False
         events.append('disable')
 
-    def finish():
+    def finish(*, deadline_check=None, shutdown_probe=None):
         assert state.active and events == ['enable', 'feed']
+        assert deadline_check is deadline
+        assert shutdown_probe == worker._cohort_shutdown_requested
         events.append('finish')
         if exit_mode == 'error':
             raise RuntimeError('finish failure')
@@ -2497,6 +2499,7 @@ def test_wave_watermark_collective_uses_finalizer_deadline(monkeypatch, shutdown
     worker.global_batch.has_queueing = lambda: True
     state.gathers = 7  # The fixture labels the next gather as the watermark length exchange.
     finish, poll, hold, disable = Mock(), Mock(return_value=False), Mock(), Mock()
+    deadline = worker._make_step_wait_deadline(worker._cumulative_decode_iterations)
     with pytest.raises(BoundedCollectiveShutdown if shutdown else TimeoutError,
                        match='watermark gather' if shutdown else 'decode step 7'):
         engine.finalize_decode_wave_interval(
@@ -2506,12 +2509,15 @@ def test_wave_watermark_collective_uses_finalizer_deadline(monkeypatch, shutdown
             finish_decode_interval=finish, poll_admissions=poll,
             check_host_kv_watermark_trigger=namespace['check_watermark'], put_sequences_on_hold=hold,
             torch_device=worker.torch_device,
-            deadline_check=worker._make_step_wait_deadline(worker._cumulative_decode_iterations),
+            deadline_check=deadline,
             shutdown_probe=worker._cohort_shutdown_requested, disable_decode_watchdog=disable,
         )
     assert state.stalled and state.gathers == 8 and state.barriers == 1
     state.works[-1].wait.assert_not_called()
-    finish.assert_called_once_with()
+    finish.assert_called_once_with(
+        deadline_check=deadline,
+        shutdown_probe=worker._cohort_shutdown_requested,
+    )
     assert poll.call_count == 1
     hold.assert_not_called()
     disable.assert_called_once_with()

@@ -27,6 +27,7 @@ MODULE_CONTRACT = {
     "mutates": (),
     "orderings": (
         "the current CUDA stream drains under the probe before staging host data onto the device.",
+        "an explicitly supplied CUDA stream drains under the same probe before its owner frees resources.",
         "async Work errors and stream completion are checked before collective outputs are read on the host.",
     ),
 }
@@ -58,11 +59,11 @@ def check_dist_work_error(work) -> None:
             raise exc
 
 
-def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005) -> bool:
+def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None) -> bool:
     if probe is not None and probe():
         return False
     event = torch.cuda.Event()
-    event.record(torch.cuda.current_stream(device))
+    event.record(torch.cuda.current_stream(device) if stream is None else stream)
     while not event.query():
         if probe is not None and probe():
             return False
