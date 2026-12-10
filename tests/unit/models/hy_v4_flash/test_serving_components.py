@@ -976,7 +976,6 @@ def test_hopper_arena_batch_store_restore_parity(tiny):
         pytest.skip("Zero-copy arena kernels require SM90")
     torch.manual_seed(11)
     page_tokens = 64
-    layers = [i for i, kind in enumerate(tiny.layer_types) if kind == "dsa"]
     device = torch.device("cuda:0")
     src = PagedFlashBatch(tiny, [torch.empty((4, page_tokens, tiny.compressed_kv_dim),
                                              dtype=torch.bfloat16, device=device)
@@ -984,6 +983,8 @@ def test_hopper_arena_batch_store_restore_parity(tiny):
     dst = PagedFlashBatch(tiny, [torch.empty((4, page_tokens, tiny.compressed_kv_dim),
                                              dtype=torch.bfloat16, device=device)
                                  for _ in tiny.layer_types], 4, 3, device)
+    layers = sorted(src.pools)
+    assert layers, "tiny config must include at least one DSA layer"
     host_gpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
     host_gpu.map_to_device(0)
     host_cpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
