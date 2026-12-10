@@ -1029,6 +1029,6 @@ def test_hopper_arena_batch_store_restore_parity(tiny):
                     got_scales = pool.scales[gpage, :n_groups].cpu()
                     exp_bytes = expected.groups[layer][:n_groups]
                     assert torch.equal(got_keys, exp_bytes[:, :128])
-                    assert torch.equal(got_scales.view(torch.uint8), exp_bytes[:, 128:])
+                    assert torch.equal(got_scales.view(torch.uint8).view(n_groups, 4), exp_bytes[:, 128:])
     finally:
         host_gpu.close()
