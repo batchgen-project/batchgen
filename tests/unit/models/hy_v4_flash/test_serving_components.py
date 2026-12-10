@@ -542,3 +542,12 @@ def test_select_rows_int32_positions_with_padding():
     assert (selected[1, 11:] == -1).all()
     assert (selected[2, :2045] >= 0).all()
     assert (selected[2, 2045:] == -1).all()
+
+
+def test_resident_ep_prefill_requires_matching_attention_tp():
+    from batchgen.parallel_declaration import UnsupportedLayoutError
+    layout = plan_layout(SimpleNamespace(world_size=8, prefill_moe_mode="resident_ep"))
+    assert layout.prefill.attention.group_size == 1 and layout.decode.attention.group_size == 1
+    with pytest.raises(UnsupportedLayoutError, match="matching prefill_attention_tp and decode_attention_tp"):
+        plan_layout(SimpleNamespace(world_size=8, prefill_moe_mode="resident_ep",
+                                    prefill_attention_tp=1, decode_attention_tp=8))

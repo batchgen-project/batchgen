@@ -32,7 +32,11 @@ def plan_layout(args):
     if getattr(args, "enable_ep_with_offloading", False) or getattr(args, "ep_offloading_ratio", 0):
         raise UnsupportedLayoutError("hy_v4_flash decode_moe requires resident EP")
     phases = []
-    for phase, default_tp in ((PHASE_PREFILL, 1), (PHASE_DECODE, world)):
+    prefill_tp_arg = getattr(args, "prefill_attention_tp", None)
+    decode_tp_arg = getattr(args, "decode_attention_tp", None)
+    prefill_default = decode_tp_arg if (mode == "resident_ep" and decode_tp_arg is not None) else 1
+    decode_default = (prefill_tp_arg if prefill_tp_arg is not None else 1) if mode == "resident_ep" else world
+    for phase, default_tp in ((PHASE_PREFILL, prefill_default), (PHASE_DECODE, decode_default)):
         tp = getattr(args, phase + "_attention_tp", None)
         tp = default_tp if tp is None else tp
         if type(tp) is not int or tp not in (1, 2, 4, 8) or world % tp:
@@ -46,6 +50,11 @@ def plan_layout(args):
         moe = ModuleParallelism(SCHEME_DP if streamed else SCHEME_EP,
                                 RESIDENCY_STREAMED if streamed else RESIDENCY_RESIDENT, group_size=ep)
         phases.append(PhaseLayout(phase, attn, moe, world))
+    if mode == "resident_ep" and phases[0].attention.group_size != phases[1].attention.group_size:
+        raise UnsupportedLayoutError(
+            "hy_v4_flash resident_ep prefill requires matching prefill_attention_tp and decode_attention_tp "
+            f"(got prefill={phases[0].attention.group_size}, decode={phases[1].attention.group_size})"
+        )
     return ServerLayout(*phases)
 
 
