@@ -50,7 +50,7 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
                                       max_fresh_length)
     else:
         if dsa:
-            pages = block_table[slots.long()[:, None], logical.clamp_min(0).long() // page_size]
+            pages = block_table[slots.clamp_min(0).long()[:, None], logical.clamp_min(0).long() // page_size]
             physical = torch.where(logical >= 0, pages * page_size + logical % page_size, -1).int()
             lengths = (physical >= 0).sum(-1, dtype=torch.int32)
         else:

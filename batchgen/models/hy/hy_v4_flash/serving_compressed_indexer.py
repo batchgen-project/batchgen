@@ -12,7 +12,8 @@ SCORE_QUERY_ROWS = 64
 
 def select_rows(logits, positions):
     """Sort selected historical groups by position and append the live current group."""
-    end = positions.clamp_min(0) // 4
+    pos = positions.long()
+    end = pos.clamp_min(0) // 4
     width = logits.size(1)
     ids = torch.arange(width, device=logits.device)
     scores = logits.masked_fill(ids >= end[:, None], -torch.inf)
@@ -22,8 +23,8 @@ def select_rows(logits, positions):
     current = end.clamp_max(511)
     groups.scatter_(1, current[:, None], end[:, None])
     tokens = (4 * groups[:, :, None] + torch.arange(4, device=logits.device)).flatten(1)
-    available = current * 4 + positions.remainder(4) + 1
-    live = (torch.arange(2048, device=logits.device) < available[:, None]) & (positions[:, None] >= 0)
+    available = current * 4 + pos.remainder(4) + 1
+    live = (torch.arange(2048, device=logits.device) < available[:, None]) & (pos[:, None] >= 0)
     return torch.where(live, tokens, -1).int()
 
 
@@ -41,7 +42,7 @@ def update_pool(indexer, hidden, positions, raw_ring, pool_keys, pool_scales, *,
         previous = ring[(-1-group_members).clamp_min(0)]
         current = group_members.clamp_min(0)
         members = torch.where((group_members >= 0)[:, :, None], raw[current], previous[:, :, :128])
-        first = torch.where(group_members[:, 0] >= 0, positions[current[:, 0]], previous[:, 0, 128].long())
+        first = torch.where(group_members[:, 0] >= 0, positions.long()[current[:, 0]], previous[:, 0, 128].long())
         pooled = indexer.pool(members)
         keys, scales = transform(pooled[:, None], first, indexer.rope)
         where = ((group_slots // 64, group_slots % 64) if pool_keys.ndim == 3 else (group_slots,))

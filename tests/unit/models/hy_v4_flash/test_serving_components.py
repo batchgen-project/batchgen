@@ -529,3 +529,16 @@ def test_materialized_parent_restores_only_from_current_wave(monkeypatch):
         phase_state.materialized_prefix_host_pages(object(), (1,))
     with pytest.raises(KeyError):
         phase_state.materialized_prefix_host_pages(pool, (8,))
+
+
+def test_select_rows_int32_positions_with_padding():
+    from batchgen.models.hy.hy_v4_flash.serving_compressed_indexer import select_rows
+    logits = torch.randn(3, 600, dtype=torch.float32)
+    positions = torch.tensor([-1, 10, 2100], dtype=torch.int32)
+    selected = select_rows(logits, positions)
+    assert selected.shape == (3, 2048) and selected.dtype == torch.int32
+    assert (selected[0] == -1).all()
+    assert selected[1, :11].tolist() == list(range(11))
+    assert (selected[1, 11:] == -1).all()
+    assert (selected[2, :2045] >= 0).all()
+    assert (selected[2, 2045:] == -1).all()
