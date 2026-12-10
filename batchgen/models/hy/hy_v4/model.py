@@ -87,6 +87,29 @@ def apply_rope_interleaved(x: torch.Tensor, cos: torch.Tensor,
     return out
 
 
+class HyV4BlockFP8Linear(nn.Module):
+    """Reference projection with the released block scales."""
+
+    def __init__(self, in_features, out_features):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(out_features, in_features,
+                                               dtype=torch.float8_e4m3fn), requires_grad=False)
+        self.weight_scale_inv = nn.Parameter(
+            torch.empty((out_features + 127) // 128, (in_features + 127) // 128,
+                        dtype=torch.float32), requires_grad=False)
+
+    def forward(self, x):
+        if getattr(self, "native", False):
+            from .fp8_moe import native_linear
+
+            return native_linear(x.reshape(-1, x.shape[-1]), self).reshape(
+                *x.shape[:-1], self.weight.shape[0])
+        rows, cols = self.weight.shape
+        scales = self.weight_scale_inv.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        weight = (self.weight.float() * scales[:rows, :cols]).to(torch.bfloat16)
+        return F.linear(x, weight)
+
+
 class HyV4MLA(nn.Module):
     """MLA + per-head sink + elementwise output gate (eager reference).
 
@@ -119,13 +142,13 @@ class HyV4MLA(nn.Module):
             config.kv_lora_rank,
             self.num_heads * (config.qk_nope_head_dim + config.v_head_dim),
             bias=False)
-        self.o_proj = nn.Linear(self.num_heads * config.v_head_dim,
-                                config.hidden_size, bias=False)
-        # HY4 extras (checkpoint names: linear_gate.weight,
-        # learnable_sink_param)
-        self.linear_gate = nn.Linear(
-            config.hidden_size, self.num_heads * config.v_head_dim,
-            bias=False)
+        width = self.num_heads * config.v_head_dim
+        if config.quantization == "fp8" and layer_idx > 0:
+            self.o_proj = HyV4BlockFP8Linear(width, config.hidden_size)
+            self.linear_gate = HyV4BlockFP8Linear(config.hidden_size, width)
+        else:
+            self.o_proj = nn.Linear(width, config.hidden_size, bias=False)
+            self.linear_gate = nn.Linear(config.hidden_size, width, bias=False)
         self.learnable_sink_param = nn.Parameter(
             torch.full((self.num_heads,), float(config.learnable_sink_init),
                        dtype=torch.float32))
@@ -507,8 +530,15 @@ class HyV4MoE(nn.Module):
         self.swiglu_limit = float(config.swiglu_limit)
         e, h, m = (config.n_routed_experts, config.hidden_size,
                    config.moe_intermediate_size)
-        self.experts_gate_up = nn.Parameter(torch.empty(e, 2 * m, h))
-        self.experts_down = nn.Parameter(torch.empty(e, h, m))
+        if config.quantization == "fp8":
+            self.experts = nn.ModuleList(nn.ModuleDict({
+                "gate_proj": HyV4BlockFP8Linear(h, m),
+                "up_proj": HyV4BlockFP8Linear(h, m),
+                "down_proj": HyV4BlockFP8Linear(m, h),
+            }) for _ in range(e))
+        else:
+            self.experts_gate_up = nn.Parameter(torch.empty(e, 2 * m, h))
+            self.experts_down = nn.Parameter(torch.empty(e, h, m))
         shared_m = m * config.n_shared_experts
         self.shared_gate_proj = nn.Linear(h, shared_m, bias=False)
         self.shared_up_proj = nn.Linear(h, shared_m, bias=False)
@@ -521,16 +551,27 @@ class HyV4MoE(nn.Module):
 
         out = torch.zeros_like(x, dtype=torch.float32)
         m = self.config.moe_intermediate_size
-        for k in range(topk_indices.shape[-1]):
-            idx = topk_indices[:, k]
-            w = topk_weights[:, k].unsqueeze(-1)
-            gu = torch.einsum("td,tmd->tm", x, self.experts_gate_up[idx])
-            gate, up = gu[:, :m], gu[:, m:]
-            act = clamped_swiglu(gate, up, self.swiglu_limit)
-            expert_out = torch.einsum("tm,thm->th", act,
-                                      self.experts_down[idx])
-            out += w * expert_out.float()
-            del gu, gate, up, act, expert_out
+        if self.config.quantization == "fp8":
+            for expert_idx, expert in enumerate(self.experts):
+                rows, slots = torch.where(topk_indices == expert_idx)
+                inputs = x[rows]
+                gate = expert["gate_proj"](inputs)
+                up = expert["up_proj"](inputs)
+                act = clamped_swiglu(gate, up, self.swiglu_limit)
+                values = expert["down_proj"](act).float()
+                out.index_add_(0, rows, values * topk_weights[rows, slots, None])
+        else:
+            for k in range(topk_indices.shape[-1]):
+                idx = topk_indices[:, k]
+                w = topk_weights[:, k].unsqueeze(-1)
+                gu = torch.einsum("td,tmd->tm", x, self.experts_gate_up[idx])
+                gate, up = gu[:, :m], gu[:, m:]
+                act = clamped_swiglu(gate, up, self.swiglu_limit)
+                expert_out = torch.einsum("tm,thm->th", act,
+                                          self.experts_down[idx])
+                out += w * expert_out.float()
+                del gu, gate, up, act, expert_out
+
 
         # FP32 multiplication promotes <=32-bit up without allocating an FP32 copy;
         # wider inputs (e.g. FP64) still narrow to FP32 to match up.float().

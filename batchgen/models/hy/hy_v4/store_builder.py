@@ -245,21 +245,24 @@ def build_hy4_store_plan(
             f"HY4 routed expert coverage mismatch: missing={missing[:5]}, extra={extra[:5]}"
         )
 
+    tensor_order = _EXPERT_TENSOR_ORDER
+    if cfg.quantization == "fp8":
+        tensor_order += tuple(name + "_scale_inv" for name in _EXPERT_TENSOR_ORDER)
     module_bytes_set = set()
     for coords in sorted(expected_coords):
         tensors = routed_items[coords]
-        if tuple(sorted(tensors.keys())) != tuple(sorted(_EXPERT_TENSOR_ORDER)):
+        if tuple(sorted(tensors.keys())) != tuple(sorted(tensor_order)):
             raise K3StoreBuilderError(
                 f"HY4 routed expert {coords} has unexpected tensors {sorted(tensors.keys())}"
             )
-        mod_bytes = sum(tensors[k][2] for k in _EXPERT_TENSOR_ORDER)
+        mod_bytes = sum(tensors[k][2] for k in tensor_order)
         module_bytes_set.add(mod_bytes)
     if len(module_bytes_set) != 1:
         raise K3StoreBuilderError(
             f"HY4 routed expert module_bytes are not uniform: {sorted(module_bytes_set)}"
         )
     module_bytes = next(iter(module_bytes_set))
-    if module_bytes % STORE_PAGE_BYTES != 0:
+    if cfg.quantization == "bf16" and module_bytes % STORE_PAGE_BYTES != 0:
         raise K3StoreBuilderError(
             f"HY4 routed expert module_bytes={module_bytes} must be a multiple of "
             f"{STORE_PAGE_BYTES}"
@@ -301,7 +304,7 @@ def build_hy4_store_plan(
             mod_cursor = module_base
             tensors = routed_items[(layer, expert)]
             module_key = f"routed_expert_{layer}_{expert}"
-            for tensor_key in _EXPERT_TENSOR_ORDER:
+            for tensor_key in tensor_order:
                 bin_path, src_off, nbytes, dtype, shape = tensors[tensor_key]
                 rec = HyV4StoreRecord(
                     index=row_index,

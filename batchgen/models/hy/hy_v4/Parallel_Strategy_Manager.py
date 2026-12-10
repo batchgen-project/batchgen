@@ -43,6 +43,7 @@ from .eplb import (
     validate_rank_eplb_tables,
     verify_fixed_eplb_plan_consistent,
 )
+from .fp8_moe import ExpertStack, grouped_moe, require_kernels
 from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
 from .model import (
@@ -125,6 +126,9 @@ class _ResidentGateAdapter:
     def __init__(self, gate):
         self._gate = gate
 
+    def route_local_ep(self, tokens, **kwargs):
+        return self._gate.route_local_ep(tokens, **kwargs)
+
     def __call__(self, hidden_states):
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         topk_weights, topk_indices = self._gate(x)
@@ -174,6 +178,7 @@ class _PhaseMoE(nn.Module):
         self.attn_tp_rank = 0
         self.attn_tp_group = None
         self._shared_tp_sharded = False
+        self._streamed_fp8_stack = None
 
     def forward(self, hidden_states):
         assert isinstance(hidden_states, torch.Tensor) and hidden_states.ndim == 2, (
@@ -208,8 +213,8 @@ class _PhaseMoE(nn.Module):
         never bypasses fixed EPLB onto canonical shards.
         """
         from batchgen.moe.fused_moe_bf16_resident import (
-            ResidentEPMoELayer,
             _MAX_GLOBAL_TOKENS,
+            ResidentEPMoELayer,
         )
         from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
 
@@ -333,6 +338,23 @@ class _PhaseMoE(nn.Module):
             raise TypeError(f"HyV4 MoE unsupported hidden_states.dtype={hidden_states.dtype}")
         if self._resident_ep_moe is not None:
             return self._forward_resident_ep(hidden_states)
+        if self._streamed_fp8_stack is not None:
+            # Consume in producer order. Each D2D copy completes before the
+            # release event permits reuse of this expert's transfer slot.
+            for slot, expert in enumerate(self.experts.values()):
+                tensors = expert.load_weights(expert.module_key)
+                try:
+                    self._streamed_fp8_stack.copy_expert(slot, tensors)
+                finally:
+                    expert.core_engine.free_weights_buffer_async(expert.module_key)
+            weights, ids = self.gate.route_local_ep(hidden_states, expert_start=0,
+                                                  num_local_experts=num_experts)
+            routed = grouped_moe(self._streamed_fp8_stack, hidden_states, weights, ids,
+                                 swiglu_limit=self.shared_expert.model_config.swiglu_limit)
+            shared = self.shared_expert(hidden_states)
+            if self._shared_tp_sharded:
+                torch.distributed.all_reduce(shared, group=self.attn_tp_group)
+            return routed + shared
         if self.phase == PHASE_PREFILL or len(self.expert_range) == num_experts:
             return self._forward_replicated(hidden_states)
         return self._forward_decode(hidden_states)
@@ -470,7 +492,11 @@ class _PhaseInstance:
     weights: _PhaseWeights
 
 
-def _weight_dtype(name):
+def _weight_dtype(name, source_dtype=None):
+    if name.endswith(".weight_scale_inv"):
+        return torch.float32
+    if source_dtype == torch.float8_e4m3fn:
+        return source_dtype
     if (
         name == "learnable_sink_param"
         or name.endswith("e_score_correction_bias")
@@ -489,7 +515,7 @@ def _copy_weights(weights, device):
     return {
         name: tensor.to(
             device=device,
-            dtype=tensor.dtype if ".indexer.k_norm." in name else _weight_dtype(name),
+            dtype=tensor.dtype if ".indexer.k_norm." in name else _weight_dtype(name, tensor.dtype),
         )
         for name, tensor in weights.items()
     }
@@ -627,6 +653,7 @@ class HyV4ParallelStrategyManager:
         self._decode_resident_count = resident
         self._device_skeleton = None
         self.loaded_model_config = loaded_model_config
+        self.decode_prewarm_compiles_kernels = loaded_model_config.quantization == "fp8"
         self.engine_config = engine_config
         self.model_config = model_config
         self.core_engine = core_engine
@@ -644,6 +671,7 @@ class HyV4ParallelStrategyManager:
         self._dp_groups = {}
         self._world_gloo_group = None
         self._resident_ep_shards = {}
+        self._fp8_resident_stacks = {}
         self._resident_ep_built = False
         self._decode_eplb_mode = str(getattr(basic, "decode_eplb_mode", "off") or "off")
         self._decode_eplb_map = getattr(basic, "decode_eplb_map", None)
@@ -651,6 +679,8 @@ class HyV4ParallelStrategyManager:
         self._decode_eplb_shards = {}
         self._decode_eplb_tables = None
         self._decode_eplb_digest_verified = False
+        if loaded_model_config.quantization == "fp8" and self._decode_eplb_mode == "fixed":
+            raise UnsupportedLayoutError("HY4 FP8 fixed expert replication is unsupported")
         if self._decode_eplb_mode == "fixed":
             if not self._can_persist_phase_instances():
                 raise UnsupportedLayoutError(
@@ -800,7 +830,7 @@ class HyV4ParallelStrategyManager:
         self._active_phase = key.phase
         if (
             key.phase == PHASE_DECODE
-            and can_persist
+            and (can_persist or self.loaded_model_config.quantization == "fp8")
             and self._resident_ep_built
             and self._decode_graph is None
         ):
@@ -903,6 +933,9 @@ class HyV4ParallelStrategyManager:
         if self._active_phase == key.phase:
             self._active_phase = None
         instance.weights.close()
+        if self._fp8_resident_stacks and not self._can_persist_phase_instances():
+            self._fp8_resident_stacks.clear()
+            self._resident_ep_built = False
 
     def holds_instance(self, phase: str) -> bool:
         if phase not in LAYOUT_PHASES:
@@ -1114,7 +1147,7 @@ class HyV4ParallelStrategyManager:
             layer.self_attn = attn
             weights.acquire(attn.module_key)
             if not attn_resident:
-                task["attn"].append(attn.module_key)
+                task.setdefault(attn.module_type, []).append(attn.module_key)
             if indexer_type == "full":
                 weights.acquire(f"indexer_{i}")
             if i < config.first_k_dense_replace:
@@ -1146,6 +1179,9 @@ class HyV4ParallelStrategyManager:
             None, layer_idx, expert_idx, weights, self.engine_config, rich,
         )
         expert.phase = rich.phase
+        if rich.quantization == "fp8" and expert_idx >= 0 and not resident:
+            # A remote distributed expert can only be leased by the copy queue.
+            return expert
         host_weights = weights.acquire(expert.module_key)
         if resident:
             weights.resident_experts[expert.module_key] = host_weights
@@ -1165,16 +1201,25 @@ class HyV4ParallelStrategyManager:
         tp_rank = self.global_rank % tp_size
         tp_group = self._bind_active_attn_tp(tp_size)
 
+        fp8 = model.config.quantization == "fp8"
         use_resident_ep = (
             device.type == "cuda"
             and config.layout.moe.scheme == SCHEME_EP
             and config.layout.moe.residency == RESIDENCY_RESIDENT
             and len(config.streamed_experts) == 0
-            and config.comm is not None
+            and (config.comm is not None or (fp8 and self.world_size == 1))
         )
+        if fp8:
+            if device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
+                raise RuntimeError("HY4 FP8 serving requires SM90")
+            require_kernels()
+            if not use_resident_ep and (
+                config.layout.phase == PHASE_DECODE or config.layout.moe.residency == RESIDENCY_RESIDENT
+            ):
+                raise UnsupportedLayoutError("HY4 FP8 resident EP requires local expert weights and an EP communicator")
         use_serving_fast_path = (
             device.type == "cuda"
-            and (tp_size > 1 or use_resident_ep or config.layout.phase == PHASE_DECODE)
+            and (fp8 or tp_size > 1 or use_resident_ep or config.layout.phase == PHASE_DECODE)
         )
 
         skeleton = self._device_skeleton
@@ -1282,8 +1327,8 @@ class HyV4ParallelStrategyManager:
             else:
                 # The wrapper swaps .data with the device lease at use time.
                 parameters = {
-                    name: torch.empty(0, device=device, dtype=_weight_dtype(name))
-                    for name in host_weights
+                    name: torch.empty(0, device=device, dtype=_weight_dtype(name, tensor.dtype))
+                    for name, tensor in host_weights.items()
                 }
             for name, tensor in parameters.items():
                 _bind_parameter(model, f"model.layers.{i}.self_attn.module.{name}", tensor)
@@ -1334,45 +1379,61 @@ class HyV4ParallelStrategyManager:
                 self._decode_eplb_digest_verified = True
 
             for i in range(config.first_k_dense_replace, len(model.model.layers)):
-                if i in self._resident_ep_shards:
-                    w13, w2 = self._resident_ep_shards[i]
-                else:
-                    w13_base, w2_base = build_layer_shard(
-                        _get_host_expert,
-                        i,
-                        expert_start,
-                        num_local,
-                        rich.hidden_size,
-                        rich.moe_intermediate_size,
-                        device,
-                        dtype=torch.bfloat16,
-                        weight_keys=weight_keys,
-                    )
-                    if self._decode_eplb_plan is not None:
-                        w13_full, w2_full = replicate_extra_expert_slots(
-                            w13_base,
-                            w2_base,
-                            self._decode_eplb_plan,
-                            i - config.first_k_dense_replace,
-                            rank=self.global_rank,
-                        )
-                        del w13_base, w2_base
-                        self._decode_eplb_shards[i] = (w13_full, w2_full)
-                        w13, w2 = w13_full[:num_local], w2_full[:num_local]
-                    else:
-                        w13, w2 = w13_base, w2_base
-                    self._resident_ep_shards[i] = (w13, w2)
                 moe = model.model.layers[i].mlp
-                moe._resident_ep_moe = ResidentEPMoELayer(
-                    layer_idx=i,
-                    w13=w13,
-                    w2=w2,
-                    comm=config.comm,
-                    world_size=self.world_size,
-                    rank=self.global_rank,
-                    expert_start=expert_start,
-                    swiglu_limit=float(rich.swiglu_limit),
-                )
+                if fp8:
+                    from .fp8_resident import ResidentFP8MoE
+
+                    stack = self._fp8_resident_stacks.get(i)
+                    if stack is None:
+                        stack = ExpertStack.empty(num_local, rich.hidden_size,
+                                                  rich.moe_intermediate_size, device)
+                        for slot in range(num_local):
+                            key = f"routed_expert_{i}_{expert_start + slot}"
+                            stack.copy_expert(slot, _get_host_expert(key))
+                        self._fp8_resident_stacks[i] = stack
+                    moe._resident_ep_moe = ResidentFP8MoE(
+                        stack, layer_idx=i, comm=config.comm, world_size=self.world_size,
+                        rank=self.global_rank, expert_start=expert_start,
+                        swiglu_limit=rich.swiglu_limit)
+                else:
+                    if i in self._resident_ep_shards:
+                        w13, w2 = self._resident_ep_shards[i]
+                    else:
+                        w13_base, w2_base = build_layer_shard(
+                            _get_host_expert,
+                            i,
+                            expert_start,
+                            num_local,
+                            rich.hidden_size,
+                            rich.moe_intermediate_size,
+                            device,
+                            dtype=torch.bfloat16,
+                            weight_keys=weight_keys,
+                        )
+                        if self._decode_eplb_plan is not None:
+                            w13_full, w2_full = replicate_extra_expert_slots(
+                                w13_base,
+                                w2_base,
+                                self._decode_eplb_plan,
+                                i - config.first_k_dense_replace,
+                                rank=self.global_rank,
+                            )
+                            del w13_base, w2_base
+                            self._decode_eplb_shards[i] = (w13_full, w2_full)
+                            w13, w2 = w13_full[:num_local], w2_full[:num_local]
+                        else:
+                            w13, w2 = w13_base, w2_base
+                        self._resident_ep_shards[i] = (w13, w2)
+                    moe._resident_ep_moe = ResidentEPMoELayer(
+                        layer_idx=i,
+                        w13=w13,
+                        w2=w2,
+                        comm=config.comm,
+                        world_size=self.world_size,
+                        rank=self.global_rank,
+                        expert_start=expert_start,
+                        swiglu_limit=float(rich.swiglu_limit),
+                    )
                 moe.attn_tp_size = tp_size
                 moe.attn_tp_rank = tp_rank
                 moe.attn_tp_group = tp_group
@@ -1433,6 +1494,12 @@ class HyV4ParallelStrategyManager:
                 self._shared_expert_gpu[tp_key] = shared_only
                 weights.resident_experts = dict(shared_only)
         else:
+            if fp8:
+                # One layer-sized staging allocation shared by sequential layers.
+                stream_stack = ExpertStack.empty(rich.n_routed_experts, rich.hidden_size,
+                                                  rich.moe_intermediate_size, device)
+                for layer in model.model.layers[rich.first_k_dense_replace:]:
+                    layer.mlp._streamed_fp8_stack = stream_stack
             copied = {}
             for key, module_weights in weights.resident_experts.items():
                 if tp_size > 1 and key.startswith("shared_expert_"):
@@ -1448,7 +1515,7 @@ class HyV4ParallelStrategyManager:
                     moe.attn_tp_size = tp_size
                     moe.attn_tp_rank = tp_rank
                     moe.attn_tp_group = tp_group
-                    moe._shared_tp_sharded = True
+                    moe._shared_tp_sharded = (not fp8 or f"shared_expert_{i}" in copied)
 
     def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
         if decode_buckets is not None:
@@ -1456,9 +1523,6 @@ class HyV4ParallelStrategyManager:
                 "HyV4ParallelStrategyManager.prewarm_decode_graphs: decode CUDA graph buckets "
                 "are not implemented"
             )
-        assert self.decode_prewarm_compiles_kernels is False, (
-            "HY4 decode prewarm must not compile kernels"
-        )
         if self._decode_graph is None:
             return None
         if gpu_manager is not None:
@@ -1470,12 +1534,12 @@ class HyV4ParallelStrategyManager:
             )
         captured = self._decode_graph.prewarm_decode_graphs()
         if (
-            self.decode_graphs_persist_across_suspend
+            (self.decode_graphs_persist_across_suspend or self.decode_prewarm_compiles_kernels)
             and not self._decode_graph.ladder_captured
         ):
             raise RuntimeError(
                 f"HyV4 rank {self.global_rank}: decode graph prewarm captured no ladder "
-                "for a kept decode instance whose graphs persist across SUSPEND"
+                "for the configured resident decode instance"
             )
         return captured
 

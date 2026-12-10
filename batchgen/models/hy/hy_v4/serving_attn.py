@@ -29,8 +29,13 @@ import torch
 import torch.nn.functional as F
 
 from batchgen.attention.mla.paged_decode import DecodeSchedule, mla_paged_decode
-from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
+from batchgen.attention.mla.sparse_dispatch import (
+    sparse_mla_decode,
+    sparse_mla_prefill,
+)
 from batchgen.models.hy.hy_v4.model import apply_rope_interleaved
+
+from .fp8_moe import native_linear
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,19 @@ class HyV4ServingIndexerState:
     causal_starts: Optional[torch.Tensor] = None
     causal_ends: Optional[torch.Tensor] = None
     causal_lengths: Optional[torch.Tensor] = None
+
+
+def _project(x, projection, out=None):
+    """Run a serving projection at its bound precision."""
+    weight = projection.weight
+    if not hasattr(projection, "weight_scale_inv"):
+        if weight.dtype == torch.float8_e4m3fn:
+            raise ValueError("HY4 FP8 projection is missing weight_scale_inv")
+        if out is None:
+            return F.linear(x, weight)
+        return torch.matmul(x, weight.t(), out=out)
+
+    return native_linear(x, projection, out)
 
 
 def bind_absorbed_kv_weights(module) -> None:
@@ -66,6 +84,9 @@ def bind_packed_qkv_gate_weight(module) -> None:
     wq = module.q_a_proj.weight.data
     wkv = module.kv_a_proj_with_mqa.weight.data
     wg = module.linear_gate.weight.data
+    if hasattr(module.linear_gate, "weight_scale_inv"):
+        module._w_qkv_gate = None
+        return
     q_rows, kv_rows, g_rows = wq.shape[0], wkv.shape[0], wg.shape[0]
     in_dim = wq.shape[1]
     total_rows = q_rows + kv_rows + g_rows
@@ -131,13 +152,16 @@ def project_mla_2d_with_gate(
     """Project Q, KV and the mandatory attention gate in one bound GEMM."""
     if getattr(module, "linear_gate", None) is None:
         raise ValueError("HY4 attention requires linear_gate")
+    if hasattr(module.linear_gate, "weight_scale_inv"):
+        return (*project_mla_2d(module, hidden_2d, cos, sin),
+                _project(hidden_2d, module.linear_gate))
     packed = getattr(module, "_w_qkv_gate", None)
     if packed is None:
         if not getattr(module, "_unbound_qkv_gate_warned", False):
             logger.warning("HY4 Q/KV/gate weight is not bound; using separate projections")
             module._unbound_qkv_gate_warned = True
         return (*project_mla_2d(module, hidden_2d, cos, sin),
-                F.linear(hidden_2d, module.linear_gate.weight))
+                _project(hidden_2d, module.linear_gate))
     raw = F.linear(hidden_2d, packed)
     q_a_raw, kv_a_raw, gate_logits = raw.split(
         [module.q_a_proj.weight.shape[0], module.kv_a_proj_with_mqa.weight.shape[0],
@@ -241,7 +265,7 @@ def finish_absorbed_with_sink(
     if gate_logits is None:
         if getattr(module, "linear_gate", None) is None:
             raise ValueError("HY4 attention requires linear_gate or precomputed gate_logits")
-        gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
+        gate_logits = _project(hidden_2d, module.linear_gate)
     if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
         from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
 
@@ -259,13 +283,13 @@ def finish_absorbed_with_sink(
         )
     del o_v, gate_logits, lse_nh
     if out_buf is None:
-        out = F.linear(gated, module.o_proj.weight)
+        out = _project(gated, module.o_proj)
     else:
         expected = (n, module.o_proj.weight.shape[0])
         if (out_buf.shape != expected or out_buf.dtype != gated.dtype
                 or out_buf.device != gated.device):
             raise ValueError("HY4 attention out_buf has incompatible shape, dtype or device")
-        out = torch.matmul(gated, module.o_proj.weight.t(), out=out_buf)
+        out = _project(gated, module.o_proj, out=out_buf)
     del gated
     if tp_allreduce_fn is not None:
         return tp_allreduce_fn(out)
@@ -316,7 +340,7 @@ def finish_dense_with_sink(
     n = hidden_2d.shape[0]
     h_local = module.num_heads
     lse_nh = _normalize_lse_nh(lse, n, h_local, layout=lse_layout)
-    gate_logits = F.linear(hidden_2d, module.linear_gate.weight)
+    gate_logits = _project(hidden_2d, module.linear_gate)
     if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
         from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
 
@@ -333,7 +357,7 @@ def finish_dense_with_sink(
             n, h_local * module.v_head_dim
         )
     del o_v, gate_logits, lse_nh
-    out = F.linear(gated, module.o_proj.weight)
+    out = _project(gated, module.o_proj)
     del gated
     return _reduce_tp(module, out, tp_comm=tp_comm)
 

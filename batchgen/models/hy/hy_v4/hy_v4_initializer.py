@@ -6,16 +6,16 @@ import torch
 
 from batchgen.config.config import EngineConfig, ModelConfig
 from batchgen.parallel_declaration import (
-    ModuleParallelism,
     PHASE_DECODE,
     PHASE_PREFILL,
-    PhaseLayout,
     RESIDENCY_PARTIAL,
     RESIDENCY_RESIDENT,
     RESIDENCY_STREAMED,
     SCHEME_DP,
     SCHEME_EP,
     SCHEME_TP,
+    ModuleParallelism,
+    PhaseLayout,
     ServerLayout,
     UnsupportedLayoutError,
     check_planned_server_layout,
@@ -23,6 +23,15 @@ from batchgen.parallel_declaration import (
 )
 
 from .config import load_checkpoint_config, refuse_debug_num_layers
+from .fp8_moe import (
+    block_weight_bytes,
+    expert_layout,
+    graph_scratch_layout,
+    layout_bytes,
+    quant_bytes,
+    workspace_bytes,
+)
+from .fused_ops import _router_split_k
 from .hy_v4_native import PublishedWeights, initialize_engine
 from .hy_v4_parameter_server import HyV4ParameterServer
 from .Parallel_Strategy_Manager import (
@@ -30,7 +39,6 @@ from .Parallel_Strategy_Manager import (
     resolve_decode_expert_split,
 )
 from .weight_map import refuse_deferred_requests
-
 
 _HY4_PREPACK_CHUNK_TOKENS = 131_072
 _HY4_KERNEL_SCRATCH_BYTES = 2 * (1024 ** 3)  # cuBLAS / FA3 / DeepGEMM scratch + allocator rounding
@@ -46,7 +54,11 @@ def hy4_prefill_prefix_pool_workspace_bytes(
 ) -> int:
     """Estimate prefill prefix-pool activation workspace from HY4 model constants.
 
-    Computes the peak coexisting activation bytes per rank for a packed prefill
+    FP8 uses the grouped kernel's fixed allocation layout and counts both
+    quantized activation operands. Weight stacks live across calls and are
+    already excluded from the worker's free-memory measurement.
+
+    The BF16 branch computes the activation bytes per rank for a packed prefill
     chunk of ``max_chunk_tokens`` tokens under BF16 activations (FP32 SwiGLU
     gate), fused iHC, and balanced EP dispatch:
     4-channel iHC carrier + RMSNorm output + max(Layer-0 TP-sharded dense MLP,
@@ -105,6 +117,40 @@ def hy4_prefill_prefix_pool_workspace_bytes(
         + tokens * moe_intermediate * (fp32 + bf16)
         + tokens * hidden * bf16
     )
+    if getattr(rich, "quantization", "bf16") == "fp8":
+        if n_routed_experts % ep:
+            raise ValueError("HY4 FP8 expert count must divide the EP world evenly")
+        local_experts = n_routed_experts // ep
+        # Each resident-EP gather is bounded by the collective's global chunk.
+        routed_tokens = tokens if ep == 1 else min(32768, ep * ((tokens + tp - 1) // tp))
+        route_bytes = routed_tokens * num_experts_per_tok * (fp32 + 4)
+        routed = workspace_bytes(routed_tokens, local_experts, num_experts_per_tok,
+                                 hidden, moe_intermediate)
+        # Router partials are released before grouped dispatch. The top-k
+        # outputs stay live until the weighted scatter finishes.
+        router = routed_tokens * n_routed_experts * _router_split_k(hidden) * fp32
+        local_rows = (tokens + tp - 1) // tp
+        comm = 0 if ep == 1 else (local_rows + routed_tokens // ep + routed_tokens) * hidden * bf16
+        route_peak = comm + route_bytes + max(router, routed + routed_tokens * hidden * bf16)
+        shared_inter = moe_intermediate if ep == 1 else moe_intermediate // tp
+        # The routed result stays live through the shared BF16 expert.
+        shared_peak = tokens * (hidden * bf16 + shared_inter * (2 * bf16 + 3 * fp32))
+        moe = max(route_peak, shared_peak, tokens * hidden * 3 * bf16)
+        linear = max(quant_bytes(tokens, hidden),
+                     quant_bytes(tokens, heads_local * v_dim))
+        # Pooled DSA gathers up to the worker's 8M-key dispatch limit. At
+        # quantization the BF16 keys, FP8 keys and per-key F32 scales coexist.
+        max_context = int(rich.max_position_embeddings)
+        pool_keys = min(8 * 1024 * 1024, tokens * max_context)
+        selection = tokens * rich.index_topk * 4
+        key_gather = pool_keys * (index_dim * (bf16 + 1) + fp32)
+        score_width = (min(pool_keys, max_context) + 255) // 256 * 256
+        score_rows = min(tokens, max(256, min(4096, (32 * 1024 * 1024) // score_width)))
+        scoring = pool_keys * (index_dim + fp32) + selection + score_rows * score_width * fp32
+        indexer = max(key_gather, scoring)
+        attention = mla_attn_bytes + max(indexer, selection + linear)
+        post_gates = tokens * hc_mult * fp32
+        return carrier_bytes + post_gates + normed_bytes + max(dense_mlp_bytes, attention, moe + selection)
     live_peak = carrier_bytes + normed_bytes + max(
         dense_mlp_bytes, mla_attn_bytes, moe_balanced_bytes,
     )
@@ -140,6 +186,9 @@ class _HyV4HostPlanner:
         basic.device_torch = torch.device("cpu")
         basic.weight_dtype = basic.kv_dtype = basic.activation_dtype = basic.attention_dtype = "bfloat16"
         basic.weight_dtype_torch = basic.kv_dtype_torch = basic.activation_dtype_torch = torch.bfloat16
+        if rich.quantization == "fp8":
+            basic.weight_dtype = "float8_e4m3fn"
+            basic.weight_dtype_torch = torch.float8_e4m3fn
         basic.world_size = getattr(args, "world_size", 1)
         basic.rank = getattr(args, "rank", getattr(args, "global_rank", 0))
 
@@ -173,7 +222,7 @@ class _HyV4HostPlanner:
         # Serving fast path supports packed variable-length prefill when TP or
         # resident-EP is active; default DP-streamed keeps eager single-seq
         # micro-batch compatibility unless prepack is explicitly enabled.
-        fast_prefill = (prefill_attn_tp > 1) or (mode == "resident_ep")
+        fast_prefill = (prefill_attn_tp > 1) or (mode == "resident_ep") or rich.quantization == "fp8"
         if not fast_prefill and getattr(args, "enable_prefix_cache", False):
             raise UnsupportedLayoutError(
                 "HyV4Initializer.planner: --enable-prefix-cache requires packed prefill "
@@ -184,7 +233,9 @@ class _HyV4HostPlanner:
         if fast_prefill:
             self.config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes = (
                 hy4_prefill_prefix_pool_workspace_bytes(
-                    rich, prefill_attn_tp, prefill_moe_ep=basic.world_size,
+                    rich, prefill_attn_tp, prefill_moe_ep=(
+                        1 if rich.quantization == "fp8" and mode == "streamed" else basic.world_size
+                    ),
                 )
             )
         basic.set_max_prompt_length(getattr(args, "max_prompt_length", None))
@@ -196,6 +247,8 @@ class _HyV4HostPlanner:
         ep.enable_offloading = getattr(args, "enable_ep_with_offloading", False)
         ep.offloading_ratio = getattr(args, "ep_offloading_ratio", 0.0)
         shard_size, resident = resolve_decode_expert_split(rich, ep, basic.world_size)
+        if rich.quantization == "fp8" and resident != shard_size:
+            raise UnsupportedLayoutError("HY4 FP8 decode requires resident EP")
         ep.num_local_expert_per_layer = resident
 
         prefill_attn_mod = (
@@ -248,6 +301,8 @@ class _HyV4HostPlanner:
             "routed_expert": f"routed_expert_{first_moe}_{local_expert}",
             "shared_expert": f"shared_expert_{first_moe}",
         }
+        if rich.quantization == "fp8":
+            module_keys["attn_fp8"] = f"attn_fp8_{first_moe}"
         self.config.Basic_Config.module_types = list(module_keys)
         buffers = self.config.GPU_Buffer_Config
         buffers.module_shapes = {
@@ -259,6 +314,53 @@ class _HyV4HostPlanner:
         }
         buffers.weight_dtypes = dict.fromkeys(module_keys, torch.bfloat16)
         buffers.tensor_dtypes = {"attn": {"learnable_sink_param": torch.float32}}
+
+        if rich.quantization == "fp8":
+            buffers.tensor_dtypes = {
+                module: {name: tensor.dtype for name, tensor in parameter_server.get_weights(key).items()}
+                for module, key in module_keys.items()
+            }
+            local = layout_bytes(expert_layout(experts_per_rank, rich.hidden_size,
+                                              rich.moe_intermediate_size))
+            self.decode_routed_weight_bytes = local * (rich.num_hidden_layers - first_moe)
+            self.prefill_routed_weight_bytes = (
+                self.decode_routed_weight_bytes if basic.prefill_moe_mode == "resident_ep"
+                else layout_bytes(expert_layout(rich.n_routed_experts, rich.hidden_size,
+                                                rich.moe_intermediate_size))
+            )
+
+            # Resident accounting includes every block-FP8 matrix and its
+            # FP32 scales. Streamed ranks own one packed layer plus two
+            # routed transfer slots. Streamed attention owns two gate/O slots.
+            prefill = basic.server_layout.prefill
+            decode_tp = basic.server_layout.decode.attention.group_size
+            prefill_tp = prefill.attention.group_size
+            width = rich.num_attention_heads * rich.v_head_dim
+            layers = rich.num_hidden_layers - first_moe
+            hidden = rich.hidden_size
+            self.decode_fp8_weight_bytes = (
+                self.decode_routed_weight_bytes + layers * 2 * block_weight_bytes(width // decode_tp, hidden)
+            )
+            attn_slots = layers if prefill.attention.residency == RESIDENCY_RESIDENT else 2
+            self.prefill_fp8_weight_bytes = (
+                self.prefill_routed_weight_bytes + attn_slots * 2 * block_weight_bytes(width // prefill_tp, hidden)
+            )
+            if basic.prefill_moe_mode == "streamed":
+                self.prefill_fp8_weight_bytes += 2 * layout_bytes(expert_layout(1, hidden, rich.moe_intermediate_size))
+
+            from .decode_cuda_graph import (
+                DEFAULT_HY4_TP1_BUCKETS,
+                DEFAULT_HY4_TP8_BUCKETS,
+            )
+
+            buckets = DEFAULT_HY4_TP1_BUCKETS if decode_tp == 1 else DEFAULT_HY4_TP8_BUCKETS
+            scratch = graph_scratch_layout(rich, max(buckets), basic.world_size, decode_tp)
+            rows, = scratch["layout"][0]
+            self.decode_graph_fp8_scratch_bytes = layout_bytes(scratch)
+            self.decode_graph_fp8_quant_bytes = max(
+                quant_bytes(rows, hidden) + quant_bytes(rows, rich.moe_intermediate_size),
+                quant_bytes(max(buckets), hidden), quant_bytes(max(buckets), width // decode_tp),
+            )
 
         # MLA stores one compressed key record per token per layer.
         # Page counts, storage and auxiliary KV allocation belong to device setup.
@@ -298,6 +400,12 @@ class HyV4Initializer:
             self.checkpoint_path, publication=self._uses_publication,
             requested_layers=getattr(input_arguments, "num_hidden_layers", None),
         )
+        fp8_id = self.model_name.casefold() == "tencent/hy4-fp8"
+        if fp8_id != (self.loaded_model_config.quantization == "fp8"):
+            raise ValueError(
+                f"HY4 identifier {self.model_name!r} conflicts with checkpoint "
+                f"precision {self.loaded_model_config.quantization!r}"
+            )
         self.loaded_model_config._name_or_path = self.model_name
         self.model_config = self._parse_model_config()
         self.device = getattr(input_arguments, "device", getattr(input_arguments, "local_rank", 0))
@@ -359,6 +467,10 @@ class HyV4Initializer:
                 )
             self._plan_host(PublishedWeights(weights_storage, self.skeleton_state_dict))
             torch.cuda.set_device(self.device)
+            if (self.loaded_model_config.quantization == "fp8"
+                    and torch.cuda.get_device_capability() != (9, 0)):
+                raise NotImplementedError("HY4 block-FP8 serving requires SM90")
+
             config = self.engine_config
             basic = config.Basic_Config
             basic.device = self.device
@@ -373,6 +485,8 @@ class HyV4Initializer:
                 "routed_expert": 0 if prefill.moe.residency == RESIDENCY_RESIDENT else 2,
                 "shared_expert": 0 if prefill.moe.residency == RESIDENCY_RESIDENT else 2,
             }
+            if self.loaded_model_config.quantization == "fp8":
+                buffers.num_prefill_module_buffer["attn_fp8"] = buffers.num_prefill_module_buffer["attn"]
             buffers.num_decoding_module_buffer = {
                 "routed_expert": int(decode.moe.residency == RESIDENCY_PARTIAL),
             }
