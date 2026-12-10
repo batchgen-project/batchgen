@@ -1,0 +1,263 @@
+"""Four-token group construction and causal expansion for the Hopper coarse scorer."""
+import math
+
+import torch
+import torch.nn.functional as F
+
+from .compressed_indexer import transform
+
+
+SCORE_QUERY_ROWS = 64
+
+
+def select_rows(logits, positions):
+    """Sort selected historical groups by position and append the live current group."""
+    end = positions.clamp_min(0) // 4
+    width = logits.size(1)
+    ids = torch.arange(width, device=logits.device)
+    scores = logits.masked_fill(ids >= end[:, None], -torch.inf)
+    picked = scores.topk(min(511, width)).indices
+    picked = torch.where(picked < end[:, None], picked, width).sort().values
+    groups = F.pad(picked, (0, 512 - picked.size(1)), value=width)
+    current = end.clamp_max(511)
+    groups.scatter_(1, current[:, None], end[:, None])
+    tokens = (4 * groups[:, :, None] + torch.arange(4, device=logits.device)).flatten(1)
+    available = current * 4 + positions.remainder(4) + 1
+    live = (torch.arange(2048, device=logits.device) < available[:, None]) & (positions[:, None] >= 0)
+    return torch.where(live, tokens, -1).int()
+
+
+def update_pool(indexer, hidden, positions, raw_ring, pool_keys, pool_scales, *,
+                group_members, group_slots, ring_sources, ring_slots):
+    """Batched fixed-size addressing assembled from the accepted chunk at admission.
+
+    A nonnegative member indexes this chunk, a negative member is -(flat ring slot+1).
+    group_slots are completed physical groups. ring_sources contain only the last
+    writer to each ring slot. Read every group before overwriting the predecessor ring.
+    """
+    raw = indexer.token_key_norm(indexer.token_key_projection(hidden)).bfloat16()
+    ring = raw_ring.view(-1, 131)
+    if group_members.shape[0]:
+        previous = ring[(-1-group_members).clamp_min(0)]
+        current = group_members.clamp_min(0)
+        members = torch.where((group_members >= 0)[:, :, None], raw[current], previous[:, :, :128])
+        first = torch.where(group_members[:, 0] >= 0, positions[current[:, 0]], previous[:, 0, 128].long())
+        pooled = indexer.pool(members)
+        keys, scales = transform(pooled[:, None], first, indexer.rope)
+        where = ((group_slots // 64, group_slots % 64) if pool_keys.ndim == 3 else (group_slots,))
+        pool_keys.view(torch.uint8)[where] = keys[:, 0].view(torch.uint8)
+        pool_scales[where] = scales.flatten()
+    xyz = positions[ring_sources, None].expand(-1, 3)
+    ring.index_copy_(0, ring_slots, torch.cat((raw[ring_sources].float(), xyz.float()), -1))
+
+
+def score(indexer, hidden, latent, positions, keys, scales, starts, ends, width):
+    """Score contiguous packed group ranges. Starts/ends address gathered physical keys."""
+    import deep_gemm
+    queries = indexer.query_projection(latent).view(len(latent), 16, 128)
+    queries, qscale = transform(queries, positions, indexer.rope)
+    weights = indexer.head_weight_projection(hidden).float() * qscale.squeeze(-1) / math.sqrt(16 * 128)
+    q32 = F.pad(queries.view(torch.uint8), (0, 0, 0, 16)).view(torch.float8_e4m3fn)
+    logits = deep_gemm.fp8_mqa_logits(q32, (keys, scales), F.pad(weights, (0, 16)),
+                                      starts, ends, max_seqlen_k=width, clean_logits=False)
+    return select_rows(logits, positions)
+
+
+def chunk_addresses(start, count, slot, physical_groups, device):
+    """Build write/gather metadata off the hot path for one admitted prefill chunk."""
+    if start < 0 or count <= 0 or slot < 0:
+        raise ValueError("Invalid compressed-index chunk range or sequence slot")
+    groups = range(start // 4, (start + count) // 4)
+    if len(physical_groups) != len(groups):
+        raise ValueError("Need one physical slot per completed group")
+    ring_base = 4 * slot
+    members = [[t-start if t >= start else -(1+ring_base+t%4) for t in range(g*4, g*4+4)]
+               for g in groups]
+    keep = torch.arange(max(0, count-4), count, dtype=torch.long, device=device)
+    return dict(group_members=torch.tensor(members, dtype=torch.long, device=device).reshape(-1, 4),
+                group_slots=torch.as_tensor(physical_groups, dtype=torch.long, device=device),
+                ring_sources=keep, ring_slots=ring_base + (start + keep) % 4)
+
+
+class IndexTailState:
+    """Host-authoritative tail for target-only decoding, four rows per DSA layer and slot."""
+
+    def __init__(self, layers, slots, device):
+        self.host = torch.zeros((layers, slots, 4, 131), dtype=torch.float32,
+                                pin_memory=torch.device(device).type == "cuda")
+        self.device = self.host.to(device, copy=True)
+        self._pending = None
+
+    def publish(self):
+        """Enqueue host writeback on the producing stream after a completed wave."""
+        self.host.copy_(self.device, non_blocking=True)
+        if self.device.is_cuda:
+            self._pending = torch.cuda.current_stream(self.device.device).record_event()
+
+    def checkpoint(self, slot):
+        """Read host state at a phase/prefix boundary."""
+        if self._pending is not None:
+            self._pending.synchronize()
+            self._pending = None
+        return self.host[:, slot].clone()
+
+    def restore(self, slot, saved):
+        if saved.device.type != "cpu" or saved.dtype != self.host.dtype or saved.shape != self.host[:, slot].shape:
+            raise ValueError("Invalid host compressed-index tail checkpoint")
+        if self._pending is not None:
+            self._pending.synchronize()
+            self._pending = None
+        self.host[:, slot].copy_(saved)
+        self.device[:, slot].copy_(self.host[:, slot])
+
+
+class CompressedPool:
+    """One DSA layer's physical group pages and host-authoritative tail mirror."""
+
+    def __init__(self, pages, slots, device):
+        self.data = torch.empty((pages, 64 * 132), device=device, dtype=torch.uint8)
+        self.keys = self.data[:, :64*128].view(pages, 64, 128).view(torch.float8_e4m3fn)
+        self.scales = self.data[:, 64*128:].view(torch.float32)
+        self.tail = IndexTailState(1, slots, device)
+        pinned = torch.device(device).type == "cuda"
+        self.host = torch.empty(self.data.shape, dtype=torch.uint8, pin_memory=pinned)
+
+    def publish_pages(self, pages):
+        """Flush complete pages before handing their host ownership to a prefix or new phase."""
+        for page in pages:
+            self.host[page].copy_(self.data[page], non_blocking=True)
+        self.tail.publish()
+
+    def restore_pages(self, pages, slot, tail):
+        self.tail.restore(slot, tail)
+        for page in pages:
+            self.data[page].copy_(self.host[page], non_blocking=True)
+
+    def bind(self, positions, write_addresses, read_slots, starts, ends, width, sequences):
+        """Bind the phase's packed physical addresses to this layer's distinct storage."""
+        def rows(indexer, hidden, latent):
+            update_pool(indexer, hidden, positions, self.tail.device, self.keys, self.scales,
+                        **write_addresses)
+            if width <= 511:
+                # All history fits the budget. Selection is independent of logits.
+                groups = (positions[:, None] + 1).clamp_min(0)
+                tokens = torch.arange(2048, device=hidden.device)
+                return torch.where(tokens < groups, tokens, -1).int()
+            # Restrict the dense coarse-logit workspace to one query tile
+            # and one sequence's prefix even when a packed wave has long hits.
+            selected = torch.empty((len(hidden), 2048), dtype=torch.int32, device=hidden.device)
+            for begin, stop, first, groups in sequences:
+                gather = read_slots[first:first+groups]
+                address = (gather // 64, gather % 64)
+                keys = self.keys.view(torch.uint8)[address].view(torch.float8_e4m3fn)
+                scales = self.scales[address]
+                logical_width = ((groups + 63) // 64) * 64
+                for row in range(begin, stop, SCORE_QUERY_ROWS):
+                    rs = slice(row, min(row + SCORE_QUERY_ROWS, stop))
+                    if logical_width <= 511:
+                        tokens = torch.arange(2048, device=hidden.device)
+                        selected[rs] = torch.where(tokens <= positions[rs, None], tokens, -1)
+                    else:
+                        selected[rs] = score(indexer, hidden[rs], latent[rs], positions[rs],
+                                             keys, scales, starts[rs]-first, ends[rs]-first,
+                                             logical_width)
+            return selected
+        return rows
+
+    def bind_decode(self, positions, slots, page_table, state_slots):
+        """Use the same fixed launches for all four group residues in a decode bucket."""
+        from batchgen_kernels.triton.hy4_flash import index_decode_write_kernel
+        from batchgen_kernels.attention.dsa.paged_mqa_logits import plan_paged_mqa_logits
+        from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
+            deep_gemm_paged_mqa_logits, paged_mqa_step_prologue_out,
+        )
+        def rows(indexer, hidden, latent):
+            raw = indexer.token_key_norm(indexer.token_key_projection(hidden)).bfloat16()
+            prior = self.tail.device[0, state_slots.clamp_min(0).long(), :3, :128]
+            members = torch.cat((prior, raw[:, None].float()), 1)
+            pooled = indexer.pool(members)
+            keys, scales = transform(pooled[:, None], (positions-3).clamp_min(0), indexer.rope)
+            index_decode_write_kernel[(len(hidden),)](
+                self.data, self.tail.device, raw.contiguous(), keys.view(torch.uint8), scales,
+                positions, slots, state_slots, page_table, page_table.stride(0))
+            width = page_table.size(1) * 64
+            if width <= 511:
+                tokens = torch.arange(2048, device=hidden.device)
+                return torch.where(tokens <= positions[:, None], tokens, -1).int()
+            q = indexer.query_projection(latent).view(-1, 16, 128)
+            q8, qs = transform(q, positions, indexer.rope)
+            padded = F.pad(q8.view(torch.uint8), (0, 0, 0, 16)).view(torch.float8_e4m3fn)
+            w = indexer.head_weight_projection(hidden).float() * qs.squeeze(-1) / math.sqrt(16*128)
+            w = F.pad(w, (0, 16)).contiguous()
+            lengths = (positions.clamp_min(0) // 4).int()
+            cache = self.data.view(-1, 64, 1, 132)
+            table = torch.empty((len(hidden), page_table.size(1)), dtype=torch.int32, device=hidden.device)
+            contexts = torch.empty_like(lengths[:, None])
+            guarded = torch.empty_like(contexts)
+            meta = paged_mqa_step_prologue_out(
+                aux_page_table=page_table, aux_slot_indices=slots, cache_seqlens=lengths,
+                block_table=table, context_lens=contexts, deep_gemm_context_lens=guarded, page_size=64)
+            plan = plan_paged_mqa_logits(q=padded, aux_blocked_k=cache, head_gates=w,
+                                         cache_seqlens=lengths, max_pages_per_seq=table.size(1),
+                                         topk=511, max_seqlen=width, index_head_dim=128, page_size=64)
+            logits = deep_gemm_paged_mqa_logits(padded[:, None], cache, w, guarded, table, plan, meta)
+            return select_rows(logits, positions)
+        return rows
+
+
+class PackedIndexPlan:
+    """Address complete and partial groups using the host admission batch's per-sequence pages."""
+
+    def __init__(self, slots, starts, counts, page_tables, device):
+        members, completed, ring_src, ring_dst = [], [], [], []
+        read_slots, lower, upper = [], [], []
+        positions, row_slots, predecessor_rows, predecessor_history, external = [], [], [], [], []
+        if len(slots) != len(set(slots)):
+            raise ValueError("A sequence slot occurs twice in a packed chunk")
+        max_groups = 0
+        self.sequences = []
+        for slot, start, n, pages in zip(slots, starts, counts, page_tables, strict=True):
+            end = start + n
+            if slot < 0 or start < 0 or n < 1 or len(pages)*64 < end//4 or any(p < 0 for p in pages):
+                raise ValueError("Invalid slot, range or compressed group page table")
+            first_row = len(positions)
+            base = len(read_slots)
+            self.sequences.append((first_row, first_row+n, base, end//4))
+            def physical(g):
+                return pages[g//64]*64 + g%64
+            for g in range(start//4, end//4):
+                members.append([first_row+t-start if t >= start else -(slot*4 + t%4 + 1)
+                                for t in range(g*4, g*4+4)])
+                completed.append(physical(g))
+            for t in range(max(start, end-4), end):
+                ring_src.append(first_row+t-start)
+                ring_dst.append(slot*4 + t%4)
+            read_slots.extend(physical(g) for g in range(end//4))
+            max_groups = max(max_groups, (end-1)//4)
+            for t in range(start, end):
+                row = first_row+t-start
+                positions.append(t)
+                row_slots.append(slot)
+                lower.append(base)
+                upper.append(base+t//4)
+                predecessor_rows.append([max(0, row-i) for i in (1, 2)])
+                predecessor_history.append([slot*2+max(0, min(1, 2+t-start-i)) for i in (1, 2)])
+                external.append([t-i < start for i in (1, 2)])
+        def indices(values):
+            return torch.tensor(values, device=device, dtype=torch.long)
+        self.positions = indices(positions).int()
+        self.slots = indices(row_slots).int()
+        self.write = dict(group_members=indices(members).reshape(-1, 4), group_slots=indices(completed),
+                          ring_sources=indices(ring_src), ring_slots=indices(ring_dst))
+        self.read_slots = indices(read_slots)
+        self.starts, self.ends = indices(lower).int(), indices(upper).int()
+        self.width = (max_groups + 63)//64*64
+        self.prev = indices(predecessor_rows).reshape(-1, 2)
+        self.old = indices(predecessor_history).reshape(-1, 2)
+        self.external = torch.tensor(external, device=device, dtype=torch.bool).reshape(-1, 2)
+
+    def predecessors(self, ids, history):
+        return torch.where(self.external, history.device.flatten()[self.old], ids[self.prev])
+
+    def bind(self, pool):
+        return pool.bind(self.positions, self.write, self.read_slots, self.starts, self.ends, self.width, self.sequences)

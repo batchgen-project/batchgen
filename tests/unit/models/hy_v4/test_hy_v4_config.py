@@ -105,13 +105,14 @@ def test_dispatch_exact_names_resolve_and_stub_refuses():
         assert built == planned
 
 
-def test_flash_never_matches_a49b_entry():
-    # Exact-name dispatch only: hy4-flash variants must never match the A49B
-    # hy_v4 registration entry and must fail loudly until registered separately.
-    with pytest.raises(ValueError, match="Unsupported model name"):
-        get_initializer("tencent/hy4-flash")
-    with pytest.raises(ValueError, match="Unsupported model name"):
-        get_parallel_strategy_manager("tencent/Hy4-flash-FP8")
+@pytest.mark.parametrize("name", ("tencent/Hy4-flash", "tencent/Hy4-Flash",
+                     "tencent/Hy4-flash-FP8", "hy4-a12b", "hy_v4_flash"))
+def test_flash_never_matches_a49b_entry(name):
+    from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import HyV4FlashInitializer
+    from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import HyV4FlashParallelStrategyManager
+
+    assert get_initializer(name) is HyV4FlashInitializer
+    assert get_parallel_strategy_manager(name) is HyV4FlashParallelStrategyManager
 
 
 def test_weight_map_full_partition():

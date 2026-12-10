@@ -1,0 +1,311 @@
+"""Worker-facing Flash prefill, decode and sequence-state handoff."""
+from types import SimpleNamespace
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from batchgen.models.wrappers.attention import AttnWrapperBase
+from .host_prefix import FlashHostPages
+from .serving_compressed_indexer import PackedIndexPlan
+from .wrappers import PagedFlashBatch
+
+
+def _ceil(n, d):
+    return (n + d - 1) // d
+
+
+def _device_rows(rows, device):
+    """Copy host control metadata without a blocking CPU-to-GPU transfer."""
+    host = torch.as_tensor(rows, dtype=torch.int32, device="cpu")
+    if device.type == "cuda":
+        host = host.pin_memory()
+    return host.to(device, non_blocking=True)
+
+
+class FlashWorkerModel(nn.Module):
+    def __init__(self, manager, phase):
+        super().__init__()
+        self.owner = manager
+        self.phase = phase
+        self.network = phase.model
+        self.config = phase.config
+        self.device = phase.device
+        self.bound = {}
+        self.widths = ()
+        self.kv_manager = None
+
+    @property
+    def model(self):
+        return self.network.model
+
+    def _host(self):
+        view = self.owner.core_engine.host_paged_kv_worker_view
+        if self.owner.host_pages is None:
+            layers = [i for i, kind in enumerate(self.config.layer_types)
+                      if kind == "deepseek_sparse_attention"]
+            # Every physical page has the same contiguous BF16 MLA geometry.
+            page_bytes = view.k_page_ptr(0, 1) - view.k_page_ptr(0, 0)
+            token_bytes = self.config.compressed_kv_dim * 2
+            if page_bytes % token_bytes:
+                raise ValueError("Invalid host MLA page stride")
+            self.owner.host_pages = FlashHostPages.create(
+                view.get_stats().num_total_pages, page_bytes // token_bytes, layers,
+                self.owner.world_size, self.owner.rank)
+        if not hasattr(self.owner.host_pages, "address"):
+            self.owner.host_pages.map_device(self.device)
+        return view, self.owner.host_pages
+
+    def bind_decode_pool(self, gpu_manager, widths):
+        primary = getattr(gpu_manager, "primary", gpu_manager)
+        if primary is None:
+            raise ValueError("Flash graph prewarm requires the worker's primary MLA pool")
+        kv = [primary.get_layer_kv_cache(i)[0] for i in range(self.config.num_hidden_layers)]
+        signature = tuple((k.data_ptr(), tuple(k.shape), k.dtype, k.device) for k in kv)
+        if self.widths:
+            if self.widths != widths or self.pool_signature != signature:
+                raise ValueError("Flash decode cache addresses or captured buckets have changed")
+            self.kv_manager = primary
+            return
+        if self.owner._sealed:
+            raise RuntimeError("Flash refuses graph capture after readiness")
+        self._host()
+        cap = widths[-1]
+        table = primary.get_cuda_graph_page_table_storage()
+        page_size = int(primary.config.page_size_tokens)
+        group_cols = _ceil(table.size(1) * page_size, 256)
+        pages = _ceil(kv[0].size(0) * page_size, 256) + cap
+        state = PagedFlashBatch(self.config, kv, pages, cap, self.device)
+        state.host_arena = self.owner.host_pages
+        self.group_table = torch.zeros((cap, group_cols), dtype=torch.int32, device=self.device)
+        self.free_pages = list(reversed(range(pages)))
+        examples = {}
+        for width in widths:
+            zeros = torch.zeros(width, device=self.device, dtype=torch.int32)
+            examples[width] = dict(
+                input_ids=zeros.long(), host_pages=torch.full_like(zeros, -1), positions=torch.full_like(zeros, -1),
+                slots=torch.full_like(zeros, -1), state_slots=torch.full_like(zeros, -1),
+                block_table=zeros.new_zeros(width, table.size(1)),
+                group_table=zeros.new_zeros(width, group_cols), kv_slots=torch.full_like(zeros, -1))
+        if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
+            self.owner.prewarm_decode(self.phase, state, examples)
+        else:
+            with torch.inference_mode():
+                for inputs in examples.values():
+                    state.decode(self.phase, **inputs)
+        self.pool_signature, self.widths, self.kv_manager = signature, widths, primary
+        self.state = self.owner._decode_state = state
+
+    def _allocate_groups(self, seq, length):
+        count = _ceil(length // 4, 64)
+        need = count - len(seq.pages)
+        if need <= 0:
+            return
+        if need > len(self.free_pages) or count > self.group_table.size(1):
+            raise ValueError("Flash compressed pool capacity exhausted")
+        new = [self.free_pages.pop() for _ in range(need)]
+        self.group_table[seq.slot, len(seq.pages):count].copy_(
+            _device_rows(new, self.device), non_blocking=True)
+        seq.pages.extend(new)
+
+    def start_admission(self):
+        self.finish_phase()
+
+    def restore_decode_rows(self, sids, positions):
+        """Restore the accepted host prefix once, at the admission boundary."""
+        fresh = [(i, sid) for i, sid in enumerate(sids) if sid not in self.bound]
+        if not fresh:
+            return
+        view, host = self._host()
+        free_slots = sorted(set(range(self.widths[-1])) - {s.slot for s in self.bound.values()})
+        if len(fresh) > len(free_slots):
+            raise ValueError("Flash admission exceeds the decode slot capacity")
+        host_tables = view.build_page_table([sid for _, sid in fresh])
+        for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
+            length = int(positions[row])
+            seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[])
+            saved = host.load(pages, length) if length else None
+            self._allocate_groups(seq, length)
+            if saved is not None:
+                self.state.restore(slot, seq.pages, saved)
+            else:
+                self.state.history.restore(slot, [])
+            self.bound[sid] = seq
+
+    def finish_phase(self):
+        if not self.bound:
+            return
+        # Commit D2H writes before pages or slots can be recycled. This runs
+        # at round cleanup / admission / suspend, never on a steady decode step.
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+        for seq in self.bound.values():
+            self.free_pages.extend(seq.pages)
+        self.bound.clear()
+
+    def _decode(self, ids, positions, sids):
+        if not self.widths:
+            raise RuntimeError("Flash decode was not prewarmed")
+        if len(ids) != len(sids) or any(sid not in self.bound for sid in sids):
+            raise RuntimeError("Flash decode received a sequence without restored admission state")
+        # The default ladder contains the planned maximum. All ranks use that
+        # bucket even when a DP rank has zero live rows.
+        width = self.widths[-1]
+        n, pad = len(ids), width - len(ids)
+        if pad < 0:
+            raise ValueError("Flash step is larger than the captured decode capacity")
+        rows = [self.bound[s] for s in sids]
+        for seq in rows:
+            self._allocate_groups(seq, seq.length + 1)
+        slots = _device_rows([s.slot for s in rows], self.device).long()
+        pg = self.kv_manager
+        max_cols = pg.get_cuda_graph_page_table_storage().size(1)
+        if n:
+            table = pg.get_cuda_graph_page_table()
+            mapping = pg._gpu_page_table_manager.seq_id_to_slot
+            block = table.index_select(0, _device_rows([mapping[s] for s in sids], self.device).long())
+        else:
+            block = torch.empty((0, max_cols), device=self.device, dtype=torch.int32)
+        position = positions.reshape(-1).int()
+        idx = torch.arange(n, device=self.device)
+        page_size = pg.config.page_size_tokens
+        physical = block[idx, position.long() // page_size] * page_size + position % page_size
+        view, host = self._host()
+        host_table = view.build_page_table(sids) if n else []
+        host_pages = [pages[seq.length // host.page_tokens] for pages, seq in zip(host_table, rows, strict=True)]
+        inputs = dict(
+            host_pages=F.pad(_device_rows(host_pages, self.device), (0, pad), value=-1),
+            input_ids=F.pad(ids, (0, pad)), positions=F.pad(position, (0, pad), value=-1),
+            slots=F.pad(idx.int(), (0, pad), value=-1),
+            state_slots=F.pad(slots.int(), (0, pad), value=-1),
+            block_table=F.pad(block, (0, 0, 0, pad)),
+            group_table=F.pad(self.group_table[slots], (0, 0, 0, pad)),
+            kv_slots=F.pad(physical.int(), (0, pad), value=-1))
+        if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
+            out = self.owner.graphs.replay(**inputs)
+        else:
+            out = self.state.decode(self.phase, **inputs)
+        if n:
+            for seq in rows:
+                seq.length += 1
+            callback = AttnWrapperBase.current_phase_state().kv_append_callback
+            if callback is not None:
+                for i, cache in enumerate(self.state.kv_stores):
+                    callback(i, cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
+                             .reshape(n, 1, 1, -1), None)
+        return out[:n].unsqueeze(1)
+
+    def empty_prefill(self, rows_per_rank):
+        # Other DP groups still execute every resident MoE collective.
+        from .serving_moe import latent_moe
+        empty = torch.empty(0, self.config.hidden_size, dtype=torch.bfloat16, device=self.device)
+        tp = self.phase.layout.attention.group_size
+        for i, layer in enumerate(self.model.layers):
+            if not layer.dense:
+                latent_moe(layer.mlp, empty, ep_group=self.phase.ep_group, tp_group=self.phase.tp_group,
+                           tp_size=tp, tp_rank=self.owner.rank % tp, expert_start=self.phase.expert_start,
+                           rows_per_rank=rows_per_rank, experts=SimpleNamespace(**self.phase.experts[i]))
+
+    def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None):
+        ps = AttnWrapperBase.current_phase_state()
+        return self._prefill(input_ids, tail_rows, list(ps.prepack_seq_lengths), ps.prepack_cu_seqlens,
+                             ps.prefill_pool_batch, ps, layer_probe)
+
+    def _prefill(self, input_ids, tail_rows, counts, cu, rows, ps, layer_probe=None):
+        sids = list(ps.cur_batch)
+        if sum(counts) != input_ids.numel() or len(counts) != len(sids):
+            raise ValueError("Packed Flash metadata disagrees with the token batch")
+        view, host = self._host()
+        if rows is None and getattr(ps, "prefill_prefix_materialization", None) is not None:
+            raise ValueError("hy_v4_flash prefix hits require the MLA prefix pool")
+        starts = [item.token_start for item in rows.items] if rows is not None else [0]*len(sids)
+        ends = [start+n for start, n in zip(starts, counts)]
+        group_pages, next_page = [], 0
+        for end in ends:
+            count = _ceil(end//4, 64)
+            group_pages.append(list(range(next_page, next_page + count)))
+            next_page += count
+        if rows is None:
+            cols = _ceil(max(counts), host.page_tokens)
+            # Fresh packed MLA pages are consumed and offloaded layer by layer.
+            # Compact rows into independent page runs so short prompts never
+            # reserve the longest prompt's physical capacity.
+            runs, next_kv = [], 0
+            for n in counts:
+                size = _ceil(n, host.page_tokens)
+                runs.append(list(range(next_kv, next_kv + size)) + [0] * (cols - size))
+                next_kv += size
+            table = _device_rows(runs, self.device)
+            scratch = torch.empty((next_kv, host.page_tokens, 1, self.config.compressed_kv_dim), dtype=torch.bfloat16, device=self.device)
+            kv = [scratch] * self.config.num_hidden_layers
+        else:
+            table = rows.page_table
+            kv = list(ps.prefill_pool.k)
+        state = PagedFlashBatch(self.config, kv, next_page, len(sids), self.device)
+        plan = PackedIndexPlan(range(len(sids)), starts, counts, group_pages, self.device)
+        page_size = kv[0].size(1)
+        physical = table[plan.slots.long(), plan.positions.long()//page_size] * page_size + plan.positions%page_size
+        host_tables = view.build_page_table(sids)
+        for i, start in enumerate(starts):
+            if start:
+                ancestors = rows.items[i].prefix_segments
+                segments = ps.prefill_pool_segment_sids
+                if all(ref in segments for ref in ancestors):
+                    chain = view.build_page_table([segments[ref] for ref in ancestors])
+                    source = [p for pages in chain for p in pages]
+                elif rows.items[i].kind == "tail":
+                    # A member's host table starts with its retained prefix.
+                    source = host_tables[i]
+                else:
+                    from batchgen.models.wrappers.phase_state import materialized_prefix_host_pages
+                    source = materialized_prefix_host_pages(ps.prefill_pool, ancestors)
+                state.restore(i, group_pages[i], host.load(source, start))
+        tp = self.phase.layout.attention.group_size
+        ntp = self.owner._rows_per_rank if self.phase.layout.moe.group_size > 1 else _ceil(len(input_ids), tp)
+        if tail_rows is None:
+            tail_rows = torch.empty(0, dtype=torch.long, device=self.device)
+        offsets = ps.prefill_pool_row_starts if rows is not None else [0]*len(sids)
+        leader = self.owner.rank % tp == 0
+        dense = rows is None and max(counts) <= self.config.sliding_window
+
+        def offload(layer, cache):
+            AttnWrapperBase.retire_pending_prefill_offloads_before_layer(layer)
+            packed = cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
+            for i, chunk in enumerate(packed.split(counts)):
+                payload = chunk.view(1, counts[i], 1, -1)
+                task = view.async_offload_layer_kv_range_to_host(
+                    layer_idx=layer, sequence_ids=[sids[i]], k_tensor=payload, v_tensor=None,
+                    raw_start_positions=[offsets[i]], token_counts=[counts[i]])
+                AttnWrapperBase.pin_prefill_offload_tensor(payload, layer)
+                AttnWrapperBase.track_prefill_offload_task(task, layer)
+
+        logits = state.prefill(self.phase, plan, input_ids, table, physical, rows_per_rank=ntp,
+                               logit_rows=tail_rows, offload=offload if leader else None,
+                               dense_cu_seqlens=cu if dense else None,
+                               max_fresh_length=max(counts) if dense else None, layer_probe=layer_probe)
+        if self.owner.rank % tp == 0:
+            from_host = input_ids.detach().cpu().split(counts)
+            for i, ids in enumerate(from_host):
+                state.history.commit(i, ids)
+                saved = state.checkpoint(i, ends[i], group_pages[i])
+                host.store(host_tables[i], starts[i], ids, saved, destination_start=offsets[i])
+        if tp > 1:
+            # Every rank in the next chunk must see the leader's published prefix.
+            torch.distributed.barrier(group=self.phase.tp_group)
+        return logits
+
+    def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False):
+        ps = AttnWrapperBase.current_phase_state()
+        if self.phase.layout.phase != "decode":
+            if attention_mask is None or attention_mask.shape != input_ids.shape:
+                raise ValueError("Flash padded prefill requires a matching attention mask")
+            mask = attention_mask.bool()
+            lengths = mask.sum(1, dtype=torch.int32)
+            counts = lengths.cpu().tolist()
+            if any(n <= 0 for n in counts):
+                raise ValueError("Flash padded prefill received an empty prompt")
+            cu = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+            logits = self._prefill(input_ids[mask], cu[1:].long()-1, counts, cu, None, ps)
+            return SimpleNamespace(logits=logits.unsqueeze(1))
+        logits = self._decode(input_ids.reshape(-1).long(), ps.position_ids, list(ps.cur_batch))
+        return SimpleNamespace(logits=logits)
