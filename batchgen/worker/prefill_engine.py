@@ -3205,7 +3205,9 @@ class PrefillEngine:
                         prompt_lengths=batch_full_seq_lengths,
                         compute_cached_tokens=batch_compute_cached,
                         raw_page_tokens=host_page_tokens,
-                        collect_metrics=prefix_reuse.prefix_cache_debug_stats,
+                        collect_metrics=bool(
+                            prefix_reuse.prefix_cache_debug_stats
+                        ),
                         host_page_bytes_all_layers=(
                             prefix_runtime.host_page_bytes_all_layers
                         ),
@@ -3445,7 +3447,7 @@ class PrefillEngine:
         executed = 0
         workspace_peak = 0
         reserved_peak = 0
-        base_alloc, base_reserved, base_other = pool_base
+        base_alloc, base_reserved, base_other = pool_base or (0, 0, 0)
         binder._bind_prefill_pool_segments(wave)
         pool_layout = getattr(self._parallel_manager, "prefill_pool_layout", None)
         offload_recorder = self._new_pool_offload_check_recorder(wave)
@@ -3705,7 +3707,9 @@ class PrefillEngine:
             None if prefix_reuse is None else prefix_reuse.prefix_cache_coordinator
         )
         prefix_cache_debug_stats = (
-            {} if prefix_reuse is None else prefix_reuse.prefix_cache_debug_stats
+            False
+            if prefix_reuse is None
+            else bool(prefix_reuse.prefix_cache_debug_stats)
         )
         prefix_cache_runtime_config = (
             None
@@ -4533,6 +4537,7 @@ class PrefillEngine:
         else:
             check_local_binding_matches_group(prefill_uuids, "prefill config")
 
+        decode_group_size = int(rank_ctx.decode_group_size)
         traj.reset_pass_mirror()
         commit_req_fn = (
             self._trajectory_commit_requested
@@ -4540,7 +4545,7 @@ class PrefillEngine:
             else trajectory_commit_requested
         )
         mirror_trajectory = (
-            group_size > 1
+            decode_group_size > 1
             and enable_prefix_cache
             and commit_req_fn(
                 [global_batch.get_sequence(uuid) for uuid in prefill_uuids]
@@ -4552,11 +4557,16 @@ class PrefillEngine:
                 prefix_reuse.prefix_sequence_states,
                 trajectory=mirror_trajectory,
             )
-        elif group_size > 1:
+        elif decode_group_size > 1:
             from batchgen.worker.prefill_mirror import (
                 mirror_group_host_kv as _mirror_group_host_kv,
             )
 
+            model_context_length = getattr(
+                getattr(self._engine_config, "Basic_Config", None),
+                "max_model_len",
+                None,
+            )
             _mirror_group_host_kv(
                 uuids=my_prefill_uuids,
                 trajectory=mirror_trajectory,
@@ -4568,7 +4578,11 @@ class PrefillEngine:
                 prefill_state=self._prefill_state,
                 prefix_reuse=prefix_reuse,
                 traj_store=traj,
-                group_size=group_size,
+                group_size=decode_group_size,
+                kv_state=self._kv_state,
+                core_engine=self._core_engine,
+                parallel_manager=self._parallel_manager,
+                model_context_length=model_context_length,
                 dist_module=dist,
             )
 

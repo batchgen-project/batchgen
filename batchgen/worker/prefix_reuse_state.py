@@ -98,9 +98,9 @@ class PrefixReuseState:
         # would re-hash the whole candidate set each time.
         self.prefix_page_digest_cache = {}
         self.prefix_cache_coordinator = None
-        self.prefix_cache_debug_stats = {}
+        self.prefix_cache_debug_stats: bool = False
         self.prefix_cache_runtime_config = None
-        self.shared_prefix_admission = None
+        self.shared_prefix_admission: bool = True
         self.prefix_rank_cost_profiles = {}
 
     def next_pool_segment_sid(self) -> int:
@@ -111,23 +111,19 @@ class PrefixReuseState:
         self,
         *,
         coordinator: Optional[Any] = None,
-        debug_stats: Optional[dict] = None,
+        debug_stats: Optional[bool] = None,
         runtime_config: Optional[Any] = None,
-        shared_prefix_admission: Optional[Any] = None,
+        shared_prefix_admission: Optional[bool] = None,
         rank_cost_profiles: Optional[dict] = None,
     ) -> None:
         if coordinator is not None:
             self.prefix_cache_coordinator = coordinator
         if debug_stats is not None:
-            self.prefix_cache_debug_stats = (
-                dict(debug_stats)
-                if isinstance(debug_stats, dict)
-                else bool(debug_stats)
-            )
+            self.prefix_cache_debug_stats = bool(debug_stats)
         if runtime_config is not None:
             self.prefix_cache_runtime_config = runtime_config
         if shared_prefix_admission is not None:
-            self.shared_prefix_admission = shared_prefix_admission
+            self.shared_prefix_admission = bool(shared_prefix_admission)
         if rank_cost_profiles is not None:
             self.prefix_rank_cost_profiles = dict(rank_cost_profiles)
 

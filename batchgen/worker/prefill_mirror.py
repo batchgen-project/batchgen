@@ -47,6 +47,10 @@ def mirror_group_host_kv(
     traj_store: Any,
     prefix_states: Optional[dict] = None,
     group_size: Optional[int] = None,
+    kv_state: Any = None,
+    core_engine: Any = None,
+    parallel_manager: Any = None,
+    model_context_length: Optional[int] = None,
     finalize_trajectory_frontiers: Optional[Callable[[], None]] = None,
     reserve_trajectory_arenas: Optional[Callable[[List[str]], dict]] = None,
     adopt_mirrored_trajectory_arenas: Optional[Callable[[dict], None]] = None,
@@ -96,6 +100,8 @@ def mirror_group_host_kv(
         )
         if finalize_trajectory_frontiers is not None:
             finalize_trajectory_frontiers()
+        elif callable(getattr(traj_store, "finalize_frontiers", None)):
+            traj_store.finalize_frontiers(rank_ctx=rank_ctx)
 
     payload = None
     if uuids and all(
@@ -136,11 +142,24 @@ def mirror_group_host_kv(
                 for uuid in uuids
             ])
         )
-        frontier_arenas = (
-            reserve_trajectory_arenas(uuids)
-            if trajectory and reserve_trajectory_arenas is not None
-            else {}
-        )
+        if trajectory:
+            if reserve_trajectory_arenas is not None:
+                frontier_arenas = reserve_trajectory_arenas(uuids)
+            elif callable(getattr(traj_store, "reserve_arenas", None)):
+                frontier_arenas = traj_store.reserve_arenas(
+                    uuids,
+                    global_batch=global_batch,
+                    rank_ctx=rank_ctx,
+                    kv_state=kv_state,
+                    prefix_reuse=prefix_reuse,
+                    core_engine=core_engine,
+                    parallel_manager=parallel_manager,
+                    group_geometry=group_geometry,
+                )
+            else:
+                frontier_arenas = {}
+        else:
+            frontier_arenas = {}
         frontier_restores = {}
         frontier_sessions = {}
         if trajectory:
@@ -223,11 +242,28 @@ def mirror_group_host_kv(
         prefix_reuse.install_state(global_id, state)
     kda_records = entry.get("kda_records") or {}
     if kda_records:
-        record_store = (
-            get_recurrent_record_store()
-            if get_recurrent_record_store is not None
-            else (None if traj_store is None else traj_store.kda_record_store)
-        )
+        if get_recurrent_record_store is not None:
+            record_store = get_recurrent_record_store()
+        elif traj_store is not None:
+            record_store = traj_store.kda_record_store
+            if (
+                record_store is None
+                and kv_state is not None
+                and model_context_length is not None
+                and callable(
+                    getattr(traj_store, "get_or_build_kda_record_store", None)
+                )
+            ):
+                record_store = traj_store.get_or_build_kda_record_store(
+                    rank_ctx=rank_ctx,
+                    kv_state=kv_state,
+                    prefix_reuse=prefix_reuse,
+                    model_context_length=model_context_length,
+                    core_engine=core_engine,
+                    parallel_manager=parallel_manager,
+                )
+        else:
+            record_store = None
         if record_store is None:
             raise RuntimeError(
                 f"Rank {rank}: the serve-group leader mirrored "
@@ -243,6 +279,24 @@ def mirror_group_host_kv(
         if adopt_mirrored_trajectory_arenas is not None:
             adopt_mirrored_trajectory_arenas(
                 traj_store.trajectory_arena_payload
+            )
+        elif (
+            traj_store.trajectory_arena_payload
+            and callable(getattr(traj_store, "adopt_mirrored_arenas", None))
+        ):
+            committer = getattr(traj_store, "trajectory_frontier_committer", None)
+            if committer is None and callable(
+                getattr(traj_store, "get_or_build_committer", None)
+            ):
+                committer = traj_store.get_or_build_committer(
+                    rank_ctx=rank_ctx,
+                    kv_state=kv_state,
+                    prefix_reuse=prefix_reuse,
+                    core_engine=core_engine,
+                    parallel_manager=parallel_manager,
+                )
+            traj_store.adopt_mirrored_arenas(
+                traj_store.trajectory_arena_payload, committer=committer
             )
         if (
             traj_store.trajectory_arena_payload

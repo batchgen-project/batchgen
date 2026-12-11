@@ -110,6 +110,7 @@ MODULE_CONTRACT = {
         "deps.rank_sync",
         "deps.read_debug_values",
         "deps.select_decode_tokens",
+        "deps.self_exit",
         "deps.seq_table",
         "deps.seq_table.local_to_uuid.get",
         "deps.sync_seq_metadata_collective",
@@ -2653,6 +2654,8 @@ class DecodeRoundDeps:
     decode_assert_enabled: bool = False
     multi_batch_diag: bool = False
     cb_debug: bool = False
+    # Process self-exit seam (defaults to os._exit; injectable for unit tests)
+    self_exit: Callable[[int], Any] = os._exit
 
 
 # --------------------------------------------------------------------------
@@ -2993,8 +2996,10 @@ def handle_decode_cohort_shutdown(
         on_async_load_drained=deps.async_dma.clear_async_load_tensors,
     )
     if outcome.self_exit_required:
-        deps.rank_sync.self_exit_on_quiesce_deadline(
-            rank=deps.rank_ctx.rank, diagnostics=outcome.diagnostics
+        deps.self_exit(
+            deps.rank_sync.self_exit_on_quiesce_deadline(
+                rank=deps.rank_ctx.rank, diagnostics=outcome.diagnostics
+            )
         )
 
 

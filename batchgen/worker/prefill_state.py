@@ -65,15 +65,15 @@ class PrefillRuntimeState:
         "streamed_sp8_weight_copy_fingerprint",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, progress_guard: Optional[Any] = None) -> None:
         self.admission_live: bool = False
         self.admission_selection: Optional[Any] = None
         self.admission_state: Optional[Any] = None
         self.admission_totals: Optional[Any] = None
-        self.progress_guard: Optional[Any] = None
+        self.progress_guard: Optional[Any] = progress_guard
         self.reservation_outcome: Optional[Any] = None
 
-        self.pool_base: Optional[Any] = None
+        self.pool_base: tuple[int, int, int] = (0, 0, 0)
         self.pool_layout_cache: Optional[Any] = None
         self.pool_page_budget: Optional[int] = None
         self.pool_wave: Optional[Any] = None
