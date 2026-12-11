@@ -2195,7 +2195,7 @@ def page_collective_case(monkeypatch, stall_at, shutdown):
                attn_tp_size=2, max_step_tokens=1, crossing_reserve_pages=0, enable_prefix_cache=False,
                rank_ctx=NS(num_nodes=1, node_of=lambda rank: 0))
     ctx = NS(facts=facts, host_view=host_view, core_engine=NS(),
-             sched=NS(pool=pool, seq_table=NS(uuid_to_local={'row-0': 0}),
+             sched=NS(pool=pool, seq_table=NS(uuid_to_local={'row-0': 0}, local_to_uuid={0: 'row-0'}),
                       trajectories=NS(trajectory_book=None, has_sequence=lambda uuid: False)))
     decisions = BoundaryDecisions(
         completed_uuids=[], active_uuids=['row-0'], host_growth_uuids=[], host_growth_pages=[],
@@ -2230,6 +2230,8 @@ def page_collective_case(monkeypatch, stall_at, shutdown):
     worker._apply_boundary_decisions = Mock(return_value=(['row-0'], [0], None, [], [], [], False))
     worker._sync_decode_moe_rank_counts = Mock()
     worker._plan_boundary = worker_method('_plan_boundary').__get__(worker)
+    worker._check_host_kv_watermark_trigger_bounded = worker_method(
+        '_check_host_kv_watermark_trigger_bounded').__get__(worker)
     worker._page_boundary_fast = worker_method(
         '_page_boundary_fast', dispatch_page_boundary=engine.dispatch_page_boundary,
         FastBoundaryTimingStats=FastBoundaryTimingStats, BATCHGEN_CB_DEBUG=False).__get__(worker)
