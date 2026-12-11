@@ -761,13 +761,20 @@ def test_shutdown_worker_runtime_drops_owner_refs_before_weights_storage():
         Path(__file__).resolve().parents[2] / "batchgen" / "server_worker_main_loop.py"
     )
     tree = ast.parse(loop_path.read_text(encoding="utf-8"))
-    fn_node = next(
+    fn_names = {
+        "_drop_worker_model_and_kv",
+        "_drop_worker_buffers_and_state",
+        "_drop_worker_engine_refs",
+        "_shutdown_worker_runtime",
+    }
+    fn_nodes = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_shutdown_worker_runtime"
-    )
+        if isinstance(node, ast.FunctionDef) and node.name in fn_names
+    ]
+    assert len(fn_nodes) == len(fn_names)
     ns = {"gc": gc, "partial": partial}
-    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(loop_path), "exec"), ns)
+    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), str(loop_path), "exec"), ns)
     _shutdown_worker_runtime = ns["_shutdown_worker_runtime"]
 
     class _Tracked:
