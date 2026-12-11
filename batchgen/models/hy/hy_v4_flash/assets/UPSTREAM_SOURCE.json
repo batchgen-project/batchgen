@@ -1,0 +1,16 @@
+{
+  "repo_id": "tencent/Hy4-flash",
+  "mirror": "HuggingFace Hub",
+  "mirror_url": "https://huggingface.co/tencent/Hy4-flash",
+  "revision": "main",
+  "download_scope": "Tokenizer surface only: tokenizer.json, tokenizer_config.json, generation_config.json, chat_template.jinja",
+  "md5": {
+    "chat_template.jinja": "49cb6d54d9cc23a877bbf3c3ade0a1d7",
+    "generation_config.json": "58737fb6566c14d2feb509bda0bae4a9",
+    "tokenizer.json": "a2c2b1320e95e8bb64cfd0e5f52d9a8d",
+    "tokenizer_config.json": "e39a474474a40459a198012322661ce6"
+  },
+  "notes": [
+    "tokenizer.json and chat_template.jinja are byte-identical to tencent/Hy4's assets."
+  ]
+}

@@ -1,3 +1,6 @@
+from batchgen.models.hy import FLASH_MODEL_NAMES
+
+
 KIMI_K25_BACKEND_NAME_PATTERNS = (
 	"moonshotai/kimi-k2.5",
 	"moonshotai/kimi-k2.6",
@@ -52,5 +55,8 @@ def get_parallel_strategy_manager(model_name:str):
 		# hy4-flash, which is a different architecture (own package).
 		from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import HyV4ParallelStrategyManager
 		return HyV4ParallelStrategyManager
+	elif model_lower in FLASH_MODEL_NAMES:
+		from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import HyV4FlashParallelStrategyManager
+		return HyV4FlashParallelStrategyManager
 	else:
 		raise ValueError(f"Unsupported model name: {model_name}")
