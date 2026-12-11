@@ -700,3 +700,11 @@ def test_graph_hierarchical_fp8_route_views_and_shared_offsets(monkeypatch):
     result = graph._run_resident_ep_moe_graph(1, SimpleNamespace(_resident_ep_moe=resident, gate=gate), x,
                                               bucket=16, all_valid_mask=None, local_valid_mask=torch.ones(8))
     torch.testing.assert_close(result, torch.full_like(x, 42))
+
+
+def test_hy4_fp8_host_kv_profile_registered():
+    from batchgen.models.kv_profiles import DEFAULT_KV_CATALOG, HY4_INDEXER_PROFILE, HY4_MLA_PROFILE
+
+    assert DEFAULT_KV_CATALOG.resolve_primary("tencent/Hy4-FP8") == HY4_MLA_PROFILE
+    assert DEFAULT_KV_CATALOG.resolve_aux("tencent/Hy4-FP8") == HY4_INDEXER_PROFILE
+    assert DEFAULT_KV_CATALOG.is_dsa_model("tencent/Hy4-FP8") is True
