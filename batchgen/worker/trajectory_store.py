@@ -48,6 +48,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.kv_cache.dual_host_kv_coordinator",
+        "batchgen.parallel_declaration",
         "batchgen.prefix_reuse.kda_record_map",
         "batchgen.prefix_reuse.kda_record_store",
         "batchgen.prefix_reuse.trajectory_commit",
@@ -163,6 +164,162 @@ class TrajectoryStore:
         if self.trajectory_book is None:
             raise RuntimeError("unified trajectory pool is not initialized")
         return self.trajectory_book.slot_for(uuid)
+
+    def slot_for_sequence(self, seq) -> int:
+        """Resolve ``seq.uuid`` to its node-local trajectory slot."""
+        if self.trajectory_book is None:
+            raise RuntimeError(f"sequence {seq.uuid} has no active trajectory slot")
+        try:
+            # Slot numbers are local to a node's allocator, so the same UUID holds
+            # different slots on different nodes; never trust the process-global
+            # ``_buffer_slot`` field as the lookup key.
+            return self.trajectory_book.slot_for(seq.uuid)
+        except KeyError as exc:
+            raise RuntimeError(
+                f"sequence {seq.uuid} has no active trajectory reservation"
+            ) from exc
+
+    def tokens(
+        self,
+        seq,
+        *,
+        start: int = 0,
+        length: Optional[int] = None,
+        dtype=None,
+    ):
+        """Materialize a trajectory span; no persistent storage view escapes."""
+        import torch
+
+        if self.trajectory_book is None:
+            raise RuntimeError("unified trajectory pool is not initialized")
+        if dtype is None:
+            dtype = torch.int32
+        if dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"unsupported trajectory dtype: {dtype}")
+        slot = self.slot_for_sequence(seq)
+        valid = self.metadata(slot).token_length
+        if length is None:
+            length = valid - start
+        out = torch.empty(int(length), dtype=torch.int32)
+        self.copy_span_to(slot, out, start=int(start), length=int(length))
+        return out if dtype == torch.int32 else out.to(dtype=torch.int64)
+
+    def _commit_logprobs_for_slot(
+        self,
+        seq,
+        token_id: int,
+        slot: int,
+        *,
+        rank_ctx=None,
+        batch_logprobs=None,
+    ) -> None:
+        if not batch_logprobs:
+            return
+        history = batch_logprobs.get(seq.uuid)
+        if history is not None and (rank_ctx is None or rank_ctx.owns_host_kv(seq)):
+            history.commit(self.metadata(slot).decoded_length - 1, token_id)
+
+    def append_token_for_seq(
+        self,
+        seq,
+        token_id: int,
+        *,
+        rank_ctx=None,
+        batch_logprobs=None,
+    ) -> int:
+        """Append one token to ``seq`` and commit optional logprob readback."""
+        if self.trajectory_book is None:
+            raise RuntimeError("unified trajectory pool is not initialized")
+        slot = self.slot_for_sequence(seq)
+        index = self.append_token(slot, int(token_id))
+        self._commit_logprobs_for_slot(
+            seq,
+            int(token_id),
+            slot,
+            rank_ctx=rank_ctx,
+            batch_logprobs=batch_logprobs,
+        )
+        return index
+
+    def append_tokens_for_batch(
+        self,
+        batch_or_seqs,
+        token_ids,
+        *,
+        seq_table=None,
+        global_batch=None,
+        rank_ctx=None,
+        batch_logprobs=None,
+    ) -> None:
+        """Append one host-side token per sequence through a single call.
+
+        Accepts either ``(local_indices, token_ids_tensor_or_seq)`` when
+        ``seq_table`` and ``global_batch`` are provided, or
+        ``(sequences, token_ids)`` directly.
+        """
+        if self.trajectory_book is None:
+            raise RuntimeError("unified trajectory pool is not initialized")
+        if seq_table is not None and global_batch is not None:
+            if hasattr(token_ids, "numel"):
+                if int(token_ids.numel()) != len(batch_or_seqs):
+                    raise ValueError(
+                        f"trajectory append batch mismatch: {len(batch_or_seqs)} != {token_ids.numel()}"
+                    )
+                ids_list = token_ids.reshape(-1).to(device="cpu").tolist()
+            else:
+                ids_list = list(token_ids)
+                if len(batch_or_seqs) != len(ids_list):
+                    raise ValueError(
+                        f"trajectory append batch mismatch: {len(batch_or_seqs)} != {len(ids_list)}"
+                    )
+            local_to_uuid = seq_table.local_to_uuid
+            sequences = []
+            for local_idx in batch_or_seqs:
+                uuid = local_to_uuid[local_idx]
+                seq = global_batch.get_sequence(uuid)
+                if seq is None:
+                    raise KeyError(f"missing sequence for local_idx={local_idx}")
+                sequences.append(seq)
+        else:
+            sequences = list(batch_or_seqs)
+            ids_list = (
+                token_ids.reshape(-1).to(device="cpu").tolist()
+                if hasattr(token_ids, "numel")
+                else list(token_ids)
+            )
+            if len(sequences) != len(ids_list):
+                raise ValueError(
+                    f"trajectory append batch mismatch: {len(sequences)} != {len(ids_list)}"
+                )
+        if not sequences:
+            return
+        slots = [self.slot_for_sequence(seq) for seq in sequences]
+        self.append_tokens(slots, ids_list)
+        if batch_logprobs:
+            for slot, seq, token_id in zip(slots, sequences, ids_list):
+                self._commit_logprobs_for_slot(
+                    seq,
+                    int(token_id),
+                    slot,
+                    rank_ctx=rank_ctx,
+                    batch_logprobs=batch_logprobs,
+                )
+
+    def sync_seq_metadata(self, seq, state: dict) -> None:
+        """Refresh a local QueryBook mirror from the owning rank's lengths."""
+        if not self.has_sequence(seq.uuid):
+            return
+        token_length = state.get("trajectory_token_length")
+        if token_length is None:
+            return
+        self.synchronize_metadata(
+            self.slot_for_sequence(seq),
+            prompt_length=int(state["prompt_length"]),
+            token_length=int(token_length),
+            decoded_length=int(
+                state.get("trajectory_decoded_length", state["decoded_length"])
+            ),
+        )
 
     def has_sequence(self, uuid: str) -> bool:
         return bool(self.trajectory_book is not None and self.trajectory_book.has_sequence(uuid))
@@ -337,6 +494,423 @@ class TrajectoryStore:
             )
 
     # ------------------------------- frontier builders -------------------
+
+    def host_views_provider(
+        self,
+        *,
+        kv_state,
+        prefix_reuse=None,
+        core_engine=None,
+    ) -> Callable[[], dict]:
+        """Build a worker-free host-views provider from explicit state owners."""
+        host_view = getattr(kv_state, "host_paged_kv_worker_view", None) if kv_state is not None else None
+        prefix_runtime = (
+            getattr(prefix_reuse, "prefix_cache_runtime_config", None)
+            if prefix_reuse is not None
+            else None
+        )
+        return make_host_views_provider(
+            host_view=host_view,
+            core_engine=core_engine,
+            prefix_runtime=prefix_runtime,
+        )
+
+    def host_views_by_group(
+        self,
+        *,
+        kv_state,
+        prefix_reuse=None,
+        core_engine=None,
+    ) -> dict:
+        """Resolve ``{group_id: host_view}`` from explicit state owners."""
+        return self.host_views_provider(
+            kv_state=kv_state,
+            prefix_reuse=prefix_reuse,
+            core_engine=core_engine,
+        )()
+
+    def record_unit_count(self, *, rank_ctx, parallel_manager=None) -> int:
+        """Resolve U: the head-unit count every trajectory/KDA record splits into."""
+        from batchgen.parallel_declaration import (
+            max_supported_attention_group_size,
+            read_supported_layouts,
+        )
+
+        pm = parallel_manager if parallel_manager is not None else self._parallel_manager
+        return max_supported_attention_group_size(
+            read_supported_layouts(pm),
+            int(rank_ctx.world_size),
+        )
+
+    def get_or_build_committer(
+        self,
+        *,
+        rank_ctx,
+        kv_state,
+        prefix_reuse,
+        core_engine=None,
+        parallel_manager=None,
+    ):
+        """Lazily build the frontier committer directly from state owners."""
+        if self.trajectory_frontier_committer is not None:
+            return self.trajectory_frontier_committer
+        runtime = prefix_reuse.prefix_cache_runtime_config
+        return self.build_committer(
+            rank=rank_ctx.rank,
+            runtime=runtime,
+            group_geometry=self.group_geometry(
+                decode_attn_tp_size=rank_ctx.decode_group_size,
+                rank=rank_ctx.rank,
+            ),
+            unit_count=self.record_unit_count(
+                rank_ctx=rank_ctx,
+                parallel_manager=parallel_manager,
+            ),
+            host_views_provider=self.host_views_provider(
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                core_engine=core_engine,
+            ),
+            next_pseudo_sid=prefix_reuse.next_pool_segment_sid,
+        )
+
+    def get_or_build_restorer(
+        self,
+        *,
+        rank_ctx,
+        kv_state,
+        prefix_reuse,
+        core_engine=None,
+    ):
+        """Lazily build the frontier restorer directly from state owners."""
+        if self.trajectory_frontier_committer is None:
+            return None
+        if self.trajectory_restorer is not None:
+            return self.trajectory_restorer
+        return self.build_restorer(
+            rank=rank_ctx.rank,
+            host_views_provider=self.host_views_provider(
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                core_engine=core_engine,
+            ),
+            next_pseudo_sid=prefix_reuse.next_pool_segment_sid,
+        )
+
+    def get_or_build_kda_record_store(
+        self,
+        *,
+        rank_ctx,
+        kv_state,
+        prefix_reuse,
+        model_context_length: int,
+        core_engine=None,
+        parallel_manager=None,
+    ):
+        """Lazily build the per-sequence KDA record store directly from owners."""
+        if self.kda_record_store is not None:
+            return self.kda_record_store
+        if self._owner_state_manager() is None:
+            return None
+        views_provider = self.host_views_provider(
+            kv_state=kv_state,
+            prefix_reuse=prefix_reuse,
+            core_engine=core_engine,
+        )
+        unit_count = self.record_unit_count(
+            rank_ctx=rank_ctx,
+            parallel_manager=parallel_manager,
+        )
+        page_tokens = int(kv_state.host_kv_page_tokens)
+        host_page_bytes_all_layers = int(kv_state.host_kv_page_bytes_all_layers)
+        memfd_identity = self.kda_record_map_memfd_identity
+        return self.build_kda_record_store(
+            rank=rank_ctx.rank,
+            group_geometry=self.group_geometry(
+                decode_attn_tp_size=rank_ctx.decode_group_size,
+                rank=rank_ctx.rank,
+            ),
+            unit_count=unit_count,
+            host_views_provider=views_provider,
+            next_pseudo_sid=prefix_reuse.next_pool_segment_sid,
+            page_tokens=page_tokens,
+            host_page_bytes_all_layers=host_page_bytes_all_layers,
+            shared_map_factory=make_kda_record_shared_map_factory(
+                traj=self,
+                model_context_length=int(model_context_length),
+                memfd_identity=memfd_identity,
+                host_views_provider=views_provider,
+                unit_count=unit_count,
+                host_page_bytes_all_layers=host_page_bytes_all_layers,
+            ),
+        )
+
+    def kda_record_pages_per_sequence(
+        self,
+        *,
+        rank_ctx=None,
+        kv_state=None,
+        prefix_reuse=None,
+        model_context_length: Optional[int] = None,
+        core_engine=None,
+        parallel_manager=None,
+    ) -> int:
+        """Host pages one sequence's KDA record reserves; 0 when stateless."""
+        store = self.kda_record_store
+        if (
+            store is None
+            and rank_ctx is not None
+            and kv_state is not None
+            and model_context_length is not None
+        ):
+            store = self.get_or_build_kda_record_store(
+                rank_ctx=rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                model_context_length=model_context_length,
+                core_engine=core_engine,
+                parallel_manager=parallel_manager,
+            )
+        return 0 if store is None else int(store.record_pages)
+
+    def reserve_kda_records(
+        self,
+        owner_uuids,
+        *,
+        global_batch,
+        rank_ctx=None,
+        kv_state=None,
+        prefix_reuse=None,
+        model_context_length: Optional[int] = None,
+        core_engine=None,
+        parallel_manager=None,
+    ) -> None:
+        """Reserve each owned sequence's KDA record pages at prefill admission."""
+        store = self.kda_record_store
+        if (
+            store is None
+            and rank_ctx is not None
+            and kv_state is not None
+            and model_context_length is not None
+        ):
+            store = self.get_or_build_kda_record_store(
+                rank_ctx=rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                model_context_length=model_context_length,
+                core_engine=core_engine,
+                parallel_manager=parallel_manager,
+            )
+        if store is None:
+            return
+        for uuid in owner_uuids:
+            seq = global_batch.get_sequence(uuid)
+            store.reserve(int(seq.global_idx))
+
+    def rollback_kda_record_reservations(self, global_ids: Iterable[int]) -> None:
+        """Give back this wave's KDA record reservations after a failed admission."""
+        store = self.kda_record_store
+        if store is None:
+            return
+        store.rollback_reserved([int(gid) for gid in global_ids])
+
+    def kda_mirror_payload(self, uuids, *, global_batch) -> dict:
+        """The owner's KDA record arenas for the G>1 host-KV mirror."""
+        store = self.kda_record_store
+        if store is None:
+            return {}
+        return store.mirror_payload([
+            int(global_batch.get_sequence(uuid).global_idx)
+            for uuid in uuids
+        ])
+
+    def adopt_kda_mirror(
+        self,
+        payload: dict,
+        *,
+        rank_ctx,
+        kv_state=None,
+        prefix_reuse=None,
+        model_context_length: Optional[int] = None,
+        core_engine=None,
+        parallel_manager=None,
+    ) -> None:
+        """Follower side of the mirror: install the owner's KDA record arenas."""
+        if not payload:
+            return
+        store = self.kda_record_store
+        if (
+            store is None
+            and kv_state is not None
+            and model_context_length is not None
+        ):
+            store = self.get_or_build_kda_record_store(
+                rank_ctx=rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                model_context_length=model_context_length,
+                core_engine=core_engine,
+                parallel_manager=parallel_manager,
+            )
+        if store is None:
+            raise RuntimeError(
+                f"Rank {rank_ctx.rank}: the serve-group leader mirrored "
+                f"{len(payload)} KDA record arena(s) but this rank has no "
+                "KDA state pool to serve them with"
+            )
+        store.adopt(payload)
+
+    def retain_written_kda_records(self) -> None:
+        """Post-barrier: the owner makes every written KDA record resident."""
+        store = self.kda_record_store
+        if store is None:
+            return
+        store.retain_written()
+
+    def lookup_frontiers(
+        self,
+        uuids,
+        *,
+        rank_ctx,
+        global_batch,
+        kv_state,
+        prefix_reuse,
+        core_engine=None,
+    ) -> None:
+        """Admission lookup of committed trajectory frontiers on host-KV owners."""
+        restorer = self.get_or_build_restorer(
+            rank_ctx=rank_ctx,
+            kv_state=kv_state,
+            prefix_reuse=prefix_reuse,
+            core_engine=core_engine,
+        )
+        if restorer is None:
+            return
+        namespace_digest = prefix_reuse.prefix_cache_runtime_config.namespace_digest
+        for uuid in uuids:
+            seq = global_batch.get_sequence(uuid)
+            if seq is None or not rank_ctx.owns_host_kv(seq):
+                continue
+            global_id = int(seq.global_idx)
+            if global_id in self.trajectory_attachments:
+                continue
+            attachment = restorer.lookup(
+                namespace_digest=namespace_digest,
+                prompt_token_ids=self.tokens(
+                    seq, length=seq.prompt_length
+                ).tolist(),
+                sequence_id=global_id,
+            )
+            if attachment is not None:
+                self.record_attachment(global_id, attachment)
+
+    def finalize_frontiers(self, *, rank_ctx, logger=logging) -> None:
+        """Post-barrier: install every pending frontier; give back unused arenas."""
+        committer = self.trajectory_frontier_committer
+        if committer is None:
+            return
+        group_size, _group_rank, _is_leader = self.group_geometry(
+            decode_attn_tp_size=rank_ctx.decode_group_size,
+            rank=rank_ctx.rank,
+        )
+        if group_size <= 1:
+            return
+        try:
+            outcome = committer.finalize()
+        except Exception:
+            logger.exception(
+                "[TRAJECTORY_FRONTIER] Rank %s: finalizing the pass's frontier "
+                "records failed; previously committed frontiers are unchanged",
+                rank_ctx.rank,
+            )
+            return
+        self.clear_arena_payload()
+        if (
+            outcome.installed
+            or outcome.rolled_back_sequence_ids
+            or outcome.failed_sequence_ids
+        ):
+            logger.info(
+                "[TRAJECTORY_FRONTIER] Rank %s finalize: installed=%s "
+                "rolled_back=%s deduped=%s failed=%s dedup_total=%s",
+                rank_ctx.rank,
+                [item.session_key for item in outcome.installed],
+                list(outcome.rolled_back_sequence_ids),
+                list(outcome.deduped_sequence_ids),
+                list(outcome.failed_sequence_ids),
+                committer.dedup_skips(),
+            )
+
+    def resident_frontier_page_ids(
+        self,
+        *,
+        token_ids,
+        commit_tokens: int,
+        prefix_reuse,
+    ):
+        """Resident Host pages backing a committed prefix, per KV group."""
+        runtime = prefix_reuse.prefix_cache_runtime_config
+        coordinator = prefix_reuse.prefix_cache_coordinator
+        estimate = coordinator.estimate_lookup(
+            list(runtime.namespace_digest),
+            [int(token_id) for token_id in token_ids[: int(commit_tokens)]],
+        )
+        if int(estimate.common_cached_tokens) != int(commit_tokens):
+            return None
+        pages = {}
+        for span in estimate.materialization_spans:
+            pages[int(span.group_id)] = [
+                int(getattr(page, "page_id", page)) for page in span.pages
+            ]
+        if len(pages) != len(runtime.group_specs):
+            return None
+        return pages
+
+    def commit_frontier(
+        self,
+        *,
+        seq,
+        token_ids,
+        commit_tokens: int,
+        rank_ctx,
+        kv_state,
+        prefix_reuse,
+        core_engine=None,
+        parallel_manager=None,
+        logger=logging,
+    ):
+        """Snapshot the KDA slot into Host KV pages inside the retention transaction."""
+        pages = self.resident_frontier_page_ids(
+            token_ids=token_ids,
+            commit_tokens=commit_tokens,
+            prefix_reuse=prefix_reuse,
+        )
+        if pages is None:
+            logger.info(
+                "[%s] rank=%s seq=%s SKIPPED frontier commit: the coordinator "
+                "does not hold all %s committed tokens as resident pages in "
+                "every KV group",
+                self.FRONTIER_PREFIX,
+                rank_ctx.rank,
+                seq.global_idx,
+                int(commit_tokens),
+            )
+            return None
+        committer = self.get_or_build_committer(
+            rank_ctx=rank_ctx,
+            kv_state=kv_state,
+            prefix_reuse=prefix_reuse,
+            core_engine=core_engine,
+            parallel_manager=parallel_manager,
+        )
+        return committer.commit(
+            namespace_digest=prefix_reuse.prefix_cache_runtime_config.namespace_digest,
+            frontier_token_ids=token_ids[: int(commit_tokens)],
+            page_ids_by_group=pages,
+            owning_group_id=int(seq.decode_dp_group or 0),
+            sequence_id=seq.global_idx,
+            prompt_token_count=len(token_ids),
+        )
 
     def build_committer(
         self,
@@ -672,18 +1246,43 @@ class TrajectoryStore:
         self,
         uuids,
         *,
-        group_geometry: tuple,
-        get_committer: Callable[[], Any],
-        runtime,
         global_batch,
-        owns_host_kv: Callable[[Any], bool],
-        trajectory_tokens: Callable[..., Any],
+        rank_ctx=None,
+        kv_state=None,
+        prefix_reuse=None,
+        core_engine=None,
+        parallel_manager=None,
+        group_geometry: Optional[tuple] = None,
+        get_committer: Optional[Callable[[], Any]] = None,
+        runtime=None,
+        owns_host_kv: Optional[Callable[[Any], bool]] = None,
+        trajectory_tokens: Optional[Callable[..., Any]] = None,
     ) -> dict:
         """Pre-allocate each committing sequence's U-unit snapshot arena."""
+        if group_geometry is None:
+            group_geometry = self.group_geometry(
+                decode_attn_tp_size=rank_ctx.decode_group_size,
+                rank=rank_ctx.rank,
+            )
         group_size, _group_rank, is_leader = group_geometry
         if group_size <= 1 or not is_leader:
             return {}
-        committer = get_committer()
+        if runtime is None and prefix_reuse is not None:
+            runtime = prefix_reuse.prefix_cache_runtime_config
+        if owns_host_kv is None:
+            owns_host_kv = rank_ctx.owns_host_kv
+        if trajectory_tokens is None:
+            trajectory_tokens = self.tokens
+        if get_committer is None:
+            committer = self.get_or_build_committer(
+                rank_ctx=rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                core_engine=core_engine,
+                parallel_manager=parallel_manager,
+            )
+        else:
+            committer = get_committer()
         page_tokens = int(runtime.group_specs[0].raw_page_tokens)
         payload = {}
         for uuid in uuids:
@@ -724,20 +1323,32 @@ class TrajectoryStore:
         *,
         num_groups: int,
         enable_prefix_cache: bool,
-        runtime,
         global_batch,
-        commit_requested: Callable[[list], bool],
-        trajectory_tokens: Callable[..., Any],
-        rank: int,
+        rank_ctx=None,
+        prefix_reuse=None,
+        debug_values=None,
+        runtime=None,
+        commit_requested: Optional[Callable[[list], bool]] = None,
+        trajectory_tokens: Optional[Callable[..., Any]] = None,
+        rank: Optional[int] = None,
     ) -> dict:
         """Return ``{uuid: (owning_group, boundary_tokens)}`` for continuations."""
         index = self.trajectory_session_groups
         if not index or not enable_prefix_cache:
             return {}
+        if runtime is None and prefix_reuse is not None:
+            runtime = prefix_reuse.prefix_cache_runtime_config
         if runtime is None or self.trajectory_book is None:
             return {}
+        resolved_rank = rank_ctx.rank if rank is None and rank_ctx is not None else int(rank or 0)
+        if trajectory_tokens is None:
+            trajectory_tokens = self.tokens
         sequences = [global_batch.get_sequence(uuid) for uuid in sorted(uuids)]
-        if not commit_requested([seq for seq in sequences if seq is not None]):
+        if commit_requested is not None:
+            requested = commit_requested([seq for seq in sequences if seq is not None])
+        else:
+            requested = self.commit_requested(debug_values)
+        if not requested:
             return {}
         namespace_digest = runtime.namespace_digest
         residency = {}
@@ -758,7 +1369,7 @@ class TrajectoryStore:
                 continue
             if not 0 <= int(entry.owning_group_id) < int(num_groups):
                 raise RuntimeError(
-                    f"Rank {rank}: session {entry.session_key} is owned "
+                    f"Rank {resolved_rank}: session {entry.session_key} is owned "
                     f"by serve group {entry.owning_group_id}, which does not "
                     f"exist in a {int(num_groups)}-group world"
                 )
@@ -772,22 +1383,52 @@ class TrajectoryStore:
         self,
         local_indices,
         *,
-        local_to_uuid,
         global_batch,
-        prefix_states,
-        rank: int,
-        get_committer: Callable[[], Any],
-        get_restorer: Callable[[], Any],
+        seq_table=None,
+        local_to_uuid=None,
+        prefix_reuse=None,
+        prefix_states=None,
+        rank_ctx=None,
+        rank: Optional[int] = None,
+        kv_state=None,
+        core_engine=None,
+        parallel_manager=None,
+        get_committer: Optional[Callable[[], Any]] = None,
+        get_restorer: Optional[Callable[[], Any]] = None,
     ) -> None:
         """Follower side of the restore: this rank's units, leader's decision."""
         mirrored = self.trajectory_mirrored_restores
         if not mirrored:
             return
-        committer = get_committer()
-        restorer = get_restorer()
+        resolved_rank = rank_ctx.rank if rank is None and rank_ctx is not None else int(rank or 0)
+        if local_to_uuid is None and seq_table is not None:
+            local_to_uuid = seq_table.local_to_uuid
+        if prefix_states is None and prefix_reuse is not None:
+            prefix_states = prefix_reuse.prefix_sequence_states
+        committer = (
+            get_committer()
+            if get_committer is not None
+            else self.get_or_build_committer(
+                rank_ctx=rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                core_engine=core_engine,
+                parallel_manager=parallel_manager,
+            )
+        )
+        restorer = (
+            get_restorer()
+            if get_restorer is not None
+            else self.get_or_build_restorer(
+                rank_ctx=rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                core_engine=core_engine,
+            )
+        )
         if restorer is None:
             raise RuntimeError(
-                f"Rank {rank}: its serve-group leader mirrored "
+                f"Rank {resolved_rank}: its serve-group leader mirrored "
                 f"{len(mirrored)} trajectory restore(s) but this rank has no "
                 "restorer; the group's prefill would diverge"
             )
@@ -820,11 +1461,17 @@ class TrajectoryStore:
         self,
         local_indices,
         *,
-        local_to_uuid,
         global_batch,
-        prefix_states,
-        rank: int,
-        get_restorer: Callable[[], Any],
+        seq_table=None,
+        local_to_uuid=None,
+        prefix_reuse=None,
+        prefix_states=None,
+        rank_ctx=None,
+        rank: Optional[int] = None,
+        kv_state=None,
+        core_engine=None,
+        parallel_manager=None,
+        get_restorer: Optional[Callable[[], Any]] = None,
         get_committer: Optional[Callable[[], Any]] = None,
         restore_mirrored: Optional[Callable[[Any], None]] = None,
     ) -> None:
@@ -834,6 +1481,12 @@ class TrajectoryStore:
             FAIL_NO_RESTORE_SOURCE,
             TrajectoryPlannedRestoreFailed,
         )
+
+        resolved_rank = rank_ctx.rank if rank is None and rank_ctx is not None else int(rank or 0)
+        if local_to_uuid is None and seq_table is not None:
+            local_to_uuid = seq_table.local_to_uuid
+        if prefix_states is None and prefix_reuse is not None:
+            prefix_states = prefix_reuse.prefix_sequence_states
 
         for local_idx in local_indices:
             uuid = local_to_uuid.get(local_idx)
@@ -857,7 +1510,7 @@ class TrajectoryStore:
                         "holds neither its live attachment nor a mirrored "
                         "leader decision for it"
                     ),
-                    rank=rank,
+                    rank=resolved_rank,
                     sequence_id=global_id,
                     session_key="unknown",
                     boundary_tokens=planned,
@@ -866,26 +1519,41 @@ class TrajectoryStore:
             if restore_mirrored is not None:
                 restore_mirrored(local_indices)
             else:
-                if get_committer is None:
+                if get_committer is None and rank_ctx is None:
                     raise ValueError(
-                        "restore_frontiers requires get_committer when "
+                        "restore_frontiers requires get_committer or rank_ctx when "
                         "restore_mirrored is omitted"
                     )
                 self.restore_mirrored_units(
                     local_indices,
-                    local_to_uuid=local_to_uuid,
                     global_batch=global_batch,
+                    seq_table=seq_table,
+                    local_to_uuid=local_to_uuid,
+                    prefix_reuse=prefix_reuse,
                     prefix_states=prefix_states,
-                    rank=rank,
+                    rank_ctx=rank_ctx,
+                    rank=resolved_rank,
+                    kv_state=kv_state,
+                    core_engine=core_engine,
+                    parallel_manager=parallel_manager,
                     get_committer=get_committer,
                     get_restorer=get_restorer,
                 )
         if not self.trajectory_attachments:
             return
-        restorer = get_restorer()
+        restorer = (
+            get_restorer()
+            if get_restorer is not None
+            else self.get_or_build_restorer(
+                rank_ctx=rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                core_engine=core_engine,
+            )
+        )
         if restorer is None:
             raise RuntimeError(
-                f"Rank {rank}: {len(self.trajectory_attachments)} live "
+                f"Rank {resolved_rank}: {len(self.trajectory_attachments)} live "
                 "trajectory attachment(s) reached the restore seam but this "
                 "rank has no restorer; their planned rows would run without "
                 "their restored state"
@@ -909,7 +1577,7 @@ class TrajectoryStore:
                     detail="reached the restore seam with no planned restore",
                 )
                 raise RuntimeError(
-                    f"Rank {rank}: sequence {int(seq.global_idx)} reached "
+                    f"Rank {resolved_rank}: sequence {int(seq.global_idx)} reached "
                     "the trajectory restore with a live attachment its wave "
                     "plan never planned; the plan must decline it"
                 )
@@ -923,20 +1591,48 @@ class TrajectoryStore:
         self,
         local_sequence_ids,
         *,
-        group_geometry: tuple,
-        rank: int,
-        get_committer: Callable[[], Any],
-        local_to_uuid,
         global_batch,
-        runtime,
-        trajectory_tokens: Callable[..., Any],
+        rank_ctx=None,
+        seq_table=None,
+        kv_state=None,
+        prefix_reuse=None,
+        core_engine=None,
+        parallel_manager=None,
+        group_geometry: Optional[tuple] = None,
+        rank: Optional[int] = None,
+        get_committer: Optional[Callable[[], Any]] = None,
+        local_to_uuid=None,
+        runtime=None,
+        trajectory_tokens: Optional[Callable[..., Any]] = None,
         logger=logging,
     ) -> None:
         """Follower side of the commit boundary: write this rank's units."""
+        resolved_rank = rank_ctx.rank if rank is None and rank_ctx is not None else int(rank or 0)
+        if group_geometry is None:
+            group_geometry = self.group_geometry(
+                decode_attn_tp_size=rank_ctx.decode_group_size,
+                rank=resolved_rank,
+            )
         group_size, group_rank, is_leader = group_geometry
         if group_size <= 1 or is_leader or not self.trajectory_arena_payload:
             return
-        committer = get_committer()
+        if local_to_uuid is None and seq_table is not None:
+            local_to_uuid = seq_table.local_to_uuid
+        if runtime is None and prefix_reuse is not None:
+            runtime = prefix_reuse.prefix_cache_runtime_config
+        if trajectory_tokens is None:
+            trajectory_tokens = self.tokens
+        committer = (
+            get_committer()
+            if get_committer is not None
+            else self.get_or_build_committer(
+                rank_ctx=rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=prefix_reuse,
+                core_engine=core_engine,
+                parallel_manager=parallel_manager,
+            )
+        )
         for local_idx in local_sequence_ids:
             uuid = local_to_uuid.get(local_idx)
             seq = (
@@ -964,7 +1660,7 @@ class TrajectoryStore:
                     "[TRAJECTORY_FRONTIER] Rank %s group_rank=%s/%s FAILED to "
                     "write its snapshot units for sequence %s; the group's "
                     "frontier must not be installed",
-                    rank,
+                    resolved_rank,
                     group_rank,
                     group_size,
                     global_id,

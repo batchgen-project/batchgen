@@ -15,17 +15,14 @@ worker methods are compiled out of the module's AST onto a namespace of fakes,
 exactly as the other prefix-reuse unit tests do.
 """
 
-from tests.worker_method_source import attention_group_layout
+from pathlib import Path
+from types import SimpleNamespace
 import ast
-import copy
 import importlib.util
 import logging
 import random
 import sys
 import types
-from pathlib import Path
-from types import SimpleNamespace
-from typing import List, Optional
 
 import pytest
 
@@ -39,15 +36,15 @@ from batchgen.prefix_reuse.wave_plan import (
     validate_wave_prefix_plan,
 )
 from batchgen.sequence import SequenceEntry
-from tests.worker.worker_fakes import (
-    attach_identity,
-    attach_prefix_state,
-    attach_trajectory_state,
-)
+from batchgen.worker.admission.decode_entry import assign_decode_dp_groups
+from batchgen.worker.kv_capacity_state import KVCapacityState
+from batchgen.worker.prefill_mirror import mirror_group_host_kv
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
+from batchgen.worker.trajectory_store import TrajectoryStore
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-WORKER = _REPO_ROOT / "batchgen" / "batchgen_worker.py"
 
 
 def _load(name, relative_path):
@@ -352,56 +349,8 @@ def test_an_empty_map_is_falsy_and_resolves_nothing():
 
 
 # --------------------------------------------------------------------------- #
-#  Worker wiring
+#  Direct-owner wiring (mirror, residency, lookup, placement)
 # --------------------------------------------------------------------------- #
-
-
-def _worker_class():
-    tree = ast.parse(WORKER.read_text())
-    return next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-
-
-def _worker_method_node(name):
-    return next(
-        node
-        for node in _worker_class().body
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    )
-
-
-def _worker_methods(names, globals_=None):
-    wanted = [copy.deepcopy(_worker_method_node(name)) for name in names]
-    module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
-    namespace = {
-        "List": List,
-        "Optional": Optional,
-        "logging": _SilentLogging(),
-        "SequenceStatus": SimpleNamespace(
-            QUEUEING="QUEUEING", IN_PREFILL="IN_PREFILL", EVICTED="EVICTED",
-            COMPLETED="COMPLETED",
-        ),
-        **(globals_ or {}),
-    }
-    exec(compile(module, str(WORKER), "exec"), namespace)
-    return {name: namespace[name] for name in names}
-
-
-class _SilentLogging:
-    def info(self, *args, **kwargs):
-        pass
-
-    def warning(self, *args, **kwargs):
-        pass
-
-    def exception(self, *args, **kwargs):
-        pass
-
-    def debug(self, *args, **kwargs):
-        pass
 
 
 class _FakeView:
@@ -488,61 +437,75 @@ def _mirror_rank(
     fake_dist,
     registry=None,
 ):
-    """A fake worker holding only what the mirror + fold path reads."""
-    methods = _worker_methods(
-        [
-            "_mirror_group_host_kv",
-            "_owns_host_kv",
-            "_decode_attn_tp_size",
-            "_trajectory_group_geometry",
-            "_finalize_trajectory_frontiers",
-        ],
-        {"dist": fake_dist},
-    )
-    worker = SimpleNamespace(
-        parallel_manager=SimpleNamespace(attn_tp_size=attn_tp_size),
-        _server_layout=attention_group_layout(attn_tp_size),
-        global_batch=SimpleNamespace(get_sequence=seqs.get),
-        _prefill_pool_wave=None,
-        _host_views_by_group=lambda: {0: _FakeView({})},
-        _reserve_trajectory_arenas=lambda uuids: {},
-        _trajectory_restore_payload=lambda: {},
-        _adopt_mirrored_trajectory_arenas=lambda arenas: None,
-        # 方案甲: the mirror now carries the per-sequence KDA record arenas;
-        # these fakes model a deployment without recurrent state.
-        _recurrent_record_mirror_payload=lambda uuids: {},
-        _adopt_recurrent_record_mirror=lambda payload: None,
-    )
-    attach_identity(
-        worker,
-        rank=rank, world_size=world_size, local_world_size=world_size,
+    """Direct state owners for the mirror + fold path (no worker shell)."""
+    rank_ctx = RankContext(
+        rank=rank,
+        world_size=world_size,
+        local_rank=rank % world_size,
+        local_world_size=world_size,
         decode_group_size=attn_tp_size,
     )
-    attach_prefix_state(worker, prefix_sequence_states={})
-    attach_trajectory_state(
-        worker,
-        trajectory_session_groups=None,
-        trajectory_arena_payload={},
-        trajectory_mirrored_restores={},
-        trajectory_frontier_committer=(
-            None
-            if registry is None
-            else SimpleNamespace(
-                owns_registry=True,
-                registry=registry,
-                # The pre-publish finalize: nothing pending in these fakes.
-                finalize=lambda: SimpleNamespace(
-                    installed=(),
-                    rolled_back_sequence_ids=(),
-                    deduped_sequence_ids=(),
-                    failed_sequence_ids=(),
-                ),
-            )
+    prefix = PrefixReuseState(rank=rank, world_size=world_size)
+    traj = TrajectoryStore()
+    traj.trajectory_session_groups = None
+    traj.trajectory_arena_payload = {}
+    traj.trajectory_mirrored_restores = {}
+    traj.trajectory_frontier_committer = (
+        None
+        if registry is None
+        else SimpleNamespace(
+            owns_registry=True,
+            registry=registry,
+            finalize=lambda: SimpleNamespace(
+                installed=(),
+                rolled_back_sequence_ids=(),
+                deduped_sequence_ids=(),
+                failed_sequence_ids=(),
+            ),
+        )
+    )
+    pool = SimpleNamespace(get_sequence=seqs.get)
+
+    def _run_mirror(uuids, prefix_states, *, trajectory=False):
+        mirror_group_host_kv(
+            uuids=uuids,
+            prefix_states=prefix_states,
+            trajectory=trajectory,
+            group_size=attn_tp_size,
+            rank_ctx=rank_ctx,
+            global_batch=pool,
+            host_views={0: _FakeView({})},
+            wave=None,
+            prefix_state_owner=prefix,
+            traj_store=traj,
+            dist_module=fake_dist,
+            recurrent_record_mirror_payload=lambda u: traj.kda_mirror_payload(
+                u, global_batch=pool
+            ),
+            adopt_recurrent_record_mirror=lambda payload: traj.adopt_kda_mirror(
+                payload, rank_ctx=rank_ctx
+            ),
+            finalize_trajectory_frontiers=(
+                (lambda: traj.finalize_frontiers(rank_ctx=rank_ctx))
+                if trajectory
+                else None
+            ),
+            reserve_trajectory_arenas=(lambda _u: {}) if trajectory else None,
+            adopt_mirrored_trajectory_arenas=(
+                (lambda _a: None) if trajectory else None
+            ),
+        )
+
+    return SimpleNamespace(
+        rank=rank,
+        rank_ctx=rank_ctx,
+        _prefix=prefix,
+        _traj=traj,
+        _mirror_group_host_kv=_run_mirror,
+        _trajectory_group_geometry=lambda: traj.group_geometry(
+            decode_attn_tp_size=attn_tp_size, rank=rank
         ),
     )
-    for name, function in methods.items():
-        setattr(worker, name, types.MethodType(function, worker))
-    return worker
 
 
 def test_every_rank_folds_every_leaders_summary_on_the_mirror(stub_modules):
@@ -721,70 +684,73 @@ def _assign_worker(
     tokens_by_uuid,
     debug=None,
 ):
-    methods = _worker_methods(
-        [
-            "_assign_decode_dp_groups",
-            "_trajectory_session_residency",
-            "_trajectory_commit_requested",
-            "_debug_values",
-            "_decode_attn_tp_size",
-            "_pack_decode_dp_groups_for_sharing",
-            "_prefix_rank_packing_mode",
-            # Placement scores with the server mode's prefill token cap.
-            "_server_prefill_token_cap",
-            "_server_prefill_moe_mode",
-        ]
-    )
-    worker = SimpleNamespace(
-        parallel_manager=SimpleNamespace(attn_tp_size=attn_tp_size),
-        _server_layout=attention_group_layout(attn_tp_size),
-        # The real GlobalBatch is iterable AND resolves by uuid; a
-        # SimpleNamespace cannot route dunder lookups, so the batch is its own
-        # small fake.
-        global_batch=_FakeBatch(seqs),
-        enable_prefix_cache=True,
-        prefix_cache_runtime_config=SimpleNamespace(
-            namespace_digest=NAMESPACE,
-            group_specs=[SimpleNamespace(raw_page_tokens=PAGE_TOKENS)],
-        ),
-        engine_config=SimpleNamespace(Module_Batching_Config=SimpleNamespace(
-            prefill_micro_batch_token_cap=1024,
-        )),
-        # Startup resolved the server prefill mode: every wave is streamed.
-        _server_prefill_moe_mode_resolved=("streamed",),
-        _cached_prefix_rank_cost_profile=lambda disabled: None,
-        _prefix_rank_cost_profile_disabled=lambda seqs: False,
-        # The server's debug state as adopted: ``debug`` when a test passes
-        # one, else the state the test's sequences were built for.
-        _debug_state_values=(
-            debug if debug is not None
-            else next(iter(seqs.values())).test_server_debug
-        ),
-        args=SimpleNamespace(
-            prefix_rank_assignment_mode="packing_v2", prefix_rank_cost_profile="on"
-        ),
-        # Residency selects the real packer without the packing_v2 flag.
-        _prefill_prefix_pool_enabled=lambda: False,
-        _trajectory_tokens=lambda seq, length=None: _FakeTokens(
-            tokens_by_uuid[seq.uuid][: length if length else None]
-        ),
-    )
-    attach_identity(
-        worker,
-        rank=0, world_size=world_size, local_world_size=world_size,
+    rank_ctx = RankContext(
+        rank=0,
+        world_size=world_size,
+        local_rank=0,
+        local_world_size=world_size,
         decode_group_size=attn_tp_size,
     )
-    attach_trajectory_state(
-        worker,
-        trajectory_book=SimpleNamespace(
-            has_sequence=lambda uuid: uuid in tokens_by_uuid
-        ),
-        trajectory_session_groups=index,
-        trajectory_restorer=None,
+    pool = _FakeBatch(seqs)
+    prefix = PrefixReuseState(rank=0, world_size=world_size)
+    prefix.update_prefix_cache_state(
+        runtime_config=SimpleNamespace(
+            namespace_digest=NAMESPACE,
+            group_specs=[SimpleNamespace(raw_page_tokens=PAGE_TOKENS)],
+        )
     )
-    for name, function in methods.items():
-        setattr(worker, name, types.MethodType(function, worker))
-    return worker
+    traj = TrajectoryStore()
+    traj.trajectory_book = SimpleNamespace(
+        has_sequence=lambda uuid: uuid in tokens_by_uuid
+    )
+    traj.trajectory_session_groups = index
+    traj.trajectory_restorer = None
+    traj.tokens = lambda seq, start=0, length=None, dtype=None: _FakeTokens(
+        tokens_by_uuid[seq.uuid][start : (start + length if length else None)]
+    )
+    debug_values = (
+        debug if debug is not None else next(iter(seqs.values())).test_server_debug
+    )
+
+    state = SimpleNamespace(
+        rank_ctx=rank_ctx,
+        global_batch=pool,
+        _prefix=prefix,
+        _traj=traj,
+        _debug_values=debug_values,
+        _pack_override=None,
+    )
+
+    def _session_residency(uuids, *, num_groups):
+        return traj.session_residency(
+            uuids,
+            num_groups=num_groups,
+            enable_prefix_cache=True,
+            global_batch=pool,
+            rank_ctx=rank_ctx,
+            prefix_reuse=prefix,
+            debug_values=debug_values,
+        )
+
+    def _assign_groups(uuids):
+        assign_decode_dp_groups(
+            uuids,
+            pool,
+            rank_ctx=rank_ctx,
+            traj_store=traj,
+            prefix_reuse=prefix,
+            enable_prefix_cache=True,
+            debug_values=debug_values,
+            get_cost_profile=None,
+            chunk_tokens=1024,
+            prefix_enabled=False,
+            packing_mode=True,
+            pack_for_sharing=state._pack_override,
+        )
+
+    state._trajectory_session_residency = _session_residency
+    state._assign_decode_dp_groups = _assign_groups
+    return state
 
 
 class _FakeBatch:
@@ -1033,7 +999,7 @@ def test_no_residency_and_no_packing_keeps_existing_path(stub_modules):
     def must_not_pack(*args, **kwargs):
         pytest.fail("no residency and no packing_v2 must keep the existing path")
 
-    worker._pack_decode_dp_groups_for_sharing = must_not_pack
+    worker._pack_override = must_not_pack
     worker._assign_decode_dp_groups(list(seqs))
     assert seqs["seq0"].decode_dp_group == 0
 
@@ -1050,18 +1016,26 @@ def test_offgroup_continuations_miss_and_pool_full_prefix_once(stub_modules, cap
     offgroup = sorted(uuid for uuid, seq in seqs.items() if seq.decode_dp_group == 1)
     assert len(offgroup) >= 2
 
-    # The real worker looks only in the serving group's registry. A fresh
+    # Direct-owner lookup only probes the serving group's registry. A fresh
     # off-group registry misses at lookup, before any attachment can exist.
     local_restorer = TrajectoryRestorer(
         rank=2, committer=SimpleNamespace(registry=_registry()),
         arena_reader=None, state_writer=None, attention_group_size=2,
     )
-    lookup = _worker_methods(["_lookup_trajectory_frontiers"])["_lookup_trajectory_frontiers"]
-    worker._get_trajectory_restorer = lambda: local_restorer
-    worker._owns_host_kv = lambda seq: seq.decode_dp_group == 1
+    worker._traj.trajectory_frontier_committer = SimpleNamespace(registry=_registry())
+    worker._traj.trajectory_restorer = local_restorer
     worker._traj.trajectory_attachments = {}
+    group1_rank_ctx = RankContext(
+        rank=2, world_size=4, local_rank=2, local_world_size=4, decode_group_size=2
+    )
     with caplog.at_level(logging.INFO):
-        lookup(worker, offgroup)
+        worker._traj.lookup_frontiers(
+            offgroup,
+            rank_ctx=group1_rank_ctx,
+            global_batch=worker.global_batch,
+            kv_state=KVCapacityState(),
+            prefix_reuse=worker._prefix,
+        )
     assert worker._traj.trajectory_attachments == {}
     assert local_restorer.counters()["trajectory_hits"] == 0
     assert local_restorer.counters()["trajectory_lookups"] == len(offgroup)

@@ -31,11 +31,17 @@ MODULE_CONTRACT = {
         "batchgen.worker.admission.boundary_planner",
         "batchgen.worker.admission.plan",
         "batchgen.worker.decode_engine",
+        "batchgen.worker.deferred_readback",
         "batchgen.worker.indexing",
         "batchgen.worker.kda_lifecycle",
         "batchgen.worker.kv_capacity_engine",
     ),
     "reads": (
+        "async_dma.clear_async_load_tensors",
+        "async_dma.register_async_load",
+        "async_dma.require_no_pending_async_load",
+        "async_dma.update_async_load_task",
+        "boundary_planner.plan",
         "completion.gather_completed_tokens",
         "completion.report_completion",
         "ctx.chunk_sizer",
@@ -66,6 +72,8 @@ MODULE_CONTRACT = {
         "decisions.new_load_uuids",
         "decisions.onhold_uuids",
         "decisions.seqs_needing_extension",
+        "decode_state.boundary_count",
+        "decode_state.decode_tokens_unread",
         "global_seq_state.get",
         "gpu_manager.export_active_sequence_page_counts",
         "gpu_manager.free_pages_for_sequences",
@@ -73,20 +81,7 @@ MODULE_CONTRACT = {
         "gpu_manager.get_stats",
         "gpu_manager.is_initialized",
         "gpu_manager.rebuild_page_table",
-        "kv_capacity_engine._allocate_gpu_pages_with_host_identity",
-        "kv_capacity_engine._collective_gpu_kv_allocation_preflight",
-        "kv_capacity_engine._collective_host_kv_growth_capacity_ok",
-        "kv_capacity_engine._extend_gpu_kv_allocation",
-        "kv_capacity_engine._get_effective_chunk_size",
-        "kv_capacity_engine._host_views_by_group",
-        "kv_capacity_engine._launch_dual_host_kv_load",
-        "kv_capacity_engine._mirror_group_host_page_tables",
-        "kv_capacity_engine._prepare_dual_kv_load_pointers",
-        "kv_capacity_engine._reclaim_host_prefix_pages_for_growth",
-        "kv_capacity_engine._release_gpu_kv_pages",
-        "kv_capacity_engine._release_host_kv_pages_for_batch",
-        "kv_capacity_engine._release_kda_state_slots",
-        "kv_capacity_engine._release_prefix_cache_attachments",
+        "rank_sync.sync_decode_moe_rank_counts",
         "worker_view.async_load_layer_paged_kv_to_device",
         "worker_view.grow_pages_for_sequences",
         "worker_view.release_sequence_pages",
@@ -115,7 +110,7 @@ import logging
 import time
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -178,9 +173,11 @@ class BoundaryExecutor:
         boundary_start: float,
         t0: float,
         *,
-        register_async_load: Callable[[object, object], None],
+        register_async_load: Optional[Callable[[object, object], None]] = None,
         upgrade_async_load: Optional[Callable[[object], None]] = None,
+        async_dma: Optional[Any] = None,
         kv_capacity_engine: KVCapacityEngine | None = None,
+        kv_engine: KVCapacityEngine | None = None,
     ):
         """Carry out the broadcast boundary decisions on this rank.
 
@@ -194,10 +191,14 @@ class BoundaryExecutor:
         With ``upgrade_async_load``, register the primary half before launching
         the auxiliary half, then replace the task with the completed pair.
         """
-        kv = kv_capacity_engine
+        kv = kv_engine if kv_engine is not None else kv_capacity_engine
         if kv is None:
             from batchgen.worker.kv_capacity_engine import KVCapacityEngine
             kv = KVCapacityEngine()
+        if register_async_load is None and async_dma is not None:
+            register_async_load = async_dma.register_async_load
+            if upgrade_async_load is None:
+                upgrade_async_load = async_dma.update_async_load_task
         async_load_tensors = None
         # ========== PHASE 4: EXECUTE DECISIONS LOCALLY ==========
         # All ranks execute the same decisions, but only operate on locally-owned sequences
@@ -861,15 +862,173 @@ class BoundaryExecutor:
 
 
 def page_boundary_fast(
-    ctx, decode_uuids, batch, gpu_manager, pending_async_load_task,
-    pending_load_uuids, pending_load_local_indices, pending_load_global_ids, *,
-    timing, kv_capacity_engine, require_decode_tokens_read, wait_pending_kv_append_tasks,
-    finalize_async_load_minimal, rebuild_page_table_for_batch,
-    plan_boundary, apply_boundary_decisions, sync_decode_moe_rank_counts,
-    advance_boundary_count, check_host_kv_watermark_trigger,
+    ctx,
+    decode_uuids,
+    batch,
+    gpu_manager,
+    pending_async_load_task,
+    pending_load_uuids,
+    pending_load_local_indices,
+    pending_load_global_ids,
+    *,
+    timing,
+    kv_engine=None,
+    kv_capacity_engine=None,
+    decode_state=None,
+    kv_state=None,
+    async_dma=None,
+    rank_sync=None,
+    phase_runtime=None,
+    boundary_planner=None,
+    boundary_executor=None,
+    completion: Optional[CompletionIO] = None,
+    is_sequence_completed: Optional[Callable] = None,
+    query_book=None,
+    phase_state=None,
+    attn_wrapper=None,
+    enable_decode_preemption: bool = False,
+    host_kv_watermark: int = 0,
+    require_decode_tokens_read=None,
+    wait_pending_kv_append_tasks=None,
+    finalize_async_load_minimal=None,
+    rebuild_page_table_for_batch=None,
+    plan_boundary=None,
+    apply_boundary_decisions=None,
+    sync_decode_moe_rank_counts=None,
+    advance_boundary_count=None,
+    check_host_kv_watermark_trigger=None,
 ):
-    """Dispatch a boundary using the phase's index maps and capacity engine."""
+    """Dispatch a boundary using direct single-writer state owners."""
     from batchgen.worker.decode_engine import dispatch_page_boundary
+    from batchgen.worker.deferred_readback import DeferredTokenReadbackError
+
+    kv = kv_engine if kv_engine is not None else kv_capacity_engine
+    if kv is None:
+        from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+        kv = KVCapacityEngine(kv_state)
+
+    if require_decode_tokens_read is None:
+        def require_decode_tokens_read(where: str) -> None:
+            if decode_state is not None and decode_state.decode_tokens_unread:
+                raise DeferredTokenReadbackError(
+                    f"Rank {ctx.facts.rank}: {where} needs this rank's host "
+                    "tokens, but the last decode step's sampled-token readback "
+                    "is still pending; drain it before calling here"
+                )
+
+    if wait_pending_kv_append_tasks is None:
+        def wait_pending_kv_append_tasks(**kwargs):
+            return kv._wait_pending_kv_append_tasks(
+                ctx, async_dma=async_dma, **kwargs
+            )
+
+    if finalize_async_load_minimal is None:
+        def finalize_async_load_minimal(
+            task, p_uuids, p_local, p_global, cur_uuids, cur_batch, gpu_mgr
+        ):
+            return kv._finalize_async_load_minimal(
+                ctx,
+                task,
+                p_uuids,
+                p_local,
+                p_global,
+                cur_uuids,
+                cur_batch,
+                gpu_mgr,
+                query_book,
+                on_async_load_complete=async_dma.clear_async_load_tensors,
+            )
+
+    if rebuild_page_table_for_batch is None:
+        def rebuild_page_table_for_batch(cur_batch, gpu_mgr):
+            return kv.rebuild_page_table_for_batch(
+                cur_batch,
+                gpu_mgr,
+                rank=ctx.facts.rank,
+                global_batch=ctx.sched.pool,
+                phase_state=phase_state,
+                attn_wrapper=attn_wrapper,
+                seq_table=ctx.sched.seq_table,
+            )
+
+    if plan_boundary is None:
+        planner = boundary_planner
+        if planner is None:
+            from batchgen.worker.admission.boundary_planner import BoundaryPlanner
+            planner = BoundaryPlanner()
+
+        def plan_boundary(cur_uuids, gpu_mgr, cur_timing, t0):
+            return planner.plan(
+                ctx,
+                is_sequence_completed,
+                int(getattr(phase_runtime, "decode_padding_bsz", 0) or 0),
+                cur_uuids,
+                gpu_mgr,
+                cur_timing,
+                t0,
+                kv_engine=kv,
+                phase_runtime=phase_runtime,
+                kv_state=kv_state,
+            )
+
+    if apply_boundary_decisions is None:
+        executor = boundary_executor if boundary_executor is not None else BoundaryExecutor()
+
+        def apply_boundary_decisions(
+            decisions,
+            cur_uuids,
+            cur_batch,
+            gpu_mgr,
+            worker_view,
+            global_seq_state,
+            chunk_size,
+            cur_timing,
+            boundary_start,
+            t0,
+        ):
+            async_dma.require_no_pending_async_load()
+            *outcome, _ = executor.apply(
+                ctx,
+                completion,
+                decisions,
+                cur_uuids,
+                cur_batch,
+                gpu_mgr,
+                worker_view,
+                global_seq_state,
+                chunk_size,
+                cur_timing,
+                boundary_start,
+                t0,
+                async_dma=async_dma,
+                kv_engine=kv,
+            )
+            return tuple(outcome)
+
+    if sync_decode_moe_rank_counts is None:
+        def sync_decode_moe_rank_counts(cur_batch, *, reason: str):
+            return rank_sync.sync_decode_moe_rank_counts(
+                ctx, cur_batch, reason=reason, decode_state=decode_state
+            )
+
+    if advance_boundary_count is None:
+        def advance_boundary_count() -> int:
+            decode_state.boundary_count += 1
+            return decode_state.boundary_count
+
+    if check_host_kv_watermark_trigger is None:
+        def check_host_kv_watermark_trigger() -> bool:
+            return kv._check_host_kv_watermark_trigger(
+                rank=ctx.facts.rank,
+                local_rank=ctx.facts.local_rank,
+                world_size=ctx.facts.world_size,
+                enable_decode_preemption=enable_decode_preemption,
+                enable_host_kv_eviction=ctx.facts.enable_host_kv_eviction,
+                host_kv_watermark=host_kv_watermark,
+                pool=ctx.sched.pool,
+                _get_host_kv_utilization=lambda: kv._get_host_kv_utilization(ctx),
+                _credit_reclaimable_prefix_pages=lambda stats: kv._credit_reclaimable_prefix_pages(ctx, stats),
+            )
 
     indices = _index_request(ctx)
     outcome = dispatch_page_boundary(
@@ -897,7 +1056,7 @@ def page_boundary_fast(
         sync_decode_moe_rank_counts=sync_decode_moe_rank_counts,
         get_local_indices_for_uuids=partial(IndexManager.get_local_indices_for_uuids, indices),
         advance_boundary_count=advance_boundary_count,
-        get_effective_chunk_size=partial(kv_capacity_engine._get_effective_chunk_size, ctx),
+        get_effective_chunk_size=partial(kv._get_effective_chunk_size, ctx),
         check_host_kv_watermark_trigger=check_host_kv_watermark_trigger,
         timing=timing,
     )

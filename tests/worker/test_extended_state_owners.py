@@ -62,3 +62,41 @@ def test_prefix_reuse_state_extensions():
     )
     assert pref_state.prefix_cache_coordinator == "coord-obj"
     assert pref_state.prefix_cache_debug_stats == {"hits": 5}
+
+
+def test_trajectory_store_direct_owner_kda_and_frontier_helpers():
+    from types import SimpleNamespace
+    from batchgen.sequence import SequenceBatch, SequenceEntry
+    from batchgen.worker.rank_context import RankContext
+
+    reserved = []
+    rolled = []
+    adopted = []
+    retained = []
+    store = SimpleNamespace(
+        record_pages=3,
+        reserve=reserved.append,
+        rollback_reserved=rolled.extend,
+        mirror_payload=lambda gids: {gid: {"pages": [1]} for gid in gids},
+        adopt=adopted.append,
+        retain_written=lambda: retained.append(1),
+    )
+    traj = TrajectoryStore()
+    traj.kda_record_store = store
+
+    pool = SequenceBatch()
+    pool.add_sequence(SequenceEntry(uuid="s1", global_idx=11, prompt_length=8, max_decode_length=4))
+    rank_ctx = RankContext(
+        rank=0, world_size=2, local_rank=0, local_world_size=2, decode_group_size=2
+    )
+
+    assert traj.kda_record_pages_per_sequence() == 3
+    traj.reserve_kda_records(["s1"], global_batch=pool)
+    assert reserved == [11]
+    assert traj.kda_mirror_payload(["s1"], global_batch=pool) == {11: {"pages": [1]}}
+    traj.adopt_kda_mirror({11: {"pages": [1]}}, rank_ctx=rank_ctx)
+    assert adopted == [{11: {"pages": [1]}}]
+    traj.retain_written_kda_records()
+    assert retained == [1]
+    traj.rollback_kda_record_reservations([11])
+    assert rolled == [11]
