@@ -25,10 +25,19 @@ import logging
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields
-from typing import Any, Dict, List, Optional, Set, Tuple, cast
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from batchgen.server.intake_pool import IntakeEntry, IntakePool, Priority
+from batchgen.server.intake_pool import (
+    IntakeEntry,
+    IntakePool,
+    Priority,
+    _require_non_empty_str,
+    _require_non_negative_int,
+    _require_type,
+    _wire_list,
+    _wire_object,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,44 +65,6 @@ class BatchTracker:
     @property
     def pending_requests(self) -> int:
         return self.total_requests - self.completed_requests - self.failed_requests
-
-
-def _require_type(name: str, value: Any, expected: type) -> None:
-    if type(value) is not expected:
-        raise TypeError(
-            f"{name} must be {expected.__name__}, got {type(value).__name__}"
-        )
-
-
-def _require_non_negative_int(name: str, value: Any) -> None:
-    _require_type(name, value, int)
-    if value < 0:
-        raise ValueError(f"{name} must be non-negative, got {value}")
-
-
-def _require_non_empty_str(name: str, value: Any) -> None:
-    _require_type(name, value, str)
-    if not value:
-        raise ValueError(f"{name} must be a non-empty string")
-
-
-def _wire_object(cls: type, data: Any) -> Dict[str, Any]:
-    if not isinstance(data, Mapping):
-        raise TypeError(f"{cls.__name__} requires a mapping")
-    raw = cast(Mapping[Any, Any], data)
-    values: Dict[Any, Any] = dict(raw)
-    expected = {f.name for f in fields(cls)}
-    if values.keys() != expected:
-        raise ValueError(
-            f"{cls.__name__}: missing {sorted(expected - values.keys())}, "
-            f"unexpected {sorted(str(k) for k in (values.keys() - expected))}"
-        )
-    return cast(Dict[str, Any], values)
-
-
-def _wire_list(name: str, value: Any) -> list[Any]:
-    _require_type(name, value, list)
-    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,6 +404,17 @@ class SchedulingPool:
         with self._lock:
             return self._batch_trackers.get(batch_id)
 
+    def set_batch_error(self, batch_id: str, error: Optional[str]) -> bool:
+        """Record or clear a fatal error on a tracked batch under the pool lock."""
+        if error is not None:
+            _require_type("error", error, str)
+        with self._lock:
+            tracker = self._batch_trackers.get(batch_id)
+            if tracker is None:
+                return False
+            tracker.error = error
+            return True
+
     def remove_batch_tracker(self, batch_id: str) -> Optional[BatchTracker]:
         """Remove and return a batch tracker (e.g., after batch completes).
 
@@ -497,26 +479,35 @@ class SchedulingPool:
             )
             active_slot_ids = tuple(slot_id for slot_id, _ in active_pairs)
             active_request_ids = tuple(request_id for _, request_id in active_pairs)
-            batches = tuple(
-                BatchTrackerSnapshot(
-                    batch_id=tracker.batch_id,
-                    priority=tracker.priority,
-                    total_requests=tracker.total_requests,
-                    completed_requests=tracker.completed_requests,
-                    failed_requests=tracker.failed_requests,
-                    pending_requests=tracker.pending_requests,
-                    is_complete=tracker.is_complete,
-                    is_failed=tracker.is_failed,
-                    error=tracker.error,
+            batch_snaps: List[BatchTrackerSnapshot] = []
+            for _, tracker in sorted(self._batch_trackers.items()):
+                # Read each primitive field once and derive pending/is_complete/is_failed
+                # from those locals so concurrent unlocked tracker mutations (e.g. setting
+                # tracker.error) can never cause torn-read invariant violations.
+                total = tracker.total_requests
+                completed = tracker.completed_requests
+                failed = tracker.failed_requests
+                error = tracker.error
+                pending = total - completed - failed
+                batch_snaps.append(
+                    BatchTrackerSnapshot(
+                        batch_id=tracker.batch_id,
+                        priority=tracker.priority,
+                        total_requests=total,
+                        completed_requests=completed,
+                        failed_requests=failed,
+                        pending_requests=pending,
+                        is_complete=pending == 0,
+                        is_failed=error is not None,
+                        error=error,
+                    )
                 )
-                for _, tracker in sorted(self._batch_trackers.items())
-            )
             return SchedulingPoolSnapshot(
                 max_slots=self._capacity,
                 free_slot_ids=free_slot_ids,
                 active_slot_ids=active_slot_ids,
                 active_request_ids=active_request_ids,
-                batches=batches,
+                batches=tuple(batch_snaps),
             )
 
     def __repr__(self) -> str:

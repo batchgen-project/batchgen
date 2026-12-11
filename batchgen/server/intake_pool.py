@@ -144,7 +144,9 @@ class IntakePoolSnapshot:
     """Immutable pure-data snapshot of IntakePool queues and batch counters.
 
     ``max_capacity == 0`` matches ``IntakePool``'s unlimited mode; positive
-    values strictly bound ``len(high_queue_request_ids) + len(normal_queue_request_ids)``.
+    values record the ``submit_batch()`` admission limit, which live queued
+    requests may temporarily exceed when drained entries are requeued during
+    quiesce.
     """
 
     max_capacity: int
@@ -179,10 +181,6 @@ class IntakePoolSnapshot:
             total_remaining += batch.remaining_in_intake
 
         total_queued = len(self.high_queue_request_ids) + len(self.normal_queue_request_ids)
-        if self.max_capacity > 0 and total_queued > self.max_capacity:
-            raise ValueError(
-                f"queued requests ({total_queued}) exceed max_capacity ({self.max_capacity})"
-            )
         if total_remaining != total_queued:
             raise ValueError(
                 f"sum(remaining_in_intake) ({total_remaining}) != queued requests ({total_queued})"
@@ -305,16 +303,28 @@ class IntakePool:
             logger.info(f"[INTAKE] Drained {len(result)} entries (remaining: {remaining}/{self._max_capacity})")
         return result
 
-    def requeue(self, entry: IntakeEntry) -> None:
-        """Put one selected entry back when quiesce wins the send race."""
+    def requeue(self, entry: IntakeEntry) -> bool:
+        """Put one selected entry back when quiesce wins the send race.
+
+        Returns True if the entry was requeued, or False if its batch has
+        already been removed from the intake pool (dropping the stale entry
+        instead of reinserting an orphan).
+        """
         with self._lock:
             info = self._batch_info.get(entry.batch_id)
-            if info is not None:
-                info.remaining_in_intake += 1
+            if info is None:
+                logger.debug(
+                    "[INTAKE] Dropping stale requeue of %s: batch %s no longer tracked",
+                    entry.request_id,
+                    entry.batch_id,
+                )
+                return False
+            info.remaining_in_intake += 1
             if entry.priority == Priority.HIGH:
                 self._high.appendleft(entry)
             else:
                 self._normal.appendleft(entry)
+            return True
 
     def is_empty(self) -> bool:
         with self._lock:
@@ -335,9 +345,11 @@ class IntakePool:
             return self._batch_info.get(batch_id)
 
     def remove_batch_info(self, batch_id: str) -> None:
-        """Clean up batch tracking info after batch is finalized."""
+        """Clean up batch tracking info (and any still-queued entries) after finalization."""
         with self._lock:
-            self._batch_info.pop(batch_id, None)
+            info = self._batch_info.pop(batch_id, None)
+            if info is not None and info.remaining_in_intake > 0:
+                self._purge_batch_entries_locked(batch_id)
 
     def remove_batch_entries(self, batch_id: str) -> int:
         """Drop every queued entry of *batch_id*; return how many were dropped.
@@ -347,12 +359,7 @@ class IntakePool:
         than left for the drain to admit to a later worker generation.
         """
         with self._lock:
-            removed = 0
-            for name in ("_high", "_normal"):
-                entries: Deque[IntakeEntry] = getattr(self, name)
-                kept = deque(e for e in entries if e.batch_id != batch_id)
-                removed += len(entries) - len(kept)
-                setattr(self, name, kept)
+            removed = self._purge_batch_entries_locked(batch_id)
             info = self._batch_info.get(batch_id)
             if info is not None:
                 info.remaining_in_intake = 0
@@ -380,6 +387,16 @@ class IntakePool:
             )
 
     # -------------------- Internal --------------------
+
+    def _purge_batch_entries_locked(self, batch_id: str) -> int:
+        """Drop every queued entry of *batch_id*. Caller must hold _lock."""
+        removed = 0
+        for name in ("_high", "_normal"):
+            entries: Deque[IntakeEntry] = getattr(self, name)
+            kept = deque(e for e in entries if e.batch_id != batch_id)
+            removed += len(entries) - len(kept)
+            setattr(self, name, kept)
+        return removed
 
     def _decrement_batch_remaining(self, batch_id: str) -> None:
         """Decrement remaining count for a batch. Caller must hold _lock."""

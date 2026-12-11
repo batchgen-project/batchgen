@@ -235,7 +235,7 @@ def test_intake_pool_lifecycle_priority_partial_drain_requeue_and_cancel() -> No
     )
 
     # Requeue one HIGH entry back to head of HIGH queue.
-    pool.requeue(drained[1])
+    assert pool.requeue(drained[1]) is True
     snap3 = pool.export_snapshot()
     assert snap3.high_queue_request_ids == ("req-1@b_high",)
     assert snap3.normal_queue_request_ids == ("req-1@b_norm", "req-2@b_norm")
@@ -271,6 +271,74 @@ def test_intake_pool_unlimited_capacity_snapshot() -> None:
     snap = pool.export_snapshot()
     assert snap.max_capacity == 0
     assert snap.normal_queue_request_ids == ("req-0@b0", "req-1@b0")
+    assert IntakePoolSnapshot.from_dict(json.loads(json.dumps(snap.to_dict()))) == snap
+
+
+def test_intake_requeue_after_batch_removal_drops_stale_entry_and_exports() -> None:
+    """Failed-batch purge followed by quiesce requeue never orphans entries."""
+    pool = IntakePool(max_capacity=10)
+    assert pool.submit_batch("b_fail", _make_entries("b_fail", 2, Priority.HIGH), Priority.HIGH)
+    assert pool.submit_batch("b_live", _make_entries("b_live", 1, Priority.NORMAL), Priority.NORMAL)
+
+    drained = pool.drain(2)
+    assert [e.request_id for e in drained] == ["req-0@b_fail", "req-1@b_fail"]
+
+    # Simulate _discard_failed_batch purging b_fail before quiesce requeues drained entries.
+    assert pool.remove_batch_entries("b_fail") == 0
+    pool.remove_batch_info("b_fail")
+
+    for entry in reversed(drained):
+        assert pool.requeue(entry) is False
+
+    snap = pool.export_snapshot()
+    assert snap == IntakePoolSnapshot(
+        max_capacity=10,
+        high_queue_request_ids=(),
+        normal_queue_request_ids=("req-0@b_live",),
+        batches=(IntakeBatchSnapshot("b_live", Priority.NORMAL, 1, 1),),
+    )
+    assert IntakePoolSnapshot.from_dict(json.loads(json.dumps(snap.to_dict()))) == snap
+
+    # Inter-lock race: requeue runs between remove_batch_entries and remove_batch_info.
+    assert pool.submit_batch("b_race", _make_entries("b_race", 2, Priority.HIGH), Priority.HIGH)
+    raced = pool.drain(1)
+    assert pool.remove_batch_entries("b_race") == 1
+    assert pool.requeue(raced[0]) is True
+    mid_snap = pool.export_snapshot()
+    assert mid_snap.high_queue_request_ids == ("req-0@b_race",)
+    pool.remove_batch_info("b_race")
+    after_snap = pool.export_snapshot()
+    assert after_snap.high_queue_request_ids == ()
+    assert [b.batch_id for b in after_snap.batches] == ["b_live"]
+    assert IntakePoolSnapshot.from_dict(json.loads(json.dumps(after_snap.to_dict()))) == after_snap
+
+
+def test_intake_requeue_may_temporarily_exceed_max_capacity_and_exports() -> None:
+    """Drain -> fill to max_capacity -> quiesce requeue temporarily exceeds max_capacity."""
+    pool = IntakePool(max_capacity=2)
+    assert pool.submit_batch("b1", _make_entries("b1", 2, Priority.HIGH), Priority.HIGH)
+    drained = pool.drain(2)
+    assert pool.size() == 0
+
+    # Fill the pool back to max_capacity with a new batch before quiesce requeues b1.
+    assert pool.submit_batch("b2", _make_entries("b2", 2, Priority.NORMAL), Priority.NORMAL)
+    for entry in reversed(drained):
+        assert pool.requeue(entry) is True
+
+    assert pool.size() == 4
+    # New submissions remain rejected while pool is at/above max_capacity.
+    assert not pool.submit_batch("b3", _make_entries("b3", 1, Priority.NORMAL), Priority.NORMAL)
+
+    snap = pool.export_snapshot()
+    assert snap == IntakePoolSnapshot(
+        max_capacity=2,
+        high_queue_request_ids=("req-0@b1", "req-1@b1"),
+        normal_queue_request_ids=("req-0@b2", "req-1@b2"),
+        batches=(
+            IntakeBatchSnapshot("b1", Priority.HIGH, 2, 2),
+            IntakeBatchSnapshot("b2", Priority.NORMAL, 2, 2),
+        ),
+    )
     assert IntakePoolSnapshot.from_dict(json.loads(json.dumps(snap.to_dict()))) == snap
 
 
@@ -489,9 +557,10 @@ def test_invalid_intake_snapshots_fail_loud() -> None:
     # Duplicate request ID across high and normal queues.
     with pytest.raises(ValueError, match="duplicate request_id"):
         replace(valid_pool, high_queue_request_ids=("r1",), normal_queue_request_ids=("r1",))
-    # Queue length exceeds bounded max_capacity.
-    with pytest.raises(ValueError, match="exceed max_capacity"):
-        replace(valid_pool, max_capacity=1)
+    # Queued count temporarily exceeding max_capacity (after quiesce requeue) is allowed.
+    over_cap = replace(valid_pool, max_capacity=1)
+    assert over_cap.max_capacity == 1
+    assert IntakePoolSnapshot.from_dict(json.loads(json.dumps(over_cap.to_dict()))) == over_cap
     # Sum of remaining_in_intake disagrees with total queued entries.
     with pytest.raises(ValueError, match="remaining_in_intake"):
         replace(valid_pool, batches=(IntakeBatchSnapshot("b1", Priority.NORMAL, 2, 1),))
@@ -641,4 +710,105 @@ def test_concurrent_export_snapshot_thread_safety() -> None:
     t_writer.start()
     t_writer.join(timeout=10.0)
     t_reader.join(timeout=10.0)
+    assert not errors, errors
+
+
+def test_scheduling_export_snapshot_immune_to_torn_tracker_mutation() -> None:
+    """Single-read local derivation prevents torn-read crashes on tracker mutation."""
+    BatchTracker = sched_mod.BatchTracker
+
+    class _FlippingTracker(BatchTracker):
+        """Mutates error on a second attribute access to catch double-read bugs."""
+
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.field_reads: dict[str, int] = {}
+
+        def __getattribute__(self, name: str):
+            if name in ("total_requests", "completed_requests", "failed_requests", "error"):
+                reads = object.__getattribute__(self, "field_reads")
+                reads[name] = reads.get(name, 0) + 1
+                if name == "error" and reads[name] > 1:
+                    return "torn-second-read-error"
+                if name == "completed_requests" and reads[name] > 1:
+                    return 999
+            return object.__getattribute__(self, name)
+
+    sched = SchedulingPool(capacity=2)
+    tracker = _FlippingTracker(
+        batch_id="b_flip",
+        total_requests=3,
+        completed_requests=1,
+        failed_requests=0,
+        priority=Priority.HIGH,
+        error=None,
+    )
+    sched._batch_trackers["b_flip"] = tracker
+
+    snap = sched.export_snapshot()
+    assert snap.batches == (
+        BatchTrackerSnapshot(
+            batch_id="b_flip",
+            priority=Priority.HIGH,
+            total_requests=3,
+            completed_requests=1,
+            failed_requests=0,
+            pending_requests=2,
+            is_complete=False,
+            is_failed=False,
+            error=None,
+        ),
+    )
+    assert tracker.field_reads == {
+        "total_requests": 1,
+        "completed_requests": 1,
+        "failed_requests": 1,
+        "error": 1,
+    }
+
+    # Verify locked set_batch_error helper contract on a standard BatchTracker.
+    err_pool = SchedulingPool(capacity=2)
+    err_pool.register_batch("b_err", total_requests=2, priority=Priority.NORMAL)
+    assert err_pool.set_batch_error("missing", "err") is False
+    assert err_pool.set_batch_error("b_err", "worker_fatal: rank 0") is True
+    assert err_pool.export_snapshot().batches[0].is_failed is True
+    assert err_pool.export_snapshot().batches[0].error == "worker_fatal: rank 0"
+    assert err_pool.set_batch_error("b_err", None) is True
+    assert err_pool.export_snapshot().batches[0].is_failed is False
+    with pytest.raises(TypeError):
+        err_pool.set_batch_error("b_err", 123)  # type: ignore[arg-type]
+
+    # Stress-test concurrent unlocked tracker.error writes vs export_snapshot().
+    stress_pool = SchedulingPool(capacity=2)
+    stress_pool.register_batch("b_race", total_requests=4, priority=Priority.NORMAL)
+    live_tracker = stress_pool.get_batch_tracker("b_race")
+    assert live_tracker is not None
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def mutator() -> None:
+        try:
+            for i in range(500):
+                live_tracker.error = None if i % 2 == 0 else f"worker_fatal: {i}"
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def reader() -> None:
+        try:
+            while not stop.is_set():
+                s = stress_pool.export_snapshot()
+                b = s.batches[0]
+                assert b.is_failed == (b.error is not None)
+                assert b.completed_requests + b.failed_requests + b.pending_requests == b.total_requests
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t_mut = threading.Thread(target=mutator)
+    t_read = threading.Thread(target=reader)
+    t_read.start()
+    t_mut.start()
+    t_mut.join(timeout=10.0)
+    t_read.join(timeout=10.0)
     assert not errors, errors
