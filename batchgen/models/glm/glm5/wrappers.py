@@ -1663,19 +1663,46 @@ class GLM5AttnWrapper(AttnWrapperBase):
         if topk.ndim != 2 or topk.shape[0] != rows or topk.shape[1] == 0:
             raise ValueError("verify top-k must be nonempty [N, topk] logical indices")
         width = topk.shape[1]
-        lengths = context.cache_seqlens.clamp(max=width).to(torch.int32)
         dense = torch.arange(width, device=topk.device, dtype=torch.int32).expand(rows, -1)
         # A short prefix attends every token exactly once, regardless of the
-        # scorer's unused top-k entries. Shared layers carry logical positions.
+        # scorer's unused top-k entries. Shared layers carry logical positions
+        # which may hold -1 padding (carried across the top-k boundary) or
+        # causal-future positions beyond this layer's length.
         logical = torch.where(context.cache_seqlens[:, None] <= width, dense, topk)
-        valid = dense < lengths[:, None]
-        logical = torch.where(valid, logical, 0).long()
+        valid = (
+            (dense < context.cache_seqlens[:, None])
+            & (logical >= 0)
+            & (logical < context.cache_seqlens[:, None])
+        )
+        safe_logical = torch.where(valid, logical, 0).long()
         blocked_k, _, table = primary.get_layer_kv_with_page_table(self.layer_idx)
         page_size = primary.config.page_size_tokens
-        pages = table.index_select(0, context.primary_slot_indices.long()).gather(
-            1, logical // page_size,
-        )
-        token_rows = torch.where(valid, pages * page_size + logical % page_size, -1).to(torch.int32)
+        if table.shape[1] == 0:
+            torch._assert_async(
+                (~valid).all(),
+                "verify selected KV page exceeds page table",
+            )
+            token_rows = torch.full((rows, width), -1, dtype=torch.int32, device=topk.device)
+            lengths = torch.zeros((rows,), dtype=torch.int32, device=topk.device)
+        else:
+            page_idx = safe_logical // page_size
+            torch._assert_async(
+                ((page_idx < table.shape[1]) | ~valid).all(),
+                "verify selected KV page exceeds page table",
+            )
+            pages = table.index_select(0, context.primary_slot_indices.long()).gather(
+                1, page_idx.clamp(max=table.shape[1] - 1),
+            )
+            torch._assert_async(
+                (((pages >= 0) & (pages < blocked_k.shape[0])) | ~valid).all(),
+                "verify selected KV page is not resident",
+            )
+            token_rows = torch.where(valid, pages * page_size + safe_logical % page_size, -1).to(torch.int32)
+            lengths = valid.sum(dim=1, dtype=torch.int32)
+            # Pack masked (-1 or causal-future) carried top-k entries to the
+            # tail so sparse_mla_decode sees a dense valid prefix [:lengths].
+            order = (~valid).to(torch.int32).argsort(dim=1, stable=True)
+            token_rows = token_rows.gather(1, order)
         q_latent = _absorb_q_nope(self, q_nope.squeeze(2).contiguous()).unsqueeze(1)
         output = sparse_mla_decode(
             q_pe.transpose(1, 2).contiguous(), q_latent, blocked_k,
