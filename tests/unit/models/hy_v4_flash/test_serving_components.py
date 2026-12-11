@@ -1266,3 +1266,56 @@ def test_prefill_tiled_attention_matches_untiled(n_rows, tiny, monkeypatch):
     with pytest.raises(ValueError, match="stage_kv_slots"):
         sa.attention(mod, hidden[:1], positions[:1], slots[:1], block_table, kv_slots[:1],
                      kv_store, decode=True, kv_staging_row=torch.empty(1, 576))
+
+
+def test_fused_moe_bf16_align_launch_scales_wide_experts():
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton.fused_moe_bf16 import _ALIGN_TRITON_MAX_EXPERTS, _align_launch
+
+    assert _ALIGN_TRITON_MAX_EXPERTS == 64
+    assert _align_launch(16, 4096, (1024, 8)) == (1024, 8)
+    assert _align_launch(32, 4096, (512, 8)) == (512, 8)
+    assert _align_launch(64, 8192, (1024, 8)) == (256, 8)
+    assert _align_launch(64, 128, (256, 4)) == (128, 4)
+    with pytest.raises(ValueError, match="Alignment tile"):
+        _align_launch(128, 8192, (1024, 8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+@pytest.mark.parametrize("m", [16, 256, 512, 1024])
+def test_fused_moe_bf16_64_local_experts_matches_eager(m):
+    from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
+
+    torch.manual_seed(41 + m)
+    e_local, k, n, top_k = 64, 1024, 512, 8
+    x = (torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.2).contiguous()
+    w13 = (torch.randn((e_local, 2 * n, k), device="cuda", dtype=torch.bfloat16) * 0.05).contiguous()
+    w2 = (torch.randn((e_local, k, n), device="cuda", dtype=torch.bfloat16) * 0.05).contiguous()
+    # Mix local experts (with hot skew on expert 0..3) and non-local (-1) slots.
+    raw = torch.randint(0, e_local * 8, (m, top_k), device="cuda", dtype=torch.int32)
+    ids = torch.where(raw < e_local, raw, torch.full_like(raw, -1))
+    if m >= 256:
+        ids[:48, 0] = 0
+        ids[48:96, 0] = 63
+    weights = torch.where(ids >= 0, torch.rand((m, top_k), device="cuda", dtype=torch.float32), 0.0)
+
+    out = fused_moe_bf16(x, w13, w2, weights, ids, swiglu_limit=10.0)
+    ref = torch.zeros((m, k), device="cuda", dtype=torch.float32)
+    for e in range(e_local):
+        tok_idx, slot_idx = torch.where(ids == e)
+        if tok_idx.numel() == 0:
+            continue
+        xe = x[tok_idx].float()
+        gu = xe @ w13[e].float().T
+        g = gu[:, :n].clamp(max=10.0)
+        u = gu[:, n:].clamp(min=-10.0, max=10.0)
+        act = (torch.nn.functional.silu(g) * u).bfloat16().float()
+        ye = act @ w2[e].float().T
+        ref.index_add_(0, tok_idx, ye * weights[tok_idx, slot_idx].unsqueeze(-1))
+    torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=3e-2)
+
+    # All-empty (-1) routing must return exact zeros without out-of-bounds access.
+    empty_ids = torch.full((m, top_k), -1, device="cuda", dtype=torch.int32)
+    empty_w = torch.zeros((m, top_k), device="cuda", dtype=torch.float32)
+    empty_out = fused_moe_bf16(x, w13, w2, empty_w, empty_ids, swiglu_limit=10.0)
+    assert torch.equal(empty_out, torch.zeros_like(empty_out))
