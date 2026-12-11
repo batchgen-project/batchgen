@@ -971,7 +971,7 @@ def test_fused_ihc_wrappers_match_eager_with_real_rmsnorm(tiny):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Hopper FP8 masked vs contiguous parity requires CUDA")
-@pytest.mark.parametrize("m", [24, 128])
+@pytest.mark.parametrize("m", [24, 128, 512, 1024])
 def test_hopper_fp8_masked_matches_contiguous(m):
     from types import SimpleNamespace
     from batchgen.models.hy.hy_v4_flash.serving_moe import _grouped_fp8_contiguous, _grouped_fp8_masked
@@ -979,7 +979,11 @@ def test_hopper_fp8_masked_matches_contiguous(m):
     if torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("DeepGEMM FP8 requires SM90")
     torch.manual_seed(7 + m)
-    e_local, h, n, k = 8, 256, 256, 4
+    if m >= 512:
+        # Production HY4-Flash EP=8 shape with hot-expert skew and non-local (-1) slots.
+        e_local, h, n, k = 64, 1024, 512, 8
+    else:
+        e_local, h, n, k = 8, 256, 256, 4
     w13 = (torch.randn(e_local, 2 * n, h, device="cuda") * 0.5).to(torch.float8_e4m3fn)
     w2 = (torch.randn(e_local, h, n, device="cuda") * 0.5).to(torch.float8_e4m3fn)
     # Randomize per-block weight scales so scale-layout/indexing mismatches cannot hide.
@@ -990,8 +994,17 @@ def test_hopper_fp8_masked_matches_contiguous(m):
         down_proj=w2, down_proj_scale_inv=s2,
     )
     x = torch.randn(m, h, device="cuda", dtype=torch.bfloat16)
-    ids = torch.stack([torch.randperm(e_local, device="cuda")[:k] for _ in range(m)]).to(torch.int32)
-    weights = torch.softmax(torch.randn(m, k, device="cuda"), dim=-1)
+    if m >= 512:
+        # Distinct experts per token across global EP=8 space, keeping local hits and -1 misses.
+        global_ids = torch.stack([torch.randperm(e_local * 8, device="cuda")[:k] for _ in range(m)]).to(torch.int32)
+        ids = torch.where(global_ids < e_local, global_ids, torch.full_like(global_ids, -1))
+        # Inject hot-expert skew on expert 0 while preserving per-token uniqueness.
+        dup_mask = (ids[:128] == 0).any(dim=1)
+        ids[:128, 0] = torch.where(dup_mask, ids[:128, 0], torch.zeros(128, device="cuda", dtype=torch.int32))
+        weights = torch.where(ids >= 0, torch.softmax(torch.randn(m, k, device="cuda"), dim=-1), 0.0)
+    else:
+        ids = torch.stack([torch.randperm(e_local, device="cuda")[:k] for _ in range(m)]).to(torch.int32)
+        weights = torch.softmax(torch.randn(m, k, device="cuda"), dim=-1)
     out_masked = _grouped_fp8_masked(x, weights, ids, experts)
     out_contig = _grouped_fp8_contiguous(x, weights, ids, experts)
     torch.testing.assert_close(out_masked, out_contig, rtol=2e-2, atol=2e-2)
