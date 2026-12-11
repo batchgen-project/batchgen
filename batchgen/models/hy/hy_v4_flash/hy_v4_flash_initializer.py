@@ -126,8 +126,9 @@ def hy4_flash_prefill_prefix_pool_workspace_bytes(
     dsa = mla(rich.num_attention_heads) + max(pooling, transform, scoring)
     swa = mla(rich.swa_num_attention_heads) + t * rich.sliding_window * 4
     n = (t + tp - 1) // tp
-    # The EP collective imports one padded TP shard from each rank, unpacks it
-    # and frees the packed recv buffer before chunked routed_shard runs.
+    # The EP collective imports one padded TP shard per rank; unpack_router_tokens
+    # returns a zero-copy token view into recv, so recv's storage stays live across
+    # chunked routed_shard alongside unpacked metadata and BF16 local weight masks.
     global_rows = ep * n
     shared = (n * (rich.n_shared_experts * inner * (fp + bf) + h * bf)
               + max(quant(n, h), quant(n, inner)))
@@ -136,7 +137,8 @@ def hy4_flash_prefill_prefix_pool_workspace_bytes(
     # The grouped backend reserves all route slots of its current tile,
     # including nonlocal IDs, irrespective of how evenly experts are used.
     slots = min(global_rows, EXPERT_CHUNK_ROWS) * rich.num_experts_per_tok
-    routed_live = global_rows * (2 * latent * bf + rich.num_experts_per_tok * (4 + fp))
+    routed_meta = 21 if quantization == "bf16" else 16
+    routed_live = global_rows * (2 * latent * bf + rich.num_experts_per_tok * routed_meta)
     if quantization == "fp8":
         local_experts = rich.n_routed_experts // ep
         rows = ((slots + (local_experts+1)*127 + 127) // 128) * 128
