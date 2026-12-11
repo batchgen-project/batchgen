@@ -21,10 +21,6 @@ import types
 import pytest
 
 from batchgen.sequence import SequenceStatus
-from tests.worker_method_source import (
-    delegated_method_names,
-    worker_shaped_method_node,
-)
 
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -63,10 +59,6 @@ def _method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
     raise AssertionError(f"no `{cls.name}.{name}`")
 
 
-def _worker_method(name: str) -> ast.FunctionDef:
-    return _method(_class(_tree(_WORKER_SRC), "BatchGenWorker"), name)
-
-
 def _calls_to(node: ast.AST, callee: str) -> list[ast.Call]:
     return [
         sub
@@ -79,17 +71,26 @@ def _kwargs(call: ast.Call) -> dict[str, str]:
     return {kw.arg: ast.unparse(kw.value) for kw in call.keywords if kw.arg}
 
 
-def _function_containing_call(callee: str) -> ast.FunctionDef:
-    # The owner may be a worker method or a body delegated to an engine
-    # (worker shape); the delegator stub itself contains no such call, so
-    # scanning both sides still yields exactly one owner.
-    cls = _class(_tree(_WORKER_SRC), "BatchGenWorker")
-    candidates = [
-        stmt for stmt in cls.body if isinstance(stmt, ast.FunctionDef)
-    ] + [worker_shaped_method_node(name) for name in sorted(delegated_method_names())]
-    owners = [fn for fn in candidates if _calls_to(fn, callee)]
-    assert len(owners) == 1, [fn.name for fn in owners]
-    return owners[0]
+def _functions_calling_attr(path: pathlib.Path, attr: str) -> list:
+    """Every function in ``path`` that calls ``<something>.<attr>(...)``.
+
+    The attribute's own def (the callee) is excluded, so the result is the
+    set of call-site owners, wherever the decode round currently lives.
+    """
+    owners = []
+    for fn in ast.walk(_tree(path)):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if fn.name == attr:
+            continue
+        if any(
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == attr
+            for sub in ast.walk(fn)
+        ):
+            owners.append(fn)
+    return owners
 
 
 # --------------------------------------------------------------------------- #
@@ -348,11 +349,18 @@ def test_admission_refuses_over_budget_rows_in_an_all_short_lifetime():
     """The decode-batch admission must reject budgets beyond index_topk while
     an all_short capture is live, identically on every rank, so no rank can
     diverge from the collective mid-replay."""
-    source = _WORKER_SRC.read_text()
-    anchor = source.index("def _prepare_decode_batch")
-    window = source[anchor: anchor + 2500]
-    assert window.index("DecodeEntry().select(") < window.index(
-        "validate_decode_batch_admission("
+    # Location-agnostic: wherever the decode round's batch selection lives
+    # (worker orchestrator or decode engine), the model-specific admission
+    # guard must run in that same function, AFTER the selection.
+    guard = "validate_decode_batch_admission"
+    paths = [_WORKER_SRC] + sorted(
+        (_REPO_ROOT / "batchgen/worker").rglob("*.py")
+    )
+    owners = [fn for path in paths for fn in _functions_calling_attr(path, guard)]
+    assert len(owners) == 1, [fn.name for fn in owners]
+    owner_src = ast.unparse(owners[0])
+    assert owner_src.index("DecodeEntry().select(") < owner_src.index(
+        f".{guard}("
     )
     adapter_src = (
         _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"

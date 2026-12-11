@@ -5,8 +5,9 @@ in the admission message and writes it into the trajectory book unchanged. No
 rank tokenizes and no collective runs at admission. Over-context prompts still
 fail alone with ``context_length_exceeded``.
 
-batchgen_worker imports the whole engine, so the methods are compiled from the
-real source against a fake worker (tests/worker_method_source.py).
+The tests drive the real ``batchgen.worker.admission.intake`` module —
+``IntakePolicy`` methods and ``admitted_prompt_ids`` — against direct
+single-writer state owners (CPU-importable, no BatchGenWorker involved).
 """
 
 import ast

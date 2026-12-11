@@ -29,17 +29,13 @@ from batchgen.worker.code_identity import CodeIdentity
 from batchgen.worker.server_config import ServerConfig
 from tests.test_rank_sync_engine_source import engine_method, load_rank_sync
 
-from tests.worker_method_source import (
-    RANK_SYNC_SOURCE,
-    delegated_method_names,
-    worker_shaped_method_node,
-)
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
 WORKER_MANAGER_PATH = ROOT / "batchgen/server/worker_manager.py"
 RESTART_COORDINATOR_PATH = ROOT / "batchgen/server/restart_coordinator.py"
+RANK_SYNC_SOURCE = ROOT / "batchgen/worker/rank_sync_engine.py"
+KV_CAPACITY_SOURCE = ROOT / "batchgen/worker/kv_capacity_engine.py"
 
 # Module constants the real _stop_workers reads.  They are lifted from the
 # module itself so a test exercising teardown uses the real values rather than
@@ -1106,7 +1102,10 @@ def test_status_broadcast_contract_has_two_slots():
     text = (ROOT / "batchgen/batchgen_worker.py").read_text()
     assert "status[2]" not in text
     assert "[has_new_work, shutdown]" in text
-    assert "[1 if has_new else 0, 1 if self._shutdown_requested else 0]" in text
+    assert (
+        "[1 if has_new else 0, 1 if self._worker_lifecycle_engine.shutdown_requested else 0]"
+        in text
+    )
 
 
 def test_release_all_binding_walks_metadata_without_memset():
@@ -2893,23 +2892,47 @@ def _worker_class() -> ast.ClassDef:
     )
 
 
-def _decode_engine_run() -> ast.FunctionDef:
+def _decode_engine_function(name: str) -> ast.FunctionDef:
     if "run" not in _decode_engine_tree_cache:
         _decode_engine_tree_cache["run"] = ast.parse(DECODE_ENGINE_PATH.read_text())
     return next(
         node for node in _decode_engine_tree_cache["run"].body
-        if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
+        if isinstance(node, ast.FunctionDef) and node.name == name
     )
+
+
+def _decode_engine_run() -> ast.FunctionDef:
+    return _decode_engine_function("run_decoupled_gpu_decode")
 
 
 def _worker_method(name: str) -> ast.FunctionDef:
     if name == "decoding_continuous":
         return _decode_engine_run()
-    # S8/S9: the RankSync and WorkerLifecycle methods run in their engines
-    # behind same-name worker delegators; resolve them to the engine body in
-    # the worker's shape.
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
+    if name == "_handle_decode_cohort_shutdown":
+        return _decode_engine_function("handle_decode_cohort_shutdown")
+    if name == "_wait_decode_tokens":
+        return _decode_engine_function("wait_decode_tokens")
+    if name == "_wait_pending_kv_append_tasks":
+        kv_tree = ast.parse(KV_CAPACITY_SOURCE.read_text())
+        kv_cls = next(
+            node for node in kv_tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "KVCapacityEngine"
+        )
+        return next(
+            node for node in kv_cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_wait_pending_kv_append_tasks"
+        )
+    if name in {
+        "_poll_until",
+        "_pending_kv_appends_done",
+        "_record_quiesce_device_event",
+        "_self_exit_on_quiesce_deadline",
+        "_quiesce_decode_for_cohort_shutdown",
+        "_cohort_shutdown_requested",
+        "set_cohort_shutdown_probe",
+        "cohort_shutdown_observed",
+    }:
+        return engine_method(name)
     return next(
         node for node in _worker_class().body
         if isinstance(node, ast.FunctionDef) and node.name == name
@@ -2925,14 +2948,7 @@ def _decode_loop() -> ast.While:
 
 
 def _decode_readback_helper() -> ast.FunctionDef:
-    if "run" not in _decode_engine_tree_cache:
-        _decode_engine_tree_cache["run"] = ast.parse(DECODE_ENGINE_PATH.read_text())
-    tree = _decode_engine_tree_cache["run"]
-    return next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "complete_decode_step_readback"
-    )
+    return _decode_engine_function("complete_decode_step_readback")
 
 
 def _decode_shutdown_checks() -> List[ast.If]:
@@ -2940,7 +2956,7 @@ def _decode_shutdown_checks() -> List[ast.If]:
         node for node in _decode_loop().body
         if isinstance(node, ast.If)
         and ast.unparse(node.test) in (
-            "cbs.cohort_shutdown_requested()",
+            "cohort_shutdown_requested(deps)",
             "_rb_control == _READBACK_SHUTDOWN",
         )
     ]
@@ -2975,48 +2991,11 @@ def _collective_calls(node: ast.AST) -> List[Any]:
 
 
 def _load_worker_shutdown_seam():
-    """Lift the worker's cohort-shutdown seam out of its source.
-
-    ``batchgen_worker`` cannot be imported on a dev machine, so the three
-    members that make up the seam are compiled into a bare class exactly as
-    ``_load_worker_manager_class`` lifts out WorkerManager.  Taking them from
-    the real source is the point: a renamed probe or a dropped latch fails here.
-    """
-    wanted = {
-        "set_cohort_shutdown_probe",
-        "_cohort_shutdown_requested",
-        "_cohort_shutdown_probe",
-        "cohort_shutdown_observed",
-    }
-    members = [
-        node if node.name == "_cohort_shutdown_probe" else _worker_method(node.name)
-        for node in _worker_class().body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted
-    ]
-    assert {node.name for node in members} == wanted, (
-        f"the worker's cohort-shutdown seam changed shape: "
-        f"{sorted(node.name for node in members)}"
-    )
-    cls = ast.ClassDef(
-        name="_Seam",
-        bases=[],
-        keywords=[],
-        body=members,
-        decorator_list=[],
-        type_params=[],
-    )
-    module = ast.fix_missing_locations(
-        ast.Module(body=[cls], type_ignores=[])
-    )
-    namespace: Dict[str, Any] = load_rank_sync({"property": property})
-    exec(compile(module, str(BATCHGEN_WORKER_PATH), "exec"), namespace)
-    seam = namespace["_Seam"]
+    """Return a factory for the real ``RankSyncEngine`` cohort-shutdown seam."""
+    from batchgen.worker.rank_sync_engine import RankSyncEngine
 
     def _new():
-        obj = seam()
-        obj._cohort_shutdown_probe = None
-        obj._cohort_shutdown_observed = False
-        return obj
+        return RankSyncEngine()
 
     return _new
 
@@ -3029,7 +3008,7 @@ def test_decode_loop_tests_the_cohort_flag_at_the_top_of_every_step():
     loop = _decode_loop()
     first = loop.body[0]
     assert isinstance(first, ast.If)
-    assert ast.unparse(first.test) == "cbs.cohort_shutdown_requested()"
+    assert ast.unparse(first.test) == "cohort_shutdown_requested(deps)"
 
 
 def _decode_token_wait_index(rb: ast.FunctionDef) -> int:
@@ -3127,17 +3106,17 @@ def test_the_decode_exit_never_strands_in_flight_local_work():
         quiesce = [
             node for node in ast.walk(check)
             if isinstance(node, ast.Call)
-            and ast.unparse(node.func) == "cbs.on_cohort_shutdown"
+            and ast.unparse(node.func) == "handle_decode_cohort_shutdown"
         ]
         assert len(quiesce) == 1, (
             "each decode teardown exit must quiesce in-flight local work"
         )
-        # It is handed the async load so the helper can wait on it.
+        # It is handed the deps and the async load so the helper can wait on it.
         assert [ast.unparse(arg) for arg in quiesce[0].args] == [
-            "pending_async_task"
+            "deps", "pending_async_task"
         ]
     handler_src = ast.unparse(_worker_method("_handle_decode_cohort_shutdown"))
-    assert "self._quiesce_decode_for_cohort_shutdown(pending_async_task)" in handler_src
+    assert "deps.quiesce_decode(" in handler_src
 
     helper = engine_method("_quiesce_decode_for_cohort_shutdown")
 
@@ -3195,16 +3174,16 @@ def test_decode_loop_shutdown_exit_returns_rather_than_breaking():
             "the boundary exit must unwind normally; the release from an "
             "aborted collective is not an exception (B3)"
         )
-        # It latches via on_cohort_shutdown, so the supervisor can name the path this rank took.
+        # It latches via handle_decode_cohort_shutdown, so the supervisor can name the path this rank took.
         assert any(
             isinstance(node, ast.Call)
-            and ast.unparse(node.func) == "cbs.on_cohort_shutdown"
+            and ast.unparse(node.func) == "handle_decode_cohort_shutdown"
             for node in ast.walk(check)
         )
         # And it issues nothing on the way out.
         assert _collective_calls(check) == []
     handler_src = ast.unparse(_worker_method("_handle_decode_cohort_shutdown"))
-    assert "self._cohort_shutdown_observed = True" in handler_src
+    assert "deps.rank_sync.mark_cohort_shutdown_observed()" in handler_src
 
 
 def test_the_post_loop_drain_a_break_would_hit_is_really_a_collective():
@@ -3217,14 +3196,16 @@ def test_the_post_loop_drain_a_break_would_hit_is_really_a_collective():
     loop = _decode_loop()
     tail = [node for node in fn.body if node.lineno > loop.end_lineno]
     # The drain moved verbatim into finish_decode_round; the loop's tail must
-    # wire the bound worker method in, so the call below is still this drain.
+    # wire wait_pending_kv_append_tasks in, so the call below is still this drain.
     (finish_call,) = [
         node.value for node in tail
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
         and ast.unparse(node.value.func) == "finish_decode_round"
     ]
     wired = {kw.arg: ast.unparse(kw.value) for kw in finish_call.keywords}
-    assert wired["wait_pending_kv_append_tasks"] == "cbs.wait_pending_kv_append_tasks"
+    assert wired["wait_pending_kv_append_tasks"] == (
+        "functools.partial(wait_pending_kv_append_tasks, deps)"
+    )
     finish = next(
         node for node in ast.walk(_decode_engine_tree_cache["run"])
         if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"
@@ -3259,15 +3240,15 @@ def test_decode_boundary_probe_and_latch_behave_as_a_plain_load():
     assert unarmed.cohort_shutdown_observed is False
 
     armed = make()
-    armed.set_cohort_shutdown_probe(lambda: False)
+    armed.set_cohort_shutdown_probe(probe=lambda: False)
     assert armed._cohort_shutdown_requested() is False
-    armed.set_cohort_shutdown_probe(lambda: True)
+    armed.set_cohort_shutdown_probe(probe=lambda: True)
     assert armed._cohort_shutdown_requested() is True
 
     # The latch is what the supervisor reads, and it is not the probe: a rank
     # that never reached the decode boundary must not claim that exit path.
     assert armed.cohort_shutdown_observed is False
-    armed._cohort_shutdown_observed = True
+    armed.mark_cohort_shutdown_observed()
     assert armed.cohort_shutdown_observed is True
 
 
@@ -3290,7 +3271,7 @@ def test_decode_step_costs_one_probe_call_when_no_teardown_is_running():
             return self._v
 
     byte = _Byte()
-    worker.set_cohort_shutdown_probe(lambda: bool(byte.value))
+    worker.set_cohort_shutdown_probe(probe=lambda: bool(byte.value))
 
     for _ in range(1000):
         assert worker._cohort_shutdown_requested() is False
@@ -3318,7 +3299,10 @@ def test_generate_carries_the_decode_exit_out_before_the_next_collective():
     latch_checks = [
         node for scope in wave_scopes for node in scope
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "self._cohort_shutdown_observed"
+        and ast.unparse(node.test) in (
+            "self._cohort_shutdown_observed",
+            "self._rank_sync_engine.cohort_shutdown_observed",
+        )
     ]
     assert len(latch_checks) == 1
     check = latch_checks[0]
@@ -3358,7 +3342,10 @@ def test_generate_outer_boundary_tests_the_latch_and_never_the_probe():
     outer = _generate_outer_loop()
     first = outer.body[0]
     assert isinstance(first, ast.If)
-    assert ast.unparse(first.test) == "self._cohort_shutdown_observed"
+    assert ast.unparse(first.test) in (
+        "self._cohort_shutdown_observed",
+        "self._rank_sync_engine.cohort_shutdown_observed",
+    )
     assert [type(node) for node in first.body] == [ast.Break]
 
     assert "_cohort_shutdown_requested" not in ast.unparse(first), (
@@ -3802,14 +3789,11 @@ def test_the_self_exit_window_is_bounded_and_needs_no_env_var():
 # ==========================================================================
 
 _WORKER_DECODE_WAIT_MEMBERS = (
-    "_cohort_shutdown_probe",
     "set_cohort_shutdown_probe",
     "_cohort_shutdown_requested",
-    "_ensure_async_dma",
     "_wait_decode_tokens",
     "_self_exit_on_quiesce_deadline",
     "_quiesce_decode_for_cohort_shutdown",
-    "disable_decode_watchdog",
 )
 # The quiesce's own members -- what the "nothing blocking, nothing threaded"
 # structural tests close over.
@@ -3819,22 +3803,19 @@ _WORKER_QUIESCE_MEMBERS = (
     "_record_quiesce_device_event",
     "_quiesce_decode_for_cohort_shutdown",
 )
-_WORKER_DECODE_WAIT_CONSTANTS = (
+# The wait's spin/poll bounds and outcomes have one owner, decode_engine.
+_ENGINE_DECODE_WAIT_CONSTANTS = (
     "_DECODE_EVENT_SPIN_BUDGET_S",
     "_DECODE_EVENT_POLL_INTERVAL_S",
+    "_DECODE_WAIT_COMPLETED",
+    "_DECODE_WAIT_ABANDONED",
 )
-# The quiesce bounds moved with the quiesce into rank_sync_engine (S8).
+# The quiesce bounds live in rank_sync_engine (S8).
 _RANK_SYNC_DECODE_WAIT_CONSTANTS = (
     "_COHORT_QUIESCE_DEADLINE_S",
     "_COHORT_QUIESCE_POLL_INTERVAL_S",
     "_COHORT_QUIESCE_DEADLINE_REASON",
     "_COHORT_SELF_EXIT_DIAG_TIMEOUT_S",
-)
-# The wait's two outcomes have one owner, decode_engine (S6 F6); the worker
-# imports them, so they are lifted from the engine module.
-_ENGINE_DECODE_WAIT_CONSTANTS = (
-    "_DECODE_WAIT_COMPLETED",
-    "_DECODE_WAIT_ABANDONED",
 )
 
 
@@ -3851,18 +3832,7 @@ class _SelfExited(BaseException):
 
 
 def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
-    """Lift the bounded token wait and the bounded quiesce out of the source.
-
-    ``batchgen_worker`` imports the whole engine, so the members are compiled
-    into a bare class exactly as ``_load_worker_shutdown_seam`` lifts the
-    probe seam.  The module constants come from the same source, so a changed
-    spin budget, poll interval or quiesce deadline cannot pass unnoticed.
-
-    ``overrides`` replaces names in the executed namespace -- a fake ``torch``
-    (there is no CUDA on a dev machine), a fake ``os`` whose ``_exit`` raises
-    instead of ending pytest, and a shortened deadline where waiting out the
-    real 5 s would only make the suite slow.
-    """
+    """Compile the real decode-wait and quiesce engines against test overrides."""
     def _lift(tree, names):
         found = [
             node for node in tree.body
@@ -3878,32 +3848,19 @@ def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
         )
         return found
 
+    engine_tree = ast.parse(DECODE_ENGINE_PATH.read_text())
+    wait_fn = next(
+        node for node in engine_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "wait_decode_tokens"
+    )
     constants = (
-        _lift(_worker_tree(), _WORKER_DECODE_WAIT_CONSTANTS)
-        + _lift(ast.parse(DECODE_ENGINE_PATH.read_text()), _ENGINE_DECODE_WAIT_CONSTANTS)
+        _lift(engine_tree, _ENGINE_DECODE_WAIT_CONSTANTS)
         + _lift(ast.parse(RANK_SYNC_SOURCE.read_text()), _RANK_SYNC_DECODE_WAIT_CONSTANTS)
     )
-    members = [
-        node if node.name == "_cohort_shutdown_probe" else _worker_method(node.name)
-        for node in _worker_class().body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in _WORKER_DECODE_WAIT_MEMBERS
-    ]
-    assert {node.name for node in members} == set(_WORKER_DECODE_WAIT_MEMBERS), (
-        "the decode wait/quiesce seam changed shape: "
-        f"{sorted(node.name for node in members)}"
-    )
-    cls = ast.ClassDef(
-        name="_DecodeWait",
-        bases=[],
-        keywords=[],
-        body=members,
-        decorator_list=[],
-        type_params=[],
-    )
     module = ast.fix_missing_locations(
-        ast.Module(body=constants + [cls], type_ignores=[])
+        ast.Module(body=constants + [wait_fn], type_ignores=[])
     )
+
     class _GuardOs:
         """`os` for the tests that must never reach the self-exit.
 
@@ -3921,6 +3878,7 @@ def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
             )
 
     namespace: Dict[str, Any] = {
+        "DecodeRoundDeps": Any,
         "time": time,
         "logging": logging,
         "os": _GuardOs,
@@ -3929,7 +3887,7 @@ def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
         "threading": threading,
     }
     load_rank_sync(namespace)
-    exec(compile(module, str(BATCHGEN_WORKER_PATH), "exec"), namespace)
+    exec(compile(module, str(DECODE_ENGINE_PATH), "exec"), namespace)
     # After the exec, so an override of a module constant is not overwritten by
     # the real value the exec just assigned.
     namespace.update(overrides)
@@ -3938,36 +3896,56 @@ def _load_worker_decode_wait(**overrides) -> Dict[str, Any]:
 
 def _decode_wait_worker(namespace: Dict[str, Any], **attrs):
     from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-    worker = namespace["_DecodeWait"]()
-    worker._cohort_shutdown_probe = None
-    worker._cohort_shutdown_observed = False
-    worker._decode_watchdog = None
-    worker._async_dma = DecodeRoundAsyncChannel()
-    worker._wait_pending_kv_append_tasks = lambda **kwargs: None
-    worker.rank = 3
-    worker.torch_device = "cuda:3"
+    from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
 
-    # Wire directly to Wave 2E-2 RankSyncEngine & async_dma_channel APIs.
+    rank_sync = namespace["RankSyncEngine"]()
+    lifecycle = WorkerLifecycleEngine()
+    async_dma = DecodeRoundAsyncChannel()
+    worker = SimpleNamespace(
+        _rank_sync_engine=rank_sync,
+        _worker_lifecycle_engine=lifecycle,
+        _async_dma=async_dma,
+        rank=3,
+        torch_device="cuda:3",
+    )
+    worker._wait_pending_kv_append_tasks = lambda **kwargs: None
+
+    def _set_probe(probe):
+        rank_sync.set_cohort_shutdown_probe(probe=probe)
+
+    def _shutdown_requested():
+        return rank_sync._cohort_shutdown_requested()
+
+    def _disable_decode_watchdog():
+        watchdog = getattr(worker, "_decode_watchdog", None)
+        if watchdog is not None:
+            watchdog.set_active(False)
+        else:
+            lifecycle.disable_decode_watchdog()
+
+    def _wait_decode_tokens(event):
+        deps = SimpleNamespace(rank_sync=rank_sync)
+        return namespace["wait_decode_tokens"](deps, event)
+
     def _record_device_event():
-        return worker._rank_sync_engine.record_quiesce_device_event(
+        return rank_sync.record_quiesce_device_event(
             torch_device=worker.torch_device
         )
 
     def _self_exit(diagnostics=()):
-        exit_code = worker._rank_sync_engine.self_exit_on_quiesce_deadline(
+        exit_code = rank_sync.self_exit_on_quiesce_deadline(
             rank=worker.rank, diagnostics=diagnostics
         )
         namespace["os"]._exit(exit_code)
 
     def _quiesce(pending_async_task=None):
-        async_dma = worker._ensure_async_dma()
         effective_async_task = (
             pending_async_task
             if pending_async_task is not None
             else async_dma.pending_async_load_task
         )
         outcome = namespace["quiesce_decode_for_cohort_shutdown"](
-            worker._rank_sync_engine,
+            rank_sync,
             rank=worker.rank,
             torch_device=worker.torch_device,
             pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
@@ -3980,6 +3958,11 @@ def _decode_wait_worker(namespace: Dict[str, Any], **attrs):
         if outcome.self_exit_required:
             worker._self_exit_on_quiesce_deadline(outcome.diagnostics)
 
+    worker._ensure_async_dma = lambda: async_dma
+    worker.set_cohort_shutdown_probe = _set_probe
+    worker._cohort_shutdown_requested = _shutdown_requested
+    worker.disable_decode_watchdog = _disable_decode_watchdog
+    worker._wait_decode_tokens = _wait_decode_tokens
     worker._record_quiesce_device_event = _record_device_event
     worker._self_exit_on_quiesce_deadline = _self_exit
     worker._quiesce_decode_for_cohort_shutdown = _quiesce
@@ -4190,7 +4173,7 @@ def test_an_armed_wait_whose_event_fires_completes_without_reading_the_flag():
     assert event.queries == 1
     assert probe.reads == 0
     # The wait itself never latches; only the call site does, on ABANDONED.
-    assert worker._cohort_shutdown_observed is False
+    assert worker._rank_sync_engine.cohort_shutdown_observed is False
 
 
 def test_an_armed_wait_completes_from_the_poll_loop_when_the_event_is_late():
@@ -4210,7 +4193,7 @@ def test_an_armed_wait_completes_from_the_poll_loop_when_the_event_is_late():
     assert worker._wait_decode_tokens(event) == ns["_DECODE_WAIT_COMPLETED"]
     assert probe.reads == 1, "the poll loop must consult the flag"
     assert event.synchronized == 0
-    assert worker._cohort_shutdown_observed is False
+    assert worker._rank_sync_engine.cohort_shutdown_observed is False
 
 
 # ---- W2: the flag wins, and the never-firing event is never waited on ----
@@ -4339,24 +4322,22 @@ def test_the_abandoned_exit_latches_returns_and_issues_nothing():
     assert ast.Raise not in kinds
     assert any(
         isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "cbs.on_cohort_shutdown"
+        and ast.unparse(node.func) == "handle_decode_cohort_shutdown"
         for node in ast.walk(check)
     )
     assert _collective_calls(check) == []
     quiesce = [
         node for node in ast.walk(check)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "cbs.on_cohort_shutdown"
+        and ast.unparse(node.func) == "handle_decode_cohort_shutdown"
     ]
     assert len(quiesce) == 1
     handler_src = ast.unparse(_worker_method("_handle_decode_cohort_shutdown"))
-    delegator_src = ast.unparse(_worker_method("_run_decoupled_gpu_decode"))
-    assert "self._cohort_shutdown_observed = True" in handler_src
-    assert "self._quiesce_decode_for_cohort_shutdown(pending_async_task)" in handler_src
-    assert [ast.unparse(arg) for arg in quiesce[0].args] == ["pending_async_task"]
+    assert "deps.rank_sync.mark_cohort_shutdown_observed()" in handler_src
+    assert "deps.quiesce_decode(" in handler_src
+    assert [ast.unparse(arg) for arg in quiesce[0].args] == ["deps", "pending_async_task"]
     (returned,) = [node for node in ast.walk(check) if isinstance(node, ast.Return)]
-    assert ast.unparse(returned.value.func) == "DecoupledDecodeOutcome"
-    assert "return (out.decode_uuids, out.batch)" in delegator_src
+    assert ast.unparse(returned.value) == "(decode_uuids, batch)"
 
 
 def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
@@ -4409,14 +4390,14 @@ def test_every_decode_teardown_exit_takes_the_same_ordered_route():
     for check in exits:
         # The body only -- the `if` test itself differs between the two.
         body = ast.Module(body=check.body, type_ignores=[])
-        assert ast.unparse(check.body[0]) == "cbs.on_cohort_shutdown(pending_async_task)"
+        assert ast.unparse(check.body[0]) == "handle_decode_cohort_shutdown(deps, pending_async_task)"
         assert isinstance(check.body[1], ast.Return)
-        assert ast.unparse(check.body[1].value.func) == "DecoupledDecodeOutcome"
+        assert ast.unparse(check.body[1].value) == "(decode_uuids, batch)"
         assert not check.orelse
         assert [
             ast.unparse(node.func) for node in ast.walk(body)
             if isinstance(node, ast.Call)
-        ] == ["cbs.on_cohort_shutdown", "DecoupledDecodeOutcome"]
+        ] == ["handle_decode_cohort_shutdown"]
 
 
 # ---- W3: the quiesce is bounded, and a missed bound does not unwind ------
@@ -4789,11 +4770,6 @@ def test_the_quiesce_self_exit_reuses_the_supervisor_s_status_and_path():
             "record_exit",
         },
     }
-    (exit_call,) = [
-        node for node in ast.walk(_worker_method("_self_exit_on_quiesce_deadline"))
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "os._exit"
-    ]
-    assert exit_call.args
     assert ast.unparse(fn.body[-1]) == "return WORKER_SELF_EXIT_CODE"
     # Log, then flush, then record_exit -- each guarded inside a bounded
     # diagnostic helper so a failing or hanging logger never blocks os._exit(86).
@@ -4812,12 +4788,8 @@ def test_the_quiesce_self_exit_reuses_the_supervisor_s_status_and_path():
     assert order == [
         "logging.error", "flush_logs_before_exit", "record_exit",
     ]
-    delegator = _worker_method("_self_exit_on_quiesce_deadline")
-    assert ast.unparse(delegator.body[0].value.func) in {
-        "self._rank_sync_engine._self_exit_on_quiesce_deadline",
-        "self._rank_sync_engine.self_exit_on_quiesce_deadline",
-    }
-    assert ast.unparse(delegator.body[1].value.func) == "os._exit"
+    handler = _worker_method("_handle_decode_cohort_shutdown")
+    assert "deps.rank_sync.self_exit_on_quiesce_deadline(" in ast.unparse(handler)
 
 
 def test_the_quiesce_probe_runner_cannot_raise_into_the_teardown():

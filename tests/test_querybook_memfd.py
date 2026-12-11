@@ -24,8 +24,6 @@ from uuid import uuid4
 import pytest
 import torch
 
-from tests.worker_method_source import worker_shaped_method_node
-
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"

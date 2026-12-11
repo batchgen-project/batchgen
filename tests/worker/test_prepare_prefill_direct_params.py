@@ -2,12 +2,14 @@
 
 import ast
 from operator import attrgetter
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from batchgen.sequence import SequenceStatus
+from batchgen.worker import prefill_engine as prefill_engine_mod
 from batchgen.worker.prefill import (
     PREFILL_CAP_SCHEDULING_POOL_EMPTY,
     PrefillAdmissionStalled,
@@ -15,11 +17,28 @@ from batchgen.worker.prefill import (
     PrefillWaveCapRecord,
     record_prefill_binding_cap,
 )
+from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from tests.prefill_source import load_prepare_prefill
-from tests.worker_method_source import WORKER_SOURCE, prefill_engine_method_node
+
+_ROOT = Path(__file__).resolve().parents[2]
+WORKER_SOURCE = _ROOT / "batchgen" / "batchgen_worker.py"
+_PREFILL_ENGINE_SOURCE = _ROOT / "batchgen" / "worker" / "prefill_engine.py"
+
+
+def _prefill_engine_method_node(name: str) -> ast.FunctionDef:
+    tree = ast.parse(_PREFILL_ENGINE_SOURCE.read_text(encoding="utf-8"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine"
+    )
+    return next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
 
 
 CALLABLE_INPUTS = [
@@ -89,15 +108,7 @@ def _callables():
     return {name: _unexpected for name in CALLABLE_INPUTS}
 
 
-def _runtime(dist_stub=None):
-    ns = {}
-    if dist_stub is not None:
-        ns["dist"] = dist_stub
-    return load_prepare_prefill(ns)
-
-
 def _make_engine(
-    ns,
     *,
     global_batch=None,
     rank=1,
@@ -109,7 +120,7 @@ def _make_engine(
     prefix_reuse=None,
     engine_config=None,
 ):
-    cfg = ns["PrefillDeploymentConfig"](
+    cfg = PrefillDeploymentConfig(
         enable_host_kv_eviction=enable_host_kv_eviction,
         enable_prefix_cache=enable_prefix_cache,
         torch_device=torch.device("cpu"),
@@ -123,7 +134,7 @@ def _make_engine(
         local_world_size=max(1, world_size),
         decode_group_size=1,
     )
-    return ns["PrefillEngine"](
+    return PrefillEngine(
         config=cfg,
         prefill_state=state,
         prefix_reuse=prefix,
@@ -139,7 +150,6 @@ def _make_engine(
 
 
 def test_direct_inputs_empty_wave_commits_all_six_fields_in_place():
-    ns = _runtime()
     state = PrefillRuntimeState()
     state.update_admission_state(
         state=("stale",),
@@ -148,7 +158,7 @@ def test_direct_inputs_empty_wave_commits_all_six_fields_in_place():
         live=True,
         reservation_outcome="stale",
     )
-    engine = _make_engine(ns, prefill_state=state)
+    engine = _make_engine(prefill_state=state)
     uuids = engine._prepare_prefill_batch(**_callables())
     assert uuids == []
     assert state.admission_state is None
@@ -160,7 +170,7 @@ def test_direct_inputs_empty_wave_commits_all_six_fields_in_place():
     assert state.binding_cap_counts == {PREFILL_CAP_SCHEDULING_POOL_EMPTY: 1}
 
 
-def test_stall_propagates_without_mutating_prefill_state():
+def test_stall_propagates_without_mutating_prefill_state(monkeypatch):
     """PrefillAdmissionStalled must leave PrefillRuntimeState untouched."""
     from batchgen.worker.prefill import PrefillCandidate, PrefillSelectionRequest
 
@@ -176,7 +186,7 @@ def test_stall_propagates_without_mutating_prefill_state():
         def all_reduce(tensor, op=None):
             return None
 
-    ns = _runtime(dist_stub=_FakeDist)
+    monkeypatch.setattr(prefill_engine_mod, "dist", _FakeDist)
     seq = SimpleNamespace(
         uuid="re",
         global_idx=0,
@@ -226,7 +236,6 @@ def test_stall_propagates_without_mutating_prefill_state():
         runtime_config=SimpleNamespace(group_specs=()),
     )
     engine = _make_engine(
-        ns,
         global_batch=_Batch(),
         rank=0,
         world_size=1,
@@ -294,7 +303,9 @@ def test_scheduler_preparation_raise_has_no_local_recovery():
     calls = [
         n
         for n in ast.walk(method)
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "self._prepare_prefill_batch"
+        if isinstance(n, ast.Call)
+        and ast.unparse(n.func)
+        in ("self._prepare_prefill_batch", "self._prefill_engine._prepare_prefill_batch")
     ]
     assert len(calls) == 1
     node = calls[0]
@@ -304,7 +315,7 @@ def test_scheduler_preparation_raise_has_no_local_recovery():
 
 
 def test_collective_and_delegated_call_order_is_unchanged():
-    method = prefill_engine_method_node("_prepare_prefill_batch")
+    method = _prefill_engine_method_node("_prepare_prefill_batch")
     calls = sorted(
         (n for n in ast.walk(method) if isinstance(n, ast.Call)),
         key=attrgetter("lineno", "col_offset"),

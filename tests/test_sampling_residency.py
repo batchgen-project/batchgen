@@ -27,27 +27,25 @@ What is pinned here:
 * **The aliasing invariant** -- ``sample_tokens`` must never write in place to
   the tensors it is handed, because they are now persistent buffers.
 
-``batchgen.batchgen_worker`` cannot be imported on a CPU-only machine (triton,
-UCX, CUDA extensions), so the worker methods under test are lifted out of the
-real source file by ``tests/worker_method_source``; nothing is re-implemented.
+The tests drive the CPU-importable ``batchgen.worker.sampling_residency``
+functions (``DecodeSamplingResidency``, ``select_tokens``,
+``select_tokens_resident``, ``resolve_sampling_values``, ``batch_all_greedy``)
+and ``SequenceTable`` directly without importing ``BatchGenWorker``.
 """
 
 from __future__ import annotations
 
-import logging
-import sys
-from pathlib import Path
 from typing import Optional
 
 import pytest
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from batchgen.sampling import sample_tokens  # noqa: E402
+from batchgen.sampling import sample_tokens
 from batchgen.sequence import SequenceBatch, SequenceStatus
-from batchgen.worker.sequence_table import SequenceTable  # noqa: E402
-from batchgen.worker.sampling_residency import (  # noqa: E402
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.sampling_residency import (
     DecodeSamplingResidency,
     SamplingResidencyRowError,
     SamplingResidencyShapeError,
@@ -57,33 +55,20 @@ from batchgen.worker.sampling_residency import (  # noqa: E402
     host_decisions_from_cast,
     resolve_sampling_values,
     sampling_params_present,
+    select_tokens,
+    select_tokens_resident,
 )
-from worker_method_source import load_worker_methods  # noqa: E402
 
 SEED = 20261018
 V = 32
 
 
 # --------------------------------------------------------------------------
-# Worker methods under test, lifted from the real source
+# Direct engine harness (no BatchGenWorker / AST lifting)
 # --------------------------------------------------------------------------
 
 def _worker_methods(decode_assert: bool = False):
-    return load_worker_methods(
-        [
-            "_build_sampling_tensors",
-            "_decode_batch_all_greedy",
-            "_select_tokens",
-            "_select_tokens_resident",
-            "_bump_decode_row_epoch",
-        ],
-        {
-            "torch": torch,
-            "logging": logging,
-            "Optional": Optional,
-            "BATCHGEN_DECODE_ASSERT": decode_assert,
-        },
-    )
+    return {"decode_assert": decode_assert}
 
 
 class _Params:
@@ -94,20 +79,102 @@ class _Params:
 
 
 class FakeWorker:
-    """The attributes `_select_tokens*` and `_build_sampling_tensors` touch."""
+    """Minimal harness driving ``sampling_residency`` and ``SequenceTable``."""
 
     def __init__(self, methods, global_batch=None):
         self.model = _Params()
         self.rank = 0
         self.global_batch = global_batch if global_batch is not None else SequenceBatch()
         self.seq_table = SequenceTable()
-        self._methods = methods
-        for name, fn in methods.items():
-            setattr(self, name, fn.__get__(self, FakeWorker))
+        self._phase_runtime = PhaseRuntime()
+        self._decode_state = DecodeRuntimeState()
+        self._decode_assert = bool(methods.get("decode_assert", False))
 
     @property
     def _decode_row_epoch(self) -> int:
         return self.seq_table.row_epoch
+
+    def _bump_decode_row_epoch(self) -> int:
+        return self.seq_table.bump_row_epoch()
+
+    def _build_sampling_tensors(self, batch_sequences: list) -> tuple:
+        """Reference rebuild matching the historical per-step tensor path."""
+        if not batch_sequences or not any(
+            getattr(seq, "sampling_params", None) is not None
+            for seq in batch_sequences
+        ):
+            return None, None, None
+        device = next(self.model.parameters()).device
+        params = [getattr(seq, "sampling_params", None) or {} for seq in batch_sequences]
+        temps = torch.tensor(
+            [p.get("temperature", 0.0) or 0.0 for p in params],
+            dtype=torch.float32, device=device,
+        )
+        top_ps = torch.tensor(
+            [p.get("top_p", 1.0) or 1.0 for p in params],
+            dtype=torch.float32, device=device,
+        )
+        top_ks = torch.tensor(
+            [p.get("top_k", 0) or 0 for p in params],
+            dtype=torch.int64, device=device,
+        )
+        return temps, top_ps, top_ks
+
+    def _decode_batch_all_greedy(self, batch_sequences: list) -> bool:
+        for seq in batch_sequences:
+            seq_params = getattr(seq, "sampling_params", None)
+            if ((seq_params or {}).get("temperature", 0.0) or 0.0) > 0:
+                return False
+        return True
+
+    def _select_tokens_resident(
+        self, logits: torch.Tensor, batch_sequences: list, residency,
+        batch_rows: list, sample_tokens_fn,
+    ) -> torch.Tensor:
+        selected, logged = select_tokens_resident(
+            logits,
+            batch_sequences,
+            residency,
+            batch_rows,
+            sample_tokens_fn,
+            membership_epoch=self.global_batch.composition_epoch,
+            row_epoch=self._decode_row_epoch,
+            verify=self._decode_assert,
+            rank=self.rank,
+            logged_sampling=self._decode_state.logged_sampling,
+        )
+        if logged:
+            self._decode_state.update_counters(logged_sampling=True)
+        return selected
+
+    def _select_tokens(
+        self,
+        logits: torch.Tensor,
+        batch_sequences: Optional[list] = None,
+        residency=None,
+        batch_rows: Optional[list] = None,
+        attn_tp_size: Optional[int] = None,
+    ) -> torch.Tensor:
+        selected, logged = select_tokens(
+            logits,
+            batch_sequences,
+            residency=residency,
+            batch_rows=batch_rows,
+            attn_tp_size=attn_tp_size,
+            rank=self.rank,
+            server_layout=self._phase_runtime.server_layout,
+            parallel_manager=None,
+            batch_logprobs=self._decode_state.batch_logprobs,
+            owns_host_kv=None,
+            is_sequence_completed=None,
+            decode_batch_all_greedy=self._decode_batch_all_greedy,
+            build_sampling_tensors=self._build_sampling_tensors,
+            logged_sampling=self._decode_state.logged_sampling,
+            select_tokens_resident_fn=self._select_tokens_resident,
+        )
+        if logged:
+            self._decode_state.update_counters(logged_sampling=True)
+        return selected
 
 
 class FakeSequence:

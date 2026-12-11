@@ -37,10 +37,33 @@ from batchgen.worker.worker_lifecycle_engine import (
     unregister_fp8_weights,
     verify_manager_phase_contract,
 )
-from tests.worker_method_source import load_worker_methods
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORKER_SRC = ROOT / "batchgen" / "batchgen_worker.py"
 ENGINE_SRC = ROOT / "batchgen" / "worker" / "worker_lifecycle_engine.py"
+
+
+def _load_worker_methods(names, namespace):
+    """Compile kept core/pinned methods from ``BatchGenWorker`` without GPU imports."""
+    tree = ast.parse(WORKER_SRC.read_text())
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    wanted = set(names)
+    selected = [
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert len(selected) == len(wanted), wanted - {n.name for n in selected}
+    scope = {"__name__": __name__, **namespace}
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(WORKER_SRC), "exec"),
+        scope,
+    )
+    return {name: scope[name] for name in names}
 
 
 @pytest.fixture
@@ -97,7 +120,7 @@ def resident_weight_handoff():
             observe("initializer inputs", kwargs["skeleton_state_dict"])
             return SimpleNamespace(**kwargs)
 
-        methods = load_worker_methods(
+        methods = _load_worker_methods(
             ("_initialize_core_components", "_rebind_resident_weights"),
             {
                 "logging": logging,
@@ -237,7 +260,7 @@ def _host(engine, *names):
     compiled from the worker's real source and bound to the stand-in, so the
     test fails the moment a forwarder stops reaching the owning engine.
     """
-    methods = load_worker_methods(names, {})
+    methods = _load_worker_methods(names, {})
     host = SimpleNamespace(_worker_lifecycle_engine=engine)
     for name in names:
         setattr(host, name, methods[name].__get__(host))

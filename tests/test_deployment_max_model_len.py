@@ -26,18 +26,38 @@ from batchgen.config.max_model_len import (
     verify_max_model_len,
 )
 from batchgen.worker import startup_transient
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.kv_manager import KVCacheManager
 from batchgen.worker.kv_plan import provisional_pool_gb
+from batchgen.worker.phase_runtime import PhaseRuntime
 from tests.test_kv_fixed_address_page_table import MANAGER
 from tests.test_prompt_rejection_fails_one_request import (
     _chat_line, _items, _scheduler,
 )
 from tests.test_batch_in_progress_failure import bs
 from tests.worker.worker_fakes import make_graph_state
-from tests.worker_method_source import load_worker_methods, load_worker_shaped_methods
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_worker_methods(names, namespace):
+    """Compile kept orchestration methods from ``BatchGenWorker`` without GPU imports."""
+    path = ROOT / "batchgen/batchgen_worker.py"
+    tree = ast.parse(path.read_text())
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    wanted = set(names)
+    selected = [
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert len(selected) == len(wanted), wanted - {n.name for n in selected}
+    scope = {"__name__": __name__, **namespace}
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"), scope)
+    return {name: scope[name] for name in names}
 
 
 def capacity(**kwargs):
@@ -292,12 +312,19 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
 def test_pre_readiness_sizing_freezes_the_pool_in_every_mode(persistent):
     events = []
     worker = SimpleNamespace(
-        _startup_phase=lambda name: nullcontext(), _core_initialized=False,
+        rank=0, local_rank=0, world_size=1, torch_device="cpu",
+        _worker_lifecycle_engine=SimpleNamespace(
+            _startup_phase=lambda *, name: nullcontext(),
+            core_initialized=False,
+        ),
+        _rank_sync_engine=SimpleNamespace(
+            comm=object(),
+            ensure_pynccl_communicator=lambda **kw: events.append("comm") or object(),
+        ),
         _gpu_kv_cached_pool_gb=None, _gpu_kv_sizing_provisional=True,
         enable_prefix_cache=False,
-        model_context_length=129, comm=object(),
+        model_context_length=129,
         Init=lambda *args: events.append("core"),
-        _ensure_pynccl_communicator=lambda: events.append("comm"),
         _persistent_phase_enabled=lambda: persistent,
         # Startup resolves the empty wave's debug flags before the key.
         _begin_prefill_wave=lambda uuids: None,
@@ -325,10 +352,7 @@ def test_pre_readiness_sizing_freezes_the_pool_in_every_mode(persistent):
 
     worker._init_gpu_kv_with_actual_size = size_pool
     worker._build_persistent_phase_instances = size_pool
-    # S9: prepare_deployment runs in WorkerLifecycleEngine (shaped body).
-    # rb5: main's prepare_deployment reads _startup_transient (the probe seam),
-    # so the lift injects it like the pre-S9 worker lift did.
-    prepare = load_worker_shaped_methods(["prepare_deployment"], {
+    prepare = _load_worker_methods(["prepare_deployment"], {
         "logging": logging, "_startup_transient": startup_transient,
     })["prepare_deployment"]
     prepare(worker)
@@ -345,9 +369,9 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
     from batchgen.phase_lifecycle import PhaseKey
 
     events = []
-    methods = load_worker_methods([
+    methods = _load_worker_methods([
         "_build_persistent_phase_instances", "_capture_startup_decode_graphs",
-        "_decode_graph_state_present", "_prewarm_startup_decode_jit",
+        "_prewarm_startup_decode_jit",
     ], {
         "PhaseKey": PhaseKey, "logging": logging, "_startup_transient": startup_transient,
         "time": SimpleNamespace(perf_counter=lambda: 0),
@@ -359,7 +383,11 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
         worker._graph.decode_graph_captures += 1
         worker._graph.cuda_graph_manager = object()
     worker = SimpleNamespace(
-        rank=0, comm=None, parallel_manager=SimpleNamespace(decode_instance=None),
+        rank=0,
+        _rank_sync_engine=SimpleNamespace(comm=None),
+        _phase_runtime=PhaseRuntime(),
+        _decode_state=DecodeRuntimeState(),
+        parallel_manager=SimpleNamespace(decode_instance=None),
         _transition_phase=lambda key, **kwargs: (events.append(key.phase) or True, False),
         set_phase=lambda phase: None, _install_prefill_weight_copy_pipeline=lambda _: None,
         _desired_phase_key=lambda phase: PhaseKey(phase, "streamed", ()),
@@ -387,8 +415,6 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
     )
     worker._capture_startup_decode_graphs = (
         lambda: methods["_capture_startup_decode_graphs"](worker))
-    worker._decode_graph_state_present = (
-        lambda: methods["_decode_graph_state_present"](worker))
     worker._prewarm_startup_decode_jit = (
         lambda: methods["_prewarm_startup_decode_jit"](worker))
 
@@ -404,7 +430,7 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
     # step, so the persistent build makes no separate snapshot call.
     assert events == ["prefill", ("width_check", 8), "decode", "verify_pool", "probe"] + (
         ["jit_prewarm", "capture"] if capture else []) + ["prefill"]
-    assert worker._decode_padding_bsz == 8
+    assert worker._phase_runtime.decode_padding_bsz == 8
 
     def refuse():
         raise MaxModelLenCapacityError(129, capacity(available_pages=1))
