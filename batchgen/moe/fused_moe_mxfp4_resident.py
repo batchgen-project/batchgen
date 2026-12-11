@@ -66,6 +66,7 @@ the ntp layout contract.
 import logging
 import math
 import time
+from collections import OrderedDict
 
 import torch
 from torch.distributed import ReduceOp
@@ -106,6 +107,10 @@ def compact_prefill_chunk_rows(num_global, configured_rows, large_pass_rows=256)
     return rows
 
 
+_RANK_PADDED_ROW_MAP_CACHE = OrderedDict()
+_RANK_PADDED_ROW_MAP_CACHE_SIZE = 64
+
+
 def rank_padded_row_map(num_rows, group_size, ntp, device):
     """Map the TP group's ``num_rows`` group rows to a rank-padded layout of
     ``group_size * ntp`` rows: rank r's i-th row (``balanced_row_split``)
@@ -114,8 +119,14 @@ def rank_padded_row_map(num_rows, group_size, ntp, device):
     This is the row order every rank's EP-gather contribution uses when the
     latent projections are TP-sharded, so the gathered buffer assembles into
     the rank-major ``[world * ntp, K_latent]`` layout the dispatch consumes
-    without any cross-node bookkeeping."""
+    without any cross-node bookkeeping. Cached tensors are read-only to callers.
+    """
     from batchgen.models.moonshotai.kimi_linear.moe_tp_reshard import balanced_row_split
+    key = (int(num_rows), int(group_size), int(ntp), str(torch.device(device)))
+    cached = _RANK_PADDED_ROW_MAP_CACHE.get(key)
+    if cached is not None:
+        _RANK_PADDED_ROW_MAP_CACHE.move_to_end(key)
+        return cached
     padded_to_group = torch.full((group_size * ntp,), -1, dtype=torch.long, device=device)
     group_to_padded = torch.empty((num_rows,), dtype=torch.long, device=device)
     for r, (s, e) in enumerate(balanced_row_split(num_rows, group_size)):
@@ -126,14 +137,25 @@ def rank_padded_row_map(num_rows, group_size, ntp, device):
             idx = torch.arange(s, e, device=device)
             padded_to_group[r * ntp : r * ntp + n] = idx
             group_to_padded[s:e] = torch.arange(r * ntp, r * ntp + n, device=device)
-    return padded_to_group, group_to_padded
+    result = (padded_to_group, group_to_padded)
+    _RANK_PADDED_ROW_MAP_CACHE[key] = result
+    if len(_RANK_PADDED_ROW_MAP_CACHE) > _RANK_PADDED_ROW_MAP_CACHE_SIZE:
+        _RANK_PADDED_ROW_MAP_CACHE.popitem(last=False)
+    return result
 
 
-def pad_rows_rank_major(x_group, padded_to_group):
+def pad_rows_rank_major(x_group, padded_to_group, group_to_padded=None):
     """[num_rows, H] group rows -> [G*ntp, H] rank-padded rows (zeros pad)."""
     out = x_group.new_zeros((padded_to_group.numel(), x_group.shape[1]))
-    valid = padded_to_group >= 0
-    out[valid] = x_group[padded_to_group[valid]]
+    if group_to_padded is not None:
+        # Static integer indices avoid CUDA boolean compaction and host sync.
+        if group_to_padded.numel():
+            out.index_copy_(0, group_to_padded, x_group)
+        return out
+    # Compatibility for callers without the inverse; decode always supplies it.
+    if x_group.shape[0]:
+        gathered = x_group.index_select(0, padded_to_group.clamp_min(0))
+        out.copy_(torch.where((padded_to_group >= 0)[:, None], gathered, 0))
     return out
 
 
@@ -851,16 +873,9 @@ class ResidentEPMXFP4MoELayer:
             activation_rows, N, dtype=torch.bfloat16, device=device
         )
         row_N = N * intermediate.element_size()
-        if self.compact_dispatch and dispatch_capacity is None:
-            s1_C_ptrs = expert_starts.to(torch.int64).mul_(row_N).add_(
-                intermediate.data_ptr()
-            )
-        else:
-            s1_C_ptrs = torch.tensor(
-                [intermediate.data_ptr() + e * mtp * row_N for e in range(E)],
-                dtype=torch.int64,
-                device=device,
-            )
+        s1_C_ptrs = expert_starts.to(torch.int64).mul_(row_N).add_(
+            intermediate.data_ptr()
+        )
         s1_ws = torch.zeros(E * (N // 256 + 17), dtype=torch.int32, device=device)
         shard.s1_fn(
             dispatched, intermediate, expert_counts, expert_starts,
@@ -878,16 +893,9 @@ class ResidentEPMXFP4MoELayer:
             activation_rows, K_latent, dtype=torch.bfloat16, device=device
         )
         row_K = K_latent * expert_out.element_size()
-        if self.compact_dispatch and dispatch_capacity is None:
-            s3_C_ptrs = expert_starts.to(torch.int64).mul_(row_K).add_(
-                expert_out.data_ptr()
-            )
-        else:
-            s3_C_ptrs = torch.tensor(
-                [expert_out.data_ptr() + e * mtp * row_K for e in range(E)],
-                dtype=torch.int64,
-                device=device,
-            )
+        s3_C_ptrs = expert_starts.to(torch.int64).mul_(row_K).add_(
+            expert_out.data_ptr()
+        )
         s3_ws = torch.zeros(E * (K_latent // 256 + 17), dtype=torch.int32,
                             device=device)
         shard.s3_fn(
@@ -1006,7 +1014,8 @@ class ResidentEPMXFP4MoELayer:
                     f"down_proj holds {cols} latent columns x {G} ranks != K_latent {K_latent}")
             padded_to_group, group_to_padded = rank_padded_row_map(
                 x_group.shape[0], G, ntp, x.device)
-            x_pad = pad_rows_rank_major(x_group, padded_to_group)  # [G*ntp, H]
+            x_pad = pad_rows_rank_major(
+                x_group, padded_to_group, group_to_padded=group_to_padded)  # [G*ntp, H]
             x_latent = self.down_proj(x_pad).contiguous()          # [G*ntp, cols]
         else:
             x_latent = self.down_proj(padded).contiguous()        # [ntp, K_latent]
@@ -1107,7 +1116,6 @@ class ResidentEPMXFP4MoELayer:
             # all_reduce. Returns rows in GROUP order (padding dropped).
             y_rows = y[start:start + ntp].to(torch.bfloat16)      # [ntp, K_latent]
             if T < ntp:
-                y_rows = y_rows.clone()
                 y_rows[T:] = 0
             if self.norm is not None and T > 0:
                 y_rows[:T] = self.norm(y_rows[:T])

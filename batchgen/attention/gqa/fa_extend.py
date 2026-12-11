@@ -41,6 +41,7 @@ def gqa_extend_fa(
     sinks: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     sliding_window: Optional[int] = None,
+    flashinfer_plan=None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Attend suffix queries to full prefix+suffix paged KV.
 
@@ -48,6 +49,13 @@ def gqa_extend_fa(
     ``v_cache`` before this call. ``cache_seqlens`` therefore contains full
     prompt lengths while ``cu_seqlens_q`` segments only the computed suffix.
     """
+    from . import flashinfer_gqa
+
+    if flashinfer_gqa.is_blackwell():
+        return flashinfer_gqa.paged(q, k_cache, v_cache,
+            flashinfer_plan=flashinfer_plan, sinks=sinks,
+            softmax_scale=softmax_scale, sliding_window=sliding_window,
+        )
 
     if _flash_with_kvcache is None:
         raise ImportError(

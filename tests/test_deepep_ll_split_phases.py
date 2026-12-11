@@ -118,3 +118,27 @@ def test_the_exchange_split_without_a_hook_is_a_named_error():
     with pytest.raises(RuntimeError, match="no callable receive hook"):
         ex.combine(torch.zeros(2, 4, 256), idx, torch.ones(4, 2), ("h",),
                    out=torch.empty(4, 256), split_phases=True)
+
+
+@pytest.mark.parametrize('capability', [(9,0),(10,0),(10,3)])
+def test_fp8_dispatch_scale_abi_is_architecture_selected(monkeypatch, capability):
+    import sys
+    from types import SimpleNamespace
+    from batchgen_kernels.ue8m0 import uses_ue8m0
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device=None: capability)
+    blackwell = uses_ue8m0('cuda')
+    monkeypatch.setattr(deepep_ll, 'uses_ue8m0', lambda device: blackwell)
+    order=[]
+    def pad(scales, counts, hidden):
+        assert order == ['receive']
+        assert scales.dtype == torch.int32
+        order.append('padding')
+    monkeypatch.setitem(sys.modules,'batchgen_kernels.triton.moe_ue8m0',
+                        SimpleNamespace(pad_deepep_ue8m0_scales_=pad))
+    def dispatch(*args, **kw):
+        assert kw['round_scale'] is blackwell and kw['use_ue8m0'] is blackwell
+        s=torch.empty((2,4,1 if blackwell else 4),dtype=torch.int32 if blackwell else torch.float32)
+        return (torch.empty(2,4,512,dtype=torch.float8_e4m3fn),s), torch.zeros(2,dtype=torch.int32), (),None,lambda:order.append('receive')
+    ex=_phase_exchange(SimpleNamespace(low_latency_dispatch=dispatch))
+    ex.dispatch_fp8(torch.zeros(4,512,dtype=torch.bfloat16),torch.zeros(4,2,dtype=torch.int64),split_phases=True)
+    assert order == (['receive','padding'] if blackwell else ['receive'])

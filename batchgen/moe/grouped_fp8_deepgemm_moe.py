@@ -56,7 +56,13 @@ def _get_deepgemm():
         align_fn = getattr(
             deep_gemm, "get_m_alignment_for_contiguous_layout", None
         )
-        alignment = int(align_fn()) if callable(align_fn) else 128
+        if not callable(align_fn):
+            raise RuntimeError(
+                "DeepGEMM requires get_m_alignment_for_contiguous_layout"
+            )
+        alignment = int(align_fn())
+        if alignment <= 0:
+            raise RuntimeError("DeepGEMM returned a non-positive row alignment")
         _deepgemm = (symbol, alignment)
     return _deepgemm
 
@@ -169,8 +175,7 @@ def build_grouped_layout(
     bucket = torch.bucketize(row, ends, right=True).clamp_(max=groups - 1)
     live = row < (starts + seqlens.to(cu_seqlens.dtype))[bucket]
     live &= row >= starts[bucket]
-    grouped[live] = ids[bucket[live]]
-    return grouped
+    return torch.where(live, ids[bucket], grouped)
 
 
 def _scale_rows_first(scale: Tensor, rows: int) -> Tensor:

@@ -24,7 +24,6 @@ logger = logging.getLogger(__name__)
 
 _cuda_ext = None
 _fused_gate_ext = None
-_fused_gate_fallback_logged = False
 
 
 def _get_ext():
@@ -49,7 +48,7 @@ def is_fused_gate_available() -> bool:
     """Return whether the compute capability 9.x WGMMA fused gate is available."""
     if not torch.cuda.is_available():
         return False
-    if torch.cuda.get_device_capability() != (9, 0):
+    if torch.cuda.get_device_capability()[0] != 9:
         return False
     try:
         return all(hasattr(_get_fused_gate_ext(), name) for name in (
@@ -461,17 +460,17 @@ class FusedGateContext:
             router_bias: [E] BF16 (or empty tensor if no bias)
             topk: number of top experts (2, 4, or 8)
         """
-        self._fallback = not is_fused_gate_available()
+        major = torch.cuda.get_device_capability(router_weight.device)[0]
+        if major not in (8,9,10,12):
+            raise RuntimeError(f"no routing backend for compute capability {major}.x")
+        self._generic = major != 9
         self._topk = int(topk)
-        self._router_weight = router_weight
-        self._router_bias = router_bias
-        if self._fallback:
-            global _fused_gate_fallback_logged
-            if not _fused_gate_fallback_logged:
-                logger.warning(
-                    "WGMMA fused gate unavailable; using the generic routing path"
-                )
-                _fused_gate_fallback_logged = True
+        self._router_weight = router_weight.float() if self._generic else router_weight
+        self._router_bias = (None if router_bias is None else
+                             router_bias.float() if self._generic else router_bias)
+        if self._generic:
+            # Explicit cuBLAS + native routing backend on architectures without WGMMA.
+            _get_ext()
             self._ctx = None
             self._ext = None
             return
@@ -492,7 +491,7 @@ class FusedGateContext:
         Args:
             base_buffer: [WB_max, H] BF16 — the full allocated buffer
         """
-        if self._fallback:
+        if self._generic:
             return
         self._ext.fused_gate_warmup(self._ctx, base_buffer)
 
@@ -511,9 +510,9 @@ class FusedGateContext:
             topk_indices: [N, K] int32
             topk_weights: [N, K] FP32
         """
-        if self._fallback:
+        if self._generic:
             logits = F.linear(
-                hidden_states, self._router_weight, self._router_bias
+                hidden_states.float(), self._router_weight, self._router_bias
             )
             return gate_topk_softmax_cuda(
                 logits,
@@ -535,9 +534,9 @@ class FusedGateContext:
 
     def router_forward(self, hidden_states, logits=None, num_valid_tokens=-1):
         """Run only the BF16 tensor-core router GEMM and return FP32 logits."""
-        if self._fallback:
+        if self._generic:
             result = F.linear(
-                hidden_states, self._router_weight, self._router_bias
+                hidden_states.float(), self._router_weight, self._router_bias
             ).float()
             if logits is not None:
                 logits.copy_(result)
