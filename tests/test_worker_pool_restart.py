@@ -3807,9 +3807,6 @@ _WORKER_DECODE_WAIT_MEMBERS = (
     "_cohort_shutdown_requested",
     "_ensure_async_dma",
     "_wait_decode_tokens",
-    "_poll_until",
-    "_pending_kv_appends_done",
-    "_record_quiesce_device_event",
     "_self_exit_on_quiesce_deadline",
     "_quiesce_decode_for_cohort_shutdown",
     "disable_decode_watchdog",
@@ -4793,13 +4790,14 @@ def test_the_quiesce_probe_runner_cannot_raise_into_the_teardown():
     an expired stopwatch would be strictly worse."""
     ns = _load_worker_decode_wait()
     worker = _decode_wait_worker(ns)
+    rank_sync = worker._rank_sync_engine
 
     def _no_done():
         raise AttributeError("'object' has no attribute 'done'")
 
-    assert worker._poll_until(_no_done, time.perf_counter() + 1.0) is False
-    assert worker._poll_until(lambda: True, time.perf_counter() - 1.0) is True
-    assert worker._poll_until(lambda: False, time.perf_counter() - 1.0) is False
+    assert rank_sync.poll_until(rank=worker.rank, ready=_no_done, deadline=time.perf_counter() + 1.0) is False
+    assert rank_sync.poll_until(rank=worker.rank, ready=lambda: True, deadline=time.perf_counter() - 1.0) is True
+    assert rank_sync.poll_until(rank=worker.rank, ready=lambda: False, deadline=time.perf_counter() - 1.0) is False
 
     late = {"calls": 0}
 
@@ -4807,34 +4805,33 @@ def test_the_quiesce_probe_runner_cannot_raise_into_the_teardown():
         late["calls"] += 1
         return late["calls"] >= 3
 
-    assert worker._poll_until(_ready_on_third, time.perf_counter() + 1.0) is True
+    assert rank_sync.poll_until(rank=worker.rank, ready=_ready_on_third, deadline=time.perf_counter() + 1.0) is True
     assert late["calls"] == 3
 
     started = time.perf_counter()
-    assert worker._poll_until(lambda: False, time.perf_counter() + 0.05) is False
+    assert rank_sync.poll_until(rank=worker.rank, ready=lambda: False, deadline=time.perf_counter() + 0.05) is False
     assert time.perf_counter() - started < 2.0
 
 
 def test_the_append_probe_skips_nothing_that_matters():
     """The probe must answer for exactly the set the real drain waits on: every
-    non-None task, and a worker that never created the list has nothing in
-    flight (the drain's own ``hasattr`` guard admits that case)."""
+    non-None task, and an empty pending-task list has nothing in flight."""
     ns = _load_worker_decode_wait()
     worker = _decode_wait_worker(ns)
+    rank_sync = worker._rank_sync_engine
 
     worker._async_dma.clear_pending_kv_appends()
-    assert worker._pending_kv_appends_done() is True
+    assert rank_sync.pending_kv_appends_done(pending_tasks=worker._async_dma.pending_kv_append_tasks) is True
 
     done, pending = _FakeKVTask(done_after=0), _FakeKVTask(done_after=1)
     worker._async_dma.record_kv_append(done)
     worker._async_dma.record_kv_append(None)
     worker._async_dma.record_kv_append(pending)
-    assert worker._pending_kv_appends_done() is False
-    assert worker._pending_kv_appends_done() is True
+    assert rank_sync.pending_kv_appends_done(pending_tasks=worker._async_dma.pending_kv_append_tasks) is False
+    assert rank_sync.pending_kv_appends_done(pending_tasks=worker._async_dma.pending_kv_append_tasks) is True
     assert done.waits == 0 and pending.waits == 0
 
-    del worker._async_dma
-    assert worker._pending_kv_appends_done() is True
+    assert rank_sync.pending_kv_appends_done(pending_tasks=()) is True
 
 
 # ---- the dual coordinator's composite task answers the same probe --------

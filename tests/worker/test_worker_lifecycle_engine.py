@@ -41,7 +41,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKER_SRC = ROOT / "batchgen" / "batchgen_worker.py"
 ENGINE_SRC = ROOT / "batchgen" / "worker" / "worker_lifecycle_engine.py"
 
-BRIDGED = ("_watchdog", "_decode_watchdog", "_startup_phase_reporter")
+BRIDGED = ("_watchdog", "_decode_watchdog")
 
 
 @pytest.fixture
@@ -287,9 +287,9 @@ def test_without_an_engine_the_bridge_reads_the_historical_defaults():
     host = _host_class()()
     assert host._watchdog is None
     assert host._decode_watchdog is None
-    # The reporter's historical default was a class-level null reporter, not
-    # None: a worker no server is watching still reports (and validates).
-    assert host._startup_phase_reporter is NULL_STARTUP_PHASE_REPORTER
+    # The reporter's default on the engine is the null reporter, not None:
+    # a worker no server is watching still reports (and validates).
+    assert WorkerLifecycleEngine()._startup_phase_reporter is NULL_STARTUP_PHASE_REPORTER
 
 
 def test_direct_assignment_lazily_builds_the_engine_and_reads_back():
@@ -311,8 +311,7 @@ def test_direct_assignment_lazily_builds_the_engine_and_reads_back():
     assert host._worker_lifecycle_engine is engine  # one engine, reused
 
     reporter = object()
-    host._startup_phase_reporter = reporter
-    assert host._startup_phase_reporter is reporter
+    engine.set_startup_phase_reporter(reporter=reporter)
     assert engine._startup_phase_reporter is reporter
 
 

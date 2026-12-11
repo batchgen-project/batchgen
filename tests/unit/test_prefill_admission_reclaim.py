@@ -92,9 +92,7 @@ METHODS = (
     # exercised rather than stubbed away.
     "_admission_shared_prefix_segments",
     "_shared_prefix_credit_enabled",
-    "_admission_order_key",
     "_prune_prefix_page_digest_cache",
-    "_prefix_page_digests",
     # The reserve-time seam: selection admits against free + reclaimable, so
     # this is where the reclaimable part is actually released.
     "_collective_prefill_host_capacity_ok",

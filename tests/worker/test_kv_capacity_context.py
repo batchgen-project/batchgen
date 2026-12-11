@@ -2961,32 +2961,6 @@ def test_aux_slot_delegator_works_without_a_coordinator_attribute(monkeypatch):
     assert seen[0].aux_coordinator is None
 
 
-def test_aux_append_delegator_hands_over_the_channel_and_collaborators(
-    monkeypatch,
-):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D64_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    worker._async_dma = DecodeRoundAsyncChannel()
-    worker._async_dma.record_kv_append("t")
-    # The drain is a worker method of its own, outside this stage's set.
-    worker._wait_pending_kv_append_tasks = lambda **kwargs: 0
-    seen = []
-    engine._append_decode_kv_to_host_aux_async = (
-        lambda ctx, channel, *args, **helpers:
-        seen.append((ctx, channel, args, sorted(helpers)))
-    )
-    worker._append_decode_kv_to_host_aux_async(5, [0], "k", "v", "s")
-    ctx, channel, args, helpers = seen[0]
-    assert ctx is worker._held_decode_phase_context
-    assert channel is worker._async_dma
-    assert args == (5, [0], "k", "v", "s")
-    assert helpers == [
-        "_aux_layers_with_slots", "_wait_pending_kv_append_tasks",
-    ]
-
-
 def test_capacity_load_and_allocate_delegators_pass_the_phase_context(
     monkeypatch,
 ):
@@ -3914,33 +3888,19 @@ def test_prefill_transaction_delegators_pass_the_phase_context(monkeypatch):
     assert seen[2][4] == seen[1][4]
 
 
-def test_hold_and_load_delegators_inject_their_collaborators(monkeypatch):
+def test_hold_delegator_injects_its_collaborators(monkeypatch):
     ns, engine, _ = runtime()
     worker = load_delegators(monkeypatch, ns, D65_HELPERS)
     worker._kv_capacity_engine = engine
     worker._held_decode_phase_context = object()
     worker._sync_sequence_metadata = lambda uuids: None
-    worker._assign_decode_dp_groups = lambda rows: None
-    worker._prepare_decode_batch = lambda: []
-    worker._update_batch_status = lambda *a: None
     seen = []
     engine._put_sequences_on_hold = (
         lambda ctx, uuids, **helpers: seen.append(("hold", ctx, uuids, helpers))
     )
-    engine._try_load_new_sequences = (
-        lambda ctx, uuids, rows, **helpers:
-        seen.append(("load", ctx, uuids, rows, helpers)) or (uuids, rows)
-    )
     worker._put_sequences_on_hold(["u0"])
-    assert worker._try_load_new_sequences(["u0"], [1]) == (["u0"], [1])
-    assert [row[0] for row in seen] == ["hold", "load"]
-    for row in seen:
-        assert row[1] is worker._held_decode_phase_context
+    assert [row[0] for row in seen] == ["hold"]
+    assert seen[0][1] is worker._held_decode_phase_context
     assert seen[0][3] == {
         "_sync_sequence_metadata": worker._sync_sequence_metadata,
-    }
-    assert seen[1][4] == {
-        "_assign_decode_dp_groups": worker._assign_decode_dp_groups,
-        "_prepare_decode_batch": worker._prepare_decode_batch,
-        "_update_batch_status": worker._update_batch_status,
     }

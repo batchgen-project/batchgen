@@ -1366,9 +1366,10 @@ def engine_method_as_worker_method(node: ast.FunctionDef) -> ast.FunctionDef:
         # and the signature of record is the delegator's.
         stateless = STATELESS_DELEGATED_VALUES.get(node.name, {})
         method = _StatelessValueToWorker(stateless).visit(method)
-        worker_method = _class_methods(WORKER_SOURCE, WORKER_CLASS)[node.name]
-        method.args = copy.deepcopy(worker_method.args)
-        method.returns = copy.deepcopy(worker_method.returns)
+        worker_method = _class_methods(WORKER_SOURCE, WORKER_CLASS).get(node.name)
+        if worker_method is not None:
+            method.args = copy.deepcopy(worker_method.args)
+            method.returns = copy.deepcopy(worker_method.returns)
         ast.fix_missing_locations(method)
         return method
     if node.name == "_setup_cuda_graphs" and [a.arg for a in args] == ["ctx", "gpu_manager"]:

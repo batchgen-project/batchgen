@@ -89,7 +89,6 @@ METHODS = (
     "_restore_trajectory_frontiers",
     "_restore_mirrored_trajectory_units",
     "_get_trajectory_restorer",
-    "_trajectory_restore_payload",
     "_trajectory_group_geometry",
     "_decode_attn_tp_size",
     "_prefill_attn_tp_size",
@@ -893,7 +892,16 @@ def test_the_mirrored_payload_carries_planned_rows_only(monkeypatch):
     worker._traj.trajectory_attachments[GLOBAL_IDS[1]] = _Attachment(
         sequence_id=GLOBAL_IDS[1]
     )
-    payload = worker._trajectory_restore_payload()
+    group_size, _group_rank, is_leader = worker._trajectory_group_geometry()
+    payload = worker._traj.restore_payload(
+        group_size=group_size,
+        is_leader=is_leader,
+        planned_boundary_for=lambda gid: (
+            0
+            if (st := worker._prefix.prefix_sequence_states.get(gid)) is None
+            else int(st.trajectory_restore_boundary)
+        ),
+    )
     assert sorted(payload) == [GLOBAL_IDS[0]]
     entry = payload[GLOBAL_IDS[0]]
     assert entry["boundary_tokens"] == BOUNDARY

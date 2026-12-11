@@ -26,6 +26,8 @@ import pytest
 import torch
 
 from batchgen.models.wrappers import phase_state
+from batchgen.models.wrappers.attention import AttnWrapperBase
+from tests.worker_method_source import worker_shaped_method_node
 from batchgen.prefix_reuse.offload_check import (
     DEBUG_FLAG,
     LOG_TAG,
@@ -549,10 +551,11 @@ _NAMESPACE = {
     # The lifted bodies write wrapper phase state through the single-writer
     # module, exactly as batchgen_worker.py does at module scope.
     "phase_state": phase_state,
+    "AttnWrapperBase": AttnWrapperBase,
 }
 exec(compile(ast.fix_missing_locations(ast.Module(
     body=[
-        copy.deepcopy(_worker_method(name)) for name in (
+        worker_shaped_method_node(name) for name in (
             "_pool_probe_debug",
             "_debug_flag_enabled",
             "_new_pool_offload_check_recorder",

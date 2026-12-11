@@ -182,15 +182,17 @@ def test_owner_is_resolved_on_every_call_not_cached():
     assert store.kda_state_manager() is declared[0].state_manager
 
 
-# The seam: the worker names no model to reach the state; it asks the PSM.
-def test_worker_resolves_the_owner_through_the_psm_declaration():
-    resolve = _worker_method_from_source("_recurrent_state_owner")
+# The seam: the store names no model to reach the state; it asks the bound PSM.
+def test_store_resolves_the_owner_through_the_psm_declaration():
     owner = object()
-    assert resolve(SimpleNamespace()) is None
-    assert resolve(SimpleNamespace(parallel_manager=None)) is None
-    assert resolve(SimpleNamespace(parallel_manager=SimpleNamespace())) is None
-    declaring = SimpleNamespace(recurrent_state_owner=lambda: owner)
-    assert resolve(SimpleNamespace(parallel_manager=declaring)) is owner
+    store = TrajectoryStore()
+    assert store._state_owner() is None
+    store.bind_parallel_manager(None)
+    assert store._state_owner() is None
+    store.bind_parallel_manager(SimpleNamespace())
+    assert store._state_owner() is None
+    store.bind_parallel_manager(SimpleNamespace(recurrent_state_owner=lambda: owner))
+    assert store._state_owner() is owner
 
 
 def test_scaffolding_never_imports_the_model_state_wrapper():

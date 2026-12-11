@@ -495,8 +495,6 @@ def _mirror_rank(
             "_owns_host_kv",
             "_decode_attn_tp_size",
             "_trajectory_group_geometry",
-            "_trajectory_session_summary",
-            "_fold_trajectory_session_groups",
             "_finalize_trajectory_frontiers",
         ],
         {"dist": fake_dist},
@@ -640,8 +638,11 @@ def test_an_idle_leader_still_publishes_its_sessions_on_a_flag_on_pass(
             )
 
     # The idle leader published a summary-only payload: sessions, no host KV.
+    g0_size, _, g0_leader = workers[0]._trajectory_group_geometry()
     assert fake_dist.slots[0] == {
-        "frontier_sessions": workers[0]._trajectory_session_summary()
+        "frontier_sessions": workers[0]._traj.session_summary(
+            group_size=g0_size, is_leader=g0_leader, rank=workers[0].rank
+        )
     }
     assert "global_ids" not in fake_dist.slots[0]
     # Every rank -- the idle group's follower included -- resolves BOTH groups.
@@ -727,7 +728,6 @@ def _assign_worker(
             "_trajectory_commit_requested",
             "_debug_values",
             "_decode_attn_tp_size",
-            "_trajectory_restore_fields",
             "_pack_decode_dp_groups_for_sharing",
             "_prefix_rank_packing_mode",
             # Placement scores with the server mode's prefill token cap.
@@ -873,7 +873,7 @@ def test_residency_credits_the_owner_and_packs_other_prompts(
         0,
         0,
     ]
-    assert worker._trajectory_restore_fields() == {
+    assert worker._traj.restore_fields() == {
         "trajectory_group_honored_on_owner": 1,
         "trajectory_group_placed_offgroup": 0,
     }
@@ -940,7 +940,7 @@ def test_no_map_means_no_residency_and_no_drain_field(stub_modules):
     assert worker._trajectory_session_residency(["seq1"], num_groups=2) == {}
     worker._assign_decode_dp_groups(["seq1"])
     assert seqs["seq1"].decode_dp_group == 0  # pure balancer, empty world
-    assert worker._trajectory_restore_fields() == {}
+    assert worker._traj.restore_fields() == {}
 
 
 def test_a_session_owned_by_a_group_outside_the_world_is_refused(stub_modules):

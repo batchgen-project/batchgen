@@ -54,9 +54,7 @@ WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 # (defining method, closure name, destination) -- exact, only shrinks.
 ALLOWED = {
     ("_admission_shared_prefix_segments", "<lambda>", "self._prefix.admission_shared_prefix_segments"),
-    ("_prefix_page_digests", "<lambda>", "self._prefix.prefix_page_digests"),
     ("_stamp_prefix_prefill_order", "<lambda>", "sorted"),
-    ("_trajectory_restore_payload", "_planned_boundary", "self._traj.restore_payload"),
 }
 
 # The destinations that keep the closure after the call returns.

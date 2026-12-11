@@ -101,9 +101,13 @@ PSM_READERS = (
 )
 PROBE_READERS = ("_pool_probe_debug", "_pool_pad_poison_enabled")
 
+# Engine-internal helpers that have no worker-side delegators (called only by
+# sibling methods on PrefillEngine).
+ENGINE_ONLY_METHODS = {"_pool_probe_debug", "_prefix_pool_index_key_carrier"}
+
 # Every worker delegator these stages converted, plus the two context builders
 # they share.
-DELEGATORS = tuple(sorted(METHODS))
+DELEGATORS = tuple(sorted(METHODS - ENGINE_ONLY_METHODS))
 DELEGATOR_HELPERS = ("_prefill_pool_parallel_context", "_pool_probe_context")
 
 
@@ -1182,16 +1186,16 @@ def test_the_probe_delegators_share_one_context_builder(monkeypatch):
     worker._phase_prefill_debug = {"prefix_pool_pad_poison": True}
     worker._debug_flag_enabled = lambda value: bool(value)
     seen = []
-    recording(engine, "_pool_probe_debug", seen)
     recording(engine, "_pool_pad_poison_enabled", seen)
-    worker._pool_probe_debug("wave")
+    recording(engine, "_new_pool_offload_check_recorder", seen)
     worker._pool_pad_poison_enabled("wave")
+    worker._new_pool_offload_check_recorder("wave")
     for args, _ in seen:
         assert isinstance(args[0], ns["PoolProbeContext"])
         assert args[0].rank == 5
         assert args[0]._phase_prefill_debug == {"prefix_pool_pad_poison": True}
         assert args[1] == "wave"
-    assert seen[0][1] == {}
+    assert seen[0][1] == {"_debug_flag_enabled": worker._debug_flag_enabled}
     assert seen[1][1] == {"_debug_flag_enabled": worker._debug_flag_enabled}
 
 
@@ -3549,16 +3553,6 @@ def test_the_staging_delegator_passes_the_host_view_delegator(monkeypatch):
             context.huggingface_ckpt_name) == (5, "cuda:1", "org/model")
     assert wave == "wave"
     assert kwargs == {"_host_views_by_group": worker._host_views_by_group}
-
-
-def test_the_carrier_delegator_passes_no_context_at_all(monkeypatch):
-    ns, engine = runtime()
-    worker = load_delegators(monkeypatch, ns)
-    worker._prefill_engine = engine
-    seen = []
-    recording(engine, "_prefix_pool_index_key_carrier", seen)
-    assert worker._prefix_pool_index_key_carrier("aux") == "recorded"
-    assert seen[0] == (("aux",), {})
 
 
 def test_the_index_key_layer_delegator_reads_the_live_model(monkeypatch):

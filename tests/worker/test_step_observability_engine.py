@@ -140,7 +140,6 @@ CTX_DELEGATORS = (
     "_nsys_prefill_profile_end",
     "_emit_prefix_cache_metric",
     "_prefix_host_resource_fields",
-    "_maybe_emit_prefix_drain_metric",
 )
 
 VALUE_DELEGATORS = (
