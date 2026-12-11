@@ -749,13 +749,14 @@ def select_tokens(
     if batch_logprobs and batch_sequences:
         for row, seq in enumerate(batch_sequences):
             history = batch_logprobs.get(seq.uuid)
-            if (
-                history is not None
-                and owns_host_kv is not None
-                and is_sequence_completed is not None
-                and owns_host_kv(seq)
-                and not is_sequence_completed(seq)
-            ):
+            if history is None:
+                continue
+            if owns_host_kv is None or is_sequence_completed is None:
+                raise ValueError(
+                    "select_tokens requires owns_host_kv and is_sequence_completed "
+                    "callbacks when staging batch_logprobs"
+                )
+            if owns_host_kv(seq) and not is_sequence_completed(seq):
                 history.stage(seq.decoded_length, logits[row], selected[row])
 
     return selected, logged_now

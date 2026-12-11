@@ -378,3 +378,210 @@ def test_caller_binds_worker_state_at_round_entry(
     ) == expected_counters
     outcome.device_memory_query()
     actions.mem_get_info.assert_called_once_with("cuda:0")
+
+
+def test_run_decoupled_gpu_decode_reads_host_kv_page_stats_live_after_boundary(monkeypatch):
+    import time
+    import torch
+
+    assert "host_kv_page_stats" not in {
+        field for field, _, _ in decode_engine.DecoupledDecodeContext._OPTIONAL_ATTRS
+    }
+    assert ("read_host_kv_page_stats", "_read_host_kv_page_stats") in (
+        decode_engine.DecoupledDecodeCallbacks._METHOD_ATTRS
+    )
+    reader_src = ast.unparse(_worker_method_ast("_read_host_kv_page_stats"))
+    assert "getattr(self, '_host_kv_page_stats', None)" in reader_src
+
+    live_stats = {"value": None}
+    observed_boundary_stats = []
+    fresh_stats = {"used": 42, "total": 100, "free_percent": 58.0}
+
+    def fake_prepare_round(**_kwargs):
+        return SimpleNamespace(
+            async_dma=None,
+            weight_pass=SimpleNamespace(record_decode_entry=lambda **_kw: None),
+            pending_async_task=None,
+            pending_load_uuids=[],
+            pending_load_local=[],
+            pending_load_global=[],
+        )
+
+    def fake_init_obs(**_kwargs):
+        return decode_engine.DecodeRoundObservabilityOutcome(
+            local_iteration=0,
+            last_boundary=0,
+            global_batch_size=1,
+            force_host_boundary=True,
+            max_batch_size=1,
+            page_table_verified_this_batch=True,
+            new_tokens_pinned=None,
+            new_tokens_ready=None,
+            deferred_readback=False,
+            readback_ring=None,
+            pending_step=None,
+            bad_rows_drain_due=False,
+            sampling_residency=None,
+            heartbeat_last_time=time.perf_counter(),
+            heartbeat_tokens=0,
+            hkv_last_time=time.perf_counter(),
+            device_memory_query=None,
+            step_split=decode_engine.new_decode_step_split(),
+            forward_event_ring=Mock(),
+            step_counters=Mock(),
+            probe=None,
+            probe_adapter=None,
+            probe_round_request=None,
+            probe_mismatch_logged=False,
+            decode_step_graph=None,
+            cumulative_decode_iterations=0,
+            cumulative_decode_boundaries=0,
+            cumulative_boundary_ms=0.0,
+            cumulative_forward_ms=0.0,
+        )
+
+    def fake_page_boundary_fast(
+        decode_uuids,
+        batch,
+        _gpu_manager,
+        pending_async_task,
+        pending_load_uuids,
+        pending_load_local,
+        pending_load_global,
+    ):
+        live_stats["value"] = fresh_stats
+        return (
+            decode_uuids,
+            batch,
+            pending_async_task,
+            pending_load_uuids,
+            pending_load_local,
+            pending_load_global,
+            SimpleNamespace(total_ms=1.0),
+            False,
+        )
+
+    def fake_decide_after_boundary(**kwargs):
+        observed_boundary_stats.append(kwargs["host_kv_page_stats"])
+        return SimpleNamespace(
+            decode_uuids=kwargs["decode_uuids"],
+            batch=kwargs["batch"],
+            pending_async_task=None,
+            pending_load_uuids=[],
+            pending_load_local=[],
+            pending_load_global=[],
+            force_host_boundary=False,
+            new_tokens=kwargs["new_tokens"],
+            control=decode_engine._BOUNDARY_BREAK,
+        )
+
+    monkeypatch.setattr(decode_engine, "prepare_decode_round", fake_prepare_round)
+    monkeypatch.setattr(decode_engine, "initialize_decode_round_observability", fake_init_obs)
+    monkeypatch.setattr(decode_engine, "decide_after_page_boundary", fake_decide_after_boundary)
+    monkeypatch.setattr(decode_engine, "finish_decode_round", lambda **_kw: None)
+
+    ctx = decode_engine.DecoupledDecodeContext(
+        rank=0,
+        local_rank=0,
+        torch_device="cpu",
+        decision_interval=16,
+        gpu_paged_kv_cache_manager=SimpleNamespace(is_initialized=False),
+        core_engine=SimpleNamespace(),
+        global_batch=SimpleNamespace(get_sequence=lambda _u: SimpleNamespace(global_idx=0)),
+        local_to_uuid_map={0: "u0"},
+        sequences_with_gpu_kv=set(),
+        model=SimpleNamespace(parameters=lambda: iter(())),
+        graph=SimpleNamespace(cuda_graph_adapter=None, whole_model_graph=None),
+        weight_passes=SimpleNamespace(),
+        admission_queue=None,
+        decode_group_idx=0,
+        cumulative_decode_iterations=0,
+        cumulative_decode_boundaries=0,
+        cumulative_boundary_ms=0.0,
+        cumulative_forward_ms=0.0,
+    )
+    noop = lambda *_a, **_kw: None
+    cbs = decode_engine.DecoupledDecodeCallbacks(
+        bind_decode_entry_model_state=noop,
+        ensure_async_dma=lambda: SimpleNamespace(reset_round=noop, clear_async_load_tensors=noop),
+        host_capacity_due_all_ranks=lambda *_a, **_kw: False,
+        sync_decode_moe_rank_counts=lambda *_a, **_kw: 1,
+        read_decode_step_graph=noop,
+        enable_decode_watchdog=noop,
+        disable_decode_watchdog=noop,
+        feed_watchdog=noop,
+        feed_decode_watchdog=noop,
+        cohort_shutdown_requested=lambda: False,
+        warn_sampling_bad_rows=noop,
+        log_host_kv_health=noop,
+        finish_deferred_decode_step=lambda *_a, **_kw: "completed",
+        page_boundary_fast=fake_page_boundary_fast,
+        bump_decode_row_epoch=noop,
+        local_indices_to_global_seq_ids=lambda b: list(b),
+        wait_pending_kv_append_tasks=noop,
+        integrate_pending_async_load=noop,
+        put_sequences_on_hold=noop,
+        poll_admissions=noop,
+        rebuild_page_table_for_batch=noop,
+        rebuild_input_tokens=noop,
+        debug_sequences_for_decode_uuids=noop,
+        read_decode_step_model_metadata=lambda *_a, **_kw: False,
+        rebind_decode_replay_model_metadata=lambda *_a, **_kw: (None, True),
+        whole_model_decode_graphs_requested=lambda: False,
+        install_decode_kv_append_callbacks=noop,
+        nsys_decode_profile_begin_forward=noop,
+        nsys_decode_profile_end_forward=noop,
+        assert_decode_step_within_graph_buckets=noop,
+        read_decode_max_seqlen=lambda: 0,
+        read_decode_cache_seqlens=noop,
+        read_decode_position_ids=noop,
+        read_decode_cur_batch=noop,
+        warn_decode_graph_span_exceeded=noop,
+        decode_whole_model_segment_name=noop,
+        select_decode_tokens=noop,
+        decode_model_forward=noop,
+        begin_deferred_decode_step=noop,
+        flush_deferred_kv_to_host=noop,
+        wait_decode_tokens=lambda *_a, **_kw: "completed",
+        is_sequence_completed=lambda *_a, **_kw: False,
+        append_trajectory_tokens=noop,
+        apply_decode_row_token=noop,
+        teardown_decode_model_state=noop,
+        read_rank_counts=lambda: (1, 1, None),
+        read_host_kv_page_stats=lambda: live_stats["value"],
+        on_round_obs_ready=noop,
+        on_cohort_shutdown=noop,
+    )
+    decode_engine.run_decoupled_gpu_decode(
+        ctx, cbs, ["u0"], [0], torch.zeros((1, 1), dtype=torch.long),
+        profile_capture=SimpleNamespace(
+            log_suffix="",
+            mark_round_enter=noop,
+            mark_round_exit=noop,
+        ),
+    )
+    assert observed_boundary_stats == [fresh_stats]
+
+
+def test_select_tokens_fails_loud_when_logprobs_missing_callbacks():
+    import torch
+    from batchgen.worker.sampling_residency import select_tokens
+
+    logits = torch.zeros((1, 4), dtype=torch.float32)
+    seq = SimpleNamespace(uuid="u0", decoded_length=1, temperature=0.0, top_p=1.0, top_k=0)
+    with pytest.raises(ValueError, match="requires owns_host_kv and is_sequence_completed"):
+        select_tokens(
+            logits,
+            batch_sequences=[seq],
+            rank=0,
+            logged_sampling=False,
+            attn_tp_size=1,
+            server_layout=None,
+            parallel_manager=None,
+            decode_batch_all_greedy=lambda _s: True,
+            build_sampling_tensors=lambda _s: (None, None, None),
+            batch_logprobs={"u0": object()},
+            owns_host_kv=None,
+            is_sequence_completed=None,
+        )
+

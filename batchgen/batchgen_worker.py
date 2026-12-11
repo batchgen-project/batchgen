@@ -9585,6 +9585,9 @@ class BatchGenWorker:
 			getattr(self, "_current_decode_rank_token_counts", None),
 		)
 
+	def _read_host_kv_page_stats(self):
+		return getattr(self, "_host_kv_page_stats", None)
+
 	def _publish_decode_round_obs(self, step_counters):
 		self._decode_tokens_unread = False
 		self._step_counters = step_counters

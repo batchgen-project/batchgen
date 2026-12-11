@@ -70,6 +70,7 @@ MODULE_CONTRACT = {
         "cbs.read_decode_position_ids",
         "cbs.read_decode_step_graph",
         "cbs.read_decode_step_model_metadata",
+        "cbs.read_host_kv_page_stats",
         "cbs.read_rank_counts",
         "cbs.rebind_decode_replay_model_metadata",
         "cbs.rebuild_input_tokens",
@@ -97,7 +98,6 @@ MODULE_CONTRACT = {
         "ctx.global_batch",
         "ctx.gpu_paged_kv_cache_manager",
         "ctx.graph",
-        "ctx.host_kv_page_stats",
         "ctx.local_rank",
         "ctx.local_to_uuid_map",
         "ctx.model",
@@ -2493,7 +2493,6 @@ class DecoupledDecodeContext:
     step_counters: Any = None
     criticality_probe: Any = None
     criticality_probe_request: Any = None
-    host_kv_page_stats: Any = None
     decode_assert_enabled: bool = False
     multi_batch_diag: bool = False
     cb_debug: bool = False
@@ -2522,7 +2521,6 @@ class DecoupledDecodeContext:
         ("step_counters", "_step_counters", None),
         ("criticality_probe", "_criticality_probe", None),
         ("criticality_probe_request", "_criticality_probe_request", None),
-        ("host_kv_page_stats", "_host_kv_page_stats", None),
     )
 
 
@@ -2576,6 +2574,7 @@ class DecoupledDecodeCallbacks:
     apply_decode_row_token: Callable[[Any, int, int, int], None]
     teardown_decode_model_state: Callable[[], None]
     read_rank_counts: Callable[[], Tuple[int, int, Any]]
+    read_host_kv_page_stats: Callable[[], Any]
     on_round_obs_ready: Callable[[Any], None]
     on_cohort_shutdown: Callable[[Any], None]
 
@@ -2626,6 +2625,7 @@ class DecoupledDecodeCallbacks:
         ("apply_decode_row_token", "_apply_decode_row_token"),
         ("teardown_decode_model_state", "_teardown_decode_model_state"),
         ("read_rank_counts", "_read_decode_rank_counts"),
+        ("read_host_kv_page_stats", "_read_host_kv_page_stats"),
         ("on_round_obs_ready", "_publish_decode_round_obs"),
         ("on_cohort_shutdown", "_handle_decode_cohort_shutdown"),
     )
@@ -2864,7 +2864,7 @@ def run_decoupled_gpu_decode(
                 global_batch_size=global_batch_size,
                 admission_queue=ctx.admission_queue,
                 global_batch=ctx.global_batch,
-                host_kv_page_stats=ctx.host_kv_page_stats,
+                host_kv_page_stats=cbs.read_host_kv_page_stats(),
                 cumulative_decode_iterations=cumulative_decode_iterations,
                 cumulative_decode_boundaries=cumulative_decode_boundaries,
                 wait_pending_kv_append_tasks=cbs.wait_pending_kv_append_tasks,
@@ -2942,11 +2942,9 @@ def run_decoupled_gpu_decode(
                 current_decode_max_rank_batch_size=_cur_max_bsz,
                 sync_decode_moe_rank_counts=cbs.sync_decode_moe_rank_counts,
             )
+            _, _cur_max_bsz, _live_rank_counts = cbs.read_rank_counts()
             if _rank_counts_synced:
-                _, _cur_max_bsz, _all_rank_counts = cbs.read_rank_counts()
-            else:
-                _, _cur_max_bsz, _ = cbs.read_rank_counts()
-            _, _, _live_rank_counts = cbs.read_rank_counts()
+                _all_rank_counts = _live_rank_counts
 
             _post_prep = prepare_decode_step_kv_and_profiling(
                 rank=ctx.rank,
