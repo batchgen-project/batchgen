@@ -143,6 +143,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.prefill",
     ),
     "reads": (
+        "attn_wrapper_base_cls.current_phase_state",
         "aux_geometry.k_head_dim",
         "aux_geometry.kv_dtype",
         "block_residual.shape",
@@ -150,6 +151,16 @@ MODULE_CONTRACT = {
         "candidate.uuid",
         "core_engine.host_paged_kv_worker_view",
         "core_engine.host_paged_kv_worker_view.get_stats",
+        "core_engine.replica_cross_enable",
+        "core_engine.reset_prefill_buffer",
+        "core_engine.reset_weight_stream_profile",
+        "core_engine.set_weight_copy_queue",
+        "core_engine.start_h2d_worker",
+        "core_engine.stop_h2d_worker",
+        "cross_transport.install_plan",
+        "cross_transport.plan",
+        "cross_transport.start",
+        "cross_transport.stop",
         "ctx._phase_prefill_debug",
         "ctx._phase_prefill_debug.get",
         "ctx._prefill_global_passes",
@@ -231,8 +242,13 @@ MODULE_CONTRACT = {
         "new_tokens.cpu",
         "new_tokens.shape",
         "parallel_manager.admit",
+        "parallel_manager.cross_seam_enabled",
         "parallel_manager.prefill_uses_resident_ep",
+        "parallel_manager.prefill_uses_streamed_sp8",
         "parallel_manager.prepare_resident_ep_prefill_output",
+        "parallel_manager.reset_prefill_profile",
+        "phase_state.bind_prepack",
+        "phase_state.bind_step",
         "plan.chunks",
         "plan.chunks[].items",
         "plan.chunks[].items[].item",
@@ -274,6 +290,8 @@ MODULE_CONTRACT = {
         "wave.segment_host_pages",
         "wave.total_pages",
         "wave.uuids",
+        "weight_copy_task.values",
+        "weight_passes.close",
     ),
     "writes": (
         "prefix_states[]",
@@ -327,7 +345,7 @@ from batchgen.prefill.prepack import (
     prepack_sequences,
 )
 from batchgen.lifespan import SeqEvent
-from batchgen.native_loader import core_engine as native_core_engine
+native_core_engine = None
 from batchgen.phase_lifecycle import AdmitContext
 from batchgen.query_book import (
     QueryBookPoolCapacityError,
@@ -995,6 +1013,47 @@ class PrefillPrepackedRunContext:
     _prefill_global_passes: object
     _phase_prefill_debug: object
 
+    _FIELD_ATTRS = (
+        ("rank", "rank"),
+        ("world_size", "world_size"),
+        ("torch_device", "torch_device"),
+        ("engine_config", "engine_config"),
+        ("pool", "global_batch"),
+        ("local_to_uuid", "_local_to_uuid_map"),
+        ("parallel_manager", "parallel_manager"),
+        ("core_engine", "core_engine"),
+        ("prefix", "_prefix"),
+        ("prefix_coordinator", "prefix_cache_coordinator"),
+        ("prefix_runtime", "prefix_cache_runtime_config"),
+        ("prefix_cache_debug_stats", "prefix_cache_debug_stats"),
+        ("_weight_passes", "_weight_passes"),
+        ("_prefill_pool_wave", "_prefill_pool_wave"),
+        ("_phase_prefill_debug", "_phase_prefill_debug"),
+    )
+    _COLLABORATORS = (
+        "_bind_prefill_host_views",
+        "_prefill_prepacked_pool",
+        "_prepare_model_attention_for_phase",
+        "_trajectory_tokens",
+        "_plan_prefill_micro_batches",
+        "_debug_flag_enabled",
+        "_prefill_profile_debug_key",
+        "_prefill_lmhead_fp32_debug_key",
+        "feed_watchdog",
+        "_sync_prefill_moe_rank_counts",
+        "_prefix_materialization_kv_config",
+        "_new_prefill_temporary_gpu_kv_manager",
+        "_install_prefill_prepack_metadata",
+        "_prefill_model_pass",
+        "_retire_prefill_pending_offloads",
+        "_close_prefix_materialization",
+        "_clear_prefill_prefix_materialization",
+        "_emit_prefill_profile_log",
+        "_reset_prefill_prepack_metadata",
+        "_log_prefill_timing",
+        "_write_prefill_tokens",
+    )
+
 
 class PrefillModelStateBinder(Protocol):
     """Model-state seam the prefill forwards drive (S5b; the worker implements it).
@@ -1036,6 +1095,43 @@ class PrefillModelStateBinder(Protocol):
 
 
 _UNSET = object()
+
+PREPARE_DATA_ATTRS = (
+    "core_engine",
+    "enable_host_kv_eviction",
+    "enable_prefix_cache",
+    "global_batch",
+    "local_rank",
+    "prefix_cache_coordinator",
+    "prefix_cache_debug_stats",
+    "prefix_cache_runtime_config",
+    "rank",
+    "rank_ctx",
+    "torch_device",
+    "world_size",
+    "prefill_binding_cap_counts",
+)
+
+PREPARE_CALLABLE_ATTRS = (
+    "assign_decode_dp_groups",
+    "check_decode_dp_group_plan_identical",
+    "describe_prefill_admission_blockers",
+    "emit_prefix_cache_metric",
+    "get_effective_chunk_size",
+    "get_host_kv_free_pages",
+    "get_host_kv_total_pages",
+    "get_num_nodes",
+    "host_views_by_group",
+    "make_prefill_selection_request",
+    "prefill_candidate_digest",
+    "prefill_prefix_pool_enabled",
+    "prefill_prefix_pressure",
+    "prefill_sequence_limits",
+    "prefix_host_resource_fields",
+    "reject_unsatisfiable_prefill_requests",
+    "trajectory_frontier_eviction_hook",
+    "trajectory_tokens",
+)
 
 
 class PrepareOutcome(NamedTuple):
@@ -4842,8 +4938,11 @@ class PrefillEngine:
                         free_pages=updated_local_free,
                     )
                     if required:
+                        _core_mod = native_core_engine
+                        if _core_mod is None:
+                            from batchgen.native_loader import core_engine as _core_mod
                         released = reclaim_prefix_pages_for_host_admission(
-                            core_engine_module=native_core_engine,
+                            core_engine_module=_core_mod,
                             coordinator=prefix_cache_coordinator,
                             worker_views_by_group=host_views_by_group(),
                             group_id=0,
@@ -5313,3 +5412,133 @@ class PrefillEngine:
 
         if rank == 0:
             logging.info(f"[PREFILL] Config completed: {(time.perf_counter() - start_time)*1000:.1f}ms")
+
+
+def install_prefill_weight_copy_pipeline(
+    prefill_profile_enabled: bool,
+    *,
+    rank: int,
+    world_size: int,
+    local_rank: int,
+    local_world_size: int,
+    core_engine,
+    parallel_manager,
+    weight_passes,
+    cross_transport,
+    weight_copy_task,
+    streamed_sp8_h2d_installed: bool,
+    streamed_sp8_weight_copy_fingerprint,
+    weight_copy_task_fingerprint: Callable[[object], object],
+    uninstall_replica_transport: Callable[[], None],
+    install_replica_transport: Callable[[], object],
+) -> Tuple[bool, Optional[object]]:
+    """Point the H2D copy engine at the prefill weight-copy schedule.
+
+    Returns ``(streamed_sp8_h2d_installed, streamed_sp8_weight_copy_fingerprint)``
+    for the worker to bind after the pipeline install completes.
+    """
+    streamed_sp8 = (
+        hasattr(parallel_manager, "prefill_uses_streamed_sp8")
+        and parallel_manager.prefill_uses_streamed_sp8()
+    )
+    sp8_reentry = streamed_sp8 and streamed_sp8_h2d_installed
+    weight_passes.close()
+    core_engine.stop_h2d_worker()
+    cross_transport.stop()
+    uninstall_replica_transport()
+    fingerprint = weight_copy_task_fingerprint(weight_copy_task)
+    if sp8_reentry:
+        if fingerprint != streamed_sp8_weight_copy_fingerprint:
+            raise RuntimeError(
+                f"Rank {rank}: streamed-SP8 weight-copy schedule "
+                "changed after the H2D pipeline was installed; the "
+                "distributed weight schedule no longer matches the rebuilt task"
+            )
+    if not sp8_reentry:
+        core_engine.reset_prefill_buffer()
+    core_engine.reset_weight_stream_profile(prefill_profile_enabled)
+    parallel_manager.reset_prefill_profile(prefill_profile_enabled)
+    core_engine.set_weight_copy_queue(weight_copy_task)
+    if not streamed_sp8 and any(weight_copy_task.values()):
+        install_replica_transport()
+    if streamed_sp8 and any(weight_copy_task.values()):
+        cross_transport.install_plan(
+            parallel_manager, weight_copy_task, rank, world_size,
+            local_rank, local_world_size,
+        )
+        if (
+            cross_transport.plan is not None
+            and getattr(
+                parallel_manager, "cross_seam_enabled", None
+            ) is not None
+            and parallel_manager.cross_seam_enabled()
+        ):
+            if install_replica_transport():
+                core_engine.replica_cross_enable()
+                cross_transport.start(
+                    parallel_manager, weight_copy_task, core_engine,
+                    rank, local_rank,
+                )
+    if any(weight_copy_task.values()):
+        core_engine.start_h2d_worker()
+    return streamed_sp8, (fingerprint if streamed_sp8 else None)
+
+
+def install_prefill_prepack_metadata(
+    attn_wrapper_cls,
+    attn_wrapper_base_cls,
+    phase_state,
+    batch_cu_seqlens,
+    batch_max_seqlen,
+    batch_num_seqs,
+    batch_seq_lengths,
+    batch_position_ids_flat,
+    batch_spans,
+    prefix_materialization,
+    batch_full_seq_lengths,
+    batch_compute_cached,
+    batch_attached_tokens,
+) -> None:
+    """Install one prepacked micro-batch's metadata on the attention wrappers."""
+    phase_state.bind_prepack(
+        attn_wrapper_cls,
+        prepack_mode=True,
+        prepack_cu_seqlens=batch_cu_seqlens,
+        prepack_max_seqlen=batch_max_seqlen,
+        prepack_num_sequences=batch_num_seqs,
+        prepack_seq_lengths=batch_seq_lengths,
+    )
+    phase_state.bind_step(
+        attn_wrapper_cls,
+        position_ids=batch_position_ids_flat,
+        cur_batch=prefill_sequence_spans_to_global_seq_ids(batch_spans),
+    )
+    phase_state.bind_prepack(
+        attn_wrapper_base_cls,
+        prepack_mode=True,
+        prepack_cu_seqlens=batch_cu_seqlens,
+        prepack_max_seqlen=batch_max_seqlen,
+        prepack_num_sequences=batch_num_seqs,
+        prepack_seq_lengths=batch_seq_lengths,
+        prepack_full_seq_lengths=(
+            batch_full_seq_lengths
+            if prefix_materialization is not None
+            else None
+        ),
+        prepack_compute_cached_tokens=(
+            batch_compute_cached
+            if prefix_materialization is not None
+            else None
+        ),
+        prepack_attached_tokens=(
+            batch_attached_tokens
+            if prefix_materialization is not None
+            else None
+        ),
+        prefill_prefix_materialization=prefix_materialization,
+    )
+    phase_state.bind_step(
+        attn_wrapper_base_cls,
+        position_ids=batch_position_ids_flat,
+        cur_batch=attn_wrapper_base_cls.current_phase_state().cur_batch,
+    )

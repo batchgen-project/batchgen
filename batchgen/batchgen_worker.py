@@ -427,7 +427,6 @@ from batchgen.prefill.batch_order import (
 	batch_matches_expected_uuid_order,
 	build_prefill_sequence_spans,
 	prefill_sequence_spans_to_cu_seqlens,
-	prefill_sequence_spans_to_global_seq_ids,
 )
 from batchgen.query_book import (
 	QueryBook,
@@ -1540,7 +1539,15 @@ class BatchGenWorker:
 		# orphan their prefix-resident Host pages until a cold restart.
 		# Right here because the host KV views above are the first thing
 		# the release needs and every capacity read must come after it.
-		self._recover_recurrent_record_orphans()
+		from batchgen.worker import kda_lifecycle
+		kda_lifecycle.recover_restart_orphans(
+			local_rank=self.local_rank, rank=self.rank,
+			memfd_identity=self._kda_record_map_memfd_identity,
+			host_view=self.host_paged_kv_worker_view,
+			page_tokens=self._host_kv_page_tokens,
+			host_page_bytes_all_layers=self._host_kv_page_bytes_all_layers,
+			next_pseudo_sid=self._prefix.next_pool_segment_sid,
+		)
 
 		if self.enable_prefix_cache:
 			from batchgen.prefix_reuse.config import (
@@ -2232,57 +2239,20 @@ class BatchGenWorker:
 		"""
 		return self.rank_ctx.owns_host_kv(seq)
 
-	def _mirror_group_host_kv(
-		self,
-		uuids: List[str],
-		prefix_states: dict,
-		*,
-		trajectory: bool = False,
-	) -> None:
-		"""Copy the serve-group leader's host-KV bookkeeping onto its followers."""
+	def _mirror_group_host_kv(self, uuids: List[str], prefix_states: dict, *, trajectory: bool = False) -> None:
 		from batchgen.worker.prefill_mirror import mirror_group_host_kv
-
-		group_size = self._decode_attn_tp_size()
-		if group_size <= 1:
+		if (group_size := self._decode_attn_tp_size()) <= 1:
 			return
 		mirror_group_host_kv(
-			uuids=uuids,
-			prefix_states=prefix_states,
-			trajectory=trajectory,
-			group_size=group_size,
-			rank=self.rank,
-			world_size=self.world_size,
-			local_world_size=self.local_world_size,
-			global_batch=self.global_batch,
-			host_views=self._host_views_by_group(),
-			wave=getattr(self, "_prefill_pool_wave", None),
-			prefix_state_owner=self._prefix,
-			traj_store=getattr(self, "_traj", None),
-			owns_host_kv=self._owns_host_kv,
-			finalize_trajectory_frontiers=(
-				self._finalize_trajectory_frontiers if trajectory else None
-			),
+			uuids=uuids, prefix_states=prefix_states, trajectory=trajectory, group_size=group_size,
+			rank_ctx=self.rank_ctx, global_batch=self.global_batch, host_views=self._host_views_by_group(),
+			wave=getattr(self, "_prefill_pool_wave", None), prefix_state_owner=self._prefix,
+			traj_store=getattr(self, "_traj", None), dist_module=dist,
 			recurrent_record_mirror_payload=self._recurrent_record_mirror_payload,
 			adopt_recurrent_record_mirror=self._adopt_recurrent_record_mirror,
-			reserve_trajectory_arenas=(
-				self._reserve_trajectory_arenas if trajectory else None
-			),
-			trajectory_restore_payload=(
-				self._trajectory_restore_payload if trajectory else None
-			),
-			trajectory_session_summary=(
-				self._trajectory_session_summary if trajectory else None
-			),
-			fold_trajectory_session_groups=(
-				self._fold_trajectory_session_groups if trajectory else None
-			),
-			adopt_mirrored_trajectory_arenas=(
-				self._adopt_mirrored_trajectory_arenas if trajectory else None
-			),
-			trajectory_group_geometry=(
-				self._trajectory_group_geometry if trajectory else None
-			),
-			dist_module=dist,
+			finalize_trajectory_frontiers=self._finalize_trajectory_frontiers if trajectory else None,
+			reserve_trajectory_arenas=self._reserve_trajectory_arenas if trajectory else None,
+			adopt_mirrored_trajectory_arenas=self._adopt_mirrored_trajectory_arenas if trajectory else None,
 		)
 
 	def _mirror_group_host_page_tables(self, uuids: List[str]) -> None:
@@ -4359,111 +4329,18 @@ class BatchGenWorker:
 		)
 
 	def _attach_prefix_cache_for_prefill(self, prefill_uuids: List[str]) -> None:
-		"""Attach page-aligned cached prefixes for sequences this rank owns.
-
-		Runs before the reservation plan so attached pages reduce the owner's
-		private demand. The attachments participate in the wave's rollback:
-		both the fresh-capacity rejection and the allocation rollback release
-		them through ``_release_prefix_cache_attachments``. Prompts are read
-		from the unified trajectory book (``seq.input_ids`` is retired).
-		"""
-		from batchgen.prefix_reuse.prefill import (
-			PrefixCacheSequenceState,
-			lookup_prefix_cache_for_prefill,
-		)
-
-		# Every rank that SERVES a sequence plans the wave (the G>1 plan is a
-		# group collective); only the host-KV LEADER looks up and attaches.
-		served = [
-			uuid for uuid in prefill_uuids
-			if self._owns_local_sequence(self.global_batch.get_sequence(uuid))
-		]
-		owned = [
-			uuid for uuid in served
-			if self._owns_host_kv(self.global_batch.get_sequence(uuid))
-		]
-		if not served:
-			return
-		prefix_states = {}
-		if owned:
-			prompt_token_ids = []
-			for uuid in owned:
-				seq = self.global_batch.get_sequence(uuid)
-				prompt_token_ids.append(
-					self._trajectory_tokens(seq, length=seq.prompt_length).tolist()
-				)
-			lookup = lookup_prefix_cache_for_prefill(
-				coordinator=self.prefix_cache_coordinator,
-				namespace_digest=self.prefix_cache_runtime_config.namespace_digest,
-				prompt_token_ids=prompt_token_ids,
-				page_size_tokens=(
-					self.prefix_cache_runtime_config.group_specs[0].raw_page_tokens
-				),
-				num_groups=len(self.prefix_cache_runtime_config.group_specs),
-			)
-			for uuid, result, attached, compute_cached in zip(
-				owned,
-				lookup.lookup_results,
-				lookup.attached_tokens,
-				lookup.compute_cached_tokens,
-			):
-				seq = self.global_batch.get_sequence(uuid)
-				state = PrefixCacheSequenceState(
-					lookup_result=result,
-					attached_tokens=int(attached),
-					compute_cached_tokens=int(compute_cached),
-				)
-				self._prefix.install_state(seq.global_idx, state)
-				prefix_states[seq.global_idx] = state
-		# M3 Slice 2, SAME debug-state key as the commit side: one flag
-		# governs the whole trajectory path, so lookups cannot be on while
-		# commits are off. With it off nothing here runs and no attachment is
-		# taken, so the restore seam stays empty and this wave is
-		# byte-identical to a pre-Slice-2 one.
-		#
-		# Slice 3 moved this IN FRONT of the pool plan: a hit whose prefix the
-		# wave materializes is a plan input. The reference this lookup takes
-		# keeps the frontier's snapshot and registry entry from the plan to the
-		# restore; the MLA pages the load reads are kept resident by the row's
-		# prefix-cache attachment above, which the plan retains for the wave.
-		if owned and self._trajectory_commit_requested(
-			[self.global_batch.get_sequence(uuid) for uuid in served]
-		):
-			self._lookup_trajectory_frontiers(owned)
-		# In-wave pool: plan this rank's shared segments from the same wave.
-		# The plan only reads tokens and states; Host pages for the segments
-		# are allocated inside the reservation transaction below.
 		self._prefill_pool_wave = None
-		if self._prefill_prefix_pool_enabled():
-			self._prefill_pool_wave = self._plan_prefill_pool_wave(
-				served, prefix_states
-			)
-			if self._prefill_pool_wave is None:
-				from batchgen.prefix_reuse.config import (
-					prefix_reuse_requires_prefill_pool,
-					require_prefix_cache_model_support,
-				)
-				if prefix_reuse_requires_prefill_pool(
-					require_prefix_cache_model_support(self.huggingface_ckpt_name)
-				):
-					# A pool-only model's hit (DSA dual-group, MLA-latent K3)
-					# has no cross-wave materialization path; a wave the pool
-					# declines recomputes, so its hits must not stay attached.
-					# Full-K/V waves keep theirs for attach+suffix.
-					seqs = [self.global_batch.get_sequence(uuid) for uuid in served]
-					self._replace_prefix_lookup_hits(
-						seqs, prefix_states, [0] * len(seqs)
-					)
-		else:
-			# No pool, no plan: nothing materializes a frontier, so no row of
-			# this wave restores. Declined here, at plan time, like every
-			# other attachment the plan does not take.
-			self._settle_trajectory_restore_plan(
-				[self.global_batch.get_sequence(uuid) for uuid in served],
-				{},
-				"the prefill prefix pool is off, so no plan materializes a "
-				"frontier",
-			)
+		self._prefill_pool_wave = self._prefix.attach_for_prefill(
+			prefill_uuids, global_batch=self.global_batch,
+			owns_local_sequence=self._owns_local_sequence, owns_host_kv=self._owns_host_kv,
+			trajectory_tokens=self._trajectory_tokens, coordinator=self.prefix_cache_coordinator,
+			runtime=self.prefix_cache_runtime_config, commit_requested=self._trajectory_commit_requested,
+			lookup_trajectory_frontiers=self._lookup_trajectory_frontiers,
+			pool_enabled=self._prefill_prefix_pool_enabled, plan_prefill_pool_wave=self._plan_prefill_pool_wave,
+			huggingface_ckpt_name=self.huggingface_ckpt_name,
+			replace_prefix_lookup_hits=self._replace_prefix_lookup_hits,
+			settle_trajectory_restore_plan=self._settle_trajectory_restore_plan,
+		)
 
 	def _get_prefill_pool_wave(self):
 		return self._prefill_pool_wave
@@ -4531,58 +4408,19 @@ class BatchGenWorker:
 		)
 
 	def _prepare_prefill_batch(self) -> List[str]:
-		# Resolve explicit state values and bound operations.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
-		prefill_uuids, outcome = engine._prepare_prefill_batch(
-			core_engine=self.core_engine,
-			enable_host_kv_eviction=self.enable_host_kv_eviction,
-			enable_prefix_cache=self.enable_prefix_cache,
-			global_batch=self.global_batch,
-			local_rank=self.local_rank,
-			prefix_cache_coordinator=self.prefix_cache_coordinator,
-			prefix_cache_debug_stats=self.prefix_cache_debug_stats,
-			prefix_cache_runtime_config=self.prefix_cache_runtime_config,
-			rank=self.rank,
-			rank_ctx=self.rank_ctx,
-			torch_device=self.torch_device,
-			world_size=self.world_size,
-			prefill_wave_ordinal=self._prefill_wave_ordinal,
-			prefill_binding_cap_counts=self.prefill_binding_cap_counts,
-			assign_decode_dp_groups=self._assign_decode_dp_groups,
-			check_decode_dp_group_plan_identical=self._check_decode_dp_group_plan_identical,
-			describe_prefill_admission_blockers=self._describe_prefill_admission_blockers,
-			emit_prefix_cache_metric=self._emit_prefix_cache_metric,
-			get_effective_chunk_size=self._get_effective_chunk_size,
-			get_host_kv_free_pages=self._get_host_kv_free_pages,
-			get_host_kv_total_pages=self._get_host_kv_total_pages,
-			get_num_nodes=self._get_num_nodes,
-			host_views_by_group=self._host_views_by_group,
-			make_prefill_selection_request=self._make_prefill_selection_request,
-			prefill_candidate_digest=self._prefill_candidate_digest,
-			prefill_prefix_pool_enabled=self._prefill_prefix_pool_enabled,
-			prefill_prefix_pressure=self._prefill_prefix_pressure,
-			prefill_sequence_limits=self._prefill_sequence_limits,
-			prefix_host_resource_fields=self._prefix_host_resource_fields,
-			reject_unsatisfiable_prefill_requests=self._reject_unsatisfiable_prefill_requests,
-			trajectory_frontier_eviction_hook=self._trajectory_frontier_eviction_hook,
-			trajectory_tokens=self._trajectory_tokens,
+		from batchgen.worker.prefill_engine import (
+			PREPARE_CALLABLE_ATTRS, PREPARE_DATA_ATTRS, PrefillEngine,
 		)
-		if outcome.admission_state is not _UNSET:
-			self._prefill_admission_state = outcome.admission_state
-		if outcome.admission_selection is not _UNSET:
-			self._prefill_admission_selection = outcome.admission_selection
-		if outcome.admission_totals is not _UNSET:
-			self._prefill_admission_totals = outcome.admission_totals
-		if outcome.admission_live is not _UNSET:
-			self._prefill_admission_live = outcome.admission_live
-		if outcome.reservation_outcome is not _UNSET:
-			self._prefill_reservation_outcome = outcome.reservation_outcome
-		if outcome.wave_ordinal is not _UNSET:
-			self._prefill_wave_ordinal = outcome.wave_ordinal
+		if (engine := getattr(self, "_prefill_engine", None)) is None:
+			engine = self._prefill_engine = PrefillEngine()
+		prefill_uuids, outcome = engine._prepare_prefill_batch(
+			prefill_wave_ordinal=self._prefill_wave_ordinal,
+			**{name: getattr(self, name) for name in PREPARE_DATA_ATTRS},
+			**{name: getattr(self, f"_{name}") for name in PREPARE_CALLABLE_ATTRS},
+		)
+		for field in outcome._fields:
+			if (val := getattr(outcome, field)) is not _UNSET:
+				setattr(self, f"_prefill_{field}", val)
 		return prefill_uuids
 
 	def _describe_prefill_admission_blockers(
@@ -6201,76 +6039,22 @@ class BatchGenWorker:
 			self.weight_copy_task = outcome.staggered_weight_copy_task
 		if outcome.replica_plan_installed:
 			self._replica_plan_installed = True
+		return bool(self._replica_plan_installed)
 
 	def _install_prefill_weight_copy_pipeline(self, prefill_profile_enabled: bool) -> None:
-		"""Point the H2D copy engine at the prefill weight-copy schedule.
-
-		Requires ``self.weight_copy_task`` from the configure_prefill that just
-		ran. Shared by the pre-readiness Kimi-K3 startup and by every per-batch
-		prefill config, so the install rules live in one place no matter which
-		caller runs first.
-
-		Every install restarts the schedule at its head. That is where the last
-		weight pass of the previous phase parked the producer, and the node
-		daemon's schedule is cyclic, so no transport carries a cursor or a slot
-		across the phase boundary.
-		"""
-		streamed_sp8 = (
-			hasattr(self.parallel_manager, "prefill_uses_streamed_sp8")
-			and self.parallel_manager.prefill_uses_streamed_sp8()
-		)
-		# Resident decode leaves a streamed-SP8 ring in its prefill layout, so
-		# only the first streamed-SP8 install allocates it.
-		sp8_reentry = streamed_sp8 and self._streamed_sp8_h2d_installed
-		self._weight_passes.close()
-		self.core_engine.stop_h2d_worker()
-		self._cross_transport.stop()
-		self._uninstall_replica_transport()
-		fingerprint = self._weight_copy_task_fingerprint(self.weight_copy_task)
-		if sp8_reentry:
-			# configure_prefill rebuilt the task from scratch, but the
-			# distributed transport still serves the first install's schedule.
-			if fingerprint != self._streamed_sp8_weight_copy_fingerprint:
-				raise RuntimeError(
-					f"Rank {self.rank}: streamed-SP8 weight-copy schedule "
-					"changed after the H2D pipeline was installed; the "
-					"distributed weight schedule no longer matches the rebuilt task"
-				)
-		if not sp8_reentry:
-			self.core_engine.reset_prefill_buffer()
-		self.core_engine.reset_weight_stream_profile(prefill_profile_enabled)
-		self.parallel_manager.reset_prefill_profile(prefill_profile_enabled)
-		self.core_engine.set_weight_copy_queue(self.weight_copy_task)
-		if not streamed_sp8 and any(self.weight_copy_task.values()):
-			self._install_replica_transport()
-		if streamed_sp8 and any(self.weight_copy_task.values()):
-			self._cross_transport.install_plan(
-				self.parallel_manager, self.weight_copy_task, self.rank, self.world_size,
-				self.local_rank, self.local_world_size,
+		from batchgen.worker.prefill_engine import install_prefill_weight_copy_pipeline
+		self._streamed_sp8_h2d_installed, self._streamed_sp8_weight_copy_fingerprint = (
+			install_prefill_weight_copy_pipeline(
+				prefill_profile_enabled, rank=self.rank, world_size=self.world_size,
+				local_rank=self.local_rank, local_world_size=self.local_world_size,
+				core_engine=self.core_engine, parallel_manager=self.parallel_manager,
+				weight_passes=self._weight_passes, cross_transport=self._cross_transport,
+				weight_copy_task=self.weight_copy_task, streamed_sp8_h2d_installed=self._streamed_sp8_h2d_installed,
+				streamed_sp8_weight_copy_fingerprint=self._streamed_sp8_weight_copy_fingerprint,
+				weight_copy_task_fingerprint=self._weight_copy_task_fingerprint,
+				uninstall_replica_transport=self._uninstall_replica_transport,
+				install_replica_transport=self._install_replica_transport,
 			)
-			if (
-				self._cross_transport.plan is not None
-				and getattr(
-					self.parallel_manager, "cross_seam_enabled", None
-				) is not None
-				and self.parallel_manager.cross_seam_enabled()
-			):
-				# Replica seam S3b: the engine owns the record state machine
-				# (CrossReplica kinds from the plan) and the comm thread owns
-				# the payload collective; the layer runs the uniform
-				# single-node ingress (PSM passed it cross_group=None).
-				self._install_replica_transport()
-				if self._replica_plan_installed:
-					self.core_engine.replica_cross_enable()
-					self._cross_transport.start(
-						self.parallel_manager, self.weight_copy_task, self.core_engine,
-						self.rank, self.local_rank,
-					)
-		if any(self.weight_copy_task.values()):
-			self.core_engine.start_h2d_worker()
-		self._streamed_sp8_h2d_installed = streamed_sp8
-		self._streamed_sp8_weight_copy_fingerprint = (
-			fingerprint if streamed_sp8 else None
 		)
 
 	def _assert_phase_switch_clean(
@@ -8736,73 +8520,6 @@ class BatchGenWorker:
 			),
 		)
 
-	def _recover_recurrent_record_orphans(self) -> None:
-		"""Pool startup: release the records a dead cohort left behind.
-
-		The orphan this repairs: a record RETAINED before the restart has
-		prefix-resident Host pages named only by the persisted map -- the
-		cohort reconcile (``release_all_sequences``) recovers chain-owned
-		pages but cannot name resident ones, and the host budget is one
-		combined pool, so every orphan shrinks usable host KV until a cold
-		restart.
-
-		Runs on the node's local leader only, immediately after the host KV
-		views attach and before any capacity read; the readiness barrier
-		orders it before every rank's record-store build, so the stores
-		rehydrate exactly the surviving entries.  The restart route fails
-		every in-flight batch (#490), so the live set handed to the sweep
-		is empty; a future keep-sequences restart passes its survivors
-		through the same parameter.
-		"""
-		if self.local_rank != 0:
-			return
-		creator_pid, memfd_fd = self._kda_record_map_memfd_identity
-		if memfd_fd < 0:
-			# No server-owned region was published (a directly constructed
-			# worker outside the server); there is nothing persisted to
-			# recover and the store build will refuse to run without the
-			# region if the model keeps recurrent state.
-			return
-		from batchgen.prefix_reuse.kda_record_map import (
-			KDARecordSharedMap,
-			attach_kda_record_map_region,
-		)
-		from batchgen.prefix_reuse.trajectory_commit import (
-			HostKVSnapshotArenaAllocator,
-		)
-		from batchgen.worker import kda_lifecycle
-
-		region = attach_kda_record_map_region(
-			creator_pid=creator_pid, memfd_fd=memfd_fd
-		)
-		if region is None:
-			# Size zero: nothing was ever persisted (first cohort, or a
-			# model without recurrent state).
-			return
-		try:
-			shared_map = KDARecordSharedMap.from_existing(
-				region.buffer, lock=region
-			)
-			view = self.host_paged_kv_worker_view
-			views = (
-				view.views_by_group()
-				if isinstance(view, DualHostKVCoordinator)
-				else {0: view}
-			)
-			allocator = HostKVSnapshotArenaAllocator(
-				host_views_provider=lambda: views,
-				page_tokens=self._host_kv_page_tokens,
-				host_page_bytes_all_layers=(
-					self._host_kv_page_bytes_all_layers
-				),
-				next_pseudo_sid=self._prefix.next_pool_segment_sid,
-			)
-			kda_lifecycle.release_restart_orphans(
-				shared_map, allocator, (), rank=self.rank
-			)
-		finally:
-			region.close()
-
 	def _recurrent_record_pages_per_sequence(self) -> int:
 		"""Host pages ONE sequence's record reserves -- a model constant at
 		fixed U; exactly 0 for a model without recurrent state."""
@@ -8955,72 +8672,14 @@ class BatchGenWorker:
 		)
 
 	def _reserve_trajectory_arenas(self, uuids) -> dict:
-		"""Pre-allocate each committing sequence's U-unit snapshot arena.
-
-		Runs in prefill config, on the serve-group LEADER only, because the
-		arena's page ids have to be on the host-KV mirror that runs at the end
-		of that same config -- that mirror is the existing channel every rank
-		uses to find its own shard window, and allocating later would leave the
-		followers with no way to learn it without a new collective.
-
-		The pages leave the Host free pool here, which is the R1 invariant
-		unchanged: the boundary planner sees them gone and cannot double-promise
-		them. Every arena reserved here is either consumed by a commit or given
-		back by ``_finalize_trajectory_frontiers``.
-
-		This is also where the committer takes its INSTALL DECISION, which is
-		why the reservation is handed the frontier identity and not just a page
-		count: the session key and the boundary are already known here, so a
-		sequence whose frontier is already committed reserves nothing and pays
-		neither the D2H nor the shard writes at the commit boundary.
-
-		No-op at G==1: one rank owns the whole arena, so it allocates, writes
-		and retains it inside the commit step exactly as before.
-		"""
-		group_size, _group_rank, is_leader = self._trajectory_group_geometry()
-		if group_size <= 1 or not is_leader:
+		geom = self._trajectory_group_geometry()
+		if geom[0] <= 1 or not geom[2]:
 			return {}
-		committer = self._get_trajectory_frontier_committer()
-		runtime = self.prefix_cache_runtime_config
-		page_tokens = int(runtime.group_specs[0].raw_page_tokens)
-		payload = {}
-		for uuid in uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None or not self._owns_host_kv(seq):
-				continue
-			commit_tokens = self._traj.commit_tokens(self.prefix_cache_runtime_config, seq)
-			if commit_tokens == 0:
-				continue
-			global_id = int(seq.global_idx)
-			if global_id in committer.reserved_sequence_ids():
-				continue
-			arena = committer.reserve_arena(
-				sequence_id=global_id,
-				prefix_page_count=commit_tokens // page_tokens,
-				namespace_digest=runtime.namespace_digest,
-				# The same page-aligned prefix the commit boundary will pass,
-				# so the decision taken here and the one taken at the barrier
-				# are about the same frontier.
-				frontier_token_ids=self._trajectory_tokens(
-					seq, length=int(commit_tokens)
-				).tolist(),
-			)
-			if arena is None:
-				# Pool pressure, or a frontier that is already committed and
-				# needs no second record: either way the committer named and
-				# counted it, and this sequence gets no shard write this pass.
-				continue
-			payload[global_id] = {
-				"pseudo_sid": int(arena.pseudo_sid),
-				"unit_count": int(arena.unit_count),
-				"pages_per_group": int(arena.pages_per_group),
-				"capacity_bytes": int(arena.capacity_bytes),
-				"pages": {
-					int(group_id): [int(page) for page in pages]
-					for group_id, pages in arena.page_ids_by_group.items()
-				},
-			}
-		return payload
+		return self._traj.reserve_arenas(
+			uuids, group_geometry=geom, get_committer=self._get_trajectory_frontier_committer,
+			runtime=self.prefix_cache_runtime_config, global_batch=self.global_batch,
+			owns_host_kv=self._owns_host_kv, trajectory_tokens=self._trajectory_tokens,
+		)
 
 	def _trajectory_restore_payload(self) -> dict:
 		"""The leader's frontier hits for this pass, for the mirror.
@@ -9073,57 +8732,14 @@ class BatchGenWorker:
 		self._traj.fold_session_groups(gathered, rank=self.rank)
 
 	def _trajectory_session_residency(self, uuids, *, num_groups: int) -> dict:
-		"""``{uuid: (owning group, boundary tokens)}`` for continuations.
-
-		The cost-credit input of ``_assign_decode_dp_groups``; no group is
-		stamped here. Already grouped sequences keep their group. Evicted
-		re-entries use their saved group and never read node-local tokens here.
-
-		Resolution is the map's, which probes the SAME
-		``frontier_index_key`` derivation the registry index is built from, so
-		nothing here re-implements the hashing or the boundary search. A miss
-		returns nothing for that sequence and default assignment is unchanged.
-		"""
-		index = self._traj.trajectory_session_groups
-		if not index:
+		if not self._traj.trajectory_session_groups:
 			return {}
-		if not self.enable_prefix_cache:
-			return {}
-		runtime = self.prefix_cache_runtime_config
-		if runtime is None or self._traj.trajectory_book is None:
-			return {}
-		sequences = [self.global_batch.get_sequence(uuid) for uuid in sorted(uuids)]
-		if not self._trajectory_commit_requested(
-			[seq for seq in sequences if seq is not None]
-		):
-			return {}
-		namespace_digest = runtime.namespace_digest
-		residency = {}
-		for seq in sequences:
-			if seq is None or seq.decode_dp_group is not None:
-				continue
-			if seq.evicted_from_dp_group is not None:
-				continue
-			if not self._traj.trajectory_book.has_sequence(seq.uuid):
-				# No trajectory reservation: the prompt is not readable yet, so
-				# this sequence cannot supply a residency credit yet.
-				continue
-			entry = index.resolve(
-				namespace_digest=namespace_digest,
-				prompt_token_ids=self._trajectory_tokens(
-					seq, length=seq.prompt_length
-				).tolist(),
-			)
-			if entry is None:
-				continue
-			if not 0 <= int(entry.owning_group_id) < int(num_groups):
-				raise RuntimeError(
-					f"Rank {self.rank}: session {entry.session_key} is owned "
-					f"by serve group {entry.owning_group_id}, which does not "
-					f"exist in a {int(num_groups)}-group world"
-				)
-			residency[seq.uuid] = (int(entry.owning_group_id), int(entry.boundary_tokens))
-		return residency
+		return self._traj.session_residency(
+			uuids, num_groups=num_groups, enable_prefix_cache=self.enable_prefix_cache,
+			runtime=self.prefix_cache_runtime_config, global_batch=self.global_batch,
+			commit_requested=self._trajectory_commit_requested,
+			trajectory_tokens=self._trajectory_tokens, rank=self.rank,
+		)
 
 	def _adopt_mirrored_trajectory_arenas(self, arenas: dict) -> None:
 		"""Follower side: take the leader's arenas for this pass."""
@@ -9172,163 +8788,22 @@ class BatchGenWorker:
 				self._traj.record_attachment(global_id, attachment)
 
 	def _restore_trajectory_frontiers(self, local_indices) -> None:
-		"""Restore every pinned snapshot into its KDA slot before prefill.
-
-		THE ordering guarantee: this runs in the worker's host-side sequence
-		before any suffix-prefill kernel of the wave is launched, and the slot
-		write is a ``copy_`` from pageable host memory on the current stream,
-		so the restored bytes are in the slot before the forward reads it.
-
-		Empty whenever the flag is off -- nothing is attached and no row is
-		planned to restore, so this is one state lookup per row and a return.
-
-		Executes the wave plan's decision, it does not take one: every
-		attachment still live here belongs to a row the plan materialized
-		(``trajectory_restore_boundary``), because the plan declined all the
-		others. One that is not is a broken invariant and is raised, after
-		its reference is consumed.
-
-		The converse is raised too. A planned row's compute starts at the
-		boundary and the wave is already built around that start, so a
-		planned row must reach the forward with its restored state: one with
-		no source to restore from (no live attachment on the rank holding the
-		registry, no mirrored leader decision on a follower) fails here as
-		``TrajectoryPlannedRestoreFailed``, and every refusal inside the
-		restore of a planned row fails loud the same way.
-		"""
-		from batchgen.prefix_reuse.trajectory_restore import (
-			DECLINE_NOT_PLANNED,
-			FAIL_NO_RESTORE_SOURCE,
-			TrajectoryPlannedRestoreFailed,
+		self._traj.restore_frontiers(
+			local_indices, local_to_uuid=self._local_to_uuid_map, global_batch=self.global_batch,
+			prefix_states=self._prefix.prefix_sequence_states, rank=self.rank,
+			get_restorer=self._get_trajectory_restorer,
+			restore_mirrored=getattr(self, "_restore_mirrored_trajectory_units", None),
 		)
 
-		for local_idx in local_indices:
-			uuid = self._local_to_uuid_map.get(local_idx)
-			seq = (
-				self.global_batch.get_sequence(uuid)
-				if uuid is not None
-				else None
-			)
-			if seq is None:
-				continue
-			global_id = int(seq.global_idx)
-			state = self._prefix.prefix_sequence_states.get(global_id)
-			planned = 0 if state is None else int(state.trajectory_restore_boundary)
-			if (
-				planned
-				and global_id not in self._traj.trajectory_attachments
-				and global_id not in self._traj.trajectory_mirrored_restores
-			):
-				raise TrajectoryPlannedRestoreFailed(
-					reason=FAIL_NO_RESTORE_SOURCE,
-					detail=(
-						"the wave plan restores this row but the restore seam "
-						"holds neither its live attachment nor a mirrored "
-						"leader decision for it"
-					),
-					rank=self.rank,
-					sequence_id=global_id,
-					session_key="unknown",
-					boundary_tokens=planned,
-				)
-		if self._traj.trajectory_mirrored_restores:
-			self._restore_mirrored_trajectory_units(local_indices)
-		if not self._traj.trajectory_attachments:
-			return
-		restorer = self._get_trajectory_restorer()
-		if restorer is None:
-			raise RuntimeError(
-				f"Rank {self.rank}: {len(self._traj.trajectory_attachments)} live "
-				"trajectory attachment(s) reached the restore seam but this "
-				"rank has no restorer; their planned rows would run without "
-				"their restored state"
-			)
-
-		for local_idx in local_indices:
-			uuid = self._local_to_uuid_map.get(local_idx)
-			seq = (
-				self.global_batch.get_sequence(uuid)
-				if uuid is not None
-				else None
-			)
-			if seq is None:
-				continue
-			attachment = self._traj.pop_attachment(int(seq.global_idx))
-			if attachment is None:
-				continue
-			state = self._prefix.prefix_sequence_states.get(int(seq.global_idx))
-			if state is None or not int(state.trajectory_restore_boundary):
-				restorer.decline(
-					attachment,
-					reason=DECLINE_NOT_PLANNED,
-					detail="reached the restore seam with no planned restore",
-				)
-				raise RuntimeError(
-					f"Rank {self.rank}: sequence {int(seq.global_idx)} reached "
-					"the trajectory restore with a live attachment its wave "
-					"plan never planned; the plan must decline it"
-				)
-			restorer.restore(
-				attachment,
-				serving_group_id=int(seq.decode_dp_group or 0),
-				# The position the suffix prefill will start at, which the plan
-				# set to the snapshot boundary.
-				compute_cached_tokens=int(state.compute_cached_tokens),
-			)
-
 	def _restore_mirrored_trajectory_units(self, local_indices) -> None:
-		"""Follower side of the restore: this rank's units, leader's decision.
-
-		A follower holds no frontier record -- the leader's registry is the
-		group's only one, so a leader-side eviction can never leave a stale
-		record here pointing at freed arena pages. What it holds is the hit the
-		leader mirrored for this pass, which is why the whole group restores or
-		recomputes together.
-		"""
-		mirrored = self._traj.trajectory_mirrored_restores
-		if not mirrored:
+		if not self._traj.trajectory_mirrored_restores:
 			return
-		# Build the committer FIRST. It is this rank's only source of the
-		# snapshot layout, and ``_get_trajectory_restorer`` refuses to build
-		# one for itself -- so without this a follower whose leader mirrored a
-		# hit but no arena this pass would find no restorer and skip the
-		# restore silently, while its peers restored. That is the divergence
-		# the mirrored decision exists to prevent, so it must not be
-		# reintroduced by construction order.
-		committer = self._get_trajectory_frontier_committer()
-		restorer = self._get_trajectory_restorer()
-		if restorer is None:
-			raise RuntimeError(
-				f"Rank {self.rank}: its serve-group leader mirrored "
-				f"{len(mirrored)} trajectory restore(s) but this rank has no "
-				"restorer; the group's prefill would diverge"
-			)
-		for local_idx in local_indices:
-			uuid = self._local_to_uuid_map.get(local_idx)
-			seq = (
-				self.global_batch.get_sequence(uuid)
-				if uuid is not None
-				else None
-			)
-			if seq is None:
-				continue
-			entry = mirrored.pop(int(seq.global_idx), None)
-			if entry is None:
-				continue
-			state = self._prefix.prefix_sequence_states.get(int(seq.global_idx))
-			restorer.restore_mirrored_units(
-				sequence_id=int(seq.global_idx),
-				arena=self._traj.arena_from_payload(entry),
-				layout=committer.unit_layout,
-				session_key=str(entry["session_key"]),
-				boundary_tokens=int(entry["boundary_tokens"]),
-				lcp_tokens=int(entry["lcp_tokens"]),
-				owning_group_id=int(entry["owning_group_id"]),
-				serving_group_id=int(seq.decode_dp_group or 0),
-				compute_cached_tokens=(
-					int(state.compute_cached_tokens) if state is not None else 0
-				),
-			)
+		self._traj.restore_mirrored_units(
+			local_indices, local_to_uuid=self._local_to_uuid_map, global_batch=self.global_batch,
+			prefix_states=self._prefix.prefix_sequence_states, rank=self.rank,
+			get_committer=self._get_trajectory_frontier_committer,
+			get_restorer=self._get_trajectory_restorer,
+		)
 
 	def _trajectory_restore_fields(self) -> dict:
 		"""Drain-counter fields, or empty when the path never ran."""
@@ -9361,63 +8836,6 @@ class BatchGenWorker:
 		if len(pages) != len(runtime.group_specs):
 			return None
 		return pages
-
-	def _write_trajectory_units(self, local_sequence_ids) -> None:
-		"""Follower side of the commit boundary: write THIS rank's units.
-
-		Runs on every rank of a head-sharded serve group that is NOT the
-		host-KV leader. It mutates no allocator state: the arena's pages were
-		allocated by the leader and mirrored here, and the write narrows this
-		rank's own page-table row to its own unit windows before copying into
-		them.
-
-		Which sequences get their units written is the LEADER's decision,
-		carried here as the set of arenas it mirrored, so the ranks of a group
-		cannot disagree about which frontiers exist.
-		"""
-		group_size, group_rank, is_leader = self._trajectory_group_geometry()
-		if group_size <= 1 or is_leader or not self._traj.trajectory_arena_payload:
-			return
-		committer = self._get_trajectory_frontier_committer()
-		for local_idx in local_sequence_ids:
-			uuid = self._local_to_uuid_map.get(local_idx)
-			seq = (
-				self.global_batch.get_sequence(uuid)
-				if uuid is not None
-				else None
-			)
-			if seq is None:
-				continue
-			global_id = int(seq.global_idx)
-			if global_id not in self._traj.trajectory_arena_payload:
-				continue
-			commit_tokens = self._traj.commit_tokens(self.prefix_cache_runtime_config, seq)
-			if commit_tokens == 0:
-				continue
-			token_ids = self._trajectory_tokens(
-				seq, length=seq.prompt_length
-			).tolist()
-			try:
-				committer.write_units(
-					sequence_id=global_id,
-					frontier_token_ids=token_ids[:commit_tokens],
-					prompt_token_count=len(token_ids),
-				)
-			except Exception:
-				# A unit write is a memcpy into pages this rank already holds
-				# the ids of: the only way it fails is a bug, and a bug here
-				# would leave the leader installing a record whose units are
-				# missing. Named and re-raised rather than degraded.
-				logging.exception(
-					"[TRAJECTORY_FRONTIER] Rank %s group_rank=%s/%s FAILED to "
-					"write its snapshot units for sequence %s; the group's "
-					"frontier must not be installed",
-					self.rank,
-					group_rank,
-					group_size,
-					global_id,
-				)
-				raise
 
 	def _finalize_trajectory_frontiers(self) -> None:
 		"""Install every pending frontier; give back every unused arena.
@@ -9500,158 +8918,20 @@ class BatchGenWorker:
 			prompt_token_count=len(token_ids),
 		)
 
-	def _commit_prefix_cache_for_prefill(
-		self, local_sequence_ids: Sequence[int]
-	) -> None:
-		"""Publish completed prompt pages after every D2H offload retires."""
-
+	def _commit_prefix_cache_for_prefill(self, local_sequence_ids: Sequence[int]) -> None:
 		if not self.enable_prefix_cache or not local_sequence_ids:
 			return
-		from batchgen.prefix_reuse.commit import (
-			build_prefix_commit_request,
-			collect_group_pages_for_commit,
-			retain_inserted_prefix_pages,
+		self._prefix.commit_for_prefill(
+			local_sequence_ids, enable_prefix_cache=self.enable_prefix_cache, rank=self.rank,
+			host_views=self._host_views_by_group(), runtime=self.prefix_cache_runtime_config,
+			global_batch=self.global_batch, local_to_uuid=self._local_to_uuid_map,
+			owns_host_kv=self._owns_host_kv, trajectory_tokens=self._trajectory_tokens,
+			commit_requested=self._trajectory_commit_requested, traj_store=self._traj,
+			group_geometry=self._trajectory_group_geometry(), get_committer=self._get_trajectory_frontier_committer,
+			coordinator=self.prefix_cache_coordinator, frontier_eviction_hook=self._trajectory_frontier_eviction_hook(),
+			commit_trajectory_frontier=self._commit_trajectory_frontier, prefix_cache_debug_stats=self.prefix_cache_debug_stats,
+			emit_prefix_cache_metric=self._emit_prefix_cache_metric, prefix_host_resource_fields=self._prefix_host_resource_fields,
 		)
-		from batchgen.prefix_reuse.eviction import (
-			commit_prefix_pages_with_capacity_retry,
-		)
-
-		host_views = self._host_views_by_group()
-		runtime = self.prefix_cache_runtime_config
-		page_size = int(runtime.group_specs[0].raw_page_tokens)
-		page_tokens_by_group = {
-			int(spec.group_id): int(spec.raw_page_tokens)
-			for spec in runtime.group_specs
-		}
-		# ONE guard for the whole pass: with the flag off nothing below changes.
-		commit_sequences = [
-			self.global_batch.get_sequence(self._local_to_uuid_map[local_idx])
-			for local_idx in local_sequence_ids
-		]
-		trajectory_frontier = self._trajectory_commit_requested(
-			commit_sequences
-		)
-		if trajectory_frontier:
-			# M3 Slice 1c: at G>1 every rank of the serve group snapshots its
-			# own head shard, so the followers do their write here too. The
-			# loop below stays leader-only (it publishes prefix pages and moves
-			# host_owned_pages, which exactly one rank may do).
-			self._write_trajectory_units(local_sequence_ids)
-		for local_idx in local_sequence_ids:
-			uuid = self._local_to_uuid_map[local_idx]
-			seq = self.global_batch.get_sequence(uuid)
-			if not self._owns_host_kv(seq):
-				continue
-			token_ids = self._trajectory_tokens(
-				seq, length=seq.prompt_length
-			).tolist()
-			commit_tokens = (
-				len(token_ids) // runtime.publish_boundary_tokens
-			) * runtime.publish_boundary_tokens
-			if commit_tokens == 0:
-				continue
-			pages = collect_group_pages_for_commit(
-				worker_views_by_group=host_views,
-				sequence_id=seq.global_idx,
-				commit_tokens=commit_tokens,
-				raw_page_tokens_by_group=page_tokens_by_group,
-			)
-			request = build_prefix_commit_request(
-				namespace_digest=runtime.namespace_digest,
-				token_ids=token_ids,
-				publish_boundary_tokens=runtime.publish_boundary_tokens,
-				pages_by_group=pages,
-			)
-			if request is None:
-				continue
-
-			commit_outcome = commit_prefix_pages_with_capacity_retry(
-				request=request,
-				coordinator=self.prefix_cache_coordinator,
-				worker_views_by_group=host_views,
-				max_scan_nodes=runtime.max_nodes,
-				frontier_hook=self._trajectory_frontier_eviction_hook(),
-			)
-			result = commit_outcome.commit_result
-			commit_handle = int(result.active_attachment_handle)
-			if result.inserted_nodes and not commit_handle:
-				raise RuntimeError(
-					"prefix commit inserted pages without protecting the active sequence"
-				)
-			if commit_handle:
-				# Keep the new resident pages pinned until this sequence releases
-				# its Host page table, including during back-to-back prefill.
-				state = self._prefix.prefix_sequence_states.get(seq.global_idx)
-				if state is None:
-					self.prefix_cache_coordinator.release_attachment(commit_handle)
-					raise RuntimeError(
-						"prefix commit has no active sequence state"
-					)
-				self._prefix.append_commit_handle(seq.global_idx, commit_handle)
-			retained = retain_inserted_prefix_pages(
-				commit_result=result,
-				request=request,
-				worker_views_by_group=host_views,
-				sequence_id=seq.global_idx,
-			)
-			# Retained pages left the sequence chain for prefix residency. Every
-			# group retains the same page count; host_owned_pages counts one.
-			# Leader-only at G>1: the followers adopt the result at the
-			# post-prefill _sync_sequence_metadata (host_kv_owner_reports).
-			seq.share_owned_pages(
-				len(retained.get(0, ())), where="prefix commit retain"
-			)
-			if trajectory_frontier:
-				# M3 Slice 1b, inside this same transaction: the snapshot's
-				# Host pages come from the SAME allocator, so the deduction
-				# above is the only host_owned_pages move at this boundary.
-				self._commit_trajectory_frontier(
-					seq=seq,
-					token_ids=token_ids,
-					commit_tokens=commit_tokens,
-				)
-			logging.info(
-				"[PREFIX_CACHE] Rank %s committed sequence=%s tokens=%s "
-				"inserted_nodes=%s retained_pages=%s",
-				self.rank,
-				seq.global_idx,
-				result.committed_tokens,
-				result.inserted_nodes,
-				sum(len(value) for value in retained.values()),
-			)
-			if self.prefix_cache_debug_stats:
-				eviction = commit_outcome.eviction_result
-				self._emit_prefix_cache_metric(
-					"prefix_host_commit",
-					sequence_id=int(seq.global_idx),
-					committed_tokens=int(result.committed_tokens),
-					inserted_nodes=int(result.inserted_nodes),
-					existing_nodes=int(result.existing_nodes),
-					retained_pages=sum(
-						len(value) for value in retained.values()
-					),
-					retry_evicted_nodes=(
-						int(eviction.evicted_nodes)
-						if eviction is not None
-						else 0
-					),
-					retry_protected_nodes=(
-						int(eviction.protected_nodes)
-						if eviction is not None
-						else 0
-					),
-					retry_freed_group_entries=(
-						int(eviction.freed_group_entries)
-						if eviction is not None
-						else 0
-					),
-					retry_freed_page_handles=(
-						int(eviction.freed_page_handles)
-						if eviction is not None
-						else 0
-					),
-					**self._prefix_host_resource_fields(),
-				)
 
 	# ============ Prefill and Decode ============
 
@@ -9693,77 +8973,17 @@ class BatchGenWorker:
 		)
 
 	def prefill_prepacked(self, batch: list[int]):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
-		from batchgen.worker.prefill_engine import PrefillPrepackedRunContext
-		# Read HERE, not from a held snapshot: the model, its config, the
-		# prefix cache handles and the weight-copy pipeline are bound and
-		# dropped with the phase, and the planned wave and the aligned global
-		# pass count are rebound per batch.
+		from batchgen.worker.prefill_engine import PrefillEngine, PrefillPrepackedRunContext
+		if (engine := getattr(self, "_prefill_engine", None)) is None:
+			engine = self._prefill_engine = PrefillEngine()
+		ctx = PrefillPrepackedRunContext(
+			_prefill_global_passes=getattr(self, "_prefill_global_passes", None),
+			**{field: getattr(self, attr) for field, attr in PrefillPrepackedRunContext._FIELD_ATTRS},
+		)
 		return engine.prefill_prepacked(
-			PrefillPrepackedRunContext(
-				rank=self.rank,
-				world_size=self.world_size,
-				torch_device=self.torch_device,
-				engine_config=self.engine_config,
-				pool=self.global_batch,
-				local_to_uuid=self._local_to_uuid_map,
-				parallel_manager=self.parallel_manager,
-				core_engine=self.core_engine,
-				prefix=self._prefix,
-				prefix_coordinator=self.prefix_cache_coordinator,
-				prefix_runtime=self.prefix_cache_runtime_config,
-				prefix_cache_debug_stats=self.prefix_cache_debug_stats,
-				_weight_passes=self._weight_passes,
-				_prefill_pool_wave=self._prefill_pool_wave,
-				# The pass alignment that precedes a resident-EP prefill binds
-				# this; the pre-move body read it with the same default, so the
-				# default lives here rather than turning "absent" into an
-				# AttributeError at the context.
-				_prefill_global_passes=getattr(
-					self, "_prefill_global_passes", None
-				),
-				_phase_prefill_debug=self._phase_prefill_debug,
-			),
-			batch,
-			# The engine never reaches into the worker for the cap: the
-			# delegator resolves the server mode's one cap and hands it over
-			# explicitly.
-			token_cap=self._server_prefill_token_cap(),
-			# Twenty-two collaborators, each this worker's own method of that
-			# name -- what the pre-move body called. Five are model-named
-			# readers/emitters: removing model-specific branches from the
-			# worker and the engines is a separate phase, so the branches are
-			# kept and only their route changes. The shared model pass is one
-			# of them: it no longer accepts the worker, so this delegator hands
-			# over the worker's own same-name delegator, which builds the
-			# pass's context and supplies the unsharded-gather recorder.
-			_bind_prefill_host_views=self._bind_prefill_host_views,
-			_prefill_prepacked_pool=self._prefill_prepacked_pool,
-			_prepare_model_attention_for_phase=self._prepare_model_attention_for_phase,
-			_trajectory_tokens=self._trajectory_tokens,
-			_plan_prefill_micro_batches=self._plan_prefill_micro_batches,
-			_debug_flag_enabled=self._debug_flag_enabled,
-			_prefill_profile_debug_key=self._prefill_profile_debug_key,
-			_prefill_lmhead_fp32_debug_key=self._prefill_lmhead_fp32_debug_key,
-			feed_watchdog=self.feed_watchdog,
-			_sync_prefill_moe_rank_counts=self._sync_prefill_moe_rank_counts,
-			_prefix_materialization_kv_config=self._prefix_materialization_kv_config,
-			_new_prefill_temporary_gpu_kv_manager=self._new_prefill_temporary_gpu_kv_manager,
-			_install_prefill_prepack_metadata=self._install_prefill_prepack_metadata,
-			_prefill_model_pass=self._prefill_model_pass,
+			ctx, batch, token_cap=self._server_prefill_token_cap(),
 			_select_tokens=self._select_prefill_tokens,
-			_retire_prefill_pending_offloads=self._retire_prefill_pending_offloads,
-			_close_prefix_materialization=self._close_prefix_materialization,
-			_clear_prefill_prefix_materialization=self._clear_prefill_prefix_materialization,
-			_emit_prefill_profile_log=self._emit_prefill_profile_log,
-			_reset_prefill_prepack_metadata=self._reset_prefill_prepack_metadata,
-			_log_prefill_timing=self._log_prefill_timing,
-			_write_prefill_tokens=self._write_prefill_tokens,
+			**{name: getattr(self, name) for name in PrefillPrepackedRunContext._COLLABORATORS},
 		)
 
 	def _write_prefill_tokens(self, batch: list[int], new_tokens: torch.Tensor) -> torch.Tensor:
@@ -9904,66 +9124,15 @@ class BatchGenWorker:
 		)
 
 	def _install_prefill_prepack_metadata(
-		self,
-		batch_cu_seqlens,
-		batch_max_seqlen,
-		batch_num_seqs,
-		batch_seq_lengths,
-		batch_position_ids_flat,
-		batch_spans,
-		prefix_materialization,
-		batch_full_seq_lengths,
-		batch_compute_cached,
-		batch_attached_tokens,
+		self, batch_cu_seqlens, batch_max_seqlen, batch_num_seqs, batch_seq_lengths,
+		batch_position_ids_flat, batch_spans, prefix_materialization,
+		batch_full_seq_lengths, batch_compute_cached, batch_attached_tokens,
 	) -> None:
-		"""Install one prepacked micro-batch's metadata on the wrappers."""
-		phase_state.bind_prepack(
-			Attn_Wrapper,
-			prepack_mode=True,
-			prepack_cu_seqlens=batch_cu_seqlens,
-			prepack_max_seqlen=batch_max_seqlen,
-			prepack_num_sequences=batch_num_seqs,
-			prepack_seq_lengths=batch_seq_lengths,
-		)
-		phase_state.bind_step(
-			Attn_Wrapper,
-			position_ids=batch_position_ids_flat,
-			cur_batch=prefill_sequence_spans_to_global_seq_ids(batch_spans),
-		)
-
-		# CRITICAL: Also bind to AttnWrapperBase for models using new wrapper system (GPT-OSS)
-		# Without this, GPT-OSS uses _forward_prefill instead of _forward_prefill_prepacked,
-		# which does NOT offload KV to host, causing decode to read garbage.
-		phase_state.bind_prepack(
-			AttnWrapperBase,
-			prepack_mode=True,
-			prepack_cu_seqlens=batch_cu_seqlens,
-			prepack_max_seqlen=batch_max_seqlen,
-			prepack_num_sequences=batch_num_seqs,
-			prepack_seq_lengths=batch_seq_lengths,
-			prepack_full_seq_lengths=(
-				batch_full_seq_lengths
-				if prefix_materialization is not None
-				else None
-			),
-			prepack_compute_cached_tokens=(
-				batch_compute_cached
-				if prefix_materialization is not None
-				else None
-			),
-			prepack_attached_tokens=(
-				batch_attached_tokens
-				if prefix_materialization is not None
-				else None
-			),
-			prefill_prefix_materialization=(
-				prefix_materialization
-			),
-		)
-		phase_state.bind_step(
-			AttnWrapperBase,
-			position_ids=batch_position_ids_flat,
-			cur_batch=AttnWrapperBase.current_phase_state().cur_batch,
+		from batchgen.worker.prefill_engine import install_prefill_prepack_metadata
+		install_prefill_prepack_metadata(
+			Attn_Wrapper, AttnWrapperBase, phase_state, batch_cu_seqlens, batch_max_seqlen,
+			batch_num_seqs, batch_seq_lengths, batch_position_ids_flat, batch_spans,
+			prefix_materialization, batch_full_seq_lengths, batch_compute_cached, batch_attached_tokens,
 		)
 
 	def _retire_prefill_pending_offloads(self, device, reason):

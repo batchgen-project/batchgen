@@ -486,7 +486,10 @@ def test_follower_trajectory_state_unavailable_raises(monkeypatch):
 	worker._trajectory_record_unit_count = lambda: 2
 	worker._host_views_by_group = lambda: {}
 	worker._host_views_provider = lambda: (lambda: {})
-	worker._prefix = SimpleNamespace(next_pool_segment_sid=lambda: -1)
+	worker._prefix = SimpleNamespace(next_pool_segment_sid=lambda: -1, prefix_sequence_states={})
+	worker._local_to_uuid_map = {}
+	worker.global_batch = None
+	worker._get_trajectory_restorer = lambda: None
 	worker._next_pool_segment_sid = lambda: -1
 	worker._get_trajectory_frontier_committer = MethodType(
 		_worker_method_from_source("_get_trajectory_frontier_committer"), worker

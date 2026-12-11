@@ -28,6 +28,7 @@ WORKER = ROOT / "batchgen/batchgen_worker.py"
 # the worker keeps a same-name delegator that builds the context and binds
 # the returned outcome.
 TRANSPORT_ENGINE = ROOT / "batchgen/worker/replica_transport_engine.py"
+PREFILL_ENGINE = ROOT / "batchgen/worker/prefill_engine.py"
 
 
 def _producer(source: str) -> str:
@@ -98,10 +99,10 @@ def test_reclaim_keeps_peer_gated_slots_pending():
 
 
 def test_worker_installs_between_queue_set_and_producer_start():
-    source = WORKER.read_text()
-    body = source[source.index("def _install_prefill_weight_copy_pipeline"):]
-    set_queue = body.index("set_weight_copy_queue(self.weight_copy_task)")
-    install = body.index("_install_replica_transport()")
+    source = PREFILL_ENGINE.read_text()
+    body = source[source.index("def install_prefill_weight_copy_pipeline"):]
+    set_queue = body.index("set_weight_copy_queue(weight_copy_task)")
+    install = body.index("    install_replica_transport()")
     start = body.index("start_h2d_worker()")
     assert set_queue < install < start
 

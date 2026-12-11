@@ -37,24 +37,25 @@ def mirror_group_host_kv(
     prefix_states: dict,
     trajectory: bool,
     group_size: int,
-    rank: int,
-    world_size: int,
-    local_world_size: int,
+    rank: Optional[int] = None,
+    world_size: Optional[int] = None,
+    local_world_size: Optional[int] = None,
     global_batch: Any,
     host_views: dict,
     wave: Any,
     prefix_state_owner: Any,
     traj_store: Any,
-    owns_host_kv: Callable[[Any], bool],
-    finalize_trajectory_frontiers: Optional[Callable[[], None]],
+    owns_host_kv: Optional[Callable[[Any], bool]] = None,
+    finalize_trajectory_frontiers: Optional[Callable[[], None]] = None,
     recurrent_record_mirror_payload: Callable[[List[str]], dict],
     adopt_recurrent_record_mirror: Callable[[dict], None],
-    reserve_trajectory_arenas: Optional[Callable[[List[str]], dict]],
-    trajectory_restore_payload: Optional[Callable[[], dict]],
-    trajectory_session_summary: Optional[Callable[[], dict]],
-    fold_trajectory_session_groups: Optional[Callable[[list], None]],
-    adopt_mirrored_trajectory_arenas: Optional[Callable[[dict], None]],
-    trajectory_group_geometry: Optional[Callable[[], tuple]],
+    reserve_trajectory_arenas: Optional[Callable[[List[str]], dict]] = None,
+    trajectory_restore_payload: Optional[Callable[[], dict]] = None,
+    trajectory_session_summary: Optional[Callable[[], dict]] = None,
+    fold_trajectory_session_groups: Optional[Callable[[list], None]] = None,
+    adopt_mirrored_trajectory_arenas: Optional[Callable[[dict], None]] = None,
+    trajectory_group_geometry: Optional[Callable[[], tuple]] = None,
+    rank_ctx: Optional[Any] = None,
     dist_module: Optional[Any] = None,
 ) -> None:
     """Copy the serve-group leader's host-KV bookkeeping onto its followers.
@@ -66,6 +67,15 @@ def mirror_group_host_kv(
     """
     if group_size <= 1:
         return
+    if rank_ctx is not None:
+        if rank is None:
+            rank = rank_ctx.rank
+        if world_size is None:
+            world_size = rank_ctx.world_size
+        if local_world_size is None:
+            local_world_size = rank_ctx.local_world_size
+        if owns_host_kv is None:
+            owns_host_kv = rank_ctx.owns_host_kv
     if dist_module is None:
         import torch.distributed as dist_module
 
@@ -80,6 +90,32 @@ def mirror_group_host_kv(
     require_serve_group_within_node(group_size, local_world_size)
 
     if trajectory:
+        if trajectory_group_geometry is None:
+            def trajectory_group_geometry():
+                return traj_store.group_geometry(
+                    decode_attn_tp_size=group_size, rank=rank
+                )
+        if trajectory_restore_payload is None:
+            def trajectory_restore_payload():
+                gs, _gr, is_ldr = trajectory_group_geometry()
+                return traj_store.restore_payload(
+                    group_size=gs,
+                    is_leader=is_ldr,
+                    planned_boundary_for=lambda gid: (
+                        0
+                        if (st := prefix_state_owner.prefix_sequence_states.get(int(gid))) is None
+                        else int(st.trajectory_restore_boundary)
+                    ),
+                )
+        if trajectory_session_summary is None:
+            def trajectory_session_summary():
+                gs, _gr, is_ldr = trajectory_group_geometry()
+                return traj_store.session_summary(
+                    group_size=gs, is_leader=is_ldr, rank=rank
+                )
+        if fold_trajectory_session_groups is None:
+            def fold_trajectory_session_groups(items):
+                traj_store.fold_session_groups(items, rank=rank)
         finalize_trajectory_frontiers()
 
     payload = None

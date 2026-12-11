@@ -462,9 +462,27 @@ def test_shared_host_region_calls_are_gated_on_owns_host_kv():
     called = _called_names(method)
     assert set(reservation_calls) <= called
 
-    attach = _worker_method_node("_attach_prefix_cache_for_prefill")
+    prefix_tree = ast.parse(
+        (
+            Path(__file__).resolve().parents[2]
+            / "batchgen"
+            / "worker"
+            / "prefix_reuse_state.py"
+        ).read_text(encoding="utf-8")
+    )
+    prefix_cls = next(
+        node
+        for node in prefix_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "PrefixReuseState"
+    )
+    attach = next(
+        node
+        for node in prefix_cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "attach_for_prefill"
+    )
     assert any(
-        isinstance(node, ast.Attribute) and node.attr == "_owns_host_kv"
+        isinstance(node, ast.Name) and node.id == "owns_host_kv"
         for node in ast.walk(attach)
     )
     assert "lookup_prefix_cache_for_prefill" in _called_names(attach)

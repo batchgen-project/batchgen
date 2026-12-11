@@ -27,7 +27,12 @@ MODULE_CONTRACT = {
         "PrefixReuseState.shared_prefix_credit_applied",
         "PrefixReuseState.shared_prefix_credit_suspended",
     ),
-    "allowed_collaborators": ("batchgen.prefix_reuse.prefill",),
+    "allowed_collaborators": (
+        "batchgen.prefix_reuse.commit",
+        "batchgen.prefix_reuse.config",
+        "batchgen.prefix_reuse.eviction",
+        "batchgen.prefix_reuse.prefill",
+    ),
 }
 
 import hashlib
@@ -343,6 +348,260 @@ class PrefixReuseState:
                 continue
             del self.pool_sid_members[sid]
             yield sid
+
+    def attach_for_prefill(
+        self,
+        prefill_uuids: List[str],
+        *,
+        global_batch,
+        owns_local_sequence: Callable[[object], bool],
+        owns_host_kv: Callable[[object], bool],
+        trajectory_tokens: Callable[..., object],
+        coordinator,
+        runtime,
+        commit_requested: Callable[[list], bool],
+        lookup_trajectory_frontiers: Callable[[List[str]], None],
+        pool_enabled: Callable[[], bool],
+        plan_prefill_pool_wave: Callable[[List[str], dict], object],
+        huggingface_ckpt_name: str,
+        replace_prefix_lookup_hits: Callable[[list, dict, List[int]], None],
+        settle_trajectory_restore_plan: Callable[[list, dict, str], None],
+    ):
+        """Attach page-aligned cached prefixes and plan any in-wave pool."""
+        from batchgen.prefix_reuse.prefill import (
+            PrefixCacheSequenceState,
+            lookup_prefix_cache_for_prefill,
+        )
+
+        served = [
+            uuid for uuid in prefill_uuids
+            if owns_local_sequence(global_batch.get_sequence(uuid))
+        ]
+        owned = [
+            uuid for uuid in served
+            if owns_host_kv(global_batch.get_sequence(uuid))
+        ]
+        if not served:
+            return None
+        prefix_states = {}
+        if owned:
+            prompt_token_ids = []
+            for uuid in owned:
+                seq = global_batch.get_sequence(uuid)
+                prompt_token_ids.append(
+                    trajectory_tokens(seq, length=seq.prompt_length).tolist()
+                )
+            lookup = lookup_prefix_cache_for_prefill(
+                coordinator=coordinator,
+                namespace_digest=runtime.namespace_digest,
+                prompt_token_ids=prompt_token_ids,
+                page_size_tokens=runtime.group_specs[0].raw_page_tokens,
+                num_groups=len(runtime.group_specs),
+            )
+            for uuid, result, attached, compute_cached in zip(
+                owned,
+                lookup.lookup_results,
+                lookup.attached_tokens,
+                lookup.compute_cached_tokens,
+            ):
+                seq = global_batch.get_sequence(uuid)
+                state = PrefixCacheSequenceState(
+                    lookup_result=result,
+                    attached_tokens=int(attached),
+                    compute_cached_tokens=int(compute_cached),
+                )
+                self.install_state(seq.global_idx, state)
+                prefix_states[seq.global_idx] = state
+        if owned and commit_requested(
+            [global_batch.get_sequence(uuid) for uuid in served]
+        ):
+            lookup_trajectory_frontiers(owned)
+        pool_wave = None
+        if pool_enabled():
+            pool_wave = plan_prefill_pool_wave(served, prefix_states)
+            if pool_wave is None:
+                from batchgen.prefix_reuse.config import (
+                    prefix_reuse_requires_prefill_pool,
+                    require_prefix_cache_model_support,
+                )
+                if prefix_reuse_requires_prefill_pool(
+                    require_prefix_cache_model_support(huggingface_ckpt_name)
+                ):
+                    seqs = [global_batch.get_sequence(uuid) for uuid in served]
+                    replace_prefix_lookup_hits(
+                        seqs, prefix_states, [0] * len(seqs)
+                    )
+        else:
+            settle_trajectory_restore_plan(
+                [global_batch.get_sequence(uuid) for uuid in served],
+                {},
+                "the prefill prefix pool is off, so no plan materializes a "
+                "frontier",
+            )
+        return pool_wave
+
+    def commit_for_prefill(
+        self,
+        local_sequence_ids,
+        *,
+        enable_prefix_cache: bool,
+        rank: int,
+        host_views: Mapping[int, object],
+        runtime,
+        global_batch,
+        local_to_uuid: Mapping[int, str],
+        owns_host_kv: Callable[[object], bool],
+        trajectory_tokens: Callable[..., object],
+        commit_requested: Callable[[list], bool],
+        traj_store,
+        group_geometry: tuple,
+        get_committer: Callable[[], object],
+        coordinator,
+        frontier_eviction_hook,
+        commit_trajectory_frontier: Callable[..., None],
+        prefix_cache_debug_stats: bool,
+        emit_prefix_cache_metric: Callable[..., None],
+        prefix_host_resource_fields: Callable[[], dict],
+        logger=logging,
+    ) -> None:
+        """Publish completed prompt pages after every D2H offload retires."""
+        if not enable_prefix_cache or not local_sequence_ids:
+            return
+        from batchgen.prefix_reuse.commit import (
+            build_prefix_commit_request,
+            collect_group_pages_for_commit,
+            retain_inserted_prefix_pages,
+        )
+        from batchgen.prefix_reuse.eviction import (
+            commit_prefix_pages_with_capacity_retry,
+        )
+
+        page_tokens_by_group = {
+            int(spec.group_id): int(spec.raw_page_tokens)
+            for spec in runtime.group_specs
+        }
+        commit_sequences = [
+            global_batch.get_sequence(local_to_uuid[local_idx])
+            for local_idx in local_sequence_ids
+        ]
+        trajectory_frontier = commit_requested(commit_sequences)
+        if trajectory_frontier:
+            traj_store.write_units(
+                local_sequence_ids,
+                group_geometry=group_geometry,
+                rank=rank,
+                get_committer=get_committer,
+                local_to_uuid=local_to_uuid,
+                global_batch=global_batch,
+                runtime=runtime,
+                trajectory_tokens=trajectory_tokens,
+            )
+        for local_idx in local_sequence_ids:
+            uuid = local_to_uuid[local_idx]
+            seq = global_batch.get_sequence(uuid)
+            if not owns_host_kv(seq):
+                continue
+            token_ids = trajectory_tokens(
+                seq, length=seq.prompt_length
+            ).tolist()
+            commit_tokens = (
+                len(token_ids) // runtime.publish_boundary_tokens
+            ) * runtime.publish_boundary_tokens
+            if commit_tokens == 0:
+                continue
+            pages = collect_group_pages_for_commit(
+                worker_views_by_group=host_views,
+                sequence_id=seq.global_idx,
+                commit_tokens=commit_tokens,
+                raw_page_tokens_by_group=page_tokens_by_group,
+            )
+            request = build_prefix_commit_request(
+                namespace_digest=runtime.namespace_digest,
+                token_ids=token_ids,
+                publish_boundary_tokens=runtime.publish_boundary_tokens,
+                pages_by_group=pages,
+            )
+            if request is None:
+                continue
+
+            commit_outcome = commit_prefix_pages_with_capacity_retry(
+                request=request,
+                coordinator=coordinator,
+                worker_views_by_group=host_views,
+                max_scan_nodes=runtime.max_nodes,
+                frontier_hook=frontier_eviction_hook,
+            )
+            result = commit_outcome.commit_result
+            commit_handle = int(result.active_attachment_handle)
+            if result.inserted_nodes and not commit_handle:
+                raise RuntimeError(
+                    "prefix commit inserted pages without protecting the active sequence"
+                )
+            if commit_handle:
+                state = self.prefix_sequence_states.get(seq.global_idx)
+                if state is None:
+                    coordinator.release_attachment(commit_handle)
+                    raise RuntimeError(
+                        "prefix commit has no active sequence state"
+                    )
+                self.append_commit_handle(seq.global_idx, commit_handle)
+            retained = retain_inserted_prefix_pages(
+                commit_result=result,
+                request=request,
+                worker_views_by_group=host_views,
+                sequence_id=seq.global_idx,
+            )
+            seq.share_owned_pages(
+                len(retained.get(0, ())), where="prefix commit retain"
+            )
+            if trajectory_frontier:
+                commit_trajectory_frontier(
+                    seq=seq,
+                    token_ids=token_ids,
+                    commit_tokens=commit_tokens,
+                )
+            logger.info(
+                "[PREFIX_CACHE] Rank %s committed sequence=%s tokens=%s "
+                "inserted_nodes=%s retained_pages=%s",
+                rank,
+                seq.global_idx,
+                result.committed_tokens,
+                result.inserted_nodes,
+                sum(len(value) for value in retained.values()),
+            )
+            if prefix_cache_debug_stats:
+                eviction = commit_outcome.eviction_result
+                emit_prefix_cache_metric(
+                    "prefix_host_commit",
+                    sequence_id=int(seq.global_idx),
+                    committed_tokens=int(result.committed_tokens),
+                    inserted_nodes=int(result.inserted_nodes),
+                    existing_nodes=int(result.existing_nodes),
+                    retained_pages=sum(
+                        len(value) for value in retained.values()
+                    ),
+                    retry_evicted_nodes=(
+                        int(eviction.evicted_nodes)
+                        if eviction is not None
+                        else 0
+                    ),
+                    retry_protected_nodes=(
+                        int(eviction.protected_nodes)
+                        if eviction is not None
+                        else 0
+                    ),
+                    retry_freed_group_entries=(
+                        int(eviction.freed_group_entries)
+                        if eviction is not None
+                        else 0
+                    ),
+                    retry_freed_page_handles=(
+                        int(eviction.freed_page_handles)
+                        if eviction is not None
+                        else 0
+                    ),
+                    **prefix_host_resource_fields(),
+                )
 
 
 def release_pool_segments(
