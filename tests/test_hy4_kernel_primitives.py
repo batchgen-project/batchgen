@@ -1,9 +1,9 @@
 """Unit tests for HY4-required kernel primitives (CPU-safe, GPU-verified on H20).
 
 Covers:
-  - ``mla_paged_decode(..., return_lse=True)`` on FlashMLA and fail-fast on Blackwell
+  - ``mla_paged_decode(..., return_lse=True)`` on FlashMLA and Blackwell
   - ``sparse_mla_decode`` / ``sparse_mla_prefill(..., return_lse=True)`` on FA3 and
-    fail-fast on Blackwell
+    Blackwell with natural-log LSE
   - ``ResidentEPMoELayer`` non-local ``-1`` masking, ``swiglu_limit`` forwarding,
     and custom ``weight_keys`` in ``build_layer_shard``
 """
@@ -107,13 +107,31 @@ def test_mla_paged_decode_return_lse_flashmla(monkeypatch):
     assert lse is fake_lse
 
 
-def test_mla_paged_decode_return_lse_blackwell_fails_loud(monkeypatch):
-    monkeypatch.setattr(paged_decode, "_BACKEND", "flashinfer-trtllm-gen")
+def test_mla_paged_decode_return_lse_blackwell(monkeypatch):
+    import math
+    from batchgen.attention.mla.flashinfer_decode import FlashInferMLAPlan
+
+    monkeypatch.setattr(paged_decode, "_BACKEND", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
     q = torch.zeros(2, 1, 8, 576, dtype=torch.bfloat16)
     k = torch.zeros(4, 64, 1, 576, dtype=torch.bfloat16)
     bt = torch.zeros(2, 4, dtype=torch.int32)
     sl = torch.tensor([10, 20], dtype=torch.int32)
-    with pytest.raises(NotImplementedError, match="return_lse"):
+    def run(q_nope, q_pe, ckv, kpe, *, return_lse):
+        assert return_lse
+        assert ckv.data_ptr() == k.data_ptr()
+        assert ckv.stride() == (64 * 576, 576, 1)
+        assert kpe.data_ptr() == k.data_ptr() + 512 * k.element_size()
+        assert q_nope.shape == (2, 8, 512) and q_pe.shape == (2, 8, 64)
+        return torch.ones(2, 8, 512, dtype=q.dtype), torch.full((2, 8), 1.25)
+    plan = FlashInferMLAPlan(types.SimpleNamespace(run=run),
+        (2, 8, 512, 64, 64, q.dtype, q.device, 0.0625), torch.tensor([True, False]))
+    out, lse = paged_decode.mla_paged_decode(q, k, bt, sl, 512, 0.0625,
+        return_lse=True, flashinfer_plan=plan)
+    assert out.shape == (2, 1, 8, 512) and lse.shape == (2, 8, 1)
+    torch.testing.assert_close(lse[0], torch.full((8, 1), 1.25 * math.log(2.0)))
+    assert not out[1].count_nonzero() and torch.isneginf(lse[1]).all()
+    with pytest.raises(ValueError, match="requires a flashinfer_plan"):
         paged_decode.mla_paged_decode(q, k, bt, sl, 512, 0.0625, return_lse=True)
 
 
@@ -146,14 +164,21 @@ def test_sparse_mla_return_lse_fa3_and_blackwell(monkeypatch):
     assert seen == [True, True]
 
     monkeypatch.setattr(sparse_dispatch, "_BACKEND", "blackwell")
-    with pytest.raises(NotImplementedError, match="return_lse"):
-        sparse_dispatch.sparse_mla_decode(
-            q_pe, q_lat, bk, rows, lens, 0.0625, return_lse=True
-        )
-    with pytest.raises(NotImplementedError, match="return_lse"):
-        sparse_dispatch.sparse_mla_prefill(
-            q_pe, q_lat, bk.view(-1, 576), rows, lens, 0.0625, return_lse=True
-        )
+    def sparse(q, kv, indices, scale, **kwargs):
+        assert kv.data_ptr() == bk.data_ptr()  # KV remains a view, never copied.
+        assert kwargs["return_log2_lse"] is None
+        assert kwargs["use_legacy"] is True
+        return (torch.ones(2, 64, 512, dtype=torch.bfloat16), None, torch.full((2, 64), 1.25))
+    monkeypatch.setitem(sys.modules, "flash_mla", types.SimpleNamespace(flash_mla_sparse_fwd=sparse))
+    rows = torch.zeros(2, 128, dtype=torch.int32)
+    lens = torch.tensor([8, 0], dtype=torch.int32)
+    for op, kv in ((sparse_dispatch.sparse_mla_decode, bk),
+                   (sparse_dispatch.sparse_mla_prefill, bk.view(-1, 576))):
+        out, lse = op(q_pe, q_lat, kv, rows, lens, 0.0625, return_lse=True)
+        assert out.shape == (2, 1, 8, 512) and lse.shape == (2, 8, 1)
+        torch.testing.assert_close(lse[0], torch.full((8, 1), 1.25))
+        assert torch.isneginf(lse[1]).all()
+        assert not out[1].count_nonzero()
 
 
 def test_resident_ep_nonlocal_sentinel_and_swiglu_limit(monkeypatch):

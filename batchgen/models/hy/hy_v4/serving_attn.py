@@ -23,17 +23,14 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
 from batchgen.attention.mla.paged_decode import DecodeSchedule, mla_paged_decode
-from batchgen.attention.mla.sparse_dispatch import (
-    sparse_mla_decode,
-    sparse_mla_prefill,
-)
-from batchgen.models.hy.hy_v4.model import apply_rope_interleaved
+from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
+from batchgen.models.hy.hy_v4.rotary import apply_rope_interleaved
 
 from .fp8_moe import native_linear
 
@@ -49,6 +46,155 @@ class HyV4ServingIndexerState:
     causal_starts: Optional[torch.Tensor] = None
     causal_ends: Optional[torch.Tensor] = None
     causal_lengths: Optional[torch.Tensor] = None
+    physical_indices: Optional[torch.Tensor] = None
+    valid_lengths: Optional[torch.Tensor] = None
+    physical_block_table: Optional[torch.Tensor] = None
+    physical_page_size: Optional[int] = None
+
+
+@dataclass
+class HyV4VerifyGraphContext:
+    """Serving-owned pools and consumers for snapshots exported after replay."""
+
+    primary: object
+    auxiliary: object
+    max_seqlen: int
+    capture_kv: Callable
+    last_topk: dict
+
+
+@dataclass
+class HyV4VerifyAttentionContext:
+    """Explicit model-layer boundary to caller-owned speculative KV storage.
+
+    ``block_table [N, pages]`` repeats each sequence's page row K+1 times.
+    ``write_kv(new_kv, positions)`` writes all flat BF16 primary KV rows before
+    attention. On full DSA layers, ``select_topk(q_a, hidden, cos, sin, lengths)``
+    writes FP8 e4m3 index keys plus FP32 scales and returns causal logical token
+    indices ``[N, topk]`` (unused entries -1). It must apply the per-query lengths
+    during scoring, not select from the complete proposal and truncate later.
+    Exactly min(causal length, topk width) entries must be valid in each row.
+    Shared layers reuse the last full layer's selection. Both callbacks must
+    enqueue device work on the calling stream without host synchronization.
+    Page tables and causal lengths remain immutable during one verify call;
+    physical indices can be shared only for the same table object and page size.
+    """
+
+    blocked_k: torch.Tensor
+    block_table: torch.Tensor
+    write_kv: Callable
+    select_topk: Optional[Callable] = None
+    tp_comm: Optional[object] = None
+
+    def validate(self, rows, config, device, *, full):
+        if (self.blocked_k.ndim != 4 or self.blocked_k.shape[0] == 0 or self.blocked_k.shape[1] == 0
+                or self.blocked_k.shape[2:] != (1, config.compressed_kv_dim)
+                or self.blocked_k.dtype != torch.bfloat16 or self.blocked_k.device != device):
+            raise ValueError("HY4 verify requires BF16 primary KV [pages, page_size, 1, compressed_kv_dim]")
+        if (self.block_table.ndim != 2 or self.block_table.shape[0] != rows or self.block_table.shape[1] == 0
+                or self.block_table.dtype != torch.int32 or self.block_table.device != device):
+            raise ValueError("HY4 verify block_table must be int32 [B*(K+1), pages] on the input device")
+        if not callable(self.write_kv):
+            raise ValueError("HY4 verify requires an explicit multi-token KV writer")
+        if full and not callable(self.select_topk):
+            raise ValueError("HY4 verify full DSA layer requires a causal select_topk callback")
+        if not full and self.select_topk is not None:
+            raise ValueError("HY4 verify shared DSA layer must reuse the preceding full layer selection")
+
+
+def verify_causal_lengths(prefix_lengths: torch.Tensor, tokens_per_sequence: int) -> torch.Tensor:
+    """Sequence-major causal lengths: prefix[b] + 1 .. prefix[b] + K+1."""
+    if prefix_lengths.ndim != 1 or prefix_lengths.dtype != torch.int32:
+        raise ValueError("HY4 verify prefix_lengths must be a one-dimensional int32 tensor")
+    if type(tokens_per_sequence) is not int or tokens_per_sequence < 1:
+        raise ValueError("HY4 verify requires K+1 >= 1")
+    offsets = torch.arange(1, tokens_per_sequence + 1, dtype=torch.int32,
+                           device=prefix_lengths.device)
+    return (prefix_lengths.unsqueeze(1) + offsets).reshape(-1).contiguous()
+
+
+def verify_row_metadata(prefix_lengths, width, valid_token_widths=None):
+    """Separate query positions, readable lengths and per-row write permission.
+
+    Even a capped query keeps its own rotary position. Its attention cannot
+    read an unwritten tail; a finished sequence reads nothing and writes nothing.
+    """
+    lengths = verify_causal_lengths(prefix_lengths, width)
+    torch._assert_async((prefix_lengths >= 0).all(), "HY4 verify prefixes must be nonnegative")
+    positions = lengths - 1
+    if valid_token_widths is None:
+        valid = torch.ones_like(lengths, dtype=torch.bool)
+    else:
+        if (valid_token_widths.shape != prefix_lengths.shape
+                or valid_token_widths.device != prefix_lengths.device
+                or valid_token_widths.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("HY4 verify widths must be integer [B] on the input device")
+        torch._assert_async(((valid_token_widths >= 0) & (valid_token_widths <= width)).all(),
+                            "HY4 verify widths must lie in [0, W]")
+        valid_token_widths = valid_token_widths.to(torch.int32)
+        offsets = torch.arange(width, device=prefix_lengths.device)
+        valid = (offsets[None] < valid_token_widths[:, None]).reshape(-1)
+        lengths = torch.minimum(lengths.view(-1, width),
+                                (prefix_lengths + valid_token_widths)[:, None])
+        lengths = torch.where(valid_token_widths[:, None] > 0, lengths, 0).reshape(-1)
+    return positions, lengths, valid
+
+
+def verify_sparse_mla(
+    module, hidden_2d, cos, sin, *, causal_lengths,
+    context: HyV4VerifyAttentionContext, indexer_state: HyV4ServingIndexerState,
+    full: bool,
+):
+    """Project and verify N=B*(K+1) independent sparse MLA queries with exact sinks."""
+    rows = hidden_2d.shape[0]
+    if hidden_2d.ndim != 2 or causal_lengths.shape != (rows,) or causal_lengths.dtype != torch.int32:
+        raise ValueError("HY4 verify requires flat hidden rows and int32 per-token causal lengths")
+    if rows == 0:
+        if full:
+            indexer_state.topk_indices = torch.empty(
+                (0, module.config.index_topk), dtype=torch.int32, device=hidden_2d.device)
+            indexer_state.physical_indices = None
+            indexer_state.valid_lengths = None
+            indexer_state.physical_block_table = None
+            indexer_state.physical_page_size = None
+        return hidden_2d.new_empty((0, hidden_2d.shape[-1]))
+    context.validate(rows, module.config, hidden_2d.device, full=full)
+    if hidden_2d.dtype != torch.bfloat16 or causal_lengths.device != hidden_2d.device:
+        raise ValueError("HY4 verify requires BF16 hidden states and causal lengths on the same device")
+    if not full and indexer_state.topk_indices is None:
+        raise ValueError("HY4 verify shared layer has no preceding full-layer DSA selection")
+    q_a, q_nope, q_rope, new_kv, gate_logits = project_mla_2d_with_gate(
+        module, hidden_2d, cos, sin,
+    )
+    context.write_kv(new_kv, causal_lengths - 1)
+    if full:
+        indexer_state.topk_indices = context.select_topk(q_a, hidden_2d, cos, sin, causal_lengths)
+    top_k = indexer_state.topk_indices
+    if top_k is None:
+        raise ValueError("HY4 verify shared layer has no preceding full-layer DSA selection")
+    if (not torch.is_tensor(top_k) or top_k.ndim != 2 or top_k.shape[0] != rows
+            or top_k.shape[1] == 0 or top_k.dtype != torch.int32
+            or top_k.device != hidden_2d.device):
+        raise ValueError("HY4 verify select_topk must return int32 [N, topk] on the input device")
+    page_size = context.blocked_k.shape[1]
+    reuse_physical = (
+        not full and indexer_state.physical_indices is not None
+        and indexer_state.valid_lengths is not None
+        and indexer_state.physical_block_table is context.block_table
+        and indexer_state.physical_page_size == page_size
+    )
+    out, physical, valid = decode_sparse_mla(
+        module, hidden_2d, q_nope, q_rope, context.blocked_k,
+        context.block_table, causal_lengths, top_k, page_size,
+        physical_indices=indexer_state.physical_indices if reuse_physical else None,
+        valid_lengths=indexer_state.valid_lengths if reuse_physical else None,
+        return_physical=True, tp_comm=context.tp_comm, gate_logits=gate_logits,
+    )
+    indexer_state.physical_indices = physical
+    indexer_state.valid_lengths = valid
+    indexer_state.physical_block_table = context.block_table
+    indexer_state.physical_page_size = page_size
+    return out
 
 
 def _project(x, projection, out=None):
@@ -372,6 +518,7 @@ def decode_dense_mla(
     cache_seqlens: torch.Tensor,
     *,
     schedule: Optional[DecodeSchedule] = None,
+    flashinfer_plan=None,
 ) -> torch.Tensor:
     """Dense paged absorbed MLA decode via FlashMLA + exact FP32 learnable sink."""
     q_abs = absorb_q(module, q_nope)
@@ -384,6 +531,7 @@ def decode_dense_mla(
         module.config.kv_lora_rank,
         float(module.softmax_scale),
         schedule=schedule,
+        flashinfer_plan=flashinfer_plan,
         return_lse=True,
     )
     return finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)
@@ -404,6 +552,8 @@ def decode_sparse_mla(
     physical_indices: Optional[torch.Tensor] = None,
     valid_lengths: Optional[torch.Tensor] = None,
     return_physical: bool = False,
+    tp_comm=None,
+    gate_logits: Optional[torch.Tensor] = None,
 ):
     """Sparse paged absorbed MLA decode via FA3 + exact FP32 learnable sink."""
     if physical_indices is None or valid_lengths is None:
@@ -436,7 +586,12 @@ def decode_sparse_mla(
         float(module.softmax_scale),
         return_lse=True,
     )
-    out = finish_absorbed_with_sink(module, o_latent, lse, hidden_2d)
+    valid = cache_seqlens > 0
+    o_latent = torch.where(valid.reshape(-1, *([1] * (o_latent.ndim - 1))), o_latent, 0)
+    lse = torch.where(valid.reshape(-1, *([1] * (lse.ndim - 1))), lse, 0)
+    out = finish_absorbed_with_sink(
+        module, o_latent, lse, hidden_2d, tp_comm=tp_comm, gate_logits=gate_logits,
+    )
     if return_physical:
         return out, physical_indices, valid_lengths
     return out
@@ -450,9 +605,9 @@ def prefill_dense_varlen_mla(
     new_kv: torch.Tensor,
     cu_seqlens: torch.Tensor,
     max_seqlen: int,
+    *, flashinfer_plan=None,
 ) -> torch.Tensor:
     """Packed dense causal prefill (``max_seqlen <= index_topk``) via FA3 varlen."""
-    from flash_attn_interface import _flash_attn_forward
 
     t = hidden_2d.shape[0]
     h_local = module.num_heads
@@ -468,33 +623,42 @@ def prefill_dense_varlen_mla(
         dim=-1,
     ).contiguous()
     v = v.contiguous()
-    out, lse, *_ = _flash_attn_forward(
-        q=q,
-        k=k,
-        v=v,
-        k_new=None,
-        v_new=None,
-        qv=None,
-        out=None,
-        cu_seqlens_q=cu_seqlens,
-        cu_seqlens_k=cu_seqlens,
-        cu_seqlens_k_new=None,
-        seqused_q=None,
-        seqused_k=None,
-        max_seqlen_q=int(max_seqlen),
-        max_seqlen_k=int(max_seqlen),
-        page_table=None,
-        kv_batch_idx=None,
-        leftpad_k=None,
-        rotary_cos=None,
-        rotary_sin=None,
-        seqlens_rotary=None,
-        q_descale=None,
-        k_descale=None,
-        v_descale=None,
-        softmax_scale=float(module.softmax_scale),
-        causal=True,
-    )
+    from batchgen.attention.gqa.flashinfer_gqa import is_blackwell, ragged_attention
+    if is_blackwell():
+        out, lse = ragged_attention(
+            q, k, v, flashinfer_plan=flashinfer_plan,
+            softmax_scale=float(module.softmax_scale), return_lse=True,
+        )
+    else:
+        from flash_attn_interface import _flash_attn_forward
+
+        out, lse, *_ = _flash_attn_forward(
+            q=q,
+            k=k,
+            v=v,
+            k_new=None,
+            v_new=None,
+            qv=None,
+            out=None,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            cu_seqlens_k_new=None,
+            seqused_q=None,
+            seqused_k=None,
+            max_seqlen_q=int(max_seqlen),
+            max_seqlen_k=int(max_seqlen),
+            page_table=None,
+            kv_batch_idx=None,
+            leftpad_k=None,
+            rotary_cos=None,
+            rotary_sin=None,
+            seqlens_rotary=None,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            softmax_scale=float(module.softmax_scale),
+            causal=True,
+        )
     return finish_dense_with_sink(module, out, lse, hidden_2d)
 
 

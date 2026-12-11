@@ -465,6 +465,9 @@ class _PhaseModel(HyV4ForCausalLM):
     def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None):
         """Model-owned packed prefill pass preserving iHC carrier, shared DSA selection, and fp32 lm_head."""
         hidden_states = self.model.embed_tokens(input_ids.reshape(-1))
+        from batchgen.models.attention_plans import prepare_mla_prefill
+        prepare_mla_prefill(self.model, device=hidden_states.device, dtype=hidden_states.dtype)
+
         indexer_selection = HyV4IndexerSelection()
         for layer_idx, layer in enumerate(self.model.layers):
             hidden_states = layer(
@@ -516,7 +519,8 @@ def _copy_weights(weights, device):
     return {
         name: tensor.to(
             device=device,
-            dtype=tensor.dtype if ".indexer.k_norm." in name else _weight_dtype(name, tensor.dtype),
+            dtype=(tensor.dtype if ".indexer.k_norm." in name or name.startswith("model.dfly_layers.")
+                   else _weight_dtype(name, tensor.dtype)),
         )
         for name, tensor in weights.items()
     }
@@ -659,6 +663,8 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
         local_rank,
         global_rank,
         world_size,
+        *,
+        load_dfly=False,
     ):
         basic = engine_config.Basic_Config
         layout = basic.server_layout
@@ -697,6 +703,8 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             )
 
         self.server_layout = layout
+        if load_dfly and not parameter_server.load_dfly:
+            raise ValueError("native DFly requires initializer-published draft weights")
         self.parameter_server = parameter_server
         self._decode_shard_size = shard_size
         self._decode_resident_count = resident
@@ -885,7 +893,7 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             and self._resident_ep_built
             and self._decode_graph is None
         ):
-            from .decode_cuda_graph import HyV4DecodeStepGraph
+            from .decode_cuda_graph import HyV4DecodeStepGraph, verify_graph_buckets
 
             tp_size = int(config.layout.attention.group_size)
             tp_rank = self.global_rank % tp_size
@@ -907,6 +915,18 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                     self.loaded_model_config.max_position_embeddings,
                 )
             )
+            dfly = self.loaded_model_config.dfly_config if getattr(self.parameter_server, "load_dfly", False) else None
+            from batchgen.speculative.algorithms.mtp import HyV4DflyConfig
+
+            # Use the checkpoint and the native head's declared defaults for
+            # every captured property; layer count is not a tap declaration.
+            verify_width = (dfly.get("dfly_block_size", HyV4DflyConfig.dfly_block_size)
+                            if dfly is not None else 1)
+            capture_layers = (tuple(dfly.get("hidden_state_layers", HyV4DflyConfig.hidden_state_layers))
+                              if dfly is not None else ())
+            collapse_ihc = not (dfly or {}).get("dfly_enable_ihc", HyV4DflyConfig.dfly_enable_ihc)
+            topk_layers = (tuple(dfly.get("dfly_target_index_layer", HyV4DflyConfig.dfly_target_index_layer))
+                           if dfly is not None else None)
             self._decode_graph = HyV4DecodeStepGraph(
                 instance.model,
                 self.loaded_model_config,
@@ -921,13 +941,21 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                 world_gloo_group=world_gloo_group,
                 max_context_length=max_ctx,
                 shared_expert_weights=shared_w,
-                eplb_shards=self._decode_eplb_shards or None,
-                eplb_tables=self._decode_eplb_tables,
+                eplb_shards=getattr(self, "_decode_eplb_shards", None) or None,
+                eplb_tables=getattr(self, "_decode_eplb_tables", None),
+                buckets=(verify_graph_buckets(ctx.max_num_seq, verify_width, tp_size)
+                         if dfly is not None else None),
+                verify_max_width=verify_width,
+                capture_layer_indices=capture_layers,
+                capture_collapse_ihc=collapse_ihc,
+                topk_output_layers=topk_layers,
             )
-            self._decode_graph.set_synced_max_group_batch(
-                self._synced_max_group_batch,
-                generation=getattr(self, "_boundary_generation", 0),
-            )
+            if hasattr(self._decode_graph, "set_synced_max_group_batch"):
+                self._decode_graph.set_synced_max_group_batch(
+                    getattr(self, "_synced_max_group_batch", None),
+                    generation=getattr(self, "_boundary_generation", 0),
+                )
+            instance.model._decode_step_graph = self._decode_graph
         return self.model, self.weight_copy_task
 
     def admit(self, key, ctx):
@@ -1031,9 +1059,11 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
         self._boundary_generation = getattr(self, "_boundary_generation", 0) + 1
         self._synced_max_group_batch = None
         if self._decode_graph is not None:
-            self._decode_graph.set_synced_max_group_batch(
-                None, generation=self._boundary_generation
-            )
+            self._decode_graph.verify_group_tokens = num_tokens_per_rank * self._decode_graph.tp_size
+            if hasattr(self._decode_graph, "set_synced_max_group_batch"):
+                self._decode_graph.set_synced_max_group_batch(
+                    None, generation=self._boundary_generation
+                )
 
     def set_rank_token_counts(self, all_rank_counts: torch.Tensor) -> None:
         """Cache the exact group maximum once at the scheduling boundary."""
@@ -1306,7 +1336,13 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
         if tp_size > 1 and dense_mlp_cache is None:
             dense_mlp_cache = {}
         rich = model.config
+        dfly_weights = {} if self.parameter_server.load_dfly else None
         for name, tensor in skeleton.items():
+            if name.startswith("model.dfly_layers."):
+                if dfly_weights is None:
+                    raise ValueError("HY4 resident DFly weights require load_dfly=True")
+                dfly_weights[name] = tensor
+                continue
             if name == "lm_head.weight":
                 weight_vocab = int(tensor.shape[0])
                 if weight_vocab != rich.vocab_size:
@@ -1319,6 +1355,7 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                         self._shared_lm_head_gpu[tp_key] = shard
                     tensor = self._shared_lm_head_gpu[tp_key]
                 model.lm_head._tp_vocab_size = weight_vocab
+                model.lm_head._tp_rank = tp_rank
                 model.lm_head._tp_size = tp_size
                 model.lm_head._tp_group = tp_group
                 model.lm_head.out_features = tensor.shape[0]
@@ -1331,6 +1368,8 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                     tensor = shard_hy4_mlp_tensor(tensor, leaf, tp_size, tp_rank)
                     dense_mlp_cache[name] = tensor
             _bind_parameter(model, name.replace(".self_attn.", ".self_attn.module."), tensor)
+        if dfly_weights is not None:
+            model.bind_dfly_state_dict(dfly_weights)
         if tp_size > 1 and dense_mlp_cache is not None:
             self._shared_dense_mlp_gpu[tp_key] = dense_mlp_cache
 
@@ -1594,6 +1633,47 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             )
         return captured
 
+    def configure_decode_dispatch_trace(self, debug, batch_sequences, rank) -> None:
+        return None
+
+    def flush_decode_dispatch_trace(self, reason, rank) -> None:
+        return None
+
+    def release_class_level_buffers(self) -> None:
+        return None
+
+    def prepare_model_attention_for_phase(self, model, phase) -> None:
+        return None
+
+
+    def prefill_profile_debug_key(self):
+        return None
+
+    def prefill_lmhead_fp32_debug_key(self):
+        return None
+
+    def reset_prefill_profile(self, enabled) -> None:
+        return None
+
+    def emit_prefill_profile_log(
+        self, profile_topk, rank, local_rank, core_engine, weight_passes
+    ) -> None:
+        return None
+
+    def on_decode_step_metadata(self, cache_seqlens, index_topk) -> None:
+        return None
+
+    def on_decode_step_empty(self) -> None:
+        return None
+
+    def on_decode_round_cleanup(self) -> None:
+        return None
+
+    def log_prefill_timing(self) -> None:
+        return None
+
+    def log_decode_timing(self) -> None:
+        return None
 
 
 read_supported_layouts(HyV4ParallelStrategyManager)

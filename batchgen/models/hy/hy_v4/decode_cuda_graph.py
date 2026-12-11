@@ -79,6 +79,7 @@ from batchgen.models.hy.hy_v4.model import (
     hc_prepare_input,
     hy4_hc_post,
     project_lm_head,
+    validate_capture_layers,
 )
 from batchgen.models.hy.hy_v4.moe_tp_reshard import balanced_row_split
 from batchgen.models.hy.hy_v4.serving_attn import (
@@ -87,8 +88,10 @@ from batchgen.models.hy.hy_v4.serving_attn import (
     bind_packed_qkv_gate_weight,
     finish_absorbed_with_sink,
     project_mla_2d_with_gate,
+    verify_row_metadata,
 )
 from batchgen.models.hy.hy_v4.serving_indexer import (
+    dense_causal_topk,
     ensure_rotary_tables,
     project_index_q_and_gates,
     quantize_index_q_and_fold_gates,
@@ -107,6 +110,18 @@ DEFAULT_HY4_TP1_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
 _DP_FULL_MAX_BUCKET = 8
 _FA3_AUTOSPLIT_MAX_BUCKET = 32
 _WARMUP_ITERS = 3
+
+
+def verify_graph_buckets(max_batch: int, max_width: int, tp_size: int) -> tuple[int, ...]:
+    """Cover every verification shape, rounding hierarchical EP rows to TP."""
+    if min(max_batch, max_width, tp_size) < 1:
+        raise ValueError("HY4 verify graph dimensions must be positive")
+    batches = [1]
+    while batches[-1] < max_batch:
+        batches.append(min(2 * batches[-1], max_batch))
+    rows = {b for b in batches} | {b * max_width for b in batches}
+    return tuple(sorted({n if n <= min(tp_size, _DP_FULL_MAX_BUCKET) else
+                         ((n + tp_size - 1) // tp_size) * tp_size for n in rows}))
 
 
 if triton is not None:
@@ -156,6 +171,7 @@ class _BucketStatics:
     page_table: torch.Tensor           # [bucket, max_pages] int32
     aux_page_table: torch.Tensor       # [bucket, max_aux_pages] int32
     slot_indices: torch.Tensor         # [bucket] int32 (0..bucket-1)
+    write_slot_indices: torch.Tensor   # [bucket] int32; -1 suppresses either KV write
     # Sparse indexer static scratch (shared across 21 full layers per step)
     mqa_block_table: torch.Tensor      # [bucket, max_aux_pages] int32
     mqa_context_lens: torch.Tensor     # [bucket, 1] int32
@@ -164,6 +180,8 @@ class _BucketStatics:
     top_k: torch.Tensor                # [bucket, index_topk] int32
     physical: torch.Tensor             # [bucket, index_topk] int32
     valid_lengths: torch.Tensor        # [bucket] int32
+    capture_outputs: Optional[Dict[str, torch.Tensor]] = None
+    topk_outputs: Optional[Dict[int, torch.Tensor]] = None
 
 
 class _HyV4WholeSegment:
@@ -182,20 +200,29 @@ class _HyV4WholeSegment:
 
     def get_static_output_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
         del bucket_size
-        return {
+        outputs = {
             "hidden_states": TensorSpec(
                 ("batch_size", self._owner.hidden_size), torch.bfloat16
             )
         }
+        shape = ("batch_size", self._owner.hidden_size)
+        if not self._owner.capture_collapse_ihc:
+            shape = ("batch_size", self._owner.model_config.hc_mult, self._owner.hidden_size)
+        for idx in self._owner.capture_layer_indices:
+            outputs[f"capture_layer_{idx:03d}_hidden"] = TensorSpec(shape, torch.bfloat16)
+        return outputs
 
     def setup_static_buffers(self, bucket_size: int) -> None:
         st = self._owner._build_bucket_statics(int(bucket_size))
         st.input_ids.zero_()
         st.positions.zero_()
-        st.cache_seqlens.fill_(1)
+        # Verification exercises empty rows during warmup/capture as well as
+        # replay. The sparse scorer guards its own scheduling lengths.
+        st.cache_seqlens.fill_(0 if self._owner.verify_enabled else 1)
         st.num_valid_tokens.zero_()
         st.page_table.zero_()
         st.aux_page_table.zero_()
+        st.write_slot_indices.fill_(-1)
 
     def release_static_buffers(self, bucket_size: int) -> None:
         del bucket_size
@@ -203,15 +230,20 @@ class _HyV4WholeSegment:
     def forward(
         self, *, input_ids: torch.Tensor, num_valid_tokens: torch.Tensor
     ) -> Dict[str, torch.Tensor]:
-        bucket = int(input_ids.shape[0])
+        bucket = input_ids.shape[0]
         st = self._owner._statics[bucket]
         out = self._owner._forward_body(
             st,
             input_ids=input_ids,
             num_valid_tokens=num_valid_tokens,
             sparse=self._sparse,
+            capture_layer_indices=self._owner.capture_layer_indices,
+            capture_collapse_ihc=self._owner.capture_collapse_ihc,
         )
-        return {"hidden_states": out}
+        outputs = {"hidden_states": out}
+        if st.capture_outputs is not None:
+            outputs.update(st.capture_outputs)
+        return outputs
 
 
 def _build_bucket_row_maps(
@@ -274,7 +306,17 @@ class HyV4DecodeStepGraph:
         buckets: Optional[Sequence[int]] = None,
         eplb_shards: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
         eplb_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        capture_layer_indices: tuple[int, ...] = (),
+        capture_collapse_ihc: bool = True,
+        verify_max_width: int = 1,
+        topk_output_layers: Optional[Sequence[int]] = None,
     ) -> None:
+        validate_capture_layers(capture_layer_indices, model_config.num_hidden_layers)
+        self.capture_layer_indices = capture_layer_indices
+        self.capture_collapse_ihc = capture_collapse_ihc
+        self.verify_max_width = verify_max_width
+        self.verify_enabled = verify_max_width > 1
+        self.verify_group_tokens = None
         self.model = model
         self.model_config = model_config
         self.device = device
@@ -363,6 +405,11 @@ class HyV4DecodeStepGraph:
         self.indexer_types = tuple(model_config.indexer_types)
         self.full_layers = tuple(
             i for i, kind in enumerate(self.indexer_types) if kind == "full"
+        )
+        self.topk_output_layers = (
+            self.full_layers
+            if topk_output_layers is None
+            else tuple(i for i in self.full_layers if i in set(topk_output_layers))
         )
         self._full_layer_pos = {
             layer_idx: pos for pos, layer_idx in enumerate(self.full_layers)
@@ -617,7 +664,7 @@ class HyV4DecodeStepGraph:
         rotary = self.model.model.layers[0].self_attn.module.rotary_emb
         ensure_rotary_tables(
             rotary,
-            max(self.max_context_length + 64, 65536),
+            max(self.max_context_length + max(64, self.verify_max_width), 65536),
             self.device,
         )
         for layer in self.model.model.layers:
@@ -662,6 +709,7 @@ class HyV4DecodeStepGraph:
             page_table=torch.zeros((bucket, self._max_pages), dtype=torch.int32, device=self.device),
             aux_page_table=torch.zeros((bucket, self._max_aux_pages), dtype=torch.int32, device=self.device),
             slot_indices=torch.arange(bucket, dtype=torch.int32, device=self.device),
+            write_slot_indices=torch.full((bucket,), -1, dtype=torch.int32, device=self.device),
             mqa_block_table=torch.zeros((bucket, self._max_aux_pages), dtype=torch.int32, device=self.device),
             mqa_context_lens=torch.zeros((bucket, 1), dtype=torch.int32, device=self.device),
             mqa_dg_context_lens=torch.ones((bucket, 1), dtype=torch.int32, device=self.device),
@@ -670,6 +718,19 @@ class HyV4DecodeStepGraph:
             physical=torch.zeros((bucket, self.index_topk), dtype=torch.int32, device=self.device),
             valid_lengths=torch.zeros((bucket,), dtype=torch.int32, device=self.device),
         )
+        if self.capture_layer_indices:
+            shape = ((bucket, self.hidden_size) if self.capture_collapse_ihc else
+                     (bucket, self.model_config.hc_mult, self.hidden_size))
+            st.capture_outputs = {
+                f"capture_layer_{idx:03d}_hidden": torch.empty(
+                    shape, dtype=torch.bfloat16, device=self.device,
+                ) for idx in self.capture_layer_indices
+            }
+        if self.verify_enabled:
+            st.topk_outputs = {
+                idx: torch.empty((bucket, self.index_topk), dtype=torch.int32, device=self.device)
+                for idx in self.topk_output_layers
+            }
         self._statics[bucket] = st
         return st
 
@@ -1110,7 +1171,20 @@ class HyV4DecodeStepGraph:
         input_ids: torch.Tensor,
         num_valid_tokens: torch.Tensor,
         sparse: bool,
+        capture_layer_indices: tuple[int, ...] = (),
+        capture_collapse_ihc: bool = True,
     ) -> torch.Tensor:
+        validate_capture_layers(capture_layer_indices, self.num_layers)
+        if capture_layer_indices:
+            shape = ((st.bucket, self.hidden_size) if capture_collapse_ihc else
+                     (st.bucket, self.model_config.hc_mult, self.hidden_size))
+            for idx in capture_layer_indices:
+                name = f"capture_layer_{idx:03d}_hidden"
+                if (st.capture_outputs is None or name not in st.capture_outputs
+                        or st.capture_outputs[name].shape != shape
+                        or st.capture_outputs[name].dtype != torch.bfloat16
+                        or st.capture_outputs[name].device != self.device):
+                    raise ValueError(f"HY4 capture buffer {name} must be allocated before graph capture")
         from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
             paged_mqa_score_and_topk_prepared_out,
             paged_mqa_step_prologue_out,
@@ -1175,8 +1249,20 @@ class HyV4DecodeStepGraph:
             and self.model_config.qk_rope_head_dim == 64
             and self.device.type == "cuda"
         )
-        if not sparse and not use_triton_mla:
-            mla_schedule = decode_schedule(st.cache_seqlens, int(first_attn.num_heads))
+        from batchgen.attention.gqa.flashinfer_gqa import is_blackwell
+        blackwell_dense = not sparse and not use_triton_mla and is_blackwell()
+        if blackwell_dense:
+            # FlashInfer MLA's CPU schedule embeds exact lengths. Graph replay
+            # instead uses the BF16 sparse kernel over the complete dense prefix;
+            # this regime is bounded by index_topk and keeps KV storage unchanged.
+            from batchgen.attention.mla.sparse_dispatch import dense_token_rows
+            rows, lengths = dense_token_rows(
+                st.page_table, st.cache_seqlens, self._page_size, self.index_topk,
+            )
+            st.physical.copy_(rows)
+            st.valid_lengths.copy_(lengths)
+        elif not sparse and not use_triton_mla:
+            mla_schedule = decode_schedule(st.cache_seqlens, first_attn.num_heads)
         elif sparse:
             mqa_schedule_meta = paged_mqa_step_prologue_out(
                 aux_page_table=st.aux_page_table,
@@ -1190,6 +1276,10 @@ class HyV4DecodeStepGraph:
             )
         cap_i32 = (st.cache_seqlens - 1).clamp(min=0).unsqueeze(-1)
         sparse_max_seqlen = self._max_aux_pages * self._aux_page_size
+        write_slots = st.write_slot_indices if self.verify_enabled else st.slot_indices
+        dense_topk = (dense_causal_topk(st.cache_seqlens, self.index_topk)
+                      if not sparse and st.topk_outputs is not None else None)
+        empty_rows = st.cache_seqlens == 0 if self.verify_enabled else None
 
         prev_mlp_out: Optional[torch.Tensor] = None
         post_gates: Optional[torch.Tensor] = None
@@ -1221,7 +1311,7 @@ class HyV4DecodeStepGraph:
                 k_cache=blocked_k,
                 k_tokens=new_kv,
                 page_table=st.page_table,
-                slot_indices=st.slot_indices,
+                slot_indices=write_slots,
                 token_indices=st.positions,
                 page_size_tokens=self._page_size,
                 num_valid_tokens=num_valid_tokens,
@@ -1240,7 +1330,7 @@ class HyV4DecodeStepGraph:
                     positions=st.positions,
                     aux_blocked_k=aux_blocked_k,
                     aux_page_table=st.aux_page_table,
-                    slot_indices=st.slot_indices,
+                    slot_indices=write_slots,
                     page_size=self._aux_page_size,
                     k_fp8_out=self._index_key_buffer[pos_idx, :bucket],
                     scales_out=self._index_scale_buffer[pos_idx, :bucket],
@@ -1282,6 +1372,11 @@ class HyV4DecodeStepGraph:
                         page_size=self._page_size,
                         num_valid_tokens=num_valid_tokens,
                     )
+                if st.topk_outputs is not None and layer_idx in st.topk_outputs:
+                    if sparse:
+                        st.topk_outputs[layer_idx].copy_(st.top_k)
+                    else:
+                        st.topk_outputs[layer_idx].copy_(dense_topk)
 
             if sparse and use_triton_mla:
                 from batchgen_kernels.triton.mla_h8_decode import (
@@ -1295,9 +1390,9 @@ class HyV4DecodeStepGraph:
                     blocked_k,
                     st.physical,
                     st.valid_lengths,
-                    float(attn.softmax_scale),
+                    attn.softmax_scale,
                 )
-            elif sparse:
+            elif sparse or blackwell_dense:
                 q_abs = absorb_q(attn, q_nope)
                 fa3_splits = 0 if bucket <= _FA3_AUTOSPLIT_MAX_BUCKET else 1
                 o_latent, lse = sparse_mla_decode(
@@ -1306,7 +1401,7 @@ class HyV4DecodeStepGraph:
                     blocked_k,
                     st.physical,
                     st.valid_lengths,
-                    float(attn.softmax_scale),
+                    attn.softmax_scale,
                     return_lse=True,
                     num_splits=fa3_splits,
                 )
@@ -1318,7 +1413,7 @@ class HyV4DecodeStepGraph:
                 q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
                 o_latent, lse = triton_mla_h8_decode(
                     q_abs, q_rope, blocked_k, st.page_table, st.cache_seqlens,
-                    float(attn.softmax_scale),
+                    attn.softmax_scale,
                 )
             else:
                 q_abs = torch.bmm(q_nope.transpose(0, 1), attn._w_uk).transpose(0, 1)
@@ -1334,10 +1429,13 @@ class HyV4DecodeStepGraph:
                     st.page_table,
                     st.cache_seqlens,
                     self.model_config.kv_lora_rank,
-                    float(attn.softmax_scale),
+                    attn.softmax_scale,
                     schedule=mla_schedule,
                     return_lse=True,
                 )
+            if empty_rows is not None:
+                o_latent = o_latent.masked_fill(empty_rows.reshape(-1, *([1] * (o_latent.ndim - 1))), 0)
+                lse = lse.masked_fill(empty_rows.reshape(-1, *([1] * (lse.ndim - 1))), 0)
             attn_out = finish_absorbed_with_sink(
                 attn, o_latent, lse, normed, gate_logits=gate_logits,
                 tp_comm=self._tp_comm,
@@ -1366,7 +1464,15 @@ class HyV4DecodeStepGraph:
                     all_valid_mask=all_valid_mask,
                     local_valid_mask=local_valid_mask,
                 )
-            prev_mlp_out = mlp_out
+            if layer_idx in capture_layer_indices:
+                x = hy4_hc_post(
+                    mlp_out, x, post_gates, inplace=True, num_valid_tokens=num_valid_tokens
+                )
+                tapped = inner.hc_head(x) if capture_collapse_ihc else x
+                st.capture_outputs[f"capture_layer_{layer_idx:03d}_hidden"].copy_(tapped)
+                prev_mlp_out = None
+            else:
+                prev_mlp_out = mlp_out
 
         if prev_mlp_out is not None and post_gates is not None:
             x = hy4_hc_post(
@@ -1380,12 +1486,15 @@ class HyV4DecodeStepGraph:
     #  Prewarm + capture-once before readiness (K1)                      #
     # ------------------------------------------------------------------ #
 
-    def prewarm_decode_graphs(self) -> bool:
-        ps = AttnWrapperBase.current_phase_state()
-        if ps.phase != "decode":
-            return False
-        primary_mgr = ps.gpu_paged_kv_manager
-        aux_mgr = ps.gpu_paged_kv_manager_aux
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def prewarm_decode_graphs(self, *, primary_mgr=None, aux_mgr=None) -> bool:
+        if primary_mgr is None and aux_mgr is None:
+            ps = AttnWrapperBase.current_phase_state()
+            if ps.phase != "decode":
+                return False
+            primary_mgr = ps.gpu_paged_kv_manager
+            aux_mgr = ps.gpu_paged_kv_manager_aux
         if primary_mgr is None or aux_mgr is None:
             return False
 
@@ -1426,7 +1535,14 @@ class HyV4DecodeStepGraph:
             # Use no_grad() rather than inference_mode() so static buffers allocated
             # inside setup_static_buffers remain normal tensors updatable under no_grad().
             with torch.no_grad():
-                mgr.warmup_and_capture_buckets([b])
+                try:
+                    mgr.warmup_and_capture_buckets([b])
+                except torch.OutOfMemoryError as exc:
+                    raise RuntimeError(
+                        f"HY4 graph prewarm exhausted memory at bucket={b}, "
+                        f"verify_width={self.verify_max_width}; the complete ladder "
+                        "must fit before replay"
+                    ) from exc
             self._collective_barrier()
 
         self._graph_manager = mgr
@@ -1446,6 +1562,108 @@ class HyV4DecodeStepGraph:
     # ------------------------------------------------------------------ #
     #  Worker decode_engine step API                                     #
     # ------------------------------------------------------------------ #
+
+    def _stage_verify_rows(self, st, input_ids, prefix_lengths, valid_token_widths, context):
+        batch, width = input_ids.shape
+        rows = batch * width
+        positions, lengths, valid = verify_row_metadata(prefix_lengths, width, valid_token_widths)
+        torch._assert_async(((positions >= 0) & ((positions < self.max_context_length) | ~valid)).all(),
+                            "HY4 active verify position exceeds the configured context")
+        torch._assert_async((prefix_lengths <= self.max_context_length).all(),
+                            "HY4 verify prefix exceeds the configured context")
+        st.input_ids.zero_()
+        st.input_ids[:rows, 0].copy_(input_ids.reshape(-1))
+        st.positions.zero_()
+        st.positions[:rows].copy_(positions)
+        st.cache_seqlens.zero_()
+        st.cache_seqlens[:rows].copy_(lengths)
+        st.num_valid_tokens.fill_(rows)
+        st.write_slot_indices.fill_(-1)
+        st.write_slot_indices[:rows].copy_(st.slot_indices[:rows].masked_fill(~valid, -1))
+        for manager, layer, dest in (
+            (context.primary, 0, st.page_table),
+            (context.auxiliary, self.full_layers[0], st.aux_page_table),
+        ):
+            _, _, table = manager.get_layer_kv_with_page_table(layer)
+            slots = manager.page_table_slot_index_tensor
+            if slots is None or slots.shape != (batch,):
+                raise ValueError("HY4 verify graph requires one prepared slot per sequence")
+            torch._assert_async(((slots >= 0) & (slots < table.shape[0])).all(),
+                                "HY4 verify slot is outside its page table")
+            cols = min(table.shape[1], dest.shape[1])
+            if cols == 0:
+                raise ValueError("HY4 verify page table has no columns")
+            page_size = manager.config.page_size_tokens
+            torch._assert_async((lengths <= cols * page_size).all(),
+                                "HY4 verify readable length exceeds its page table")
+            ordered = table[:, :cols].index_select(0, slots.long())
+            dest.zero_()
+            dest[:rows, :cols].copy_(ordered.repeat_interleave(width, 0))
+            write_positions = torch.where(valid, positions, 0)
+            pages = dest[:rows].gather(1, (write_positions // page_size).long()[:, None])[:, 0]
+            cache, _ = manager.get_layer_kv_cache(layer)
+            torch._assert_async(((~valid) | ((pages >= 0) & (pages < cache.shape[0]))).all(),
+                                "HY4 active verify write page is not resident")
+
+    def _export_verify_outputs(self, graph_out, st, batch, width, context):
+        """Snapshot provisional results before another replay can overwrite them."""
+        rows = batch * width
+        primary = self._kv_key_buffer[:, :rows].clone().view(
+            self.num_layers, batch, width, 1, self.kv_dim,
+        )
+        keys = self._index_key_buffer[:, :rows].clone().view(
+            len(self.full_layers), batch, width, 1, self.index_head_dim,
+        )
+        scales = self._index_scale_buffer[:, :rows].clone().view(len(self.full_layers), batch, width)
+        for idx in range(self.num_layers):
+            context.capture_kv(idx, primary[idx])
+        for pos, idx in enumerate(self.full_layers):
+            context.capture_kv(idx, keys[pos], scales=scales[pos], auxiliary=True)
+            if st.topk_outputs is not None and idx in st.topk_outputs:
+                context.last_topk[idx] = st.topk_outputs[idx][:rows].clone()
+        hidden = graph_out["hidden_states"][:rows].clone()
+        return dict(
+            logits=project_lm_head(self.model.lm_head, hidden,
+                                   enable_fp32=self.model.config.enable_lm_head_fp32,
+                                   tp_comm=self._tp_comm),
+            hidden_states=hidden,
+            captured_hidden_states={
+                idx: graph_out[f"capture_layer_{idx:03d}_hidden"][:rows].clone()
+                for idx in self.capture_layer_indices
+            },
+        )
+
+    def verify_multi_token(self, input_ids, *, prefix_lengths, valid_token_widths,
+                           context, capture_layer_indices, capture_collapse_ihc):
+        """Replay the sealed transformer for sequence-major ``T = B * W`` rows."""
+        if not self.verify_enabled:
+            raise RuntimeError("HY4 decode graph was constructed without verification support")
+        if (capture_layer_indices != self.capture_layer_indices
+                or capture_collapse_ihc != self.capture_collapse_ihc):
+            raise ValueError("HY4 verify capture signature differs from the prewarmed ladder")
+        if input_ids.shape[1] > self.verify_max_width:
+            raise ValueError("HY4 verify width exceeds the prewarmed width")
+        rows = input_ids.numel()
+        group_rows = self.verify_group_tokens
+        if group_rows is None:
+            if self.dp_size > 1:
+                raise RuntimeError("HY4 verify requires agreed host token counts on every DP rank")
+            group_rows = rows
+        if group_rows < rows:
+            raise ValueError("HY4 verify local rows exceed the agreed group token count")
+        bucket = self.bucketing.get_padded_size(max(1, group_rows))
+        if not self._ladder_captured:
+            raise RuntimeError("HY4 verify graph was not prewarmed before readiness (K1)")
+        if self._graph_manager is None:
+            raise RuntimeError("HY4 verify graph prewarm did not capture the complete ladder")
+        self._require_signature(context.primary, context.auxiliary)
+        st = self._statics[bucket]
+        self._stage_verify_rows(st, input_ids, prefix_lengths, valid_token_widths, context)
+        segment = self._seg_sparse_name if context.max_seqlen > self.index_topk else self._seg_dense_name
+        graph_out = self._graph_manager.replay(
+            segment, bucket, input_ids=st.input_ids, num_valid_tokens=st.num_valid_tokens,
+        )
+        return self._export_verify_outputs(graph_out, st, *input_ids.shape, context)
 
     def _aligned_page_table_slice(
         self, manager, seq_ids: Sequence[int], max_cols: int
@@ -1679,20 +1897,43 @@ class HyV4DecodeStepGraph:
         self._synced_max_group_batch = max_group_batch
 
     def _synced_bucket(self, local_bsz: int) -> Optional[int]:
-        if self.dp_size <= 1:
-            group_size = int(local_bsz)
-        elif self._synced_max_group_batch is not None:
-            group_size = self._synced_max_group_batch
+        dp_size = getattr(self, "dp_size", 1)
+        if hasattr(self, "_synced_max_group_batch"):
+            if dp_size <= 1:
+                group_size = int(local_bsz)
+            elif self._synced_max_group_batch is not None:
+                group_size = self._synced_max_group_batch
+            else:
+                raise RuntimeError(
+                    "HyV4DecodeStepGraph: missing boundary-synced group batch size; "
+                    "set_rank_token_counts must run before decode"
+                )
+            if int(local_bsz) < 0 or int(local_bsz) > group_size:
+                raise RuntimeError(
+                    f"HyV4DecodeStepGraph: local batch {local_bsz} exceeds boundary-synced "
+                    f"group batch {group_size} or is negative; refusing asymmetric fallback"
+                )
         else:
-            raise RuntimeError(
-                "HyV4DecodeStepGraph: missing boundary-synced group batch size; "
-                "set_rank_token_counts must run before decode"
-            )
-        if int(local_bsz) < 0 or int(local_bsz) > group_size:
-            raise RuntimeError(
-                f"HyV4DecodeStepGraph: local batch {local_bsz} exceeds boundary-synced "
-                f"group batch {group_size} or is negative; refusing asymmetric fallback"
-            )
+            from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+
+            ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
+            if ntp > 0:
+                synced_cap = self.tp_size * ntp
+                if int(local_bsz) > synced_cap:
+                    raise RuntimeError(
+                        f"HY4 decode graph local bsz {local_bsz} exceeds control-plane "
+                        f"synced capacity {synced_cap} (tp_size={self.tp_size}, ntp={ntp}); "
+                        "refusing per-rank bucket divergence"
+                    )
+                group_size = synced_cap
+            elif getattr(self, "dp_gloo_group", None) is not None:
+                raise RuntimeError(
+                    "HY4 decode graph requires control-plane synchronized "
+                    "ResidentEPMoELayer.num_tokens_per_rank > 0 on multi-DP; "
+                    "refusing unbounded per-step Gloo collective"
+                )
+            else:
+                group_size = int(local_bsz)
         if group_size <= 0:
             return None
         try:
@@ -1706,80 +1947,105 @@ class HyV4DecodeStepGraph:
     def begin_decode_step(self, input_ids: torch.Tensor) -> bool:
         self._step_active = False
         ps = AttnWrapperBase.current_phase_state()
-        if ps.phase != "decode" or not self._ladder_captured:
+        if ps.phase != "decode":
             return False
+        if not self._ladder_captured:
+            raise RuntimeError(
+                f"HyV4DecodeStepGraph rank {getattr(self, 'rank', 0)}: "
+                "decode graph ladder not captured; refusing per-rank eager fallback"
+            )
+        if self._graph_manager is None:
+            raise RuntimeError(
+                f"HyV4DecodeStepGraph rank {getattr(self, 'rank', 0)}: "
+                "graph manager not initialized; refusing per-rank eager fallback"
+            )
         primary_mgr = ps.gpu_paged_kv_manager
         aux_mgr = ps.gpu_paged_kv_manager_aux
         if primary_mgr is None or aux_mgr is None:
             raise RuntimeError(
-                f"HyV4DecodeStepGraph rank {self.rank}: missing KV manager "
-                f"(primary={primary_mgr is not None}, aux={aux_mgr is not None}) "
-                "while decode graph ladder is armed; refusing asymmetric fallback"
+                f"HyV4DecodeStepGraph rank {getattr(self, 'rank', 0)}: "
+                "missing KV manager (missing primary or auxiliary KV manager; "
+                "refusing per-rank eager fallback)"
             )
 
         seq_ids = list(ps.cur_batch or [])
         bsz = len(seq_ids)
+        self._require_signature(primary_mgr, aux_mgr)
+
+        if bsz > 0:
+            positions = ps.position_ids
+            seqlens = ps.cache_seqlens
+            integer_dtypes = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+            if (
+                not isinstance(input_ids, torch.Tensor)
+                or input_ids.ndim != 2
+                or input_ids.shape != (bsz, 1)
+                or input_ids.dtype not in integer_dtypes
+            ):
+                raise RuntimeError(
+                    f"HY4 decode graph unexpected decode input_ids shape/dtype: "
+                    f"{getattr(input_ids, 'shape', type(input_ids))}, "
+                    f"{getattr(input_ids, 'dtype', None)}; expected integer tensor with shape ({bsz}, 1)"
+                )
+            if (
+                not isinstance(positions, torch.Tensor)
+                or positions.ndim != 2
+                or positions.shape != (bsz, 1)
+                or positions.dtype not in integer_dtypes
+            ):
+                reason = "missing decode metadata" if positions is None else "refusing silent broadcast"
+                raise RuntimeError(
+                    f"HY4 decode graph unexpected decode position_ids shape/dtype ({reason}): "
+                    f"{getattr(positions, 'shape', type(positions))}, "
+                    f"{getattr(positions, 'dtype', None)}; expected integer tensor with shape ({bsz}, 1)"
+                )
+            if (
+                not isinstance(seqlens, torch.Tensor)
+                or seqlens.ndim != 1
+                or seqlens.shape[0] != bsz
+                or seqlens.dtype not in integer_dtypes
+            ):
+                reason = "missing decode metadata" if seqlens is None else "refusing silent broadcast"
+                raise RuntimeError(
+                    f"HY4 decode graph unexpected decode cache_seqlens shape/dtype ({reason}): "
+                    f"{getattr(seqlens, 'shape', type(seqlens))}, "
+                    f"{getattr(seqlens, 'dtype', None)}; expected integer tensor with shape ({bsz},)"
+                )
+            if (
+                isinstance(ps.max_seqlen, bool)
+                or not isinstance(ps.max_seqlen, int)
+                or ps.max_seqlen <= 0
+            ):
+                raise RuntimeError(
+                    f"HY4 decode graph requires positive int max_seqlen for bsz={bsz}, "
+                    f"got {ps.max_seqlen!r}"
+                )
+
         bucket = self._synced_bucket(bsz)
         if bucket is None:
             return False
 
         if bsz > bucket:
             raise RuntimeError(
-                f"HyV4DecodeStepGraph rank {self.rank}: local bsz {bsz} > synced bucket {bucket}; "
-                "refusing asymmetric fallback"
+                f"HY4 decode graph local bsz {bsz} > synced bucket {bucket}; "
+                "refusing per-rank eager fallback"
             )
 
-        self._require_signature(primary_mgr, aux_mgr)
         st = self._statics[bucket]
-        max_seqlen = int(ps.max_seqlen or 0)
+        if bsz > 0:
+            pt_rows = self._aligned_page_table_slice(primary_mgr, seq_ids, self._max_pages)
+            cols = int(pt_rows.shape[1])
+            aux_rows = self._aligned_page_table_slice(aux_mgr, seq_ids, self._max_aux_pages)
+            aux_cols = int(aux_rows.shape[1])
+
+        max_seqlen = ps.max_seqlen if bsz > 0 else 0
         regime = "sparse" if (bsz > 0 and max_seqlen > self.index_topk) else "dense"
-        if self._graph_manager is None:
-            raise RuntimeError(
-                f"HyV4DecodeStepGraph rank {self.rank}: graph manager not initialized "
-                "while decode graph ladder is armed"
-            )
+
+        if getattr(self, "verify_enabled", False):
+            st.write_slot_indices.copy_(st.slot_indices)
+            st.write_slot_indices[bsz:].fill_(-1)
 
         if bsz > 0:
-            if (
-                not isinstance(input_ids, torch.Tensor)
-                or input_ids.ndim != 2
-                or input_ids.shape != (bsz, 1)
-            ):
-                raise RuntimeError(
-                    f"HyV4DecodeStepGraph rank {self.rank}: unexpected decode input_ids "
-                    f"shape {tuple(input_ids.shape) if isinstance(input_ids, torch.Tensor) else type(input_ids).__name__}, "
-                    f"expected ({bsz}, 1); refusing asymmetric fallback"
-                )
-            positions = ps.position_ids
-            seqlens = ps.cache_seqlens
-            if positions is None or seqlens is None:
-                raise RuntimeError(
-                    f"HyV4DecodeStepGraph rank {self.rank}: missing decode metadata "
-                    f"(positions={positions is not None}, cache_seqlens={seqlens is not None}); "
-                    "refusing asymmetric fallback"
-                )
-            if (
-                not isinstance(positions, torch.Tensor)
-                or positions.ndim != 2
-                or positions.shape[0] != bsz
-                or positions.shape[1] < 1
-            ):
-                raise RuntimeError(
-                    f"HyV4DecodeStepGraph rank {self.rank}: unexpected position_ids "
-                    f"shape {tuple(positions.shape) if isinstance(positions, torch.Tensor) else type(positions).__name__}, "
-                    f"expected ({bsz}, >=1); refusing silent broadcast"
-                )
-            if (
-                not isinstance(seqlens, torch.Tensor)
-                or seqlens.ndim != 1
-                or seqlens.shape[0] != bsz
-            ):
-                raise RuntimeError(
-                    f"HyV4DecodeStepGraph rank {self.rank}: unexpected cache_seqlens "
-                    f"shape {tuple(seqlens.shape) if isinstance(seqlens, torch.Tensor) else type(seqlens).__name__}, "
-                    f"expected ({bsz},); refusing silent broadcast"
-                )
-
             st.input_ids[:bsz].copy_(input_ids, non_blocking=True)
             if bsz < bucket:
                 st.input_ids[bsz:].zero_()
@@ -1791,14 +2057,10 @@ class HyV4DecodeStepGraph:
                 st.cache_seqlens[bsz:].fill_(1)
             st.num_valid_tokens.fill_(bsz)
 
-            pt_rows = self._aligned_page_table_slice(primary_mgr, seq_ids, self._max_pages)
-            cols = int(pt_rows.shape[1])
             st.page_table[:bsz, :cols].copy_(pt_rows, non_blocking=True)
             if bsz < bucket:
                 st.page_table[bsz:, :cols].zero_()
 
-            aux_rows = self._aligned_page_table_slice(aux_mgr, seq_ids, self._max_aux_pages)
-            aux_cols = int(aux_rows.shape[1])
             st.aux_page_table[:bsz, :aux_cols].copy_(aux_rows, non_blocking=True)
             if bsz < bucket:
                 st.aux_page_table[bsz:, :aux_cols].zero_()
@@ -1808,6 +2070,10 @@ class HyV4DecodeStepGraph:
             st.positions.zero_()
             st.cache_seqlens.fill_(1)
             st.num_valid_tokens.zero_()
+            if getattr(st, "page_table", None) is not None:
+                st.page_table.zero_()
+            if getattr(st, "aux_page_table", None) is not None:
+                st.aux_page_table.zero_()
 
         self._step_bucket = bucket
         self._step_regime = regime
@@ -1835,7 +2101,11 @@ class HyV4DecodeStepGraph:
         if bsz == 0:
             vocab = int(self.model.config.vocab_size)
             dtype = torch.float32 if self.model.config.enable_lm_head_fp32 else torch.bfloat16
-            return torch.empty((0, 1, vocab), dtype=dtype, device=self.device)
+            logits = torch.empty((0, 1, vocab), dtype=dtype, device=self.device)
+            if getattr(self, "capture_layer_indices", ()):
+                return logits, {idx: graph_out[f"capture_layer_{idx:03d}_hidden"][:0]
+                                for idx in self.capture_layer_indices}
+            return logits
 
         ps = AttnWrapperBase.current_phase_state()
         kv_cb = ps.kv_append_callback
@@ -1864,7 +2134,11 @@ class HyV4DecodeStepGraph:
             enable_fp32=bool(self.model.config.enable_lm_head_fp32),
             tp_comm=self._tp_comm,
         )
-        return logits.unsqueeze(1)
+        logits = logits.unsqueeze(1)
+        if getattr(self, "capture_layer_indices", ()):
+            return logits, {idx: graph_out[f"capture_layer_{idx:03d}_hidden"][:bsz]
+                            for idx in self.capture_layer_indices}
+        return logits
 
     def end_decode_step(self) -> None:
         self._step_active = False
