@@ -151,7 +151,7 @@ def test_phase_entry_sync_runs_once_per_decode_phase():
                for stmt in run.body[:first_loop])
     assert {kw.arg: ast.unparse(kw.value) for kw in init_calls[0].keywords}[
         SYNC_METHOD[1:]
-    ] == f"cbs.{SYNC_METHOD[1:]}"
+    ] == f"functools.partial({SYNC_METHOD[1:]}_for_round, deps)"
     entry_calls = [
         node for node in ast.walk(initialize)
         if _is_rank_count_sync(node)

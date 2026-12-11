@@ -894,13 +894,13 @@ def test_deferred_tail_enqueues_the_forward_before_waiting_the_previous_step():
 def test_boundary_drains_the_deferred_step_before_the_planner():
     _, loop = _loop()
     boundary = next(n for n in loop.body if isinstance(n, ast.If)
-                    and "ctx.decision_interval" in ast.unparse(n.test))
+                    and "deps.decision_interval" in ast.unparse(n.test))
     first = boundary.body[0]
     assert ast.unparse(first.test) == "_pending_step is not None"
     call = next(c for c in ast.walk(first) if isinstance(c, ast.Call)
-                and ast.unparse(c.func) == "cbs.finish_deferred_decode_step")
+                and ast.unparse(c.func) == "finish_deferred_decode_step")
     assert [(k.arg, ast.unparse(k.value)) for k in call.keywords] == [("overlapped", "False")]
-    planner = _call_index(boundary.body, "cbs.page_boundary_fast")
+    planner = _call_index(boundary.body, "page_boundary_fast_for_round")
     assert planner > 0
 
 
@@ -915,12 +915,18 @@ def test_every_deferred_teardown_exit_is_the_ordered_three_statement_exit():
     ]
     assert len(exits) == 2
     for check in exits:
-        assert ast.unparse(check.body[0]) == "cbs.on_cohort_shutdown(pending_async_task)"
+        assert ast.unparse(check.body[0]) == (
+            "handle_decode_cohort_shutdown(deps, pending_async_task)"
+        )
         assert isinstance(check.body[1], ast.Return)
-        assert ast.unparse(check.body[1].value.func) == "DecoupledDecodeOutcome"
-    shutdown_handler = ast.unparse(_method_node("_handle_decode_cohort_shutdown"))
-    assert "self._cohort_shutdown_observed = True" in shutdown_handler
-    assert "self._quiesce_decode_for_cohort_shutdown(pending_async_task)" in shutdown_handler
+        assert ast.unparse(check.body[1].value) == "(decode_uuids, batch)"
+    shutdown_handler = next(
+        n for n in ENGINE_TREE.body
+        if isinstance(n, ast.FunctionDef) and n.name == "handle_decode_cohort_shutdown"
+    )
+    shutdown_src = ast.unparse(shutdown_handler)
+    assert "deps.rank_sync.mark_cohort_shutdown_observed()" in shutdown_src
+    assert "deps.quiesce_decode(" in shutdown_src
 
 
 def test_loop_exit_with_a_step_still_deferred_raises():

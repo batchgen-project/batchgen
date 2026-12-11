@@ -315,7 +315,9 @@ def test_the_driver_owns_exactly_one_step_dispatch():
         if isinstance(node, ast.Call) and ast.unparse(node.func) == initialize.name
         for kw in node.keywords if kw.arg == "read_decode_step_graph"
     ]
-    assert [ast.unparse(arg) for arg in args] == ["cbs.read_decode_step_graph"]
+    assert [ast.unparse(arg) for arg in args] == [
+        "functools.partial(read_decode_step_graph, deps)"
+    ]
 
 
 def test_the_dispatch_order_matches_the_retired_hook():
