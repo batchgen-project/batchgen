@@ -1,3 +1,6 @@
+from batchgen.models.hy import FLASH_MODEL_NAMES
+
+
 KIMI_K25_BACKEND_NAME_PATTERNS = (
 	"moonshotai/kimi-k2.5",
 	"moonshotai/kimi-k2.6",
@@ -51,5 +54,8 @@ def get_initializer(model_name:str):
 		# hy4-flash, which is a different architecture (own package).
 		from batchgen.models.hy.hy_v4.hy_v4_initializer import HyV4Initializer
 		return HyV4Initializer
+	elif model_lower in FLASH_MODEL_NAMES:
+		from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import HyV4FlashInitializer
+		return HyV4FlashInitializer
 	else:
 		raise ValueError(f"Unsupported model name: {model_name}")

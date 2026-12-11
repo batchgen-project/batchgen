@@ -389,3 +389,16 @@ def test_the_strategy_manager_accessor_returns_its_decode_graph():
     )
     returns = [n for n in ast.walk(node) if isinstance(n, ast.Return)]
     assert [ast.unparse(r.value) for r in returns] == ["self._decode_graph"]
+
+
+def test_every_decode_select_tokens_call_passes_sampling_residency():
+    """Both adapter-graph and decode_step_graph/eager decode branches pass
+    ``residency=sampling_residency`` and ``batch_rows=batch`` so sampled steps
+    stay sync-free on the hot path."""
+    fwd = _decode_forward_helper()
+    selects = _calls_of(fwd, "select_tokens")
+    assert len(selects) == 2
+    for call in selects:
+        kw = {k.arg: ast.unparse(k.value) for k in call.keywords}
+        assert kw.get("residency") == "sampling_residency"
+        assert kw.get("batch_rows") == "batch"

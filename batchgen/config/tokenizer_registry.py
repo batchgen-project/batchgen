@@ -45,6 +45,7 @@ from typing import Dict, Type, Optional, TYPE_CHECKING
 import importlib
 import logging
 
+from .model_registry import HY4_MODEL_TYPES, resolve_hy4_model_type
 from .model_name_utils import KIMI_K25_BACKEND_MODEL_IDS
 
 if TYPE_CHECKING:
@@ -58,7 +59,7 @@ TOKENIZER_REGISTRY: Dict[str, Type["BaseTokenizer"]] = {}
 
 # Model name/identifier patterns for tokenizer detection
 # Maps patterns found in model names to tokenizer_type
-TOKENIZER_NAME_PATTERNS: Dict[str, str] = {
+_TOKENIZER_SUBSTRINGS: Dict[str, str] = {
     "DeepSeek-V4-Flash": "deepseek_v4",
     "DeepSeek-V4-Pro": "deepseek_v4",
     "DeepSeek-R1": "deepseek_v3",
@@ -100,20 +101,18 @@ TOKENIZER_NAME_PATTERNS: Dict[str, str] = {
     # ordering against "Kimi-Linear" does not matter.
     "Kimi-K3": "kimi_k3",
     "kimi-k3": "kimi_k3",
-    # HY4: the Flash variant is a different architecture with its own
-    # tokenizer type, and "tencent/Hy4" is a substring of "tencent/Hy4-Flash",
-    # so the Flash patterns must come first. "tencent-Hy4" is the staged local
-    # checkpoint directory naming (a local path carries no "/" form).
-    "tencent/Hy4-Flash": "hy_v4_flash",
-    "tencent-Hy4-Flash": "hy_v4_flash",
-    "hy4-flash": "hy_v4_flash",
-    "tencent/Hy4": "hy_v4",
-    "tencent-Hy4": "hy_v4",
-    "hy4-a49b": "hy_v4",
 }
 
 for model_id in KIMI_K25_BACKEND_MODEL_IDS:
-    TOKENIZER_NAME_PATTERNS[model_id] = "kimi_k25"
+    _TOKENIZER_SUBSTRINGS[model_id] = "kimi_k25"
+
+
+# Retain the public alias inventory, including the exact-match HY4 names.
+_HY4_TOKENIZER_TYPES = {"hy_v4_vl": "hy_v4", "hy_v4_flash": "hy_v4_flash"}
+TOKENIZER_NAME_PATTERNS = {
+    **_TOKENIZER_SUBSTRINGS,
+    **{name: _HY4_TOKENIZER_TYPES[kind] for name, kind in HY4_MODEL_TYPES.items()},
+}
 
 
 def register_tokenizer(tokenizer_type: str):
@@ -144,7 +143,10 @@ def resolve_tokenizer_type(model_identifier: str) -> Optional[str]:
     render the same chat template and encode with the same vocabulary. Returns
     None when no pattern matches.
     """
-    for pattern, tokenizer_type in TOKENIZER_NAME_PATTERNS.items():
+    hy4_type = resolve_hy4_model_type(model_identifier)
+    if hy4_type is not None:
+        return _HY4_TOKENIZER_TYPES[hy4_type]
+    for pattern, tokenizer_type in _TOKENIZER_SUBSTRINGS.items():
         if pattern in model_identifier:
             return tokenizer_type
     return None

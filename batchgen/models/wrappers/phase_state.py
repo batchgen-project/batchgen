@@ -97,6 +97,21 @@ def release_process_phase_state(owner: Any) -> None:
         _owner_ref = None
 
 
+def materialized_prefix_host_pages(pool: Any, segments: tuple[int, ...]) -> list[int]:
+    """Read group-zero host page leases from the currently bound worker wave.
+
+    A computed child has a pseudo-sequence containing only its own pages.
+    Its materialized ancestors have no pseudo-sequence at all. The wave owns
+    their source leases for the lifetime of this pool. Never cache a mapping
+    across pool instances (segment numbers are local to a wave).
+    """
+    owner = _current_owner()
+    wave = getattr(owner, "_prefill_pool_wave", None)
+    if pool is None or wave is None or wave.pool is not pool:
+        raise ValueError("Flash prefix restore requires the host page leases of the active pool wave")
+    return [page for segment in segments for page in wave.segment_host_pages[segment][0]]
+
+
 # --------------------------------------------------------------------------- #
 # Phase-state groups. Field names equal the wrapper class-attribute
 # names; each attribute belongs to exactly one group.

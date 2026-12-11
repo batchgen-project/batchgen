@@ -174,7 +174,7 @@ def project_mla_2d_with_gate(
 def _project_mla_from_raw(module, hidden_2d, q_a_raw, kv_a_raw, cos, sin):
     n = hidden_2d.shape[0]
     q_a_norm = module.q_a_layernorm(q_a_raw)
-    q = F.linear(q_a_norm, module.q_b_proj.weight).view(
+    q = module.q_b_proj(q_a_norm).view(
         n, module.num_heads, module.q_head_dim
     )
     q_nope = q[:, :, : module.qk_nope_head_dim]

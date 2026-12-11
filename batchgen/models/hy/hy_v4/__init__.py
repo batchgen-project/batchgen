@@ -9,3 +9,10 @@ Text path first; the vision tower is a follow-up sub-project
 """
 
 from .config import HyV4Config  # noqa: F401  (import registers the config)
+
+# The registry already imports this family entry point during discovery.
+# Keep the Flash config a leaf so both config classes can be imported directly.
+from batchgen.config.model_registry import register_config
+from ..hy_v4_flash.config import HyV4FlashConfig
+
+register_config("hy_v4_flash")(HyV4FlashConfig)

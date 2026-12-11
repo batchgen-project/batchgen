@@ -31,14 +31,14 @@ _DSA_MODEL_TYPES = _GLM_DSA_MODEL_TYPES | _KIMI_DSA_MODEL_TYPES | _HY_DSA_MODEL_
 # bf16, page 64) over 93 engine layers, or kimi_linear_mla over 27. No indexer,
 # so one group. Both are NoPE MLA of the same per-head widths, so they share
 # every pool seam.
-_MLA_LATENT_MODEL_TYPES = frozenset({"kimi_k3", "kimi_linear"})
+_MLA_LATENT_MODEL_TYPES = frozenset({"kimi_k3", "kimi_linear", "hy_v4_flash"})
 # Reuse for these types exists only on the in-wave prefill prefix pool: they
 # have no cross-wave materialization path, so prefix caching without a planner
 # pool workspace must be refused rather than silently served the other way.
 _POOL_ONLY_MODEL_TYPES = _DSA_MODEL_TYPES | _MLA_LATENT_MODEL_TYPES
 # Models whose resident-EP prefill path supports group-identical prefix pooling
 # with per-chunk EP token-count synchronization.
-_RESIDENT_EP_POOL_MODEL_TYPES = frozenset({"hy_v4_vl"})
+_RESIDENT_EP_POOL_MODEL_TYPES = frozenset({"hy_v4_vl", "hy_v4_flash"})
 
 
 class PrefixKVGroupSemantic(str, Enum):
@@ -106,6 +106,8 @@ def require_prefix_cache_model_support(model_name: str) -> str:
         raise ValueError("prefix cache model name must be a string")
     from batchgen.config.model_registry import detect_model_type_from_identifier
 
+    # Reuse the exact model registry decision: both A49B and Flash implement
+    # host prefix cache support (Flash uses single MLA latent pool + resident EP).
     model_type = detect_model_type_from_identifier(model_name.strip())
     if (
         model_type
@@ -113,7 +115,7 @@ def require_prefix_cache_model_support(model_name: str) -> str:
     ):
         raise ValueError(
             "prefix cache reuse currently supports only GPT-OSS, Kimi-K3, "
-            "Kimi-K3.1, HY4-A49B and models on the GLM-5.2 sparse DSA prefill path; "
+            "Kimi-K3.1, HY4-A49B, HY4-Flash and models on the GLM-5.2 sparse DSA prefill path; "
             f"model {model_name!r} (type {model_type!r}) is unsupported"
         )
     return model_type

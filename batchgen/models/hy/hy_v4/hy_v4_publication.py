@@ -44,7 +44,7 @@ class TensorRange:
 
     @property
     def itemsize(self):
-        return {"float8_e4m3fn": 1, "bfloat16": 2, "float32": 4}[self.dtype]
+        return {"bfloat16": 2, "float32": 4, "float8_e4m3fn": 1, "int32": 4}[self.dtype]
 
     @property
     def byte_size(self):
