@@ -20,6 +20,8 @@ class FlashHostPages:
         # start a new group and never read the preceding group's raw members.
         n = len(self.layers)
         self.record_bytes = 24 + n * ((page_tokens // 4) * 132 + 4 * 131 * 4)
+        if self.record_bytes % 8 != 0:
+            raise ValueError(f"Flash host arena record_bytes={self.record_bytes} must be 8-byte aligned")
         self.data = data.view(-1, self.record_bytes)
         self.lengths = self.data[:, :8].view(torch.int64).reshape(-1)
         self.raw_ids = self.data[:, 8:24].view(torch.int64)
@@ -148,8 +150,6 @@ class FlashHostPages:
             return
         if not hasattr(self, "address"):
             raise RuntimeError("Flash host arena must be device-mapped before CUDA restore")
-        if self.record_bytes % 8 != 0:
-            raise ValueError(f"Flash CUDA arena record_bytes={self.record_bytes} must be 8-byte aligned")
         page_tokens = self.page_tokens
         page_groups = page_tokens // 4
         # Vectorized host-side length verification (no per-page .item() loop or tensor clones).
@@ -224,8 +224,6 @@ class FlashHostPages:
             return
         if not hasattr(self, "address"):
             raise RuntimeError("Flash host arena must be device-mapped before CUDA store")
-        if self.record_bytes % 8 != 0:
-            raise ValueError(f"Flash CUDA arena record_bytes={self.record_bytes} must be 8-byte aligned")
         page_tokens = self.page_tokens
         page_groups = page_tokens // 4
         shifts = []

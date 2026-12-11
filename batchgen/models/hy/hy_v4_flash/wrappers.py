@@ -37,7 +37,7 @@ def _ihc_post_and_pre(sub_out, carrier, prev_gate, hc, norm, use_fused):
 def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                    predecessors, external, kv_stores, index_rows, embeddings, moe_weights,
                    decode, dense_cu_seqlens=None, max_fresh_length=None, logit_rows=None, offload=None,
-                   layer_probe=None, dense_dsa_cached=None, kv_staging=None):
+                   layer_probe=None, dense_dsa_cached=None, kv_staging=None, stage_kv_slots=None):
     """moe_weights(layer) is a context manager leasing the expert shard for this phase."""
     carrier = model.model.embed_tokens(input_ids)[:, None].expand(-1, 4, -1).contiguous()
     live_mask = positions >= 0 if decode else None
@@ -83,7 +83,8 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                         rotary_pair=rotary_dsa if is_dsa else rotary_swa,
                         swa_cached=None if is_dsa else swa_cached,
                         dense_dsa_cached=dense_dsa_cached if is_dsa else None,
-                        kv_staging_row=None if kv_staging is None else kv_staging[i, :len(input_ids)])
+                        kv_staging_row=None if kv_staging is None else kv_staging[i, :len(input_ids)],
+                        stage_kv_slots=stage_kv_slots)
         if offload is not None:
             offload(i, kv_stores[i])
         x, gate = _ihc_post_and_pre(
@@ -200,7 +201,8 @@ class PagedFlashBatch:
                              dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length, offload=offload,
                              layer_probe=layer_probe)
 
-    def decode(self, phase, *, input_ids, positions, slots, block_table, group_table, kv_slots, regime, state_slots=None, host_pages=None):
+    def decode(self, phase, *, input_ids, positions, slots, block_table, group_table, kv_slots, regime,
+               state_slots=None, host_pages=None, stage_kv_slots=None):
         if phase.layout.phase != "decode":
             raise ValueError("Paged decode requires a decode phase")
         state_slots = slots if state_slots is None else state_slots
@@ -224,7 +226,8 @@ class PagedFlashBatch:
                              index_rows=rows, kv_slots=kv_slots, block_table=block_table,
                              rows_per_rank=(len(input_ids) + tp - 1) // tp,
                              dense_dsa_cached=dense_dsa_cached,
-                             kv_staging=getattr(self, "decode_kv_staging", None))
+                             kv_staging=getattr(self, "decode_kv_staging", None),
+                             stage_kv_slots=stage_kv_slots)
         if host_pages is not None:
             self.host_arena.commit_decode(self, input_ids, positions, state_slots, host_pages, group_table,
                                           phase.rank % tp == 0)

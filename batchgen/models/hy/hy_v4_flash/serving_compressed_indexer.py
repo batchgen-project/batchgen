@@ -229,23 +229,25 @@ class CompressedPool:
 class PackedIndexPlan:
     """Address complete and partial groups using the host admission batch's per-sequence pages."""
 
-    def __init__(self, slots, starts, counts, page_tables, device):
+    def __init__(self, slots, starts, counts, page_tables, device, read_group_sources=None):
         members, completed, ring_src, ring_dst = [], [], [], []
         read_slots, lower, upper = [], [], []
         positions, row_slots, predecessor_rows, predecessor_history, external = [], [], [], [], []
         if len(slots) != len(set(slots)):
             raise ValueError("A sequence slot occurs twice in a packed chunk")
+        if read_group_sources is not None and len(read_group_sources) != len(page_tables):
+            raise ValueError("read_group_sources length must match packed sequence count")
         max_groups = 0
         self.sequences = []
-        for slot, start, n, pages in zip(slots, starts, counts, page_tables, strict=True):
+        for row_idx, (slot, start, n, pages) in enumerate(zip(slots, starts, counts, page_tables, strict=True)):
             end = start + n
             if slot < 0 or start < 0 or n < 1 or len(pages)*64 < end//4 or any(p < 0 for p in pages):
                 raise ValueError("Invalid slot, range or compressed group page table")
             first_row = len(positions)
             base = len(read_slots)
             self.sequences.append((first_row, first_row+n, base, end//4))
-            def physical(g):
-                return pages[g//64]*64 + g%64
+            def physical(g, tbl=pages):
+                return tbl[g//64]*64 + g%64
             for g in range(start//4, end//4):
                 members.append([first_row+t-start if t >= start else -(slot*4 + t%4 + 1)
                                 for t in range(g*4, g*4+4)])
@@ -253,7 +255,21 @@ class PackedIndexPlan:
             for t in range(max(start, end-4), end):
                 ring_src.append(first_row+t-start)
                 ring_dst.append(slot*4 + t%4)
-            read_slots.extend(physical(g) for g in range(end//4))
+            sources = None if read_group_sources is None else read_group_sources[row_idx]
+            if sources is None:
+                read_slots.extend(physical(g) for g in range(end//4))
+            else:
+                covered = 0
+                for g_start, g_end, owner_row in sources:
+                    if g_start != covered or g_end < g_start or not 0 <= owner_row < len(page_tables):
+                        raise ValueError("Invalid same-chunk prefix group source span")
+                    owner_pages = page_tables[owner_row]
+                    if len(owner_pages) * 64 < g_end:
+                        raise ValueError("Same-chunk ancestor group table is shorter than span")
+                    read_slots.extend(owner_pages[g // 64] * 64 + g % 64 for g in range(g_start, g_end))
+                    covered = g_end
+                if covered != end // 4:
+                    raise ValueError(f"Same-chunk prefix group sources covered {covered}, expected {end // 4}")
             max_groups = max(max_groups, (end-1)//4)
             for t in range(start, end):
                 row = first_row+t-start

@@ -598,11 +598,32 @@ def test_decode_completed_row_skip_and_boundary_retire(worker_manager, monkeypat
     host.store([4], 0, torch.arange(5), FlashPrefixState(5, torch.tensor([3, 4]), groups, tails))
     host.store([2], 0, torch.arange(5), FlashPrefixState(5, torch.tensor([1, 2]), groups, tails))
     host_tables = {10: [4], 20: [2]}
-    view = SimpleNamespace(build_page_table=lambda sids: [host_tables[s] for s in sids])
+    build_calls = []
+    view = SimpleNamespace(
+        build_page_table=lambda sids: (build_calls.append(tuple(sids)), [host_tables[s] for s in sids])[1]
+    )
     monkeypatch.setattr(model, "_host", lambda: (view, host))
+    state.decode_kv_staging = torch.zeros((pm.config.num_hidden_layers, 2, pm.config.compressed_kv_dim), dtype=torch.bfloat16)
+    committed_rows = {i: torch.full((pm.config.compressed_kv_dim,), float(i + 3), dtype=torch.bfloat16)
+                      for i in range(pm.config.num_hidden_layers)}
     recorded = []
-    monkeypatch.setattr(state, "decode", lambda phase, **kw: (recorded.append(kw), torch.zeros(2, 30))[1])
-    ps = SimpleNamespace(cur_batch=[10], position_ids=torch.tensor([[5]]), kv_append_callback=None)
+    def fake_decode(phase, **kw):
+        recorded.append(kw)
+        # Mirror append_and_stage_mla_kernel semantics: live writes new_kv, frozen mirrors committed cache.
+        for i in range(pm.config.num_hidden_layers):
+            if kw["kv_slots"][0].item() >= 0:
+                state.decode_kv_staging[i, 0].copy_(committed_rows[i])
+            elif kw["stage_kv_slots"][0].item() >= 0:
+                state.decode_kv_staging[i, 0].copy_(committed_rows[i])
+            else:
+                state.decode_kv_staging[i, 0].zero_()
+        return torch.zeros(2, 30)
+    monkeypatch.setattr(state, "decode", fake_decode)
+    appended = []
+    ps = SimpleNamespace(
+        cur_batch=[10], position_ids=torch.tensor([[5]]),
+        kv_append_callback=lambda layer, k, v: appended.append((layer, k.clone())),
+    )
     monkeypatch.setattr(AttnWrapperBase, "current_phase_state", lambda: ps)
     pm.admit(key, AdmitContext(["seq10"], [0]))
     pm.on_decode_step_metadata(None, 2048)
@@ -611,12 +632,19 @@ def test_decode_completed_row_skip_and_boundary_retire(worker_manager, monkeypat
         model._decode(torch.tensor([1]), torch.tensor([[pos]]), [10], pos + 1)
     assert recorded[0]["positions"][0].item() == 5 and recorded[0]["host_pages"][0].item() == 4
     assert recorded[2]["positions"][0].item() == 7 and recorded[2]["host_pages"][0].item() == 4
-    # Completed-row skip: frozen position must be masked to -1 and never index page 1.
+    # Completed-row skip: frozen position must be masked to -1, stage_kv_slots stays unmasked,
+    # and kv_append_callback still receives the committed cache bytes.
     for step_kw in recorded[3:]:
         assert step_kw["positions"][0].item() == -1
         assert step_kw["host_pages"][0].item() == -1
         assert step_kw["kv_slots"][0].item() == -1
         assert step_kw["state_slots"][0].item() == -1
+        assert step_kw["stage_kv_slots"][0].item() == recorded[2]["kv_slots"][0].item()
+    # Frozen steps at host capacity must not repeatedly rebuild host page table (P2-F).
+    # Expected calls: restore_decode_rows (1) + first step (1) + first cap check (1) = 3.
+    assert len(build_calls) <= 3
+    for layer, k_val in appended[-pm.config.num_hidden_layers:]:
+        assert torch.equal(k_val.reshape(-1), committed_rows[layer])
     # Mid-round page boundary retires seq 10 and integrates seq 20 into freed slot 0.
     ps.cur_batch = [20]
     ps.position_ids = torch.tensor([[5]])
@@ -943,18 +971,20 @@ def test_fused_ihc_wrappers_match_eager_with_real_rmsnorm(tiny):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Hopper FP8 masked vs contiguous parity requires CUDA")
-def test_hopper_fp8_masked_matches_contiguous():
+@pytest.mark.parametrize("m", [24, 128])
+def test_hopper_fp8_masked_matches_contiguous(m):
     from types import SimpleNamespace
     from batchgen.models.hy.hy_v4_flash.serving_moe import _grouped_fp8_contiguous, _grouped_fp8_masked
 
     if torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("DeepGEMM FP8 requires SM90")
-    torch.manual_seed(7)
-    e_local, h, n, m, k = 8, 256, 256, 24, 4
+    torch.manual_seed(7 + m)
+    e_local, h, n, k = 8, 256, 256, 4
     w13 = (torch.randn(e_local, 2 * n, h, device="cuda") * 0.5).to(torch.float8_e4m3fn)
     w2 = (torch.randn(e_local, h, n, device="cuda") * 0.5).to(torch.float8_e4m3fn)
-    s13 = torch.full((e_local, (2 * n) // 128, h // 128), 0.25, device="cuda", dtype=torch.float32)
-    s2 = torch.full((e_local, h // 128, n // 128), 0.25, device="cuda", dtype=torch.float32)
+    # Randomize per-block weight scales so scale-layout/indexing mismatches cannot hide.
+    s13 = torch.empty((e_local, (2 * n) // 128, h // 128), device="cuda", dtype=torch.float32).uniform_(0.1, 0.6)
+    s2 = torch.empty((e_local, h // 128, n // 128), device="cuda", dtype=torch.float32).uniform_(0.1, 0.6)
     experts = SimpleNamespace(
         gate_up_proj=w13, gate_up_proj_scale_inv=s13,
         down_proj=w2, down_proj_scale_inv=s2,
@@ -977,38 +1007,51 @@ def test_hopper_arena_batch_store_restore_parity(tiny):
     torch.manual_seed(11)
     page_tokens = 64
     device = torch.device("cuda:0")
-    src = PagedFlashBatch(tiny, [torch.empty((4, page_tokens, tiny.compressed_kv_dim),
+    # Allocate enough device group pages for a >64-group (260-token) multi-group-page sequence.
+    src = PagedFlashBatch(tiny, [torch.empty((8, page_tokens, tiny.compressed_kv_dim),
                                              dtype=torch.bfloat16, device=device)
-                                 for _ in tiny.layer_types], 4, 3, device)
-    dst = PagedFlashBatch(tiny, [torch.empty((4, page_tokens, tiny.compressed_kv_dim),
+                                 for _ in tiny.layer_types], 12, 4, device)
+    dst = PagedFlashBatch(tiny, [torch.empty((8, page_tokens, tiny.compressed_kv_dim),
                                              dtype=torch.bfloat16, device=device)
-                                 for _ in tiny.layer_types], 4, 3, device)
+                                 for _ in tiny.layer_types], 12, 4, device)
     layers = sorted(src.pools)
     assert layers, "tiny config must include at least one DSA layer"
-    host_gpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
+    host_gpu = FlashHostPages.create(16, page_tokens, layers, world=1, rank=0)
     host_gpu.map_device(0)
     try:
-        host_cpu = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
+        host_cpu = FlashHostPages.create(16, page_tokens, layers, world=1, rank=0)
         for layer in layers:
             src.pools[layer].data.copy_(torch.randint(1, 200, src.pools[layer].data.shape, dtype=torch.uint8, device=device))
             src.pools[layer].tail.device.uniform_(-1.0, 1.0)
-        lengths = [67, 64, 0]
-        host_tables = [[0, 1], [2], []]
-        group_tables = [[0], [1], []]
-        cpu_ids = [torch.arange(10, 10 + l, dtype=torch.long) for l in lengths]
-        # Store non-empty sequences on both GPU and CPU paths
+        # Cover: (0) multi-group-page partial tail (260 tok = 65 groups across 2 group pages),
+        # (1) page-aligned root (64 tok), (2) shifted segment (start=64, end=131, dest_start=0),
+        # (3) empty (0 tok).
+        starts = [0, 0, 64]
+        ends = [260, 64, 131]
+        dest_starts = [0, 0, 0]
+        host_tables_store = [[0, 1, 2, 3, 4], [5], [6, 7]]
+        group_tables_store = [[0, 1], [2], [3]]
+        cpu_ids_store = [
+            torch.arange(10, 10 + 260, dtype=torch.long),
+            torch.arange(500, 500 + 64, dtype=torch.long),
+            torch.arange(600, 600 + 67, dtype=torch.long),
+        ]
         host_gpu.store_prefill_batch_cuda(
-            src, host_tables[:2], group_tables[:2], [0, 0], lengths[:2], [0, 0], cpu_ids[:2], device,
+            src, host_tables_store, group_tables_store, starts, ends, dest_starts, cpu_ids_store, device,
         )
-        for row in range(2):
-            saved = src.checkpoint(row, lengths[row], group_tables[row])
-            host_cpu.store(host_tables[row], 0, cpu_ids[row], saved, destination_start=0)
+        for row in range(3):
+            saved = src.checkpoint(row, ends[row], group_tables_store[row])
+            host_cpu.store(host_tables_store[row], starts[row], cpu_ids_store[row], saved,
+                           destination_start=dest_starts[row])
         assert torch.equal(host_gpu.data, host_cpu.data)
-        # Restore all 3 sequences (partial-tail, 4-aligned, empty) via GPU zero-copy path
-        dst_group_tables = [[2], [3], []]
-        host_gpu.restore_batch_cuda(dst, host_tables, dst_group_tables, lengths, [0, 1, 2], device)
+        # Restore: (0) 260-tok multi-group-page, (1) 64-tok root,
+        # (2) chained root+shifted segment (131 tok = pages [5, 6, 7]), (3) empty (0 tok).
+        restore_tables = [[0, 1, 2, 3, 4], [5], [5, 6, 7], []]
+        restore_lengths = [260, 64, 131, 0]
+        dst_group_tables = [[4, 5], [6], [7], []]
+        host_gpu.restore_batch_cuda(dst, restore_tables, dst_group_tables, restore_lengths, [0, 1, 2, 3], device)
         torch.cuda.synchronize()
-        for row, length in enumerate(lengths):
+        for row, length in enumerate(restore_lengths):
             if length == 0:
                 pad_pair = torch.full((2,), dst.history.pad_id, dtype=torch.long)
                 assert torch.equal(dst.history.device[row].cpu(), pad_pair)
@@ -1016,19 +1059,137 @@ def test_hopper_arena_batch_store_restore_parity(tiny):
                 for layer in layers:
                     assert (dst.pools[layer].tail.device[:, row] == 0).all()
                 continue
-            expected = host_cpu.load(host_tables[row], length)
+            expected = host_cpu.load(restore_tables[row], length)
             assert torch.equal(dst.history.device[row].cpu(), expected.raw_ids)
             assert torch.equal(dst.history.host[row], expected.raw_ids)
             for layer in layers:
                 pool = dst.pools[layer]
                 torch.testing.assert_close(pool.tail.device[:, row].cpu(), expected.tails[layer])
-                if length >= 4:
-                    n_groups = length // 4
-                    gpage = dst_group_tables[row][0]
-                    got_keys = pool.keys[gpage, :n_groups].view(torch.uint8).cpu()
-                    got_scales = pool.scales[gpage, :n_groups].cpu()
-                    exp_bytes = expected.groups[layer][:n_groups]
-                    assert torch.equal(got_keys, exp_bytes[:, :128])
-                    assert torch.equal(got_scales.view(torch.uint8).view(n_groups, 4), exp_bytes[:, 128:])
+                n_groups = length // 4
+                exp_bytes = expected.groups[layer][:n_groups]
+                for g in range(n_groups):
+                    gp = dst_group_tables[row][g // 64]
+                    go = g % 64
+                    assert torch.equal(pool.keys[gp, go].view(torch.uint8).cpu(), exp_bytes[g, :128])
+                    assert torch.equal(pool.scales[gp, go].view(torch.uint8).cpu(), exp_bytes[g, 128:])
     finally:
         host_gpu.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="append_and_stage_mla_kernel requires CUDA")
+def test_hopper_decode_frozen_row_staging_preserves_committed_kv():
+    from batchgen_kernels.triton.hy4_flash import append_and_stage_mla_kernel
+
+    torch.manual_seed(19)
+    cache = torch.randn((4, 576), dtype=torch.bfloat16, device="cuda")
+    committed_row2 = cache[2].clone()
+    new_kv = torch.randn((3, 576), dtype=torch.bfloat16, device="cuda")
+    staging = torch.full((3, 576), -9.0, dtype=torch.bfloat16, device="cuda")
+    # Row 0: live -> writes slot 1; Row 1: frozen -> kv_slots=-1, stage_slot=2; Row 2: pad -> -1, -1.
+    kv_slots = torch.tensor([1, -1, -1], dtype=torch.int32, device="cuda")
+    stage_slots = torch.tensor([1, 2, -1], dtype=torch.int32, device="cuda")
+    append_and_stage_mla_kernel[(3,)](cache, new_kv, kv_slots, staging, stage_slots, 576, 1024)
+    torch.cuda.synchronize()
+    assert torch.equal(cache[1], new_kv[0])
+    assert torch.equal(staging[0], new_kv[0])
+    assert torch.equal(cache[2], committed_row2)
+    assert torch.equal(staging[1], committed_row2)
+    assert not torch.equal(staging[1], new_kv[1])
+    assert torch.equal(staging[2], torch.zeros(576, dtype=torch.bfloat16, device="cuda"))
+
+
+def test_same_chunk_prefix_segments_plan_and_history_parity(tiny):
+    from types import SimpleNamespace
+    from batchgen.models.hy.hy_v4_flash.host_prefix import FlashHostPages
+    from batchgen.models.hy.hy_v4_flash.worker_runtime import FlashWorkerModel
+    from batchgen.models.hy.hy_v4_flash.serving_compressed_indexer import PackedIndexPlan
+    from batchgen.models.wrappers.attention import AttnWrapperBase
+
+    # Direct PackedIndexPlan test: 2-level same-chunk ancestors (seg0 [0..64], seg1 [64..128], tail [128..136]).
+    page_tables = [[0], [1], [2]]
+    sources = [
+        None,
+        [(0, 16, 0), (16, 32, 1)],
+        [(0, 16, 0), (16, 32, 1), (32, 34, 2)],
+    ]
+    plan = PackedIndexPlan([0, 1, 2], [0, 64, 128], [64, 64, 8], page_tables, "cpu",
+                           read_group_sources=sources)
+    # Row 2 (tail) reads seg0 groups [0..15] from page 0, seg1 groups [16..31] from page 1,
+    # and its own groups [32..33] from page 2.
+    _, _, tail_base, tail_groups = plan.sequences[2]
+    assert tail_groups == 34
+    tail_read = plan.read_slots[tail_base:tail_base + tail_groups].tolist()
+    assert tail_read[:16] == list(range(0, 16))
+    assert tail_read[16:32] == [64 + g for g in range(16, 32)]
+    assert tail_read[32:34] == [128 + g for g in range(32, 34)]
+
+    # End-to-end _prefill dry-run with same-chunk parent segment + child segment + child tail on CPU.
+    page_tokens = 64
+    layers = [i for i, kind in enumerate(tiny.layer_types) if kind == "deepseek_sparse_attention"]
+    host = FlashHostPages.create(8, page_tokens, layers, world=1, rank=0)
+    page_map = {100: [0], 101: [1], 102: [0, 1, 2]}
+    offloaded = []
+
+    class FakeView:
+        def build_page_table(self, sids):
+            return [page_map[s] for s in sids]
+        def async_offload_layer_kv_range_to_host(self, **kw):
+            offloaded.append(kw)
+            return None
+
+    captured = {}
+
+    class FakePhase:
+        layout = SimpleNamespace(
+            phase="prefill",
+            attention=SimpleNamespace(group_size=1),
+            moe=SimpleNamespace(group_size=1),
+        )
+        config = tiny
+        device = torch.device("cpu")
+        model = SimpleNamespace(model=SimpleNamespace(layers=[]))
+        def forward(self, input_ids, **kwargs):
+            captured["predecessors"] = kwargs["predecessors"].clone()
+            captured["external"] = kwargs["external"].clone()
+            captured["positions"] = kwargs["positions"].clone()
+            return torch.zeros((len(kwargs["logit_rows"]), tiny.vocab_size))
+
+    owner = SimpleNamespace(
+        rank=0, world_size=1, host_pages=host,
+        core_engine=SimpleNamespace(host_paged_kv_worker_view=FakeView()),
+        engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=False)),
+    )
+    runtime = FlashWorkerModel(owner, FakePhase())
+    runtime._host = lambda: (FakeView(), host)
+    items = (
+        SimpleNamespace(kind="segment", ref=10, prefix_segments=(), token_start=0, token_end=64, tokens=64),
+        SimpleNamespace(kind="segment", ref=11, prefix_segments=(10,), token_start=64, token_end=128, tokens=64),
+        SimpleNamespace(kind="tail", ref=0, prefix_segments=(10, 11), token_start=128, token_end=136, tokens=8),
+    )
+    rows = SimpleNamespace(
+        items=items,
+        page_table=torch.tensor([[0, 0, 0], [0, 1, 0], [0, 1, 2]], dtype=torch.int32),
+    )
+    pool_kv = [torch.zeros((3, page_tokens, 1, tiny.compressed_kv_dim), dtype=torch.bfloat16)
+               for _ in tiny.layer_types]
+    ps = SimpleNamespace(
+        cur_batch=[100, 101, 102],
+        prefill_pool=SimpleNamespace(k=pool_kv),
+        prefill_pool_segment_sids={10: 100, 11: 101},
+        prefill_pool_row_starts=[0, 0, 128],
+    )
+    ids = torch.arange(1000, 1136, dtype=torch.long)
+    cu = torch.tensor([0, 64, 128, 136], dtype=torch.int32)
+    runtime._prefill(ids, torch.tensor([135], dtype=torch.long), [64, 64, 8], cu, rows, ps)
+    # Verify Engram predecessors at boundaries:
+    # row 1 (tok 64) sees [tok 63, tok 62] = [1063, 1062];
+    # row 2 (tok 128) sees [tok 127, tok 126] = [1127, 1126]!
+    assert captured["predecessors"][64].tolist() == [1063, 1062]
+    assert captured["predecessors"][65].tolist() == [1064, 1063]
+    assert captured["predecessors"][128].tolist() == [1127, 1126]
+    assert captured["predecessors"][129].tolist() == [1128, 1127]
+    # Verify host arena lengths published for all 3 pages (64, 128, 136).
+    assert host.lengths[0].item() == 64
+    assert host.lengths[1].item() == 128
+    assert host.lengths[2].item() == 136
+    assert host.raw_ids[2].tolist() == [1134, 1135]

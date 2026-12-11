@@ -65,6 +65,30 @@ def append_mla_kernel(CACHE, SRC, ROW, WIDTH: tl.constexpr, BLOCK: tl.constexpr)
 
 
 @triton.jit
+def append_and_stage_mla_kernel(CACHE, SRC, ROW, STAGE, STAGE_ROW,
+                                WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    """Append live rows into CACHE and mirror the committed cache row into STAGE.
+
+    Live rows (ROW[i] >= 0) write SRC to both CACHE[dst] and STAGE[i].
+    Frozen/completed rows (ROW[i] < 0, STAGE_ROW[i] >= 0) leave CACHE untouched
+    and stage their already-committed CACHE[STAGE_ROW[i]] row so host-KV append
+    flushes remain idempotent instead of overwriting with unmasked garbage.
+    """
+    i = tl.program_id(0)
+    dst = tl.load(ROW + i).to(tl.int64)
+    j = tl.arange(0, BLOCK)
+    mask = j < WIDTH
+    if dst >= 0:
+        values = tl.load(SRC + i * WIDTH + j, mask, 0)
+        tl.store(CACHE + dst * WIDTH + j, values, mask)
+        tl.store(STAGE + i * WIDTH + j, values, mask)
+    else:
+        s_dst = tl.load(STAGE_ROW + i).to(tl.int64)
+        cached = tl.load(CACHE + s_dst * WIDTH + j, (s_dst >= 0) & mask, 0)
+        tl.store(STAGE + i * WIDTH + j, cached, mask)
+
+
+@triton.jit
 def commit_index_state_kernel(ARENA, POOL, RING, PAGE_TABLE, HOST_PAGE,
                               POS, STATE_SLOT, PAGE_TOKENS: tl.constexpr,
                               RECORD: tl.constexpr, LAYERS: tl.constexpr,

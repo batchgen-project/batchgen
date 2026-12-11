@@ -40,7 +40,12 @@ class FlashWorkerModel(nn.Module):
         self._synced_max_n = None
         self._boundary_max_seqlen = 0
         self._steps_since_boundary = 0
-        self._meta_ring = 0
+        # Each 4-slot pinned ring has its own counter (reuse distance = 4 steps).
+        # Safety relies on the decode loop's per-step sampled-token readback and
+        # [KV_APPEND_DRAIN], which bound CPU run-ahead to <= 1 step.
+        self._slots_ring = 0
+        self._map_ring = 0
+        self._hpage_ring = 0
         self._slots_pin = None
         self._invalidate_step_caches()
 
@@ -63,6 +68,8 @@ class FlashWorkerModel(nn.Module):
         self._cached_hpage_key = None
         self._cached_host_table_sids = None
         self._cached_host_table = None
+        for seq in self.bound.values():
+            seq.checked_host_cap = None
 
     def mark_decode_boundary(self, max_n=None):
         """Force a single Gloo shape/seqlen sync on the next decode step."""
@@ -137,7 +144,8 @@ class FlashWorkerModel(nn.Module):
                 input_ids=zeros.long(), host_pages=torch.full_like(zeros, -1), positions=torch.full_like(zeros, -1),
                 slots=torch.full_like(zeros, -1), state_slots=torch.full_like(zeros, -1),
                 block_table=zeros.new_zeros(width, table.size(1)),
-                group_table=zeros.new_zeros(width, group_cols), kv_slots=torch.full_like(zeros, -1))
+                group_table=zeros.new_zeros(width, group_cols), kv_slots=torch.full_like(zeros, -1),
+                stage_kv_slots=torch.full_like(zeros, -1))
         if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
             self.owner.prewarm_decode(self.phase, state, examples)
         else:
@@ -287,7 +295,8 @@ class FlashWorkerModel(nn.Module):
         elif (self._cached_host_table_sids == sids_key
               and self._cached_host_table is not None
               and not any(
-                  seq.length % host.page_tokens == 0 or seq.length // host.page_tokens >= len(pages)
+                  (seq.length % host.page_tokens == 0 or seq.length // host.page_tokens >= len(pages))
+                  and getattr(seq, "checked_host_cap", None) != seq.length
                   for seq, pages in zip(rows, self._cached_host_table, strict=True)
               )):
             host_table = self._cached_host_table
@@ -295,6 +304,9 @@ class FlashWorkerModel(nn.Module):
             host_table = view.build_page_table(sids)
             self._cached_host_table_sids = sids_key
             self._cached_host_table = host_table
+            for seq, pages in zip(rows, host_table, strict=True):
+                cap_tokens = len(pages) * host.page_tokens
+                seq.checked_host_cap = seq.length if seq.length >= cap_tokens else None
         host_pages = []
         for seq, pages in zip(rows, host_table, strict=True):
             max_tokens = len(pages) * host.page_tokens
@@ -305,8 +317,8 @@ class FlashWorkerModel(nn.Module):
         slots_tuple = tuple(s.slot for s in rows)
         if slots_tuple != self._cached_slots_key:
             if n:
-                ring = self._meta_ring & 3
-                self._meta_ring += 1
+                ring = self._slots_ring & 3
+                self._slots_ring += 1
                 self._slots_pin[ring, :n].copy_(torch.as_tensor(slots_tuple, dtype=torch.int64))
                 self._slots_dev[:n].copy_(self._slots_pin[ring, :n], non_blocking=True)
             self._cached_slots_key = slots_tuple
@@ -318,8 +330,8 @@ class FlashWorkerModel(nn.Module):
             mapping = pg._gpu_page_table_manager.seq_id_to_slot
             map_tuple = tuple(mapping[s] for s in sids)
             if map_tuple != self._cached_map_key:
-                ring = self._meta_ring & 3
-                self._meta_ring += 1
+                ring = self._map_ring & 3
+                self._map_ring += 1
                 self._map_pin[ring, :n].copy_(torch.as_tensor(map_tuple, dtype=torch.int64))
                 self._map_dev[:n].copy_(self._map_pin[ring, :n], non_blocking=True)
                 self._cached_map_key = map_tuple
@@ -329,8 +341,8 @@ class FlashWorkerModel(nn.Module):
         hpage_tuple = tuple(host_pages)
         if hpage_tuple != self._cached_hpage_key:
             if n:
-                ring = self._meta_ring & 3
-                self._meta_ring += 1
+                ring = self._hpage_ring & 3
+                self._hpage_ring += 1
                 self._hpage_pin[ring, :n].copy_(torch.as_tensor(hpage_tuple, dtype=torch.int32))
                 self._hpage_dev[:n].copy_(self._hpage_pin[ring, :n], non_blocking=True)
             self._cached_hpage_key = hpage_tuple
@@ -355,7 +367,8 @@ class FlashWorkerModel(nn.Module):
             state_slots=F.pad(eff_state_slots, (0, pad), value=-1),
             block_table=F.pad(block, (0, 0, 0, pad)),
             group_table=F.pad(self.group_table[slots], (0, 0, 0, pad)),
-            kv_slots=F.pad(eff_kv_slots, (0, pad), value=-1))
+            kv_slots=F.pad(eff_kv_slots, (0, pad), value=-1),
+            stage_kv_slots=F.pad(physical.int(), (0, pad), value=-1))
         if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
             out = self.owner.graphs.replay(regime=regime, **inputs)
         else:
@@ -427,36 +440,82 @@ class FlashWorkerModel(nn.Module):
             table = rows.page_table
             kv = list(ps.prefill_pool.k)
         state = PagedFlashBatch(self.config, kv, next_page, len(sids), self.device)
-        plan = PackedIndexPlan(range(len(sids)), starts, counts, group_pages, self.device)
-        page_size = kv[0].size(1)
-        physical = table[plan.slots.long(), plan.positions.long()//page_size] * page_size + plan.positions%page_size
+        in_chunk_segments = {}
+        if rows is not None:
+            for idx, item in enumerate(rows.items):
+                if item.kind == "segment":
+                    in_chunk_segments[item.ref] = (idx, item.token_start, item.token_end)
         host_tables = view.build_page_table(sids)
         restore_sources, restore_gpages, restore_lengths, restore_slots = [], [], [], []
+        read_group_sources = [None] * len(sids) if in_chunk_segments else None
+        row_chunk_ancs = [()] * len(sids)
         for i, start in enumerate(starts):
-            if start:
-                ancestors = rows.items[i].prefix_segments
-                segments = ps.prefill_pool_segment_sids
-                if all(ref in segments for ref in ancestors):
-                    chain = view.build_page_table([segments[ref] for ref in ancestors])
-                    source = [p for pages in chain for p in pages]
-                elif rows.items[i].kind == "tail":
-                    # A member's host table starts with its retained prefix.
-                    source = host_tables[i]
-                else:
-                    from batchgen.models.wrappers.phase_state import materialized_prefix_host_pages
-                    source = materialized_prefix_host_pages(ps.prefill_pool, ancestors)
-                if self.device.type == "cuda" and hasattr(host, "address"):
-                    restore_sources.append(source)
-                    restore_gpages.append(group_pages[i])
-                    restore_lengths.append(start)
-                    restore_slots.append(i)
-                else:
-                    state.restore(i, group_pages[i], host.load(source, start))
+            if not start:
+                continue
+            ancestors = rows.items[i].prefix_segments
+            prior_ancs = tuple(ref for ref in ancestors if ref not in in_chunk_segments)
+            chunk_ancs = tuple(ref for ref in ancestors if ref in in_chunk_segments)
+            if chunk_ancs:
+                if prior_ancs + chunk_ancs != ancestors:
+                    raise ValueError("Same-chunk prefix ancestors must follow prior-chunk ancestors")
+                prior_len = in_chunk_segments[chunk_ancs[0]][1]
+                cur = prior_len
+                spans = []
+                if prior_len > 0:
+                    if prior_len % 4:
+                        raise ValueError("Same-chunk prefix boundary must be 4-token group aligned")
+                    spans.append((0, prior_len // 4, in_chunk_segments[chunk_ancs[0]][0]))
+                for ref in chunk_ancs:
+                    seg_row, seg_s, seg_e = in_chunk_segments[ref]
+                    if seg_s != cur or seg_s % 4 or seg_e % 4:
+                        raise ValueError("Non-contiguous or unaligned same-chunk prefix segment span")
+                    spans.append((seg_s // 4, seg_e // 4, seg_row))
+                    cur = seg_e
+                if cur != start:
+                    raise ValueError(f"Same-chunk prefix ancestors ended at {cur}, expected {start}")
+                spans.append((start // 4, ends[i] // 4, i))
+                read_group_sources[i] = spans
+                row_chunk_ancs[i] = chunk_ancs
+                # Prior-chunk prefix groups [0..prior_len//4) are restored once on
+                # the shallowest in-chunk ancestor (chunk_ancs[0]) and read from it.
+                continue
+            segments = ps.prefill_pool_segment_sids
+            if all(ref in segments for ref in prior_ancs):
+                chain = view.build_page_table([segments[ref] for ref in prior_ancs])
+                source = [p for pages in chain for p in pages]
+            elif rows.items[i].kind == "tail":
+                # A member's host table starts with its retained prefix.
+                source = host_tables[i]
+            else:
+                from batchgen.models.wrappers.phase_state import materialized_prefix_host_pages
+                source = materialized_prefix_host_pages(ps.prefill_pool, prior_ancs)
+            if self.device.type == "cuda" and hasattr(host, "address"):
+                restore_sources.append(source)
+                restore_gpages.append(group_pages[i])
+                restore_lengths.append(start)
+                restore_slots.append(i)
+            else:
+                state.restore(i, group_pages[i], host.load(source, start))
         if restore_slots:
             host.restore_batch_cuda(
                 state, restore_sources, restore_gpages,
                 restore_lengths, restore_slots, self.device,
             )
+        from_host = None
+        if in_chunk_segments:
+            from_host = list(input_ids.detach().cpu().split(counts))
+            end_history = {}
+            topo_order = sorted(range(len(sids)), key=lambda r: len(rows.items[r].prefix_segments))
+            for r in topo_order:
+                if row_chunk_ancs[r]:
+                    parent_row = in_chunk_segments[row_chunk_ancs[r][-1]][0]
+                    state.history.restore(r, end_history[parent_row])
+                if rows.items[r].kind == "segment":
+                    end_history[r] = torch.cat((state.history.host[r], from_host[r][-2:]))[-2:]
+        plan = PackedIndexPlan(range(len(sids)), starts, counts, group_pages, self.device,
+                               read_group_sources=read_group_sources)
+        page_size = kv[0].size(1)
+        physical = table[plan.slots.long(), plan.positions.long()//page_size] * page_size + plan.positions%page_size
         tp = self.phase.layout.attention.group_size
         ntp = self.owner._rows_per_rank if self.phase.layout.moe.group_size > 1 else _ceil(len(input_ids), tp)
         if tail_rows is None:
@@ -481,7 +540,8 @@ class FlashWorkerModel(nn.Module):
                                dense_cu_seqlens=cu if dense else None,
                                max_fresh_length=max(counts) if dense else None, layer_probe=layer_probe)
         if self.owner.rank % tp == 0:
-            from_host = list(input_ids.detach().cpu().split(counts))
+            if from_host is None:
+                from_host = list(input_ids.detach().cpu().split(counts))
             if self.device.type == "cuda" and hasattr(host, "address"):
                 host.store_prefill_batch_cuda(
                     state, host_tables, group_pages, starts, ends, offsets, from_host, self.device,
