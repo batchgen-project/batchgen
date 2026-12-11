@@ -583,7 +583,7 @@ def test_speculative_startup_captures_manager_verify_ladder_when_runtime_decline
     })
     runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: events.append(("runtime", kw)) or None)
     adapter = SimpleNamespace(verify_enabled=True)
-    pm = SimpleNamespace(get_cuda_graph_adapter=lambda: adapter)
+    pm = SimpleNamespace(decode_step_graph=lambda: adapter)
     worker = SimpleNamespace(
         _ensure_spec_runtime=lambda: events.append("ensure"),
         _spec_runtime=runtime,

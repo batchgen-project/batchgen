@@ -2322,8 +2322,13 @@ class BatchGenWorker:
 		runtime.enter_decode_phase(self._build_decode_phase_context(), rank=self.rank)
 
 	def _exit_decode_phase_context(self) -> None:
-		"""Decode-phase exit: drop the held context, on every path out."""
-		self._ensure_phase_runtime().exit_decode_phase()
+		"""Decode-phase exit: disarm decode watchdog and drop the held context, on every path out."""
+		try:
+			disable = getattr(self, "disable_decode_watchdog", None)
+			if callable(disable):
+				disable()
+		finally:
+			self._ensure_phase_runtime().exit_decode_phase()
 
 	def _decode_phase_context(self) -> DecodePhaseContext:
 		"""The running decode phase's held context; a fresh build outside one.
@@ -2418,7 +2423,7 @@ class BatchGenWorker:
 			tap_store=getattr(self, "spec_tap_store", None),
 		)
 
-	def _mirror_group_host_page_tables(self, uuids: List[str]) -> None:
+	def _mirror_group_host_page_tables(self, uuids: List[str], *, deadline_check=None, shutdown_probe=None) -> None:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -2426,7 +2431,10 @@ class BatchGenWorker:
 			engine = KVCapacityEngine()
 			self._kv_capacity_engine = engine
 		return engine._mirror_group_host_page_tables(
-			self._decode_phase_context(), uuids,
+			self._decode_phase_context(),
+			uuids,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _assign_decode_dp_groups(self, uuids: List[str]) -> None:
@@ -3605,7 +3613,7 @@ class BatchGenWorker:
 		return CompletionHandler.get_finish_reason(self._make_completion_context(), seq)
 
 	def _collective_gpu_kv_allocation_preflight(
-		self, required_pages: int, free_pages: int
+		self, required_pages: int, free_pages: int, *, deadline_check=None, shutdown_probe=None,
 	) -> bool:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
@@ -3617,6 +3625,8 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 			required_pages,
 			free_pages,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _allocate_gpu_kv_for_decode(
@@ -4379,7 +4389,7 @@ class BatchGenWorker:
 			ctx,
 		)
 
-	def _gather_host_kv_stats_by_node(self, worker_view: Optional[object]) -> List[Dict[str, int]]:
+	def _gather_host_kv_stats_by_node(self, worker_view: Optional[object], *, deadline_check=None, shutdown_probe=None) -> List[Dict[str, int]]:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -4389,6 +4399,8 @@ class BatchGenWorker:
 		return engine._gather_host_kv_stats_by_node(
 			self._decode_phase_context(),
 			worker_view,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _host_kv_watermark_context(self):
@@ -4421,7 +4433,7 @@ class BatchGenWorker:
 			stats,
 		)
 
-	def _check_host_kv_watermark_trigger(self) -> bool:
+	def _check_host_kv_watermark_trigger(self, *, deadline_check=None, shutdown_probe=None, device=None) -> bool:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
 		if engine is None:
@@ -4433,6 +4445,9 @@ class BatchGenWorker:
 			self._host_kv_watermark_context(),
 			_get_host_kv_utilization=self._get_host_kv_utilization,
 			_credit_reclaimable_prefix_pages=self._credit_reclaimable_prefix_pages,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
+			device=device,
 		)
 		# Each branch of the check writes one of these; the other stays as it
 		# was, which for the counter is "still absent".
@@ -4916,6 +4931,9 @@ class BatchGenWorker:
 		self,
 		growth_entries: List[Tuple[str, int, object]],
 		worker_view: Optional[object],
+		*,
+		deadline_check=None,
+		shutdown_probe=None,
 	) -> int:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
@@ -4927,6 +4945,8 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 			growth_entries,
 			worker_view,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _attach_prefix_cache_for_prefill(self, prefill_uuids: List[str]) -> None:
@@ -5091,6 +5111,9 @@ class BatchGenWorker:
 		self,
 		host_grow_requests: List[Tuple[int, int]],
 		worker_view: Optional[object] = None,
+		*,
+		deadline_check=None,
+		shutdown_probe=None,
 	) -> bool:
 		# Resolve values and live collaborators at the worker boundary.
 		engine = getattr(self, "_kv_capacity_engine", None)
@@ -5102,6 +5125,8 @@ class BatchGenWorker:
 			self._decode_phase_context(),
 			host_grow_requests,
 			worker_view,
+			deadline_check=deadline_check,
+			shutdown_probe=shutdown_probe,
 		)
 
 	def _prepare_prefill_batch(self) -> List[str]:
@@ -6654,7 +6679,6 @@ class BatchGenWorker:
 						self._decode_group_idx += 1
 						break
 				finally:
-					self.disable_decode_watchdog()
 					self._exit_decode_phase_context()
 		
 		# Log timing stats
@@ -7622,9 +7646,9 @@ class BatchGenWorker:
 		):
 			return True
 		if self._manager_verify_graphs_persist():
-			get_adapter = getattr(self.parallel_manager, "get_cuda_graph_adapter", None)
-			adapter = get_adapter() if callable(get_adapter) else None
-			if bool(getattr(adapter, "_ladder_captured", False)):
+			get_step_graph = getattr(self.parallel_manager, "decode_step_graph", None)
+			step_graph = get_step_graph() if callable(get_step_graph) else None
+			if bool(getattr(step_graph, "_ladder_captured", False)):
 				return True
 		return False
 
@@ -7865,9 +7889,9 @@ class BatchGenWorker:
 		"""
 		if not self._manager_decode_graphs_persist():
 			return False
-		get_adapter = getattr(self.parallel_manager, "get_cuda_graph_adapter", None)
-		adapter = get_adapter() if callable(get_adapter) else None
-		return bool(getattr(adapter, "verify_enabled", False))
+		get_step_graph = getattr(self.parallel_manager, "decode_step_graph", None)
+		step_graph = get_step_graph() if callable(get_step_graph) else None
+		return bool(getattr(step_graph, "verify_enabled", False))
 
 	def _prewarm_startup_spec_graphs(self) -> None:
 		"""Prewarm decode geometry and verification after pool binding, before readiness."""

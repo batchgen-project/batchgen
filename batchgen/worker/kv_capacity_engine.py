@@ -1500,6 +1500,12 @@ class KVCapacityEngine:
         growth phase releases them on demand before the fresh capacity
         preflight. Zero when the prefix cache is off.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary KV gather_host_kv_stats_by_node", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
@@ -1656,6 +1662,11 @@ class KVCapacityEngine:
         No-op for G==1. For G>1 every rank reaches the one collective: the
         growth decision is identical on all ranks while ``uuids`` is not.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_gather_object,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary KV mirror_group_host_page_tables", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
@@ -1980,6 +1991,12 @@ class KVCapacityEngine:
         )
         if ctx.facts.world_size <= 1:
             return local_due
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary host capacity", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
@@ -2131,6 +2148,13 @@ class KVCapacityEngine:
         the caller in logs, the ``prefix_reclaim`` metric and errors. Returns
         the largest page count any leader reclaimed.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_gather_object,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary KV reclaim_host_prefix_pages_collective", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
@@ -2368,6 +2392,12 @@ class KVCapacityEngine:
         worker-view API has no page-level rollback for a successful peer, and
         continuing would make scalar metadata and shared page tables disagree.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary KV collective_host_kv_growth_capacity_ok", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
@@ -2455,6 +2485,12 @@ class KVCapacityEngine:
         shutdown_probe=None,
     ) -> bool:
         """Require every rank to approve a GPU-KV allocation before mutation."""
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary KV collective_gpu_kv_allocation_preflight", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
@@ -3657,6 +3693,11 @@ class KVCapacityEngine:
         call and stamps the decode row epoch afterwards, so an engine-to-engine
         call would silently drop both.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_barrier,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary pending load", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
@@ -3842,6 +3883,11 @@ class KVCapacityEngine:
 
         # Gather stats from all local_rank 0 representatives (NCCL side effect)
         all_stats = [None] * ctx.world_size
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_gather_object,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary host KV watermark", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
@@ -4600,6 +4646,11 @@ class KVCapacityEngine:
         # CRITICAL FIX: Sync sequence metadata BEFORE putting on hold
         # This ensures all ranks have consistent current_context_length values
         # which is essential for correct KV migration validation later
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_barrier,
+            make_wait_probe,
+        )
         probe = make_wait_probe(
             "boundary on hold", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
