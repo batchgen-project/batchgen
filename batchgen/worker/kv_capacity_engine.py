@@ -1977,7 +1977,8 @@ class KVCapacityEngine:
 
     def _host_capacity_due_all_ranks(self, ctx, batch: List[int], *,
         _is_sequence_completed: Callable[[object], bool],
-        deadline_check=None, shutdown_probe=None,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> bool:
         """Collectively detect a re-entry row with no next-token runway.
 
@@ -3670,7 +3671,8 @@ class KVCapacityEngine:
         _finalize_async_load_minimal: Callable[
             ..., Tuple[List[str], List[int]]
         ],
-        deadline_check=None, shutdown_probe=None,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> Tuple[List[str], List[int]]:
         """Complete an in-flight boundary GPU-KV load and fold its rows in.
 
@@ -3856,7 +3858,9 @@ class KVCapacityEngine:
         _credit_reclaimable_prefix_pages: Callable[
             [Dict[str, int]], Dict[str, int]
         ],
-        deadline_check=None, shutdown_probe=None, device=None,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
+        device: Optional[object] = None,
     ) -> Tuple[bool, WatermarkTriggerOutcome]:
         """Check if any node exceeds host KV free page watermark.
 
@@ -4625,7 +4629,8 @@ class KVCapacityEngine:
     def _put_sequences_on_hold(
         self, ctx, uuids: List[str], *,
         _sync_sequence_metadata: Callable[[List[str]], None],
-        deadline_check=None, shutdown_probe=None,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> None:
         """Move IN_DECODE sequences to ON_HOLD, freeing GPU KV but keeping host KV.
 

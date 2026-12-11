@@ -137,6 +137,9 @@ def test_converted_methods_have_no_worker_or_rebinding(name):
     # must not be a callable -- that is how a collaborator would hide.
     for arg in node.args.kwonlyargs:
         annotation = ast.unparse(arg.annotation)
+        if arg.arg in {"deadline_check", "shutdown_probe"}:
+            assert "Callable" in annotation, (name, arg.arg, annotation)
+            continue
         assert ("Callable" in annotation) is arg.arg.startswith("_"), (
             name, arg.arg, annotation,
         )
@@ -1832,6 +1835,7 @@ def test_delegator_applies_the_watermark_writes_in_the_old_order(monkeypatch):
     ctx, helpers = seen[0]
     assert helpers == [
         "_credit_reclaimable_prefix_pages", "_get_host_kv_utilization",
+        "deadline_check", "device", "shutdown_probe",
     ]
     # The context carries the launch flags as values and the counter as the
     # hasattr miss the pre-move code saw.
@@ -1989,7 +1993,11 @@ def test_due_check_delegators_pass_the_completion_predicate(monkeypatch):
     assert [row[0] for row in seen] == ["all"]
     for _, ctx, batch, helpers in seen:
         assert ctx is worker._held_decode_phase_context
-        assert helpers == {"_is_sequence_completed": worker._is_sequence_completed}
+        assert helpers == {
+            "_is_sequence_completed": worker._is_sequence_completed,
+            "deadline_check": None,
+            "shutdown_probe": None,
+        }
     assert [row[2] for row in seen] == [[3]]
 
 
@@ -3042,6 +3050,8 @@ def test_integrate_delegator_injects_the_finalize_collaborator(monkeypatch):
     assert args == ("task", ["u0"], [0], [10], ["u1"], [1], "mgr")
     assert helpers == {
         "_finalize_async_load_minimal": worker._finalize_async_load_minimal,
+        "deadline_check": None,
+        "shutdown_probe": None,
     }
 
 
@@ -3830,4 +3840,6 @@ def test_hold_delegator_injects_its_collaborators(monkeypatch):
         assert row[1] is worker._held_decode_phase_context
     assert seen[0][3] == {
         "_sync_sequence_metadata": worker._sync_sequence_metadata,
+        "deadline_check": None,
+        "shutdown_probe": None,
     }

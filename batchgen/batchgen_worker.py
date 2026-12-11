@@ -6632,24 +6632,6 @@ class BatchGenWorker:
 
 					# D. Cleanup & watermark prefill check
 					from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
-					def check_watermark(*, deadline_check=None, shutdown_probe=None):
-						from batchgen.worker.kv_capacity_engine import KVCapacityEngine, GPU_KV_UNCHANGED
-						engine = self._kv_capacity_engine
-						if engine is None:
-							engine = KVCapacityEngine()
-							self._kv_capacity_engine = engine
-						should_trigger, result = engine._check_host_kv_watermark_trigger(
-							self._host_kv_watermark_context(),
-							_get_host_kv_utilization=self._get_host_kv_utilization,
-							_credit_reclaimable_prefix_pages=self._credit_reclaimable_prefix_pages,
-							device=self.torch_device,
-							deadline_check=deadline_check, shutdown_probe=shutdown_probe,
-						)
-						if result._host_kv_page_stats is not GPU_KV_UNCHANGED:
-							self._host_kv_page_stats = result._host_kv_page_stats
-						if result._watermark_check_counter is not GPU_KV_UNCHANGED:
-							self._watermark_check_counter = result._watermark_check_counter
-						return should_trigger
 
 					# finish_decode_round disarms its watchdog; keep finalization bounded too.
 					self.enable_decode_watchdog()
@@ -6668,7 +6650,7 @@ class BatchGenWorker:
 							multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG,
 							finish_decode_interval=self._finish_decode_interval,
 							poll_admissions=self._poll_admissions,
-							check_host_kv_watermark_trigger=check_watermark,
+							check_host_kv_watermark_trigger=self._check_host_kv_watermark_trigger_bounded,
 							put_sequences_on_hold=self._put_sequences_on_hold,
 						)
 					except BoundedCollectiveShutdown:
@@ -8083,6 +8065,14 @@ class BatchGenWorker:
 			persistent_phase=self._persistent_phase_enabled(),
 		)
 
+	def _lookup_owned_logprob_history(self, seq_uuid):
+		histories = getattr(self, "_batch_logprobs", None)
+		if histories:
+			history = histories.get(seq_uuid)
+			if history is not None and self._owns_host_kv(self.global_batch.get_sequence(seq_uuid)):
+				return history
+		return None
+
 	def _create_serving_decode_stepper(self, *, forward_inputs, gpu_manager, async_dma):
 		from batchgen.composition_root import create_runtime_decode_step_executor, bind_serving_spec_counts
 		from batchgen.worker.vanilla_stepper import VanillaDecodeStepper
@@ -8092,14 +8082,7 @@ class BatchGenWorker:
 				inputs=forward_inputs)
 		from batchgen.worker.spec_serving_stepper import SpecServingStepper, AcceptedHostKVAppend, SpecServingControl
 		self._ensure_spec_runtime()
-		def logprobs_lookup(seq_uuid):
-			histories = getattr(self, "_batch_logprobs", None)
-			if histories:
-				history = histories.get(seq_uuid)
-				if history is not None and self._owns_host_kv(self.global_batch.get_sequence(seq_uuid)):
-					return history
-			return None
-		self._spec_runtime.logprobs_lookup = logprobs_lookup
+		self._spec_runtime.logprobs_lookup = self._lookup_owned_logprob_history
 		self._spec_runtime.control = SpecServingControl(
 			world_size=self.world_size, device=self.torch_device,
 			rank=self.rank, tp_group=getattr(self.parallel_manager, "attn_tp_group", None),
@@ -10991,7 +10974,7 @@ class BatchGenWorker:
 			check_host_kv_watermark_trigger=(
 				self._check_host_kv_watermark_trigger
 				if deadline_check is None and shutdown_probe is None
-				else (lambda: self._check_host_kv_watermark_trigger_bounded(deadline_check, shutdown_probe))
+				else functools.partial(self._check_host_kv_watermark_trigger_bounded, deadline_check, shutdown_probe)
 			),
 			deadline_check=deadline_check,
 			shutdown_probe=shutdown_probe,

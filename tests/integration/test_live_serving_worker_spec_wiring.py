@@ -2459,8 +2459,10 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
                                            _watermark_check_counter=kv_module.GPU_KV_UNCHANGED)))
     exit_fn = next(node for node in ast.walk(WORKER)
                    if isinstance(node, ast.FunctionDef) and node.name == '_exit_decode_phase_context')
+    wm_fn = next(node for node in ast.walk(WORKER)
+                 if isinstance(node, ast.FunctionDef) and node.name == '_check_host_kv_watermark_trigger_bounded')
     exit_ns = {}
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[exit_fn], type_ignores=[])),
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[exit_fn, wm_fn], type_ignores=[])),
                  str(SOURCE), 'exec'), exit_ns)
     worker = NS(rank=1, torch_device='cpu', global_batch=pool, _admission_queue=object(),
                 enable_host_kv_eviction=False, _decode_group_idx=0, _cumulative_decode_iterations=7,
@@ -2475,6 +2477,9 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
                 _quiesce_decode_for_cohort_shutdown=Mock(side_effect=quiesce),
                 _ensure_phase_runtime=lambda: NS(exit_decode_phase=lambda: events.append('exit')))
     worker._exit_decode_phase_context = lambda: exit_ns['_exit_decode_phase_context'](worker)
+    worker._check_host_kv_watermark_trigger_bounded = (
+        lambda **kw: exit_ns['_check_host_kv_watermark_trigger_bounded'](worker, **kw)
+    )
     namespace = dict(finalize_decode_wave_interval=engine.finalize_decode_wave_interval,
                      BATCHGEN_MULTI_BATCH_DIAG=False)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
