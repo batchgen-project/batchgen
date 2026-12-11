@@ -1193,3 +1193,44 @@ def test_same_chunk_prefix_segments_plan_and_history_parity(tiny):
     assert host.lengths[1].item() == 128
     assert host.lengths[2].item() == 136
     assert host.raw_ids[2].tolist() == [1134, 1135]
+
+
+@pytest.mark.parametrize("n_rows", [4, 7])
+def test_prefill_tiled_attention_matches_untiled(n_rows, tiny, monkeypatch):
+    from batchgen.models.hy.hy_v4_flash import serving_attn as sa
+    from batchgen.models.hy.hy_v4_flash.model import FlashMLA
+
+    torch.manual_seed(31)
+    # Build a small SWA FlashMLA module on CPU; mock sparse_mla_prefill to return
+    # deterministic (ctx, lse) with FA3's (N, H, 1) LSE layout so both absorb_q and
+    # finish_absorbed_with_sink tiling are verified at exact boundary (4) and remainder (7).
+    cfg = replace(tiny, kv_lora_rank=512, qk_rope_head_dim=64, qk_nope_head_dim=128,
+                  v_head_dim=128, swa_num_attention_heads=4, num_attention_heads=4,
+                  hidden_size=128, q_lora_rank=64,
+                  swa_qk_nope_head_dim=128, swa_qk_rope_head_dim=64, swa_v_head_dim=128)
+    swa_layer = next(i for i, kind in enumerate(cfg.layer_types) if kind == "sliding_attention")
+    mod = FlashMLA(cfg, swa_layer).float()
+    hidden = torch.randn(n_rows, cfg.hidden_size, dtype=torch.float32)
+    positions = torch.arange(n_rows, dtype=torch.int32)
+    slots = torch.zeros(n_rows, dtype=torch.int32)
+    block_table = torch.zeros((1, 2), dtype=torch.int32)
+    kv_slots = torch.arange(n_rows, dtype=torch.int32)
+    kv_store = torch.zeros((2, 64, 1, 576), dtype=torch.float32)
+
+    def fake_sparse_mla(q_rope, q_abs, kv, physical, lengths, scale, return_lse=True):
+        # Depend explicitly on q_abs so tiled absorb_q parity is asserted too.
+        ctx = q_abs * 0.5
+        lse = torch.linspace(-1.0, 1.5, n_rows * cfg.swa_num_attention_heads, dtype=torch.float32)
+        return ctx, lse.view(n_rows, cfg.swa_num_attention_heads, 1)
+
+    monkeypatch.setattr(sa, "sparse_mla_prefill", fake_sparse_mla)
+    monkeypatch.setattr(sa, "_PREFILL_ATTN_TILE_ROWS", 1024)
+    ref = sa.attention(mod, hidden, positions, slots, block_table, kv_slots, kv_store.clone(), decode=False)
+    monkeypatch.setattr(sa, "_PREFILL_ATTN_TILE_ROWS", 4)
+    tiled = sa.attention(mod, hidden, positions, slots, block_table, kv_slots, kv_store.clone(), decode=False)
+    torch.testing.assert_close(tiled, ref, rtol=1e-5, atol=1e-5)
+
+    # Also verify P2-1 fail-fast guard: decode staging without stage_kv_slots must raise.
+    with pytest.raises(ValueError, match="stage_kv_slots"):
+        sa.attention(mod, hidden[:1], positions[:1], slots[:1], block_table, kv_slots[:1],
+                     kv_store, decode=True, kv_staging_row=torch.empty(1, 576))

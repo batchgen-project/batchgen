@@ -11,8 +11,9 @@ from ..hy_v4.moe_tp_reshard import all_gather_rows, scatter_rows
 # expose a whole node's token rows to one rank before expert selection.
 EXPERT_CHUNK_ROWS = 4096
 # Use DeepGEMM masked 3-D grouped FP8 GEMM up to this many global tokens so
-# decode steps skip inactive experts in hardware without 128-row padding blowup.
-MASKED_FP8_MAX_TOKENS = 512
+# decode steps (including 128 seqs/rank × DP8 = 1024) skip inactive experts in
+# hardware without 128-row contiguous padding blowup.
+MASKED_FP8_MAX_TOKENS = 1024
 _SHARED_AUX_RESOURCES: dict[int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]] = {}
 
 

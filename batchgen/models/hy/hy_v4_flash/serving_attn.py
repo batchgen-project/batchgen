@@ -3,10 +3,13 @@ import torch
 from torch import nn
 
 from ..hy_v4.serving_attn import (
-    absorb_q, finish_absorbed_with_sink, prefill_dense_varlen_mla, project_mla_2d,
+    _normalize_lse_nh, absorb_q, finish_absorbed_with_sink,
+    prefill_dense_varlen_mla, project_mla_2d,
 )
 from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
 from .serving_swa import swa_rows
+
+_PREFILL_ATTN_TILE_ROWS = 32768
 
 
 class BlockFP8Linear(nn.Module):
@@ -38,10 +41,12 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
     page_size = kv_store.size(1)
     if decode:
         if kv_staging_row is not None:
+            if stage_kv_slots is None:
+                raise ValueError("Decode KV staging requires explicit unmasked stage_kv_slots")
             from batchgen_kernels.triton.hy4_flash import append_and_stage_mla_kernel
             append_and_stage_mla_kernel[(len(kv_slots),)](
                 kv_store, new_kv.contiguous(), kv_slots,
-                kv_staging_row, kv_slots if stage_kv_slots is None else stage_kv_slots,
+                kv_staging_row, stage_kv_slots,
                 576, 1024,
             )
         else:
@@ -78,30 +83,41 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
         run = sparse_mla_decode if decode else sparse_mla_prefill
         kv = kv_store if decode else kv_store.view(-1, 576)
         q_rope = rope.unsqueeze(1).contiguous()
-        q_abs = absorb_q(module, nope).unsqueeze(1)
+        n_rows = len(hidden)
+        if not decode and n_rows > _PREFILL_ATTN_TILE_ROWS:
+            # Tile absorb_q so long prefill chunks avoid a simultaneous
+            # multi-GiB bmm + transpose.contiguous() peak allocation.
+            q_abs = None
+            for start in range(0, n_rows, _PREFILL_ATTN_TILE_ROWS):
+                stop = min(start + _PREFILL_ATTN_TILE_ROWS, n_rows)
+                tile_q = absorb_q(module, nope[start:stop])
+                if q_abs is None:
+                    q_abs = torch.empty(
+                        (n_rows, 1, tile_q.shape[1], tile_q.shape[2]),
+                        dtype=tile_q.dtype, device=tile_q.device,
+                    )
+                q_abs[start:stop, 0] = tile_q
+        else:
+            q_abs = absorb_q(module, nope).unsqueeze(1)
         del nope, rope
         ctx, lse = run(q_rope, q_abs, kv,
                        physical, lengths, float(module.softmax_scale), return_lse=True)
         del q_rope, q_abs
         if not decode:
             del physical, lengths
-        n_rows = len(hidden)
-        if not decode and n_rows > 32768:
-            # Tile out-absorb + sink-sigmoid gate so 128k-token prefill chunks
+        if not decode and n_rows > _PREFILL_ATTN_TILE_ROWS:
+            # Tile out-absorb + sink-sigmoid gate so long prefill chunks
             # do not hold coexisting multi-GiB o_v, gate_logits, and gated buffers.
-            h_local = module.num_heads
-            if lse.ndim == 3 and lse.shape[-1] == 1:
-                lse_nh = lse.squeeze(-1)
-            elif lse.ndim == 2 and lse.shape[0] == h_local and lse.shape[1] == n_rows:
-                lse_nh = lse.transpose(0, 1).contiguous()
-            else:
-                lse_nh = lse
-            out = torch.empty_like(hidden)
-            for start in range(0, n_rows, 32768):
-                stop = min(start + 32768, n_rows)
-                out[start:stop] = finish_absorbed_with_sink(
+            lse_nh = _normalize_lse_nh(lse, n_rows, module.num_heads)
+            out = None
+            for start in range(0, n_rows, _PREFILL_ATTN_TILE_ROWS):
+                stop = min(start + _PREFILL_ATTN_TILE_ROWS, n_rows)
+                tile_out = finish_absorbed_with_sink(
                     module, ctx[start:stop], lse_nh[start:stop], hidden[start:stop],
                 )
+                if out is None:
+                    out = torch.empty((n_rows, tile_out.shape[-1]), dtype=tile_out.dtype, device=tile_out.device)
+                out[start:stop] = tile_out
             del lse_nh
         else:
             out = finish_absorbed_with_sink(module, ctx, lse, hidden)
