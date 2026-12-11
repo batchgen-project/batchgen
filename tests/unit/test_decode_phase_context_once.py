@@ -280,7 +280,7 @@ def test_generate_brackets_the_decode_wave_with_enter_and_a_finally_exit():
         "the continuous decode loop runs inside the held span"
     )
     assert "select_and_sync_decode_wave_batch(" in ast.unparse(guarded) and (
-        "prepare_decode_batch=self._prepare_decode_batch" in ast.unparse(guarded)
+        "prepare_decode_batch=self._select_decode_wave_entry_batch" in ast.unparse(guarded)
     ), "decode batch selection runs inside the held span"
 
 

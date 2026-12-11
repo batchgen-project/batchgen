@@ -32,6 +32,7 @@ from batchgen.phase_lifecycle import (
     PhaseKey,
 )
 from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 
 
@@ -141,7 +142,8 @@ def _worker(events):
     worker.args = SimpleNamespace(
         persistent_phase_instances=True, prefill_moe_mode=None
     )
-    worker._streamed_sp8_h2d_installed = False
+    worker._prefill_state = PrefillRuntimeState()
+    worker._prefill_engine = SimpleNamespace(bind_runtime=lambda **kw: None)
     worker._weight_passes = SimpleNamespace(close=lambda: None)
     worker._cross_transport = SimpleNamespace(
         uninstall_replica_transport=lambda **kw: None,
@@ -247,7 +249,8 @@ def test_deep_free_refuses_a_held_instance_and_releases_graph_state():
     deep_free = ast.unparse(_function(WORKER.read_text(), "deep_free_model_memory"))
     # The ex-#649 silent preserve is gone: no hold survives the deep free.
     assert "if not self.parallel_manager.holds_instance" not in deep_free
-    assert "a hold never outlives the model" in deep_free
+    assert "self.parallel_manager.holds_instance(held_phase)" in deep_free
+    assert "retire it before the deep free" in deep_free
     assert "release_decode_graph_state(graph=self._graph)" in deep_free
     release = inspect.getsource(release_decode_graph_state)
     assert "graph.cuda_graph_manager = None" in release

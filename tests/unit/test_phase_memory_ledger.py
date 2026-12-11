@@ -65,14 +65,15 @@ def _ledger_node():
     )
 
 
-def _ledger_labels(path, class_name, method_name, ledger_call):
+def _ledger_labels(path, class_name, method_name, ledger_call, *, arg_index=0):
     body = _class_method_node(path, class_name, method_name)
     return [
-        node.args[0].value
+        node.args[arg_index].value
         for node in ast.walk(body)
         if isinstance(node, ast.Call)
         and ast.unparse(node.func) == ledger_call
-        and node.args and isinstance(node.args[0], ast.Constant)
+        and len(node.args) > arg_index
+        and isinstance(node.args[arg_index], ast.Constant)
     ]
 
 
@@ -112,7 +113,8 @@ def test_the_probe_stays_cheap():
 def test_deep_free_brackets_itself_and_counts_the_switch():
     labels = _ledger_labels(
         WORKER, "BatchGenWorker", "deep_free_model_memory",
-        "self._log_phase_memory_ledger",
+        "self._step_observability_engine._log_phase_memory_ledger",
+        arg_index=1,
     )
     assert labels == ["deep_free_enter", "deep_free_done"]
     body = ast.unparse(
@@ -136,7 +138,8 @@ def test_deep_free_brackets_itself_and_counts_the_switch():
 def test_both_configure_steps_report_after_staging():
     assert "after_configure_decoding" in _ledger_labels(
         WORKER, "BatchGenWorker", "_load_decode_model",
-        "self._log_phase_memory_ledger",
+        "self._step_observability_engine._log_phase_memory_ledger",
+        arg_index=1,
     )
     # The prefill configure lives on PrefillEngine; the worker hands the
     # ledger down as the `log_phase_memory_ledger` collaborator.

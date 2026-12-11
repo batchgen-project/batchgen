@@ -17,6 +17,7 @@ nothing here needs CUDA, NCCL or the compiled core engine.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import re
 import types
@@ -360,8 +361,17 @@ def test_g1_sync_owner_keeps_and_peer_adopts():
 
 def test_post_prefill_sync_follows_the_prefix_commit():
     source = WORKER_SOURCE.read_text()
-    generate = source[source.index("\tdef generate(self):"):]
-    generate = generate[: generate.index("\n\tdef ", 1)]
+    tree = ast.parse(source)
+    worker_cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    gen_node = next(
+        node for node in worker_cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "generate"
+    )
+    generate = ast.get_source_segment(source, gen_node)
+    assert generate is not None
     # The commit's spelling changes as the worker shells are stripped
     # (``self._commit_prefix_cache_for_prefill`` -> the ``PrefixReuseState``
     # owner's ``commit_for_prefill``); the pin is the ORDER against the

@@ -274,7 +274,7 @@ def _snapshot_worker(**overrides):
         _kv_state=kv_state,
         _phase_runtime=phase_runtime,
         _worker_lifecycle_engine=lifecycle,
-        _get_host_kv_total_pages=lambda: 56320,
+        _kv_capacity_engine=SimpleNamespace(_get_host_kv_total_pages=lambda: 56320),
         gpu_memory_frac=0.9,
         model_context_length=1024,
         _traj=SimpleNamespace(trajectory_book=_Book()),

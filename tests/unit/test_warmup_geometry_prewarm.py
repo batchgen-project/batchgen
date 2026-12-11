@@ -84,8 +84,10 @@ def _capture_worker(methods, events, manager):
         # counter/state and the prewarm pins the decode width through them.
         _graph=make_graph_state(),
         _decode_state=DecodeRuntimeState(),
-        _sync_decode_moe_rank_counts=lambda *a, **k: events.append("sync"),
-        _bind_decode_attention_metadata_for_graph_config=(
+        _decode_phase_context=lambda: "decode-ctx",
+        _rank_sync_engine=SimpleNamespace(
+            sync_decode_moe_rank_counts=lambda *a, **k: events.append("sync")),
+        _bind_decode_graph_config_metadata=(
             lambda _: events.append("bind")),
         _kv_capacity_engine=SimpleNamespace(
             _get_cuda_graph_gpu_manager=lambda core_engine=None: "gpu-manager"),

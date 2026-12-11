@@ -1570,10 +1570,10 @@ def _generate_loop_source():
 def test_the_default_guard_bound_is_finite_and_wired_into_the_loop():
     assert 0 < PREFILL_NO_PROGRESS_LIMIT <= 1024
     loop = _generate_loop_source()
-    prepare = loop.index("self._prepare_prefill_batch()")
-    reserve = loop.index("self._reserve_prefill_host_kv(prefill_uuids)")
-    observe = loop.index("self._prefill_progress_guard.observe(")
-    config = loop.index("self._config_prefill_for_batch(prefill_uuids)")
+    prepare = loop.index("self._run_prefill_wave_prepare()")
+    reserve = loop.index("self._run_prefill_wave_reserve(prefill_uuids)")
+    observe = loop.index("self._prefill_state.progress_guard.observe(")
+    config = loop.index("self._run_prefill_wave_config(prefill_uuids)")
     assert prepare < reserve < observe < config
 
 

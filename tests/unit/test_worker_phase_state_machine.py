@@ -12,9 +12,11 @@ from typing import List, Optional, Tuple
 
 import pytest
 
+from batchgen.config.config import prefill_token_cap_for_mode
 from batchgen.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
 from batchgen.phase_lifecycle import verify_phase_contract
 from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.worker_lifecycle_engine import verify_manager_phase_contract
 from tests.kimi_layout_fixture import planned_kimi_layout
 
@@ -34,7 +36,6 @@ def _isolated_worker_class():
     names = {
         "_desired_phase_key",
         "_server_prefill_moe_mode",
-        "_begin_prefill_wave",
         "_server_prefill_token_cap",
         "_require_server_prefill_moe_mode",
         "_phase_exit_mode",
@@ -43,6 +44,13 @@ def _isolated_worker_class():
         "_prepare_phase_exit",
         "_transition_phase",
     }
+    helper_names = {"_debug_flag_enabled", "_weight_pass_end_delay"}
+    helpers = [
+        copy.deepcopy(node)
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in helper_names
+    ]
+    assert {node.name for node in helpers} == helper_names
     methods = [
         copy.deepcopy(node)
         for node in source_class.body
@@ -51,13 +59,14 @@ def _isolated_worker_class():
     assert {node.name for node in methods} == names
     module = ast.Module(
         body=[
+            *helpers,
             ast.ClassDef(
                 name="Worker",
                 bases=[],
                 keywords=[],
                 body=methods,
                 decorator_list=[],
-            )
+            ),
         ],
         type_ignores=[],
     )
@@ -72,6 +81,7 @@ def _isolated_worker_class():
         "PHASES": PHASES,
         "PhaseEnterContext": PhaseEnterContext,
         "PhaseKey": PhaseKey,
+        "prefill_token_cap_for_mode": prefill_token_cap_for_mode,
         "verify_phase_contract": verify_phase_contract,
         "verify_manager_phase_contract": verify_manager_phase_contract,
         # S10 (#770): one module writes the wrappers' per-phase state.
@@ -113,7 +123,8 @@ def _worker(manager, events):
     worker._phase_runtime.server_prefill_moe_mode_resolved = ("streamed",)
     worker.parallel_manager = manager
     worker.args = SimpleNamespace(persistent_phase_instances=False)
-    worker._streamed_sp8_h2d_installed = False
+    worker._prefill_state = PrefillRuntimeState()
+    worker._prefill_engine = SimpleNamespace(bind_runtime=lambda **kw: None)
     worker._weight_passes = SimpleNamespace(
         close=lambda: events.append("weight_close")
     )
@@ -239,7 +250,10 @@ def _run_prefill_wave(worker, debug=None):
     worker._server_debug = debug
     worker._sequences = _sequences()
     uuids = list(worker._sequences)
-    worker._begin_prefill_wave(uuids)
+    worker._adopt_debug_state("prefill")
+    wave_debug = worker._debug_values() or {}
+    worker._prefill_state.record_wave(wave_uuids=list(uuids), wave_debug=wave_debug)
+    worker._phase_runtime.update_phase_state(phase_prefill_debug=wave_debug)
     key = worker._desired_phase_key("prefill", wave_uuids=tuple(uuids))
     worker._transition_phase(key)
     return key, worker._server_prefill_token_cap()
@@ -413,7 +427,7 @@ def test_prepare_phase_exit_orders_cleanup_before_manager_exit_and_resets_only_f
     events = []
     manager = _Manager(events, {"prefill": True, "decode": True})
     worker = _worker(manager, events)
-    worker._streamed_sp8_h2d_installed = True
+    worker._prefill_state.set_streamed_sp8_fingerprint(True, None)
     worker._phase_runtime.live_phase_key = PhaseKey("prefill", "streamed")
     worker._phase_runtime.kept_phase_keys = _BOTH_KEPT_STREAMED.copy()
     worker._transition_phase(PhaseKey("decode", "streamed"))
@@ -502,7 +516,7 @@ def test_phase_enter_refuses_a_key_with_another_mode_and_names_both():
     # Refused before the live phase is left: nothing exited or entered.
     assert events == []
     assert worker._phase_runtime.live_phase_key == live
-    with pytest.raises(RuntimeError, match="no wave changes it"):
+    with pytest.raises(RuntimeError, match="for its lifetime"):
         worker._transition_phase(PhaseKey("decode", None))
 
 
@@ -1106,7 +1120,7 @@ def test_a_kept_incoming_instance_under_another_key_is_refused_by_name():
         "prefill": PhaseKey("prefill", "streamed", (("k3_prefill_profile", True),)),
         "decode": live,
     }
-    with pytest.raises(RuntimeError, match="resumed only under its own key"):
+    with pytest.raises(RuntimeError, match="would resume the prefill instance kept under"):
         worker._transition_phase(PhaseKey("prefill", "streamed"))
     assert not [e for e in events if isinstance(e, tuple) and e[0] == "enter"]
 

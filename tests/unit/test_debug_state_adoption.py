@@ -15,6 +15,7 @@ source file and bound to a stub — the test fails when the real logic changes,
 and it re-implements nothing.
 """
 import ast
+import functools
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -206,45 +207,97 @@ def _calls(function, attr):
 
 def test_adoption_happens_at_exactly_the_two_phase_entries():
     # Adoption sites across the worker orchestrator and the Wave 1-4 engines:
-    # exactly one 'prefill' entry and one 'decode' entry, nowhere else. The
-    # decode entry lives in decode_engine (configure_decode_wave_local_rows_
-    # and_graphs adopts through the worker-supplied hook); the prefill entry
-    # stays on the worker's prefill-wave path.
+    # prefill entry (startup prepare_deployment and per-wave generate) and
+    # decode entry (decode_engine.configure_decode_wave_local_rows_and_graphs),
+    # nowhere else.
     sites = []
-    for path in (
-        WORKER_SOURCE,
-        WORKER_SOURCE.parent / "worker" / "decode_engine.py",
-        WORKER_SOURCE.parent / "worker" / "prefill_engine.py",
-    ):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if not (isinstance(node, ast.Call) and node.args):
-                continue
-            if (
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self, filename):
+            self.filename = filename
+            self.fn_stack = []
+
+        def visit_FunctionDef(self, node):
+            self.fn_stack.append(node.name)
+            self.generic_visit(node)
+            self.fn_stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node):
+            if node.args and (
                 (isinstance(node.func, ast.Attribute)
                  and node.func.attr in ("_adopt_debug_state", "adopt_debug_state"))
                 or (isinstance(node.func, ast.Name)
                     and node.func.id in ("_adopt_debug_state", "adopt_debug_state"))
             ):
-                sites.append(ast.unparse(node.args[0]))
-    assert sorted(sites) == ["'decode'", "'prefill'"]
+                enclosing = self.fn_stack[-1] if self.fn_stack else "<module>"
+                sites.append((self.filename, enclosing, ast.unparse(node.args[0])))
+            self.generic_visit(node)
+
+    for path in (
+        WORKER_SOURCE,
+        WORKER_SOURCE.parent / "worker" / "decode_engine.py",
+        WORKER_SOURCE.parent / "worker" / "prefill_engine.py",
+    ):
+        _Visitor(path.name).visit(ast.parse(path.read_text()))
+    assert sorted(sites) == [
+        ("batchgen_worker.py", "generate", "'prefill'"),
+        ("batchgen_worker.py", "prepare_deployment", "'prefill'"),
+        (
+            "decode_engine.py",
+            "configure_decode_wave_local_rows_and_graphs",
+            "'decode'",
+        ),
+    ]
 
 
 def test_a_published_state_is_kept_as_pending_and_admits_nothing():
     worker = _worker()
-    take = _compile_kept_method("_take_queue_message")
     admitted = []
-    worker._admit_sequences_from_message = admitted.append
-    worker._take_queue_message = take.__get__(worker)
+    bound = []
+    module = ast.Module(body=[_worker_method("_take_queue_message")], type_ignores=[])
+    ast.fix_missing_locations(module)
+    namespace = dict(
+        _NAMESPACE,
+        functools=functools,
+        ensure_query_book=lambda w: "fake-query-book",
+        _intake_mod=SimpleNamespace(
+            IntakePolicy=SimpleNamespace(
+                admit_sequences_from_message=lambda _ctx, msg, **kw: admitted.append(msg)
+            )
+        ),
+    )
+    exec(compile(module, str(WORKER_SOURCE), "exec"), namespace)
+    worker._prefill_engine = SimpleNamespace(
+        bind_runtime=lambda **kw: bound.append(kw),
+        _prefill_prefix_pool_enabled=lambda: False,
+        _prefix_rank_packing_mode=lambda: False,
+    )
+    worker.rank_ctx = None
+    worker.global_batch = None
+    worker.seq_table = None
+    worker._traj = None
+    worker._prefix = SimpleNamespace(stamp_prefix_prefill_order=lambda *a, **kw: None)
+    worker._decode_state = None
+    worker._response_queue = None
+    worker.model_context_length = 4096
+    worker._assign_admitted_sequences_to_ranks = lambda *a, **kw: None
+    worker._assign_decode_dp_groups = lambda *a, **kw: None
+    worker._update_max_input_length_after_admit = lambda *a, **kw: None
+    worker._take_queue_message = namespace["_take_queue_message"].__get__(worker)
 
     wire = _wire(1, triton_strict=True)
     assert worker._take_queue_message({"type": "debug_state", "state": wire}) is False
     assert admitted == []
+    assert bound == []
     assert worker._pending_debug_state.to_wire() == wire
     assert worker._debug_values() is None           # not adopted before a phase entry
 
     message = {"type": "admit", "entries": []}
     assert worker._take_queue_message(message) is True
     assert admitted == [message]
+    assert bound == [{"query_book": "fake-query-book"}]
 
 
 def test_every_reader_of_the_admission_queue_goes_through_the_one_dispatcher():
@@ -261,29 +314,23 @@ def test_every_reader_of_the_admission_queue_goes_through_the_one_dispatcher():
     ]
     assert len(readers) == 2
     # The dispatcher hands a message to exactly two seams: the debug-state
-    # keeper and ONE admit seam; sequences are admitted only inside it.
+    # keeper and ONE admit seam (IntakePolicy.admit_sequences_from_message);
+    # sequences are admitted only inside it.
     dispatcher = _worker_method("_take_queue_message")
-    seam_names = {
-        node.func.attr for node in ast.walk(dispatcher)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "self"
-    }
-    assert "receive_debug_state" in seam_names
-    admit_seams = sorted(seam_names - {"receive_debug_state"})
-    assert len(admit_seams) == 1
+    assert len(_calls(dispatcher, "receive_debug_state")) == 1
     admits = [
         node for node in ast.walk(_TREE)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == f"self.{admit_seams[0]}"
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "admit_sequences_from_message"
     ]
     assert len(admits) == 1
     assert dispatcher.lineno <= admits[0].lineno <= dispatcher.end_lineno
     # Both readers accept the same message types and hand them to it.
     assert source.count('msg.get("type") in self._QUEUE_MESSAGE_TYPES') == 2
     assert len(_calls(_worker_method("_poll_admissions"), "_take_queue_message")) == 1
-    assert len(_calls(_worker_method("generate"), "_take_queue_message")) == 2
+    assert len(_calls(_worker_method("generate"), "_take_queue_message")) == 1
+    assert len(_calls(_TREE, "_take_queue_message")) == 2
     # Neither reader drops a message it does not know.
     assert source.count("unexpected admission-queue message") == 2
 
