@@ -132,6 +132,7 @@ def _startup(args, worker_types, capability):
         args=args, huggingface_ckpt_name=args.model_name,
         rank=0, max_input_length=128, max_decoding_length=16,
         skeleton_state_dict={}, host_paged_kv_worker_view=None,
+        _spec_settings=None,
     )
     for name, value in vars(args).items():
         setattr(worker, name, value)

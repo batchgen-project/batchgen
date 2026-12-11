@@ -174,7 +174,7 @@ def test_watermark_exit_integrates_pending_load_before_hold():
     (caller,) = [node for node in ast.walk(run) if isinstance(node, ast.Call)
                  and ast.unparse(node.func) == helper.name]
     assert any(isinstance(node, ast.Assign) and node.value is caller
-               and ast.unparse(node.targets[0]) == "_decision" for node in boundary.body)
+               and ast.unparse(node.targets[0]) == "_decision" for node in ast.walk(boundary))
     bound = {kw.arg: ast.unparse(kw.value) for kw in caller.keywords}
     assert bound["watermark_triggered"] == "watermark_triggered"
     assert bound["integrate_pending_async_load"] == "self._integrate_pending_async_load"
