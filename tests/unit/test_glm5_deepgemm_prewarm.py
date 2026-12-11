@@ -596,3 +596,43 @@ def test_run_contiguous_builds_the_serving_call(monkeypatch):
     layout = kwargs["grouped_layout"]
     assert layout.shape == (128,) and layout.dtype == torch.int32
     assert bool((layout == 0).all())
+
+
+def test_sm103_uses_native_layouts_and_rank_local_grouped_decode_inventory(monkeypatch):
+    from batchgen_kernels import deepgemm_sm100_configs as native
+    monkeypatch.setattr(torch.cuda,'get_device_capability',lambda *a: (10,3))
+    assert DGP._config_selector('cuda:0') is native
+    def forbidden(*a,**kw):
+        raise AssertionError('SM100 must not select Hopper prewarm keys')
+    monkeypatch.setattr(DG,'best_config',forbidden)
+    monkeypatch.setattr(DG,'normal_representative_ms',forbidden)
+    monkeypatch.setattr(DG,'masked_representative_expected_ms',forbidden)
+    monkeypatch.setattr(DG,'contiguous_representative_ms',forbidden)
+    shapes=_shapes()
+    dense=DGP.decode_entries(shapes,'cuda:0',max_rows=128,num_sms=148,
+                             merge_q_b_wq_b=False,wk_deepgemm=True)
+    assert any('4096x2048' in entry.name for entry in dense)
+    entries=DGP.geometry_entries(shapes,'cuda:0',max_decode_rows=128,num_sms=148,
+                                 merge_q_b_wq_b=True,page_split=True,world_size=8)
+    grouped=[entry for entry in entries if 'contiguous:decode' in entry.name]
+    assert len(grouped)==3
+    assert all(entry.run.args[0].groups==32 for entry in grouped)
+
+
+def test_masked_moe_prewarm_can_use_blackwell_packed_dispatch_scales():
+    fn = _Recorder()
+    weight = torch.zeros((2,128,512),dtype=torch.float8_e4m3fn)
+    scale = torch.ones((2,1,4))
+    DGP._run_masked_moe(weight, scale, 1, 'cpu', fn=fn, packed_input=True)
+    ((a,sfa),(b,sfb),out,counts,em), kw = fn.calls[0]
+    assert sfa.dtype == torch.int32
+    assert sfa.shape == (2,DGP.MOE_MASKED_ROWS,1)
+    assert torch.all(sfa == 0x7f7f7f7f)
+    assert torch.equal(sfb, scale)
+
+
+def test_synthetic_prewarm_weights_are_ue8m0_even_on_partial_blocks():
+    from batchgen_kernels.ue8m0 import validate_ue8m0_scales
+    weight, scale = DGP._weight(129,257,'cpu')
+    assert weight.shape == (129,257)
+    validate_ue8m0_scales(scale, 'synthetic weight')

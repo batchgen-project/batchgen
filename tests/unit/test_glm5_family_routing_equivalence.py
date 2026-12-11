@@ -287,7 +287,10 @@ def _sparse_prefill_membership(name):
 
 
 def _preflight_contract(name):
-    return RP._CONTRACTS[RP._detect_model_type_from_identifier(name)]
+    return dataclasses.replace(
+        RP._contract_for_capability(RP._detect_model_type_from_identifier(name), (9, 0)),
+        blackwell=None,
+    )
 
 
 DECISIONS = (
@@ -559,7 +562,12 @@ def test_guarded_copy_preflight_rows_and_contracts_equal_the_registry():
     assert rows == list(FAMILY.preflight_identifier_rows())
     glm_contracts = {t: c for t, c in RP._CONTRACTS.items() if t.startswith("glm")}
     assert set(glm_contracts) == set(FAMILY.model_types())
-    assert len(set(glm_contracts.values())) == 1, "one DSA contract for every release"
+    assert len({dataclasses.replace(c, blackwell=None) for c in glm_contracts.values()}) == 1, (
+        "one Hopper DSA dependency contract for every release"
+    )
+    assert {t for t, c in glm_contracts.items() if c.blackwell is not None} == {
+        r.model_type for r in FAMILY.GLM5_RELEASES if r.blackwell_runtime
+    }
 
 
 def test_guarded_copy_tokenizer_rows_equal_the_registry():
@@ -669,16 +677,28 @@ def test_ordered_name_tables_match_the_legacy_tables():
     assert _glm_items(dict(RP._KNOWN_IDENTIFIER_PATTERNS)) == _LEGACY_PREFLIGHT_ROWS
 
 
-def test_preflight_contracts_match_the_legacy_contract():
+def test_preflight_contracts_preserve_legacy_dependencies_and_pin_new_backends():
     legacy = RP.RuntimeContract(
         modules=("flash_attn_interface", "flash_mla", "libucx"),
         extensions=(RP._COMMON_EXTENSIONS + RP._GLM5_DSA_EXTENSIONS
                     + RP._DSA_MOE_WGMMA_EXTENSIONS),
         hopper_extensions=RP._DSA_FP8_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
     )
-    glm = {t: c for t, c in RP._CONTRACTS.items() if t.startswith("glm")}
+    glm = {t: dataclasses.replace(c, blackwell=None)
+           for t, c in RP._CONTRACTS.items() if t.startswith("glm")}
     assert glm == {t: legacy for t in ("glm_moe_dsa", "glm_moe_dsa_5_2", "glm_moe_dsa_5_3")}
+    for release in FAMILY.GLM5_RELEASES:
+        if release.blackwell_runtime:
+            assert RP._contract_for_capability(release.model_type, (10, 3)) == RP.RuntimeContract(
+                modules=("flashinfer", "flash_mla", "libucx"),
+                extensions=RP._SM103A_EXTENSIONS + RP._ext("attention._C_add_rmsnorm_fp8_quant_ue8m0"),
+                require_deepgemm=True, deepgemm_symbols=legacy.deepgemm_symbols,
+            )
+
 
 
 def test_sparse_prefill_sets_match_the_legacy_sets():
@@ -868,3 +888,17 @@ def test_release_table_imports_without_torch_or_other_batchgen_modules():
         capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_speculative_aliases_are_exactly_the_declared_release_capabilities():
+    from batchgen.speculative.serving import _MODELS
+
+    expected = {
+        alias: release.speculative_algorithms
+        for release in FAMILY.GLM5_RELEASES if release.speculative_algorithms
+        for alias in FAMILY.host_kv_identifiers(release) if "/" not in alias
+    }
+    assert expected
+    assert FAMILY.speculative_model_algorithms() == expected
+    assert {name: algorithms for name, algorithms in _MODELS.items()
+            if name.startswith("glm-")} == expected

@@ -96,6 +96,13 @@ DEEP_GEMM_INVENTORY = register_backend_inventory(BackendInventory(
         (_GLM5 + "moe_cuda_graph_segments.py",
          "Glm5MoEGraphSegment._forward_deepep", "run_deepgemm_masked_moe"):
             (1, ("masked:moe_gate_up", "masked:moe_down")),
+        (_GLM5 + "moe_backend.py", "native_grouped_decode.gemm",
+         "grouped_fp8_deepgemm_gemm"): (1, "wrapper"),
+        (_GLM5 + "moe_backend.py", "native_grouped_decode", "gemm"):
+            (4, ("contiguous:decode_gate", "contiguous:decode_gate_up", "contiguous:decode_down")),
+        ("batchgen_kernels/attention/dsa/indexer_projection.py",
+         "DeepGemmIndexerBackend.__init__", "deep_gemm.fp8_gemm_nt"):
+            (1, ("indexer_wk_native", "indexer_wq_b_native")),
         # Grouped contiguous prefill MoE (the DEFAULT S1/S3 backend since the
         # m-grouped contiguous adoption): the wrapper resolves the kernel
         # with getattr, which the scanner reads as this deep_gemm call site.
@@ -118,6 +125,8 @@ DEEP_GEMM_INVENTORY = register_backend_inventory(BackendInventory(
          "w8a8_deepgemm"): (1, ("o_proj",)),
         (_GLM5 + "wrappers.py", "GLM5AttnWrapper._project_dsa_attn_heads",
          "w8a8_deepgemm"): (1, ("o_proj",)),
+        (_GLM5 + "wrappers.py", "GLM5AttnWrapper.forward_verify",
+         "w8a8_deepgemm"): (4, ("q_a", "kv_a", "q_b", "q_b_wq_b")),
         # Packed sparse prefill (GLM-5.2/5.3).
         (_GLM5 + "sparse_prefill.py", "_fp8_linear_from_quantized",
          "deep_gemm.fp8_gemm_nt"): (1, "wrapper"),

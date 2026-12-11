@@ -470,8 +470,10 @@ def test_wrapper_builds_the_operand_only_under_the_switch():
     ]
     at = next(i for i, stmt in enumerate(fn.body) if stmt is guard)
     assert early and early[0] < at
-    # The WP4 container is still built: prefill and the separate version read it.
-    assert "FP8WqbWeightsCUDA(" in ast.unparse(fn)
+    # Build the separate query operand with the architecture-selected backend.
+    constructors = _calls(fn, "self._indexer_cuda_module.weights")
+    assert any(any(k.arg == "query" and ast.literal_eval(k.value)
+                   for k in call.keywords) for call in constructors)
 
 
 @pytest.mark.parametrize("method", ("__init__", "_unregister_fp8_weights"))

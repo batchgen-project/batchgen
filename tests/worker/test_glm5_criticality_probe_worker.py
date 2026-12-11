@@ -489,7 +489,8 @@ def test_decode_loop_updates_the_table_before_each_glm5_replay_and_tags_the_pair
         node for node in ast.walk(rb)
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "probe.record"
     ]
-    assert len(harvests) == 2 and len(records) == 2
+    # Both readback depths now use the same retirement and timing path.
+    assert len(harvests) == 1 and len(records) == 1
     finish = next(
         node for node in ENGINE_TREE.body
         if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"

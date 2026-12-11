@@ -356,6 +356,7 @@ def create_local_parameter_server(
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
             debug_num_layers=request.debug_num_layers,
+            load_mtp_layer=request.speculative_algorithm == "mtp",
         )
 
     from batchgen.models.hy import FLASH_MODEL_NAMES

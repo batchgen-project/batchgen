@@ -572,24 +572,35 @@ def test_driver_defers_every_layer_and_materializes_one_add():
     assert kw.get("defer_residual_add") == "True"
     assert kw.get("residual") == "residual"
 
-    # One add outside the (debug-only) probe branch.
-    run = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "run_model_with_probes"
-    )
-    adds = [
-        node
-        for node in ast.walk(run)
-        if isinstance(node, ast.BinOp)
-        and isinstance(node.op, ast.Add)
-        and "residual" in ast.unparse(node)
-    ]
-    assert len(adds) == 2, (
-        "expected exactly two residual adds in the driver: the surviving "
-        "final add and the debug probe's materialization, got "
-        f"{[ast.unparse(node) for node in adds]}"
-    )
+    # Only the final sum is unconditional. Speculative hidden taps and debug
+    # probes may materialize their requested layers, but ordinary decode must
+    # still carry the residual through every layer without a per-layer add.
+    run = next(node for node in ast.walk(tree)
+               if isinstance(node, ast.FunctionDef) and node.name == "run_model_with_probes")
+    parents = {child: parent for parent in ast.walk(run) for child in ast.iter_child_nodes(parent)}
+    adds = [node for node in ast.walk(run) if isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Add) and "residual" in ast.unparse(node)]
+    assert len(adds) == 3
+    guarded = {}
+    unconditional = []
+    for add in adds:
+        owner = parents[add]
+        while owner is not run and not isinstance(owner, ast.If):
+            owner = parents[owner]
+        condition = ast.unparse(owner.test) if isinstance(owner, ast.If) else ""
+        if condition in ("layer_idx in self.capture_layer_indices",
+                         "layer_idx in self._compare_probe_layer_set"):
+            assert condition not in guarded
+            guarded[condition] = add
+        else:
+            unconditional.append(add)
+    assert len(unconditional) == 1
+    assert set(guarded) == {"layer_idx in self.capture_layer_indices",
+                            "layer_idx in self._compare_probe_layer_set"}
+    owner = parents[unconditional[0]]
+    while owner is not run:
+        assert not isinstance(owner, (ast.For, ast.While)), "per-layer residual add is back"
+        owner = parents[owner]
 
 
 # ---------------------------------------------------------------------------

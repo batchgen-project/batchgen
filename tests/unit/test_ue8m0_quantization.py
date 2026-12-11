@@ -293,6 +293,47 @@ def test_deepep_packed_padding_preserves_live_exponents(quant):
         funcs.pad_deepep_ue8m0_scales_(scales.float(), counts, 1024)
 
 
+@pytest.mark.parametrize('capability', [(9,0), (10,0), (10,3)])
+def test_dense_and_one_group_gemm_receive_matching_quantized_pairs(quant, monkeypatch, capability):
+    from batchgen_kernels.ue8m0 import uses_ue8m0
+    from batchgen.models.glm.glm5.weight_ue8m0 import requantize_fp8_weights_
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device=None: capability)
+    funcs, ns = quant
+    blackwell = uses_ue8m0('cuda')
+    ns['uses_ue8m0'] = lambda device: blackwell
+    state = {'x.weight': torch.ones((128,128)).to(torch.float8_e4m3fn),
+             'x.weight_scale_inv': torch.tensor([[0.7]])}
+    requantize_fp8_weights_(state, arch_major=capability[0])
+    calls = []
+    def gemm(a, b, out, *args, **kw):
+        if blackwell:
+            assert_ue8m0(a[1]); assert_ue8m0(b[1])
+        else:
+            assert torch.all(b[1] == 0.7)
+        calls.append((a,b,kw))
+        out.zero_()
+    ns.update(deep_gemm=SimpleNamespace(fp8_gemm_nt=gemm, m_grouped_fp8_gemm_nt_masked=gemm),
+              W8A16_GEMM_BLOCK_SIZE=128,
+              act_quant=funcs.per_token_blocked_quantize_bf16_to_fp8_1d)
+    dense = functions('batchgen/attention/mla/fa3_backend.py',
+                      ['w8a16_gemm', 'w8a16_gemm_act_quant', '_w8a16_gemm_check_act_quant_pair', '_w8a16_gemm_as_2d'], ns)
+    x = torch.zeros((4,128),dtype=torch.bfloat16)
+    dense.w8a16_gemm(state['x.weight'],state['x.weight_scale_inv'],x)
+    pair = dense.w8a16_gemm_act_quant(x)
+    dense.w8a16_gemm(state['x.weight'],state['x.weight_scale_inv'],x,x_fp8=pair)
+    assert torch.equal(calls[0][0][1], calls[1][0][1])
+    w8a8 = functions('batchgen/gemm/w8a8_deepgemm.py',
+                     ['w8a8_deepgemm', '_tma_aligned_m', '_as_one_group_lhs_scale',
+                      '_as_one_group_rhs_scale', '_masked_fp8_grouped_gemm'], ns)
+    a, s = funcs.per_token_blocked_quantize_bf16_to_fp8_1d(x,scale_tma_aligned=True)
+    w8a8.w8a8_deepgemm(a,s,state['x.weight'],state['x.weight_scale_inv'])
+    assert calls[-1][2]['disable_ue8m0_cast'] is (not blackwell)
+    w8a8.w8a8_deepgemm(a,s,state['x.weight'],state['x.weight_scale_inv'],num_valid_tokens=torch.tensor([1],dtype=torch.int32))
+    if blackwell:
+        with pytest.raises(ValueError, match='requires UE8M0 packing'):
+            w8a8.w8a8_deepgemm(a,s,state['x.weight'],state['x.weight_scale_inv'],disable_ue8m0_cast=True)
+
+
 def test_shared_act_quant_dispatch_and_mqa_override(quant, monkeypatch):
     import sys
     funcs, ns = quant
@@ -359,3 +400,26 @@ def test_blackwell_nonfinite_activation_fails_fast(quant, bad):
     x[0,0]=bad
     with pytest.raises(RuntimeError,match='trap'):
         funcs.per_token_blocked_quantize_bf16_to_fp8_1d(x)
+
+
+def test_deepgemm_dense_prewarm_executes_the_blackwell_quantizer(quant):
+    import batchgen.models.glm.glm5.deepgemm_prewarm as warm
+    funcs, ns = quant
+    def gemm(a,sfa,b,sfb):
+        assert_ue8m0(sfa); assert_ue8m0(sfb)
+        assert torch.count_nonzero(a.float())==0
+        assert torch.all(sfa == 2**-24)
+    site=warm.DenseSite('q_a',128,6144,warm.VIA_W8A8)
+    warm._run_dense(site,5,'cpu',fns={'quant':funcs.per_token_blocked_quantize_bf16_to_fp8_1d,'gemm':gemm})
+
+
+def test_grouped_masked_consumer_accepts_packed_scales_only_on_blackwell(monkeypatch):
+    import batchgen.models.glm.glm5.moe_deepgemm_masked as masked
+    scales=torch.full((2,3,8),0x7f7f7f7f,dtype=torch.int32).transpose(1,2)
+    monkeypatch.setattr(masked,'uses_ue8m0',lambda device:True)
+    assert masked.is_mn_major_tma_aligned(scales)
+    masked.require_mn_major_tma_aligned(scales,'dispatch')
+    monkeypatch.setattr(masked,'uses_ue8m0',lambda device:False)
+    assert not masked.is_mn_major_tma_aligned(scales)
+    with pytest.raises(RuntimeError,match='f32'):
+        masked.require_mn_major_tma_aligned(scales,'dispatch')

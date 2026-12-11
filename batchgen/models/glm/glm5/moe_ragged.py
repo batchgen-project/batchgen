@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch
+from batchgen_kernels.ue8m0 import uses_ue8m0
 
 from batchgen.moe.dispatch_scatter_3d import (
     dispatch_scatter_ragged as _dispatch_scatter_ragged,
@@ -240,7 +241,7 @@ def make_quant_buffers(rows: int, dim: int, device: torch.device):
             f"ragged quant dim must be a multiple of {QUANT_BLOCK}, got {dim}"
         )
     quantized = torch.empty(rows, dim, dtype=torch.uint8, device=device)
-    scale = torch.zeros(
+    scale = (torch.ones if uses_ue8m0(device) else torch.zeros)(
         dim // QUANT_BLOCK,
         rows,
         dtype=torch.float32,
@@ -285,6 +286,10 @@ def act_quant_ragged(
     row_align: int = ROW_ALIGN,
 ) -> None:
     """Quantize live ragged rows into caller-owned output buffers."""
+    if uses_ue8m0(x.device):
+        from batchgen_kernels.triton.moe_ue8m0 import act_quant_ragged_ue8m0
+        act_quant_ragged_ue8m0(x, seqlens, cu_seqlens, output, scale)
+        return
     _require_ops_module().act_quant_ragged(
         x,
         seqlens,

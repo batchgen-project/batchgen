@@ -173,6 +173,7 @@ def test_persistent_phase_worker_gate_preserves_flag_off_behavior():
     enabled = _isolated_worker_method("_persistent_phase_enabled")
     manager = SimpleNamespace()
     worker = SimpleNamespace(
+        _spec_settings=None,
         args=SimpleNamespace(persistent_phase_instances=False),
         _max_pool_size=0,
         parallel_manager=manager,
@@ -185,6 +186,7 @@ def test_persistent_phase_worker_gate_preserves_flag_off_behavior():
 def test_persistent_phase_worker_gate_rejects_invalid_flag_on_modes():
     enabled = _isolated_worker_method("_persistent_phase_enabled")
     worker = SimpleNamespace(
+        _spec_settings=None,
         args=SimpleNamespace(persistent_phase_instances=True),
         parallel_manager=SimpleNamespace(),
     )
@@ -225,6 +227,7 @@ def test_persistent_startup_capture_follows_cuda_graph_enablement(
     capture_fn = object()
     prewarm_fn = object()
     worker = SimpleNamespace(
+        _spec_settings=None,
         rank=0,
         comm="comm",
         parallel_manager=manager,
@@ -317,6 +320,7 @@ def test_prefill_nsys_profile_is_inert_under_an_empty_debug_state():
     begin = _isolated_worker_method("_nsys_prefill_profile_begin")
     end = _isolated_worker_method("_nsys_prefill_profile_end")
     worker = SimpleNamespace(
+        _spec_settings=None,
         _debug_flag_enabled=lambda value: False,
         _debug_values=lambda: None,
         # D2: the delegator freezes the context before the engine's gate; an
@@ -345,6 +349,7 @@ def test_prefill_nsys_profile_reads_the_server_debug_state():
             return True
 
     worker = SimpleNamespace(
+        _spec_settings=None,
         _step_observability_engine=_Engine(),
         _debug_values=lambda: {"glm5_prefill_nsys_profile": True},
         _debug_flag_enabled=lambda value: bool(value),

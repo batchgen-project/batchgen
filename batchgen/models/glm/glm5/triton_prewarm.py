@@ -113,6 +113,10 @@ class Glm5PrewarmGeometryError(RuntimeError):
     """The GPU KV managers do not expose the geometry the decode keys need."""
 
 
+class Glm5PrewarmIncompleteError(RuntimeError):
+    """Required decode weights are unavailable, so prewarm cannot complete."""
+
+
 # ============================================================================
 #  Shapes and integer classes (pure)
 # ============================================================================
@@ -296,6 +300,8 @@ def quant_combos(shapes: Glm5PrewarmShapes, phase: str) -> List[QuantCombo]:
               for dim in plain_quant_dims(shapes, phase)]
     # The fused shared expert's x cast: TMA-aligned scales, no valid count.
     combos.append(QuantCombo(shapes.hidden_size, False, True))
+    if phase == PHASE_DECODE:
+        combos.append(QuantCombo(shapes.q_lora_rank, False, True))
     if phase == PHASE_DECODE:
         # The decode graph's casts: qkv_a input, q_a, o_proj input.
         combos.extend(
@@ -664,15 +670,17 @@ def _valid_count(rows: int, device):
 
 
 def _run_act_quant(combo: QuantCombo, device, rows_list=ROW_WITNESSES,
-                   fn: Optional[Callable] = None) -> None:
+                   fn: Optional[Callable] = None, *, use_ue8m0=None) -> None:
     if fn is None:
         from batchgen.attention.mla.fa3_backend import act_quant as fn
     for rows in rows_list:
         x = _zeros((rows, combo.dim), torch.bfloat16, device)
+        kwargs = {} if use_ue8m0 is None else {"use_ue8m0": use_ue8m0}
         fn(
             x,
             num_valid_tokens=_valid_count(rows, device) if combo.has_valid else None,
             scale_tma_aligned=combo.tma,
+            **kwargs,
         )
 
 
@@ -881,6 +889,27 @@ def _run_ragged_act_quant(inter: int, device,
     )
 
 
+def _run_blackwell_ragged_input(dim: int, device, fn=None) -> None:
+    if fn is None:
+        from .moe_ragged import act_quant_ragged as fn
+    rows = SCALE_BLOCK
+    output = torch.empty((rows, dim), dtype=torch.uint8, device=device)
+    scales = torch.ones((dim // SCALE_BLOCK, rows), dtype=torch.float32, device=device)
+    fn(
+        _zeros((rows, dim), torch.bfloat16, device),
+        _zeros((1,), torch.int32, device),
+        _zeros((2,), torch.int32, device), output, scales,
+    )
+
+
+def _run_blackwell_deepep_padding(hidden: int, rows: int, device, fn=None) -> None:
+    if fn is None:
+        from batchgen_kernels.triton.moe_ue8m0 import pad_deepep_ue8m0_scales_ as fn
+    scales = torch.empty((1, hidden // 512, rows), dtype=torch.int32,
+                         device=device).transpose(1, 2)
+    fn(scales, _zeros((1,), torch.int32, device), hidden)
+
+
 def _run_selected_positions(geometry: Glm5DecodeGeometry, topk: int, device,
                             fn: Optional[Callable] = None) -> None:
     """The decode graph's logical-to-physical top-k transform: slot indices
@@ -1077,6 +1106,19 @@ def prefill_entries(shapes: Glm5PrewarmShapes, device,
         partial(_run_ragged_act_quant, shapes.expert_intermediate_size,
                 device),
     ))
+    from batchgen_kernels.ue8m0 import uses_ue8m0
+    if uses_ue8m0(device):
+        if shapes.sparse_prefill:
+            entries.append(PrewarmEntry(
+                f"mqa_fp32_quant/d{shapes.index_head_dim}",
+                partial(_run_act_quant, QuantCombo(shapes.index_head_dim, False, False),
+                        device, use_ue8m0=False),
+            ))
+        for dim in sorted({shapes.hidden_size, shapes.expert_intermediate_size}):
+            entries.append(PrewarmEntry(
+                f"ue8m0_ragged_input/d{dim}",
+                partial(_run_blackwell_ragged_input, dim, device),
+            ))
     if shapes.sparse_prefill:
         entries.append(PrewarmEntry(
             f"offset_topk/k{shapes.index_topk}",
@@ -1149,6 +1191,16 @@ def decode_entries(shapes: Glm5PrewarmShapes, weights: Glm5DecodeWeights, *,
             )
             for stride in MASKED_ROW_STRIDE_WITNESSES
         )
+        from batchgen_kernels.ue8m0 import uses_ue8m0
+        if uses_ue8m0(device):
+            entries.extend(
+                PrewarmEntry(
+                    f"ue8m0_deepep_padding/s{stride}",
+                    partial(_run_blackwell_deepep_padding, shapes.hidden_size,
+                            stride, device),
+                )
+                for stride in MASKED_ROW_STRIDE_WITNESSES
+            )
     return entries
 
 
@@ -1557,9 +1609,11 @@ def prewarm_glm5_decode(model, config, *, decode_buckets, max_rows: int,
     log_section_d(decode_section_d_predicates(model, config), rank)
     weights = decode_weights(model)
     if weights is None:
-        logger.warning("%s rank=%s decode norm weights are not resident; the "
-                       "decode phase is not prewarmed", LOG_TAG, rank)
-        return False
+        logger.error("%s rank=%s decode norm weights are not resident; the "
+                     "decode phase is not prewarmed", LOG_TAG, rank)
+        raise Glm5PrewarmIncompleteError(
+            "GLM-5 decode norm weights are not resident; decode prewarm did not complete"
+        )
     entries = decode_entries(
         shapes, weights, buckets=decode_buckets,
         deepep=bool(getattr(config, "enable_deepep", False)),
@@ -1602,16 +1656,17 @@ def prewarm_glm5_geometry(model, config, gpu_manager, *, decode_buckets,
             gpu_manager, shapes, decode_buckets)
         capacity = geometry.graph_max_seqlen
     except Glm5PrewarmGeometryError as exc:
-        logger.warning("%s rank=%s geometry phase not run: %s", LOG_TAG, rank,
-                       exc)
-        return False
+        logger.error("%s rank=%s geometry phase not run: %s", LOG_TAG, rank, exc)
+        raise
     if geometry.key() == _GEOMETRY_KEY:
         return False
     weights = decode_weights(model)
     if weights is None:
-        logger.warning("%s rank=%s decode norm weights are not resident; the "
-                       "geometry phase is not run", LOG_TAG, rank)
-        return False
+        logger.error("%s rank=%s decode norm weights are not resident; the "
+                     "geometry phase is not run", LOG_TAG, rank)
+        raise Glm5PrewarmIncompleteError(
+            "GLM-5 decode norm weights are not resident; geometry prewarm did not complete"
+        )
     previous = _GEOMETRY_KEY
     logger.info(
         "%s rank=%s geometry primary_width=%d aux_width=%d page_sizes=%d/%d "
@@ -1639,10 +1694,14 @@ def prewarm_glm5_geometry(model, config, gpu_manager, *, decode_buckets,
     if bool(getattr(config, "enable_deepep", False)):
         stacks = dg.moe_stacks(model)
         if stacks is None:
-            logger.warning(
+            logger.error(
                 "%s rank=%s enable_deepep is set but no MoE layer holds the "
-                "fused masked-GEMM stacks; the DeepEP masked GEMMs are NOT "
-                "prewarmed", LOG_TAG, rank,
+                "fused masked-GEMM stacks; geometry prewarm did not complete",
+                LOG_TAG, rank,
+            )
+            raise Glm5PrewarmIncompleteError(
+                "GLM-5 enable_deepep is set but no MoE layer holds the fused "
+                "masked-GEMM stacks; geometry prewarm did not complete"
             )
     entries += dg.geometry_entries(
         shapes, weights.q_a_norm_weight.device,
