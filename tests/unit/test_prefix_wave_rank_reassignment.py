@@ -15,8 +15,10 @@ import torch
 
 from batchgen.query_book import bind_query_book_slot, release_query_book_slot
 from batchgen.sequence import SequenceStatus
+from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
 from tests.worker.worker_fakes import attach_identity
-from tests.worker_method_source import load_prefill_engine_methods
 
 
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
@@ -30,32 +32,10 @@ def _worker_class():
 
 
 def _worker_methods(*names):
-    """Exec the named methods on a fresh namespace of fakes."""
-    moved = {
-        "_prefix_rank_packing_mode",
-        "_prefix_rank_cost_profile_disabled",
-        "_cached_prefix_rank_cost_profile",
-    }
-    if any(name in moved for name in names):
-        namespace = {
-            "List": List,
-            "hashlib": hashlib,
-            "logging": logging,
-            "torch": torch,
-        }
-        loaded = {}
-        for name in names:
-            if name in moved:
-                loaded[name] = load_prefill_engine_methods([name], namespace)[name]
-        remaining = [name for name in names if name not in moved]
-    else:
-        loaded = {}
-        remaining = list(names)
-    if not remaining:
-        return loaded
+    """Exec the named worker methods on a fresh namespace of fakes."""
     wanted = [node for node in _worker_class().body
-              if isinstance(node, ast.FunctionDef) and node.name in remaining]
-    assert len(wanted) == len(remaining), [node.name for node in wanted]
+              if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert len(wanted) == len(names), [node.name for node in wanted]
     module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
     namespace = {
         "List": List,
@@ -70,8 +50,41 @@ def _worker_methods(*names):
         "release_query_book_slot": release_query_book_slot,
     }
     exec(compile(module, str(WORKER), "exec"), namespace)
-    loaded.update({name: namespace[name] for name in remaining})
-    return loaded
+    return {name: namespace[name] for name in names}
+
+
+def _attach_prefill_engine(worker_state, *, rank, world_size, model_name="", cached_profiles=None):
+    prefix_reuse = PrefixReuseState(rank=rank, world_size=world_size)
+    if cached_profiles is not None:
+        prefix_reuse.update_prefix_cache_state(rank_cost_profiles=cached_profiles)
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(model_name=model_name),
+        prefix_reuse=prefix_reuse,
+        rank_ctx=RankContext(
+            rank=rank,
+            world_size=world_size,
+            local_rank=rank,
+            local_world_size=world_size,
+            decode_group_size=1,
+        ),
+    )
+    worker_state._prefill_engine = engine
+    worker_state._prefix_rank_packing_mode = (
+        lambda seqs: engine._prefix_rank_packing_mode(
+            seqs, mode=worker_state.args.prefix_rank_assignment_mode
+        )
+    )
+    worker_state._prefix_rank_cost_profile_disabled = (
+        lambda seqs: engine._prefix_rank_cost_profile_disabled(
+            seqs, value=worker_state.args.prefix_rank_cost_profile
+        )
+    )
+    worker_state._cached_prefix_rank_cost_profile = (
+        lambda disabled=False: engine._cached_prefix_rank_cost_profile(
+            disabled, attn_group_size=1
+        )
+    )
+    return engine
 
 
 def _assignment_method():
@@ -115,16 +128,7 @@ def test_selected_wave_releases_old_owner_slots_before_prefill(monkeypatch):
         worker_state.args = SimpleNamespace(
             prefix_rank_assignment_mode="global_idx", prefix_rank_cost_profile="on"
         )
-        worker_state._prefix_rank_packing_mode = types.MethodType(
-            _worker_methods("_prefix_rank_packing_mode")["_prefix_rank_packing_mode"],
-            worker_state,
-        )
-        worker_state._prefix_rank_cost_profile_disabled = types.MethodType(
-            _worker_methods("_prefix_rank_cost_profile_disabled")[
-                "_prefix_rank_cost_profile_disabled"
-            ],
-            worker_state,
-        )
+        _attach_prefill_engine(worker_state, rank=rank, world_size=2)
         assign(worker_state, ["a", "b"], current_wave=True)
         assert worker_state._uuid_to_local_map == {}
         assert worker_state._local_to_uuid_map == {}
@@ -210,25 +214,13 @@ def _packing_worker(rank, seqs, slots, *, world_size=2):
     attach_identity(worker_state, rank=rank, world_size=world_size,
                     local_world_size=world_size, local_rank=rank,
                     bound=dict(slots))
-    worker_state._prefix_rank_packing_mode = types.MethodType(
-        _worker_methods("_prefix_rank_packing_mode")["_prefix_rank_packing_mode"],
-        worker_state,
-    )
-    # The worker's delegator hands the engine the prefill group width.
     worker_state._prefill_attn_tp_size = lambda: 1
-    worker_state._cached_prefix_rank_cost_profile = types.MethodType(
-        _worker_methods("_cached_prefix_rank_cost_profile")[
-            "_cached_prefix_rank_cost_profile"
-        ],
+    _attach_prefill_engine(
         worker_state,
-    )
-    # The arm is a launch parameter; these fakes run the default (profile)
-    # arm, which is what these tests pin.
-    worker_state._prefix_rank_cost_profile_disabled = types.MethodType(
-        _worker_methods("_prefix_rank_cost_profile_disabled")[
-            "_prefix_rank_cost_profile_disabled"
-        ],
-        worker_state,
+        rank=rank,
+        world_size=world_size,
+        model_name="gpt-oss-120b",
+        cached_profiles={False: None},
     )
     # Placement scores with the server mode's prefill token cap.
     for name in ('_server_prefill_token_cap', '_server_prefill_moe_mode'):

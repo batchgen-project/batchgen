@@ -418,7 +418,7 @@ def test_the_worker_hands_the_trace_the_logits_select_tokens_consumed():
     # Both keys are parsed by the shared helper the two paths arm through.
     # D7.4 converted the pooled arming site, so its rank is the probe
     # context's field now; the helper call is otherwise unchanged.
-    assert 'tracer_from_debug(debug, rank=ctx.rank, path="pool")' in engine_source
+    assert 'tracer_from_debug(debug, rank=rank, path="pool")' in engine_source
     helper = _ROOT.joinpath("batchgen", "prefix_reuse",
                             "epilogue_trace.py").read_text()
     rule = helper.split("def tracer_from_debug")[1].split("\ndef ")[0]
@@ -431,17 +431,16 @@ def test_the_worker_hands_the_trace_the_logits_select_tokens_consumed():
     model_pass = model_pass.split("\n    def ")[0]
     # D7.5 converted the pass: the model it drives is the declared context's
     # field now, and the vocab-parallel branch is otherwise unchanged.
-    assert "logits = ctx.model.lm_head.forward(last_token_hidden).float()" in (
+    assert "logits = self._model.lm_head.forward(last_token_hidden).float()" in (
         model_pass
     )
     pool = source.split("    def _prefill_prepacked_pool(")[1]
     pool = pool.split("\n    def ")[0]
-    # The converted pooled driver reaches the pass and the selection as
-    # keyword-only collaborators, so neither call carries `self.` or `_engine.`
-    # any more; the ORDER (select, then emit the logits it consumed) is the
-    # claim, and it is unchanged.
-    block = pool.split("logits = _prefill_model_pass(")[1]
-    assert block.index("_select_tokens(") < block.index("logits=logits")
+    # The pooled driver calls sibling _prefill_model_pass directly on self and
+    # invokes the injected select_tokens callable; the ORDER (select, then emit
+    # the logits it consumed) is the claim, and it is unchanged.
+    block = pool.split("logits = self._prefill_model_pass(")[1]
+    assert block.index("select_tokens(") < block.index("logits=logits")
 
 
 def test_the_vocab_parallel_head_returns_the_full_vocabulary():
@@ -508,8 +507,8 @@ def test_the_unpooled_prefill_traces_the_logits_its_token_choice_consumed():
     )
     assert 'path="unpooled"' in body[arm:arm + 600]
     # The pooled wave still takes its own branch first.
-    assert body.index("return _prefill_prepacked_pool(batch)") < arm
-    select = body.index("batch_new_tokens = _select_tokens(logits, batch_sequences)")
+    assert body.index("return self._prefill_prepacked_pool(") < arm
+    select = body.index("batch_new_tokens = select_tokens(logits, batch_sequences)")
     emit = body.index("unpooled_trace.emit(")
     assert select < emit
     assert "logits=logits," in body[emit:emit + 900]
@@ -518,7 +517,7 @@ def test_the_unpooled_prefill_traces_the_logits_its_token_choice_consumed():
     # inside the one pass), so the gather-side record the gather itself
     # writes is still the one this emit reports.
     assert body.index("unpooled_trace.begin_chunk(batch_idx)") < body.index(
-        "logits = _prefill_model_pass("
+        "logits = self._prefill_model_pass("
     )
     # D7.6 finished the transitional call: the pass is a collaborator and the
     # inline context construction is gone from this driver.
@@ -532,13 +531,10 @@ def test_the_pooled_helper_now_shares_the_arming_rule():
     source = _ROOT.joinpath("batchgen", "worker", "prefill_engine.py").read_text()
     seam = source.split("    def _new_pool_epilogue_tracer")[1].split("\n    def ")[0]
 
-    # D7.4 converted the tracer setup: the rank comes from the probe context
-    # its three siblings share, and the probe read is called with that same
-    # context instead of through the worker delegator.
-    assert 'tracer_from_debug(debug, rank=ctx.rank, path="pool")' in seam
+    assert 'tracer_from_debug(debug, rank=rank, path="pool")' in seam
     # One cached read per wave, shared with the other three pooled probes,
     # and the flag decision precedes the import.
-    assert "self._pool_probe_debug(ctx, wave)" in seam
+    assert "self._pool_probe_debug(wave)" in seam
     assert seam.index("if debug is None:") < seam.index(
         "from batchgen.prefix_reuse.epilogue_trace import tracer_from_debug"
     )
@@ -548,24 +544,15 @@ def test_the_pooled_helper_now_shares_the_arming_rule():
 #  (vii) Both arming seams, through the real sources
 # --------------------------------------------------------------------------- #
 def test_the_worker_arms_the_trace_through_the_batch_debug_seam():
-    source = _ROOT.joinpath("batchgen", "batchgen_worker.py").read_text()
     engine_source = _ROOT.joinpath(
         "batchgen", "worker", "prefill_engine.py"
     ).read_text()
 
-    assert (
-        "def _new_pool_epilogue_tracer(self, ctx: PoolProbeContext, wave):"
-        in engine_source
-    )
-    # S5b: the pooled forward (arming and pairing sites) moved to PrefillEngine.
+    assert "def _new_pool_epilogue_tracer(self, wave):" in engine_source
     source = engine_source
-    # D7.5 converted the pooled forward, so it reaches the tracer as a
-    # keyword-only collaborator callable of that name instead of through the
-    # worker delegator -- same operation, resolved by its delegator.
-    assert "epilogue_trace = _new_pool_epilogue_tracer(wave)" in source
-    assert "_new_pool_epilogue_tracer: Callable[[object], object]," in source
+    assert "epilogue_trace = self._new_pool_epilogue_tracer(wave)" in source
     seam = engine_source.split("    def _new_pool_epilogue_tracer")[1].split("\n    def ")[0]
-    assert "self._pool_probe_debug(ctx, wave)" in seam
+    assert "self._pool_probe_debug(wave)" in seam
     assert "tracer_from_debug" in seam
     assert "return None" in seam
     # The pairing side is emitted beside the token selection.

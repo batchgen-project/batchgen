@@ -3617,7 +3617,7 @@ def test_prefill_sync_happens_before_decoder_layers():
     # the pass holds the layer loop and makes no collective of its own.
     engine_path = ROOT / "batchgen" / "worker" / "prefill_engine.py"
     function = _function(engine_path, "PrefillEngine", "prefill_prepacked")
-    sync_lines = _called_at(function, "_sync_prefill_moe_rank_counts")
+    sync_lines = _called_at(function, "sync_prefill_moe_rank_counts")
     pass_lines = _called_at(function, "_prefill_model_pass")
     assert sync_lines and pass_lines
     assert min(sync_lines) < min(pass_lines)
@@ -3637,8 +3637,10 @@ def test_prefill_sync_happens_before_decoder_layers():
     assert not [
         node for node in ast.walk(model_pass)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_sync_prefill_moe_rank_counts"
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "sync_prefill_moe_rank_counts")
+            or (isinstance(node.func, ast.Name) and node.func.id == "sync_prefill_moe_rank_counts")
+        )
     ], "no collective may live in the shared model pass"
 
 

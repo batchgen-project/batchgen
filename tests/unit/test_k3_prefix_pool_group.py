@@ -15,14 +15,12 @@ impossible: ``FakeDist`` reduces or gathers the caller's contribution against
 peer values the test configures, which is what the collective would produce.
 """
 
-from tests.worker_method_source import (
-    PREFILL_ATTENTION_WIDTH_METHODS,
-    attention_group_layout,
-)
+from tests.worker_method_source import attention_group_layout
 import ast
 import copy
 import dataclasses
 import hashlib
+import inspect
 import logging
 import math
 import sys
@@ -35,6 +33,14 @@ from typing import List, Optional, Sequence
 
 import pytest
 
+from batchgen.worker.kv_capacity_state import KVCapacityState
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_mirror import mirror_group_host_kv as _mirror_group_host_kv_fn
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.trajectory_store import TrajectoryStore
+from tests.prefill_source import load_prefill
 from tests.worker_method_source import worker_shaped_method_node
 from tests.worker.worker_fakes import (
     attach_identity,
@@ -102,35 +108,11 @@ _MOVED = {
     "_finish_prefill_pool_wave",
 }
 
-# Bodies that take a frozen context instead of the worker (or, where they read
-# no worker state, no seam parameter at all): they compile from their engine in
-# the WORKER's shape, which is the body that actually runs with its delegator's
-# resolutions inlined. ``_release_pool_segment_refs`` lives in another engine
-# and takes the decode context; the rest are this engine's readers and
-# predicates, converted in D7.1, and its prefix planning, converted in D7.2.
+# ``_release_pool_segment_refs`` still lives on KVCapacityEngine and takes a
+# DecodePhaseContext; all PrefillEngine methods are driven directly via a real
+# PrefillEngine instance loaded from ``tests.prefill_source.load_prefill``.
 _CONTEXT_MOVED = {
     "_release_pool_segment_refs",
-    "_prefill_model_pass_count", "_prefill_prefix_pool_enabled",
-    "_pool_prefill_group_safe", "_prefill_pool_group",
-    "_prefill_pool_free_state_slots", "_next_pool_segment_sid",
-    "_prefix_rank_packing_mode", "_prefix_rank_cost_profile_disabled",
-    "_prefill_pool_psm_layout", "_prefill_pool_page_dims",
-    "_prefill_pool_page_bytes", "_prefill_pool_segment_host_pages",
-    "_pool_probe_debug", "_pool_pad_poison_enabled",
-    "_cached_prefix_rank_cost_profile", "_materialized_prefix_hits",
-    "_unmaterializable_frontier", "_replace_prefix_lookup_hits",
-    "_settle_trajectory_restore_plan",
-    # D7.3: pool construction and layout.
-    "_measure_prefill_prefix_kv_budget", "_construct_prefill_pool",
-    "_check_pool_plan_identical", "_prefill_pool_layout",
-    "_allocate_prefill_pool_host_pages", "_materialized_segment_loader",
-    "_prefix_pool_index_key_carrier", "_materialized_pool_index_key_layers",
-    "_load_materialized_segments",
-    # D7.4: wave planning and the pooled instrumentation.
-    "_plan_prefill_micro_batches", "_plan_prefill_pool_wave",
-    "_finish_prefill_pool_wave", "_new_pool_epilogue_tracer",
-    "_record_unsharded_epilogue_gather", "_new_pool_kernel_dump_recorder",
-    "_new_pool_offload_check_recorder",
 }
 
 
@@ -151,47 +133,212 @@ def _engine_method_node(name):
                 if isinstance(node, ast.FunctionDef) and node.name == name)
 
 
+def _sync_worker_engine(worker, prefill_ns):
+    """Create or refresh a real PrefillEngine bound to ``worker``'s state owners."""
+    box = getattr(worker, "__prefill_engine_box", None)
+    if box is None:
+        prefill_state = PrefillRuntimeState()
+        kv_state = KVCapacityState()
+        phase_runtime = PhaseRuntime()
+        seq_table = SequenceTable()
+        prefix_reuse = getattr(worker, "_prefix", None)
+        if prefix_reuse is None:
+            prefix_reuse = PrefixReuseState()
+        traj_store = getattr(worker, "_traj", None)
+        if traj_store is None:
+            traj_store = TrajectoryStore()
+        engine = prefill_ns["PrefillEngine"](
+            prefill_state=prefill_state,
+            kv_state=kv_state,
+            prefix_reuse=prefix_reuse,
+            traj_store=traj_store,
+            seq_table=seq_table,
+            phase_runtime=phase_runtime,
+        )
+        box = (engine, prefill_state, kv_state, phase_runtime, prefix_reuse, traj_store)
+        worker.__prefill_engine_box = box
+    engine, prefill_state, kv_state, phase_runtime, prefix_reuse, traj_store = box
+
+    # Sync state owners if the test replaced worker._prefix / worker._traj after bind.
+    if getattr(worker, "_prefix", None) is not None:
+        prefix_reuse = worker._prefix
+        engine._prefix_reuse = prefix_reuse
+    if getattr(worker, "_traj", None) is not None:
+        traj_store = worker._traj
+        engine._traj_store = traj_store
+
+    # Sync prefix_reuse config / coordinator fields from fake worker attributes.
+    if hasattr(worker, "prefix_cache_runtime_config"):
+        prefix_reuse.prefix_cache_runtime_config = worker.prefix_cache_runtime_config
+    if hasattr(worker, "prefix_cache_coordinator"):
+        prefix_reuse.prefix_cache_coordinator = worker.prefix_cache_coordinator
+
+    # Sync kv_state host view from fake worker attribute.
+    if hasattr(worker, "host_paged_kv_worker_view"):
+        kv_state.host_paged_kv_worker_view = worker.host_paged_kv_worker_view
+
+    # Sync PrefillRuntimeState fields from fake worker attributes.
+    if hasattr(worker, "_prefill_pool_base"):
+        prefill_state.pool_base = worker._prefill_pool_base
+    if hasattr(worker, "_prefill_pool_page_budget"):
+        prefill_state.pool_page_budget = worker._prefill_pool_page_budget
+    if hasattr(worker, "_prefill_pool_wave"):
+        prefill_state.pool_wave = worker._prefill_pool_wave
+    if hasattr(worker, "_prefill_wave_uuids"):
+        prefill_state.wave_uuids = worker._prefill_wave_uuids
+
+    # Sync PhaseRuntime prefill debug dict from fake worker attributes.
+    debug_vals = getattr(worker, "_phase_prefill_debug", None)
+    if debug_vals is None:
+        debug_vals = getattr(worker, "_debug_state_values", None)
+    phase_runtime.phase_prefill_debug = dict(debug_vals) if debug_vals else {}
+
+    # Build immutable PrefillDeploymentConfig from fake worker attributes.
+    cfg = prefill_ns["PrefillDeploymentConfig"](
+        huggingface_ckpt_name=getattr(worker, "huggingface_ckpt_name", ""),
+        torch_device=getattr(worker, "torch_device", "cpu"),
+        enable_prefix_cache=bool(getattr(worker, "enable_prefix_cache", False)),
+        enable_prepack=bool(getattr(worker, "enable_prepack", True)),
+        prefix_integrity=bool(getattr(worker, "_prefix_integrity", False)),
+    )
+
+    rank_ctx = getattr(worker, "rank_ctx", None)
+    if rank_ctx is None:
+        rank = int(getattr(worker, "rank", 0))
+        local_rank = int(getattr(worker, "local_rank", 0))
+        world_size = int(getattr(worker, "world_size", 1))
+        group_size = int(
+            getattr(getattr(worker, "parallel_manager", None), "attn_tp_size", 1)
+        )
+        rank_ctx = SimpleNamespace(
+            rank=rank,
+            local_rank=local_rank,
+            world_size=world_size,
+            decode_group_size=group_size,
+            owns_host_kv=getattr(worker, "_owns_host_kv", lambda _seq: True),
+        )
+
+    engine.bind_runtime(
+        config=cfg,
+        rank_ctx=rank_ctx,
+        model=getattr(worker, "model", None),
+        parallel_manager=getattr(worker, "parallel_manager", None),
+        engine_config=getattr(worker, "engine_config", None),
+        global_batch=getattr(worker, "global_batch", None),
+    )
+    return engine, prefill_state
+
+
 def _worker_methods(names, globals_=None):
-    """Compile the named worker methods onto one shared namespace of fakes."""
+    """Compile worker methods or bind real PrefillEngine / prefill_mirror entrypoints."""
+    overrides = dict(globals_ or {})
+    prefill_ns = None
+    if any(name in _MOVED for name in names):
+        prefill_overrides = {}
+        for key in ("torch", "dist", "DualHostKVCoordinator", "logging"):
+            if key in overrides:
+                prefill_overrides[key] = overrides[key]
+        prefill_ns = load_prefill(prefill_overrides)
+
     namespace = {
         "List": List, "Optional": Optional, "Sequence": Sequence,
         "hashlib": hashlib, "logging": logging, "math": math,
         "replace": dataclasses.replace,
         "AttnWrapperBase": AttnWrapperBase,
         "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
-        **(globals_ or {}),
+        **overrides,
     }
     loaded = {}
     for name in names:
-        source = ENGINE if name in _MOVED else WORKER
+        if name in _MOVED:
+            engine_fn = getattr(prefill_ns["PrefillEngine"], name)
+            sig = inspect.signature(engine_fn)
+            kwonly = {
+                p.name for p in sig.parameters.values()
+                if p.kind is inspect.Parameter.KEYWORD_ONLY
+            }
+
+            def _make_engine_adapter(_name=name, _kwonly=kwonly, _ns=prefill_ns):
+                def _adapter(worker, *args, **kwargs):
+                    engine, prefill_state = _sync_worker_engine(worker, _ns)
+                    if "attn_group_size" in _kwonly and "attn_group_size" not in kwargs:
+                        if hasattr(worker, "_prefill_attn_tp_size"):
+                            kwargs["attn_group_size"] = worker._prefill_attn_tp_size()
+                    if "token_cap" in _kwonly and "token_cap" not in kwargs:
+                        if hasattr(worker, "_server_prefill_token_cap"):
+                            kwargs["token_cap"] = worker._server_prefill_token_cap()
+                    if "host_view_is_dual" in _kwonly and "host_view_is_dual" not in kwargs:
+                        if hasattr(worker, "_prefill_host_view_is_dual"):
+                            kwargs["host_view_is_dual"] = worker._prefill_host_view_is_dual
+                    if "host_views_by_group" in _kwonly and "host_views_by_group" not in kwargs:
+                        if hasattr(worker, "_host_views_by_group"):
+                            kwargs["host_views_by_group"] = worker._host_views_by_group
+                    if "owns_host_kv" in _kwonly and "owns_host_kv" not in kwargs:
+                        if hasattr(worker, "_owns_host_kv"):
+                            kwargs["owns_host_kv"] = worker._owns_host_kv
+                    if "trajectory_commit_requested" in _kwonly and "trajectory_commit_requested" not in kwargs:
+                        if hasattr(worker, "_trajectory_commit_requested"):
+                            kwargs["trajectory_commit_requested"] = worker._trajectory_commit_requested
+                    if "trajectory_tokens" in _kwonly and "trajectory_tokens" not in kwargs:
+                        if hasattr(worker, "_trajectory_tokens"):
+                            kwargs["trajectory_tokens"] = worker._trajectory_tokens
+                    if "materialized_pool_layers" in _kwonly and "materialized_pool_layers" not in kwargs:
+                        if hasattr(worker, "_materialized_pool_layers"):
+                            kwargs["materialized_pool_layers"] = worker._materialized_pool_layers
+                    if "debug_flag_enabled" in _kwonly and "debug_flag_enabled" not in kwargs:
+                        if hasattr(worker, "_debug_flag_enabled"):
+                            kwargs["debug_flag_enabled"] = worker._debug_flag_enabled
+                    result = getattr(engine, _name)(*args, **kwargs)
+                    if hasattr(worker, "_prefill_pool_wave"):
+                        worker._prefill_pool_wave = prefill_state.pool_wave
+                    if hasattr(worker, "_prefill_pool_page_budget"):
+                        worker._prefill_pool_page_budget = prefill_state.pool_page_budget
+                    if hasattr(worker, "_prefill_pool_base"):
+                        worker._prefill_pool_base = prefill_state.pool_base
+                    return result
+
+                return _adapter
+
+            loaded[name] = _make_engine_adapter()
+            continue
+
+        if name == "_mirror_group_host_kv":
+            dist_stub = overrides.get("dist")
+
+            def _mirror_adapter(worker, uuids, prefix_states=None, *, trajectory=False, _dist=dist_stub):
+                prefill_state = PrefillRuntimeState()
+                prefill_state.pool_wave = getattr(worker, "_prefill_pool_wave", None)
+                group_size = (
+                    worker._decode_attn_tp_size()
+                    if hasattr(worker, "_decode_attn_tp_size")
+                    else int(getattr(worker.rank_ctx, "decode_group_size", 1))
+                )
+                _mirror_group_host_kv_fn(
+                    uuids=list(uuids),
+                    trajectory=trajectory,
+                    rank_ctx=worker.rank_ctx,
+                    global_batch=worker.global_batch,
+                    host_views=worker._host_views_by_group(),
+                    prefill_state=prefill_state,
+                    prefix_reuse=worker._prefix,
+                    traj_store=worker._traj,
+                    prefix_states=prefix_states,
+                    group_size=group_size,
+                    dist_module=_dist,
+                )
+
+            loaded[name] = _mirror_adapter
+            continue
+
+        source = WORKER
         if name in _CONTEXT_MOVED:
             node = worker_shaped_method_node(name)
         else:
-            node = copy.deepcopy(
-                _engine_method_node(name) if name in _MOVED
-                else _worker_method_node(name)
-            )
+            node = copy.deepcopy(_worker_method_node(name))
         module = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
         scope = dict(namespace)
         exec(compile(module, str(source), "exec"), scope)
-        function = scope[name]
-        # D7.4 converted the wave planner, so its token cap no longer needs an
-        # adapter here: the lift inlines the delegator's own
-        # ``self._server_prefill_token_cap()`` at every use, which is a
-        # stricter mirror of the delegator than setting a keyword was.
-        if name in _MOVED and name not in _CONTEXT_MOVED:
-            def worker_method(
-                worker, *args, _function=function, _name=name, **kwargs
-            ):
-                # Mirror the worker's delegator: it hands these engine methods
-                # the prefill phase's attention group width.
-                if _name in PREFILL_ATTENTION_WIDTH_METHODS:
-                    kwargs.setdefault(
-                        "attn_group_size", worker._prefill_attn_tp_size()
-                    )
-                return _function(None, worker, *args, **kwargs)
-            function = worker_method
-        loaded[name] = function
+        loaded[name] = scope[name]
     return loaded
 
 
@@ -1365,7 +1512,8 @@ def test_pool_collectives_are_not_rank_conditional():
             if isinstance(node, ast.If):
                 test = ast.unparse(node.test)
                 for rank_dependent in (
-                    "self.rank", "ctx.rank", "_owns_host_kv", "local_rank",
+                    "self.rank", "self._rank", "ctx.rank",
+                    "_owns_host_kv", "owns_host_kv", "local_rank",
                 ):
                     assert rank_dependent not in test, (
                         f"{name}: {collective} sits under {test!r}"

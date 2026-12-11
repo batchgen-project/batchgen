@@ -27,7 +27,10 @@ import torch
 
 from batchgen.models.wrappers import phase_state
 from batchgen.models.wrappers.attention import AttnWrapperBase
-from tests.worker_method_source import worker_shaped_method_node
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.rank_context import RankContext
+from tests.prefill_source import load_prefill
 from batchgen.prefix_reuse.offload_check import (
     DEBUG_FLAG,
     LOG_TAG,
@@ -544,26 +547,7 @@ def _worker_probe_keys():
     return tuple(literals[element.id] for element in assign.value.elts)
 
 
-_NAMESPACE = {
-    "logging": logging,
-    "Optional": Optional,
-    "_POOL_PROBE_DEBUG_KEYS": _worker_probe_keys(),
-    # The lifted bodies write wrapper phase state through the single-writer
-    # module, exactly as batchgen_worker.py does at module scope.
-    "phase_state": phase_state,
-    "AttnWrapperBase": AttnWrapperBase,
-}
-exec(compile(ast.fix_missing_locations(ast.Module(
-    body=[
-        worker_shaped_method_node(name) for name in (
-            "_pool_probe_debug",
-            "_debug_flag_enabled",
-            "_new_pool_offload_check_recorder",
-            "_verify_prefill_pool_offload_bytes",
-        )
-    ],
-    type_ignores=[],
-)), str(WORKER), "exec"), _NAMESPACE)
+_ENGINE_NS = load_prefill({"logging": logging})
 
 
 class _Plan:
@@ -577,25 +561,41 @@ class _Wave:
     def __init__(self, debug):
         self.uuids = ["a", "b"]
         self._debug = debug
-        # The worker reads the wave's probe keys once and caches them here.
         self.probe_debug = None
         self.probe_debug_read = False
 
 
 class _Worker:
-    rank = 2
-
-    _pool_probe_debug = _NAMESPACE["_pool_probe_debug"]
-    _debug_flag_enabled = _NAMESPACE["_debug_flag_enabled"]
-    _new_pool_offload_check_recorder = _NAMESPACE["_new_pool_offload_check_recorder"]
-    _verify_prefill_pool_offload_bytes = _NAMESPACE[
-        "_verify_prefill_pool_offload_bytes"
-    ]
-
-    def __init__(self, debug):
+    def __init__(self, debug, *, rank=2):
+        self.rank = rank
         self._prefill_pool_wave = _Wave(debug)
-        # The server's debug state as the wave adopted it.
-        self._phase_prefill_debug = debug or {}
+        self._prefill_state = PrefillRuntimeState()
+        self._prefill_state.update_pool_state(pool_wave=self._prefill_pool_wave)
+        self._phase_runtime = PhaseRuntime()
+        self._phase_runtime.update_phase_state(phase_prefill_debug=debug or {})
+        self._rank_ctx = RankContext(
+            rank=rank, world_size=max(rank + 1, 1), local_rank=rank,
+            local_world_size=max(rank + 1, 1), decode_group_size=1,
+        )
+        self._engine = _ENGINE_NS["PrefillEngine"](
+            prefill_state=self._prefill_state,
+            phase_runtime=self._phase_runtime,
+            rank_ctx=self._rank_ctx,
+        )
+        self._binder = _ENGINE_NS["AttentionWrapperPrefillModelStateBinder"](
+            attn_wrapper_cls=AttnWrapperBase,
+            attn_wrapper_base_cls=AttnWrapperBase,
+            phase_state=phase_state,
+            create_position_ids_fn=lambda m: m,
+            prefill_state=self._prefill_state,
+            rank_ctx=self._rank_ctx,
+        )
+
+    def _new_pool_offload_check_recorder(self, wave):
+        return self._engine._new_pool_offload_check_recorder(wave)
+
+    def _verify_prefill_pool_offload_bytes(self):
+        return self._binder._verify_prefill_pool_offload_bytes()
 
 
 @pytest.mark.parametrize("value", [True, 1, "1", "true", "on", "YES"])
@@ -810,7 +810,7 @@ def test_a_wave_that_died_drops_both_probe_recorders():
     # longer carries `self.`; the guard and its position are unchanged.
     assert (
         "if not offload_recorder_handed_off:\n"
-        "    _drop_prefill_pool_offload_recorder()"
+        "    binder._drop_prefill_pool_offload_recorder()"
     ) in final
     drop = ast.unparse(_worker_method("_drop_prefill_pool_offload_recorder"))
     assert (
