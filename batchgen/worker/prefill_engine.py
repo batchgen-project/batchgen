@@ -348,12 +348,14 @@ class AttentionWrapperPrefillModelStateBinder:
 
     def _bind_prefill_host_views(self) -> None:
         """Bind the host KV worker views the prefill forward offloads through."""
-        primary_view = (
-            self._kv_state.host_paged_kv_worker_view
-            if self._kv_state is not None
-            and self._kv_state.host_paged_kv_worker_view is not None
-            else getattr(self._core_engine, "host_paged_kv_worker_view", None)
-        )
+        core_view = getattr(self._core_engine, "host_paged_kv_worker_view", None)
+        if core_view is not None:
+            primary_view = core_view
+        elif self._kv_state is not None:
+            view = self._kv_state.host_paged_kv_worker_view
+            primary_view = getattr(view, "primary", view)
+        else:
+            primary_view = None
         aux_view = (
             self._kv_state.host_paged_kv_worker_view_aux
             if self._kv_state is not None
@@ -1182,6 +1184,15 @@ class PrefillEngine:
                 else f"{profile.model}/{profile.machine}/g{profile.group_size}",
             )
         return cache[key]
+
+    def prefix_rank_cost_profile_for_seqs(
+        self, seqs=None, *, attn_group_size: Optional[int] = None
+    ) -> object:
+        """Resolve the cached prefix rank cost profile for ``seqs``."""
+        return self._cached_prefix_rank_cost_profile(
+            self._prefix_rank_cost_profile_disabled(seqs),
+            attn_group_size=attn_group_size,
+        )
 
     def _materialized_prefix_hits(
         self,

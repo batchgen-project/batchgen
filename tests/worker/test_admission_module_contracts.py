@@ -342,10 +342,22 @@ def test_each_module_has_only_its_named_write_surface():
             "mutates": set(),
         },
         "decode_engine.py": {
-            # Stateless decode helpers write only caller-owned boundary timing,
-            # sequence EOS/repetition guards, and the pinned token readback slot buffer.
+            # Stateless decode helpers write only caller-owned decode state,
+            # boundary timing, sequence EOS/repetition guards, and the pinned
+            # token readback slot buffer.
             "writes": {
                 "cache_seqlens_cpu_staging[]",
+                "deps.decode_state.cumulative_boundary_ms",
+                "deps.decode_state.cumulative_decode_boundaries",
+                "deps.decode_state.cumulative_decode_iterations",
+                "deps.decode_state.cumulative_forward_ms",
+                "deps.decode_state.decode_metadata_batch_key",
+                "deps.decode_state.decode_metadata_cpu_seqlens",
+                "deps.decode_state.step_counters",
+                "seq._rep_count",
+                "seq._rep_detected",
+                "seq._rep_last_token",
+                "seq.eos_reached",
                 "timing.barrier_ms",
                 "timing.finalize_load_ms",
                 "timing.moe_buffer_update_ms",
@@ -367,6 +379,22 @@ def test_each_module_has_only_its_named_write_surface():
             },
             "mutates": {"new_tokens_pinned[].copy_()"},
         },
+        "intake.py": {
+            "writes": {
+                "decode_state.batch_logprobs",
+                "decode_state.batch_logprobs[]",
+            },
+            "writes_via_local": set(),
+            "mutates": {"decode_state.group_uuids.update()"},
+        },
+        "prefill_selection.py": {
+            "writes": {
+                "prefill_state.pool_wave",
+                "prefill_state.reservation_outcome",
+            },
+            "writes_via_local": set(),
+            "mutates": {"decode_state.batch_logprobs.pop()"},
+        },
         "graph_runtime.py": {
             "writes": set(),
             "writes_via_local": set(),
@@ -381,9 +409,8 @@ def test_each_module_has_only_its_named_write_surface():
             "mutates": set(),
         },
         "prefill_engine.py": {
-            # Prefill engine is stateless on self; its writes land on the wave,
-            # model wrapper, prefix/trajectory state, and sequence entries it is
-            # handed by the worker.
+            # Prefill engine writes only its explicit prefix-state/wave params
+            # (single-writer state owners live on self).
             "writes": {
                 "prefix_states[]",
                 "wave.executor",
@@ -391,18 +418,7 @@ def test_each_module_has_only_its_named_write_surface():
                 "wave.probe_debug",
                 "wave.probe_debug_read",
             },
-            "writes_via_local": {
-                "ctx._prefill_pool_wave.pool.indexer",
-                "ctx._prefill_pool_wave.pool.k",
-                "ctx._prefill_pool_wave.pool.kernel_dump",
-                "ctx._prefill_pool_wave.pool.v",
-                "ctx.pool.get_sequence().eos_reached",
-                "global_batch.get_sequence()._rep_detected",
-                "global_batch.get_sequence().eos_reached",
-                "global_batch.get_sequence().evicted_token_ids",
-                "global_batch.get_sequence().max_decode_length",
-                "global_batch.get_sequence().reentry_decoded_baseline",
-            },
+            "writes_via_local": set(),
             "mutates": set(),
         },
         "rank_sync_engine.py": {
@@ -450,7 +466,7 @@ def test_each_module_has_only_its_named_write_surface():
     offenders = []
     for path in _modules():
         derived = _derive(path)
-        if path.parent != PACKAGE_DIR:
+        if path.parent != PACKAGE_DIR or path.name in sibling_surfaces:
             expected = sibling_surfaces[path.name]
             for key, allowed in expected.items():
                 for name in sorted(derived[key] - allowed):

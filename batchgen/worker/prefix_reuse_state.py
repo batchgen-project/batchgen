@@ -119,7 +119,11 @@ class PrefixReuseState:
         if coordinator is not None:
             self.prefix_cache_coordinator = coordinator
         if debug_stats is not None:
-            self.prefix_cache_debug_stats = dict(debug_stats)
+            self.prefix_cache_debug_stats = (
+                dict(debug_stats)
+                if isinstance(debug_stats, dict)
+                else bool(debug_stats)
+            )
         if runtime_config is not None:
             self.prefix_cache_runtime_config = runtime_config
         if shared_prefix_admission is not None:
@@ -325,6 +329,34 @@ class PrefixReuseState:
     def admission_order_key(seq) -> int:
         order = getattr(seq, "prefill_order", None)
         return int(seq.global_idx if order is None else order)
+
+    def stamp_prefix_prefill_order(
+        self,
+        uuids: List[str],
+        *,
+        global_batch,
+        traj_store,
+        packing_mode_enabled: Callable[[List[Any]], bool],
+    ) -> None:
+        """Order a pool-served admission by prompt prefix, not by arrival."""
+        seqs = [global_batch.get_sequence(uuid) for uuid in uuids]
+        seqs = [seq for seq in seqs if seq is not None]
+        if not seqs or not packing_mode_enabled(seqs):
+            return
+        base = min(seq.global_idx for seq in seqs)
+        ordered = sorted(
+            seqs,
+            key=lambda seq: (
+                traj_store.tokens(seq, length=seq.prompt_length).tolist(),
+                seq.global_idx,
+            ),
+        )
+        for offset, seq in enumerate(ordered):
+            seq.prefill_order = base + offset
+        if self.rank == 0:
+            logging.info(
+                f"[PREFIX_ORDER] Stamped prefill_order on {len(ordered)} sequences"
+            )
 
     def pop_state(self, global_id: int):
         return self.prefix_sequence_states.pop(int(global_id), None)
