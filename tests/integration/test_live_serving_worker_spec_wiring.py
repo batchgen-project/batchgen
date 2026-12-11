@@ -2380,7 +2380,14 @@ def test_worker_wave_finalizer_watchdog_and_shutdown_wiring():
                     and node.lineno < finalizer.lineno]
     assert calls_before[-2:] == ['self.enable_decode_watchdog', 'self.feed_decode_watchdog']
     assert [ast.unparse(node) for node in scope.finalbody] == [
-        'self.disable_decode_watchdog()', 'self._exit_decode_phase_context()',
+        'self._exit_decode_phase_context()',
+    ]
+    exit_fn = next(node for node in ast.walk(WORKER)
+                   if isinstance(node, ast.FunctionDef) and node.name == '_exit_decode_phase_context')
+    exit_try = next(node for node in exit_fn.body if isinstance(node, ast.Try))
+    assert any('disable_decode_watchdog' in ast.unparse(stmt) for stmt in exit_try.body)
+    assert [ast.unparse(stmt) for stmt in exit_try.finalbody] == [
+        'self._ensure_phase_runtime().exit_decode_phase()',
     ]
     handler = next(node for node in ast.walk(scope) if isinstance(node, ast.ExceptHandler)
                    and ast.unparse(node.type) == 'BoundedCollectiveShutdown')
@@ -2450,6 +2457,11 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
     monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
     watermark = Mock(return_value=(True, NS(_host_kv_page_stats=kv_module.GPU_KV_UNCHANGED,
                                            _watermark_check_counter=kv_module.GPU_KV_UNCHANGED)))
+    exit_fn = next(node for node in ast.walk(WORKER)
+                   if isinstance(node, ast.FunctionDef) and node.name == '_exit_decode_phase_context')
+    exit_ns = {}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[exit_fn], type_ignores=[])),
+                 str(SOURCE), 'exec'), exit_ns)
     worker = NS(rank=1, torch_device='cpu', global_batch=pool, _admission_queue=object(),
                 enable_host_kv_eviction=False, _decode_group_idx=0, _cumulative_decode_iterations=7,
                 _cohort_shutdown_observed=exit_mode == 'prior_shutdown',
@@ -2461,7 +2473,8 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
                 _host_kv_watermark_context=object, _get_host_kv_utilization=Mock(),
                 _credit_reclaimable_prefix_pages=Mock(), _put_sequences_on_hold=Mock(),
                 _quiesce_decode_for_cohort_shutdown=Mock(side_effect=quiesce),
-                _exit_decode_phase_context=lambda: events.append('exit'))
+                _ensure_phase_runtime=lambda: NS(exit_decode_phase=lambda: events.append('exit')))
+    worker._exit_decode_phase_context = lambda: exit_ns['_exit_decode_phase_context'](worker)
     namespace = dict(finalize_decode_wave_interval=engine.finalize_decode_wave_interval,
                      BATCHGEN_MULTI_BATCH_DIAG=False)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
