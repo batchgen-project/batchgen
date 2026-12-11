@@ -5,7 +5,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from flash_attn_interface import flash_attn_varlen_func 
+from batchgen.attention.varlen_dispatch import varlen_attention_func as flash_attn_varlen_func
 from .padding import _upad_input, pad_input
 from .rotary_embedding import mla_rotary_pos_emb, rotary_pos_emb, apply_rotary_pos_emb
 import deep_gemm
@@ -572,10 +572,9 @@ def w8a16_gemm(
 		x_fp8 = act_quant(x)
 	else:
 		x_fp8 = _w8a16_gemm_check_act_quant_pair(x_fp8, m, k, x.device)
-	# disable_ue8m0_cast removed — on Hopper (SM90) the flag is a no-op
-	# (layout.hpp:22 early-exits for arch_major==9 regardless), and omitting
-	# lets DeepGEMM's default handling apply (same as SGLang). This also
-	# ensures Blackwell upgrade path uses UE8M0 natively when appropriate.
+	# DeepGEMM's cast packs exponent bits; it does not round FP32 scales.
+	# Blackwell activations use UE8M0 quantization and checkpoint payload/scale
+	# pairs are requantized once by the parameter server before publication.
 	deep_gemm.fp8_gemm_nt(x_fp8, y_fp8, out)
 	if activation_bf16.dim() == 3:
 		out = out.view(n_group, l, n)
@@ -992,6 +991,7 @@ def mla_prefill_flashattention3_prepacked(
 	cu_seqlens: torch.Tensor,
 	max_seqlen: int,
 	num_sequences: int,
+	sequence_lengths=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 	"""
 	MLA prefill on Hopper device for PREPACKED sequences.
@@ -1071,7 +1071,9 @@ def mla_prefill_flashattention3_prepacked(
 		max_seqlen_q=max_seqlen,
 		max_seqlen_k=max_seqlen,
 		softmax_scale=self.softmax_scale,
-		causal=True
+		causal=True,
+		sequence_lengths_q=sequence_lengths,
+		sequence_lengths_k=sequence_lengths,
 	)
 	del query_states, key_states, value_states
 
@@ -1094,6 +1096,7 @@ def mla_prefill_flashattention3_w8a16_deepgemm_prepacked(
 	max_seqlen: int,
 	num_sequences: int,
 	weight_scale: dict,
+	sequence_lengths=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 	"""
 	MLA prefill with W8A16 quantization for PREPACKED sequences.
@@ -1202,7 +1205,9 @@ def mla_prefill_flashattention3_w8a16_deepgemm_prepacked(
 		max_seqlen_q=max_seqlen,
 		max_seqlen_k=max_seqlen,
 		softmax_scale=self.softmax_scale,
-		causal=True
+		causal=True,
+		sequence_lengths_q=sequence_lengths,
+		sequence_lengths_k=sequence_lengths,
 	)
 
 	del query_states, key_states, value_states
@@ -1296,6 +1301,8 @@ def _mla_prefill_single_sequence_chunked(
 			cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
 			max_seqlen_q=end - start, max_seqlen_k=end,
 			softmax_scale=self.softmax_scale, causal=True,
+			sequence_lengths_q=(end - start,),
+			sequence_lengths_k=(end,),
 		)
 		if isinstance(attn, tuple):
 			attn = attn[0]

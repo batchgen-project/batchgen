@@ -1,5 +1,6 @@
 import torch
 import deep_gemm
+from batchgen_kernels.ue8m0 import uses_ue8m0
 
 
 def _tma_aligned_m(rows: int, element_size: int) -> int:
@@ -66,7 +67,7 @@ def w8a8_deepgemm(
     w: torch.Tensor,
     w_scale: torch.Tensor,
     c: torch.Tensor = None,  # Optional accumulation tensor
-    disable_ue8m0_cast: bool = True,  # UE8M0 optimization control
+    disable_ue8m0_cast: bool | None = None,  # UE8M0 optimization control
     recipe: tuple = None,  # Optional recipe for kernel config
     out: torch.Tensor = None,  # Optional output tensor
     num_valid_tokens: torch.Tensor = None,  # Optional masked-M device scalar
@@ -75,6 +76,8 @@ def w8a8_deepgemm(
     """
     Advanced W8A8 GEMM with optional accumulation and settings.
     """
+    if uses_ue8m0(a.device) and disable_ue8m0_cast is True:
+        raise ValueError("Blackwell requires UE8M0 packing; disable_ue8m0_cast=True is invalid")
     M, K = a.shape
     N = w.shape[0]
 
@@ -121,6 +124,11 @@ def w8a8_deepgemm(
 
     lhs = (a, a_scale)
     rhs = (w, w_scale)
+
+    # The library packs UE8M0 bits, never rounds arbitrary FP32 scales.
+    # Producers must quantize with UE8M0 before this boundary.
+    if disable_ue8m0_cast is None:
+        disable_ue8m0_cast = not uses_ue8m0(a.device)
 
     # Call with optional parameters
     deep_gemm.fp8_gemm_nt(
