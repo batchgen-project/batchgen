@@ -13,6 +13,7 @@ from batchgen.parallel_declaration import (
 from .config import load_serving_config
 from .hy_v4_flash_publication import text_schema
 from .weight_map import DSA
+from .serving_attn import _PREFILL_ATTN_TILE_ROWS
 from .serving_compressed_indexer import SCORE_QUERY_ROWS
 from .serving_moe import EXPERT_CHUNK_ROWS
 
@@ -102,10 +103,14 @@ def hy4_flash_prefill_prefix_pool_workspace_bytes(
     dense = t * max(rich.intermediate_size * (fp + bf), (rich.intermediate_size + h) * bf)
     def mla(heads):
         n = heads // tp
+        tile = min(t, _PREFILL_ATTN_TILE_ROWS)
         qdim, vdim = rich.qk_head_dim, rich.v_head_dim
-        projections = t * bf * (rich.q_lora_rank + rich.compressed_kv_dim + h
-                                + n * (2 * qdim + 3 * vdim))
-        return projections + max(quant(t, rich.q_lora_rank), quant(t, h), quant(t, n * vdim))
+        proj_phase = (t * bf * (rich.q_lora_rank + rich.compressed_kv_dim + n * qdim)
+                      + max(quant(t, rich.q_lora_rank), quant(t, h)))
+        attn_phase = (t * bf * (h + n * (qdim + rich.qk_rope_head_dim))
+                      + tile * bf * (n * (2 * rich.kv_lora_rank) + h)
+                      + max(tile * bf * n * vdim, quant(tile, n * vdim)))
+        return max(proj_phase, attn_phase)
 
     d = rich.index_head_dim
     ratio = rich.compressed_indexer["compress_ratio"]
@@ -121,18 +126,17 @@ def hy4_flash_prefill_prefix_pool_workspace_bytes(
     dsa = mla(rich.num_attention_heads) + max(pooling, transform, scoring)
     swa = mla(rich.swa_num_attention_heads) + t * rich.sliding_window * 4
     n = (t + tp - 1) // tp
-    # The EP collective imports one padded TP shard from each rank. Balanced
-    # expert assignment leaves global_rows * topk / ep rows on each rank.
+    # The EP collective imports one padded TP shard from each rank, unpacks it
+    # and frees the packed recv buffer before chunked routed_shard runs.
     global_rows = ep * n
-    routed = (global_rows * rich.num_experts_per_tok + ep - 1) // ep
-    moe = (n * rich.n_routed_experts * fp + global_rows * latent * bf
-           + routed * (latent * bf + inner * (fp + bf))
-           + n * (rich.n_shared_experts * inner * (fp + bf) + h * bf)
-           + max(quant(routed, latent), quant(routed, inner)))
+    shared = (n * (rich.n_shared_experts * inner * (fp + bf) + h * bf)
+              + max(quant(n, h), quant(n, inner)))
+    gate = n * rich.n_routed_experts * fp
+    unpack_peak = global_rows * (2 * latent * bf + 2 * rich.num_experts_per_tok * (4 + fp))
     # The grouped backend reserves all route slots of its current tile,
     # including nonlocal IDs, irrespective of how evenly experts are used.
     slots = min(global_rows, EXPERT_CHUNK_ROWS) * rich.num_experts_per_tok
-    collective = global_rows * (2 * latent * bf + rich.num_experts_per_tok * (4 + fp))
+    routed_live = global_rows * (2 * latent * bf + rich.num_experts_per_tok * (4 + fp))
     if quantization == "fp8":
         local_experts = rich.n_routed_experts // ep
         rows = ((slots + (local_experts+1)*127 + 127) // 128) * 128
@@ -143,13 +147,15 @@ def hy4_flash_prefill_prefix_pool_workspace_bytes(
                       slots * latent * (bf + fp))
     else:
         grouped = slots * max(inner * (2*bf + fp), (inner + latent) * bf)
-    moe = max(moe, collective + grouped)
+    moe = gate + shared + max(unpack_peak, routed_live + grouped)
     heads = (rich.engram["max_ngram_size"] - 1) * rich.engram["n_head_per_ngram"]
     head_dim = rich.engram["n_embed_per_ngram"] // rich.engram["n_head_per_ngram"]
     engram = t * (heads * 4 + heads // tp * head_dim * bf + (c + 1) * h * bf
                   + c * h * bf + h * fp)
-    # Match the explicit 2 GiB HY4 cuBLAS / FA3 / DeepGEMM reservation.
-    total = carrier + max(dense, dsa, swa, moe, engram) + 2 * gi
+    # Reserve 25% PyTorch caching-allocator segment headroom on top of peak live
+    # tensors plus the explicit 2 GiB HY4 cuBLAS / FA3 / DeepGEMM reservation.
+    peak_tensors = carrier + max(dense, dsa, swa, moe, engram)
+    total = peak_tensors + peak_tensors // 4 + 2 * gi
     return ((total + gi - 1) // gi) * gi
 
 

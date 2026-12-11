@@ -46,7 +46,8 @@ def test_worker_replays_selected_graph_with_only_live_outputs(monkeypatch):
     model.widths = (1, 2, 4)
     model.group_table = torch.zeros(4, 10, dtype=torch.int32)
     model.seq_lengths = torch.tensor([2047, 7, 11, 0], dtype=torch.int32)
-    model.bound = {i: SimpleNamespace(slot=i, length=int(model.seq_lengths[i]), pages=list(range(10)))
+    model.bound = {i: SimpleNamespace(slot=i, length=int(model.seq_lengths[i]), pages=list(range(10)),
+                                      shared_keys=[None] * 10)
                    for i in range(3)}
     table = torch.zeros(3, 34, dtype=torch.int32)
     model.kv_manager = SimpleNamespace(get_cuda_graph_page_table_storage=lambda: table,

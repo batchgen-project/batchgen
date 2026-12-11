@@ -230,15 +230,20 @@ def latent_moe(module, hidden, *, ep_group, tp_group, tp_size, tp_rank, expert_s
             weights = torch.nn.functional.pad(weights, padding)
             ids = torch.nn.functional.pad(ids, padding, value=-1)
         send = pack_router_tokens(x, weights, ids).view(torch.uint8)
+        x_dtype, x_width, x_device, local_topk = x.dtype, x.size(1), x.device, ids.size(1)
+        del x, weights, ids
         recv = send.new_empty((world * rows_per_rank, send.size(1)))
         dist.all_gather_into_tensor(recv, send, group=ep_group)
         del send
         tokens, weights, local_ids = unpack_router_tokens(
-            recv.view(x.dtype), x.size(1), ids.size(1), expert_start=expert_start,
+            recv.view(x_dtype), x_width, local_topk, expert_start=expert_start,
             num_local_experts=experts.gate_up_proj.size(0))
+        del recv
         partial = routed_shard(tokens, weights, local_ids, experts)
-        combined = x.new_empty((rows_per_rank, x.size(1)))
+        del tokens, weights, local_ids
+        combined = torch.empty((rows_per_rank, x_width), dtype=x_dtype, device=x_device)
         dist.reduce_scatter_tensor(combined, partial, group=ep_group)
+        del partial
         combined = combined[:len(local)]
     else:
         combined = routed_shard(x, weights, ids - expert_start, experts)

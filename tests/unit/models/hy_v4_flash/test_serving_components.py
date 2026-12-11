@@ -476,8 +476,8 @@ def test_host_side_state_follows_primary_pages(tiny):
 
 
 @pytest.mark.parametrize("quant,tp,expected_gib", [
-    ("bf16", 1, 35), ("bf16", 2, 21), ("bf16", 4, 16), ("bf16", 8, 16),
-    ("fp8", 1, 38), ("fp8", 2, 22), ("fp8", 4, 16), ("fp8", 8, 16),
+    ("bf16", 1, 21), ("bf16", 2, 20), ("bf16", 4, 20), ("bf16", 8, 20),
+    ("fp8", 1, 21), ("fp8", 2, 20), ("fp8", 4, 20), ("fp8", 8, 20),
 ])
 def test_workspace_matches_planner(release, tmp_path, monkeypatch, quant, tp, expected_gib):
     from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
