@@ -214,6 +214,8 @@ def live_runtime(tmp_path, monkeypatch, name='eagle3', rows=2, *, settings=None,
     worker._step_boundary_transport = LocalSingleRankStepControlTransport()
     worker._decode_attn_tp_size = lambda: 1
     worker.host_paged_kv_worker_view, worker.model_context_length = host, 128
+    lookup = worker_method('_lookup_owned_logprob_history')
+    worker._lookup_owned_logprob_history = lambda u: lookup(worker, u)
     # Actual worker factory injects its runtime and event channel into the stepper.
     factory = worker_method('_create_serving_decode_stepper', DualKVCacheCoordinator=type('DualGPU', (), {}),
                             DualHostKVCoordinator=type('DualHost', (), {}))
@@ -2523,11 +2525,7 @@ def test_wave_watermark_collective_uses_finalizer_deadline(monkeypatch, shutdown
     # This fixture loads the production KV watermark method with CPU transports.
     worker, state, clock = page_collective_case(monkeypatch, 'watermark length', shutdown)
     bind_worker_deadline(worker, clock)
-    callback = next(node for node in _wave_finalize_scope().body
-                    if isinstance(node, ast.FunctionDef) and node.name == 'check_watermark')
-    namespace = dict(self=worker)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[callback], type_ignores=[])),
-                 str(SOURCE), 'exec'), namespace)
+    wm_fn = worker_method('_check_host_kv_watermark_trigger_bounded')
     worker.global_batch.has_queueing = lambda: True
     state.gathers = 7  # The fixture labels the next gather as the watermark length exchange.
     finish, poll, hold, disable = Mock(), Mock(return_value=False), Mock(), Mock()
@@ -2539,7 +2537,7 @@ def test_wave_watermark_collective_uses_finalizer_deadline(monkeypatch, shutdown
             global_batch=worker.global_batch, admission_queue=object(),
             enable_host_kv_eviction=False, multi_batch_diag=False,
             finish_decode_interval=finish, poll_admissions=poll,
-            check_host_kv_watermark_trigger=namespace['check_watermark'], put_sequences_on_hold=hold,
+            check_host_kv_watermark_trigger=lambda **kw: wm_fn(worker, **kw), put_sequences_on_hold=hold,
             torch_device=worker.torch_device,
             deadline_check=deadline,
             shutdown_probe=worker._cohort_shutdown_requested, disable_decode_watchdog=disable,
