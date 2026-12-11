@@ -4,54 +4,58 @@ Every rank keeps its own QueryBook allocator over one token store shared by
 the ranks of its node. Admission binds every admitted sequence on every rank
 of every node, and completion or rejection releases it on every rank, so the
 allocators of all ranks evolve identically. Migration moves token content
-only. A migration that released the reservation on the source node and bound
-it again on the receiving rank alone left the ranks of one node with
-different free extents: the next admission then placed one prompt at
-different pages per rank inside the shared store, a later re-entry found no
-reservation on the source node, and the free capacity of the nodes drifted
-apart.
+only.
 
-Each simulated rank is a shell object carrying the real worker migration
-methods, loaded from the worker source (tests/worker_method_source.py)
-because importing the worker module requires GPU kernel packages. The ranks run ``_rebalance_host_kv``
-concurrently on threads, with point-to-point messages and barriers provided
-by an in-process fake of torch.distributed.
+Each simulated rank runs ``KVCapacityEngine(KVCapacityState())`` and
+``TrajectoryStore`` directly from a ``DecodePhaseContext`` across threads,
+with point-to-point messages and barriers provided by an in-process fake of
+``torch.distributed``.
 """
 
-import logging
+import importlib
+import sys
 import threading
-import time
+import types
 from collections import defaultdict
 from queue import Queue
 from types import MethodType, SimpleNamespace
-from typing import Dict, List, Optional
 
 import pytest
 import torch
 
-from batchgen.lifespan import SeqEvent
-from batchgen.worker.kv_migration_types import MigrationOp
-from batchgen.query_book import (
-    QueryBook,
-    make_query_book_entry,
-    refresh_query_book_entry,
-    release_query_book_slot,
-)
-from batchgen.sequence import SequenceEntry
-from batchgen.worker.gpu_residency import GpuResidencySet
-from batchgen.worker.host_rebalancer import HostKVRebalancer
-from tests.worker.worker_fakes import attach_identity, attach_trajectory_state
-from tests.worker_method_source import load_worker_shaped_methods
+from tests.triton_cpu_stub import install_triton_cpu_stub
 
-WORKER_METHODS = (
-    "_rebalance_host_kv",
-    "_execute_kv_migrations_parallel",
-    "_execute_single_kv_migration",
-    "_group_migrations_for_parallel_execution",
-    "_trajectory_slot",
-    "_trajectory_tokens",
-    "_sync_trajectory_metadata",
+install_triton_cpu_stub()
+
+
+def _install_native_loader_stub() -> None:
+    if "batchgen.native_loader" in sys.modules:
+        return
+    try:
+        importlib.import_module("batchgen.native_loader")
+    except Exception:
+        stub = types.ModuleType("batchgen.native_loader")
+        stub.core_engine = SimpleNamespace()
+        sys.modules["batchgen.native_loader"] = stub
+
+
+_install_native_loader_stub()
+
+import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module  # noqa: E402
+from batchgen.query_book import QueryBook, QueryBookPoolCapacityError  # noqa: E402
+from batchgen.sequence import SequenceEntry  # noqa: E402
+from batchgen.worker.admission.context import (  # noqa: E402
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
 )
+from batchgen.worker.gpu_residency import GpuResidencySet  # noqa: E402
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine  # noqa: E402
+from batchgen.worker.kv_capacity_state import KVCapacityState  # noqa: E402
+from batchgen.worker.kv_migration_types import MigrationOp  # noqa: E402
+from batchgen.worker.rank_context import RankContext  # noqa: E402
+from batchgen.worker.sequence_table import SequenceTable  # noqa: E402
+from batchgen.worker.trajectory_store import TrajectoryStore  # noqa: E402
 
 LOCAL_WORLD_SIZE = 2
 NUM_NODES = 2
@@ -87,39 +91,6 @@ class _FakeDist:
 
     def recv(self, tensor, src, group=None):
         tensor.copy_(self._channels[(src, self._local.rank)].get(timeout=TIMEOUT_S))
-
-
-class _NoDualCoordinator:
-    """Stands in for DualHostKVCoordinator; the shell uses one host-KV view."""
-
-
-class QueryBookPoolCapacityError(RuntimeError):
-    """Stands in for the worker's named trajectory-book error."""
-
-
-def _load_worker_shell(fake_dist):
-    """Build a rank class from the worker's real migration methods."""
-    methods = load_worker_shaped_methods(WORKER_METHODS, {
-        "BATCHGEN_CB_DEBUG": False,
-        "Dict": Dict,
-        "DualHostKVCoordinator": _NoDualCoordinator,
-        "HostKVRebalancer": HostKVRebalancer,
-        "List": List,
-        "MigrationOp": MigrationOp,
-        "Optional": Optional,
-        "QueryBook": QueryBook,
-        "QueryBookPoolCapacityError": QueryBookPoolCapacityError,
-        "SeqEvent": SeqEvent,
-        "SequenceEntry": SequenceEntry,
-        "dist": fake_dist,
-        "logging": logging,
-        "make_query_book_entry": make_query_book_entry,
-        "refresh_query_book_entry": refresh_query_book_entry,
-        "release_query_book_slot": release_query_book_slot,
-        "time": time,
-        "torch": torch,
-    })
-    return type("WorkerShell", (), methods)
 
 
 class _HostKV:
@@ -165,45 +136,71 @@ def _make_cluster():
         for _ in range(NUM_NODES)
     ]
     fake = _FakeDist(WORLD_SIZE)
-    shell_cls = _load_worker_shell(fake)
-    workers = []
+    ranks = []
     for rank in range(WORLD_SIZE):
-        worker = shell_cls()
-        worker.fake_dist = fake
-        worker.PAGE_SIZE = PAGE_TOKENS
-        worker.rank = rank
-        worker.local_rank = rank % LOCAL_WORLD_SIZE
-        worker.world_size = WORLD_SIZE
-        worker.local_world_size = LOCAL_WORLD_SIZE
-        worker.model_context_length = CONTEXT
-        worker.enable_decode_preemption = True
-        attach_trajectory_state(worker, trajectory_book=QueryBook(
+        traj = TrajectoryStore()
+        traj.trajectory_book = QueryBook(
             capacity_bytes=PAGE_COUNT * PAGE_TOKENS * QueryBook.TOKEN_BYTES,
             page_tokens=PAGE_TOKENS,
             storage=storages[_node(rank)],
-        ))
-        # Alias kept for the assertions below.
-        worker._trajectory_book = worker._traj.trajectory_book
-        worker.global_batch = _GlobalBatch()
-        worker.host_paged_kv_worker_view = _HostKV()
-        worker.host_paged_kv_worker_view_aux = None
-        attach_identity(
-            worker,
-            rank=rank, world_size=WORLD_SIZE,
-            local_world_size=LOCAL_WORLD_SIZE,
         )
-        worker.query_book = {}
-        worker._sequences_with_gpu_kv = GpuResidencySet()
-        worker._release_prefix_cache_attachments = lambda indices: None
-        worker._get_or_create_gloo_group = lambda: None
-        worker._publish_trajectory_pool_capacity = lambda: None
-        worker._sync_sequence_metadata = lambda uuids: None
-        worker._bump_decode_row_epoch = lambda: None
-        worker._get_host_kv_utilization = lambda: {
-            "node_id": 0, "num_used_pages": 0, "num_total_pages": 1, "free_percent": 100,
-        }
-        workers.append(worker)
-    return workers
+        pool = _GlobalBatch()
+        seq_table = SequenceTable()
+        host_view = _HostKV()
+        gpu_resident = GpuResidencySet()
+        kv_state = KVCapacityState(gpu_residency_set=gpu_resident)
+        kv_state.update_host_kv_views(worker_view=host_view)
+        kv_engine = KVCapacityEngine(kv_state, seq_table=seq_table)
+        rank_ctx = RankContext(
+            rank=rank,
+            world_size=WORLD_SIZE,
+            local_rank=rank % LOCAL_WORLD_SIZE,
+            local_world_size=LOCAL_WORLD_SIZE,
+            decode_group_size=1,
+        )
+        ctx = DecodePhaseContext(
+            facts=RankFacts(
+                rank=rank,
+                world_size=WORLD_SIZE,
+                local_rank=rank % LOCAL_WORLD_SIZE,
+                local_world_size=LOCAL_WORLD_SIZE,
+                rank_ctx=rank_ctx,
+                attn_tp_size=1,
+                device="cpu",
+                page_size=PAGE_TOKENS,
+                decision_interval=8,
+                enable_prefix_cache=False,
+                enable_host_kv_eviction=False,
+                host_kv_chunk_size=PAGE_TOKENS,
+            ),
+            sched=SchedulingState(
+                pool=pool,
+                seq_table=seq_table,
+                trajectories=traj,
+            ),
+            gpu_kv=None,
+            host_view=host_view,
+            core_engine=None,
+            gpu_resident=gpu_resident,
+            prefix_coordinator=None,
+            prefix_runtime=None,
+            chunk_sizer=None,
+        )
+        ranks.append(
+            SimpleNamespace(
+                rank=rank,
+                fake_dist=fake,
+                ctx=ctx,
+                kv_engine=kv_engine,
+                kv_state=kv_state,
+                global_batch=pool,
+                seq_table=seq_table,
+                _traj=traj,
+                _trajectory_book=traj.trajectory_book,
+                query_book={},
+            )
+        )
+    return ranks
 
 
 def _admit(workers, prompts, owners):
@@ -253,26 +250,57 @@ def _decode(workers, uuid, owner, tokens):
 
 
 def _migrate(workers, migrations):
-    """Run the worker's _rebalance_host_kv on every rank concurrently."""
+    """Run ``KVCapacityEngine._rebalance_host_kv`` on every rank concurrently."""
     fake = workers[0].fake_dist
     fake.reset()
     errors = [None] * WORLD_SIZE
+    orig_dist = kv_capacity_engine_module.dist
+    kv_capacity_engine_module.dist = fake
 
     def run(rank):
         fake.bind_rank(rank)
-        worker = workers[rank]
-        worker._plan_kv_migration = lambda: list(migrations)
+        w = workers[rank]
         try:
-            worker._rebalance_host_kv()
+            w.kv_engine._rebalance_host_kv(
+                w.ctx,
+                True,
+                w.query_book,
+                _plan_kv_migration=lambda: list(migrations),
+                _execute_kv_migrations_parallel=lambda migs: w.kv_engine._execute_kv_migrations_parallel(
+                    w.ctx,
+                    migs,
+                    _get_or_create_gloo_group=lambda: None,
+                    _execute_single_kv_migration=lambda uuid, from_rank, to_rank: w.kv_engine._execute_single_kv_migration(
+                        w.ctx,
+                        uuid,
+                        from_rank,
+                        to_rank,
+                        _trajectory_tokens=w._traj.tokens,
+                        _trajectory_slot=w._traj.slot_for_sequence,
+                        _get_or_create_gloo_group=lambda: None,
+                    ),
+                ),
+                _sync_sequence_metadata=lambda uuids: None,
+                _bump_decode_row_epoch=w.seq_table.bump_row_epoch,
+                _get_host_kv_utilization=lambda: {
+                    "node_id": 0,
+                    "num_used_pages": 0,
+                    "num_total_pages": 1,
+                    "free_percent": 100,
+                },
+            )
         except BaseException as exc:  # surfaced below with the rank
             errors[rank] = exc
             fake.abort()
 
-    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(WORLD_SIZE)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=2 * TIMEOUT_S)
+    try:
+        threads = [threading.Thread(target=run, args=(rank,)) for rank in range(WORLD_SIZE)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2 * TIMEOUT_S)
+    finally:
+        kv_capacity_engine_module.dist = orig_dist
     assert not any(thread.is_alive() for thread in threads), "migration replay hung"
     root = [(rank, exc) for rank, exc in enumerate(errors)
             if exc is not None and not isinstance(exc, threading.BrokenBarrierError)]
@@ -334,7 +362,7 @@ def _evict_and_reenter(workers, uuid, owner):
         seq = worker.global_batch.get_sequence(uuid)
         seq.prompt_length = reentry_len
         if worker.rank != owner:
-            worker._sync_trajectory_metadata(seq, state)
+            worker._traj.sync_seq_metadata(seq, state)
         # Mirrors the re-entry loop in _config_prefill_for_batch, which runs on
         # every rank for every re-entering sequence of the wave.
         book = worker._trajectory_book
@@ -342,7 +370,7 @@ def _evict_and_reenter(workers, uuid, owner):
             raise QueryBookPoolCapacityError(
                 f"Rank {worker.rank}: re-entry of {uuid} has no trajectory slot"
             )
-        slot = worker._trajectory_slot(seq)
+        slot = worker._traj.slot_for_sequence(seq)
         assert book.metadata(slot).token_length >= seq.prompt_length
         book.begin_reentry_turn(slot, prompt_length=seq.prompt_length)
 

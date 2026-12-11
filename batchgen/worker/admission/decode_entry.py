@@ -24,16 +24,16 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.decode_dp_group",
         "batchgen.sequence",
+        "batchgen.worker.admission.intake",
         "batchgen.worker.decode",
         "batchgen.worker.kv_capacity_engine",
         "batchgen.worker.shared_prefix_charge",
-        "batchgen.decode_dp_group",
     ),
     "reads": (
         "capacity.free_pages",
         "capacity.total_pages",
-        "collective.all_gather",
         "ctx.facts",
         "ctx.gpu_kv",
         "ctx.gpu_kv.is_initialized",
@@ -43,6 +43,8 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
         "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
+        "kv_engine._shared_page_identity_sources",
+        "kv_engine._snapshot_decode_capacity",
         "pool.get_sequence",
         "pool.get_sequence().assign_decode_group",
         "pool.get_sequence().decode_dp_group",
@@ -54,8 +56,10 @@ MODULE_CONTRACT = {
         "pool[].evicted_from_dp_group",
         "pool[].status",
         "pool[].uuid",
+        "rank_ctx.decode_group_size",
+        "rank_ctx.rank",
+        "rank_ctx.world_size",
         "shared_segments.get",
-        "trajectories.trajectory_session_groups",
     ),
     "writes": (),
     "writes_via_local": (),
@@ -83,15 +87,15 @@ from batchgen.worker.decode import (
 from batchgen.worker.shared_prefix_charge import plan_shared_runs
 
 
-def _decode_shared_prefix_credit_enabled(ctx) -> bool:
+def _decode_shared_prefix_credit_enabled(ctx, *, kv_engine=None) -> bool:
     """Whether decode admission may charge a shared GPU prefix once.
 
     The credit is only honest where the ALLOCATOR shares: GPU pages are
     deduplicated by Host page id inside
     ``allocate_pages_for_sequences_with_page_keys``, which
     ``_allocate_gpu_pages_with_host_identity`` reaches exactly when
-    ``_shared_page_identity_sources`` names the pools to key. A DSA dual
-    coordinator is now one of those: both of its pools deduplicate, each
+    ``_shared_page_identity_sources`` names the pools to key. A dual-region
+    coordinator is one of those: both of its pools deduplicate, each
     on its own Host region's page ids. Everywhere else each row really
     does load its own copy, so each row must pay for it -- the same
     condition ``_host_identity_page_keys`` tests before returning page
@@ -104,12 +108,14 @@ def _decode_shared_prefix_credit_enabled(ctx) -> bool:
     manager = ctx.gpu_kv
     if manager is None or not manager.is_initialized:
         return False
-    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-    return KVCapacityEngine()._shared_page_identity_sources(ctx, manager) is not None
+    if kv_engine is None:
+        from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+        kv_engine = KVCapacityEngine()
+    return kv_engine._shared_page_identity_sources(ctx, manager) is not None
 
 
 def _local_decode_shared_prefix_runs(
-    ctx, all_candidates: List[str]
+    ctx, all_candidates: List[str], *, kv_engine=None
 ) -> Dict[str, Tuple[Tuple[int, int], ...]]:
     """Shared leading page runs among the candidates THIS rank owns.
 
@@ -124,14 +130,16 @@ def _local_decode_shared_prefix_runs(
     also have.
 
     The view comes from ``_shared_page_identity_sources``, so the runs are
-    read from exactly the key space the allocator will dedup on. On a DSA
-    dual coordinator that is the PRIMARY pool (the MLA latent region): the
+    read from exactly the key space the allocator will dedup on. On a dual
+    coordinator that is the PRIMARY pool (the latent region): the
     auxiliary pool shares the same rows page for page, and the charge is
     counted in primary-pool pages, so one pool's identity describes the
     credit for both.
     """
-    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-    sources = KVCapacityEngine()._shared_page_identity_sources(
+    if kv_engine is None:
+        from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+        kv_engine = KVCapacityEngine()
+    sources = kv_engine._shared_page_identity_sources(
         ctx, ctx.gpu_kv
     )
     if not sources:
@@ -175,7 +183,7 @@ def _local_decode_shared_prefix_runs(
 
 
 def _gather_decode_shared_prefix_segments(
-    ctx, all_candidates: List[str]
+    ctx, all_candidates: List[str], *, kv_engine=None
 ) -> Dict[str, Tuple[Tuple[int, int], ...]]:
     """Collect every rank's shared runs so selection stays rank-identical.
 
@@ -186,9 +194,9 @@ def _gather_decode_shared_prefix_segments(
     ``all_candidates`` is already rank-uniform (it comes from replicated
     sequence status), so every rank reaches this gather together.
     """
-    if not _decode_shared_prefix_credit_enabled(ctx):
+    if not _decode_shared_prefix_credit_enabled(ctx, kv_engine=kv_engine):
         return {}
-    local = _local_decode_shared_prefix_runs(ctx, all_candidates)
+    local = _local_decode_shared_prefix_runs(ctx, all_candidates, kv_engine=kv_engine)
     if ctx.facts.world_size == 1:
         return local
     if not dist.is_initialized():
@@ -262,7 +270,7 @@ def _make_decode_batch_request(
 class DecodeEntry:
     """Stateless: everything it touches comes in through ``select``."""
 
-    def select(self, ctx, max_rank_bsz: int) -> List[str]:
+    def select(self, ctx, max_rank_bsz: int, *, kv_engine=None) -> List[str]:
         """
         Select sequences for decode phase from PREFILLED sequences.
         Greedily fill the current physical GPU-KV free capacity.
@@ -277,8 +285,10 @@ class DecodeEntry:
         # Get a collective live capacity snapshot.  The old implementation used
         # only one rank's total_pages and a metadata-derived resident count, which
         # could admit against stale state or strand a candidate at the 90% guard.
-        from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-        capacity = KVCapacityEngine()._snapshot_decode_capacity(ctx)
+        if kv_engine is None:
+            from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+            kv_engine = KVCapacityEngine()
+        capacity = kv_engine._snapshot_decode_capacity(ctx)
         if not all_candidates:
             return []
 
@@ -289,7 +299,7 @@ class DecodeEntry:
         # reference one Host page get ONE physical GPU page, so charging each
         # row its whole context would bound decode by the logical page sum.
         shared_segments = _gather_decode_shared_prefix_segments(
-            ctx, all_candidates
+            ctx, all_candidates, kv_engine=kv_engine
         )
         decode_batch = DecodeScheduler.select_decode_batch(
             _make_decode_batch_request(
@@ -302,11 +312,35 @@ class DecodeEntry:
 
 
 def assign_decode_dp_groups(
-    uuids, pool, rank, world_size, group_size, trajectories, *,
-    session_residency, prefix_enabled, packing_mode, pack_for_sharing,
+    uuids,
+    pool,
+    rank=None,
+    world_size=None,
+    group_size=None,
+    trajectories=None,
+    *,
+    rank_ctx=None,
+    traj_store=None,
+    prefix_reuse=None,
+    enable_prefix_cache: bool = False,
+    debug_values=None,
+    get_cost_profile=None,
+    page_tokens: Optional[int] = None,
+    chunk_tokens: Optional[int] = None,
+    session_residency=None,
+    prefix_enabled=False,
+    packing_mode=None,
+    pack_for_sharing=None,
 ):
     """Assign ungrouped rows before prefill, preserving eviction and trajectory affinity."""
-    G = group_size
+    resolved_rank = rank if rank is not None else rank_ctx.rank
+    resolved_world_size = world_size if world_size is not None else rank_ctx.world_size
+    resolved_group_size = (
+        group_size if group_size is not None else rank_ctx.decode_group_size
+    )
+    resolved_traj = traj_store if traj_store is not None else trajectories
+
+    G = resolved_group_size
     if G <= 1 or not uuids:
         return
     from batchgen.decode_dp_group import (
@@ -315,10 +349,24 @@ def assign_decode_dp_groups(
         format_decode_group_plan_line,
         num_decode_dp_groups,
     )
-    num_dp = num_decode_dp_groups(world_size, G)
+    num_dp = num_decode_dp_groups(resolved_world_size, G)
     # Free and byte-identical whenever no session map exists, which is
     # every run that never turned the trajectory flag on.
-    residency = session_residency(uuids, num_groups=num_dp)
+    if session_residency is not None:
+        residency = session_residency(uuids, num_groups=num_dp)
+    elif resolved_traj is not None and resolved_traj.trajectory_session_groups:
+        residency = resolved_traj.session_residency(
+            uuids,
+            num_groups=num_dp,
+            enable_prefix_cache=bool(enable_prefix_cache),
+            global_batch=pool,
+            rank_ctx=rank_ctx,
+            prefix_reuse=prefix_reuse,
+            debug_values=debug_values,
+            rank=resolved_rank,
+        )
+    else:
+        residency = {}
     prior = [0.0] * num_dp
     to_assign = set(uuids)
     for seq in pool:
@@ -338,17 +386,40 @@ def assign_decode_dp_groups(
         seqs.append(seq)
     if not seqs:
         return
+    is_prefix_enabled = (
+        prefix_enabled() if callable(prefix_enabled) else bool(prefix_enabled)
+    )
+    is_packing_mode = (
+        packing_mode(seqs) if callable(packing_mode) else bool(packing_mode)
+    )
     if (
         num_dp > 1
         and (
             residency
-            or (prefix_enabled() and packing_mode(seqs))
+            or (is_prefix_enabled and is_packing_mode)
         )
     ):
         if residency:
             seqs.sort(key=lambda seq: seq.uuid)
         placement = "packer"
-        groups = pack_for_sharing(seqs, num_dp, residency)
+        if pack_for_sharing is not None:
+            groups = pack_for_sharing(seqs, num_dp, residency)
+        else:
+            from batchgen.worker.admission.intake import IntakePolicy
+
+            profile = get_cost_profile(seqs) if callable(get_cost_profile) else get_cost_profile
+            groups = IntakePolicy.pack_decode_dp_groups_for_sharing(
+                None,
+                seqs,
+                num_dp,
+                residency,
+                profile=profile,
+                page_tokens=page_tokens,
+                chunk_tokens=chunk_tokens,
+                pool=pool,
+                traj_store=resolved_traj,
+                prefix_reuse=prefix_reuse,
+            )
     else:
         placement = "l2"
         # An evicted re-entry returns to the group it decoded on: its
@@ -368,7 +439,7 @@ def assign_decode_dp_groups(
         # Grouped again: the eviction record has served its purpose, and
         # a later eviction records the then-current group afresh.
         seq.assign_decode_group(g)
-    if rank == 0:
+    if resolved_rank == 0:
         # Rows per group after this stamp: the rows just placed and every
         # grouped row still to decode. The fullest group sets the decode
         # graph bucket, so equal totals can decode on different buckets.
@@ -385,18 +456,35 @@ def assign_decode_dp_groups(
         owner, boundary = residency[uuid]
         seq = pool.get_sequence(uuid)
         honored = seq.decode_dp_group == owner
-        trajectories.trajectory_session_groups.record_pin(placed_on_owner=honored)
+        resolved_traj.trajectory_session_groups.record_pin(placed_on_owner=honored)
         logging.info(
             "[TRAJECTORY_FRONTIER] Rank %s sequence %s owner_group=%s "
             "placed_group=%s boundary=%s honored_on_owner=%s placed_offgroup=%s",
-            rank, seq.uuid, owner, seq.decode_dp_group, boundary,
+            resolved_rank, seq.uuid, owner, seq.decode_dp_group, boundary,
             honored, not honored,
         )
 
 
-def check_decode_dp_group_plan_identical(uuids, pool, rank, world_size, group_size, device, collective):
+def check_decode_dp_group_plan_identical(
+    uuids,
+    pool,
+    rank=None,
+    world_size=None,
+    group_size=None,
+    device=None,
+    collective=None,
+    *,
+    rank_ctx=None,
+):
     """Check replicated serve-group assignments before any group binds its rows."""
-    if group_size <= 1 or world_size <= 1:
+    resolved_rank = rank if rank is not None else rank_ctx.rank
+    resolved_world_size = world_size if world_size is not None else rank_ctx.world_size
+    resolved_group_size = (
+        group_size if group_size is not None else rank_ctx.decode_group_size
+    )
+    resolved_collective = collective if collective is not None else dist
+
+    if resolved_group_size <= 1 or resolved_world_size <= 1:
         return
     from batchgen.decode_dp_group import (
         decode_group_plan_digest,
@@ -414,8 +502,8 @@ def check_decode_dp_group_plan_identical(uuids, pool, rank, world_size, group_si
         [decode_group_plan_digest(pairs), len(pairs)],
         dtype=torch.int64, device=device,
     )
-    gathered = [torch.zeros_like(check) for _ in range(world_size)]
-    collective.all_gather(gathered, check)
+    gathered = [torch.zeros_like(check) for _ in range(resolved_world_size)]
+    resolved_collective.all_gather(gathered, check)
     # This rank's own digest joins the comparison explicitly rather than
     # through ``gathered[rank]``: the check must hold on what this
     # rank actually stamped, not on the slot the collective happened to
@@ -435,8 +523,8 @@ def check_decode_dp_group_plan_identical(uuids, pool, rank, world_size, group_si
             [-1 if group is None else int(group) for _, group in pairs],
             dtype=torch.int64, device=device,
         )
-        views = [torch.zeros_like(groups) for _ in range(world_size)]
-        collective.all_gather(views, groups)
+        views = [torch.zeros_like(groups) for _ in range(resolved_world_size)]
+        resolved_collective.all_gather(views, groups)
         named = first_group_disagreement(
             [global_idx for global_idx, _ in pairs],
             # This rank's own vector is compared explicitly, for the same
@@ -445,7 +533,7 @@ def check_decode_dp_group_plan_identical(uuids, pool, rank, world_size, group_si
         )
     raise RuntimeError(
         "decode serve-group map diverged across ranks: rank "
-        f"{rank} digest {int(check[0].item())} over {len(pairs)} "
+        f"{resolved_rank} digest {int(check[0].item())} over {len(pairs)} "
         f"sequences; per-rank sequence counts {sorted(counts)}"
         + (
             f"; first disagreement global_idx={named[0]} "

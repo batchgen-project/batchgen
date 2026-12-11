@@ -1,5 +1,4 @@
 import ast
-import functools
 from dataclasses import FrozenInstanceError, fields
 from inspect import Parameter, getsource, signature
 from pathlib import Path
@@ -11,11 +10,12 @@ from unittest.mock import Mock
 import pytest
 
 from batchgen.worker import decode_engine
-from batchgen.worker.decode_engine import DecodeRoundPrepOutcome, prepare_decode_round
+from batchgen.worker.decode_engine import (
+    DecodeRoundDeps,
+    DecodeRoundPrepOutcome,
+    prepare_decode_round,
+)
 from batchgen.worker.gpu_residency import GpuResidencySet
-
-_WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
-
 
 _ENGINE_SOURCE = Path(decode_engine.__file__).resolve()
 
@@ -26,67 +26,6 @@ def _run_decoupled_gpu_decode_ast():
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
     )
-
-
-def _compile_run_decoupled_gpu_decode(**overrides):
-    fn_ast = _run_decoupled_gpu_decode_ast()
-    mod = ast.Module(body=[fn_ast], type_ignores=[])
-    ast.fix_missing_locations(mod)
-    ns = {
-        "functools": functools,
-        "torch": decode_engine.torch,
-        "Any": object,
-        "List": list,
-        "DecoupledDecodeContext": decode_engine.DecoupledDecodeContext,
-        "DecoupledDecodeCallbacks": decode_engine.DecoupledDecodeCallbacks,
-        "DecoupledDecodeOutcome": decode_engine.DecoupledDecodeOutcome,
-        "prepare_decode_round": decode_engine.prepare_decode_round,
-        "initialize_decode_round_observability": decode_engine.initialize_decode_round_observability,
-    }
-    ns.update(overrides)
-    exec(compile(mod, str(_ENGINE_SOURCE), "exec"), ns)
-    raw = ns["run_decoupled_gpu_decode"]
-
-    class _LazyCtx:
-        def __init__(self, worker):
-            self._w = worker
-            self._req = dict(decode_engine.DecoupledDecodeContext._REQUIRED_ATTRS)
-            self._opt = {f: (a, d) for f, a, d in decode_engine.DecoupledDecodeContext._OPTIONAL_ATTRS}
-
-        def __getattr__(self, name):
-            if name in self._req:
-                return getattr(self._w, self._req[name])
-            if name in self._opt:
-                attr, default = self._opt[name]
-                return getattr(self._w, attr, default)
-            raise AttributeError(name)
-
-    class _LazyCbs:
-        def __init__(self, worker):
-            self._w = worker
-            self._methods = dict(decode_engine.DecoupledDecodeCallbacks._METHOD_ATTRS)
-
-        def on_round_obs_ready(self, sc):
-            self._w._decode_tokens_unread = False
-            self._w._step_counters = sc
-
-        def on_cohort_shutdown(self, task):
-            self._w._cohort_shutdown_observed = True
-            self._w._quiesce_decode_for_cohort_shutdown(task)
-
-        def __getattr__(self, name):
-            if name in self._methods:
-                return getattr(self._w, self._methods[name])
-            raise AttributeError(name)
-
-    def _adapter(worker, decode_uuids, batch, new_tokens, past_key_states=None, past_value_states=None, scale_dict=None, *, profile_capture):
-        return raw(
-            _LazyCtx(worker), _LazyCbs(worker), decode_uuids, batch, new_tokens,
-            past_key_states=past_key_states, past_value_states=past_value_states,
-            scale_dict=scale_dict, profile_capture=profile_capture,
-        )
-
-    return _adapter
 
 
 class RecordingMap(dict):
@@ -187,75 +126,130 @@ def test_prepare_decode_round_contract_and_ordered_row_validation():
 
 
 COUNTER_DEFAULTS = {
-    "_cumulative_decode_iterations": 0,
-    "_cumulative_decode_boundaries": 0,
-    "_cumulative_boundary_ms": 0.0,
-    "_cumulative_forward_ms": 0.0,
+    "cumulative_decode_iterations": 0,
+    "cumulative_decode_boundaries": 0,
+    "cumulative_boundary_ms": 0.0,
+    "cumulative_forward_ms": 0.0,
 }
-KV_APPEND_LISTS = ("_pending_kv_append_tasks", "_pending_kv_append_tensors")
-PREP_WORKER_INPUTS = ("_local_to_uuid_map", "_sequences_with_gpu_kv")
 
 
-class RecordingWorker(SimpleNamespace):
+class RecordingDecodeState(SimpleNamespace):
+    """Single-writer decode_state fake tracing counter reads and stores."""
+
     def __getattribute__(self, name):
-        if name in COUNTER_DEFAULTS or name in PREP_WORKER_INPUTS:
+        if name in COUNTER_DEFAULTS:
             self.trace.append(("read", name))
         return super().__getattribute__(name)
 
     def __setattr__(self, name, value):
-        if name in COUNTER_DEFAULTS or name in KV_APPEND_LISTS or name in (
-            "_decode_tokens_unread", "_step_counters",
-        ):
+        if name in COUNTER_DEFAULTS or name == "step_counters":
             self.trace.append(("store", name, value))
         super().__setattr__(name, value)
+
+    def update_batch_sizing(self, *, tokens_unread):
+        self.trace.append(("store", "tokens_unread", tokens_unread))
+        super().__setattr__("decode_tokens_unread", tokens_unread)
+
+
+class RecordingSeqTable(SimpleNamespace):
+    def __getattribute__(self, name):
+        if name == "local_to_uuid":
+            self.trace.append(("read", "local_to_uuid"))
+        return super().__getattribute__(name)
+
+
+class RecordingKVState(SimpleNamespace):
+    def __getattribute__(self, name):
+        if name == "sequences_with_gpu_kv":
+            self.trace.append(("read", "sequences_with_gpu_kv"))
+        return super().__getattribute__(name)
 
 
 class EntrySentinel(Exception):
     pass
 
 
+def make_deps(**overrides):
+    """A real frozen DecodeRoundDeps over namespace fakes."""
+    values = dict(
+        rank_ctx=SimpleNamespace(rank=1, local_rank=0, world_size=1, node_id=0,
+                                 decode_group_size=1, owns_host_kv=False),
+        torch_device="cuda:0",
+        decision_interval=50,
+        model=SimpleNamespace(parameters=Mock()),
+        model_config=SimpleNamespace(),
+        engine_config=SimpleNamespace(),
+        parallel_manager=SimpleNamespace(decode_step_graph=None),
+        core_engine=SimpleNamespace(),
+        global_batch=SimpleNamespace(),
+        query_book=SimpleNamespace(),
+        admission_queue=SimpleNamespace(),
+        phase_ctx=SimpleNamespace(),
+        decode_state=SimpleNamespace(),
+        kv_state=SimpleNamespace(),
+        graph_runtime=SimpleNamespace(
+            criticality_probe=None, cuda_graph_adapter=None, criticality_probe_request=None,
+        ),
+        phase_runtime=SimpleNamespace(),
+        seq_table=SimpleNamespace(),
+        traj_store=SimpleNamespace(),
+        prefix_reuse=SimpleNamespace(),
+        async_dma=SimpleNamespace(),
+        kv_engine=SimpleNamespace(),
+        rank_sync=SimpleNamespace(),
+        obs=SimpleNamespace(),
+        lifecycle=SimpleNamespace(),
+        weight_passes=SimpleNamespace(),
+        boundary_planner=SimpleNamespace(),
+        boundary_executor=SimpleNamespace(),
+        quiesce_decode=Mock(),
+        sync_seq_metadata_collective=Mock(),
+        host_kv_owner_reports=Mock(),
+        boundary_timing_factory=Mock(),
+        completion_ctx=SimpleNamespace(),
+        completion_outlet_factory=Mock(),
+        phase_state_mod=SimpleNamespace(),
+        attn_wrapper=SimpleNamespace(),
+        attn_wrapper_base=SimpleNamespace(),
+        decode_model_forward=Mock(),
+        select_decode_tokens=Mock(),
+        poll_admissions=Mock(),
+        read_debug_values=Mock(),
+    )
+    values.update(overrides)
+    return DecodeRoundDeps(**values)
+
+
 @pytest.fixture
 def round_entry(monkeypatch):
     from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+
     trace = []
     stop_at_watchdog = EntrySentinel()
     step_counters = object()
     async_dma = DecodeRoundAsyncChannel()
-    worker = RecordingWorker(
+    decode_state = RecordingDecodeState(
         trace=trace,
-        gpu_paged_kv_cache_manager=object(),
-        core_engine=SimpleNamespace(),
-        _graph=SimpleNamespace(cuda_graph_adapter=None),
-        _async_dma=async_dma,
-        _ensure_async_dma=lambda: async_dma,
-        _decode_tokens_unread=True,
-        _cumulative_decode_iterations=0,
-        _cumulative_decode_boundaries=0,
-        _cumulative_boundary_ms=0.0,
-        _cumulative_forward_ms=0.0,
-        rank=1,
-        torch_device="cuda:0",
-        model=SimpleNamespace(parameters=Mock()),
-        _host_capacity_due_all_ranks=Mock(),
-        _sync_decode_moe_rank_counts=Mock(),
-        enable_decode_watchdog=Mock(side_effect=stop_at_watchdog),
+        decode_tokens_unread=True,
+        step_counters=None,
+        **COUNTER_DEFAULTS,
     )
     entry = SimpleNamespace(
-        trace=trace, worker=worker, async_dma=async_dma,
+        trace=trace, decode_state=decode_state, async_dma=async_dma,
         stop_at_watchdog=stop_at_watchdog,
         step_counters=step_counters, binder_error=None, cuda_available=False,
     )
 
-    def bind(*args):
+    def bind(deps, *args):
         trace.append(("binder",))
         if entry.binder_error is not None:
             raise entry.binder_error
 
     def prepare(**kwargs):
         trace.append(("prepare",))
-        assert kwargs["batch"] is worker.global_batch
-        assert kwargs["local_to_uuid_map"] is vars(worker)["_local_to_uuid_map"]
-        assert kwargs["sequences_with_gpu_kv"] is vars(worker)["_sequences_with_gpu_kv"]
+        assert kwargs["batch"] is entry.batch
+        assert kwargs["local_to_uuid_map"] is entry.mapping
+        assert kwargs["sequences_with_gpu_kv"] is entry.owner
         entry.prep_outcome = prepare_decode_round(**kwargs)
         return entry.prep_outcome
 
@@ -270,24 +264,41 @@ def round_entry(monkeypatch):
     def observe(**kwargs):
         trace.append(("observability",))
         entry.obs_inputs = kwargs
-        assert worker._decode_tokens_unread is True
+        assert vars(decode_state)["decode_tokens_unread"] is True
         return Mock(step_counters=step_counters)
 
+    monkeypatch.setattr(decode_engine, "bind_decode_entry_model_state", bind)
+    monkeypatch.setattr(decode_engine, "prepare_decode_round", prepare)
+    monkeypatch.setattr(decode_engine, "initialize_decode_round_observability", observe)
+    monkeypatch.setattr(
+        decode_engine, "decode_profile_capture_state",
+        lambda deps: Mock(log_suffix=""),
+    )
+    monkeypatch.setattr(
+        decode_engine, "torch",
+        SimpleNamespace(
+            cuda=SimpleNamespace(is_available=is_available, mem_get_info=mem_get_info)
+        ),
+    )
+
     def run(batch, mapping, owner):
-        worker.global_batch = batch
-        worker._local_to_uuid_map = mapping
-        worker._sequences_with_gpu_kv = owner
-        worker._bind_decode_entry_model_state = bind
-        worker._read_decode_step_graph = Mock()
-        run_fn = _compile_run_decoupled_gpu_decode(
-            prepare_decode_round=prepare,
-            initialize_decode_round_observability=observe,
-            torch=SimpleNamespace(
-                cuda=SimpleNamespace(is_available=is_available, mem_get_info=mem_get_info)
+        entry.batch, entry.mapping, entry.owner = batch, mapping, owner
+        deps = make_deps(
+            decode_state=decode_state,
+            async_dma=async_dma,
+            seq_table=RecordingSeqTable(trace=trace, local_to_uuid=mapping),
+            kv_state=RecordingKVState(
+                trace=trace,
+                gpu_paged_kv_cache_manager=object(),
+                sequences_with_gpu_kv=owner,
+            ),
+            lifecycle=SimpleNamespace(
+                enable_decode_watchdog=Mock(side_effect=stop_at_watchdog),
             ),
         )
-        run_fn(
-            worker, ["unrelated-decode-uuid"], batch, object(), profile_capture=object(),
+        entry.deps = deps
+        decode_engine.run_decoupled_gpu_decode(
+            deps, ["unrelated-decode-uuid"], batch, object(),
         )
 
     entry.run = run
@@ -296,8 +307,8 @@ def round_entry(monkeypatch):
 
 ENTRY_START = [
     ("binder",),
-    ("read", "_local_to_uuid_map"),
-    ("read", "_sequences_with_gpu_kv"),
+    ("read", "local_to_uuid"),
+    ("read", "sequences_with_gpu_kv"),
     ("prepare",),
 ]
 
@@ -326,8 +337,8 @@ def test_empty_batch_defers_device_memory_query(round_entry, cuda_available):
         ("cuda_available",),
         *(("read", name) for name in COUNTER_DEFAULTS),
         ("observability",),
-        ("store", "_decode_tokens_unread", False),
-        ("store", "_step_counters", round_entry.step_counters),
+        ("store", "tokens_unread", 0),
+        ("store", "step_counters", round_entry.step_counters),
     ]
 
     query = round_entry.obs_inputs["device_memory_query"]
@@ -341,9 +352,9 @@ def test_empty_batch_defers_device_memory_query(round_entry, cuda_available):
 
 @pytest.mark.parametrize("counters_present", [False, True])
 def test_caller_validates_batch_before_checking_and_publishing_counters(round_entry, counters_present):
-    worker_state = vars(round_entry.worker)
+    state = vars(round_entry.decode_state)
     if counters_present:
-        worker_state.update(zip(COUNTER_DEFAULTS, (8, 2, 12.5, None)))
+        state.update(zip(COUNTER_DEFAULTS, (8, 2, 12.5, None)))
         expected_counters = (8, 2, 12.5, None)
     else:
         expected_counters = (0, 0, 0.0, 0.0)
@@ -358,12 +369,12 @@ def test_caller_validates_batch_before_checking_and_publishing_counters(round_en
         ("cuda_available",),
         *(("read", name) for name in COUNTER_DEFAULTS),
         ("observability",),
-        ("store", "_decode_tokens_unread", False),
-        ("store", "_step_counters", round_entry.step_counters),
+        ("store", "tokens_unread", 0),
+        ("store", "step_counters", round_entry.step_counters),
     ]
-    assert tuple(worker_state[name] for name in COUNTER_DEFAULTS) == expected_counters
-    assert tuple(round_entry.obs_inputs[name[1:]] for name in COUNTER_DEFAULTS) == expected_counters
-    assert worker_state["_step_counters"] is round_entry.step_counters
+    assert tuple(state[name] for name in COUNTER_DEFAULTS) == expected_counters
+    assert tuple(round_entry.obs_inputs[name] for name in COUNTER_DEFAULTS) == expected_counters
+    assert state["step_counters"] is round_entry.step_counters
     assert set(owner) == {"resident", "fresh"}
 
 
@@ -442,53 +453,52 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         index for index, stmt in enumerate(run.body)
         if isinstance(stmt, ast.Assign) and stmt.value is prep_call
     )
-    assert_statements_match(run.body[prep_index - 6:prep_index + 13], """
-        gpu_manager = ctx.gpu_paged_kv_cache_manager
+    assert_statements_match(run.body[prep_index - 7:prep_index + 9], """
+        profile_capture = decode_profile_capture_state(deps)
+        gpu_manager = deps.kv_state.gpu_paged_kv_cache_manager
         if gpu_manager is None:
-            gpu_manager = getattr(ctx.core_engine, "gpu_paged_kv_manager", None)
-        worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
-        cbs.bind_decode_entry_model_state(
-            gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
+            gpu_manager = getattr(deps.core_engine, "gpu_paged_kv_manager", None)
+        worker_view = getattr(deps.core_engine, "host_paged_kv_worker_view", None)
+        bind_decode_entry_model_state(
+            deps, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
         )
-        async_dma = cbs.ensure_async_dma()
+        async_dma = deps.async_dma
         async_dma.reset_round()
         _prep_out = prepare_decode_round(
             batch=batch,
-            local_to_uuid_map=ctx.local_to_uuid_map,
-            sequences_with_gpu_kv=ctx.sequences_with_gpu_kv,
+            local_to_uuid_map=deps.seq_table.local_to_uuid,
+            sequences_with_gpu_kv=deps.kv_state.sequences_with_gpu_kv,
         )
         pending_async_task = _prep_out.pending_async_task
         pending_load_uuids = _prep_out.pending_load_uuids
         pending_load_local = _prep_out.pending_load_local
         pending_load_global = _prep_out.pending_load_global
         _dev_mem_query = (
-            functools.partial(torch.cuda.mem_get_info, ctx.torch_device)
+            functools.partial(torch.cuda.mem_get_info, deps.torch_device)
             if torch.cuda.is_available()
             else None
         )
-        cumulative_decode_iterations = ctx.cumulative_decode_iterations
-        cumulative_decode_boundaries = ctx.cumulative_decode_boundaries
-        cumulative_boundary_ms = ctx.cumulative_boundary_ms
-        cumulative_forward_ms = ctx.cumulative_forward_ms
         _obs_out = initialize_decode_round_observability(
-            rank=ctx.rank,
+            rank=deps.rank_ctx.rank,
             batch=batch,
-            global_batch=ctx.global_batch,
-            cumulative_decode_iterations=cumulative_decode_iterations,
-            cumulative_decode_boundaries=cumulative_decode_boundaries,
-            cumulative_boundary_ms=cumulative_boundary_ms,
-            cumulative_forward_ms=cumulative_forward_ms,
-            host_capacity_due_all_ranks=cbs.host_capacity_due_all_ranks,
-            sync_decode_moe_rank_counts=cbs.sync_decode_moe_rank_counts,
-            model_parameters=ctx.model.parameters,
-            torch_device=ctx.torch_device,
+            global_batch=deps.global_batch,
+            cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
+            cumulative_decode_boundaries=deps.decode_state.cumulative_decode_boundaries,
+            cumulative_boundary_ms=deps.decode_state.cumulative_boundary_ms,
+            cumulative_forward_ms=deps.decode_state.cumulative_forward_ms,
+            host_capacity_due_all_ranks=functools.partial(host_capacity_due_all_ranks, deps),
+            sync_decode_moe_rank_counts=functools.partial(
+                sync_decode_moe_rank_counts_for_round, deps
+            ),
+            model_parameters=deps.model.parameters,
+            torch_device=deps.torch_device,
             device_memory_query=_dev_mem_query,
-            step_counters=ctx.step_counters,
-            probe=ctx.criticality_probe,
-            probe_adapter=ctx.graph.cuda_graph_adapter,
-            probe_round_request=ctx.criticality_probe_request,
-            read_decode_step_graph=cbs.read_decode_step_graph,
+            step_counters=deps.decode_state.step_counters or None,
+            probe=deps.graph_runtime.criticality_probe,
+            probe_adapter=deps.graph_runtime.cuda_graph_adapter,
+            probe_round_request=deps.graph_runtime.criticality_probe_request,
+            read_decode_step_graph=functools.partial(read_decode_step_graph, deps),
         )
-        cbs.on_round_obs_ready(_obs_out.step_counters)
+        publish_decode_round_obs(deps, _obs_out.step_counters)
         local_iteration = _obs_out.local_iteration
     """)

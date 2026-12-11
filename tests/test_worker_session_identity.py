@@ -22,17 +22,14 @@ import torch
 
 from batchgen.query_book import release_query_book_slot
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
+from batchgen.worker.admission.intake import IntakePolicy
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
 from batchgen.worker.completion import CompletionContext, CompletionOutlet
-from tests.worker.worker_fakes import (
-    attach_identity,
-    attach_prefix_state,
-    attach_trajectory_state,
-)
-from tests.worker_method_source import (
-    load_worker_functions,
-    load_worker_methods,
-)
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
+from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.trajectory_store import TrajectoryStore
 
 # What the other rank contributes to the next all_gather_object.
 _PEER = {"payload": {}}
@@ -44,21 +41,6 @@ def _all_gather_object(output, local):
         return _DIST_OVERRIDE["fn"](output, local)
     output[0] = local
     output[1] = _PEER["payload"]
-
-
-_METHODS = load_worker_methods(
-    ["_admit_sequences_from_message", "_owns_host_kv", "_decode_attn_tp_size"],
-    {
-        "SequenceEntry": SequenceEntry,
-        "logging": logging,
-        "time": time,
-        "release_query_book_slot": release_query_book_slot,
-        "_release_tokenizer_arenas": lambda **_: None,
-        "_admitted_prompt_ids": load_worker_functions(
-            ["_admitted_prompt_ids"], {"np": np, "torch": torch},
-        )["_admitted_prompt_ids"],
-    },
-)
 
 
 def _ids(length):
@@ -85,30 +67,46 @@ class _Worker:
     world_size = 2
     max_input_length = 1 << 20
     max_decoding_length = 64
-    _admit_sequences_from_message = _METHODS["_admit_sequences_from_message"]
-    _owns_host_kv = _METHODS["_owns_host_kv"]
-    _decode_attn_tp_size = _METHODS["_decode_attn_tp_size"]
 
     def __init__(self, rank, owner_rank=0, attn_tp_size=1):
+        self.rank = rank
         self.owner_rank = owner_rank
         self.parallel_manager = SimpleNamespace(attn_tp_size=attn_tp_size)
         self.global_batch = SequenceBatch()
-        from batchgen.worker.decode_state import DecodeRuntimeState
-        self._decode_state = DecodeRuntimeState()
-        attach_identity(self, rank=rank, world_size=self.world_size,
-                        local_world_size=self.world_size,
-                        decode_group_size=attn_tp_size)
-        attach_trajectory_state(self)
-        attach_prefix_state(self)
+        self.decode_state = DecodeRuntimeState()
+        self.rank_ctx = RankContext(
+            rank=rank,
+            world_size=self.world_size,
+            local_rank=rank % self.world_size,
+            local_world_size=self.world_size,
+            decode_group_size=attn_tp_size,
+        )
+        self.seq_table = SequenceTable()
+        self._traj = TrajectoryStore()
         self._traj.trajectory_book = _StubTrajectoryBook()
+        self._prefix = PrefixReuseState(rank=rank, world_size=self.world_size)
         self.query_book = {}
-        self._prefix.prefix_sequence_states = {}
         self._response_queue = queue.Queue() if rank == 0 else None
         self.tokenizer = _StubTokenizer()
         self.eos_token_ids = frozenset()
         self.pad_token_id = 0
         self.detokenization_include_special_tokens = False
         self.model_context_length = 4096
+
+    def _admit_sequences_from_message(self, msg: dict) -> None:
+        IntakePolicy.admit_sequences_from_message(
+            None,
+            msg,
+            rank_ctx=self.rank_ctx,
+            pool=self.global_batch,
+            seq_table=self.seq_table,
+            traj_store=self._traj,
+            prefix_reuse=self._prefix,
+            decode_state=self.decode_state,
+            model_context_length=self.model_context_length,
+            bind_prompts=self._bind_admitted_prompts,
+            build_local_query_book=self._build_local_query_book_for_admitted,
+        )
 
     def _outlet(self) -> CompletionOutlet:
         decode_ctx = SimpleNamespace(

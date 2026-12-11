@@ -522,3 +522,101 @@ def test_page_table_failure_after_launch_preserves_task_and_pointers(monkeypatch
         _apply(h, _decisions(active_uuids=[UUID_A], new_load_uuids=[UUID_B]))
     assert h.async_dma.pending_async_load_task is task
     assert h.async_dma.async_load_tensors[:2] == (keys, values)
+
+
+def test_page_boundary_fast_direct_owners_checks_unread_and_advances_boundary_count(monkeypatch):
+    from batchgen.worker.admission.boundary_executor import page_boundary_fast
+    from batchgen.worker.decode_state import DecodeRuntimeState
+    from batchgen.worker.deferred_readback import DeferredTokenReadbackError
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+    from batchgen.worker.phase_runtime import PhaseRuntime
+    import batchgen.worker.decode_engine as decode_engine_module
+
+    h = _harness(monkeypatch)
+    h.gpu.page_table_gpu_table = None
+    h.gpu.page_table_slot_order = None
+    monkeypatch.setattr(decode_engine_module, "dist", h.dist)
+    decode_state = DecodeRuntimeState()
+    kv_state = KVCapacityState(gpu_residency_set=h.ctx.gpu_resident)
+    kv_state.update_host_kv_views(worker_view=h.view)
+    kv_state.update_gpu_pool_state(manager=h.gpu)
+    phase_runtime = PhaseRuntime()
+
+    kv_engine = SimpleNamespace(
+        _wait_pending_kv_append_tasks=lambda ctx, *, async_dma, **kw: 0,
+        _finalize_async_load_minimal=lambda *a, **kw: ([], []),
+        rebuild_page_table_for_batch=lambda *a, **kw: None,
+        _get_effective_chunk_size=lambda ctx: PAGE,
+        _check_host_kv_watermark_trigger=lambda **kw: False,
+        _get_host_kv_utilization=lambda ctx: {},
+        _credit_reclaimable_prefix_pages=lambda ctx, stats: stats,
+    )
+    rank_sync = SimpleNamespace(
+        sync_decode_moe_rank_counts=lambda ctx, batch, *, reason, decode_state: 0
+    )
+    planner = SimpleNamespace(
+        plan=lambda ctx, is_done, max_bsz, uuids, gpu, timing, t0, **kw: (
+            _decisions(active_uuids=[UUID_A], decode_uuids_final=[UUID_A]),
+            {},
+            h.view,
+            PAGE,
+            t0,
+        )
+    )
+    completion = CompletionIO(
+        gather_completed_tokens=h.completion.gather,
+        report_completion=h.completion.report,
+    )
+
+    # Unread deferred tokens fail loud directly off decode_state.
+    decode_state.decode_tokens_unread = True
+    with pytest.raises(DeferredTokenReadbackError, match="sampled-token readback"):
+        page_boundary_fast(
+            h.ctx,
+            [UUID_A],
+            [h.table.uuid_to_local[UUID_A]],
+            h.gpu,
+            None,
+            [],
+            [],
+            [],
+            timing=FastBoundaryTimingStats(),
+            decode_state=decode_state,
+            kv_state=kv_state,
+            async_dma=h.async_dma,
+            rank_sync=rank_sync,
+            kv_engine=kv_engine,
+            phase_runtime=phase_runtime,
+            boundary_planner=planner,
+            boundary_executor=BoundaryExecutor(),
+            completion=completion,
+            is_sequence_completed=lambda _s: False,
+        )
+
+    # Clear unread flag -> runs full direct-owner path and increments boundary_count.
+    decode_state.decode_tokens_unread = False
+    assert decode_state.boundary_count == 0
+    out = page_boundary_fast(
+        h.ctx,
+        [UUID_A],
+        [h.table.uuid_to_local[UUID_A]],
+        h.gpu,
+        None,
+        [],
+        [],
+        [],
+        timing=FastBoundaryTimingStats(),
+        decode_state=decode_state,
+        kv_state=kv_state,
+        async_dma=h.async_dma,
+        rank_sync=rank_sync,
+        kv_engine=kv_engine,
+        phase_runtime=phase_runtime,
+        boundary_planner=planner,
+        boundary_executor=BoundaryExecutor(),
+        completion=completion,
+        is_sequence_completed=lambda _s: False,
+    )
+    assert out[0] == [UUID_A]
+    assert out[7] is False
+    assert decode_state.boundary_count == 1
