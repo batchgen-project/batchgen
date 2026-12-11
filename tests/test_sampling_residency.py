@@ -75,6 +75,7 @@ def _worker_methods(decode_assert: bool = False):
             "_decode_batch_all_greedy",
             "_select_tokens",
             "_select_tokens_resident",
+            "_sample_token_ids",
             "_bump_decode_row_epoch",
         ],
         {

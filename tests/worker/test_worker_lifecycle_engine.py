@@ -500,6 +500,67 @@ def test_unregister_fp8_weights_walks_attention_experts_and_cleanup():
         assert layer.mlp.cleaned == 1
 
 
+def test_unregister_fp8_weights_handles_fused_and_absent_experts():
+    cleaned = []
+    fused_layer = SimpleNamespace(
+        self_attn=SimpleNamespace(),
+        mlp=SimpleNamespace(
+            shared_experts=SimpleNamespace(),
+            experts=SimpleNamespace(),  # non-subscriptable fused expert holder
+            cleanup=lambda: cleaned.append("fused"),
+        ),
+    )
+    absent_layer = SimpleNamespace(
+        self_attn=SimpleNamespace(),
+        mlp=SimpleNamespace(
+            shared_experts=SimpleNamespace(),
+            cleanup=lambda: cleaned.append("absent"),
+        ),
+    )
+    model = SimpleNamespace(model=SimpleNamespace(layers=[fused_layer, absent_layer]))
+    unregister_fp8_weights(
+        model=model,
+        loaded_model_config=SimpleNamespace(first_k_dense_replace=0, quantization="fp8"),
+        model_config=SimpleNamespace(num_local_experts=8),
+    )
+    assert cleaned == ["fused", "absent"]
+
+
+def test_unregister_fp8_weights_handles_module_dict_experts():
+    import torch.nn as nn
+
+    class _TrackedExpert(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.unregistered = 0
+
+        def _unregister_fp8_weights(self):
+            self.unregistered += 1
+
+    e0, e1 = _TrackedExpert(), _TrackedExpert()
+    empty_dict_layer = SimpleNamespace(
+        self_attn=SimpleNamespace(),
+        mlp=SimpleNamespace(
+            shared_experts=SimpleNamespace(),
+            experts=nn.ModuleDict(),
+        ),
+    )
+    keyed_dict_layer = SimpleNamespace(
+        self_attn=SimpleNamespace(),
+        mlp=SimpleNamespace(
+            shared_experts=SimpleNamespace(),
+            experts=nn.ModuleDict({"0": e0, "1": e1}),
+        ),
+    )
+    model = SimpleNamespace(model=SimpleNamespace(layers=[empty_dict_layer, keyed_dict_layer]))
+    unregister_fp8_weights(
+        model=model,
+        loaded_model_config=SimpleNamespace(first_k_dense_replace=0, quantization="fp8"),
+        model_config=SimpleNamespace(num_local_experts=8),
+    )
+    assert (e0.unregistered, e1.unregistered) == (1, 1)
+
+
 def test_release_decode_graph_state_resets_the_handed_object_and_returns_the_probe():
     graph = GraphRuntime()
     released = []
