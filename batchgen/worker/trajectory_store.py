@@ -38,6 +38,13 @@ MODULE_CONTRACT = {
         "TrajectoryStore.trajectory_arena_payload",
         "TrajectoryStore.trajectory_mirrored_restores",
         "TrajectoryStore.trajectory_session_groups",
+        "TrajectoryStore.kda_record_map_memfd_identity",
+        "TrajectoryStore.buffer_pool",
+        "TrajectoryStore.buffer_pool_generation",
+        "TrajectoryStore.retired_buffer_pools",
+        "TrajectoryStore.query_book_shm_prefix",
+        "TrajectoryStore.max_pool_size",
+        "TrajectoryStore.input_ids_pool_size_gb",
     ),
     "allowed_collaborators": (
         "batchgen.kv_cache.dual_host_kv_coordinator",
@@ -80,6 +87,13 @@ class TrajectoryStore:
         self.trajectory_arena_payload = {}
         self.trajectory_mirrored_restores = {}
         self.trajectory_session_groups = None
+        self.kda_record_map_memfd_identity = None
+        self.buffer_pool = None
+        self.buffer_pool_generation = 0
+        self.retired_buffer_pools = []
+        self.query_book_shm_prefix = None
+        self.max_pool_size = 0
+        self.input_ids_pool_size_gb = 0.0
         # Kept as a field rather than a module import so flag-off construction
         # does not load the optional frontier implementation.
         try:
@@ -90,10 +104,31 @@ class TrajectoryStore:
 
     # ------------------------------ token-book accessors -----------------
 
-    def install_book(self, *, book, memfd) -> None:
-        """Bind the node-shared trajectory book and its backing memfd."""
-        self.trajectory_memfd = memfd
-        self.trajectory_book = book
+    def update_trajectory_buffer_state(
+        self,
+        *,
+        kda_record_map_memfd_identity: Optional[Any] = None,
+        buffer_pool: Optional[Any] = None,
+        buffer_pool_generation: Optional[int] = None,
+        retired_buffer_pools: Optional[list] = None,
+        query_book_shm_prefix: Optional[str] = None,
+        max_pool_size: Optional[int] = None,
+        input_ids_pool_size_gb: Optional[float] = None,
+    ) -> None:
+        if kda_record_map_memfd_identity is not None:
+            self.kda_record_map_memfd_identity = kda_record_map_memfd_identity
+        if buffer_pool is not None:
+            self.buffer_pool = buffer_pool
+        if buffer_pool_generation is not None:
+            self.buffer_pool_generation = int(buffer_pool_generation)
+        if retired_buffer_pools is not None:
+            self.retired_buffer_pools = list(retired_buffer_pools)
+        if query_book_shm_prefix is not None:
+            self.query_book_shm_prefix = str(query_book_shm_prefix)
+        if max_pool_size is not None:
+            self.max_pool_size = int(max_pool_size)
+        if input_ids_pool_size_gb is not None:
+            self.input_ids_pool_size_gb = float(input_ids_pool_size_gb)
 
     def record_capacity_signature(self, signature) -> bool:
         """Store a new capacity signature; return False when unchanged."""

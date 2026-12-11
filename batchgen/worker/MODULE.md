@@ -31,6 +31,9 @@ state across module boundaries.
 | Phase-scoped decode context lifecycle & GPU-KV rebind / active-phase invariants | `batchgen/worker/phase_runtime.py` | `phase` | Single writer of `held_decode_phase_context`; refuses mid-phase GPU-KV rebind |
 | Frozen admission context bundles (`RankFacts`, `SchedulingState`, `DecodePhaseContext`, `PrefillPhaseContext`) | `batchgen/worker/admission/context.py` | `phase` | Frozen dataclasses; no behavior |
 | Rank-local GPU KV residency set (`mark_resident`, `drop`, `drop_all`) | `batchgen/worker/gpu_residency.py` | `phase` | Single writer of GPU-resident sequence UUIDs |
+| GPU/host KV capacity sizing, watermarks, migration, and host-KV page states | `batchgen/worker/kv_capacity_state.py` | `process` | Single writer of KVCapacityState |
+| Rank-local prefill wave, admission selection, pool configuration, and weight stream fingerprint state | `batchgen/worker/prefill_state.py` | `phase` | Single writer of PrefillRuntimeState |
+| Rank-local round-scoped decode counters, active batch sizing, rank sync widths, replay metadata, and staging buffers | `batchgen/worker/decode_state.py` | `round` | Single writer of DecodeRuntimeState |
 | Serve-group (`G>1`) host-KV, prefix-state, segment, KDA record, and trajectory mirror collective | `batchgen/worker/prefill_mirror.py` | `phase` | CPU-importable; unconditional `all_gather_object` outside leader branch |
 | Prefill wave planning, pool construction, chunk execution, prepacked prefill driver | `batchgen/worker/prefill_engine.py` | `stateless` | Stateless engine over frozen contexts + explicit collaborators |
 | GPU/host KV capacity sizing, watermarks, migration planning/execution, host-KV reclaim | `batchgen/worker/kv_capacity_engine.py` | `stateless` | Receives `pool_segment_pages` by value (`Prefill <-> KV` cycle eliminated) |
@@ -63,6 +66,7 @@ state across module boundaries.
 | Lock-free shared startup phase reporter & watchdog | `batchgen/worker/startup_phases.py` | `process` | Shared between server and workers |
 | Startup decode transient device memory measurement (`StartupTransient`) | `batchgen/worker/startup_transient.py` | `process` | Measured once at startup |
 | Continuous-decode forward CUDA-event timing ring (`ForwardEventRing`) | `batchgen/worker/step_timing.py` | `round` | Drives rank-0 decode heartbeat timing |
+| Streamed weight-pass scope lifecycle, carry-over, abort, and per-scope totals (`WeightPasses`) | `batchgen/worker/weight_passes.py` | `process` | Pure Python owner of `WeightPasses` / `_WeightPasses`; zero model names |
 
 ## Boundary Rules (Enforced Statically)
 

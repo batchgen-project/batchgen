@@ -26,6 +26,11 @@ MODULE_CONTRACT = {
         "PrefixReuseState.active_prefix_materializations",
         "PrefixReuseState.shared_prefix_credit_applied",
         "PrefixReuseState.shared_prefix_credit_suspended",
+        "PrefixReuseState.prefix_cache_coordinator",
+        "PrefixReuseState.prefix_cache_debug_stats",
+        "PrefixReuseState.prefix_cache_runtime_config",
+        "PrefixReuseState.shared_prefix_admission",
+        "PrefixReuseState.prefix_rank_cost_profiles",
     ),
     "allowed_collaborators": (
         "batchgen.prefix_reuse.commit",
@@ -90,10 +95,35 @@ class PrefixReuseState:
         # prompt, not of the round: recomputing it on every scheduler iteration
         # would re-hash the whole candidate set each time.
         self.prefix_page_digest_cache = {}
+        self.prefix_cache_coordinator = None
+        self.prefix_cache_debug_stats = {}
+        self.prefix_cache_runtime_config = None
+        self.shared_prefix_admission = None
+        self.prefix_rank_cost_profiles = {}
 
     def next_pool_segment_sid(self) -> int:
         self.pool_sid_counter += 1
         return -(self.rank + 1 + self.world_size * self.pool_sid_counter)
+
+    def update_prefix_cache_state(
+        self,
+        *,
+        coordinator: Optional[Any] = None,
+        debug_stats: Optional[dict] = None,
+        runtime_config: Optional[Any] = None,
+        shared_prefix_admission: Optional[Any] = None,
+        rank_cost_profiles: Optional[dict] = None,
+    ) -> None:
+        if coordinator is not None:
+            self.prefix_cache_coordinator = coordinator
+        if debug_stats is not None:
+            self.prefix_cache_debug_stats = dict(debug_stats)
+        if runtime_config is not None:
+            self.prefix_cache_runtime_config = runtime_config
+        if shared_prefix_admission is not None:
+            self.shared_prefix_admission = shared_prefix_admission
+        if rank_cost_profiles is not None:
+            self.prefix_rank_cost_profiles = dict(rank_cost_profiles)
 
     @staticmethod
     def new_sequence_state(**kwargs):

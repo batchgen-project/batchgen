@@ -25,6 +25,9 @@ MODULE_CONTRACT = {
         "CrossNodeTransport.plan",
         "CrossNodeTransport.thread",
         "CrossNodeTransport.stop_event",
+        "CrossNodeTransport.replica_block_cache",
+        "CrossNodeTransport.replica_plan_installed",
+        "CrossNodeTransport.weight_copy_task",
     ),
     "allowed_collaborators": (
         "batchgen.native_loader",
@@ -530,12 +533,35 @@ def _install_replica_transport(
 
 
 class CrossNodeTransport:
-    """Own the installed broadcast plan and its completion thread."""
+    """Own the installed broadcast plan, replica transport state, and completion thread."""
 
     def __init__(self):
         self.plan = None
         self.stop_event = None
         self.thread = None
+        self.replica_block_cache: dict = {}
+        self.replica_plan_installed: bool = False
+        self.weight_copy_task: Optional[dict] = None
+
+    def set_replica_plan_installed(self, installed: bool) -> None:
+        """Record whether the node replica weight transport plan is installed."""
+        self.replica_plan_installed = bool(installed)
+
+    def set_weight_copy_task(self, task: Optional[dict]) -> None:
+        """Bind the active phase's weight-copy task schedule."""
+        self.weight_copy_task = task
+
+    def set_replica_block_cache(self, cache: dict) -> None:
+        """Replace the geometry-keyed replica control-block cache."""
+        self.replica_block_cache = dict(cache)
+
+    def cache_replica_block(self, key: Any, entry: Any) -> None:
+        """Store one geometry-keyed replica control-block entry."""
+        self.replica_block_cache[key] = entry
+
+    def clear_replica_block_cache(self) -> None:
+        """Drop all cached replica control-block entries."""
+        self.replica_block_cache.clear()
 
     def install_plan(self, manager, task, rank, world_size, local_rank, local_world_size):
         """Derive the broadcast plan for a streamed hierarchical member."""

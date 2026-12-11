@@ -39,6 +39,10 @@ MODULE_CONTRACT = {
         "GraphRuntime.whole_model_segment_name",
         "GraphRuntime.decode_graph_captures",
         "GraphRuntime.decode_graph_span_warn_monotonic",
+        "GraphRuntime.criticality_probe",
+        "GraphRuntime.criticality_probe_recapture",
+        "GraphRuntime.criticality_probe_request",
+        "GraphRuntime.decode_graph_ladder_logged",
     ),
     "allowed_collaborators": (
         "batchgen.cuda_graph",
@@ -182,6 +186,21 @@ class GraphRuntime:
     its graph state, the counter included, across the deep free.
     """
 
+    __slots__ = (
+        "cuda_graph_manager",
+        "cuda_graph_adapter",
+        "whole_model_graph",
+        "whole_model_bucketing",
+        "whole_model_segment",
+        "whole_model_segment_name",
+        "decode_graph_captures",
+        "decode_graph_span_warn_monotonic",
+        "criticality_probe",
+        "criticality_probe_recapture",
+        "criticality_probe_request",
+        "decode_graph_ladder_logged",
+    )
+
     def __init__(self) -> None:
         # --- core manager / adapter state -------------------------------
         self.cuda_graph_manager = None
@@ -194,6 +213,10 @@ class GraphRuntime:
         self.whole_model_segment_name = None
         self.decode_graph_captures = 0
         self.decode_graph_span_warn_monotonic = None
+        self.criticality_probe = None
+        self.criticality_probe_recapture = False
+        self.criticality_probe_request = None
+        self.decode_graph_ladder_logged = False
 
     # ------------------------------------------------------------------ #
     # cuda_graph-layer constructors
@@ -210,6 +233,23 @@ class GraphRuntime:
         from batchgen.cuda_graph import CUDAGraphManager
 
         return CUDAGraphManager(bucketing, device=device)
+
+    def update_graph_state(
+        self,
+        *,
+        criticality_probe: Optional[Any] = None,
+        criticality_probe_recapture: Optional[bool] = None,
+        criticality_probe_request: Optional[Any] = None,
+        decode_graph_ladder_logged: Optional[bool] = None,
+    ) -> None:
+        if criticality_probe is not None:
+            self.criticality_probe = criticality_probe
+        if criticality_probe_recapture is not None:
+            self.criticality_probe_recapture = bool(criticality_probe_recapture)
+        if criticality_probe_request is not None:
+            self.criticality_probe_request = criticality_probe_request
+        if decode_graph_ladder_logged is not None:
+            self.decode_graph_ladder_logged = bool(decode_graph_ladder_logged)
 
     # ------------------------------------------------------------------ #
     # adapter handle & compatibility state helpers
