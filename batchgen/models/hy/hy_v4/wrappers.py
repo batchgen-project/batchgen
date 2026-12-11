@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from batchgen.models.hy.hy_v4.config import HyV4Config
+from batchgen.models.hy.hy_v4.fp8_moe import native_linear
 from batchgen.models.hy.hy_v4.model import (
     HyV4HCPre,
     HyV4IndexerProjections,
@@ -26,6 +27,7 @@ from batchgen.models.hy.hy_v4.model import (
     hy4_layer_body,
     indexer_scores,
 )
+from batchgen.models.hy.hy_v4.weight_map import attention_module_type
 from batchgen.models.wrappers import AttnWrapperBase, ExpertWrapperBase
 
 HY4_IHC_TRITON_TODO = "triton iHC kernels are pending the HY4 kernel plan"
@@ -50,9 +52,7 @@ def _validate_reference_config(config: HyV4Config) -> None:
         raise ValueError("HyV4 wrapper requires enable_ihc=True")
     if config.hc_mult != 4:
         raise ValueError(f"HyV4 wrapper requires hc_mult=4, got {config.hc_mult!r}")
-    if config.quantization == "fp8":
-        raise NotImplementedError("HyV4 wrapper quantization='fp8' is not implemented")
-    if config.quantization != "bf16":
+    if config.quantization not in ("bf16", "fp8"):
         raise ValueError(f"HyV4 wrapper: unsupported quantization={config.quantization!r}")
     if config.phase not in (None, "prefill", "decode"):
         raise ValueError(f"HyV4 wrapper: unsupported phase={config.phase!r}")
@@ -167,6 +167,10 @@ class HyV4AttnWrapper(AttnWrapperBase):
             if not name.startswith("indexer.")
             and name not in ("q_a_layernorm.weight", "kv_a_layernorm.weight")
         )
+        self.module_type = attention_module_type(model_config, layer_idx)
+        self.module_key = f"{self.module_type}_{layer_idx}"
+        if self.module_type == "attn_fp8":
+            module.o_proj.native = module.linear_gate.native = True
         self.serving_fast_path = False
         self.indexer_rope_permuted = False
         if indexer_type == "full":
@@ -818,7 +822,6 @@ class HyV4AttnWrapper(AttnWrapperBase):
         positions: torch.Tensor,
         indexer_selection: Optional[HyV4IndexerSelection],
     ) -> Tuple[torch.Tensor, None, None]:
-        from batchgen_kernels.attention.dsa.indexer_k_quant import cache_is_page_split
         from batchgen.models.hy.hy_v4.serving_attn import (
             decode_dense_mla,
             decode_sparse_mla,
@@ -829,6 +832,9 @@ class HyV4AttnWrapper(AttnWrapperBase):
             ensure_rotary_tables,
             score_decode_long_rows,
             write_decode_index_keys_fp8,
+        )
+        from batchgen_kernels.attention.dsa.indexer_k_quant import (
+            cache_is_page_split,
         )
 
         attn = self.module
@@ -1008,6 +1014,9 @@ class HyV4AttnWrapper(AttnWrapperBase):
             for name, tensor in original.items():
                 self.module.get_parameter(name).data = tensor
             self._applied_param_keys = None
+            if self.model_config.quantization == "fp8":
+                # Absorbed views belong to the current transfer lease.
+                self.module._w_uk = self.module._w_uv_t = None
             # The eager ops above enqueue their last reads on the current
             # stream, which the core uses to record its release event.
             self.core_engine.free_weights_buffer_async(self.module_key)
@@ -1073,8 +1082,11 @@ class HyV4ExpertWrapper(ExpertWrapperBase):
             raise ValueError("HyV4 expert_idx=-1 requires n_shared_experts > 0")
         if expert_idx >= 0 and not (model_config.swiglu_limit and model_config.swiglu_limit > 0):
             raise ValueError("HyV4 routed expert requires swiglu_limit > 0")
-        if is_fp8 or weight_dequant_scale:
-            raise NotImplementedError("HyV4 expert is_fp8/weight_dequant_scale is not implemented")
+        self.routed_fp8 = expert_idx >= 0 and model_config.quantization == "fp8"
+        if is_fp8 and not self.routed_fp8:
+            raise ValueError("HY4 FP8 expert flag conflicts with checkpoint precision")
+        if weight_dequant_scale:
+            raise ValueError("HY4 expert scales must be loaded with their parent weights")
         _validate_weight_source(core_engine, persistent)
         if persistent and not isinstance(module, HyV4MoE):
             raise ValueError("HyV4 persistent expert requires a loaded HyV4MoE module")
@@ -1102,6 +1114,24 @@ class HyV4ExpertWrapper(ExpertWrapperBase):
     def forward(self, hidden_states: torch.Tensor, out=None, x_fp8=None, x_scale=None) -> torch.Tensor:
         if out is not None or x_fp8 is not None or x_scale is not None:
             raise ValueError("HyV4 eager expert does not support out, x_fp8 or x_scale")
+        if self.routed_fp8:
+            if self.persistent:
+                weights = dict(self.module.experts[self.expert_idx].named_parameters())
+            else:
+                weights = self.load_weights(self.module_key)
+            try:
+                def project(name, x):
+                    return native_linear(x, types.SimpleNamespace(
+                        weight=weights[f"{name}.weight"],
+                        weight_scale_inv=weights[f"{name}.weight_scale_inv"],
+                    ))
+
+                gate = project("gate_proj", hidden_states)
+                up = project("up_proj", hidden_states)
+                return project("down_proj", clamped_swiglu(gate, up, self.model_config.swiglu_limit))
+            finally:
+                if not self.persistent:
+                    self.core_engine.free_weights_buffer_async(self.module_key)
         if self.persistent:
             return self._forward_impl(hidden_states, *self._resident_weights())
 

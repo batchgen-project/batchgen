@@ -17,7 +17,10 @@ Mapping facts that differ from GLM-5 (carry them, do not assume):
 - indexer tensors exist ONLY on layers whose indexer_types entry is "full".
 """
 
+import re
 from typing import Iterable, List, Set, Tuple
+
+from .fp8_config import is_block_weight
 
 # (group, deferred) classification result groups:
 GROUP_EMBEDDING = "embedding"
@@ -152,11 +155,33 @@ def expected_tensor_names(cfg) -> Set[str]:
     for i in range(40):
         for s in _VIT_PER_LAYER:
             names.add(f"vit.layers.{i}.{s}")
+    if cfg.quantization == "fp8":
+        for i in range(cfg.first_k_dense_replace, cfg.num_hidden_layers):
+            base = f"model.layers.{i}.mlp.experts"
+            names.remove(f"{base}.gate_up_proj")
+            names.remove(f"{base}.down_proj")
+            names.update(
+                f"{base}.{expert}.{proj}.weight"
+                for expert in range(cfg.n_routed_experts)
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            )
+        names.update({name + "_scale" for name in names if is_block_weight(name)})
+    elif cfg.quantization != "bf16":
+        raise ValueError(f"unsupported HY4 inventory precision {cfg.quantization!r}")
     return names
+
+
+def attention_module_type(config, layer):
+    """Attention leases share a ring only when all tensor fields match."""
+    return "attn_fp8" if config.quantization == "fp8" and layer >= config.first_k_dense_replace else "attn"
 
 
 def classify(name: str) -> Tuple[str, bool]:
     """(group, deferred) for one checkpoint tensor; raises on unknown names."""
+    if name.endswith(".weight_scale") and is_block_weight(name.removesuffix("_scale")):
+        return classify(name.removesuffix("_scale"))
+    if re.fullmatch(r"model\.layers\.\d+\.mlp\.experts\.\d+\.(gate|up|down)_proj\.weight", name):
+        return GROUP_MOE, False
     if name.startswith("vit."):
         return GROUP_VIT, True
     if name.startswith("model.dfly_layers."):
@@ -216,3 +241,24 @@ def audit(names: Iterable[str], cfg) -> List[str]:
     for n in sorted(actual & expected):
         classify(n)  # raises on gaps in the classifier itself
     return problems
+
+
+def expected_header_dtype(name, group, quantization):
+    if quantization == "fp8":
+        if name.endswith(".weight_scale"):
+            return ("F32",)
+        if is_block_weight(name):
+            return ("F8_E4M3",)
+        if ".self_attn.indexer.k_norm." in name:
+            return ("BF16",)
+    if group == GROUP_IHC or name.endswith(".learnable_sink_param") or name.endswith(
+        ".mlp.gate.e_score_correction_bias"
+    ):
+        # Released-FP32 tensors stay FP32 (K7): the iHC carriers, the softmax
+        # sinks, and the router's selection-bias vector (77 sparse layers in
+        # the real checkpoint; the dense layer 0 has no gate).
+        return ("F32",)
+    if ".self_attn.indexer.k_norm." in name:
+        # The indexer binds normalization weights at their checkpoint dtype.
+        return ("BF16", "F32")
+    return ("BF16",)

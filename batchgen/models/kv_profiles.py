@@ -292,6 +292,7 @@ DEFAULT_KV_CATALOG_ENTRIES: tuple[HostKVCatalogEntry, ...] = (
         primary=HY4_MLA_PROFILE,
         aliases=(
             "tencent/hy4",
+            "tencent/hy4-fp8",
             "hy4-a49b",
         ),
         aux_name="hy4_indexer",

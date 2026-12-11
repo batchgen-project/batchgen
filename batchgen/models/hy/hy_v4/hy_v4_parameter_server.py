@@ -2,26 +2,29 @@
 
 import json
 import logging
+from collections import Counter, defaultdict
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Lock
 from uuid import uuid4
-from collections import Counter, defaultdict
-from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 from .config import HyV4Config, load_checkpoint_config, refuse_debug_num_layers
+from .fp8_config import validate_fp8_config
+from .hy_v4_native import NativeParameterServer
 from .model import HyV4ForCausalLM, HyV4IndexerProjections
 from .weight_map import (
     GROUP_DFLY,
     GROUP_VIT,
+    attention_module_type,
     classify,
+    expected_header_dtype,
     expected_tensor_names,
     refuse_deferred_key,
     refuse_deferred_requests,
 )
-from .hy_v4_native import NativeParameterServer
 from .weights import _target_name
 
 logger = logging.getLogger(__name__)
@@ -167,6 +170,10 @@ def _load_text_weights(by_shard, classified, skeleton):
             deferred[group] += 1
             continue
         target = _checked_target(name, shard, params, state_dict)
+        if skeleton.config.quantization == "fp8":
+            dtype = reader.get_slice(name).get_dtype()
+            if dtype not in expected_header_dtype(name, group, "fp8"):
+                raise ValueError(f"unexpected HY4 FP8 checkpoint dtype {dtype} for {name}")
         tensor = reader.get_tensor(name)
         _check_shape(name, shard, params[target].shape, tensor.shape)
         state_dict[target] = tensor
@@ -188,20 +195,27 @@ def _partition_weights(skeleton, state_dict):
                 indexer[name.removeprefix("indexer.")] = resident[attn_path + name]
             elif name not in _ATTN_NORMS:
                 attn[name] = resident.pop(attn_path + name)
-        modules[f"attn_{i}"] = attn
+        modules[f"{attention_module_type(skeleton.config, i)}_{i}"] = attn
         if indexer:
             modules[f"indexer_{i}"] = indexer
 
         if i < skeleton.config.first_k_dense_replace:
             continue
         mlp_path = f"model.layers.{i}.mlp."
-        gate_up = resident.pop(mlp_path + "experts_gate_up")
-        down = resident.pop(mlp_path + "experts_down")
-        for j in range(skeleton.config.n_routed_experts):
-            gate, up = gate_up[j].chunk(2, dim=0)
-            weights = dict(zip(_EXPERT_PROJECTIONS, (gate, up, down[j]), strict=True))
-            modules[f"expert_{i}_{j}"] = weights
-            modules[f"routed_expert_{i}_{j}"] = weights
+        if skeleton.config.quantization == "fp8":
+            for j, expert in enumerate(layer.mlp.experts):
+                weights = {key: resident.pop(f"{mlp_path}experts.{j}.{key}")
+                           for key, _ in expert.named_parameters()}
+                modules[f"expert_{i}_{j}"] = weights
+                modules[f"routed_expert_{i}_{j}"] = weights
+        else:
+            gate_up = resident.pop(mlp_path + "experts_gate_up")
+            down = resident.pop(mlp_path + "experts_down")
+            for j in range(skeleton.config.n_routed_experts):
+                gate, up = gate_up[j].chunk(2, dim=0)
+                weights = dict(zip(_EXPERT_PROJECTIONS, (gate, up, down[j]), strict=True))
+                modules[f"expert_{i}_{j}"] = weights
+                modules[f"routed_expert_{i}_{j}"] = weights
         shared = {
             name: resident.pop(mlp_path + "shared_" + name) for name in _EXPERT_PROJECTIONS
         }
@@ -210,9 +224,11 @@ def _partition_weights(skeleton, state_dict):
     return resident, modules
 
 
-def _require_bf16(config):
+def _validate_weight_format(config):
     config.validate()
-    if config.quantization != "bf16":
+    if config.quantization == "fp8" and config.quantization_config is not None:
+        validate_fp8_config(config.quantization_config)
+    elif config.quantization != "bf16":
         raise NotImplementedError(
             f"HyV4ParameterServer: checkpoint quantization={config.quantization!r} "
             "is not implemented"
@@ -231,7 +247,7 @@ class HyV4ParameterServer:
     """
 
     def __init__(self, checkpoint_dir: str | Path, config: HyV4Config):
-        _require_bf16(config)
+        _validate_weight_format(config)
         by_shard, classified = _read_index(Path(checkpoint_dir), config)
         self.skeleton = _build_skeleton(config)
         self.state_dict, self.load_summary = _load_text_weights(by_shard, classified, self.skeleton)
