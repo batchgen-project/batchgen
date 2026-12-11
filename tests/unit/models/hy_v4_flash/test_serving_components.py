@@ -1195,15 +1195,16 @@ def test_same_chunk_prefix_segments_plan_and_history_parity(tiny):
     assert host.raw_ids[2].tolist() == [1134, 1135]
 
 
-@pytest.mark.parametrize("n_rows", [4, 7])
+@pytest.mark.parametrize("n_rows", [4, 5, 7, 8, 9])
 def test_prefill_tiled_attention_matches_untiled(n_rows, tiny, monkeypatch):
     from batchgen.models.hy.hy_v4_flash import serving_attn as sa
     from batchgen.models.hy.hy_v4_flash.model import FlashMLA
 
     torch.manual_seed(31)
-    # Build a small SWA FlashMLA module on CPU; mock sparse_mla_prefill to return
-    # deterministic (ctx, lse) with FA3's (N, H, 1) LSE layout so both absorb_q and
-    # finish_absorbed_with_sink tiling are verified at exact boundary (4) and remainder (7).
+    # Build a small SWA FlashMLA module on CPU; mock sparse_mla_prefill with a
+    # row-local (ctx, lse) in FA3's (N, H, 1) LSE layout. One tile loop runs
+    # absorb_q -> sparse attention -> sink finish per tile; tile=4 covers an exact
+    # boundary (4, 8), a single-row remainder (5, 9) and a multi-row remainder (7).
     cfg = replace(tiny, kv_lora_rank=512, qk_rope_head_dim=64, qk_nope_head_dim=128,
                   v_head_dim=128, swa_num_attention_heads=4, num_attention_heads=4,
                   hidden_size=128, q_lora_rank=64,
@@ -1217,17 +1218,48 @@ def test_prefill_tiled_attention_matches_untiled(n_rows, tiny, monkeypatch):
     kv_slots = torch.arange(n_rows, dtype=torch.int32)
     kv_store = torch.zeros((2, 64, 1, 576), dtype=torch.float32)
 
+    calls = []
+
     def fake_sparse_mla(q_rope, q_abs, kv, physical, lengths, scale, return_lse=True):
-        # Depend explicitly on q_abs so tiled absorb_q parity is asserted too.
+        assert return_lse is True
+        rows = q_abs.shape[0]
+        assert q_rope.shape[0] == physical.shape[0] == lengths.shape[0] == rows
+        assert q_abs.ndim == 4 and q_abs.shape[1] == 1
+        calls.append((q_rope.clone(), q_abs.clone(), physical.clone(), lengths.clone(), scale))
+        # Row-local outputs: each row depends only on its own q_abs and q_rope,
+        # matching the real per-query-row sparse kernel contract.
         ctx = q_abs * 0.5
-        lse = torch.linspace(-1.0, 1.5, n_rows * cfg.swa_num_attention_heads, dtype=torch.float32)
-        return ctx, lse.view(n_rows, cfg.swa_num_attention_heads, 1)
+        lse = torch.tanh(q_rope[:, 0].sum(-1, keepdim=True))
+        return ctx, lse
+
+    def run(tile_rows):
+        calls.clear()
+        monkeypatch.setattr(sa, "_PREFILL_ATTN_TILE_ROWS", tile_rows)
+        out = sa.attention(mod, hidden, positions, slots, block_table, kv_slots, kv_store.clone(),
+                           decode=False)
+        return out, list(calls)
 
     monkeypatch.setattr(sa, "sparse_mla_prefill", fake_sparse_mla)
-    monkeypatch.setattr(sa, "_PREFILL_ATTN_TILE_ROWS", 1024)
-    ref = sa.attention(mod, hidden, positions, slots, block_table, kv_slots, kv_store.clone(), decode=False)
-    monkeypatch.setattr(sa, "_PREFILL_ATTN_TILE_ROWS", 4)
-    tiled = sa.attention(mod, hidden, positions, slots, block_table, kv_slots, kv_store.clone(), decode=False)
+    ref, ref_calls = run(1024)
+    tiled, tiled_calls = run(4)
+    assert len(ref_calls) == 1 and ref_calls[0][1].shape[0] == n_rows
+    if n_rows <= 4:
+        # At or below the tile size the untiled path runs unchanged.
+        assert len(tiled_calls) == 1
+    else:
+        assert [c[1].shape[0] for c in tiled_calls] == [
+            min(4, n_rows - start) for start in range(0, n_rows, 4)
+        ]
+    assert all(c[1].shape[0] <= 4 for c in tiled_calls)
+    # Each tile's rope query, KV rows, lengths and scale are bit-identical to the
+    # matching rows of the untiled call, so tiles cover every row exactly once.
+    for field in (0, 2, 3):
+        assert torch.equal(torch.cat([c[field] for c in tiled_calls]), ref_calls[0][field])
+    assert all(c[4] == ref_calls[0][4] for c in tiled_calls)
+    # absorb_q and the out-absorb are CPU FP32 bmm calls whose reduction blocking
+    # depends on the row count, so they agree to FP32 rounding, not bitwise.
+    torch.testing.assert_close(torch.cat([c[1] for c in tiled_calls]), ref_calls[0][1],
+                               rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(tiled, ref, rtol=1e-5, atol=1e-5)
 
     # Also verify P2-1 fail-fast guard: decode staging without stage_kv_slots must raise.

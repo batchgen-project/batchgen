@@ -3,8 +3,7 @@ import torch
 from torch import nn
 
 from ..hy_v4.serving_attn import (
-    _normalize_lse_nh, absorb_q, finish_absorbed_with_sink,
-    prefill_dense_varlen_mla, project_mla_2d,
+    absorb_q, finish_absorbed_with_sink, prefill_dense_varlen_mla, project_mla_2d,
 )
 from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
 from .serving_swa import swa_rows
@@ -85,41 +84,35 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
         q_rope = rope.unsqueeze(1).contiguous()
         n_rows = len(hidden)
         if not decode and n_rows > _PREFILL_ATTN_TILE_ROWS:
-            # Tile absorb_q so long prefill chunks avoid a simultaneous
-            # multi-GiB bmm + transpose.contiguous() peak allocation.
-            q_abs = None
-            for start in range(0, n_rows, _PREFILL_ATTN_TILE_ROWS):
-                stop = min(start + _PREFILL_ATTN_TILE_ROWS, n_rows)
-                tile_q = absorb_q(module, nope[start:stop])
-                if q_abs is None:
-                    q_abs = torch.empty(
-                        (n_rows, 1, tile_q.shape[1], tile_q.shape[2]),
-                        dtype=tile_q.dtype, device=tile_q.device,
-                    )
-                q_abs[start:stop, 0] = tile_q
-        else:
-            q_abs = absorb_q(module, nope).unsqueeze(1)
-        del nope, rope
-        ctx, lse = run(q_rope, q_abs, kv,
-                       physical, lengths, float(module.softmax_scale), return_lse=True)
-        del q_rope, q_abs
-        if not decode:
-            del physical, lengths
-        if not decode and n_rows > _PREFILL_ATTN_TILE_ROWS:
-            # Tile out-absorb + sink-sigmoid gate so long prefill chunks
-            # do not hold coexisting multi-GiB o_v, gate_logits, and gated buffers.
-            lse_nh = _normalize_lse_nh(lse, n_rows, module.num_heads)
+            # One row tile carries absorb_q -> sparse attention -> out-absorb +
+            # sink gate, so no full-chunk q_abs, ctx or o_v buffer ever exists.
+            # Prefill rows are independent query rows over a fixed KV store, so
+            # each tile computes exactly the rows the untiled call would.
+            scale = float(module.softmax_scale)
             out = None
             for start in range(0, n_rows, _PREFILL_ATTN_TILE_ROWS):
                 stop = min(start + _PREFILL_ATTN_TILE_ROWS, n_rows)
-                tile_out = finish_absorbed_with_sink(
-                    module, ctx[start:stop], lse_nh[start:stop], hidden[start:stop],
-                )
+                q_abs_tile = absorb_q(module, nope[start:stop]).unsqueeze(1)
+                ctx_tile, lse_tile = run(q_rope[start:stop], q_abs_tile, kv,
+                                         physical[start:stop], lengths[start:stop],
+                                         scale, return_lse=True)
+                del q_abs_tile
+                tile_out = finish_absorbed_with_sink(module, ctx_tile, lse_tile, hidden[start:stop])
+                del ctx_tile, lse_tile
                 if out is None:
-                    out = torch.empty((n_rows, tile_out.shape[-1]), dtype=tile_out.dtype, device=tile_out.device)
+                    out = torch.empty((n_rows, tile_out.shape[-1]), dtype=tile_out.dtype,
+                                      device=tile_out.device)
                 out[start:stop] = tile_out
-            del lse_nh
+                del tile_out
+            del nope, rope, q_rope, physical, lengths
         else:
+            q_abs = absorb_q(module, nope).unsqueeze(1)
+            del nope, rope
+            ctx, lse = run(q_rope, q_abs, kv,
+                           physical, lengths, float(module.softmax_scale), return_lse=True)
+            del q_rope, q_abs
+            if not decode:
+                del physical, lengths
             out = finish_absorbed_with_sink(module, ctx, lse, hidden)
-        del ctx, lse
+            del ctx, lse
     return module.post_proj_norm(out)
