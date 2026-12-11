@@ -21,7 +21,10 @@ from batchgen.models.hy.hy_v4_flash.serving_compressed_indexer import (
 from batchgen.models.hy.hy_v4_flash.serving_engram import TokenHistory, packed_hash
 from batchgen.models.hy.hy_v4_flash.serving_swa import swa_rows
 from batchgen.models.hy.hy_v4_flash.weight_map import expected_tensor_names
-from .test_eager import release, tiny
+from .test_eager import release as _release_fixture, tiny as _tiny_fixture
+
+release = _release_fixture
+tiny = _tiny_fixture
 from batchgen.models.hy.hy_v4_flash.compressed_indexer import CompressedIndexer
 
 
@@ -1116,7 +1119,6 @@ def test_same_chunk_prefix_segments_plan_and_history_parity(tiny):
     from batchgen.models.hy.hy_v4_flash.host_prefix import FlashHostPages
     from batchgen.models.hy.hy_v4_flash.worker_runtime import FlashWorkerModel
     from batchgen.models.hy.hy_v4_flash.serving_compressed_indexer import PackedIndexPlan
-    from batchgen.models.wrappers.attention import AttnWrapperBase
 
     # Direct PackedIndexPlan test: 2-level same-chunk ancestors (seg0 [0..64], seg1 [64..128], tail [128..136]).
     page_tables = [[0], [1], [2]]

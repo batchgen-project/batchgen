@@ -3,7 +3,6 @@ import torch
 import torch.distributed as dist
 
 from ..hy_v4.fused_ops import pack_router_tokens, unpack_router_tokens
-from ..hy_v4.model import clamped_swiglu
 from ..hy_v4.moe_tp_reshard import all_gather_rows, scatter_rows
 
 
@@ -171,7 +170,7 @@ def _grouped_fp8_contiguous(x, weights, ids, experts):
 def _grouped_fp8(x, weights, ids, experts):
     if not len(x):
         return x.new_empty((0, x.size(1)))
-    w13, w2 = experts.gate_up_proj, experts.down_proj
+    w2 = experts.down_proj
     if (w2.dtype != torch.float8_e4m3fn or experts.gate_up_proj_scale_inv.dtype != torch.float32
             or experts.down_proj_scale_inv.dtype != torch.float32):
         raise ValueError("Grouped Flash experts require E4M3 matrices and FP32 runtime scales")
