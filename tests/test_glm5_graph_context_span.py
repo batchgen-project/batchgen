@@ -157,8 +157,7 @@ def bound_fn():
 def test_deployment_bound_is_the_model_context_length(
     bound_fn, model_context_length, expected
 ):
-    ctx = load_kv_capacity()["DeploymentContext"](model_context_length)
-    assert bound_fn(ctx) == expected
+    assert bound_fn(model_context_length=model_context_length) == expected
 
 
 # --------------------------------------------------------------------------- #
@@ -175,12 +174,10 @@ def _capacity_request(
     cuda_graph_max_bucket_size=128,
 ):
     ns = load_kv_capacity()
-    ctx = ns["PageTableContext"](
-        engine_config=None, model_config=model_config,
-        args=types.SimpleNamespace(cuda_graph_max_bucket_size=cuda_graph_max_bucket_size),
-    )
     return ns["KVCapacityEngine"]()._make_page_table_capacity_request(
-        ctx,
+        engine_config=None,
+        model_config=model_config,
+        args=types.SimpleNamespace(cuda_graph_max_bucket_size=cuda_graph_max_bucket_size),
         _deployment_context_bound_tokens=lambda: int(model_context_length or 0),
         _decode_graph_top_bucket=lambda: pytest.fail("unconfigured ladder read"),
     )

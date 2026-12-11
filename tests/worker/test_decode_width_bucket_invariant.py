@@ -41,11 +41,11 @@ from batchgen.models.glm.glm5.cuda_graph_policy import (
     glm5_whole_model_cuda_graph_requested_for_model,
 )
 from batchgen.worker.kv_manager import KVCacheManager, PageTableCapacityRequest
+from tests.kv_capacity_source import load_kv_capacity
 from tests.worker.worker_fakes import attach_graph_state
 from tests.worker_method_source import (
     WORKER_SOURCE,
     load_worker_methods,
-    load_worker_shaped_methods,
     worker_shaped_method_node,
 )
 
@@ -77,17 +77,22 @@ _METHODS = load_worker_methods(
         "whole_model_cuda_graph_requested": whole_model_cuda_graph_requested,
     },
 )
-# S10a: _max_decode_rank_bsz runs in KVCapacityEngine; lift the shaped body
-# so the worker delegator's engine import never runs.
-_METHODS.update(load_worker_shaped_methods(
-    ["_max_decode_rank_bsz"],
-    {
-        "os": os,
-        "logging": logging,
-        "_MAX_DECODE_RANK_BSZ": 128,
-        "decode_graph_bucket_sizes": decode_graph_bucket_sizes,
-    },
-))
+# _max_decode_rank_bsz runs directly on KVCapacityEngine with explicit args.
+_KV_ENGINE = load_kv_capacity({"os": os, "logging": logging, "_MAX_DECODE_RANK_BSZ": 128})[
+    "KVCapacityEngine"
+]()
+
+
+def _max_decode_rank_bsz(self):
+    return _KV_ENGINE._max_decode_rank_bsz(
+        engine_config=self.engine_config,
+        args=self.args,
+        _decode_attn_tp_size=self._decode_attn_tp_size,
+        _whole_model_decode_graphs_requested=self._whole_model_decode_graphs_requested,
+    )
+
+
+_METHODS["_max_decode_rank_bsz"] = _max_decode_rank_bsz
 _Worker = type("_Worker", (), dict(_METHODS))
 
 
