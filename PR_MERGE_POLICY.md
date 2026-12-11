@@ -151,9 +151,9 @@ The **registration seam** (`batchgen/get_initializer.py`, `batchgen/get_parallel
 `batchgen/models/__init__.py`) is **not** scaffolding — a `model` PR adds its dispatch branch
 there, and that is the only top-level `batchgen/` edit a new model needs.
 
-> Enforced for now by the reviewer (§6) and the declared type in the PR template. A path-scope
-> CI check (assert the changed-file set ⊆ the declared type's permitted paths) is a planned
-> addition to the §8 gate; per-layer `CODEOWNERS` is intentionally not used for this.
+> The reviewer checks the declared type and the full diff (§6). The §8 hygiene check also
+> checks changed paths for declared `model` and `kernel` PRs. Any §9 override requires Tier-B
+> owner approval and manual merge (§7).
 
 ---
 
@@ -179,8 +179,8 @@ there, and that is the only top-level `batchgen/` edit a new model needs.
 1. **No `Co-Authored-By` trailers** in any commit.
 2. **Stage files by name.** Do not use `git add -A` or `git add .`; a PR must not contain files
    the author did not intend to stage.
-3. **No direct commits to `main`.** Work on a branch named `<handle>/<short-description>`
-   (e.g. `tairan/query-book-buffer-pool`); dispatched contributors use the dispatcher-assigned
+3. **No direct commits to `main`.** Work on a branch named `<handle>/<short-description>`.
+   Dispatched contributors use the dispatcher-assigned
    `<assignee>/<slug>` branch. Open a PR from that branch.
 4. **Angular commit format.** Header `<type>(<scope>): <summary>`; `<type>` is
    `build | ci | docs | feat | fix | perf | refactor | test | chore`; `<scope>` (optional) is a
@@ -254,30 +254,102 @@ The reviewer **approves only when all** of the following hold:
 3. §2 placement is satisfied and any required `MODULE.md` update is included.
 4. §3 scope is satisfied — single concern, surgical, no speculative complexity.
 5. §4 commit hygiene is satisfied.
-6. CI is green and the §8 hygiene check has passed (or been overridden per §9 with a recorded reason).
+6. CI is green and the §8 hygiene check has passed, subject only to the documented exceptions
+   in §9. Any §9 override requires Tier-B owner approval and manual merge.
 
 A reviewer must **Request changes** — not "Approve with a note" — for any unmet item.
-Contributors with `Write` access may Approve / Request changes but must **not** press Merge
-(see §7).
+Human contributors with `Write` access may approve or request changes, but must never press
+Merge. Only the project owner may merge manually. This is the default and applies to every
+Tier-B PR. Automated merge requires a valid signed kickoff charter and all five Tier-A
+preconditions in [§7](#7-merge-authority).
 
 ---
 
 <a name="7-merge-authority"></a>
 ## §7. Merge authority & blockers
 
-- **Only the project owner (`@Andrewxu313`) presses Merge.** Write-access contributors,
-  including members of `batchgen-core`, open PRs, push, and review, but never self-merge —
-  not even their own PRs. Direct pushes to `main` are the owner's alone.
-- A PR requires **≥ 1 approving review from a Code Owner** (per `.github/CODEOWNERS`) and
-  **green CI** before the owner merges.
-- A merge is **blocked** by any of: failing CI; a failing §8 hygiene check without a §9
-  override; a missing Code Owner approval; any §1 hygiene violation; changed files outside the
-  declared change type's permitted set (§2.5) — including **any** scaffolding edit in a
-  `model`/`kernel` PR (§2.6); misplaced files or a missing required `MODULE.md` (§2); an
-  out-of-scope or multi-concern diff (§3); a `Co-Authored-By` trailer or other §4 violation in
-  the commit history; unresolved review comments; or the PR still being in **draft**.
-- **Release PRs** additionally must be clean and mergeable: rebase/merge current `main` first
-  and exclude failed CI / Docker-rescue commits, so GitHub does not report a conflict.
+**Owner-only by default.** Only the project owner (`@Andrewxu313`) presses Merge.
+Contributors with `Write` access, including `batchgen-core` members, may open PRs, push to
+branches, and review. They never merge PRs, including their own. Only the owner may push
+directly to `main`. Without an active signed kickoff charter, every PR is owner-only.
+
+Every PR requires **at least one approving review from a Code Owner** per `.github/CODEOWNERS`
+and **green CI**, subject to the explicit CI overrides in §9. For default owner-only and
+Tier-B PRs, the owner presses Merge after the required approval and checks.
+
+### Tier-A — charter-authorized automated merge
+
+Only PRs within the scope below qualify. All five preconditions must hold for the PR's
+current head SHA and must be re-verified live at merge time.
+
+1. **Signed kickoff charter.** A valid, active signed kickoff charter explicitly authorizes
+   automated merge for this repository and the PR's declared change type.
+2. **Hygiene and boundaries.** All blocking hygiene checks (§1 H1–H8), the §2.5 change-type
+   path allowlist, public-repo leak screening, and architecture-boundary checks pass.
+3. **Tests and evidence.** All unit tests pass. For `model` and `kernel` PRs, both GPU
+   smoke tests and numerical parity against the locked reference oracle pass on the same
+   build. For `docs` PRs and performance updates, every reported performance figure comes
+   from a canonical ledger run.
+4. **Independent cross-model adversarial review.** A different agent using a different model reviews
+   the change. The author may neither write nor approve that review. The verdict must be a
+   pass with zero P0 (blocking defect) or P1 (severe defect) findings.
+5. **Live verification and rollback.** Immediately before squash-merge, verify the charter,
+   approvals, checks, and evidence against the live PR head SHA. A new head commit
+   invalidates prior checks. Squash-merge only the verified SHA and record the charter
+   digest, review verdict, and ledger ID in the commit message. Any post-merge `main` CI
+   regression halts automated merges under that charter for revert or triage.
+
+**Eligible scope by change type (§2.4).** The Tier-B exclusions below apply to every type.
+
+- **`model`** — Only the new model's own package, its model-specific kernels, its tests,
+  and the registration seam (`batchgen/get_initializer.py`,
+  `batchgen/get_parallel_strategy_manager.py`, `batchgen/models/__init__.py`). Edits to
+  another released model or any shared kernel directory are ineligible.
+- **`kernel`** — Only new, versioned kernels that coexist with existing implementations and
+  preserve shared defaults for released models. Require numerical parity and a measured
+  non-regression or speedup.
+- **`fix`** — Only narrow fixes isolated to the new model or to config and registry routing
+  (`batchgen/config/model_registry.py`, `batchgen/config/tokenizer_registry.py`,
+  `batchgen/runtime_preflight.py`, `batchgen/prefix_reuse/config.py`). Each fix requires
+  regression tests. Any change to §2.6 scaffolding or cross-model shared inference semantics
+  is ineligible.
+- **`docs`** — Routine model documentation, deployment guides, and ledger-backed benchmark
+  tables. Policy files, `.github/**`, and final release-cut `README.md` Release News or
+  support-matrix edits are ineligible.
+
+### Tier-B — owner approval and manual merge
+
+The following always require explicit approval and manual merge by `@Andrewxu313`, even
+under an active charter. They are never eligible for automated merge.
+
+- Every `core` PR and any edit to §2.6 scaffolding.
+- Any cross-model edit, any shared kernel edit affecting released models (including
+  `batchgen/moe/` and `batchgen/attention/`), or any change to target CUDA architecture
+  allowlists, including `tests/contracts/test_kernel_arch_policy.py`.
+- Every `infra` PR, including `.github/**`, `setup.py`, CUDA architecture packaging or
+  allowlists, `docker/**`, and any new `BATCHGEN_*` environment variable under §1.3.
+- Changes to policy or governance files, including `PR_MERGE_POLICY.md` and `.github/CODEOWNERS`.
+- All release cuts, including version bumps, tags, GitHub Releases, and final `README.md`
+  Release News or support-matrix edits.
+- Any §9 override, including `ci:skip-hygiene`, `Override-Reason`, an admin bypass, or use
+  of non-canonical diagnostic evidence.
+
+### Merge blockers and release PRs
+
+Any of the following blocks a merge.
+
+- Failing CI or a failing §8 hygiene check, unless the applicable §9 override is recorded.
+- A missing Code Owner approval or other review required for the merge.
+- Any §1 hygiene violation.
+- Changed files outside the §2.5 permitted set, including any §2.6 scaffolding edit in
+  a `model` or `kernel` PR.
+- Misplaced files or a missing required `MODULE.md` (§2).
+- An out-of-scope or multi-concern diff (§3).
+- A `Co-Authored-By` trailer or any other §4 violation in the commit history.
+- Unresolved review comments or a PR still in **draft**.
+
+**Release PRs are strictly Tier-B** and must be clean and mergeable. Rebase onto or merge
+current `main` first, resolve conflicts, and exclude failed CI and Docker-rescue commits.
 
 ---
 
@@ -286,23 +358,29 @@ Contributors with `Write` access may Approve / Request changes but must **not** 
 
 The high-precision subset of §1 and §4 is enforced by the **PR File Hygiene** check
 (`.github/workflows/pr-file-hygiene.yml`, scanning logic in
-`.github/workflows/scripts/check-pr-hygiene.sh`). It inspects **only the added lines / new
-files** in the PR relative to the base branch, so it never trips on legacy code.
+`.github/workflows/scripts/check-pr-hygiene.sh`). For §1 it inspects added lines and new files
+relative to the base branch. It also checks PR commits for §4.1 trailers and changed paths
+for §2 scope.
 
-**Blocking checks** (fail the PR): H1 throwaway scratch/debug scripts in a package or root (`bench_*` exempt); H2
-`test_*.py` in a package; H6 generated artifacts; H7 loose root `.py`; and a `Co-Authored-By`
-trailer in any commit in the PR range.
+**Blocking checks.** The script flags throwaway scratch/debug scripts in a package or root
+(H1, with `bench_*` exempt), `test_*.py` in a package (H2), generated artifacts (H6),
+loose root `.py` files (H7), prohibited kernel architecture build flags (H8), and a
+`Co-Authored-By` trailer in any commit in the PR range (§4.1).
 
 **Advisory checks** (annotate, never block — left to reviewer judgement): newly-added
 `BATCHGEN_*` env guards in production code (§1.3) and newly-added `print()` in production
 paths (§1.4). These are fuzzy to detect precisely; the reviewer makes the call under §6.
 
-**Change-type boundaries (§2.4–§2.6)** are enforced for now by the reviewer (§6) and the type
-declared in the PR template. A path-scope check — assert the changed-file set is a subset of
-the declared type's permitted paths, and fail a `model`/`kernel` PR that touches the
-scaffolding layer — is a planned addition to this gate; it is straightforward to add to
-`check-pr-hygiene.sh` once the type taxonomy in §2.4 is settled. Per current decision, per-layer
-`CODEOWNERS` is **not** used for this boundary.
+**Change-type boundaries (§2.4–§2.6).** For a declared `model` or `kernel` PR, the script
+checks every changed path against the type's allowlist and reports out-of-scope paths,
+including scaffolding edits, as blocking findings. The reviewer verifies the declared type,
+§2.5 scope, and §1 hygiene for every PR (§6). Code Owner approval is separate from
+path-scope enforcement.
+
+**Tier-A eligibility.** A green workflow alone cannot authorize automated merge. All five
+§7 preconditions must pass for the live head SHA, including blocking hygiene checks, the
+§2.5 path allowlist for the declared type, public-repo leak screening, and architecture-boundary
+checks. A missing check or a blocking finding in report-only mode precludes automated merge.
 
 **Rollout — the gate becomes *required* only after the pre-existing violations on `main` are
 cleared.** Until then the workflow runs in **report-only** mode (it posts results but does not
@@ -345,8 +423,10 @@ Rules that bound every override:
    own PR's gate; only a *different* maintainer may apply `ci:skip-hygiene`.
 2. **Every whole-PR or backstop override requires a recorded reason** in the PR description as a
    line `Override-Reason: <why>`, **and** a follow-up cleanup issue linked in the same PR.
-3. **An override skips the gate, not the contract.** The reviewer still owns §6; merge authority
-   is still the owner's alone (§7).
+3. The reviewer still enforces the contract under §6. **Any PR carrying a §9 override is
+   strictly Tier-B**, including one with `ci:skip-hygiene`, an `Override-Reason`, or an admin
+   bypass. The owner must explicitly approve and manually merge the PR under §7. The PR is
+   never eligible for Tier-A automated merge.
 4. Configure the GitHub side as: hygiene check = required status check on `main`; "Allow
    specified actors to bypass required pull requests" / admin bypass = **owner only**; the
    `ci:skip-hygiene` label = creatable/appliable by maintainers only. This makes GitHub, not the
