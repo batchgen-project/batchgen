@@ -245,3 +245,16 @@ class KVCapacityState:
 
     def verify_deployment_length(self, verified: bool = True) -> None:
         self.deployment_length_verified = bool(verified)
+
+    def drop_refs_for_shutdown(self) -> None:
+        """Drop GPU/host KV handles before Weights_Storage unmaps."""
+        self.gpu_paged_kv_cache_manager = None
+        self.host_paged_kv_worker_view = None
+        self.host_paged_kv_worker_view_aux = None
+        self.deferred_kv_batch = None
+        self.deferred_kv_entries.clear()
+        self.deferred_kv_entries_aux.clear()
+        self.deferred_kv_worker_view = None
+        self.deferred_kv_worker_view_aux = None
+        self.adaptive_chunk_sizer = None
+        self.pending_migrated_query_book = None

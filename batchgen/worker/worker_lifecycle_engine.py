@@ -210,39 +210,50 @@ def teardown_runtime_resources(targets: RuntimeTeardownTargets) -> float:
     the kernel unmap the process safely.
     """
     start = time.monotonic()
-
+    rank = targets.rank
     engine = targets.core_engine
+    graph = targets.graph
+    drop_model_and_kv = targets.drop_model_and_kv
+    drop_buffers_and_state = targets.drop_buffers_and_state
+    drop_engine_refs = targets.drop_engine_refs
+    drop_weights_storage = targets.drop_weights_storage
+    collect_garbage = targets.collect_garbage
+    # Release the targets container immediately so its ``core_engine`` and
+    # ``graph`` attributes cannot pin native objects across ``collect_garbage``
+    # into ``drop_weights_storage()``.
+    targets = None
+
     if engine is not None:
         try:
             engine.terminate()
         except Exception:
             logging.warning(
                 "Rank %s: core engine termination failed during worker shutdown",
-                targets.rank,
+                rank,
                 exc_info=True,
             )
             raise
 
-    targets.drop_model_and_kv()
+    drop_model_and_kv()
 
-    graph = targets.graph
     if graph is not None:
         graph.drop_refs_for_shutdown()
+        graph = None
 
-    targets.drop_buffers_and_state()
-    targets.drop_engine_refs()
+    drop_buffers_and_state()
+    drop_engine_refs()
     engine = None
-    targets.collect_garbage()
+    collect_garbage()
 
     # Deliberately last: C++ engine held a non-owning reference and destructor
     # runs cudaHostUnregister/munmap/shm_unlink.
-    targets.drop_weights_storage()
-    targets.collect_garbage()
+    drop_weights_storage()
+    collect_garbage()
 
     elapsed = time.monotonic() - start
     logging.info(
         "Rank %s: ordered runtime shutdown completed in %.3fs",
-        targets.rank,
+        rank,
         elapsed,
     )
     return elapsed

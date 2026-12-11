@@ -76,6 +76,8 @@ EXPECTED_FIELDS = (
     "decode_assert_enabled",
     "multi_batch_diag",
     "cb_debug",
+    # Process self-exit seam (defaults to os._exit)
+    "self_exit",
 )
 
 ORCHESTRATOR_HOOKS = (
@@ -153,9 +155,10 @@ def test_handle_decode_cohort_shutdown_marks_then_quiesces_through_injected_seam
     rank_sync = SimpleNamespace(
         mark_cohort_shutdown_observed=lambda: order.append("mark"),
         self_exit_on_quiesce_deadline=Mock(
-            side_effect=lambda **kw: order.append("self_exit")
+            side_effect=lambda **kw: (order.append("self_exit_diag"), 86)[1]
         ),
     )
+    exit_codes = []
     outcome = SimpleNamespace(self_exit_required=True, diagnostics={"d": 1})
     quiesce = Mock(side_effect=lambda *a, **kw: (order.append("quiesce"), outcome)[1])
     async_dma = SimpleNamespace(
@@ -171,12 +174,14 @@ def test_handle_decode_cohort_shutdown_marks_then_quiesces_through_injected_seam
         async_dma=async_dma,
         quiesce_decode=quiesce,
         lifecycle=SimpleNamespace(disable_decode_watchdog=lambda: None),
+        self_exit=lambda code: (order.append("self_exit"), exit_codes.append(code)),
     )
 
     task = object()
     decode_engine.handle_decode_cohort_shutdown(deps, task)
 
-    assert order == ["mark", "quiesce", "self_exit"]
+    assert order == ["mark", "quiesce", "self_exit_diag", "self_exit"]
+    assert exit_codes == [86]
     args, kwargs = quiesce.call_args
     assert args == (rank_sync,)
     assert kwargs["rank"] == 3

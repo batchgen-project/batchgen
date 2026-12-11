@@ -391,6 +391,18 @@ def _sync_prefill_moe_rank_counts(
     )
 
 
+def _sync_decode_uuids_tensor(
+    rank_sync_engine: RankSyncEngine, context: SyncContext, decode_uuids: List[str],
+) -> List[str]:
+    return rank_sync_engine._sync_decode_uuids_tensor(context, decode_uuids=decode_uuids)
+
+
+def _sync_completion_status_tensor(
+    rank_sync_engine: RankSyncEngine, context: SyncContext, decode_uuids: List[str],
+) -> Tuple[set[str], List[str]]:
+    return rank_sync_engine._sync_completion_status_tensor(context, decode_uuids=decode_uuids)
+
+
 def _close_prefix_materialization(
     materialization, *, empty_cuda_cache: bool, prefix_reuse: PrefixReuseState,
     obs: StepObservabilityEngine, decode_ctx: DecodePhaseContext,
@@ -2255,7 +2267,7 @@ class BatchGenWorker:
                 publish_capacity=self._publish_trajectory_pool_capacity,
             ),
             emit_prefix_cache_metric=functools.partial(self._step_observability_engine._emit_prefix_cache_metric, decode_ctx),
-            prefix_host_resource_fields=functools.partial(self._kv_capacity_engine._prefix_host_resource_fields, decode_ctx),
+            prefix_host_resource_fields=functools.partial(self._step_observability_engine._prefix_host_resource_fields, decode_ctx),
             host_views_by_group=functools.partial(self._kv_capacity_engine._host_views_by_group, decode_ctx),
             trajectory_frontier_eviction_hook=self._traj.trajectory_frontier_eviction_hook,
             attn_group_size=self._phase_runtime.server_layout.prefill.attention.group_size,
@@ -2313,7 +2325,7 @@ class BatchGenWorker:
             persistent_phase_enabled=self._persistent_phase_enabled,
             request_phase_instance_reuse=self._request_phase_instance_reuse,
             sync_prefill_moe_rank_counts=functools.partial(
-                self._rank_sync_engine.sync_prefill_moe_rank_counts, rank=self.rank, world_size=self.world_size,
+                _sync_prefill_moe_rank_counts, self._rank_sync_engine, rank=self.rank, world_size=self.world_size,
                 torch_device=self.torch_device, parallel_manager=self.parallel_manager,
                 decode_attn_tp_size=functools.partial(_return_value, decode_group),
             ),
@@ -2698,8 +2710,8 @@ class BatchGenWorker:
                         rank=self.rank, global_batch=self.global_batch, uuid_to_local_map=self._uuid_to_local_map,
                         sequences_with_gpu_kv=self._kv_state.sequences_with_gpu_kv,
                         prepare_decode_batch=self._select_decode_wave_entry_batch,
-                        sync_decode_uuids_tensor=functools.partial(self._rank_sync_engine._sync_decode_uuids_tensor, sync_ctx),
-                        sync_completion_status_tensor=functools.partial(self._rank_sync_engine._sync_completion_status_tensor, sync_ctx),
+                        sync_decode_uuids_tensor=functools.partial(_sync_decode_uuids_tensor, self._rank_sync_engine, sync_ctx),
+                        sync_completion_status_tensor=functools.partial(_sync_completion_status_tensor, self._rank_sync_engine, sync_ctx),
                         sync_sequence_metadata=self._sync_sequence_metadata,
                         gather_completed_tokens=outlet.gather_completed_tokens,
                         get_local_indices_for_uuids=functools.partial(IndexManager.get_local_indices_for_uuids, index_req),

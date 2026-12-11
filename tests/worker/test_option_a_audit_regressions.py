@@ -701,3 +701,168 @@ def test_prefill_prepacked_pool_handles_preconstructed_pool_wave_without_typeerr
 
     assert out.tolist() == [42]
     assert appended == [("u1", 42)]
+
+
+# ---------------------------------------------------------------------------
+# P0-1..P1-5 (ecdc789d): Worker wiring & ordered shutdown ref-release guards
+# ---------------------------------------------------------------------------
+
+
+def test_worker_wiring_uses_step_obs_prefix_fields_and_positional_sync_adapters():
+    """Pin the 4 worker-level partial bindings fixed from the 2996L wiring audit."""
+    import ast
+    from pathlib import Path
+
+    worker_path = (
+        Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    )
+    src = worker_path.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    # P0-1: prefix_host_resource_fields lives on StepObservabilityEngine, not KVCapacityEngine.
+    assert "self._kv_capacity_engine._prefix_host_resource_fields" not in src
+    assert "self._step_observability_engine._prefix_host_resource_fields" in src
+
+    # P0-2 / P0-3: decode wave sync partials must bind positional adapters, not keyword-only methods.
+    assert "self._rank_sync_engine._sync_decode_uuids_tensor" not in src
+    assert "self._rank_sync_engine._sync_completion_status_tensor" not in src
+    assert "functools.partial(_sync_decode_uuids_tensor, self._rank_sync_engine, sync_ctx)" in src
+    assert "functools.partial(_sync_completion_status_tensor, self._rank_sync_engine, sync_ctx)" in src
+
+    # P1-4: prefill wave config must bind the positional _sync_prefill_moe_rank_counts adapter.
+    assert "functools.partial(\n                self._rank_sync_engine.sync_prefill_moe_rank_counts" not in src
+    assert "functools.partial(self._rank_sync_engine.sync_prefill_moe_rank_counts" not in src
+    assert "functools.partial(\n                _sync_prefill_moe_rank_counts, self._rank_sync_engine" in src
+
+    # Verify the two positional adapters exist at module level and forward keyword-only decode_uuids.
+    top_funcs = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    assert "_sync_decode_uuids_tensor" in top_funcs
+    assert "_sync_completion_status_tensor" in top_funcs
+    assert "_sync_prefill_moe_rank_counts" in top_funcs
+
+
+def test_shutdown_worker_runtime_drops_owner_refs_before_weights_storage():
+    """P1-5: _shutdown_worker_runtime clears state-owner & engine refs before Weights_Storage."""
+    import ast
+    import gc
+    import weakref
+    from functools import partial
+    from pathlib import Path
+
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+    from batchgen.worker.phase_runtime import PhaseRuntime
+    from batchgen.worker.prefill_engine import PrefillEngine
+    from batchgen.worker.trajectory_store import TrajectoryStore
+    from batchgen.worker.weight_passes import WeightPasses
+
+    loop_path = (
+        Path(__file__).resolve().parents[2] / "batchgen" / "server_worker_main_loop.py"
+    )
+    tree = ast.parse(loop_path.read_text(encoding="utf-8"))
+    fn_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_shutdown_worker_runtime"
+    )
+    ns = {"gc": gc, "partial": partial}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(loop_path), "exec"), ns)
+    _shutdown_worker_runtime = ns["_shutdown_worker_runtime"]
+
+    class _Tracked:
+        pass
+
+    core_engine = _Tracked()
+    core_engine.terminate = Mock()
+    model = _Tracked()
+    parallel_manager = _Tracked()
+    gpu_kv = _Tracked()
+    host_kv = _Tracked()
+    buf_pool = _Tracked()
+    weights_storage = _Tracked()
+
+    events = []
+    core_ref = weakref.ref(core_engine)
+    model_ref = weakref.ref(model)
+    host_kv_ref = weakref.ref(host_kv)
+    buf_pool_ref = weakref.ref(buf_pool)
+
+    class _WorkerWithWeights:
+        def __init__(
+            self,
+            *,
+            core_engine_obj,
+            model_obj,
+            parallel_manager_obj,
+            gpu_kv_obj,
+            host_kv_obj,
+            buf_pool_obj,
+            weights_storage_obj,
+        ):
+            self.rank = 0
+            self.core_engine = core_engine_obj
+            self.model = model_obj
+            self.parallel_manager = parallel_manager_obj
+            self.initializer = object()
+            self.global_batch = object()
+            self._graph = None
+            self._kv_state = KVCapacityState()
+            self._kv_state.gpu_paged_kv_cache_manager = gpu_kv_obj
+            self._kv_state.host_paged_kv_worker_view = host_kv_obj
+            self._phase_runtime = PhaseRuntime()
+            self._phase_runtime.enter_decode_phase(
+                SimpleNamespace(core_engine=core_engine_obj, model=model_obj), rank=0
+            )
+            self._traj = TrajectoryStore()
+            self._traj.bind_parallel_manager(parallel_manager_obj)
+            self._traj.update_trajectory_buffer_state(buffer_pool=buf_pool_obj)
+            self._weight_passes = WeightPasses(core_engine_obj, rank=0)
+            self._prefill_engine = PrefillEngine(
+                model=model_obj,
+                parallel_manager=parallel_manager_obj,
+                core_engine=core_engine_obj,
+                global_batch=self.global_batch,
+                weight_passes=self._weight_passes,
+            )
+            self._weights_storage = weights_storage_obj
+
+        @property
+        def weights_storage(self):
+            return self._weights_storage
+
+        @weights_storage.setter
+        def weights_storage(self, value):
+            if value is None:
+                events.append(
+                    (
+                        "drop_weights_storage",
+                        core_ref() is None,
+                        model_ref() is None,
+                        host_kv_ref() is None,
+                        buf_pool_ref() is None,
+                    )
+                )
+            self._weights_storage = value
+
+    worker = _WorkerWithWeights(
+        core_engine_obj=core_engine,
+        model_obj=model,
+        parallel_manager_obj=parallel_manager,
+        gpu_kv_obj=gpu_kv,
+        host_kv_obj=host_kv,
+        buf_pool_obj=buf_pool,
+        weights_storage_obj=weights_storage,
+    )
+    del core_engine, model, parallel_manager, gpu_kv, host_kv, buf_pool, weights_storage
+
+    _shutdown_worker_runtime(worker)
+
+    assert events == [("drop_weights_storage", True, True, True, True)]
+    assert worker._kv_state.gpu_paged_kv_cache_manager is None
+    assert worker._kv_state.host_paged_kv_worker_view is None
+    assert worker._phase_runtime.held_decode_phase_context is None
+    assert worker._traj.buffer_pool is None
+    assert worker._traj._parallel_manager is None
+    assert worker._prefill_engine is None
+    assert worker._weight_passes is None

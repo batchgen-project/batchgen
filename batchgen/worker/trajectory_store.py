@@ -143,6 +143,17 @@ class TrajectoryStore:
         self.trajectory_pool_capacity_signature = signature
         return True
 
+    def drop_refs_for_shutdown(self) -> None:
+        """Drop buffer pools, trajectory handles, and parallel_manager before teardown."""
+        self._parallel_manager = None
+        self.buffer_pool = None
+        self.retired_buffer_pools = []
+        self.trajectory_book = None
+        self.trajectory_memfd = None
+        self.trajectory_frontier_committer = None
+        self.trajectory_restorer = None
+        self.kda_record_store = None
+
     def record_attachment(self, global_id: int, attachment) -> None:
         """Attach a live frontier restore handle to a sequence."""
         self.trajectory_attachments[int(global_id)] = attachment

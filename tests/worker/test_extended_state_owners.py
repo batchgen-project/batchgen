@@ -54,14 +54,17 @@ def test_trajectory_store_extensions():
 def test_prefix_reuse_state_extensions():
     pref_state = PrefixReuseState(rank=0, world_size=1)
     assert pref_state.prefix_cache_coordinator is None
-    assert pref_state.prefix_cache_debug_stats == {}
+    assert pref_state.prefix_cache_debug_stats is False
+    assert pref_state.shared_prefix_admission is True
 
     pref_state.update_prefix_cache_state(
         coordinator="coord-obj",
-        debug_stats={"hits": 5},
+        debug_stats=True,
+        shared_prefix_admission=False,
     )
     assert pref_state.prefix_cache_coordinator == "coord-obj"
-    assert pref_state.prefix_cache_debug_stats == {"hits": 5}
+    assert pref_state.prefix_cache_debug_stats is True
+    assert pref_state.shared_prefix_admission is False
 
 
 def test_trajectory_store_direct_owner_kda_and_frontier_helpers():
