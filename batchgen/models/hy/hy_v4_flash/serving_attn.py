@@ -57,15 +57,18 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
     if dense_cu_seqlens is not None:
         if decode or max_fresh_length is None or max_fresh_length > (2048 if dsa else 512):
             raise ValueError("Dense prefill needs fresh sequences within the exact causal window")
+        del qc
         out = prefill_dense_varlen_mla(module, hidden, nope, rope, new_kv, dense_cu_seqlens,
                                       max_fresh_length)
     else:
+        del qc, new_kv
         if dsa:
             if dense_dsa_cached is not None:
                 physical, lengths = dense_dsa_cached
             else:
                 pages = block_table[slots.clamp_min(0).long()[:, None], logical.clamp_min(0).long() // page_size]
                 physical = torch.where(logical >= 0, pages * page_size + logical % page_size, -1).int()
+                del pages, logical
                 lengths = (physical >= 0).sum(-1, dtype=torch.int32)
         else:
             if swa_cached is not None:
@@ -74,7 +77,33 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
                 physical, lengths = swa_rows(positions, slots, block_table, page_size)
         run = sparse_mla_decode if decode else sparse_mla_prefill
         kv = kv_store if decode else kv_store.view(-1, 576)
-        ctx, lse = run(rope.unsqueeze(1).contiguous(), absorb_q(module, nope).unsqueeze(1), kv,
+        q_rope = rope.unsqueeze(1).contiguous()
+        q_abs = absorb_q(module, nope).unsqueeze(1)
+        del nope, rope
+        ctx, lse = run(q_rope, q_abs, kv,
                        physical, lengths, float(module.softmax_scale), return_lse=True)
-        out = finish_absorbed_with_sink(module, ctx, lse, hidden)
+        del q_rope, q_abs
+        if not decode:
+            del physical, lengths
+        n_rows = len(hidden)
+        if not decode and n_rows > 32768:
+            # Tile out-absorb + sink-sigmoid gate so 128k-token prefill chunks
+            # do not hold coexisting multi-GiB o_v, gate_logits, and gated buffers.
+            h_local = module.num_heads
+            if lse.ndim == 3 and lse.shape[-1] == 1:
+                lse_nh = lse.squeeze(-1)
+            elif lse.ndim == 2 and lse.shape[0] == h_local and lse.shape[1] == n_rows:
+                lse_nh = lse.transpose(0, 1).contiguous()
+            else:
+                lse_nh = lse
+            out = torch.empty_like(hidden)
+            for start in range(0, n_rows, 32768):
+                stop = min(start + 32768, n_rows)
+                out[start:stop] = finish_absorbed_with_sink(
+                    module, ctx[start:stop], lse_nh[start:stop], hidden[start:stop],
+                )
+            del lse_nh
+        else:
+            out = finish_absorbed_with_sink(module, ctx, lse, hidden)
+        del ctx, lse
     return module.post_proj_norm(out)
