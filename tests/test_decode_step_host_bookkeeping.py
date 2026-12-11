@@ -75,8 +75,13 @@ def test_host_kv_append_capacity_uses_the_maintained_gid_index():
 def test_decode_step_resolves_host_kv_metadata_from_batch_sequences():
     # batch_sequences is resolved once per step for the forward; re-resolving
     # the same rows for the host-KV append metadata was pure duplication.
-    # S4b: the KV metadata producer moved to the worker binder method.
-    fn = _method("_install_decode_kv_append_callbacks")
+    # Slice 3 moved the KV metadata producer to KVCapacityEngine.install_decode_kv_append_callbacks.
+    kv_engine = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "kv_capacity_engine.py"
+    kv_tree = ast.parse(kv_engine.read_text())
+    fn = next(
+        n for n in ast.walk(kv_tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "install_decode_kv_append_callbacks"
+    )
     assert len(_assign_to(fn, "_kv_seq_ids")) == 1
     loop = next(
         n for n in ast.walk(fn)

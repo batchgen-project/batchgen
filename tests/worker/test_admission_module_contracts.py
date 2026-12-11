@@ -345,6 +345,7 @@ def test_each_module_has_only_its_named_write_surface():
             # Stateless decode helpers write only caller-owned boundary timing,
             # sequence EOS/repetition guards, and the pinned token readback slot buffer.
             "writes": {
+                "cache_seqlens_cpu_staging[]",
                 "timing.barrier_ms",
                 "timing.finalize_load_ms",
                 "timing.moe_buffer_update_ms",

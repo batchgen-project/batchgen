@@ -68,6 +68,7 @@ MODULE_CONTRACT = {
         "batchgen.kv_cache.host_kv_mananger_config",
         "batchgen.lifespan",
         "batchgen.native_loader",
+        "batchgen.phase_lifecycle",
         "batchgen.prefix_reuse.eviction",
         "batchgen.query_book",
         "batchgen.sequence",
@@ -97,6 +98,8 @@ MODULE_CONTRACT = {
         "async_dma.record_deferred_wait_errors",
         "async_dma.record_kv_append",
         "async_dma.take_deferred_wait_errors",
+        "batch_sequences[].current_context_length",
+        "batch_sequences[].global_idx",
         "ctx._aux_layers_with_slots_cache",
         "ctx._deployment_length_verified",
         "ctx._gpu_kv_cached_pool_gb",
@@ -223,13 +226,33 @@ MODULE_CONTRACT = {
         "ctx.traj.trajectory_book.page_tokens",
         "ctx.whole_model_bucketing",
         "ctx.world_size",
+        "deferred_entries.append",
+        "deferred_entries_aux.append",
+        "global_batch.get_sequence",
+        "global_batch.get_sequence().current_context_length",
+        "global_batch.get_sequence().decoded_length",
+        "global_batch.get_sequence().get_gpu_pages_for_two_page_buffer",
+        "global_batch.get_sequence().global_idx",
+        "global_batch.get_sequence().gpu_pages_allocated",
+        "global_batch.get_sequence().grant_gpu_pages",
+        "global_batch.get_sequence().had_initial_gpu_reservation",
+        "global_batch.get_sequence().log_event",
+        "global_batch.get_sequence().original_prompt_length",
+        "global_batch.get_sequence().prompt_length",
+        "global_batch.get_sequence().repair_context_identity",
+        "global_batch.get_sequence().status",
+        "global_batch.get_sequence().uuid",
+        "global_batch.get_sequence().validate_metadata",
         "global_candidate_info.keys",
         "gpu_manager.auxiliary",
         "gpu_manager.clear_page_table",
         "gpu_manager.primary",
         "gpu_manager.rebuild_page_table",
+        "gpu_paged_kv_cache_manager.is_initialized",
         "k_tensor.dim",
         "k_tensor.unsqueeze",
+        "kv_worker_view.async_append_decode_kv_to_host",
+        "live_phase_key.phase",
         "manager.allocate_pages_for_sequences",
         "manager.allocate_pages_for_sequences_with_page_keys",
         "manager.auxiliary",
@@ -237,8 +260,10 @@ MODULE_CONTRACT = {
         "manager.get_padded_3d_page_pointers",
         "manager.get_prefix_gpu_share_stats",
         "manager.primary",
+        "parallel_manager.admit",
         "pending_async_task.wait",
         "pending_migrated_query_book.pop",
+        "phase_state.bind_kv_append",
         "pointers.aux_k_ptrs",
         "pointers.aux_page_counts",
         "pointers.aux_v_ptrs",
@@ -251,7 +276,10 @@ MODULE_CONTRACT = {
         "seq.assigned_rank",
         "seq.release_buffer_slot",
         "seq.status",
+        "sequences_with_gpu_kv.mark_resident",
         "tensor.shape",
+        "v_tensor.dim",
+        "v_tensor.unsqueeze",
         "worker_view.build_page_table",
         "worker_view.get_stats",
     ),
@@ -277,7 +305,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -306,7 +334,7 @@ from batchgen.worker.boundary import BoundaryDecisionRequest, BoundarySeqMeta
 from batchgen.worker.decode import DecodeCapacitySnapshot, reduce_decode_capacity_snapshot
 from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
-from batchgen.worker.admission.context import WaitOutcome
+from batchgen.worker.admission.context import DecodePhaseContext, WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.kv_migration_types import MigrationOp
 from batchgen.worker.host_rebalancer import HostKVRebalancer
@@ -2842,6 +2870,317 @@ class KVCapacityEngine:
                 )
 
     # ---- Decode KV append to host ------------------------------------------
+
+    def config_decoding_for_batch(
+        self,
+        decode_uuids: List[str],
+        local_decode_indices: List[int],
+        *,
+        live_phase_key: Any,
+        parallel_manager: Any,
+        global_batch: Any,
+        rank: int,
+        world_size: int,
+        torch_device: Any,
+        model: Any,
+        gpu_paged_kv_cache_manager: Any,
+        local_to_uuid_map: Dict[int, str],
+        sequences_with_gpu_kv: Any,
+        cb_debug: bool,
+        allocate_gpu_kv_two_page_buffer: Callable[..., bool],
+    ) -> None:
+        """Configure decoding for a batch: repair context lengths, validate, allocate GPU KV."""
+        from batchgen.phase_lifecycle import AdmitContext
+
+        start_time = time.perf_counter()
+        if live_phase_key is None or live_phase_key.phase != "decode":
+            raise RuntimeError("decode admission requires a live decode phase")
+        parallel_manager.admit(
+            live_phase_key,
+            AdmitContext(
+                uuids=list(decode_uuids),
+                local_indices=list(local_decode_indices),
+            ),
+        )
+
+        # Repair current_context_length for ALL sequences BEFORE any validation or
+        # diagnostics that read current_context_length (prevents stale ctx_len=0
+        # across decode->prefill->decode transitions and migrations).
+        ctx_len_repaired_count = 0
+        for uuid in decode_uuids:
+            seq = global_batch.get_sequence(uuid)
+            if seq is None:
+                continue
+            expected_ctx = seq.original_prompt_length + seq.decoded_length
+            if seq.current_context_length != expected_ctx:
+                old_ctx = seq.current_context_length
+                seq.log_event(
+                    SeqEvent.CTX_REPAIR,
+                    rank,
+                    f"config_decode old={old_ctx}, new={expected_ctx}",
+                )
+                seq.repair_context_identity()
+                ctx_len_repaired_count += 1
+                if old_ctx == 0 or abs(old_ctx - expected_ctx) > 100:
+                    logging.warning(
+                        f"Rank {rank}: Repaired {uuid[:8]} gid={seq.global_idx}: "
+                        f"ctx_len {old_ctx} → {expected_ctx} "
+                        f"(prompt={seq.prompt_length}, decoded={seq.decoded_length})"
+                    )
+
+        if ctx_len_repaired_count > 0:
+            logging.info(
+                f"Rank {rank}: Repaired current_context_length for "
+                f"{ctx_len_repaired_count}/{len(decode_uuids)} sequences"
+            )
+
+        for uuid in decode_uuids:
+            seq = global_batch.get_sequence(uuid)
+            if seq is None:
+                raise RuntimeError(
+                    f"Rank {rank}: decode uuid {uuid[:8]} missing at _config_decoding_for_batch entry"
+                )
+            seq.validate_metadata(f"rank {rank} _config_decoding_for_batch/entry")
+
+        # Verify decode_uuids consistency across all ranks
+        local_uuid_count = torch.tensor([len(decode_uuids)], dtype=torch.int64, device=torch_device)
+        all_uuid_counts = [torch.zeros_like(local_uuid_count) for _ in range(world_size)]
+        dist.all_gather(all_uuid_counts, local_uuid_count)
+        uuid_counts = [int(t.item()) for t in all_uuid_counts]
+
+        if len(set(uuid_counts)) > 1:
+            logging.error(
+                f"Rank {rank}: CRITICAL - decode_uuids count mismatch at "
+                f"_config_decoding_for_batch entry! Counts: {uuid_counts}."
+            )
+
+        resuming_seqs = []
+        fresh_seqs = []
+        for uuid in decode_uuids:
+            seq = global_batch.get_sequence(uuid)
+            seq_info = {
+                "uuid": seq.uuid[:8],
+                "global_idx": seq.global_idx,
+                "status": seq.status.name,
+                "decoded_length": seq.decoded_length,
+                "current_context_length": seq.current_context_length,
+                "gpu_pages_allocated": seq.gpu_pages_allocated,
+                "had_initial_gpu_reservation": seq.had_initial_gpu_reservation,
+            }
+            if seq.decoded_length > 0:
+                resuming_seqs.append(seq_info)
+            else:
+                fresh_seqs.append(seq_info)
+
+        if resuming_seqs and cb_debug:
+            logging.debug(
+                f"Rank {rank}: _config_decoding_for_batch: "
+                f"{len(resuming_seqs)} RESUMING sequences (decoded_length > 0). "
+                f"First 5: {resuming_seqs[:5]}"
+            )
+            problematic = [
+                s for s in resuming_seqs
+                if s["gpu_pages_allocated"] == 0 and s["had_initial_gpu_reservation"]
+            ]
+            if problematic:
+                logging.error(
+                    f"Rank {rank}: POTENTIAL BUG: {len(problematic)} sequences have "
+                    "decoded_length>0, gpu_pages_allocated=0, but had_initial_gpu_reservation=True! "
+                    f"First 5: {problematic[:5]}"
+                )
+
+        if fresh_seqs and rank == 0 and cb_debug:
+            logging.debug(
+                f"_config_decoding_for_batch: {len(fresh_seqs)} FRESH sequences (decoded_length=0)"
+            )
+
+        assert model is not None, (
+            "Model must be loaded before _config_decoding_for_batch(). "
+            "Ensure _load_decode_model() was called first."
+        )
+        assert gpu_paged_kv_cache_manager is not None and gpu_paged_kv_cache_manager.is_initialized, (
+            "GPU KV manager must be initialized before _config_decoding_for_batch(). "
+            "Ensure _init_gpu_kv_with_actual_size() was called first."
+        )
+
+        alloc_ok = allocate_gpu_kv_two_page_buffer(
+            local_decode_indices,
+            load_from_host=True,
+            collective_preflight=True,
+        )
+        if alloc_ok:
+            for local_idx in local_decode_indices:
+                uuid = local_to_uuid_map[local_idx]
+                seq = global_batch.get_sequence(uuid)
+                seq.grant_gpu_pages(seq.get_gpu_pages_for_two_page_buffer(), initial=True)
+                sequences_with_gpu_kv.mark_resident(uuid)
+        else:
+            raise RuntimeError(
+                f"Rank {rank}: collective GPU KV allocation preflight failed for "
+                f"{len(local_decode_indices)} locally owned sequences; "
+                "decode admission exceeded the available replica capacity"
+            )
+
+        if rank == 0:
+            logging.info(
+                f"[DECODE] Config completed: {(time.perf_counter() - start_time) * 1000:.1f}ms, "
+                f"{len(decode_uuids)} sequences"
+            )
+
+    def install_decode_kv_append_callbacks(
+        self,
+        batch,
+        batch_sequences,
+        *,
+        kv_worker_view,
+        aux_view,
+        torch_device,
+        deferred_entries,
+        deferred_entries_aux,
+        sync_kv: bool,
+        phase_state,
+        attn_wrapper,
+        attn_wrapper_base,
+        aux_layers_with_slots: Callable[[], Any],
+        decode_phase_context_fn: Callable[[], DecodePhaseContext],
+        ensure_async_dma: Callable[[], DecodeRoundAsyncChannel],
+    ) -> DeferredKVFlushOutcome:
+        """Install per-step primary and auxiliary decode host-KV append callbacks.
+
+        Returns the five-field deferred-channel binding outcome so the worker
+        applies its own attribute writes.
+        """
+        current_batch = list(batch)
+        _deferred_kv_entries = GPU_KV_UNCHANGED
+        _deferred_kv_entries_aux = GPU_KV_UNCHANGED
+        _deferred_kv_batch = GPU_KV_UNCHANGED
+        _deferred_kv_worker_view = GPU_KV_UNCHANGED
+        _deferred_kv_worker_view_aux = GPU_KV_UNCHANGED
+
+        if kv_worker_view is not None:
+            # ``batch_sequences`` was resolved from this same ``batch``
+            # above and neither the batch nor the local->uuid map moves
+            # inside a step, so re-resolving every row through
+            # _local_to_uuid_map + get_sequence here was pure
+            # duplication.
+            _kv_seq_ids = []
+            _kv_seq_lengths = []
+            for seq in batch_sequences:
+                _kv_seq_ids.append(seq.global_idx)
+                _kv_seq_lengths.append(seq.current_context_length - 1)
+            _deferred_kv_batch = (_kv_seq_ids, _kv_seq_lengths)
+            deferred_entries = []
+            deferred_entries_aux = []
+            _deferred_kv_entries = deferred_entries
+            _deferred_kv_entries_aux = deferred_entries_aux
+            _deferred_kv_worker_view = kv_worker_view
+            _deferred_kv_worker_view_aux = aux_view
+
+        if sync_kv and kv_worker_view is not None:
+            # SYNC MODE: Immediately write each layer's KV to host (no deferral)
+            _sync_kv_seq_ids = _kv_seq_ids
+            _sync_kv_seq_lengths = _kv_seq_lengths
+            _sync_kv_worker_view = kv_worker_view
+
+            def kv_append_callback(
+                layer_idx: int,
+                k_tensor: torch.Tensor,
+                v_tensor: torch.Tensor = None,
+            ):
+                if k_tensor.dim() == 3:
+                    k_tensor = k_tensor.unsqueeze(2)
+                if v_tensor is not None and v_tensor.dim() == 3:
+                    v_tensor = v_tensor.unsqueeze(2)
+                torch.cuda.synchronize(torch_device)
+                task = _sync_kv_worker_view.async_append_decode_kv_to_host(
+                    layer_idx=layer_idx,
+                    sequence_ids=_sync_kv_seq_ids,
+                    k_tensor=k_tensor,
+                    v_tensor=v_tensor,
+                    sequence_lengths=_sync_kv_seq_lengths,
+                )
+                if task is not None:
+                    task.wait()
+        else:
+            def kv_append_callback(
+                layer_idx: int,
+                k_tensor: torch.Tensor,
+                v_tensor: torch.Tensor = None,
+            ):
+                deferred_entries.append((layer_idx, k_tensor, v_tensor))
+
+        phase_state.bind_kv_append(
+            attn_wrapper, kv_append_callback=kv_append_callback
+        )
+        # Also bind to AttnWrapperBase for models using new wrapper system (e.g., GPT-OSS)
+        phase_state.bind_kv_append(
+            attn_wrapper_base, kv_append_callback=kv_append_callback
+        )
+
+        # DSA: auxiliary KV append callback for indexer host cache.
+        # In deferred mode (BATCHGEN_SYNC_KV=0, the default) layers push
+        # to _deferred_kv_entries_aux; _flush_deferred_kv_to_host launches
+        # primary and aux appends together and the per-step
+        # [KV_APPEND_DRAIN] after the token readback completes both.
+        if aux_view is not None:
+            valid_layers = aux_layers_with_slots()
+            if sync_kv:
+                decode_ctx = decode_phase_context_fn()
+                async_dma = ensure_async_dma()
+
+                def _aux_layers_value():
+                    return valid_layers
+
+                def _wait_aux_pending() -> int:
+                    return self._wait_pending_kv_append_tasks(
+                        decode_ctx,
+                        async_dma=async_dma,
+                    ).num_tasks
+
+                def kv_append_callback_aux(
+                    layer_idx: int,
+                    k_tensor: torch.Tensor,
+                    v_tensor: torch.Tensor = None,
+                    scale_tensor: torch.Tensor = None,
+                ):
+                    self._append_decode_kv_to_host_aux_async(
+                        decode_ctx,
+                        async_dma,
+                        layer_idx,
+                        current_batch,
+                        k_tensor,
+                        v_tensor,
+                        scale_tensor,
+                        _aux_layers_with_slots=_aux_layers_value,
+                        _wait_pending_kv_append_tasks=_wait_aux_pending,
+                    )
+            else:
+                def kv_append_callback_aux(
+                    layer_idx: int,
+                    k_tensor: torch.Tensor,
+                    v_tensor: torch.Tensor = None,
+                    scale_tensor: torch.Tensor = None,
+                ):
+                    if valid_layers is not None and layer_idx not in valid_layers:
+                        return
+                    deferred_entries_aux.append(
+                        (layer_idx, k_tensor, v_tensor, scale_tensor)
+                    )
+            phase_state.bind_kv_append(
+                attn_wrapper_base, kv_append_callback_aux=kv_append_callback_aux
+            )
+        else:
+            phase_state.bind_kv_append(
+                attn_wrapper_base, kv_append_callback_aux=None
+            )
+
+        return DeferredKVFlushOutcome(
+            _deferred_kv_entries,
+            _deferred_kv_entries_aux,
+            _deferred_kv_batch,
+            _deferred_kv_worker_view,
+            _deferred_kv_worker_view_aux,
+        )
 
     def _flush_deferred_kv_to_host(
         self, ctx: DeferredKVFlushContext,

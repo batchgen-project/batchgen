@@ -65,13 +65,9 @@ def _worker_class():
 
 def _method_ast(name):
     if name == "decoding_continuous":
-        cls = next(
-            node for node in WORKER_TREE.body
-            if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-        )
         return next(
-            node for node in cls.body
-            if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+            node for node in ENGINE_TREE.body
+            if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
         )
     # S8/S7/S9: a delegated method resolves to its engine body (worker shape).
     if name in delegated_method_names():

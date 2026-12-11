@@ -33,43 +33,45 @@ _RANK_SYNC_SOURCE = _ENGINE_SOURCE.with_name("rank_sync_engine.py")
 # Keep these snapshots independent of the worktree under test.
 _CALLER_PREFIX = """
 if _pending_step is not None:
-    _finish = self._finish_deferred_decode_step(
+    _finish = cbs.finish_deferred_decode_step(
         _pending_step, _readback_ring, overlapped=False
     )
     _pending_step = None
     if _finish != _DECODE_WAIT_COMPLETED:
-        self._cohort_shutdown_observed = True
-        self._quiesce_decode_for_cohort_shutdown(pending_async_task)
-        return decode_uuids, batch
+        cbs.on_cohort_shutdown(pending_async_task)
+        return DecoupledDecodeOutcome(
+            decode_uuids=decode_uuids,
+            batch=batch,
+            cumulative_decode_iterations=cumulative_decode_iterations,
+            cumulative_decode_boundaries=cumulative_decode_boundaries,
+            cumulative_boundary_ms=cumulative_boundary_ms,
+            cumulative_forward_ms=cumulative_forward_ms,
+        )
     if _bad_rows_drain_due:
         _bad_rows_drain_due = False
-        self._warn_sampling_bad_rows(_sampling_residency)
+        cbs.warn_sampling_bad_rows(_sampling_residency)
 last_boundary = local_iteration
 force_host_boundary = False
 
 (decode_uuids, batch,
  pending_async_task, pending_load_uuids,
  pending_load_local, pending_load_global,
- timing, watermark_triggered) = self._page_boundary_fast(
+ timing, watermark_triggered) = cbs.page_boundary_fast(
     decode_uuids, batch, gpu_manager,
     pending_async_task, pending_load_uuids,
     pending_load_local, pending_load_global
 )
-# `batch` has been rebound to a new ordered row list; anything
-# keyed to the previous rows (the resident sampling tensors) is
-# now stale.
-self._bump_decode_row_epoch()
+cbs.bump_decode_row_epoch()
 
-self._cumulative_boundary_ms += timing.total_ms
-self._cumulative_decode_boundaries += 1
+cumulative_boundary_ms += timing.total_ms
+cumulative_decode_boundaries += 1
 
-# Batch may have changed - need to verify page table
 _page_table_verified_this_batch = False
 
 _follow_up_out = verify_boundary_page_table(
     batch=batch,
     gpu_manager=gpu_manager,
-    local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
+    local_indices_to_global_seq_ids=cbs.local_indices_to_global_seq_ids,
 )
 _page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
 """
@@ -237,17 +239,17 @@ _FORWARD_PREFIX = """
 forward_start = time.perf_counter()
 
 _step_prep = prepare_decode_step_forward_metadata(
-    rank=self.rank,
+    rank=ctx.rank,
     batch=batch,
     decode_uuids=decode_uuids,
-    global_batch=self.global_batch if batch else None,
-    local_to_uuid_map=self._local_to_uuid_map if batch else None,
-    debug_sequences_for_decode_uuids=self._debug_sequences_for_decode_uuids,
-    read_decode_step_model_metadata=self._read_decode_step_model_metadata,
+    global_batch=ctx.global_batch if batch else None,
+    local_to_uuid_map=ctx.local_to_uuid_map if batch else None,
+    debug_sequences_for_decode_uuids=cbs.debug_sequences_for_decode_uuids,
+    read_decode_step_model_metadata=cbs.read_decode_step_model_metadata,
     probe_adapter=_probe_adapter,
     probe_round_request=_probe_round_request,
     probe_mismatch_logged=_probe_mismatch_logged,
-    decode_assert_enabled=BATCHGEN_DECODE_ASSERT,
+    decode_assert_enabled=ctx.decode_assert_enabled,
 )
 batch_sequences = _step_prep.batch_sequences
 _probe_mismatch_logged = _step_prep.probe_mismatch_logged
@@ -256,28 +258,35 @@ del _step_prep
 
 _ROUND_FINISH = """
 finish_decode_round(
-    rank=self.rank,
+    rank=ctx.rank,
     pending_step=_pending_step,
-    wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+    wait_pending_kv_append_tasks=cbs.wait_pending_kv_append_tasks,
     pending_async_task=pending_async_task,
-    on_async_load_complete=self._ensure_async_dma().clear_async_load_tensors,
-    torch_device=self.torch_device,
+    on_async_load_complete=cbs.ensure_async_dma().clear_async_load_tensors,
+    torch_device=ctx.torch_device,
     step_counters=_step_counters,
     step_counters_interval_s=STEP_COUNTERS_INTERVAL_S,
     step_split=_step_split,
     fwd_ring=_fwd_ring,
     profile_capture=profile_capture,
     probe=_probe,
-    teardown_decode_model_state=self._teardown_decode_model_state,
-    cumulative_decode_boundaries=self._cumulative_decode_boundaries,
-    cumulative_decode_iterations=self._cumulative_decode_iterations,
-    cumulative_forward_ms=self._cumulative_forward_ms,
-    cumulative_boundary_ms=self._cumulative_boundary_ms,
-    cb_debug=BATCHGEN_CB_DEBUG,
-    decision_interval=self.DECISION_INTERVAL,
-    disable_decode_watchdog=self.disable_decode_watchdog,
+    teardown_decode_model_state=cbs.teardown_decode_model_state,
+    cumulative_decode_boundaries=cumulative_decode_boundaries,
+    cumulative_decode_iterations=cumulative_decode_iterations,
+    cumulative_forward_ms=cumulative_forward_ms,
+    cumulative_boundary_ms=cumulative_boundary_ms,
+    cb_debug=ctx.cb_debug,
+    decision_interval=ctx.decision_interval,
+    disable_decode_watchdog=cbs.disable_decode_watchdog,
 )
-return decode_uuids, batch
+return DecoupledDecodeOutcome(
+    decode_uuids=decode_uuids,
+    batch=batch,
+    cumulative_decode_iterations=cumulative_decode_iterations,
+    cumulative_decode_boundaries=cumulative_decode_boundaries,
+    cumulative_boundary_ms=cumulative_boundary_ms,
+    cumulative_forward_ms=cumulative_forward_ms,
+)
 """
 
 
@@ -293,21 +302,37 @@ _CALLER_ARGUMENTS = {
     "gpu_manager": "gpu_manager",
     "force_host_boundary": "force_host_boundary",
     "new_tokens": "new_tokens",
-    "rank": "self.rank",
+    "rank": "ctx.rank",
     "global_batch_size": "global_batch_size",
-    "admission_queue": "self._admission_queue",
-    "global_batch": "self.global_batch",
-    "host_kv_page_stats": 'getattr(self, "_host_kv_page_stats", None)',
-    "cumulative_decode_iterations": "self._cumulative_decode_iterations",
-    "cumulative_decode_boundaries": "self._cumulative_decode_boundaries",
-    "wait_pending_kv_append_tasks": "self._wait_pending_kv_append_tasks",
-    "integrate_pending_async_load": "self._integrate_pending_async_load",
-    "put_sequences_on_hold": "self._put_sequences_on_hold",
-    "poll_admissions": "self._poll_admissions",
-    "rebuild_page_table_for_batch": "self._rebuild_page_table_for_batch",
-    "sync_decode_moe_rank_counts": "self._sync_decode_moe_rank_counts",
-    "rebuild_input_tokens": "self._rebuild_input_tokens",
-    "host_capacity_due_all_ranks": "self._host_capacity_due_all_ranks",
+    "admission_queue": "ctx.admission_queue",
+    "global_batch": "ctx.global_batch",
+    "host_kv_page_stats": "ctx.host_kv_page_stats",
+    "cumulative_decode_iterations": "cumulative_decode_iterations",
+    "cumulative_decode_boundaries": "cumulative_decode_boundaries",
+    "wait_pending_kv_append_tasks": "cbs.wait_pending_kv_append_tasks",
+    "integrate_pending_async_load": "cbs.integrate_pending_async_load",
+    "put_sequences_on_hold": "cbs.put_sequences_on_hold",
+    "poll_admissions": "cbs.poll_admissions",
+    "rebuild_page_table_for_batch": "cbs.rebuild_page_table_for_batch",
+    "sync_decode_moe_rank_counts": "cbs.sync_decode_moe_rank_counts",
+    "rebuild_input_tokens": "cbs.rebuild_input_tokens",
+    "host_capacity_due_all_ranks": "cbs.host_capacity_due_all_ranks",
+}
+_BASELINE_WORKER_SPELLINGS = {
+    "self.rank": "rank",
+    "self._admission_queue": "admission_queue",
+    "self.global_batch": "global_batch",
+    "self._host_kv_page_stats": "host_kv_page_stats",
+    "self._cumulative_decode_iterations": "cumulative_decode_iterations",
+    "self._cumulative_decode_boundaries": "cumulative_decode_boundaries",
+    "self._wait_pending_kv_append_tasks": "wait_pending_kv_append_tasks",
+    "self._integrate_pending_async_load": "integrate_pending_async_load",
+    "self._put_sequences_on_hold": "put_sequences_on_hold",
+    "self._poll_admissions": "poll_admissions",
+    "self._rebuild_page_table_for_batch": "rebuild_page_table_for_batch",
+    "self._sync_decode_moe_rank_counts": "sync_decode_moe_rank_counts",
+    "self._rebuild_input_tokens": "rebuild_input_tokens",
+    "self._host_capacity_due_all_ranks": "host_capacity_due_all_ranks",
 }
 _RESULT_LOCALS = (
     "decode_uuids", "batch", "pending_async_task", "pending_load_uuids",
@@ -335,11 +360,11 @@ def _calls(node, name):
 
 
 def _boundary(tree):
-    run = _method(tree, "BatchGenWorker", "_run_decoupled_gpu_decode")
+    run = _named(tree.body, ast.FunctionDef, "run_decoupled_gpu_decode")
     (loop,) = [node for node in run.body
                if isinstance(node, ast.While) and ast.unparse(node.test) == "decode_uuids"]
     (guard,) = [node for node in loop.body if isinstance(node, ast.If) and ast.unparse(node.test) ==
-                "force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL"]
+                "force_host_boundary or local_iteration - last_boundary >= ctx.decision_interval"]
     return run, loop, guard
 
 
@@ -399,9 +424,7 @@ class _BoundaryBody(ast.NodeTransformer):
         return _outcome_return("_BOUNDARY_CONTINUE")
 
 
-_WORKER_SPELLINGS = {
-    value: key for key, value in _CALLER_ARGUMENTS.items() if value.startswith("self.")
-} | {"self._host_kv_page_stats": "host_kv_page_stats"}
+_WORKER_SPELLINGS = _BASELINE_WORKER_SPELLINGS
 
 
 def _assert_body(tree):
@@ -443,7 +466,7 @@ def _assert_body(tree):
 
 
 def test_boundary_decision_caller_order_and_wiring():
-    _assert_caller(_tree(_WORKER_SOURCE))
+    _assert_caller(_tree(_ENGINE_SOURCE))
 
 
 def test_boundary_decision_body_equivalence_and_signature():
@@ -469,13 +492,17 @@ def test_boundary_decision_body_equivalence_and_signature():
 
 def _run_boundary(worker, *, helper=decode_engine.decide_after_page_boundary):
     """Execute the real guarded caller statements and stop at the first loop action."""
-    _, _, guard = _boundary(_tree(_WORKER_SOURCE))
+    _, _, guard = _boundary(_tree(_ENGINE_SOURCE))
     driver = ast.parse("""
-def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
+def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size, ctx, cbs):
     _pending_step = _readback_ring = _sampling_residency = None
     _bad_rows_drain_due = False
     local_iteration, last_boundary, force_host_boundary = 1, 0, True
     pending_async_task, pending_load_uuids, pending_load_local, pending_load_global = self.pending
+    cumulative_decode_iterations = self._cumulative_decode_iterations
+    cumulative_decode_boundaries = self._cumulative_decode_boundaries
+    cumulative_boundary_ms = self._cumulative_boundary_ms
+    cumulative_forward_ms = 0.0
     visited = False
     action = "break"
     while decode_uuids or visited:
@@ -486,6 +513,8 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
         pass
         action = "forward"
         break
+    self._cumulative_boundary_ms = cumulative_boundary_ms
+    self._cumulative_decode_boundaries = cumulative_decode_boundaries
     return action, locals()
 """)
     loop = next(node for node in driver.body[0].body if isinstance(node, ast.While))
@@ -499,14 +528,38 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size):
         outcomes.append(outcome)
         return outcome
 
+    ctx = SimpleNamespace(
+        rank=worker.rank,
+        decision_interval=worker.DECISION_INTERVAL,
+        admission_queue=worker._admission_queue,
+        global_batch=worker.global_batch,
+        host_kv_page_stats=getattr(worker, "_host_kv_page_stats", None),
+    )
+    cbs = SimpleNamespace(
+        finish_deferred_decode_step=getattr(worker, "_finish_deferred_decode_step", None),
+        on_cohort_shutdown=lambda task: None,
+        warn_sampling_bad_rows=getattr(worker, "_warn_sampling_bad_rows", None),
+        page_boundary_fast=worker._page_boundary_fast,
+        bump_decode_row_epoch=worker._bump_decode_row_epoch,
+        local_indices_to_global_seq_ids=worker._local_indices_to_global_seq_ids,
+        wait_pending_kv_append_tasks=worker._wait_pending_kv_append_tasks,
+        integrate_pending_async_load=worker._integrate_pending_async_load,
+        put_sequences_on_hold=worker._put_sequences_on_hold,
+        poll_admissions=worker._poll_admissions,
+        rebuild_page_table_for_batch=worker._rebuild_page_table_for_batch,
+        sync_decode_moe_rank_counts=worker._sync_decode_moe_rank_counts,
+        rebuild_input_tokens=worker._rebuild_input_tokens,
+        host_capacity_due_all_ranks=worker._host_capacity_due_all_ranks,
+    )
     scope = {
         "decide_after_page_boundary": decide,
         "verify_boundary_page_table": decode_engine.verify_boundary_page_table,
+        "DecoupledDecodeOutcome": decode_engine.DecoupledDecodeOutcome,
         "_BOUNDARY_BREAK": decode_engine._BOUNDARY_BREAK,
         "_BOUNDARY_CONTINUE": decode_engine._BOUNDARY_CONTINUE,
     }
     exec(compile(ast.fix_missing_locations(driver), str(_ENGINE_SOURCE), "exec"), scope)
-    action, caller = scope["run"](worker, ["entry"], [], worker.manager, worker.input_tokens, 9)
+    action, caller = scope["run"](worker, ["entry"], [], worker.manager, worker.input_tokens, 9, ctx, cbs)
     (outcome,) = outcomes
     assert "_decision" not in caller
     assert caller["_control"] == outcome.control
@@ -1198,20 +1251,19 @@ def _remove_statement(node, spelling):
 
 
 def test_boundary_decision_mutations_are_rejected(monkeypatch):
-    worker_tree = _tree(_WORKER_SOURCE)
     engine = _tree(_ENGINE_SOURCE)
-    _assert_caller(worker_tree)
+    _assert_caller(engine)
     _assert_body(engine)
     prefix_length = len(ast.parse(_CALLER_PREFIX).body)
     for mutation in ("swap cumulative publications", "helper before flag rebind",
                      "break before local rebinding"):
-        mutant = deepcopy(worker_tree)
+        mutant = deepcopy(engine)
         _, _, guard = _boundary(mutant)
         body = guard.body
         if mutation == "swap cumulative publications":
             left, right = (next(i for i, node in enumerate(body)
-                                if ast.unparse(node).startswith(f"self.{field} +="))
-                           for field in ("_cumulative_boundary_ms", "_cumulative_decode_boundaries"))
+                                if ast.unparse(node).startswith(f"{field} +="))
+                           for field in ("cumulative_boundary_ms", "cumulative_decode_boundaries"))
             body[left], body[right] = body[right], body[left]
         elif mutation == "helper before flag rebind":
             body[prefix_length - 1], body[prefix_length] = body[prefix_length], body[prefix_length - 1]

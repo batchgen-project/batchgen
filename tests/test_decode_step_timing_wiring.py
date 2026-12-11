@@ -13,15 +13,11 @@ ENGINE = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "decode_e
 
 
 def _decoding_continuous():
-    source = WORKER.read_text()
+    source = ENGINE.read_text()
     tree = ast.parse(source)
-    worker = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
     fn = next(
-        node for node in worker.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
     )
     return source, fn
 
@@ -108,7 +104,7 @@ def test_forward_event_pair_brackets_forward_and_sample():
 
     assert begin == t0 + 1 and begin < forward < t1 < end < readback
     # The end marker is recorded on the stream that produced the tokens.
-    assert "current_stream(self.torch_device)" in ast.unparse(body[end])
+    assert "current_stream(ctx.torch_device)" in ast.unparse(body[end])
     # Every begun slot reaches end(): nothing between them can leave the
     # decode-loop iteration early.
     assert _loop_exits(body[begin + 1:end]) == []

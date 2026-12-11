@@ -160,16 +160,13 @@ def test_watermark_exit_integrates_pending_load_before_hold():
         "control"
     ] == "_BOUNDARY_BREAK"
 
-    worker_tree = ast.parse((ROOT / "batchgen" / "batchgen_worker.py").read_text())
-    (engine,) = [node for node in worker_tree.body if isinstance(node, ast.ClassDef)
-                 and node.name == "BatchGenWorker"]
-    (run,) = [node for node in engine.body if isinstance(node, ast.FunctionDef)
-              and node.name == "_run_decoupled_gpu_decode"]
+    (run,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+              and node.name == "run_decoupled_gpu_decode"]
     (loop,) = [node for node in run.body if isinstance(node, ast.While)
                and ast.unparse(node.test) == "decode_uuids"]
     (boundary,) = [node for node in loop.body if isinstance(node, ast.If)
                    and ast.unparse(node.test) == (
-                       "force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL"
+                       "force_host_boundary or local_iteration - last_boundary >= ctx.decision_interval"
                    )]
     (caller,) = [node for node in ast.walk(run) if isinstance(node, ast.Call)
                  and ast.unparse(node.func) == helper.name]
@@ -177,8 +174,8 @@ def test_watermark_exit_integrates_pending_load_before_hold():
                and ast.unparse(node.targets[0]) == "_decision" for node in boundary.body)
     bound = {kw.arg: ast.unparse(kw.value) for kw in caller.keywords}
     assert bound["watermark_triggered"] == "watermark_triggered"
-    assert bound["integrate_pending_async_load"] == "self._integrate_pending_async_load"
-    assert bound["put_sequences_on_hold"] == "self._put_sequences_on_hold"
+    assert bound["integrate_pending_async_load"] == "cbs.integrate_pending_async_load"
+    assert bound["put_sequences_on_hold"] == "cbs.put_sequences_on_hold"
     control = [ast.unparse(node) for node in boundary.body]
     assert control.index("_control = _decision.control") < control.index(
         "if _control == _BOUNDARY_BREAK:\n    break"

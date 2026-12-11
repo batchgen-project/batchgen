@@ -41,8 +41,13 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (),
 }
 
+import time
 from dataclasses import dataclass
-from typing import Any, Callable, List, Sequence
+from typing import Any, Callable, List, Optional, Sequence
+
+DECODE_WAIT_COMPLETED = "completed"
+DECODE_WAIT_ABANDONED = "abandoned"
+DECODE_STEP_SHUTDOWN = "shutdown"
 
 
 class DeferredTokenReadbackError(RuntimeError):
@@ -164,3 +169,67 @@ def deferred_decode_step_marks(
     m_rb = m_kv + readback
     m_drain = m_rb + kv_drain
     return (forward_start, t_setup, t_fwd, m_kv, m_rb, m_drain, t_end)
+
+
+def finish_deferred_decode_step(
+    step: PendingDecodeStep,
+    ring: TokenReadbackRing,
+    *,
+    overlapped: bool,
+    wait_decode_tokens: Callable[[Any], str],
+    cohort_shutdown_requested: Callable[[], bool],
+    async_dma: Any,
+    wait_pending_kv_append_tasks: Callable[..., Any],
+    consume_deferred_decode_tokens: Callable[[PendingDecodeStep, List[int]], None],
+    marks: Optional[List[float]] = None,
+    perf_counter: Callable[[], float] = time.perf_counter,
+) -> str:
+    """Wait for a deferred step's tokens, drain its host-KV appends, consume.
+
+    As in immediate readback, an abandoned wait or a shutdown request
+    leaves pending appends for bounded quiesce. Check again after the
+    normal append drain before consuming tokens.
+
+    ``overlapped``: the NEXT step is already enqueued on the stream, so the
+    drain must not end in its device-wide sync -- that would wait for the
+    whole next forward. Each append task's ``wait()`` already ends in its
+    own copy-stream event sync (``SynchronizeWithEvent`` in the native
+    task), so the step's host writes are complete and its staging tensors
+    have no reader left; the device-wide sync only matters before GPU pages
+    are freed, which happens at the page boundary, where this is called
+    with ``overlapped=False``.
+
+    Returns ``DECODE_WAIT_COMPLETED``, ``DECODE_WAIT_ABANDONED`` or
+    ``DECODE_STEP_SHUTDOWN``; on the latter two the caller takes the
+    ordered teardown exit and none of the step's tokens are read.
+    ``marks`` (optional) receives perf_counter readings after the wait,
+    after the drain and after the bookkeeping.
+    """
+    status = wait_decode_tokens(ring.event(step.slot))
+    if marks is not None:
+        marks.append(perf_counter())
+    if status == DECODE_WAIT_ABANDONED:
+        ring.abandon(step.slot)
+        return DECODE_WAIT_ABANDONED
+    if cohort_shutdown_requested():
+        ring.abandon(step.slot)
+        return DECODE_STEP_SHUTDOWN
+    if async_dma.has_pending_kv_appends():
+        outcome = wait_pending_kv_append_tasks(
+            defer_errors=True,
+            device_sync=not overlapped,
+            cohort_shutdown_probe=cohort_shutdown_requested,
+        )
+        if getattr(outcome, "aborted_for_shutdown", False):
+            ring.abandon(step.slot)
+            return DECODE_STEP_SHUTDOWN
+    if marks is not None:
+        marks.append(perf_counter())
+    if cohort_shutdown_requested():
+        ring.abandon(step.slot)
+        return DECODE_STEP_SHUTDOWN
+    token_ids = ring.read(step.slot, step.bs)
+    consume_deferred_decode_tokens(step, token_ids)
+    if marks is not None:
+        marks.append(perf_counter())
+    return DECODE_WAIT_COMPLETED

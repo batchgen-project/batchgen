@@ -127,11 +127,16 @@ def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
             "an exit between the append launch and the per-step drain must "
             "signal _READBACK_SHUTDOWN so the caller quiesces: " + ast.unparse(stmt)
         )
-    run_fn = _method("decoding_continuous")
+    run_fn = next(
+        n for n in engine_tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "run_decoupled_gpu_decode"
+    )
     shutdown_handlers = [
         n for n in ast.walk(run_fn)
         if isinstance(n, ast.If)
         and ast.unparse(n.test) == "_rb_control == _READBACK_SHUTDOWN"
     ]
     assert len(shutdown_handlers) == 1
-    assert "self._quiesce_decode_for_cohort_shutdown" in ast.unparse(shutdown_handlers[0])
+    assert "cbs.on_cohort_shutdown" in ast.unparse(shutdown_handlers[0])
+    shutdown_handler = _method("_handle_decode_cohort_shutdown")
+    assert "self._quiesce_decode_for_cohort_shutdown" in ast.unparse(shutdown_handler)

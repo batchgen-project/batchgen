@@ -134,6 +134,28 @@ class GraphSetupContext:
     deployment_context_tokens: int = 0
     debug_values: Optional[Dict[str, Any]] = None
 
+    _REQUIRED_ATTRS = (
+        ("_graph", "_graph"),
+        ("model_name", "model_name"),
+        ("args", "args"),
+        ("torch_device", "torch_device"),
+        ("model_config", "model_config"),
+        ("model", "model"),
+        ("core_engine", "core_engine"),
+        ("rank", "rank"),
+        ("world_size", "world_size"),
+        ("disable_decode_host_kv_staging", "glm5_disable_decode_host_kv_staging"),
+    )
+    _OPTIONAL_ATTRS = (
+        ("_decode_graph_ladder_logged", "_decode_graph_ladder_logged", False),
+        ("_current_decode_local_batch_size", "_current_decode_local_batch_size", 0),
+        ("_current_decode_max_rank_batch_size", "_current_decode_max_rank_batch_size", 0),
+        ("_current_decode_rank_token_counts", "_current_decode_rank_token_counts", None),
+        ("_criticality_probe_recapture", "_criticality_probe_recapture", False),
+        ("_criticality_probe_request", "_criticality_probe_request", None),
+        ("engine_config", "engine_config", None),
+    )
+
 
 @dataclass(frozen=True)
 class GraphSetupOutcome:
@@ -264,6 +286,18 @@ class GraphRuntime:
     # ------------------------------------------------------------------ #
     # capture orchestration (single K1/K5 adapter-driven orchestrator)
     # ------------------------------------------------------------------ #
+
+    _SETUP_HELPERS = (
+        ("_decode_graph_bucket_sizes", "_decode_graph_bucket_sizes", True),
+        ("_max_decode_rank_bsz", "_max_decode_rank_bsz", True),
+        ("_assert_decode_graph_capture_allowed", "_assert_decode_graph_capture_allowed", True),
+        ("_bind_graph_capture_kv_manager", "_bind_graph_capture_kv_manager", True),
+        ("_bind_graph_capture_kv_managers", "_bind_graph_capture_kv_managers", True),
+        ("_record_decode_graph_capture", "_record_decode_graph_capture", True),
+        ("_warn_decode_graph_span_exceeded", "_warn_decode_graph_span_exceeded", False),
+        ("_deployment_context_bound_tokens", "_deployment_context_bound_tokens", False),
+        ("_release_stale_graph_state", "_release_stale_whole_model_graph_state", False),
+    )
 
     @staticmethod
     def _setup_cuda_graphs(

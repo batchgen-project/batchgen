@@ -62,7 +62,6 @@ def _make_fake_worker(*, rank: int, prefill_tp: int, decode_tp: int, tp_group):
             "_select_prefill_tokens",
             "_select_decode_tokens",
             "_select_tokens",
-            "_sample_token_ids",
             "_select_tokens_resident",
         ],
         ns,

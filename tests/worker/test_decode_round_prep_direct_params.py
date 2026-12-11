@@ -17,15 +17,14 @@ from batchgen.worker.gpu_residency import GpuResidencySet
 _WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 
+_ENGINE_SOURCE = Path(decode_engine.__file__).resolve()
+
+
 def _run_decoupled_gpu_decode_ast():
-    tree = ast.parse(_WORKER_SOURCE.read_text(), filename=str(_WORKER_SOURCE))
-    worker_cls = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
+    tree = ast.parse(_ENGINE_SOURCE.read_text(), filename=str(_ENGINE_SOURCE))
     return next(
-        node for node in worker_cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
     )
 
 
@@ -36,13 +35,58 @@ def _compile_run_decoupled_gpu_decode(**overrides):
     ns = {
         "functools": functools,
         "torch": decode_engine.torch,
-        "DecodeProfileCapture": object,
+        "Any": object,
+        "List": list,
+        "DecoupledDecodeContext": decode_engine.DecoupledDecodeContext,
+        "DecoupledDecodeCallbacks": decode_engine.DecoupledDecodeCallbacks,
+        "DecoupledDecodeOutcome": decode_engine.DecoupledDecodeOutcome,
         "prepare_decode_round": decode_engine.prepare_decode_round,
         "initialize_decode_round_observability": decode_engine.initialize_decode_round_observability,
     }
     ns.update(overrides)
-    exec(compile(mod, str(_WORKER_SOURCE), "exec"), ns)
-    return ns["_run_decoupled_gpu_decode"]
+    exec(compile(mod, str(_ENGINE_SOURCE), "exec"), ns)
+    raw = ns["run_decoupled_gpu_decode"]
+
+    class _LazyCtx:
+        def __init__(self, worker):
+            self._w = worker
+            self._req = dict(decode_engine.DecoupledDecodeContext._REQUIRED_ATTRS)
+            self._opt = {f: (a, d) for f, a, d in decode_engine.DecoupledDecodeContext._OPTIONAL_ATTRS}
+
+        def __getattr__(self, name):
+            if name in self._req:
+                return getattr(self._w, self._req[name])
+            if name in self._opt:
+                attr, default = self._opt[name]
+                return getattr(self._w, attr, default)
+            raise AttributeError(name)
+
+    class _LazyCbs:
+        def __init__(self, worker):
+            self._w = worker
+            self._methods = dict(decode_engine.DecoupledDecodeCallbacks._METHOD_ATTRS)
+
+        def on_round_obs_ready(self, sc):
+            self._w._decode_tokens_unread = False
+            self._w._step_counters = sc
+
+        def on_cohort_shutdown(self, task):
+            self._w._cohort_shutdown_observed = True
+            self._w._quiesce_decode_for_cohort_shutdown(task)
+
+        def __getattr__(self, name):
+            if name in self._methods:
+                return getattr(self._w, self._methods[name])
+            raise AttributeError(name)
+
+    def _adapter(worker, decode_uuids, batch, new_tokens, past_key_states=None, past_value_states=None, scale_dict=None, *, profile_capture):
+        return raw(
+            _LazyCtx(worker), _LazyCbs(worker), decode_uuids, batch, new_tokens,
+            past_key_states=past_key_states, past_value_states=past_value_states,
+            scale_dict=scale_dict, profile_capture=profile_capture,
+        )
+
+    return _adapter
 
 
 class RecordingMap(dict):
@@ -398,50 +442,53 @@ def test_caller_has_one_straight_line_preparation_at_round_entry():
         index for index, stmt in enumerate(run.body)
         if isinstance(stmt, ast.Assign) and stmt.value is prep_call
     )
-    assert_statements_match(run.body[prep_index - 6:prep_index + 10], """
-        gpu_manager = self.gpu_paged_kv_cache_manager
+    assert_statements_match(run.body[prep_index - 6:prep_index + 13], """
+        gpu_manager = ctx.gpu_paged_kv_cache_manager
         if gpu_manager is None:
-            gpu_manager = getattr(self.core_engine, "gpu_paged_kv_manager", None)
-        worker_view = getattr(self.core_engine, "host_paged_kv_worker_view", None)
-        self._bind_decode_entry_model_state(
+            gpu_manager = getattr(ctx.core_engine, "gpu_paged_kv_manager", None)
+        worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
+        cbs.bind_decode_entry_model_state(
             gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
         )
-        async_dma = self._ensure_async_dma()
+        async_dma = cbs.ensure_async_dma()
         async_dma.reset_round()
         _prep_out = prepare_decode_round(
             batch=batch,
-            local_to_uuid_map=self._local_to_uuid_map,
-            sequences_with_gpu_kv=self._sequences_with_gpu_kv,
+            local_to_uuid_map=ctx.local_to_uuid_map,
+            sequences_with_gpu_kv=ctx.sequences_with_gpu_kv,
         )
         pending_async_task = _prep_out.pending_async_task
         pending_load_uuids = _prep_out.pending_load_uuids
         pending_load_local = _prep_out.pending_load_local
         pending_load_global = _prep_out.pending_load_global
         _dev_mem_query = (
-            functools.partial(torch.cuda.mem_get_info, self.torch_device)
+            functools.partial(torch.cuda.mem_get_info, ctx.torch_device)
             if torch.cuda.is_available()
             else None
         )
+        cumulative_decode_iterations = ctx.cumulative_decode_iterations
+        cumulative_decode_boundaries = ctx.cumulative_decode_boundaries
+        cumulative_boundary_ms = ctx.cumulative_boundary_ms
+        cumulative_forward_ms = ctx.cumulative_forward_ms
         _obs_out = initialize_decode_round_observability(
-            rank=self.rank,
+            rank=ctx.rank,
             batch=batch,
-            global_batch=self.global_batch,
-            cumulative_decode_iterations=self._cumulative_decode_iterations,
-            cumulative_decode_boundaries=self._cumulative_decode_boundaries,
-            cumulative_boundary_ms=self._cumulative_boundary_ms,
-            cumulative_forward_ms=self._cumulative_forward_ms,
-            host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
-            sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
-            model_parameters=self.model.parameters,
-            torch_device=self.torch_device,
+            global_batch=ctx.global_batch,
+            cumulative_decode_iterations=cumulative_decode_iterations,
+            cumulative_decode_boundaries=cumulative_decode_boundaries,
+            cumulative_boundary_ms=cumulative_boundary_ms,
+            cumulative_forward_ms=cumulative_forward_ms,
+            host_capacity_due_all_ranks=cbs.host_capacity_due_all_ranks,
+            sync_decode_moe_rank_counts=cbs.sync_decode_moe_rank_counts,
+            model_parameters=ctx.model.parameters,
+            torch_device=ctx.torch_device,
             device_memory_query=_dev_mem_query,
-            step_counters=getattr(self, "_step_counters", None),
-            probe=getattr(self, "_criticality_probe", None),
-            probe_adapter=self._graph.cuda_graph_adapter,
-            probe_round_request=getattr(self, "_criticality_probe_request", None),
-            read_decode_step_graph=self._read_decode_step_graph,
+            step_counters=ctx.step_counters,
+            probe=ctx.criticality_probe,
+            probe_adapter=ctx.graph.cuda_graph_adapter,
+            probe_round_request=ctx.criticality_probe_request,
+            read_decode_step_graph=cbs.read_decode_step_graph,
         )
-        self._decode_tokens_unread = False
-        self._step_counters = _obs_out.step_counters
+        cbs.on_round_obs_ready(_obs_out.step_counters)
         local_iteration = _obs_out.local_iteration
     """)

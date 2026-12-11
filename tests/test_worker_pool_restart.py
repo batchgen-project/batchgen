@@ -2894,10 +2894,11 @@ def _worker_class() -> ast.ClassDef:
 
 
 def _decode_engine_run() -> ast.FunctionDef:
-    cls = _worker_class()
+    if "run" not in _decode_engine_tree_cache:
+        _decode_engine_tree_cache["run"] = ast.parse(DECODE_ENGINE_PATH.read_text())
     return next(
-        node for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+        node for node in _decode_engine_tree_cache["run"].body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
     )
 
 
@@ -2939,7 +2940,7 @@ def _decode_shutdown_checks() -> List[ast.If]:
         node for node in _decode_loop().body
         if isinstance(node, ast.If)
         and ast.unparse(node.test) in (
-            "self._cohort_shutdown_requested()",
+            "cbs.cohort_shutdown_requested()",
             "_rb_control == _READBACK_SHUTDOWN",
         )
     ]
@@ -3028,7 +3029,7 @@ def test_decode_loop_tests_the_cohort_flag_at_the_top_of_every_step():
     loop = _decode_loop()
     first = loop.body[0]
     assert isinstance(first, ast.If)
-    assert ast.unparse(first.test) == "self._cohort_shutdown_requested()"
+    assert ast.unparse(first.test) == "cbs.cohort_shutdown_requested()"
 
 
 def _decode_token_wait_index(rb: ast.FunctionDef) -> int:
@@ -3126,8 +3127,7 @@ def test_the_decode_exit_never_strands_in_flight_local_work():
         quiesce = [
             node for node in ast.walk(check)
             if isinstance(node, ast.Call)
-            and ast.unparse(node.func)
-            == "self._quiesce_decode_for_cohort_shutdown"
+            and ast.unparse(node.func) == "cbs.on_cohort_shutdown"
         ]
         assert len(quiesce) == 1, (
             "each decode teardown exit must quiesce in-flight local work"
@@ -3136,6 +3136,8 @@ def test_the_decode_exit_never_strands_in_flight_local_work():
         assert [ast.unparse(arg) for arg in quiesce[0].args] == [
             "pending_async_task"
         ]
+    handler_src = ast.unparse(_worker_method("_handle_decode_cohort_shutdown"))
+    assert "self._quiesce_decode_for_cohort_shutdown(pending_async_task)" in handler_src
 
     helper = engine_method("_quiesce_decode_for_cohort_shutdown")
 
@@ -3193,15 +3195,16 @@ def test_decode_loop_shutdown_exit_returns_rather_than_breaking():
             "the boundary exit must unwind normally; the release from an "
             "aborted collective is not an exception (B3)"
         )
-        # It latches, so the supervisor can name the path this rank took.
+        # It latches via on_cohort_shutdown, so the supervisor can name the path this rank took.
         assert any(
-            isinstance(node, ast.Assign)
-            and ast.unparse(node.targets[0]) == "self._cohort_shutdown_observed"
-            and ast.unparse(node.value) == "True"
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "cbs.on_cohort_shutdown"
             for node in ast.walk(check)
         )
         # And it issues nothing on the way out.
         assert _collective_calls(check) == []
+    handler_src = ast.unparse(_worker_method("_handle_decode_cohort_shutdown"))
+    assert "self._cohort_shutdown_observed = True" in handler_src
 
 
 def test_the_post_loop_drain_a_break_would_hit_is_really_a_collective():
@@ -3221,7 +3224,7 @@ def test_the_post_loop_drain_a_break_would_hit_is_really_a_collective():
         and ast.unparse(node.value.func) == "finish_decode_round"
     ]
     wired = {kw.arg: ast.unparse(kw.value) for kw in finish_call.keywords}
-    assert wired["wait_pending_kv_append_tasks"] == "self._wait_pending_kv_append_tasks"
+    assert wired["wait_pending_kv_append_tasks"] == "cbs.wait_pending_kv_append_tasks"
     finish = next(
         node for node in ast.walk(_decode_engine_tree_cache["run"])
         if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"
@@ -4301,21 +4304,25 @@ def test_the_abandoned_exit_latches_returns_and_issues_nothing():
     assert ast.Break not in kinds
     assert ast.Raise not in kinds
     assert any(
-        isinstance(node, ast.Assign)
-        and ast.unparse(node.targets[0]) == "self._cohort_shutdown_observed"
-        and ast.unparse(node.value) == "True"
+        isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "cbs.on_cohort_shutdown"
         for node in ast.walk(check)
     )
     assert _collective_calls(check) == []
     quiesce = [
         node for node in ast.walk(check)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "self._quiesce_decode_for_cohort_shutdown"
+        and ast.unparse(node.func) == "cbs.on_cohort_shutdown"
     ]
     assert len(quiesce) == 1
+    handler_src = ast.unparse(_worker_method("_handle_decode_cohort_shutdown"))
+    delegator_src = ast.unparse(_worker_method("_run_decoupled_gpu_decode"))
+    assert "self._cohort_shutdown_observed = True" in handler_src
+    assert "self._quiesce_decode_for_cohort_shutdown(pending_async_task)" in handler_src
     assert [ast.unparse(arg) for arg in quiesce[0].args] == ["pending_async_task"]
     (returned,) = [node for node in ast.walk(check) if isinstance(node, ast.Return)]
-    assert ast.unparse(returned.value) == "(decode_uuids, batch)"
+    assert ast.unparse(returned.value.func) == "DecoupledDecodeOutcome"
+    assert "return (out.decode_uuids, out.batch)" in delegator_src
 
 
 def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
@@ -4368,16 +4375,14 @@ def test_every_decode_teardown_exit_takes_the_same_ordered_route():
     for check in exits:
         # The body only -- the `if` test itself differs between the two.
         body = ast.Module(body=check.body, type_ignores=[])
-        assert [ast.unparse(stmt) for stmt in check.body] == [
-            "self._cohort_shutdown_observed = True",
-            "self._quiesce_decode_for_cohort_shutdown(pending_async_task)",
-            "return (decode_uuids, batch)",
-        ]
+        assert ast.unparse(check.body[0]) == "cbs.on_cohort_shutdown(pending_async_task)"
+        assert isinstance(check.body[1], ast.Return)
+        assert ast.unparse(check.body[1].value.func) == "DecoupledDecodeOutcome"
         assert not check.orelse
         assert [
             ast.unparse(node.func) for node in ast.walk(body)
             if isinstance(node, ast.Call)
-        ] == ["self._quiesce_decode_for_cohort_shutdown"]
+        ] == ["cbs.on_cohort_shutdown", "DecoupledDecodeOutcome"]
 
 
 # ---- W3: the quiesce is bounded, and a missed bound does not unwind ------

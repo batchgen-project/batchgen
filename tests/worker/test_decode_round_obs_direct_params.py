@@ -18,7 +18,18 @@ from batchgen.worker.decode_engine import (
 _WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 
+_ENGINE_SOURCE = Path(decode_engine.__file__).resolve()
+
+
 def _run_decoupled_gpu_decode_ast():
+    tree = ast.parse(_ENGINE_SOURCE.read_text(), filename=str(_ENGINE_SOURCE))
+    return next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
+    )
+
+
+def _worker_method_ast(name):
     tree = ast.parse(_WORKER_SOURCE.read_text(), filename=str(_WORKER_SOURCE))
     worker_cls = next(
         node for node in tree.body
@@ -26,7 +37,7 @@ def _run_decoupled_gpu_decode_ast():
     )
     return next(
         node for node in worker_cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+        if isinstance(node, ast.FunctionDef) and node.name == name
     )
 
 
@@ -37,13 +48,54 @@ def _compile_run_decoupled_gpu_decode(**overrides):
     ns = {
         "functools": functools,
         "torch": decode_engine.torch,
-        "DecodeProfileCapture": object,
+        "Any": object,
+        "List": list,
+        "DecoupledDecodeContext": decode_engine.DecoupledDecodeContext,
+        "DecoupledDecodeCallbacks": decode_engine.DecoupledDecodeCallbacks,
+        "DecoupledDecodeOutcome": decode_engine.DecoupledDecodeOutcome,
         "prepare_decode_round": decode_engine.prepare_decode_round,
         "initialize_decode_round_observability": decode_engine.initialize_decode_round_observability,
     }
     ns.update(overrides)
-    exec(compile(mod, str(_WORKER_SOURCE), "exec"), ns)
-    return ns["_run_decoupled_gpu_decode"]
+    exec(compile(mod, str(_ENGINE_SOURCE), "exec"), ns)
+    raw = ns["run_decoupled_gpu_decode"]
+
+    class _LazyCtx:
+        def __init__(self, worker):
+            self._w = worker
+            self._req = dict(decode_engine.DecoupledDecodeContext._REQUIRED_ATTRS)
+            self._opt = {f: (a, d) for f, a, d in decode_engine.DecoupledDecodeContext._OPTIONAL_ATTRS}
+
+        def __getattr__(self, name):
+            if name in self._req:
+                return getattr(self._w, self._req[name])
+            if name in self._opt:
+                attr, default = self._opt[name]
+                return getattr(self._w, attr, default)
+            raise AttributeError(name)
+
+    class _LazyCbs:
+        def __init__(self, worker):
+            self._w = worker
+            self._methods = dict(decode_engine.DecoupledDecodeCallbacks._METHOD_ATTRS)
+
+        def on_round_obs_ready(self, sc):
+            self._w._decode_tokens_unread = False
+            self._w._step_counters = sc
+
+        def __getattr__(self, name):
+            if name in self._methods:
+                return getattr(self._w, self._methods[name])
+            raise AttributeError(name)
+
+    def _adapter(worker, decode_uuids, batch, new_tokens, past_key_states=None, past_value_states=None, scale_dict=None, *, profile_capture):
+        return raw(
+            _LazyCtx(worker), _LazyCbs(worker), decode_uuids, batch, new_tokens,
+            past_key_states=past_key_states, past_value_states=past_value_states,
+            scale_dict=scale_dict, profile_capture=profile_capture,
+        )
+
+    return _adapter
 
 
 @pytest.fixture
@@ -125,12 +177,12 @@ def test_decode_round_observability_direct_params_contract(obs_inputs, actions):
     assert [
         ast.unparse(node)
         for node in ast.walk(run)
-        if isinstance(node, ast.Assign)
-        and any(
-            ast.unparse(target) in {"self._decode_tokens_unread", "self._step_counters"}
-            for target in node.targets
-        )
-    ] == ["self._decode_tokens_unread = False", "self._step_counters = _obs_out.step_counters"]
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "cbs.on_round_obs_ready"
+    ] == ["cbs.on_round_obs_ready(_obs_out.step_counters)"]
+    publish_src = ast.unparse(_worker_method_ast("_publish_decode_round_obs"))
+    assert "self._decode_tokens_unread = False" in publish_src
+    assert "self._step_counters = step_counters" in publish_src
 
     outcome = initialize_decode_round_observability(**obs_inputs)
     assert isinstance(outcome, DecodeRoundObservabilityOutcome)

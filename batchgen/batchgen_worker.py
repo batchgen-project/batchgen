@@ -449,25 +449,14 @@ from batchgen.worker.decode_engine import (
 	BATCHGEN_CB_DEBUG,
 	BATCHGEN_DECODE_ASSERT,
 	BATCHGEN_MULTI_BATCH_DIAG,
-	_BOUNDARY_BREAK,
-	_BOUNDARY_CONTINUE,
+	DecoupledDecodeCallbacks,
+	DecoupledDecodeContext,
 	_DECODE_WAIT_ABANDONED,
 	_DECODE_WAIT_COMPLETED,
-	_READBACK_SHUTDOWN,
-	advance_decode_step_counts,
-	complete_decode_step_readback,
-	decide_after_page_boundary,
-	execute_decode_step_forward_and_sample,
-	finish_decode_round,
-	initialize_decode_round_observability,
-	prepare_decode_round,
-	prepare_decode_step_forward_metadata,
-	prepare_decode_step_kv_and_profiling,
-	prepare_decode_step_replay_metadata,
-	record_decode_step_heartbeat,
-	record_host_kv_health,
-	resolve_decode_step_rank_batch_size,
-	verify_boundary_page_table,
+	bind_decode_attention_metadata_for_graph_config,
+	bind_decode_entry_model_state,
+	rebind_decode_replay_model_metadata,
+	run_decoupled_gpu_decode,
 )
 from batchgen.worker.prefill_engine import PrefillEngine, _UNSET
 from batchgen.worker.worker_lifecycle_engine import (
@@ -567,7 +556,6 @@ from batchgen.worker.kv_plan import (
 	verdict_node_capacity,
 )
 from batchgen.worker.sampling_residency import DecodeSamplingResidency
-from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
 from batchgen.worker.decode_profile import (
 	DecodeProfileCapture,
 	open_torch_decode_profiler,
@@ -581,7 +569,6 @@ from batchgen.worker.step_timing import (
 )
 from batchgen.phase_lifecycle import (
 	PHASES,
-	AdmitContext,
 	ExitMode,
 	PhaseEnterContext,
 	PhaseKey,
@@ -1290,6 +1277,7 @@ class BatchGenWorker:
 		self._cumulative_decode_boundaries = 0
 		self._cumulative_boundary_ms = 0.0
 		self._cumulative_forward_ms = 0.0
+		self._step_counters = None
 		# Decode criticality probe. The model's graph adapter parses the request
 		# from batchgen_debug and builds the probe; the worker only holds the
 		# round's request (set at decode configure), the probe installed in the
@@ -2573,166 +2561,32 @@ class BatchGenWorker:
 			attn_tp_size=self._decode_attn_tp_size(),
 		)
 
-	def _select_tokens(
-		self,
-		logits: torch.Tensor,
-		batch_sequences: Optional[list] = None,
-		residency=None,
-		batch_rows: Optional[list] = None,
-		attn_tp_size: Optional[int] = None,
-	) -> torch.Tensor:
-		"""
-		Select next tokens from logits using greedy or sampling strategy.
-		Sampling parameters are per-sequence; a batch without any falls
-		through to greedy argmax.
-
-		When ``attn_tp_size > 1``, every rank in the attention-TP group serves
-		the same sequences over sharded heads. Broadcast the selected token IDs
-		from the group leader over ``parallel_manager.attn_tp_group`` so all
-		ranks in the group advance with bit-identical tokens (both stochastic
-		sampling and borderline greedy ties) before logprobs staging or KV
-		updates.
-
-		Args:
-			logits: [batch_size, vocab_size] logits from model
-			batch_sequences: active decode-batch sequences, or None
-			residency: optional `DecodeSamplingResidency` for the steady-state
-				decode step path. When given, the per-request sampling tensors
-				are read from device-resident buffers instead of being rebuilt
-				and re-uploaded every step, and `sample_tokens` is handed the
-				host-side branch decisions so it stops reducing values the host
-				itself wrote. Every other call site passes nothing and keeps the
-				rebuild path unchanged.
-			batch_rows: the local decode-index list the rows came from, required
-				with `residency` -- it is both the row-order identity the cache
-				keys on and what the fail-loud shape/row checks name.
-			attn_tp_size: attention TP group size for the calling phase (C1).
-				When omitted, falls back to the decode layout's group size if
-				present, or 1 in isolated single-rank tests.
-
-		Returns:
-			[batch_size, 1] selected token indices
-		"""
-		selected = self._sample_token_ids(logits, batch_sequences, residency, batch_rows)
-		tp_size = attn_tp_size
-		if tp_size is None:
-			layout = getattr(self, "_server_layout", None)
-			tp_size = int(layout.decode.attention.group_size) if layout is not None else 1
-		if tp_size > 1 and selected.numel() > 0:
-			import torch.distributed as dist
-			pm = getattr(self, "parallel_manager", None)
-			tp_group = getattr(pm, "attn_tp_group", None)
-			if tp_group is None:
-				raise RuntimeError(
-					f"Rank {self.rank}: _select_tokens requires parallel_manager.attn_tp_group "
-					f"when attn_tp_size={tp_size} (>1) to keep sampled tokens synchronized across TP ranks"
-				)
-			if not selected.is_contiguous():
-				selected = selected.contiguous()
-			src_rank = (int(self.rank) // int(tp_size)) * int(tp_size)
-			dist.broadcast(selected, src=src_rank, group=tp_group)
-		if getattr(self, "_batch_logprobs", None) and batch_sequences:
-			for row, seq in enumerate(batch_sequences):
-				history = self._batch_logprobs.get(seq.uuid)
-				if (
-					history is not None
-					and self._owns_host_kv(seq)
-					and not self._is_sequence_completed(seq)
-				):
-					history.stage(seq.decoded_length, logits[row], selected[row])
+	def _select_tokens(self, logits: torch.Tensor, batch_sequences: Optional[list] = None, residency=None, batch_rows: Optional[list] = None, attn_tp_size: Optional[int] = None) -> torch.Tensor:
+		from batchgen.worker.sampling_residency import select_tokens
+		selected, logged = select_tokens(
+			logits, batch_sequences, residency=residency, batch_rows=batch_rows, attn_tp_size=attn_tp_size,
+			rank=self.rank, server_layout=getattr(self, "_server_layout", None),
+			parallel_manager=getattr(self, "parallel_manager", None), batch_logprobs=getattr(self, "_batch_logprobs", None),
+			owns_host_kv=getattr(self, "_owns_host_kv", None), is_sequence_completed=getattr(self, "_is_sequence_completed", None),
+			decode_batch_all_greedy=self._decode_batch_all_greedy, build_sampling_tensors=self._build_sampling_tensors,
+			logged_sampling=getattr(self, "_logged_sampling", False), select_tokens_resident_fn=getattr(self, "_select_tokens_resident", None),
+		)
+		if logged:
+			self._logged_sampling = True
 		return selected
 
-	def _sample_token_ids(self, logits, batch_sequences, residency, batch_rows):
-		from batchgen.sampling import sample_tokens
-
-		if residency is not None:
-			if batch_rows is None:
-				raise ValueError(
-					"_select_tokens: batch_rows is required with residency "
-					"(it is the row-order identity the resident tensors key on)"
-				)
-			return self._select_tokens_resident(
-				logits, batch_sequences or [], residency, batch_rows, sample_tokens
-			)
-
-		# Per-sequence sampling path: sampling params ride on the SequenceEntry
-		# objects of the active decode batch.
-		if (
-			batch_sequences is not None
-			and any(getattr(seq, "sampling_params", None) is not None for seq in batch_sequences)
-		):
-			active_sequences = batch_sequences
-			# All-greedy fast path: if every sequence's effective temperature is
-			# <= 0, argmax directly (fp32, bit-identical to sample_tokens' greedy
-			# branch) instead of entering sample_tokens. This skips its two per-
-			# token .any() device->host syncs (sampling.py:84,88) and the three
-			# per-token H2D sampling-tensor builds — pure pipeline stalls for a
-			# temp-0 batch. Host-side check (no device sync), recomputed each step
-			# so no membership-invalidation hazard.
-			if self._decode_batch_all_greedy(active_sequences):
-				# argmax directly on the lm_head dtype: an fp32 upcast preserves
-				# bf16 ordering exactly, and the .float() copy was a fresh
-				# [bs, vocab] fp32 allocation on every decode step — large
-				# enough to destabilize graph-enabled boots at high
-				# gpu-memory-frac.
-				return logits.argmax(dim=-1, keepdim=True)
-			temps, top_ps, top_ks = self._build_sampling_tensors(active_sequences)
-			if not getattr(self, '_logged_sampling', False) and self.rank == 0:
-				logging.info(f"Using PER-SEQUENCE sampling for {logits.shape[0]} sequences")
-				self._logged_sampling = True
-			if temps is not None:
-				return sample_tokens(logits, temperature=temps, top_p=top_ps, top_k=top_ks)
-
-		# No sequence in the batch carries sampling params — greedy decoding.
-		return torch.argmax(logits, dim=-1, keepdim=True)
-
 	def _select_tokens_resident(
-		self,
-		logits: torch.Tensor,
-		batch_sequences: list,
-		residency,
-		batch_rows: list,
-		sample_tokens,
+		self, logits: torch.Tensor, batch_sequences: list, residency, batch_rows: list, sample_tokens_fn,
 	) -> torch.Tensor:
-		"""`_select_tokens` over device-resident sampling-parameter tensors.
-
-		Reproduces the three branches of the rebuild path exactly:
-
-		* no row carries `sampling_params` (`None`, not `{}`) -> the plain
-		  `torch.argmax` at the end of `_select_tokens`;
-		* every row is effectively greedy -> `logits.argmax` on the lm_head
-		  dtype, with no parameter tensor built and `sample_tokens` not entered;
-		* otherwise -> `sample_tokens` on the resident tensors.
-
-		The two argmax branches are deliberately distinct calls, as before: they
-		are reached under different conditions and must both stay reachable.
-		"""
-		plan = residency.plan(
-			batch_sequences,
-			logits=logits,
-			membership_epoch=self.global_batch.composition_epoch,
-			row_epoch=self._decode_row_epoch,
-			batch_rows=batch_rows,
-			verify=BATCHGEN_DECODE_ASSERT,
+		from batchgen.worker.sampling_residency import select_tokens_resident
+		selected, logged = select_tokens_resident(
+			logits, batch_sequences, residency, batch_rows, sample_tokens_fn,
+			membership_epoch=self.global_batch.composition_epoch, row_epoch=self._decode_row_epoch,
+			verify=BATCHGEN_DECODE_ASSERT, rank=self.rank, logged_sampling=getattr(self, "_logged_sampling", False),
 		)
-		if not plan.has_params:
-			return torch.argmax(logits, dim=-1, keepdim=True)
-		if plan.all_greedy:
-			# argmax directly on the lm_head dtype: an fp32 upcast preserves
-			# bf16 ordering exactly, and the .float() copy was a fresh
-			# [bs, vocab] fp32 allocation on every decode step.
-			return logits.argmax(dim=-1, keepdim=True)
-		if not getattr(self, '_logged_sampling', False) and self.rank == 0:
-			logging.info(f"Using PER-SEQUENCE sampling for {logits.shape[0]} sequences")
+		if logged:
 			self._logged_sampling = True
-		return sample_tokens(
-			logits,
-			temperature=plan.temps,
-			top_p=plan.top_ps,
-			top_k=plan.top_ks,
-			host_decisions=plan.decisions,
-			bad_row_counter=residency.bad_row_counter,
-		)
+		return selected
 
 	def _log_prefill_timing(self):
 		"""Log prefill timing stats via the active model's parallel manager."""
@@ -2995,62 +2849,18 @@ class BatchGenWorker:
 			self._apply_decode_row_token(seq, token_ids[i], i, step.local_iteration)
 
 	def _finish_deferred_decode_step(
-		self,
-		step: PendingDecodeStep,
-		ring: TokenReadbackRing,
-		*,
-		overlapped: bool,
-		marks: Optional[List[float]] = None,
+		self, step: PendingDecodeStep, ring: TokenReadbackRing, *, overlapped: bool, marks: Optional[List[float]] = None,
 	) -> str:
-		"""Wait for a deferred step's tokens, drain its host-KV appends, consume.
-
-		As in immediate readback, an abandoned wait or a shutdown request
-		leaves pending appends for bounded quiesce. Check again after the
-		normal append drain before consuming tokens.
-
-		``overlapped``: the NEXT step is already enqueued on the stream, so the
-		drain must not end in its device-wide sync -- that would wait for the
-		whole next forward. Each append task's ``wait()`` already ends in its
-		own copy-stream event sync (``SynchronizeWithEvent`` in the native
-		task), so the step's host writes are complete and its staging tensors
-		have no reader left; the device-wide sync only matters before GPU pages
-		are freed, which happens at the page boundary, where this is called
-		with ``overlapped=False``.
-
-		Returns ``_DECODE_WAIT_COMPLETED``, ``_DECODE_WAIT_ABANDONED`` or
-		``_DECODE_STEP_SHUTDOWN``; on the latter two the caller takes the
-		ordered teardown exit and none of the step's tokens are read.
-		``marks`` (optional) receives perf_counter readings after the wait,
-		after the drain and after the bookkeeping.
-		"""
-		status = self._wait_decode_tokens(ring.event(step.slot))
-		if marks is not None:
-			marks.append(time.perf_counter())
-		if status == _DECODE_WAIT_ABANDONED:
-			ring.abandon(step.slot)
-			return _DECODE_WAIT_ABANDONED
-		if self._cohort_shutdown_requested():
-			ring.abandon(step.slot)
-			return _DECODE_STEP_SHUTDOWN
-		if self._ensure_async_dma().has_pending_kv_appends():
-			outcome = self._wait_pending_kv_append_tasks(
-				defer_errors=True, device_sync=not overlapped,
-				cohort_shutdown_probe=self._cohort_shutdown_requested,
-			)
-			if getattr(outcome, "aborted_for_shutdown", False):
-				ring.abandon(step.slot)
-				return _DECODE_STEP_SHUTDOWN
-		if marks is not None:
-			marks.append(time.perf_counter())
-		if self._cohort_shutdown_requested():
-			ring.abandon(step.slot)
-			return _DECODE_STEP_SHUTDOWN
-		token_ids = ring.read(step.slot, step.bs)
-		self._consume_deferred_decode_tokens(step, token_ids)
-		self._decode_tokens_unread = False
-		if marks is not None:
-			marks.append(time.perf_counter())
-		return _DECODE_WAIT_COMPLETED
+		from batchgen.worker.deferred_readback import finish_deferred_decode_step
+		status = finish_deferred_decode_step(
+			step, ring, overlapped=overlapped, marks=marks, perf_counter=time.perf_counter,
+			wait_decode_tokens=self._wait_decode_tokens, cohort_shutdown_requested=self._cohort_shutdown_requested,
+			async_dma=self._ensure_async_dma(), wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
+			consume_deferred_decode_tokens=self._consume_deferred_decode_tokens,
+		)
+		if status == _DECODE_WAIT_COMPLETED:
+			self._decode_tokens_unread = False
+		return status
 
 	def _warn_sampling_bad_rows(self, residency) -> None:
 		# D2: the engine never receives the worker; it reads explicit values.
@@ -7202,169 +7012,18 @@ class BatchGenWorker:
 			if outcome._gpu_kv_cached_pool_gb is not GPU_KV_UNCHANGED:
 				self._gpu_kv_cached_pool_gb = outcome._gpu_kv_cached_pool_gb
 
-	def _config_decoding_for_batch(
-		self,
-		decode_uuids: List[str],
-		local_decode_indices: List[int]
-	) -> None:
-		"""
-		Configure decoding for a specific batch - allocates GPU KV pages.
-
-		NOTE: This method is SIMPLIFIED - model loading and GPU KV manager init
-		now happen earlier in generate() via _load_decode_model() and
-		_init_gpu_kv_with_actual_size(). This method only handles:
-		1. Context length repair
-		2. Validation/diagnostics
-		3. GPU KV page allocation
-		"""
-		start_time = time.perf_counter()
-		if self._live_phase_key is None or self._live_phase_key.phase != "decode":
-			raise RuntimeError("decode admission requires a live decode phase")
-		self.parallel_manager.admit(
-			self._live_phase_key,
-			AdmitContext(
-				uuids=list(decode_uuids),
-				local_indices=list(local_decode_indices),
-			),
+	def _config_decoding_for_batch(self, decode_uuids: List[str], local_decode_indices: List[int]) -> None:
+		from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+		if (kv_engine := getattr(self, "_kv_capacity_engine", None)) is None:
+			kv_engine = self._kv_capacity_engine = KVCapacityEngine()
+		kv_engine.config_decoding_for_batch(
+			decode_uuids, local_decode_indices, live_phase_key=self._live_phase_key,
+			parallel_manager=self.parallel_manager, global_batch=self.global_batch, rank=self.rank,
+			world_size=self.world_size, torch_device=self.torch_device, model=self.model,
+			gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
+			local_to_uuid_map=self._local_to_uuid_map, sequences_with_gpu_kv=self._sequences_with_gpu_kv,
+			cb_debug=BATCHGEN_CB_DEBUG, allocate_gpu_kv_two_page_buffer=self._allocate_gpu_kv_two_page_buffer,
 		)
-
-		# ============ CRITICAL FIX: Repair current_context_length for ALL sequences FIRST ============
-		# This must happen BEFORE any validation or diagnostics that read current_context_length.
-		# The root cause of ctx_len=0 bug is that current_context_length can become stale during
-		# decode→prefill→decode transitions, especially after migrations.
-		# The fix: current_context_length = prompt_length + decoded_length is ALWAYS the correct value
-		# for sequences that have started decoding (decoded_length > 0 or have been prefilled).
-		ctx_len_repaired_count = 0
-		for uuid in decode_uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None:
-				continue
-			
-			# Compute the correct context length
-			# For sequences with decoded tokens: ctx_len = prompt_length + decoded_length
-			# For freshly prefilled sequences: ctx_len should equal prompt_length (decoded_length=0)
-			expected_ctx = seq.original_prompt_length + seq.decoded_length
-			
-			# Repair if mismatched
-			if seq.current_context_length != expected_ctx:
-				old_ctx = seq.current_context_length
-				seq.log_event(SeqEvent.CTX_REPAIR, self.rank,
-					f"config_decode old={old_ctx}, new={expected_ctx}")
-				seq.repair_context_identity()
-				ctx_len_repaired_count += 1
-				if old_ctx == 0 or abs(old_ctx - expected_ctx) > 100:
-					# Only log significant mismatches to avoid log spam
-					logging.warning(
-						f"Rank {self.rank}: Repaired {uuid[:8]} gid={seq.global_idx}: "
-						f"ctx_len {old_ctx} → {expected_ctx} (prompt={seq.prompt_length}, decoded={seq.decoded_length})"
-					)
-		
-		if ctx_len_repaired_count > 0:
-			logging.info(
-				f"Rank {self.rank}: Repaired current_context_length for {ctx_len_repaired_count}/{len(decode_uuids)} sequences"
-			)
-		
-		# ============ END CRITICAL FIX ============
-
-		for uuid in decode_uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			if seq is None:
-				raise RuntimeError(
-					f"Rank {self.rank}: decode uuid {uuid[:8]} missing at _config_decoding_for_batch entry"
-				)
-			seq.validate_metadata(f"rank {self.rank} _config_decoding_for_batch/entry")
-		
-		# VALIDATION: Verify decode_uuids consistency across all ranks
-		local_uuid_count = torch.tensor([len(decode_uuids)], dtype=torch.int64, device=self.torch_device)
-		all_uuid_counts = [torch.zeros_like(local_uuid_count) for _ in range(self.world_size)]
-		dist.all_gather(all_uuid_counts, local_uuid_count)
-		uuid_counts = [int(t.item()) for t in all_uuid_counts]
-		
-		if len(set(uuid_counts)) > 1:
-			logging.error(
-				f"Rank {self.rank}: CRITICAL - decode_uuids count mismatch at _config_decoding_for_batch entry! Counts: {uuid_counts}."
-			)
-		
-		# DIAGNOSTIC: Log sequence states at decode config entry
-		# This helps identify KV corruption issues during prefill→decode transitions
-		resuming_seqs = []
-		fresh_seqs = []
-		for uuid in decode_uuids:
-			seq = self.global_batch.get_sequence(uuid)
-			
-			seq_info = {
-				'uuid': seq.uuid[:8],
-				'global_idx': seq.global_idx,
-				'status': seq.status.name,
-				'decoded_length': seq.decoded_length,
-				'current_context_length': seq.current_context_length,
-				'gpu_pages_allocated': seq.gpu_pages_allocated,
-				'had_initial_gpu_reservation': seq.had_initial_gpu_reservation,
-			}
-			if seq.decoded_length > 0:
-				resuming_seqs.append(seq_info)
-			else:
-				fresh_seqs.append(seq_info)
-		
-		if resuming_seqs and BATCHGEN_CB_DEBUG:
-			logging.debug(
-				f"Rank {self.rank}: _config_decoding_for_batch: "
-				f"{len(resuming_seqs)} RESUMING sequences (decoded_length > 0). "
-				f"First 5: {resuming_seqs[:5]}"
-			)
-			# Check for potential issues: sequences with decoded tokens but no GPU reservation flag reset
-			problematic = [s for s in resuming_seqs 
-						   if s['gpu_pages_allocated'] == 0 and s['had_initial_gpu_reservation']]
-			if problematic:
-				logging.error(
-					f"Rank {self.rank}: POTENTIAL BUG: {len(problematic)} sequences have "
-					f"decoded_length>0, gpu_pages_allocated=0, but had_initial_gpu_reservation=True! "
-					f"First 5: {problematic[:5]}"
-				)
-		
-		if fresh_seqs and self.rank == 0 and BATCHGEN_CB_DEBUG:
-			logging.debug(
-				f"_config_decoding_for_batch: {len(fresh_seqs)} FRESH sequences (decoded_length=0)"
-			)
-
-		# ============ SIMPLIFIED: Model and GPU KV manager already initialized ============
-		# Model loading and GPU KV manager init now happen in generate() BEFORE batch selection
-		# via _load_decode_model() and _init_gpu_kv_with_actual_size()
-		assert self.model is not None, (
-			"Model must be loaded before _config_decoding_for_batch(). "
-			"Ensure _load_decode_model() was called first."
-		)
-		assert self.gpu_paged_kv_cache_manager is not None and self.gpu_paged_kv_cache_manager.is_initialized, (
-			"GPU KV manager must be initialized before _config_decoding_for_batch(). "
-			"Ensure _init_gpu_kv_with_actual_size() was called first."
-		)
-
-		# Allocate GPU KV for sequences
-		# Every rank participates, including ranks with no locally owned rows, so
-		# one rank cannot mutate its allocator after another rank reports failure.
-		alloc_ok = self._allocate_gpu_kv_two_page_buffer(
-			local_decode_indices,
-			load_from_host=True,
-			collective_preflight=True,
-		)
-		if alloc_ok:
-			# _allocate_gpu_kv_two_page_buffer already sets gpu_pages_allocated,
-			# mark_initial_gpu_reservation_done, and _sequences_with_gpu_kv.
-			# Keep these for safety / idempotence.
-			for local_idx in local_decode_indices:
-				uuid = self._local_to_uuid_map[local_idx]
-				seq = self.global_batch.get_sequence(uuid)
-				seq.grant_gpu_pages(seq.get_gpu_pages_for_two_page_buffer(), initial=True)
-				self._sequences_with_gpu_kv.mark_resident(uuid)
-		else:
-			raise RuntimeError(
-				f"Rank {self.rank}: collective GPU KV allocation preflight failed for "
-				f"{len(local_decode_indices)} locally owned sequences; "
-				"decode admission exceeded the available replica capacity"
-			)
-		
-		if self.rank == 0:
-			logging.info(f"[DECODE] Config completed: {(time.perf_counter() - start_time)*1000:.1f}ms, {len(decode_uuids)} sequences")
 
 
 	def _release_host_kv_pages_for_batch(
@@ -9420,127 +9079,32 @@ class BatchGenWorker:
 		self._decode_metadata_batch_key = None
 		self._decode_metadata_cpu_seqlens = None
 
-	def _bind_decode_attention_metadata(
-		self,
-		batch_sequences: List[SequenceEntry],
-		cache_seqlens: List[int],
-	) -> Tuple[torch.Tensor, torch.Tensor]:
-		"""Bind cache_seqlens/position_ids while avoiding steady-state HtoD copies.
-
-		The first decode step for a batch seeds the reusable device buffers from
-		CPU sequence metadata. While the same local batch remains active, every
-		sequence advances by exactly one token per step, so metadata advances with
-		device-side increments instead of rebuilding CUDA tensors from Python lists.
-		"""
-		batch_size = len(cache_seqlens)
-		self._ensure_decode_metadata_capacity(batch_size)
-
-		batch_key = tuple(seq.global_idx for seq in batch_sequences)
-		cache_seqlens_key = tuple(int(v) for v in cache_seqlens)
-		prev_key = self._decode_metadata_batch_key
-		prev_seqlens = self._decode_metadata_cpu_seqlens
-		can_advance_on_device = (
-			prev_key == batch_key
-			and prev_seqlens is not None
-			and len(prev_seqlens) == batch_size
-			and all(cur == prev + 1 for cur, prev in zip(cache_seqlens_key, prev_seqlens))
+	def _bind_decode_attention_metadata(self, batch_sequences: List[SequenceEntry], cache_seqlens: List[int]) -> Tuple[torch.Tensor, torch.Tensor]:
+		from batchgen.worker.decode_engine import bind_decode_attention_metadata
+		self._ensure_decode_metadata_capacity(len(cache_seqlens))
+		out = bind_decode_attention_metadata(
+			batch_sequences, cache_seqlens,
+			cache_seqlens_i32=self._decode_cache_seqlens_i32, position_ids_i64=self._decode_position_ids_i64,
+			cache_seqlens_cpu_staging=self._decode_cache_seqlens_cpu_staging,
+			prev_batch_key=self._decode_metadata_batch_key, prev_cpu_seqlens=self._decode_metadata_cpu_seqlens,
+			staging_event=getattr(self, "_decode_metadata_staging_event", None), torch_device=self.torch_device,
+			deferred_readback=_decode_engine.DECODE_DEFERRED_TOKEN_READBACK, torch_mod=torch,
 		)
+		self._decode_metadata_batch_key, self._decode_metadata_cpu_seqlens = out.batch_key, out.cpu_seqlens
+		self._decode_metadata_staging_event = out.staging_event
+		return out.cache_view, out.position_view
 
-		cache_view = self._decode_cache_seqlens_i32[:batch_size]
-		position_view = self._decode_position_ids_i64[:batch_size]
-
-		if can_advance_on_device:
-			cache_view.add_(1)
-			position_view.add_(1)
-		else:
-			staging = self._decode_cache_seqlens_cpu_staging
-			# Module-attribute read: the flag's single definition lives on
-			# decode_engine and is documented as flippable on that module at
-			# runtime; a from-import here would freeze a copy.
-			_deferred = _decode_engine.DECODE_DEFERRED_TOKEN_READBACK
-			if _deferred:
-				# With the readback deferred the host runs one step ahead of
-				# the stream, so the previous step's copy out of this pinned
-				# buffer may not have executed yet: rewriting it now would
-				# hand that step this step's lengths. The wait is on a copy
-				# queued before the previous forward, so it is already done
-				# or about to be; it never waits for a forward.
-				_staging_event = getattr(self, "_decode_metadata_staging_event", None)
-				if _staging_event is not None:
-					_staging_event.synchronize()
-			for i, value in enumerate(cache_seqlens_key):
-				staging[i] = value
-			cache_view.copy_(staging[:batch_size], non_blocking=True)
-			if _deferred:
-				if getattr(self, "_decode_metadata_staging_event", None) is None:
-					self._decode_metadata_staging_event = torch.cuda.Event()
-				self._decode_metadata_staging_event.record(
-					torch.cuda.current_stream(self.torch_device)
-				)
-			position_view[:, 0].copy_(cache_view.to(dtype=torch.int64))
-			position_view.sub_(1)
-
-		self._decode_metadata_batch_key = batch_key
-		self._decode_metadata_cpu_seqlens = cache_seqlens_key
-		return cache_view, position_view
-
-	def _bind_decode_attention_metadata_for_graph_config(
-		self,
-		local_decode_indices: List[int],
-	) -> None:
-		"""Bind decode metadata before configure-time CUDA graph capture."""
-		if local_decode_indices:
-			batch_sequences = [
-				self.global_batch.get_sequence(self._local_to_uuid_map[idx])
-				for idx in local_decode_indices
-			]
-			cache_seqlens = []
-			for seq in batch_sequences:
-				expected = seq.original_prompt_length + seq.decoded_length
-				ctx_len = seq.current_context_length
-				if ctx_len != expected:
-					ctx_len = seq.repair_context_identity()
-				cache_seqlens.append(ctx_len)
-			cache_view, position_view = self._bind_decode_attention_metadata(
-				batch_sequences,
-				cache_seqlens,
-			)
-			max_ctx = max(cache_seqlens)
-			cur_batch = self._local_indices_to_global_seq_ids(local_decode_indices)
-		else:
-			cache_view = torch.zeros((0,), dtype=torch.int32, device=self.torch_device)
-			position_view = torch.zeros((0, 1), dtype=torch.int64, device=self.torch_device)
-			max_ctx = 0
-			cur_batch = []
-
-		phase_state.bind_step(
-			Attn_Wrapper,
-			attention_mask=None,
-			cache_seqlens=cache_view,
-			position_ids=position_view,
-			max_seqlen=max_ctx,
-			cur_batch=cur_batch,
+	def _bind_decode_attention_metadata_for_graph_config(self, local_decode_indices: List[int]) -> None:
+		bind_decode_attention_metadata_for_graph_config(
+			local_decode_indices,
+			global_batch=self.global_batch, local_to_uuid_map=self._local_to_uuid_map,
+			torch_device=self.torch_device, parallel_manager=self.parallel_manager,
+			model_config=self.model_config, phase_state=phase_state,
+			attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
+			bind_decode_attention_metadata_fn=self._bind_decode_attention_metadata,
+			local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
+			get_cuda_graph_gpu_manager=self._get_cuda_graph_gpu_manager,
 		)
-		phase_state.bind_step(
-			AttnWrapperBase,
-			attention_mask=None,
-			cache_seqlens=cache_view,
-			position_ids=position_view,
-			max_seqlen=max_ctx,
-			cur_batch=cur_batch,
-		)
-		self.parallel_manager.on_decode_step_metadata(
-			cache_view,
-			getattr(self.model_config, "index_topk", None),
-		)
-		gpu_manager = self._get_cuda_graph_gpu_manager()
-		if gpu_manager is not None and cur_batch:
-			manager = getattr(gpu_manager, "primary", gpu_manager)
-			page_manager = getattr(manager, "_gpu_page_table_manager", None)
-			if page_manager is not None:
-				slot_order = list(page_manager.slot_to_seq_id) if page_manager.slot_to_seq_id else []
-				if slot_order != cur_batch:
-					manager.rebuild_page_table(cur_batch)
 
 	def _sync_decode_moe_rank_counts(self, batch: List[int], *, reason: str) -> int:
 		outcome = self._rank_sync_engine._sync_decode_moe_rank_counts(
@@ -9801,57 +9365,20 @@ class BatchGenWorker:
 			self._gpu_kv_cached_pool_gb = outcome._gpu_kv_cached_pool_gb
 
 	def _setup_cuda_graphs(self, gpu_manager):
-		"""Capture from values and live helpers, then bind the final outcome.
-
-		On an exception no outcome fields are bound, even where the original
-		method had already assigned them. Explicit helpers and graph/model/KV
-		mutations stay live; a caught OOM that returns normally binds its outcome.
-		"""
-		from batchgen.worker.graph_runtime import GRAPH_SETUP_UNCHANGED, GraphSetupContext
-
-		debug_fn = getattr(self, "_debug_values", None)
-		debug_values = debug_fn() if callable(debug_fn) else None
-
+		from batchgen.worker.graph_runtime import GRAPH_SETUP_UNCHANGED, GraphRuntime, GraphSetupContext
+		debug_fn, ps = getattr(self, "_debug_values", None), AttnWrapperBase.current_phase_state()
 		ctx = GraphSetupContext(
-			_graph=self._graph,
-			model_name=self.model_name,
-			args=self.args,
-			torch_device=self.torch_device,
-			model_config=self.model_config,
-			model=self.model,
-			core_engine=self.core_engine,
-			rank=self.rank,
-			world_size=self.world_size,
-			disable_decode_host_kv_staging=self.glm5_disable_decode_host_kv_staging,
-			_decode_graph_ladder_logged=getattr(self, "_decode_graph_ladder_logged", False),
-			_current_decode_local_batch_size=getattr(self, "_current_decode_local_batch_size", 0),
-			_current_decode_max_rank_batch_size=getattr(self, "_current_decode_max_rank_batch_size", 0),
-			_current_decode_rank_token_counts=getattr(self, "_current_decode_rank_token_counts", None),
-			_criticality_probe_recapture=getattr(self, "_criticality_probe_recapture", False),
-			_criticality_probe_request=getattr(self, "_criticality_probe_request", None),
-			engine_config=getattr(self, "engine_config", None),
-			cur_batch=tuple(AttnWrapperBase.current_phase_state().cur_batch or ()),
-			current_max_seqlen=int(AttnWrapperBase.current_phase_state().max_seqlen or 0),
-			debug_values=debug_values if isinstance(debug_values, dict) else None,
+			**{f: getattr(self, a) for f, a in GraphSetupContext._REQUIRED_ATTRS},
+			**{f: getattr(self, a, d) for f, a, d in GraphSetupContext._OPTIONAL_ATTRS},
+			cur_batch=tuple(ps.cur_batch or ()), current_max_seqlen=int(ps.max_seqlen or 0),
+			debug_values=dv if isinstance((dv := debug_fn() if callable(debug_fn) else None), dict) else None,
 		)
-		outcome = self._graph._setup_cuda_graphs(
-			ctx, gpu_manager,
-			_decode_graph_bucket_sizes=self._decode_graph_bucket_sizes,
-			_max_decode_rank_bsz=self._max_decode_rank_bsz,
-			_assert_decode_graph_capture_allowed=self._assert_decode_graph_capture_allowed,
-			_bind_graph_capture_kv_manager=self._bind_graph_capture_kv_manager,
-			_bind_graph_capture_kv_managers=self._bind_graph_capture_kv_managers,
-			_record_decode_graph_capture=self._record_decode_graph_capture,
-			_warn_decode_graph_span_exceeded=getattr(self, "_warn_decode_graph_span_exceeded", None),
-			_deployment_context_bound_tokens=getattr(self, "_deployment_context_bound_tokens", None),
-			_release_stale_graph_state=getattr(self, "_release_stale_whole_model_graph_state", None),
-		)
+		helpers = {k: (getattr(self, a) if req else getattr(self, a, None)) for k, a, req in GraphRuntime._SETUP_HELPERS}
+		outcome = self._graph._setup_cuda_graphs(ctx, gpu_manager, **helpers)
 		if outcome._decode_graph_ladder_logged is not GRAPH_SETUP_UNCHANGED:
 			self._decode_graph_ladder_logged = outcome._decode_graph_ladder_logged
-		if outcome._criticality_probe is not GRAPH_SETUP_UNCHANGED:
-			self._criticality_probe = outcome._criticality_probe
-		if outcome._criticality_probe_recapture is not GRAPH_SETUP_UNCHANGED:
-			self._criticality_probe_recapture = outcome._criticality_probe_recapture
+		for _f in ("_criticality_probe", "_criticality_probe_recapture"):
+			if (_v := getattr(outcome, _f)) is not GRAPH_SETUP_UNCHANGED: setattr(self, _f, _v)
 
 	def _bind_graph_capture_kv_managers(self, primary_manager, aux_manager) -> None:
 		"""Binder for graph capture: bind the primary and aux KV managers."""
@@ -9868,71 +9395,15 @@ class BatchGenWorker:
 		)
 
 	def _bind_decode_entry_model_state(
-		self,
-		gpu_manager,
-		worker_view,
-		scale_dict,
-		past_key_states,
-		past_value_states,
-		batch,
+		self, gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
 	):
-		phase_state.bind_decode_entry(
-			Attn_Wrapper,
-			gpu_paged_kv_manager=gpu_manager,
-			host_paged_kv_worker_view=worker_view,
-			scale=scale_dict,
-			past_key_states=past_key_states,
+		bind_decode_entry_model_state(
+			gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
+			rank=self.rank, host_paged_kv_worker_view_aux=getattr(self, "host_paged_kv_worker_view_aux", None),
+			cb_debug=BATCHGEN_CB_DEBUG, is_dual_kv=isinstance(gpu_manager, DualKVCacheCoordinator),
+			phase_state=phase_state, attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
+			local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
 		)
-		phase_state.bind_step(
-			Attn_Wrapper,
-			cur_batch=self._local_indices_to_global_seq_ids(batch) if batch else [],
-		)
-
-		# Also bind to AttnWrapperBase for models using new wrapper system (e.g., GPT-OSS)
-		if isinstance(gpu_manager, DualKVCacheCoordinator):
-			phase_state.bind_decode_entry(
-				AttnWrapperBase,
-				gpu_paged_kv_manager=gpu_manager.primary,
-				gpu_paged_kv_manager_aux=gpu_manager.auxiliary,
-			)
-		else:
-			phase_state.bind_decode_entry(
-				AttnWrapperBase,
-				gpu_paged_kv_manager=gpu_manager,
-				gpu_paged_kv_manager_aux=None,
-			)
-		phase_state.bind_decode_entry(
-			AttnWrapperBase,
-			host_paged_kv_worker_view=worker_view,
-			host_paged_kv_worker_view_aux=getattr(self, "host_paged_kv_worker_view_aux", None),
-		)
-		phase_state.bind_step(
-			AttnWrapperBase,
-			cur_batch=AttnWrapperBase.current_phase_state().cur_batch,
-		)
-
-		# CRITICAL FIX: Ensure page table matches cur_batch at entry
-		# This fixes order mismatch that can occur during decode→prefill→decode transitions
-		entry_slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
-		if entry_slot_order is not None:
-			_entry_cur_batch = AttnWrapperBase.current_phase_state().cur_batch
-			entry_cur_batch = list(_entry_cur_batch) if _entry_cur_batch else []
-			if entry_slot_order != entry_cur_batch:
-				logging.error(
-					f"Rank {self.rank}: ORDER MISMATCH at decoding_continuous entry: "
-					f"slot_to_seq_id={entry_slot_order[:5]}{'...' if len(entry_slot_order) > 5 else ''} (len={len(entry_slot_order)}), "
-					f"cur_batch={entry_cur_batch[:5]}{'...' if len(entry_cur_batch) > 5 else ''} (len={len(entry_cur_batch)}). Rebuilding page table..."
-				)
-				# Rebuild page table to match cur_batch order
-				if entry_cur_batch:
-					gpu_manager.rebuild_page_table(entry_cur_batch)
-					logging.info(f"Rank {self.rank}: Page table rebuilt to match cur_batch order")
-			else:
-				if BATCHGEN_CB_DEBUG:
-					logging.debug(
-						f"Rank {self.rank}: decoding_continuous entry OK. "
-						f"batch_size={len(batch)}, cur_batch={entry_cur_batch[:5]}{'...' if len(entry_cur_batch) > 5 else ''}"
-					)
 
 	def _read_decode_step_model_metadata(
 		self,
@@ -9972,219 +9443,33 @@ class BatchGenWorker:
 		return probe_mismatch_logged
 
 	def _rebind_decode_replay_model_metadata(
-		self,
-		batch_sequences,
-		cache_seqlens,
-		max_ctx,
-		batch,
-		new_tokens,
-		page_table_verified,
-		gpu_manager,
+		self, batch_sequences, cache_seqlens, max_ctx, batch, new_tokens, page_table_verified, gpu_manager,
 	):
-		if batch:
-			phase_state.bind_step(
-				Attn_Wrapper,
-				attention_mask=None,  # Removed: no longer used in decode
-			)
-			(
-				decode_cache_seqlens_view,
-				decode_position_ids_view,
-			) = self._bind_decode_attention_metadata(batch_sequences, cache_seqlens)
-			phase_state.bind_step(
-				Attn_Wrapper,
-				cache_seqlens=decode_cache_seqlens_view,
-				position_ids=decode_position_ids_view,
-				max_seqlen=max_ctx,
-			)
-
-			# CRITICAL: Also bind to AttnWrapperBase for models using new wrapper system (GPT-OSS)
-			_bound_state = AttnWrapperBase.current_phase_state()
-			phase_state.bind_step(
-				AttnWrapperBase,
-				attention_mask=None,  # Removed: no longer used in decode
-				cache_seqlens=_bound_state.cache_seqlens,
-				position_ids=_bound_state.position_ids,
-				max_seqlen=max_ctx,
-			)
-
-			# Per-step sparse-attention dispatch hint owned by the active model's
-			# parallel manager (no-op for dense models; single D2H short-count
-			# hint + prev-topk reset on sparse-index models).
-			self.parallel_manager.on_decode_step_metadata(
-				_bound_state.cache_seqlens,
-				getattr(self.model_config, "index_topk", None),
-			)
-
-			if new_tokens.shape[0] != len(batch):
-				new_tokens = self._rebuild_input_tokens(batch)
-		else:
-			phase_state.bind_step(
-				Attn_Wrapper,
-				attention_mask=None,
-				position_ids=torch.zeros((0, 1), dtype=torch.int64, device=self.torch_device),
-				cache_seqlens=torch.zeros((0,), dtype=torch.int32, device=self.torch_device),
-				max_seqlen=0,
-				cur_batch=[],
-			)
-			new_tokens = torch.zeros((0, 1), dtype=torch.int64, device=self.torch_device)
-			# Also bind empty state to AttnWrapperBase for GPT-OSS
-			_bound_state = AttnWrapperBase.current_phase_state()
-			phase_state.bind_step(
-				AttnWrapperBase,
-				attention_mask=None,
-				position_ids=_bound_state.position_ids,
-				cache_seqlens=_bound_state.cache_seqlens,
-				max_seqlen=0,
-				cur_batch=[],
-			)
-			self.parallel_manager.on_decode_step_empty()
-			self._decode_metadata_batch_key = None
-			self._decode_metadata_cpu_seqlens = None
-
-		if batch:
-			phase_state.bind_step(
-				Attn_Wrapper,
-				cur_batch=self._local_indices_to_global_seq_ids(batch),
-			)
-			phase_state.bind_step(
-				AttnWrapperBase,
-				cur_batch=AttnWrapperBase.current_phase_state().cur_batch,
-			)
-
-			# OPTIMIZATION: Only check page table if not already verified this batch
-			# Between boundaries, batch doesn't change so page table stays valid
-			if not page_table_verified:
-				# CRITICAL FIX: Ensure page table order matches batch order BEFORE forward pass
-				# This is the root cause of KV corruption after resume - if they don't match,
-				# cache_seqlens[i] will correspond to wrong page_table[i], causing gibberish output
-				slot_order = gpu_manager.page_table_slot_order if gpu_manager is not None else None
-				if slot_order is not None:
-					batch_global_order = AttnWrapperBase.current_phase_state().cur_batch
-					if slot_order != batch_global_order:
-						# Fix: Rebuild page table to match batch order
-						gpu_manager.rebuild_page_table(batch_global_order)
-						# Log page rebuild for affected sequences
-						for seq in batch_sequences:
-							seq.log_event(SeqEvent.PAGE_REBUILD, self.rank,
-								f"batch_size={len(batch)}")
-				page_table_verified = True
-
+		new_tokens, page_table_verified, reset_meta = rebind_decode_replay_model_metadata(
+			batch_sequences, cache_seqlens, max_ctx, batch, new_tokens, page_table_verified, gpu_manager,
+			rank=self.rank, torch_device=self.torch_device, parallel_manager=self.parallel_manager,
+			model_config=self.model_config, phase_state=phase_state, attn_wrapper=Attn_Wrapper,
+			attn_wrapper_base=AttnWrapperBase, bind_decode_attention_metadata_fn=self._bind_decode_attention_metadata,
+			rebuild_input_tokens=self._rebuild_input_tokens, local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
+		)
+		if reset_meta:
+			self._decode_metadata_batch_key = self._decode_metadata_cpu_seqlens = None
 		return new_tokens, page_table_verified
 
 	def _install_decode_kv_append_callbacks(self, batch, batch_sequences):
-		# KV append callback — deferred: accumulate during forward, single sync after
-		current_batch = list(batch)
-		_kv_worker_view = getattr(self.core_engine, "host_paged_kv_worker_view", None)
-
-		if _kv_worker_view is not None:
-			# ``batch_sequences`` was resolved from this same ``batch``
-			# above and neither the batch nor the local->uuid map moves
-			# inside a step, so re-resolving every row through
-			# _local_to_uuid_map + get_sequence here was pure
-			# duplication.
-			_kv_seq_ids = []
-			_kv_seq_lengths = []
-			for seq in batch_sequences:
-				_kv_seq_ids.append(seq.global_idx)
-				_kv_seq_lengths.append(seq.current_context_length - 1)
-			self._deferred_kv_batch = (_kv_seq_ids, _kv_seq_lengths)
-			self._deferred_kv_entries = []
-			self._deferred_kv_entries_aux = []
-			self._deferred_kv_worker_view = _kv_worker_view
-			self._deferred_kv_worker_view_aux = getattr(self, "host_paged_kv_worker_view_aux", None)
-
-		torch_device = self.torch_device
-		deferred_entries = self._deferred_kv_entries
-		deferred_entries_aux = self._deferred_kv_entries_aux
-
-		if BATCHGEN_SYNC_KV and _kv_worker_view is not None:
-			# SYNC MODE: Immediately write each layer's KV to host (no deferral)
-			_sync_kv_seq_ids = _kv_seq_ids
-			_sync_kv_seq_lengths = _kv_seq_lengths
-			_sync_kv_worker_view = _kv_worker_view
-			def kv_append_callback(layer_idx: int, k_tensor: torch.Tensor, v_tensor: torch.Tensor = None):
-				if k_tensor.dim() == 3:
-					k_tensor = k_tensor.unsqueeze(2)
-				if v_tensor is not None and v_tensor.dim() == 3:
-					v_tensor = v_tensor.unsqueeze(2)
-				torch.cuda.synchronize(torch_device)
-				task = _sync_kv_worker_view.async_append_decode_kv_to_host(
-					layer_idx=layer_idx,
-					sequence_ids=_sync_kv_seq_ids,
-					k_tensor=k_tensor,
-					v_tensor=v_tensor,
-					sequence_lengths=_sync_kv_seq_lengths,
-				)
-				if task is not None:
-					task.wait()
-		else:
-			def kv_append_callback(layer_idx: int, k_tensor: torch.Tensor, v_tensor: torch.Tensor = None):
-				deferred_entries.append((layer_idx, k_tensor, v_tensor))
-
-		phase_state.bind_kv_append(Attn_Wrapper, kv_append_callback=kv_append_callback)
-		# Also bind to AttnWrapperBase for models using new wrapper system (e.g., GPT-OSS)
-		phase_state.bind_kv_append(AttnWrapperBase, kv_append_callback=kv_append_callback)
-
-		# DSA: auxiliary KV append callback for indexer host cache.
-		# In deferred mode (BATCHGEN_SYNC_KV=0, the default) layers push
-		# to _deferred_kv_entries_aux; _flush_deferred_kv_to_host launches
-		# primary and aux appends together and the per-step
-		# [KV_APPEND_DRAIN] after the token readback completes both.
-		aux_view = getattr(self, "host_paged_kv_worker_view_aux", None)
-		if aux_view is not None:
-			valid_layers = self._aux_layers_with_slots()
-			if BATCHGEN_SYNC_KV:
-				kv_engine = getattr(self, "_kv_capacity_engine", None)
-				if kv_engine is None:
-					from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-					kv_engine = KVCapacityEngine()
-					self._kv_capacity_engine = kv_engine
-				decode_ctx = self._decode_phase_context()
-				async_dma = self._ensure_async_dma()
-
-				def _aux_layers_value():
-					return valid_layers
-
-				def _wait_aux_pending() -> int:
-					return kv_engine._wait_pending_kv_append_tasks(
-						decode_ctx,
-						async_dma=async_dma,
-					).num_tasks
-
-				def kv_append_callback_aux(
-					layer_idx: int,
-					k_tensor: torch.Tensor,
-					v_tensor: torch.Tensor = None,
-					scale_tensor: torch.Tensor = None,
-				):
-					kv_engine._append_decode_kv_to_host_aux_async(
-						decode_ctx,
-						async_dma,
-						layer_idx,
-						current_batch,
-						k_tensor,
-						v_tensor,
-						scale_tensor,
-						_aux_layers_with_slots=_aux_layers_value,
-						_wait_pending_kv_append_tasks=_wait_aux_pending,
-					)
-			else:
-				def kv_append_callback_aux(
-					layer_idx: int,
-					k_tensor: torch.Tensor,
-					v_tensor: torch.Tensor = None,
-					scale_tensor: torch.Tensor = None,
-				):
-					if valid_layers is not None and layer_idx not in valid_layers:
-						return
-					deferred_entries_aux.append(
-						(layer_idx, k_tensor, v_tensor, scale_tensor)
-					)
-			phase_state.bind_kv_append(
-				AttnWrapperBase, kv_append_callback_aux=kv_append_callback_aux
-			)
-		else:
-			phase_state.bind_kv_append(AttnWrapperBase, kv_append_callback_aux=None)
+		from batchgen.worker.kv_capacity_engine import GPU_KV_UNCHANGED, KVCapacityEngine
+		if (kv_engine := getattr(self, "_kv_capacity_engine", None)) is None:
+			kv_engine = self._kv_capacity_engine = KVCapacityEngine()
+		out = kv_engine.install_decode_kv_append_callbacks(
+			batch, batch_sequences, kv_worker_view=getattr(self.core_engine, "host_paged_kv_worker_view", None),
+			aux_view=getattr(self, "host_paged_kv_worker_view_aux", None), torch_device=self.torch_device,
+			deferred_entries=self._deferred_kv_entries, deferred_entries_aux=self._deferred_kv_entries_aux,
+			sync_kv=BATCHGEN_SYNC_KV, phase_state=phase_state, attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
+			aux_layers_with_slots=self._aux_layers_with_slots, decode_phase_context_fn=self._decode_phase_context,
+			ensure_async_dma=self._ensure_async_dma,
+		)
+		for _f in ("_deferred_kv_entries", "_deferred_kv_entries_aux", "_deferred_kv_batch", "_deferred_kv_worker_view", "_deferred_kv_worker_view_aux"):
+			if (_v := getattr(out, _f)) is not GPU_KV_UNCHANGED: setattr(self, _f, _v)
 
 	# One reader per bound decode-step term (S6 fold: the S4b binder named
 	# one reader per call site; the bodies were identical, and ``Attn_Wrapper``
@@ -10293,410 +9578,31 @@ class BatchGenWorker:
 			profile_capture=self._decode_profile_capture_state(),
 		)
 
-	def _run_decoupled_gpu_decode(
-		self,
-		decode_uuids,
-		batch,
-		new_tokens,
-		past_key_states=None,
-		past_value_states=None,
-		scale_dict=None,
-		*,
-		profile_capture: DecodeProfileCapture,
-	):
-		# Setup
-		gpu_manager = self.gpu_paged_kv_cache_manager
-		if gpu_manager is None:
-			gpu_manager = getattr(self.core_engine, "gpu_paged_kv_manager", None)
-
-		worker_view = getattr(self.core_engine, "host_paged_kv_worker_view", None)
-
-		self._bind_decode_entry_model_state(
-			gpu_manager,
-			worker_view,
-			scale_dict,
-			past_key_states,
-			past_value_states,
-			batch,
+	def _read_decode_rank_counts(self):
+		return (
+			int(getattr(self, "_current_decode_local_batch_size", -1)),
+			int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0),
+			getattr(self, "_current_decode_rank_token_counts", None),
 		)
 
-		# Async state (owned solely by DecodeRoundAsyncChannel)
-		async_dma = self._ensure_async_dma()
-		async_dma.reset_round()
-		_prep_out = prepare_decode_round(
-			batch=batch,
-			local_to_uuid_map=self._local_to_uuid_map,
-			sequences_with_gpu_kv=self._sequences_with_gpu_kv,
-		)
-		pending_async_task = _prep_out.pending_async_task
-		pending_load_uuids = _prep_out.pending_load_uuids
-		pending_load_local = _prep_out.pending_load_local
-		pending_load_global = _prep_out.pending_load_global
-
-		# Device-memory query for the heartbeat's dev_mem fields: one
-		# cudaMemGetInfo per throttled line, never per step, and no query at
-		# all without a device (the fields then say so).
-		_dev_mem_query = (
-			functools.partial(torch.cuda.mem_get_info, self.torch_device)
-			if torch.cuda.is_available()
-			else None
-		)
-
-		_obs_out = initialize_decode_round_observability(
-			rank=self.rank,
-			batch=batch,
-			global_batch=self.global_batch,
-			cumulative_decode_iterations=self._cumulative_decode_iterations,
-			cumulative_decode_boundaries=self._cumulative_decode_boundaries,
-			cumulative_boundary_ms=self._cumulative_boundary_ms,
-			cumulative_forward_ms=self._cumulative_forward_ms,
-			host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
-			sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
-			model_parameters=self.model.parameters,
-			torch_device=self.torch_device,
-			device_memory_query=_dev_mem_query,
-			step_counters=getattr(self, "_step_counters", None),
-			probe=getattr(self, "_criticality_probe", None),
-			probe_adapter=self._graph.cuda_graph_adapter,
-			probe_round_request=getattr(self, "_criticality_probe_request", None),
-			read_decode_step_graph=self._read_decode_step_graph,
-		)
+	def _publish_decode_round_obs(self, step_counters):
 		self._decode_tokens_unread = False
-		self._step_counters = _obs_out.step_counters
-		local_iteration = _obs_out.local_iteration
-		last_boundary = _obs_out.last_boundary
-		global_batch_size = _obs_out.global_batch_size
-		force_host_boundary = _obs_out.force_host_boundary
-		_page_table_verified_this_batch = _obs_out.page_table_verified_this_batch
-		_new_tokens_pinned = _obs_out.new_tokens_pinned
-		_new_tokens_ready = _obs_out.new_tokens_ready
-		_deferred_readback = _obs_out.deferred_readback
-		_readback_ring = _obs_out.readback_ring
-		_pending_step = _obs_out.pending_step
-		_bad_rows_drain_due = _obs_out.bad_rows_drain_due
-		_sampling_residency = _obs_out.sampling_residency
-		_hb_last_time = _obs_out.heartbeat_last_time
-		_hb_tokens = _obs_out.heartbeat_tokens
-		_dev_mem_query = _obs_out.device_memory_query
-		_step_counters = _obs_out.step_counters
-		_hkv_last_time = _obs_out.hkv_last_time
-		_step_split = _obs_out.step_split
-		_fwd_ring = _obs_out.forward_event_ring
-		_probe = _obs_out.probe
-		_probe_adapter = _obs_out.probe_adapter
-		_probe_round_request = _obs_out.probe_round_request
-		_probe_mismatch_logged = _obs_out.probe_mismatch_logged
-		_decode_step_graph = _obs_out.decode_step_graph
+		self._step_counters = step_counters
 
-		# Main decode loop — enable decode watchdog for monitoring
-		self.enable_decode_watchdog()
-		while decode_uuids:
-			# --- Decode-step teardown boundary (top of step) ---
-			if self._cohort_shutdown_requested():
-				self._cohort_shutdown_observed = True
-				self._quiesce_decode_for_cohort_shutdown(pending_async_task)
-				return decode_uuids, batch
+	def _handle_decode_cohort_shutdown(self, pending_async_task):
+		self._cohort_shutdown_observed = True
+		self._quiesce_decode_for_cohort_shutdown(pending_async_task)
 
-			_sc_out = advance_decode_step_counts(
-				local_iteration=local_iteration,
-				cumulative_decode_iterations=self._cumulative_decode_iterations,
-			)
-			local_iteration = _sc_out.local_iteration
-			self._cumulative_decode_iterations = _sc_out.cumulative_decode_iterations
-
-			# Feed watchdogs to prevent timeout during long decoding
-			self.feed_watchdog()
-			self.feed_decode_watchdog()
-
-			# Step counters: field bumps and one time compare per step; the
-			# event payload is built only when its interval has elapsed.
-			_hb_out = record_decode_step_heartbeat(
-				rank=self.rank,
-				cumulative_decode_iterations=self._cumulative_decode_iterations,
-				decode_uuids=decode_uuids,
-				global_batch=self.global_batch,
-				step_counters=_step_counters,
-				heartbeat_last_time=_hb_last_time,
-				heartbeat_tokens=_hb_tokens,
-				step_split=_step_split,
-				forward_event_ring=_fwd_ring,
-				pending_step=_pending_step,
-				bad_rows_drain_due=_bad_rows_drain_due,
-				sampling_residency=_sampling_residency,
-				profile_log_suffix=profile_capture.log_suffix,
-				device_memory_query=_dev_mem_query,
-				warn_sampling_bad_rows=self._warn_sampling_bad_rows,
-			)
-			_hb_last_time = _hb_out.heartbeat_last_time
-			_hb_tokens = _hb_out.heartbeat_tokens
-			_step_split = _hb_out.step_split
-			_bad_rows_drain_due = _hb_out.bad_rows_drain_due
-
-			_hkv_out = record_host_kv_health(
-				local_rank=self.local_rank,
-				hkv_last_time=_hkv_last_time,
-				log_host_kv_health=self._log_host_kv_health,
-			)
-			_hkv_last_time = _hkv_out.hkv_last_time
-
-			# Page boundary check - use DECISION_INTERVAL (configurable via BATCHGEN_DECISION_FREQUENCY_PAGES)
-			if force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL:
-				# [DEFERRED_READBACK_BOUNDARY_DRAIN]
-				if _pending_step is not None:
-					_finish = self._finish_deferred_decode_step(
-						_pending_step, _readback_ring, overlapped=False
-					)
-					_pending_step = None
-					if _finish != _DECODE_WAIT_COMPLETED:
-						self._cohort_shutdown_observed = True
-						self._quiesce_decode_for_cohort_shutdown(pending_async_task)
-						return decode_uuids, batch
-					if _bad_rows_drain_due:
-						_bad_rows_drain_due = False
-						self._warn_sampling_bad_rows(_sampling_residency)
-				last_boundary = local_iteration
-				force_host_boundary = False
-
-				(decode_uuids, batch,
-				 pending_async_task, pending_load_uuids,
-				 pending_load_local, pending_load_global,
-				 timing, watermark_triggered) = self._page_boundary_fast(
-					decode_uuids, batch, gpu_manager,
-					pending_async_task, pending_load_uuids,
-					pending_load_local, pending_load_global
-				)
-				self._bump_decode_row_epoch()
-
-				self._cumulative_boundary_ms += timing.total_ms
-				self._cumulative_decode_boundaries += 1
-
-				# Batch may have changed - need to verify page table
-				_page_table_verified_this_batch = False
-
-				_follow_up_out = verify_boundary_page_table(
-					batch=batch,
-					gpu_manager=gpu_manager,
-					local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
-				)
-				_page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
-
-				_decision = decide_after_page_boundary(
-					watermark_triggered=watermark_triggered,
-					timing=timing,
-					decode_uuids=decode_uuids,
-					batch=batch,
-					pending_async_task=pending_async_task,
-					pending_load_uuids=pending_load_uuids,
-					pending_load_local=pending_load_local,
-					pending_load_global=pending_load_global,
-					gpu_manager=gpu_manager,
-					force_host_boundary=force_host_boundary,
-					new_tokens=new_tokens,
-					rank=self.rank,
-					global_batch_size=global_batch_size,
-					admission_queue=self._admission_queue,
-					global_batch=self.global_batch,
-					host_kv_page_stats=getattr(self, "_host_kv_page_stats", None),
-					cumulative_decode_iterations=self._cumulative_decode_iterations,
-					cumulative_decode_boundaries=self._cumulative_decode_boundaries,
-					wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
-					integrate_pending_async_load=self._integrate_pending_async_load,
-					put_sequences_on_hold=self._put_sequences_on_hold,
-					poll_admissions=self._poll_admissions,
-					rebuild_page_table_for_batch=self._rebuild_page_table_for_batch,
-					sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
-					rebuild_input_tokens=self._rebuild_input_tokens,
-					host_capacity_due_all_ranks=self._host_capacity_due_all_ranks,
-				)
-				decode_uuids = _decision.decode_uuids
-				batch = _decision.batch
-				pending_async_task = _decision.pending_async_task
-				pending_load_uuids = _decision.pending_load_uuids
-				pending_load_local = _decision.pending_load_local
-				pending_load_global = _decision.pending_load_global
-				force_host_boundary = _decision.force_host_boundary
-				new_tokens = _decision.new_tokens
-				_control = _decision.control
-				del _decision
-				if _control == _BOUNDARY_BREAK:
-					break
-				if _control == _BOUNDARY_CONTINUE:
-					continue
-
-			# Forward pass
-			forward_start = time.perf_counter()
-
-			_step_prep = prepare_decode_step_forward_metadata(
-				rank=self.rank,
-				batch=batch,
-				decode_uuids=decode_uuids,
-				global_batch=self.global_batch if batch else None,
-				local_to_uuid_map=self._local_to_uuid_map if batch else None,
-				debug_sequences_for_decode_uuids=self._debug_sequences_for_decode_uuids,
-				read_decode_step_model_metadata=self._read_decode_step_model_metadata,
-				probe_adapter=_probe_adapter,
-				probe_round_request=_probe_round_request,
-				probe_mismatch_logged=_probe_mismatch_logged,
-				decode_assert_enabled=BATCHGEN_DECODE_ASSERT,
-			)
-			batch_sequences = _step_prep.batch_sequences
-			_probe_mismatch_logged = _step_prep.probe_mismatch_logged
-			del _step_prep
-
-			_split_t0 = time.perf_counter()
-			_fwd_slot = _fwd_ring.begin(torch.cuda.current_stream(self.torch_device))
-			_probe_tag = None
-			with torch.inference_mode():
-				_replay_prep = prepare_decode_step_replay_metadata(
-					rank=self.rank,
-					decode_group_idx=self._decode_group_idx,
-					local_iteration=local_iteration,
-					batch=batch,
-					batch_sequences=batch_sequences,
-					new_tokens=new_tokens,
-					page_table_verified_this_batch=_page_table_verified_this_batch,
-					gpu_manager=gpu_manager,
-					multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG,
-					rebind_decode_replay_model_metadata=self._rebind_decode_replay_model_metadata,
-				)
-				new_tokens = _replay_prep.new_tokens
-				_page_table_verified_this_batch = _replay_prep.page_table_verified_this_batch
-				del _replay_prep
-
-				_whole_model_graph_requested = self._whole_model_decode_graphs_requested()
-				_max_bs, _all_rank_counts, _rank_counts_synced = resolve_decode_step_rank_batch_size(
-					batch=batch,
-					whole_model_graph=self._graph.whole_model_graph,
-					whole_model_graph_requested=_whole_model_graph_requested,
-					current_decode_rank_token_counts=getattr(
-						self, "_current_decode_rank_token_counts", None
-					),
-					current_decode_local_batch_size=int(
-						getattr(self, "_current_decode_local_batch_size", -1)
-					),
-					current_decode_max_rank_batch_size=int(
-						getattr(self, "_current_decode_max_rank_batch_size", 0) or 0
-					),
-					sync_decode_moe_rank_counts=self._sync_decode_moe_rank_counts,
-				)
-				if _rank_counts_synced:
-					_all_rank_counts = getattr(self, "_current_decode_rank_token_counts", None)
-
-				_post_prep = prepare_decode_step_kv_and_profiling(
-					rank=self.rank,
-					local_iteration=local_iteration,
-					cumulative_decode_iterations=self._cumulative_decode_iterations,
-					batch=batch,
-					batch_sequences=batch_sequences,
-					gpu_manager=gpu_manager,
-					graph_state=self._graph,
-					live_max_rank_bsz=int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0),
-					live_rank_counts=getattr(self, "_current_decode_rank_token_counts", None),
-					whole_model_graph_requested=_whole_model_graph_requested,
-					install_decode_kv_append_callbacks=self._install_decode_kv_append_callbacks,
-					nsys_decode_profile_begin_forward=self._nsys_decode_profile_begin_forward,
-				)
-				_nsys_forward_idx = _post_prep.nsys_forward_idx
-				del _post_prep
-
-				_fwd_out = execute_decode_step_forward_and_sample(
-					rank=self.rank,
-					batch=batch,
-					batch_sequences=batch_sequences,
-					new_tokens=new_tokens,
-					max_bs=_max_bs,
-					all_rank_counts=_all_rank_counts,
-					local_iteration=local_iteration,
-					nsys_forward_idx=_nsys_forward_idx,
-					torch_device=self.torch_device,
-					gpu_manager=gpu_manager,
-					graph_state=self._graph,
-					weight_passes=self._weight_passes,
-					decode_step_graph=_decode_step_graph,
-					sampling_residency=_sampling_residency,
-					probe=_probe,
-					whole_model_graph_requested=_whole_model_graph_requested,
-					assert_decode_step_within_graph_buckets=self._assert_decode_step_within_graph_buckets,
-					read_decode_max_seqlen=self._read_decode_max_seqlen,
-					read_decode_cache_seqlens=self._read_decode_cache_seqlens,
-					read_decode_position_ids=self._read_decode_position_ids,
-					read_decode_cur_batch=self._read_decode_cur_batch,
-					warn_decode_graph_span_exceeded=self._warn_decode_graph_span_exceeded,
-					decode_whole_model_segment_name=self._decode_whole_model_segment_name,
-					select_tokens=self._select_decode_tokens,
-					decode_model_forward=self._decode_model_forward,
-					nsys_decode_profile_end_forward=self._nsys_decode_profile_end_forward,
-				)
-				new_tokens_out = _fwd_out.new_tokens
-				_probe_tag = _fwd_out.probe_tag
-				del _fwd_out
-
-			new_tokens = new_tokens_out
-			_split_t1 = time.perf_counter()
-			_fwd_ring.end(_fwd_slot, torch.cuda.current_stream(self.torch_device), tag=_probe_tag)
-
-			_rb_out = complete_decode_step_readback(
-				deferred_readback=_deferred_readback,
-				new_tokens=new_tokens,
-				batch=batch,
-				batch_sequences=batch_sequences,
-				local_iteration=local_iteration,
-				forward_start=forward_start,
-				split_t0=_split_t0,
-				split_t1=_split_t1,
-				torch_device=self.torch_device,
-				readback_ring=_readback_ring,
-				pending_step=_pending_step,
-				new_tokens_pinned=_new_tokens_pinned,
-				new_tokens_ready=_new_tokens_ready,
-				has_pending_kv_appends=async_dma.has_pending_kv_appends,
-				step_split=_step_split,
-				fwd_ring=_fwd_ring,
-				probe=_probe,
-				finish_deferred_decode_step=self._finish_deferred_decode_step,
-				begin_deferred_decode_step=self._begin_deferred_decode_step,
-				flush_deferred_kv_to_host=self._flush_deferred_kv_to_host,
-				wait_decode_tokens=self._wait_decode_tokens,
-				wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
-				cohort_shutdown_requested=self._cohort_shutdown_requested,
-				is_sequence_completed=self._is_sequence_completed,
-				append_trajectory_tokens=self._append_trajectory_tokens,
-				apply_decode_row_token=self._apply_decode_row_token,
-			)
-			_pending_step = _rb_out.pending_step
-			_new_tokens_pinned = _rb_out.new_tokens_pinned
-			_rb_control = _rb_out.control
-			_rb_ms_delta = _rb_out.forward_ms_delta
-			del _rb_out
-			if _rb_control == _READBACK_SHUTDOWN:
-				self._cohort_shutdown_observed = True
-				self._quiesce_decode_for_cohort_shutdown(pending_async_task)
-				return decode_uuids, batch
-			self._cumulative_forward_ms += _rb_ms_delta
-
-		finish_decode_round(
-			rank=self.rank,
-			pending_step=_pending_step,
-			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
-			pending_async_task=pending_async_task,
-			on_async_load_complete=self._ensure_async_dma().clear_async_load_tensors,
-			torch_device=self.torch_device,
-			step_counters=_step_counters,
-			step_counters_interval_s=STEP_COUNTERS_INTERVAL_S,
-			step_split=_step_split,
-			fwd_ring=_fwd_ring,
-			profile_capture=profile_capture,
-			probe=_probe,
-			teardown_decode_model_state=self._teardown_decode_model_state,
-			cumulative_decode_boundaries=self._cumulative_decode_boundaries,
-			cumulative_decode_iterations=self._cumulative_decode_iterations,
-			cumulative_forward_ms=self._cumulative_forward_ms,
-			cumulative_boundary_ms=self._cumulative_boundary_ms,
-			cb_debug=BATCHGEN_CB_DEBUG,
-			decision_interval=self.DECISION_INTERVAL,
-			disable_decode_watchdog=self.disable_decode_watchdog,
+	def _run_decoupled_gpu_decode(self, decode_uuids, batch, new_tokens, past_key_states=None, past_value_states=None, scale_dict=None, *, profile_capture: DecodeProfileCapture):
+		ctx = DecoupledDecodeContext(
+			**{f: getattr(self, a) for f, a in DecoupledDecodeContext._REQUIRED_ATTRS},
+			**{f: getattr(self, a, d) for f, a, d in DecoupledDecodeContext._OPTIONAL_ATTRS},
+			decode_assert_enabled=BATCHGEN_DECODE_ASSERT, multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG, cb_debug=BATCHGEN_CB_DEBUG,
 		)
-		return decode_uuids, batch
+		cbs = DecoupledDecodeCallbacks(**{f: getattr(self, a) for f, a in DecoupledDecodeCallbacks._METHOD_ATTRS})
+		out = run_decoupled_gpu_decode(ctx, cbs, decode_uuids, batch, new_tokens, past_key_states=past_key_states, past_value_states=past_value_states, scale_dict=scale_dict, profile_capture=profile_capture)
+		self._cumulative_decode_iterations, self._cumulative_decode_boundaries, self._cumulative_boundary_ms, self._cumulative_forward_ms = out.cumulative_decode_iterations, out.cumulative_decode_boundaries, out.cumulative_boundary_ms, out.cumulative_forward_ms
+		return out.decode_uuids, out.batch
 
 	def _wait_pending_kv_append_tasks(
 		self,

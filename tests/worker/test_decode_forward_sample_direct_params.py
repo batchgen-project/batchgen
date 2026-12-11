@@ -216,14 +216,13 @@ def test_adapter_graph_replay_stages_kv_and_returns_probe_tag():
 
 
 def test_execute_decode_step_forward_and_sample_called_inside_inference_mode():
-    tree = ast.parse(_WORKER_PATH.read_text())
-    run_fn = None
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "_run_decoupled_gpu_decode":
-                    run_fn = item
-                    break
+    engine_path = _WORKER_PATH.parent / "worker" / "decode_engine.py"
+    tree = ast.parse(engine_path.read_text())
+    run_fn = next(
+        (item for item in tree.body
+         if isinstance(item, ast.FunctionDef) and item.name == "run_decoupled_gpu_decode"),
+        None,
+    )
     assert run_fn is not None
     with_nodes = [
         node
