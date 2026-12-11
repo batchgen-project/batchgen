@@ -66,6 +66,32 @@ def test_phase_runtime_enter_exit_and_rebind_guards() -> None:
         rt.enter_decode_phase(None, rank=1)
 
 
+def test_phase_runtime_decode_phase_context_helper() -> None:
+    rt = PhaseRuntime()
+    built = []
+
+    def build_fn():
+        obj = object()
+        built.append(obj)
+        return obj
+
+    # Out of phase: invokes build_fn each time.
+    first = rt.decode_phase_context(build_fn)
+    second = rt.decode_phase_context(build_fn)
+    assert len(built) == 2
+    assert first is built[0] and second is built[1]
+
+    # Inside phase: returns held context without invoking build_fn.
+    held = object()
+    rt.enter_decode_phase(held, rank=0)
+    assert rt.decode_phase_context(build_fn) is held
+    assert len(built) == 2
+
+    rt.exit_decode_phase()
+    third = rt.decode_phase_context(build_fn)
+    assert len(built) == 3 and third is built[2]
+
+
 def test_worker_held_decode_phase_context_has_no_setter() -> None:
     """BatchGenWorker._held_decode_phase_context must be read-only (no bypass setter)."""
     import ast

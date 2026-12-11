@@ -38,6 +38,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": [
         "batchgen/model_hooks.py",
         "batchgen/phase_lifecycle.py",
+        "batchgen/worker/graph_runtime.py",
         "batchgen/worker/rank_context.py",
         "batchgen/worker/startup_phases.py",
     ],
@@ -59,6 +60,7 @@ MODULE_CONTRACT = {
         "watchdog.set_active",
     ),
     "writes": (
+        "graph.criticality_probe",
         "graph.cuda_graph_manager",
         "graph.decode_graph_captures",
         "graph.whole_model_bucketing",
@@ -78,13 +80,17 @@ MODULE_CONTRACT = {
 import gc
 import logging
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from batchgen.model_hooks import verify_model_hooks
 from batchgen.phase_lifecycle import verify_phase_contract
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.startup_phases import NULL_STARTUP_PHASE_REPORTER
+
+if TYPE_CHECKING:
+    from batchgen.worker.graph_runtime import GraphRuntime
 
 
 # ---- Pure builds and read-only checks (the worker binds / orchestrates) ----
@@ -134,19 +140,18 @@ def verify_manager_model_hooks(*, parallel_manager) -> None:
 
 
 def unregister_fp8_weights(*, model, loaded_model_config, model_config) -> None:
-    # Skip FP8 unregistration for models that don't use FP8 (e.g., GPT-OSS uses MXFP4)
+    # Skip FP8 unregistration for models without dense-replace MoE layout
     if not hasattr(loaded_model_config, 'first_k_dense_replace'):
         return
 
     # A checkpoint that declares a non-FP8 serving precision has no FP8
-    # weights to unregister; its MoE needs no DeepSeek-shaped `.mlp.experts`
-    # container either (HY4 keeps fused expert tensors), so probing one
-    # would raise.
+    # weights to unregister; its MoE may keep fused expert tensors rather
+    # than a per-expert `.mlp.experts` container, so probing one would raise.
     if getattr(loaded_model_config, 'quantization', None) in ('bf16', 'bfloat16'):
         return
 
-    # Models whose MoE layers don't expose DeepSeek-style `.mlp` (e.g.
-    # Kimi-Linear uses `.block_sparse_moe` with BF16 experts) have no FP8
+    # Models whose MoE layers do not expose a `.mlp` container (for example,
+    # architectures using `.block_sparse_moe` with BF16 experts) have no FP8
     # weights to unregister.
     _fkd = loaded_model_config.first_k_dense_replace
     if _fkd < len(model.model.layers) and not hasattr(
@@ -243,27 +248,19 @@ def teardown_runtime_resources(targets: RuntimeTeardownTargets) -> float:
     return elapsed
 
 
-@dataclass(frozen=True)
-class DecodeGraphReleaseOutcome:
-    """The one worker-bound value of the decode-graph release."""
-
-    criticality_probe: Any = None
-
-
-def release_decode_graph_state(*, graph) -> DecodeGraphReleaseOutcome:
+def release_decode_graph_state(*, graph: GraphRuntime) -> None:
     """Drop the decode instance's captured graphs and their bookkeeping.
 
     ``graph`` is the worker's ``GraphRuntime`` state object. The probe's spin
-    nodes live in the graphs dropped here, so the probe handle the worker
-    keeps (``_criticality_probe``) is returned as ``None`` in the outcome for
-    the worker to bind; no statement after the original write read it, so the
-    call-site bind is the same moment.
+    nodes live in the graphs dropped here, so ``graph.criticality_probe`` is
+    cleared directly alongside the captured-graph handles.
     """
     graph.cuda_graph_manager = None
     graph.whole_model_segment = None
     graph.whole_model_bucketing = None
     graph.whole_model_graph = False
     graph.whole_model_segment_name = None
+    graph.criticality_probe = None
     # Adapter holds Python refs to model/segment/KV manager via _ctx;
     # without release_context() the captured segment's static KV buffers
     # survive empty_cache() and prefill OOMs on the next batch.
@@ -271,7 +268,6 @@ def release_decode_graph_state(*, graph) -> DecodeGraphReleaseOutcome:
         graph.cuda_graph_adapter.release_context()
     # A later decode instance is a new owner and captures its own graphs.
     graph.decode_graph_captures = 0
-    return DecodeGraphReleaseOutcome(criticality_probe=None)
 
 
 class WorkerLifecycleEngine:
@@ -374,6 +370,30 @@ class WorkerLifecycleEngine:
         """Feed the watchdog to prevent timeout during long operations."""
         if self._watchdog is not None:
             self._watchdog.feed()
+
+    def feed_decode_watchdog(self) -> None:
+        """Feed the per-decode-step watchdog."""
+        if self._decode_watchdog is not None:
+            self._decode_watchdog.feed()
+
+    def enable_decode_watchdog(self) -> None:
+        """Enable the per-decode-step watchdog around active decode iterations."""
+        if self._decode_watchdog is not None:
+            self._decode_watchdog.set_active(True)
+
+    def disable_decode_watchdog(self) -> None:
+        """Disable the per-decode-step watchdog outside decode iterations."""
+        if self._decode_watchdog is not None:
+            self._decode_watchdog.set_active(False)
+
+    @contextmanager
+    def disable_watchdog(self):
+        """Context manager to temporarily disable watchdog during non-critical phases."""
+        if self._watchdog is not None:
+            with self._watchdog.disable():
+                yield
+        else:
+            yield
 
     # ---- Startup reporting ---------------------------------------------------
 
