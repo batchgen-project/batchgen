@@ -26,7 +26,7 @@ MODULE_CONTRACT = {
         "PhaseRuntime.phase",
         "PhaseRuntime.live_phase_key",
         "PhaseRuntime.kept_phase_keys",
-        "PhaseRuntime.phase_k3_prefill_profile",
+        "PhaseRuntime.phase_prefill_profile",
         "PhaseRuntime.phase_mem_switch_index",
         "PhaseRuntime.phase_prefill_debug",
         "PhaseRuntime.phase_profile_overrides",
@@ -68,7 +68,7 @@ class PhaseRuntime:
         "phase",
         "live_phase_key",
         "kept_phase_keys",
-        "phase_k3_prefill_profile",
+        "phase_prefill_profile",
         "phase_mem_switch_index",
         "phase_prefill_debug",
         "phase_profile_overrides",
@@ -121,7 +121,7 @@ class PhaseRuntime:
         phase: Optional[str] = None,
         live_phase_key: Optional[str] = None,
         kept_phase_keys: Optional[list] = None,
-        phase_k3_prefill_profile: Optional[Any] = None,
+        phase_prefill_profile: Optional[Any] = None,
         phase_mem_switch_index: Optional[Any] = None,
         phase_prefill_debug: Optional[dict] = None,
         phase_profile_overrides: Optional[dict] = None,
@@ -135,8 +135,8 @@ class PhaseRuntime:
             self.live_phase_key = str(live_phase_key)
         if kept_phase_keys is not None:
             self.kept_phase_keys = list(kept_phase_keys)
-        if phase_k3_prefill_profile is not None:
-            self.phase_k3_prefill_profile = phase_k3_prefill_profile
+        if phase_prefill_profile is not None:
+            self.phase_prefill_profile = phase_prefill_profile
         if phase_mem_switch_index is not None:
             self.phase_mem_switch_index = phase_mem_switch_index
         if phase_prefill_debug is not None:
