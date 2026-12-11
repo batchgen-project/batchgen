@@ -35,11 +35,16 @@ def _method_source(class_name, method_name):
 
 
 class _RecordingAWB:
+    prefill_pool_batch = None
     cur_batch = None
     prepack_num_sequences = None
     prepack_seq_lengths = None
     pinned = []
     tracked = []
+
+    @classmethod
+    def current_phase_state(cls):
+        return cls
 
     @classmethod
     def pin_prefill_offload_tensor(cls, tensor, layer_idx):

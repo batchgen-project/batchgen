@@ -346,6 +346,7 @@ def test_decode_graph_mode_installed_for_attn_res(monkeypatch):
         _decode_graph=None,
         _decode_graph_mode=lambda: "graph",
         engine_config=types.SimpleNamespace(
+            Module_Batching_Config=types.SimpleNamespace(k3_deepep_ll=False),
             Basic_Config=types.SimpleNamespace(
                 device_torch=DEVICE,
                 decode_graph_buckets=[1, 2, 4],

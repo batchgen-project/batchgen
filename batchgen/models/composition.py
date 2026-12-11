@@ -7,6 +7,7 @@ exposed to server/worker entrypoints solely through ``batchgen.composition_root`
 from __future__ import annotations
 
 import logging
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
@@ -65,7 +66,8 @@ def get_declared_host_weight_budgets() -> Dict[str, int]:
 
 def preload_spec_target(model_name: str) -> None:
     """Create the target's graph loggers before deployment starts deferring logs."""
-    return None
+    if model_name.lower().rsplit("/", 1)[-1] in ("kimi-k3.1", "kimi-k3.1-pro"):
+        import_module("batchgen.models.moonshotai.kimi_linear.spec_target")
 
 
 def _is_kimi_k3_registered_model(model_name: Optional[str]) -> bool:

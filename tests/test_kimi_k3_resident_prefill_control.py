@@ -271,22 +271,21 @@ def test_kda_prefill_capacity_is_scoped_to_the_tp8_node():
         path,
         "KimiLinearParallelStrategyManager",
         "prefill_sequence_limits",
-        {"KimiLinearKDAWrapper": fake_wrapper},
+        {"KimiLinearKDAWrapper": fake_wrapper, "_KDA_GRAPH_SCRATCH_SLOTS": 1},
     ).__get__(manager)
 
-    assert method() == {"max_sequences_per_node": 4}
+    assert method() == {"max_sequences_per_node": 3}
 
-    # The decode graph reserves its padding/warmup scratch slot during server
-    # startup. Admission consumes the manager's remaining free count, so the
-    # H200 plan needs 33 physical items to expose all 32 user sequences.
+    # Admission retains one free slot for graph scratch even after the
+    # manager reports fewer free rows than the configured pool capacity.
     fake_wrapper.state_manager = SimpleNamespace(
         get_stats=lambda: SimpleNamespace(num_free_state_items=32)
     )
     manager._kda_pool_slots = 33
-    assert method() == {"max_sequences_per_node": 32}
+    assert method() == {"max_sequences_per_node": 31}
 
     manager._attn_tp_size = 1
-    assert method() == {"max_sequences_per_rank": 32}
+    assert method() == {"max_sequences_per_rank": 31}
 
 
 @pytest.mark.parametrize("gpu_allocated", [False, True])
@@ -914,6 +913,7 @@ def test_streamed_sp8_release_removes_the_attention_order_wait():
     manager._streamed_sp8_buffer = SimpleNamespace(
         close=lambda: closed.append("close")
     )
+    manager._drop_streamed_full_latent_projections = lambda: None
     manager._streamed_sp8_attention_modules = _isolated_method(
         path,
         "KimiLinearParallelStrategyManager",
@@ -997,6 +997,7 @@ def test_streamed_sp8_release_cleans_callbacks_when_close_raises():
         raise RuntimeError("ingress failed")
 
     manager._streamed_sp8_buffer = SimpleNamespace(close=close)
+    manager._drop_streamed_full_latent_projections = lambda: None
     manager._streamed_sp8_attention_modules = _isolated_method(
         path,
         "KimiLinearParallelStrategyManager",
@@ -1222,7 +1223,12 @@ def test_block_residual_merges_reuse_the_surviving_prefix():
     # Exact-64K is 896 MiB per hidden tensor per rank. Both attention and the
     # streamed MoE produce dead outputs beside the surviving prefix, so
     # neither residual merge may allocate a third full hidden tensor.
-    assert source.count("prefix_sum.add_(hidden_states)") == 2
+    assert "run_kimi_block_residual_layer_body" in source
+    body = ast.parse(path.with_name("layer_body.py").read_text())
+    merges = [n for n in ast.walk(body) if isinstance(n, ast.Call)
+              and isinstance(n.func, ast.Attribute) and n.func.attr == "add_"
+              and ast.unparse(n.func.value) == "prefix_sum"]
+    assert {ast.unparse(n.args[0]) for n in merges} == {"attn_out", "ffn_out"}
 
 
 def test_streamed_sp8_layer_forward_touches_neither_side_of_the_handshake():
@@ -1420,6 +1426,8 @@ def test_streamed_sp8_finite_trace_is_batch_gated_and_non_synchronizing():
         "KimiDecoderLayer",
         "_forward_attn_residual",
     )
+    assert "record_finite=self._record_prefill_finite" in ast.unparse(layer)
+    layer = ast.parse((ROOT / "batchgen/models/moonshotai/kimi_linear/layer_body.py").read_text())
     stages = (
         "entry",
         "post_input_depth_mix",
@@ -1435,8 +1443,8 @@ def test_streamed_sp8_finite_trace_is_batch_gated_and_non_synchronizing():
             node
             for node in ast.walk(layer)
             if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "_record_prefill_finite"
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "record"
         ),
         key=lambda node: node.lineno,
     )
@@ -1993,6 +2001,7 @@ def _mock_sp8_moe_layer(
             "grouped_expert_path": [],
             "grouped_combine": [],
         },
+        "prefill_dequant_once": classmethod(lambda cls, *args: None),
         "begin_profile_span": classmethod(begin_profile_span),
         "end_profile_span": classmethod(end_profile_span),
     })()
@@ -3433,20 +3442,14 @@ def test_distributed_daemon_prepares_for_expected_worker_disconnects():
         ROOT / "core" / "Weights_Storage" / "distributed_weight_daemon.h"
     ).read_text()
     binding = (ROOT / "core" / "batchgen_Binding.cpp").read_text()
-    manager = (ROOT / "batchgen" / "server" / "worker_manager.py").read_text()
-    stop = manager[manager.index("    def stop(self) -> None:") :]
-    stop = stop[: stop.index("    def _get_worker_pids")]
-
+    stop = ast.unparse(_function(ROOT / "batchgen/server/worker_manager.py", "WorkerManager", "stop"))
     assert "void PrepareStop();" in header
     assert "void PrepareStop()" in daemon
     assert "PrepareStop();" in daemon
     assert 'def("prepare_stop", &DistributedWeightDaemon::PrepareStop)' in binding
-    assert stop.index("distributed_weight_daemon.prepare_stop()") < stop.index(
-        "os.kill(pid, signal.SIGTERM)"
-    )
-    assert stop.index("os.kill(pid, signal.SIGTERM)") < stop.index(
-        "distributed_weight_daemon.stop()"
-    )
+    assert stop.index("distributed_weight_daemon.prepare_stop()") < stop.index("self._stop_workers()")
+    assert stop.index("self._stop_workers()") < stop.index("distributed_weight_daemon.stop()")
+
 
 
 def test_hierarchical_gdr_core_transport_fails_closed_without_host_network():
@@ -3485,7 +3488,7 @@ def test_distributed_store_core_derives_and_checks_the_runtime_topology():
     ).read_text()
 
     assert "num_nodes != 2 && num_nodes != 4" in daemon
-    assert "experts_per_owner = kExperts / num_nodes" in daemon
+    assert "experts_per_owner = num_experts / num_nodes" in daemon
     assert "(rail - 1) % (num_nodes - 1)" in daemon
     assert "workers != kDefaultWorkers" in daemon
     assert "owner != expert / experts_per_owner" in storage
@@ -3646,25 +3649,16 @@ def test_prefill_schedule_checks_microbatch_count_before_sync_loop():
     # S5b: prefill_prepacked's body moved verbatim to PrefillEngine.
     engine_path = ROOT / "batchgen" / "worker" / "prefill_engine.py"
     function = _function(engine_path, "PrefillEngine", "prefill_prepacked")
-    gather_lines = [
-        node.lineno
-        for node in ast.walk(function)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "all_gather_into_tensor"
-    ]
-    sync_lines = [
-        node.lineno
-        for node in ast.walk(function)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_sync_prefill_moe_rank_counts"
-    ]
-    assert gather_lines and sync_lines
-    assert min(gather_lines) < min(sync_lines)
+    # All-rank pass alignment now belongs to the outer driver, including
+    # ranks with no local rows. This function consumes and checks that bound.
+    source = ast.unparse(function)
+    assert "len(micro_batches) > global_passes" in source
+    assert source.index("len(micro_batches) > global_passes") < source.index("_sync_prefill_moe_rank_counts(")
+    assert "all_gather_into_tensor" not in source
 
 
-def test_compact_resident_prefill_chunks_before_one_all_reduce():
+
+def test_compact_resident_prefill_chunks_before_one_reduce_scatter():
     path = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
     function = _function(path, "ResidentEPMXFP4MoELayer", "_forward_ep")
     loops = [
@@ -3675,15 +3669,15 @@ def test_compact_resident_prefill_chunks_before_one_all_reduce():
         and node.target.id == "chunk_start"
     ]
     assert len(loops) == 1
-    all_reduce_calls = [
+    reduction_calls = [
         node
         for node in ast.walk(function)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "all_reduce"
+        and node.func.attr == "reduce_scatter"
     ]
-    assert len(all_reduce_calls) == 1
-    assert loops[0].lineno < all_reduce_calls[0].lineno
+    assert len(reduction_calls) == 1
+    assert all(loops[0].lineno < call.lineno for call in reduction_calls)
     bounded_calls = [
         node
         for node in ast.walk(loops[0])
@@ -4005,7 +3999,7 @@ def test_streamed_prefill_keeps_ffn_and_norm_on_even_tile():
     assert kda._resident_prefill_segment_tokens is None
     assert moe._streamed_sp8_prefill_enabled is False
 
-def test_worker_preallocates_resident_output_before_configure_prefill():
+def test_worker_preallocates_resident_output_after_phase_transition():
     worker_path = ROOT / "batchgen" / "batchgen_worker.py"
     function = _function(
         worker_path.parent / "worker" / "prefill_engine.py",
@@ -4020,21 +4014,13 @@ def test_worker_preallocates_resident_output_before_configure_prefill():
         if isinstance(node, ast.Call)
         and isinstance(node.func, (ast.Attribute, ast.Name))
     ]
-    destroy = min(
-        line for line, name in calls if name == "_destroy_gpu_paged_kv_cache"
-    )
-    sync = min(
-        line for line, name in calls if name == "sync_prefill_moe_rank_counts"
-    )
-    prepare = min(
-        line
-        for line, name in calls
-        if name == "prepare_resident_ep_prefill_output"
-    )
-    configure = min(
-        line for line, name in calls if name == "configure_prefill"
-    )
-    assert destroy < sync < prepare < configure
+    # Phase transition owns release/configure. Allocation follows the
+    # transition and agrees on the row count before reserving output.
+    transition = min(line for line, name in calls if name == "transition_phase")
+    sync = min(line for line, name in calls if name == "sync_prefill_moe_rank_counts")
+    prepare = min(line for line, name in calls if name == "prepare_resident_ep_prefill_output")
+    assert transition < sync < prepare
+
 
 
 def test_worker_initializes_streamed_sp8_install_state():
@@ -4224,61 +4210,30 @@ def test_worker_counts_the_same_prefill_plan_that_execution_uses():
     assert calls_plan(execute) == 1
 
 
-def test_streamed_prefill_releases_phase_inactive_resident_decode_shards():
-    path = (
-        ROOT
-        / "batchgen"
-        / "models"
-        / "moonshotai"
-        / "kimi_linear"
-        / "Parallel_Strategy_Manager.py"
-    )
+def test_streamed_prefill_unmaps_decode_shards_and_preserves_graph_addresses():
     trace = []
-    fake_torch = SimpleNamespace(
-        cuda=SimpleNamespace(empty_cache=lambda: trace.append("empty_cache"))
-    )
-    fake_logging = SimpleNamespace(info=lambda *args: trace.append("log"))
     release = _isolated_method(
-        path,
-        "KimiLinearParallelStrategyManager",
-        "_release_resident_ep_decode",
-        {"torch": fake_torch, "logging": fake_logging},
+        _psm_path(), "KimiLinearParallelStrategyManager", "_release_resident_ep_decode",
+        {"torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
+         "logging": SimpleNamespace(info=lambda *args: None), "time": time},
     )
-
-    class Shard:
-        def __init__(self, size):
-            self.size = size
-
-        def nbytes(self):
-            return self.size
-
-    residents = [
-        SimpleNamespace(shard=Shard(11)),
-        SimpleNamespace(shard=Shard(13)),
-    ]
-    layers = [
-        SimpleNamespace(
-            block_sparse_moe=SimpleNamespace(_resident_ep_moe=resident)
-        )
-        for resident in residents
-    ]
-    graph = SimpleNamespace(release=lambda: trace.append("graph_release"))
+    residents = [SimpleNamespace(shard=SimpleNamespace(size=11)),
+                 SimpleNamespace(shard=SimpleNamespace(size=13))]
+    moes = [SimpleNamespace(_resident_ep_moe=r) for r in residents]
+    graph = object()
     manager = SimpleNamespace(
-        _resident_ep_built=True,
-        _decode_graph=graph,
-        model=SimpleNamespace(model=SimpleNamespace(layers=layers)),
-        rank=0,
+        _resident_ep_built=True, _resident_ep_moes=moes,
+        _resident_layer_nbytes=lambda resident: resident.shard.size,
+        _resident_ep_arena=SimpleNamespace(unmap=lambda: trace.append("unmap")),
+        _decode_graph=graph, rank=0,
     )
-
     assert release(manager) == 24
-    assert manager._resident_ep_built is False
-    assert manager._decode_graph is None
-    assert all(
-        layer.block_sparse_moe._resident_ep_moe is None for layer in layers
-    )
-    assert trace[:2] == ["graph_release", "empty_cache"]
+    assert not manager._resident_ep_built
+    assert manager._decode_graph is graph
+    assert [moe._resident_ep_moe for moe in moes] == residents
+    assert trace == ["unmap"]
     assert release(manager) == 0
-    assert trace.count("empty_cache") == 1
+    assert trace == ["unmap"]
 
 
 def test_streamed_sp8_installer_has_one_install_path():
@@ -4322,7 +4277,7 @@ def test_streamed_sp8_installer_has_one_install_path():
 
 def test_resident_decode_preserves_streamed_sp8_weight_pipeline():
     worker_path = ROOT / "batchgen" / "batchgen_worker.py"
-    function = _function(worker_path, "BatchGenWorker", "_load_decode_model")
+    function = _function(worker_path, "BatchGenWorker", "_prepare_phase_exit")
     guards = _call_guards(function)
 
     assert () in guards["close"]
@@ -4440,34 +4395,37 @@ def test_hierarchical_gdr_pin_source_owns_the_slot_it_registers():
 
     init = _init_distributed_section(_weights_storage_source())
     assert (
-        "(this->device_id_ * num_nodes) / kKimiK3Workers" in init
+        "(this->device_id_ * num_nodes) / kDistributedWorkers" in init
     )
     assert (
-        "this->pin_expert_begin_ = this->device_id_ * kKimiK3ExpertsPerWorker"
+        "this->pin_expert_begin_ = this->device_id_ * experts_per_worker"
         in init
     )
     assert "this->local_node_rank_ == pin_source_node" in init
 
 
-def test_hierarchical_gdr_registers_only_the_slot_experts_of_the_source():
+def test_hierarchical_gdr_registers_streamed_slot_and_resident_experts():
     source = _weights_storage_source()
     init = _init_distributed_section(source)
 
     # 112 experts per TP slot, 896 across the node.
-    assert "constexpr int kKimiK3ExpertsPerWorker = kKimiK3Experts / kKimiK3Workers;" in source
-    assert "constexpr int kKimiK3Workers = 8;" in source
+    assert "const int experts_per_worker = num_experts / kDistributedWorkers;" in source
+    assert "constexpr int kDistributedWorkers = 8;" in source
 
-    # Only a source collects intervals, and only for its own slot.
+    # Streamed registrations are restricted to the source slot; resident
+    # local expert extents are retained independently for decode.
     assert (
-        "if (this->pin_source_ && expert >= this->pin_expert_begin_ &&\n"
-        "                expert < this->pin_expert_end_) {" in init
+        "this->pin_source_ && expert >= this->pin_expert_begin_ &&\n"
+        "                expert < this->pin_expert_end_;" in init
     )
+    assert "if (streams_it || resident_here)" in init
     assert "pin_intervals.emplace_back(" in init
 
-    # host_rdma keeps the whole compact store pinned; a non-source
-    # hierarchical worker collects nothing and therefore pins nothing.
+    # host_rdma registers local extents in bounded segments; hierarchical
+    # workers coalesce the streamed and resident extents collected above.
     assert "if (this->hierarchical_gdr_) {" in init
-    assert "pin_intervals = {{0, this->compact_bytes_}};" in init
+    assert "pin_intervals = plan_host_registration_segments(" in init
+    assert "std::move(local_extents)" in init
 
     # The full mapping and every local module survive the narrowing, because
     # get_tensor still hands out pageable views of them.
