@@ -30,7 +30,8 @@ class BlockFP8Linear(nn.Module):
 
 def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store, *,
               decode, index_rows=None, dense_cu_seqlens=None, max_fresh_length=None,
-              rotary_pair=None, swa_cached=None, dense_dsa_cached=None):
+              rotary_pair=None, swa_cached=None, dense_dsa_cached=None,
+              kv_staging_row=None):
     """index_rows updates the compressed group state and returns logical indices."""
     cos, sin = module.rotary_emb(positions) if rotary_pair is None else rotary_pair
     qc, nope, rope, new_kv = project_mla_2d(module, hidden, cos, sin)
@@ -38,6 +39,8 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
     if decode:
         from batchgen_kernels.triton.hy4_flash import append_mla_kernel
         append_mla_kernel[(len(kv_slots),)](kv_store, new_kv.contiguous(), kv_slots, 576, 1024)
+        if kv_staging_row is not None:
+            kv_staging_row.copy_(new_kv)
     else:
         kv_store.view(-1, 576).index_copy_(0, kv_slots.long(), new_kv)
     dsa = module.compressed_indexer is not None

@@ -31,7 +31,7 @@ from batchgen_kernels.triton.moe_weighted_sum import moe_weighted_sum_triton
 # (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, num_stages)
 _CONFIG_LARGE = (64, 64, 32, 8, 4, 3)
 _CONFIG_SMALL = (16, 128, 128, 8, 8, 3)
-_ALIGN_TRITON_MAX_EXPERTS = 64
+_ALIGN_TRITON_MAX_EXPERTS = 32
 _ALIGN_TRITON_MAX_SLOTS = 8192
 _DUAL_TILE_HOT_THRESH = 33
 _DUAL_TILE_MIN_TOKENS = 257
@@ -949,10 +949,7 @@ def _fused_moe_bf16_persistent(
     dst_pos = torch.empty((numel,), dtype=torch.int32, device=x.device)
     c2 = torch.empty((max_padded, n), dtype=x.dtype, device=x.device)
     c3 = torch.empty((max_padded, h), dtype=x.dtype, device=x.device)
-    if e > 32:
-        block_t, align_warps = 256, 4
-    else:
-        block_t, align_warps = (512, 8) if numel > 256 else (256, 4)
+    block_t, align_warps = (512, 8) if numel > 256 else (256, 4)
     # One CTA counts and compacts all slots; BLOCK_T is its loop stride.
     _align_compact_kernel[(1,)](
         topk_ids.reshape(-1).contiguous(), sorted_ids, expert_ids, num_post, dst_pos,
@@ -1027,10 +1024,7 @@ def _fused_moe_bf16_dual_tile_tma(
     num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
     aux_stream, ev_align, ev_cold = _get_moe_aux_resources(x.device)
     ms = torch.cuda.current_stream(x.device)
-    if e > 32:
-        block_t, align_warps = 256, 4
-    else:
-        block_t, align_warps = (1024, 8) if numel >= 1024 else ((512, 8) if numel > 256 else (256, 4))
+    block_t, align_warps = (1024, 8) if numel >= 1024 else ((512, 8) if numel > 256 else (256, 4))
     _align_dual_tile_kernel[(1,)](
         topk_ids.reshape(-1).contiguous(), s64, s16, e64, e16, n64, n16, dst_pos, numel,
         E=e, HOT_THRESH=_DUAL_TILE_HOT_THRESH, BLOCK_E=max(2, triton.next_power_of_2(e)),
@@ -1221,7 +1215,7 @@ def fused_moe_bf16(
             x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit,
             out=out, shared_args=shared_args,
         )
-    _warn_nonpersistent("requires CUDA BF16, E <= 64, slots <= 8192 and N/K divisible by 64")
+    _warn_nonpersistent("requires CUDA BF16, E <= 32, slots <= 8192 and N/K divisible by 64")
     if M <= _MAX_CHUNK_TOKENS:
         result = _fused_moe_bf16_chunk(
             x, w13, w2, topk_weights, topk_ids, swiglu_limit=swiglu_limit,

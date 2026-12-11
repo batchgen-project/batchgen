@@ -40,6 +40,29 @@ class FlashWorkerModel(nn.Module):
         self._synced_max_n = None
         self._boundary_max_seqlen = 0
         self._steps_since_boundary = 0
+        self._meta_ring = 0
+        self._slots_pin = None
+        self._invalidate_step_caches()
+
+    def _ensure_meta_buffers(self, cap):
+        if self._slots_pin is not None and self._slots_pin.size(1) >= cap:
+            return
+        pin = self.device.type == "cuda"
+        self._slots_pin = torch.empty((4, cap), dtype=torch.int64, pin_memory=pin)
+        self._slots_dev = torch.empty(cap, dtype=torch.int64, device=self.device)
+        self._map_pin = torch.empty((4, cap), dtype=torch.int64, pin_memory=pin)
+        self._map_dev = torch.empty(cap, dtype=torch.int64, device=self.device)
+        self._hpage_pin = torch.empty((4, cap), dtype=torch.int32, pin_memory=pin)
+        self._hpage_dev = torch.empty(cap, dtype=torch.int32, device=self.device)
+        self._idx_dev = torch.arange(cap, dtype=torch.int64, device=self.device)
+        self._invalidate_step_caches()
+
+    def _invalidate_step_caches(self):
+        self._cached_slots_key = None
+        self._cached_map_key = None
+        self._cached_hpage_key = None
+        self._cached_host_table_sids = None
+        self._cached_host_table = None
 
     def mark_decode_boundary(self, max_n=None):
         """Force a single Gloo shape/seqlen sync on the next decode step."""
@@ -49,6 +72,7 @@ class FlashWorkerModel(nn.Module):
         else:
             self._synced_max_n = None
         self._steps_since_boundary = 0
+        self._invalidate_step_caches()
 
     @property
     def model(self):
@@ -98,6 +122,11 @@ class FlashWorkerModel(nn.Module):
         pages = _ceil(kv[0].size(0) * page_size, 256) + cap
         state = PagedFlashBatch(self.config, kv, pages, cap, self.device)
         state.host_arena = self.owner.host_pages
+        state.decode_kv_staging = torch.empty(
+            (self.config.num_hidden_layers, cap, self.config.compressed_kv_dim),
+            dtype=torch.bfloat16, device=self.device,
+        )
+        self._ensure_meta_buffers(cap)
         self.group_table = torch.zeros((cap, group_cols), dtype=torch.int32, device=self.device)
         self.seq_lengths = torch.zeros(cap, dtype=torch.int32, device=self.device)
         self.free_pages = list(reversed(range(pages)))
@@ -146,12 +175,14 @@ class FlashWorkerModel(nn.Module):
         for sid in dropped:
             seq = self.bound.pop(sid)
             self.free_pages.extend(seq.pages)
+        self._invalidate_step_caches()
 
     def restore_decode_rows(self, sids, positions):
         """Restore the accepted host prefix once, at the admission boundary."""
         fresh = [(i, sid) for i, sid in enumerate(sids) if sid not in self.bound]
         if not fresh:
             return
+        self._invalidate_step_caches()
         view, host = self._host()
         free_slots = sorted(set(range(self.widths[-1])) - {s.slot for s in self.bound.values()})
         if len(fresh) > len(free_slots):
@@ -245,11 +276,25 @@ class FlashWorkerModel(nn.Module):
         if len(ids) != len(sids) or any(sid not in self.bound for sid in sids):
             raise RuntimeError("Flash decode received a sequence without restored admission state")
         n = len(ids)
+        self._ensure_meta_buffers(self.widths[-1])
         width, regime = self._decode_shape(n, max_seqlen)
         pad = width - n
         rows = [self.bound[s] for s in sids]
         view, host = self._host()
-        host_table = view.build_page_table(sids) if n else []
+        sids_key = tuple(sids)
+        if not n:
+            host_table = []
+        elif (self._cached_host_table_sids == sids_key
+              and self._cached_host_table is not None
+              and not any(
+                  seq.length % host.page_tokens == 0 or seq.length // host.page_tokens >= len(pages)
+                  for seq, pages in zip(rows, self._cached_host_table, strict=True)
+              )):
+            host_table = self._cached_host_table
+        else:
+            host_table = view.build_page_table(sids)
+            self._cached_host_table_sids = sids_key
+            self._cached_host_table = host_table
         host_pages = []
         for seq, pages in zip(rows, host_table, strict=True):
             max_tokens = len(pages) * host.page_tokens
@@ -257,17 +302,40 @@ class FlashWorkerModel(nn.Module):
                 self._allocate_groups(seq, min(seq.length + 1, max_tokens))
             page_idx = seq.length // host.page_tokens
             host_pages.append(pages[page_idx] if page_idx < len(pages) else -1)
-        slots = _device_rows([s.slot for s in rows], self.device).long()
+        slots_tuple = tuple(s.slot for s in rows)
+        if slots_tuple != self._cached_slots_key:
+            if n:
+                ring = self._meta_ring & 3
+                self._meta_ring += 1
+                self._slots_pin[ring, :n].copy_(torch.as_tensor(slots_tuple, dtype=torch.int64))
+                self._slots_dev[:n].copy_(self._slots_pin[ring, :n], non_blocking=True)
+            self._cached_slots_key = slots_tuple
+        slots = self._slots_dev[:n]
         pg = self.kv_manager
         max_cols = pg.get_cuda_graph_page_table_storage().size(1)
         if n:
             table = pg.get_cuda_graph_page_table()
             mapping = pg._gpu_page_table_manager.seq_id_to_slot
-            block = table.index_select(0, _device_rows([mapping[s] for s in sids], self.device).long())
+            map_tuple = tuple(mapping[s] for s in sids)
+            if map_tuple != self._cached_map_key:
+                ring = self._meta_ring & 3
+                self._meta_ring += 1
+                self._map_pin[ring, :n].copy_(torch.as_tensor(map_tuple, dtype=torch.int64))
+                self._map_dev[:n].copy_(self._map_pin[ring, :n], non_blocking=True)
+                self._cached_map_key = map_tuple
+            block = table.index_select(0, self._map_dev[:n])
         else:
             block = torch.empty((0, max_cols), device=self.device, dtype=torch.int32)
+        hpage_tuple = tuple(host_pages)
+        if hpage_tuple != self._cached_hpage_key:
+            if n:
+                ring = self._meta_ring & 3
+                self._meta_ring += 1
+                self._hpage_pin[ring, :n].copy_(torch.as_tensor(hpage_tuple, dtype=torch.int32))
+                self._hpage_dev[:n].copy_(self._hpage_pin[ring, :n], non_blocking=True)
+            self._cached_hpage_key = hpage_tuple
         position = positions.reshape(-1).int()
-        idx = torch.arange(n, device=self.device)
+        idx = self._idx_dev[:n]
         page_size = pg.config.page_size_tokens
         physical = block[idx, position.long() // page_size] * page_size + position % page_size
         # Completed rows remain in the batch until the next page boundary with
@@ -279,7 +347,7 @@ class FlashWorkerModel(nn.Module):
         eff_slots = torch.where(live, idx.int(), -1)
         eff_state_slots = torch.where(live, slots.int(), -1)
         eff_kv_slots = torch.where(live, physical.int(), -1)
-        eff_host_pages = torch.where(live, _device_rows(host_pages, self.device), -1)
+        eff_host_pages = torch.where(live, self._hpage_dev[:n], -1)
         inputs = dict(
             host_pages=F.pad(eff_host_pages, (0, pad), value=-1),
             input_ids=F.pad(ids, (0, pad)), positions=F.pad(eff_pos, (0, pad), value=-1),
@@ -299,9 +367,15 @@ class FlashWorkerModel(nn.Module):
                     seq.length += 1
             callback = AttnWrapperBase.current_phase_state().kv_append_callback
             if callback is not None:
-                for i, cache in enumerate(self.state.kv_stores):
-                    callback(i, cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
-                             .reshape(n, 1, 1, -1), None)
+                staging = getattr(self.state, "decode_kv_staging", None)
+                if staging is not None:
+                    step_kv = staging[:, :n].clone()
+                    for i in range(self.config.num_hidden_layers):
+                        callback(i, step_kv[i].reshape(n, 1, 1, -1), None)
+                else:
+                    for i, cache in enumerate(self.state.kv_stores):
+                        callback(i, cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
+                                 .reshape(n, 1, 1, -1), None)
         elif self.bound:
             self.retire_decode_rows(())
         return out[:n].unsqueeze(1)

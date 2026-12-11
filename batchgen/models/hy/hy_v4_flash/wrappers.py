@@ -37,7 +37,7 @@ def _ihc_post_and_pre(sub_out, carrier, prev_gate, hc, norm, use_fused):
 def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                    predecessors, external, kv_stores, index_rows, embeddings, moe_weights,
                    decode, dense_cu_seqlens=None, max_fresh_length=None, logit_rows=None, offload=None,
-                   layer_probe=None, dense_dsa_cached=None):
+                   layer_probe=None, dense_dsa_cached=None, kv_staging=None):
     """moe_weights(layer) is a context manager leasing the expert shard for this phase."""
     carrier = model.model.embed_tokens(input_ids)[:, None].expand(-1, 4, -1).contiguous()
     live_mask = positions >= 0 if decode else None
@@ -82,7 +82,8 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                         dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length,
                         rotary_pair=rotary_dsa if is_dsa else rotary_swa,
                         swa_cached=None if is_dsa else swa_cached,
-                        dense_dsa_cached=dense_dsa_cached if is_dsa else None)
+                        dense_dsa_cached=dense_dsa_cached if is_dsa else None,
+                        kv_staging_row=None if kv_staging is None else kv_staging[i, :len(input_ids)])
         if offload is not None:
             offload(i, kv_stores[i])
         x, gate = _ihc_post_and_pre(
@@ -222,7 +223,8 @@ class PagedFlashBatch:
                              external=torch.ones_like(predecessor, dtype=torch.bool), kv_stores=self.kv_stores,
                              index_rows=rows, kv_slots=kv_slots, block_table=block_table,
                              rows_per_rank=(len(input_ids) + tp - 1) // tp,
-                             dense_dsa_cached=dense_dsa_cached)
+                             dense_dsa_cached=dense_dsa_cached,
+                             kv_staging=getattr(self, "decode_kv_staging", None))
         if host_pages is not None:
             self.host_arena.commit_decode(self, input_ids, positions, state_slots, host_pages, group_table,
                                           phase.rank % tp == 0)
