@@ -5669,7 +5669,9 @@ class BatchGenWorker:
 					# wave reassignment sees the same bound-slot invariant as
 					# fresh admission.
 					if reassigned_wave:
-						self._build_local_query_book_for_admitted(prefill_uuids)
+						unbound = [u for u in prefill_uuids if u not in self._uuid_to_local_map]
+						if unbound:
+							self._build_local_query_book_for_admitted(unbound)
 					prefill_uuids = []
 				# Hard guard: an iteration that admits nothing while nothing is
 				# live runs no decode either, so it repeats unchanged. Fail by
