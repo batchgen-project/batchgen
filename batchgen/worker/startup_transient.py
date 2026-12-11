@@ -34,10 +34,41 @@ startup; a capture runs once per process, so it is measured once.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Measure and represent startup decode transient device memory overhead above steady state.',
+    "purpose": 'Measure startup decode memory overhead and publish the deployment result before the phase switch.',
     "state_lifetime": 'process',
-    "owned_mutable_state": ("_probe_gloo_group",),
+    "owned_mutable_state": ("StartupProbe.deployment", "_probe_gloo_group"),
     "allowed_collaborators": ("batchgen.eventlog.process",),
+    "reads": (
+        "after.peak_allocated",
+        "before.allocated",
+        "cuda.max_memory_allocated",
+        "cuda.mem_get_info",
+        "cuda.memory_allocated",
+        "cuda.memory_reserved",
+        "cuda.reset_peak_memory_stats",
+        "cuda.synchronize",
+        "dist.all_gather_object",
+        "dist.is_initialized",
+        "exc.__traceback__",
+        "exc.__traceback__.tb_frame",
+        "exc.__traceback__.tb_frame.f_code.co_filename",
+        "exc.__traceback__.tb_frame.f_code.co_name",
+        "exc.__traceback__.tb_lineno",
+        "exc.__traceback__.tb_next",
+        "torch.cuda",
+        "transients[].allocator_gib",
+        "transients[].deterministic",
+        "transients[].external_gib",
+        "transients[].flavor",
+        "transients[].retained_gib",
+        "transients[].unavailable",
+    ),
+    "writes": (),
+    "writes_via_local": (),
+    "mutates": (),
+    "orderings": (
+        "Reset peak memory stats before each probe step and synchronize before reading after-step counters; publish deployment summary before switching phase.",
+    ),
 }
 
 import dataclasses

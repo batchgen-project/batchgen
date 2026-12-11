@@ -334,7 +334,11 @@ def test_each_module_has_only_its_named_write_surface():
     explicit claim too, not an exemption from this guard.
     """
     sibling_surfaces = {
-        "completion.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
+        "completion.py": {
+            "writes": {"seq.completion_delivered"},
+            "writes_via_local": set(),
+            "mutates": set(),
+        },
         "startup_transient.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
         "sync.py": {
             "writes": set(),
