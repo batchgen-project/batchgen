@@ -1,17 +1,8 @@
-"""Reconfigured page-buffer sizes reach every consumer at use time.
+"""Exact decode width and page-crossing reserve reach every prefill consumer.
 
-``batchgen.sequence`` keeps INITIAL_GPU_PAGE_BUFFER, EXTENSION_GPU_PAGE_BUFFER
-and DECISION_FREQUENCY_PAGES as module globals that ``configure_page_buffers``
-rebinds from the worker args when ``BatchGenWorker`` is constructed. A
-``from batchgen.sequence import INITIAL_GPU_PAGE_BUFFER`` executed at import
-time binds the import-time default instead, so with a non-default
-``--initial-gpu-page-buffer`` the worker's prefill host reservation and the
-sequence's own GPU-load formula would disagree.
-
-The worker methods are compiled straight out of ``batchgen_worker.py``'s AST
-onto fakes, with the module-level ``batchgen.sequence`` imports of the real
-worker source executed first, exactly as module import precedes worker
-construction. Nothing here needs CUDA.
+Both admission and host allocation must use the deployment's current step
+width and crossing reserve.
+CPU only: compile the shipping worker seams against explicit fakes.
 """
 
 import ast
@@ -25,7 +16,7 @@ import pytest
 from tests.worker.worker_fakes import attach_identity, attach_prefix_state
 
 import batchgen.sequence as sequence_module
-from batchgen.sequence import SequenceEntry, configure_page_buffers
+from batchgen.sequence import SequenceEntry
 from batchgen.worker.prefill import (
     PrefillCandidate,
     PrefillSelectionRequest,
@@ -41,21 +32,7 @@ PAGE_BUFFER_NAMES = frozenset({
     "EXTENSION_GPU_PAGE_BUFFER",
     "DECISION_FREQUENCY_PAGES",
 })
-DEFAULTS = dict(
-    initial_gpu_page_buffer=32,
-    extension_gpu_page_buffer=4,
-    decision_frequency_pages=2,
-)
-CONFIGURED_INITIAL = 7  # any value != the default 32
 CHUNK_TOKENS = 64
-
-
-@pytest.fixture(autouse=True)
-def _default_page_buffers():
-    """Start from the import-time defaults and leave them that way."""
-    configure_page_buffers(**DEFAULTS)
-    yield
-    configure_page_buffers(**DEFAULTS)
 
 
 def _imported_module(node: ast.ImportFrom, path: Path) -> str:
@@ -81,8 +58,7 @@ def test_no_module_imports_the_page_buffer_globals_by_value():
                         f"{path.relative_to(REPO)}:{node.lineno} {alias.name}"
                     )
     assert not offenders, (
-        "page-buffer sizes are rebound by configure_page_buffers(); importing "
-        "them by value freezes the import-time default: " + ", ".join(offenders)
+        "removed page-buffer globals must have no importers: " + ", ".join(offenders)
     )
 
 
@@ -139,24 +115,21 @@ def _sequence() -> SequenceEntry:
     return seq
 
 
-def test_prefill_host_reservation_uses_the_configured_initial_buffer():
+@pytest.mark.parametrize("width,reserve,expected_pages", [(1, 0, 3), (65, 1, 4)])
+def test_prefill_host_reservation_uses_exact_step_budget(width, reserve, expected_pages):
     namespace = _worker_sequence_imports()  # module import precedes __init__
-    configure_page_buffers(
-        initial_gpu_page_buffer=CONFIGURED_INITIAL,
-        extension_gpu_page_buffer=4,
-        decision_frequency_pages=2,
-    )
     seen = []
 
     def recording_reservation(**kwargs):
-        seen.append(kwargs["initial_gpu_page_buffer"])
+        seen.append((kwargs["max_step_tokens"], kwargs["crossing_reserve_pages"]))
+        assert "initial_gpu_page_buffer" not in kwargs
         return compute_prefill_host_reservation(**kwargs)
 
     namespace["compute_prefill_host_reservation"] = recording_reservation
     plan = _worker_method("_prefill_host_reservation_plan", namespace)
     seq = _sequence()
     worker = SimpleNamespace(
-        rank=0,
+        rank=0, max_step_tokens=width, crossing_reserve_pages=reserve,
         enable_prefix_cache=False,
         _get_effective_chunk_size=lambda: CHUNK_TOKENS,
         _owns_host_kv=lambda s: True,
@@ -166,24 +139,22 @@ def test_prefill_host_reservation_uses_the_configured_initial_buffer():
 
     reservations, owner_requests = plan(worker, ["a"])
 
-    assert seen == [CONFIGURED_INITIAL]
+    assert seen == [(width, reserve)]
+    assert reservations["a"][0] == expected_pages
     pages, tokens = reservations["a"]
-    # The host reservation must equal the sequence's own initial-chunk formula,
-    # which reads the reconfigured global ...
-    assert pages == seq.get_host_pages_for_initial_chunk(CHUNK_TOKENS)
+    # Host reservation and decode admission use the same deployment inputs.
+    assert pages == seq.get_host_pages_for_initial_chunk(
+        CHUNK_TOKENS, max_step_tokens=width, crossing_reserve_pages=reserve)
     # ... and cover the first GPU load after prefill (prompt + 1 token).
     seq.current_context_length = seq.prompt_length + 1
-    assert pages >= seq.get_gpu_pages_for_initial_load()
+    assert pages >= seq.get_gpu_pages_for_initial_load(
+        max_step_tokens=width, crossing_reserve_pages=reserve)
     assert owner_requests == [("a", tokens)]
 
 
-def test_prefill_selection_request_uses_the_configured_initial_buffer():
+@pytest.mark.parametrize("width,reserve", [(1, 0), (65, 1)])
+def test_prefill_selection_request_uses_exact_step_budget(width, reserve):
     namespace = _worker_sequence_imports()
-    configure_page_buffers(
-        initial_gpu_page_buffer=CONFIGURED_INITIAL,
-        extension_gpu_page_buffer=4,
-        decision_frequency_pages=2,
-    )
     namespace.update(
         PrefillCandidate=PrefillCandidate,
         PrefillSelectionRequest=PrefillSelectionRequest,
@@ -191,9 +162,10 @@ def test_prefill_selection_request_uses_the_configured_initial_buffer():
     make_request = _worker_method("_make_prefill_selection_request", namespace)
     seq = _sequence()
     worker = SimpleNamespace(
+        max_step_tokens=width, crossing_reserve_pages=reserve,
         _decode_attn_tp_size=lambda: 1,
         global_batch=SimpleNamespace(get_sequence=lambda uuid: seq),
-        # This test is about the page-buffer constant reaching the snapshot,
+        # This test is about the exact step budget reaching the snapshot,
         # not about shared-prefix credit: report no shared segment so every
         # candidate keeps its standalone reservation.
         _admission_shared_prefix_segments=lambda uuids: {},
@@ -207,5 +179,7 @@ def test_prefill_selection_request_uses_the_configured_initial_buffer():
     request = make_request(worker, ["a"], [1 << 20], num_nodes=1,
                            chunk_size=CHUNK_TOKENS)
 
-    assert request.initial_gpu_page_buffer == CONFIGURED_INITIAL
-    assert sequence_module.INITIAL_GPU_PAGE_BUFFER == CONFIGURED_INITIAL
+    assert not hasattr(request, "initial_gpu_page_buffer")
+    assert request.max_step_tokens == width
+    assert request.crossing_reserve_pages == reserve
+    assert not any(hasattr(sequence_module, name) for name in PAGE_BUFFER_NAMES)

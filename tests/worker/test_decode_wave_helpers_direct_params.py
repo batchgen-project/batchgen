@@ -28,7 +28,12 @@ def test_slots13_to_16_helpers_take_keyword_only_params_and_no_worker():
         assert "self" not in sig.parameters
         for param in sig.parameters.values():
             assert param.kind is inspect.Parameter.KEYWORD_ONLY
-            assert param.default is inspect.Parameter.empty
+            if fn is finalize_decode_wave_interval and param.name in {
+                "torch_device", "deadline_check", "shutdown_probe", "disable_decode_watchdog",
+            }:
+                assert param.default is None
+            else:
+                assert param.default is inspect.Parameter.empty
 
 
 def test_prepare_decode_wave_model_and_kv_order(monkeypatch):

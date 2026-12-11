@@ -219,8 +219,9 @@ def test_glm5_prewarm_adopts_the_handed_down_bucket_ladder():
     assert psm.decode_graph_buckets == [1, 2, 8]
     assert runs == [(PHASE_GEOMETRY, "gpu-manager")]
 
-    # No manager: nothing runs, the recorded ladder is untouched.
-    methods["prewarm_decode_graphs"](psm, None, decode_buckets=(4,))
+    # CUDA prewarm requires the KV manager before accepting a new ladder.
+    with pytest.raises(RuntimeError, match="requires a bound GPU KV manager"):
+        methods["prewarm_decode_graphs"](psm, None, decode_buckets=(4,))
     assert psm.decode_graph_buckets == [1, 2, 8]
     assert runs == [(PHASE_GEOMETRY, "gpu-manager")]
 

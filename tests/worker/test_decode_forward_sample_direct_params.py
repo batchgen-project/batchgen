@@ -241,4 +241,10 @@ def test_execute_decode_step_forward_and_sample_called_inside_inference_mode():
         for node in ast.walk(with_nodes[0])
         if isinstance(node, ast.Call)
     ]
-    assert "execute_decode_step_forward_and_sample" in in_scope_calls
+    assert "step_control.execute" in in_scope_calls
+    factories = [node for node in ast.walk(run_fn) if isinstance(node, ast.Call)
+                 and ast.unparse(node.func) == "self._create_serving_decode_stepper"]
+    assert len(factories) == 1
+    assert {kw.arg: ast.unparse(kw.value) for kw in factories[0].keywords} == {
+        "forward_inputs": "_forward_inputs", "gpu_manager": "gpu_manager", "async_dma": "async_dma",
+    }

@@ -40,7 +40,6 @@ from batchgen.worker.shared_prefix_charge import (
 
 PAGE_SIZE = 64
 CHUNK_SIZE = 2048
-GPU_PAGE_BUFFER = 32
 MAX_DECODE = 4096
 
 BOOKS = 64
@@ -60,7 +59,6 @@ def host_reservation_pages() -> int:
         kv_token_budget=KV_TOKEN_BUDGET,
         page_size=PAGE_SIZE,
         chunk_size=CHUNK_SIZE,
-        initial_gpu_page_buffer=GPU_PAGE_BUFFER,
     )
     return pages
 
@@ -325,7 +323,6 @@ def _nqa64k_prefill_request(*, shared: bool) -> PrefillSelectionRequest:
         chunk_size=CHUNK_SIZE,
         num_nodes=1,
         gpus_per_node=8,
-        initial_gpu_page_buffer=GPU_PAGE_BUFFER,
     )
 
 
@@ -361,7 +358,6 @@ def test_shared_charge_still_respects_the_pool_bound():
         chunk_size=base.chunk_size,
         num_nodes=1,
         gpus_per_node=8,
-        initial_gpu_page_buffer=base.initial_gpu_page_buffer,
     )
     # Room for the first book's copy and nothing else: 3 spare pages cannot
     # cover a 34-page tail.
@@ -387,7 +383,6 @@ def test_prefill_selection_is_identical_across_ranks():
         chunk_size=req.chunk_size,
         num_nodes=1,
         gpus_per_node=8,
-        initial_gpu_page_buffer=req.initial_gpu_page_buffer,
     )
     first = PrefillScheduler.select_prefill_batch(req)
     assert first == PrefillScheduler.select_prefill_batch(req)
@@ -421,7 +416,6 @@ def test_a_second_node_does_not_reuse_the_first_nodes_prefix_copy():
         chunk_size=CHUNK_SIZE,
         num_nodes=2,
         gpus_per_node=1,
-        initial_gpu_page_buffer=GPU_PAGE_BUFFER,
     )
     assert len(PrefillScheduler.select_prefill_batch(req)) == 2
 
@@ -435,7 +429,6 @@ def _decode_request(*, shared: bool, rows: int) -> DecodeBatchRequest:
         kv_token_budget=KV_TOKEN_BUDGET,
         page_size=PAGE_SIZE,
         chunk_size=CHUNK_SIZE,
-        initial_gpu_page_buffer=GPU_PAGE_BUFFER,
     )
     candidates = tuple(
         DecodeCandidate(

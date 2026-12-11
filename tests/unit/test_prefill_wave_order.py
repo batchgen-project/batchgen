@@ -6,12 +6,13 @@ Two halves, both CPU-only:
   - ``BatchGenWorker._stamp_prefix_prefill_order`` stamps that order from the
     prompt token ids, and only for a ``packing_v2`` batch.
 
-Capacity math (page_size=64, initial_gpu_page_buffer=32, chunk=128): a
-prompt_length=100 candidate reserves ceil(max(100+128, (ceil(101/64)+32)*64)
-/ 64) = 34 pages, so a 102-page node admits exactly three of them.
+Capacity math (page_size=64, max_step_tokens=1, chunk=128): a
+prompt_length=100 candidate reserves ceil((100+128)/64) = 4 pages,
+so a 12-page node admits exactly three of them.
 """
 
 import ast
+from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
 import functools
 import importlib.util
 import logging
@@ -21,6 +22,8 @@ import pytest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List
+
+from tests.prefill_source import load_prefill
 
 import torch
 
@@ -39,8 +42,7 @@ PrefillSelectionRequest = _MODULE.PrefillSelectionRequest
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 _PAGE = 64
-_BUF = 32
-_PAGES_PER_SEQ = 34
+_PAGES_PER_SEQ = 4
 
 
 def _cand(uuid, *, gidx, order=None, evicted=False, decoded=0):
@@ -65,7 +67,8 @@ def _select(candidates, *, seats):
         chunk_size=128,
         num_nodes=1,
         gpus_per_node=8,
-        initial_gpu_page_buffer=_BUF,
+        max_step_tokens=1,
+        crossing_reserve_pages=0,
     ))
 
 
@@ -107,8 +110,10 @@ def _worker_methods():
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                and node.name == "BatchGenWorker")
     names = ("_stamp_prefix_prefill_order", "_prefix_rank_packing_mode")
-    wanted = [node for node in cls.body
-              if isinstance(node, ast.FunctionDef) and node.name in names]
+    wanted = [worker_shaped_method_node(name) if name in delegated_method_names()
+              else next(node for node in cls.body
+                        if isinstance(node, ast.FunctionDef) and node.name == name)
+              for name in names]
     assert len(wanted) == len(names), [node.name for node in wanted]
     module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
     namespace = {"List": List, "logging": logging}
@@ -127,6 +132,7 @@ def _stamping_worker(seqs, *, mode):
     methods = _worker_methods()
     worker_state = SimpleNamespace(
         rank=0,
+        _prefill_engine=load_prefill()["PrefillEngine"](),
         global_batch=SimpleNamespace(get_sequence=seqs.get),
         # The launch parameter the worker's delegator hands to the engine.
         args=SimpleNamespace(

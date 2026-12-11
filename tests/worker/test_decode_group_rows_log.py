@@ -208,7 +208,6 @@ def _sync_worker(world_size, G, rank=0):
             attn_tp_size=G,
             device=torch.device("cpu"),
             page_size=1,
-            decision_interval=1,
             enable_prefix_cache=False,
             enable_host_kv_eviction=False,
             host_kv_chunk_size=1,

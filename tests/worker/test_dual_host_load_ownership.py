@@ -74,8 +74,8 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
     class DualGPU:
         is_initialized = True
 
-        def get_stats(self):
-            return SimpleNamespace(num_free_pages=8)
+        def free_page_count_fast(self):
+            return 8
 
     monkeypatch.setitem(
         sys.modules, "batchgen.kv_cache.dual_kv_cache_coordinator",
@@ -83,17 +83,18 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
     )
     seqs = {
         "live": SimpleNamespace(global_idx=11),
-        "pending": SimpleNamespace(global_idx=17, get_gpu_pages_for_two_page_buffer=lambda: 2),
+        "pending": SimpleNamespace(global_idx=17, get_gpu_pages_for_initial_load=lambda **kwargs: 2),
     }
     ctx = SimpleNamespace(
         facts=SimpleNamespace(rank=0, world_size=1, page_size=64,
+                              max_step_tokens=1, crossing_reserve_pages=1,
                               rank_ctx=SimpleNamespace(owns_sequence=lambda seq: True)),
         sched=SimpleNamespace(
             seq_table=SimpleNamespace(local_to_uuid={0: "live", 1: "pending"},
                                       uuid_to_local={"live": 0, "pending": 1}),
             pool=SimpleNamespace(get_sequence=seqs.get, get_sequences_by_status=lambda status: []),
         ),
-        host_view=runtime.host,
+        host_view=runtime.host, lifecycle_observer=None,
     )
     decisions = SimpleNamespace(
         completed_uuids=[], active_uuids=["live"], host_evicted_uuids=[],

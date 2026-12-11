@@ -11,6 +11,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "round",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.eventlog.counters",
         "batchgen.lifespan",
         "batchgen.prefill.batch_order",
@@ -23,7 +24,6 @@ MODULE_CONTRACT = {
     ),
     "reads": (
         "batch_sequences[]._lifespan_log",
-        "batch_sequences[].advance_one_token",
         "batch_sequences[].current_context_length",
         "batch_sequences[].decoded_length",
         "batch_sequences[].global_idx",
@@ -40,11 +40,6 @@ MODULE_CONTRACT = {
         "fwd_ring.harvest",
         "fwd_ring.take_summary",
         "global_batch.get_sequence",
-        "global_batch.get_sequence()._lifespan_log",
-        "global_batch.get_sequence()._rep_count",
-        "global_batch.get_sequence()._rep_detected",
-        "global_batch.get_sequence()._rep_last_token",
-        "global_batch.get_sequence().advance_one_token",
         "global_batch.get_sequence().current_context_length",
         "global_batch.get_sequence().decoded_length",
         "global_batch.get_sequence().finish_and_release",
@@ -53,10 +48,8 @@ MODULE_CONTRACT = {
         "global_batch.get_sequence().had_initial_gpu_reservation",
         "global_batch.get_sequence().host_pages_allocated",
         "global_batch.get_sequence().log_event",
-        "global_batch.get_sequence().max_decode_length",
         "global_batch.get_sequence().prompt_length",
         "global_batch.get_sequence().status",
-        "global_batch.get_sequence().uuid",
         "global_batch.get_sequences_by_status",
         "global_batch.has_evicted",
         "global_batch.has_queueing",
@@ -78,9 +71,9 @@ MODULE_CONTRACT = {
         "graph_state.whole_model_graph",
         "local_to_uuid_map.get",
         "new_tokens.shape",
-        "new_tokens_pinned.shape",
-        "new_tokens_ready.record",
-        "pending_async_load_task.wait",
+        "pending_async_load_task.done",
+        "pending_async_load_task.result",
+        "pending_async_task.done",
         "pending_async_task.wait",
         "pending_step.local_iteration",
         "probe.before_replay",
@@ -88,6 +81,7 @@ MODULE_CONTRACT = {
         "probe.record",
         "probe.report",
         "profile_capture.log_suffix",
+        "readback_ring.event",
         "readback_ring.launch",
         "sequences_with_gpu_kv.drop",
         "sequences_with_gpu_kv.mark_resident",
@@ -134,13 +128,8 @@ MODULE_CONTRACT = {
         "timing.wait_kv_append_ms",
     ),
     "writes_via_local": (
-        "global_batch.get_sequence()._rep_count",
-        "global_batch.get_sequence()._rep_detected",
-        "global_batch.get_sequence()._rep_last_token",
-        "global_batch.get_sequence().eos_reached",
     ),
     "mutates": (
-        "new_tokens_pinned[].copy_()",
     ),
     "orderings": (
         "page-boundary wait for KV append and async loads precedes boundary planning, page-table rebuild, MoE rank-count sync, and the single closing dist.barrier().",
@@ -158,11 +147,18 @@ from typing import Any, Callable, List, Mapping
 import torch
 import torch.distributed as dist
 
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather_object,
+    bounded_barrier,
+    make_wait_probe,
+)
+
 from batchgen import lifespan
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
 from batchgen.lifespan import SeqEvent
 from batchgen.prefill.batch_order import local_indices_to_uuid_order
-from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.sequence import SequenceStatus
 from batchgen.worker.deferred_readback import (
     DeferredTokenReadbackError,
     PendingDecodeStep,
@@ -174,7 +170,6 @@ from batchgen.worker.sampling_residency import DecodeSamplingResidency
 from batchgen.worker.step_timing import (
     FORWARD_EVENT_RING_SLOTS,
     ForwardEventRing,
-    accumulate_decode_step_split,
     format_decode_step_split,
     new_decode_step_split,
 )
@@ -186,7 +181,6 @@ from batchgen.worker.step_timing import (
 # so none of the step's outputs may be read.
 _DECODE_WAIT_COMPLETED = "completed"
 _DECODE_WAIT_ABANDONED = "abandoned"
-DECODE_DEFERRED_TOKEN_READBACK = True
 # Env-evaluated debug flags, evaluated once here (single owner; the worker
 # imports them).
 # Debug logging level for continuous batching page boundary.
@@ -328,8 +322,9 @@ def finish_decode_round(
     cumulative_forward_ms,
     cumulative_boundary_ms,
     cb_debug,
-    decision_interval,
     disable_decode_watchdog,
+    deadline_check=None,
+    shutdown_probe=None,
 ) -> None:
     # Cleanup
     if pending_step is not None:
@@ -340,10 +335,35 @@ def finish_decode_round(
             f"Rank {rank}: decode loop exited with the sampled tokens of "
             f"local step {pending_step.local_iteration} still unread"
         )
-    wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    drain_kwargs = (
+        {
+            "defer_errors": True,
+            "deadline_check": deadline_check,
+            "cohort_shutdown_probe": shutdown_probe,
+        }
+        if (deadline_check is not None or shutdown_probe is not None)
+        else {}
+    )
+    outcome = wait_pending_kv_append_tasks(
+        sync_distributed_errors=True, **drain_kwargs
+    )
+    if drain_kwargs and outcome.aborted_for_shutdown:
+        return
     if pending_async_task is not None:
+        if deadline_check is not None or shutdown_probe is not None:
+            if not callable(getattr(pending_async_task, "done", None)):
+                raise ValueError("bounded async load wait requires task.done()")
+            while not pending_async_task.done():
+                if shutdown_probe is not None and shutdown_probe():
+                    return
+                if deadline_check is not None:
+                    deadline_check("decode teardown async load")
+                time.sleep(0.0005)
+        if shutdown_probe is not None and shutdown_probe():
+            return
         pending_async_task.wait()
-        torch.cuda.synchronize(torch_device)
+    if shutdown_probe is not None and shutdown_probe():
+        return
     on_async_load_complete()
     _step_now_s = time.perf_counter()
     step_counters.end_round(_step_now_s)
@@ -377,7 +397,6 @@ def finish_decode_round(
             f"Total Iterations: {cumulative_decode_iterations}, Total Rounds: {cumulative_decode_boundaries}\n"
             f"Avg forward: {avg_forward:.2f}ms\n"
             f"Avg round overhead: {avg_round:.2f}ms\n"
-            f"Round overhead/token: {avg_round / decision_interval:.3f}ms\n"
             f"{'='*50}"
         )
 
@@ -440,7 +459,6 @@ def prepare_decode_round(
 @dataclass(frozen=True)
 class DecodeRoundObservabilityOutcome:
     local_iteration: int
-    last_boundary: int
     global_batch_size: int
     force_host_boundary: bool
     max_batch_size: int
@@ -449,10 +467,7 @@ class DecodeRoundObservabilityOutcome:
     cumulative_boundary_ms: float
     cumulative_forward_ms: float
     page_table_verified_this_batch: bool
-    new_tokens_pinned: torch.Tensor
-    new_tokens_ready: torch.cuda.Event
-    deferred_readback: bool
-    readback_ring: TokenReadbackRing | None
+    readback_ring: TokenReadbackRing
     pending_step: PendingDecodeStep | None
     bad_rows_drain_due: bool
     sampling_residency: DecodeSamplingResidency
@@ -489,10 +504,10 @@ def initialize_decode_round_observability(
     probe_adapter,
     probe_round_request,
     read_decode_step_graph,
+    max_step_tokens: int = 1,
 ) -> DecodeRoundObservabilityOutcome:
     # Local iteration counter (for boundary interval tracking within this decode round)
     local_iteration = 0
-    last_boundary = 0
     global_batch_size = len(global_batch)
     # Re-entry can be admitted with exactly enough host capacity for the
     # current context.  Force one planner pass before the first forward so
@@ -501,8 +516,8 @@ def initialize_decode_round_observability(
 
     # ========== INITIAL MOE BUFFER SYNC ==========
     # Sync buffer size BEFORE first forward pass to prevent overflow.
-    # The boundary sync (in _page_boundary_fast) only happens after DECISION_INTERVAL
-    # iterations, but the first forward pass runs immediately. Without this sync,
+    # Step consensus may leave membership unchanged for many forwards.
+    # The first forward needs agreed counts before any launch. Without this sync,
     # if one rank has more tokens than the initial estimate (ceil(total/world_size)),
     # we get buffer overflow.
     max_batch_size = sync_decode_moe_rank_counts(batch, reason="decode_entry")
@@ -511,22 +526,19 @@ def initialize_decode_round_observability(
     # Avoids redundant page table checks between boundaries
     _page_table_verified_this_batch = True  # Start True after entry check
 
-    # P0: Pre-allocate pinned memory and one reusable completion event for the
-    # only mandatory steady-state GPU→CPU dependency: the sampled token IDs.
-    _new_tokens_pinned = torch.empty(max(max_batch_size, 1), 1, dtype=torch.long, pin_memory=True)
-    _new_tokens_ready = torch.cuda.Event()
-    # Deferred readback (DECODE_DEFERRED_TOKEN_READBACK): two alternating
-    # pinned slots so the in-flight step's copy never targets the buffer
-    # the host is about to read, plus the one launched-but-unread step.
-    # Read once per round so the loop never mixes the two step shapes.
-    _deferred_readback = DECODE_DEFERRED_TOKEN_READBACK
-    _readback_ring = None
-    if _deferred_readback:
-        _readback_ring = TokenReadbackRing(
-            max(max_batch_size, 1),
-            lambda n: torch.empty(n, 1, dtype=torch.long, pin_memory=True),
-            torch.cuda.Event,
-        )
+    # Two alternating pinned slots retain the one launched-but-unread step.
+    # Unit-width decoding has an implicit accepted count of one: it needs no
+    # count allocation, fill or device-to-host count copy.
+    _readback_ring = TokenReadbackRing(
+        max(max_batch_size, 1),
+        lambda n: torch.empty(n, max_step_tokens, dtype=torch.int64, pin_memory=True),
+        torch.cuda.Event,
+        max_step_tokens=max_step_tokens,
+        count_buffer_factory=(
+            (lambda n: torch.empty(n, dtype=torch.int32, pin_memory=True))
+            if max_step_tokens > 1 else None
+        ),
+    )
     _pending_step = None
     _bad_rows_drain_due = False
 
@@ -604,7 +616,6 @@ def initialize_decode_round_observability(
 
     return DecodeRoundObservabilityOutcome(
         local_iteration=local_iteration,
-        last_boundary=last_boundary,
         global_batch_size=global_batch_size,
         force_host_boundary=force_host_boundary,
         max_batch_size=max_batch_size,
@@ -613,9 +624,6 @@ def initialize_decode_round_observability(
         cumulative_boundary_ms=cumulative_boundary_ms,
         cumulative_forward_ms=cumulative_forward_ms,
         page_table_verified_this_batch=_page_table_verified_this_batch,
-        new_tokens_pinned=_new_tokens_pinned,
-        new_tokens_ready=_new_tokens_ready,
-        deferred_readback=_deferred_readback,
         readback_ring=_readback_ring,
         pending_step=_pending_step,
         bad_rows_drain_due=_bad_rows_drain_due,
@@ -649,6 +657,23 @@ class PageBoundaryOutcome:
     watermark_triggered: bool
 
 
+def _drain_kv_append_tasks_bounded(
+    wait_pending_kv_append_tasks, *, deadline_check, shutdown_probe,
+) -> int:
+    """Drain with caller-owned bounds while preserving the unprobed count API."""
+    if deadline_check is not None or shutdown_probe is not None:
+        outcome = wait_pending_kv_append_tasks(
+            sync_distributed_errors=True,
+            defer_errors=True,
+            deadline_check=deadline_check,
+            cohort_shutdown_probe=shutdown_probe,
+        )
+        if getattr(outcome, "aborted_for_shutdown", False):
+            raise BoundedCollectiveShutdown("cohort shutdown during KV append drain")
+        return int(outcome.num_tasks) if hasattr(outcome, "num_tasks") else int(outcome)
+    return wait_pending_kv_append_tasks(sync_distributed_errors=True)
+
+
 def dispatch_page_boundary(
     *,
     decode_uuids,
@@ -678,15 +703,25 @@ def dispatch_page_boundary(
     get_effective_chunk_size,
     check_host_kv_watermark_trigger,
     timing,
+    deadline_check=None,
+    shutdown_probe=None,
 ) -> PageBoundaryOutcome:
     # Completion, eviction and load decisions read every row's stop state;
     # a deferred step's tokens must already be consumed on this rank.
     require_decode_tokens_read("_page_boundary_fast")
+    probe = make_wait_probe(
+        "page boundary", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+    )
+    wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
     boundary_start = time.perf_counter()
 
     # ========== PHASE 0: Wait for pending async operations ==========
     t0 = time.perf_counter()
-    timing.num_kv_append_tasks = wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    timing.num_kv_append_tasks = _drain_kv_append_tasks_bounded(
+        wait_pending_kv_append_tasks,
+        deadline_check=deadline_check,
+        shutdown_probe=shutdown_probe,
+    )
     timing.wait_kv_append_ms = (time.perf_counter() - t0) * 1000
 
     # Validate the entry UUID set before any conditional pending-load/empty
@@ -698,7 +733,14 @@ def dispatch_page_boundary(
     if world_size > 1:
         local_decode_set = tuple(sorted(set(decode_uuids)))
         all_decode_sets = [None] * world_size
-        dist.all_gather_object(all_decode_sets, local_decode_set)
+        if probe is None:
+            dist.all_gather_object(all_decode_sets, local_decode_set)
+        else:
+            completed, all_decode_sets = bounded_all_gather_object(
+                local_decode_set, world_size=world_size, device=torch_device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID gather")
         all_sets_equal = all(s == local_decode_set for s in all_decode_sets if s is not None)
         if not all_sets_equal:
             logging.error(
@@ -721,13 +763,17 @@ def dispatch_page_boundary(
             )
 
         if pending_async_load_task is not None:
-            pending_async_load_task.wait()
-            torch.cuda.synchronize(torch_device)
+            if not pending_async_load_task.done():
+                raise RuntimeError("load integration requires all holders to be ready")
+            pending_async_load_task.result()
 
         timing.wait_async_load_ms = (time.perf_counter() - t0) * 1000
 
         # barrier ensures all ranks finish async load before continuing
-        dist.barrier()
+        if probe is None:
+            dist.barrier()
+        elif not bounded_barrier(device=torch_device, probe=probe):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary load barrier")
 
         t0 = time.perf_counter()
         decode_uuids, batch = finalize_async_load_minimal(
@@ -756,7 +802,7 @@ def dispatch_page_boundary(
         return PageBoundaryOutcome(decode_uuids, batch, None, [], [], [], timing, False)
 
     decisions, global_seq_state, worker_view, chunk_size, t0 = plan_boundary(
-        decode_uuids, gpu_manager, timing, t0,
+        decode_uuids, gpu_manager, timing, t0, **wait_kwargs,
     )
 
     (
@@ -764,7 +810,7 @@ def dispatch_page_boundary(
         new_load_local, new_load_global, no_decode_rows_left,
     ) = apply_boundary_decisions(
         decisions, decode_uuids, batch, gpu_manager, worker_view,
-        global_seq_state, chunk_size, timing, boundary_start, t0,
+        global_seq_state, chunk_size, timing, boundary_start, t0, **wait_kwargs,
     )
     if no_decode_rows_left:
         return PageBoundaryOutcome(decode_uuids, batch, None, [], [], [], timing, False)
@@ -791,12 +837,15 @@ def dispatch_page_boundary(
     # ========== UPDATE MOE BUFFER SIZE ==========
     # Find max batch size across all ranks to minimize all-gather/all-reduce communication
     t0 = time.perf_counter()
-    sync_decode_moe_rank_counts(batch, reason="page_boundary")
+    sync_decode_moe_rank_counts(batch, reason="page_boundary", **wait_kwargs)
     timing.moe_buffer_update_ms = (time.perf_counter() - t0) * 1000
 
     # ========== SINGLE FINAL BARRIER ==========
     t0 = time.perf_counter()
-    dist.barrier()
+    if probe is None:
+        dist.barrier()
+    elif not bounded_barrier(device=torch_device, probe=probe):
+        raise BoundedCollectiveShutdown("cohort shutdown during final boundary barrier")
     timing.barrier_ms = (time.perf_counter() - t0) * 1000
 
     # ========== COLLECT STATUS COUNTS ==========
@@ -947,20 +996,30 @@ def decide_after_page_boundary(
     cumulative_decode_boundaries: int,
     wait_pending_kv_append_tasks: Callable[..., int],
     integrate_pending_async_load: Callable[..., tuple[list[str], list[int]]],
-    put_sequences_on_hold: Callable[[list[str]], None],
-    poll_admissions: Callable[[], bool],
+    put_sequences_on_hold: Callable[..., None],
+    poll_admissions: Callable[..., bool],
     rebuild_page_table_for_batch: Callable[[list[int], Any], None],
     sync_decode_moe_rank_counts: Callable[..., int],
     rebuild_input_tokens: Callable[[list[int]], torch.Tensor],
-    host_capacity_due_all_ranks: Callable[[list[int]], bool],
+    host_capacity_due_all_ranks: Callable[..., bool],
+    deadline_check=None,
+    shutdown_probe=None,
 ) -> BoundaryDecisionOutcome:
     """Apply post-boundary decisions and return the updated loop state."""
+    wait_kwargs = (
+        dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+        if deadline_check is not None or shutdown_probe is not None else {}
+    )
     # Check if watermark triggered - interrupt decode for prefill
     if watermark_triggered:
         # CRITICAL FIX: Wait for pending KV append tasks BEFORE going ON_HOLD!
         # Without this, KV data may not be fully written to host when sequences
         # are later resumed, causing KV corruption and gibberish output.
-        num_waited = wait_pending_kv_append_tasks(sync_distributed_errors=True)
+        num_waited = _drain_kv_append_tasks_bounded(
+            wait_pending_kv_append_tasks,
+            deadline_check=deadline_check,
+            shutdown_probe=shutdown_probe,
+        )
         if num_waited > 0:
             logging.info(
                 f"[WATERMARK-KV-SYNC] Rank {rank}: Waited for {num_waited} pending KV append tasks "
@@ -978,6 +1037,7 @@ def decide_after_page_boundary(
                 pending_async_task, pending_load_uuids,
                 pending_load_local, pending_load_global,
                 decode_uuids, batch, gpu_manager,
+                **wait_kwargs,
             )
             pending_async_task = None
             pending_load_uuids = []
@@ -989,7 +1049,7 @@ def decide_after_page_boundary(
             f"sequences ON_HOLD, will trigger prefill"
         )
         # Put all remaining sequences ON_HOLD
-        put_sequences_on_hold(decode_uuids)
+        put_sequences_on_hold(decode_uuids, **wait_kwargs)
         # Exit decode loop - will return to generate() which will trigger prefill
         return BoundaryDecisionOutcome(
             control=_BOUNDARY_BREAK,
@@ -1007,7 +1067,7 @@ def decide_after_page_boundary(
     # New batches may have been submitted during decode — drain them
     # and break for prefill if QUEUEING sequences arrive.
     if admission_queue is not None:
-        admitted = poll_admissions()
+        admitted = poll_admissions(**wait_kwargs)
         if admitted and rank == 0:
             logging.info(
                 f"[DECODE] Mid-decode admission at iter {cumulative_decode_iterations}, "
@@ -1095,11 +1155,13 @@ def decide_after_page_boundary(
                 pending_async_task, pending_load_uuids,
                 pending_load_local, pending_load_global,
                 decode_uuids, batch, gpu_manager,
+                **wait_kwargs,
             )
             rebuild_page_table_for_batch(batch, gpu_manager)
             sync_decode_moe_rank_counts(
                 batch,
                 reason="post_pending_load_finalize",
+                **wait_kwargs,
             )
 
             if batch:
@@ -1111,7 +1173,7 @@ def decide_after_page_boundary(
             pending_load_global = []
 
             if decode_uuids:
-                force_host_boundary = host_capacity_due_all_ranks(batch)
+                force_host_boundary = host_capacity_due_all_ranks(batch, **wait_kwargs)
                 return BoundaryDecisionOutcome(
                     control=_BOUNDARY_CONTINUE,
                     decode_uuids=decode_uuids,
@@ -1139,7 +1201,7 @@ def decide_after_page_boundary(
     # ends exactly at their current context.  Run the planner once more
     # before forward; the check is collective but boundary-rate, not
     # token-rate.
-    force_host_boundary = host_capacity_due_all_ranks(batch)
+    force_host_boundary = host_capacity_due_all_ranks(batch, **wait_kwargs)
     if force_host_boundary:
         return BoundaryDecisionOutcome(
             control=_BOUNDARY_CONTINUE,
@@ -1194,6 +1256,8 @@ def prepare_decode_step_forward_metadata(
     probe_round_request: Any,
     probe_mismatch_logged: bool,
     decode_assert_enabled: bool,
+    page_size: int = 64,
+    max_step_tokens: int = 1,
 ) -> DecodeStepForwardMetadataOutcome:
     """Resolve per-step row lists, refresh step metadata, and check KV page bounds."""
     batch_sequences = (
@@ -1211,19 +1275,19 @@ def prepare_decode_step_forward_metadata(
     )
     if decode_assert_enabled and batch:
         for seq in batch_sequences:
-            max_tokens = seq.gpu_pages_allocated * SequenceEntry.PAGE_SIZE
+            max_tokens = seq.gpu_pages_allocated * page_size
             if seq.current_context_length > max_tokens:
                 logging.error(
                     f"DECODE_ASSERT FAIL rank={rank}: {seq.uuid[:8]} gid={seq.global_idx} "
                     f"ctx={seq.current_context_length} > max_tokens={max_tokens} "
-                    f"(pages={seq.gpu_pages_allocated}, PAGE_SIZE={SequenceEntry.PAGE_SIZE}, "
+                    f"(pages={seq.gpu_pages_allocated}, PAGE_SIZE={page_size}, "
                     f"prompt={seq.prompt_length}, orig_prompt={seq.original_prompt_length}, "
                     f"decoded={seq.decoded_length}, baseline={seq.reentry_decoded_baseline}, "
                     f"status={seq.status})"
                 )
                 raise RuntimeError(
                     f"cache_seqlens overrun: ctx={seq.current_context_length} > "
-                    f"pages={seq.gpu_pages_allocated}×{SequenceEntry.PAGE_SIZE}="
+                    f"pages={seq.gpu_pages_allocated}×{page_size}="
                     f"{max_tokens} for {seq.uuid[:8]}"
                 )
     return DecodeStepForwardMetadataOutcome(
@@ -1333,11 +1397,12 @@ def prepare_decode_step_kv_and_profiling(
     whole_model_graph_requested: bool,
     install_decode_kv_append_callbacks: Callable[[List[int], list], None],
     nsys_decode_profile_begin_forward: Callable[..., Any],
+    speculative: bool,
 ) -> DecodeStepKvAndProfilingOutcome:
     """Install KV append callbacks, run adapter pre-forward diagnostics, and start forward profiling."""
     install_decode_kv_append_callbacks(batch, batch_sequences)
     adapter = graph_state.cuda_graph_adapter
-    if adapter is not None:
+    if adapter is not None and not speculative:
         adapter.on_decode_step_pre_forward(
             manager=graph_state.cuda_graph_manager,
             local_bsz=len(batch),
@@ -1449,7 +1514,6 @@ def execute_decode_step_forward_and_sample(
             probe_tag = probe.before_replay(local_iteration)
         timing_items = {}
         if dbg.timing:
-            torch.cuda.synchronize(torch_device)
             replay_start = time.perf_counter()
         graph_out = manager.replay(
             wm_seg_name,
@@ -1457,8 +1521,7 @@ def execute_decode_step_forward_and_sample(
             **replay_inputs,
         )
         if dbg.timing:
-            torch.cuda.synchronize(torch_device)
-            timing_items["replay_ms"] = (
+            timing_items["replay_enqueue_ms"] = (
                 time.perf_counter() - replay_start
             ) * 1000.0
         logits = graph_out["logits"][:batch_size]
@@ -1472,7 +1535,6 @@ def execute_decode_step_forward_and_sample(
                 else:
                     graph_cmp[k] = vs
             if dbg.timing:
-                torch.cuda.synchronize(torch_device)
                 eager_start = time.perf_counter()
             report = graph_state.compare_decode_outputs(
                 adapter=adapter,
@@ -1487,8 +1549,7 @@ def execute_decode_step_forward_and_sample(
                 fail_on_mismatch=dbg.fail_on_mismatch,
             )
             if dbg.timing:
-                torch.cuda.synchronize(torch_device)
-                timing_items["eager_ms"] = (
+                timing_items["eager_enqueue_ms"] = (
                     time.perf_counter() - eager_start
                 ) * 1000.0
             log_fn = logging.info if report.passed else logging.error
@@ -1524,13 +1585,13 @@ def execute_decode_step_forward_and_sample(
             ) * 1000.0
             logging.info(
                 "[DECODE_GRAPH_TIMING] segment=%s rank=%s bucket=%s batch=%s "
-                "replay_ms=%.3f eager_ms=%.3f offload_callback_ms=%.3f compare=%s",
+                "replay_enqueue_ms=%.3f eager_enqueue_ms=%.3f offload_callback_ms=%.3f compare=%s",
                 wm_seg_name,
                 rank,
                 adapter_decision.bucket,
                 batch_size,
-                timing_items.get("replay_ms", -1.0),
-                timing_items.get("eager_ms", -1.0),
+                timing_items.get("replay_enqueue_ms", -1.0),
+                timing_items.get("eager_enqueue_ms", -1.0),
                 timing_items.get("offload_callback_ms", -1.0),
                 dbg.compare_against_eager,
             )
@@ -1574,13 +1635,12 @@ _READBACK_COMPLETED = "completed"
 class DecodeStepReadbackOutcome:
     control: str
     pending_step: Any
-    new_tokens_pinned: Any
     forward_ms_delta: float
+    split_marks: tuple = ()
 
 
 def complete_decode_step_readback(
     *,
-    deferred_readback: bool,
     new_tokens: Any,
     batch: List[int],
     batch_sequences: list,
@@ -1591,166 +1651,68 @@ def complete_decode_step_readback(
     torch_device: Any,
     readback_ring: Any,
     pending_step: Any,
-    new_tokens_pinned: Any,
-    new_tokens_ready: Any,
-    has_pending_kv_appends: Callable[[], bool],
     step_split: Any,
     fwd_ring: Any,
     probe: Any,
     finish_deferred_decode_step: Callable[..., Any],
     begin_deferred_decode_step: Callable[..., Any],
     flush_deferred_kv_to_host: Callable[[], None],
-    wait_decode_tokens: Callable[[Any], Any],
-    wait_pending_kv_append_tasks: Callable[..., Any],
-    cohort_shutdown_requested: Callable[[], bool],
-    is_sequence_completed: Callable[[Any], bool],
-    append_trajectory_tokens: Callable[[list, list], None],
-    apply_decode_row_token: Callable[[Any, int, int, int], None],
+    poll_retired_offloads: Callable[[], Any],
+    new_token_counts=None,
+    record_decode_launch=None,
+    seal_decode_offloads=None,
+    deadline_check=None,
 ) -> DecodeStepReadbackOutcome:
-    """Complete deferred or immediate token readback, host KV drain, writeback, and timing."""
-    if deferred_readback:
-        bs = new_tokens.shape[0]
-        rb_slot = readback_ring.launch(
-            new_tokens, bs, torch.cuda.current_stream(torch_device)
-        )
-        split_t2 = time.perf_counter()
-        rb_marks = []
-        if pending_step is not None:
-            finish = finish_deferred_decode_step(
-                pending_step, readback_ring, overlapped=True, marks=rb_marks
-            )
-            pending_step = None
-            if finish != _DECODE_WAIT_COMPLETED:
-                return DecodeStepReadbackOutcome(
-                    control=_READBACK_SHUTDOWN,
-                    pending_step=pending_step,
-                    new_tokens_pinned=new_tokens_pinned,
-                    forward_ms_delta=0.0,
-                )
-        else:
-            rb_marks = [split_t2, split_t2, split_t2]
-        flush_deferred_kv_to_host()
-        split_kv = time.perf_counter()
-        pending_step = begin_deferred_decode_step(
-            batch, batch_sequences, rb_slot, bs, local_iteration
-        )
-        split_end = time.perf_counter()
-        forward_ms_delta = (split_end - forward_start) * 1000
-        accumulate_decode_step_split(
-            step_split,
-            deferred_decode_step_marks(
-                forward_start, split_t0, split_t1, split_t2,
-                rb_marks[0], rb_marks[1], rb_marks[2],
-                split_kv, split_end,
-            ),
-        )
-        harvested = fwd_ring.harvest()
-        if probe is not None:
-            for tag, elapsed_ms in harvested:
-                probe.record(tag, elapsed_ms)
-        from batchgen.timing import get_decode_timer
-        dt = get_decode_timer()
-        if dt and dt.enabled:
-            dt.log_summary()
-            dt.reset()
-        return DecodeStepReadbackOutcome(
-            control=_READBACK_COMPLETED,
-            pending_step=pending_step,
-            new_tokens_pinned=new_tokens_pinned,
-            forward_ms_delta=forward_ms_delta,
-        )
-
+    """Launch count-aware readback and reconcile through one shared consumer."""
     bs = new_tokens.shape[0]
-    if bs > new_tokens_pinned.shape[0]:
-        new_tokens_pinned = torch.empty(bs, 1, dtype=torch.long, pin_memory=True)
-    new_tokens_pinned[:bs].copy_(new_tokens[:bs], non_blocking=True)
-    new_tokens_ready.record(torch.cuda.current_stream(torch_device))
-
-    flush_deferred_kv_to_host()
+    stream = torch.cuda.current_stream(torch_device)
+    if new_token_counts is None:
+        rb_slot = readback_ring.launch(new_tokens, bs, stream)
+    else:
+        rb_slot = readback_ring.launch(new_tokens, bs, stream, counts=new_token_counts)
+    if record_decode_launch is not None:
+        record_decode_launch(readback_ring.event(rb_slot))
     split_t2 = time.perf_counter()
-    decode_wait = wait_decode_tokens(new_tokens_ready)
-    split_t3 = time.perf_counter()
-
-    if decode_wait == _DECODE_WAIT_ABANDONED:
-        return DecodeStepReadbackOutcome(
-            control=_READBACK_SHUTDOWN,
-            pending_step=pending_step,
-            new_tokens_pinned=new_tokens_pinned,
-            forward_ms_delta=0.0,
+    rb_marks = [split_t2, split_t2, split_t2]
+    if pending_step is not None:
+        rb_marks = []
+        wait_kwargs = {} if deadline_check is None else {"deadline_check": deadline_check}
+        finish = finish_deferred_decode_step(
+            pending_step, readback_ring, overlapped=True, marks=rb_marks,
+            **wait_kwargs,
         )
-
-    if cohort_shutdown_requested():
-        return DecodeStepReadbackOutcome(
-            control=_READBACK_SHUTDOWN,
-            pending_step=pending_step,
-            new_tokens_pinned=new_tokens_pinned,
-            forward_ms_delta=0.0,
-        )
-
-    if has_pending_kv_appends():
-        outcome = wait_pending_kv_append_tasks(
-            defer_errors=True, cohort_shutdown_probe=cohort_shutdown_requested,
-        )
-        if getattr(outcome, "aborted_for_shutdown", False):
+        pending_step = None
+        if finish != _DECODE_WAIT_COMPLETED:
             return DecodeStepReadbackOutcome(
-                control=_READBACK_SHUTDOWN,
-                pending_step=pending_step,
-                new_tokens_pinned=new_tokens_pinned,
+                control=_READBACK_SHUTDOWN, pending_step=None,
                 forward_ms_delta=0.0,
             )
-
-    if cohort_shutdown_requested():
-        return DecodeStepReadbackOutcome(
-            control=_READBACK_SHUTDOWN,
-            pending_step=pending_step,
-            new_tokens_pinned=new_tokens_pinned,
-            forward_ms_delta=0.0,
-        )
-
-    split_t4 = time.perf_counter()
-    new_token_ids = new_tokens_pinned[:bs].reshape(-1).tolist()
-    if len(new_token_ids) < len(batch_sequences):
-        raise RuntimeError(
-            f"decode sampled {len(new_token_ids)} tokens for "
-            f"{len(batch_sequences)} rows"
-        )
-
-    row_active = [
-        not is_sequence_completed(seq) for seq in batch_sequences
-    ]
-    append_trajectory_tokens(
-        [seq for seq, live in zip(batch_sequences, row_active) if live],
-        [tok for tok, live in zip(new_token_ids, row_active) if live],
+    flush_deferred_kv_to_host()
+    if seal_decode_offloads is not None:
+        seal_decode_offloads(local_iteration)
+    poll_retired_offloads()
+    split_kv = time.perf_counter()
+    pending_step = begin_deferred_decode_step(
+        batch, batch_sequences, rb_slot, bs, local_iteration
     )
-
-    for i, (_local_idx, seq) in enumerate(zip(batch, batch_sequences)):
-        if not row_active[i]:
-            continue
-        seq.advance_one_token()
-        token_id = new_token_ids[i]
-        apply_decode_row_token(seq, token_id, i, local_iteration)
-
-    split_t5 = time.perf_counter()
-    forward_ms_delta = (split_t5 - forward_start) * 1000
-    accumulate_decode_step_split(
-        step_split,
-        (forward_start, split_t0, split_t1, split_t2, split_t3, split_t4, split_t5),
+    split_end = time.perf_counter()
+    split_marks = deferred_decode_step_marks(
+        forward_start, split_t0, split_t1, split_t2,
+        rb_marks[0], rb_marks[1], rb_marks[2], split_kv, split_end,
     )
     harvested = fwd_ring.harvest()
     if probe is not None:
         for tag, elapsed_ms in harvested:
             probe.record(tag, elapsed_ms)
-
     from batchgen.timing import get_decode_timer
     dt = get_decode_timer()
     if dt and dt.enabled:
         dt.log_summary()
         dt.reset()
     return DecodeStepReadbackOutcome(
-        control=_READBACK_COMPLETED,
-        pending_step=pending_step,
-        new_tokens_pinned=new_tokens_pinned,
-        forward_ms_delta=forward_ms_delta,
+        control=_READBACK_COMPLETED, pending_step=pending_step,
+        forward_ms_delta=(split_end - forward_start) * 1000,
+        split_marks=split_marks,
     )
 
 
@@ -1945,98 +1907,78 @@ def finalize_decode_wave_interval(
     admission_queue: Any,
     enable_host_kv_eviction: bool,
     multi_batch_diag: bool,
-    finish_decode_interval: Callable[[], None],
-    poll_admissions: Callable[[], Any],
-    check_host_kv_watermark_trigger: Callable[[], bool],
-    put_sequences_on_hold: Callable[[List[str]], None],
+    finish_decode_interval: Callable[..., None],
+    poll_admissions: Callable[..., Any],
+    check_host_kv_watermark_trigger: Callable[..., bool],
+    put_sequences_on_hold: Callable[..., None],
+    torch_device=None,
+    deadline_check=None,
+    shutdown_probe=None,
+    disable_decode_watchdog=None,
 ) -> DecodeWaveExitOutcome:
     """Slot 16: finish decode interval, poll admissions, and break for prefill if triggered."""
-    finish_decode_interval()
-    dist.barrier()
-
-    if admission_queue is not None:
-        admitted = poll_admissions()
-        if admitted and rank == 0:
-            logging.info(f"[DECODE] Mid-cycle admission, total in batch: {len(global_batch)}")
-
-    has_pending = global_batch.has_queueing() or (
-        enable_host_kv_eviction and global_batch.has_evicted()
+    probe = make_wait_probe(
+        "finalize decode wave interval", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
     )
-    needs_prefill = has_pending and check_host_kv_watermark_trigger()
-    if needs_prefill:
-        if rank == 0:
-            num_queued = len(global_batch.get_sequences_by_status(SequenceStatus.QUEUEING))
-            num_evicted = (
-                len(global_batch.get_sequences_by_status(SequenceStatus.EVICTED))
-                if enable_host_kv_eviction
-                else 0
-            )
-            logging.info(
-                f"[DECODE] Breaking for prefill (watermark) - {num_queued} queued, {num_evicted} evicted"
-            )
-        in_decode_uuids = [
-            u for u in decode_uuids
-            if global_batch.get_sequence(u).status == SequenceStatus.IN_DECODE
-        ]
-        if multi_batch_diag and rank == 0 and in_decode_uuids:
-            sample = in_decode_uuids[:5]
-            for u in sample:
-                s = global_batch.get_sequence(u)
-                logging.info(
-                    f"[MULTI_DIAG] ON_HOLD transition: {u[:8]} gid={s.global_idx} "
-                    f"decoded={s.decoded_length} ctx={s.current_context_length} "
-                    f"prompt={s.prompt_length} gpu_pages={s.gpu_pages_allocated}"
+    wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
+    try:
+        if probe is not None and probe():
+            raise BoundedCollectiveShutdown("cohort shutdown before decode wave interval cleanup")
+        if wait_kwargs:
+            finish_decode_interval(**wait_kwargs)
+        else:
+            finish_decode_interval()
+        if probe is not None and probe():
+            raise BoundedCollectiveShutdown("cohort shutdown after finish_decode_interval")
+        if probe is None:
+            dist.barrier()
+        elif not bounded_barrier(device=torch_device or "cpu", probe=probe):
+            raise BoundedCollectiveShutdown("cohort shutdown during decode wave finalize barrier")
+
+        if admission_queue is not None:
+            admitted = poll_admissions(**wait_kwargs)
+            if admitted and rank == 0:
+                logging.info(f"[DECODE] Mid-cycle admission, total in batch: {len(global_batch)}")
+
+        has_pending = global_batch.has_queueing() or (
+            enable_host_kv_eviction and global_batch.has_evicted()
+        )
+        needs_prefill = has_pending and check_host_kv_watermark_trigger(**wait_kwargs)
+        if needs_prefill:
+            if rank == 0:
+                num_queued = len(global_batch.get_sequences_by_status(SequenceStatus.QUEUEING))
+                num_evicted = (
+                    len(global_batch.get_sequences_by_status(SequenceStatus.EVICTED))
+                    if enable_host_kv_eviction
+                    else 0
                 )
-            logging.info(
-                f"[MULTI_DIAG] Putting {len(in_decode_uuids)} seqs ON_HOLD (decode_group={decode_group_idx})"
-            )
-        if in_decode_uuids:
-            put_sequences_on_hold(in_decode_uuids)
-        return DecodeWaveExitOutcome(break_for_prefill=True)
-
-    return DecodeWaveExitOutcome(break_for_prefill=False)
-
-
-def _advance_legacy_decode_sequences(
-    *,
-    batch: List[int],
-    token_ids: List[int],
-    rank: int,
-    global_batch: Any,
-    local_to_uuid_map: Mapping[int, str],
-    rep_detection: bool,
-    should_stop_at_eos: Callable[[int, Any], bool],
-    repetition_check_enabled: Callable[[Any], bool],
-) -> None:
-    for i, local_idx in enumerate(batch):
-        uuid = local_to_uuid_map[local_idx]
-        seq = global_batch.get_sequence(uuid)
-        seq.advance_one_token()
-
-        token_id = token_ids[i]
-        if should_stop_at_eos(token_id, seq):
-            seq.eos_reached = True
-
-        if seq.decoded_length >= seq.max_decode_length:
-            seq.eos_reached = True
-
-        if rep_detection and not seq._rep_detected and repetition_check_enabled(seq):
-            if token_id == seq._rep_last_token:
-                seq._rep_count += 1
-                if seq._rep_count >= 32:
-                    seq._rep_detected = True
-                    seq.eos_reached = True
-                    seq.log_event(
-                        SeqEvent.REPETITION,
-                        rank,
-                        f"token={token_id}, count={seq._rep_count}",
+                logging.info(
+                    f"[DECODE] Breaking for prefill (watermark) - {num_queued} queued, {num_evicted} evicted"
+                )
+            in_decode_uuids = [
+                u for u in decode_uuids
+                if global_batch.get_sequence(u).status == SequenceStatus.IN_DECODE
+            ]
+            if multi_batch_diag and rank == 0 and in_decode_uuids:
+                sample = in_decode_uuids[:5]
+                for u in sample:
+                    s = global_batch.get_sequence(u)
+                    logging.info(
+                        f"[MULTI_DIAG] ON_HOLD transition: {u[:8]} gid={s.global_idx} "
+                        f"decoded={s.decoded_length} ctx={s.current_context_length} "
+                        f"prompt={s.prompt_length} gpu_pages={s.gpu_pages_allocated}"
                     )
-                    lifespan.dump_lifespan(
-                        seq.uuid, seq.global_idx, seq._lifespan_log, "REPETITION"
-                    )
-            else:
-                seq._rep_last_token = token_id
-                seq._rep_count = 1
+                logging.info(
+                    f"[MULTI_DIAG] Putting {len(in_decode_uuids)} seqs ON_HOLD (decode_group={decode_group_idx})"
+                )
+            if in_decode_uuids:
+                put_sequences_on_hold(in_decode_uuids, **wait_kwargs)
+            return DecodeWaveExitOutcome(break_for_prefill=True)
+
+        return DecodeWaveExitOutcome(break_for_prefill=False)
+    finally:
+        if disable_decode_watchdog is not None:
+            disable_decode_watchdog()
 
 
 def resolve_decode_step_rank_batch_size(
@@ -2047,22 +1989,27 @@ def resolve_decode_step_rank_batch_size(
     current_decode_rank_token_counts: Any,
     current_decode_local_batch_size: int,
     current_decode_max_rank_batch_size: int,
-    sync_decode_moe_rank_counts: Callable[..., int],
+    max_step_tokens: int = 1,
 ) -> tuple[int, Any, bool]:
-    """Resolve the step's global max rank batch size and whether counts refreshed."""
-    synced = False
-    if whole_model_graph or whole_model_graph_requested:
-        all_rank_counts = current_decode_rank_token_counts
-        cached_local_bsz = int(current_decode_local_batch_size)
-        max_bs = int(current_decode_max_rank_batch_size or 0)
-        if all_rank_counts is None or max_bs <= 0 or cached_local_bsz != len(batch):
-            max_bs = sync_decode_moe_rank_counts(
-                batch,
-                reason="decode_step_batch_change",
-            )
-            synced = True
-        max_bs = max(int(max_bs), 1)
+    """Use the count agreement published at the coordinated membership boundary.
+
+    A rank-local batch change must never trigger a collective here: peers with
+    unchanged rows would enter their forward instead. Both eager and graph
+    execution use the agreed maximum, including when this rank has zero rows.
+    """
+    all_rank_counts = current_decode_rank_token_counts
+    if (all_rank_counts is None or current_decode_local_batch_size != len(batch)
+            or current_decode_max_rank_batch_size < len(batch)):
+        raise RuntimeError("decode membership changed without coordinated rank-count agreement")
+    max_bs = max(current_decode_max_rank_batch_size, 1)
+    if max_step_tokens < 1:
+        raise ValueError("max_step_tokens must be positive")
+    if isinstance(all_rank_counts, torch.Tensor):
+        # Rank masks stay on device; iterating/int()-casting them would add D2H.
+        if max_step_tokens != 1:
+            all_rank_counts = all_rank_counts * max_step_tokens
     else:
-        max_bs = max(len(batch), 1)
-        all_rank_counts = None
-    return max_bs, all_rank_counts, synced
+        if any(type(rows) is not int or rows < 0 for rows in all_rank_counts):
+            raise ValueError("host rank counts must be nonnegative integers")
+        all_rank_counts = tuple(rows * max_step_tokens for rows in all_rank_counts)
+    return max_bs * max_step_tokens, all_rank_counts, False

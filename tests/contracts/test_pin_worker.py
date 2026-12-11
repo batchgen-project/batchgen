@@ -31,8 +31,13 @@ PINS = {
             "bases": [],
             "fields": [],
             "members": {
-                "PAGE_SIZE": "64",
-                "DECISION_INTERVAL": "_sequence_module.DECISION_FREQUENCY_PAGES * 64",
+                "REPETITION_NGRAM_CHECK_INTERVAL": "64",
+                "max_step_tokens": "1",
+                "crossing_reserve_pages": "0",
+                "draft_kv_pages_per_seq": "0",
+                "decode_lifecycle_observer": "None",
+                "draft_allocation_bytes": "0",
+                "resident_draft_allocation_bytes": "0",
             },
             "public_methods": [
                 "Init",
@@ -167,7 +172,7 @@ PINS = {
                     "returns": None,
                 },
                 "deep_free_model_memory": {
-                    "params": ["self"],
+                    "params": ["self", "deadline_check", "shutdown_probe"],
                     "returns": None,
                 },
                 "arm_late_compile_guard_at_readiness": {
@@ -221,6 +226,12 @@ PINS = {
                 "enable_decode_preemption",
                 "gpu_memory_frac",
                 "max_model_len",
+                "speculative_algorithm",
+                "speculative_draft_model",
+                "speculative_num_tokens",
+                "speculative_kda_checkpoint_budget_bytes",
+                "decode_page_crossing_reserve",
+                "decode_schedule",
                 "initial_gpu_page_buffer",
                 "extension_gpu_page_buffer",
                 "decision_frequency_pages",

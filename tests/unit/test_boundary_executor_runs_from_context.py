@@ -120,6 +120,9 @@ class FakeGpuManager:
         self.rebuilds = []   # one list of global ids per rebuild_page_table
         self.extends = []    # (global_id, total_tokens) per extend_pages_for_sequence
 
+    def free_page_count_fast(self):
+        return self.num_free_pages
+
     def get_stats(self):
         return SimpleNamespace(num_free_pages=self.num_free_pages)
 
@@ -253,7 +256,6 @@ def _harness(monkeypatch, *, gpu_free=100, extend_raises=False):
         attn_tp_size=1,
         device="cpu",
         page_size=PAGE,
-        decision_interval=8,
         enable_prefix_cache=False,
         enable_host_kv_eviction=False,
         host_kv_chunk_size=PAGE,
@@ -432,9 +434,8 @@ def test_extension_failure_moves_sequence_on_hold(monkeypatch):
         decode_uuids_final=[UUID_A, UUID_B],
     ))
 
-    # The allocator was really asked for the extension: 2 more pages on top of
-    # the 2 allocated, so 4 pages * PAGE tokens total.
-    assert h.gpu.extends == [(GID_A, 4 * PAGE)]
+    # The exact next-write endpoint crosses into one new page: three total.
+    assert h.gpu.extends == [(GID_A, 3 * PAGE)]
 
     # The failed row is ON_HOLD with zeroed GPU scalars and freed pages.
     assert h.seq_a.status == SequenceStatus.ON_HOLD

@@ -166,6 +166,7 @@ def test_nonfatal_capture_oom_matches_original_worker_terminal_state(
     graph._setup_cuda_graphs = observe
 
     worker = SimpleNamespace(
+        _spec_settings=None,
         _graph=graph,
         model_name="mock-model",
         args=SimpleNamespace(cuda_graph_max_bucket_size=4, cuda_graph_num_buckets=2),
@@ -213,6 +214,7 @@ def test_setup_cuda_graphs_without_adapter_fails_loud_k5():
     graph = GraphRuntime()
     assert graph.cuda_graph_adapter is None
     worker = SimpleNamespace(
+        _spec_settings=None,
         _graph=graph,
         model_name="unknown/model-without-adapter",
         args=SimpleNamespace(cuda_graph_max_bucket_size=4, cuda_graph_num_buckets=2),

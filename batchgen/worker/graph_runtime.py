@@ -45,6 +45,7 @@ MODULE_CONTRACT = {
         "batchgen.cuda_graph.adapter",
         "batchgen.cuda_graph.buckets",
         "batchgen.cuda_graph.compare",
+        "batchgen.eventlog.process",
     ),
     "reads": (
         "ctx._criticality_probe_recapture",
@@ -98,6 +99,7 @@ import torch.distributed as dist
 
 from batchgen.cuda_graph.adapter import CaptureSetupContext
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
+from batchgen.eventlog import process as eventlog_process
 
 # A missing outcome field means "do not bind", distinct from clearing a probe.
 GRAPH_SETUP_UNCHANGED = object()
@@ -212,10 +214,12 @@ class GraphRuntime:
                     "batchgen.cuda_graph.adapter.ModelCudaGraphAdapter "
                     "instead of duck-typing it."
                 )
-            logging.info(
-                "Cuda-graph adapter discovered: %s (advertises %s)",
-                type(self.cuda_graph_adapter).__name__,
-                [m.value for m in self.cuda_graph_adapter.advertised_modes()],
+            name = type(self.cuda_graph_adapter).__name__
+            modes = str([m.value for m in self.cuda_graph_adapter.advertised_modes()])
+            eventlog_process.emit_or_defer_startup_log(
+                lambda name=name, modes=modes: logging.info(
+                    "Cuda-graph adapter discovered: %s (advertises %s)", name, modes,
+                )
             )
 
     def has_stale_whole_model_graph(self) -> bool:
@@ -303,13 +307,15 @@ class GraphRuntime:
         decode_width = _max_decode_rank_bsz()
         check_decode_width_within_buckets(decode_width, bucket_sizes)
         if not ctx._decode_graph_ladder_logged:
-            logging.info(
-                "CUDA graph bucket sizes: %s (decode_width=%d, "
-                "--cuda-graph-max-bucket-size=%d, --cuda-graph-num-buckets=%d)",
-                bucket_sizes,
-                decode_width,
-                int(ctx.args.cuda_graph_max_bucket_size),
-                int(ctx.args.cuda_graph_num_buckets),
+            args = (
+                str(bucket_sizes), decode_width,
+                int(ctx.args.cuda_graph_max_bucket_size), int(ctx.args.cuda_graph_num_buckets),
+            )
+            eventlog_process.emit_or_defer_startup_log(
+                lambda args=args: logging.info(
+                    "CUDA graph bucket sizes: %s (decode_width=%d, "
+                    "--cuda-graph-max-bucket-size=%d, --cuda-graph-num-buckets=%d)", *args,
+                )
             )
             setup_decode_graph_ladder_logged = True
 
@@ -320,9 +326,10 @@ class GraphRuntime:
                 _release_stale_graph_state is not None
                 and ctx._graph.has_stale_whole_model_graph()
             ):
-                logging.info(
-                    "Rank %s: releasing stale CUDA graph before configure-time capture",
-                    ctx.rank,
+                eventlog_process.emit_or_defer_startup_log(
+                    lambda rank=ctx.rank: logging.info(
+                        "Rank %s: releasing stale CUDA graph before configure-time capture", rank,
+                    )
                 )
                 _release_stale_graph_state(empty_cuda_cache=empty_cuda_cache)
 
@@ -424,12 +431,11 @@ class GraphRuntime:
             suppress = adapter.on_capture_oom(current_bucket, manager, exc, setup_ctx)
             if not suppress:
                 raise
-            logging.error(
-                "Rank %s: CUDA graph capture for bucket BS=%s ran out of memory; "
-                "using eager decode: %s",
-                ctx.rank,
-                current_bucket,
-                exc,
+            eventlog_process.emit_or_defer_startup_log(
+                lambda rank=ctx.rank, bucket=current_bucket, reason=str(exc): logging.error(
+                    "Rank %s: CUDA graph capture for bucket BS=%s ran out of memory; "
+                    "using eager decode: %s", rank, bucket, reason,
+                )
             )
             return GraphSetupOutcome(
                 _decode_graph_ladder_logged=setup_decode_graph_ladder_logged,

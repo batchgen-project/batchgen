@@ -8,6 +8,7 @@ MODULE_CONTRACT = {
         "batchgen.batchgen_worker",
         "batchgen.composition_root",
         "batchgen.deprecation",
+        "batchgen.eventlog.process",
         "batchgen.kernel_compat",
         "batchgen.server.process_utils",
         "batchgen.server.runtime_locks",
@@ -76,6 +77,7 @@ from batchgen.worker.startup_phases import (
 
 _WORKER_FATAL_STORE_KEY = "batchgen_worker_fatal_v1"
 _WORKER_FATAL_ACK_TIMEOUT_S = 5.0
+_WORKER_FATAL_STORE_TIMEOUT_S = 1.0
 
 # How long the shutdown watchdog lets the graceful path finish before it aborts
 # this worker's communicators.  A worker that is NOT stuck leaves the main loop
@@ -197,6 +199,25 @@ def _format_worker_fatal(
 	}, ensure_ascii=False)
 
 
+def _bounded_worker_fatal(rank_idx: int, global_rank: Optional[int], error: BaseException) -> str:
+	# A custom metaclass or exception formatter must not hold up fatal delivery.
+	name = type(error).__name__ if type(type(error)) is type else "Exception"
+	safe_type = name if type(name) is str and name.isascii() else "Exception"
+	message = ""
+
+	def format_message():
+		nonlocal message
+		traceback_text = "".join(traceback.format_exception(error))
+		message = _format_worker_fatal(rank_idx, global_rank, error, traceback_text)
+
+	if eventlog_process.run_bounded_diagnostic(format_message, name="worker-fatal-format") and message:
+		return message
+	return json.dumps({
+		"rank_idx": rank_idx, "global_rank": global_rank, "error_type": safe_type,
+		"error": f"worker fatal ({safe_type})", "traceback": "",
+	})
+
+
 def _publish_worker_fatal_to_store(message: str) -> None:
 	"""Publish the first Python fatal without using an NCCL collective."""
 	try:
@@ -204,7 +225,9 @@ def _publish_worker_fatal_to_store(message: str) -> None:
 		store = _get_default_store()
 		store.compare_set(_WORKER_FATAL_STORE_KEY, "", message)
 	except Exception:
-		logging.exception("Failed to publish worker fatal through TCPStore")
+		eventlog_process.log_bounded(
+			logging.ERROR, "Failed to publish worker fatal through TCPStore", exc_info=sys.exc_info(),
+		)
 
 
 def _send_worker_fatal_to_local_server(
@@ -217,7 +240,9 @@ def _send_worker_fatal_to_local_server(
 	try:
 		response_queue.put({"type": "pool_shutdown", "error": message})
 	except Exception:
-		logging.exception("Failed to enqueue worker fatal for the local server")
+		eventlog_process.log_bounded(
+			logging.ERROR, "Failed to enqueue worker fatal for the local server", exc_info=sys.exc_info(),
+		)
 		return
 
 	# During startup the scheduler does not exist yet, so WorkerManager must
@@ -229,8 +254,8 @@ def _send_worker_fatal_to_local_server(
 		and fatal_ack_event is not None
 	):
 		if not fatal_ack_event.wait(timeout=_WORKER_FATAL_ACK_TIMEOUT_S):
-			logging.error(
-				"Timed out waiting for local server to acknowledge worker fatal"
+			eventlog_process.log_bounded(
+				logging.ERROR, "Timed out waiting for local server to acknowledge worker fatal"
 			)
 
 
@@ -252,13 +277,13 @@ def _start_worker_fatal_monitor(
 			while True:
 				if store.check([_WORKER_FATAL_STORE_KEY]):
 					message = store.get(_WORKER_FATAL_STORE_KEY).decode("utf-8")
-					logging.error("Remote worker Python fatal: %s", message)
 					_send_worker_fatal_to_local_server(
 						response_queue,
 						message,
 						ready_event,
 						fatal_ack_event,
 					)
+					eventlog_process.log_bounded(logging.ERROR, "Remote worker Python fatal: %s", message)
 					eventlog_process.exit_process(1, "remote worker fatal relayed")
 				time.sleep(0.1)
 		except Exception:
@@ -882,35 +907,45 @@ def server_worker_main(
 		)
 	except Exception as e:
 		global_rank = getattr(args, "global_rank", None)
-		logging.critical(
-			"[FATAL] Unhandled exception in worker rank_idx=%s, global_rank=%s: %s",
-			rank_idx,
-			global_rank,
-			e,
-			exc_info=True,
-		)
-		# Before the fatal leaves this process: once it is published the
-		# launcher may tear this worker down.  Bounded, and never raises.
-		flight_recorder.dump(
-			flight_recorder.TRIGGER_EXCEPTION, "unhandled worker exception", e
-		)
-		traceback_text = traceback.format_exc()
-		message = _format_worker_fatal(
-			rank_idx,
-			global_rank,
-			e,
-			traceback_text,
-		)
+		message = _bounded_worker_fatal(rank_idx, global_rank, e)
+		publisher = None
+		publisher_error = None
 		if dist.is_available() and dist.is_initialized():
-			_publish_worker_fatal_to_store(message)
+			try:
+				publisher = threading.Thread(
+					target=_publish_worker_fatal_to_store, args=(message,),
+					name="worker-fatal-store", daemon=True,
+				)
+				publisher.start()
+			except Exception:
+				publisher_error = sys.exc_info()
 		_send_worker_fatal_to_local_server(
 			response_queue,
 			message,
 			ready_event,
 			fatal_ack_event,
 		)
+		if publisher_error is not None:
+			eventlog_process.log_bounded(
+				logging.ERROR, "Failed to start worker fatal TCPStore publisher", exc_info=publisher_error,
+			)
+		elif publisher is not None:
+			publisher.join(timeout=_WORKER_FATAL_STORE_TIMEOUT_S)
+			if publisher.is_alive():
+				eventlog_process.log_bounded(logging.ERROR, "Timed out publishing worker fatal through TCPStore")
+		eventlog_process.log_bounded(
+			logging.CRITICAL, "[FATAL] Unhandled exception in worker rank_idx=%s, global_rank=%s: %s",
+			rank_idx, global_rank, e, exc_info=sys.exc_info(),
+		)
+		eventlog_process.run_bounded_diagnostic(
+			lambda error=e: flight_recorder.dump(
+				flight_recorder.TRIGGER_EXCEPTION, "unhandled worker exception", error
+			),
+			name="worker-fatal-dump",
+		)
 		# Do not enter distributed teardown after a rank fatal: peers may already
 		# be stuck in a collective. The two launchers own process-tree cleanup.
+		eventlog_process.flush_failed_startup_logs(timeout_s=0.05)
 		eventlog_process.exit_process(1, "unhandled worker exception")
 
 
@@ -1124,130 +1159,151 @@ def _server_worker_main_impl(
 	# Any failure propagates and the worker never signals ready.
 	if runs_startup_before_readiness(args.model_name):
 		worker.prepare_pre_readiness_startup()
-	worker.prepare_deployment()
-	# Every node's scheduler receives its local rank-zero worker's resolved
-	# length, including after restart. Publish before the readiness signal.
-	# The startup decode transient rides the same publication; it is already
-	# reduced over every rank, and is report-only. So does the code identity,
-	# with the restart epoch that spawned this cohort, which names its
-	# generation.
-	if args.local_rank == 0:
-		response_queue.put({
-			"type": "deployment_capacity",
-			"max_model_len": worker.model_context_length,
-			"startup_transient": worker.startup_transient,
-			"code_identity": code_identity.as_dict(),
-			"server_config": worker.server_config,
-			"cohort": args.log_cohort,
-		})
+	try:
+		with eventlog_process.defer_startup_logs():
+			worker.prepare_deployment()
+			# Every node's scheduler receives its local rank-zero worker's resolved
+			# length, including after restart. Publish before the readiness signal.
+			# The startup decode transient rides the same publication; it is already
+			# reduced over every rank, and is report-only. So does the code identity,
+			# with the restart epoch that spawned this cohort, which names its
+			# generation.
+			if args.local_rank == 0:
+				response_queue.put({
+					"type": "deployment_capacity",
+					"max_model_len": worker.model_context_length,
+					"startup_transient": worker.startup_transient,
+					"code_identity": code_identity.as_dict(),
+					"server_config": worker.server_config,
+					"cohort": args.log_cohort,
+				})
 
-	# CRITICAL: Barrier after worker init to ensure all ranks complete cudaHostRegister
-	# The Host KV pinned memory registration can take 200+ seconds and varies per rank.
-	# Without this barrier, faster ranks will start the main loop and attempt collective
-	# operations while slower ranks are still initializing, causing NCCL errors.
-	logging.info(f"Rank {args.global_rank}: Worker initialized, waiting for all ranks at barrier...")
-	phase_reporter.enter(PHASE_COMMUNICATOR_INIT)
-	dist.barrier()
-	logging.info(f"Rank {args.global_rank}: All ranks ready, entering main loop.")
-	# Past every tracked phase: this rank is about to report itself ready, and
-	# an idle slot carries no budget, so nothing below is watched by it.
-	phase_reporter.leave()
+			# CRITICAL: Barrier after worker init to ensure all ranks complete cudaHostRegister
+			# The Host KV pinned memory registration can take 200+ seconds and varies per rank.
+			# Without this barrier, faster ranks will start the main loop and attempt collective
+			# operations while slower ranks are still initializing, causing NCCL errors.
+			eventlog_process.emit_or_defer_startup_log(
+				lambda r=args.global_rank: logging.info(f"Rank {r}: Worker initialized, waiting for all ranks at barrier...")
+			)
+			phase_reporter.enter(PHASE_COMMUNICATOR_INIT)
+			dist.barrier()
+			eventlog_process.emit_or_defer_startup_log(
+				lambda r=args.global_rank: logging.info(f"Rank {r}: All ranks ready, entering main loop.")
+			)
+			# Past every tracked phase: this rank is about to report itself ready, and
+			# an idle slot carries no budget, so nothing below is watched by it.
+			phase_reporter.leave()
 
-	# Ready means fully warm: every deliberate compile and capture ran above,
-	# so the late-compile guard arms before the ready signal and reports any
-	# later compile as a defect.
-	worker.arm_late_compile_guard_at_readiness()
+			# Ready means fully warm: every deliberate compile and capture ran above,
+			# so the late-compile guard arms before the ready signal and reports any
+			# later compile as a defect.
+			worker.arm_late_compile_guard_at_readiness()
 
-	# Each launcher owns a node-local event, so local rank 0 must signal its own
-	# WorkerManager. The global barrier above proves all workers are ready first.
-	_signal_local_worker_manager_ready(
-		ready_event,
-		local_rank=args.local_rank,
-		global_rank=args.global_rank,
-	)
+			# Each launcher owns a node-local event, so local rank 0 must signal its own
+			# WorkerManager. The global barrier above proves all workers are ready first.
+			_signal_local_worker_manager_ready(
+				ready_event,
+				local_rank=args.local_rank,
+				global_rank=args.global_rank,
+			)
 
-	# 2.6. Arm the watchdogs AT THE READINESS BOUNDARY — after the all-rank
-	# barrier and the ready signal above — never at worker spawn. Weight
-	# loading legitimately runs longer than watchdog_timeout with no
-	# heartbeats (a real 4-node start was killed mid-load by a watchdog armed
-	# at spawn), and startup has its own independent guards: the server-side
-	# startup-phase watchdog, the --startup-timeout whole-startup deadline,
-	# and the restart coordinator's peer heartbeats. The hang watchdog's job
-	# is the SERVING phase only. Every cohort respawn — initial start,
-	# /v1/workers/restart, debug-state rewarm — re-runs this function, so a
-	# restart window is a new startup window: not armed until the pool
-	# serves again.
-	watchdog_timeout = getattr(args, 'watchdog_timeout', None)
-	watchdog_test_stuck_time = getattr(args, 'watchdog_test_stuck_time', 0.0)
-	watchdog = Watchdog.create(
-		debug_name=f"worker-{args.global_rank}",
-		watchdog_timeout=watchdog_timeout,
-		soft=False,  # Hard mode: kill parent process on timeout
-		test_stuck_time=watchdog_test_stuck_time,
-		dump_info=recorder.watchdog_dump_info(f"worker-{args.global_rank}"),
-	)
-	if watchdog_timeout:
-		logging.info(f"Rank {args.global_rank}: Watchdog armed at readiness with timeout={watchdog_timeout}s")
-	# Pass watchdog to worker for fine-grained feeding during inference.
-	# Until here worker._watchdog is None and every feed/disable path is
-	# None-safe, so the whole startup runs unwatched by design.
-	worker.set_watchdog(watchdog)
+			# 2.6. Arm the watchdogs AT THE READINESS BOUNDARY — after the all-rank
+			# barrier and the ready signal above — never at worker spawn. Weight
+			# loading legitimately runs longer than watchdog_timeout with no
+			# heartbeats (a real 4-node start was killed mid-load by a watchdog armed
+			# at spawn), and startup has its own independent guards: the server-side
+			# startup-phase watchdog, the --startup-timeout whole-startup deadline,
+			# and the restart coordinator's peer heartbeats. The hang watchdog's job
+			# is the SERVING phase only. Every cohort respawn — initial start,
+			# /v1/workers/restart, debug-state rewarm — re-runs this function, so a
+			# restart window is a new startup window: not armed until the pool
+			# serves again.
+			watchdog_timeout = getattr(args, 'watchdog_timeout', None)
+			watchdog_test_stuck_time = getattr(args, 'watchdog_test_stuck_time', 0.0)
+			watchdog = Watchdog.create(
+				debug_name=f"worker-{args.global_rank}",
+				watchdog_timeout=watchdog_timeout,
+				soft=False,  # Hard mode: kill parent process on timeout
+				test_stuck_time=watchdog_test_stuck_time,
+				dump_info=recorder.watchdog_dump_info(f"worker-{args.global_rank}"),
+			)
+			if watchdog_timeout:
+				eventlog_process.emit_or_defer_startup_log(
+					lambda r=args.global_rank, t=watchdog_timeout: logging.info(
+						"Rank %s: Watchdog armed at readiness with timeout=%ss", r, t,
+					)
+				)
+			# Pass watchdog to worker for fine-grained feeding during inference.
+			# Until here worker._watchdog is None and every feed/disable path is
+			# None-safe, so the whole startup runs unwatched by design.
+			worker.set_watchdog(watchdog)
 
-	# The decode-step watchdog likewise only exists from readiness — and it
-	# additionally starts disabled (set_decode_watchdog): enabled only inside
-	# decode loops, so it never counts worker init, CUDA graph capture, or
-	# NCCL warmup.
-	decode_step_timeout = getattr(args, 'decode_step_timeout', None)
-	decode_watchdog = Watchdog.create(
-		debug_name=f"decode-{args.global_rank}",
-		watchdog_timeout=decode_step_timeout,
-		soft=False,  # Hard mode: kill parent process on timeout
-		dump_info=recorder.watchdog_dump_info(f"decode-{args.global_rank}"),
-	)
-	if decode_step_timeout:
-		logging.info(f"Rank {args.global_rank}: Decode watchdog initialized with timeout={decode_step_timeout}s")
-	worker.set_decode_watchdog(decode_watchdog)
+			# The decode-step watchdog likewise only exists from readiness — and it
+			# additionally starts disabled (set_decode_watchdog): enabled only inside
+			# decode loops, so it never counts worker init, CUDA graph capture, or
+			# NCCL warmup.
+			decode_step_timeout = getattr(args, 'decode_step_timeout', None)
+			decode_watchdog = Watchdog.create(
+				debug_name=f"decode-{args.global_rank}",
+				watchdog_timeout=decode_step_timeout,
+				soft=False,  # Hard mode: kill parent process on timeout
+				dump_info=recorder.watchdog_dump_info(f"decode-{args.global_rank}"),
+			)
+			if decode_step_timeout:
+				eventlog_process.emit_or_defer_startup_log(
+					lambda r=args.global_rank, t=decode_step_timeout: logging.info(
+						"Rank %s: Decode watchdog initialized with timeout=%ss", r, t,
+					)
+				)
+			worker.set_decode_watchdog(decode_watchdog)
 
-	# 2.7. Let the decode loop see this cohort's teardown.
-	#
-	# The loop boundary below is reached only between batches; a worker inside
-	# generate_persistent() spends its life in the decode loop and would never
-	# test the flag there.  That matters because the abort's release is silent
-	# and finite: the freed rank resumes stepping and then re-wedges, so the
-	# only code that can retire it is the decode loop itself.
-	#
-	# The seam is a zero-argument probe set on the worker, matching the watchdog
-	# setters above, and it is deliberately a callable rather than the flag: the
-	# flag's shape (lock-free shared byte, plain load, no handshake) is this
-	# module's contract with WorkerManager and stays here, while the worker only
-	# ever asks a yes/no question.  Set before the loop and never cleared, so
-	# the probe cannot be missing on any path that reaches decode.
-	worker.set_cohort_shutdown_probe(lambda: _shutdown_requested(shutdown_flag))
+			# 2.7. Let the decode loop see this cohort's teardown.
+			#
+			# The loop boundary below is reached only between batches; a worker inside
+			# generate_persistent() spends its life in the decode loop and would never
+			# test the flag there.  That matters because the abort's release is silent
+			# and finite: the freed rank resumes stepping and then re-wedges, so the
+			# only code that can retire it is the decode loop itself.
+			#
+			# The seam is a zero-argument probe set on the worker, matching the watchdog
+			# setters above, and it is deliberately a callable rather than the flag: the
+			# flag's shape (lock-free shared byte, plain load, no handshake) is this
+			# module's contract with WorkerManager and stays here, while the worker only
+			# ever asks a yes/no question.  Set before the loop and never cleared, so
+			# the probe cannot be missing on any path that reaches decode.
+			worker.set_cohort_shutdown_probe(lambda: _shutdown_requested(shutdown_flag))
 
-	# 3. Long-lived server loop
-	global_rank = args.global_rank
+			# 3. Long-lived server loop
+			global_rank = args.global_rank
 
-	# NCCL timeout prevention strategy:
-	# The problem: NCCL watchdog times out if a collective operation doesn't complete within timeout.
-	# When Rank 0 is blocking on request_queue.get() while other ranks wait on broadcast, 
-	# NCCL will timeout if no work arrives.
-	#
-	# Solution: Rank 0 uses non-blocking queue.get with timeout, then all ranks periodically 
-	# perform a lightweight collective to keep NCCL alive (heartbeat pattern).
-	QUEUE_POLL_TIMEOUT = 30.0  # Rank 0 polls queue every 30 seconds
+			# NCCL timeout prevention strategy:
+			# The problem: NCCL watchdog times out if a collective operation doesn't complete within timeout.
+			# When Rank 0 is blocking on request_queue.get() while other ranks wait on broadcast,
+			# NCCL will timeout if no work arrives.
+			#
+			# Solution: Rank 0 uses non-blocking queue.get with timeout, then all ranks periodically
+			# perform a lightweight collective to keep NCCL alive (heartbeat pattern).
+			QUEUE_POLL_TIMEOUT = 30.0  # Rank 0 polls queue every 30 seconds
 
-	logging.info(f"Entering main server loop on rank {global_rank}.")
+			eventlog_process.emit_or_defer_startup_log(
+				lambda r=global_rank: logging.info("Entering main server loop on rank %s.", r)
+			)
 
-	# The abort watchdog is armed with the loop and reacts to the cohort
-	# shutdown flag alone, so arming it here cannot affect serving.
-	_start_shutdown_abort_watchdog(
-		global_rank,
-		shutdown_flag,
-		loop_exited,
-		aborted,
-		teardown_lock=teardown_lock,
-		teardown_state=teardown_state,
-	)
+			# The abort watchdog is armed with the loop and reacts to the cohort
+			# shutdown flag alone, so arming it here cannot affect serving.
+			_start_shutdown_abort_watchdog(
+				global_rank,
+				shutdown_flag,
+				loop_exited,
+				aborted,
+				teardown_lock=teardown_lock,
+				teardown_state=teardown_state,
+			)
+	except BaseException:
+		eventlog_process.discard_deferred_startup_logs(retain_diagnostics=True)
+		raise
+	eventlog_process.flush_deferred_startup_logs(timeout_s=0.05)
+
 	exit_path = EXIT_PATH_SENTINEL
 	try:
 		while True:

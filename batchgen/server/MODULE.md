@@ -248,3 +248,36 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 | Distributed weight store staging, NUMA interleave, `use.lock`, `COMPLETE` publication, and run/resident lifecycle via `DistributedWeightStoreAdapter` | `batchgen/server/weight_store_staging.py` | `process` |
 | Worker supervision, parameter-server and host-KV bootstrap, rollback, restart, and teardown. Parameter server construction lives in `batchgen/models/composition.py` | `batchgen/server/worker_manager.py` | `process` |
 | Node-local worker readiness signaling helpers | `batchgen/server/worker_readiness.py` | `stateless` |
+
+## Decode admission options
+
+`--decode-page-crossing-reserve` accepts 0 (default) or 1. The retired
+`--initial-gpu-page-buffer`, `--extension-gpu-page-buffer` and
+`--decision-frequency-pages` and `--decode-schedule` options are refused with
+a deprecation error before startup. Exact per-step admission is always active.
+
+The live HTTP entrypoint is `python -m batchgen.launch_http_server`. Per-step
+decoding and exact admission are always active; vanilla requires no enable flag.
+Single-rank control is local; multi-rank control uses side-stream NCCL.
+
+`--speculative-algorithm {dflash,dfly,eagle3,mtp}` selects a registered provider.
+Every provider requires `--speculative-num-tokens N`, a positive draft-token
+count excluding the bonus token (maximum verify width is `N + 1`).
+`eagle3` and `dflash` also require `--speculative-draft-model PATH`: a local
+checkpoint directory containing `model.safetensors` and `config.json`, or a
+weights file with adjacent `config.json`. The config must declare
+`hidden_state_layers` and the provider's dimensions; requested depth cannot
+exceed its `max_draft_k` (EAGLE-3) or `block_size - 1` (DFlash).
+
+External providers support GPT-OSS-120B, GLM-5.3 (including FP8), HY4 and
+Kimi-K3.1 (including Pro). Native `mtp` supports GLM-5.3 (including FP8);
+native `dfly` supports HY4. Both use target-checkpoint heads and reject
+`--speculative-draft-model`. Native head weights and capabilities must also
+be present in the target checkpoint.
+
+The parser validates `ServingSpecSettings` through the composition root before
+starting workers. `WorkerManager` propagates the algorithm, checkpoint path,
+draft count and page-crossing reserve into `BatchGenWorkerArgs`; worker startup
+resolves those same settings and exact admission widths before model creation.
+Unsupported combinations and orphan speculative options fail explicitly.
+HTTP requests and the batch scheduler do not override this launch configuration.

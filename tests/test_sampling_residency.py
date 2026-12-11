@@ -21,9 +21,9 @@ What is pinned here:
   silent on the fast path and fail-loud under ``BATCHGEN_DECODE_ASSERT``.
 * **Steady state** -- with nothing changed, repeated steps do no work at all:
   same plan object, same storage, rebuild count unchanged.
-* **The bf16 trap** -- the host-side branch decisions are derived from the
-  *cast* values, so they agree with the device predicates they replace even
-  where rounding moves a value across a predicate boundary.
+* **The bf16 trap** -- sampling parameters and host-side branch decisions
+  retain FP32 precision independently of logits dtype, so rounding cannot
+  disable top-p filtering or turn a positive temperature into zero.
 * **The aliasing invariant** -- ``sample_tokens`` must never write in place to
   the tensors it is handed, because they are now persistent buffers.
 
@@ -73,6 +73,7 @@ def _worker_methods(decode_assert: bool = False):
         [
             "_build_sampling_tensors",
             "_decode_batch_all_greedy",
+            "_sample_token_ids",
             "_select_tokens",
             "_select_tokens_resident",
             "_sample_token_ids",
@@ -133,10 +134,8 @@ def _sequences(params_list, prefix="s"):
 # The parameter matrix
 # --------------------------------------------------------------------------
 
-#: Every shape of `sampling_params` the admission path can produce, including
-#: the falsy-but-present values that pin the `or`-fallback semantics: `.get(k,
-#: default) or default` maps a present `0` / `0.0` / `None` to the default,
-#: which `.get(k, default)` alone does not.
+#: Missing/None fields use defaults; explicit zero top-p is preserved.
+#: Booleans are invalid request values and are covered by rejection tests.
 MATRIX = {
     "all_none": [None, None, None, None],
     "all_empty_dict": [{}, {}, {}, {}],
@@ -169,7 +168,7 @@ MATRIX = {
     "falsy_but_present": [
         {"temperature": 0, "top_p": 0, "top_k": 0},
         {"temperature": None, "top_p": None, "top_k": None},
-        {"temperature": False, "top_p": False, "top_k": False},
+        {"temperature": 1.0, "top_p": 1.0, "top_k": -1},
         {"temperature": 1.0, "top_p": 0.0, "top_k": 0},
     ],
     "some_none_some_params": [
@@ -656,6 +655,25 @@ def test_an_empty_dict_is_params_and_an_absent_dict_is_not():
     assert sampling_params_present(_sequences([None, {}])) is True
 
 
+def test_request_defaults_preserve_zero_top_p_and_clamp_top_k():
+    from batchgen.sampling import MAX_SAMPLING_TOP_K, resolve_request_sampling_params
+
+    assert MAX_SAMPLING_TOP_K == (1 << 63) - 1
+    sequences = _sequences([
+        None, {}, {"temperature": None, "top_p": None, "top_k": None},
+        {"temperature": 1, "top_p": 0, "top_k": -(1 << 100)},
+        {"temperature": 1e-45, "top_p": 0.0, "top_k": 1 << 63},
+        {"temperature": 0.0, "top_p": 1, "top_k": 1 << 100},
+    ])
+    expected = (
+        [0.0, 0.0, 0.0, 1.0, 1e-45, 0.0],
+        [1.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        [0, 0, 0, 0, MAX_SAMPLING_TOP_K, MAX_SAMPLING_TOP_K],
+    )
+    assert resolve_request_sampling_params(sequences) == expected
+    assert resolve_sampling_values(sequences) == expected
+
+
 def test_an_empty_batch_plans_like_the_rebuild():
     worker = FakeWorker(_worker_methods())
     residency = DecodeSamplingResidency(CAPACITY, "cpu")
@@ -671,9 +689,8 @@ def test_an_empty_batch_plans_like_the_rebuild():
 # The bf16 trap: host decisions must agree with the device predicates
 # --------------------------------------------------------------------------
 
-#: Values chosen so the cast moves them across a predicate boundary.
-#: bf16 has 8 mantissa bits, so 0.9999 rounds to 1.0 and a float32 value below
-#: the smallest bf16 subnormal rounds to 0.
+#: Values whose predicates would change if parameters were cast to logits
+#: dtype: bf16 rounds 0.9999 to 1.0 and tiny positive FP32 temperatures to 0.
 CAST_TRAPS = [
     ([1.0, 1.0], [0.9999, 1.0], [0, 0]),
     ([1e-45, 1.0], [1.0, 1.0], [0, 0]),
@@ -686,50 +703,59 @@ CAST_TRAPS = [
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("values", CAST_TRAPS)
-def test_host_decisions_match_the_device_predicates_on_cast_values(values, dtype):
+def test_host_decisions_match_fp32_device_predicates_for_every_logits_dtype(values, dtype):
     temps_f32, top_ps_f32, top_ks = values
     host_temps = torch.tensor(temps_f32, dtype=torch.float32)
     host_top_ps = torch.tensor(top_ps_f32, dtype=torch.float32)
 
-    cast_temps = host_temps.to(dtype)
-    cast_top_ps = host_top_ps.to(dtype)
     decisions = host_decisions_from_cast(
-        cast_temps.tolist(), cast_top_ps.tolist(), top_ks
+        host_temps.tolist(), host_top_ps.tolist(), top_ks
     )
 
+    seqs = _sequences([
+        {"temperature": t, "top_p": p, "top_k": k}
+        for t, p, k in zip(temps_f32, top_ps_f32, top_ks)
+    ])
+    plan = DecodeSamplingResidency(len(seqs), "cpu").plan(
+        seqs, logits=_logits(len(seqs), dtype), membership_epoch=0,
+        row_epoch=0, batch_rows=list(range(len(seqs))),
+    )
+    if not plan.all_greedy:
+        assert plan.decisions == decisions
+        assert plan.temps.dtype == plan.top_ps.dtype == torch.float32
+        assert torch.equal(plan.temps, host_temps)
+        assert torch.equal(plan.top_ps, host_top_ps)
+
     # Exactly the four predicates `sample_tokens` would otherwise reduce.
-    greedy_mask = cast_temps <= 0
+    greedy_mask = host_temps <= 0
     sampling_mask = ~greedy_mask
     assert decisions.any_greedy == bool(greedy_mask.any())
     assert decisions.any_sampling == bool(sampling_mask.any())
     if decisions.any_sampling:
         s_top_ks = torch.tensor(top_ks, dtype=torch.int64)[sampling_mask]
         assert decisions.max_top_k == int(s_top_ks.max().item())
-        assert decisions.needs_top_p == bool((cast_top_ps[sampling_mask] < 1.0).any())
+        assert decisions.needs_top_p == bool((host_top_ps[sampling_mask] < 1.0).any())
     else:
         assert decisions.max_top_k == 0
         assert decisions.needs_top_p is False
 
 
-def test_the_resident_tensors_stay_fp32_so_the_cast_still_happens_at_use():
-    """Storing the tensors pre-cast would change `greedy_mask` and the top_p
-    comparisons from "fp32 value, rounded once at use" to "bf16 value stored".
-    """
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_resident_tensors_and_decisions_keep_fp32_precision(dtype):
+    """Low-precision logits must not round sampling parameters or predicates."""
     worker = FakeWorker(_worker_methods())
     seqs = _sequences([{"temperature": 0.7, "top_p": 0.9999, "top_k": 3}])
     residency = DecodeSamplingResidency(CAPACITY, "cpu")
-    plan = _plan_for(residency, worker, seqs, [0], logits=_logits(1, torch.bfloat16))
+    plan = _plan_for(residency, worker, seqs, [0], logits=_logits(1, dtype))
     assert plan.temps.dtype == torch.float32
     assert plan.top_ps.dtype == torch.float32
     assert plan.top_ks.dtype == torch.int64
     assert plan.temps.tolist() == pytest.approx([0.7])
-    # ... while the decision it publishes is taken on the cast value, which for
-    # bf16 rounds 0.9999 up to 1.0 and therefore disables top_p for that row.
-    assert plan.decisions.needs_top_p is False
-    assert float(torch.tensor([0.9999]).to(torch.bfloat16)[0]) == 1.0
+    assert torch.equal(plan.top_ps, torch.tensor([0.9999], dtype=torch.float32))
+    assert plan.decisions.needs_top_p is True
 
 
-def test_a_dtype_change_rebuilds_the_decisions():
+def test_a_logits_dtype_change_rebuilds_without_changing_fp32_decisions():
     worker = FakeWorker(_worker_methods())
     seqs = _sequences([{"temperature": 1.0, "top_p": 0.9999}])
     rows = [0]
@@ -737,8 +763,55 @@ def test_a_dtype_change_rebuilds_the_decisions():
     fp32 = _plan_for(residency, worker, seqs, rows, logits=_logits(1, torch.float32))
     assert fp32.decisions.needs_top_p is True
     bf16 = _plan_for(residency, worker, seqs, rows, logits=_logits(1, torch.bfloat16))
-    assert bf16.decisions.needs_top_p is False
+    assert bf16.decisions.needs_top_p is True
+    assert bf16.decisions == fp32.decisions
+    assert torch.equal(bf16.temps, fp32.temps)
+    assert torch.equal(bf16.top_ps, fp32.top_ps)
     assert residency.rebuild_count == 2
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_top_p_0999_residency_matches_vanilla_and_speculative_probabilities(monkeypatch, dtype):
+    """Capture actual draw probabilities; token equality alone misses this bug."""
+    import batchgen.sampling as sampling_module
+    from batchgen.speculative.algorithms.common import AlgorithmBase
+
+    worker = FakeWorker(_worker_methods())
+    seqs = _sequences([{"temperature": 1.0, "top_p": 0.999, "top_k": 0}])
+    rows = [0]
+    logits = torch.tensor([[8.0, 0.0, -3.0]], dtype=dtype)
+    residency = DecodeSamplingResidency(1, "cpu")
+    captured = []
+
+    def capture(probs, num_samples=1):
+        assert num_samples == 1
+        captured.append(probs.clone())
+        return probs.argmax(dim=-1, keepdim=True)
+
+    monkeypatch.setattr(torch, "multinomial", capture)
+    monkeypatch.setattr(sampling_module, "_draw_one_per_row", capture)
+    worker._select_tokens(logits, seqs)
+    worker._select_tokens(logits, seqs, residency=residency, batch_rows=rows)
+    assert len(captured) == 2
+    vanilla, resident = captured
+
+    algorithm = AlgorithmBase(sampling="stochastic")
+    algorithm.sampling_parameters = worker._build_sampling_tensors(seqs)
+    speculative = algorithm._probabilities(logits)
+    expected = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+    for probs in (vanilla, resident, speculative):
+        assert probs.dtype == torch.float32
+        assert torch.equal(probs > 0, expected > 0)
+        assert torch.equal(probs, expected)
+
+    plan = _plan_for(residency, worker, seqs, rows, logits=logits)
+    assert plan.temps.dtype == plan.top_ps.dtype == torch.float32
+    assert torch.equal(plan.top_ps, torch.tensor([0.999], dtype=torch.float32))
+    assert plan.top_ps[0] < 1.0
+    assert plan.decisions.needs_top_p is True
+    # The old bf16 host mirror disabled filtering, leaving all tokens possible.
+    assert torch.tensor(0.999, dtype=torch.bfloat16) == 1.0
+    assert torch.all(torch.softmax(logits.float(), dim=-1) > 0)
 
 
 # --------------------------------------------------------------------------
@@ -762,8 +835,8 @@ def test_sample_tokens_never_writes_to_the_tensors_it_is_handed(case):
     temps_f, top_ps_f, top_ks_f = resolve_sampling_values(seqs)
     decisions = attach_row_index(
         host_decisions_from_cast(
-            temps.to(logits.dtype).tolist(),
-            top_ps.to(logits.dtype).tolist(),
+            temps.tolist(),
+            top_ps.tolist(),
             top_ks_f,
         ),
         logits.device,

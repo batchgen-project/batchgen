@@ -26,9 +26,9 @@ _EXT = re.compile(r"^batchgen_kernels\.\w+\._C_\w+$")
 
 # The model packages that implement each contract's generation path.
 _MODEL_PACKAGES = {
+    "gpt_oss": ("batchgen.models.openai.gpt_oss_120b",),
     "hy_v4_vl": ("batchgen.models.hy.hy_v4",),
     "hy_v4_flash": ("batchgen.models.hy.hy_v4_flash",),
-    "gpt_oss": ("batchgen.models.openai.gpt_oss_120b",),
     "glm_moe_dsa": ("batchgen.models.glm.glm5",),
     "glm_moe_dsa_5_2": ("batchgen.models.glm.glm5",),
     "glm_moe_dsa_5_3": ("batchgen.models.glm.glm5",),
@@ -72,10 +72,17 @@ _K31_ONLY_INDEXER = {
     "batchgen_kernels.attention._C_fused_indexer_k_norm_rope_write_fp8",
     "batchgen_kernels.attention._C_dsa_fast_topk",
 }
+# The default contracts below are Hopper contracts. This separately versioned
+# kernel is selected only by arch_major == 10; test its Blackwell contract too.
+_BLACKWELL_NORM_QUANT = {"batchgen_kernels.attention._C_add_rmsnorm_fp8_quant_ue8m0"}
 _OFF_PATH = {
-    # A49B uses the page-split writer and scorer from the shared DSA package.
-    # Its indexer applies tail RoPE and does not call the GLM projection/writers.
+    "glm_moe_dsa": _BLACKWELL_NORM_QUANT,
+    "glm_moe_dsa_5_2": _BLACKWELL_NORM_QUANT,
+    "glm_moe_dsa_5_3": _BLACKWELL_NORM_QUANT,
+    # HY4 uses its own projections and no Hadamard transform; these are
+    # GLM-only exports of the shared DSA package, as for Kimi-K3.1.
     "hy_v4_vl": _GLM5_ONLY_INDEXER,
+    "hy_v4_flash": _GLM5_ONLY_INDEXER,
     "kimi_linear": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER,
     "kimi_k3": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER,
     "kimi_k31": _GLM5_ONLY_INDEXER,
@@ -234,7 +241,10 @@ def _run_with_device(monkeypatch, model_type, capability):
     monkeypatch.setattr(preflight, "_resolve_model_type", lambda _: model_type)
     monkeypatch.setattr(preflight, "_check_tokenizer", lambda _: None)
     monkeypatch.setattr(preflight, "_check_core_engine", lambda: None)
-    monkeypatch.setattr(preflight, "_check_deepgemm", lambda: None)
+    monkeypatch.setattr(preflight, "_check_deepgemm", lambda required_symbols: None)
+    # Version acceptance is covered by test_flashinfer_runtime_version; this
+    # fixture substitutes imports to exercise the extension-selection contract.
+    monkeypatch.setattr(preflight, "check_flashinfer_version", lambda module: None)
     monkeypatch.setattr(preflight, "_check_ucx", lambda _: None)
     monkeypatch.setattr(preflight, "_batchgen_root", lambda: site)
     monkeypatch.setattr(preflight.torch.cuda, "is_available", lambda: capability is not None)
@@ -267,6 +277,26 @@ def test_non_hopper_device_skips_only_hopper_extensions(monkeypatch):
     assert "batchgen_kernels.moe._C_mxfp4_dequant_cute" in imported
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("model_type", sorted(preflight._BLACKWELL_CONTRACTS))
+def test_blackwell_imports_selected_extensions(monkeypatch, model_type, capability):
+    imported = _run_with_device(monkeypatch, model_type, capability)
+    contract = preflight._contract_for_capability(model_type, capability)
+    assert set(contract.modules) <= set(imported)
+    assert {name for name in imported if _EXT.match(name)} == set(contract.extensions)
+    assert "flash_attn_interface" not in imported
+    assert "batchgen_kernels.attention._C_gqa_mha_decode_bf16" not in imported
+
+
+@pytest.mark.parametrize("model_type", ["gpt_oss", "hy_v4_vl", "glm_moe_dsa_5_3"])
+def test_blackwell_checks_deepgemm(monkeypatch, model_type):
+    _run_with_device(monkeypatch, model_type, (10, 3))
+    calls = []
+    monkeypatch.setattr(preflight, "_check_deepgemm", lambda symbols: calls.append(symbols))
+    preflight.run_runtime_preflight(SimpleNamespace(model="m"))
+    assert calls == [preflight._BLACKWELL_CONTRACTS[model_type].deepgemm_symbols]
+
+
 def test_missing_moe_extension_fails_preflight(monkeypatch):
     """The GLM-5.3 MoE GEMM extension missing from a Hopper build is refused."""
 
@@ -279,3 +309,11 @@ def test_missing_moe_extension_fails_preflight(monkeypatch):
     monkeypatch.setattr(preflight, "_import_required", broken)
     with pytest.raises(preflight.RuntimePreflightError, match="_C_fp8_blockwise_gemm"):
         preflight.run_runtime_preflight(SimpleNamespace(model="zai-org/GLM-5.3-FP8"))
+
+
+def test_blackwell_norm_quant_is_required_only_on_blackwell():
+    for capability in ((10, 0), (10, 3)):
+        contract = preflight._contract_for_capability("glm_moe_dsa_5_3", capability)
+        assert _BLACKWELL_NORM_QUANT <= set(contract.extensions)
+    hopper = preflight._contract_for_capability("glm_moe_dsa_5_3", (9, 0))
+    assert not _BLACKWELL_NORM_QUANT & set(hopper.extensions)

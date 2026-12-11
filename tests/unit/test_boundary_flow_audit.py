@@ -49,6 +49,7 @@ def _state(*, rank=0, completed=False, decoded=10, extra_gpu=0, gpu_pages=4,
         "decoded_length": decoded,
         "additional_pages_needed": extra_gpu,
         "gpu_pages_allocated": gpu_pages,
+        "exclusive_gpu_pages": gpu_pages,
         "host_pages_allocated": host_pages,
         "host_owned_pages": host_pages,
         "kda_record_pages": 0,
@@ -135,29 +136,33 @@ def test_gpu_extension_is_paid_for_by_on_hold_rows_pages():
     assert need <= 1 + freed       # covered once the on-hold row's pages return
 
 
-def test_gpu_extension_and_load_do_not_use_completed_rows_gpu_pages():
-    """Not a dependency: the GPU budget ignores pages completed rows free."""
+def test_gpu_extension_and_load_credit_only_completed_exclusive_pages():
+    """Only physical pages guaranteed to be freed may pay for a new load."""
     candidates = {"waiting": {"pages_needed": 2, "assigned_rank": 0,
                               "decode_dp_group": None, "status": "PREFILLED",
                               "decoded_length": 0}}
     state = {"done": _state(completed=True, gpu_pages=4), "stay": _state()}
     plan = _decide(state, gpu_free=0, candidates=candidates)
-    assert plan.new_load_uuids == []      # 4 pages are about to be freed, unused
-    roomy = _decide(state, gpu_free=2, candidates=candidates)
-    assert roomy.new_load_uuids == ["waiting"]
+    assert plan.new_load_uuids == ["waiting"]
+    # The same logical allocation cannot be credited when its pages are shared.
+    state["done"]["exclusive_gpu_pages"] = 0
+    assert _decide(state, gpu_free=0, candidates=candidates).new_load_uuids == []
+    assert _decide(state, gpu_free=2, candidates=candidates).new_load_uuids == ["waiting"]
 
 
-def test_load_budget_is_free_pages_minus_extension_only():
-    """Loads come after extensions and never count on-hold frees."""
+def test_load_budget_is_physical_free_plus_exclusive_release_minus_extension():
+    """Released exclusive pages pay for extension first, then the new load."""
     candidates = {"waiting": {"pages_needed": 3, "assigned_rank": 0,
                               "decode_dp_group": None, "status": "PREFILLED",
                               "decoded_length": 0}}
     state = {"a": _state(extra_gpu=2, gpu_pages=4, decoded=1),
              "b": _state(extra_gpu=2, gpu_pages=4, decoded=2)}
     plan = _decide(state, gpu_free=1, candidates=candidates)
-    # After execution 1 + 4 - 2 = 3 pages are free, enough for the candidate,
-    # but the plan budgets 1 - 2 and loads nothing.
-    assert plan.onhold_uuids == ["a"] and plan.new_load_uuids == []
+    # 1 free + 4 exclusive released - 2 extended = 3 available for the load.
+    assert plan.onhold_uuids == ["a"] and plan.new_load_uuids == ["waiting"]
+    candidates["waiting"]["pages_needed"] = 4
+    short = _decide(state, gpu_free=1, candidates=candidates)
+    assert short.onhold_uuids == ["a"] and short.new_load_uuids == []
 
 
 # ---------------------------------------------------------------- Part B
@@ -494,7 +499,8 @@ def test_the_boundary_mirror_copies_page_tables_and_nothing_else():
     """
     assert _calls(_BOUNDARY, "_mirror_group_host_kv") == []
     call = _calls(_BOUNDARY, "_mirror_group_host_page_tables")[0]
-    assert len(call.args) == 2 and not call.keywords
+    assert len(call.args) == 2
+    assert {kw.arg for kw in call.keywords} <= {None, "deadline_check", "shutdown_probe"}
     assert ast.unparse(call.args[0]) == "ctx"
 
     mirror = next(node for name, node in _INDEX["_mirror_group_host_page_tables"]
@@ -550,13 +556,16 @@ range add discard pop update join split format warning info debug error
 exception perf_counter tensor item barrier all_reduce all_gather_object
 broadcast_object_list synchronize RuntimeError ValueError KeyError TypeError
 Transition TransitionPlan BoundaryDecisions next iter startswith endswith copy
-extend remove clear count wait print type repr abs any all ceil""".split())
+extend remove clear count wait print type repr abs any all ceil decode start write""".split())
 
 #: Known name collisions: the carry-out's call resolves to exactly this file.
 #: `update_batch_status` is imported into `batchgen_worker.py` from the
 #: admission package; the server-process `BatchStorage` method of the same
 #: name is a different object on a different process.
-_PINNED = {"update_batch_status": "batchgen/worker/admission/plan.py"}
+_PINNED = {
+    "update_batch_status": "batchgen/worker/admission/plan.py",
+    "metadata": "batchgen/trajectory_book.py",
+}
 
 #: Status-keyed accessors and status-dependent methods of
 #: `SequenceEntry`/`SequenceBatch`; a call to one is a status read.

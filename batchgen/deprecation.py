@@ -1,9 +1,9 @@
-"""The single place the /v1/inference deprecation is spelled out.
+"""Shared errors for removed public serving interfaces.
 
 Three modules must agree on this text and cannot import one another:
 `batchgen_client` (requests), `server/http_server` (FastAPI + pydantic) and
-`batchgen_worker` (torch). A module that imports nothing at all is the only
-seam the three of them can share.
+`batchgen_worker` (torch). Only device-independent leaf contracts are imported, so the three can
+share the same refusal text without loading one another.
 """
 
 LEGACY_INFERENCE_ERROR_CODE = "legacy_inference_deprecated"
@@ -23,3 +23,14 @@ class LegacyInferenceDeprecated(RuntimeError):
     def __init__(self, message: str = LEGACY_INFERENCE_MESSAGE) -> None:
         super().__init__(message)
         self.code = LEGACY_INFERENCE_ERROR_CODE
+
+
+# Decode contracts are a cross-cutting leaf shared with SequenceEntry and
+# worker startup. Re-export the public refusal here alongside serving errors.
+from batchgen.contracts.decode_step import (  # noqa: F401
+    LEGACY_DECODE_OPTIONS,
+    LEGACY_DECODE_SCHEDULE_ERROR_CODE,
+    LEGACY_DECODE_SCHEDULE_MESSAGE,
+    LegacyDecodeScheduleDeprecated,
+    reject_legacy_decode_options,
+)

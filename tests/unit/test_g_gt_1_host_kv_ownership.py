@@ -549,7 +549,6 @@ def _selection_request(attn_tp_size, monkeypatch):
             "PrefillCandidate": lambda **kw: SimpleNamespace(**kw),
             "PrefillSelectionRequest": lambda **kw: SimpleNamespace(**kw),
             "SequenceStatus": SimpleNamespace(EVICTED="EVICTED"),
-            "_sequence_module": SimpleNamespace(INITIAL_GPU_PAGE_BUFFER=2),
         },
     )
     seq = SimpleNamespace(

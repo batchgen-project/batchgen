@@ -72,7 +72,9 @@ PAGE = SequenceEntry.PAGE_SIZE
 class _Worker:
     """Owner rank 0 of a one-rank pool worker whose core is already built."""
 
-    DECISION_INTERVAL = _sequence_module.DECISION_FREQUENCY_PAGES * PAGE
+    PAGE_SIZE = PAGE
+    max_step_tokens = 1
+    crossing_reserve_pages = 0
     world_size = 1
     rank = 0
     local_rank = 0

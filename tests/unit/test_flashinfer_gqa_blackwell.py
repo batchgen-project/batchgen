@@ -251,6 +251,178 @@ def test_hopper_retains_fa_dispatch(monkeypatch, phase):
     assert calls[0]['causal'] is True
 
 
+def test_hy4_dense_prefill_asymmetric_heads_and_natural_lse(monkeypatch, flashinfer_mock):
+    import math
+    from types import SimpleNamespace
+    from batchgen.models.hy.hy_v4 import serving_attn
+
+    module = SimpleNamespace(num_heads=2, config=SimpleNamespace(kv_lora_rank=8),
+        qk_rope_head_dim=64, qk_nope_head_dim=128, v_head_dim=128,
+        softmax_scale=0.125, kv_b_proj=torch.nn.Linear(8, 2 * 256, bias=False))
+    cu = torch.tensor([0, 2, 3], dtype=torch.int32)
+    plan = fi.prepare_ragged(cu, cu, num_q_heads=2, num_kv_heads=2,
+        head_dim_qk=192, head_dim_vo=128, dtype=torch.float32, device='cpu', softmax_scale=0.125)
+    seen = []
+    def finish(module, out, lse, hidden):
+        seen.append((out, lse))
+        return out
+    monkeypatch.setattr(serving_attn, 'finish_dense_with_sink', finish)
+    with monkeypatch.context() as m:
+        _forbid_host_reads(m)
+        out = serving_attn.prefill_dense_varlen_mla(module, torch.zeros(3, 8),
+            torch.zeros(3, 2, 128), torch.zeros(3, 2, 64), torch.zeros(3, 72), cu, 2,
+            flashinfer_plan=plan)
+    assert out.shape == (3, 2, 128)
+    q, k, v, want_lse = plan.wrapper.runs[0]
+    assert q.shape[-1] == k.shape[-1] == 192 and v.shape[-1] == 128
+    assert want_lse
+    torch.testing.assert_close(seen[0][1], (torch.arange(6).reshape(3, 2) / 4 * math.log(2)).T.contiguous())
+
+
+@pytest.fixture
+def model_planning(monkeypatch, flashinfer_mock):
+    from types import SimpleNamespace
+    from batchgen.models import attention_plans as ap
+    from batchgen.models.wrappers import phase_state
+
+    class Attention:
+        def __init__(self, window):
+            self.sliding_window = window
+            self.num_heads, self.num_kv_heads, self.head_dim, self.scale = 4, 2, 8, 0.25
+        @classmethod
+        def current_phase_state(cls):
+            return phase_state.get_phase_state(cls)
+        @classmethod
+        def bind_step_state(cls, **fields):
+            phase_state.bind_step(cls, **fields)
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=Attention(128 if i % 2 == 0 else None)) for i in range(36)])
+    ps = Attention.current_phase_state()
+    table = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
+    manager = SimpleNamespace(config=SimpleNamespace(page_size_tokens=4),
+                              export_cpu_page_table=lambda ids: table,
+                              get_active_page_table=lambda ids: table)
+    ps.gpu_paged_kv_manager = manager
+    ps.cur_batch = [8, 9]
+    return ap, model, ps, manager
+
+
+def test_model_prepares_two_plans_before_decode_and_verify_layers(model_planning, flashinfer_mock):
+    from types import SimpleNamespace
+    ap, model, ps, manager = model_planning
+    ps.phase = 'decode'
+    ps.cache_seqlens_cpu = (5, 0)
+    ps.cache_seqlens = torch.tensor([5, 0], dtype=torch.int32)
+    ap.prepare_gqa(model, device='cpu', dtype=torch.float32, batch=2, query_length=1)
+    assert len(flashinfer_mock) == 2
+    assert set(ps.flashinfer_plans) == {None, 128}
+    assert sum(len(w.plans) for w in flashinfer_mock) == 2
+    previous = ps.flashinfer_plans.copy()
+    ps.cache_seqlens_cpu = (6, 0)
+    ps.cache_seqlens = torch.tensor([6, 0], dtype=torch.int32)
+    ap.prepare_gqa(model, device='cpu', dtype=torch.float32, batch=2, query_length=1)
+    assert all(ps.flashinfer_plans[k] is previous[k] for k in previous)
+    assert sum(len(w.plans) for w in flashinfer_mock) == 2
+    context = SimpleNamespace(primary=manager, view=SimpleNamespace(
+        plan=SimpleNamespace(batch_key=(8, 9), ctx_upper=(5, 6), kv_token_budgets=(8, 8)),
+        state=SimpleNamespace(cache_seqlens=torch.tensor([4, 5], dtype=torch.int32)),
+        write_widths=torch.tensor([2, 0], dtype=torch.int32)))
+    ap.prepare_gqa(model, device='cpu', dtype=torch.float32, batch=2, query_length=3, verify_context=context)
+    assert sum(len(w.plans) for w in flashinfer_mock) == 4
+    for plan in ps.flashinfer_plans.values():
+        torch.testing.assert_close(plan.valid_queries, torch.tensor([True, True, True, False, False, False]))
+        torch.testing.assert_close(plan.metadata[2], torch.tensor([1, 2, 2, 1, 1, 1], dtype=torch.int32))
+
+
+@pytest.mark.parametrize('pooled', [False, True])
+def test_model_prefill_prepares_once_per_window(model_planning, flashinfer_mock, pooled):
+    from types import SimpleNamespace
+    ap, model, ps, _ = model_planning
+    ps.phase = 'prefill'
+    ps.prepack_mode = True
+    ps.prepack_seq_lengths = [2, 3]
+    if pooled:
+        ps.prefill_pool = SimpleNamespace(page_tokens=4)
+        ps.prefill_pool_batch = SimpleNamespace(row_bounds=(0, 2, 5),
+            page_table_cpu=torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
+            cache_seqlens_cpu=torch.tensor([5, 7], dtype=torch.int32))
+    ap.prepare_gqa(model, device='cpu', dtype=torch.float32, batch=1, query_length=5)
+    assert len(flashinfer_mock) == 2
+    assert all(len(w.plans) == 1 for w in flashinfer_mock)
+    assert all(p.kind == ('paged' if pooled else 'ragged') for p in ps.flashinfer_plans.values())
+
+
+def test_graph_capacity_plans_retained_per_bucket_and_refreshed_without_planning(monkeypatch, model_planning, flashinfer_mock):
+    ap, model, _, _ = model_planning
+    cache = {}
+    args = dict(attentions=[layer.self_attn for layer in model.layers], max_pages=3, page_size=4, device='cpu', cache=cache)
+    plans = ap.prepare_decode_graph_plans(batch=2, **args)
+    ap.prepare_decode_graph_plans(batch=4, **args)
+    assert len(flashinfer_mock) == 4
+    assert ap.prepare_decode_graph_plans(batch=2, **args) is plans
+    for field in ('workspace', '_int_workspace_buffer', '_pin_memory_int_workspace_buffer'):
+        buffers = [getattr(w, field) for w in flashinfer_mock]
+        assert len({buffer.data_ptr() for buffer in buffers}) == 4
+        for w, buffer in zip(flashinfer_mock, buffers):
+            assert buffer.flatten()[0] == w.marker
+    addresses = {window: tuple(t.data_ptr() for t in p.metadata) for window, p in plans.items()}
+    table = torch.tensor([[2, 3, -1], [-1, -1, -1]], dtype=torch.int32)
+    with monkeypatch.context() as m:
+        forbidden = _forbid_host_reads(m)
+        for plan in plans.values():
+            m.setattr(plan.wrapper, 'plan', forbidden)
+            plan.refresh_paged(table, torch.tensor([5, 0], dtype=torch.int32))
+    for plan in plans.values():
+        torch.testing.assert_close(plan.metadata[0], torch.tensor([0, 2, 3], dtype=torch.int32))
+        torch.testing.assert_close(plan.valid_queries, torch.tensor([True, False]))
+    assert addresses == {window: tuple(t.data_ptr() for t in p.metadata) for window, p in plans.items()}
+
+
+def test_decode_plan_survives_local_retirement_and_page_crossing(model_planning, flashinfer_mock, monkeypatch):
+    ap, model, ps, manager = model_planning
+    ps.phase = 'decode'
+    manager.export_cpu_page_table = lambda ids: torch.arange(len(ids) * 3, dtype=torch.int32).reshape(len(ids), 3)
+    manager.get_active_page_table = manager.export_cpu_page_table
+    for rows, length in ((4, 3), (4, 5), (3, 7), (3, 9), (0, 9)):
+        ps.cur_batch = tuple(range(rows))
+        ps.cache_seqlens_cpu = (length,) * rows
+        ps.cache_seqlens = torch.full((rows,), length, dtype=torch.int32)
+        before = ps.flashinfer_plans or {}
+        ap.prepare_gqa(model, device='cpu', dtype=torch.float32, batch=rows, query_length=1)
+        if rows == 0:
+            assert ps.flashinfer_plans is before
+            continue
+        plans = ps.flashinfer_plans
+        assert plans[None].wrapper.workspace is not plans[128].wrapper.workspace
+        with monkeypatch.context() as m:
+            forbidden = _forbid_host_reads(m)
+            for window, plan in plans.items():
+                m.setattr(plan.wrapper, 'plan', forbidden)
+                fi.paged(torch.zeros(rows, 1, 4, 8), torch.zeros(12, 4, 2, 8),
+                         torch.zeros(12, 4, 2, 8), flashinfer_plan=plan,
+                         softmax_scale=0.25, sliding_window=window)
+        for window, plan in plans.items():
+            assert len(plan.wrapper.plans) == 1
+            if window in before and before[window].signature == plan.signature:
+                assert plan is before[window]
+    assert len(flashinfer_mock) == 4
+
+
+def test_cpu_page_table_uses_allocator_order_without_device_reads(monkeypatch):
+    from types import SimpleNamespace
+    from tests.test_gpu_page_table_stability import GPUPagedKVCacheManager
+
+    states = {9: SimpleNamespace(pages=torch.tensor([4, 1])),
+              3: SimpleNamespace(pages=torch.tensor([7]))}
+    manager = SimpleNamespace(_ensure_initialized=lambda: None,
+        _gpu_page_table_manager=SimpleNamespace(gpu_table=torch.empty(2, 3, device='meta')),
+        _get_sequence_state=states.__getitem__)
+    with monkeypatch.context() as m:
+        _forbid_host_reads(m)
+        table = GPUPagedKVCacheManager.export_cpu_page_table(manager, [3, 9])
+    assert table.device.type == 'cpu'
+    torch.testing.assert_close(table, torch.tensor([[7, -1, -1], [4, 1, -1]], dtype=torch.int32))
+
+
 @pytest.fixture
 def mla_flashinfer_mock(monkeypatch, flashinfer_mock):
     import sys
@@ -298,6 +470,21 @@ def test_mla_cpu_plan_reuse_run_only_and_lse(monkeypatch, mla_flashinfer_mock):
     planned, options = mla_flashinfer_mock[0]
     torch.testing.assert_close(planned[3], torch.tensor([65, 1], dtype=torch.int32))
     assert options['causal'] is True
+
+
+def test_mla_model_plans_before_layer_loop(model_planning, mla_flashinfer_mock):
+    from types import SimpleNamespace
+    ap, model, ps, _ = model_planning
+    ps.phase, ps.max_seqlen = 'decode', 8
+    ps.cache_seqlens_cpu = (5, 8)
+    attn = model.layers[0].self_attn
+    attn.phase_state = ps
+    attn.module = SimpleNamespace(num_heads=8, qk_rope_head_dim=64, softmax_scale=0.125,
+                                 config=SimpleNamespace(kv_lora_rank=512))
+    model.config = SimpleNamespace(index_topk=128)
+    ap.prepare_mla_decode(model, device='cpu', dtype=torch.bfloat16)
+    assert len(mla_flashinfer_mock) == 1
+    assert set(ps.flashinfer_plans) == {'dense_mla_decode'}
 
 
 def test_graph_dense_prefix_selection_is_device_only(monkeypatch):

@@ -113,7 +113,7 @@ def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
     assert worker._deferred_kv_batch is None
 
 
-def test_effective_host_chunk_covers_one_decode_decision_interval():
+def test_effective_host_chunk_covers_the_exact_step_runway():
     """Host growth is planned before forward, never after a sample."""
     source = _worker_method("_get_effective_chunk_size")
     class _Entry:
@@ -128,8 +128,11 @@ def test_effective_host_chunk_covers_one_decode_decision_interval():
         adaptive_chunk_sizer=None,
         host_kv_chunk_size=64,
         max_decoding_length=8192,
-        DECISION_INTERVAL=128,
+        PAGE_SIZE=64,
+        max_step_tokens=1,
     )
+    assert namespace["_get_effective_chunk_size"](worker) == 64
+    worker.max_step_tokens = 25
     assert namespace["_get_effective_chunk_size"](worker) == 128
 
     full_source = WORKER.read_text()
@@ -215,35 +218,32 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
     tree = ast.parse(source)
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
 
-    token_copy = next(
-        node
-        for node in calls
-        if isinstance(node.func, ast.Attribute)
-        and node.func.attr == "copy_"
-        and ast.unparse(node.func.value).startswith("new_tokens_pinned[")
-    )
-    token_record = next(
-        node
-        for node in calls
-        if ast.unparse(node.func) == "new_tokens_ready.record"
-    )
-    kv_launch = next(
-        node
-        for node in calls
-        if ast.unparse(node.func) == "flush_deferred_kv_to_host"
-        and node.lineno > token_record.lineno
-    )
-    token_wait = next(
-        node
-        for node in calls
-        if ast.unparse(node.func) == "wait_decode_tokens"
-    )
-    assert [ast.unparse(arg) for arg in token_wait.args] == ["new_tokens_ready"]
+    launches = [n for n in calls if ast.unparse(n.func) == "readback_ring.launch"]
+    assert len(launches) == 2  # count-free vanilla or count-aware verify, exclusive branches
+    kv_launch, = [n for n in calls if ast.unparse(n.func) == "flush_deferred_kv_to_host"]
+    token_wait, = [n for n in calls
+                   if ast.unparse(n.func) == "finish_deferred_decode_step"]
+    assert max(n.lineno for n in launches) < token_wait.lineno < kv_launch.lineno
+    assert "torch.cuda.synchronize" not in source
+    assert ".synchronize()" not in source
 
-    assert token_copy.lineno < token_record.lineno < kv_launch.lineno < token_wait.lineno
-    hot_path = "\n".join(source.splitlines()[token_copy.lineno - 1 : token_wait.end_lineno])
-    assert "torch.cuda.synchronize" not in hot_path
-    assert "current_stream(torch_device).synchronize" not in hot_path
+    ring_tree = ast.parse((ENGINE.parent / "deferred_readback.py").read_text())
+    launch = next(n for n in ast.walk(ring_tree) if isinstance(n, ast.FunctionDef)
+                  and n.name == "launch")
+    copies = [n for n in ast.walk(launch) if isinstance(n, ast.Call)
+              and isinstance(n.func, ast.Attribute) and n.func.attr == "copy_"]
+    record, = [n for n in ast.walk(launch) if isinstance(n, ast.Call)
+               and ast.unparse(n.func) == "self._events[slot].record"]
+    assert copies and all(n.lineno < record.lineno for n in copies)
+    assert all(any(k.arg == "non_blocking" and ast.unparse(k.value) == "True"
+                   for k in n.keywords) for n in copies)
+    finish = ast.parse(_worker_method("_finish_deferred_decode_step"))
+    wait, = [n for n in ast.walk(finish) if isinstance(n, ast.Call)
+             and ast.unparse(n.func) == "self._wait_decode_tokens"]
+    assert [ast.unparse(arg) for arg in wait.args] == ["ring.event(step.slot)"]
+    read, = [n for n in ast.walk(finish) if isinstance(n, ast.Call)
+             and ast.unparse(n.func) == "ring.read_tokens_and_counts"]
+    assert wait.lineno < read.lineno
 
     # The helper waits for the event it was handed and for nothing else: no
     # device-wide sync, no stream sync, no other event.
@@ -254,7 +254,7 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
         if isinstance(node, ast.Call)
         and ast.unparse(node.func).endswith((".synchronize", ".query"))
     )
-    assert waits == ["event.query", "event.query", "event.synchronize"]
+    assert waits == ["event.query", "event.query", "event.query"]
     assert "torch.cuda" not in helper
     assert "current_stream" not in helper
 

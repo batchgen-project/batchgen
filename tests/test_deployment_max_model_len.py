@@ -249,6 +249,7 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
     # them; this fake applies them in the worker delegator's order (the
     # delegator's own binding is pinned in tests/worker/test_kv_capacity_context.py).
     worker = SimpleNamespace(
+        _spec_settings=None,
         model_context_length=1024,
         engine_config=SimpleNamespace(Basic_Config=SimpleNamespace()),
         _deployment_length_verified=False,
@@ -301,6 +302,8 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
 def test_pre_readiness_sizing_freezes_the_pool_in_every_mode(persistent):
     events = []
     worker = SimpleNamespace(
+        _spec_settings=None,
+        enable_prefix_cache=False,
         _startup_phase=lambda name: nullcontext(), _core_initialized=False,
         _gpu_kv_cached_pool_gb=None, _gpu_kv_sizing_provisional=True,
         model_context_length=129, comm=object(),
@@ -367,6 +370,7 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
         worker._graph.decode_graph_captures += 1
         worker._graph.cuda_graph_manager = object()
     worker = SimpleNamespace(
+        _spec_settings=None,
         rank=0, comm=None, parallel_manager=SimpleNamespace(decode_instance=None),
         _transition_phase=lambda key, **kwargs: (events.append(key.phase) or True, False),
         set_phase=lambda phase: None, _install_prefill_weight_copy_pipeline=lambda _: None,

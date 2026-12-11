@@ -5,7 +5,9 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": 'FastAPI HTTP server exposing OpenAI-compatible batch, turn, admin debug-state, and health endpoints.',
     "state_lifetime": 'process',
-    "owned_mutable_state": ('app.state',),
+    "owned_mutable_state": (
+        'app.state', '_shutdown_log_threads', '_shutdown_log_lock',
+    ),
     "allowed_collaborators": (
         'batchgen.config.model_registry',
         'batchgen.deprecation',
@@ -22,18 +24,19 @@ MODULE_CONTRACT = {
 
 import asyncio
 import hashlib
-import json
 import logging
 import re
+import sys
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import uvicorn
 import uvloop
+from uvicorn.main import STARTUP_FAILURE
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -67,7 +70,13 @@ from batchgen.deprecation import (
     LEGACY_INFERENCE_MESSAGE,
 )
 from batchgen.server.health import ServerHealthState
-from batchgen.eventlog.process import exit_process
+from batchgen.eventlog.process import (
+    record_exit,
+    last_recorded_exit_code,
+    install_bounded_exit_finalizer,
+    normalize_exit_code,
+    normalize_failure_exit_code,
+)
 from batchgen.server.restart_coordinator import PeerRestartError
 from batchgen.server.server_args import (
     ServerArgs,
@@ -83,6 +92,50 @@ logger = logging.getLogger(__name__)
 # request but a worker restart is short; a restart is cancelled here and
 # aborted by WorkerManager.stop() at its next phase boundary.
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 5
+_SHUTDOWN_LOG_TIMEOUT_S: float = 0.25
+_SHUTDOWN_HARD_EXIT_TIMEOUT_S: float = _GRACEFUL_SHUTDOWN_TIMEOUT_S + 10.0
+_SHUTDOWN_ESCALATION_POLL_S: float = 0.2
+
+_shutdown_log_threads: list[threading.Thread] = []
+_shutdown_log_lock = threading.Lock()
+
+
+def _emit_shutdown_log(
+    fn: Callable[[], None], *, timeout: Optional[float] = None,
+) -> bool:
+    """Bound shutdown logging, including contention for the thread registry.
+
+    Log daemons never own the registry lock. Concurrent callers skip logging
+    when it is busy or two previous calls are still running.
+    """
+    try:
+        if not _shutdown_log_lock.acquire(blocking=False):
+            return False
+        try:
+            _shutdown_log_threads[:] = [
+                thread for thread in _shutdown_log_threads if thread.is_alive()
+            ]
+            if len(_shutdown_log_threads) >= 2:
+                return False
+
+            def run() -> None:
+                try:
+                    fn()
+                except BaseException:
+                    # A failing sink cannot safely report its own failure.
+                    pass
+
+            thread = threading.Thread(target=run, name="shutdown-log", daemon=True)
+            _shutdown_log_threads.append(thread)
+            thread.start()
+        finally:
+            _shutdown_log_lock.release()
+        thread.join(timeout=timeout if timeout is not None else _SHUTDOWN_LOG_TIMEOUT_S)
+        return not thread.is_alive()
+    except BaseException:
+        # Logging must not interrupt teardown, even if thread startup fails.
+        return False
+
 
 # Routes that read or change batch state. Only global rank 0, which runs on node
 # 0, reads the request queue, so a batch accepted by any other node's server is
@@ -206,46 +259,46 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        e2e_start = time.monotonic()
-        validate_shared_runtime_capability(server_args)
-        # A previous server process may have died with batches still active in
-        # the shared storage; fail them now so their input files are reusable.
-        storage = StorageManager(server_args.storage_path)
-        # Only node 0 owns batch state: every other node refuses the batch
-        # routes, so it never writes a batch. Its recovery sweep would instead
-        # fail node 0's live batches whenever the nodes share a storage path,
-        # and the ownership flock does not exclude across nodes on a network
-        # filesystem.
-        if server_args.node_rank == 0:
-            # Exclusive cross-process ownership first: recovery must never
-            # fail batches that belong to a live server sharing this path.
-            storage.acquire_storage_ownership()
-            orphaned = storage.fail_orphaned_batches(
-                server_args.incremental_output_dir
-            )
-            if orphaned:
-                logger.warning(
-                    "Failed %d batch(es) left active by a previous server "
-                    "process: %s",
-                    len(orphaned), orphaned,
-                )
-        initial_debug_state = (
-            DEBUG_KEY_REGISTRY.empty.changed(set={"prefix_cache_debug_stats": True})
-            if server_args.prefix_cache_debug_stats
-            else DEBUG_KEY_REGISTRY.empty
-        )
-        worker = WorkerManager(
-            server_args,
-            worker_exit_state=worker_exit_state,
-            debug_state=initial_debug_state,
-        )
-        app.state.server_args = server_args
-        app.state.worker = worker
+        worker = None
         scheduler = None
         scheduler_started = False
         try:
-            worker._acquire_runtime_admission()
+            e2e_start = time.monotonic()
+            validate_shared_runtime_capability(server_args)
+            # A previous server process may have died with batches still active in
+            # the shared storage; fail them now so their input files are reusable.
             storage = StorageManager(server_args.storage_path)
+            # Only node 0 owns batch state: every other node refuses the batch
+            # routes, so it never writes a batch. Its recovery sweep would instead
+            # fail node 0's live batches whenever the nodes share a storage path,
+            # and the ownership flock does not exclude across nodes on a network
+            # filesystem.
+            if server_args.node_rank == 0:
+                # Exclusive cross-process ownership first: recovery must never
+                # fail batches that belong to a live server sharing this path.
+                storage.acquire_storage_ownership()
+                orphaned = storage.fail_orphaned_batches(
+                    server_args.incremental_output_dir
+                )
+                if orphaned:
+                    _emit_shutdown_log(lambda: logger.warning(
+                        "Failed %d batch(es) left active by a previous server "
+                        "process: %s",
+                        len(orphaned), orphaned,
+                    ))
+            initial_debug_state = (
+                DEBUG_KEY_REGISTRY.empty.changed(set={"prefix_cache_debug_stats": True})
+                if server_args.prefix_cache_debug_stats
+                else DEBUG_KEY_REGISTRY.empty
+            )
+            worker = WorkerManager(
+                server_args,
+                worker_exit_state=worker_exit_state,
+                debug_state=initial_debug_state,
+            )
+            app.state.server_args = server_args
+            app.state.worker = worker
+            worker._acquire_runtime_admission()
             scheduler = BatchScheduler(storage, worker, server_args)
             worker.set_lifecycle_hooks(
                 quiesce=scheduler.quiesce,
@@ -286,32 +339,38 @@ def create_app(
                 max_context_length=scheduler.max_model_len,
                 max_model_len=scheduler.max_model_len,
             )
-            health_state.mark_startup_complete()
             e2e_elapsed = time.monotonic() - e2e_start
-            logger.info(
+            _emit_shutdown_log(lambda: logger.info(
                 "[startup] End-to-end server ready in %.2fs", e2e_elapsed,
-            )
+            ))
+            health_state.mark_startup_complete()
             yield
         finally:
+            on_teardown_start = getattr(app.state, "_on_teardown_start", None)
+            if on_teardown_start is not None:
+                on_teardown_start()
             shutdown_start = time.monotonic()
-            logging.getLogger("uvicorn.error").info("[shutdown] scheduler stop begin")
+            _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
+                "[shutdown] scheduler stop begin",
+            ))
             try:
-                if scheduler_started:
+                if scheduler is not None and scheduler_started:
                     await scheduler.stop()
             finally:
                 scheduler_stop_end = time.monotonic()
-                logging.getLogger("uvicorn.error").info(
+                _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
                     "[shutdown] scheduler stop elapsed=%.3fs",
                     scheduler_stop_end - shutdown_start,
-                )
+                ))
                 try:
-                    worker.stop()
+                    if worker is not None:
+                        worker.stop()
                 finally:
-                    logging.getLogger("uvicorn.error").info(
+                    _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
                         "[shutdown] worker stop elapsed=%.3fs total=%.3fs",
                         time.monotonic() - scheduler_stop_end,
                         time.monotonic() - shutdown_start,
-                    )
+                    ))
 
     app = FastAPI(title="BatchGen OpenAI-Compatible API", lifespan=lifespan)
     app.state.worker_exit_state = worker_exit_state
@@ -851,42 +910,122 @@ def launch_server(server_args: ServerArgs) -> None:
     health_state = ServerHealthState()
     app = create_app(server_args, worker_exit_state, health_state)
     shutdown_requested = False
+    shutdown_signal_name = None
+    shutdown_signum = 0
+    shutdown_monotonic = 0.0
+    teardown_started = False
+    teardown_lock = threading.Lock()
+    server_exited = False
+    launch_exit_code: Optional[int] = None
+    server_ref: list[Optional[uvicorn.Server]] = [None]
+
+    def _startup_complete() -> bool:
+        active_server = server_ref[0]
+        return health_state.is_startup_complete() and bool(
+            active_server is not None and active_server.started
+        )
+
+    def _startup_watchdog_should_stop() -> bool:
+        return (
+            _startup_complete() or shutdown_requested
+            or teardown_started or server_exited
+        )
 
     # Startup timeout: if the server doesn't become ready in time, log error
     # and force-exit the process with exit code 1. The caller (shell, systemd,
     # K8s) sees the non-zero exit code and error logs.
     if server_args.startup_timeout is not None:
+        startup_deadline = time.monotonic() + server_args.startup_timeout
+
         def _startup_watchdog():
-            logger.info(
+            _emit_shutdown_log(lambda: logger.info(
                 "Startup watchdog started (timeout=%ss, pid=%s).",
                 server_args.startup_timeout, os.getpid(),
-            )
-            deadline = time.monotonic() + server_args.startup_timeout
-            while time.monotonic() < deadline:
-                if health_state.is_startup_complete():
-                    logger.info("Startup completed successfully.")
+            ))
+            while True:
+                if _startup_watchdog_should_stop():
+                    if _startup_complete():
+                        _emit_shutdown_log(lambda: logger.info("Startup completed successfully."))
                     return
-                time.sleep(1.0)
-            if not health_state.is_startup_complete():
-                logger.error(
-                    "Server failed to start within %ss. Exiting with code 1.",
-                    server_args.startup_timeout,
-                )
-                exit_process(1, "startup timeout", logger=logger)
+                remaining = startup_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(1.0, remaining))
+            if not _startup_watchdog_should_stop():
+                try:
+                    _emit_shutdown_log(lambda: logger.error(
+                        "Server failed to start within %ss. Exiting with code 1.",
+                        server_args.startup_timeout,
+                    ))
+                finally:
+                    # Teardown may start while the timeout diagnostic waits.
+                    if not _startup_watchdog_should_stop():
+                        record_exit(
+                            1,
+                            "startup timeout",
+                            logger=logger,
+                            flush_timeout_s=min(
+                                2.0, max(_SHUTDOWN_LOG_TIMEOUT_S, server_args.startup_timeout),
+                            ),
+                        )
+                    # Flush without holding the lock so teardown can cancel
+                    # this exit. Serialize only the final decision and exit
+                    # with the main thread's teardown marker.
+                    with teardown_lock:
+                        if not _startup_watchdog_should_stop():
+                            os._exit(1)
 
         t = threading.Thread(target=_startup_watchdog, daemon=True)
         t.start()
 
-    def shutdown_handler(signum, frame):
-        nonlocal shutdown_requested
-        sig_name = signal.Signals(signum).name
-        logger.info(f"Received {sig_name}, initiating graceful shutdown...")
-        logging.getLogger("uvicorn.error").info(
-            "[shutdown] server received %s", sig_name
-        )
+    def _record_shutdown_signal(signum: int) -> None:
+        nonlocal shutdown_requested, shutdown_signal_name, shutdown_signum, shutdown_monotonic
         shutdown_requested = True
-        # Re-raise to let uvicorn handle shutdown
+        shutdown_signum = signum
+        try:
+            shutdown_signal_name = signal.Signals(signum).name
+        except ValueError:
+            shutdown_signal_name = str(signum)
+        if shutdown_monotonic == 0.0:
+            shutdown_monotonic = time.monotonic()
+
+    def _mark_teardown_started() -> None:
+        nonlocal teardown_started, shutdown_monotonic
+        # Main-thread finally blocks only; signal handlers remain lock-free.
+        with teardown_lock:
+            teardown_started = True
+            if shutdown_monotonic == 0.0:
+                shutdown_monotonic = time.monotonic()
+
+    app.state._on_teardown_start = _mark_teardown_started
+
+    def shutdown_handler(signum, frame):
+        # Signal callbacks must never acquire locks or perform I/O.
+        _record_shutdown_signal(signum)
         raise KeyboardInterrupt()
+
+    def _resolve_exit_code() -> int:
+        if worker_exit_state.is_failed():
+            return 1
+        recorded = last_recorded_exit_code()
+        if recorded is not None:
+            return recorded
+        if launch_exit_code is not None:
+            return launch_exit_code
+        return 0
+
+    def _mark_server_exited() -> None:
+        nonlocal server_exited
+        server_exited = True
+
+    def _shutdown_escalation_guard():
+        while not server_exited:
+            time.sleep(_SHUTDOWN_ESCALATION_POLL_S)
+            if (not server_exited and (shutdown_requested or teardown_started)
+                    and shutdown_monotonic > 0.0
+                    and time.monotonic() - shutdown_monotonic >= _SHUTDOWN_HARD_EXIT_TIMEOUT_S):
+                candidate = 128 + shutdown_signum if shutdown_signum else _resolve_exit_code()
+                os._exit(normalize_failure_exit_code(candidate))
 
     # Install signal handlers for graceful shutdown
     # SIGQUIT is sent by watchdog when worker timeout occurs
@@ -895,8 +1034,11 @@ def launch_server(server_args: ServerArgs) -> None:
     original_sigquit = signal.signal(signal.SIGQUIT, shutdown_handler)
 
     try:
-        logger.info("Starting BatchGen HTTP server.")
-        uvicorn.run(
+        threading.Thread(
+            target=_shutdown_escalation_guard, name="shutdown-escalation", daemon=True,
+        ).start()
+        _emit_shutdown_log(lambda: logger.info("Starting BatchGen HTTP server."))
+        config = uvicorn.Config(
             app,
             host=server_args.listen_ip,
             port=server_args.listen_port,
@@ -914,17 +1056,61 @@ def launch_server(server_args: ServerArgs) -> None:
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_S,
             loop="uvloop",
         )
+        server = uvicorn.Server(config)
+        server_ref[0] = server
+        original_handle_exit = server.handle_exit
+
+        def handle_exit(sig, frame):
+            # capture_signals() owns SIGINT/SIGTERM until serve() returns;
+            # arm the guard now, not when uvicorn later replays the signal.
+            _record_shutdown_signal(sig)
+            return original_handle_exit(sig, frame)
+
+        server.handle_exit = handle_exit
+        # Uvicorn captures only SIGINT/SIGTERM. Raising KeyboardInterrupt on
+        # SIGQUIT while a request task is executing can be caught by ASGI or
+        # the loop, leaving serve() running. Use the same exit intent for all
+        # service-time shutdown signals. Pre-run setup uses shutdown_handler.
+        signal.signal(signal.SIGQUIT, handle_exit)
+        server.run()
+        if not server.started and not shutdown_requested:
+            sys.exit(STARTUP_FAILURE)
     except KeyboardInterrupt:
-        if shutdown_requested:
-            logger.info("Graceful shutdown initiated by signal.")
+        pass
+    except SystemExit as exc:
+        launch_exit_code = normalize_exit_code(exc.code)
+        raise
+    except BaseException:
+        launch_exit_code = 1
+        raise
     finally:
-        # Restore original signal handlers
-        signal.signal(signal.SIGINT, original_sigint)
-        signal.signal(signal.SIGTERM, original_sigterm)
-        signal.signal(signal.SIGQUIT, original_sigquit)
+        # Cancel startup timeout before any exit-path logging or cleanup.
+        _mark_teardown_started()
+        try:
+            # Restore original signal handlers
+            signal.signal(signal.SIGINT, original_sigint)
+            signal.signal(signal.SIGTERM, original_sigterm)
+            signal.signal(signal.SIGQUIT, original_sigquit)
 
-        logger.info("HTTP server stopped.")
+            if shutdown_requested:
+                _emit_shutdown_log(lambda: logger.info(
+                    "Received %s, initiating graceful shutdown...", shutdown_signal_name,
+                ))
+                _emit_shutdown_log(lambda: logging.getLogger("uvicorn.error").info(
+                    "[shutdown] server received %s", shutdown_signal_name
+                ))
+                _emit_shutdown_log(lambda: logger.info("Graceful shutdown initiated by signal."))
 
-        if worker_exit_state.is_failed():
-            reason = worker_exit_state.reason or "Worker process exited."
-            raise RuntimeError(reason)
+            _emit_shutdown_log(lambda: logger.info("HTTP server stopped."))
+
+            if worker_exit_state.is_failed():
+                reason = worker_exit_state.reason or "Worker process exited."
+                raise RuntimeError(reason)
+        finally:
+            # Arm every exit, including failures before lifespan creates a
+            # worker. Only successful interpreter I/O cleanup disarms the guard.
+            install_bounded_exit_finalizer(
+                exit_code_resolver=_resolve_exit_code,
+                on_clean_exit=_mark_server_exited,
+                timeout_s=_SHUTDOWN_LOG_TIMEOUT_S,
+            )

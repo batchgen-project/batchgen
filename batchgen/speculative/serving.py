@@ -1,0 +1,616 @@
+"""Loaded speculative provider bound to serving-owned storage and DMA callbacks."""
+from __future__ import annotations
+
+from dataclasses import dataclass, fields, replace
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+from batchgen.models.glm.glm5.releases import speculative_model_algorithms
+from batchgen.sampling import resolve_request_sampling_params
+
+from batchgen.contracts.spec_algorithm import CaptureSpec
+from batchgen.speculative.composition import (
+    AcceptedKVOffload, TargetVerifyAdapter, create_spec_algorithm,
+    create_spec_scheduling_policy, target_engine, validate_target,
+    list_spec_algorithms,
+)
+from batchgen.speculative.spec_adapter import SpeculativeDecodeStepExecutor
+from batchgen.speculative.vanilla_adapter import DecodeTensorState
+from batchgen.speculative.serving_cache import serving_draft_cache
+
+MODULE_CONTRACT = {
+    "purpose": "Load serving draft providers once and bind their target, host-history and retirement lifecycles.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("ServingSpecRuntime.algorithm", "ServingSpecRuntime.executor",
+                            "ServingSpecRuntime.pending_taps", "ServingSpecRuntime.pending_logprobs",
+                            "ServingSpecRuntime.sequences"),
+    "allowed_collaborators": (
+        "batchgen.models.glm.glm5.releases",
+        "batchgen.sampling",
+        "batchgen.contracts.spec_algorithm", "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
+        "batchgen.speculative.vanilla_adapter", "batchgen.speculative.algorithms.eagle3",
+        "batchgen.speculative.algorithms.dflash", "batchgen.speculative.algorithms.mtp",
+        "batchgen.speculative.serving_cache",
+    ),
+}
+
+_MODELS = {
+    "gpt-oss-120b": ("eagle3", "dflash"),
+    **speculative_model_algorithms(),
+    "hy4-a49b": ("eagle3", "dflash", "dfly"),
+    "hy4": ("eagle3", "dflash", "dfly"),
+    "hy4-fp8": ("eagle3", "dflash", "dfly"),
+    "kimi-k3.1": ("eagle3", "dflash"),
+    "kimi-k3.1-pro": ("eagle3", "dflash"),
+}
+
+for _model, _algorithms in _MODELS.items():
+    if not set(_algorithms) <= set(list_spec_algorithms()):
+        raise ValueError(f"unregistered serving speculative provider for {_model}")
+
+
+@dataclass(frozen=True)
+class ServingSpecSettings:
+    model_name: str
+    algorithm: str
+    draft_path: str | None
+    num_tokens: int
+    config: object | None
+    capture_layer_indices: tuple[int, ...]
+    kda_checkpoint_budget_bytes: int = 0
+
+    @property
+    def capture_spec(self):
+        return (self.config.capture_spec if hasattr(self.config, "capture_spec")
+                else CaptureSpec(self.capture_layer_indices))
+
+
+class ServingSpecPolicy:
+    def __init__(self, control, max_draft_k):
+        self.policy = create_spec_scheduling_policy(acceptance_threshold=0.1)
+        self.control = control
+        self.max_draft_k = max_draft_k
+
+    def propose_draft_k(self, step_id, active_count, capability):
+        capability = replace(capability, max_draft_k=min(capability.max_draft_k, self.max_draft_k))
+        depth = self.policy.decide_draft_k(step_id, active_count, capability)
+        return depth if active_count else capability.max_draft_k
+
+    def decide_draft_k(self, step_id, active_count, capability):
+        if self.control is None:
+            return self.propose_draft_k(step_id, active_count, capability)
+        # Freeze the voted decision. Retirement between vote and launch must
+        # not run the adaptive policy again and diverge across DP groups.
+        return min(capability.max_draft_k, self.max_draft_k, self.control.agreed_depth)
+
+    def on_step_retired(self, *args):
+        self.policy.on_step_retired(*args)
+
+
+def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_tokens,
+                                  kda_checkpoint_budget_bytes=0):
+    if type(kda_checkpoint_budget_bytes) is not int or kda_checkpoint_budget_bytes < 0:
+        raise ValueError("speculative_kda_checkpoint_budget_bytes must be a nonnegative integer")
+    if algorithm is None:
+        if draft_path is not None or num_tokens is not None or kda_checkpoint_budget_bytes:
+            raise ValueError("speculative draft model/num tokens require speculative_algorithm")
+        return None
+    if algorithm not in list_spec_algorithms():
+        raise ValueError(f"unknown speculative algorithm: {algorithm}")
+    name = model_name.lower().rsplit("/", 1)[-1]
+    if name not in _MODELS or algorithm not in _MODELS[name]:
+        raise ValueError(f"unsupported speculative model/algorithm: {model_name}/{algorithm}")
+    if kda_checkpoint_budget_bytes and name not in ("kimi-k3.1", "kimi-k3.1-pro"):
+        raise ValueError("KDA checkpoint budget requires a KDA speculative target")
+    if type(num_tokens) is not int or num_tokens < 1:
+        raise ValueError("speculative_num_tokens must be positive")
+    config = None
+    if algorithm in ("eagle3", "dflash"):
+        if draft_path is None:
+            raise ValueError(f"{algorithm} requires a draft checkpoint")
+        path = Path(draft_path)
+        config_path = (path if path.is_dir() else path.parent) / "config.json"
+        if not path.exists() or not config_path.is_file():
+            raise ValueError("draft checkpoint and its config.json must exist before worker startup")
+        weights_path = path / "model.safetensors" if path.is_dir() else path
+        if not weights_path.is_file() or weights_path == config_path:
+            raise ValueError("draft checkpoint weights must exist before worker startup")
+        from batchgen.speculative.algorithms.eagle3 import Eagle3Config
+        from batchgen.speculative.algorithms.dflash import DFlashConfig, DFlash2Config
+        values = json.loads(config_path.read_text())
+        values = values.get("speculative_config", values)
+        cls = Eagle3Config
+        if algorithm == "eagle3":
+            if "architectures" in values and values["architectures"] != ["LlamaForCausalLMEagle3"]:
+                raise ValueError("eagle3 requires checkpoint architecture LlamaForCausalLMEagle3")
+        else:
+            architectures = values.get("architectures")
+            if architectures is None and "architecture" in values:
+                architectures = [values["architecture"]]
+            declared = {"DFlashDraftModel": DFlashConfig, "DFlash": DFlashConfig,
+                        "DFlash2DraftModel": DFlash2Config}
+            if not isinstance(architectures, list) or len(architectures) != 1 or architectures[0] not in declared:
+                raise ValueError(f"unknown DFlash architectures: {architectures}")
+            cls = declared[architectures[0]]
+        names = {f.name for f in fields(cls)}
+        selected = {k: v for k, v in values.items() if k in names}
+        def declared(name, value):
+            if name in selected and selected[name] != value:
+                raise ValueError(f"conflicting checkpoint declarations for {name}")
+            selected[name] = value
+        if algorithm == "eagle3":
+            eagle = values.get("eagle_config", {})
+            taps = eagle.get("eagle_aux_hidden_state_layer_ids")
+            for flag in ("use_aux_hidden_state", "use_input_layernorm_in_first_layer",
+                         "use_last_layernorm", "use_mtp_layernorm"):
+                if flag in eagle:
+                    declared(flag, eagle[flag])
+            if selected.get("draft_vocab_size") is None:
+                selected["draft_vocab_size"] = 0
+            selected.setdefault("max_draft_k", max(8, num_tokens))
+        else:
+            dflash = values.get("dflash_config", {})
+            taps = dflash.get("target_layer_ids")
+            if "mask_token_id" in dflash:
+                declared("mask_token_id", dflash["mask_token_id"])
+            if "num_hidden_layers" in values:
+                declared("num_layers", values["num_hidden_layers"])
+            if cls is DFlashConfig and "fused_context" not in selected:
+                fused = "dflash_config" in values
+                if not fused and weights_path.suffix == ".safetensors":
+                    from safetensors import safe_open
+
+                    with safe_open(str(weights_path), framework="pt", device="cpu") as weights:
+                        fused = bool({"fc.weight", "hidden_norm.weight"} & set(weights.keys()))
+                selected["fused_context"] = fused
+            if cls is DFlashConfig and "use_qk_norm" not in selected:
+                qk_norm = values.get("model_type") == "qwen3"
+                if not qk_norm and weights_path.suffix == ".safetensors":
+                    from safetensors import safe_open
+
+                    with safe_open(str(weights_path), framework="pt", device="cpu") as weights:
+                        qk_norm = any(k.endswith((".q_norm.weight", ".k_norm.weight")) for k in weights.keys())
+                selected["use_qk_norm"] = qk_norm
+            # Released DFlash predicts tokens from mask positions, after the anchor.
+            if cls is DFlashConfig:
+                selected.setdefault("sample_from_anchor", False)
+            else:
+                if name not in ("kimi-k3.1", "kimi-k3.1-pro"):
+                    raise ValueError("DFlash2 attn_res requires a Kimi-K3.1 target")
+                for key in ("attention_mode", "aux_hidden_stream", "conv_group_size", "conv_kernel_size",
+                            "selector_rank", "selector_top_k", "block_size"):
+                    if key in dflash:
+                        if key in selected and selected[key] != dflash[key]:
+                            raise ValueError(f"conflicting DFlash2 config field: {key}")
+                        selected[key] = dflash[key]
+                if values.get("attention_bias", False) or values.get("use_qk_norm", False):
+                    raise ValueError("DFlash2 MLA has no projection bias or Q/K norm")
+                if values.get("is_causal", True) is not True:
+                    raise ValueError("DFlash2 MLA requires causal attention")
+                if "sliding_window" in values:
+                    selected["attention_window"] = values["sliding_window"]
+                if "base_model" in values:
+                    if values["base_model"] != "moonshotai/Kimi-K3.1-Pro":
+                        raise ValueError("DFlash2 checkpoint base_model differs from the target")
+                    selected["capture_provenance"] = ":".join((values["base_model"], values.get("base_model_revision", "unversioned"), "DFlash2DraftModel"))
+        if taps is not None:
+            # Both released exporters name zero-based decoder outputs, i.e.
+            # HF hidden_states[layer_id + 1], not hidden_states[layer_id].
+            declared("hidden_state_layers", taps)
+        rope = values.get("rope_parameters") or values.get("rope_scaling") or {}
+        for source, dest in (
+            ("factor", "rope_scaling_factor"), ("rope_type", "rope_type"),
+            ("original_max_position_embeddings", "rope_original_context"),
+            ("low_freq_factor", "rope_low_freq_factor"),
+            ("high_freq_factor", "rope_high_freq_factor"),
+            ("beta_fast", "rope_beta_fast"), ("beta_slow", "rope_beta_slow"),
+            ("truncate", "rope_truncate"), ("attention_factor", "rope_attention_factor"),
+            ("mscale", "rope_mscale"), ("mscale_all_dim", "rope_mscale_all_dim"),
+            ("rope_theta", "rope_theta"),
+        ):
+            if source in rope and dest in names:
+                declared(dest, rope[source])
+        if "hidden_state_layers" not in selected:
+            raise ValueError("draft config must declare target hidden_state_layers")
+        selected["hidden_state_layers"] = tuple(selected["hidden_state_layers"])
+        config = cls(**selected)
+        max_draft_k = config.max_draft_k if algorithm == "eagle3" else config.block_size - 1
+        if num_tokens > max_draft_k:
+            raise ValueError("requested draft depth exceeds checkpoint capability")
+        layers = config.hidden_state_layers
+    else:
+        if draft_path is not None:
+            raise ValueError("native speculative heads use the target checkpoint")
+        layers = (77,)
+    return ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers,
+                               kda_checkpoint_budget_bytes)
+
+
+def native_config(settings, target_config):
+    from batchgen.speculative.algorithms.mtp import NativeMtpConfig, HyV4DflyConfig
+    values = dict(
+        hidden_size=target_config.hidden_size,
+        intermediate_size=target_config.intermediate_size,
+        num_attention_heads=target_config.num_attention_heads,
+        num_key_value_heads=1,
+        head_dim=target_config.kv_lora_rank + target_config.qk_rope_head_dim,
+        vocab_size=target_config.vocab_size,
+        rms_norm_eps=target_config.rms_norm_eps,
+        rope_theta=target_config.rope_theta,
+    )
+    if settings.algorithm == "mtp":
+        return NativeMtpConfig(**values, max_draft_k=settings.num_tokens)
+    declared = target_config.dfly_config
+    names = {f.name for f in fields(HyV4DflyConfig)}
+    for name in ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim",
+                 "qk_rope_head_dim", "v_head_dim", "hc_mult"):
+        values[name] = getattr(target_config, name)
+    # The released correction MLP has the target hidden width.
+    values["hidden_correction_intermediate_size"] = target_config.hidden_size
+    values.update({key: value for key, value in declared.items() if key in names})
+    for key in ("dfly_target_kv_layers", "dfly_target_index_layer"):
+        if key in values:
+            values[key] = tuple(values[key])
+    return HyV4DflyConfig(**values)
+
+
+def compact_state(state, permutation, *, batch_key, row_epochs):
+    names = ("cache_seqlens", "remaining_budget", "row_finished_mask", "last_tokens")
+    return replace(state, batch_key=batch_key, row_epochs=row_epochs,
+                   **{name: getattr(state, name).index_select(0, permutation) for name in names},
+                   eos_enabled=None if state.eos_enabled is None else state.eos_enabled.index_select(0, permutation),
+                   hidden_taps={k: v.index_select(0, permutation) for k, v in state.hidden_taps.items()})
+
+
+class ServingSpecRuntime:
+    def __init__(self, *, settings, model, store, device, max_cache_tokens,
+                 contexts_factory, max_rows, native_resources_factory, eos_token_ids=(),
+                 logprobs_lookup=None):
+        self.settings, self.model, self.store = settings, model, store
+        if store.capture_spec != settings.capture_spec:
+            raise ValueError("serving store capture spec differs from the draft checkpoint")
+        self.device = torch.device(device)
+        self.eos_token_ids = tuple(eos_token_ids)
+        self.max_rows = max_rows
+        with torch.inference_mode(False):
+            self._completion_staging = tuple(torch.empty(max_rows, dtype=torch.bool, device="cpu",
+                                                         pin_memory=self.device.type == "cuda") for _ in range(2))
+            self._completion_lengths = tuple(torch.empty(max_rows, dtype=torch.int32, device="cpu",
+                                                         pin_memory=self.device.type == "cuda") for _ in range(2))
+        self._completion_slot = 0
+        self.contexts_factory = contexts_factory
+        self.contexts = None
+        self.pending_taps = {}
+        self.logprobs_lookup = logprobs_lookup
+        self.pending_logprobs = {}
+        self.sequences = {}
+        self.executor = None
+        self.control = None
+        self.interface = model.get_spec_target_interface()
+        self.linear, self.rollback, self.verify = validate_target(
+            self.interface, settings.algorithm, settings.model_name,
+        )
+        self.target_state_allocation_bytes = 0
+        if self.linear:
+            self.target_state_allocation_bytes = self.interface.reserve_speculative_state(
+                max_batch=max_rows, max_verify_width=settings.num_tokens + 1,
+                checkpoint_budget_bytes=settings.kda_checkpoint_budget_bytes,
+            )
+            logging.info("Speculative KDA checkpoint workspace: %d bytes per rank; "
+                         "verification blocks beyond that budget use readonly recompute",
+                         self.target_state_allocation_bytes)
+        config = settings.config or native_config(settings, model.config)
+        self.algorithm = create_spec_algorithm(settings.algorithm, cfg=config,
+                                               max_cache_tokens=max_cache_tokens + settings.num_tokens)
+        if settings.num_tokens > self.algorithm.capability.max_draft_k:
+            raise ValueError("requested draft depth exceeds checkpoint capability")
+        engine = target_engine(
+            self.interface, model_name=settings.model_name, device=self.device, dtype=torch.bfloat16,
+            require_draft_parallel_layout=self.algorithm.capability.requires_draft_parallel_layout,
+            bindings=dict(mtp_context_provider=self.mtp_context,
+                          target_kv_provider=self.target_kv,
+                          target_hidden_reduce=getattr(model.model, "hc_head", None)),
+        )
+        if self.algorithm.capability.requires_draft_parallel_layout:
+            logging.info("Speculative draft parallel layout: %s", engine.draft_parallel_layout)
+        self.algorithm.load(engine, settings.draft_path)
+        if not self.algorithm.capability.has_draft_kv and hasattr(self.store, "retain_selection_history"):
+            self.store.retain_selection_history = False
+        self.native_resources, native_bytes = native_resources_factory(
+            settings=settings, model=model, max_rows=max_rows,
+            max_cache_tokens=max_cache_tokens + settings.num_tokens, device=self.device)
+        if self.native_resources is not None:
+            self.algorithm.cache = self.native_resources
+        elif self.algorithm.capability.has_draft_kv:
+            self.algorithm.cache = serving_draft_cache(self.algorithm.cache)
+            self.algorithm.cache.reserve(
+                max_rows, self.algorithm.capability.draft_kv_layers,
+                *self.algorithm.cache_geometry, torch.bfloat16, self.device,
+            )
+        # Count unique allocations, including mixed released dtypes and shared
+        # position buffers. Borrowed target-head storage was already measured.
+        borrowed = {p.untyped_storage().data_ptr() for p in model.parameters()}
+        allocations = {p.untyped_storage().data_ptr(): p.untyped_storage().nbytes()
+                       for p in (*self.algorithm.head.parameters(), *self.algorithm.head.buffers())
+                       if p.untyped_storage().data_ptr() not in borrowed}
+        self.draft_allocation_bytes = (sum(allocations.values()) + self.algorithm.cache.reserved_bytes
+                                       + native_bytes + self.target_state_allocation_bytes)
+        self.resident_draft_allocation_bytes = self.draft_allocation_bytes
+        if hasattr(self.algorithm.cache, "bytes_per_sequence"):
+            # Sliding MLA storage is fully resident and measured above. Target
+            # pages incur no additional draft allocation or speculative headroom.
+            self.draft_bytes_per_token = self.algorithm.cache.bytes_per_token
+            self.draft_pool_bytes_per_token = 0
+            self.draft_headroom_tokens = 0
+            return
+        self.draft_bytes_per_token = (config.head_dim * 2 if self.native_resources is not None else
+            2 * self.algorithm.capability.draft_kv_layers * config.num_key_value_heads * config.head_dim * 2)
+        self.draft_pool_bytes_per_token = self.draft_bytes_per_token
+        # At most one target page plus two outstanding verify blocks per row.
+        page = 64
+        self.draft_headroom_tokens = max_rows * ((page + 2 * (settings.num_tokens + 1) + page - 1) // page) * page
+        self.draft_allocation_bytes += self.draft_headroom_tokens * self.draft_bytes_per_token
+
+    def mtp_context(self, **kwargs):
+        if self.control is not None:
+            self.control.bind_tokens(kwargs["positions"].numel(), width=kwargs["positions"].shape[1])
+        return self.contexts.mtp_context(**kwargs)
+
+    def target_kv(self, *args, **kwargs):
+        return self.contexts.target_kv(*args, **kwargs)
+
+    def prewarm_verify_graphs(self, *, primary, auxiliary, max_seqlen):
+        """Startup lifecycle hook; model-specific capture stays behind its interface."""
+        prewarm = getattr(self.interface, "prewarm_verify_graphs", None)
+        if prewarm is not None:
+            return prewarm(primary=primary, auxiliary=auxiliary, max_seqlen=max_seqlen,
+                    width=self.settings.num_tokens + 1, max_batch=self.max_rows,
+                    capture_spec=self.settings.capture_spec)
+
+    @property
+    def has_captured_verify_graphs(self) -> bool:
+        return bool(getattr(self.interface, "has_captured_verify_graphs", False))
+
+    def release_verify_graphs(self) -> None:
+        release = getattr(self.interface, "release_verify_graphs", None)
+        if callable(release):
+            release()
+
+    def bind_pools(self, *, primary, auxiliary, append, record_events, max_seqlen):
+        self.draft_token_budget = primary.config.num_pages * primary.config.page_size_tokens + self.draft_headroom_tokens
+        if self.native_resources is not None:
+            self.native_resources.configure_capacity(self.draft_token_budget)
+        self.offload = AcceptedKVOffload(positions={}, append=append, record_events=record_events)
+        self.contexts = self.contexts_factory(
+            model=self.model, model_name=self.settings.model_name, primary=primary,
+            auxiliary=auxiliary, capture=self.offload.capture, max_seqlen=max_seqlen,
+            native_resources=self.native_resources, interface=self.interface,
+            collapse_ihc=not (self.settings.algorithm == "dfly" and self.algorithm.cfg.dfly_enable_ihc),
+        )
+
+    def bind_rows(self, sequences, *, batch_key, row_epochs, model_context_length,
+                  deadline_check=None, shutdown_probe=None):
+        if self.pending_taps or self.pending_logprobs or self.algorithm._pending:
+            raise RuntimeError("cannot bind before speculative retirement")
+        self.pending_logprobs.clear()
+        if (tuple(seq.global_idx for seq in sequences) != tuple(batch_key)
+                or len(row_epochs) != len(batch_key) or len(set(batch_key)) != len(batch_key)):
+            raise ValueError("serving sequence identities and row metadata disagree")
+        if self.control is not None:
+            self.algorithm.uniform = self.control.uniform
+        # Page-table slots and row epochs can change without evicting sequence
+        # state. Only a departed/replaced identity loses its draft KV.
+        incoming = {seq.global_idx: seq for seq in sequences}
+        departed = tuple(sid for sid in self.algorithm._rows
+                         if sid not in incoming or self.sequences[sid].uuid != incoming[sid].uuid)
+        if departed:
+            self.algorithm.on_sequences_evicted(departed)
+        new_rows = [row for row, sid in enumerate(batch_key) if sid not in self.algorithm._rows]
+        for sid, epoch in zip(batch_key, row_epochs):
+            if sid in self.algorithm._rows:
+                self.algorithm._rows[sid] = (epoch, self.algorithm._rows[sid][1])
+        self.sequences.update(incoming)
+        try:
+            temperatures, top_ps, top_ks = resolve_request_sampling_params(sequences)
+        except ValueError as exc:
+            raise ValueError("invalid per-request speculative sampling parameters") from exc
+        self.algorithm.sampling = "stochastic" if any(t > 0 for t in temperatures) else "greedy"
+        if self.control is not None:
+            self.control.validate_sampling(self.algorithm.sampling,
+                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+        self.algorithm.sampling_parameters = (
+            torch.tensor(temperatures, dtype=torch.float32, device=self.device),
+            torch.tensor(top_ps, dtype=torch.float32, device=self.device),
+            torch.tensor(top_ks, dtype=torch.int64, device=self.device),
+        )
+        uuids = tuple(seq.uuid for seq in sequences)
+        entries = [self.store.entries[u] for u in uuids]
+        lengths = [entry.input_ids.numel() for entry in entries]
+        for entry in entries:
+            self.store._validate_entry(entry)
+        taps = {
+            layer: torch.stack([entry.hidden_taps[layer] for entry in entries])[:, None].to(self.device)
+            for layer in self.settings.capture_layer_indices
+        } if entries else {
+            layer: torch.empty((0, 1, *((self.algorithm.cfg.hc_mult,) if
+                               self.settings.algorithm == "dfly" and self.algorithm.cfg.dfly_enable_ihc else ()),
+                                self.algorithm.cfg.hidden_size), dtype=torch.bfloat16, device=self.device)
+            for layer in self.settings.capture_layer_indices
+        }
+        # Host context counts include the sampled anchor; KV prefixes exclude it.
+        for seq, length in zip(sequences, lengths):
+            if seq.current_context_length != length + 1:
+                raise ValueError("host features and serving context are not aligned to the anchor")
+        state = DecodeTensorState(
+            batch_key, row_epochs,
+            torch.tensor(lengths, dtype=torch.int32, device=self.device),
+            torch.tensor([min(seq.max_decode_length - seq.decoded_length,
+                              model_context_length - seq.current_context_length) for seq in sequences],
+                         dtype=torch.int32, device=self.device),
+            torch.tensor([seq.eos_reached or seq._rep_detected for seq in sequences], dtype=torch.bool, device=self.device),
+            torch.tensor([entry.last_token for entry in entries], dtype=torch.int64, device=self.device),
+            taps, self.eos_token_ids,
+            torch.tensor([not seq.ignore_eos for seq in sequences], dtype=torch.bool, device=self.device),
+        )
+        if self.algorithm.capability.has_draft_kv:
+            page = 64
+            capacities = {sid: min(self.algorithm.cache.max_tokens,
+                ((length + page + 2 * (self.settings.num_tokens + 1) + page - 1) // page) * page)
+                for sid, length in zip(batch_key, lengths)}
+            self.algorithm.cache.prepare_rows(capacities, token_budget=self.draft_token_budget)
+
+        # Restore/prime only newly admitted rows. Every rank agrees on this
+        # cohort's width so an empty local subset still enters native MoE calls.
+        new_uuids = tuple(uuids[row] for row in new_rows)
+        host_taps, ids = self.store.restore(new_uuids, device="cpu")
+        history_width = ids.shape[1]
+        prefill_rows = max(1, len(new_rows))
+        if self.control is not None:
+            self.control.bind_rows(len(new_rows), deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+            history_width = self.control.history_width(history_width,
+                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+            prefill_rows = self.control.history_width(prefill_rows,
+                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+        if history_width:
+            permutation = torch.tensor(new_rows, dtype=torch.int64, device=self.device)
+            prefill_state = compact_state(
+                state, permutation, batch_key=tuple(batch_key[row] for row in new_rows),
+                row_epochs=tuple(row_epochs[row] for row in new_rows),
+            )
+            self.contexts.bind_rows([entries[row] for row in new_rows],
+                                    [lengths[row] for row in new_rows], self.device)
+            if self.native_resources is not None:
+                self.native_resources.bind_slots(prefill_state.batch_key)
+            prefill = SimpleNamespace(state=prefill_state, input_ids=ids, host_hidden_taps=host_taps,
+                host_lengths=tuple(lengths[row] for row in new_rows),
+                history_width=history_width, prefill_rows=prefill_rows)
+            self.algorithm.on_prefill(prefill, prefill_state.hidden_taps, prefill_state.last_tokens)
+        self.contexts.bind_rows(entries, lengths, self.device)
+        if self.native_resources is not None:
+            self.native_resources.bind_slots(batch_key)
+        if self.control is not None:
+            self.control.bind_rows(len(batch_key), deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+        self.store.reserve_staging(
+            max_rows=self.max_rows, max_width=self.settings.num_tokens + 1,
+            tap_shapes={layer: (tuple(t.shape[2:]), t.dtype) for layer, t in taps.items()},
+            selection_widths={layer: values.shape[-1] for layer, values in self.contexts.committed_topk.items()},
+            pin_memory=self.device.type == "cuda",
+        )
+        self.offload.positions.update(dict(zip(batch_key, lengths)))
+        target = TargetVerifyAdapter(verify=self.verify, metadata=self.contexts.metadata,
+                                     capture_layer_indices=self.settings.capture_layer_indices,
+                                     capture_spec=self.settings.capture_spec,
+                                     require_transaction=self.linear)
+        def forward(view, proposal):
+            self.offload.begin(view)
+            if self.control is None:
+                return target(view, proposal)
+            self.control.bind_tokens(len(view.plan.batch_key) * (view.draft_k + 1), width=view.draft_k + 1)
+            self.control.begin_forward(carry=True)
+            result = target(view, proposal)
+            self.control.end_forward()
+            return result
+        self.executor = SpeculativeDecodeStepExecutor(
+            algorithm=self.algorithm,
+            policy=ServingSpecPolicy(self.control, self.settings.num_tokens), state=state,
+            verify_forward_fn=forward, compact_fn=compact_state,
+            event_factory=lambda accepted, finished: None, external_readback=True,
+            model_name=self.settings.model_name, has_linear_attention_state=self.linear,
+            supports_kda_spec_rollback=self.rollback, retire_fn=self.offload.retire,
+            commit_observer=self.stage_taps,
+        )
+        return self.executor
+
+    def begin_step(self):
+        self.contexts.last_topk.clear()
+        if self.control is not None:
+            self.control.begin_step()
+
+    def stage_taps(self, view, accepted, verify):
+        if self.control is not None:
+            self.control.end_step()
+        if self.logprobs_lookup is not None:
+            rows = {}
+            for row, sid in enumerate(view.plan.batch_key):
+                uuid = self.sequences[sid].uuid
+                history = self.logprobs_lookup(uuid)
+                if history is not None:
+                    rows[row] = (uuid, history)
+            if rows:
+                self.pending_logprobs[view.plan.step_id] = {
+                    row: (uuid, tuple(history.stage_packet(history.k, verify.logits[row, col],
+                                                          accepted.tokens[row, col])
+                                      for col in range(verify.logits.shape[1])))
+                    for row, (uuid, history) in rows.items()
+                }
+        # The written inputs are anchor + drafts; the new bonus is not KV yet.
+        inputs = torch.cat((view.state.last_tokens[:, None], accepted.tokens[:, :-1]), 1)
+        self.pending_taps[view.plan.step_id] = (
+            tuple(self.sequences[i].uuid for i in view.plan.batch_key),
+            self.store.stage(verify.hidden_taps, inputs,
+                             self.contexts.accepted_selections(
+                                 view, accepted.counts,
+                                 latest_only=not getattr(self.store, "retain_selection_history", True),
+                             )),
+        )
+
+    def bind_retired_logprobs(self, step_id, sequences, accepted_counts):
+        staged = self.pending_logprobs.pop(step_id, None)
+        if staged:
+            for row, (uuid, packets) in staged.items():
+                seq = sequences[row]
+                if seq.uuid != uuid:
+                    raise RuntimeError("retired logprob row identity differs from the launched sequence")
+                history = self.logprobs_lookup(uuid)
+                if history is not None:
+                    for col in range(min(accepted_counts[row], len(packets))):
+                        history.bind_pending(seq.decoded_length + col, packets[col])
+
+    def retire_tokens(self, step_id, token_rows, counts, raw_counts=None):
+        uuids, staged = self.pending_taps.pop(step_id)
+        self.store.retire(uuids, staged, token_rows, counts, raw_counts=raw_counts)
+
+    def publish_cpu_completion(self, flags):
+        state = self.executor.state
+        host = self._completion_staging[self._completion_slot][:len(flags)]
+        lengths = self._completion_lengths[self._completion_slot][:len(flags)]
+        self._completion_slot = (self._completion_slot + 1) % 2
+        for row, (sid, flag) in enumerate(zip(state.batch_key, flags, strict=True)):
+            host[row] = flag
+            lengths[row] = self.sequences[sid].current_context_length - 1
+        mask = host.to(self.device, non_blocking=True)
+        finished = state.row_finished_mask | mask
+        # A CPU stop can shorten an already committed device block. Its KV
+        # and recurrent storage will be reclaimed, not resumed. Close the
+        # logical bounds at the visible prefix, including for an already
+        # launched lookahead step that must retire with zero visible tokens.
+        cache_seqlens = torch.where(mask, lengths.to(self.device, non_blocking=True), state.cache_seqlens)
+        self.executor.state = replace(state, row_finished_mask=finished,
+                                      cache_seqlens=cache_seqlens,
+                                      remaining_budget=torch.where(finished, 0, state.remaining_budget))
+
+    def on_sequences_evicted(self, ids):
+        owned = tuple(i for i in ids if i in self.algorithm._rows)
+        if owned:
+            self.algorithm.on_sequences_evicted(owned)
+        self.store.on_sequences_evicted([self.sequences[i].uuid for i in ids if i in self.sequences])
+
+    def on_sequences_resumed(self, ids):
+        # New epochs are assigned by StepScheduler.bind after allocator changes.
+        # A restored target may have advanced while its draft copy was absent.
+        # Invalidate only these identities; page extensions do not call resume.
+        owned = tuple(i for i in ids if i in self.algorithm._rows)
+        if owned:
+            self.algorithm.on_sequences_evicted(owned)
+
+    def on_sequences_finished(self, ids):
+        owned = tuple(i for i in ids if i in self.algorithm._rows)
+        if owned:
+            self.algorithm.on_sequences_finished(owned)
+        self.store.on_sequences_finished([self.sequences[i].uuid for i in ids if i in self.sequences])
+        for i in ids:
+            self.sequences.pop(i, None)

@@ -28,11 +28,10 @@ MODULE_CONTRACT = {
     "purpose": 'Pure host-KV-capacity-bounded prefill wave selection and wave cap records.',
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
-    "allowed_collaborators": ('batchgen.worker.shared_prefix_charge',),
+    "allowed_collaborators": ('batchgen.contracts.decode_step', 'batchgen.worker.shared_prefix_charge'),
 }
 
 import logging
-import math
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -53,7 +52,8 @@ def compute_prefill_host_reservation(
     kv_token_budget: int,
     page_size: int,
     chunk_size: int,
-    initial_gpu_page_buffer: int,
+    max_step_tokens: int = 1,
+    crossing_reserve_pages: int = 0,
 ) -> Tuple[int, int]:
 	"""Return ``(pages, rounded_tokens)`` for one prefill reservation.
 
@@ -69,19 +69,17 @@ def compute_prefill_host_reservation(
 		raise ValueError("page_size must be > 0")
 	if chunk_size < 0:
 		raise ValueError("chunk_size must be >= 0")
-	if initial_gpu_page_buffer < 0:
-		raise ValueError("initial_gpu_page_buffer must be >= 0")
 
-	post_prefill_length = prompt_length + 1
-	gpu_initial_pages = (
-		math.ceil(post_prefill_length / page_size) + initial_gpu_page_buffer
-	)
-	gpu_initial_tokens = gpu_initial_pages * page_size
+	# GPU admission and host reservations share the same exact write endpoint.
+	from batchgen.contracts.decode_step import DecodeAdmissionConfig
+	gpu_initial_pages = DecodeAdmissionConfig(
+		page_size, max_step_tokens, crossing_reserve_pages
+	).initial_pages(prompt_length + 1, kv_token_budget)
 	capacity = min(
-		max(prompt_length + chunk_size, gpu_initial_tokens),
+		max(prompt_length + chunk_size, gpu_initial_pages * page_size),
 		kv_token_budget,
 	)
-	pages = math.ceil(capacity / page_size)
+	pages = (capacity + page_size - 1) // page_size
 	return pages, pages * page_size
 
 
@@ -140,8 +138,6 @@ class PrefillSelectionRequest:
     """Frozen snapshot for ``select_prefill_batch``.
 
     ``per_node_host_free`` is indexed by node id (gathered across ranks).
-    ``initial_gpu_page_buffer`` is ``INITIAL_GPU_PAGE_BUFFER`` — pages
-    reserved on a sequence's first GPU load.
     """
 
     candidates: Tuple[PrefillCandidate, ...]
@@ -149,7 +145,8 @@ class PrefillSelectionRequest:
     chunk_size: int
     num_nodes: int
     gpus_per_node: int
-    initial_gpu_page_buffer: int
+    max_step_tokens: int = 1
+    crossing_reserve_pages: int = 0
     # Persistent model state is a separate constraint from the token cap.
     # KDA keeps one state slot for a sequence until completion/eviction.
     # Free capacity can differ after prior work, so carry the gathered
@@ -294,7 +291,8 @@ class PrefillScheduler:
             kv_token_budget=candidate.kv_token_budget,
             page_size=candidate.page_size,
             chunk_size=req.chunk_size,
-            initial_gpu_page_buffer=req.initial_gpu_page_buffer,
+            max_step_tokens=req.max_step_tokens,
+            crossing_reserve_pages=req.crossing_reserve_pages,
         )
         if not 0 <= candidate.cached_prefix_pages <= pages_per_replica:
             raise ValueError(

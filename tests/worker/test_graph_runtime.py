@@ -293,6 +293,7 @@ def _deep_free_worker(*, held: bool):
     graph.whole_model_segment_name = "k25_whole_model"
     worker = SimpleNamespace(
         _graph=graph,
+        _spec_runtime=None,
         _criticality_probe=object(),
         model=object(),
         rank=0,

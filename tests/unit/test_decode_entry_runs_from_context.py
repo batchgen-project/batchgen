@@ -142,13 +142,14 @@ def _add_seq(pool, table, uuid, global_idx, *, status, req_pages,
              decode_dp_group=None):
     """A real pool row walked to ``status`` whose reservation is ``req_pages``.
 
-    ``get_gpu_pages_for_two_page_buffer`` caps at ``host_pages_allocated``, so
-    setting that scalar pins the candidate's GPU reservation exactly.
+    Place the context at the preceding page end so its next write requires
+    exactly ``req_pages``. Host capacity covers that reservation.
     """
     seq = SequenceEntry(
         uuid=uuid,
         global_idx=global_idx,
-        prompt_length=PAGE,
+        # The exact initial budget follows context length, not host capacity.
+        prompt_length=(req_pages - 1) * PAGE,
         max_decode_length=63 * PAGE,
     )
     pool.add_sequence(seq)
@@ -197,7 +198,6 @@ def _context(monkeypatch, gpu, *, world_size=1, attn_tp_size=1):
         attn_tp_size=attn_tp_size,
         device="cpu",
         page_size=PAGE,
-        decision_interval=8,
         enable_prefix_cache=False,
         enable_host_kv_eviction=False,
         host_kv_chunk_size=PAGE,
@@ -332,7 +332,7 @@ def _shared_prefix_harness(monkeypatch, *, world_size=1):
 def test_local_shared_runs_are_read_from_the_host_page_ids(monkeypatch):
     h = _shared_prefix_harness(monkeypatch)
     runs = decode_entry_module._local_decode_shared_prefix_runs(h.ctx, ["a", "b"])
-    # One page of each reservation stays private even though all four Host
+    # The final writable page stays private even though all four Host
     # pages are shared, so three pages are offered per row; the expectation
     # is the pure planner on exactly those tables.
     planned = decode_entry_module.plan_shared_runs({0: [7, 8, 9], 1: [7, 8, 9]})

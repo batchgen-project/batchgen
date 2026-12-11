@@ -24,6 +24,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.lifespan",
         "batchgen.sequence",
         "batchgen.worker.boundary",
@@ -36,13 +37,15 @@ MODULE_CONTRACT = {
         "ctx.host_view",
         "ctx.sched",
         "ctx.sched.pool.get_sequence().assigned_rank",
+        "ctx.sched.pool.get_sequence().completion_delivered",
         "ctx.sched.pool.get_sequence().current_context_length",
         "ctx.sched.pool.get_sequence().decode_dp_group",
         "ctx.sched.pool.get_sequence().decoded_length",
         "ctx.sched.pool.get_sequence().eos_reached",
         "ctx.sched.pool.get_sequence().get_additional_gpu_pages_needed",
-        "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
+        "ctx.sched.pool.get_sequence().get_gpu_pages_for_initial_load",
         "ctx.sched.pool.get_sequence().get_host_growth_pages",
+        "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
         "ctx.sched.pool.get_sequence().host_owned_pages",
         "ctx.sched.pool.get_sequence().host_pages_allocated",
@@ -62,7 +65,9 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().status",
         "ctx.sched.pool.get_sequence().total_decoded_before_eviction",
         "ctx.sched.pool.get_sequence().validate_metadata",
-        "gpu_manager.get_stats",
+        "gpu_manager.config",
+        "gpu_manager.count_exclusive_gpu_pages",
+        "gpu_manager.free_page_count_fast",
         "gpu_manager.is_initialized",
         "kv._make_boundary_decision_request",
         "seq.uuid",
@@ -94,6 +99,13 @@ import time
 from typing import Callable, List
 
 import torch.distributed as dist
+
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather_object,
+    bounded_broadcast_object_list,
+    make_wait_probe,
+)
 
 from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
@@ -163,6 +175,9 @@ class BoundaryPlanner:
         gpu_manager,
         timing,
         t0: float,
+        *,
+        deadline_check=None,
+        shutdown_probe=None,
     ):
         """Gather, decide on rank 0, broadcast.
 
@@ -171,6 +186,10 @@ class BoundaryPlanner:
         carry-out reads, the host view the decision was computed against, the
         effective host chunk size, and the timer mark for the next section.
         """
+        probe = make_wait_probe(
+            "boundary planning", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
         kv = KVCapacityEngine()
         # ========== PHASE 1: SINGLE BATCHED ALL_GATHER ==========
         t0 = time.perf_counter()
@@ -178,9 +197,8 @@ class BoundaryPlanner:
         local_payload_error = None
         try:
             if gpu_manager is not None and gpu_manager.is_initialized:
-                gpu_stats = gpu_manager.get_stats()
-                local_free_pages = int(gpu_stats.num_free_pages)
-                local_total_pages = int(gpu_stats.num_total_pages)
+                local_free_pages = gpu_manager.free_page_count_fast()
+                local_total_pages = gpu_manager.config.num_pages
             else:
                 local_free_pages = 0
                 local_total_pages = 0
@@ -219,6 +237,14 @@ class BoundaryPlanner:
                         f"rank {ctx.facts.rank} _page_boundary_fast/decode_state",
                         allow_terminal_capacity_gap=is_completed,
                     )
+                    exclusive_pages = gpu_manager.count_exclusive_gpu_pages(seq.global_idx)
+                    # The boundary fence retired every readback. StepScheduler
+                    # uses this same demand with already-projected vanilla
+                    # counters, or retired variable-width counts, before voting.
+                    additional_pages = seq.get_additional_gpu_pages_needed(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    )
                 except Exception as exc:
                     local_payload_error = (
                         f"decode {uuid}: {type(exc).__name__}: {exc}"
@@ -228,17 +254,23 @@ class BoundaryPlanner:
                     'decoded_length': seq.decoded_length,
                     'current_context_length': seq.current_context_length,
                     'gpu_pages_allocated': seq.gpu_pages_allocated,
+                    'exclusive_gpu_pages': exclusive_pages,
                     'eos_reached': seq.eos_reached,
                     'rep_detected': getattr(seq, '_rep_detected', False),
                     'completed': is_completed,
-                    'additional_pages_needed': seq.get_additional_gpu_pages_needed(),
+                    'completion_delivered': seq.completion_delivered,
+                    'additional_pages_needed': additional_pages,
                     'assigned_rank': seq.assigned_rank,  # Include for consistency
                     # Option 1 (G>1): the serve-group id. The boundary validator keys
                     # group ownership on this (a uuid is reported by exactly its G
                     # contiguous ranks [g*G,(g+1)*G)), not on a single assigned_rank.
                     'decode_dp_group': seq.decode_dp_group,
                     # Host KV growth fields
-                    'needs_host_growth': seq.needs_host_kv_growth(chunk_size),
+                    'needs_host_growth': seq.needs_host_kv_growth(
+                        chunk_size,
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    ),
                     'host_growth_pages': seq.get_host_growth_pages(chunk_size),
                     'host_pages_allocated': seq.host_pages_allocated,
                     'host_owned_pages': seq.host_owned_pages,
@@ -304,7 +336,10 @@ class BoundaryPlanner:
                 )
                 continue
             try:
-                pages_needed = seq.get_gpu_pages_for_two_page_buffer()
+                pages_needed = seq.get_gpu_pages_for_initial_load(
+                    max_step_tokens=ctx.facts.max_step_tokens,
+                    crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                )
             except Exception as exc:
                 local_payload_error = (
                     f"load candidate {uuid} page count: {type(exc).__name__}: {exc}"
@@ -329,7 +364,14 @@ class BoundaryPlanner:
         }
 
         all_payloads = [None] * ctx.facts.world_size
-        dist.all_gather_object(all_payloads, local_payload)
+        if probe is None:
+            dist.all_gather_object(all_payloads, local_payload)
+        else:
+            completed, all_payloads = bounded_all_gather_object(
+                local_payload, world_size=ctx.facts.world_size, device=ctx.facts.device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary state gather")
         payload_errors = [
             f"rank {rank_idx}: {payload.get('error')}"
             for rank_idx, payload in enumerate(all_payloads)
@@ -385,6 +427,15 @@ class BoundaryPlanner:
                         merged = dict(state)
                         merged['owning_rank'] = rank_idx
                         global_seq_state[uuid] = merged
+
+        # Physical sharing can differ across replicas. Only the smallest
+        # exclusive release is guaranteed usable by the entire TP group.
+        if _G_merge > 1:
+            for uuid, state in global_seq_state.items():
+                state['exclusive_gpu_pages'] = min(
+                    payload['seq_state'][uuid]['exclusive_gpu_pages']
+                    for payload in all_payloads if uuid in payload['seq_state']
+                )
 
         # Merge candidate state
         global_candidate_info = {}
@@ -478,7 +529,14 @@ class BoundaryPlanner:
                     )
 
         post_gather_reports = [None] * ctx.facts.world_size
-        dist.all_gather_object(post_gather_reports, post_gather_errors)
+        if probe is None:
+            dist.all_gather_object(post_gather_reports, post_gather_errors)
+        else:
+            completed, post_gather_reports = bounded_all_gather_object(
+                post_gather_errors, world_size=ctx.facts.world_size, device=ctx.facts.device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary state gather")
         post_gather_failures = [
             f"rank {rank_idx}: {error}"
             for rank_idx, errors in enumerate(post_gather_reports)
@@ -499,7 +557,7 @@ class BoundaryPlanner:
         worker_view = ctx.host_view
         if worker_view is None:
             worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
-        per_node_host_stats = kv._gather_host_kv_stats_by_node(ctx, worker_view)
+        per_node_host_stats = kv._gather_host_kv_stats_by_node(ctx, worker_view, **wait_kwargs)
 
         if ctx.facts.rank == 0:
             try:
@@ -528,7 +586,12 @@ class BoundaryPlanner:
 
         # ========== PHASE 3: BROADCAST DECISIONS ==========
         decisions_list = [decisions]
-        dist.broadcast_object_list(decisions_list, src=0)
+        if probe is None:
+            dist.broadcast_object_list(decisions_list, src=0)
+        elif not bounded_broadcast_object_list(
+            decisions_list, src=0, rank=ctx.facts.rank, device=ctx.facts.device, probe=probe,
+        ):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary decision broadcast")
         decisions = decisions_list[0]
         if decisions.scheduler_error:
             raise RuntimeError(f"Rank {ctx.facts.rank}: {decisions.scheduler_error}")

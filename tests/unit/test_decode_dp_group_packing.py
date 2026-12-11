@@ -9,6 +9,7 @@ so nothing here needs CUDA; the packer and the L^2 balancer are the real ones.
 """
 
 import ast
+from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
 import functools
 import logging
 import itertools
@@ -33,7 +34,6 @@ from batchgen.prefix_reuse.rank_packing import (
 )
 from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.prefix_reuse.wave_plan import _build_tree
-from tests.worker_method_source import load_prefill_engine_methods
 from tests.worker.worker_fakes import attach_trajectory_state
 
 
@@ -51,8 +51,10 @@ def _worker_class():
 
 
 def _worker_methods(*names):
-    wanted = [node for node in _worker_class().body
-              if isinstance(node, ast.FunctionDef) and node.name in names]
+    wanted = [worker_shaped_method_node(name) if name in delegated_method_names()
+              else next(node for node in _worker_class().body
+                        if isinstance(node, ast.FunctionDef) and node.name == name)
+              for name in names]
     assert len(wanted) == len(names), [node.name for node in wanted]
     module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
     namespace = {"List": List, "Optional": Optional, "torch": torch,
@@ -67,6 +69,11 @@ _METHODS = (
     # session map, so it returns nothing and assignment is unchanged.
     "_trajectory_session_residency",
     "_pack_decode_dp_groups_for_sharing",
+    "_prefix_rank_packing_mode",
+    "_cached_prefix_rank_cost_profile",
+    # The A/B arm is a launch parameter; these fakes run the default (profile)
+    # arm.
+    "_prefix_rank_cost_profile_disabled",
     # Placement scores with the server mode's prefill token cap.
     "_server_prefill_token_cap",
     "_server_prefill_moe_mode",
@@ -89,7 +96,8 @@ class _Batch:
 def _seq(uuid, tokens, *, status=SequenceStatus.QUEUEING, group=None):
     seq = SimpleNamespace(
         uuid=uuid, tokens=list(tokens), prompt_length=len(tokens), status=status,
-        decode_dp_group=group, evicted_token_ids=None, evicted_from_dp_group=None,
+        decode_dp_group=group, evicted_token_ids=None,
+        evicted_from_dp_group=group if status == SequenceStatus.EVICTED else None,
     )
     # The resource-scalar writes are owned by SequenceEntry methods; bind the
     # real ones (never re-implemented here) so the production code paths the
@@ -122,7 +130,10 @@ def _worker(seqs, *, world_size=16, G=8, packing=True, pool=True, profile=None):
         rank=0,
         world_size=world_size,
         global_batch=_Batch(seqs),
-        _cached_prefix_rank_cost_profile=lambda disabled: None if disabled else profile,
+        # Preset: the cached lookup never reaches the CUDA device query.
+        # Pre-seeded cache (keyed by the A/B arm, False = profile arm),
+        # so no fake needs a CUDA device query.
+        _prefix_rank_cost_profiles={False: profile},
         prefix_cache_runtime_config=SimpleNamespace(
             group_specs=[SimpleNamespace(raw_page_tokens=B)]),
         engine_config=SimpleNamespace(
@@ -142,11 +153,7 @@ def _worker(seqs, *, world_size=16, G=8, packing=True, pool=True, profile=None):
         ),
     )
     attach_trajectory_state(worker, trajectory_session_groups=None)
-    methods = _worker_methods(*_METHODS)
-    methods.update(load_prefill_engine_methods(
-        ["_prefix_rank_packing_mode", "_prefix_rank_cost_profile_disabled"], {},
-    ))
-    for name, method in methods.items():
+    for name, method in _worker_methods(*_METHODS).items():
         setattr(worker, name, MethodType(method, worker))
     return worker
 
@@ -499,7 +506,8 @@ def test_redundant_eviction_keeps_the_saved_group():
 def _completion_cleanup_loops():
     """Every all-ranks scalar cleanup loop over completed sequences."""
     loops = []
-    # Exercise the cleanup on prefill completion, decode entry and the page boundary.
+    # Prefill completions live in the worker, decode-entry completions in
+    # decode_engine, and page-boundary completions in boundary_executor.
     decode_engine_tree = ast.parse(
         (WORKER.parent / "worker" / "decode_engine.py").read_text()
     )
@@ -530,15 +538,20 @@ def test_completion_cleanup_clears_the_saved_group():
         resident = GpuResidencySet()
         resident.mark_resident("c")
         batch = _Batch([seq])
+        # The worker's loop reads self.*, decode_engine reads explicit params,
+        # and the executor's loop reads the context.
+        fake = SimpleNamespace(global_batch=batch, _sequences_with_gpu_kv=resident)
         ctx = SimpleNamespace(sched=SimpleNamespace(pool=batch), gpu_resident=resident)
         module = ast.fix_missing_locations(ast.Module(body=[loop], type_ignores=[]))
         exec(
             compile(module, str(WORKER), "exec"),
             {
+                "self": fake,
                 "ctx": ctx,
                 "global_batch": batch,
                 "pool": batch,
                 "gpu_resident": resident,
+                "global_seq_state": {},
                 "sequences_with_gpu_kv": resident,
                 loop.iter.id: ["c"],
             },

@@ -68,6 +68,7 @@ def lookup_prefix_cache_for_prefill(
     prompt_token_ids: Sequence[Sequence[int]],
     page_size_tokens: int,
     num_groups: int = 1,
+    max_cached_tokens: Sequence[int] | None = None,
 ) -> PrefixCachePrefillLookup:
     """Attach page-aligned prefixes in request order.
 
@@ -86,12 +87,17 @@ def lookup_prefix_cache_for_prefill(
     attached_tokens: list[int] = []
     compute_cached_tokens: list[int] = []
     try:
-        for prompt in prompt_token_ids:
+        if max_cached_tokens is not None and len(max_cached_tokens) != len(prompt_token_ids):
+            raise ValueError("prefix artifact limits must match prompt rows")
+        for index, prompt in enumerate(prompt_token_ids):
             token_ids = [int(token_id) for token_id in prompt]
             if not token_ids:
                 raise ValueError("prefix cache lookup requires a non-empty prompt")
+            limit = len(token_ids) if max_cached_tokens is None else max_cached_tokens[index]
+            if not 0 <= limit <= len(token_ids):
+                raise ValueError("invalid prefix artifact token limit")
             result = coordinator.lookup_and_attach(
-                [int(value) for value in namespace_digest], token_ids
+                [int(value) for value in namespace_digest], token_ids[:limit]
             )
             results.append(result)
             cached = _validate_lookup_result(
@@ -100,6 +106,8 @@ def lookup_prefix_cache_for_prefill(
                 page_size_tokens=page_size,
                 num_groups=num_groups,
             )
+            if cached > limit:
+                raise RuntimeError("prefix lookup exceeded the available state-artifact boundary")
             attached_tokens.append(cached)
             compute_cached_tokens.append(
                 len(token_ids) - 1 if cached == len(token_ids) else cached

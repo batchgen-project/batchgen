@@ -77,7 +77,7 @@ def test_report_completion_runs_its_duties_in_the_original_order():
             key=lambda node: (node.lineno, node.col_offset),
         )
     ]
-    assert set(worker_attrs) == {"_completion_outlet", "report_completion"}
+    assert worker_attrs == ["report_completion", "_completion_outlet", "on_sequences_finished"]
 
     method = _class_method(_COMPLETION, "CompletionOutlet", "report_completion")
     ordered_calls = [

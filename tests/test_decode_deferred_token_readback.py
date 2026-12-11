@@ -74,7 +74,6 @@ def _module_function(name):
 
 # Constants whose single owner is decode_engine (the worker imports them).
 _ENGINE_OWNED_CONSTANTS = frozenset({
-    "DECODE_DEFERRED_TOKEN_READBACK",
     "_DECODE_WAIT_COMPLETED",
     "_DECODE_WAIT_ABANDONED",
 })
@@ -187,6 +186,10 @@ class FakeEvent:
         stream.enqueue(f"event{gen}", lambda: setattr(self, "_completed", max(self._completed, gen)))
 
     def query(self):
+        if self._completed < self._recorded and self._stream.queue:
+            name, fn = self._stream.queue.pop(0)
+            fn()
+            self._stream.executed.append(name)
         return self._completed >= self._recorded
 
     def synchronize(self):
@@ -269,6 +272,8 @@ class Seq:
         self.advance_one_token = types.MethodType(
             SequenceEntry.advance_one_token, self
         )
+        self.advance_tokens = types.MethodType(SequenceEntry.advance_tokens, self)
+        self.rebase_decoded_length = types.MethodType(SequenceEntry.rebase_decoded_length, self)
 
     def log_event(self, *a, **k):
         pass
@@ -309,6 +314,7 @@ def _make_worker(ns, seqs, stream, log):
     async_dma = DecodeRoundAsyncChannel()
     worker = ns["_ProbeWorker"](
         rank=0,
+        REPETITION_NGRAM_CHECK_INTERVAL=64,
         eos_token_ids=[EOS],
         model_context_length=10_000,
         torch_device="cpu",
@@ -333,9 +339,9 @@ def _make_worker(ns, seqs, stream, log):
         setattr(worker, name, types.MethodType(ns[name], worker))
     real_consume = worker._consume_deferred_decode_tokens
 
-    def consume(step, token_ids):
+    def consume(step, token_ids, counts=None):
         log.append(("consume", step.local_iteration, stream.has_queued("forward")))
-        real_consume(step, token_ids)
+        real_consume(step, token_ids, counts)
 
     worker._consume_deferred_decode_tokens = consume
     return worker
@@ -557,15 +563,10 @@ def test_undeferred_step_never_overlaps():
                (e for e in off.log if e[0] == "consume"))
 
 
-def test_overlapped_kv_drain_skips_only_the_device_wide_sync():
+def test_overlapped_readback_never_blocks_on_kv_appends():
     on = _drive("deferred", interval=4)
-    flags = [kw for kw in on.worker.kv_waits]
-    assert flags and all(kw["defer_errors"] is True for kw in flags)
-    overlapped = [kw for kw in flags if kw["device_sync"] is False]
-    drained = [kw for kw in flags if kw["device_sync"] is True]
-    assert overlapped and drained
-    # at most one step's host-KV appends are ever in flight
-    assert all(n <= 1 for kind, n in (e for e in on.log if e[0] == "kv_drain"))
+    assert on.worker.kv_waits == []
+    # Native task lifecycle is independently exercised by the per-step ring tests.
 
 
 # --------------------------------------------------------- (c) last drain
@@ -601,20 +602,17 @@ def _one_pending(ns, stream, probe=None):
     return worker, ring, step, seq
 
 
-def test_shutdown_after_the_drain_reads_no_token():
+def test_shutdown_after_the_retirement_poll_reads_no_token():
     ns = _namespace()
     stream = FakeStream()
     worker, ring, step, seq = _one_pending(ns, stream)
-    worker._ensure_async_dma().record_kv_append("kv")
-    worker._cohort_shutdown_requested = lambda: bool(worker.kv_waits)
+    polls = []
+    worker._ensure_async_dma = lambda: SimpleNamespace(poll_retired_offloads=lambda: polls.append(True))
+    worker._cohort_shutdown_requested = lambda: bool(polls)
     status = worker._finish_deferred_decode_step(step, ring, overlapped=True)
     assert status == ns["_DECODE_STEP_SHUTDOWN"]
-    assert worker.kv_waits == [{
-        "defer_errors": True, "device_sync": False,
-        "cohort_shutdown_probe": worker._cohort_shutdown_requested,
-    }]
-    # migrated: worker._trajectory_book -> worker._traj.trajectory_book, same owner object.
-    assert worker._traj.trajectory_book.tokens["u0"] == [3]  # nothing appended
+    assert worker.kv_waits == []
+    assert worker._traj.trajectory_book.tokens["u0"] == [3]
     assert ring.in_flight() == 0
     assert worker._decode_tokens_unread is True
 
@@ -649,42 +647,49 @@ def test_abandoned_wait_neither_drains_nor_reads():
 
 
 @pytest.mark.parametrize("overlapped", [False, True])
-def test_shutdown_during_deferred_append_poll_abandons_ring_without_reading(overlapped):
-    from tests.worker.test_wave2_dma_quiesce import _engine_wait
-
+def test_shutdown_during_offload_poll_abandons_ring_without_reading(overlapped):
     ns = _namespace()
     stream = FakeStream()
-    sleeps = []
-    worker, ring, step, _ = _one_pending(ns, stream, probe=lambda: bool(sleeps))
+    polls = []
+    worker, ring, step, _ = _one_pending(ns, stream, probe=lambda: bool(polls))
     ring.event(step.slot).synchronize()
     channel = worker._ensure_async_dma()
-    task = SimpleNamespace(done=lambda: False, wait=lambda: pytest.fail("unfinished wait"))
-    channel.record_kv_append(task, "source")
-    worker._wait_pending_kv_append_tasks = _engine_wait(
-        channel, lambda _: pytest.fail("device sync"), sleep=sleeps.append,
+    task = SimpleNamespace(
+        done=lambda: False,
+        exception=lambda **kw: pytest.fail("unfinished result"),
     )
+    channel.record_offload_events(
+        step_id=1, batch_key=(0,), row_epochs=(0,),
+        primary_event=SimpleNamespace(query=lambda: polls.append(True) or False),
+        tasks=(task,), keepalive_tensors=("source",),
+    )
+    worker._wait_pending_kv_append_tasks = lambda **kw: pytest.fail("blocking drain")
 
     assert worker._finish_deferred_decode_step(step, ring, overlapped=overlapped) == ns["_DECODE_STEP_SHUTDOWN"]
-    assert channel.pending_kv_append_tasks == (task,)
-    assert channel.pending_kv_append_tensors == ("source",)
+    assert channel.has_pending_offload_slots()
+    assert channel.needs_shutdown_quiesce()
     assert worker._traj.trajectory_book.tokens["u0"] == [3]
     assert ring.in_flight() == 0
     assert worker._decode_tokens_unread
 
 
-def test_deferred_readback_honors_drain_abort_without_reprobing():
-    from batchgen.worker.admission.context import WaitOutcome
-
+@pytest.mark.parametrize("overlapped", [False, True])
+def test_readback_with_unfinished_offload_never_waits(overlapped):
     ns = _namespace()
     stream = FakeStream()
     worker, ring, step, _ = _one_pending(ns, stream)
-    worker._ensure_async_dma().record_kv_append("task", "source")
-    worker._wait_pending_kv_append_tasks = lambda **kw: WaitOutcome(0, aborted_for_shutdown=True)
-
-    assert worker._finish_deferred_decode_step(step, ring, overlapped=True) == ns["_DECODE_STEP_SHUTDOWN"]
-    assert worker._traj.trajectory_book.tokens["u0"] == [3]
+    channel = worker._ensure_async_dma()
+    channel.record_offload_events(
+        step_id=1, batch_key=(0,), row_epochs=(0,),
+        primary_event=SimpleNamespace(query=lambda: False),
+        keepalive_tensors=("source",),
+    )
+    worker._wait_pending_kv_append_tasks = lambda **kw: pytest.fail("blocking drain")
+    assert worker._finish_deferred_decode_step(step, ring, overlapped=overlapped) == ns["_DECODE_WAIT_COMPLETED"]
+    assert channel.has_pending_offload_slots()
+    assert worker._traj.trajectory_book.tokens["u0"] == [3, 7]
     assert ring.in_flight() == 0
-    assert worker._decode_tokens_unread
+    assert not worker._decode_tokens_unread
 
 
 def test_finish_reports_marks_and_completes():
@@ -756,7 +761,7 @@ def test_split_marks_keep_segment_meaning_and_total():
 
 # ------------------------------------------- metadata staging rewrite guard
 
-def _bind_metadata(deferred):
+def _bind_metadata():
     events = []
 
     class Ev:
@@ -764,19 +769,18 @@ def _bind_metadata(deferred):
             events.append(self)
             self.calls = []
 
-        def synchronize(self):
-            self.calls.append("sync")
+        def query(self):
+            self.calls.append("query")
+            return True
 
         def record(self, stream):
             self.calls.append("record")
 
     fake_cuda = SimpleNamespace(Event=Ev, current_stream=lambda d: "stream")
     fake_torch = SimpleNamespace(cuda=fake_cuda, int64=torch.int64)
-    ns = {"torch": fake_torch,
-          # The worker reads the flag as a module attribute (single
-          # definition on decode_engine, flippable at runtime).
-          "_decode_engine": SimpleNamespace(
-              DECODE_DEFERRED_TOKEN_READBACK=deferred),
+    from batchgen.models.wrappers import phase_state
+    target = type("MetadataTarget", (), {})
+    ns = {"torch": fake_torch, "phase_state": phase_state, "AttnWrapperBase": target,
           "List": List, "Tuple": tuple, "SequenceEntry": object}
     exec(compile(_source_of(_method_node("_bind_decode_attention_metadata")),
                  str(WORKER), "exec"), ns)
@@ -795,20 +799,14 @@ def _bind_metadata(deferred):
     bind(rows, [5, 6])        # seed: staging copy
     bind(rows, [6, 7])        # +1 everywhere: on-device advance, no staging
     bind(rows, [6, 8])        # a frozen (finished) row: staging rewrite
+    assert phase_state.get_phase_state(target).cache_seqlens_cpu == (6, 8)
     return worker, events
 
 
-def test_deferred_mode_waits_the_previous_staging_copy_before_rewriting():
-    worker, events = _bind_metadata(True)
+def test_deferred_mode_requires_retired_staging_copy_before_rewriting():
+    worker, events = _bind_metadata()
     assert len(events) == 1
-    assert events[0].calls == ["record", "sync", "record"]
-    assert worker._decode_cache_seqlens_i32[:2].tolist() == [6, 8]
-
-
-def test_undeferred_mode_never_touches_a_staging_event():
-    worker, events = _bind_metadata(False)
-    assert events == []
-    assert worker._decode_metadata_staging_event is None
+    assert events[0].calls == ["record", "query", "record"]
     assert worker._decode_cache_seqlens_i32[:2].tolist() == [6, 8]
 
 
@@ -831,14 +829,6 @@ def _readback_helper():
     )
 
 
-def _deferred_block(rb_fn):
-    (block,) = [
-        n for n in rb_fn.body
-        if isinstance(n, ast.If) and ast.unparse(n.test) == "deferred_readback"
-    ]
-    return block
-
-
 def _call_index(body, func_src):
     hits = [i for i, stmt in enumerate(body)
             if any(isinstance(c, ast.Call) and ast.unparse(c.func) == func_src
@@ -847,18 +837,10 @@ def _call_index(body, func_src):
     return hits[0]
 
 
-def test_switch_is_a_module_constant_read_once_per_round():
-    assert _module_constant("DECODE_DEFERRED_TOKEN_READBACK") is True
-    fn = next(
-        node for node in ENGINE_TREE.body
-        if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
-    )
-    reads = [n for n in ast.walk(fn)
-             if isinstance(n, ast.Name) and n.id == "DECODE_DEFERRED_TOKEN_READBACK"]
-    assert len(reads) == 1
-    assign = [n for n in fn.body if isinstance(n, ast.Assign)
-              and ast.unparse(n.targets[0]) == "_deferred_readback"]
-    assert len(assign) == 1
+def test_readback_has_no_scheduler_switch():
+    assert not any(isinstance(n, ast.Name) and n.id == "DECODE_DEFERRED_TOKEN_READBACK"
+                   for n in ast.walk(ENGINE_TREE))
+    assert "deferred_readback" not in [a.arg for a in _readback_helper().args.kwonlyargs]
     for name in ("_begin_deferred_decode_step", "_finish_deferred_decode_step",
                  "_consume_deferred_decode_tokens", "_require_decode_tokens_read",
                  "_apply_decode_row_token"):
@@ -869,7 +851,6 @@ def test_switch_is_a_module_constant_read_once_per_round():
 def test_deferred_tail_enqueues_the_forward_before_waiting_the_previous_step():
     _, loop = _loop()
     rb = _readback_helper()
-    block = _deferred_block(rb)
     forward = next(i for i, s in enumerate(loop.body)
                    if isinstance(s, ast.With)
                    and ast.unparse(s.items[0].context_expr) == "torch.inference_mode()")
@@ -877,9 +858,10 @@ def test_deferred_tail_enqueues_the_forward_before_waiting_the_previous_step():
                if "_fwd_ring.end" in ast.unparse(s) and isinstance(s, ast.Expr))
     rb_call = _call_index(loop.body, "complete_decode_step_readback")
     assert forward < end < rb_call
-    body = block.body
+    body = rb.body
     launch = _call_index(body, "readback_ring.launch")
-    finish = _call_index(body, "finish_deferred_decode_step")
+    finish = next(i for i, node in enumerate(body) if isinstance(node, ast.If)
+                  and ast.unparse(node.test) == "pending_step is not None")
     flush = _call_index(body, "flush_deferred_kv_to_host")
     begin = _call_index(body, "begin_deferred_decode_step")
     assert launch < finish < flush < begin
@@ -892,12 +874,14 @@ def test_deferred_tail_enqueues_the_forward_before_waiting_the_previous_step():
 def test_boundary_drains_the_deferred_step_before_the_planner():
     _, loop = _loop()
     boundary = next(n for n in loop.body if isinstance(n, ast.If)
-                    and "self.DECISION_INTERVAL" in ast.unparse(n.test))
+                    and ast.unparse(n.test) == "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS")
     first = boundary.body[0]
     assert ast.unparse(first.test) == "_pending_step is not None"
     call = next(c for c in ast.walk(first) if isinstance(c, ast.Call)
                 and ast.unparse(c.func) == "self._finish_deferred_decode_step")
-    assert [(k.arg, ast.unparse(k.value)) for k in call.keywords] == [("overlapped", "False")]
+    assert [(k.arg, ast.unparse(k.value)) for k in call.keywords] == [
+        ("overlapped", "False"), ("deadline_check", "_check_step_wait_deadline"),
+    ]
     planner = _call_index(boundary.body, "self._page_boundary_fast")
     assert planner > 0
 
@@ -916,6 +900,7 @@ def test_every_deferred_teardown_exit_is_the_ordered_three_statement_exit():
         assert [ast.unparse(s) for s in check.body] == [
             "self._cohort_shutdown_observed = True",
             "self._quiesce_decode_for_cohort_shutdown(pending_async_task)",
+            "_step_timer.finish(_step_split)",
             "return (decode_uuids, batch)",
         ]
 
@@ -961,12 +946,14 @@ def test_planner_and_input_rebuild_guard_on_unread_tokens():
     assert ast.unparse(stmts[0]) == "self._require_decode_tokens_read('_rebuild_input_tokens')"
 
 
-def test_both_step_shapes_share_one_stop_implementation():
+def test_per_step_readback_has_one_stop_implementation():
     fn, _ = _loop()
     rb = _readback_helper()
-    off_loop = next(n for n in rb.body if isinstance(n, ast.For)
-                    and ast.unparse(n.iter) == "enumerate(zip(batch, batch_sequences))")
-    assert "apply_decode_row_token(seq, token_id, i, local_iteration)" in ast.unparse(off_loop)
+    calls = [n for n in ast.walk(rb) if isinstance(n, ast.Call)
+             and ast.unparse(n.func) == "finish_deferred_decode_step"]
+    assert len(calls) == 1
+    assert next(kw.value for kw in calls[0].keywords if kw.arg == "overlapped").value is True
+    assert "advance_one_token" not in ast.unparse(rb)
     consume = ast.unparse(_method_node("_consume_deferred_decode_tokens"))
     assert "self._apply_decode_row_token(" in consume
     # the stop checks live only in the shared helper now
@@ -975,14 +962,9 @@ def test_both_step_shapes_share_one_stop_implementation():
                     and ast.unparse(c.func) == "self._should_stop_at_eos"]
 
 
-def test_overlapped_drain_is_the_only_caller_without_device_sync():
-    calls = [c for c in ast.walk(TREE) if isinstance(c, ast.Call)
-             and ast.unparse(c.func) == "self._wait_pending_kv_append_tasks"
-             and any(k.arg == "device_sync" for k in c.keywords)]
-    assert len(calls) == 1
-    (kw,) = [k for k in calls[0].keywords if k.arg == "device_sync"]
-    assert ast.unparse(kw.value) == "not overlapped"
-    sig = _method_node("_wait_pending_kv_append_tasks").args
-    defaults = dict(zip([a.arg for a in sig.kwonlyargs],
-                        [ast.unparse(d) for d in sig.kw_defaults]))
-    assert defaults["device_sync"] == "True"
+def test_deferred_harvest_only_polls_kv_retirement():
+    fn = _method_node("_finish_deferred_decode_step")
+    body = ast.unparse(fn)
+    assert "poll_retired_offloads()" in body
+    assert "_wait_pending_kv_append_tasks" not in body
+    assert "synchronize(" not in body

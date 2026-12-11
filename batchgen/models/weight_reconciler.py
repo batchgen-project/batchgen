@@ -106,8 +106,8 @@ class CkptTensor:
 class CheckpointIndex:
     """What is actually in the checkpoint.
 
-    ``tensors`` is populated only by :func:`read_safetensors_headers`; from the
-    HF index alone we get names and the aggregate ``total_bytes`` but no shapes.
+    ``tensors`` is populated by safetensors headers or converted shard sidecars;
+    the HF index alone gives names and aggregate ``total_bytes`` but no shapes.
     """
 
     tensor_names: Set[str]
@@ -166,6 +166,52 @@ def read_safetensors_headers(ckpt_dir: str) -> CheckpointIndex:
         total_bytes=sum(t.nbytes for t in tensors.values()),
         num_shards=len(files),
         tensors=tensors,
+    )
+
+
+def read_converted_ckpt_headers(converted_ckpt_dir: str) -> CheckpointIndex:
+    """Read converted shard JSON sidecars without reading any weight payload.
+
+    The converter records the stored shape/dtype, including offline repacking.
+    Config and HF index JSON files may coexist with sidecars. Malformed tensor
+    records, duplicate names and inconsistent byte sizes fail before loading.
+    """
+    tensors: Dict[str, CkptTensor] = {}
+    shards = 0
+    for file_name in sorted(os.listdir(converted_ckpt_dir)):
+        if not file_name.endswith(".json"):
+            continue
+        with open(os.path.join(converted_ckpt_dir, file_name), "r") as handle:
+            metadata = json.load(handle)
+        if not isinstance(metadata, dict):
+            raise ValueError(f"{file_name}: converted metadata must be an object")
+        if "state_dict" not in metadata:
+            if "file_name" in metadata:
+                raise ValueError(f"{file_name}: converted shard is missing state_dict")
+            continue
+        records = metadata["state_dict"]
+        if not isinstance(records, dict):
+            raise ValueError(f"{file_name}: state_dict must be an object")
+        shards += 1
+        for name, meta in records.items():
+            if name in tensors:
+                raise ValueError(f"{file_name}: duplicate converted tensor {name}")
+            if not isinstance(meta, dict) or not {"shape", "dtype", "byte_size"} <= meta.keys():
+                raise ValueError(f"{file_name}: incomplete converted tensor metadata for {name}")
+            shape, dtype_name, size = meta["shape"], meta["dtype"], meta["byte_size"]
+            dtype = getattr(torch, dtype_name.removeprefix("torch."), None) if isinstance(dtype_name, str) else None
+            if not isinstance(dtype, torch.dtype):
+                raise ValueError(f"{file_name}: tensor {name} has unsupported converted dtype {dtype_name!r}")
+            if not isinstance(shape, list) or any(type(d) is not int or d < 0 for d in shape):
+                raise ValueError(f"{file_name}: tensor {name} has invalid shape {shape!r}")
+            if type(size) is not int or size != nbytes(shape, dtype):
+                raise ValueError(f"{file_name}: tensor {name} byte_size disagrees with shape/dtype")
+            tensors[name] = CkptTensor(tuple(shape), dtype, size)
+    if not shards or not tensors:
+        raise FileNotFoundError(f"No converted checkpoint tensor sidecars under {converted_ckpt_dir}")
+    return CheckpointIndex(
+        tensor_names=set(tensors), total_bytes=sum(t.nbytes for t in tensors.values()),
+        num_shards=shards, tensors=tensors,
     )
 
 

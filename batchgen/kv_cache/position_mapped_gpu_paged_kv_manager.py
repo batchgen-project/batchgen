@@ -161,6 +161,13 @@ class PositionMappedGPUPagedKVCacheManager(GPUPagedKVCacheManager):
             int(sequence_id), int(layer_idx), storage_tokens
         )
 
+    def update_layer_decode_tokens(self, *args, **kwargs) -> None:
+        """Raw multi-token ranges need a retention/emission map for this view."""
+        raise NotImplementedError(
+            f"{self.manager_name}: multi-token decode writes require an explicit "
+            "raw-to-storage range mapping; use a full-context GPU KV manager"
+        )
+
     def _resolve_decode_update_inputs(
         self,
         *,

@@ -992,6 +992,9 @@ def load_delegators(monkeypatch, ns, extra=DELEGATOR_HELPERS):
          namespace)
     worker = namespace["BatchGenWorker"]()
     worker._prefill_engine = ns["PrefillEngine"]()
+    worker._spec_settings = None
+    worker._capture_spec_prefill = lambda *a: pytest.fail("vanilla must not capture hidden taps")
+    worker._commit_spec_prefill_tokens = lambda *a: None
     return worker
 
 
@@ -5349,11 +5352,11 @@ def test_the_token_writeback_does_not_share_a_drivers_context():
     # What a share would force each delegator to resolve, and nobody reads.
     assert padded - writeback == {
         "torch_device", "model", "engine_config",
-        "_weight_passes",
+        "_weight_passes", "capture_hidden",
     }
     assert pooled - writeback == {
         "local_rank", "world_size", "engine_config", "parallel_manager",
-        "_weight_passes", "_prefill_pool_wave", "_prefill_pool_base",
+        "_weight_passes", "_prefill_pool_wave", "_prefill_pool_base", "capture_hidden",
     }
 
 
@@ -5534,7 +5537,7 @@ def test_the_pooled_driver_reaches_the_model_pass_as_a_collaborator():
         "rows.tail_rows if rows.tail_wave_indices else None",
     ]
     assert {kw.arg: ast.unparse(kw.value) for kw in call.keywords} == {
-        "lmhead_fp32": "False", "trace": "epilogue_trace",
+        "lmhead_fp32": "False", "trace": "epilogue_trace", None: "capture_kwargs",
     }
     # No `_engine` capture survives in the converted body, and no `self`.
     assert not [n for n in ast.walk(node)
@@ -5847,6 +5850,7 @@ def test_the_padded_forward_delegator_builds_its_context(monkeypatch):
         "_bind_prefill_step_batch": worker._bind_prefill_step_batch,
         "_select_tokens": worker._select_prefill_tokens,
         "_append_trajectory_batch": worker._append_trajectory_batch,
+        "_capture_spec_prefill": worker._capture_spec_prefill,
         "_should_stop_at_eos": worker._should_stop_at_eos,
     }
 
@@ -6130,7 +6134,7 @@ def test_the_prepacked_context_is_no_earlier_contexts_read_set():
     """The only ground on which this stage could have reused one."""
     ns, _ = runtime()
     mine = frozenset(f.name for f in fields(ns[PREPACKED_CONTEXT]))
-    assert len(mine) == 16
+    assert len(mine) == 17
     earlier = {
         ast.unparse(method_node(other).args.args[1].annotation)
         for other in sorted(METHODS - STATELESS_METHODS - D7_6_METHODS)
@@ -6158,7 +6162,7 @@ def test_no_earlier_stages_context_was_widened_for_the_prepacked_stage():
     ns, _ = runtime()
     assert [f.name for f in fields(ns["PrefillBatchForwardContext"])] == [
         "rank", "torch_device", "model", "engine_config",
-        "pool", "local_to_uuid", "_weight_passes",
+        "pool", "local_to_uuid", "_weight_passes", "capture_hidden",
     ]
     assert [f.name for f in fields(ns["PrefillModelPassContext"])] == [
         "model", "parallel_manager",
@@ -6169,7 +6173,7 @@ def test_no_earlier_stages_context_was_widened_for_the_prepacked_stage():
     assert [f.name for f in fields(ns["PrefillPoolWaveRunContext"])] == [
         "rank", "local_rank", "world_size", "engine_config", "pool",
         "local_to_uuid", "parallel_manager", "_weight_passes",
-        "_prefill_pool_wave", "_prefill_pool_base",
+        "_prefill_pool_wave", "_prefill_pool_base", "capture_hidden",
     ]
     assert [f.name for f in fields(ns["PoolProbeContext"])] == [
         "rank", "_phase_prefill_debug",
@@ -6344,7 +6348,7 @@ def test_the_prepacked_driver_reaches_the_model_pass_as_a_collaborator():
     assert {kw.arg: ast.unparse(kw.value) for kw in call.keywords} == {
         "lmhead_fp32": "_lmhead_fp32",
         "trace": "unpooled_trace",
-        "layer_probe": "_memprof_probe",
+        "layer_probe": "_memprof_probe", None: "capture_kwargs",
     }
     # No engine capture, no inline context, and the recorder is not named here
     # any more -- the delegator resolves it, as it already did for the pooled
@@ -6460,7 +6464,7 @@ def test_the_prepacked_delegator_builds_its_context(monkeypatch):
         "prefix_coordinator": "coordinator", "prefix_runtime": "runtime",
         "prefix_cache_debug_stats": True, "_weight_passes": "passes",
         "_prefill_pool_wave": "wave", "_prefill_global_passes": 3,
-        "_phase_prefill_debug": {"k": "v"},
+        "_phase_prefill_debug": {"k": "v"}, "capture_hidden": False,
     }
     assert batch == [0, 1]
     # The cap is resolved HERE, as it already was, and the twenty-two

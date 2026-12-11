@@ -295,7 +295,15 @@ def _calls_of(node, attr):
 def test_the_driver_owns_exactly_one_step_dispatch():
     run = _decode_run()
     fwd = _decode_forward_helper()
-    assert len(_calls_of(run, "execute_decode_step_forward_and_sample")) == 1
+    assert len(_calls_of(run, "execute")) == 1
+    factory = _class_method(WORKER.read_text(), "BatchGenWorker", "_create_serving_decode_stepper")
+    bindings = [kw.value for n in ast.walk(factory) if isinstance(n, ast.Call)
+                for kw in n.keywords if kw.arg == "forward"]
+    assert [ast.unparse(value) for value in bindings] == ["execute_decode_step_forward_and_sample"]
+    scheduler = _class_method((ENGINE.parent / "step_scheduler.py").read_text(),
+                              "StepScheduler", "execute")
+    assert len(_calls_of(scheduler, "prepare_step")) == 1
+    assert len(_calls_of(scheduler, "launch_step")) == 1
     assert len(_calls_of(fwd, "begin_decode_step")) == 1
     assert len(_calls_of(fwd, "replay_whole_model_step")) == 1
     assert len(_calls_of(fwd, "end_decode_step")) == 1

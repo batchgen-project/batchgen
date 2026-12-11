@@ -1949,9 +1949,11 @@ class WorkerManager:
             enable_decode_preemption=self.args.enable_decode_preemption,
             gpu_memory_frac=self.args.gpu_memory_frac,
             max_model_len=self.args.max_model_len,
-            initial_gpu_page_buffer=self.args.initial_gpu_page_buffer,
-            extension_gpu_page_buffer=self.args.extension_gpu_page_buffer,
-            decision_frequency_pages=self.args.decision_frequency_pages,
+            speculative_algorithm=self.args.speculative_algorithm,
+            speculative_draft_model=self.args.speculative_draft_model,
+            speculative_num_tokens=self.args.speculative_num_tokens,
+            speculative_kda_checkpoint_budget_bytes=self.args.speculative_kda_checkpoint_budget_bytes,
+            decode_page_crossing_reserve=self.args.decode_page_crossing_reserve,
             enable_ep_with_offloading=self.args.enable_ep_with_offloading,
             ep_offloading_ratio=self.args.ep_offloading_ratio,
             pre_dequantize_weights=self.args.pre_dequantize_weights,
@@ -2712,6 +2714,7 @@ class WorkerManager:
                 enable_hugetlbfs=getattr(self.args, "enable_hugetlbfs", False),
                 enable_thp=getattr(self.args, "fast_init", False),
                 debug_num_layers=getattr(self.args, "debug_num_layers", None),
+                speculative_algorithm=getattr(self.args, "speculative_algorithm", None),
             )
         )
         logger.info("Calling parameter_server.Init() for %s", self.args.model)

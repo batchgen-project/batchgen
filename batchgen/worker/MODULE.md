@@ -17,10 +17,15 @@ state across module boundaries.
 
 | Change / Concern | Owning Module | Lifetime | Boundary Notes |
 |------------------|---------------|----------|----------------|
+| Host-authoritative speculative target feature retention | `batchgen/worker/spec_tap_store.py` | `process` | CPU histories survive eviction; device copies are disposable |
+| Composed speculative serving protocol adapter | `batchgen/worker/spec_serving_stepper.py` | `round` | Injected provider; exact retired counts drive host KV append |
+| Installed vanilla forward protocol adapter | `batchgen/worker/vanilla_stepper.py` | `round` | Constructed through the composition root; receives explicit forward arguments |
+| Asynchronous CPU completion and sparse logprob fan-in to rank zero | `batchgen/worker/completion_delivery.py` | `process` | Point 2 delivery precedes physical KV reclamation; dedicated CPU group |
 | Worker process watchdogs, startup-phase reporting, manager hook/phase contract verification, ordered runtime teardown | `batchgen/worker/worker_lifecycle_engine.py` | `process` | CPU-importable; `server_worker_main_loop._shutdown_worker_runtime` delegates here |
 | Immutable rank/world/node/decode-group identity & ownership predicates | `batchgen/worker/rank_context.py` | `process` | Pure value object + predicates (`owns_sequence`, `owns_host_kv`) |
 | Node-shared memfd allocation & int64/tensor IPC helpers | `batchgen/worker/node_memory_allocator.py` | `process` | CPU-importable leaf; breaks `batchgen_worker <-> replica_transport_engine` cycle |
 | Weight replica transport & cross-node synchronization | `batchgen/worker/replica_transport_engine.py` | `phase` | Never imports `batchgen_worker` |
+| Probe-driven async collectives and CUDA stream drains | `batchgen/worker/bounded_collective.py` | `stateless` | Caller-owned deadline/shutdown probe; stream drain precedes device staging |
 | Rank collectives, decode MoE rank counts, cohort shutdown probe | `batchgen/worker/rank_sync_engine.py` | `process` | No KV/DMA ownership (`RankSync <-> KV` cycle eliminated) |
 | Prefix-reuse sequence states, pool pseudo-sids, digest cache, credit latches | `batchgen/worker/prefix_reuse_state.py` | `process` | Single writer of prefix sequence states |
 | Decode CUDA-graph state handles, capture-once guard, model-agnostic capture orchestration | `batchgen/worker/graph_runtime.py` | `process` | Model-specific capture/replay lives on `ModelCudaGraphAdapter` |
@@ -37,6 +42,9 @@ state across module boundaries.
 | Step observability, prefix-cache metrics, host-resource fields, drain telemetry | `batchgen/worker/step_observability_engine.py` | `process` | Owns Nsight capture window counters & phase clock; exposes `emit_prefix_cache_metric_for_ctx` |
 | Decoupled GPU decode wave driver, step replay, deferred readback/sampling harvest | `batchgen/worker/decode_engine.py` | `round` | Explicit parameters; zero worker references |
 | Round-owned async H2D/D2H DMA channel & cohort-shutdown quiesce | `batchgen/worker/async_dma_channel.py` | `round` | Owns `DecodeRoundAsyncChannel` and `quiesce_decode_for_cohort_shutdown` |
+| Per-step integer vote transport and replica consensus | `batchgen/worker/step_control_transport.py` | `round` | L3; local for one rank, side-stream NCCL for multiple ranks; one preallocated in-flight slot; non-blocking polling; waits only at explicit boundaries. |
+| Per-step CPU overlap bounds, completion delivery and lazy reclamation | `batchgen/worker/per_step_overlap_controller.py` | `round` | L3; identities and epochs guard every transition; physical release follows consensus and forward plus both offload events. Injected actions follow the fixed control order. |
+| Per-step runtime control | `batchgen/worker/step_scheduler.py` | `round` | Bind runtime rows to per-step votes, retired token counts and non-blocking native offload fences. |
 | Resident device sampling-parameter tensors & cast host decisions | `batchgen/worker/sampling_residency.py` | `round` | Rebuilds only on composition/row epoch change |
 | Depth-1 deferred sampled-token readback ring & CUDA events | `batchgen/worker/deferred_readback.py` | `round` | Overlaps decode step replay with host harvesting |
 | Admission transition API exports | `batchgen/worker/admission/__init__.py` | `stateless` | Re-exports transition types and their application API |
@@ -63,6 +71,17 @@ state across module boundaries.
 | Lock-free shared startup phase reporter & watchdog | `batchgen/worker/startup_phases.py` | `process` | Shared between server and workers |
 | Startup decode transient device memory measurement (`StartupTransient`) | `batchgen/worker/startup_transient.py` | `process` | Measured once at startup |
 | Continuous-decode forward CUDA-event timing ring (`ForwardEventRing`) | `batchgen/worker/step_timing.py` | `round` | Drives rank-0 decode heartbeat timing |
+
+## Admission page geometry
+
+`BatchGenWorker.page_size` is resolved from the installed `HostKVModelProfile`
+at initialization and passed unchanged into `RankFacts.page_size`. The worker's
+`REPETITION_NGRAM_CHECK_INTERVAL` remains 64 tokens, independent of KV geometry.
+Per-step consensus replaces the legacy decision interval. Host growth reserves
+three maximum step widths; GPU reservations cover the exact next-write endpoint.
+The overlap schedule is shared by vanilla and speculative decoding. A unit-width
+readback has no accepted-count tensor or count copy. Removed buffer/interval
+options are rejected before startup; there is no synchronous scheduler toggle.
 
 ## Boundary Rules (Enforced Statically)
 
@@ -120,3 +139,64 @@ Core worker modules are directly testable on CPU without CUDA or `triton`:
 - `tests/worker/test_engine_methods_take_no_worker.py`
 - `tests/worker/test_worker_capturing_closures.py`
 - `tests/worker/test_engine_closures_over_the_worker.py`
+
+## Exact decode admission
+
+The shortage vote and boundary allocator use the same sequence page-demand
+method. Vanilla sequence counters already include the unretired single-token
+advance; variable-width readbacks retire before voting. A vote refuses an
+unprojected context. Waiting-candidate page demand is cached by the sequence
+pool's scheduling epoch, invalidated on membership/status/ownership changes
+and at every decode bind, and compared with live free pages on each step.
+
+Completion/logprob snapshots contribute one flag to the existing control vote.
+Only a globally nonempty vote submits a CPU completion collective. The boundary
+fence votes again after readback retirement and flushes before membership changes.
+Empty steps neither submit nor wait for completion collectives.
+
+The host step timer spans the entire loop iteration, including boundary-only
+iterations. Besides the six forward/readback buckets it reports control,
+scheduler, completion, boundary and loop time; device forward timing remains
+separate. Controller identity tuples and binding checksums change only at bind
+or membership/capacity changes. Retired counts and stops update the replica
+checksum arithmetically, while batch-wide launch/offload fences stay separate
+from immutable confirmed row snapshots.
+
+Decode admission uses the model profile's page size and the maximum per-step
+write width. Initial and resumed rows reserve the pages covering
+`min(context + width, token_budget)`, plus the configured crossing reserve
+(0 or 1 page), capped at the pages covering the token budget. Extensions cover
+that endpoint and, when requested, at most one page crossed by the next step.
+The old initial/extension buffer sizes no longer control allocation or prefill
+host reservations.
+
+Boundary planning reads CPU free-page metadata. Eviction credits only pages
+whose reference count is one and removes each victim's own extension demand.
+Host growth needed for a later exact resume remains scheduled after GPU
+`ON_HOLD`. Speculative draft-page charges use the provider's exact target-pool
+page units and are never discounted as shared target prefixes.
+
+An optional sequence lifecycle observer receives stable global sequence ids
+on the owning ranks, after completion/eviction releases or load integration.
+Launching an asynchronous copy does not emit a resume notification.
+
+### Resident-page safety
+
+For each rank and each GPU pool, let `P` be measured pool pages, `R` the
+number of unique resident physical pages (including pending loads and rows
+awaiting reclamation), and `F = P - R`. For a row with confirmed context `L`,
+unretired advance caps summing to `I`, step width `w`, token budget `B`,
+page size `p`, and `A` mapped logical pages, the next write ends at
+`E = min(L + I + w, B)` and needs `max(0, ceil(E / p) - A)` new pages.
+The configured crossing reserve is included in admission and allocation.
+
+Before another launch, per-step voting either establishes that the mapped
+pages cover the write or drains readback and both offload pools and executes
+a coordinated boundary. After that drain `I = 0`; exact extension or holding
+the row resolves any shortfall before rebinding. Allocation preflights require
+physical demand no greater than `F` on every replica and pool. Shared immutable
+prefix pages are counted once, writable tails stay private, and eviction
+credits only last-reference releases. Pending loads already consume `R`;
+logical completion does not release them. Thus allocation preserves `R <= P`,
+launches cannot increase `R`, and fenced reclamation can only decrease `R`.
+A fixed two-page buffer is unnecessary; next-write headroom remains mandatory.

@@ -19,11 +19,15 @@ from __future__ import annotations
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
     "purpose": (
-        'Dispatch the page boundary and carry out the broadcast decisions and KV transfers on each rank.'
+        "Carry out rank-0 broadcast page-boundary decisions on one worker rank: "
+        "completion/eviction release, host growth, status application, GPU page "
+        "extension, on-hold, and async host-to-GPU KV load."
     ),
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
+        "batchgen.contracts.decode_step",
         "batchgen.decode_dp_group",
         "batchgen.kv_cache.dual_kv_cache_coordinator",
         "batchgen.lifespan",
@@ -68,9 +72,9 @@ MODULE_CONTRACT = {
         "decisions.seqs_needing_extension",
         "global_seq_state.get",
         "gpu_manager.export_active_sequence_page_counts",
+        "gpu_manager.free_page_count_fast",
         "gpu_manager.free_pages_for_sequences",
         "gpu_manager.get_padded_3d_page_pointers",
-        "gpu_manager.get_stats",
         "gpu_manager.is_initialized",
         "gpu_manager.rebuild_page_table",
         "kv_capacity_engine._allocate_gpu_pages_with_host_identity",
@@ -87,6 +91,8 @@ MODULE_CONTRACT = {
         "kv_capacity_engine._release_host_kv_pages_for_batch",
         "kv_capacity_engine._release_kda_state_slots",
         "kv_capacity_engine._release_prefix_cache_attachments",
+        "lifecycle_observer.on_sequences_evicted",
+        "lifecycle_observer.on_sequences_finished",
         "worker_view.async_load_layer_paged_kv_to_device",
         "worker_view.grow_pages_for_sequences",
         "worker_view.release_sequence_pages",
@@ -101,7 +107,9 @@ MODULE_CONTRACT = {
         "timing.total_completed_cumulative",
         "timing.total_ms",
     ),
-    "writes_via_local": (),
+    "writes_via_local": (
+        "ctx.sched.pool.get_sequence().completion_delivered",
+    ),
     "mutates": (),
     "orderings": (
         "releases precede acquisitions, because the pages an acquisition needs are the ones a release just freed.",
@@ -120,6 +128,15 @@ from typing import TYPE_CHECKING, Callable, List, Optional
 import torch
 import torch.distributed as dist
 
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_barrier,
+    bounded_all_reduce,
+    drain_cuda_stream_bounded,
+    make_wait_probe,
+)
+
+from batchgen.contracts.decode_step import SequenceLifecycleObserver
 from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
 from batchgen.worker.admission.plan import (
@@ -145,6 +162,7 @@ class CompletionIO:
     completed sequences across ranks; ``report_completion(uuid, text)`` sends
     one completion. Both belong to the caller: they touch the request book and
     the response queue, which the decode context does not carry.
+    The gather accepts optional ``deadline_check`` and ``shutdown_probe`` keywords.
     """
 
     gather_completed_tokens: Callable
@@ -181,6 +199,9 @@ class BoundaryExecutor:
         register_async_load: Callable[[object, object], None],
         upgrade_async_load: Optional[Callable[[object], None]] = None,
         kv_capacity_engine: KVCapacityEngine | None = None,
+        lifecycle_observer: SequenceLifecycleObserver | None = None,
+        deadline_check=None,
+        shutdown_probe=None,
     ):
         """Carry out the broadcast boundary decisions on this rank.
 
@@ -194,6 +215,10 @@ class BoundaryExecutor:
         With ``upgrade_async_load``, register the primary half before launching
         the auxiliary half, then replace the task with the completed pair.
         """
+        probe = make_wait_probe(
+            "boundary execution", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
         kv = kv_capacity_engine
         if kv is None:
             from batchgen.worker.kv_capacity_engine import KVCapacityEngine
@@ -262,7 +287,7 @@ class BoundaryExecutor:
             ))
         if completed_uuids:
             # Gather decoded tokens from owning ranks before reporting
-            gathered_texts = completion.gather_completed_tokens(completed_uuids)
+            gathered_texts = completion.gather_completed_tokens(completed_uuids, **wait_kwargs)
 
             # Release resources on owners BEFORE popping local_map entries via
             # _report_completion (see ordering fix note above).
@@ -298,8 +323,14 @@ class BoundaryExecutor:
             for uuid in completed_uuids:
                 seq = ctx.sched.pool.get_sequence(uuid)
                 if seq is not None:
+                    seq.completion_delivered = bool(global_seq_state.get(uuid, {}).get("completion_delivered", False))
                     seq.finish_and_release()
                     ctx.gpu_resident.drop(uuid)
+
+            if lifecycle_observer is not None and my_completed:
+                lifecycle_observer.on_sequences_finished(
+                    [ctx.sched.pool.get_sequence(u).global_idx for u in my_completed]
+                )
 
             # Report completions (this is what pops local_map on the owner).
             # Must run LAST so the _release_*_pages calls above see the
@@ -462,6 +493,10 @@ class BoundaryExecutor:
             # None of the per-sequence steps above reads a status; the rows'
             # EVICTED transition was applied at the single planned point above.
 
+            if lifecycle_observer is not None and my_evicted:
+                lifecycle_observer.on_sequences_evicted(
+                    [ctx.sched.pool.get_sequence(u).global_idx for u in my_evicted]
+                )
             evicted_set = set(host_evicted_uuids)
             decode_uuids = [u for u in decode_uuids if u not in evicted_set]
             batch = IndexManager.get_local_indices_for_uuids(_index_request(ctx), decode_uuids)
@@ -483,7 +518,10 @@ class BoundaryExecutor:
             or decisions.host_evicted_uuids
             or (decisions.growth_feasible and decisions.host_growth_uuids)
         ):
-            dist.barrier()
+            if probe is None:
+                dist.barrier()
+            elif not bounded_barrier(device=ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary release barrier")
 
         # C. Host KV growth. This intentionally runs after completed/evicted
         # host pages have been released so worker_view free pages match the
@@ -507,7 +545,8 @@ class BoundaryExecutor:
             if ctx.facts.enable_prefix_cache:
                 kv._reclaim_host_prefix_pages_for_growth(
                     ctx,
-                    growth_entries, worker_view
+                    growth_entries, worker_view,
+                    **wait_kwargs,
                 )
 
             # The rank-0 planner's stats are an admission snapshot.  Recheck the
@@ -516,7 +555,8 @@ class BoundaryExecutor:
             # from consuming pages on a stale free-page estimate.
             if not kv._collective_host_kv_growth_capacity_ok(
                 ctx,
-                host_grow_requests, worker_view
+                host_grow_requests, worker_view,
+                **wait_kwargs,
             ):
                 raise RuntimeError(
                     "[SCHED_INVARIANT] host-KV boundary growth rejected by fresh "
@@ -537,12 +577,18 @@ class BoundaryExecutor:
                     )
 
             if ctx.facts.world_size > 1:
+                if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                    if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                        raise BoundedCollectiveShutdown("cohort shutdown before boundary growth consensus")
                 growth_success = torch.tensor(
                     [1 if local_growth_success else 0],
                     dtype=torch.int32,
                     device=ctx.facts.device,
                 )
-                dist.all_reduce(growth_success, op=dist.ReduceOp.MIN)
+                if probe is None:
+                    dist.all_reduce(growth_success, op=dist.ReduceOp.MIN)
+                elif not bounded_all_reduce(growth_success, op=dist.ReduceOp.MIN, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary growth consensus")
                 all_growth_success = bool(int(growth_success.item()))
             else:
                 all_growth_success = local_growth_success
@@ -585,7 +631,8 @@ class BoundaryExecutor:
             # gather inside stays aligned; no-op for G==1.
             kv._mirror_group_host_page_tables(
                 ctx,
-                [u for u in decisions.host_growth_uuids if u in ctx.sched.seq_table.uuid_to_local]
+                [u for u in decisions.host_growth_uuids if u in ctx.sched.seq_table.uuid_to_local],
+                **wait_kwargs,
             )
 
         timing.process_ms = (time.perf_counter() - t0) * 1000
@@ -625,6 +672,10 @@ class BoundaryExecutor:
             # The rows' ON_HOLD transition was applied at the single planned
             # point above; only their resources are released here.
 
+            if lifecycle_observer is not None and my_onhold:
+                lifecycle_observer.on_sequences_evicted(
+                    [ctx.sched.pool.get_sequence(u).global_idx for u in my_onhold]
+                )
             decode_uuids = [u for u in decode_uuids if u not in onhold_set]
             batch = IndexManager.get_local_indices_for_uuids(_index_request(ctx), decode_uuids)
 
@@ -642,23 +693,27 @@ class BoundaryExecutor:
         if remaining_needing_ext:
             try:
                 local_extension_pages = sum(
-                    ctx.sched.pool.get_sequence(uuid).get_additional_gpu_pages_needed()
+                    ctx.sched.pool.get_sequence(uuid).get_additional_gpu_pages_needed(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    )
                     for uuid in my_remaining_ext
                 )
                 local_extension_free = (
-                    gpu_manager.get_stats().num_free_pages
+                    gpu_manager.free_page_count_fast()
                     if gpu_manager is not None and gpu_manager.is_initialized else 0
                 )
             except Exception as exc:
                 logging.exception("Rank %s: boundary extension snapshot failed", ctx.facts.rank)
-                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0)
+                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0, **wait_kwargs)
                 raise RuntimeError(
                     f"[SCHED_INVARIANT] boundary extension snapshot failed: "
                     f"{type(exc).__name__}: {exc}"
                 ) from exc
             extension_preflight_ok = kv._collective_gpu_kv_allocation_preflight(
                 ctx,
-                local_extension_pages, local_extension_free
+                local_extension_pages, local_extension_free,
+                **wait_kwargs,
             )
 
         local_extension_success = extension_preflight_ok
@@ -684,6 +739,7 @@ class BoundaryExecutor:
                 ctx,
                 0 if local_extension_success else 1,
                 1 if local_extension_success else 0,
+                **wait_kwargs,
             )
 
         if remaining_needing_ext and not local_extension_success:
@@ -720,6 +776,10 @@ class BoundaryExecutor:
                 ),
             ))
 
+            if lifecycle_observer is not None and my_remaining_ext:
+                lifecycle_observer.on_sequences_evicted(
+                    [ctx.sched.pool.get_sequence(u).global_idx for u in my_remaining_ext]
+                )
             decode_uuids = [u for u in decode_uuids if u not in ext_failed_set]
             batch = IndexManager.get_local_indices_for_uuids(_index_request(ctx), decode_uuids)
 
@@ -744,25 +804,29 @@ class BoundaryExecutor:
                 new_load_local = IndexManager.get_local_indices_for_uuids(_index_request(ctx), my_new_uuids)
                 local_load_pages = sum(
                     ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[local_idx])
-                    .get_gpu_pages_for_two_page_buffer()
+                    .get_gpu_pages_for_initial_load(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    )
                     for local_idx in new_load_local
                 )
                 local_load_free = (
-                    gpu_manager.get_stats().num_free_pages
+                    gpu_manager.free_page_count_fast()
                     if gpu_manager is not None and gpu_manager.is_initialized else 0
                 )
             except Exception as exc:
                 logging.exception("Rank %s: boundary load snapshot failed", ctx.facts.rank)
                 # The failed rank still joins the preflight so peers cannot
                 # advance into allocation while this rank raises.
-                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0)
+                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0, **wait_kwargs)
                 raise RuntimeError(
                     f"[SCHED_INVARIANT] boundary load snapshot failed: "
                     f"{type(exc).__name__}: {exc}"
                 ) from exc
             load_preflight_ok = kv._collective_gpu_kv_allocation_preflight(
                 ctx,
-                local_load_pages, local_load_free
+                local_load_pages, local_load_free,
+                **wait_kwargs,
             )
             if not load_preflight_ok:
                 raise RuntimeError(
@@ -776,7 +840,10 @@ class BoundaryExecutor:
                 new_load_global = IndexManager.local_indices_to_global_seq_ids(_index_request(ctx), new_load_local)
                 tokens = [
                     ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[local_idx])
-                    .get_gpu_pages_for_two_page_buffer() * ctx.facts.page_size
+                    .get_gpu_pages_for_initial_load(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    ) * ctx.facts.page_size
                     for local_idx in new_load_local
                 ]
 
@@ -798,6 +865,7 @@ class BoundaryExecutor:
                 ctx,
                 0 if local_load_success else 1,
                 1 if local_load_success else 0,
+                **wait_kwargs,
             )
             if not load_success:
                 if local_load_success and new_load_global and gpu_manager is not None:
@@ -867,11 +935,17 @@ def page_boundary_fast(
     finalize_async_load_minimal, rebuild_page_table_for_batch,
     plan_boundary, apply_boundary_decisions, sync_decode_moe_rank_counts,
     advance_boundary_count, check_host_kv_watermark_trigger,
+    deadline_check=None, shutdown_probe=None,
 ):
     """Dispatch a boundary using the phase's index maps and capacity engine."""
     from batchgen.worker.decode_engine import dispatch_page_boundary
 
     indices = _index_request(ctx)
+    kwargs = {}
+    if deadline_check is not None:
+        kwargs["deadline_check"] = deadline_check
+    if shutdown_probe is not None:
+        kwargs["shutdown_probe"] = shutdown_probe
     outcome = dispatch_page_boundary(
         decode_uuids=decode_uuids,
         batch=batch,
@@ -900,6 +974,7 @@ def page_boundary_fast(
         get_effective_chunk_size=partial(kv_capacity_engine._get_effective_chunk_size, ctx),
         check_host_kv_watermark_trigger=check_host_kv_watermark_trigger,
         timing=timing,
+        **kwargs,
     )
     return (
         outcome.decode_uuids,

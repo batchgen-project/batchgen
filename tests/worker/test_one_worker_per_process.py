@@ -109,12 +109,19 @@ def test_worker_init_claims_before_any_other_work():
     claim = body[claims[0]].value
     assert [ast.unparse(arg) for arg in claim.args] == ["self"]
     assert not claim.keywords
-    # Only the start-up log line precedes it: no configuration, allocation or
-    # attribute assignment happens before the claim can refuse the worker.
+    # Removed public options are rejected without side effects before a
+    # process claim. Only that validation and the startup log precede it.
     before = body[: claims[0]]
-    assert len(before) == 1
-    assert isinstance(before[0], ast.Expr)
-    assert ast.unparse(before[0].value.func) == "logging.info"
+    assert len(before) == 4
+    assert isinstance(before[0], ast.ImportFrom)
+    assert before[0].module == "batchgen.contracts.decode_step"
+    assert [alias.name for alias in before[0].names] == ["reject_legacy_decode_options"]
+    assert ast.unparse(before[1]) == "reject_legacy_decode_options(args)"
+    assert isinstance(before[2], ast.If)
+    assert ast.unparse(before[2].test) == "'BATCHGEN_SYNC_KV' in os.environ"
+    assert isinstance(before[3], ast.Expr)
+    assert ast.unparse(before[3].value.func) == "logging.info"
+
 
 
 def test_worker_process_releases_the_claim_after_the_ordered_teardown():

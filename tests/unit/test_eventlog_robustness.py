@@ -8,8 +8,10 @@ import json
 import logging
 import math
 import os
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -135,6 +137,216 @@ def test_shutdown_reports_a_listener_that_does_not_stop(tmp_path, capsys,
     monkeypatch.setattr(listener, "stop", lambda timeout_s=0: False)
     ev.shutdown()
     assert "did not stop" in capsys.readouterr().err
+
+
+def test_shutdown_returns_false_when_listener_blocks_on_real_full_stderr(tmp_path):
+    script = r'''
+import logging
+import os
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+import eventlog_testutil as tu
+ev = tu.import_eventlog()
+ev.configure("server", node=0, run_id=tu.RUN_ID, run_started_at=tu.RUN_STARTED_AT,
+             log_dir=sys.argv[2])
+assert ev.flush(1)
+os.set_blocking(2, False)
+try:
+    for chunk in (b"x" * 4096, b"x"):
+        while True:
+            try:
+                os.write(2, chunk)
+            except BlockingIOError:
+                break
+finally:
+    os.set_blocking(2, True)
+listener = ev._state.listener
+lock = ev._state.console_handler.lock
+logging.info("block the listener on stderr")
+deadline = time.monotonic() + 1
+while lock.acquire(blocking=False):
+    lock.release()
+    assert time.monotonic() < deadline
+    time.sleep(0.001)
+started = time.monotonic()
+assert ev.shutdown(timeout_s=0.05) is False
+assert time.monotonic() - started < 1
+assert listener.alive
+# This unit test covers shutdown()'s return; real server subprocess tests
+# separately cover its policy for CPython's subsequent stdio flush.
+os._exit(0)
+'''
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(tu.TESTS_DIR), str(tmp_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        # Do not drain stderr until the child has exited.
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=2)
+
+
+def test_shutdown_bounds_console_close_after_listener_stops(tmp_path, monkeypatch):
+    _configure(tmp_path, console=True)
+    state = ev._state
+    assert state.listener.stop()
+    release = threading.Event()
+    monkeypatch.setattr(state.console_handler, "flush", release.wait)
+    try:
+        started = time.monotonic()
+        assert ev.shutdown(timeout_s=0.05) is False
+        assert time.monotonic() - started < 1
+        assert state.jsonl_handler._stream is None
+        assert state.handler._closed
+    finally:
+        release.set()
+
+
+def test_shutdown_returns_true_for_stopped_and_unconfigured_logs(tmp_path):
+    _configure(tmp_path, console=True)
+    assert ev.shutdown(timeout_s=0.05) is True
+    assert ev.shutdown(timeout_s=0.05) is True
+
+
+def test_shutdown_deadline_includes_state_lock_and_preserves_state(tmp_path):
+    _configure(tmp_path)
+    state = ev._state
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with ev._LOCK:
+            held.set()
+            release.wait()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(timeout=1)
+        started = time.monotonic()
+        assert ev.shutdown(timeout_s=0.05) is False
+        assert time.monotonic() - started < 0.3
+        assert ev._state is state
+        assert state.handler in logging.getLogger().handlers
+    finally:
+        release.set()
+        holder.join(timeout=1)
+    assert not holder.is_alive()
+    assert ev.shutdown() is True
+
+
+def test_shutdown_bounds_real_logging_lock_without_holding_state_lock(tmp_path):
+    _configure(tmp_path)
+    state = ev._state
+    # Keep this test focused on detachment, even after its deadline expires.
+    assert state.listener.stop()
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with logging._lock:
+            held.set()
+            release.wait()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    workers = []
+    try:
+        assert held.wait(timeout=1)
+        started = time.monotonic()
+        assert ev.shutdown(timeout_s=0.05) is False
+        assert time.monotonic() - started < 0.3
+        assert ev._LOCK.acquire(blocking=False)
+        ev._LOCK.release()
+        assert ev._state is None
+        workers = [thread for thread in threading.enumerate()
+                   if thread.name.startswith("eventlog-")]
+        detach = [thread for thread in workers
+                  if thread.name == "eventlog-detach-logging"]
+        assert len(detach) == 1
+        assert detach[0].is_alive()
+    finally:
+        release.set()
+        holder.join(timeout=1)
+        for thread in workers:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+    assert not holder.is_alive()
+    assert state.handler not in logging.getLogger().handlers
+    assert state.handler._closed
+
+
+def test_shutdown_deadline_includes_jsonl_stream_flush(tmp_path, monkeypatch):
+    _configure(tmp_path)
+    state = ev._state
+    assert ev.flush()
+    assert state.listener.stop()
+    entered, release, closed = (threading.Event() for _ in range(3))
+    stream = state.jsonl_handler._stream
+    original_close = stream.close
+
+    def flush():
+        entered.set()
+        release.wait()
+
+    def close():
+        original_close()
+        closed.set()
+
+    monkeypatch.setattr(stream, "flush", flush)
+    monkeypatch.setattr(stream, "close", close)
+    try:
+        started = time.monotonic()
+        assert ev.shutdown(timeout_s=0.05) is False
+        assert time.monotonic() - started < 0.3
+        assert entered.is_set()
+        # A blocked sink must no longer own the state lock.
+        assert ev._LOCK.acquire(blocking=False)
+        ev._LOCK.release()
+    finally:
+        release.set()
+        assert closed.wait(timeout=1)
+
+
+def test_internal_error_threads_are_capped_and_recover(monkeypatch):
+    release = threading.Event()
+    entered = []
+
+    class BlockedStderr:
+        def write(self, message):
+            entered.append(threading.current_thread())
+            release.wait()
+
+    monkeypatch.setattr(ev.handlers.sys, "stderr", BlockedStderr())
+    try:
+        for _ in range(4):
+            ev.handlers._report_internal_error(RuntimeError("sink"), timeout_s=0.01)
+        assert len(entered) == 2
+        assert all(t.daemon and t.is_alive() for t in entered)
+    finally:
+        release.set()
+        for thread in entered:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
+
+    ev.handlers._report_internal_error(RuntimeError("recovered"), timeout_s=0.1)
+    assert len(entered) == 3
+
+
+def test_internal_error_skips_busy_registry_and_catches_baseexception(monkeypatch):
+    class BrokenStderr:
+        def write(self, message):
+            raise SystemExit("broken stderr")
+
+    monkeypatch.setattr(ev.handlers.sys, "stderr", BrokenStderr())
+    with ev.handlers._error_lock:
+        started = time.monotonic()
+        ev.handlers._report_internal_error(RuntimeError("busy"))
+        assert time.monotonic() - started < 0.5
+    ev.handlers._report_internal_error(RuntimeError("broken"))
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
