@@ -37,7 +37,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (),
 }
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 def assert_gpu_kv_rebind_allowed(held_context: Any, *, rank: Any) -> None:
@@ -118,6 +118,12 @@ class PhaseRuntime:
     def exit_decode_phase(self) -> None:
         """Drop the held decode-phase context unconditionally."""
         self._held_decode_phase_context = None
+
+    def decode_phase_context(self, build_fn: Callable[[], Any]) -> Any:
+        """Return the held decode-phase context, or build one when out of phase."""
+        if self._held_decode_phase_context is not None:
+            return self._held_decode_phase_context
+        return build_fn()
 
     def update_phase_state(
         self,

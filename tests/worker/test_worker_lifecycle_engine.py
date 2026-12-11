@@ -27,8 +27,8 @@ from batchgen.worker.startup_phases import (
     NULL_STARTUP_PHASE_REPORTER,
     STARTUP_PHASES,
 )
+from batchgen.worker import worker_lifecycle_engine
 from batchgen.worker.worker_lifecycle_engine import (
-    DecodeGraphReleaseOutcome,
     WorkerLifecycleEngine,
     build_rank_context,
     release_decode_graph_state,
@@ -124,8 +124,9 @@ def resident_weight_handoff():
                 device=0, host_kv_cache_size=0, global_host_kv_cache_size_gb=0,
                 enable_ep_with_offloading=False, ep_offloading_ratio=0,
                 pre_dequantize_weights=False, distributed_weight_config=None,
+                decode_eplb_mode="off", decode_eplb_map=None,
                 prefill_attention_tp=None, prefill_moe_ep=None, decode_attention_tp=None,
-                decode_moe_ep=None, disable_cuda_graphs=True,
+                decode_moe_ep=None, enable_prefix_cache=False, disable_cuda_graphs=True,
             ),
             rank=0, local_rank=0, global_rank=0, world_size=1,
             huggingface_ckpt_name="example/model", hf_cache_dir=None, cache_dir=None,
@@ -268,6 +269,7 @@ class _Watchdog:
     def __init__(self):
         self.is_active = None
         self.fed = 0
+        self.disabled_depth = 0
 
     def set_active(self, active):
         self.is_active = active
@@ -276,6 +278,19 @@ class _Watchdog:
 
     def feed(self):
         self.fed += 1
+
+    def disable(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _cm():
+            self.disabled_depth += 1
+            try:
+                yield
+            finally:
+                self.disabled_depth -= 1
+
+        return _cm()
 
 
 # --------------------------------------------------------------------------- #
@@ -499,7 +514,36 @@ def test_unregister_fp8_weights_walks_attention_experts_and_cleanup():
         assert layer.mlp.cleaned == 1
 
 
-def test_release_decode_graph_state_resets_the_handed_object_and_returns_the_probe():
+def test_worker_lifecycle_engine_watchdog_convenience_methods():
+    engine = WorkerLifecycleEngine()
+    # Safe no-ops when no watchdogs are installed.
+    engine.feed_watchdog()
+    engine.feed_decode_watchdog()
+    engine.enable_decode_watchdog()
+    engine.disable_decode_watchdog()
+    with engine.disable_watchdog():
+        pass
+
+    decode = _Watchdog()
+    engine.set_decode_watchdog(watchdog=decode)
+    assert decode.is_active is False
+    engine.enable_decode_watchdog()
+    assert decode.is_active is True
+    assert decode.fed == 1
+    engine.feed_decode_watchdog()
+    assert decode.fed == 2
+    engine.disable_decode_watchdog()
+    assert decode.is_active is False
+
+    run = _Watchdog()
+    engine.set_watchdog(watchdog=run)
+    with engine.disable_watchdog():
+        assert run.disabled_depth == 1
+    assert run.disabled_depth == 0
+
+
+def test_release_decode_graph_state_resets_the_handed_object_including_probe():
+    assert not hasattr(worker_lifecycle_engine, "DecodeGraphReleaseOutcome")
     graph = GraphRuntime()
     released = []
     graph.decode_graph_captures = 2
@@ -507,22 +551,24 @@ def test_release_decode_graph_state_resets_the_handed_object_and_returns_the_pro
     graph.whole_model_segment = object()
     graph.whole_model_graph = True
     graph.whole_model_segment_name = "k25_whole_model"
+    graph.criticality_probe = object()
     graph.cuda_graph_adapter = SimpleNamespace(
         release_context=lambda: released.append(True)
     )
-    outcome = release_decode_graph_state(graph=graph)
-    assert outcome == DecodeGraphReleaseOutcome(criticality_probe=None)
+    assert release_decode_graph_state(graph=graph) is None
     assert released == [True]
     assert graph.decode_graph_captures == 0
     assert graph.cuda_graph_manager is None
     assert graph.whole_model_segment is None
     assert graph.whole_model_graph is False
     assert graph.whole_model_segment_name is None
+    assert graph.criticality_probe is None
 
 
 def test_release_decode_graph_state_tolerates_a_missing_adapter():
     graph = GraphRuntime()
+    graph.criticality_probe = object()
     assert graph.cuda_graph_adapter is None
-    outcome = release_decode_graph_state(graph=graph)
-    assert outcome.criticality_probe is None
+    assert release_decode_graph_state(graph=graph) is None
+    assert graph.criticality_probe is None
     assert graph.decode_graph_captures == 0

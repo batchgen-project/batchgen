@@ -71,3 +71,57 @@ def test_moe_counts_outcome_copies_all_five_rebound_values():
     assert worker._current_decode_local_batch_size == 4
     assert worker._current_decode_max_rank_batch_size == 7
     assert worker._current_decode_rank_token_counts is all_counts
+
+
+def test_rank_sync_mutates_decode_runtime_state_directly(monkeypatch):
+    import torch
+    import batchgen.worker.rank_sync_engine as rse
+    from batchgen.worker.admission.context import (
+        DecodePhaseContext,
+        RankFacts,
+        SchedulingState,
+    )
+    from batchgen.worker.decode_state import DecodeRuntimeState
+    from batchgen.worker.rank_sync_engine import RankSyncEngine
+
+    def fake_all_gather(out, local):
+        out.copy_(torch.tensor([int(local.item()), 7], dtype=torch.int64))
+
+    monkeypatch.setattr(rse.dist, "all_gather_into_tensor", fake_all_gather)
+    state = DecodeRuntimeState()
+    assert state.decode_all_rank_counts == []
+    ctx = DecodePhaseContext(
+        facts=RankFacts(
+            rank=0,
+            world_size=2,
+            local_rank=0,
+            local_world_size=2,
+            rank_ctx=None,
+            attn_tp_size=1,
+            device=torch.device("cpu"),
+            page_size=1,
+            decision_interval=1,
+            enable_prefix_cache=False,
+            enable_host_kv_eviction=False,
+            host_kv_chunk_size=1,
+        ),
+        sched=SchedulingState(pool=None, seq_table=None, trajectories=None),
+        gpu_kv=None,
+        host_view=None,
+        core_engine=None,
+        gpu_resident=None,
+        prefix_coordinator=None,
+        prefix_runtime=None,
+        chunk_sizer=None,
+        parallel_manager=None,
+    )
+    engine = RankSyncEngine()
+    max_bs = engine.sync_decode_moe_rank_counts(
+        ctx, [1, 2, 3, 4], reason="decode_entry", decode_state=state
+    )
+    assert max_bs == 7
+    assert isinstance(state.decode_local_count_tensor, torch.Tensor)
+    assert isinstance(state.decode_all_rank_counts, torch.Tensor)
+    assert state.current_decode_local_batch_size == 4
+    assert state.current_decode_max_rank_batch_size == 7
+    assert state.current_decode_rank_token_counts is state.decode_all_rank_counts

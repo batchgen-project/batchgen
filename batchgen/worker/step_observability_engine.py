@@ -363,8 +363,8 @@ class StepObservabilityEngine:
     ) -> bool:
         """Start a batch-debug-gated nsys prefill capture window.
 
-        ``profile_enabled`` is the worker-resolved value of the
-        ``glm5_prefill_nsys_profile`` server debug flag.
+        ``profile_enabled`` is the worker-resolved value of the prefill
+        nsys-profile server debug flag.
         """
         if not profile_enabled:
             return False

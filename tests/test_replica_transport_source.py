@@ -95,7 +95,7 @@ def test_reclaim_keeps_peer_gated_slots_pending():
     drain = source[source.index("void GPU_Weight_Buffer::drainPendingReleasesLocked()"):
                    source.index("void GPU_Weight_Buffer::bumpProgressLocked()")]
     # teardown forces reclaim after the group barrier
-    assert "[](const std::string&, int64_t) { return true; }" in drain
+    assert "[](const std::string&, int64_t, int64_t) { return true; }" in drain
 
 
 def test_worker_installs_between_queue_set_and_producer_start():
@@ -125,7 +125,7 @@ def test_ring_segments_are_shared_by_vmm_fd_not_torch_ipc():
     now travel as exported VMM fds over SCM_RIGHTS and import maps only the
     segment range read-only."""
     engine_src = TRANSPORT_ENGINE.read_text()
-    install = engine_src[engine_src.index("def _install_replica_transport"):]
+    install = engine_src[engine_src.index("def install_replica_transport"):]
     assert "reduce_tensor" not in install
     assert "ring_segment_export_fd" in install
     assert "send_fds" in install and "recv_fds" in install
@@ -162,7 +162,7 @@ def test_barrier_words_are_per_member_and_type():
 
 def test_worker_declines_rather_than_crashes_non_participants():
     source = TRANSPORT_ENGINE.read_text()
-    body = source[source.index("def _install_replica_transport"):]
+    body = source[source.index("def install_replica_transport"):]
     for reason in (
         "daemon-backed weight source",
         "hierarchical_gdr weight source",
@@ -203,44 +203,20 @@ def test_produce_only_pass_alignment_is_wired():
 
 
 # --------------------------------------------------------------------------- #
-#  D1: the install is a function of its frozen context (no stand-in worker)
+#  Wave 2E-2: CrossNodeTransport owns install/uninstall directly (no ferries)
 # --------------------------------------------------------------------------- #
-
-CONTEXT_FIELDS = {
-    "rank",
-    "world_size",
-    "local_rank",
-    "local_world_size",
-    "parallel_manager",
-    "daemon_weight_source",
-    "cross_node_broadcast_plan",
-    "weight_copy_task",
-    "weight_copy_fingerprint",
-    "core_engine",
-    "num_prefill_module_buffer",
-    "replica_block_cache",
-    "shm_prefix",
-}
 
 
 def _load_transport(dist):
-    """Compile the context, the outcome and the install from the real source.
-
-    The engine module imports torch and the native core engine at module
-    scope, so a CPU test lifts the three definitions by AST instead; the
-    ``dist`` stub stands in for ``torch.distributed`` and ``torch`` itself is
-    never reached on the decline paths these tests drive.
-    """
+    """Compile CrossNodeTransport from the real source without native imports."""
     tree = ast.parse(TRANSPORT_ENGINE.read_text(), filename=str(TRANSPORT_ENGINE))
-    wanted = {
-        "ReplicaTransportContext",
-        "ReplicaTransportInstallOutcome",
-        "_install_replica_transport",
-    }
-    nodes = [node for node in tree.body if getattr(node, "name", None) in wanted]
-    assert {node.name for node in nodes} == wanted
+    top_names = {getattr(node, "name", None) for node in tree.body}
+    assert "ReplicaTransportContext" not in top_names
+    assert "ReplicaTransportInstallOutcome" not in top_names
+    assert "_install_replica_transport" not in top_names
+    nodes = [node for node in tree.body if getattr(node, "name", None) == "CrossNodeTransport"]
+    assert len(nodes) == 1
     namespace = {
-        "dataclass": dataclasses.dataclass,
         "Any": Any,
         "Callable": Callable,
         "Optional": Optional,
@@ -273,7 +249,11 @@ def fake_worker_module(monkeypatch):
     )
 
 
-def _context(namespace, **overrides):
+def _no_exchange(_pid, _fd):
+    raise AssertionError("decline paths never exchange a memfd identity")
+
+
+def _install_kwargs(**overrides):
     values = dict(
         rank=0,
         world_size=2,
@@ -283,31 +263,36 @@ def _context(namespace, **overrides):
             _distributed_weight_transport=None
         ),
         daemon_weight_source=False,
-        cross_node_broadcast_plan=None,
-        weight_copy_task={"attention": ["layers.0.attn"]},
         weight_copy_fingerprint="fp",
-        core_engine=None,
+        engine=None,
         num_prefill_module_buffer={},
-        replica_block_cache={},
         shm_prefix="t_",
+        exchange=_no_exchange,
     )
     values.update(overrides)
-    return namespace["ReplicaTransportContext"](**values)
+    return values
 
 
-def _no_exchange(_pid, _fd):
-    raise AssertionError("decline paths never exchange a memfd identity")
+def _transport(namespace, *, weight_copy_task=None, plan=None):
+    transport = namespace["CrossNodeTransport"]()
+    transport.weight_copy_task = (
+        {"attention": ["layers.0.attn"]}
+        if weight_copy_task is None
+        else weight_copy_task
+    )
+    transport.plan = plan
+    return transport
 
 
 def test_install_declines_without_distributed(fake_worker_module, caplog):
     namespace = _load_transport(
         types.SimpleNamespace(is_initialized=lambda: False)
     )
-    ctx = _context(namespace)
+    transport = _transport(namespace)
     with caplog.at_level(logging.INFO):
-        outcome = namespace["_install_replica_transport"](ctx, _no_exchange)
-    assert outcome.replica_plan_installed is False
-    assert outcome.staggered_weight_copy_task is None
+        installed = transport.install_replica_transport(**_install_kwargs())
+    assert installed is False
+    assert transport.replica_plan_installed is False
     assert "torch.distributed is not initialized" in caplog.text
 
 
@@ -315,24 +300,28 @@ def test_install_declines_daemon_weight_source(fake_worker_module):
     namespace = _load_transport(
         types.SimpleNamespace(is_initialized=lambda: True)
     )
-    ctx = _context(namespace, daemon_weight_source=True)
-    outcome = namespace["_install_replica_transport"](ctx, _no_exchange)
-    assert outcome.replica_plan_installed is False
-    assert outcome.staggered_weight_copy_task is None
+    transport = _transport(namespace)
+    installed = transport.install_replica_transport(
+        **_install_kwargs(daemon_weight_source=True)
+    )
+    assert installed is False
+    assert transport.replica_plan_installed is False
 
 
 def test_install_declines_hierarchical_source_without_seam(fake_worker_module):
     namespace = _load_transport(
         types.SimpleNamespace(is_initialized=lambda: True)
     )
-    ctx = _context(
-        namespace,
-        parallel_manager=types.SimpleNamespace(
-            _distributed_weight_transport="hierarchical_gdr"
-        ),
+    transport = _transport(namespace)
+    installed = transport.install_replica_transport(
+        **_install_kwargs(
+            parallel_manager=types.SimpleNamespace(
+                _distributed_weight_transport="hierarchical_gdr"
+            )
+        )
     )
-    outcome = namespace["_install_replica_transport"](ctx, _no_exchange)
-    assert outcome.replica_plan_installed is False
+    assert installed is False
+    assert transport.replica_plan_installed is False
 
 
 def test_install_declines_task_outside_the_layer_grammar(fake_worker_module):
@@ -340,9 +329,9 @@ def test_install_declines_task_outside_the_layer_grammar(fake_worker_module):
     namespace = _load_transport(
         types.SimpleNamespace(is_initialized=lambda: True)
     )
-    ctx = _context(namespace, weight_copy_task={})
-    outcome = namespace["_install_replica_transport"](ctx, _no_exchange)
-    assert outcome.replica_plan_installed is False
+    transport = _transport(namespace, weight_copy_task={})
+    installed = transport.install_replica_transport(**_install_kwargs())
+    assert installed is False
 
 
 def test_seam_requested_without_a_plan_raises(fake_worker_module):
@@ -351,62 +340,63 @@ def test_seam_requested_without_a_plan_raises(fake_worker_module):
     namespace = _load_transport(
         types.SimpleNamespace(is_initialized=lambda: False)
     )
-    ctx = _context(
-        namespace,
-        parallel_manager=types.SimpleNamespace(
-            _distributed_weight_transport="hierarchical_gdr",
-            cross_seam_enabled=lambda: True,
-        ),
-        cross_node_broadcast_plan=None,
-    )
+    transport = _transport(namespace, plan=None)
     with pytest.raises(RuntimeError, match="cross-node replica seam requested"):
-        namespace["_install_replica_transport"](ctx, _no_exchange)
+        transport.install_replica_transport(
+            **_install_kwargs(
+                parallel_manager=types.SimpleNamespace(
+                    _distributed_weight_transport="hierarchical_gdr",
+                    cross_seam_enabled=lambda: True,
+                )
+            )
+        )
 
 
-def test_context_is_frozen_and_declares_exactly_the_install_reads(
-    fake_worker_module,
-):
+def test_uninstall_replica_transport_orders_barrier_before_uninstall():
+    events = []
     namespace = _load_transport(
-        types.SimpleNamespace(is_initialized=lambda: False)
+        types.SimpleNamespace(barrier=lambda: events.append("barrier"))
     )
-    context_type = namespace["ReplicaTransportContext"]
-    assert {f.name for f in dataclasses.fields(context_type)} == CONTEXT_FIELDS
-    ctx = _context(namespace)
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        ctx.rank = 1
-    outcome_type = namespace["ReplicaTransportInstallOutcome"]
-    assert {f.name for f in dataclasses.fields(outcome_type)} == {
-        "replica_plan_installed",
-        "staggered_weight_copy_task",
-    }
+    transport = namespace["CrossNodeTransport"]()
+    engine = types.SimpleNamespace(
+        weight_stream_status=lambda: {
+            "by_type": {"attention": {"copied": 2, "replica_pulled": 1}},
+            "producer_seconds": 0.5,
+        },
+        uninstall_replica_plan=lambda: events.append("uninstall"),
+    )
+    # No-op when not installed.
+    transport.uninstall_replica_transport(engine=engine, rank=0)
+    assert events == []
+
+    transport.set_replica_plan_installed(True)
+    transport.uninstall_replica_transport(engine=engine, rank=0)
+    assert events == ["barrier", "uninstall"]
+    assert transport.replica_plan_installed is False
 
 
 def test_replica_install_never_receives_the_worker():
     tree = ast.parse(TRANSPORT_ENGINE.read_text())
-    assert not any(isinstance(node, ast.arg) and node.arg == "worker" for node in ast.walk(tree))
-    install = next(node for node in tree.body
-                   if isinstance(node, ast.FunctionDef) and node.name == "_install_replica_transport")
-    for node in ast.walk(install):
-        if isinstance(node, ast.arg):
-            assert node.arg not in {"self", "worker"}, ast.dump(node)
-        if isinstance(node, ast.Name):
-            assert node.id not in {"self", "worker"}, node.lineno
-
-
-def test_worker_delegator_builds_the_context_and_binds_the_outcome():
-    source = WORKER.read_text()
-    body = source[source.index("def _install_replica_transport"):]
-    body = body[:body.index("\n\tdef ")]
-    build = body.index("ReplicaTransportContext(")
-    call = body.index("outcome = _install_replica_transport(")
-    assert build < call
-    # The one value the engine needs mid-install travels as an explicit
-    # argument, never as a context field holding a bound worker method.
-    assert "exchange=self._exchange_node_memfd_identity" in body
-    # The delegator performs exactly the binds the worker method used to:
-    # the staggered schedule and the installed flag.
-    stagger_bind = body.index(
-        "self.weight_copy_task = outcome.staggered_weight_copy_task"
+    assert not any(
+        isinstance(node, ast.arg) and node.arg == "worker"
+        for node in ast.walk(tree)
     )
-    flag_bind = body.index("self._replica_plan_installed = True")
-    assert call < stagger_bind < flag_bind
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "CrossNodeTransport"
+    )
+    method_names = {
+        node.name for node in cls.body if isinstance(node, ast.FunctionDef)
+    }
+    assert "install_replica_transport" in method_names
+    assert "uninstall_replica_transport" in method_names
+    for method in cls.body:
+        if isinstance(method, ast.FunctionDef) and method.name in {
+            "install_replica_transport",
+            "uninstall_replica_transport",
+        }:
+            for node in ast.walk(method):
+                if isinstance(node, ast.arg):
+                    assert node.arg != "worker", ast.dump(node)
+                if isinstance(node, ast.Name):
+                    assert node.id != "worker", node.lineno

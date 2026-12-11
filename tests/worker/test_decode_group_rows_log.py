@@ -36,6 +36,7 @@ from batchgen.decode_dp_group import (
     format_group_rows,
 )
 from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.rank_sync_engine import RankSyncEngine
 from batchgen.worker.admission.context import DecodePhaseContext, RankFacts, SchedulingState
 
@@ -184,13 +185,13 @@ class _ParallelManager:
 
 
 def _sync_worker(world_size, G, rank=0):
+    decode_state = DecodeRuntimeState()
     worker = SimpleNamespace(
         rank=rank,
         world_size=world_size,
         torch_device=torch.device("cpu"),
         parallel_manager=_ParallelManager(G),
-        _decode_local_count_tensor=None,
-        _decode_all_rank_counts=None,
+        decode_state=decode_state,
     )
     engine = RankSyncEngine()
     context = DecodePhaseContext(
@@ -220,20 +221,12 @@ def _sync_worker(world_size, G, rank=0):
     )
 
     def sync(batch, reason):
-        outcome = engine._sync_decode_moe_rank_counts(
+        return engine.sync_decode_moe_rank_counts(
             context,
             batch,
             reason=reason,
-            decode_local_count_tensor=worker._decode_local_count_tensor,
-            decode_all_rank_counts=worker._decode_all_rank_counts,
-            previous_max=worker.__dict__.get("_current_decode_max_rank_batch_size", 0),
+            decode_state=decode_state,
         )
-        worker._decode_local_count_tensor = outcome.local_count_tensor
-        worker._decode_all_rank_counts = outcome.all_rank_counts
-        worker._current_decode_local_batch_size = outcome.current_local_batch_size
-        worker._current_decode_max_rank_batch_size = outcome.max_batch_size
-        worker._current_decode_rank_token_counts = outcome.rank_token_counts
-        return outcome.max_batch_size
 
     worker.sync = sync
     return worker

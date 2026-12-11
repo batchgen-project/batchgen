@@ -325,6 +325,7 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
         model=None,
         weight_copy_task=None,
         parallel_manager=manager,
+        enable_prefix_cache=False,
         _pre_readiness_startup_completed=False,
     )
     worker.Init = lambda *args, **kwargs: trace.append(("Init", args, kwargs))
@@ -997,7 +998,7 @@ def test_generate_reuses_the_pynccl_communicator_helper():
 
 
 def test_pynccl_helper_keeps_the_collective_creation_contract():
-    helper = _function(RANK_SYNC, "_ensure_pynccl_communicator", "RankSyncEngine")
+    helper = _function(RANK_SYNC, "ensure_pynccl_communicator", "RankSyncEngine")
     source = _body_source(helper)
     calls = _calls(helper)
 
@@ -1010,7 +1011,7 @@ def test_pynccl_helper_keeps_the_collective_creation_contract():
     assert "PyNcclCommunicator(" in source
     # Single GPU and the all-to-all build both opt out, as before.
     assert "BATCHGEN_ENABLE_ALL_TO_ALL" in source
-    assert "context.world_size == 1" in source
+    assert "world_size == 1" in source
 
 
 def test_startup_uses_the_same_helper_as_generate():

@@ -22,6 +22,7 @@ behavior-neutral, and it is a separate fix.
 from __future__ import annotations
 
 import ast
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -60,6 +61,10 @@ INITIAL = {
     "whole_model_graph": False,
     "decode_graph_captures": 0,
     "decode_graph_span_warn_monotonic": None,
+    "criticality_probe": None,
+    "criticality_probe_recapture": False,
+    "criticality_probe_request": None,
+    "decode_graph_ladder_logged": False,
     **LATE_INIT,
 }
 
@@ -147,19 +152,18 @@ def _release_fields() -> set:
 # --------------------------------------------------------------------------- #
 
 
-def test_the_runtime_owns_exactly_the_eight_graph_fields():
-    graph = GraphRuntime()
+def test_the_runtime_owns_exactly_the_twelve_graph_fields():
     own = {
         name
-        for name in vars(graph)
+        for name in GraphRuntime.__slots__
         if not name.startswith("_")
     }
     assert own == set(INITIAL), (own ^ set(INITIAL))
-    assert len(own) == 8, len(own)
+    assert len(own) == 12, len(own)
 
 
 def test_the_phase_c_fields_are_gone_from_runtime_worker_and_engine():
-    assert not set(DELETED_PHASE_C_FIELDS) & set(vars(GraphRuntime()))
+    assert not set(DELETED_PHASE_C_FIELDS) & set(GraphRuntime.__slots__)
     sources = [
         _WORKER_SRC.read_text(),
         (_ROOT / "batchgen" / "worker" / "decode_engine.py").read_text(),
@@ -256,13 +260,13 @@ def test_the_capture_counter_is_reset_when_the_decode_instance_is_released():
     graph.decode_graph_captures = 1
     graph.cuda_graph_manager = object()
     graph.whole_model_graph = True
-    worker = SimpleNamespace(_graph=graph, _criticality_probe=object())
-    _release_decode_graph_state()(worker)
+    graph.criticality_probe = object()
+    assert release_decode_graph_state(graph=graph) is None
     assert graph.decode_graph_captures == 0
     # Everything the release resets returns to its initial value.
     for name in reset:
         assert getattr(graph, name) == INITIAL[name], name
-    assert worker._criticality_probe is None
+    assert graph.criticality_probe is None
 
 
 def _deep_free_worker(*, held: bool):
@@ -272,7 +276,7 @@ def _deep_free_worker(*, held: bool):
     import time
 
     methods = load_worker_shaped_methods(
-        ["deep_free_model_memory", "_release_decode_graph_state"],
+        ["deep_free_model_memory"],
         {
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             "sys": SimpleNamespace(modules={}),
@@ -280,9 +284,6 @@ def _deep_free_worker(*, held: bool):
             "gc": gc,
             "logging": logging,
             "PHASES": PHASES,
-            # D5: the worker's release binds the plain engine function's
-            # outcome; the function itself touches no CUDA state here.
-            "release_decode_graph_state": release_decode_graph_state,
         },
     )
     graph = GraphRuntime()
@@ -291,9 +292,9 @@ def _deep_free_worker(*, held: bool):
     graph.whole_model_segment = object()
     graph.whole_model_graph = True
     graph.whole_model_segment_name = "k25_whole_model"
+    graph.criticality_probe = object()
     worker = SimpleNamespace(
         _graph=graph,
-        _criticality_probe=object(),
         model=object(),
         rank=0,
         parallel_manager=SimpleNamespace(
@@ -305,7 +306,7 @@ def _deep_free_worker(*, held: bool):
         _log_phase_memory_ledger=lambda tag: None,
     )
     worker._release_decode_graph_state = (
-        lambda: methods["_release_decode_graph_state"](worker)
+        lambda: release_decode_graph_state(graph=worker._graph)
     )
     worker._deep_free = lambda: methods["deep_free_model_memory"](worker)
     return worker
@@ -347,7 +348,7 @@ def test_the_decode_release_resets_the_whole_model_segment_descriptor():
     graph = GraphRuntime()
     assert not hasattr(graph, "k25_whole_model_graph")
     graph.whole_model_segment_name = "k25_whole_model"
-    _release_decode_graph_state()(SimpleNamespace(_graph=graph, _criticality_probe=None))
+    assert release_decode_graph_state(graph=graph) is None
     assert graph.whole_model_segment_name is None
 
 
@@ -356,7 +357,7 @@ def test_the_oom_rollback_quarantines_only_the_failing_bucket():
     to the model adapter's ``on_capture_oom`` hook (plus legacy ``record_failed_bucket``
     when a plan supplies one).
     """
-    setup = _worker_method("_setup_cuda_graphs")
+    setup = ast.parse(textwrap.dedent(inspect.getsource(GraphRuntime.setup_cuda_graphs))).body[0]
     handler = next(
         node
         for node in ast.walk(setup)
@@ -369,7 +370,58 @@ def test_the_oom_rollback_quarantines_only_the_failing_bucket():
         if isinstance(node, ast.Call)
     ]
     assert "adapter.on_capture_oom" in calls, calls
-    assert "cuda_graph_manager" in _graph_fields_assigned_in(handler)
+    assigned = {
+        target.attr
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "self"
+    }
+    assert "cuda_graph_manager" in assigned
+
+
+def test_graph_runtime_absorbed_guard_and_query_methods(monkeypatch):
+    from batchgen_kernels import post_readiness
+
+    recorded = []
+    monkeypatch.setattr(
+        post_readiness,
+        "record",
+        lambda kind, where, count=1: recorded.append((kind, where, count)) or True,
+    )
+    graph = GraphRuntime()
+    assert graph.state_present() is False
+    assert graph.whole_model_segment_name_or_default() == "whole_model"
+    assert graph.whole_model_segment_name_or_default("custom") == "custom"
+
+    graph.whole_model_segment_name = "seg_a"
+    assert graph.whole_model_segment_name_or_default() == "seg_a"
+
+    # Zero captures: both guards pass even when state is absent.
+    graph.assert_state_kept("prefill->decode", rank=0)
+    graph.assert_capture_allowed(rank=0, persistent_phase=True)
+
+    # Record capture increments counter and emits post-readiness record.
+    assert graph.record_capture() == 1
+    assert graph.decode_graph_captures == 1
+    assert recorded == [(post_readiness.GRAPH_CAPTURE, "decode graph capture #1", 1)]
+
+    # Captured once without state present fails assert_state_kept.
+    with pytest.raises(RuntimeError, match="tore down the captured decode graph state"):
+        graph.assert_state_kept("decode->prefill", rank=2)
+
+    graph.cuda_graph_manager = object()
+    assert graph.state_present() is True
+    graph.assert_state_kept("decode->prefill", rank=2)
+
+    # Capture-once guard blocks persistent recapture unless recapture is armed.
+    with pytest.raises(RuntimeError, match="captured once per process"):
+        graph.assert_capture_allowed(rank=2, persistent_phase=True)
+    graph.assert_capture_allowed(rank=2, persistent_phase=False)
+    graph.criticality_probe_recapture = True
+    graph.assert_capture_allowed(rank=2, persistent_phase=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -401,7 +453,7 @@ def test_a_failed_bucket_is_added_and_filters_the_capture_list():
 def test_the_capture_loop_filters_against_the_adapters_failed_set():
     # E2-c: failed_buckets lives exclusively on Glm5CudaGraphAdapter;
     # GraphRuntime is model-agnostic and check_capture_reuse filters against it.
-    src = delegated_method_source("_setup_cuda_graphs")
+    src = inspect.getsource(GraphRuntime.setup_cuda_graphs)
     assert "capture_reuse_snapshot()" not in src
     adapter_src = (
         _ROOT / "batchgen" / "models" / "glm" / "glm5" / "cuda_graph_adapter.py"
@@ -655,13 +707,16 @@ def test_the_ordered_shutdown_calls_the_runtime_instead_of_five_setattrs():
 
 
 def test_graph_runtime_never_names_worker():
-    """The real runtime accepts values, never a worker or a worker rebind.
-
-    GraphRuntime's existing state methods may name ``self``. The setup
-    body may not: its input is the frozen context, not either kind of owner.
-    """
+    """The real runtime accepts values, never a worker or a worker rebind."""
     path = _ROOT / "batchgen" / "worker" / "graph_runtime.py"
     tree = ast.parse(path.read_text(), filename=str(path))
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GraphRuntime"
+    )
+    methods = {
+        node.name for node in cls.body if isinstance(node, ast.FunctionDef)
+    }
     for node in ast.walk(tree):
         if isinstance(node, ast.arg):
             assert node.arg != "worker", ast.dump(node)
@@ -671,57 +726,31 @@ def test_graph_runtime_never_names_worker():
                 assert isinstance(node.ctx, ast.Load), node.lineno
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             if node.value.id == "self":
-                assert node.attr in INITIAL, (node.lineno, node.attr)
+                assert node.attr in set(INITIAL) | methods, (node.lineno, node.attr)
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             assert "batchgen_worker" not in ast.unparse(node), node.lineno
-    setup = next(
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "_setup_cuda_graphs"
+
+    # Deleted ferry dataclasses & sentinel must be gone.
+    top_names = {
+        getattr(n, "name", None) for n in tree.body if isinstance(n, ast.ClassDef)
+    }
+    assert "GraphSetupContext" not in top_names
+    assert "GraphSetupOutcome" not in top_names
+    assert not any(
+        isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "GRAPH_SETUP_UNCHANGED" for t in n.targets)
+        for n in tree.body
     )
-    assert [arg.arg for arg in setup.args.args] == ["ctx", "gpu_manager"]
+
+    setup = next(
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "setup_cuda_graphs"
+    )
+    assert [arg.arg for arg in setup.args.args] == ["self", "gpu_manager"]
     assert not setup.args.posonlyargs
     assert setup.args.vararg is None and setup.args.kwarg is None
-    expected_helpers = {
-        "_decode_graph_bucket_sizes", "_max_decode_rank_bsz",
-        "_assert_decode_graph_capture_allowed", "_bind_graph_capture_kv_manager",
-        "_bind_graph_capture_kv_managers", "_record_decode_graph_capture",
-        "_warn_decode_graph_span_exceeded",
-        "_deployment_context_bound_tokens",
-        "_release_stale_graph_state",
-    }
-    assert {arg.arg for arg in setup.args.kwonlyargs} == expected_helpers
-    assert all(ast.unparse(arg.annotation) == "Callable" for arg in setup.args.kwonlyargs)
-    assert all(default is None for default in setup.args.kw_defaults)
-    assert not any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(setup))
-    context = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "GraphSetupContext")
-    for field in context.body:
-        if isinstance(field, ast.AnnAssign):
-            assert not {"Callable", "callable", "Protocol"} & {
-                n.id for n in ast.walk(field.annotation) if isinstance(n, ast.Name)
-            }
-            assert not any(
-                isinstance(n, ast.Attribute) and n.attr in {"Callable", "Protocol"}
-                for n in ast.walk(field.annotation)
-            )
-    # Inspect actual defaults too: a name, lambda or default_factory can hide
-    # a callable even when the annotation is Any.
-    import dataclasses
-    from batchgen.worker.graph_runtime import GraphSetupContext
-    for field in dataclasses.fields(GraphSetupContext):
-        assert field.name not in expected_helpers
-        if field.default is not dataclasses.MISSING:
-            assert not callable(field.default)
-        assert field.default_factory is dataclasses.MISSING
     assert not any(
-        isinstance(node, ast.Name) and node.id in {"self", "worker"}
-        for node in ast.walk(setup)
+        ast.unparse(d) in {"staticmethod", "classmethod"}
+        for d in setup.decorator_list
     )
-    for node in ast.walk(setup):
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            assert ast.unparse(node.value) != "ctx", node.lineno
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in {"setattr", "delattr", "vars"}:
-                assert not any(
-                    isinstance(arg, ast.Name) and arg.id == "ctx"
-                    for arg in node.args
-                ), node.lineno
+    assert not any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(setup))

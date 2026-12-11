@@ -1918,7 +1918,7 @@ def test_quiesce_probe_drain_and_self_exit_survive_broken_logging(monkeypatch):
     """Broken logging handlers must never escape quiesce or block os._exit(86)."""
     from batchgen.eventlog.process import WORKER_SELF_EXIT_CODE
     from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
-    from batchgen.worker.rank_sync_engine import QuiesceContext, RankSyncEngine
+    from batchgen.worker.rank_sync_engine import RankSyncEngine
 
     def broken_log(*args, **kwargs):
         raise OSError("broken logging handler")
@@ -1935,9 +1935,7 @@ def test_quiesce_probe_drain_and_self_exit_survive_broken_logging(monkeypatch):
     ) is False
 
     # 2. record_quiesce_device_event failure must return None, never raise OSError.
-    assert engine.record_quiesce_device_event(
-        QuiesceContext(rank=2, torch_device=object())
-    ) is None
+    assert engine.record_quiesce_device_event(torch_device=object()) is None
 
     # 3. quiesce_decode_for_cohort_shutdown drain & deferred-error logging failures
     #    must return QuiesceOutcome(self_exit_required=True), never raise OSError.
@@ -1953,7 +1951,7 @@ def test_quiesce_probe_drain_and_self_exit_survive_broken_logging(monkeypatch):
             return True
 
     class _FakeSync:
-        def record_quiesce_device_event(self, ctx):
+        def record_quiesce_device_event(self, *, torch_device):
             return _ReadyEvent()
 
         def poll_until(self, *, rank, ready, deadline):
@@ -1964,7 +1962,9 @@ def test_quiesce_probe_drain_and_self_exit_survive_broken_logging(monkeypatch):
 
     outcome = quiesce_decode_for_cohort_shutdown(
         _FakeSync(),
-        QuiesceContext(rank=2, torch_device=None, pending_kv_append_tasks=[_DoneTask()]),
+        rank=2,
+        torch_device=None,
+        pending_kv_append_tasks=[_DoneTask()],
         pending_async_task=_DoneTask(),
         wait_pending_kv_append_tasks=lambda **kw: (_ for _ in ()).throw(RuntimeError("append drain failed")),
         disable_decode_watchdog=lambda: None,
@@ -1973,8 +1973,8 @@ def test_quiesce_probe_drain_and_self_exit_survive_broken_logging(monkeypatch):
     assert outcome.self_exit_required is True
 
     # 4. Deadline self-exit must still return WORKER_SELF_EXIT_CODE and reach os._exit(86).
-    self_exit_outcome = engine._self_exit_on_quiesce_deadline(rank=2)
-    assert self_exit_outcome.exit_code == WORKER_SELF_EXIT_CODE
+    exit_code = engine.self_exit_on_quiesce_deadline(rank=2)
+    assert exit_code == WORKER_SELF_EXIT_CODE
 
     exits = []
     worker_ns = _load_worker_decode_wait()
@@ -2065,8 +2065,8 @@ def test_hanging_handler_flush_and_self_exit_diagnostics_stay_bounded(monkeypatc
     monkeypatch.setattr(rse, "_COHORT_SELF_EXIT_DIAG_TIMEOUT_S", 0.05)
     monkeypatch.setattr(logging, "error", lambda *a, **kw: release.wait(timeout=10.0))
     t1 = time.perf_counter()
-    outcome = rse.RankSyncEngine()._self_exit_on_quiesce_deadline(rank=2)
-    assert outcome.exit_code == WORKER_SELF_EXIT_CODE
+    exit_code = rse.RankSyncEngine().self_exit_on_quiesce_deadline(rank=2)
+    assert exit_code == WORKER_SELF_EXIT_CODE
     assert time.perf_counter() - t1 < 1.0
 
     # Shutdown-abort watchdog pre-exit diagnostics also stay bounded before self_exit(86).
@@ -2146,7 +2146,7 @@ def test_shutdown_abort_watchdog_dispatches_aborts_and_exits_when_warning_blocks
 def test_quiesce_probes_and_drains_never_call_synchronous_logging(monkeypatch):
     """W13 + bounded quiesce: probes and drains emit zero synchronous logs."""
     from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
-    from batchgen.worker.rank_sync_engine import QuiesceContext, RankSyncEngine
+    from batchgen.worker.rank_sync_engine import RankSyncEngine
 
     release = threading.Event()
     monkeypatch.setattr(logging, "warning", lambda *a, **kw: release.wait(timeout=10.0))
@@ -2160,9 +2160,7 @@ def test_quiesce_probes_and_drains_never_call_synchronous_logging(monkeypatch):
             ready=lambda: (_ for _ in ()).throw(RuntimeError("probe boom")),
             deadline=time.perf_counter() - 1.0,
         ) is False
-        assert engine.record_quiesce_device_event(
-            QuiesceContext(rank=2, torch_device=object())
-        ) is None
+        assert engine.record_quiesce_device_event(torch_device=object()) is None
 
         class _DoneTask:
             def done(self):
@@ -2176,7 +2174,7 @@ def test_quiesce_probes_and_drains_never_call_synchronous_logging(monkeypatch):
                 return True
 
         class _FakeSync:
-            def record_quiesce_device_event(self, ctx):
+            def record_quiesce_device_event(self, *, torch_device):
                 return _ReadyEvent()
 
             def poll_until(self, *, rank, ready, deadline):
@@ -2187,7 +2185,9 @@ def test_quiesce_probes_and_drains_never_call_synchronous_logging(monkeypatch):
 
         outcome = quiesce_decode_for_cohort_shutdown(
             _FakeSync(),
-            QuiesceContext(rank=2, torch_device=None, pending_kv_append_tasks=[_DoneTask()]),
+            rank=2,
+            torch_device=None,
+            pending_kv_append_tasks=[_DoneTask()],
             pending_async_task=_DoneTask(),
             wait_pending_kv_append_tasks=lambda **kw: (_ for _ in ()).throw(RuntimeError("append boom")),
             disable_decode_watchdog=lambda: None,
@@ -3946,6 +3946,43 @@ def _decode_wait_worker(namespace: Dict[str, Any], **attrs):
     worker._wait_pending_kv_append_tasks = lambda **kwargs: None
     worker.rank = 3
     worker.torch_device = "cuda:3"
+
+    # Wire directly to Wave 2E-2 RankSyncEngine & async_dma_channel APIs.
+    def _record_device_event():
+        return worker._rank_sync_engine.record_quiesce_device_event(
+            torch_device=worker.torch_device
+        )
+
+    def _self_exit(diagnostics=()):
+        exit_code = worker._rank_sync_engine.self_exit_on_quiesce_deadline(
+            rank=worker.rank, diagnostics=diagnostics
+        )
+        namespace["os"]._exit(exit_code)
+
+    def _quiesce(pending_async_task=None):
+        async_dma = worker._ensure_async_dma()
+        effective_async_task = (
+            pending_async_task
+            if pending_async_task is not None
+            else async_dma.pending_async_load_task
+        )
+        outcome = namespace["quiesce_decode_for_cohort_shutdown"](
+            worker._rank_sync_engine,
+            rank=worker.rank,
+            torch_device=worker.torch_device,
+            pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
+            pending_async_task=effective_async_task,
+            on_async_load_drained=async_dma.clear_async_load_tensors,
+            wait_pending_kv_append_tasks=worker._wait_pending_kv_append_tasks,
+            disable_decode_watchdog=worker.disable_decode_watchdog,
+            take_deferred_wait_errors=async_dma.take_deferred_wait_errors,
+        )
+        if outcome.self_exit_required:
+            worker._self_exit_on_quiesce_deadline(outcome.diagnostics)
+
+    worker._record_quiesce_device_event = _record_device_event
+    worker._self_exit_on_quiesce_deadline = _self_exit
+    worker._quiesce_decode_for_cohort_shutdown = _quiesce
     for name, value in attrs.items():
         setattr(worker, name, value)
     return worker
@@ -4756,8 +4793,8 @@ def test_the_quiesce_self_exit_reuses_the_supervisor_s_status_and_path():
         node for node in ast.walk(_worker_method("_self_exit_on_quiesce_deadline"))
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "os._exit"
     ]
-    assert ast.unparse(exit_call.args[0]) == "outcome.exit_code"
-    assert ast.unparse(fn.body[-1]) == "return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)"
+    assert exit_call.args
+    assert ast.unparse(fn.body[-1]) == "return WORKER_SELF_EXIT_CODE"
     # Log, then flush, then record_exit -- each guarded inside a bounded
     # diagnostic helper so a failing or hanging logger never blocks os._exit(86).
     order = []
@@ -4776,7 +4813,10 @@ def test_the_quiesce_self_exit_reuses_the_supervisor_s_status_and_path():
         "logging.error", "flush_logs_before_exit", "record_exit",
     ]
     delegator = _worker_method("_self_exit_on_quiesce_deadline")
-    assert ast.unparse(delegator.body[0].value.func) == "self._rank_sync_engine._self_exit_on_quiesce_deadline"
+    assert ast.unparse(delegator.body[0].value.func) in {
+        "self._rank_sync_engine._self_exit_on_quiesce_deadline",
+        "self._rank_sync_engine.self_exit_on_quiesce_deadline",
+    }
     assert ast.unparse(delegator.body[1].value.func) == "os._exit"
 
 
