@@ -1685,6 +1685,14 @@ class BatchGenWorker:
 		# _retire_buffer_pool).
 		self._retired_buffer_pools: List[QueryBookBufferPool] = []
 
+		# Per-step deferred decode host-KV append channel state (written by
+		# _install_decode_kv_append_callbacks and drained by _flush_deferred_kv_to_host).
+		self._deferred_kv_entries: list = []
+		self._deferred_kv_entries_aux: list = []
+		self._deferred_kv_batch = None
+		self._deferred_kv_worker_view = None
+		self._deferred_kv_worker_view_aux = None
+
 		logging.info(f"Rank {self.rank}: BatchGenWorker __init__ completed.")
 
 	# ============ Local slot binding (owned by SequenceTable) ============
@@ -9463,7 +9471,8 @@ class BatchGenWorker:
 		out = kv_engine.install_decode_kv_append_callbacks(
 			batch, batch_sequences, kv_worker_view=getattr(self.core_engine, "host_paged_kv_worker_view", None),
 			aux_view=getattr(self, "host_paged_kv_worker_view_aux", None), torch_device=self.torch_device,
-			deferred_entries=self._deferred_kv_entries, deferred_entries_aux=self._deferred_kv_entries_aux,
+			deferred_entries=getattr(self, "_deferred_kv_entries", []),
+			deferred_entries_aux=getattr(self, "_deferred_kv_entries_aux", []),
 			sync_kv=BATCHGEN_SYNC_KV, phase_state=phase_state, attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
 			aux_layers_with_slots=self._aux_layers_with_slots, decode_phase_context_fn=self._decode_phase_context,
 			ensure_async_dma=self._ensure_async_dma,
