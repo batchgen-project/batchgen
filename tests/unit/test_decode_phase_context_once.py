@@ -164,41 +164,36 @@ def test_a_nested_decode_phase_entry_fails_by_name():
         worker.enter()
 
 
-def test_the_gpu_kv_rebind_point_refuses_a_held_decode_context(monkeypatch):
+def test_the_gpu_kv_rebind_point_refuses_a_held_decode_context():
     """The one post-setup reassignment of a context field is pinned shut."""
-    bind = load_worker_methods(["_bind_gpu_paged_kv_manager"], {})[
-        "_bind_gpu_paged_kv_manager"
-    ]
-    bound = []
-    ns = load_kv_capacity()
-    module = ModuleType("batchgen.worker.kv_capacity_engine")
-    module.GPUKVBindContext = ns["GPUKVBindContext"]
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+    from batchgen.worker.phase_runtime import assert_gpu_kv_rebind_allowed
 
-    def bind_manager(ctx, manager):
-        assert isinstance(ctx, ns["GPUKVBindContext"])
-        bound.append(manager)
-        return ns["GPUKVBindOutcome"](manager, True)
-
-    engine = SimpleNamespace(
-        _bind_gpu_paged_kv_manager=bind_manager,
+    # Structural check: the worker bind point calls assert_gpu_kv_rebind_allowed.
+    bind_node = _worker_method("_bind_gpu_paged_kv_manager")
+    assert any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "assert_gpu_kv_rebind_allowed"
+        for n in ast.walk(bind_node)
     )
+
+    ns = load_kv_capacity({"DualKVCacheCoordinator": type("Dual", (), {})})
+    kv_state = KVCapacityState()
+    engine = ns["KVCapacityEngine"](kv_state)
+    core_engine = SimpleNamespace(gpu_paged_kv_manager=None)
     manager = object()
-    worker = SimpleNamespace(
-        rank=0,
-        core_engine=object(),
-        _kv_capacity_engine=engine,
-        _held_decode_phase_context=object(),
-    )
-    with pytest.raises(RuntimeError, match="decode-phase context is held"):
-        bind(worker, manager)
-    assert bound == []
 
-    worker._held_decode_phase_context = None
-    bind(worker, manager)
-    assert bound == [manager]
-    assert worker.gpu_paged_kv_cache_manager is manager
-    assert worker._gpu_kv_pool_created is True
+    with pytest.raises(RuntimeError, match="decode-phase context is held"):
+        assert_gpu_kv_rebind_allowed(object(), rank=0)
+    assert kv_state.gpu_paged_kv_cache_manager is None
+    assert kv_state.gpu_kv_pool_created is False
+
+    assert_gpu_kv_rebind_allowed(None, rank=0)
+    engine._bind_gpu_paged_kv_manager(manager, core_engine=core_engine)
+    assert kv_state.gpu_paged_kv_cache_manager is manager
+    assert kv_state.gpu_kv_pool_created is True
+    assert core_engine.gpu_paged_kv_manager is manager
 
 
 _TREE = ast.parse(pathlib.Path(WORKER_SOURCE).read_text())

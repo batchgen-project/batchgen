@@ -62,41 +62,9 @@ def test_worker_init_initializes_deferred_kv_channel_attributes():
         assert attr in written, f"BatchGenWorker.__init__ must initialize self.{attr}"
 
 
-def test_install_decode_kv_append_callbacks_without_preexisting_deferred_lists(
-    monkeypatch,
-):
-    import sys
-
-    if "batchgen.kv_cache.dual_host_kv_coordinator" not in sys.modules:
-        fake_kv_pkg = types.ModuleType("batchgen.kv_cache")
-        fake_kv_pkg.__path__ = []
-        fake_dual = types.ModuleType("batchgen.kv_cache.dual_host_kv_coordinator")
-        fake_dual.DualAsyncKVTask = object
-        fake_dual.DualHostKVCoordinator = object
-        fake_dual_kv = types.ModuleType("batchgen.kv_cache.dual_kv_cache_coordinator")
-        fake_dual_kv.DualKVCacheCoordinator = object
-        fake_dual_kv.DualPoolPageKeys = object
-        fake_gpu_kv = types.ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
-        fake_gpu_kv.GPUPagedKVCacheManager = object
-        fake_health = types.ModuleType("batchgen.kv_cache.host_kv_health")
-        fake_health.format_host_kv_health = lambda *a, **kw: ""
-        fake_native = types.ModuleType("batchgen.native_loader")
-        fake_native.core_engine = types.SimpleNamespace()
-        for mod_name, mod in (
-            ("batchgen.kv_cache", fake_kv_pkg),
-            ("batchgen.kv_cache.dual_host_kv_coordinator", fake_dual),
-            ("batchgen.kv_cache.dual_kv_cache_coordinator", fake_dual_kv),
-            ("batchgen.kv_cache.gpu_paged_kv_manager", fake_gpu_kv),
-            ("batchgen.kv_cache.host_kv_health", fake_health),
-            ("batchgen.native_loader", fake_native),
-        ):
-            monkeypatch.setitem(sys.modules, mod_name, mod)
-
-    src_lines = WORKER_PATH.read_text(encoding="utf-8").splitlines()
-    method_node = _extract_worker_method_node("_install_decode_kv_append_callbacks")
-    method_src = textwrap.dedent(
-        "\n".join(src_lines[method_node.lineno - 1 : method_node.end_lineno])
-    )
+def test_install_decode_kv_append_callbacks_without_preexisting_deferred_lists():
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+    from tests.kv_capacity_source import load_kv_capacity
 
     bound = []
 
@@ -104,36 +72,37 @@ def test_install_decode_kv_append_callbacks_without_preexisting_deferred_lists(
         def bind_kv_append(self, target, **kwargs):
             bound.append((target, kwargs))
 
-    ns = {
-        "BATCHGEN_SYNC_KV": False,
-        "phase_state": _FakePhaseState(),
-        "Attn_Wrapper": object(),
-        "AttnWrapperBase": object(),
-    }
-    exec(compile(method_src, str(WORKER_PATH), "exec"), ns)
-    install_fn = ns["_install_decode_kv_append_callbacks"]
+    kv_state = KVCapacityState()
+    assert kv_state.deferred_kv_entries == []
+    assert kv_state.deferred_kv_entries_aux == []
+
+    ns = load_kv_capacity()
+    engine = ns["KVCapacityEngine"](kv_state)
 
     kv_view = object()
-    worker = types.SimpleNamespace(
-        core_engine=types.SimpleNamespace(host_paged_kv_worker_view=kv_view),
-        torch_device="cpu",
-        _aux_layers_with_slots=lambda: (),
-        _decode_phase_context=lambda: None,
-        _ensure_async_dma=lambda: None,
-    )
-    assert not hasattr(worker, "_deferred_kv_entries")
-    assert not hasattr(worker, "_deferred_kv_entries_aux")
-
     seq = types.SimpleNamespace(global_idx=7, current_context_length=12)
-    install_fn(worker, [0], [seq])
+    engine.install_decode_kv_append_callbacks(
+        [0],
+        [seq],
+        kv_worker_view=kv_view,
+        aux_view=None,
+        torch_device="cpu",
+        sync_kv=False,
+        phase_state=_FakePhaseState(),
+        attn_wrapper=object(),
+        attn_wrapper_base=object(),
+        aux_layers_with_slots=lambda: (),
+        decode_phase_context_fn=lambda: None,
+        ensure_async_dma=lambda: None,
+    )
 
-    assert worker._deferred_kv_entries == []
-    assert worker._deferred_kv_entries_aux == []
-    assert worker._deferred_kv_batch == ([7], [11])
-    assert worker._deferred_kv_worker_view is kv_view
-    assert worker._deferred_kv_worker_view_aux is None
+    assert kv_state.deferred_kv_entries == []
+    assert kv_state.deferred_kv_entries_aux == []
+    assert kv_state.deferred_kv_batch == ([7], [11])
+    assert kv_state.deferred_kv_worker_view is kv_view
+    assert kv_state.deferred_kv_worker_view_aux is None
     assert len(bound) == 3
 
     _, cb_kwargs = bound[0]
     cb_kwargs["kv_append_callback"](0, "k_tok", "v_tok")
-    assert worker._deferred_kv_entries == [(0, "k_tok", "v_tok")]
+    assert kv_state.deferred_kv_entries == [(0, "k_tok", "v_tok")]

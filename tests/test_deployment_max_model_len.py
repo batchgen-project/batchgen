@@ -186,38 +186,38 @@ def test_pool_is_verified_before_allocation_and_recreation_uses_cached_size():
         "KVCacheManager": KVCacheManager, "logging": logging, "gc": gc,
         "GPU_KV_POOL_HEADROOM_GB": 2, "provisional_pool_gb": provisional_pool_gb,
     })
-    init = ns["KVCapacityEngine"]()._init_gpu_kv_with_actual_size
-    ctx = ns["GPUKVInitContext"](
-        gpu_paged_kv_cache_manager=None, _phase="decode", rank=0, local_rank=0,
-        torch_device="cpu", _gpu_kv_cached_pool_gb=None, gpu_memory_frac=0.75,
-    )
+    kv_state = ns["KVCapacityState"]()
+    engine = ns["KVCapacityEngine"](kv_state)
+    init = engine._init_gpu_kv_with_actual_size
 
     def allocate(*, gpu_kv_cache_size_gb):
         calls.append(("allocate", gpu_kv_cache_size_gb))
         return SimpleNamespace(
             is_initialized=True, get_stats=lambda: SimpleNamespace(num_total_pages=100))
 
-    helpers = dict(
+    kwargs = dict(
+        rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75, phase="decode",
         _initialize_gpu_kv_manager_fixed_size=allocate,
         _verify_deployment_max_model_len=lambda size: calls.append(("verify", size)),
         _remap_reused_kv_pool=lambda: pytest.fail("unexpected remap"),
     )
-    outcome = init(ctx, **helpers)
+    init(**kwargs)
     assert calls == [("verify", 7), ("allocate", 6)]
-    ctx = replace(ctx, _gpu_kv_cached_pool_gb=outcome.gpu_kv_cache_size_gb)
-    init(ctx, **helpers)
+    assert kv_state.gpu_kv_cache_size_gb == 6
+    assert kv_state.gpu_kv_cached_pool_gb == 6
+    init(**kwargs)
     assert calls[-1] == ("allocate", 6)
     assert len(calls) == 3
 
     # A failed verification never allocates the undersized pool.
-    ctx = replace(ctx, _gpu_kv_cached_pool_gb=None)
+    kv_state.update_gpu_pool_state(cached_pool_gb=None)
 
     def refuse(size):
         raise MaxModelLenCapacityError(129, capacity(available_pages=1))
 
-    helpers["_verify_deployment_max_model_len"] = refuse
+    kwargs["_verify_deployment_max_model_len"] = refuse
     with pytest.raises(MaxModelLenCapacityError):
-        init(ctx, **helpers)
+        init(**kwargs)
     assert len(calls) == 3
 
 
@@ -244,18 +244,16 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
         "QueryBook": SimpleNamespace(TOKEN_BYTES=4),
         "dist": SimpleNamespace(all_gather_object=gather),
     })
-    engine = ns["KVCapacityEngine"]()
-    # D6.2: the engine returns the three published effects instead of writing
-    # them; this fake applies them in the worker delegator's order (the
-    # delegator's own binding is pinned in tests/worker/test_kv_capacity_context.py).
+    kv_state = ns["KVCapacityState"]()
+    engine = ns["KVCapacityEngine"](kv_state)
     worker = SimpleNamespace(
         model_context_length=1024,
         engine_config=SimpleNamespace(Basic_Config=SimpleNamespace()),
-        _deployment_length_verified=False,
     )
 
     def method(pool_gb):
-        ctx = ns["DeploymentVerifyContext"](
+        length = engine._verify_deployment_max_model_len(
+            pool_gb,
             huggingface_ckpt_name="test-model", rank=0, local_rank=0,
             local_world_size=2, world_size=2,
             model_context_length=worker.model_context_length,
@@ -263,10 +261,6 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
             traj=SimpleNamespace(
                 trajectory_book=SimpleNamespace(page_tokens=64, page_count=100)
             ),
-            _deployment_length_verified=worker._deployment_length_verified,
-        )
-        outcome = engine._verify_deployment_max_model_len(
-            ctx, pool_gb,
             _decode_attn_tp_size=lambda: 2,
             _host_views_by_group=lambda: {
                 i: SimpleNamespace(
@@ -275,11 +269,8 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
                 for i in (0, 1)
             },
         )
-        worker.model_context_length = outcome.model_context_length
-        worker.engine_config.Basic_Config.max_model_len = (
-            outcome.engine_config_max_model_len
-        )
-        worker._deployment_length_verified = outcome._deployment_length_verified
+        worker.model_context_length = length
+        worker.engine_config.Basic_Config.max_model_len = length
 
     if auto_fit:
         method(100 * 2048 / (1024 ** 3))
@@ -303,6 +294,7 @@ def test_pre_readiness_sizing_freezes_the_pool_in_every_mode(persistent):
     worker = SimpleNamespace(
         _startup_phase=lambda name: nullcontext(), _core_initialized=False,
         _gpu_kv_cached_pool_gb=None, _gpu_kv_sizing_provisional=True,
+        enable_prefix_cache=False,
         model_context_length=129, comm=object(),
         Init=lambda *args: events.append("core"),
         _ensure_pynccl_communicator=lambda: events.append("comm"),

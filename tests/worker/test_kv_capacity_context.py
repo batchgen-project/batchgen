@@ -1,10 +1,9 @@
-"""GPU pool operations run from frozen values and explicit collaborators."""
+"""Direct stateful tests for KVCapacityEngine backed by KVCapacityState."""
 
 import ast
-from dataclasses import FrozenInstanceError, fields, replace
-import inspect
-import sys
+from dataclasses import replace
 from types import MethodType, ModuleType, SimpleNamespace
+import sys
 
 import pytest
 import torch
@@ -16,35 +15,65 @@ from batchgen.worker.admission.context import (
     RankFacts,
     SchedulingState,
 )
+from batchgen.worker.admission.plan import StatusEdge
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.kv_manager import (
     KVCacheManager,
     KVStats,
     PageTableCapacityRequest,
 )
-from batchgen.worker.admission.plan import StatusEdge
 from batchgen.worker.kv_migration_types import MigrationOp
-import tests.kv_capacity_source as _kv_capacity_source
 from tests.kv_capacity_source import (
     D6_3_METHODS,
     D6_4_METHODS,
     D6_5_METHODS,
     METHODS,
+    SOURCE as ENGINE_SOURCE_PATH,
     engine_class_node,
     engine_method_names,
     load_kv_capacity,
     method_node,
 )
-from tests.worker_method_source import WORKER_SOURCE
 
 
 GIB = 1024 ** 3
-# ``load_kv_capacity`` compiles the engine's own classes into this module's
-# namespace, so a dataclass from any other module is one it injected.
-KV_CAPACITY_SOURCE_MODULE = _kv_capacity_source.__name__
+
+DELETED_FERRY_SYMBOLS = (
+    "GPU_KV_UNCHANGED",
+    "GPUKVMemoryContext",
+    "GPUKVDeviceContext",
+    "GPUKVFixedSizeContext",
+    "GPUKVBindContext",
+    "DeploymentContext",
+    "PageTableContext",
+    "GPUKVInitContext",
+    "GPUKVFinalizeContext",
+    "GPUKVHandleContext",
+    "GPUKVPoolContext",
+    "GPUKVSizeOutcome",
+    "GPUKVBindOutcome",
+    "GPUKVInitOutcome",
+    "GPUKVFinalizeOutcome",
+    "HostKVStatsContext",
+    "HostKVHealthContext",
+    "DecodeRankBszContext",
+    "DeploymentVerifyContext",
+    "DeploymentVerifyOutcome",
+    "HostKVWatermarkContext",
+    "WatermarkTriggerOutcome",
+    "MigrationPlanOutcome",
+    "KVMigrationReceiveOutcome",
+    "DeferredKVFlushContext",
+    "DeferredKVFlushOutcome",
+    "AuxLayerSlotsContext",
+    "AuxLayerSlotsOutcome",
+    "NodeMemfdIdentityContext",
+    "GPUKVDestroyContext",
+)
 
 
-def runtime(*, free=12, total=20, override=None, reduced=None):
+def runtime(*, free=12, total=20, override=None, reduced=None, kv_state=None):
     events = []
 
     def memory(rank):
@@ -73,7 +102,8 @@ def runtime(*, free=12, total=20, override=None, reduced=None):
         "_GPU_KV_CACHE_SIZE_OVERRIDE": override,
         "DualKVCacheCoordinator": type("Dual", (), {}),
     })
-    return ns, ns["KVCapacityEngine"](), events
+    state = kv_state if kv_state is not None else KVCapacityState()
+    return ns, ns["KVCapacityEngine"](state), state, events
 
 
 def manager(*, initialized=True, mapped=True, fixed=True, pages=1024):
@@ -84,38 +114,37 @@ def manager(*, initialized=True, mapped=True, fixed=True, pages=1024):
     )
 
 
+# --------------------------------------------------------------------------- #
+#  Structural & ownership guards
+# --------------------------------------------------------------------------- #
+
+
 @pytest.mark.parametrize("name", sorted(METHODS))
 def test_converted_methods_have_no_worker_or_rebinding(name):
     node = method_node(name)
-    assert [arg.arg for arg in node.args.args[:2]] == ["self", "ctx"]
-    assert not any(isinstance(n, ast.arg) and n.arg == "worker"
-                   for n in ast.walk(node))
-    assert not any(isinstance(n, ast.Name) and n.id == "worker"
-                   for stmt in node.body for n in ast.walk(stmt))
-    # ``self`` is the stateless engine, never a rebound worker: it is a store
-    # target nowhere, and it is loaded only to call a sibling engine method
-    # (the stats reads call the manager builder, as the free-page reads do).
-    engine_calls = {
-        id(call.func.value) for call in ast.walk(node)
-        if isinstance(call, ast.Call)
-        and isinstance(call.func, ast.Attribute)
-        and isinstance(call.func.value, ast.Name)
-        and call.func.value.id == "self"
-        and call.func.attr in engine_method_names()
+    assert node.args.args[0].arg == "self"
+    assert not any(
+        isinstance(n, ast.arg) and n.arg in {"worker", "_worker"}
+        for n in ast.walk(node)
+    )
+    assert not any(
+        isinstance(n, ast.Name) and n.id in {"worker", "_worker"}
+        for stmt in node.body for n in ast.walk(stmt)
+    )
+    allowed_self_attrs = engine_method_names() | {
+        "_kv_state", "_seq_table", "_async_dma",
     }
     for stmt in node.body:
         for n in ast.walk(stmt):
             if isinstance(n, ast.Name) and n.id == "self":
                 assert isinstance(n.ctx, ast.Load), ast.unparse(stmt)
-                assert id(n) in engine_calls, ast.unparse(stmt)
-    # The seam is a plain function: it never yields, and it never hands a
-    # lazy generator across the boundary. A generator expression consumed on
-    # the spot by a reduction builtin is arithmetic the verbatim move carried
-    # with it (`sum(m.pages for m in migrations)`), not seam plumbing, so it
-    # is allowed exactly there and nowhere else. A generator exhausted by the
-    # `for` statement that owns it (`for a, b in (f(e) for e in entries)`) is
-    # the same case: it is created, consumed and dropped inside one statement
-    # of this body and is never a value the boundary passes.
+        for attr in ast.walk(stmt):
+            if (
+                isinstance(attr, ast.Attribute)
+                and isinstance(attr.value, ast.Name)
+                and attr.value.id == "self"
+            ):
+                assert attr.attr in allowed_self_attrs, (name, attr.attr)
     assert not any(isinstance(n, (ast.Yield, ast.YieldFrom))
                    for n in ast.walk(node))
     reduced = {
@@ -131,12 +160,9 @@ def test_converted_methods_have_no_worker_or_rebinding(name):
     }
     assert not [ast.unparse(n) for n in ast.walk(node)
                 if isinstance(n, ast.GeneratorExp) and id(n) not in reduced]
-    # Collaborators are keyword-only and named after the worker method they
-    # are: every one of those is a declared ``Callable``. A keyword-only
-    # parameter under any other name is a plain VALUE the pre-move signature
-    # already declared keyword-only (the pool destroy's two flags), and it
-    # must not be a callable -- that is how a collaborator would hide.
     for arg in node.args.kwonlyargs:
+        if arg.annotation is None:
+            continue
         annotation = ast.unparse(arg.annotation)
         assert ("Callable" in annotation) is arg.arg.startswith("_"), (
             name, arg.arg, annotation,
@@ -144,111 +170,126 @@ def test_converted_methods_have_no_worker_or_rebinding(name):
 
 
 def test_the_guard_covers_every_method_this_stage_converted():
-    """D6.3's and D6.4's names are in the guarded set, and still define this engine."""
     assert D6_3_METHODS <= METHODS
     assert D6_3_METHODS <= engine_method_names()
     assert D6_4_METHODS <= METHODS
     assert D6_4_METHODS <= engine_method_names()
-    # The pending-append wait shares this file section but arrived
-    # context-shaped before Phase D, so D6.4 left it alone: it is out of the
-    # guarded set, and a later stage claiming it must add it deliberately.
+    assert D6_5_METHODS <= METHODS
+    assert D6_5_METHODS <= engine_method_names()
     assert "_wait_pending_kv_append_tasks" not in METHODS
     assert "_wait_pending_kv_append_tasks" in engine_method_names()
+    assert "rebuild_page_table_for_batch" in engine_method_names()
 
 
-def test_frozen_contexts_and_exact_outcome_fields():
-    ns, _, _ = runtime()
-    expected = {
-        "GPUKVSizeOutcome": {"gpu_kv_cache_size_gb"},
-        "GPUKVBindOutcome": {"gpu_paged_kv_cache_manager", "_gpu_kv_pool_created"},
-        "GPUKVInitOutcome": {
-            "gpu_kv_cache_size_gb", "_gpu_kv_sizing_provisional", "_gpu_kv_cached_pool_gb",
-        },
-        "GPUKVFinalizeOutcome": {"_gpu_kv_sizing_provisional", "_gpu_kv_cached_pool_gb"},
-        "DeploymentVerifyOutcome": {
-            "model_context_length", "engine_config_max_model_len",
-            "_deployment_length_verified",
-        },
-        "WatermarkTriggerOutcome": {
-            "_host_kv_page_stats", "_watermark_check_counter",
-        },
-        "MigrationPlanOutcome": {"_logged_migration_skip_tp"},
-        "KVMigrationReceiveOutcome": {
-            "_migrated_sequences", "_pending_migrated_query_book",
-        },
-        "DeferredKVFlushContext": {
-            "deferred_entries", "deferred_entries_aux", "deferred_worker_view",
-            "deferred_batch", "deferred_worker_view_aux",
-        },
-        "DeferredKVFlushOutcome": {
-            "_deferred_kv_entries", "_deferred_kv_entries_aux",
-            "_deferred_kv_batch", "_deferred_kv_worker_view",
-            "_deferred_kv_worker_view_aux",
-        },
-        "AuxLayerSlotsContext": {
-            "aux_coordinator", "_aux_layers_with_slots_cache",
-        },
-        "AuxLayerSlotsOutcome": {"_aux_layers_with_slots_cache"},
+def test_zero_ferry_dataclasses_remain_and_contract_is_process_owned():
+    source = ENGINE_SOURCE_PATH.read_text()
+    tree = ast.parse(source, filename=str(ENGINE_SOURCE_PATH))
+    defined_classes = {
+        node.name for node in tree.body if isinstance(node, ast.ClassDef)
     }
-    for name, cls in ns.items():
-        if not inspect.isclass(cls) or not hasattr(cls, "__dataclass_fields__"):
-            continue
-        if cls.__module__ != KV_CAPACITY_SOURCE_MODULE:
-            # A dataclass the loader INJECTS rather than compiles from the
-            # engine source (the KV manager's request records, the admission
-            # transition plan): not one of this engine's seam shapes, and not
-            # constructible from all-None fields.
-            continue
-        members = fields(cls)
-        value = cls(**{field.name: None for field in members})
-        assert not any("Callable" in str(field.type) for field in members)
-        assert not any(callable(getattr(value, field.name)) for field in members)
-        with pytest.raises(FrozenInstanceError):
-            setattr(value, members[0].name, object())
-        if name in expected:
-            assert {field.name for field in members} == expected[name]
+    defined_names = set(defined_classes)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defined_names.add(target.id)
+    remaining = sorted(set(DELETED_FERRY_SYMBOLS) & defined_names)
+    assert remaining == [], f"Ferry symbols still present: {remaining}"
+    assert "_DualKVLoadPointers" in defined_classes
+
+    contract_node = next(
+        node.value for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "MODULE_CONTRACT" for t in node.targets)
+    )
+    contract = ast.literal_eval(contract_node)
+    assert contract["state_lifetime"] == "process"
+    assert "batchgen.worker.kv_capacity_state" in contract["allowed_collaborators"]
+    assert "KVCapacityEngine._kv_state" in contract["owned_mutable_state"]
+
+
+def test_engine_file_never_names_self_or_worker():
+    tree = ast.parse(ENGINE_SOURCE_PATH.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg):
+            assert node.arg not in {"worker", "_worker"}, ast.dump(node)
+        if isinstance(node, ast.Name):
+            assert node.id not in {"worker", "_worker"}, node.lineno
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                assert not (
+                    isinstance(target, ast.Name) and target.id == "self"
+                ), f"self rebinding at line {node.lineno}"
+
+
+def test_unbound_engine_raises_on_state_owning_ops_and_allows_pure_ops():
+    ns, _, _, _ = runtime()
+    unbound = ns["KVCapacityEngine"]()
+    assert unbound.kv_state is None
+    with pytest.raises(RuntimeError, match="KVCapacityState"):
+        unbound._require_kv_state()
+    with pytest.raises(RuntimeError, match="KVCapacityState"):
+        unbound._bind_gpu_paged_kv_manager(manager(), core_engine=SimpleNamespace())
+    with pytest.raises(RuntimeError, match="KVCapacityState"):
+        unbound._get_host_kv_total_pages()
+    with pytest.raises(RuntimeError, match="KVCapacityState"):
+        unbound._aux_layers_with_slots()
+    with pytest.raises(RuntimeError, match="KVCapacityState"):
+        unbound._flush_deferred_kv_to_host(
+            DecodeRoundAsyncChannel(),
+            _ensure_host_kv_append_capacity=lambda a, b: None,
+        )
+    # Pure helpers still run without kv_state (compatibility with admission/*).
+    assert unbound._deployment_context_bound_tokens(model_context_length=4096) == 4096
+    assert unbound._kv_fixed_address_pool_available(local_rank=0) is True
+
+
+# --------------------------------------------------------------------------- #
+#  GPU KV pool sizing, binding, handle, remap and region asserts
+# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize("rank,override,expected", [(0, None, 7), (0, "4.5", 4.5), (1, "4.5", 4.5)])
 def test_memory_calculation_and_override(rank, override, expected):
-    ns, engine, events = runtime(override=override)
-    ctx = ns["GPUKVMemoryContext"](rank, 0, "cpu", 0.75)
-    assert engine._calculate_gpu_kv_cache_size(ctx) == expected
+    _, engine, _, events = runtime(override=override)
+    assert engine._calculate_gpu_kv_cache_size(
+        rank=rank, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
+    ) == expected
     assert events == ([] if override else [("memory", 0), ("broadcast", 0)])
 
 
 def test_nonzero_rank_only_broadcasts_and_nonpositive_budget_keeps_floor():
-    ns, engine, events = runtime(free=1)
-    assert engine._calculate_gpu_kv_cache_size(ns["GPUKVMemoryContext"](0, 0, "cpu", 0.75)) == 1
+    _, engine, _, events = runtime(free=1)
+    assert engine._calculate_gpu_kv_cache_size(
+        rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
+    ) == 1
     events.clear()
-    assert engine._calculate_gpu_kv_cache_size(ns["GPUKVMemoryContext"](1, 0, "cpu", 0.75)) == 0
+    assert engine._calculate_gpu_kv_cache_size(
+        rank=1, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
+    ) == 0
     assert events == [("broadcast", 0)]
 
 
 @pytest.mark.parametrize("device,available,expected", [(0, True, True), ("cpu", True, False), (0, False, False)])
 def test_fixed_address_availability(device, available, expected):
-    ns, engine, _ = runtime()
+    ns, engine, _, _ = runtime()
     ns["torch"].cuda.is_available = lambda: available
-    assert engine._kv_fixed_address_pool_available(ns["GPUKVDeviceContext"](device)) is expected
+    assert engine._kv_fixed_address_pool_available(local_rank=device) is expected
 
 
 @pytest.mark.parametrize("bound", [None, 0, 4096])
 def test_deployment_bound(bound):
-    ns, engine, _ = runtime()
-    assert engine._deployment_context_bound_tokens(ns["DeploymentContext"](bound)) == (bound or 0)
+    _, engine, _, _ = runtime()
+    assert engine._deployment_context_bound_tokens(model_context_length=bound) == (bound or 0)
 
 
 @pytest.mark.parametrize("configured", [False, True])
 def test_page_table_request_uses_deployment_and_only_reads_configured_ladder(configured):
-    ns, engine, events = runtime()
+    _, engine, _, events = runtime()
     config = SimpleNamespace(
         Basic_Config=SimpleNamespace(num_queries=32, decode_graph_buckets=[1, 160]),
         Module_Batching_Config=SimpleNamespace(global_batch_size=64, attn_decoding_micro_batch_size=8),
     ) if configured else None
-    ctx = ns["PageTableContext"](
-        config, SimpleNamespace(max_position_embeddings=8192),
-        SimpleNamespace(cuda_graph_max_bucket_size=128),
-    )
 
     def bound():
         events.append("bound")
@@ -259,7 +300,11 @@ def test_page_table_request_uses_deployment_and_only_reads_configured_ladder(con
         return 192
 
     request = engine._make_page_table_capacity_request(
-        ctx, _deployment_context_bound_tokens=bound, _decode_graph_top_bucket=bucket,
+        engine_config=config,
+        model_config=SimpleNamespace(max_position_embeddings=8192),
+        args=SimpleNamespace(cuda_graph_max_bucket_size=128),
+        _deployment_context_bound_tokens=bound,
+        _decode_graph_top_bucket=bucket,
     )
     assert request.model_max_position_embeddings == 4096
     assert request.decode_graph_top_bucket == (192 if configured else None)
@@ -268,7 +313,7 @@ def test_page_table_request_uses_deployment_and_only_reads_configured_ladder(con
 
 
 def test_page_table_config_is_adjusted_from_the_resolved_request():
-    ns, engine, _ = runtime()
+    ns, engine, _, _ = runtime()
     request = PageTableCapacityRequest(
         engine_module_global_batch_size=1, engine_module_attn_decoding_micro_batch_size=1,
         engine_basic_num_queries=1, model_max_position_embeddings=4096,
@@ -276,38 +321,63 @@ def test_page_table_config_is_adjusted_from_the_resolved_request():
     )
     seen = []
     config = object()
-    ns["KVCacheManager"] = SimpleNamespace(apply_page_table_capacity=lambda req, cfg: seen.append((req, cfg)) or cfg)
+    ns["KVCacheManager"] = SimpleNamespace(
+        apply_page_table_capacity=lambda req, cfg: seen.append((req, cfg)) or cfg
+    )
     assert engine._with_cuda_graph_page_table_capacity(request, config) is config
     assert seen == [(request, config)]
 
 
 @pytest.mark.parametrize("dual", [False, True])
-def test_bind_returns_worker_fields_and_binds_core_slots(dual):
-    ns, engine, _ = runtime()
+def test_bind_updates_kv_state_and_binds_core_slots(dual):
+    ns, engine, state, _ = runtime()
     pool = ns["DualKVCacheCoordinator"]() if dual else manager()
     if dual:
         pool.primary, pool.auxiliary = object(), object()
     core = SimpleNamespace(gpu_paged_kv_manager=None, gpu_paged_kv_manager_aux=None)
-    outcome = engine._bind_gpu_paged_kv_manager(ns["GPUKVBindContext"](core), pool)
-    assert outcome.gpu_paged_kv_cache_manager is pool
-    assert outcome._gpu_kv_pool_created is True
+    assert engine._bind_gpu_paged_kv_manager(pool, core_engine=core) is None
+    assert state.gpu_paged_kv_cache_manager is pool
+    assert state.gpu_kv_pool_created is True
     assert core.gpu_paged_kv_manager is (pool.primary if dual else pool)
     assert core.gpu_paged_kv_manager_aux is (pool.auxiliary if dual else None)
 
 
+def test_bind_fatal_core_assignment_leaves_kv_state_untouched():
+    _, engine, state, _ = runtime()
+    old_pool, new_pool = object(), object()
+    state.update_gpu_pool_state(manager=old_pool, pool_created=False)
+
+    class Core:
+        @property
+        def gpu_paged_kv_manager(self):
+            return old_pool
+
+        @gpu_paged_kv_manager.setter
+        def gpu_paged_kv_manager(self, value):
+            raise RuntimeError("core bind failed")
+
+    with pytest.raises(RuntimeError, match="core bind failed"):
+        engine._bind_gpu_paged_kv_manager(new_pool, core_engine=Core())
+    assert state.gpu_paged_kv_cache_manager is old_pool
+    assert state.gpu_kv_pool_created is False
+
+
 @pytest.mark.parametrize("kind", ["missing", "single", "dual"])
-def test_graph_manager_handle_does_not_change_graph_ownership(kind):
-    ns, engine, _ = runtime()
+def test_graph_manager_handle_reads_kv_state_and_falls_back_to_core(kind):
+    ns, engine, state, _ = runtime()
     pool = None if kind == "missing" else ns["DualKVCacheCoordinator"]() if kind == "dual" else manager()
+    state.update_gpu_pool_state(manager=pool)
     fallback = object()
-    ctx = ns["GPUKVHandleContext"](pool, SimpleNamespace(gpu_paged_kv_manager=fallback))
-    assert engine._get_cuda_graph_gpu_manager(ctx) is (fallback if pool is None else pool)
-    assert {field.name for field in fields(ctx)} == {"gpu_paged_kv_cache_manager", "core_engine"}
+    core = SimpleNamespace(gpu_paged_kv_manager=fallback)
+    assert engine._get_cuda_graph_gpu_manager(core_engine=core) is (
+        fallback if pool is None else pool
+    )
 
 
 @pytest.mark.parametrize("dual,initial_size", [(False, None), (False, 2.0), (True, None), (True, 2.0)])
 def test_fixed_size_creation_preserves_config_initialize_bind_order(monkeypatch, dual, initial_size):
-    ns, engine, events = runtime()
+    ns, engine, state, events = runtime()
+    state.update_gpu_pool_state(cache_size_gb=initial_size)
     profile = SimpleNamespace(
         bytes_per_page=lambda: 1024, num_layers=2, page_size=64,
         num_k_heads=1, k_head_dim=4, num_v_heads=0, v_head_dim=0,
@@ -342,126 +412,150 @@ def test_fixed_size_creation_preserves_config_initialize_bind_order(monkeypatch,
         return config
 
     ns["GPUPagedKVCacheManager"], ns["DualKVCacheCoordinator"] = Pool, Dual
-    ctx = ns["GPUKVFixedSizeContext"](0, 0, "model", initial_size)
-    pool, outcome = engine._initialize_gpu_kv_manager_fixed_size(
-        ctx, _calculate_gpu_kv_cache_size=lambda: events.append("calculate") or 2.0,
+    pool = engine._initialize_gpu_kv_manager_fixed_size(
+        rank=0, local_rank=0, huggingface_ckpt_name="model",
+        _calculate_gpu_kv_cache_size=lambda: events.append("calculate") or 2.0,
         _with_cuda_graph_page_table_capacity=capacity,
         _kv_fixed_address_pool_available=lambda: events.append("fixed") or True,
-        _bind_gpu_paged_kv_manager=lambda pool: events.append("bind"),
+        _bind_gpu_paged_kv_manager=lambda p: events.append("bind"),
     )
     prefix = ["calculate"] if initial_size is None else []
     assert events == prefix + (
         ["capacity", "capacity", "fixed", "construct", "initialize", "construct", "initialize", "coordinate", "bind"]
         if dual else ["capacity", "fixed", "construct", "initialize", "bind"]
     )
-    assert outcome.gpu_kv_cache_size_gb == (2.0 if initial_size is None else ns["GPU_KV_UNCHANGED"])
+    assert state.gpu_kv_cache_size_gb == 2.0
     if dual:
         assert pool.primary.config.num_pages == 2 * GIB // 4096
         assert pool.auxiliary.config.logical_to_physical_layer == [0, -1, 1]
-    assert ctx.gpu_kv_cache_size_gb == initial_size
-
-
-def init_context(ns, **changes):
-    values = dict(rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
-                  gpu_paged_kv_cache_manager=None, _phase="decode", _gpu_kv_cached_pool_gb=None)
-    return ns["GPUKVInitContext"](**(values | changes))
 
 
 @pytest.mark.parametrize("cached", [None, 6.0])
-def test_actual_size_uses_minimum_rank_or_cached_budget_and_returns_binds(cached):
-    ns, engine, events = runtime(reduced=6)
-    ctx = init_context(ns, _gpu_kv_cached_pool_gb=cached)
+def test_actual_size_uses_minimum_rank_or_cached_budget_and_mutates_state(cached):
+    _, engine, state, events = runtime(reduced=6)
+    state.update_gpu_pool_state(cached_pool_gb=cached, sizing_provisional=True)
+    pool = manager()
 
     def allocate(*, gpu_kv_cache_size_gb):
         events.append(("allocate", gpu_kv_cache_size_gb))
-        return manager()
+        return pool
 
-    outcome = engine._init_gpu_kv_with_actual_size(
-        ctx, _remap_reused_kv_pool=lambda: pytest.fail("unexpected remap"),
+    assert engine._init_gpu_kv_with_actual_size(
+        rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75, phase="decode",
+        _remap_reused_kv_pool=lambda: pytest.fail("unexpected remap"),
         _initialize_gpu_kv_manager_fixed_size=allocate,
         _verify_deployment_max_model_len=lambda size: events.append(("verify", size)),
-    )
-    assert outcome.gpu_kv_cache_size_gb == 6
+    ) is None
+    assert state.gpu_kv_cache_size_gb == 6
     if cached is None:
         assert events == ["sync", "empty", ("memory", 0), ("verify", 7), ("reduce", "MIN"), ("allocate", 6)]
-        assert outcome._gpu_kv_cached_pool_gb == 6
-        assert outcome._gpu_kv_sizing_provisional is False
+        assert state.gpu_kv_cached_pool_gb == 6
+        assert state.gpu_kv_sizing_provisional is False
     else:
         assert events == ["sync", "gc", "empty", ("memory", 0), ("allocate", 6)]
-        assert outcome._gpu_kv_cached_pool_gb is ns["GPU_KV_UNCHANGED"]
-        assert outcome._gpu_kv_sizing_provisional is ns["GPU_KV_UNCHANGED"]
+        assert state.gpu_kv_cached_pool_gb == 6.0
+        assert state.gpu_kv_sizing_provisional is True
 
 
-@pytest.mark.parametrize("state", ["ready", "remap", "wrong_phase", "shortfall", "verify_error"])
-def test_actual_size_early_and_fatal_paths(state):
-    ns, engine, events = runtime(free=1 if state == "shortfall" else 12)
-    ctx = init_context(ns)
-    if state in {"ready", "remap"}:
-        ctx = replace(ctx, gpu_paged_kv_cache_manager=manager(initialized=state == "ready"))
-    if state == "wrong_phase":
-        ctx = replace(ctx, _phase="prefill")
-    if state == "shortfall":
-        ctx = replace(ctx, _gpu_kv_cached_pool_gb=6)
+@pytest.mark.parametrize("kind", ["ready", "remap", "wrong_phase", "shortfall", "verify_error"])
+def test_actual_size_early_and_fatal_paths(kind):
+    _, engine, state, events = runtime(free=1 if kind == "shortfall" else 12)
+    if kind in {"ready", "remap"}:
+        state.update_gpu_pool_state(manager=manager(initialized=kind == "ready"))
+    if kind == "shortfall":
+        state.update_gpu_pool_state(cached_pool_gb=6)
 
     def refuse(size):
         raise RuntimeError("verification refused")
 
     kwargs = dict(
+        rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
+        phase="prefill" if kind == "wrong_phase" else "decode",
         _remap_reused_kv_pool=lambda: events.append("remap"),
         _initialize_gpu_kv_manager_fixed_size=lambda **kw: pytest.fail("unexpected allocation"),
         _verify_deployment_max_model_len=refuse,
     )
-    if state in {"ready", "remap"}:
-        assert engine._init_gpu_kv_with_actual_size(ctx, **kwargs) is None
-        assert events == (["remap"] if state == "remap" else [])
+    if kind in {"ready", "remap"}:
+        assert engine._init_gpu_kv_with_actual_size(**kwargs) is None
+        assert events == (["remap"] if kind == "remap" else [])
     else:
         with pytest.raises(RuntimeError):
-            engine._init_gpu_kv_with_actual_size(ctx, **kwargs)
-    assert ctx._gpu_kv_cached_pool_gb == (6 if state == "shortfall" else None)
+            engine._init_gpu_kv_with_actual_size(**kwargs)
+    assert state.gpu_kv_cached_pool_gb == (6 if kind == "shortfall" else None)
 
 
-def test_finalize_returns_cache_keeps_live_pool_and_refuses_floor():
-    ns, engine, events = runtime(free=5)
-    ctx = ns["GPUKVFinalizeContext"](0, 0, "cpu", 0.75, manager(), 4, True,
-                                       SimpleNamespace(bucket_sizes=[1, 128]))
-    outcome = engine._finalize_gpu_kv_pool_after_capture(ctx, ctx.gpu_paged_kv_cache_manager)
-    assert outcome._gpu_kv_cached_pool_gb == 7
-    assert outcome._gpu_kv_sizing_provisional is False
-    assert ctx._gpu_kv_sizing_provisional is True
-    assert ctx.gpu_kv_cache_size_gb == 4
+def test_finalize_updates_cache_keeps_live_pool_and_refuses_floor():
+    _, engine, state, events = runtime(free=5)
+    pool = manager()
+    state.update_gpu_pool_state(
+        manager=pool, cache_size_gb=4, sizing_provisional=True,
+    )
+    assert engine._finalize_gpu_kv_pool_after_capture(
+        pool,
+        rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
+        whole_model_bucketing=SimpleNamespace(bucket_sizes=[1, 128]),
+    ) is None
+    assert state.gpu_kv_cached_pool_gb == 7
+    assert state.gpu_kv_sizing_provisional is False
+    assert state.gpu_kv_cache_size_gb == 4
     assert events == ["sync", "empty", ("memory", 0), ("broadcast", 0)]
     events.clear()
-    assert engine._finalize_gpu_kv_pool_after_capture(replace(ctx, _gpu_kv_sizing_provisional=False), None) is None
+    # Second call is a no-op once provisional flag is cleared.
+    assert engine._finalize_gpu_kv_pool_after_capture(
+        pool,
+        rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
+        whole_model_bucketing=SimpleNamespace(bucket_sizes=[1, 128]),
+    ) is None
     assert events == []
+    # Floor refusal leaves sizing_provisional untouched.
+    state.update_gpu_pool_state(sizing_provisional=True, cached_pool_gb=None)
     with pytest.raises(RuntimeError, match="below floor"):
-        engine._finalize_gpu_kv_pool_after_capture(replace(ctx, whole_model_bucketing=SimpleNamespace(bucket_sizes=[4096])), None)
-    assert ctx._gpu_kv_sizing_provisional is True
+        engine._finalize_gpu_kv_pool_after_capture(
+            pool,
+            rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
+            whole_model_bucketing=SimpleNamespace(bucket_sizes=[4096]),
+        )
+    assert state.gpu_kv_sizing_provisional is True
+    assert state.gpu_kv_cached_pool_gb is None
 
 
 def test_release_asserts_before_destroy_and_remap_initializes_once():
-    ns, engine, events = runtime()
+    _, engine, state, events = runtime()
     pool = manager(initialized=False, mapped=False)
     pool.initialize = lambda: events.append("initialize")
-    ctx = ns["GPUKVPoolContext"](0, pool, True, 4)
+    state.update_gpu_pool_state(manager=pool, pool_created=True, cache_size_gb=4)
     engine._release_suspended_decode_kv_pool(
-        ctx, _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase),
+        rank=0,
+        _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase),
         _destroy_gpu_paged_kv_cache=lambda: events.append("destroy"),
     )
     assert events == ["decode->prefill", "destroy"]
     events.clear()
-    engine._remap_reused_kv_pool(ctx, _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase))
+    engine._remap_reused_kv_pool(
+        rank=0,
+        _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase),
+    )
     assert events == ["prefill->decode", "initialize"]
     events.clear()
     pool.pool_is_mapped = True
-    engine._remap_reused_kv_pool(ctx, _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase))
+    engine._remap_reused_kv_pool(
+        rank=0,
+        _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase),
+    )
     assert events == ["prefill->decode"]
-    empty = ns["GPUKVPoolContext"](0, None)
-    assert engine._remap_reused_kv_pool(empty, _assert_kv_pool_addresses_are_fixed=lambda _: pytest.fail("unexpected assertion")) is None
+    state.update_gpu_pool_state(manager=None, pool_created=False)
+    assert engine._remap_reused_kv_pool(
+        rank=0,
+        _assert_kv_pool_addresses_are_fixed=lambda _: pytest.fail("unexpected assertion"),
+    ) is None
+    state.update_gpu_pool_state(manager=None, pool_created=True)
     with pytest.raises(RuntimeError, match="already created"):
-        engine._remap_reused_kv_pool(replace(empty, _gpu_kv_pool_created=True), _assert_kv_pool_addresses_are_fixed=lambda _: None)
+        engine._remap_reused_kv_pool(
+            rank=0, _assert_kv_pool_addresses_are_fixed=lambda _: None,
+        )
 
 
-@pytest.mark.parametrize("name,state,error", [
+@pytest.mark.parametrize("name,kind,error", [
     ("_assert_kv_pool_addresses_are_fixed", "none", None),
     ("_assert_kv_pool_addresses_are_fixed", "ready", None),
     ("_assert_kv_pool_addresses_are_fixed", "moving", "not held at fixed addresses"),
@@ -474,135 +568,22 @@ def test_release_asserts_before_destroy_and_remap_initializes_once():
     ("_assert_kv_region_released", "released", None),
     ("_assert_kv_region_released", "ready", "mapped"),
 ])
-def test_region_assertions(name, state, error):
-    ns, engine, _ = runtime()
-    pool = None if state in {"none", "missing"} else manager(
-        initialized=state != "uninitialized", mapped=state != "released", fixed=state != "moving",
+def test_region_assertions(name, kind, error):
+    _, engine, state, _ = runtime()
+    pool = None if kind in {"none", "missing"} else manager(
+        initialized=kind != "uninitialized", mapped=kind != "released", fixed=kind != "moving",
     )
-    ctx = ns["GPUKVPoolContext"](0, pool, state != "none")
+    state.update_gpu_pool_state(manager=pool, pool_created=kind != "none")
     if error:
         with pytest.raises(RuntimeError, match=error):
-            getattr(engine, name)(ctx, "phase")
+            getattr(engine, name)("phase", rank=0)
     else:
-        assert getattr(engine, name)(ctx, "phase") is None
+        assert getattr(engine, name)("phase", rank=0) is None
 
 
-def load_delegators(monkeypatch, ns, extra=()):
-    """Compile the actual worker class with only the delegators under test.
-
-    ``extra`` names worker-owned helpers a delegator calls (its context
-    builders); they are the worker's own methods, not delegated bodies.
-    """
-    module = ModuleType("batchgen.worker.kv_capacity_engine")
-    module.__dict__.update(ns)
-    monkeypatch.setitem(sys.modules, "batchgen.worker.kv_capacity_engine", module)
-    tree = ast.parse(WORKER_SOURCE.read_text())
-    cls = next(node for node in tree.body
-               if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker")
-    wanted = METHODS | set(extra)
-    cls.body = [node for node in cls.body
-                if isinstance(node, ast.FunctionDef) and node.name in wanted]
-    cls.bases, cls.decorator_list = [], []
-    code = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[])
-    namespace = {}
-    exec(compile(ast.fix_missing_locations(code), str(WORKER_SOURCE), "exec"), namespace)
-    return namespace["BatchGenWorker"]()
-
-
-@pytest.mark.parametrize("cached", [None, 6.0])
-def test_delegators_pass_new_size_and_bind_nested_outcomes(monkeypatch, cached):
-    ns, engine, events = runtime(reduced=6)
-    worker = load_delegators(monkeypatch, ns)
-    worker._kv_capacity_engine = engine
-    worker.rank = worker.local_rank = 0
-    worker.torch_device = "cpu"
-    worker.gpu_memory_frac = 0.75
-    worker.huggingface_ckpt_name = "model"
-    worker._phase = "decode"
-    worker._gpu_kv_cached_pool_gb = cached
-    worker.gpu_kv_cache_size_gb = None
-    worker._gpu_kv_sizing_provisional = True
-    worker.gpu_paged_kv_cache_manager = None
-    worker._gpu_kv_pool_created = False
-    worker._held_decode_phase_context = None
-    worker.core_engine = SimpleNamespace(gpu_paged_kv_manager=None)
-    worker._verify_deployment_max_model_len = lambda size: events.append(("verify", size))
-    pool = manager()
-
-    def fixed(ctx, **helpers):
-        assert ctx.gpu_kv_cache_size_gb == 6
-        assert worker.gpu_kv_cache_size_gb is None  # binding waits for the outer outcome
-        helpers["_bind_gpu_paged_kv_manager"](pool)
-        assert worker.gpu_paged_kv_cache_manager is pool
-        assert worker._gpu_kv_pool_created is True
-        assert worker.core_engine.gpu_paged_kv_manager is pool
-        return pool, ns["GPUKVSizeOutcome"]()
-
-    engine._initialize_gpu_kv_manager_fixed_size = fixed
-    assert worker._init_gpu_kv_with_actual_size() is None
-    assert worker.gpu_kv_cache_size_gb == worker._gpu_kv_cached_pool_gb == 6
-    assert worker._gpu_kv_sizing_provisional is (cached is not None)
-    assert worker._kv_capacity_engine is engine
-    before = list(events)
-    assert worker._init_gpu_kv_with_actual_size() is None
-    assert events == before
-
-
-def test_delegator_binds_calculated_size_and_finalize_outcomes(monkeypatch):
-    ns, engine, _ = runtime(free=5)
-    worker = load_delegators(monkeypatch, ns)
-    worker._kv_capacity_engine = engine
-    worker.rank = worker.local_rank = 0
-    worker.torch_device = "cpu"
-    worker.gpu_memory_frac = 0.75
-    worker.huggingface_ckpt_name = "model"
-    worker.gpu_kv_cache_size_gb = None
-    worker.gpu_paged_kv_cache_manager = manager()
-    pool = worker.gpu_paged_kv_cache_manager
-    engine._initialize_gpu_kv_manager_fixed_size = lambda ctx, **helpers: (pool, ns["GPUKVSizeOutcome"](4))
-    assert worker._initialize_gpu_kv_manager_fixed_size() is pool
-    assert worker.gpu_kv_cache_size_gb == 4
-    worker._gpu_kv_sizing_provisional = True
-    worker._gpu_kv_cached_pool_gb = None
-    graph = SimpleNamespace(whole_model_bucketing=SimpleNamespace(bucket_sizes=[1, 128]))
-    worker._graph = graph
-    assert worker._finalize_gpu_kv_pool_after_capture(pool) is None
-    assert worker._gpu_kv_sizing_provisional is False
-    assert worker._gpu_kv_cached_pool_gb == 7
-    assert worker.gpu_kv_cache_size_gb == 4
-    assert worker._graph is graph
-
-
-def test_bind_guard_and_fatal_core_assignment_leave_worker_binds_unapplied(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns)
-    worker._kv_capacity_engine = engine
-    worker.rank = 0
-    old_pool, new_pool = object(), object()
-    worker.gpu_paged_kv_cache_manager = old_pool
-    worker._gpu_kv_pool_created = False
-    worker._held_decode_phase_context = object()
-    with pytest.raises(RuntimeError, match="context is held"):
-        worker._bind_gpu_paged_kv_manager(new_pool)
-
-    class Core:
-        @property
-        def gpu_paged_kv_manager(self):
-            return old_pool
-
-        @gpu_paged_kv_manager.setter
-        def gpu_paged_kv_manager(self, value):
-            raise RuntimeError("core bind failed")
-
-    worker.core_engine = Core()
-    worker._held_decode_phase_context = None
-    with pytest.raises(RuntimeError, match="core bind failed"):
-        worker._bind_gpu_paged_kv_manager(new_pool)
-    assert worker.gpu_paged_kv_cache_manager is old_pool
-    assert worker._gpu_kv_pool_created is False
-
-
-# ---- D6.2: KV stats, host views, the decode cap and the deployment length ---
+# --------------------------------------------------------------------------- #
+#  KV stats, host views, decode cap and deployment length
+# --------------------------------------------------------------------------- #
 
 
 class _DualHostKV:
@@ -641,7 +622,6 @@ def pool(*, prefilled=0, onhold=0, in_decode=0):
 
 def phase_context(*, host_view=None, sequences=None, rank=0, world_size=1,
                   local_rank=0, local_world_size=1, node_id=0):
-    """The real decode phase context the free-page reads already take."""
     return DecodePhaseContext(
         facts=RankFacts(
             rank=rank, world_size=world_size, local_rank=local_rank,
@@ -670,7 +650,6 @@ def _real_kv_cache_manager(context):
 
 
 def d62(**extra):
-    """The engine with the collaborators the D6.2 bodies name at module scope."""
     events = []
     namespace = {
         "logging": SimpleNamespace(
@@ -682,13 +661,14 @@ def d62(**extra):
     }
     namespace.update(extra)
     ns = load_kv_capacity(namespace)
-    engine = ns["KVCapacityEngine"]()
+    state = KVCapacityState()
+    engine = ns["KVCapacityEngine"](state)
     engine._make_kv_cache_manager = _real_kv_cache_manager
-    return ns, engine, events
+    return ns, engine, state, events
 
 
 def test_utilization_request_is_the_phase_context_identity():
-    _, engine, _ = d62()
+    _, engine, _, _ = d62()
     sequences = pool()
     ctx = phase_context(sequences=sequences, rank=3, world_size=8,
                         local_rank=1, local_world_size=4)
@@ -699,7 +679,7 @@ def test_utilization_request_is_the_phase_context_identity():
 
 
 def test_host_utilization_counts_every_rank_on_the_node():
-    _, engine, _ = d62()
+    _, engine, _, _ = d62()
     ctx = phase_context(
         host_view=view(free=4, used=6, total=10),
         sequences=pool(prefilled=2, onhold=1, in_decode=3),
@@ -715,21 +695,21 @@ def test_host_utilization_counts_every_rank_on_the_node():
 
 
 def test_host_utilization_of_an_empty_pool_reports_full_free():
-    _, engine, _ = d62()
+    _, engine, _, _ = d62()
     ctx = phase_context(host_view=view(free=0, used=0, total=0), sequences=pool())
     result = engine._get_host_kv_utilization(ctx)
     assert (result["free_percent"], result["num_valid_sequences"]) == (100, 0)
 
 
 def test_host_utilization_routes_unconditionally_through_kv_cache_manager():
-    _, engine, _ = d62()
+    _, engine, _, _ = d62()
     ctx = phase_context(
         host_view=view(free=4, used=6, total=10),
         sequences=pool(prefilled=2, onhold=1, in_decode=3),
     )
     built = []
 
-    def manager(context):
+    def mgr(context):
         built.append(context)
         stats = context.host_view.get_stats()
         return KVCacheManager(backend=SimpleNamespace(
@@ -741,29 +721,29 @@ def test_host_utilization_routes_unconditionally_through_kv_cache_manager():
             get_gpu_stats=lambda: None,
         ))
 
-    engine._make_kv_cache_manager = manager
+    engine._make_kv_cache_manager = mgr
     result = engine._get_host_kv_utilization(ctx)
     assert result["num_free_pages"] == 4
     assert result["free_percent"] == 40
     assert built == [ctx]
 
 
-def test_total_pages_reads_the_declared_view():
-    ns, engine, _ = d62()
-    ctx = ns["HostKVStatsContext"](host_view=view(total=2048))
-    assert engine._get_host_kv_total_pages(ctx) == 2048
-    assert {field.name for field in fields(ctx)} == {"host_view"}
+def test_total_pages_reads_kv_state_host_view():
+    _, engine, state, _ = d62()
+    state.update_host_kv_views(worker_view=view(total=2048))
+    assert engine._get_host_kv_total_pages() == 2048
+    state.update_host_kv_views(worker_view=None)
     with pytest.raises(AttributeError):
-        engine._get_host_kv_total_pages(ns["HostKVStatsContext"](host_view=None))
+        engine._get_host_kv_total_pages()
 
 
 @pytest.mark.parametrize("dual", [False, True])
 def test_health_line_per_region_carries_the_node_id(dual):
-    ns, engine, events = d62()
+    _, engine, state, events = d62()
     primary, aux = view(audited="p"), view(audited="a")
     region = _DualHostKV(primary, aux) if dual else primary
-    ctx = ns["HostKVHealthContext"](host_view=region, node_id=3)
-    assert engine._log_host_kv_health(ctx) is None
+    state.update_host_kv_views(worker_view=region)
+    assert engine._log_host_kv_health(node_id=3) is None
     assert events == ([("info", "[HOST_KV] node=3 primary=p"),
                        ("info", "[HOST_KV] node=3 aux=a")] if dual else
                       [("info", "[HOST_KV] node=3 host=p")])
@@ -772,14 +752,14 @@ def test_health_line_per_region_carries_the_node_id(dual):
 
 
 def test_health_line_without_a_region_returns_before_reading_anything():
-    ns, engine, events = d62()
-    ctx = ns["HostKVHealthContext"](host_view=None, node_id=None)
-    assert engine._log_host_kv_health(ctx) is None
+    _, engine, state, events = d62()
+    state.update_host_kv_views(worker_view=None)
+    assert engine._log_host_kv_health(node_id=None) is None
     assert events == []
 
 
-def decode_cap_context(ns, *, planned=0, max_bucket=None, args=True):
-    return ns["DecodeRankBszContext"](
+def decode_cap_kwargs(*, planned=0, max_bucket=None, args=True):
+    return dict(
         engine_config=SimpleNamespace(Module_Batching_Config=SimpleNamespace(
             MoE_decoding_micro_batch_size=planned,
         )),
@@ -797,66 +777,69 @@ def decode_cap_helpers(events, *, attn_tp_size=1, whole_model=False):
 
 
 def test_decode_cap_refuses_diverging_env_names_before_any_collaborator(monkeypatch):
-    ns, engine, events = d62()
+    _, engine, _, events = d62()
     monkeypatch.setenv("BATCHGEN_MAX_DECODE_RANK_BSZ", "128")
     monkeypatch.setenv("BATCHGEN_MAX_RANK_BSZ", "160")
     with pytest.raises(RuntimeError, match="must match when both are set"):
         engine._max_decode_rank_bsz(
-            decode_cap_context(ns), **decode_cap_helpers(events),
+            **decode_cap_kwargs(), **decode_cap_helpers(events),
         )
     assert events == []
 
 
 @pytest.mark.parametrize("attn_tp_size,planned,expected", [
-    (8, 320, 320),   # TP group plans wider than the guard
-    (8, 96, 128),    # planned below the guard
-    (1, 320, 128),   # pure DP: the planned value does not lift the cap
+    (8, 320, 320),
+    (8, 96, 128),
+    (1, 320, 128),
 ])
 def test_decode_cap_takes_a_wider_tp_plan(monkeypatch, attn_tp_size, planned, expected):
-    ns, engine, events = d62()
+    _, engine, _, events = d62()
     monkeypatch.delenv("BATCHGEN_MAX_DECODE_RANK_BSZ", raising=False)
     monkeypatch.delenv("BATCHGEN_MAX_RANK_BSZ", raising=False)
-    ctx = decode_cap_context(ns, planned=planned, max_bucket=0)
-    helpers = decode_cap_helpers(events, attn_tp_size=attn_tp_size)
-    assert engine._max_decode_rank_bsz(ctx, **helpers) == expected
-    # The graph predicate is consulted only inside the flag-bucket branch,
-    # which a zero bucket never enters.
+    assert engine._max_decode_rank_bsz(
+        **decode_cap_kwargs(planned=planned, max_bucket=0),
+        **decode_cap_helpers(events, attn_tp_size=attn_tp_size),
+    ) == expected
     assert events == ["attn_tp"]
 
 
 @pytest.mark.parametrize("max_bucket,whole_model,expected", [
-    (256, True, 256),    # the bucket flag is the width knob on graph deployments
-    (256, False, 128),   # eager deployment: the flag does not widen decode
-    (64, True, 128),     # a bucket below the guard never lowers it
+    (256, True, 256),
+    (256, False, 128),
+    (64, True, 128),
 ])
 def test_decode_cap_follows_the_graph_bucket_flag(monkeypatch, max_bucket,
                                                   whole_model, expected):
-    ns, engine, events = d62()
+    _, engine, _, events = d62()
     monkeypatch.delenv("BATCHGEN_MAX_DECODE_RANK_BSZ", raising=False)
     monkeypatch.delenv("BATCHGEN_MAX_RANK_BSZ", raising=False)
-    ctx = decode_cap_context(ns, max_bucket=max_bucket)
-    helpers = decode_cap_helpers(events, whole_model=whole_model)
-    assert engine._max_decode_rank_bsz(ctx, **helpers) == expected
+    assert engine._max_decode_rank_bsz(
+        **decode_cap_kwargs(max_bucket=max_bucket),
+        **decode_cap_helpers(events, whole_model=whole_model),
+    ) == expected
     assert events == (["attn_tp", "whole_model"] if max_bucket > 128
                       else ["attn_tp"])
 
 
 def test_decode_cap_with_an_explicit_env_skips_the_bucket_branch(monkeypatch):
-    ns, engine, events = d62()
+    _, engine, _, events = d62()
     monkeypatch.setenv("BATCHGEN_MAX_DECODE_RANK_BSZ", "128")
     monkeypatch.delenv("BATCHGEN_MAX_RANK_BSZ", raising=False)
-    ctx = decode_cap_context(ns, max_bucket=256)
-    assert engine._max_decode_rank_bsz(ctx, **decode_cap_helpers(
-        events, whole_model=True)) == 128
+    assert engine._max_decode_rank_bsz(
+        **decode_cap_kwargs(max_bucket=256),
+        **decode_cap_helpers(events, whole_model=True),
+    ) == 128
     assert events == ["attn_tp"]
 
 
 def test_decode_cap_without_launch_args_keeps_the_guard(monkeypatch):
-    ns, engine, events = d62()
+    _, engine, _, events = d62()
     monkeypatch.delenv("BATCHGEN_MAX_DECODE_RANK_BSZ", raising=False)
     monkeypatch.delenv("BATCHGEN_MAX_RANK_BSZ", raising=False)
-    ctx = decode_cap_context(ns, args=False)
-    assert engine._max_decode_rank_bsz(ctx, **decode_cap_helpers(events)) == 128
+    assert engine._max_decode_rank_bsz(
+        **decode_cap_kwargs(args=False),
+        **decode_cap_helpers(events),
+    ) == 128
     assert events == ["attn_tp"]
 
 
@@ -870,46 +853,34 @@ def deployment_profiles(monkeypatch, *, dsa):
     return profile
 
 
-def verify_context(ns, **changes):
+def verify_kwargs(**changes):
     values = dict(
         rank=0, local_rank=0, world_size=1, local_world_size=1,
         huggingface_ckpt_name="test-model", model_context_length=1024,
         args=SimpleNamespace(max_model_len=-1), traj=SimpleNamespace(
             trajectory_book=SimpleNamespace(page_tokens=64, page_count=100),
         ),
-        _deployment_length_verified=False,
     )
-    return ns["DeploymentVerifyContext"](**(values | changes))
+    return values | changes
 
 
-def test_deployment_length_outcome_is_exactly_the_three_old_effects(monkeypatch):
+def test_deployment_length_returns_length_and_latches_state(monkeypatch):
     deployment_profiles(monkeypatch, dsa=True)
     gathered = []
-    ns, engine, events = d62(dist=SimpleNamespace(
+    _, engine, state, events = d62(dist=SimpleNamespace(
         all_gather_object=lambda out, local: (gathered.extend(local),
                                               out.__setitem__(0, local)),
     ))
-    ctx = verify_context(ns)
-    outcome = engine._verify_deployment_max_model_len(
-        ctx, 100 * 2048 / (1024 ** 3),
+    length = engine._verify_deployment_max_model_len(
+        100 * 2048 / (1024 ** 3),
+        **verify_kwargs(),
         _decode_attn_tp_size=lambda: events.append("attn_tp") or 2,
-        # Two host regions of four pages each, mirrored on both copies of the
-        # attention group: 2 pages x 64 tokens is the limiting capacity, so
-        # auto-fit lowers the promised 1024 to 128.
         _host_views_by_group=lambda: events.append("views") or {
             region: view(total=4) for region in (0, 1)
         },
     )
-    assert {field.name for field in fields(outcome)} == {
-        "model_context_length", "engine_config_max_model_len",
-        "_deployment_length_verified",
-    }
-    assert outcome.model_context_length == 128
-    assert outcome.engine_config_max_model_len == 128
-    assert outcome._deployment_length_verified is True
-    # The launch config is NOT in the context: the engine writes nothing into
-    # an object the worker owns, it returns the length the worker publishes.
-    assert "engine_config" not in {field.name for field in fields(ctx)}
+    assert length == 128
+    assert state.deployment_length_verified is True
     assert events == ["views", "attn_tp", "attn_tp"]
     assert [(row.resource, row.region) for row in gathered] == [
         ("GPU KV", "0"), ("host KV", "0"), ("GPU KV", "1"), ("host KV", "1"),
@@ -921,85 +892,49 @@ def test_deployment_length_outcome_is_exactly_the_three_old_effects(monkeypatch)
 def test_deployment_length_follower_reports_only_its_device_regions(monkeypatch):
     deployment_profiles(monkeypatch, dsa=False)
     gathered = []
-    ns, engine, _ = d62(dist=SimpleNamespace(
+    _, engine, state, _ = d62(dist=SimpleNamespace(
         all_gather_object=lambda out, local: (gathered.extend(local),
                                               out.__setitem__(0, local)),
     ))
-    ctx = verify_context(ns, local_rank=1, args=SimpleNamespace(max_model_len=1024))
-    outcome = engine._verify_deployment_max_model_len(
-        ctx, 100 * 1024 / (1024 ** 3),
+    length = engine._verify_deployment_max_model_len(
+        100 * 1024 / (1024 ** 3),
+        **verify_kwargs(local_rank=1, args=SimpleNamespace(max_model_len=1024)),
         _decode_attn_tp_size=lambda: pytest.fail("no host row on a follower"),
         _host_views_by_group=lambda: {},
     )
     assert [row.resource for row in gathered] == ["GPU KV"]
-    assert outcome.model_context_length == 1024
+    assert length == 1024
+    assert state.deployment_length_verified is True
 
 
 @pytest.mark.parametrize("max_model_len,verified", [
-    (1024, False),   # a launch that did not opt into auto-fit
-    (-1, True),      # auto-fit cannot silently lower a published length again
+    (1024, False),
+    (-1, True),
 ])
-def test_deployment_length_refusal_propagates_and_publishes_nothing(
+def test_deployment_length_refusal_propagates_and_leaves_state_unchanged(
     monkeypatch, max_model_len, verified,
 ):
     deployment_profiles(monkeypatch, dsa=False)
-    ns, engine, _ = d62(dist=SimpleNamespace(
+    _, engine, state, _ = d62(dist=SimpleNamespace(
         all_gather_object=lambda out, local: out.__setitem__(0, local),
     ))
-    # One page of host KV cannot hold the requested 1024 tokens.
-    ctx = verify_context(
-        ns, _deployment_length_verified=verified,
-        args=SimpleNamespace(max_model_len=max_model_len),
-    )
+    state.verify_deployment_length(verified)
     with pytest.raises(MaxModelLenCapacityError):
         engine._verify_deployment_max_model_len(
-            ctx, 1024 / (1024 ** 3),
+            1024 / (1024 ** 3),
+            **verify_kwargs(args=SimpleNamespace(max_model_len=max_model_len)),
             _decode_attn_tp_size=lambda: 1,
             _host_views_by_group=lambda: {0: view(total=1)},
         )
-    assert ctx._deployment_length_verified is verified
+    assert state.deployment_length_verified is verified
 
 
-def test_delegator_publishes_the_deployment_length_in_the_old_order(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns)
-    worker._kv_capacity_engine = engine
-    worker.rank = worker.local_rank = 0
-    worker.world_size = worker.local_world_size = 1
-    worker.huggingface_ckpt_name = "test-model"
-    worker.model_context_length = 1024
-    worker.args = SimpleNamespace(max_model_len=-1)
-    worker._traj = SimpleNamespace(trajectory_book=None)
-    worker.engine_config = SimpleNamespace(Basic_Config=SimpleNamespace())
-    worker._decode_attn_tp_size = lambda: 1
-    worker._host_views_by_group = lambda: {}
-    seen = []
-
-    def verify(ctx, pool_gb, **helpers):
-        seen.append((ctx, pool_gb, sorted(helpers)))
-        assert worker.model_context_length == 1024  # the bind waits for the outcome
-        return ns["DeploymentVerifyOutcome"](
-            model_context_length=128, engine_config_max_model_len=128,
-            _deployment_length_verified=True,
-        )
-
-    engine._verify_deployment_max_model_len = verify
-    assert worker._verify_deployment_max_model_len(4.0) is None
-    ctx, pool_gb, helpers = seen[0]
-    assert pool_gb == 4.0
-    assert helpers == ["_decode_attn_tp_size", "_host_views_by_group"]
-    assert ctx.huggingface_ckpt_name == "test-model"
-    assert ctx._deployment_length_verified is False
-    assert worker.model_context_length == 128
-    assert worker.engine_config.Basic_Config.max_model_len == 128
-    assert worker._deployment_length_verified is True
-
-
-# ---- D6.3: the host-KV watermark, host capacity and KV migration -----------
+# --------------------------------------------------------------------------- #
+#  Host-KV watermark, host capacity and KV migration
+# --------------------------------------------------------------------------- #
 
 
 def d63(**extra):
-    """The engine with the collaborators the D6.3 bodies name at module scope."""
     events = []
     namespace = {
         "logging": SimpleNamespace(
@@ -1007,17 +942,15 @@ def d63(**extra):
             debug=lambda line: events.append(("debug", line)),
             error=lambda line: events.append(("error", line)),
         ),
-        # The migration transfer tests run the single-region branch; the dual
-        # coordinator's own split is covered by the D6.2 health-line tests.
         "DualHostKVCoordinator": type("NoDual", (), {}),
     }
     namespace.update(extra)
     ns = load_kv_capacity(namespace)
-    return ns, ns["KVCapacityEngine"](), events
+    state = KVCapacityState()
+    return ns, ns["KVCapacityEngine"](state), state, events
 
 
 def recording_pool(*, queued=False, evicted=False, by_status=()):
-    """A sequence pool that records which question it was asked."""
     asked = []
     return SimpleNamespace(
         asked=asked,
@@ -1029,37 +962,40 @@ def recording_pool(*, queued=False, evicted=False, by_status=()):
     )
 
 
-def watermark_context(ns, **changes):
+def watermark_kwargs(**changes):
     values = dict(
         rank=0, local_rank=0, world_size=1, enable_decode_preemption=True,
         enable_host_kv_eviction=False, host_kv_watermark=70,
-        pool=recording_pool(), _watermark_check_counter=None,
+        pool=recording_pool(),
     )
-    return ns["HostKVWatermarkContext"](**(values | changes))
+    return values | changes
 
 
 def test_watermark_request_is_the_declared_snapshot_and_stays_lazy():
-    ns, engine, _ = d63()
-    pool = recording_pool(queued=True, evicted=True)
-    ctx = watermark_context(ns, pool=pool, host_kv_watermark=65)
-    request = engine._make_watermark_trigger_request(ctx, [{"node_id": 0}])
+    _, engine, _, _ = d63()
+    seq_pool = recording_pool(queued=True, evicted=True)
+    request = engine._make_watermark_trigger_request(
+        [{"node_id": 0}],
+        host_kv_watermark=65,
+        enable_host_kv_eviction=False,
+        pool=seq_pool,
+    )
     assert request.node_stats == ({"node_id": 0},)
     assert request.host_kv_watermark == 65
     assert request.has_queued is True
-    # The launch flag is the left operand, so a deployment without eviction
-    # never asks the pool whether anything was evicted.
     assert request.has_evicted is False
-    assert pool.asked == ["queueing"]
-    enabled = watermark_context(
-        ns, pool=recording_pool(queued=True, evicted=True),
+    assert seq_pool.asked == ["queueing"]
+    assert engine._make_watermark_trigger_request(
+        [],
+        host_kv_watermark=70,
         enable_host_kv_eviction=True,
-    )
-    assert engine._make_watermark_trigger_request(enabled, []).has_evicted is True
+        pool=recording_pool(queued=True, evicted=True),
+    ).has_evicted is True
 
 
 def credit_context(*, prefix=True, coordinator=None, queued=False,
                    evicted=False, eviction=False):
-    pool = recording_pool(queued=queued, evicted=evicted)
+    seq_pool = recording_pool(queued=queued, evicted=evicted)
     return DecodePhaseContext(
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
@@ -1067,10 +1003,10 @@ def credit_context(*, prefix=True, coordinator=None, queued=False,
             page_size=64, decision_interval=1, enable_prefix_cache=prefix,
             enable_host_kv_eviction=eviction, host_kv_chunk_size=1,
         ),
-        sched=SchedulingState(pool=pool, seq_table=None, trajectories=None),
+        sched=SchedulingState(pool=seq_pool, seq_table=None, trajectories=None),
         gpu_kv=None, host_view=None, core_engine=None, gpu_resident=None,
         prefix_coordinator=coordinator, prefix_runtime=None, chunk_sizer=None,
-    ), pool
+    ), seq_pool
 
 
 def coordinator_with(pages):
@@ -1088,18 +1024,18 @@ RAW_STATS = {
 
 
 @pytest.mark.parametrize("prefix,pages,queued,eviction,evicted,credited", [
-    (False, 4, True, False, False, False),    # prefix cache off
-    (True, None, True, False, False, False),  # no coordinator on this rank
-    (True, 4, False, False, False, False),    # nothing waiting
-    (True, 4, True, False, False, True),      # queued work waiting
-    (True, 4, False, True, True, True),       # evicted work waiting
+    (False, 4, True, False, False, False),
+    (True, None, True, False, False, False),
+    (True, 4, False, False, False, False),
+    (True, 4, True, False, False, True),
+    (True, 4, False, True, True, True),
 ])
 def test_reclaimable_credit_only_when_work_is_waiting(
     prefix, pages, queued, eviction, evicted, credited,
 ):
-    _, engine, _ = d63()
+    _, engine, _, _ = d63()
     coordinator = None if pages is None else coordinator_with(pages)
-    ctx, pool = credit_context(
+    ctx, seq_pool = credit_context(
         prefix=prefix, coordinator=coordinator, queued=queued,
         eviction=eviction, evicted=evicted,
     )
@@ -1113,10 +1049,8 @@ def test_reclaimable_credit_only_when_work_is_waiting(
         assert result["num_reclaimable_prefix_pages"] == 4
         assert result["free_percent"] == 60
         assert coordinator.asked == [0]
-    # The eviction flag is the right operand of the waiting test, so the pool
-    # is asked about eviction only on a deployment that evicts.
     if prefix and coordinator is not None:
-        assert ("evicted" in pool.asked) is eviction
+        assert ("evicted" in seq_pool.asked) is eviction
 
 
 def due_context(rows, sequences, *, world_size=1):
@@ -1144,13 +1078,11 @@ def row(*, capacity, context):
 
 
 def test_host_capacity_due_local_reads_the_rows_of_the_declared_table():
-    _, engine, _ = d63()
+    _, engine, _, _ = d63()
     seen = []
     sequences = {"a": row(capacity=128, context=64), "b": row(capacity=64, context=64)}
     ctx = due_context({0: "a", 2: "b"}, sequences)
     completed = lambda seq: seen.append(seq) or False
-    # Row 1 is unbound and row 3 names a sequence the pool dropped: neither
-    # reaches the completion predicate or the capacity test.
     assert engine._host_capacity_due_local(
         ctx, [1, 0], _is_sequence_completed=completed,
     ) is False
@@ -1165,7 +1097,7 @@ def test_host_capacity_due_local_reads_the_rows_of_the_declared_table():
 
 def test_host_capacity_due_all_ranks_reduces_the_local_verdict_with_max():
     collectives = []
-    ns, engine, _ = d63(dist=SimpleNamespace(
+    _, engine, _, _ = d63(dist=SimpleNamespace(
         all_reduce=lambda tensor, op: collectives.append(
             ("all_reduce", op, int(tensor[0].item()))
         ) or tensor.fill_(1),
@@ -1176,7 +1108,6 @@ def test_host_capacity_due_all_ranks_reduces_the_local_verdict_with_max():
     assert engine._host_capacity_due_all_ranks(
         single, [0], _is_sequence_completed=lambda seq: False,
     ) is False
-    # A single-rank deployment answers locally: no collective at all.
     assert collectives == []
     many = due_context({0: "a"}, sequences, world_size=4)
     assert engine._host_capacity_due_all_ranks(
@@ -1186,7 +1117,6 @@ def test_host_capacity_due_all_ranks_reduces_the_local_verdict_with_max():
 
 
 def gathering_dist(payloads):
-    """``all_gather_object`` that fills the out list with ``payloads``."""
     calls = []
 
     def all_gather_object(out, local, group=None):
@@ -1204,76 +1134,74 @@ NODE_STATS = {
 
 
 def test_watermark_trigger_without_preemption_reaches_no_collective():
-    ns, engine, events = d63(dist=SimpleNamespace(
+    _, engine, state, events = d63(dist=SimpleNamespace(
         all_gather_object=lambda out, local: pytest.fail("unexpected gather"),
     ))
-    ctx = watermark_context(ns, enable_decode_preemption=False)
     assert engine._check_host_kv_watermark_trigger(
-        ctx,
+        **watermark_kwargs(enable_decode_preemption=False),
         _get_host_kv_utilization=lambda: pytest.fail("unexpected stats read"),
         _credit_reclaimable_prefix_pages=lambda stats: stats,
-    ) == (False, ns["WatermarkTriggerOutcome"]())
+    ) is False
+    assert state.host_kv_page_stats == {}
+    assert state.watermark_check_counter is None
     assert events == []
 
 
-def test_watermark_trigger_on_rank_zero_returns_only_the_page_stats():
+def test_watermark_trigger_on_rank_zero_updates_only_page_stats():
     distributed, gathered = gathering_dist([NODE_STATS])
-    ns, engine, events = d63(dist=distributed)
-    pool = recording_pool(queued=True, by_status=("q1", "q2"))
-    ctx = watermark_context(ns, pool=pool)
+    _, engine, state, events = d63(dist=distributed)
+    seq_pool = recording_pool(queued=True, by_status=("q1", "q2"))
     order = []
-    should_trigger, outcome = engine._check_host_kv_watermark_trigger(
-        ctx,
+    should_trigger = engine._check_host_kv_watermark_trigger(
+        **watermark_kwargs(pool=seq_pool),
         _get_host_kv_utilization=lambda: order.append("stats") or dict(NODE_STATS),
         _credit_reclaimable_prefix_pages=(
             lambda stats: order.append("credit") or stats
         ),
     )
-    # The node leader reads its stats and credits them BEFORE the gather.
     assert order == ["stats", "credit"]
     assert gathered == [NODE_STATS]
     assert should_trigger is True
-    assert outcome._host_kv_page_stats == {
+    assert state.host_kv_page_stats == {
         'used': 1, 'total': 10, 'free_percent': 90, 'num_nodes': 1,
     }
-    # Rank 0 never touches the follower counter.
-    assert outcome._watermark_check_counter is ns["GPU_KV_UNCHANGED"]
+    assert state.watermark_check_counter is None
     assert [kind for kind, _ in events] == ["info", "info"]
-    assert ("status", SequenceStatus.QUEUEING) in pool.asked
+    assert ("status", SequenceStatus.QUEUEING) in seq_pool.asked
 
 
 def test_watermark_trigger_on_a_follower_only_advances_its_counter():
     distributed, _ = gathering_dist([NODE_STATS])
-    ns, engine, events = d63(dist=distributed)
-    ctx = watermark_context(ns, rank=1, local_rank=1, pool=recording_pool(queued=True))
-    _, outcome = engine._check_host_kv_watermark_trigger(
-        ctx,
+    _, engine, state, events = d63(dist=distributed)
+    kwargs = watermark_kwargs(rank=1, local_rank=1, pool=recording_pool(queued=True))
+    engine._check_host_kv_watermark_trigger(
+        **kwargs,
         _get_host_kv_utilization=lambda: pytest.fail("a follower reports nothing"),
         _credit_reclaimable_prefix_pages=lambda stats: stats,
     )
-    # An absent counter starts at one, exactly as the pre-move hasattr did.
-    assert outcome._watermark_check_counter == 1
-    assert outcome._host_kv_page_stats is ns["GPU_KV_UNCHANGED"]
+    assert state.watermark_check_counter == 1
+    assert state.host_kv_page_stats == {}
     assert events == []
-    ninth = replace(ctx, _watermark_check_counter=9)
-    _, outcome = engine._check_host_kv_watermark_trigger(
-        ninth,
+    state.watermark_check_counter = 9
+    engine._check_host_kv_watermark_trigger(
+        **kwargs,
         _get_host_kv_utilization=lambda: pytest.fail("a follower reports nothing"),
         _credit_reclaimable_prefix_pages=lambda stats: stats,
     )
-    assert outcome._watermark_check_counter == 10
+    assert state.watermark_check_counter == 10
     assert [kind for kind, _ in events] == ["debug"]
 
 
 def test_watermark_trigger_with_no_node_reporting_writes_nothing():
     distributed, _ = gathering_dist([None])
-    ns, engine, _ = d63(dist=distributed)
-    ctx = watermark_context(ns, local_rank=1)
+    _, engine, state, _ = d63(dist=distributed)
     assert engine._check_host_kv_watermark_trigger(
-        ctx,
+        **watermark_kwargs(local_rank=1),
         _get_host_kv_utilization=lambda: pytest.fail("a follower reports nothing"),
         _credit_reclaimable_prefix_pages=lambda stats: stats,
-    ) == (False, ns["WatermarkTriggerOutcome"]())
+    ) is False
+    assert state.host_kv_page_stats == {}
+    assert state.watermark_check_counter is None
 
 
 def migration_context(*, rank=0, local_rank=0, world_size=4,
@@ -1282,7 +1210,7 @@ def migration_context(*, rank=0, local_rank=0, world_size=4,
                       host_view=None, host_view_aux=None, core_engine=None):
     sequences = sequences or {}
     by_status = by_status or {}
-    pool = SimpleNamespace(
+    seq_pool = SimpleNamespace(
         get_sequence=sequences.get,
         get_sequences_for_rank_with_status=(
             lambda rank, status: list(by_status.get((rank, status), ()))
@@ -1301,7 +1229,7 @@ def migration_context(*, rank=0, local_rank=0, world_size=4,
             host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
-            pool=pool, seq_table=seq_table, trajectories=trajectories,
+            pool=seq_pool, seq_table=seq_table, trajectories=trajectories,
         ),
         gpu_kv=None, host_view=host_view, host_view_aux=host_view_aux,
         core_engine=core_engine, gpu_resident=gpu_resident,
@@ -1319,7 +1247,7 @@ def candidate(uuid, *, rank, idx, budget=512, pages=4):
 
 
 def test_migration_plan_request_enumerates_both_statuses_of_every_rank():
-    _, engine, _ = d63()
+    _, engine, _, _ = d63()
     sequences = {
         "a": candidate("a", rank=0, idx=0), "b": candidate("b", rank=1, idx=1),
         "gone": candidate("gone", rank=1, idx=9),
@@ -1339,7 +1267,7 @@ def test_migration_plan_request_enumerates_both_statuses_of_every_rank():
 
 
 def test_plan_kv_migration_skips_a_tp_group_and_latches_the_log_once():
-    ns, engine, events = d63(dist=SimpleNamespace(
+    _, engine, state, events = d63(dist=SimpleNamespace(
         all_gather_object=lambda out, local: pytest.fail("unexpected gather"),
     ))
     ctx = migration_context()
@@ -1347,31 +1275,29 @@ def test_plan_kv_migration_skips_a_tp_group_and_latches_the_log_once():
         _decode_attn_tp_size=lambda: 8,
         _get_host_kv_utilization=lambda: pytest.fail("unexpected stats read"),
     )
-    migrations, outcome = engine._plan_kv_migration(ctx, False, **helpers)
-    assert migrations == []
-    assert outcome._logged_migration_skip_tp is True
+    assert engine._plan_kv_migration(ctx, **helpers) == []
+    assert state.logged_migration_skip_tp is True
     assert [kind for kind, _ in events] == ["info"]
     assert "attn_tp_size=8" in events[0][1]
-    # Already latched, or not rank zero: the same safe plan, no second line.
-    for latched, rank in ((True, 0), (False, 1)):
-        again = migration_context(rank=rank)
-        migrations, outcome = engine._plan_kv_migration(again, latched, **helpers)
-        assert migrations == []
-        assert outcome._logged_migration_skip_tp is ns["GPU_KV_UNCHANGED"]
+    # Already latched on rank 0: no second line.
+    assert engine._plan_kv_migration(ctx, **helpers) == []
+    # Non-zero rank with fresh state: does not log and does not latch.
+    state.set_migration_skip_tp(False)
+    assert engine._plan_kv_migration(migration_context(rank=1), **helpers) == []
+    assert state.logged_migration_skip_tp is False
     assert len(events) == 1
 
 
 def test_plan_kv_migration_on_one_node_plans_nothing_and_latches_nothing():
     distributed, gathered = gathering_dist([dict(NODE_STATS), None])
-    ns, engine, events = d63(dist=distributed)
+    _, engine, state, events = d63(dist=distributed)
     ctx = migration_context(world_size=2)
-    migrations, outcome = engine._plan_kv_migration(
-        ctx, False,
+    assert engine._plan_kv_migration(
+        ctx,
         _decode_attn_tp_size=lambda: 1,
         _get_host_kv_utilization=lambda: dict(NODE_STATS),
-    )
-    assert migrations == []
-    assert outcome._logged_migration_skip_tp is ns["GPU_KV_UNCHANGED"]
+    ) == []
+    assert state.logged_migration_skip_tp is False
     assert gathered == [NODE_STATS]
     assert events == [("info", "MIGRATION: Single node detected, skipping rebalancing")]
 
@@ -1381,28 +1307,26 @@ def test_plan_kv_migration_returns_the_planner_decision_verbatim():
     distributed, gathered = gathering_dist([dict(NODE_STATS), second])
     planned = [MigrationOp("a" * 12, from_rank=0, to_rank=2, pages=3, host_pages=3)]
     seen = []
-    ns, engine, events = d63(
+    _, engine, state, events = d63(
         dist=distributed,
         KVCacheManager=SimpleNamespace(
             plan_kv_migration=lambda req: seen.append(req) or planned,
         ),
     )
     ctx = migration_context(world_size=2, local_world_size=1)
-    migrations, outcome = engine._plan_kv_migration(
-        ctx, False,
+    migrations = engine._plan_kv_migration(
+        ctx,
         _decode_attn_tp_size=lambda: 1,
         _get_host_kv_utilization=lambda: dict(NODE_STATS),
     )
     assert migrations is planned
-    assert outcome._logged_migration_skip_tp is ns["GPU_KV_UNCHANGED"]
-    # The request is built from the SAME context the delegator passed in.
+    assert state.logged_migration_skip_tp is False
     assert seen[0].node_stats == {0: NODE_STATS, 1: second}
     assert gathered == [NODE_STATS]
     assert [line for kind, line in events if "Planned" in line]
 
 
 def recording_dist(**extra):
-    """A distributed stub that records barriers in call order."""
     order = []
     stub = SimpleNamespace(barrier=lambda *a, **k: order.append("barrier"))
     for name, value in extra.items():
@@ -1412,7 +1336,7 @@ def recording_dist(**extra):
 
 def test_execute_migrations_keeps_the_group_barrier_round_order():
     distributed, order = recording_dist()
-    ns, engine, _ = d63(dist=distributed)
+    _, engine, _, _ = d63(dist=distributed)
     first = MigrationOp("aaaaaaaaaaaa", from_rank=0, to_rank=1, pages=1, host_pages=1)
     second = MigrationOp("bbbbbbbbbbbb", from_rank=0, to_rank=2, pages=1, host_pages=1)
     sequences = {
@@ -1428,14 +1352,11 @@ def test_execute_migrations_keeps_the_group_barrier_round_order():
             lambda *, uuid, from_rank, to_rank: order.append(("migrate", uuid[:4]))
         ),
     )
-    # An empty plan is not a collective: no group, no barrier.
     assert engine._execute_kv_migrations_parallel(ctx, [], **helpers) is None
     assert order == []
     assert engine._execute_kv_migrations_parallel(
         ctx, [first, second], **helpers,
     ) is None
-    # The group comes first, then one barrier, then one barrier per round, and
-    # rank 0 shares a rank with both migrations so the rounds are serial.
     assert order == [
         "group", "barrier",
         ("migrate", "aaaa"), "barrier",
@@ -1445,7 +1366,7 @@ def test_execute_migrations_keeps_the_group_barrier_round_order():
 
 def test_execute_migrations_still_barriers_when_the_sequence_is_gone():
     distributed, order = recording_dist()
-    ns, engine, events = d63(dist=distributed)
+    _, engine, _, events = d63(dist=distributed)
     op = MigrationOp("cccccccccccc", from_rank=0, to_rank=1, pages=1, host_pages=1)
     ctx = migration_context(sequences={})
     assert engine._execute_kv_migrations_parallel(
@@ -1459,7 +1380,7 @@ def test_execute_migrations_still_barriers_when_the_sequence_is_gone():
 
 def test_a_rank_outside_the_round_reaches_the_same_barriers():
     distributed, order = recording_dist()
-    _, engine, _ = d63(dist=distributed)
+    _, engine, _, _ = d63(dist=distributed)
     op = MigrationOp("dddddddddddd", from_rank=1, to_rank=2, pages=1, host_pages=1)
     ctx = migration_context(rank=3, local_rank=1, sequences={})
     assert engine._execute_kv_migrations_parallel(
@@ -1471,15 +1392,12 @@ def test_a_rank_outside_the_round_reaches_the_same_barriers():
 
 
 def test_grouping_uses_the_declared_node_width():
-    _, engine, _ = d63()
+    _, engine, _, _ = d63()
     ops = [
         MigrationOp("a", from_rank=0, to_rank=2, pages=1, host_pages=1),
         MigrationOp("b", from_rank=1, to_rank=3, pages=1, host_pages=1),
         MigrationOp("c", from_rank=0, to_rank=3, pages=1, host_pages=1),
     ]
-    # The declared node width decides which sources share a staging buffer:
-    # at two GPUs per node ranks 0 and 1 are one source node and serialize,
-    # at one GPU per node they are two and go in the same round.
     assert [[op.uuid for op in group] for group in
             engine._group_migrations_for_parallel_execution(
                 migration_context(local_world_size=2), ops)] == [["a"], ["b"], ["c"]]
@@ -1491,7 +1409,6 @@ def test_grouping_uses_the_declared_node_width():
 
 
 def migration_views(*, pages=1, tokens=4):
-    """One host-KV region holding a page of placeholder KV."""
     written = []
     released = []
     registered = []
@@ -1526,13 +1443,13 @@ def test_single_migration_on_the_source_sends_then_releases_and_writes_nothing()
         send=lambda tensor, dst, group=None: order.append(("send", dst, tensor.numel())),
         recv=lambda tensor, src, group=None: pytest.fail("the source never receives"),
     )
-    ns, engine, _ = d63(dist=distributed, torch=torch)
+    _, engine, state, _ = d63(dist=distributed, torch=torch)
     uuid = "eeeeeeeeeeee"
     seq = candidate(uuid, rank=0, idx=5, pages=1)
-    view = migration_views()
+    host_view = migration_views()
     book = migration_book(uuid)
     ctx = migration_context(
-        sequences={uuid: seq}, host_view=view,
+        sequences={uuid: seq}, host_view=host_view,
         trajectories=SimpleNamespace(trajectory_book=book),
     )
     engine._release_prefix_cache_attachments = (
@@ -1544,16 +1461,16 @@ def test_single_migration_on_the_source_sends_then_releases_and_writes_nothing()
         _trajectory_slot=lambda sequence: 0,
         _get_or_create_gloo_group=lambda: order.append("group") or "gloo",
     ) is None
-    # KV first, then the header, the trajectory and the turns; the pages are
-    # released only after the whole payload left, and the attachments after.
     assert order == [
         "group", ("send", 1, 4), ("send", 1, 5), ("send", 1, 3), ("send", 1, 0),
         ("detach", [5]),
     ]
-    assert view.released == [[5]]
+    assert host_view.released == [[5]]
+    assert state.migrated_sequences == set()
+    assert state.pending_migrated_query_book == {}
 
 
-def test_single_migration_on_the_destination_returns_both_staging_writes():
+def test_single_migration_on_the_destination_records_into_kv_state_without_replacing():
     order = []
     header = [1, 3, 2, 1, 0]
 
@@ -1564,39 +1481,43 @@ def test_single_migration_on_the_destination_returns_both_staging_writes():
         elif tensor.dtype == torch.int32:
             tensor.copy_(torch.tensor([7, 8, 9], dtype=torch.int32))
 
-    ns, engine, _ = d63(
+    _, engine, state, _ = d63(
         dist=SimpleNamespace(
             send=lambda tensor, dst, group=None: pytest.fail("the dest never sends"),
             recv=recv,
         ),
         torch=torch,
     )
+    # Pre-existing migration entry survives a second receive.
+    state.record_migration_receive("earlier", {"slot": 1})
+
     uuid = "ffffffffffff"
     seq = candidate(uuid, rank=0, idx=6, pages=1)
     seq._buffer_slot = -1
-    view = migration_views()
+    host_view = migration_views()
     book = migration_book(uuid, slot=4)
     ctx = migration_context(
-        rank=1, sequences={uuid: seq}, host_view=view,
+        rank=1, sequences={uuid: seq}, host_view=host_view,
         trajectories=SimpleNamespace(trajectory_book=book),
     )
-    outcome = engine._execute_single_kv_migration(
+    assert engine._execute_single_kv_migration(
         ctx, uuid, 0, 1,
         _trajectory_tokens=lambda sequence, dtype: pytest.fail("dest reads nothing"),
         _trajectory_slot=lambda sequence: pytest.fail("dest reads nothing"),
         _get_or_create_gloo_group=lambda: order.append("group") or "gloo",
-    )
-    assert view.registered == [[6], [(6, 64)]]
+    ) is None
+    assert host_view.registered == [[6], [(6, 64)]]
     assert book.restored == [(4, [7, 8, 9], {
         "prompt_length": 2, "decoded_length": 1, "turns": [],
     })]
     assert seq._buffer_slot == 4
-    # The outcome carries exactly what each write added, nothing more.
-    assert outcome._migrated_sequences == uuid
-    assert outcome._pending_migrated_query_book["slot"] == 4
-    assert outcome._pending_migrated_query_book["restored"] is True
-    assert outcome._pending_migrated_query_book["prompt_length"] == 2
-    assert outcome._pending_migrated_query_book["trajectory"].tolist() == [7, 8, 9]
+    assert state.migrated_sequences == {"earlier", uuid}
+    payload = state.pending_migrated_query_book[uuid]
+    assert payload["slot"] == 4
+    assert payload["restored"] is True
+    assert payload["prompt_length"] == 2
+    assert payload["trajectory"].tolist() == [7, 8, 9]
+    assert state.pending_migrated_query_book["earlier"] == {"slot": 1}
 
 
 def test_single_migration_refuses_a_destination_without_a_reservation():
@@ -1604,7 +1525,7 @@ def test_single_migration_refuses_a_destination_without_a_reservation():
         if tensor.dtype == torch.int64 and tensor.numel() == 5:
             tensor.copy_(torch.tensor([1, 0, 0, 0, 0], dtype=torch.int64))
 
-    ns, engine, _ = d63(
+    _, engine, _, _ = d63(
         dist=SimpleNamespace(send=lambda **kw: None, recv=recv), torch=torch,
     )
     uuid = "gggggggggggg"
@@ -1628,7 +1549,7 @@ def test_single_migration_refuses_a_destination_without_a_reservation():
     (0, "no host pages allocated"),
 ])
 def test_single_migration_refuses_an_unallocated_sequence(pages, message):
-    ns, engine, events = d63()
+    _, engine, _, events = d63()
     uuid = "hhhhhhhhhhhh"
     ctx = migration_context(sequences={uuid: candidate(uuid, rank=0, idx=8, pages=pages)})
     assert engine._execute_single_kv_migration(
@@ -1667,9 +1588,9 @@ def rebalance_sequence(uuid, *, rank):
 
 
 def test_rebalance_without_preemption_plans_nothing():
-    ns, engine, events = d63()
+    _, engine, _, events = d63()
     assert engine._rebalance_host_kv(
-        migration_context(), False, {}, None,
+        migration_context(), False, {},
         _plan_kv_migration=lambda: pytest.fail("no plan without preemption"),
         _execute_kv_migrations_parallel=lambda ops: pytest.fail("no transfer"),
         _sync_sequence_metadata=lambda uuids: pytest.fail("no sync"),
@@ -1681,9 +1602,9 @@ def test_rebalance_without_preemption_plans_nothing():
 
 def test_rebalance_with_an_empty_plan_reaches_no_barrier():
     distributed, order = recording_dist()
-    ns, engine, _ = d63(dist=distributed)
+    _, engine, _, _ = d63(dist=distributed)
     assert engine._rebalance_host_kv(
-        migration_context(), True, {}, None,
+        migration_context(), True, {},
         _plan_kv_migration=lambda: order.append("plan") or [],
         _execute_kv_migrations_parallel=lambda ops: pytest.fail("no transfer"),
         _sync_sequence_metadata=lambda uuids: pytest.fail("no sync"),
@@ -1695,7 +1616,7 @@ def test_rebalance_with_an_empty_plan_reaches_no_barrier():
 
 def test_rebalance_keeps_the_plan_execute_sync_barrier_order_on_the_source():
     distributed, order = recording_dist()
-    ns, engine, _ = d63(dist=distributed)
+    _, engine, _, _ = d63(dist=distributed)
     uuid = "iiiiiiiiiiii"
     seq = rebalance_sequence(uuid, rank=0)
     op = MigrationOp(uuid, from_rank=0, to_rank=1, pages=2, host_pages=2)
@@ -1711,7 +1632,7 @@ def test_rebalance_keeps_the_plan_execute_sync_barrier_order_on_the_source():
         trajectories=SimpleNamespace(trajectory_book=None),
     )
     assert engine._rebalance_host_kv(
-        ctx, True, book, None,
+        ctx, True, book,
         _plan_kv_migration=lambda: order.append("plan") or [op],
         _execute_kv_migrations_parallel=lambda ops: order.append(("execute", len(ops))),
         _sync_sequence_metadata=lambda uuids: order.append(("sync", list(uuids))),
@@ -1724,15 +1645,14 @@ def test_rebalance_keeps_the_plan_execute_sync_barrier_order_on_the_source():
         ("unbind", uuid), "epoch", ("drop", uuid),
         "barrier", "stats",
     ]
-    # Ownership and the host reservation are committed before the barriers.
     assert seq.assigned_rank == 1
     assert seq.commits == [(2, 2 * 64, 2)]
     assert book == {}
 
 
-def test_rebalance_on_the_destination_consumes_the_staging_entry():
+def test_rebalance_on_the_destination_consumes_the_staging_entry_from_kv_state():
     distributed, order = recording_dist()
-    ns, engine, events = d63(dist=distributed)
+    _, engine, state, events = d63(dist=distributed)
     uuid = "jjjjjjjjjjjj"
     seq = rebalance_sequence(uuid, rank=0)
     op = MigrationOp(uuid, from_rank=0, to_rank=1, pages=1, host_pages=1)
@@ -1742,11 +1662,11 @@ def test_rebalance_on_the_destination_consumes_the_staging_entry():
         bind=lambda name: order.append(("bind", name)) or 3,
     )
     book = {}
-    pending = {uuid: {
+    state.record_migration_receive(uuid, {
         'trajectory': torch.tensor([1, 2, 3], dtype=torch.int32),
         'prompt_length': 2, 'decoded_length': 1, 'turns': (),
         'restored': True, 'slot': 3, 'kv_token_budget': 512,
-    }}
+    })
     trajectory_book = migration_book(uuid, slot=3)
     ctx = migration_context(
         rank=1, sequences={uuid: seq}, seq_table=table,
@@ -1754,7 +1674,7 @@ def test_rebalance_on_the_destination_consumes_the_staging_entry():
         trajectories=SimpleNamespace(trajectory_book=trajectory_book),
     )
     assert engine._rebalance_host_kv(
-        ctx, True, book, pending,
+        ctx, True, book,
         _plan_kv_migration=lambda: [op],
         _execute_kv_migrations_parallel=lambda ops: order.append("execute"),
         _sync_sequence_metadata=lambda uuids: order.append("sync"),
@@ -1765,18 +1685,16 @@ def test_rebalance_on_the_destination_consumes_the_staging_entry():
         "execute", "barrier", "sync", "barrier",
         ("bind", uuid), "epoch", "barrier",
     ]
-    # The staged record is consumed exactly once, and an already-restored
-    # payload is not restored a second time.
-    assert pending == {}
+    assert state.pending_migrated_query_book == {}
     assert trajectory_book.restored == []
     assert book[3]
     missing = [line for kind, line in events if "No pending query_book" in line]
     assert missing == []
 
 
-def test_rebalance_without_a_staging_map_logs_the_missing_payload():
+def test_rebalance_without_a_staging_entry_logs_the_missing_payload():
     distributed, _ = recording_dist()
-    ns, engine, events = d63(dist=distributed)
+    _, engine, _, events = d63(dist=distributed)
     uuid = "kkkkkkkkkkkk"
     seq = rebalance_sequence(uuid, rank=0)
     op = MigrationOp(uuid, from_rank=0, to_rank=1, pages=1, host_pages=1)
@@ -1786,7 +1704,7 @@ def test_rebalance_without_a_staging_map_logs_the_missing_payload():
         trajectories=SimpleNamespace(trajectory_book=None),
     )
     assert engine._rebalance_host_kv(
-        ctx, True, {}, None,
+        ctx, True, {},
         _plan_kv_migration=lambda: [op],
         _execute_kv_migrations_parallel=lambda ops: None,
         _sync_sequence_metadata=lambda uuids: None,
@@ -1796,211 +1714,12 @@ def test_rebalance_without_a_staging_map_logs_the_missing_payload():
     assert [line for kind, line in events if "No pending query_book" in line]
 
 
-# ---- D6.3 delegators -------------------------------------------------------
-
-
-WATERMARK_HELPERS = ("_host_kv_watermark_context", "_decode_phase_context")
-
-
-def test_delegator_applies_the_watermark_writes_in_the_old_order(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, WATERMARK_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker.rank = worker.local_rank = 0
-    worker.world_size = 1
-    worker.enable_decode_preemption = True
-    worker.enable_host_kv_eviction = False
-    worker.host_kv_watermark = 70
-    worker.global_batch = recording_pool()
-    worker._get_host_kv_utilization = lambda: dict(NODE_STATS)
-    worker._credit_reclaimable_prefix_pages = lambda stats: stats
-    seen = []
-
-    def check(ctx, **helpers):
-        seen.append((ctx, sorted(helpers)))
-        assert not hasattr(worker, "_host_kv_page_stats")
-        return True, ns["WatermarkTriggerOutcome"](
-            _host_kv_page_stats={"used": 1},
-        )
-
-    engine._check_host_kv_watermark_trigger = check
-    assert worker._check_host_kv_watermark_trigger() is True
-    ctx, helpers = seen[0]
-    assert helpers == [
-        "_credit_reclaimable_prefix_pages", "_get_host_kv_utilization",
-    ]
-    # The context carries the launch flags as values and the counter as the
-    # hasattr miss the pre-move code saw.
-    assert ctx.host_kv_watermark == 70
-    assert ctx._watermark_check_counter is None
-    assert ctx.pool is worker.global_batch
-    assert worker._host_kv_page_stats == {"used": 1}
-    # An unchanged field is not bound, so the counter stays absent.
-    assert not hasattr(worker, "_watermark_check_counter")
-    engine._check_host_kv_watermark_trigger = lambda ctx, **kw: (
-        False, ns["WatermarkTriggerOutcome"](_watermark_check_counter=4)
-    )
-    assert worker._check_host_kv_watermark_trigger() is False
-    assert worker._watermark_check_counter == 4
-    assert worker._host_kv_page_stats == {"used": 1}
-
-
-def test_delegator_latches_the_migration_skip_log(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, WATERMARK_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    worker._decode_attn_tp_size = lambda: 8
-    worker._get_host_kv_utilization = lambda: dict(NODE_STATS)
-    planned = [MigrationOp("a", from_rank=0, to_rank=1, pages=1, host_pages=1)]
-    seen = []
-
-    def plan(ctx, latched, **helpers):
-        seen.append((ctx, latched, sorted(helpers)))
-        return planned, ns["MigrationPlanOutcome"](_logged_migration_skip_tp=True)
-
-    engine._plan_kv_migration = plan
-    assert worker._plan_kv_migration() is planned
-    ctx, latched, helpers = seen[0]
-    assert ctx is worker._held_decode_phase_context
-    assert latched is False
-    assert helpers == ["_decode_attn_tp_size", "_get_host_kv_utilization"]
-    assert worker._logged_migration_skip_tp is True
-    # The latch the delegator now reports is the one it bound.
-    engine._plan_kv_migration = lambda ctx, latched, **kw: (
-        [], ns["MigrationPlanOutcome"]()
-    )
-    assert worker._plan_kv_migration() == []
-    assert worker._logged_migration_skip_tp is True
-    engine._plan_kv_migration = plan
-    worker._plan_kv_migration()
-    assert seen[-1][1] is True
-
-
-def test_delegator_adds_the_received_payload_without_replacing_the_stores(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, WATERMARK_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    worker._trajectory_tokens = lambda seq, dtype: None
-    worker._trajectory_slot = lambda seq: 0
-    worker.rank = 0
-    worker.world_size = 2
-    worker._rank_sync_engine = SimpleNamespace(
-        _get_or_create_gloo_group=lambda *, rank, world_size: "gloo"
-    )
-    seen = []
-
-    def execute(ctx, uuid, from_rank, to_rank, **helpers):
-        seen.append((ctx, uuid, from_rank, to_rank, sorted(helpers)))
-        assert not hasattr(worker, "_migrated_sequences")
-        return ns["KVMigrationReceiveOutcome"](uuid, {"slot": 1})
-
-    engine._execute_single_kv_migration = execute
-    assert worker._execute_single_kv_migration("one", 0, 1) is None
-    ctx, uuid, from_rank, to_rank, helpers = seen[0]
-    assert (ctx, uuid, from_rank, to_rank) == (
-        worker._held_decode_phase_context, "one", 0, 1,
-    )
-    assert helpers == [
-        "_get_or_create_gloo_group", "_trajectory_slot", "_trajectory_tokens",
-    ]
-    assert worker._migrated_sequences == {"one"}
-    assert worker._pending_migrated_query_book == {"one": {"slot": 1}}
-    # A second receive ADDS to both stores instead of replacing them.
-    engine._execute_single_kv_migration = lambda *a, **kw: (
-        ns["KVMigrationReceiveOutcome"]("two", {"slot": 2})
-    )
-    assert worker._execute_single_kv_migration("two", 0, 1) is None
-    assert worker._migrated_sequences == {"one", "two"}
-    assert worker._pending_migrated_query_book == {
-        "one": {"slot": 1}, "two": {"slot": 2},
-    }
-    # The source branch writes nothing at all.
-    engine._execute_single_kv_migration = lambda *a, **kw: None
-    assert worker._execute_single_kv_migration("three", 0, 1) is None
-    assert worker._migrated_sequences == {"one", "two"}
-
-
-def test_rebalance_delegator_hands_over_the_worker_owned_containers(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, WATERMARK_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    worker.enable_decode_preemption = True
-    worker.query_book = {7: "entry"}
-    worker._sync_sequence_metadata = lambda uuids: None
-    worker._bump_decode_row_epoch = lambda: 1
-    worker._get_host_kv_utilization = lambda: dict(NODE_STATS)
-    worker._decode_attn_tp_size = lambda: 1
-    worker._trajectory_tokens = lambda seq, dtype: None
-    worker._trajectory_slot = lambda seq: 0
-    worker.rank = 0
-    worker.world_size = 2
-    worker._rank_sync_engine = SimpleNamespace(
-        _get_or_create_gloo_group=lambda *, rank, world_size: "gloo"
-    )
-    seen = []
-
-    def rebalance(ctx, preemption, book, pending, **helpers):
-        seen.append((ctx, preemption, book, pending, sorted(helpers)))
-        # The receive stages its payload DURING the rebalance, so the map the
-        # engine was handed has to be the live one the receive adds into --
-        # resolving it before the transfers would hand over a map that is
-        # already stale (and, on a worker's first rebalance, absent).
-        engine._execute_single_kv_migration = lambda *a, **kw: (
-            ns["KVMigrationReceiveOutcome"]("one", {"slot": 1})
-        )
-        worker._execute_single_kv_migration("one", 0, 1)
-        assert pending == {"one": {"slot": 1}}
-        assert pending is worker._pending_migrated_query_book
-
-    engine._rebalance_host_kv = rebalance
-    assert worker._rebalance_host_kv() is None
-    ctx, preemption, book, pending, helpers = seen[0]
-    assert ctx is worker._held_decode_phase_context
-    assert preemption is True
-    assert book is worker.query_book
-    assert helpers == [
-        "_bump_decode_row_epoch", "_execute_kv_migrations_parallel",
-        "_get_host_kv_utilization", "_plan_kv_migration",
-        "_sync_sequence_metadata",
-    ]
-    # A later rebalance reuses the same container, never a fresh one.
-    worker._rebalance_host_kv()
-    assert seen[-1][3] is worker._pending_migrated_query_book
-
-
-def test_due_check_delegators_pass_the_completion_predicate(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, WATERMARK_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    worker._is_sequence_completed = lambda seq: False
-    seen = []
-    engine._host_capacity_due_all_ranks = (
-        lambda ctx, batch, **helpers: seen.append(("all", ctx, batch, helpers))
-    )
-    worker._host_capacity_due_all_ranks([3])
-    assert [row[0] for row in seen] == ["all"]
-    for _, ctx, batch, helpers in seen:
-        assert ctx is worker._held_decode_phase_context
-        assert helpers == {"_is_sequence_completed": worker._is_sequence_completed}
-    assert [row[2] for row in seen] == [[3]]
-
-
-# ---- D6.4: the decode KV append to host and the host-to-GPU KV load ---------
+# --------------------------------------------------------------------------- #
+#  Decode KV append to host and host-to-GPU KV load
+# --------------------------------------------------------------------------- #
 
 
 def d64(events=None, **extra):
-    """The engine with the collaborators the D6.4 bodies name at module scope.
-
-    ``torch.cuda`` refuses every attribute unless a test opts in: the launch
-    paths must not reach the CPU-side synchronizer, and the two loads that do
-    sync have to be seen doing it in the recorded order. A caller that already
-    owns an event log passes it, so the collective and the sync land in the
-    SAME ordered record as the launches.
-    """
     events = [] if events is None else events
 
     class _ForbiddenCuda:
@@ -2027,12 +1746,11 @@ def d64(events=None, **extra):
     }
     namespace.update(extra)
     ns = load_kv_capacity(namespace)
-    return ns, ns["KVCapacityEngine"](), events
+    state = KVCapacityState()
+    return ns, ns["KVCapacityEngine"](state), state, events
 
 
 class _FakeTensor:
-    """A tensor stand-in whose rows and rank the flush actually inspects."""
-
     def __init__(self, rows=2, dims=3, name="k"):
         self.shape = (rows,) + (1,) * (dims - 1)
         self._dims = dims
@@ -2053,8 +1771,6 @@ class _FakeTensor:
 
 
 def flush_channel(events, *, batched=True):
-    """A host view that records every launch into the shared event log."""
-
     def launch_batched(entries, sequence_ids, sequence_lengths):
         events.append(("launch_batched", tuple(e[0] for e in entries),
                        tuple(sequence_ids), tuple(sequence_lengths)))
@@ -2066,24 +1782,13 @@ def flush_channel(events, *, batched=True):
                        None if v_tensor is None else v_tensor.name))
         return f"task:{layer_idx}"
 
-    view = SimpleNamespace(async_append_decode_kv_to_host=launch_one)
+    host_view = SimpleNamespace(async_append_decode_kv_to_host=launch_one)
     if batched:
-        view.async_append_decode_kv_to_host_batched_kernel = launch_batched
-    return view
-
-
-def flush_context(ns, **changes):
-    values = dict(
-        deferred_entries=[], deferred_entries_aux=[],
-        deferred_worker_view=None, deferred_batch=None,
-        deferred_worker_view_aux=None,
-    )
-    return ns["DeferredKVFlushContext"](**(values | changes))
+        host_view.async_append_decode_kv_to_host_batched_kernel = launch_batched
+    return host_view
 
 
 class _RecordingChannel(DecodeRoundAsyncChannel):
-    """Record the order of registrations around each launch."""
-
     def __init__(self, events):
         super().__init__()
         self.events = events
@@ -2098,83 +1803,77 @@ class _RecordingChannel(DecodeRoundAsyncChannel):
 
 
 def test_deferred_flush_with_an_empty_channel_resets_nothing():
-    ns, engine, events = d64()
-    channel = _RecordingChannel(events)
-    outcome = engine._flush_deferred_kv_to_host(
-        flush_context(ns), channel,
-        _ensure_host_kv_append_capacity=lambda ids, lengths: events.append("cap"),
+    _, engine, state, events = d64()
+    sentinel_view = object()
+    state.update_deferred_kv_channel(
+        batch=([1], [2]), worker_view=sentinel_view, worker_view_aux=sentinel_view,
     )
-    unchanged = ns["GPU_KV_UNCHANGED"]
-    assert all(getattr(outcome, field.name) is unchanged
-               for field in fields(outcome))
+    channel = _RecordingChannel(events)
+    assert engine._flush_deferred_kv_to_host(
+        channel,
+        _ensure_host_kv_append_capacity=lambda ids, lengths: events.append("cap"),
+    ) is None
+    assert state.deferred_kv_batch == ([1], [2])
+    assert state.deferred_kv_worker_view is sentinel_view
+    assert state.deferred_kv_worker_view_aux is sentinel_view
     assert events == []
 
 
 def test_deferred_flush_refuses_aux_entries_without_the_aux_view():
-    ns, engine, events = d64()
+    _, engine, state, events = d64()
     channel = _RecordingChannel(events)
-    ctx = flush_context(ns, deferred_entries_aux=[(3, _FakeTensor(), None)])
+    state.update_deferred_kv_channel(entries_aux=[(3, _FakeTensor(), None)])
     with pytest.raises(RuntimeError, match="auxiliary host KV worker view"):
         engine._flush_deferred_kv_to_host(
-            ctx, channel,
+            channel,
             _ensure_host_kv_append_capacity=lambda ids, lengths: None,
         )
-    # The refusal precedes every channel mutation and every launch.
     assert events == []
 
 
 def test_deferred_flush_without_a_usable_batch_resets_only_the_entry_lists():
-    ns, engine, events = d64()
+    _, engine, state, events = d64()
     channel = _RecordingChannel(events)
-    # Primary entries queued but no batch metadata and no aux view: the
-    # pre-move body dropped the entries and left the three view/batch fields
-    # exactly as the forward had set them.
-    ctx = flush_context(
-        ns, deferred_entries=[(0, _FakeTensor(), None)],
-        deferred_worker_view=flush_channel(events), deferred_batch=None,
+    host_view = flush_channel(events)
+    state.update_deferred_kv_channel(
+        entries=[(0, _FakeTensor(), None)],
+        worker_view=host_view,
+        batch=None,
     )
-    outcome = engine._flush_deferred_kv_to_host(
-        ctx, channel,
+    assert engine._flush_deferred_kv_to_host(
+        channel,
         _ensure_host_kv_append_capacity=lambda ids, lengths: None,
-    )
-    unchanged = ns["GPU_KV_UNCHANGED"]
-    assert outcome._deferred_kv_entries == []
-    assert outcome._deferred_kv_entries_aux == []
-    assert outcome._deferred_kv_batch is unchanged
-    assert outcome._deferred_kv_worker_view is unchanged
-    assert outcome._deferred_kv_worker_view_aux is unchanged
+    ) is None
+    assert state.deferred_kv_entries == []
+    assert state.deferred_kv_entries_aux == []
+    assert state.deferred_kv_batch is None
+    assert state.deferred_kv_worker_view is host_view
+    assert state.deferred_kv_worker_view_aux is None
     assert events == []
 
 
 def test_deferred_flush_checks_capacity_before_any_launch_and_retains_in_order(
     monkeypatch,
 ):
-    """The batched-kernel path: capacity, then retain, then launch, then task.
-
-    This is the stream-order contract. The C++ append orders its own D2H
-    stream behind the producer stream with an event, so the body must not
-    sync; the tensors have to be retained in the SAME list the later drain
-    clears, before the task that reads from them is handed over.
-    """
     monkeypatch.setenv("BATCHGEN_KV_OFFLOAD_UVA_KERNEL", "1")
-    ns, engine, events = d64()
+    _, engine, state, events = d64()
     channel = _RecordingChannel(events)
     k_primary, v_primary = _FakeTensor(name="kp"), _FakeTensor(name="vp")
     k_aux, scale_aux = _FakeTensor(name="ka"), _FakeTensor(name="sa")
-    view, aux_view = flush_channel(events), flush_channel(events)
-    ctx = flush_context(
-        ns,
-        deferred_entries=[(1, k_primary, v_primary)],
-        deferred_entries_aux=[(2, k_aux, None, scale_aux)],
-        deferred_worker_view=view, deferred_worker_view_aux=aux_view,
-        deferred_batch=([11, 12], [63, 64]),
+    host_view, aux_view = flush_channel(events), flush_channel(events)
+    state.update_deferred_kv_channel(
+        entries=[(1, k_primary, v_primary)],
+        entries_aux=[(2, k_aux, None, scale_aux)],
+        worker_view=host_view,
+        worker_view_aux=aux_view,
+        batch=([11, 12], [63, 64]),
     )
-    outcome = engine._flush_deferred_kv_to_host(
-        ctx, channel,
+    assert engine._flush_deferred_kv_to_host(
+        channel,
         _ensure_host_kv_append_capacity=(
             lambda ids, lengths: events.append(("capacity", tuple(ids), tuple(lengths)))
         ),
-    )
+    ) is None
     assert events == [
         ("capacity", (11, 12), (63, 64)),
         ("retain", "kp"), ("retain", "vp"),
@@ -2184,36 +1883,28 @@ def test_deferred_flush_checks_capacity_before_any_launch_and_retains_in_order(
         ("launch_batched", (2,), (11, 12), (63, 64)),
         ("task", "task:(2,)"),
     ]
-    # Every append landed in the objects the worker still owns.
     assert channel.pending_kv_append_tensors == (k_primary, v_primary, k_aux, scale_aux)
     assert channel.pending_kv_append_tasks == ("task:(1,)", "task:(2,)")
-    # The whole channel is reset on the full path.
-    assert outcome._deferred_kv_entries == []
-    assert outcome._deferred_kv_entries_aux == []
-    assert outcome._deferred_kv_batch is None
-    assert outcome._deferred_kv_worker_view is None
-    assert outcome._deferred_kv_worker_view_aux is None
+    assert state.deferred_kv_entries == []
+    assert state.deferred_kv_entries_aux == []
+    assert state.deferred_kv_batch is None
+    assert state.deferred_kv_worker_view is None
+    assert state.deferred_kv_worker_view_aux is None
 
 
 def test_deferred_flush_per_layer_path_launches_before_it_retains(monkeypatch):
-    """The non-kernel path launches each layer FIRST, then retains its rows.
-
-    The two paths differ in exactly this order and the move kept both: the
-    per-layer API takes the tensors itself, so the retention follows its
-    return, while the batched kernel is handed a prepared list.
-    """
     monkeypatch.setenv("BATCHGEN_KV_OFFLOAD_UVA_KERNEL", "0")
-    ns, engine, events = d64()
+    _, engine, state, events = d64()
     channel = _RecordingChannel(events)
     k0, v0 = _FakeTensor(name="k0"), _FakeTensor(name="v0")
     k1 = _FakeTensor(name="k1")
-    ctx = flush_context(
-        ns, deferred_entries=[(0, k0, v0), (1, k1, None)],
-        deferred_worker_view=flush_channel(events, batched=False),
-        deferred_batch=([5, 6], [7, 8]),
+    state.update_deferred_kv_channel(
+        entries=[(0, k0, v0), (1, k1, None)],
+        worker_view=flush_channel(events, batched=False),
+        batch=([5, 6], [7, 8]),
     )
     engine._flush_deferred_kv_to_host(
-        ctx, channel,
+        channel,
         _ensure_host_kv_append_capacity=lambda ids, lengths: events.append("capacity"),
     )
     assert events == [
@@ -2228,16 +1919,16 @@ def test_deferred_flush_refuses_a_row_mismatch_before_handing_over_the_task(
     monkeypatch,
 ):
     monkeypatch.setenv("BATCHGEN_KV_OFFLOAD_UVA_KERNEL", "1")
-    ns, engine, events = d64()
+    _, engine, state, events = d64()
     channel = _RecordingChannel(events)
-    ctx = flush_context(
-        ns, deferred_entries=[(4, _FakeTensor(rows=3, name="kp"), None)],
-        deferred_worker_view=flush_channel(events),
-        deferred_batch=([1, 2], [9, 9]),
+    state.update_deferred_kv_channel(
+        entries=[(4, _FakeTensor(rows=3, name="kp"), None)],
+        worker_view=flush_channel(events),
+        batch=([1, 2], [9, 9]),
     )
     with pytest.raises(RuntimeError, match="primary deferred KV row mismatch at layer 4"):
         engine._flush_deferred_kv_to_host(
-            ctx, channel,
+            channel,
             _ensure_host_kv_append_capacity=lambda ids, lengths: None,
         )
     assert channel.pending_kv_append_tasks == ()
@@ -2246,25 +1937,25 @@ def test_deferred_flush_refuses_a_row_mismatch_before_handing_over_the_task(
 def test_deferred_flush_skips_the_capacity_check_without_batch_metadata(
     monkeypatch,
 ):
-    """Aux-only entries with no batch tuple still launch, with ids ``None``."""
     monkeypatch.setenv("BATCHGEN_KV_OFFLOAD_UVA_KERNEL", "1")
-    ns, engine, events = d64()
+    _, engine, state, events = d64()
     channel = _RecordingChannel(events)
     aux_view = flush_channel(events)
-    ctx = flush_context(
-        ns, deferred_entries_aux=[(2, _FakeTensor(name="ka"), None, None)],
-        deferred_worker_view_aux=aux_view, deferred_batch=None,
+    state.update_deferred_kv_channel(
+        entries_aux=[(2, _FakeTensor(name="ka"), None, None)],
+        worker_view_aux=aux_view,
+        batch=None,
     )
     engine._flush_deferred_kv_to_host(
-        ctx, channel,
+        channel,
         _ensure_host_kv_append_capacity=lambda ids, lengths: events.append("capacity"),
     )
-    # No batch metadata, so no capacity call and no launch (the aux branch
-    # needs sequence ids); the channel reset still runs.
     assert events == []
+    assert state.deferred_kv_entries_aux == []
+    assert state.deferred_kv_worker_view_aux is None
 
 
-def append_capacity_context(sequences, *, pool=True):
+def append_capacity_context(sequences, *, has_pool=True):
     rows = {int(gid): seq for gid, seq in sequences.items()}
     return DecodePhaseContext(
         facts=RankFacts(
@@ -2276,7 +1967,7 @@ def append_capacity_context(sequences, *, pool=True):
         sched=SchedulingState(
             pool=SimpleNamespace(
                 get_sequence_by_global_idx=rows.get,
-            ) if pool else None,
+            ) if has_pool else None,
             seq_table=None, trajectories=None,
         ),
         gpu_kv=None, host_view=None, core_engine=None, gpu_resident=None,
@@ -2294,14 +1985,14 @@ def append_row(*, capacity=128, budget=4096, context=64, decoded=0, growth=2):
 
 
 def test_append_capacity_passes_a_row_inside_its_reservation():
-    _, engine, _ = d64()
+    _, engine, _, _ = d64()
     ctx = append_capacity_context({7: append_row(capacity=128)})
     assert engine._ensure_host_kv_append_capacity(ctx, [7], [63]) is None
 
 
 def test_append_capacity_without_a_pool_returns_before_reading_rows():
-    _, engine, _ = d64()
-    ctx = append_capacity_context({}, pool=False)
+    _, engine, _, _ = d64()
+    ctx = append_capacity_context({}, has_pool=False)
     assert engine._ensure_host_kv_append_capacity(ctx, [7], [63]) is None
 
 
@@ -2315,70 +2006,61 @@ def test_append_capacity_without_a_pool_returns_before_reading_rows():
      "reached without a boundary reservation"),
 ])
 def test_append_capacity_refuses_every_broken_row(ids, lengths, rows, message):
-    _, engine, _ = d64()
+    _, engine, _, _ = d64()
     ctx = append_capacity_context(rows)
     with pytest.raises(RuntimeError, match=message):
         engine._ensure_host_kv_append_capacity(ctx, ids, lengths)
 
 
-def aux_slots_context(ns, *, layer_map=(), aux_pool=True, coordinator=True,
-                      cache=False):
-    """``coordinator=False`` = no GPU KV manager; ``aux_pool=False`` = no aux."""
+def _bind_aux_state(state, *, layer_map=(), aux_pool=True, coordinator=True, cache=False):
     coord = None
     if coordinator:
         aux = SimpleNamespace(
             config=SimpleNamespace(logical_to_physical_layer=layer_map)
         ) if aux_pool else None
         coord = SimpleNamespace(auxiliary=aux)
-    return ns["AuxLayerSlotsContext"](
-        aux_coordinator=coord, _aux_layers_with_slots_cache=cache,
-    )
+    state.update_gpu_pool_state(manager=coord)
+    state.set_aux_layers_with_slots_cache(cache)
 
 
 def test_aux_slot_map_resolves_the_mapped_layers_and_caches_them():
-    ns, engine, _ = d64()
-    ctx = aux_slots_context(ns, layer_map=[0, None, 2, -1, 4])
-    result, outcome = engine._aux_layers_with_slots(ctx)
+    _, engine, state, _ = d64()
+    _bind_aux_state(state, layer_map=[0, None, 2, -1, 4])
+    result = engine._aux_layers_with_slots()
     assert result == frozenset({0, 2, 4})
-    assert outcome._aux_layers_with_slots_cache == frozenset({0, 2, 4})
+    assert state.aux_layers_with_slots_cache == frozenset({0, 2, 4})
 
 
 def test_aux_slot_map_without_a_layer_mapping_caches_none():
-    ns, engine, _ = d64()
-    result, outcome = engine._aux_layers_with_slots(
-        aux_slots_context(ns, layer_map=None)
-    )
-    # ``logical_to_physical_layer=None`` means every layer has a slot; that
-    # IS a resolved answer, so it is cached as None.
+    _, engine, state, _ = d64()
+    _bind_aux_state(state, layer_map=None)
+    result = engine._aux_layers_with_slots()
     assert result is None
-    assert outcome._aux_layers_with_slots_cache is None
+    assert state.aux_layers_with_slots_cache is None
 
 
 @pytest.mark.parametrize("coordinator,aux_pool", [
-    (False, True),   # no GPU KV coordinator bound yet
-    (True, False),   # coordinator bound, auxiliary pool not created
+    (False, True),
+    (True, False),
 ])
 def test_aux_slot_map_without_an_aux_pool_returns_none_and_does_not_cache(
     coordinator, aux_pool,
 ):
-    ns, engine, _ = d64()
-    ctx = aux_slots_context(ns, coordinator=coordinator, aux_pool=aux_pool)
-    result, outcome = engine._aux_layers_with_slots(ctx)
+    _, engine, state, _ = d64()
+    _bind_aux_state(state, coordinator=coordinator, aux_pool=aux_pool)
+    result = engine._aux_layers_with_slots()
     assert result is None
-    assert outcome._aux_layers_with_slots_cache is ns["GPU_KV_UNCHANGED"]
+    assert state.aux_layers_with_slots_cache is False
 
 
 @pytest.mark.parametrize("cache", [None, frozenset({3})])
 def test_aux_slot_map_cache_hit_returns_the_memo_and_rewrites_nothing(cache):
-    ns, engine, _ = d64()
-    # A hit must not even look at the coordinator: ``False`` is the only
-    # "unresolved" value, so a cached ``None`` short-circuits too.
-    ctx = ns["AuxLayerSlotsContext"](
-        aux_coordinator=None, _aux_layers_with_slots_cache=cache,
-    )
-    result, outcome = engine._aux_layers_with_slots(ctx)
+    _, engine, state, _ = d64()
+    state.update_gpu_pool_state(manager=None)
+    state.set_aux_layers_with_slots_cache(cache)
+    result = engine._aux_layers_with_slots()
     assert result is cache
-    assert outcome._aux_layers_with_slots_cache is ns["GPU_KV_UNCHANGED"]
+    assert state.aux_layers_with_slots_cache is cache
 
 
 def aux_append_context(rows, sequences, *, aux_view):
@@ -2404,7 +2086,7 @@ def aux_append_context(rows, sequences, *, aux_view):
 def test_aux_append_without_a_view_or_a_batch_never_touches_the_channel(
     aux_view, batch,
 ):
-    ns, engine, events = d64()
+    _, engine, _, events = d64()
     channel = _RecordingChannel(events)
     ctx = aux_append_context({}, {}, aux_view=aux_view)
     engine._append_decode_kv_to_host_aux_async(
@@ -2416,7 +2098,7 @@ def test_aux_append_without_a_view_or_a_batch_never_touches_the_channel(
 
 
 def test_aux_append_drops_an_unmapped_layer_before_resolving_any_row():
-    ns, engine, events = d64()
+    _, engine, _, events = d64()
     channel = _RecordingChannel(events)
     ctx = aux_append_context(
         {0: "u0"}, {}, aux_view=flush_channel(events, batched=False),
@@ -2426,13 +2108,12 @@ def test_aux_append_drops_an_unmapped_layer_before_resolving_any_row():
         _aux_layers_with_slots=lambda: frozenset({1, 2}),
         _wait_pending_kv_append_tasks=lambda: events.append("drain"),
     )
-    # The gate returns before the row lookup, the launch and the channel.
     assert events == []
     assert channel.pending_kv_append_tasks == () and channel.pending_kv_append_tensors == ()
 
 
 def test_aux_append_launches_then_retains_then_queues_the_task():
-    ns, engine, events = d64()
+    _, engine, _, events = d64()
     channel = _RecordingChannel(events)
     k, scale = _FakeTensor(name="ka"), _FakeTensor(name="sa")
     ctx = aux_append_context(
@@ -2450,18 +2131,11 @@ def test_aux_append_launches_then_retains_then_queues_the_task():
         ("launch_one", 3, "ka", None),
         ("retain", "ka"), ("retain", "sa"), ("task", "task:3"),
     ]
-    # The write position is the row's context length minus one, per row.
     assert k.unsqueezed == 1
 
 
 def test_aux_append_drains_only_after_the_appends_and_only_at_the_cap():
-    """The 256-task cap drains the channel AFTER this round went into it.
-
-    The drain clears both lists, so an append that landed anywhere but in
-    those objects would be lost by it -- and an append made after the drain
-    would survive a wait that never covered its copy.
-    """
-    ns, engine, events = d64()
+    _, engine, _, events = d64()
     channel = _RecordingChannel(events)
     for i in range(255):
         channel.record_kv_append(f"old:{i}")
@@ -2485,7 +2159,6 @@ def test_aux_append_drains_only_after_the_appends_and_only_at_the_cap():
         ("drain", 256),
     ]
     assert channel.pending_kv_append_tasks == () and channel.pending_kv_append_tensors == ()
-    # One task short of the cap, the body queues and returns without draining.
     events.clear()
     for i in range(254):
         channel.record_kv_append(f"old:{i}")
@@ -2499,8 +2172,7 @@ def test_aux_append_drains_only_after_the_appends_and_only_at_the_cap():
     assert len(channel.pending_kv_append_tasks) == 255
 
 
-def load_context(ns, *, sequences=None, core_engine=..., worker_view=None,
-                 synchronize=None):
+def load_context(*, sequences=None, core_engine=..., worker_view=None):
     if core_engine is ...:
         core_engine = SimpleNamespace(host_paged_kv_worker_view=worker_view)
     return DecodePhaseContext(
@@ -2525,18 +2197,11 @@ def load_context(ns, *, sequences=None, core_engine=..., worker_view=None,
 
 
 def ordered(events):
-    """The recorded sequence without the diagnostic log lines.
-
-    The log calls share the event list so a test CAN pin a message, but the
-    order these tests assert is the stream/collective order, which the
-    debug-only lines must not be able to shift.
-    """
     return [e for e in events
             if not (isinstance(e, tuple) and e[0] in {"debug", "info"})]
 
 
 def syncing_runtime(events, **extra):
-    """``d64`` with the device sync allowed, so its position is observable."""
     return d64(
         events,
         torch=SimpleNamespace(
@@ -2550,40 +2215,34 @@ def syncing_runtime(events, **extra):
 
 
 def test_host_to_gpu_load_without_ids_returns_before_reading_the_view():
-    _, engine, events = d64()
-    ctx = load_context(None, core_engine=None)
+    _, engine, _, events = d64()
+    ctx = load_context(core_engine=None)
     assert engine._load_host_kv_to_gpu(ctx, object(), []) is None
     assert events == []
 
 
 def test_host_to_gpu_load_refuses_without_a_bound_worker_view():
-    _, engine, _ = d64()
-    ctx = load_context(None, worker_view=None)
+    _, engine, _, _ = d64()
+    ctx = load_context(worker_view=None)
     with pytest.raises(RuntimeError, match="not bound to the core engine"):
         engine._load_host_kv_to_gpu(ctx, object(), [10])
 
 
 def test_host_to_gpu_load_waits_then_syncs_on_the_declared_device():
-    """The primary path: launch, wait, then ONE device sync on ctx's device.
-
-    The sync has to follow the wait -- the task's own completion event covers
-    only its copy stream, and the caller is about to hand the pages to the
-    model.
-    """
     events = []
-    ns, engine, _ = syncing_runtime(events)
+    _, engine, _, _ = syncing_runtime(events)
 
     def launch(sequence_ids, active_page_counts, k_device_ptrs, v_device_ptrs):
         events.append(("launch", tuple(sequence_ids.tolist()), active_page_counts))
         return SimpleNamespace(wait=lambda: events.append("wait"))
 
-    view = SimpleNamespace(async_load_layer_paged_kv_to_device=launch)
-    manager = SimpleNamespace(
+    host_view = SimpleNamespace(async_load_layer_paged_kv_to_device=launch)
+    gpu_mgr = SimpleNamespace(
         get_padded_3d_page_pointers=lambda: ("k", "v"),
         export_active_sequence_page_counts=lambda: "counts",
     )
-    ctx = load_context(ns, worker_view=view)
-    assert engine._load_host_kv_to_gpu(ctx, manager, [10, 11]) is None
+    ctx = load_context(worker_view=host_view)
+    assert engine._load_host_kv_to_gpu(ctx, gpu_mgr, [10, 11]) is None
     assert ordered(events) == [
         ("launch", (10, 11), "counts"), "wait", ("sync", "cuda:0"),
     ]
@@ -2592,7 +2251,7 @@ def test_host_to_gpu_load_waits_then_syncs_on_the_declared_device():
 def test_host_to_gpu_load_dual_path_prepares_launches_waits_then_syncs():
     events = []
     dual = type("Dual", (), {})
-    ns, engine, _ = syncing_runtime(events, DualKVCacheCoordinator=dual)
+    _, engine, _, _ = syncing_runtime(events, DualKVCacheCoordinator=dual)
     engine._prepare_dual_kv_load_pointers = (
         lambda ctx, mgr, ids: events.append(("prepare", tuple(ids))) or "ptrs"
     )
@@ -2600,7 +2259,7 @@ def test_host_to_gpu_load_dual_path_prepares_launches_waits_then_syncs():
         lambda ctx, ptrs: events.append(("launch", ptrs))
         or SimpleNamespace(wait=lambda: events.append("wait"))
     )
-    ctx = load_context(ns, worker_view=object())
+    ctx = load_context(worker_view=object())
     assert engine._load_host_kv_to_gpu(ctx, dual(), [10]) is None
     assert ordered(events) == [
         ("prepare", (10,)), ("launch", "ptrs"), "wait", ("sync", "cuda:0"),
@@ -2608,16 +2267,10 @@ def test_host_to_gpu_load_dual_path_prepares_launches_waits_then_syncs():
 
 
 def test_integrate_waits_syncs_barriers_then_finalizes():
-    """The exit protocol's four steps, in the one order every rank runs.
-
-    All ranks reach this from a broadcast decision, so the barrier has to sit
-    between the local wait and the finalize: a rank that finalized before the
-    barrier would free pages a peer is still copying into.
-    """
     events = []
-    ns, engine, _ = syncing_runtime(events)
+    _, engine, _, _ = syncing_runtime(events)
     task = SimpleNamespace(wait=lambda: events.append("wait"))
-    ctx = load_context(ns)
+    ctx = load_context()
     result = engine._integrate_pending_async_load(
         ctx, task, ["u0"], [0], [10], ["u1"], [1], "mgr",
         _finalize_async_load_minimal=(
@@ -2633,16 +2286,15 @@ def test_integrate_waits_syncs_barriers_then_finalizes():
 
 def test_integrate_without_a_task_still_barriers_before_finalizing():
     events = []
-    ns, engine, _ = syncing_runtime(events)
+    _, engine, _, _ = syncing_runtime(events)
     engine._integrate_pending_async_load(
-        load_context(ns), None, [], [], [], ["u1"], [1], "mgr",
+        load_context(), None, [], [], [], ["u1"], [1], "mgr",
         _finalize_async_load_minimal=lambda *args: events.append("finalize") or ([], []),
     )
-    # No in-flight task means no wait and no sync, but the collective stays.
     assert ordered(events) == ["barrier", "finalize"]
 
 
-def allocate_context(ns, *, manager, rows=None, sequences=None, resident=None):
+def allocate_context(*, gpu_mgr, rows=None, sequences=None, resident=None):
     rows = rows if rows is not None else {}
     return DecodePhaseContext(
         facts=RankFacts(
@@ -2659,7 +2311,7 @@ def allocate_context(ns, *, manager, rows=None, sequences=None, resident=None):
             ),
             trajectories=None,
         ),
-        gpu_kv=manager, host_view=None, core_engine=None,
+        gpu_kv=gpu_mgr, host_view=None, core_engine=None,
         gpu_resident=resident, prefix_coordinator=None, prefix_runtime=None,
         chunk_sizer=None,
     )
@@ -2683,53 +2335,51 @@ class _ResidentSet(set):
         self.add(uuid)
 
 
-@pytest.mark.parametrize("manager,rows,expected", [
-    (None, [1], False),                       # no pool bound
-    ("uninitialized", [1], False),            # pool bound but not initialized
-    ("ready", [], True),                      # nothing to allocate
+@pytest.mark.parametrize("mgr_kind,rows,expected", [
+    (None, [1], False),
+    ("uninitialized", [1], False),
+    ("ready", [], True),
 ])
 def test_two_page_allocation_early_exits_without_the_collective(
-    manager, rows, expected,
+    mgr_kind, rows, expected,
 ):
-    ns, engine, events = d64()
-    pool = {
+    _, engine, _, events = d64()
+    gpu_mgr = {
         None: None,
         "uninitialized": SimpleNamespace(is_initialized=False),
         "ready": SimpleNamespace(
             is_initialized=True,
             get_stats=lambda: SimpleNamespace(num_free_pages=9),
         ),
-    }[manager]
-    ctx = allocate_context(ns, manager=pool)
+    }[mgr_kind]
+    ctx = allocate_context(gpu_mgr=gpu_mgr)
     engine._collective_gpu_kv_allocation_preflight = (
         lambda c, required, free: events.append(("preflight", required, free))
     )
     assert engine._allocate_gpu_kv_two_page_buffer(ctx, rows) is expected
-    # Without the preflight flag no rank joins a collective on these exits.
     assert events == []
 
 
-@pytest.mark.parametrize("manager,required,free", [
+@pytest.mark.parametrize("mgr_kind,required,free", [
     (None, 0, 0), ("uninitialized", 0, 0), ("ready", 0, 9),
 ])
 def test_two_page_allocation_early_exits_still_join_the_collective(
-    manager, required, free,
+    mgr_kind, required, free,
 ):
-    """A rank that cannot allocate still votes, so peers cannot run ahead."""
-    ns, engine, events = d64()
-    pool = {
+    _, engine, _, events = d64()
+    gpu_mgr = {
         None: None,
         "uninitialized": SimpleNamespace(is_initialized=False),
         "ready": SimpleNamespace(
             is_initialized=True,
             get_stats=lambda: SimpleNamespace(num_free_pages=9),
         ),
-    }[manager]
-    ctx = allocate_context(ns, manager=pool)
+    }[mgr_kind]
+    ctx = allocate_context(gpu_mgr=gpu_mgr)
     engine._collective_gpu_kv_allocation_preflight = (
         lambda c, req, fr: events.append(("preflight", req, fr)) or "voted"
     )
-    rows = [] if manager == "ready" else [1]
+    rows = [] if mgr_kind == "ready" else [1]
     result = engine._allocate_gpu_kv_two_page_buffer(
         ctx, rows, collective_preflight=True,
     )
@@ -2750,21 +2400,13 @@ def ready_pool(events, *, free=10):
 
 
 def test_two_page_allocation_runs_keys_allocate_rebuild_load_mark_rebuild():
-    """The allocation order the KV identity guard depends on.
-
-    The host-identity keys are previewed BEFORE the allocation, the rows are
-    granted only after it succeeds, the host load runs against the page table
-    this batch just rebuilt, and the final rebuild covers every resident row.
-    """
-    ns, engine, events = d64()
-    manager = ready_pool(events)
-    # ``u9`` is already resident AND bound in the local table, so the final
-    # rebuild covers it as well as this batch's two rows.
+    _, engine, _, events = d64()
+    gpu_mgr = ready_pool(events)
     rows = {1: "u1", 2: "u2", 9: "u9"}
     sequences = {"u1": alloc_row(10), "u2": alloc_row(11), "u9": alloc_row(9)}
     resident = _ResidentSet({"u9"})
     ctx = allocate_context(
-        ns, manager=manager, rows=rows, sequences=sequences, resident=resident,
+        gpu_mgr=gpu_mgr, rows=rows, sequences=sequences, resident=resident,
     )
     engine._host_identity_page_keys = (
         lambda c, mgr, ids, tokens: events.append(("keys", tuple(ids), tuple(tokens))) or "K"
@@ -2789,10 +2431,10 @@ def test_two_page_allocation_runs_keys_allocate_rebuild_load_mark_rebuild():
 
 
 def test_two_page_allocation_votes_before_it_reraises_a_key_failure():
-    ns, engine, events = d64()
-    manager = ready_pool(events)
+    _, engine, _, events = d64()
+    gpu_mgr = ready_pool(events)
     ctx = allocate_context(
-        ns, manager=manager, rows={1: "u1"}, sequences={"u1": alloc_row(10)},
+        gpu_mgr=gpu_mgr, rows={1: "u1"}, sequences={"u1": alloc_row(10)},
     )
     engine._host_identity_page_keys = (
         lambda *a: events.append("keys") or (_ for _ in ()).throw(ValueError("boom"))
@@ -2804,15 +2446,14 @@ def test_two_page_allocation_votes_before_it_reraises_a_key_failure():
         engine._allocate_gpu_kv_two_page_buffer(
             ctx, [1], collective_preflight=True,
         )
-    # The failed rank joined the collective as the losing vote, then raised.
     assert events == ["keys", ("preflight", 1, 0)]
 
 
 def test_two_page_allocation_refuses_a_demand_over_the_free_pages():
-    ns, engine, events = d64()
-    manager = ready_pool(events, free=1)
+    _, engine, _, events = d64()
+    gpu_mgr = ready_pool(events, free=1)
     ctx = allocate_context(
-        ns, manager=manager, rows={1: "u1"}, sequences={"u1": alloc_row(10)},
+        gpu_mgr=gpu_mgr, rows={1: "u1"}, sequences={"u1": alloc_row(10)},
     )
     engine._host_identity_page_keys = lambda *a: "K"
     engine._allocate_gpu_pages_with_host_identity = (
@@ -2823,17 +2464,16 @@ def test_two_page_allocation_refuses_a_demand_over_the_free_pages():
 
 
 def test_two_page_allocation_reports_an_insufficient_page_runtime_error():
-    ns, engine, events = d64()
-    manager = ready_pool(events)
+    _, engine, _, events = d64()
+    gpu_mgr = ready_pool(events)
     ctx = allocate_context(
-        ns, manager=manager, rows={1: "u1"}, sequences={"u1": alloc_row(10)},
+        gpu_mgr=gpu_mgr, rows={1: "u1"}, sequences={"u1": alloc_row(10)},
     )
     engine._host_identity_page_keys = lambda *a: None
     engine._allocate_gpu_pages_with_host_identity = (
         lambda *a: (_ for _ in ()).throw(RuntimeError("Insufficient free pages"))
     )
     assert engine._allocate_gpu_kv_two_page_buffer(ctx, [1]) is False
-    # Any OTHER allocation error is a defect and propagates.
     engine._allocate_gpu_pages_with_host_identity = (
         lambda *a: (_ for _ in ()).throw(RuntimeError("page table corrupt"))
     )
@@ -2841,188 +2481,12 @@ def test_two_page_allocation_reports_an_insufficient_page_runtime_error():
         engine._allocate_gpu_kv_two_page_buffer(ctx, [1])
 
 
-# ---- D6.4 delegators -------------------------------------------------------
+# --------------------------------------------------------------------------- #
+#  Identity exchange, prefill capacity transaction, destroy, hold, load new
+# --------------------------------------------------------------------------- #
 
 
-D64_HELPERS = (
-    "_ensure_async_dma",
-    "_decode_phase_context", "_deferred_kv_flush_context",
-)
-
-
-def test_flush_delegator_shares_the_channel_and_resets_in_the_old_order(
-    monkeypatch,
-):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D64_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._async_dma = DecodeRoundAsyncChannel()
-    worker._deferred_kv_entries = [("entry",)]
-    worker._deferred_kv_batch = ([1], [2])
-    worker._deferred_kv_worker_view = "view"
-    seen = []
-
-    def flush(ctx, channel, **helpers):
-        seen.append((ctx, channel, sorted(helpers)))
-        channel.record_kv_append(None, "retained")
-        return ns["DeferredKVFlushOutcome"](
-            _deferred_kv_entries=[], _deferred_kv_entries_aux=[],
-            _deferred_kv_batch=None, _deferred_kv_worker_view=None,
-            _deferred_kv_worker_view_aux=None,
-        )
-
-    engine._flush_deferred_kv_to_host = flush
-    assert worker._flush_deferred_kv_to_host() is None
-    ctx, channel, helpers = seen[0]
-    assert helpers == ["_ensure_host_kv_append_capacity"]
-    assert channel is worker._async_dma
-    assert worker._async_dma.pending_kv_append_tensors == ("retained",)
-    assert not hasattr(worker, "_pending_kv_append_tasks")
-    assert not hasattr(worker, "_pending_kv_append_tensors")
-    # The context carries the forward's channel with the pre-move defaults.
-    assert ctx.deferred_entries == [("entry",)]
-    assert ctx.deferred_batch == ([1], [2])
-    assert ctx.deferred_worker_view == "view"
-    assert ctx.deferred_entries_aux == []
-    assert ctx.deferred_worker_view_aux is None
-    # All five resets applied.
-    assert worker._deferred_kv_entries == []
-    assert worker._deferred_kv_batch is None
-    assert worker._deferred_kv_worker_view is None
-    assert worker._deferred_kv_worker_view_aux is None
-    # Both flushes retain their sources until the common drain.
-    worker._flush_deferred_kv_to_host()
-    assert seen[-1][1] is channel
-    assert channel.pending_kv_append_tensors == ("retained", "retained")
-
-
-def test_flush_delegator_leaves_the_untouched_fields_alone(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D64_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._async_dma = DecodeRoundAsyncChannel()
-    worker._deferred_kv_batch = ([3], [4])
-    worker._deferred_kv_worker_view = "view"
-    engine._flush_deferred_kv_to_host = lambda *a, **kw: (
-        ns["DeferredKVFlushOutcome"](
-            _deferred_kv_entries=[], _deferred_kv_entries_aux=[],
-        )
-    )
-    worker._flush_deferred_kv_to_host()
-    assert worker._deferred_kv_entries == []
-    # The three sentinel fields are not bound, so the forward's handoff stands.
-    assert worker._deferred_kv_batch == ([3], [4])
-    assert worker._deferred_kv_worker_view == "view"
-    assert not hasattr(worker, "_deferred_kv_worker_view_aux")
-
-
-def test_aux_slot_delegator_caches_only_what_the_outcome_carries(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D64_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker.gpu_paged_kv_cache_manager = "coord"
-    seen = []
-
-    def resolve(ctx):
-        seen.append(ctx)
-        return frozenset({2}), ns["AuxLayerSlotsOutcome"](
-            _aux_layers_with_slots_cache=frozenset({2}),
-        )
-
-    engine._aux_layers_with_slots = resolve
-    assert worker._aux_layers_with_slots() == frozenset({2})
-    # The context is the narrow pair, with the pre-move getattr defaults.
-    assert seen[0].aux_coordinator == "coord"
-    assert seen[0]._aux_layers_with_slots_cache is False
-    assert worker._aux_layers_with_slots_cache == frozenset({2})
-    # The non-caching exits leave the memo exactly as it was.
-    engine._aux_layers_with_slots = lambda ctx: (
-        seen.append(ctx) or (None, ns["AuxLayerSlotsOutcome"]())
-    )
-    assert worker._aux_layers_with_slots() is None
-    assert worker._aux_layers_with_slots_cache == frozenset({2})
-    assert seen[-1]._aux_layers_with_slots_cache == frozenset({2})
-
-
-def test_aux_slot_delegator_works_without_a_coordinator_attribute(monkeypatch):
-    """The pre-move body tolerated a worker with no GPU KV manager bound.
-
-    The narrow context keeps that: resolving the full decode phase context
-    here would raise on a startup-time caller instead of reporting "no aux".
-    """
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D64_HELPERS)
-    worker._kv_capacity_engine = engine
-    seen = []
-    engine._aux_layers_with_slots = lambda ctx: (
-        seen.append(ctx) or (None, ns["AuxLayerSlotsOutcome"]())
-    )
-    assert worker._aux_layers_with_slots() is None
-    assert seen[0].aux_coordinator is None
-
-
-def test_capacity_load_and_allocate_delegators_pass_the_phase_context(
-    monkeypatch,
-):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D64_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    seen = []
-    engine._ensure_host_kv_append_capacity = (
-        lambda ctx, ids, lengths: seen.append(("capacity", ctx, ids, lengths))
-    )
-    engine._allocate_gpu_kv_two_page_buffer = (
-        lambda ctx, rows, load, preflight:
-        seen.append(("allocate", ctx, rows, load, preflight))
-    )
-    worker._ensure_host_kv_append_capacity([1], [2])
-    worker._allocate_gpu_kv_two_page_buffer([3], False, True)
-    assert [row[0] for row in seen] == ["capacity", "allocate"]
-    for row in seen:
-        assert row[1] is worker._held_decode_phase_context
-    assert seen[0][2:] == ([1], [2])
-    assert seen[1][2:] == ([3], False, True)
-
-
-def test_integrate_delegator_injects_the_finalize_collaborator(monkeypatch):
-    """The finalize arrives as the WORKER's method, not the engine sibling.
-
-    Its delegator carries the load-tensor holder across the call and stamps
-    the decode row epoch afterwards, so the engine must reach it through the
-    worker or both effects are silently dropped.
-    """
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D64_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    worker._finalize_async_load_minimal = lambda *args: (["u"], [0])
-    seen = []
-    engine._integrate_pending_async_load = (
-        lambda ctx, *args, **helpers:
-        seen.append((ctx, args, helpers)) or (["u"], [0])
-    )
-    assert worker._integrate_pending_async_load(
-        "task", ["u0"], [0], [10], ["u1"], [1], "mgr",
-    ) == (["u"], [0])
-    ctx, args, helpers = seen[0]
-    assert ctx is worker._held_decode_phase_context
-    assert args == ("task", ["u0"], [0], [10], ["u1"], [1], "mgr")
-    assert helpers == {
-        "_finalize_async_load_minimal": worker._finalize_async_load_minimal,
-    }
-
-
-# ---- D6.5: the last worker-shaped operations ------------------------------
-
-
-def d65(**extra):
-    """The engine with the collaborators the D6.5 bodies name at module scope.
-
-    Real ``torch`` throughout: the identity exchange and the capacity vote
-    build and read real tensors, and a stub would hide a dtype or a device
-    the collective actually needs.
-    """
+def d65(kv_state=None, **extra):
     events = []
     namespace = {
         "logging": SimpleNamespace(
@@ -3037,82 +2501,11 @@ def d65(**extra):
     }
     namespace.update(extra)
     ns = load_kv_capacity(namespace)
-    return ns, ns["KVCapacityEngine"](), events
-
-
-# --------------------------------------------------------------------------- #
-#  D6.5 permanence: the engine FILE never names the worker again
-# --------------------------------------------------------------------------- #
-
-
-ENGINE_SOURCE_PATH = (
-    WORKER_SOURCE.parent / "worker" / "kv_capacity_engine.py"
-)
-
-
-def test_engine_file_never_names_self_or_worker():
-    """D6.5 permanence: no ``worker`` parameter and no ``self = worker``.
-
-    The sibling of the D1 and D2 guards (replica transport,
-    step observability). The boundary checker's census counts a worker
-    attribute only under the rebinding convention, so the moment either
-    spelling comes back the census rises repo-wide; this local guard fails the
-    suite in the same commit. ``self`` itself stays legal -- it is the
-    stateless engine, and the companion guard above confines what a converted
-    method may reach through it.
-    """
-    tree = ast.parse(ENGINE_SOURCE_PATH.read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.arg):
-            assert node.arg != "worker", ast.dump(node)
-        if isinstance(node, ast.Name):
-            assert node.id != "worker", node.lineno
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                assert not (
-                    isinstance(target, ast.Name) and target.id == "self"
-                ), f"self rebinding at line {node.lineno}"
-
-
-def test_every_delegated_operation_of_this_engine_takes_a_context():
-    """D6.5 closes the file: NO delegated operation is worker-shaped.
-
-    A method of this engine is a delegated operation exactly when its second
-    parameter is the seam one. Before this stage seven still named that
-    parameter ``worker``; after it, every single one names it ``ctx``. The
-    methods converted in D6.1-D6.5 are all inside the guarded set, and the
-    remainder arrived context-shaped before Phase D.
-    """
-    assert D6_5_METHODS <= METHODS
-    assert D6_5_METHODS <= engine_method_names()
-    seam_shaped = {}
-    for node in engine_class_node().body:
-        if not isinstance(node, ast.FunctionDef):
-            continue
-        args = node.args.args
-        if len(args) >= 2 and args[0].arg == "self":
-            if args[1].arg in {"ctx", "worker"}:
-                seam_shaped[node.name] = args[1].arg
-    assert set(seam_shaped.values()) == {"ctx"}, sorted(
-        name for name, seam in seam_shaped.items() if seam == "worker"
-    )
-    assert not METHODS - set(seam_shaped)
-
-
-# --------------------------------------------------------------------------- #
-#  The node memfd identity exchange
-# --------------------------------------------------------------------------- #
-
-
-def memfd_context(ns, *, rank=0, world_size=4, local_world_size=2):
-    return ns["NodeMemfdIdentityContext"](
-        rank=rank, world_size=world_size,
-        local_world_size=local_world_size, torch_device="cpu",
-    )
+    state = kv_state if kv_state is not None else KVCapacityState()
+    return ns, ns["KVCapacityEngine"](state), state, events
 
 
 def gathering_identity_dist(identities):
-    """``all_gather`` that publishes one (pid, fd) pair per rank."""
     calls = []
 
     def all_gather(out, local):
@@ -3127,29 +2520,12 @@ def gathering_identity_dist(identities):
 def test_identity_exchange_takes_this_rank_node_leader_pair(rank, creator):
     identities = [(100, -1), (101, -1), (102, 7), (103, -1)]
     identities[creator] = (200 + creator, 9)
-    dist, calls = gathering_identity_dist(identities)
-    ns, engine, _ = d65(dist=dist)
+    dist_stub, calls = gathering_identity_dist(identities)
+    _, engine, _, _ = d65(dist=dist_stub)
     assert engine._exchange_node_memfd_identity(
-        memfd_context(ns, rank=rank), 55, -1
+        55, -1, rank=rank, world_size=4, local_world_size=2, torch_device="cpu",
     ) == (200 + creator, 9)
-    # ONE collective, and it published THIS rank's own pair.
     assert calls == [(55, -1)]
-
-
-def test_identity_exchange_declares_exactly_the_four_facts_it_reads():
-    ns, _, _ = d65(dist=gathering_identity_dist([(1, 1)])[0])
-    context_type = ns["NodeMemfdIdentityContext"]
-    assert {f.name for f in fields(context_type)} == {
-        "rank", "world_size", "local_world_size", "torch_device",
-    }
-    ctx = memfd_context(ns)
-    with pytest.raises(FrozenInstanceError):
-        ctx.rank = 3
-
-
-# --------------------------------------------------------------------------- #
-#  The prefill host-capacity vote
-# --------------------------------------------------------------------------- #
 
 
 PAGE = 64
@@ -3184,14 +2560,13 @@ def stats_view(free, total, *, fail=False):
 
 
 def voting_dist(peer_rows, *, floor=(1, 1)):
-    """``all_gather`` of the per-rank reports, then the MIN of the decision."""
     events = []
 
     def all_gather(out, local):
         events.append(("all_gather", tuple(int(v) for v in local.tolist())))
         out[0].copy_(local)
-        for index, row in enumerate(peer_rows, start=1):
-            out[index].copy_(torch.tensor(row, dtype=local.dtype))
+        for index, row_vals in enumerate(peer_rows, start=1):
+            out[index].copy_(torch.tensor(row_vals, dtype=local.dtype))
 
     def all_reduce(tensor, op):
         events.append(("all_reduce", op, tuple(int(v) for v in tensor.tolist())))
@@ -3207,7 +2582,7 @@ def voting_dist(peer_rows, *, floor=(1, 1)):
 
 
 def test_vote_on_one_rank_fits_and_reports_its_own_row():
-    _, engine, _ = d65()
+    _, engine, _, _ = d65()
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=stats_view(10, 20)),
         [("a", 2 * PAGE)],
@@ -3216,7 +2591,7 @@ def test_vote_on_one_rank_fits_and_reports_its_own_row():
 
 
 def test_vote_on_one_rank_with_a_broken_snapshot_refuses_the_rows():
-    _, engine, events = d65()
+    _, engine, _, events = d65()
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=stats_view(10, 20, fail=True)),
         [("a", PAGE)],
@@ -3226,13 +2601,11 @@ def test_vote_on_one_rank_with_a_broken_snapshot_refuses_the_rows():
 
 
 def test_vote_charges_the_segment_pages_only_with_owner_demand():
-    """Segment pages are charged by value only when this rank has owner demand."""
-    _, engine, _ = d65()
+    _, engine, _, _ = d65()
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=stats_view(10, 20)), [],
         pool_segment_pages=3,
     ) == (True, {0: (0, 10)})
-    # 2 KV pages + 3 segment pages + 1 KDA record page for the one sequence.
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=stats_view(10, 20)), [("a", 2 * PAGE)],
         kda_record_pages_per_sequence=1,
@@ -3241,14 +2614,12 @@ def test_vote_charges_the_segment_pages_only_with_owner_demand():
 
 
 def test_vote_falls_back_to_the_core_engine_host_view():
-    """``ctx.host_view`` first, the native engine's view second, as before."""
-    _, engine, _ = d65()
+    _, engine, _, _ = d65()
     core = SimpleNamespace(host_paged_kv_worker_view=stats_view(8, 16))
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=None, core_engine=core), [("a", PAGE)],
         pool_segment_pages=0,
     ) == (True, {0: (1, 8)})
-    # No view anywhere is the broken-snapshot path, not a crash.
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(host_view=None, core_engine=None), [("a", PAGE)],
         pool_segment_pages=0,
@@ -3256,35 +2627,33 @@ def test_vote_falls_back_to_the_core_engine_host_view():
 
 
 def test_vote_gathers_the_reports_then_reduces_the_decision():
-    # A peer of the same node with 3 pages of demand and no capacity report.
-    dist, events = voting_dist([[0, 3, -1, -1, 0]])
-    _, engine, _ = d65(dist=dist)
+    dist_stub, events = voting_dist([[0, 3, -1, -1, 0]])
+    _, engine, _, _ = d65(dist=dist_stub)
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(world_size=2, host_view=stats_view(10, 20)),
         [("a", 2 * PAGE)],
         pool_segment_pages=0,
     ) == (True, {0: (5, 10)})
-    assert [row[0] for row in events] == ["all_gather", "all_reduce"]
+    assert [r[0] for r in events] == ["all_gather", "all_reduce"]
     assert events[0][1] == (0, 2, 10, 20, 0)
     assert events[1][1:] == ("MIN", (1, 1))
 
 
 def test_vote_drops_the_rows_when_a_peer_reduced_them_away():
-    """A peer whose rows were unusable makes every rank return None rows."""
-    dist, events = voting_dist([[0, 1, -1, -1, 0]], floor=(1, 0))
-    _, engine, _ = d65(dist=dist)
+    dist_stub, events = voting_dist([[0, 1, -1, -1, 0]], floor=(1, 0))
+    _, engine, _, _ = d65(dist=dist_stub)
     assert engine._collective_prefill_host_capacity_ok(
         vote_context(world_size=2, host_view=stats_view(10, 20)),
         [("a", PAGE)],
         pool_segment_pages=0,
     ) == (True, None)
-    assert [row[0] for row in events] == ["all_gather", "all_reduce"]
+    assert [r[0] for r in events] == ["all_gather", "all_reduce"]
 
 
 def test_vote_refuses_a_multi_rank_deployment_without_a_process_group():
-    dist, _ = voting_dist([])
-    dist.is_initialized = lambda: False
-    _, engine, _ = d65(dist=dist)
+    dist_stub, _ = voting_dist([])
+    dist_stub.is_initialized = lambda: False
+    _, engine, _, _ = d65(dist=dist_stub)
     with pytest.raises(RuntimeError, match="distributed process group"):
         engine._collective_prefill_host_capacity_ok(
             vote_context(world_size=2, host_view=stats_view(10, 20)),
@@ -3293,13 +2662,8 @@ def test_vote_refuses_a_multi_rank_deployment_without_a_process_group():
         )
 
 
-# --------------------------------------------------------------------------- #
-#  The reserve-time retry
-# --------------------------------------------------------------------------- #
-
-
 def test_retry_reclaims_this_node_deficit_then_rechecks_once():
-    ns, engine, _ = d65()
+    _, engine, _, _ = d65()
     seen = []
     engine._reclaim_host_prefix_pages_collective = (
         lambda ctx, page_target, *, reason:
@@ -3315,13 +2679,10 @@ def test_retry_reclaims_this_node_deficit_then_rechecks_once():
         kda_record_pages_per_sequence=5,
         pool_segment_pages=7,
     ) is True
-    # Exactly one reclaim, then exactly one re-check, in that order, both on
-    # THIS context -- rank 2 of local_world_size 2 is node 1.
-    assert [row[0] for row in seen] == ["reclaim", "recheck"]
+    assert [r[0] for r in seen] == ["reclaim", "recheck"]
     assert seen[0][1] is ctx and seen[1][1] is ctx
-    assert seen[0][2] == 5  # need 9 - free 4
+    assert seen[0][2] == 5
     assert seen[0][3] == "host_reserve"
-    # Both values resolved from the live wave travel by value to the re-check.
     assert seen[1][3] == {
         "kda_record_pages_per_sequence": 5,
         "pool_segment_pages": 7,
@@ -3329,7 +2690,7 @@ def test_retry_reclaims_this_node_deficit_then_rechecks_once():
 
 
 def test_retry_returns_the_second_verdict_unchanged():
-    _, engine, _ = d65()
+    _, engine, _, _ = d65()
     engine._reclaim_host_prefix_pages_collective = (
         lambda ctx, page_target, *, reason: 0
     )
@@ -3340,18 +2701,6 @@ def test_retry_returns_the_second_verdict_unchanged():
         vote_context(), [("a", PAGE)], {0: (9, 1)},
         pool_segment_pages=0,
     ) is False
-
-
-# --------------------------------------------------------------------------- #
-#  The GPU KV pool destroy
-# --------------------------------------------------------------------------- #
-
-
-def destroy_context(ns, *, manager, pool=None, resident=None):
-    return ns["GPUKVDestroyContext"](
-        rank=0, gpu_paged_kv_cache_manager=manager, pool=pool,
-        gpu_resident=resident,
-    )
 
 
 def destroy_manager(events):
@@ -3382,11 +2731,11 @@ def destroy_seq(*, status, pages=2, initial=True):
 
 
 def test_destroy_without_a_pool_returns_before_touching_anything():
-    ns, engine, events = d65()
+    events = []
     resident = _Residency(events)
-    assert engine._destroy_gpu_paged_kv_cache(
-        destroy_context(ns, manager=None, resident=resident)
-    ) is None
+    _, engine, state, _ = d65(kv_state=KVCapacityState(gpu_residency_set=resident))
+    state.update_gpu_pool_state(manager=None)
+    assert engine._destroy_gpu_paged_kv_cache(rank=0, pool=None) is None
     assert events == []
 
 
@@ -3397,53 +2746,43 @@ def test_destroy_without_a_pool_returns_before_touching_anything():
 def test_destroy_keeps_or_drops_the_buffers_then_clears_residency(
     keep_buffers, expected,
 ):
-    ns, engine, events = d65()
+    events = []
+    resident = _Residency(events)
+    _, engine, state, _ = d65(kv_state=KVCapacityState(gpu_residency_set=resident))
+    state.update_gpu_pool_state(manager=destroy_manager(events))
     engine._destroy_gpu_paged_kv_cache(
-        destroy_context(
-            ns, manager=destroy_manager(events), resident=_Residency(events),
-        ),
-        empty_cuda_cache=True, keep_buffers=keep_buffers,
+        rank=0, pool=None, empty_cuda_cache=True, keep_buffers=keep_buffers,
     )
     assert events == expected
 
 
 def test_destroy_resets_only_the_sequences_that_are_not_completed():
-    ns, engine, events = d65()
+    events = []
+    resident = _Residency(events)
+    _, engine, state, log_events = d65(kv_state=KVCapacityState(gpu_residency_set=resident))
+    state.update_gpu_pool_state(manager=destroy_manager(events))
     live = destroy_seq(status=SequenceStatus.IN_DECODE)
     done = destroy_seq(status=SequenceStatus.COMPLETED)
     idle = destroy_seq(status=SequenceStatus.PREFILLED, pages=0, initial=False)
-    engine._destroy_gpu_paged_kv_cache(
-        destroy_context(
-            ns, manager=destroy_manager(events),
-            pool=[live, done, idle], resident=_Residency(events),
-        ),
-    )
+    engine._destroy_gpu_paged_kv_cache(rank=0, pool=[live, done, idle])
     assert getattr(live, "reset", False) is True
     assert getattr(done, "reset", False) is False
     assert getattr(idle, "reset", False) is False
-    # The reset count is logged once, after the residency set is cleared.
-    assert events[:2] == [("destroy", False), "drop_all"]
-    assert [kind for kind, _ in events[2:]] == ["info"]
-
-
-def test_destroy_declares_the_four_reads_and_tolerates_no_batch():
-    ns, engine, events = d65()
-    assert {f.name for f in fields(ns["GPUKVDestroyContext"])} == {
-        "rank", "gpu_paged_kv_cache_manager", "pool", "gpu_resident",
-    }
-    ctx = destroy_context(
-        ns, manager=destroy_manager(events), pool=None,
-        resident=_Residency(events),
-    )
-    with pytest.raises(FrozenInstanceError):
-        ctx.rank = 1
-    engine._destroy_gpu_paged_kv_cache(ctx)
     assert events == [("destroy", False), "drop_all"]
+    assert [kind for kind, _ in log_events] == ["info"]
 
 
-# --------------------------------------------------------------------------- #
-#  The prefill host reservation plan
-# --------------------------------------------------------------------------- #
+def test_destroy_reads_live_rebound_pool_handle_from_kv_state():
+    events = []
+    resident = _Residency(events)
+    _, engine, state, _ = d65(kv_state=KVCapacityState(gpu_residency_set=resident))
+    first = SimpleNamespace(destroy=lambda empty_cuda_cache: events.append("first"))
+    second = SimpleNamespace(destroy=lambda empty_cuda_cache: events.append("second"))
+    state.update_gpu_pool_state(manager=first)
+    engine._destroy_gpu_paged_kv_cache(rank=0, pool=None)
+    state.update_gpu_pool_state(manager=second)
+    engine._destroy_gpu_paged_kv_cache(rank=0, pool=None)
+    assert events == ["first", "drop_all", "second", "drop_all"]
 
 
 def plan_context(sequences, *, prefix_states=None, prefix_cache=False):
@@ -3475,7 +2814,7 @@ def plan_seq(uuid, *, global_idx=0, prompt=128, budget=256):
 
 
 def test_plan_refuses_a_uuid_the_pool_does_not_hold():
-    _, engine, _ = d65()
+    _, engine, _, _ = d65()
     engine._get_effective_chunk_size = lambda ctx: 4 * PAGE
     with pytest.raises(RuntimeError, match="references unknown q9"):
         engine._prefill_host_reservation_plan(
@@ -3484,7 +2823,7 @@ def test_plan_refuses_a_uuid_the_pool_does_not_hold():
 
 
 def test_plan_takes_the_chunk_size_from_its_sibling_once():
-    _, engine, _ = d65()
+    _, engine, _, _ = d65()
     asked = []
     engine._get_effective_chunk_size = (
         lambda ctx: asked.append(ctx) or 4 * PAGE
@@ -3493,12 +2832,11 @@ def test_plan_takes_the_chunk_size_from_its_sibling_once():
     engine._prefill_host_reservation_plan(
         ctx, ["q0"], _owns_host_kv=lambda seq: True,
     )
-    # ONE resolution for the whole wave, on THIS context.
     assert asked == [ctx]
 
 
 def test_plan_lists_an_owner_request_only_for_an_owned_sequence():
-    _, engine, _ = d65()
+    _, engine, _, _ = d65()
     engine._get_effective_chunk_size = lambda ctx: 4 * PAGE
     sequences = {"q0": plan_seq("q0", global_idx=0),
                  "q1": plan_seq("q1", global_idx=1)}
@@ -3507,7 +2845,6 @@ def test_plan_lists_an_owner_request_only_for_an_owned_sequence():
         plan_context(sequences), ["q0", "q1"],
         _owns_host_kv=lambda seq: owners.append(seq) or seq.uuid == "q0",
     )
-    # Every candidate is reserved; only the owner allocates.
     assert set(reservations) == {"q0", "q1"}
     assert [uuid for uuid, _ in owner_requests] == ["q0"]
     assert owner_requests[0][1] == reservations["q0"][1]
@@ -3515,7 +2852,7 @@ def test_plan_lists_an_owner_request_only_for_an_owned_sequence():
 
 
 def test_plan_charges_the_owner_only_the_private_remainder_of_a_hit():
-    _, engine, _ = d65()
+    _, engine, _, _ = d65()
     engine._get_effective_chunk_size = lambda ctx: 4 * PAGE
     seq = plan_seq("q0", global_idx=5)
     ctx = plan_context(
@@ -3527,10 +2864,8 @@ def test_plan_charges_the_owner_only_the_private_remainder_of_a_hit():
         ctx, ["q0"], _owns_host_kv=lambda s: True,
     )
     chain_pages, chain_tokens = reservations["q0"]
-    # Metadata still commits the TOTAL capacity; the owner allocates the rest.
     assert owner_requests == [("q0", (chain_pages - 2) * PAGE)]
     assert chain_tokens == chain_pages * PAGE
-    # With the prefix cache off the state is never consulted at all.
     off = plan_context(
         {"q0": seq},
         prefix_states={5: SimpleNamespace(attached_tokens=2 * PAGE)},
@@ -3541,12 +2876,7 @@ def test_plan_charges_the_owner_only_the_private_remainder_of_a_hit():
     )[1] == [("q0", chain_tokens)]
 
 
-# --------------------------------------------------------------------------- #
-#  The watermark hold
-# --------------------------------------------------------------------------- #
-
-
-def hold_context(sequences, rows, *, manager=None, resident=None, rank=0):
+def hold_context(sequences, rows, *, gpu_mgr=None, resident=None, rank=0):
     return DecodePhaseContext(
         facts=RankFacts(
             rank=rank, world_size=2, local_rank=0, local_world_size=2,
@@ -3557,13 +2887,12 @@ def hold_context(sequences, rows, *, manager=None, resident=None, rank=0):
         sched=SchedulingState(
             pool=SimpleNamespace(
                 get_sequence=sequences.get,
-                # ``apply_or_raise`` reads the rejected transitions it returns.
                 apply=lambda plan: (),
             ),
             seq_table=SimpleNamespace(uuid_to_local=rows),
             trajectories=None,
         ),
-        gpu_kv=manager, host_view=None, core_engine=None,
+        gpu_kv=gpu_mgr, host_view=None, core_engine=None,
         gpu_resident=resident, prefix_coordinator=None, prefix_runtime=None,
         chunk_sizer=None,
     )
@@ -3592,7 +2921,7 @@ class _HoldResidency:
 
 
 def test_hold_of_nothing_never_syncs_and_never_barriers():
-    _, engine, events = d65(dist=SimpleNamespace(
+    _, engine, _, events = d65(dist=SimpleNamespace(
         barrier=lambda: events.append("barrier")
     ))
     assert engine._put_sequences_on_hold(
@@ -3603,8 +2932,7 @@ def test_hold_of_nothing_never_syncs_and_never_barriers():
 
 
 def test_hold_syncs_then_frees_then_transitions_then_barriers():
-    events = []
-    ns, engine, events = d65(dist=SimpleNamespace(
+    ns, engine, _, events = d65(dist=SimpleNamespace(
         barrier=lambda: events.append("barrier")
     ))
     sequences = {
@@ -3613,7 +2941,7 @@ def test_hold_syncs_then_frees_then_transitions_then_barriers():
     }
     ctx = hold_context(
         sequences, {"u0": 3, "u1": 4},
-        manager=hold_manager(events, {17: object()}),
+        gpu_mgr=hold_manager(events, {17: object()}),
         resident=_HoldResidency(events),
     )
     plans = []
@@ -3624,13 +2952,9 @@ def test_hold_syncs_then_frees_then_transitions_then_barriers():
     )
     assert events[0] == ("info", ("[WATERMARK] Putting 2 sequences ON_HOLD",))
     assert events[1] == ("sync", ["u0", "u1"])
-    # Only the row the GPU manager actually tracks is freed; the skip is
-    # logged, and both rows leave the residency set.
     assert events[2] == ("free", [17])
     assert events[3][0] == "debug"
     assert events[4:6] == [("drop", "u0"), ("drop", "u1")]
-    # Per-sequence release and event, then ONE transition plan, then the
-    # barrier LAST.
     assert events[6:10] == [
         ("release", "u0"), ("log", "u0", "trigger=watermark"),
         ("release", "u1"), ("log", "u1", "trigger=watermark"),
@@ -3644,11 +2968,11 @@ def test_hold_syncs_then_frees_then_transitions_then_barriers():
 
 
 def test_hold_without_a_gpu_pool_still_transitions_and_barriers():
-    ns, engine, events = d65(dist=SimpleNamespace(
+    _, engine, _, events = d65(dist=SimpleNamespace(
         barrier=lambda: events.append("barrier")
     ))
     sequences = {"u0": hold_seq(events, "u0", 17)}
-    ctx = hold_context(sequences, {"u0": 3}, manager=None)
+    ctx = hold_context(sequences, {"u0": 3}, gpu_mgr=None)
     engine._put_sequences_on_hold(
         ctx, ["u0"], _sync_sequence_metadata=lambda uuids: events.append("sync"),
     )
@@ -3659,28 +2983,22 @@ def test_hold_without_a_gpu_pool_still_transitions_and_barriers():
 
 
 def test_hold_skips_the_residency_drop_for_a_row_outside_the_local_table():
-    ns, engine, events = d65(dist=SimpleNamespace(
+    _, engine, _, events = d65(dist=SimpleNamespace(
         barrier=lambda: events.append("barrier")
     ))
     sequences = {"u0": hold_seq(events, "u0", 17)}
     ctx = hold_context(
-        sequences, {}, manager=hold_manager(events, {17: object()}),
+        sequences, {}, gpu_mgr=hold_manager(events, {17: object()}),
         resident=_HoldResidency(events),
     )
     engine._put_sequences_on_hold(
         ctx, ["u0"], _sync_sequence_metadata=lambda uuids: None,
     )
-    # No local row means no global id, so no free call and no drop.
     assert not [event for event in events if event[0] in ("free", "drop")]
     assert "barrier" in events
 
 
-# --------------------------------------------------------------------------- #
-#  The legacy host-to-GPU load
-# --------------------------------------------------------------------------- #
-
-
-def load_new_context(sequences, rows, *, by_status=(), manager=None):
+def load_new_context(sequences, rows, *, by_status=(), gpu_mgr=None):
     uuid_to_local = dict(rows)
     return DecodePhaseContext(
         facts=RankFacts(
@@ -3702,13 +3020,13 @@ def load_new_context(sequences, rows, *, by_status=(), manager=None):
             ),
             trajectories=None,
         ),
-        gpu_kv=manager, host_view=None, core_engine=None, gpu_resident=None,
+        gpu_kv=gpu_mgr, host_view=None, core_engine=None, gpu_resident=None,
         prefix_coordinator=None, prefix_runtime=None, chunk_sizer=None,
     )
 
 
 def test_load_new_without_a_new_uuid_returns_the_batch_untouched():
-    _, engine, events = d65()
+    _, engine, _, events = d65()
     stamped = []
     engine._allocate_gpu_kv_two_page_buffer = lambda *a, **k: (
         events.append("allocate") or True
@@ -3722,15 +3040,14 @@ def test_load_new_without_a_new_uuid_returns_the_batch_untouched():
         _prepare_decode_batch=lambda: ["u0"],
         _update_batch_status=lambda *a: events.append("status"),
     ) == (["u0"], [1])
-    # The candidate stamp happened, nothing else did.
     assert stamped == [["candidate"]]
     assert events == []
 
 
 def test_load_new_stamps_selects_votes_transitions_then_rebuilds():
-    _, engine, events = d65()
+    _, engine, _, events = d65()
     rebuilt = []
-    manager = SimpleNamespace(
+    gpu_mgr = SimpleNamespace(
         rebuild_page_table=lambda ids: rebuilt.append(list(ids))
     )
     sequences = {
@@ -3739,7 +3056,7 @@ def test_load_new_stamps_selects_votes_transitions_then_rebuilds():
     }
     ctx = load_new_context(
         sequences, {"u0": 1, "u1": 2},
-        by_status=((SequenceStatus.ON_HOLD, ["cand"]),), manager=manager,
+        by_status=((SequenceStatus.ON_HOLD, ["cand"]),), gpu_mgr=gpu_mgr,
     )
     engine._allocate_gpu_kv_two_page_buffer = (
         lambda c, rows, load_from_host, collective_preflight: events.append(
@@ -3757,19 +3074,17 @@ def test_load_new_stamps_selects_votes_transitions_then_rebuilds():
             ("status", list(uuids), status, edge)
         ),
     ) == (["u0", "u1"], [1, 2])
-    assert [row[0] for row in events[:4]] == [
+    assert [r[0] for r in events[:4]] == [
         "stamp", "stamp", "allocate", "status",
     ]
-    # The collective preflight votes on THIS context, before the transition.
     assert events[2] == ("allocate", True, [2], True, True)
     assert events[3][1:] == (["u1"], SequenceStatus.IN_DECODE,
                              StatusEdge.DECODE_ENTRY)
-    # The final rebuild covers the WHOLE decode batch, not just the new rows.
     assert rebuilt == [[10, 11]]
 
 
 def test_load_new_raises_when_the_collective_preflight_refuses():
-    _, engine, events = d65()
+    _, engine, _, events = d65()
     sequences = {"u1": SimpleNamespace(uuid="u1", global_idx=11)}
     ctx = load_new_context(sequences, {"u1": 2})
     engine._allocate_gpu_kv_two_page_buffer = lambda *a, **k: False
@@ -3780,127 +3095,63 @@ def test_load_new_raises_when_the_collective_preflight_refuses():
             _prepare_decode_batch=lambda: ["u1"],
             _update_batch_status=lambda *a: events.append("status"),
         )
-    # The status transition is downstream of the vote, so it never ran.
     assert events == []
 
 
-# ---- D6.5 delegators -------------------------------------------------------
+# --------------------------------------------------------------------------- #
+#  rebuild_page_table_for_batch
+# --------------------------------------------------------------------------- #
 
 
-D65_HELPERS = ("_decode_phase_context",)
-
-
-def test_identity_and_destroy_delegators_build_their_narrow_contexts(
-    monkeypatch,
-):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D65_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker.rank = 2
-    worker.world_size = 4
-    worker.local_rank = 0
-    worker.local_world_size = 2
-    worker.torch_device = "cpu"
-    worker.gpu_paged_kv_cache_manager = "pool"
-    worker.global_batch = "batch"
-    worker._sequences_with_gpu_kv = "resident"
-    seen = []
-    engine._exchange_node_memfd_identity = (
-        lambda ctx, pid, fd: seen.append(("identity", ctx, pid, fd)) or (1, 2)
+def test_rebuild_page_table_for_batch_covers_empty_filter_and_rebuild():
+    events = []
+    ns = load_kv_capacity({
+        "logging": SimpleNamespace(error=lambda msg: events.append(("error", msg))),
+    })
+    table = SimpleNamespace(
+        local_to_uuid={0: "u0", 1: "u1"},
+        uuid_to_local={"u0": 0, "u1": 1},
     )
-    engine._destroy_gpu_paged_kv_cache = (
-        lambda ctx, **flags: seen.append(("destroy", ctx, flags))
-    )
-    assert worker._exchange_node_memfd_identity(7, 8) == (1, 2)
-    worker._destroy_gpu_paged_kv_cache(keep_buffers=True)
-    identity = seen[0][1]
-    # The narrow context, not the decode phase one: no phase state is read.
-    assert isinstance(identity, ns["NodeMemfdIdentityContext"])
-    assert (identity.rank, identity.world_size, identity.local_world_size,
-            identity.torch_device) == (2, 4, 2, "cpu")
-    assert seen[0][2:] == (7, 8)
-    destroy = seen[1][1]
-    assert isinstance(destroy, ns["GPUKVDestroyContext"])
-    assert (destroy.rank, destroy.gpu_paged_kv_cache_manager, destroy.pool,
-            destroy.gpu_resident) == (2, "pool", "batch", "resident")
-    assert seen[1][2] == {"empty_cuda_cache": False, "keep_buffers": True}
-
-
-def test_destroy_delegator_reads_the_live_pool_handle_each_call(monkeypatch):
-    """The handle is read HERE, so a rebind between calls is seen."""
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D65_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker.rank = 0
-    worker._sequences_with_gpu_kv = "resident"
-    worker.gpu_paged_kv_cache_manager = "first"
-    seen = []
-    engine._destroy_gpu_paged_kv_cache = (
-        lambda ctx, **flags: seen.append(ctx.gpu_paged_kv_cache_manager)
-    )
-    worker._destroy_gpu_paged_kv_cache()
-    worker.gpu_paged_kv_cache_manager = "second"
-    worker._destroy_gpu_paged_kv_cache()
-    assert seen == ["first", "second"]
-    # A lifetime that has not built a batch yet is the pre-move read's own
-    # "nothing to reset" case, not an attribute error.
-    assert not hasattr(worker, "global_batch")
-    engine._destroy_gpu_paged_kv_cache = lambda ctx, **flags: seen.append(ctx.pool)
-    worker._destroy_gpu_paged_kv_cache()
-    assert seen[-1] is None
-
-
-def test_prefill_transaction_delegators_pass_the_phase_context(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D65_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    worker._owns_host_kv = lambda seq: True
-    worker._prefill_pool_segment_host_pages = lambda: 4
-    worker._recurrent_record_pages_per_sequence = lambda: 3
-    seen = []
-    engine._prefill_host_reservation_plan = (
-        lambda ctx, uuids, **helpers:
-        seen.append(("plan", ctx, uuids, helpers)) or ({}, [])
-    )
-    engine._collective_prefill_host_capacity_ok = (
-        lambda ctx, requests, local_error, **extra:
-        seen.append(("vote", ctx, requests, local_error, extra)) or (True, None)
-    )
-    engine._retry_prefill_host_capacity_after_reclaim = (
-        lambda ctx, requests, rows, **extra:
-        seen.append(("retry", ctx, requests, rows, extra)) or True
-    )
-    worker._prefill_host_reservation_plan(["q0"])
-    worker._collective_prefill_host_capacity_ok([("q0", 64)], local_error=True)
-    worker._retry_prefill_host_capacity_after_reclaim([("q0", 64)], {0: (1, 1)})
-    assert [row[0] for row in seen] == ["plan", "vote", "retry"]
-    for row in seen:
-        assert row[1] is worker._held_decode_phase_context
-    assert seen[0][3] == {"_owns_host_kv": worker._owns_host_kv}
-    # The vote and its retry resolve the SAME two values, so the re-check
-    # charges exactly what the first vote charged.
-    assert seen[1][3] is True
-    assert seen[1][4] == {
-        "kda_record_pages_per_sequence": 3,
-        "pool_segment_pages": 4,
+    engine = ns["KVCapacityEngine"](KVCapacityState(), seq_table=table)
+    sequences = {
+        "u0": SimpleNamespace(global_idx=10),
+        "u1": SimpleNamespace(global_idx=20),
     }
-    assert seen[2][4] == seen[1][4]
+    gb = SimpleNamespace(get_sequence=sequences.get)
+    ps = SimpleNamespace(bind_step=lambda w, cur_batch: events.append(("bind", list(cur_batch))))
+    attn = object()
 
-
-def test_hold_delegator_injects_its_collaborators(monkeypatch):
-    ns, engine, _ = runtime()
-    worker = load_delegators(monkeypatch, ns, D65_HELPERS)
-    worker._kv_capacity_engine = engine
-    worker._held_decode_phase_context = object()
-    worker._sync_sequence_metadata = lambda uuids: None
-    seen = []
-    engine._put_sequences_on_hold = (
-        lambda ctx, uuids, **helpers: seen.append(("hold", ctx, uuids, helpers))
+    # None / uninitialized manager binds empty batch and returns.
+    engine.rebuild_page_table_for_batch(
+        [0], None, rank=0, global_batch=gb, phase_state=ps, attn_wrapper=attn,
     )
-    worker._put_sequences_on_hold(["u0"])
-    assert [row[0] for row in seen] == ["hold"]
-    assert seen[0][1] is worker._held_decode_phase_context
-    assert seen[0][3] == {
-        "_sync_sequence_metadata": worker._sync_sequence_metadata,
-    }
+    assert events == [("bind", [])]
+    events.clear()
+
+    gpu_mgr = SimpleNamespace(
+        is_initialized=True,
+        _sequences={10: object()},
+        clear_page_table=lambda: events.append("clear"),
+        rebuild_page_table=lambda ids: events.append(("rebuild", list(ids))),
+    )
+    # Empty batch clears page table and binds empty batch.
+    engine.rebuild_page_table_for_batch(
+        [], gpu_mgr, rank=0, global_batch=gb, phase_state=ps, attn_wrapper=attn,
+    )
+    assert events == [("bind", []), "clear"]
+    events.clear()
+
+    # Filters unallocated global_idx=20, logs error, rebuilds with [10].
+    engine.rebuild_page_table_for_batch(
+        [0, 1], gpu_mgr, rank=0, global_batch=gb, phase_state=ps, attn_wrapper=attn,
+    )
+    assert events[0][0] == "error"
+    assert events[1:] == [("rebuild", [10]), ("bind", [10])]
+    events.clear()
+
+    # All filtered out -> clears page table.
+    engine.rebuild_page_table_for_batch(
+        [1], gpu_mgr, rank=0, global_batch=gb, phase_state=ps, attn_wrapper=attn,
+    )
+    assert events[0][0] == "error"
+    assert events[1:] == [("bind", []), "clear"]
