@@ -1,11 +1,13 @@
 """Serve-group host-KV, prefix-state, segment, and trajectory mirroring for prefill.
 
 Moves the G>1 serve-group mirror collective out of ``BatchGenWorker`` into a
-CPU-importable L3 module with explicit typed inputs and a declared K15
-contract. Every rank participates in the ``all_gather_object`` outside the
-leader branch, folds committed trajectory session summaries before the leader's
-early return, and followers install their leader's page tables, pooled
-segments, prefix states, KDA record arenas, and frontier mirror payloads.
+CPU-importable L3 module bound directly to single-writer state owners
+(``RankContext``, ``PrefillRuntimeState``, ``PrefixReuseState``, and
+``TrajectoryStore``) with a declared K15 contract. Every rank participates in
+the ``all_gather_object`` outside the leader branch, folds committed trajectory
+session summaries before the leader's early return, and followers install their
+leader's page tables, pooled segments, prefix states, recurrent record arenas,
+and frontier mirror payloads.
 """
 
 from __future__ import annotations
@@ -13,8 +15,8 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": (
         "Mirror the serve-group leader's host-KV page tables, prefix states, "
-        "pooled segments, KDA record arenas, and trajectory frontier payloads "
-        "onto followers at prefill configuration time."
+        "pooled segments, recurrent record arenas, and trajectory frontier "
+        "payloads onto followers at prefill configuration time."
     ),
     "state_lifetime": "phase",
     "owned_mutable_state": (),
@@ -22,7 +24,9 @@ MODULE_CONTRACT = {
         "batchgen.decode_dp_group",
         "batchgen.prefix_reuse.prefill",
         "batchgen.prefix_reuse.wave_runtime",
+        "batchgen.worker.prefill_state",
         "batchgen.worker.prefix_reuse_state",
+        "batchgen.worker.rank_context",
         "batchgen.worker.trajectory_store",
     ),
 }
@@ -34,28 +38,19 @@ from typing import Any, Callable, List, Optional
 def mirror_group_host_kv(
     *,
     uuids: List[str],
-    prefix_states: dict,
-    trajectory: bool,
-    group_size: int,
-    rank: Optional[int] = None,
-    world_size: Optional[int] = None,
-    local_world_size: Optional[int] = None,
+    trajectory: bool = False,
+    rank_ctx: Any,
     global_batch: Any,
     host_views: dict,
-    wave: Any,
-    prefix_state_owner: Any,
+    prefill_state: Any,
+    prefix_reuse: Any,
     traj_store: Any,
-    owns_host_kv: Optional[Callable[[Any], bool]] = None,
+    prefix_states: Optional[dict] = None,
+    group_size: Optional[int] = None,
     finalize_trajectory_frontiers: Optional[Callable[[], None]] = None,
-    recurrent_record_mirror_payload: Callable[[List[str]], dict],
-    adopt_recurrent_record_mirror: Callable[[dict], None],
     reserve_trajectory_arenas: Optional[Callable[[List[str]], dict]] = None,
-    trajectory_restore_payload: Optional[Callable[[], dict]] = None,
-    trajectory_session_summary: Optional[Callable[[], dict]] = None,
-    fold_trajectory_session_groups: Optional[Callable[[list], None]] = None,
     adopt_mirrored_trajectory_arenas: Optional[Callable[[dict], None]] = None,
-    trajectory_group_geometry: Optional[Callable[[], tuple]] = None,
-    rank_ctx: Optional[Any] = None,
+    get_recurrent_record_store: Optional[Callable[[], Any]] = None,
     dist_module: Optional[Any] = None,
 ) -> None:
     """Copy the serve-group leader's host-KV bookkeeping onto its followers.
@@ -65,17 +60,22 @@ def mirror_group_host_kv(
     and every rank folds all leaders' frontier session summaries before the
     leader returns.
     """
-    if group_size <= 1:
+    effective_group_size = int(
+        rank_ctx.decode_group_size if group_size is None else group_size
+    )
+    if effective_group_size <= 1:
         return
-    if rank_ctx is not None:
-        if rank is None:
-            rank = rank_ctx.rank
-        if world_size is None:
-            world_size = rank_ctx.world_size
-        if local_world_size is None:
-            local_world_size = rank_ctx.local_world_size
-        if owns_host_kv is None:
-            owns_host_kv = rank_ctx.owns_host_kv
+    rank = int(rank_ctx.rank)
+    world_size = int(rank_ctx.world_size)
+    local_world_size = int(rank_ctx.local_world_size)
+    owns_host_kv = rank_ctx.owns_host_kv
+    wave = None if prefill_state is None else prefill_state.pool_wave
+    active_prefix_states = (
+        prefix_reuse.prefix_sequence_states
+        if prefix_states is None
+        else prefix_states
+    )
+
     if dist_module is None:
         import torch.distributed as dist_module
 
@@ -87,36 +87,15 @@ def mirror_group_host_kv(
     )
     from batchgen.prefix_reuse.prefill import PrefixCacheSequenceState
 
-    require_serve_group_within_node(group_size, local_world_size)
+    require_serve_group_within_node(effective_group_size, local_world_size)
 
+    group_geometry = None
     if trajectory:
-        if trajectory_group_geometry is None:
-            def trajectory_group_geometry():
-                return traj_store.group_geometry(
-                    decode_attn_tp_size=group_size, rank=rank
-                )
-        if trajectory_restore_payload is None:
-            def trajectory_restore_payload():
-                gs, _gr, is_ldr = trajectory_group_geometry()
-                return traj_store.restore_payload(
-                    group_size=gs,
-                    is_leader=is_ldr,
-                    planned_boundary_for=lambda gid: (
-                        0
-                        if (st := prefix_state_owner.prefix_sequence_states.get(int(gid))) is None
-                        else int(st.trajectory_restore_boundary)
-                    ),
-                )
-        if trajectory_session_summary is None:
-            def trajectory_session_summary():
-                gs, _gr, is_ldr = trajectory_group_geometry()
-                return traj_store.session_summary(
-                    group_size=gs, is_leader=is_ldr, rank=rank
-                )
-        if fold_trajectory_session_groups is None:
-            def fold_trajectory_session_groups(items):
-                traj_store.fold_session_groups(items, rank=rank)
-        finalize_trajectory_frontiers()
+        group_geometry = traj_store.group_geometry(
+            decode_attn_tp_size=effective_group_size, rank=rank
+        )
+        if finalize_trajectory_frontiers is not None:
+            finalize_trajectory_frontiers()
 
     payload = None
     if uuids and all(
@@ -133,7 +112,7 @@ def mirror_group_host_kv(
         global_ids = page_tables["global_ids"]
         prefix = {}
         for global_id in global_ids:
-            state = prefix_states.get(global_id)
+            state = active_prefix_states.get(global_id)
             if state is None:
                 continue
             prefix[global_id] = (
@@ -148,23 +127,53 @@ def mirror_group_host_kv(
                 },
                 int(state.trajectory_restore_boundary),
             )
+        record_store = None if traj_store is None else traj_store.kda_record_store
+        kda_records = (
+            {}
+            if record_store is None
+            else record_store.mirror_payload([
+                int(global_batch.get_sequence(uuid).global_idx)
+                for uuid in uuids
+            ])
+        )
+        frontier_arenas = (
+            reserve_trajectory_arenas(uuids)
+            if trajectory and reserve_trajectory_arenas is not None
+            else {}
+        )
+        frontier_restores = {}
+        frontier_sessions = {}
+        if trajectory:
+            gs, _gr, is_ldr = group_geometry
+            frontier_restores = traj_store.restore_payload(
+                group_size=gs,
+                is_leader=is_ldr,
+                planned_boundary_for=lambda gid: (
+                    0
+                    if (
+                        st := prefix_reuse.prefix_sequence_states.get(int(gid))
+                    )
+                    is None
+                    else int(st.trajectory_restore_boundary)
+                ),
+            )
+            frontier_sessions = traj_store.session_summary(
+                group_size=gs, is_leader=is_ldr, rank=rank
+            )
         payload = {
             **page_tables,
             "prefix": prefix,
             "segments": segments,
-            "kda_records": recurrent_record_mirror_payload(uuids),
-            "frontier_arenas": (
-                reserve_trajectory_arenas(uuids) if trajectory else {}
-            ),
-            "frontier_restores": (
-                trajectory_restore_payload() if trajectory else {}
-            ),
-            "frontier_sessions": (
-                trajectory_session_summary() if trajectory else {}
-            ),
+            "kda_records": kda_records,
+            "frontier_arenas": frontier_arenas,
+            "frontier_restores": frontier_restores,
+            "frontier_sessions": frontier_sessions,
         }
     if payload is None and trajectory:
-        summary = trajectory_session_summary()
+        gs, _gr, is_ldr = group_geometry
+        summary = traj_store.session_summary(
+            group_size=gs, is_leader=is_ldr, rank=rank
+        )
         if summary:
             payload = {"frontier_sessions": summary}
 
@@ -172,9 +181,11 @@ def mirror_group_host_kv(
     dist_module.all_gather_object(gathered, payload)
 
     if trajectory:
-        fold_trajectory_session_groups(gathered)
+        traj_store.fold_session_groups(gathered, rank=rank)
 
-    leader = host_kv_owner_rank(rank // group_size, group_size)
+    leader = host_kv_owner_rank(
+        rank // effective_group_size, effective_group_size
+    )
     if leader == rank:
         return
     entry = gathered[leader]
@@ -208,21 +219,40 @@ def mirror_group_host_kv(
             },
             trajectory_restore_boundary=int(restore),
         )
-        prefix_states[global_id] = state
-        prefix_state_owner.install_state(global_id, state)
-    adopt_recurrent_record_mirror(entry.get("kda_records") or {})
+        active_prefix_states[global_id] = state
+        prefix_reuse.install_state(global_id, state)
+    kda_records = entry.get("kda_records") or {}
+    if kda_records:
+        record_store = (
+            get_recurrent_record_store()
+            if get_recurrent_record_store is not None
+            else (None if traj_store is None else traj_store.kda_record_store)
+        )
+        if record_store is None:
+            raise RuntimeError(
+                f"Rank {rank}: the serve-group leader mirrored "
+                f"{len(kda_records)} KDA record arena(s) but this rank has no "
+                "KDA state pool to serve them with"
+            )
+        record_store.adopt(kda_records)
     if trajectory:
         traj_store.set_pass_mirror(
             arena_payload=entry.get("frontier_arenas") or {},
             mirrored_restores=entry.get("frontier_restores") or {},
         )
-        adopt_mirrored_trajectory_arenas(traj_store.trajectory_arena_payload)
-        if traj_store.trajectory_arena_payload or traj_store.trajectory_mirrored_restores:
+        if adopt_mirrored_trajectory_arenas is not None:
+            adopt_mirrored_trajectory_arenas(
+                traj_store.trajectory_arena_payload
+            )
+        if (
+            traj_store.trajectory_arena_payload
+            or traj_store.trajectory_mirrored_restores
+        ):
             logging.info(
                 "[TRAJECTORY_FRONTIER] Rank %s group_rank=%s adopted %s arena(s) "
                 "and %s mirrored restore(s) from serve-group leader %s",
                 rank,
-                trajectory_group_geometry()[1],
+                group_geometry[1],
                 len(traj_store.trajectory_arena_payload),
                 len(traj_store.trajectory_mirrored_restores),
                 leader,

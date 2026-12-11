@@ -1,4 +1,4 @@
-"""Direct CPU tests for ``batchgen.worker.prefill_mirror`` (Wave 2 Slice 7)."""
+"""Direct CPU tests for ``batchgen.worker.prefill_mirror`` (Wave 3 Lane 3E-1)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,10 @@ import pytest
 
 from batchgen.worker import prefill_mirror
 from batchgen.worker.prefill_mirror import MODULE_CONTRACT, mirror_group_host_kv
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
+from batchgen.worker.trajectory_store import TrajectoryStore
 
 
 class _FakeDist:
@@ -28,6 +32,9 @@ def test_prefill_mirror_declares_k15_contract() -> None:
     assert MODULE_CONTRACT["state_lifetime"] == "phase"
     assert MODULE_CONTRACT["owned_mutable_state"] == ()
     assert "batchgen.decode_dp_group" in MODULE_CONTRACT["allowed_collaborators"]
+    assert "batchgen.worker.prefill_state" in MODULE_CONTRACT["allowed_collaborators"]
+    assert "batchgen.worker.prefix_reuse_state" in MODULE_CONTRACT["allowed_collaborators"]
+    assert "batchgen.worker.rank_context" in MODULE_CONTRACT["allowed_collaborators"]
     assert "batchgen.worker.trajectory_store" in MODULE_CONTRACT["allowed_collaborators"]
     assert "batchgen.batchgen_worker" not in MODULE_CONTRACT["allowed_collaborators"]
 
@@ -35,29 +42,21 @@ def test_prefill_mirror_declares_k15_contract() -> None:
 def test_mirror_group_host_kv_is_noop_when_group_size_is_one() -> None:
     called = []
     fake_dist = _FakeDist(world_size=1)
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+    )
     mirror_group_host_kv(
         uuids=["s1"],
-        prefix_states={},
         trajectory=True,
-        group_size=1,
-        rank=0,
-        world_size=1,
-        local_world_size=1,
+        rank_ctx=rank_ctx,
         global_batch=SimpleNamespace(get_sequence=lambda u: called.append(u)),
         host_views={},
-        wave=None,
-        prefix_state_owner=SimpleNamespace(install_state=lambda *a: None),
-        traj_store=None,
-        owns_host_kv=lambda seq: True,
+        prefill_state=PrefillRuntimeState(),
+        prefix_reuse=PrefixReuseState(rank=0, world_size=1),
+        traj_store=TrajectoryStore(),
         finalize_trajectory_frontiers=lambda: called.append("finalize"),
-        recurrent_record_mirror_payload=lambda uuids: {},
-        adopt_recurrent_record_mirror=lambda payload: None,
         reserve_trajectory_arenas=lambda uuids: {},
-        trajectory_restore_payload=lambda: {},
-        trajectory_session_summary=lambda: {},
-        fold_trajectory_session_groups=lambda gathered: called.append("fold"),
         adopt_mirrored_trajectory_arenas=lambda payload: None,
-        trajectory_group_geometry=lambda: (0, 0),
         dist_module=fake_dist,
     )
     assert fake_dist.gather_calls == 0
@@ -69,67 +68,72 @@ def test_mirror_group_host_kv_folds_sessions_on_leader_and_errors_on_missing_pay
     folded = []
     finalized = []
 
+    class _FakeTrajStore:
+        kda_record_store = None
+        trajectory_arena_payload = {}
+        trajectory_mirrored_restores = {}
+
+        def __init__(self, summary: dict) -> None:
+            self._summary = summary
+
+        def group_geometry(self, *, decode_attn_tp_size: int, rank: int) -> tuple:
+            group_rank = rank % decode_attn_tp_size
+            return decode_attn_tp_size, group_rank, group_rank == 0
+
+        def session_summary(self, *, group_size: int, is_leader: bool, rank: int) -> dict:
+            return dict(self._summary)
+
+        def restore_payload(self, *, group_size: int, is_leader: bool, planned_boundary_for) -> dict:
+            return {}
+
+        def fold_session_groups(self, gathered, *, rank: int = 0) -> None:
+            folded.append((rank, list(gathered)))
+
     # Leader with no uuids still publishes session summary and folds before returning.
     fake_dist.rank = 0
+    leader_ctx = RankContext(
+        rank=0, world_size=2, local_rank=0, local_world_size=2, decode_group_size=2
+    )
     mirror_group_host_kv(
         uuids=[],
-        prefix_states={},
         trajectory=True,
-        group_size=2,
-        rank=0,
-        world_size=2,
-        local_world_size=2,
+        rank_ctx=leader_ctx,
         global_batch=SimpleNamespace(get_sequence=lambda u: None),
         host_views={},
-        wave=None,
-        prefix_state_owner=SimpleNamespace(install_state=lambda *a: None),
-        traj_store=SimpleNamespace(),
-        owns_host_kv=lambda seq: True,
+        prefill_state=PrefillRuntimeState(),
+        prefix_reuse=PrefixReuseState(rank=0, world_size=2),
+        traj_store=_FakeTrajStore({"sess-1": 0}),
         finalize_trajectory_frontiers=lambda: finalized.append(0),
-        recurrent_record_mirror_payload=lambda uuids: {},
-        adopt_recurrent_record_mirror=lambda payload: None,
-        reserve_trajectory_arenas=lambda uuids: {},
-        trajectory_restore_payload=lambda: {},
-        trajectory_session_summary=lambda: {"sess-1": 0},
-        fold_trajectory_session_groups=lambda gathered: folded.append(list(gathered)),
-        adopt_mirrored_trajectory_arenas=lambda payload: None,
-        trajectory_group_geometry=lambda: (0, 0),
         dist_module=fake_dist,
     )
     assert finalized == [0]
     assert fake_dist.gather_calls == 1
     assert fake_dist.slots[0] == {"frontier_sessions": {"sess-1": 0}}
-    assert len(folded) == 1
+    assert len(folded) == 1 and folded[0][0] == 0
 
     # Follower with non-empty uuids when leader published summary-only payload fails loud.
     fake_dist.rank = 1
+    follower_ctx = RankContext(
+        rank=1, world_size=2, local_rank=1, local_world_size=2, decode_group_size=2
+    )
     with pytest.raises(RuntimeError, match="mirrored no host KV"):
         mirror_group_host_kv(
             uuids=["u1"],
-            prefix_states={},
             trajectory=True,
-            group_size=2,
-            rank=1,
-            world_size=2,
-            local_world_size=2,
-            global_batch=SimpleNamespace(get_sequence=lambda u: SimpleNamespace(uuid=u)),
+            rank_ctx=follower_ctx,
+            global_batch=SimpleNamespace(
+                get_sequence=lambda u: SimpleNamespace(
+                    uuid=u, decode_dp_group=0, assigned_rank=0
+                )
+            ),
             host_views={},
-            wave=None,
-            prefix_state_owner=SimpleNamespace(install_state=lambda *a: None),
-            traj_store=SimpleNamespace(),
-            owns_host_kv=lambda seq: False,
+            prefill_state=PrefillRuntimeState(),
+            prefix_reuse=PrefixReuseState(rank=1, world_size=2),
+            traj_store=_FakeTrajStore({}),
             finalize_trajectory_frontiers=lambda: finalized.append(1),
-            recurrent_record_mirror_payload=lambda uuids: {},
-            adopt_recurrent_record_mirror=lambda payload: None,
-            reserve_trajectory_arenas=lambda uuids: {},
-            trajectory_restore_payload=lambda: {},
-            trajectory_session_summary=lambda: {},
-            fold_trajectory_session_groups=lambda gathered: folded.append(list(gathered)),
-            adopt_mirrored_trajectory_arenas=lambda payload: None,
-            trajectory_group_geometry=lambda: (0, 1),
             dist_module=fake_dist,
         )
-    assert len(folded) == 2
+    assert len(folded) == 2 and folded[1][0] == 1
 
 
 def test_prefill_mirror_keeps_gather_unconditional_and_fold_before_leader_return() -> None:
@@ -150,8 +154,8 @@ def test_prefill_mirror_keeps_gather_unconditional_and_fold_before_leader_return
         node.lineno
         for node in ast.walk(fn)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "fold_trajectory_session_groups"
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "fold_session_groups"
     )
     leader_line = next(
         node.lineno

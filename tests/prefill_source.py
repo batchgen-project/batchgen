@@ -1,17 +1,17 @@
-"""Load the converted prefill definitions without the native/CUDA graph.
+"""Load ``PrefillEngine`` definitions without the native/CUDA graph.
 
-``batchgen.worker.prefill_engine`` imports ``batchgen.native_loader``, which
-refuses to load without the compiled core engine and UCX, so this module
-compiles the pieces under test straight out of the engine's AST: the frozen
-context and outcome classes, the module-scope probe-key literals (their only
-reader is this engine, which is why they live there), the module-scope
-outcome sentinel and the converted methods. The sibling of
-``tests/kv_capacity_source.py``, and the same contract: the test fails when
-the real body changes, and re-implements nothing.
+Compiles ``PrefillDeploymentConfig``, ``PrefillModelStateBinder``,
+``AttentionWrapperPrefillModelStateBinder``, ``PrefillEngine``, the probe-key
+constants, and module-scope helpers straight out of ``prefill_engine.py``'s
+AST so CPU unit tests run directly against the real engine source without
+loading native extensions.
 """
+
+from __future__ import annotations
 
 import ast
 import copy
+import dataclasses
 import hashlib
 import json
 import logging
@@ -19,64 +19,47 @@ import math
 import os
 import time
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 import torch
+from tqdm import tqdm
+
+from batchgen.lifespan import SeqEvent
+from batchgen.phase_lifecycle import AdmitContext
+from batchgen.prefill.batch_order import (
+    build_prefill_sequence_spans,
+    prefill_sequence_spans_to_cu_seqlens,
+    prefill_sequence_spans_to_global_seq_ids,
+)
+from batchgen.prefill.prepack import (
+    build_prefill_micro_batches,
+    get_prepack_stats,
+    prepack_sequences,
+)
+from batchgen.query_book import (
+    QueryBookPoolCapacityError,
+    refresh_query_book_entry,
+)
+from batchgen.sequence import SequenceStatus
+from batchgen.worker.kv_capacity_state import KVCapacityState
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill import (
+    PREFILL_CAP_OVERSIZED_REQUESTS_REJECTED,
+    PREFILL_CAP_SCHEDULING_POOL_EMPTY,
+    PrefillAdmissionStalled,
+    PrefillAdmissionStateDivergence,
+    PrefillScheduler,
+    PrefillWaveCapRecord,
+    prefill_reclaim_target_pages,
+    record_prefill_binding_cap,
+)
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.trajectory_store import TrajectoryStore
 
 SOURCE = Path(__file__).resolve().parents[1] / "batchgen/worker/prefill_engine.py"
-CONTEXT_CLASSES = {
-    "PrefillPoolParallelContext",
-    "PrefillPrefixPoolEnabledContext",
-    "PrefillPoolPageBytesContext",
-    "PrefillPoolStateSlotsContext",
-    "PoolSegmentSidContext",
-    "PrefillPoolWaveContext",
-    "PrefillModelPassCountContext",
-    "PoolProbeContext",
-    # D7.2: the prefix-planning contexts.
-    "PrefixRankCostProfileContext",
-    "MaterializedPrefixHitsContext",
-    "PrefixLookupReplacementContext",
-    "TrajectoryRestoreSettleContext",
-    # D7.3: the pool construction and layout contexts.
-    "PrefillPrefixKVBudgetContext",
-    "PrefillPoolConstructionContext",
-    "PoolPlanIdentityContext",
-    "PrefillPoolLayoutContext",
-    "PrefillPoolHostPageContext",
-    "MaterializedSegmentStagingContext",
-    "MaterializedIndexKeyLayersContext",
-    "MaterializedSegmentLoadContext",
-    # D7.4: wave planning and instrumentation. Three new contexts; the three
-    # probe recorders reuse D7.1's `PoolProbeContext` above.
-    "PrefillMicroBatchPlanContext",
-    "PrefillPoolWavePlanContext",
-    "UnshardedEpilogueGatherContext",
-    "PrefillPoolWaveFinishContext",
-    # D7.5: the execution paths. Four new contexts, no reuse -- no two of the
-    # four read sets are equal.
-    "PrefillBatchForwardContext",
-    "PrefillModelPassContext",
-    "PrefillTokenWritebackContext",
-    "PrefillPoolWaveRunContext",
-    # D7.6: the unpooled prepacked driver's own context. One new context, no
-    # reuse: its eighteen fields are no earlier context's read set.
-    "PrefillPrepackedRunContext",
-}
-# The frozen outcomes this engine declares: a converted body hands its worker
-# writes back in one of these for the delegator to apply.
-OUTCOME_CLASSES = {
-    "PrefixRankCostProfileCacheOutcome",
-    "PrefillPrefixKVBudgetOutcome",
-    "PrefillPoolBaseOutcome",
-    "PrefillPoolLayoutOutcome",
-    "PrefillPoolWaveFinishOutcome",
-}
-# Module-scope values the loaded definitions close over, compiled from the
-# real source so a test can compare against the engine's own object identity.
-MODULE_SENTINELS = {"PREFILL_UNCHANGED"}
-# The D7.1 names: the small pure readers and predicates of the prefill engine.
-# Two of them (`_prefix_rank_packing_mode`, `_prefix_rank_cost_profile_disabled`)
-# read no worker state at all, so they take no context either.
+
 D7_1_METHODS = {
     "_prefill_model_pass_count",
     "_prefill_prefix_pool_enabled",
@@ -93,9 +76,6 @@ D7_1_METHODS = {
     "_pool_probe_debug",
     "_pool_pad_poison_enabled",
 }
-# The D7.2 names: the prefix-planning operations of the prefill engine.
-# `_unmaterializable_frontier` reads no worker state at all, so like the two
-# launch-value predicates above it takes no context either.
 D7_2_METHODS = {
     "_cached_prefix_rank_cost_profile",
     "_materialized_prefix_hits",
@@ -103,9 +83,6 @@ D7_2_METHODS = {
     "_replace_prefix_lookup_hits",
     "_settle_trajectory_restore_plan",
 }
-# The D7.3 names: pool construction and layout. `_prefix_pool_index_key_carrier`
-# reads no worker state at all, so like the three predicates above it takes no
-# context either.
 D7_3_METHODS = {
     "_measure_prefill_prefix_kv_budget",
     "_construct_prefill_pool",
@@ -117,8 +94,6 @@ D7_3_METHODS = {
     "_materialized_pool_index_key_layers",
     "_load_materialized_segments",
 }
-# The D7.4 names: wave planning and the pooled instrumentation. Every one of
-# the seven reads worker state, so none of them is stateless.
 D7_4_METHODS = {
     "_plan_prefill_micro_batches",
     "_plan_prefill_pool_wave",
@@ -128,154 +103,170 @@ D7_4_METHODS = {
     "_new_pool_kernel_dump_recorder",
     "_new_pool_offload_check_recorder",
 }
-# The D7.5 names: the execution paths. All four read worker state, so none of
-# them is stateless, and none of them writes a worker attribute, so none has an
-# outcome -- the first prefill stage since D7.2 with neither a collective nor
-# an outcome.
 D7_5_METHODS = {
     "prefill",
     "_prefill_model_pass",
     "_write_prefill_tokens",
     "_prefill_prepacked_pool",
 }
-# The D7.6 name: the unpooled prepacked driver, alone in its stage. It reads
-# worker state, so it is not stateless, and its ONE store is an in-place
-# mutation of the model the context carries, so it has no outcome.
 D7_6_METHODS = {
     "prefill_prepacked",
 }
-STATELESS_METHODS = {
-    "_prefix_rank_packing_mode", "_prefix_rank_cost_profile_disabled",
-    "_unmaterializable_frontier", "_prefix_pool_index_key_carrier",
+DIRECT_METHODS = {
+    "_prepare_prefill_batch",
+    "_config_prefill_for_batch",
 }
-# Every converted operation that hands a worker write back in an outcome.
-OUTCOME_METHODS = {
-    "_cached_prefix_rank_cost_profile",
-    "_measure_prefill_prefix_kv_budget",
-    "_construct_prefill_pool",
-    "_prefill_pool_layout",
-    "_finish_prefill_pool_wave",
-}
-# The three bodies that issue a process-group collective, and the collective
-# each one issues. Pinned here so the position tests and the stage scan read
-# one declaration: a rank that issued these in a different order would
-# deadlock the serve group. D7.4's wave planner issues the FIRST of the two a
-# pooled wave makes -- its budget reduction -- and then calls the plan-digest
-# comparison, so the pair's order is planner-reduce then identity-gather.
 COLLECTIVE_METHODS = {
     "_construct_prefill_pool": "all_reduce",
     "_check_pool_plan_identical": "all_gather",
     "_plan_prefill_pool_wave": "all_reduce",
 }
 METHODS = (
-    set(D7_1_METHODS) | set(D7_2_METHODS) | set(D7_3_METHODS)
-    | set(D7_4_METHODS) | set(D7_5_METHODS) | set(D7_6_METHODS)
+    set(D7_1_METHODS)
+    | set(D7_2_METHODS)
+    | set(D7_3_METHODS)
+    | set(D7_4_METHODS)
+    | set(D7_5_METHODS)
+    | set(D7_6_METHODS)
 )
+ALL_DOMAIN_METHODS = METHODS | DIRECT_METHODS
+MODULE_FUNCTIONS = {
+    "_reentry_history_length",
+    "install_prefill_weight_copy_pipeline",
+    "install_prefill_prepack_metadata",
+}
+ENGINE_CLASSES = {
+    "PrefillDeploymentConfig",
+    "PrefillModelStateBinder",
+    "AttentionWrapperPrefillModelStateBinder",
+    "PrefillEngine",
+}
 
 
 def engine_class_node():
-    return next(node for node in ast.parse(SOURCE.read_text()).body
-                if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine")
+    return next(
+        node
+        for node in ast.parse(SOURCE.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine"
+    )
 
 
 def engine_method_names():
-    """Every method name defined on ``PrefillEngine``.
-
-    A converted method may still call a SIBLING engine method through ``self``
-    (the page dims call the PSM layout with the same context, and the pad-poison
-    predicate calls the probe read with it); the no-worker guard uses this set
-    to tell an engine call apart from a worker attribute.
-    """
-    return {node.name for node in engine_class_node().body
-            if isinstance(node, ast.FunctionDef)}
+    """Every method name defined on ``PrefillEngine``."""
+    return {
+        node.name
+        for node in engine_class_node().body
+        if isinstance(node, ast.FunctionDef)
+    }
 
 
 def method_node(name):
     cls = engine_class_node()
-    return copy.deepcopy(next(node for node in cls.body
-                              if isinstance(node, ast.FunctionDef) and node.name == name))
+    return copy.deepcopy(
+        next(
+            node
+            for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+    )
 
 
-def _probe_key_assigns(tree):
-    """The module-scope probe keys, their tuple, and the outcome sentinel.
-
-    Compiled from the real source rather than restated here, so the loaded
-    ``_pool_probe_debug`` scans exactly the keys production scans and the
-    loaded cost-profile lookup returns the engine's own "nothing added"
-    sentinel object.
-    """
+def _module_assigns(tree):
+    """Module-scope constants compiled directly from the real source."""
     out = []
     for node in tree.body:
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-            continue
-        target = node.targets[0]
-        if not isinstance(target, ast.Name):
-            continue
-        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            out.append(node)
-        elif target.id == "_POOL_PROBE_DEBUG_KEYS" or target.id in MODULE_SENTINELS:
-            out.append(node)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if not isinstance(target, ast.Name):
+                continue
+            if (
+                isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ) or target.id in {"_POOL_PROBE_DEBUG_KEYS", "native_core_engine"}:
+                out.append(node)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id == "_RUNTIME_UNSET":
+                out.append(node)
     return out
 
 
-def load_prefill(namespace=None):
-    namespace = dict(namespace or {})
+def _base_namespace(namespace=None):
+    ns = dict(namespace or {})
     for name, value in dict(
-        __name__=__name__, logging=logging, math=math, torch=torch,
-        # D7.3: the plan digest is hashed with the real blake2b, so a test
-        # compares the engine's own digest rather than a restated one.
-        # ``dist`` stays caller-supplied: a collective has to be observed.
+        __name__=__name__,
+        logging=logging,
+        math=math,
+        torch=torch,
+        tqdm=tqdm,
         hashlib=hashlib,
-        # D7.4: the micro-batch planner reads the real L2-balance switch.
         os=os,
-        # D7.5: the pooled driver times its wave and serialises its metrics
-        # line with the real modules. ``tqdm`` stays caller-supplied, like
-        # ``dist``: a progress bar over a fake plan has to be observed.
         time=time,
         json=json,
-        # D7.6: the prepacked driver reads its two memory-profile switches off
-        # the real environment, like D7.4's L2-balance switch above
-        # (``os`` is already supplied for that one).
+        dataclass=dataclasses.dataclass,
+        replace=dataclasses.replace,
+        Any=Any,
+        Callable=Callable,
+        Dict=Dict,
+        List=List,
+        Optional=Optional,
+        Protocol=Protocol,
+        Tuple=Tuple,
+        SeqEvent=SeqEvent,
+        AdmitContext=AdmitContext,
+        build_prefill_sequence_spans=build_prefill_sequence_spans,
+        prefill_sequence_spans_to_cu_seqlens=prefill_sequence_spans_to_cu_seqlens,
+        prefill_sequence_spans_to_global_seq_ids=prefill_sequence_spans_to_global_seq_ids,
+        build_prefill_micro_batches=build_prefill_micro_batches,
+        get_prepack_stats=get_prepack_stats,
+        prepack_sequences=prepack_sequences,
+        QueryBookPoolCapacityError=QueryBookPoolCapacityError,
+        refresh_query_book_entry=refresh_query_book_entry,
+        SequenceStatus=SequenceStatus,
+        BATCHGEN_CB_DEBUG=False,
+        KVCapacityState=KVCapacityState,
+        PhaseRuntime=PhaseRuntime,
+        PREFILL_CAP_OVERSIZED_REQUESTS_REJECTED=PREFILL_CAP_OVERSIZED_REQUESTS_REJECTED,
+        PREFILL_CAP_SCHEDULING_POOL_EMPTY=PREFILL_CAP_SCHEDULING_POOL_EMPTY,
+        PrefillAdmissionStalled=PrefillAdmissionStalled,
+        PrefillAdmissionStateDivergence=PrefillAdmissionStateDivergence,
+        PrefillScheduler=PrefillScheduler,
+        PrefillWaveCapRecord=PrefillWaveCapRecord,
+        prefill_reclaim_target_pages=prefill_reclaim_target_pages,
+        record_prefill_binding_cap=record_prefill_binding_cap,
+        PrefillRuntimeState=PrefillRuntimeState,
+        PrefixReuseState=PrefixReuseState,
+        SequenceTable=SequenceTable,
+        TrajectoryStore=TrajectoryStore,
     ).items():
-        namespace.setdefault(name, value)
+        ns.setdefault(name, value)
+    return ns
+
+
+def load_prefill(namespace=None):
+    """Compile ``PrefillDeploymentConfig``, binders, and ``PrefillEngine`` on CPU."""
+    custom_torch = None
+    if namespace and "torch" in namespace:
+        custom_torch = namespace["torch"]
+        base_overrides = {k: v for k, v in namespace.items() if k != "torch"}
+    else:
+        base_overrides = namespace
+    ns = _base_namespace(base_overrides)
     tree = ast.parse(SOURCE.read_text())
     nodes = []
     for node in tree.body:
         if isinstance(node, ast.ImportFrom) and node.module == "__future__":
             nodes.append(node)
-        elif isinstance(node, ast.ImportFrom) and node.module == "dataclasses":
-            # The contexts are frozen dataclasses; the import is the engine's.
+        elif isinstance(node, ast.FunctionDef) and node.name in MODULE_FUNCTIONS:
             nodes.append(node)
-        elif isinstance(node, ast.ClassDef):
-            if node.name == "PrefillEngine":
-                node.body = [member for member in node.body
-                             if isinstance(member, ast.FunctionDef)
-                             and member.name in METHODS]
-                nodes.append(node)
-            elif node.name in CONTEXT_CLASSES | OUTCOME_CLASSES:
-                nodes.append(node)
-    nodes = nodes[:1] + _probe_key_assigns(tree) + nodes[1:]
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
-    return namespace
+        elif isinstance(node, ast.ClassDef) and node.name in ENGINE_CLASSES:
+            nodes.append(node)
+    nodes = nodes[:1] + _module_assigns(tree) + nodes[1:]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), ns)
+    if custom_torch is not None:
+        ns["torch"] = custom_torch
+    return ns
 
 
 def load_prepare_prefill(namespace=None):
-    """Load the direct-input preparation method and its outcome without CUDA."""
-    from tests.worker_method_source import prefill_engine_method_node
-
-    tree = ast.parse(SOURCE.read_text())
-    nodes = [
-        node for node in tree.body
-        if (
-            isinstance(node, ast.ImportFrom)
-            and node.module in {"__future__", "typing"}
-        ) or (
-            isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "_UNSET"
-                    for target in node.targets)
-        ) or isinstance(node, ast.ClassDef) and node.name == "PrepareOutcome"
-    ]
-    nodes.append(prefill_engine_method_node("_prepare_prefill_batch"))
-    scope = dict(namespace or {})
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), scope)
-    return scope
+    """Load ``PrefillEngine`` (including ``_prepare_prefill_batch``) without CUDA."""
+    return load_prefill(namespace)

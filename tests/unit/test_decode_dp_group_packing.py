@@ -32,8 +32,8 @@ from batchgen.prefix_reuse.rank_packing import (
     unit_features,
 )
 from batchgen.worker.gpu_residency import GpuResidencySet
+from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
 from batchgen.prefix_reuse.wave_plan import _build_tree
-from tests.worker_method_source import load_prefill_engine_methods
 from tests.worker.worker_fakes import attach_trajectory_state
 
 
@@ -143,11 +143,16 @@ def _worker(seqs, *, world_size=16, G=8, packing=True, pool=True, profile=None):
     )
     attach_trajectory_state(worker, trajectory_session_groups=None)
     methods = _worker_methods(*_METHODS)
-    methods.update(load_prefill_engine_methods(
-        ["_prefix_rank_packing_mode", "_prefix_rank_cost_profile_disabled"], {},
-    ))
     for name, method in methods.items():
         setattr(worker, name, MethodType(method, worker))
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(
+            prefix_rank_assignment_mode="packing_v2" if packing else "global_idx",
+            prefix_rank_cost_profile="on",
+        )
+    )
+    worker._prefix_rank_packing_mode = engine._prefix_rank_packing_mode
+    worker._prefix_rank_cost_profile_disabled = engine._prefix_rank_cost_profile_disabled
     return worker
 
 

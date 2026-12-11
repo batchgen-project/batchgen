@@ -35,7 +35,7 @@ state across module boundaries.
 | Rank-local prefill wave, admission selection, pool configuration, and weight stream fingerprint state | `batchgen/worker/prefill_state.py` | `phase` | Single writer of PrefillRuntimeState |
 | Rank-local round-scoped decode counters, active batch sizing, rank sync widths, replay metadata, and staging buffers | `batchgen/worker/decode_state.py` | `round` | Single writer of DecodeRuntimeState |
 | Serve-group (`G>1`) host-KV, prefix-state, segment, KDA record, and trajectory mirror collective | `batchgen/worker/prefill_mirror.py` | `phase` | CPU-importable; unconditional `all_gather_object` outside leader branch |
-| Prefill wave planning, pool construction, chunk execution, prepacked prefill driver | `batchgen/worker/prefill_engine.py` | `stateless` | Stateless engine over frozen contexts + explicit collaborators |
+| Prefill wave planning, pool construction, chunk execution, prepacked prefill driver | `batchgen/worker/prefill_engine.py` | `process` | Process-lifetime engine bound directly to PrefillRuntimeState & state owners |
 | GPU/host KV capacity sizing, watermarks, migration planning/execution, host-KV reclaim | `batchgen/worker/kv_capacity_engine.py` | `process` | Receives `pool_segment_pages` by value (`Prefill <-> KV` cycle eliminated) |
 | Step observability, prefix-cache metrics, host-resource fields, drain telemetry | `batchgen/worker/step_observability_engine.py` | `process` | Owns Nsight capture window counters & phase clock; exposes `emit_prefix_cache_metric_for_ctx` |
 | Decoupled GPU decode wave driver, step replay, deferred readback/sampling harvest | `batchgen/worker/decode_engine.py` | `round` | Explicit parameters; zero worker references |
