@@ -2,30 +2,45 @@
 
 The stats backend used to be a class nested inside the worker-shaped
 ``_make_kv_cache_manager`` that closed over the whole worker. It is now a
-module-level class constructed from the frozen context's two KV handles, and
-the manager is built fresh on every call. These tests pin both halves:
+module-level class (``batchgen.worker.kv_capacity_engine._TorchKVStatsBackend``)
+constructed from the frozen context's two KV handles, and the manager is built
+fresh on every call. These tests pin both halves:
 
 - the backend holds exactly the two references it is constructed with, and
   neither the backend class nor ``_make_kv_cache_manager`` mentions a worker;
-- ``_get_host_kv_free_pages`` still returns what the pre-move code returned
-  for every stats-tier flag combination, reading the same host view at the
-  same moments.
+- ``_get_host_kv_free_pages`` routes one read through the fresh
+  ``KVCacheManager`` for every stats-tier flag combination, reading the same
+  host view at the same moments.
 
-The worker module cannot be imported here (triton), so everything is driven
-from the real source through the loaders in ``tests.worker_method_source``.
+The engine module imports on CPU (tests/unit/conftest.py stubs triton and the
+native loader), so the real classes are imported and exercised directly; the
+structural pins parse the engine source itself.
 """
 
 from __future__ import annotations
 
 import ast
+import pathlib
 import types
-from typing import Optional
 
-from batchgen.worker.kv_manager import KVCacheManager, KVStats
+import torch
 
-from tests.worker_method_source import (
-    KV_CAPACITY_SOURCE,
-    load_worker_shaped_methods,
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
+)
+from batchgen.worker.kv_capacity_engine import (
+    KVCapacityEngine,
+    _TorchKVStatsBackend,
+)
+from batchgen.worker.kv_manager import KVStats
+
+KV_CAPACITY_SOURCE = (
+    pathlib.Path(__file__).resolve().parents[2]
+    / "batchgen"
+    / "worker"
+    / "kv_capacity_engine.py"
 )
 
 
@@ -65,14 +80,6 @@ def _identifiers(node: ast.AST) -> set:
     return names
 
 
-def _compile_backend_class():
-    node = _module_level_class("_TorchKVStatsBackend")
-    module = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
-    scope = {"KVStats": KVStats, "Optional": Optional}
-    exec(compile(module, str(KV_CAPACITY_SOURCE), "exec"), scope)  # noqa: S102
-    return scope["_TorchKVStatsBackend"]
-
-
 class _FakeHostView:
     """Counts its reads so the moments of each read stay observable."""
 
@@ -87,18 +94,45 @@ class _FakeHostView:
         return self._stats
 
 
+def _make_ctx(*, host_view, gpu_kv=None) -> DecodePhaseContext:
+    """A frozen decode context carrying exactly the two KV stats handles."""
+    return DecodePhaseContext(
+        facts=RankFacts(
+            rank=0,
+            world_size=1,
+            local_rank=0,
+            local_world_size=1,
+            rank_ctx=None,
+            attn_tp_size=1,
+            device=torch.device("cpu"),
+            page_size=1,
+            decision_interval=1,
+            enable_prefix_cache=False,
+            enable_host_kv_eviction=False,
+            host_kv_chunk_size=1,
+        ),
+        sched=SchedulingState(pool=None, seq_table=None, trajectories=None),
+        gpu_kv=gpu_kv,
+        host_view=host_view,
+        core_engine=None,
+        gpu_resident=None,
+        prefix_coordinator=None,
+        prefix_runtime=None,
+        chunk_sizer=None,
+        parallel_manager=None,
+    )
+
+
 def test_backend_holds_exactly_the_two_constructed_references():
-    backend_class = _compile_backend_class()
     host_view = object()
     gpu_kv = object()
-    backend = backend_class(host_view, gpu_kv)
+    backend = _TorchKVStatsBackend(host_view, gpu_kv)
     assert vars(backend) == {"_host_view": host_view, "_gpu_kv": gpu_kv}
 
 
 def test_backend_reads_the_given_handles_and_tolerates_unbound_gpu():
-    backend_class = _compile_backend_class()
     host_view = _FakeHostView(free=11, used=5, total=16)
-    backend = backend_class(host_view, None)
+    backend = _TorchKVStatsBackend(host_view, None)
     assert backend.get_host_stats() == KVStats(
         num_free_pages=11, num_used_pages=5, num_total_pages=16
     )
@@ -111,38 +145,28 @@ def test_backend_and_manager_factory_never_mention_a_worker():
     assert "worker" not in _identifiers(_engine_method("_make_kv_cache_manager"))
 
 
+def test_manager_factory_builds_backend_from_the_context_handles():
+    """The fresh manager's backend carries the context's two references."""
+    host_view = _FakeHostView(free=1, used=0, total=1)
+    gpu_kv = object()
+    manager = KVCapacityEngine()._make_kv_cache_manager(
+        _make_ctx(host_view=host_view, gpu_kv=gpu_kv)
+    )
+    backend = manager._backend
+    assert isinstance(backend, _TorchKVStatsBackend)
+    assert vars(backend) == {"_host_view": host_view, "_gpu_kv": gpu_kv}
+
+
 # --------------------------------------------------------------------------- #
 #  _get_host_kv_free_pages behaviour across the stats-tier flags
 # --------------------------------------------------------------------------- #
 
 
-def _stats_worker(*, host_view) -> types.SimpleNamespace:
-    """A stand-in carrying exactly what the free-pages read touches."""
-    worker = types.SimpleNamespace(
-        host_paged_kv_worker_view=host_view,
-        gpu_paged_kv_cache_manager=None,
-    )
-    methods = load_worker_shaped_methods(
-        [
-            "_get_host_kv_free_pages",
-            "_make_kv_cache_manager",
-        ],
-        {
-            "KVCacheManager": KVCacheManager,
-            "_TorchKVStatsBackend": _compile_backend_class(),
-            "getattr": getattr,
-        },
-    )
-    for name, function in methods.items():
-        setattr(worker, name, types.MethodType(function, worker))
-    return worker
-
-
 def test_free_pages_routes_unconditionally_through_kv_cache_manager():
     """Single canonical path (K9): one read through the fresh KVCacheManager."""
     view = _FakeHostView(free=42, used=58, total=100)
-    worker = _stats_worker(host_view=view)
-    assert worker._get_host_kv_free_pages() == 42
+    engine = KVCapacityEngine()
+    assert engine._get_host_kv_free_pages(_make_ctx(host_view=view)) == 42
     assert view.calls == 1
 
 

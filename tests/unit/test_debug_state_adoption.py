@@ -6,8 +6,13 @@ step. A change of a key that is baked into captured graphs or into a phase
 instance must not reach a running pool this way: the server re-warms the pool
 and the new pool starts under the state.
 
-The worker methods are compiled from source (``load_worker_methods``), so these
-run without the GPU stack.
+The debug-state holder lives on the kept ``BatchGenWorker`` composition root
+(``receive_debug_state`` is a pinned public method; ``_debug_values``,
+``_adopt_debug_state`` and ``_take_queue_message`` are kept core, not Wave 3/4
+shells). The worker class itself still cannot be imported or instantiated on a
+CPU-only box, so the four kept methods are compiled inline from the real
+source file and bound to a stub — the test fails when the real logic changes,
+and it re-implements nothing.
 """
 import ast
 import logging
@@ -19,23 +24,44 @@ import pytest
 
 from batchgen.config.model_registry import DEBUG_KEY_REGISTRY
 from batchgen.server_debug_state import DebugState, format_log_line
-from tests.worker_method_source import load_worker_methods
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER_SOURCE = ROOT / "batchgen" / "batchgen_worker.py"
 MAIN_LOOP_SOURCE = ROOT / "batchgen" / "server_worker_main_loop.py"
 
+_TREE = ast.parse(WORKER_SOURCE.read_text())
+_CLASS = next(
+    node for node in _TREE.body
+    if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+)
+
+_NAMESPACE = {
+    "Optional": Optional,
+    "logging": logging,
+    "DebugState": DebugState,
+    "DEBUG_KEY_REGISTRY": DEBUG_KEY_REGISTRY,
+    "format_debug_state_log_line": format_log_line,
+}
+
+
+def _worker_method(name):
+    return next(node for node in _CLASS.body
+                if isinstance(node, ast.FunctionDef) and node.name == name)
+
+
+def _compile_kept_method(name):
+    """Compile one KEPT composition-root method from the real worker source."""
+    module = ast.Module(body=[_worker_method(name)], type_ignores=[])
+    ast.fix_missing_locations(module)
+    namespace = dict(_NAMESPACE)
+    exec(compile(module, str(WORKER_SOURCE), "exec"), namespace)
+    return namespace[name]
+
+
 _METHODS = ("_debug_values", "receive_debug_state", "_adopt_debug_state")
 
 
 def _worker(*, local_rank=0, node=0):
-    methods = load_worker_methods(_METHODS, {
-        "Optional": Optional,
-        "logging": logging,
-        "DebugState": DebugState,
-        "DEBUG_KEY_REGISTRY": DEBUG_KEY_REGISTRY,
-        "format_debug_state_log_line": format_log_line,
-    })
     worker = SimpleNamespace(
         rank=8 * node + local_rank,
         local_rank=local_rank,
@@ -45,8 +71,8 @@ def _worker(*, local_rank=0, node=0):
         _debug_state_values=None,
         _debug_state_logged_generation=None,
     )
-    for name, function in methods.items():
-        setattr(worker, name, function.__get__(worker))
+    for name in _METHODS:
+        setattr(worker, name, _compile_kept_method(name).__get__(worker))
     return worker
 
 
@@ -172,14 +198,6 @@ def test_the_empty_state_is_logged_once_per_generation(caplog):
 
 # ------------------------------------------------------------- source pins
 
-def _worker_method(name):
-    tree = ast.parse(WORKER_SOURCE.read_text())
-    klass = next(node for node in tree.body
-                 if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker")
-    return next(node for node in klass.body
-                if isinstance(node, ast.FunctionDef) and node.name == name)
-
-
 def _calls(function, attr):
     return [node for node in ast.walk(function)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -187,23 +205,33 @@ def _calls(function, attr):
 
 
 def test_adoption_happens_at_exactly_the_two_phase_entries():
-    tree = ast.parse(WORKER_SOURCE.read_text())
-    sites = [ast.unparse(node.args[0]) for node in ast.walk(tree)
-             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-             and node.func.attr == "_adopt_debug_state"]
-    decode_engine_tree = ast.parse(
-        (WORKER_SOURCE.parent / "worker" / "decode_engine.py").read_text()
-    )
-    sites += [ast.unparse(node.args[0]) for node in ast.walk(decode_engine_tree)
-              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-              and node.func.id == "adopt_debug_state"]
+    # Adoption sites across the worker orchestrator and the Wave 1-4 engines:
+    # exactly one 'prefill' entry and one 'decode' entry, nowhere else. The
+    # decode entry lives in decode_engine (configure_decode_wave_local_rows_
+    # and_graphs adopts through the worker-supplied hook); the prefill entry
+    # stays on the worker's prefill-wave path.
+    sites = []
+    for path in (
+        WORKER_SOURCE,
+        WORKER_SOURCE.parent / "worker" / "decode_engine.py",
+        WORKER_SOURCE.parent / "worker" / "prefill_engine.py",
+    ):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not (isinstance(node, ast.Call) and node.args):
+                continue
+            if (
+                (isinstance(node.func, ast.Attribute)
+                 and node.func.attr in ("_adopt_debug_state", "adopt_debug_state"))
+                or (isinstance(node.func, ast.Name)
+                    and node.func.id in ("_adopt_debug_state", "adopt_debug_state"))
+            ):
+                sites.append(ast.unparse(node.args[0]))
     assert sorted(sites) == ["'decode'", "'prefill'"]
-    assert _calls(_worker_method("_begin_prefill_wave"), "_adopt_debug_state")
 
 
 def test_a_published_state_is_kept_as_pending_and_admits_nothing():
     worker = _worker()
-    take = load_worker_methods(("_take_queue_message",), {})["_take_queue_message"]
+    take = _compile_kept_method("_take_queue_message")
     admitted = []
     worker._admit_sequences_from_message = admitted.append
     worker._take_queue_message = take.__get__(worker)
@@ -225,20 +253,32 @@ def test_every_reader_of_the_admission_queue_goes_through_the_one_dispatcher():
     # only one of them knew was silently dropped by the other (found on a
     # real server: a debug state published to an idle pool never arrived).
     source = WORKER_SOURCE.read_text()
-    tree = ast.parse(source)
     readers = [
-        node for node in ast.walk(tree)
+        node for node in ast.walk(_TREE)
         if isinstance(node, ast.Call)
         and ast.unparse(node.func) in (
             "self._admission_queue.get", "self._admission_queue.get_nowait")
     ]
     assert len(readers) == 2
-    # Sequences are admitted only inside the dispatcher.
-    admits = [node for node in ast.walk(tree)
-              if isinstance(node, ast.Call)
-              and ast.unparse(node.func) == "self._admit_sequences_from_message"]
-    assert len(admits) == 1
+    # The dispatcher hands a message to exactly two seams: the debug-state
+    # keeper and ONE admit seam; sequences are admitted only inside it.
     dispatcher = _worker_method("_take_queue_message")
+    seam_names = {
+        node.func.attr for node in ast.walk(dispatcher)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "self"
+    }
+    assert "receive_debug_state" in seam_names
+    admit_seams = sorted(seam_names - {"receive_debug_state"})
+    assert len(admit_seams) == 1
+    admits = [
+        node for node in ast.walk(_TREE)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == f"self.{admit_seams[0]}"
+    ]
+    assert len(admits) == 1
     assert dispatcher.lineno <= admits[0].lineno <= dispatcher.end_lineno
     # Both readers accept the same message types and hand them to it.
     assert source.count('msg.get("type") in self._QUEUE_MESSAGE_TYPES') == 2

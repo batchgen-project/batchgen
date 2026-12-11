@@ -8,19 +8,18 @@ destination addressing -- that is the defect class it exists to localize -- so
 the Host page read is exercised against real memory through a fake worker view
 whose pointers are genuine addresses.
 
-batchgen_worker imports the whole engine, so the flag-plumbing and
-verification methods are compiled in isolation against a fake worker, and the
-retire-point placement is asserted on the AST (the precedent is
-test_prefix_drain_metric.py).
+The flag plumbing and verification run on the real ``PrefillEngine`` and
+``AttentionWrapperPrefillModelStateBinder`` (Wave 3) over real state owners;
+the retire-point placement is asserted on the AST (the precedent is
+test_prefix_drain_metric.py) — ``generate`` on the worker (a kept orchestrator
+method), everything else on the engine module.
 """
 
 import ast
-import copy
 import ctypes
 import hashlib
 import logging
 from pathlib import Path
-from typing import Optional
 
 import pytest
 import torch
@@ -28,9 +27,12 @@ import torch
 from batchgen.models.wrappers import phase_state
 from batchgen.models.wrappers.attention import AttnWrapperBase
 from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_engine import (
+    AttentionWrapperPrefillModelStateBinder,
+    PrefillEngine,
+)
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.rank_context import RankContext
-from tests.prefill_source import load_prefill
 from batchgen.prefix_reuse.offload_check import (
     DEBUG_FLAG,
     LOG_TAG,
@@ -501,53 +503,33 @@ def test_empty_wave_still_reports_that_the_check_ran():
 
 
 # --------------------------------------------------------------------------
-# Flag plumbing, compiled out of the worker against a fake
+# Flag plumbing, on the real engine and binder over real state owners
 # --------------------------------------------------------------------------
 def _worker_method(name):
+    """A kept orchestrator method of ``BatchGenWorker`` (``generate``)."""
     return next(
         node for node in ast.walk(WORKER_TREE)
         if isinstance(node, ast.FunctionDef) and node.name == name
     )
 
 
-def _engine_method(name):
-    engine = next(
+def _engine_class_method(class_name, name):
+    klass = next(
         node for node in ENGINE_TREE.body
-        if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine"
+        if isinstance(node, ast.ClassDef) and node.name == class_name
     )
     return next(
-        node for node in engine.body
+        node for node in klass.body
         if isinstance(node, ast.FunctionDef) and node.name == name
     )
 
 
-def _worker_probe_keys():
-    """``_POOL_PROBE_DEBUG_KEYS`` as prefill_engine.py declares it.
-
-    The keys live as module-level literals so the probe-off path never
-    imports a probe module; ``tests/unit/test_pool_probe_debug_seam.py`` pins
-    them against this module's own ``DEBUG_FLAG``. Their only reader is
-    PrefillEngine's probe seam, so the engine module holds the one copy.
-    """
-
-    literals = {
-        node.targets[0].id: node.value.value
-        for node in ENGINE_TREE.body
-        if isinstance(node, ast.Assign) and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-        and isinstance(node.value, ast.Constant)
-        and isinstance(node.value.value, str)
-    }
-    assign = next(
-        node for node in ENGINE_TREE.body
-        if isinstance(node, ast.Assign)
-        and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id == "_POOL_PROBE_DEBUG_KEYS"
-    )
-    return tuple(literals[element.id] for element in assign.value.elts)
+def _engine_method(name):
+    return _engine_class_method("PrefillEngine", name)
 
 
-_ENGINE_NS = load_prefill({"logging": logging})
+def _binder_method(name):
+    return _engine_class_method("AttentionWrapperPrefillModelStateBinder", name)
 
 
 class _Plan:
@@ -577,12 +559,12 @@ class _Worker:
             rank=rank, world_size=max(rank + 1, 1), local_rank=rank,
             local_world_size=max(rank + 1, 1), decode_group_size=1,
         )
-        self._engine = _ENGINE_NS["PrefillEngine"](
+        self._engine = PrefillEngine(
             prefill_state=self._prefill_state,
             phase_runtime=self._phase_runtime,
             rank_ctx=self._rank_ctx,
         )
-        self._binder = _ENGINE_NS["AttentionWrapperPrefillModelStateBinder"](
+        self._binder = AttentionWrapperPrefillModelStateBinder(
             attn_wrapper_cls=AttnWrapperBase,
             attn_wrapper_base_cls=AttnWrapperBase,
             phase_state=phase_state,
@@ -692,12 +674,25 @@ def test_recorder_install_precedes_the_pool_chunk_loop():
     builds = _call_lines(pool_prefill, "build")
     assert len(install) == 1 and builds
     assert install[0] < builds[0]
-    binder = _worker_method("_bind_prefill_pool_layer_state")
-    assert len(_call_lines(binder, "_new_pool_offload_check_recorder")) == 1
-    assert (
-        "prefill_pool_offload_recorder=self._new_pool_offload_check_recorder(wave)"
-        in ast.unparse(binder)
+    # The ENGINE arms the recorder exactly once, before the bind installs it,
+    # and hands it over as the bind's keyword: the binder holds no probe seam
+    # of its own, so a wave cannot arm two recorders or install a stale one.
+    armed = _call_lines(pool_prefill, "_new_pool_offload_check_recorder")
+    assert len(armed) == 1 and armed[0] <= install[0]
+    bind_call = next(
+        node for node in ast.walk(pool_prefill)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Attribute)
+             and node.func.attr == "_bind_prefill_pool_layer_state")
+            or (isinstance(node.func, ast.Name)
+                and node.func.id == "_bind_prefill_pool_layer_state")
+        )
     )
+    keywords = {kw.arg: ast.unparse(kw.value) for kw in bind_call.keywords}
+    assert keywords.get("offload_recorder") == "offload_recorder"
+    binder = _binder_method("_bind_prefill_pool_layer_state")
+    assert "prefill_pool_offload_recorder=offload_recorder" in ast.unparse(binder)
 
 
 def test_offload_issue_site_hashes_only_behind_the_flag():
@@ -812,9 +807,9 @@ def test_a_wave_that_died_drops_both_probe_recorders():
         "if not offload_recorder_handed_off:\n"
         "    binder._drop_prefill_pool_offload_recorder()"
     ) in final
-    drop = ast.unparse(_worker_method("_drop_prefill_pool_offload_recorder"))
+    drop = ast.unparse(_binder_method("_drop_prefill_pool_offload_recorder"))
     assert (
-        "phase_state.bind_prefill_pool(AttnWrapperBase, "
+        "self._phase_state.bind_prefill_pool(self._attn_wrapper_base_cls, "
         "prefill_pool_offload_recorder=None)" in drop
     )
 
