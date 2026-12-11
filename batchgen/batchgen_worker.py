@@ -5640,6 +5640,7 @@ class BatchGenWorker:
 				# Host pages on an owner rank — reassigning afterwards would
 				# strand registered pages on the old owner. Evicted sequences
 				# keep the rank owning their Host KV.
+				reassigned_wave = False
 				if (
 					pool_wave_start is not None
 					and self._get_num_nodes() == 1
@@ -5659,10 +5660,16 @@ class BatchGenWorker:
 					)
 					if placeable:
 						self._assign_ranks_for_prefix_sharing(prefill_uuids, current_wave=True)
+						reassigned_wave = True
 				if prefill_uuids and not self._reserve_prefill_host_kv(prefill_uuids):
 					# The fresh capacity transaction rejected the snapshot.  Keep
 					# QUEUEING/EVICTED state untouched and retry on a later scheduler
-					# iteration after the live pool has changed.
+					# iteration after the live pool has changed.  Rebind local
+					# query-book slots on the reassigned owners so a subsequent
+					# wave reassignment sees the same bound-slot invariant as
+					# fresh admission.
+					if reassigned_wave:
+						self._build_local_query_book_for_admitted(prefill_uuids)
 					prefill_uuids = []
 				# Hard guard: an iteration that admits nothing while nothing is
 				# live runs no decode either, so it repeats unchanged. Fail by

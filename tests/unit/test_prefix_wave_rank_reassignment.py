@@ -390,3 +390,72 @@ def test_opt_out_mode_still_uses_the_legacy_assigner(monkeypatch):
     assert calls[0][1]["initial_loads"] == [0, 0]
     assert recorder == {}  # the packer was never consulted
     assert (seqs["q0"].assigned_rank, seqs["q1"].assigned_rank) == (0, 1)
+
+
+def test_rejected_wave_rebinds_reassigned_slots_for_next_iteration(monkeypatch):
+    """When _reserve_prefill_host_kv rejects a wave after current_wave reassignment,
+    re-binding local query-book slots restores the invariant so a subsequent
+    reassignment does not raise 'missing local slot for reassigned'.
+    """
+    source = WORKER.read_text()
+    idx = source.index("if prefill_uuids and not self._reserve_prefill_host_kv(prefill_uuids):")
+    rejection_block = source[idx:idx + 600]
+    assert "if reassigned_wave:" in rejection_block
+    assert "self._build_local_query_book_for_admitted(prefill_uuids)" in rejection_block
+
+    # Exercise two consecutive reassignments separated by the rejection rebind helper.
+    layouts = iter([(1, 0), (0, 1)])
+    monkeypatch.setitem(
+        sys.modules,
+        "batchgen.prefix_reuse.wave_plan",
+        SimpleNamespace(assign_ranks_for_sharing=lambda *a, **k: next(layouts)),
+    )
+    assign = _assignment_method()
+    build_admitted = _worker_methods("_build_local_query_book_for_admitted", "_bind_local_sequence_to_query_book")
+    for rank in (0, 1):
+        layouts = iter([(1, 0), (0, 1)])
+        seqs = {
+            "a": SimpleNamespace(uuid="a", assigned_rank=0, prompt_length=3,
+                                 status=SequenceStatus.QUEUEING, input_ids=None, text="a",
+                                 decoded_tokens=None, kv_token_budget=4),
+            "b": SimpleNamespace(uuid="b", assigned_rank=1, prompt_length=3,
+                                 status=SequenceStatus.QUEUEING, input_ids=None, text="b",
+                                 decoded_tokens=None, kv_token_budget=4),
+        }
+        prompts = {"a": torch.tensor([1, 2, 3]), "b": torch.tensor([4, 5, 6])}
+        batch = SimpleNamespace(
+            get_sequence=seqs.get,
+            assign_rank=lambda uuid, owner: setattr(seqs[uuid], "assigned_rank", owner),
+        )
+        old = "a" if rank == 0 else "b"
+        worker_state = SimpleNamespace(
+            global_batch=batch,
+            prefix_cache_runtime_config=SimpleNamespace(
+                group_specs=[SimpleNamespace(raw_page_tokens=2)]),
+            query_book={0: object()},
+        )
+        attach_identity(worker_state, rank=rank, world_size=2,
+                        local_world_size=2, bound={old: 0})
+        worker_state._trajectory_tokens = lambda seq, length=None, **_: prompts[seq.uuid][:length]
+        worker_state.args = SimpleNamespace(
+            prefix_rank_assignment_mode="global_idx", prefix_rank_cost_profile="on"
+        )
+        worker_state._prefix_rank_packing_mode = types.MethodType(
+            _worker_methods("_prefix_rank_packing_mode")["_prefix_rank_packing_mode"],
+            worker_state,
+        )
+        worker_state._prefix_rank_cost_profile_disabled = types.MethodType(
+            _worker_methods("_prefix_rank_cost_profile_disabled")["_prefix_rank_cost_profile_disabled"],
+            worker_state,
+        )
+        worker_state._owns_local_sequence = lambda seq, r=rank: seq.assigned_rank == r
+        worker_state._bind_local_sequence_to_query_book = lambda uuid, ws=worker_state: bind_query_book_slot(
+            uuid, seqs[uuid], query_book=ws.query_book, table=ws.seq_table
+        )
+        # Wave 1 reassigns a: 0->1, b: 1->0, then capacity rejection rebinds local slots.
+        assign(worker_state, ["a", "b"], current_wave=True)
+        build_admitted["_build_local_query_book_for_admitted"](worker_state, ["a", "b"])
+        # Wave 2 reassigns a: 1->0, b: 0->1 — must release the rebound slot without error.
+        assign(worker_state, ["a", "b"], current_wave=True)
+        assert seqs["a"].assigned_rank == 0 and seqs["b"].assigned_rank == 1
+        assert worker_state._uuid_to_local_map == {}
