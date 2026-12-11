@@ -125,7 +125,7 @@ def test_main_loop_publishes_the_snapshot_with_the_capacity():
                 for v in node.values)
     ]
     entries = {k.value: ast.unparse(v) for k, v in zip(message.keys, message.values)}
-    assert entries["server_config"] == "worker.server_config"
+    assert entries["server_config"] == "worker._worker_lifecycle_engine.server_config"
 
 
 def _transient():
@@ -204,15 +204,63 @@ def _graph_state(**overrides):
     return state
 
 
+def _load_snapshot_server_config():
+    worker_path = ROOT / "batchgen" / "batchgen_worker.py"
+    tree = ast.parse(worker_path.read_text())
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    fn = next(
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_snapshot_server_config"
+    )
+    scope = {"__name__": __name__}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(worker_path), "exec"), scope)
+    return scope["_snapshot_server_config"]
+
+
+class _SnapshotWorker:
+    def __init__(self, **attrs):
+        for name, value in attrs.items():
+            setattr(self, name, value)
+
+    @property
+    def server_config(self):
+        return self._worker_lifecycle_engine.server_config
+
+    @property
+    def _server_layout(self):
+        return self._phase_runtime.server_layout
+
+
 def _snapshot_worker(**overrides):
-    from tests.worker_method_source import load_worker_methods
+    from batchgen.parallel_declaration import (
+        ModuleParallelism,
+        check_built_layout_is_planned,
+        check_planned_server_layout,
+        check_requested_group_sizes,
+        resolve_server_layout,
+        server_layout_from_declaration,
+    )
+    from batchgen.worker.phase_runtime import PhaseRuntime
+    from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
 
     class _Book:
         def reservation_total_capacity(self, length):
             assert length == 1024
             return 3200
 
-    worker = SimpleNamespace(
+    phase_runtime = PhaseRuntime()
+    lifecycle = WorkerLifecycleEngine()
+    kv_state = SimpleNamespace(
+        gpu_paged_kv_cache_manager=SimpleNamespace(
+            get_stats=lambda: SimpleNamespace(num_total_pages=3440)
+        ),
+        gpu_kv_cache_size_gb=52.5,
+        global_host_kv_cache_size_gb=860,
+    )
+    worker = _SnapshotWorker(
         world_size=8,
         args=SimpleNamespace(
             prefill_attention_tp=None, prefill_moe_ep=None,
@@ -223,53 +271,60 @@ def _snapshot_worker(**overrides):
             Basic_Config=SimpleNamespace(enable_cuda_graphs=False)
         ),
         _graph=_graph_state(),
-        gpu_paged_kv_cache_manager=SimpleNamespace(
-            get_stats=lambda: SimpleNamespace(num_total_pages=3440)
-        ),
-        gpu_kv_cache_size_gb=52.5,
-        global_host_kv_cache_size_gb=860,
+        _kv_state=kv_state,
+        _phase_runtime=phase_runtime,
+        _worker_lifecycle_engine=lifecycle,
         _get_host_kv_total_pages=lambda: 56320,
         gpu_memory_frac=0.9,
         model_context_length=1024,
         _traj=SimpleNamespace(trajectory_book=_Book()),
         model_config=SimpleNamespace(num_hidden_layers=78),
         loaded_model_config=SimpleNamespace(num_hidden_layers_full=78),
-        server_config=None,
     )
     for name, value in overrides.items():
-        setattr(worker, name, value)
+        if name in (
+            "gpu_paged_kv_cache_manager",
+            "gpu_kv_cache_size_gb",
+            "global_host_kv_cache_size_gb",
+        ):
+            setattr(kv_state, name, value)
+        elif name == "_server_layout":
+            phase_runtime.update_phase_state(server_layout=value)
+        elif name == "server_config":
+            lifecycle.set_server_config(value)
+        else:
+            setattr(worker, name, value)
     if worker.parallel_manager is None:
-        from batchgen.parallel_declaration import ModuleParallelism
-
         worker.parallel_manager = _layout_manager(ModuleParallelism("dp", "streamed"))
     basic = worker.engine_config.Basic_Config
     declares = getattr(worker.parallel_manager, "parallel_declaration", None)
     if not hasattr(basic, "server_layout") and declares is not None:
         # What the model's initializer does: the planner resolves the layout
         # (here, the one this manager is built for) before the manager exists.
-        from batchgen.parallel_declaration import server_layout_from_declaration
-
         basic.server_layout = server_layout_from_declaration(
             declares(), int(worker.world_size)
         )
-    methods = load_worker_methods(
-        [
-            "_snapshot_server_config",
-            "_check_planned_server_layout",
-            "_check_requested_group_sizes",
-            "_resolve_server_layout",
-        ],
-        {},
-    )
-    worker._check_requested_group_sizes = lambda model, layout: methods[
-        "_check_requested_group_sizes"
-    ](worker, model, layout)
     if "_server_layout" not in overrides:
         # What worker construction does around building the manager: the
         # planned layout is checked first, the built manager right after.
-        methods["_check_planned_server_layout"](worker, type(worker.parallel_manager))
-        methods["_resolve_server_layout"](worker)
-    return worker, methods["_snapshot_server_config"]
+        planned = getattr(basic, "server_layout", None)
+        manager_cls = type(worker.parallel_manager)
+        check_planned_server_layout(manager_cls, planned, int(worker.world_size))
+        check_requested_group_sizes(
+            manager_cls.__name__,
+            planned,
+            {
+                ("prefill", "attention"): worker.args.prefill_attention_tp,
+                ("prefill", "moe"): worker.args.prefill_moe_ep,
+                ("decode", "attention"): worker.args.decode_attention_tp,
+                ("decode", "moe"): worker.args.decode_moe_ep,
+            },
+        )
+        phase_runtime.update_phase_state(server_layout=planned)
+        built, _ = resolve_server_layout(worker.parallel_manager, int(worker.world_size))
+        check_built_layout_is_planned(manager_cls.__name__, planned, built)
+        phase_runtime.update_phase_state(server_layout=built)
+    return worker, _load_snapshot_server_config()
 
 
 def test_snapshot_reads_the_owners_and_renders_the_layout():
@@ -488,24 +543,41 @@ def test_a_manager_that_declares_no_layout_is_refused_after_the_build():
         )
 
 
-def test_the_group_width_is_read_from_the_layout():
-    from tests.worker_method_source import attention_group_layout, load_worker_methods
+def _attention_group_layout(group_size, world_size=8):
+    from batchgen.parallel_declaration import ModuleParallelism, PhaseLayout, ServerLayout
 
-    width = load_worker_methods(["_decode_attn_tp_size"], {})["_decode_attn_tp_size"]
-    assert width(SimpleNamespace(_server_layout=attention_group_layout(1, 8))) == 1
-    assert width(SimpleNamespace(_server_layout=attention_group_layout(4, 8))) == 4
+    attention = (
+        ModuleParallelism("dp", "resident")
+        if group_size == 1
+        else ModuleParallelism("tp", "resident", group_size=group_size)
+    )
+    none = ModuleParallelism("none", None)
+    return ServerLayout(
+        prefill=PhaseLayout("prefill", attention, none, world_size),
+        decode=PhaseLayout("decode", attention, none, world_size),
+    )
+
+
+def test_the_group_width_is_read_from_the_layout():
+    from batchgen.worker.phase_runtime import PhaseRuntime
+
+    runtime = PhaseRuntime()
+    runtime.update_phase_state(server_layout=_attention_group_layout(1, 8))
+    assert runtime.server_layout.decode.attention.group_size == 1
+    runtime.update_phase_state(server_layout=_attention_group_layout(4, 8))
+    assert runtime.server_layout.decode.attention.group_size == 4
 
 
 def test_each_phase_reads_its_own_attention_group_width():
     from batchgen.parallel_declaration import ModuleParallelism, PhaseLayout, ServerLayout
-    from tests.worker_method_source import load_worker_methods
+    from batchgen.worker.phase_runtime import PhaseRuntime
 
-    methods = load_worker_methods(["_decode_attn_tp_size", "_prefill_attn_tp_size"], {})
     none = ModuleParallelism("none", None)
     layout = ServerLayout(
         prefill=PhaseLayout("prefill", ModuleParallelism("tp", "resident", group_size=2), none, 8),
         decode=PhaseLayout("decode", ModuleParallelism("tp", "resident", group_size=4), none, 8),
     )
-    worker = SimpleNamespace(_server_layout=layout)
-    assert methods["_prefill_attn_tp_size"](worker) == 2
-    assert methods["_decode_attn_tp_size"](worker) == 4
+    runtime = PhaseRuntime()
+    runtime.update_phase_state(server_layout=layout)
+    assert runtime.server_layout.prefill.attention.group_size == 2
+    assert runtime.server_layout.decode.attention.group_size == 4

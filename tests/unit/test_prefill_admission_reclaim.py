@@ -3,41 +3,41 @@
 The livelock: with Kimi-K3's persistent KDA-slot limit the admission reclaim in
 ``_prepare_prefill_batch`` was skipped outright, so retained prefix pages filled
 the Host pool and every later wave selected zero sequences forever, with no
-eviction and no error. These tests drive the REAL ``_prepare_prefill_batch``
-(compiled out of the worker's AST onto fakes, as the other worker-method tests
-do), the real ``PrefillScheduler`` and the real trajectory-frontier committer and
-registry. Only the native boundaries are faked: the shared prefix-cache
-coordinator (a Python mirror of ``EvictUntilReleasablePages``: LRU by last
-access, nodes with live attachments are protected and counted), the Host-KV
-pool, and the KDA snapshot reader.
+eviction and no error. These tests drive the REAL Wave 1-4 engines directly:
+
+- ``PrefillEngine._prepare_prefill_batch`` (``batchgen.worker.prefill_engine``)
+  bound to real single-writer owners (``PrefillRuntimeState``,
+  ``PrefixReuseState``, ``TrajectoryStore``, ``SequenceTable``, ``RankContext``);
+- ``KVCapacityEngine`` (``batchgen.worker.kv_capacity_engine``) for the
+  reserve-time reclaim retry, the per-node host-KV stats gather, and the
+  boundary-growth reclaim, driven through a real ``DecodePhaseContext``;
+- the admission policy seams in ``batchgen.worker.admission.prefill_selection``
+  (``_prefill_candidate_digest``, ``_make_prefill_selection_request``,
+  ``PrefillPolicy.guard_state`` / ``reject_unsatisfiable_requests``), plus the
+  real ``PrefillScheduler`` and the real trajectory-frontier committer and
+  registry.
+
+Only the native boundaries are faked: the shared prefix-cache coordinator (a
+Python mirror of ``EvictUntilReleasablePages``: LRU by last access, nodes with
+live attachments are protected and counted), the Host-KV pool, the KDA snapshot
+reader, and ``torch.distributed`` (``FakeDist``, installed as both engine
+modules' ``dist`` seam per test).
 """
 
 import ast
-import copy
 import dataclasses
-import hashlib
-import logging
-import math
 import random
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
-
-from tests.worker.worker_fakes import (
-    attach_identity,
-    attach_prefix_state,
-    attach_trajectory_state,
-)
 import torch
 
 from batchgen.prefix_reuse.eviction import (
     EvictedPageRecorder,
     retire_node_frontiers,
 )
-from batchgen.query_book import release_query_book_slot
 from batchgen.prefix_reuse.trajectory_commit import (
     SnapshotArena,
     SnapshotLayout,
@@ -45,22 +45,25 @@ from batchgen.prefix_reuse.trajectory_commit import (
 )
 from batchgen.prefix_reuse.trajectory_frontier import KDASnapshotProfile
 import batchgen.sequence as sequence_module
-from batchgen.worker.rank_context import node_of_rank
 from batchgen.sequence import SequenceStatus
-from tests.prefill_source import load_prepare_prefill
-from tests.worker_method_source import (
-    delegated_method_names,
-    load_prefill_engine_methods,
-    worker_shaped_method_node,
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
 )
-from batchgen.worker.kv_plan import (
-    NodeCapacityReport,
-    prefill_owner_demand_pages,
-    verdict_node_capacity,
+from batchgen.worker.admission.prefill_selection import (
+    PrefillPolicy,
+    _make_prefill_selection_request,
+    _prefill_candidate_digest,
+)
+import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+import batchgen.worker.prefill_engine as prefill_engine_module
+from batchgen.worker.prefill_engine import (
+    PrefillDeploymentConfig,
+    PrefillEngine,
 )
 from batchgen.worker.prefill import (
-    PREFILL_CAP_OVERSIZED_REQUESTS_REJECTED,
-    PREFILL_CAP_SCHEDULING_POOL_EMPTY,
     PREFILL_NO_PROGRESS_LIMIT,
     PREFILL_RECLAIM_TARGET_CANDIDATES,
     PrefillAdmissionNoProgress,
@@ -70,126 +73,24 @@ from batchgen.worker.prefill import (
     PrefillProgressGuard,
     PrefillScheduler,
     PrefillSelectionRequest,
-    PrefillWaveCapRecord,
     describe_prefill_blockers,
-    prefill_host_reserve_page_deficit,
     prefill_reclaim_target_pages,
-    record_prefill_binding_cap,
 )
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.trajectory_store import TrajectoryStore
+from tests.worker.worker_fakes import make_rank_context, make_sequence_table
 
 
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 PAGE_TOKENS = 64  # SequenceEntry.PAGE_SIZE
 HOST_PAGE_BYTES = 2048
 NAMESPACE = (1, 2, 3, 4)
-METHODS = (
-    "_prepare_prefill_batch",
-    "_make_prefill_selection_request",
-    # Shared-prefix admission credit. These fakes leave the prefill-pool page
-    # budget unmeasured, so the gate declines and every candidate is charged
-    # its whole reservation -- which is what the reclaim and guard assertions
-    # below are written against. Compiled from the real source so the gate is
-    # exercised rather than stubbed away.
-    "_admission_shared_prefix_segments",
-    "_shared_prefix_credit_enabled",
-    "_prune_prefix_page_digest_cache",
-    # The reserve-time seam: selection admits against free + reclaimable, so
-    # this is where the reclaimable part is actually released.
-    "_collective_prefill_host_capacity_ok",
-    "_reclaim_host_prefix_pages_collective",
-    "_retry_prefill_host_capacity_after_reclaim",
-    # Boundary growth: the per-node reclaimable gather and the growth-time
-    # reclaim share the reserve-time collective helper above.
-    "_gather_host_kv_stats_by_node",
-    "_reclaim_host_prefix_pages_for_growth",
-    # S5a: _prefill_pool_segment_host_pages moved to PrefillEngine; it is
-    # lifted from the engine source below (same real-source discipline) so the
-    # worker's lazy engine-import delegator never runs in these CPU fakes.
-    "_prefill_sequence_limits",
-    "_trajectory_frontier_eviction_hook",
-    "_describe_prefill_admission_blockers",
-    "_describe_last_prefill_admission",
-    "_get_host_kv_total_pages",
-    "_prefill_candidate_digest",
-    "_prefill_prefix_pressure",
-    "_prefill_admission_guard_state",
-    "_reject_unsatisfiable_prefill_requests",
-    # Called by _prepare_prefill_batch right after the group stamp; a no-op at
-    # the G==1 these fakes run, but compiled from the real source so the call
-    # is exercised rather than stubbed away.
-    "_check_decode_dp_group_plan_identical",
-)
 
 
 # --------------------------------------------------------------------------- #
-#  Worker methods compiled onto fakes
+#  CPU fakes for the native boundaries
 # --------------------------------------------------------------------------- #
-
-
-def _worker_methods(dist):
-    tree = ast.parse(WORKER.read_text())
-    worker = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-    # S10a: a delegated method compiles from its engine body (worker shape),
-    # even after its dead same-name delegator is removed from BatchGenWorker.
-    worker_by_name = {
-        node.name: node
-        for node in worker.body
-        if isinstance(node, ast.FunctionDef)
-    }
-    delegated = delegated_method_names()
-    wanted = [
-        worker_shaped_method_node(name)
-        if name in delegated
-        else copy.deepcopy(worker_by_name[name])
-        for name in METHODS
-    ]
-    assert {node.name for node in wanted} == set(METHODS)
-    module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
-    namespace = {
-        "Callable": Callable, "List": List, "Optional": Optional,
-        "Sequence": Sequence,
-        "Dict": Dict, "Tuple": Tuple, "hashlib": hashlib, "math": math,
-        "logging": logging, "replace": dataclasses.replace, "torch": torch,
-        "dist": dist, "core_engine": FakeCoreEngineModule,
-        "native_core_engine": FakeCoreEngineModule,
-        "PrefillScheduler": PrefillScheduler,
-        "PrefillCandidate": PrefillCandidate,
-        "PrefillSelectionRequest": PrefillSelectionRequest,
-        "PrefillAdmissionStalled": PrefillAdmissionStalled,
-        "PrefillAdmissionStateDivergence": PrefillAdmissionStateDivergence,
-        "describe_prefill_blockers": describe_prefill_blockers,
-        "PrefillWaveCapRecord": PrefillWaveCapRecord,
-        "record_prefill_binding_cap": record_prefill_binding_cap,
-        "PREFILL_CAP_OVERSIZED_REQUESTS_REJECTED":
-            PREFILL_CAP_OVERSIZED_REQUESTS_REJECTED,
-        "PREFILL_CAP_SCHEDULING_POOL_EMPTY": PREFILL_CAP_SCHEDULING_POOL_EMPTY,
-        "prefill_reclaim_target_pages": prefill_reclaim_target_pages,
-        "prefill_host_reserve_page_deficit": prefill_host_reserve_page_deficit,
-        "release_query_book_slot": release_query_book_slot,
-        "SequenceStatus": SequenceStatus,
-        "_sequence_module": sequence_module,
-        "NodeCapacityReport": NodeCapacityReport,
-        "prefill_owner_demand_pages": prefill_owner_demand_pages,
-        "node_of_rank": node_of_rank,
-        "verdict_node_capacity": verdict_node_capacity,
-    }
-    prepare_namespace = load_prepare_prefill(namespace)
-    namespace["_UNSET"] = prepare_namespace["_UNSET"]
-    engine = SimpleNamespace()
-    engine._prepare_prefill_batch = types.MethodType(
-        prepare_namespace["_prepare_prefill_batch"], engine
-    )
-    exec(compile(module, str(WORKER), "exec"), namespace)
-    methods = {name: namespace[name] for name in METHODS}
-    # S5a pin migration: the pool-segment reader's real source now lives on
-    # PrefillEngine; lift it with the worker-shaped adapter.
-    methods.update(
-        load_prefill_engine_methods(["_prefill_pool_segment_host_pages"], namespace)
-    )
-    return methods, engine
 
 
 class FakeDist:
@@ -208,6 +109,9 @@ class FakeDist:
         self.world_size = world_size
         self.peers = peers or {}
         self.calls: list[str] = []
+
+    def is_initialized(self):
+        return True
 
     def _peer(self, rank):
         return self.peers.get(len(self.calls) - 1, {}).get(rank)
@@ -245,6 +149,30 @@ class FakeCoreEngineModule:
             self.min_pages = 0
 
 
+@pytest.fixture(autouse=True)
+def _engine_module_seams(monkeypatch):
+    """Point both engines' module seams at the CPU fakes, restored per test.
+
+    ``FakeWorker`` installs its own ``FakeDist`` as the engine modules' ``dist``
+    (registering the originals here restores the real ``torch.distributed``
+    after each test), and the reclaim path resolves ``GroupPageRequirement``
+    from the module-level native handle, which the conftest native-loader stub
+    does not provide.
+    """
+    monkeypatch.setattr(
+        prefill_engine_module, "dist", prefill_engine_module.dist
+    )
+    monkeypatch.setattr(
+        kv_capacity_engine_module, "dist", kv_capacity_engine_module.dist
+    )
+    monkeypatch.setattr(
+        prefill_engine_module, "native_core_engine", FakeCoreEngineModule
+    )
+    monkeypatch.setattr(
+        kv_capacity_engine_module, "core_engine", FakeCoreEngineModule
+    )
+
+
 class FakeHostPool:
     """One node's shared Host-KV region: page ids, free count, release."""
 
@@ -272,6 +200,7 @@ class FakeHostPool:
         return SimpleNamespace(
             num_total_pages=self.total,
             num_free_pages=self.total - len(self.used),
+            num_used_pages=len(self.used),
         )
 
 
@@ -458,130 +387,6 @@ def _seq(uuid, idx, prompt, status=SequenceStatus.QUEUEING):
     return seq
 
 
-class FakeWorker:
-    PAGE_SIZE = PAGE_TOKENS
-
-    def __init__(
-        self, *, pool, coordinator, sequences, slot_limit=None, pool_mode=True,
-        committer=None, rank=0, local_rank=0, world_size=1, local_world_size=1,
-        dist=None, trajectory_book=None,
-    ):
-        attach_identity(
-            self,
-            rank=rank, world_size=world_size,
-            local_world_size=local_world_size, local_rank=local_rank,
-        )
-        attach_trajectory_state(self)
-        attach_prefix_state(self)
-        self.torch_device = torch.device("cpu")
-        self.enable_host_kv_eviction = False
-        self.enable_prefix_cache = True
-        self.prefix_cache_debug_stats = False
-        self.prefix_cache_coordinator = coordinator
-        self.prefix_cache_runtime_config = SimpleNamespace(max_nodes=0)
-        self.host_paged_kv_worker_view = pool
-        self.core_engine = SimpleNamespace(host_paged_kv_worker_view=pool)
-        self.global_batch = FakeBatch(sequences)
-        self._traj.trajectory_frontier_committer = committer
-        self._prefill_admission_state = None
-        self._prefill_admission_selection = None
-        self._prefill_admission_totals = None
-        self._prefill_admission_live = False
-        self._prefill_reservation_outcome = None
-        # Clause C7 binding-cap record (worker __init__ parity).
-        self._prefill_wave_ordinal = 0
-        self.prefill_binding_cap_counts = {}
-        self.shared_prefix_admission = True
-        self._prefix.shared_prefix_credit_suspended = False
-        self._prefix.shared_prefix_credit_applied = False
-        self._prefix.prefix_page_digest_cache = {}
-        # Unmeasured prefill-pool budget: the pool declines every wave until
-        # one is measured, so the shared-prefix credit declines with it and
-        # these fakes admit on the full per-row charge.
-        self._prefill_pool_page_budget = None
-        # No pooled segments in these fakes: _prefill_pool_segment_host_pages
-        # is compiled from the real source and reads it.
-        self._prefill_pool_wave = None
-        # Request-lifecycle surfaces a per-request rejection has to release.
-        self._traj.trajectory_book = trajectory_book
-        self.query_book = {}
-        self._response_queue = FakeResponseQueue()
-        self.published_capacity = 0
-        self._pool_mode = pool_mode
-        limits = {} if slot_limit is None else {
-            "max_sequences_per_node": int(slot_limit)
-        }
-        self.parallel_manager = SimpleNamespace(
-            prefill_sequence_limits=lambda: limits
-        )
-        self.dist = dist or FakeDist(rank=rank, world_size=world_size)
-        methods, self._prefill_engine = _worker_methods(self.dist)
-        for name, function in methods.items():
-            setattr(self, name, types.MethodType(function, self))
-
-    def _trajectory_tokens(self, seq, *, length):
-        raise AssertionError("this fixture does not estimate cached trajectory pages")
-
-    def _emit_prefix_cache_metric(self, *args, **kwargs):
-        raise AssertionError("this fixture disables prefix-cache debug metrics")
-
-    def _prefix_host_resource_fields(self):
-        raise AssertionError("this fixture disables prefix-cache debug metrics")
-
-    def _get_num_nodes(self):
-        return max(1, self.world_size // self.local_world_size)
-
-    def _get_effective_chunk_size(self):
-        return 0
-
-    def _get_host_kv_free_pages(self):
-        return self.host_paged_kv_worker_view.get_stats().num_free_pages
-
-    def _assign_decode_dp_groups(self, uuids):
-        for uuid in uuids:
-            self.global_batch.get_sequence(uuid).decode_dp_group = 0
-
-    def _check_decode_dp_group_plan_identical(self, uuids):
-        pass
-
-    def _decode_attn_tp_size(self):
-        return 1
-
-    def _recurrent_record_pages_per_sequence(self):
-        # 方案甲: admission now charges each sequence's KDA record pages;
-        # these fakes model a deployment without recurrent state.
-        return 0
-
-    def _prefill_prefix_pool_enabled(self):
-        return self._pool_mode
-
-    def _host_views_by_group(self):
-        return {0: self.host_paged_kv_worker_view}
-
-    def _publish_trajectory_pool_capacity(self):
-        self.published_capacity += 1
-
-    def _prefill_phase_context(self):
-        return SimpleNamespace(
-            facts=SimpleNamespace(
-                rank=self.rank,
-                world_size=self.world_size,
-                local_world_size=self.local_world_size,
-                local_rank=self.local_rank,
-                device=self.torch_device,
-                enable_prefix_cache=self.enable_prefix_cache,
-                attn_tp_size=1,
-                rank_ctx=self.rank_ctx,
-            ),
-            sched=SimpleNamespace(
-                pool=self.global_batch,
-                trajectories=self._traj,
-                seq_table=self.seq_table,
-            ),
-            prefix=self._prefix,
-        )
-
-
 class FakeResponseQueue:
     """Collects the per-request completions rank 0 publishes."""
 
@@ -607,6 +412,279 @@ class FakeTrajectoryBook:
 
     def release(self, slot):
         self.released.append(slot)
+
+
+# --------------------------------------------------------------------------- #
+#  The harness: the REAL engines bound to the fakes, wired as the worker does
+# --------------------------------------------------------------------------- #
+
+
+class FakeWorker:
+    """Real ``PrefillEngine`` + ``KVCapacityEngine`` over the CPU fakes.
+
+    The engines are the genuine Wave 1-4 classes bound to real single-writer
+    owners; the injected callables mirror the worker's seam wiring. The one
+    instance override is ``_prefill_prefix_pool_enabled``: the production gate
+    reads the planner workspace and PSM declarations these fakes do not model,
+    so the verdict is pinned exactly as the retired namespace override did.
+    """
+
+    PAGE_SIZE = PAGE_TOKENS
+
+    def __init__(
+        self, *, pool, coordinator, sequences, slot_limit=None, pool_mode=True,
+        committer=None, rank=0, local_rank=0, world_size=1, local_world_size=1,
+        dist=None, trajectory_book=None, enable_host_kv_eviction=False,
+    ):
+        self.rank_ctx = make_rank_context(
+            rank=rank, world_size=world_size,
+            local_world_size=local_world_size, local_rank=local_rank,
+        )
+        self.rank = rank
+        self.world_size = world_size
+        self.local_rank = self.rank_ctx.local_rank
+        self.local_world_size = local_world_size
+        self.seq_table = make_sequence_table()
+        self.torch_device = torch.device("cpu")
+        self.enable_prefix_cache = True
+        self.host_pool = pool
+        self.coordinator = coordinator
+        self.global_batch = FakeBatch(sequences)
+        self.query_book = {}
+        self._response_queue = FakeResponseQueue()
+        self.published_capacity = 0
+        self._pool_mode = pool_mode
+        limits = {} if slot_limit is None else {
+            "max_sequences_per_node": int(slot_limit)
+        }
+        self.parallel_manager = SimpleNamespace(
+            prefill_sequence_limits=lambda: limits
+        )
+        self.dist = dist or FakeDist(rank=rank, world_size=world_size)
+        # The engines reach collectives through their module-level ``dist``;
+        # the autouse fixture restores the real module after the test.
+        prefill_engine_module.dist = self.dist
+        kv_capacity_engine_module.dist = self.dist
+
+        # Real single-writer state owners.
+        self.prefill_state = PrefillRuntimeState()
+        self._prefix = PrefixReuseState(rank=rank, world_size=world_size)
+        self._prefix.update_prefix_cache_state(
+            coordinator=coordinator,
+            runtime_config=SimpleNamespace(max_nodes=0, group_specs=(SimpleNamespace(),)),
+            shared_prefix_admission=True,
+        )
+        # Unmeasured prefill-pool budget (``pool_page_budget`` stays None): the
+        # shared-prefix credit gate declines every wave, so every candidate is
+        # charged its whole reservation -- which is what the reclaim and guard
+        # assertions below are written against. The gate runs for real inside
+        # ``PrefixReuseState.admission_shared_prefix_segments``.
+        self._traj = TrajectoryStore()
+        self._traj.trajectory_frontier_committer = committer
+        self._traj.trajectory_book = trajectory_book
+        self.core_engine = SimpleNamespace(host_paged_kv_worker_view=pool)
+
+        self.prefill_engine = PrefillEngine(
+            config=PrefillDeploymentConfig(
+                torch_device=self.torch_device,
+                enable_prefix_cache=True,
+                enable_host_kv_eviction=enable_host_kv_eviction,
+            ),
+            prefill_state=self.prefill_state,
+            prefix_reuse=self._prefix,
+            traj_store=self._traj,
+            seq_table=self.seq_table,
+            rank_ctx=self.rank_ctx,
+            global_batch=self.global_batch,
+            core_engine=self.core_engine,
+            parallel_manager=self.parallel_manager,
+        )
+        self.prefill_engine._prefill_prefix_pool_enabled = (
+            lambda *, attn_group_size=None: self._pool_mode
+        )
+        self.kv_engine = KVCapacityEngine()
+
+    # ---- the one decode-phase context the KV engine operations read -------- #
+
+    def _decode_ctx(self):
+        return DecodePhaseContext(
+            facts=RankFacts(
+                rank=self.rank,
+                world_size=self.world_size,
+                local_rank=self.local_rank,
+                local_world_size=self.local_world_size,
+                rank_ctx=self.rank_ctx,
+                attn_tp_size=1,
+                device=self.torch_device,
+                page_size=PAGE_TOKENS,
+                decision_interval=1,
+                enable_prefix_cache=self.enable_prefix_cache,
+                enable_host_kv_eviction=False,
+                host_kv_chunk_size=0,
+            ),
+            sched=SchedulingState(
+                pool=self.global_batch,
+                seq_table=self.seq_table,
+                trajectories=self._traj,
+                prefix=self._prefix,
+            ),
+            gpu_kv=None,
+            host_view=self.host_pool,
+            core_engine=self.core_engine,
+            gpu_resident=None,
+            prefix_coordinator=self.coordinator,
+            prefix_runtime=SimpleNamespace(max_nodes=0, group_specs=(SimpleNamespace(),)),
+            chunk_sizer=None,
+        )
+
+    # ---- prefill admission: the real engine with the worker's seam wiring -- #
+
+    def _prepare_prefill_batch(self):
+        return self.prefill_engine._prepare_prefill_batch(
+            assign_decode_dp_groups=self._assign_decode_dp_groups,
+            check_decode_dp_group_plan_identical=lambda uuids: None,
+            describe_prefill_admission_blockers=(
+                self._describe_prefill_admission_blockers
+            ),
+            get_effective_chunk_size=lambda: 0,
+            get_host_kv_free_pages=self._get_host_kv_free_pages,
+            get_host_kv_total_pages=(
+                lambda: int(self.host_pool.get_stats().num_total_pages)
+            ),
+            make_prefill_selection_request=self._make_prefill_selection_request,
+            prefill_candidate_digest=self._prefill_candidate_digest,
+            prefill_prefix_pressure=self._prefill_prefix_pressure,
+            prefill_sequence_limits=self.parallel_manager.prefill_sequence_limits,
+            reject_unsatisfiable_prefill_requests=(
+                self._reject_unsatisfiable_prefill_requests
+            ),
+            emit_prefix_cache_metric=self._emit_prefix_cache_metric,
+            prefix_host_resource_fields=self._prefix_host_resource_fields,
+            host_views_by_group=self._host_views_by_group,
+            trajectory_tokens=self._trajectory_tokens,
+        )
+
+    def _get_host_kv_free_pages(self):
+        return self.host_pool.get_stats().num_free_pages
+
+    def _host_views_by_group(self):
+        return {0: self.host_pool}
+
+    def _assign_decode_dp_groups(self, uuids):
+        for uuid in uuids:
+            self.global_batch.get_sequence(uuid).decode_dp_group = 0
+
+    def _make_prefill_selection_request(
+        self, all_candidates, per_node_host_free, num_nodes, chunk_size, *,
+        per_rank_sequence_free=None, per_node_sequence_free=None,
+        per_node_host_reclaimable=None,
+    ):
+        # shared_segments=None exercises the REAL shared-prefix credit gate on
+        # ``PrefixReuseState`` (declined here: the pool budget is unmeasured).
+        # kda_record_pages=0 models a deployment without recurrent state.
+        return _make_prefill_selection_request(
+            None, all_candidates, None, per_node_host_free, num_nodes,
+            chunk_size,
+            per_rank_sequence_free=per_rank_sequence_free,
+            per_node_sequence_free=per_node_sequence_free,
+            per_node_host_reclaimable=per_node_host_reclaimable,
+            kda_record_pages=0,
+            rank_ctx=self.rank_ctx,
+            pool=self.global_batch,
+            prefix_reuse=self._prefix,
+            traj_store=self._traj,
+            prefill_state=self.prefill_state,
+            enable_prefix_cache=self.enable_prefix_cache,
+            pool_enabled=self._pool_mode,
+        )
+
+    def _prefill_candidate_digest(self, candidate_uuids):
+        return _prefill_candidate_digest(
+            None, candidate_uuids, pool=self.global_batch
+        )
+
+    def _reject_unsatisfiable_prefill_requests(
+        self, selection, per_node_host_total, required_pages
+    ):
+        return PrefillPolicy.reject_unsatisfiable_requests(
+            None, selection, per_node_host_total, required_pages,
+            query_book=self.query_book,
+            response_queue=self._response_queue,
+            rank_ctx=self.rank_ctx,
+            pool=self.global_batch,
+            seq_table=self.seq_table,
+            traj_store=self._traj,
+            publish_capacity=self._publish_trajectory_pool_capacity,
+        )
+
+    def _prefill_prefix_pressure(self):
+        """The node leader's pressure read, verbatim from the worker wiring."""
+        coordinator = self.coordinator
+        if not self.enable_prefix_cache or coordinator is None:
+            return (-1, -1, -1)
+        try:
+            stats = coordinator.get_stats()
+            return (
+                int(stats.resident_nodes),
+                int(stats.active_attachments),
+                int(stats.pending_load_entries) + int(stats.pending_load_refs),
+            )
+        except Exception:
+            return (-1, -1, -1)
+
+    def _describe_prefill_admission_blockers(self, selection, totals):
+        if selection is None:
+            return "no admission snapshot"
+        if (
+            totals is None
+            or len(totals) != selection.num_nodes
+            or any(int(value) < 0 for value in totals)
+        ):
+            totals = None
+        return describe_prefill_blockers(selection, total_pages_by_node=totals)
+
+    def _describe_last_prefill_admission(self):
+        return self._describe_prefill_admission_blockers(
+            self.prefill_state.admission_selection,
+            self.prefill_state.admission_totals,
+        )
+
+    def _prefill_admission_guard_state(self):
+        return PrefillPolicy.guard_state(
+            self.prefill_state.admission_state,
+            self.prefill_state.reservation_outcome,
+        )
+
+    def _publish_trajectory_pool_capacity(self):
+        self.published_capacity += 1
+
+    def _trajectory_tokens(self, seq, *, length):
+        raise AssertionError("this fixture does not estimate cached trajectory pages")
+
+    def _emit_prefix_cache_metric(self, *args, **kwargs):
+        raise AssertionError("this fixture disables prefix-cache debug metrics")
+
+    def _prefix_host_resource_fields(self):
+        raise AssertionError("this fixture disables prefix-cache debug metrics")
+
+    # ---- the KV capacity engine seams, driven with this harness's context -- #
+
+    def _retry_prefill_host_capacity_after_reclaim(
+        self, owner_requests, capacity_rows
+    ):
+        return self.kv_engine._retry_prefill_host_capacity_after_reclaim(
+            self._decode_ctx(), owner_requests, capacity_rows
+        )
+
+    def _gather_host_kv_stats_by_node(self, worker_view):
+        return self.kv_engine._gather_host_kv_stats_by_node(
+            self._decode_ctx(), worker_view
+        )
+
+    def _reclaim_host_prefix_pages_for_growth(self, growth_entries, worker_view):
+        return self.kv_engine._reclaim_host_prefix_pages_for_growth(
+            self._decode_ctx(), growth_entries, worker_view
+        )
 
 
 def _need(prompt):
@@ -824,8 +902,8 @@ def test_an_evicted_sequence_larger_than_the_whole_pool_fails_by_name():
     evicted = _seq("re", 0, PROMPT, status=SequenceStatus.EVICTED)
     worker = FakeWorker(
         pool=pool, coordinator=coordinator, slot_limit=8, sequences=[evicted],
+        enable_host_kv_eviction=True,
     )
-    worker.enable_host_kv_eviction = True
 
     with pytest.raises(PrefillAdmissionStalled) as excinfo:
         worker._prepare_prefill_batch()
@@ -1059,7 +1137,7 @@ def test_reserve_reclaim_retries_once_and_rejects_a_partial_reclaim():
     # the retry leaves its outcome untouched.
     assert len(coordinator.calls) == 1
     assert coordinator.evicted_nodes_total == len(unprotected)
-    assert worker._prefill_reservation_outcome is None
+    assert worker.prefill_state.reservation_outcome is None
     assert pool.get_stats().num_free_pages < NEED
 
 
@@ -1153,7 +1231,7 @@ def test_reserve_reclaim_deficit_rows_must_cover_this_node():
     # A row for another node only: a missing row is a broken snapshot, and the
     # leader's failure becomes the named collective error, never a silent
     # zero-page reclaim.
-    with pytest.raises(RuntimeError, match="reserve eviction failed"):
+    with pytest.raises(RuntimeError, match="host_reserve eviction failed"):
         worker._retry_prefill_host_capacity_after_reclaim(
             _owner_requests(1), {1: (NEED, 0)}
         )
@@ -1469,21 +1547,41 @@ def test_any_progress_resets_the_guard(progress):
     assert guard.streak == 2
 
 
+def _generate_loop_source():
+    """The kept orchestrator ``BatchGenWorker.generate`` body, by AST.
+
+    The scheduler loop lives in the pinned public ``generate`` method (not in
+    a Wave 3/4 shell), so the ordering pin below inspects exactly that method's
+    source segment rather than the whole worker file.
+    """
+    source = WORKER.read_text()
+    tree = ast.parse(source)
+    worker_class = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    generate = next(
+        node for node in worker_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == "generate"
+    )
+    return ast.get_source_segment(source, generate)
+
+
 def test_the_default_guard_bound_is_finite_and_wired_into_the_loop():
     assert 0 < PREFILL_NO_PROGRESS_LIMIT <= 1024
-    source = WORKER.read_text()
-    loop = source[source.index("prefill_uuids = self._prepare_prefill_batch()"):]
+    loop = _generate_loop_source()
+    prepare = loop.index("self._prepare_prefill_batch()")
     reserve = loop.index("self._reserve_prefill_host_kv(prefill_uuids)")
     observe = loop.index("self._prefill_progress_guard.observe(")
     config = loop.index("self._config_prefill_for_batch(prefill_uuids)")
-    assert reserve < observe < config
+    assert prepare < reserve < observe < config
 
 
 def _observe(worker, guard, batch):
     """One scheduler-loop guard observation, exactly as the loop wires it."""
     guard.observe(
         admitted=len(batch),
-        live=worker._prefill_admission_live,
+        live=worker.prefill_state.admission_live,
         state=worker._prefill_admission_guard_state(),
         describe=worker._describe_last_prefill_admission,
     )
@@ -1581,14 +1679,14 @@ def test_prefix_pressure_is_not_read_while_the_node_has_live_work():
     )
 
     worker._prepare_prefill_batch()
-    assert worker._prefill_admission_live is True
-    assert worker._prefill_admission_state[5] == ((-1, -1, -1),)
+    assert worker.prefill_state.admission_live is True
+    assert worker.prefill_state.admission_state[5] == ((-1, -1, -1),)
 
     worker.global_batch.remove_sequence("live")
     worker.dist.calls.clear()
     worker._prepare_prefill_batch()
-    assert worker._prefill_admission_live is False
-    assert worker._prefill_admission_state[5] == ((1, 0, 0),)
+    assert worker.prefill_state.admission_live is False
+    assert worker.prefill_state.admission_state[5] == ((1, 0, 0),)
 
 
 def test_a_changed_reservation_outcome_resets_the_streak():
@@ -1604,10 +1702,11 @@ def test_a_changed_reservation_outcome_resets_the_streak():
         _observe(worker, guard, worker._prepare_prefill_batch())
     assert guard.streak == 2
 
-    # _reserve_prefill_host_kv records this when the fresh snapshot rejects.
+    # The reservation transaction records this on PrefillRuntimeState when the
+    # fresh snapshot rejects (PrefillPolicy.reserve_host_kv).
     worker.dist.calls.clear()
     batch = worker._prepare_prefill_batch()
-    worker._prefill_reservation_outcome = "rejected_by_capacity_snapshot"
+    worker.prefill_state.reservation_outcome = "rejected_by_capacity_snapshot"
     _observe(worker, guard, batch)
     assert guard.streak == 1
 
@@ -1615,7 +1714,7 @@ def test_a_changed_reservation_outcome_resets_the_streak():
     # deterministic, not contention, so the bound still applies.
     worker.dist.calls.clear()
     batch = worker._prepare_prefill_batch()
-    worker._prefill_reservation_outcome = "rejected_by_capacity_snapshot"
+    worker.prefill_state.reservation_outcome = "rejected_by_capacity_snapshot"
     _observe(worker, guard, batch)
     assert guard.streak == 2
     assert worker._prefill_admission_guard_state()[-1] == (
@@ -1629,9 +1728,9 @@ def test_prepare_resets_the_reservation_outcome_each_iteration():
         pool=pool, coordinator=FakePrefixCoordinator(pool), slot_limit=0,
         sequences=[_seq("q0", 0, PROMPT)],
     )
-    worker._prefill_reservation_outcome = "committed"
+    worker.prefill_state.reservation_outcome = "committed"
     worker._prepare_prefill_batch()
-    assert worker._prefill_reservation_outcome is None
+    assert worker.prefill_state.reservation_outcome is None
 
 
 def _dead_wave_peer(*, free, total, live, slot_free):
@@ -1674,12 +1773,12 @@ def test_the_guard_verdict_is_the_live_bit_reduced_across_ranks(peer_live):
 
     if peer_live:
         run_two_waves()
-        assert worker._prefill_admission_live is True
+        assert worker.prefill_state.admission_live is True
         assert guard.streak == 0
     else:
         with pytest.raises(PrefillAdmissionNoProgress):
             run_two_waves()
-        assert worker._prefill_admission_live is False
+        assert worker.prefill_state.admission_live is False
 
 
 def test_a_divergent_candidate_digest_raises_by_name():

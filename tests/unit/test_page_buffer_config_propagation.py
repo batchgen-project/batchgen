@@ -5,37 +5,41 @@ and DECISION_FREQUENCY_PAGES as module globals that ``configure_page_buffers``
 rebinds from the worker args when ``BatchGenWorker`` is constructed. A
 ``from batchgen.sequence import INITIAL_GPU_PAGE_BUFFER`` executed at import
 time binds the import-time default instead, so with a non-default
-``--initial-gpu-page-buffer`` the worker's prefill host reservation and the
-sequence's own GPU-load formula would disagree.
+``--initial-gpu-page-buffer`` the prefill host reservation and the sequence's
+own GPU-load formula would disagree.
 
-The worker methods are compiled straight out of ``batchgen_worker.py``'s AST
-onto fakes, with the module-level ``batchgen.sequence`` imports of the real
-worker source executed first, exactly as module import precedes worker
-construction. Nothing here needs CUDA.
+The two consumers are exercised through their real owners —
+``KVCapacityEngine._prefill_host_reservation_plan`` and
+``admission.prefill_selection._make_prefill_selection_request`` — imported at
+module scope, exactly as module import precedes worker construction on a live
+server; the buffers are reconfigured only afterwards, inside each test.
+Nothing here needs CUDA.
 """
 
 import ast
-import copy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
 
 import pytest
-
-from tests.worker.worker_fakes import attach_identity, attach_prefix_state
+import torch
 
 import batchgen.sequence as sequence_module
 from batchgen.sequence import SequenceEntry, configure_page_buffers
-from batchgen.worker.prefill import (
-    PrefillCandidate,
-    PrefillSelectionRequest,
-    compute_prefill_host_reservation,
+from batchgen.worker.admission import prefill_selection
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
 )
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+from batchgen.worker.kv_capacity_state import KVCapacityState
+from batchgen.worker.prefill import compute_prefill_host_reservation
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from tests.worker.worker_fakes import make_rank_context
 
 
 REPO = Path(__file__).resolve().parents[2]
 PACKAGE = REPO / "batchgen"
-WORKER = PACKAGE / "batchgen_worker.py"
 PAGE_BUFFER_NAMES = frozenset({
     "INITIAL_GPU_PAGE_BUFFER",
     "EXTENSION_GPU_PAGE_BUFFER",
@@ -86,52 +90,6 @@ def test_no_module_imports_the_page_buffer_globals_by_value():
     )
 
 
-def _worker_sequence_imports() -> dict:
-    """Run the worker module's own top-level ``batchgen.sequence`` imports."""
-    tree = ast.parse(WORKER.read_text(), filename=str(WORKER))
-    nodes = [
-        copy.deepcopy(node) for node in tree.body
-        if (isinstance(node, ast.ImportFrom)
-            and _imported_module(node, WORKER) == "batchgen.sequence")
-        or (isinstance(node, ast.Import)
-            and any(a.name == "batchgen.sequence" for a in node.names))
-    ]
-    assert nodes, "batchgen_worker.py no longer imports batchgen.sequence"
-    namespace: dict = {}
-    module = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
-    exec(compile(module, str(WORKER), "exec"), namespace)
-    return namespace
-
-
-def _worker_method(name: str, namespace: dict):
-    # A delegated method compiles from the body that actually runs (its
-    # engine/admission-module source, in the worker's shape); every other
-    # name compiles from the worker class as before.
-    from tests.worker_method_source import (
-        delegated_method_names,
-        worker_shaped_method_node,
-    )
-
-    if name in delegated_method_names():
-        method = worker_shaped_method_node(name)
-    else:
-        tree = ast.parse(WORKER.read_text(), filename=str(WORKER))
-        worker = next(
-            node for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-        )
-        method = next(
-            node for node in worker.body
-            if isinstance(node, ast.FunctionDef) and node.name == name
-        )
-    module = ast.fix_missing_locations(
-        ast.Module(body=[copy.deepcopy(method)], type_ignores=[])
-    )
-    namespace.update(Dict=Dict, List=List, Optional=Optional, Tuple=Tuple)
-    exec(compile(module, str(WORKER), "exec"), namespace)
-    return namespace[name]
-
-
 def _sequence() -> SequenceEntry:
     seq = SequenceEntry("a", global_idx=0, prompt_length=100,
                         max_decode_length=8192)
@@ -139,35 +97,70 @@ def _sequence() -> SequenceEntry:
     return seq
 
 
+def _decode_ctx(pool) -> DecodePhaseContext:
+    return DecodePhaseContext(
+        facts=RankFacts(
+            rank=0,
+            world_size=8,
+            local_rank=0,
+            local_world_size=8,
+            rank_ctx=None,
+            attn_tp_size=1,
+            device=torch.device("cpu"),
+            page_size=SequenceEntry.PAGE_SIZE,
+            decision_interval=2,
+            enable_prefix_cache=False,
+            enable_host_kv_eviction=False,
+            host_kv_chunk_size=CHUNK_TOKENS,
+        ),
+        sched=SchedulingState(
+            pool=pool, seq_table=None, trajectories=None, prefix=None
+        ),
+        gpu_kv=None,
+        host_view=None,
+        core_engine=None,
+        gpu_resident=None,
+        prefix_coordinator=None,
+        prefix_runtime=None,
+        chunk_sizer=None,
+    )
+
+
 def test_prefill_host_reservation_uses_the_configured_initial_buffer():
-    namespace = _worker_sequence_imports()  # module import precedes __init__
+    # The engine module was imported at module scope, BEFORE this
+    # reconfiguration — exactly as module import precedes worker construction.
     configure_page_buffers(
         initial_gpu_page_buffer=CONFIGURED_INITIAL,
         extension_gpu_page_buffer=4,
         decision_frequency_pages=2,
     )
-    seen = []
-
-    def recording_reservation(**kwargs):
-        seen.append(kwargs["initial_gpu_page_buffer"])
-        return compute_prefill_host_reservation(**kwargs)
-
-    namespace["compute_prefill_host_reservation"] = recording_reservation
-    plan = _worker_method("_prefill_host_reservation_plan", namespace)
     seq = _sequence()
-    worker = SimpleNamespace(
-        rank=0,
-        enable_prefix_cache=False,
-        _get_effective_chunk_size=lambda: CHUNK_TOKENS,
-        _owns_host_kv=lambda s: True,
-        global_batch=SimpleNamespace(get_sequence=lambda uuid: seq),
+    engine = KVCapacityEngine(KVCapacityState())
+    ctx = _decode_ctx(SimpleNamespace(get_sequence=lambda uuid: seq))
+
+    reservations, owner_requests = engine._prefill_host_reservation_plan(
+        ctx, ["a"], _owns_host_kv=lambda s: True
     )
-    attach_prefix_state(worker, prefix_sequence_states={})
 
-    reservations, owner_requests = plan(worker, ["a"])
-
-    assert seen == [CONFIGURED_INITIAL]
     pages, tokens = reservations["a"]
+    configured = compute_prefill_host_reservation(
+        prompt_length=seq.prompt_length,
+        kv_token_budget=seq.kv_token_budget,
+        page_size=seq.PAGE_SIZE,
+        chunk_size=CHUNK_TOKENS,
+        initial_gpu_page_buffer=CONFIGURED_INITIAL,
+    )
+    stale = compute_prefill_host_reservation(
+        prompt_length=seq.prompt_length,
+        kv_token_budget=seq.kv_token_budget,
+        page_size=seq.PAGE_SIZE,
+        chunk_size=CHUNK_TOKENS,
+        initial_gpu_page_buffer=DEFAULTS["initial_gpu_page_buffer"],
+    )
+    # The two buffer sizes are distinguishable on this sequence, and the
+    # engine computed with the CONFIGURED one, read at use time.
+    assert configured != stale
+    assert (pages, tokens) == configured
     # The host reservation must equal the sequence's own initial-chunk formula,
     # which reads the reconfigured global ...
     assert pages == seq.get_host_pages_for_initial_chunk(CHUNK_TOKENS)
@@ -178,34 +171,31 @@ def test_prefill_host_reservation_uses_the_configured_initial_buffer():
 
 
 def test_prefill_selection_request_uses_the_configured_initial_buffer():
-    namespace = _worker_sequence_imports()
+    # prefill_selection was imported at module scope, before this
+    # reconfiguration; the request must still carry the configured value.
     configure_page_buffers(
         initial_gpu_page_buffer=CONFIGURED_INITIAL,
         extension_gpu_page_buffer=4,
         decision_frequency_pages=2,
     )
-    namespace.update(
-        PrefillCandidate=PrefillCandidate,
-        PrefillSelectionRequest=PrefillSelectionRequest,
-    )
-    make_request = _worker_method("_make_prefill_selection_request", namespace)
     seq = _sequence()
-    worker = SimpleNamespace(
-        _decode_attn_tp_size=lambda: 1,
-        global_batch=SimpleNamespace(get_sequence=lambda uuid: seq),
+
+    request = prefill_selection._make_prefill_selection_request(
+        None,  # ctx: every read is resolved from the owners passed below
+        ["a"],
         # This test is about the page-buffer constant reaching the snapshot,
         # not about shared-prefix credit: report no shared segment so every
         # candidate keeps its standalone reservation.
-        _admission_shared_prefix_segments=lambda uuids: {},
-        # 方案甲: the delegator also resolves the per-sequence KDA record
-        # page constant; this fake models a stateless deployment.
-        _recurrent_record_pages_per_sequence=lambda: 0,
+        {},
+        [1 << 20],
+        num_nodes=1,
+        chunk_size=CHUNK_TOKENS,
+        # 方案甲: a stateless deployment has no per-sequence KDA record pages.
+        kda_record_pages=0,
+        rank_ctx=make_rank_context(rank=0, world_size=8, local_world_size=8),
+        pool=SimpleNamespace(get_sequence=lambda uuid: seq),
+        prefix_reuse=PrefixReuseState(rank=0, world_size=8),
     )
-    attach_identity(worker, rank=0, world_size=8, local_world_size=8)
-    attach_prefix_state(worker, prefix_sequence_states={}, shared_prefix_credit_applied=False)
-
-    request = make_request(worker, ["a"], [1 << 20], num_nodes=1,
-                           chunk_size=CHUNK_TOKENS)
 
     assert request.initial_gpu_page_buffer == CONFIGURED_INITIAL
     assert sequence_module.INITIAL_GPU_PAGE_BUFFER == CONFIGURED_INITIAL

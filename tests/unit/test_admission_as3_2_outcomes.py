@@ -1,90 +1,30 @@
-"""CPU checks for AS3.2 seam outcome copy-back and failure state."""
+"""CPU checks for AS3.2 seam outcome state on KVCapacityEngine and RankSyncEngine."""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import pytest
+import torch
 
-from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.worker.admission.context import WaitOutcome
-from tests.worker_method_source import load_worker_methods
-
-
-_METHODS = load_worker_methods(
-    [
-        "_ensure_async_dma",
-        "_wait_pending_kv_append_tasks",
-        "_sync_decode_moe_rank_counts",
-    ],
-    {},
+import batchgen.worker.rank_sync_engine as rse
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
+    WaitOutcome,
 )
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+from batchgen.worker.rank_sync_engine import RankSyncEngine
 
 
-class _Worker(SimpleNamespace):
-    def _decode_phase_context(self):
-        return "context"
-
-    def _ensure_async_dma(self):
-        return _METHODS["_ensure_async_dma"](self)
-
-
-def test_wait_outcome_uses_single_owner_async_dma_deferred_error_list():
-    outcome = WaitOutcome(3, ("ValueError: failed",))
-    channel = DecodeRoundAsyncChannel()
-
-    class Engine:
-        def _wait_pending_kv_append_tasks(self, ctx, **kwargs):
-            assert ctx == "context"
-            assert kwargs["async_dma"] is channel
-            channel.record_deferred_wait_errors(["ValueError: failed"])
-            return outcome
-
-    worker = _Worker(_kv_capacity_engine=Engine(), _async_dma=channel)
-    method = _METHODS["_wait_pending_kv_append_tasks"]
-
-    assert method(worker, defer_errors=True) == 3
-    assert channel.deferred_kv_append_wait_errors == ("ValueError: failed",)
-    assert not hasattr(worker, "_deferred_kv_append_wait_errors")
-
-
-def test_sync_decode_moe_rank_counts_forwards_the_single_owner_decode_state():
-    state = object()
-
-    class Engine:
-        def sync_decode_moe_rank_counts(self, ctx, batch, *, reason, decode_state):
-            assert ctx == "context"
-            assert batch == [1, 2, 3, 4]
-            assert reason == "test"
-            assert decode_state is state
-            return 7
-
-    worker = _Worker(_rank_sync_engine=Engine(), _decode_state=state)
-    assert _METHODS["_sync_decode_moe_rank_counts"](worker, [1, 2, 3, 4], reason="test") == 7
-    assert not hasattr(worker, "_current_decode_max_rank_batch_size")
-
-
-def test_rank_sync_mutates_decode_runtime_state_directly(monkeypatch):
-    import torch
-    import batchgen.worker.rank_sync_engine as rse
-    from batchgen.worker.admission.context import (
-        DecodePhaseContext,
-        RankFacts,
-        SchedulingState,
-    )
-    from batchgen.worker.decode_state import DecodeRuntimeState
-    from batchgen.worker.rank_sync_engine import RankSyncEngine
-
-    def fake_all_gather(out, local):
-        out.copy_(torch.tensor([int(local.item()), 7], dtype=torch.int64))
-
-    monkeypatch.setattr(rse.dist, "all_gather_into_tensor", fake_all_gather)
-    state = DecodeRuntimeState()
-    assert state.decode_all_rank_counts is None
-    ctx = DecodePhaseContext(
+def _make_ctx(*, rank: int = 0, world_size: int = 2) -> DecodePhaseContext:
+    return DecodePhaseContext(
         facts=RankFacts(
-            rank=0,
-            world_size=2,
-            local_rank=0,
-            local_world_size=2,
+            rank=rank,
+            world_size=world_size,
+            local_rank=rank,
+            local_world_size=world_size,
             rank_ctx=None,
             attn_tp_size=1,
             device=torch.device("cpu"),
@@ -104,10 +44,87 @@ def test_rank_sync_mutates_decode_runtime_state_directly(monkeypatch):
         chunk_sizer=None,
         parallel_manager=None,
     )
+
+
+class _OkTask:
+    def wait(self) -> None:
+        return None
+
+
+class _FailingTask:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def wait(self) -> None:
+        raise self._exc
+
+
+def test_wait_outcome_uses_single_owner_async_dma_deferred_error_list():
+    channel = DecodeRoundAsyncChannel()
+    channel.record_kv_append(_OkTask(), "t0")
+    channel.record_kv_append(_FailingTask(ValueError("failed")), "t1")
+    channel.record_kv_append(_OkTask(), "t2")
+
+    engine = KVCapacityEngine(async_dma=channel)
+    ctx = _make_ctx(rank=0, world_size=1)
+
+    outcome = engine._wait_pending_kv_append_tasks(
+        ctx,
+        defer_errors=True,
+        device_sync=False,
+        async_dma=channel,
+    )
+
+    assert outcome == WaitOutcome(3, ("ValueError: failed",))
+    assert channel.deferred_kv_append_wait_errors == ("ValueError: failed",)
+    assert channel.pending_kv_append_tasks == ()
+    assert channel.pending_kv_append_tensors == ()
+
+    # Subsequent non-deferred drain raises and consumes the deferred errors.
+    with pytest.raises(RuntimeError, match="ValueError: failed"):
+        engine._wait_pending_kv_append_tasks(
+            ctx,
+            defer_errors=False,
+            device_sync=False,
+            async_dma=channel,
+        )
+    assert channel.deferred_kv_append_wait_errors == ()
+
+
+def test_sync_decode_moe_rank_counts_updates_single_owner_decode_state_single_rank(
+    monkeypatch,
+):
+    def fake_all_gather(out, local):
+        out.copy_(local.expand_as(out))
+
+    monkeypatch.setattr(rse.dist, "all_gather_into_tensor", fake_all_gather)
+    state = DecodeRuntimeState()
+    ctx = _make_ctx(rank=0, world_size=1)
     engine = RankSyncEngine()
+
+    max_bs = engine.sync_decode_moe_rank_counts(
+        ctx, [1, 2, 3, 4], reason="test", decode_state=state
+    )
+
+    assert max_bs == 4
+    assert state.current_decode_local_batch_size == 4
+    assert state.current_decode_max_rank_batch_size == 4
+
+
+def test_rank_sync_mutates_decode_runtime_state_directly(monkeypatch):
+    def fake_all_gather(out, local):
+        out.copy_(torch.tensor([int(local.item()), 7], dtype=torch.int64))
+
+    monkeypatch.setattr(rse.dist, "all_gather_into_tensor", fake_all_gather)
+    state = DecodeRuntimeState()
+    assert state.decode_all_rank_counts is None
+    ctx = _make_ctx(rank=0, world_size=2)
+    engine = RankSyncEngine()
+
     max_bs = engine.sync_decode_moe_rank_counts(
         ctx, [1, 2, 3, 4], reason="decode_entry", decode_state=state
     )
+
     assert max_bs == 7
     assert isinstance(state.decode_local_count_tensor, torch.Tensor)
     assert isinstance(state.decode_all_rank_counts, torch.Tensor)

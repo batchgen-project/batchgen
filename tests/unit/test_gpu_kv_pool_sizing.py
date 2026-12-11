@@ -15,8 +15,9 @@ the measurement saw, and the same number every round), the headroom being the
 only free remainder, and the fail-loud paths.
 
 Torch-free by construction: ``batchgen.worker.kv_manager`` imports no torch,
-and the two worker methods are extracted from the worker source and executed
-against fake ``torch``/``dist``/``logging`` modules (the pattern of
+and the two ``KVCapacityEngine`` methods are compiled from their real engine
+source (``tests/kv_capacity_source.py``) and executed against fake
+``torch``/``dist``/``logging`` modules (the pattern of
 tests/unit/test_phase_memory_ledger.py), so the real sizing code runs on a
 plain CPU host.
 """
@@ -24,9 +25,6 @@ plain CPU host.
 from __future__ import annotations
 
 import ast
-import functools
-from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -35,7 +33,6 @@ from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.kv_manager import GPU_KV_POOL_HEADROOM_GB, KVCacheManager
 from batchgen.worker.kv_plan import provisional_pool_gb
 from tests.kv_capacity_source import load_kv_capacity, method_node
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
 
 _KV = load_kv_capacity()
 
@@ -169,32 +166,8 @@ def test_cached_pool_that_no_longer_fits_fails_loud_with_the_shortfall():
 
 
 # ---------------------------------------------------------------------------
-# The worker methods, executed against fake torch / dist / logging
+# The KVCapacityEngine methods, executed against fake torch / dist / logging
 # ---------------------------------------------------------------------------
-
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
-
-
-@functools.lru_cache(maxsize=1)
-def _worker_class():
-    tree = ast.parse(WORKER.read_text())
-    return next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-
-
-@functools.lru_cache(maxsize=8)
-def _method(name):
-    # S10a: the pool sizing runs in KVCapacityEngine (worker delegates).
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
-    return next(
-        node
-        for node in _worker_class().body
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    )
 
 
 class _Recorder:

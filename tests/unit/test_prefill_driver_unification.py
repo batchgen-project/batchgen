@@ -6,7 +6,9 @@ driver (``PrefillEngine._prefill_prepacked_pool``) drive the one
 batch assembly, model-state binding, token selection, trace emission and
 metrics.
 
-CPU-only: no CUDA, no native batchgen import.
+CPU-only: the REAL ``batchgen.worker.prefill_engine.PrefillEngine`` is
+imported directly (the tests/unit conftest stubs Triton and the native
+loader); no AST compilation, no native call ever runs.
 """
 
 from __future__ import annotations
@@ -20,8 +22,8 @@ import pytest
 torch = pytest.importorskip("torch")
 import torch.nn as nn  # noqa: E402
 
+from batchgen.worker.prefill_engine import PrefillEngine
 from batchgen.worker.rank_context import RankContext
-from tests.prefill_source import load_prefill
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
@@ -126,7 +128,7 @@ def test_the_drivers_hand_the_pass_their_own_seams():
 
 
 # --------------------------------------------------------------------------- #
-#  (2) runtime oracles on the real pass (compiled via prefill_source, CPU)
+#  (2) runtime oracles on the real pass (real PrefillEngine import, CPU)
 # --------------------------------------------------------------------------- #
 
 
@@ -188,8 +190,7 @@ def _fake_engine(
     if gather is not None:
         manager.gather_prefill_last_token_hidden = gather
 
-    ns = load_prefill({"torch": torch})
-    engine = ns["PrefillEngine"](
+    engine = PrefillEngine(
         model=SimpleNamespace(model=inner, lm_head=SimpleNamespace(weight=lm_weight)),
         parallel_manager=manager,
         rank_ctx=RankContext(

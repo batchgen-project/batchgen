@@ -15,14 +15,16 @@ from batchgen.parallel_declaration import (
     UnsupportedLayoutError,
     check_built_layout_is_planned,
     check_planned_server_layout,
+    check_requested_group_sizes,
     replicated_prefill_world_ep_decode,
+    resolve_server_layout,
     server_layout_from_declaration,
 )
 from batchgen.parallel_declaration import (
     planned_resident_experts,
     replicated_prefill_world_ep_decode_layout,
 )
-from tests.worker_method_source import load_worker_methods
+from batchgen.worker.phase_runtime import PhaseRuntime
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODELS = ROOT / "batchgen" / "models"
@@ -260,81 +262,68 @@ def test_a_manager_built_for_another_layout_is_refused_with_both_named():
     assert "planned" in str(error.value) and "ep8:partial" in str(error.value)
 
 
-def _worker(planned, declared):
+# The worker's `_check_planned_server_layout` / `_check_requested_group_sizes`
+# / `_resolve_server_layout` shells are retired with the Wave 3/4 strip. The
+# construction seam they composed is pinned here on its real owners instead:
+# `batchgen.parallel_declaration` performs every check, and the adopted layout
+# lives on `PhaseRuntime.server_layout` (the one object every later group-width
+# reader takes it from).
+
+
+def _requested(**flags):
+    base = dict(
+        prefill_attention_tp=None,
+        prefill_moe_ep=None,
+        decode_attention_tp=None,
+        decode_moe_ep=None,
+    )
+    base.update(flags)
+    return {
+        ("prefill", "attention"): base["prefill_attention_tp"],
+        ("prefill", "moe"): base["prefill_moe_ep"],
+        ("decode", "attention"): base["decode_attention_tp"],
+        ("decode", "moe"): base["decode_moe_ep"],
+    }
+
+
+def _built_manager(declared):
     return SimpleNamespace(
-        world_size=8,
-        engine_config=SimpleNamespace(
-            Basic_Config=SimpleNamespace(server_layout=planned)
-        ),
-        parallel_manager=SimpleNamespace(
-            parallel_declaration=lambda graph_state=None: declared.declaration()
-        ),
-        _server_layout=None,
-        args=SimpleNamespace(
-            prefill_attention_tp=None,
-            prefill_moe_ep=None,
-            decode_attention_tp=None,
-            decode_moe_ep=None,
-        ),
+        parallel_declaration=lambda graph_state=None: declared.declaration()
     )
-
-
-def _layout_methods():
-    return load_worker_methods(
-        [
-            "_check_planned_server_layout",
-            "_check_requested_group_sizes",
-            "_resolve_server_layout",
-        ],
-        {},
-    )
-
-
-def _bind_flag_check(worker, methods):
-    worker._check_requested_group_sizes = lambda model, layout: methods[
-        "_check_requested_group_sizes"
-    ](worker, model, layout)
 
 
 def test_the_worker_takes_the_planned_layout_before_the_manager_exists():
-    methods = _layout_methods()
+    # Both construction-time checks take only the manager CLASS and the
+    # planned layout — nothing built exists yet — and the checked layout is
+    # then the PhaseRuntime's server layout, by identity.
     planned = replicated_prefill_world_ep_decode_layout(8, decode_moe_fully_resident=True)
-    worker = _worker(planned, planned)
-    _bind_flag_check(worker, methods)
-    del worker.parallel_manager  # nothing is built yet
-    methods["_check_planned_server_layout"](worker, _Manager)
-    assert worker._server_layout is planned
+    check_planned_server_layout(_Manager, planned, 8)
+    check_requested_group_sizes(_Manager.__name__, planned, _requested())
+    runtime = PhaseRuntime()
+    runtime.update_phase_state(server_layout=planned)
+    assert runtime.server_layout is planned
 
 
 def test_a_launch_flag_is_checked_against_the_planned_layout_before_the_build():
-    methods = _layout_methods()
     planned = replicated_prefill_world_ep_decode_layout(8, decode_moe_fully_resident=True)
-    worker = _worker(planned, planned)
-    _bind_flag_check(worker, methods)
-    del worker.parallel_manager  # nothing is built yet
-    worker.args.decode_moe_ep = 8
-    methods["_check_planned_server_layout"](worker, _Manager)
-    worker.args.decode_attention_tp = 8
+    check_requested_group_sizes(
+        _Manager.__name__, planned, _requested(decode_moe_ep=8)
+    )
     with pytest.raises(ParallelDeclarationError, match="--decode-attention-tp"):
-        methods["_check_planned_server_layout"](worker, _Manager)
+        check_requested_group_sizes(
+            _Manager.__name__, planned, _requested(decode_attention_tp=8)
+        )
 
 
 def test_the_worker_refuses_a_manager_built_for_another_layout():
-    methods = _layout_methods()
     planned = replicated_prefill_world_ep_decode_layout(8, decode_moe_fully_resident=True)
     other = replicated_prefill_world_ep_decode_layout(8, decode_moe_fully_resident=False)
-    worker = _worker(planned, other)
-    _bind_flag_check(worker, methods)
-    methods["_check_planned_server_layout"](worker, _Manager)
+    built, _ = resolve_server_layout(_built_manager(other), 8)
     with pytest.raises(ParallelDeclarationError, match="another layout than the planned"):
-        methods["_resolve_server_layout"](worker)
-    worker = _worker(planned, planned)
-    _bind_flag_check(worker, methods)
-    methods["_check_planned_server_layout"](worker, _Manager)
-    methods["_resolve_server_layout"](worker)
-    assert worker._server_layout == server_layout_from_declaration(
-        planned.declaration(), 8
-    )
+        check_built_layout_is_planned("M", planned, built)
+    built, _ = resolve_server_layout(_built_manager(planned), 8)
+    check_built_layout_is_planned("M", planned, built)
+    assert built == server_layout_from_declaration(planned.declaration(), 8)
 
 
 def _assigns_server_layout(path: pathlib.Path) -> bool:
@@ -354,7 +343,7 @@ def test_every_family_with_an_implemented_table_plans_its_layout():
         for path in MODELS.rglob("Parallel_Strategy_Manager.py")
         if "SUPPORTED_LAYOUTS" in path.read_text()
     )
-    assert len(families) == 7
+    assert len(families) == 8
     missing = [
         str(family.relative_to(MODELS))
         for family in families

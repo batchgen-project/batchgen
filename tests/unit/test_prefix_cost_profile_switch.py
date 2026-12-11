@@ -10,9 +10,7 @@ for the other arm.
 """
 
 import ast
-import functools
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -21,12 +19,12 @@ from batchgen.prefix_reuse.executor_cost import (
     PROFILES,
     find_executor_cost_profile,
 )
+from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from tests.prefill_source import load_prefill
 
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+INTAKE = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "admission" / "intake.py"
 ENGINE = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "prefill_engine.py"
 
 K3_MODEL = "moonshotai/Kimi-Linear-48B-A3B-Instruct"
@@ -36,30 +34,12 @@ WORLD = 16
 G = 8
 
 
-@functools.lru_cache(maxsize=1)
-def _worker_class():
-    tree = ast.parse(WORKER.read_text())
-    return next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-
-
-def _method_ast(name):
-    return next(
-        node
-        for node in _worker_class().body
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    )
-
-
-def _engine_method_ast(name):
-    tree = ast.parse(ENGINE.read_text())
+def _class_method_ast(path, class_name, name):
+    tree = ast.parse(path.read_text())
     klass = next(
         node
         for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine"
+        if isinstance(node, ast.ClassDef) and node.name == class_name
     )
     return next(
         node
@@ -68,12 +48,8 @@ def _engine_method_ast(name):
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _engine_ns():
-    return load_prefill({
-        "torch": torch,
-        "logging": SimpleNamespace(info=lambda *a, **k: None),
-    })
+def _engine_method_ast(name):
+    return _class_method_ast(ENGINE, "PrefillEngine", name)
 
 
 class _Props:
@@ -82,8 +58,7 @@ class _Props:
 
 
 def _engine(*, model=K3_MODEL, world=WORLD, group=G, cost_profile="on"):
-    ns = _engine_ns()
-    cfg = ns["PrefillDeploymentConfig"](
+    cfg = PrefillDeploymentConfig(
         model_name=model,
         prefix_rank_cost_profile=cost_profile,
     )
@@ -95,7 +70,7 @@ def _engine(*, model=K3_MODEL, world=WORLD, group=G, cost_profile="on"):
         local_world_size=min(8, world),
         decode_group_size=group,
     )
-    return ns["PrefillEngine"](
+    return PrefillEngine(
         config=cfg,
         prefix_reuse=prefix_reuse,
         rank_ctx=rank_ctx,
@@ -243,18 +218,20 @@ def test_a_deployment_without_an_entry_falls_back_on_both_arms():
 
 
 @pytest.mark.parametrize(
-    "method",
+    "method,kwarg",
     [
-        "_pack_decode_dp_groups_for_sharing",
-        "_assign_ranks_for_prefix_sharing",
+        ("pack_decode_dp_groups_for_sharing", "profile"),
+        ("assign_ranks_for_prefix_sharing", "get_cost_profile"),
     ],
 )
-def test_both_packer_call_sites_pass_the_server_arm(method):
-    body = ast.unparse(_method_ast(method))
-    assert (
-        "self._cached_prefix_rank_cost_profile("
-        "self._prefix_rank_cost_profile_disabled(seqs))"
-    ) in body
+def test_both_packer_call_sites_pass_the_server_arm(method, kwarg):
+    node = _class_method_ast(INTAKE, "IntakePolicy", method)
+    kwonly = {arg.arg for arg in node.args.kwonlyargs}
+    assert kwarg in kwonly
+    body = ast.unparse(node)
+    assert "prefix_rank_cost_profile" not in body
+    disabled_body = ast.unparse(_engine_method_ast("_prefix_rank_cost_profile_disabled"))
+    assert "self._config.prefix_rank_cost_profile" in disabled_body
 
 
 def test_the_cache_is_keyed_and_never_a_single_attribute():

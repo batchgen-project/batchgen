@@ -1,10 +1,16 @@
-"""CPU checks for the frozen decode admission context."""
+"""CPU checks for the frozen decode admission context.
+
+The worker-side AST builder lift is retired with the Wave 3/4 shells: the
+context is now pinned directly on the real ``batchgen.worker.admission.context``
+types. The original invariant — the built context is a frozen snapshot that
+captures state objects only, never the worker or a bound worker method — is
+restated at the engine level as: the three context types are frozen
+dataclasses with a pinned field inventory and no behaviour of their own.
+"""
 
 from __future__ import annotations
 
 import dataclasses
-import inspect
-from types import SimpleNamespace
 
 import pytest
 
@@ -14,63 +20,46 @@ from batchgen.worker.admission.context import (
     SchedulingState,
 )
 from batchgen.worker.gpu_residency import GpuResidencySet
-from tests.worker_method_source import load_worker_methods
 
 
-_build_context = load_worker_methods(
-    ["_build_decode_phase_context"],
-    {
-        "DecodePhaseContext": DecodePhaseContext,
-        "RankFacts": RankFacts,
-        "SchedulingState": SchedulingState,
-    },
-)["_build_decode_phase_context"]
+def _make_context(**overrides) -> DecodePhaseContext:
+    """A real context built from distinct plain state objects."""
+    values = dict(
+        facts=RankFacts(
+            rank=2,
+            world_size=4,
+            local_rank=0,
+            local_world_size=2,
+            rank_ctx=None,
+            attn_tp_size=2,
+            device="cpu",
+            page_size=64,
+            decision_interval=128,
+            enable_prefix_cache=True,
+            enable_host_kv_eviction=True,
+            host_kv_chunk_size=256,
+        ),
+        sched=SchedulingState(
+            pool=object(),
+            seq_table=object(),
+            trajectories=object(),
+            prefix=object(),
+        ),
+        gpu_kv=object(),
+        host_view=object(),
+        core_engine=object(),
+        gpu_resident=GpuResidencySet(),
+        prefix_coordinator=object(),
+        prefix_runtime=object(),
+        chunk_sizer=None,
+        parallel_manager=object(),
+    )
+    values.update(overrides)
+    return DecodePhaseContext(**values)
 
 
-class _Worker:
-    rank = 2
-    world_size = 4
-    local_rank = 0
-    local_world_size = 2
-    rank_ctx = SimpleNamespace()
-    torch_device = "cpu"
-    PAGE_SIZE = 64
-    DECISION_INTERVAL = 128
-    enable_prefix_cache = True
-    enable_host_kv_eviction = True
-    host_kv_chunk_size = 256
-    prefix_cache_debug_stats = False
-    _kv_stats_native = True
-    _kv_stats_compare = False
-    shared_prefix_admission = True
-    global_batch = object()
-    seq_table = object()
-    _traj = object()
-    _prefix = object()
-    gpu_paged_kv_cache_manager = object()
-    host_paged_kv_worker_view = object()
-    core_engine = object()
-    _sequences_with_gpu_kv = GpuResidencySet()
-    prefix_cache_coordinator = object()
-    prefix_cache_runtime_config = object()
-    adaptive_chunk_sizer = None
-    parallel_manager = SimpleNamespace(attn_tp_size=2)
-
-    def _decode_attn_tp_size(self):
-        return self.parallel_manager.attn_tp_size
-
-
-def _all_field_values(value):
-    if dataclasses.is_dataclass(value):
-        for field in dataclasses.fields(value):
-            field_value = getattr(value, field.name)
-            yield field_value
-            yield from _all_field_values(field_value)
-
-
-def test_context_is_frozen_and_does_not_capture_worker_or_bound_methods():
-    worker = _Worker()
-    context = _build_context(worker)
+def test_context_types_are_frozen():
+    context = _make_context()
 
     assert isinstance(context, DecodePhaseContext)
     assert isinstance(context.facts, RankFacts)
@@ -84,29 +73,85 @@ def test_context_is_frozen_and_does_not_capture_worker_or_bound_methods():
         with pytest.raises(dataclasses.FrozenInstanceError):
             instance.__setattr__(dataclasses.fields(dataclass_type)[0].name, None)
 
-    for value in _all_field_values(context):
-        assert value is not worker
-        assert not (inspect.ismethod(value) and value.__self__ is worker)
+
+def test_context_types_hold_state_only_and_pin_their_field_inventory():
+    """The context carries state objects only, never a bound worker method.
+
+    The retired worker builder was pinned not to capture the worker or its
+    bound methods; the engine-level equivalent is that the frozen types
+    declare no behaviour of their own and their field inventories are exact.
+    """
+    for dataclass_type in (RankFacts, SchedulingState, DecodePhaseContext):
+        behaviour = [
+            name
+            for name, value in vars(dataclass_type).items()
+            if callable(value) and not name.startswith("__")
+        ]
+        assert behaviour == [], (
+            f"{dataclass_type.__name__} must hold state only; the decode "
+            f"engines own the behaviour, found {behaviour}"
+        )
+
+    assert tuple(f.name for f in dataclasses.fields(RankFacts)) == (
+        "rank",
+        "world_size",
+        "local_rank",
+        "local_world_size",
+        "rank_ctx",
+        "attn_tp_size",
+        "device",
+        "page_size",
+        "decision_interval",
+        "enable_prefix_cache",
+        "enable_host_kv_eviction",
+        "host_kv_chunk_size",
+        "prefix_cache_debug_stats",
+        "shared_prefix_admission",
+    )
+    assert tuple(f.name for f in dataclasses.fields(SchedulingState)) == (
+        "pool",
+        "seq_table",
+        "trajectories",
+        "prefix",
+    )
+    assert tuple(f.name for f in dataclasses.fields(DecodePhaseContext)) == (
+        "facts",
+        "sched",
+        "gpu_kv",
+        "host_view",
+        "core_engine",
+        "gpu_resident",
+        "prefix_coordinator",
+        "prefix_runtime",
+        "chunk_sizer",
+        "parallel_manager",
+        "host_view_aux",
+    )
 
 
 def test_context_carries_the_auxiliary_host_view():
     """The Host page release reads the auxiliary region from the context."""
-    worker = _Worker()
-    assert _build_context(worker).host_view_aux is None
-    worker.host_paged_kv_worker_view_aux = object()
-    assert _build_context(worker).host_view_aux is worker.host_paged_kv_worker_view_aux
+    assert _make_context().host_view_aux is None
+    aux = object()
+    assert _make_context(host_view_aux=aux).host_view_aux is aux
 
 
 def test_context_carries_the_prefix_state_object():
     """The pool-segment release reads the prefix-reuse state from the context."""
-    worker = _Worker()
-    context = _build_context(worker)
-    assert context.sched.prefix is worker._prefix
+    prefix = object()
+    context = _make_context(
+        sched=SchedulingState(
+            pool=object(), seq_table=object(), trajectories=object(), prefix=prefix
+        )
+    )
+    assert context.sched.prefix is prefix
 
 
 def test_context_has_no_legacy_kv_stats_dual_path_flags():
     """K9 single canonical path: legacy KV_STATS_NATIVE/COMPARE flags are retired."""
-    worker = _Worker()
-    context = _build_context(worker)
+    field_names = {f.name for f in dataclasses.fields(RankFacts)}
+    assert "kv_stats_native" not in field_names
+    assert "kv_stats_compare" not in field_names
+    context = _make_context()
     assert not hasattr(context.facts, "kv_stats_native")
     assert not hasattr(context.facts, "kv_stats_compare")

@@ -2,37 +2,42 @@
 
 The decode admission context is built exactly ONCE per decode phase, at
 decode-phase entry in ``generate`` (after the wave's GPU KV pool init), held
-for the whole phase, and dropped on every path out. ``_decode_phase_context``
-returns the held context inside a phase and a fresh frozen snapshot outside
-one — outside a phase every context field is setup-stable, so a per-call
-build is correct there.
+for the whole phase, and dropped on every path out. ``PhaseRuntime`` is the
+single-writer owner of the held context: ``enter_decode_phase`` pins the one
+frozen snapshot, ``decode_phase_context`` returns the held context inside a
+phase and builds a fresh frozen snapshot outside one — outside a phase every
+context field is setup-stable, so a per-call build is correct there.
 
 Covered here:
 
-* executable: a simulated decode phase builds the context exactly once, every
-  in-phase read returns THE held object, and a field reassigned on the worker
-  mid-phase does NOT leak into the held context (no silent rebuild);
+* executable, on the real ``PhaseRuntime``: a decode phase builds the context
+  exactly once, every in-phase read returns THE held object, and a source
+  field reassigned mid-phase does NOT leak into the held context (no silent
+  rebuild);
 * executable: the exit bracket drops the context, after which an out-of-phase
-  read builds fresh; a nested entry raises by name;
-* executable: ``_bind_gpu_paged_kv_manager`` — the one post-setup
-  reassignment point of a context field — refuses to rebind while a
-  decode-phase context is held;
-* source-level: ``generate`` enters the bracket once per decode wave, after
-  ``_init_gpu_kv_with_actual_size``, and the whole remainder of the wave sits
-  in a ``try`` whose ``finally`` is exactly the exit bracket (so completion
-  break, cohort-shutdown break, watermark break, loop-back and exceptions all
-  drop it);
-* source-level: the brackets have no other call site, the builder is reached
-  only through the brackets/accessor, and ``decoding_continuous`` refuses to
-  run with no held context.
+  read builds fresh; a nested entry raises by name; entering with no context
+  is refused;
+* executable: ``assert_gpu_kv_rebind_allowed`` — the guard on the one
+  post-setup reassignment point of a context field — refuses a held
+  decode-phase context, and ``KVCapacityEngine._bind_gpu_paged_kv_manager``
+  (the real bind) writes the pool into ``KVCapacityState`` and the core
+  engine once the guard passes;
+* source-level on the kept orchestrator ``generate``: each decode wave enters
+  the bracket once, after ``prepare_decode_wave_model_and_kv`` (which runs
+  ``_init_gpu_kv_with_actual_size``), and the whole remainder of the wave
+  sits in a ``try`` whose ``finally`` is exactly the exit bracket (so
+  completion break, cohort-shutdown break, watermark break, loop-back and
+  exceptions all drop it);
+* source-level: the brackets have no other call site, the held context is
+  written by nobody but ``PhaseRuntime``, and ``decoding_continuous`` refuses
+  to run with no held context.
 """
 
 from __future__ import annotations
 
 import ast
 import pathlib
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,145 +47,138 @@ from batchgen.worker.admission.context import (
     SchedulingState,
 )
 from batchgen.worker.gpu_residency import GpuResidencySet
-from batchgen.worker.phase_runtime import PhaseRuntime
-from tests.kv_capacity_source import load_kv_capacity
-from tests.worker_method_source import WORKER_CLASS, WORKER_SOURCE, load_worker_methods
-
-_METHODS = load_worker_methods(
-    [
-        "_ensure_phase_runtime",
-        "_build_decode_phase_context",
-        "_decode_phase_context",
-        "_enter_decode_phase_context",
-        "_exit_decode_phase_context",
-    ],
-    {
-        "DecodePhaseContext": DecodePhaseContext,
-        "RankFacts": RankFacts,
-        "SchedulingState": SchedulingState,
-    },
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+from batchgen.worker.kv_capacity_state import KVCapacityState
+from batchgen.worker.phase_runtime import (
+    PhaseRuntime,
+    assert_decode_phase_active,
+    assert_gpu_kv_rebind_allowed,
 )
 
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORKER_SOURCE = ROOT / "batchgen" / "batchgen_worker.py"
 
-class _Worker:
-    rank = 2
-    world_size = 4
-    local_rank = 0
-    local_world_size = 2
-    rank_ctx = SimpleNamespace()
-    torch_device = "cpu"
-    PAGE_SIZE = 64
-    DECISION_INTERVAL = 128
-    enable_prefix_cache = True
-    enable_host_kv_eviction = True
-    host_kv_chunk_size = 256
-    prefix_cache_debug_stats = False
-    _kv_stats_native = True
-    _kv_stats_compare = False
-    shared_prefix_admission = True
+
+class _PhaseDriver:
+    """The worker's decode-phase bracket pattern on the real ``PhaseRuntime``.
+
+    ``_build`` snapshots this driver's mutable fields into a real frozen
+    ``DecodePhaseContext`` — the shape of the builder ``generate`` hands to
+    ``enter_decode_phase`` — with a call counter, so the once-per-phase and
+    no-silent-rebuild invariants are observable.
+    """
 
     def __init__(self):
-        self.global_batch = object()
-        self.seq_table = object()
-        self._traj = object()
-        self._prefix = object()
+        self.runtime = PhaseRuntime()
         self.gpu_paged_kv_cache_manager = object()
-        self.host_paged_kv_worker_view = object()
-        self.core_engine = object()
-        self._sequences_with_gpu_kv = GpuResidencySet()
-        self.prefix_cache_coordinator = object()
-        self.prefix_cache_runtime_config = object()
-        self.adaptive_chunk_sizer = None
-        self.parallel_manager = SimpleNamespace(attn_tp_size=2)
-        self._phase_runtime = PhaseRuntime()
         self.build_count = 0
-        # The lifted methods are plain functions; instance attributes make
-        # `self._build_decode_phase_context()` resolve to the real compiled
-        # builder (with a call counter) exactly as on the worker.
-        self._build_decode_phase_context = self._counted_build
-        self._decode_attn_tp_size = lambda: self.parallel_manager.attn_tp_size
 
-    def _ensure_phase_runtime(self):
-        return _METHODS["_ensure_phase_runtime"](self)
-
-    @property
-    def _held_decode_phase_context(self):
-        return self._phase_runtime.held_decode_phase_context
-
-    def _counted_build(self):
+    def _build(self) -> DecodePhaseContext:
         self.build_count += 1
-        return _METHODS["_build_decode_phase_context"](self)
+        return DecodePhaseContext(
+            facts=RankFacts(
+                rank=2,
+                world_size=4,
+                local_rank=0,
+                local_world_size=2,
+                rank_ctx=None,
+                attn_tp_size=2,
+                device="cpu",
+                page_size=64,
+                decision_interval=128,
+                enable_prefix_cache=True,
+                enable_host_kv_eviction=True,
+                host_kv_chunk_size=256,
+            ),
+            sched=SchedulingState(
+                pool=object(),
+                seq_table=object(),
+                trajectories=object(),
+                prefix=object(),
+            ),
+            gpu_kv=self.gpu_paged_kv_cache_manager,
+            host_view=object(),
+            core_engine=object(),
+            gpu_resident=GpuResidencySet(),
+            prefix_coordinator=object(),
+            prefix_runtime=object(),
+            chunk_sizer=None,
+            parallel_manager=SimpleNamespace(attn_tp_size=2),
+        )
 
     def enter(self):
-        return _METHODS["_enter_decode_phase_context"](self)
+        return self.runtime.enter_decode_phase(self._build(), rank=2)
 
     def exit(self):
-        return _METHODS["_exit_decode_phase_context"](self)
+        self.runtime.exit_decode_phase()
 
     def context(self):
-        return _METHODS["_decode_phase_context"](self)
+        return self.runtime.decode_phase_context(self._build)
+
+    @property
+    def held(self):
+        return self.runtime.held_decode_phase_context
 
 
 def test_a_decode_phase_builds_the_context_exactly_once():
-    worker = _Worker()
-    worker.enter()
-    held = worker._held_decode_phase_context
+    driver = _PhaseDriver()
+    driver.enter()
+    held = driver.held
     assert isinstance(held, DecodePhaseContext)
-    reads = [worker.context() for _ in range(5)]
+    reads = [driver.context() for _ in range(5)]
     assert all(ctx is held for ctx in reads)
-    assert worker.build_count == 1
+    assert driver.build_count == 1
 
 
 def test_a_mid_phase_field_reassignment_does_not_fork_the_phase():
     """Inside the phase the held context wins; no silent rebuild per call."""
-    worker = _Worker()
-    original_manager = worker.gpu_paged_kv_cache_manager
-    worker.enter()
-    worker.gpu_paged_kv_cache_manager = object()
-    ctx = worker.context()
+    driver = _PhaseDriver()
+    original_manager = driver.gpu_paged_kv_cache_manager
+    driver.enter()
+    driver.gpu_paged_kv_cache_manager = object()
+    ctx = driver.context()
     assert ctx.gpu_kv is original_manager
-    assert worker.build_count == 1
+    assert driver.build_count == 1
 
 
 def test_exit_drops_the_context_and_out_of_phase_reads_build_fresh():
-    worker = _Worker()
-    worker.enter()
-    held = worker.context()
-    worker.exit()
-    assert worker._held_decode_phase_context is None
-    # Out of a decode phase each call snapshots fresh worker state.
-    fresh = worker.context()
+    driver = _PhaseDriver()
+    driver.enter()
+    held = driver.context()
+    driver.exit()
+    assert driver.held is None
+    # Out of a decode phase each call snapshots fresh state.
+    fresh = driver.context()
     assert fresh is not held
-    assert worker.build_count == 2
+    assert driver.build_count == 2
     # Exit is the drop on EVERY path out, so a second drop is a no-op.
-    worker.exit()
-    assert worker._held_decode_phase_context is None
+    driver.exit()
+    assert driver.held is None
 
 
 def test_a_nested_decode_phase_entry_fails_by_name():
-    worker = _Worker()
-    worker.enter()
+    driver = _PhaseDriver()
+    driver.enter()
     with pytest.raises(RuntimeError, match="held decode"):
-        worker.enter()
+        driver.enter()
+
+
+def test_entering_without_a_context_is_refused():
+    with pytest.raises(ValueError, match="non-None context"):
+        PhaseRuntime().enter_decode_phase(None, rank=0)
 
 
 def test_the_gpu_kv_rebind_point_refuses_a_held_decode_context():
-    """The one post-setup reassignment of a context field is pinned shut."""
-    from batchgen.worker.kv_capacity_state import KVCapacityState
-    from batchgen.worker.phase_runtime import assert_gpu_kv_rebind_allowed
+    """The one post-setup reassignment of a context field is pinned shut.
 
-    # Structural check: the worker bind point calls assert_gpu_kv_rebind_allowed.
-    bind_node = _worker_method("_bind_gpu_paged_kv_manager")
-    assert any(
-        isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Name)
-        and n.func.id == "assert_gpu_kv_rebind_allowed"
-        for n in ast.walk(bind_node)
-    )
-
-    ns = load_kv_capacity({"DualKVCacheCoordinator": type("Dual", (), {})})
+    The retired worker shell's structural pin (the bind point calls the
+    guard) is restated at the engine level: the module guard refuses a held
+    context, ``PhaseRuntime`` delegates to the same guard against its own
+    held context, and the real ``KVCapacityEngine`` bind writes the pool
+    only once the guard passes.
+    """
     kv_state = KVCapacityState()
-    engine = ns["KVCapacityEngine"](kv_state)
+    engine = KVCapacityEngine(kv_state)
     core_engine = SimpleNamespace(gpu_paged_kv_manager=None)
     manager = object()
 
@@ -189,6 +187,14 @@ def test_the_gpu_kv_rebind_point_refuses_a_held_decode_context():
     assert kv_state.gpu_paged_kv_cache_manager is None
     assert kv_state.gpu_kv_pool_created is False
 
+    # PhaseRuntime delegates the guard to its own held context.
+    driver = _PhaseDriver()
+    driver.enter()
+    with pytest.raises(RuntimeError, match="decode-phase context is held"):
+        driver.runtime.assert_gpu_kv_rebind_allowed(rank=0)
+    driver.exit()
+    driver.runtime.assert_gpu_kv_rebind_allowed(rank=0)
+
     assert_gpu_kv_rebind_allowed(None, rank=0)
     engine._bind_gpu_paged_kv_manager(manager, core_engine=core_engine)
     assert kv_state.gpu_paged_kv_cache_manager is manager
@@ -196,11 +202,16 @@ def test_the_gpu_kv_rebind_point_refuses_a_held_decode_context():
     assert core_engine.gpu_paged_kv_manager is manager
 
 
-_TREE = ast.parse(pathlib.Path(WORKER_SOURCE).read_text())
+# ---------------------------------------------------------- source pins --- #
+# AST pins touch ONLY the kept orchestrator methods (``generate``,
+# ``decoding_continuous``) and the PhaseRuntime bracket names; no Wave 3/4
+# worker shell is looked up by name.
+
+_TREE = ast.parse(WORKER_SOURCE.read_text())
 _CLASS = next(
     node
     for node in _TREE.body
-    if isinstance(node, ast.ClassDef) and node.name == WORKER_CLASS
+    if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
 )
 
 
@@ -236,10 +247,16 @@ def test_generate_brackets_the_decode_wave_with_enter_and_a_finally_exit():
         index
         for index, stmt in enumerate(body)
         if isinstance(stmt, ast.Expr)
-        and ast.unparse(stmt.value) == "self._enter_decode_phase_context()"
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and stmt.value.func.attr == "enter_decode_phase"
     ]
     assert len(enters) == 1, "exactly one decode-phase entry per wave"
     index = enters[0]
+    enter_call = body[index].value
+    # The entry pins ONE freshly built frozen snapshot.
+    assert len(enter_call.args) == 1
+    assert isinstance(enter_call.args[0], ast.Call)
 
     # The entry runs after the wave's pool init: the GPU KV bind is the one
     # post-setup reassignment of a context field, so it precedes the build.
@@ -257,7 +274,7 @@ def test_generate_brackets_the_decode_wave_with_enter_and_a_finally_exit():
     assert isinstance(guarded, ast.Try)
     assert guarded.handlers == [] and guarded.orelse == []
     assert [ast.unparse(stmt) for stmt in guarded.finalbody] == [
-        "self._exit_decode_phase_context()"
+        "self._phase_runtime.exit_decode_phase()"
     ]
     assert _method_calls(guarded, "decoding_continuous"), (
         "the continuous decode loop runs inside the held span"
@@ -267,29 +284,26 @@ def test_generate_brackets_the_decode_wave_with_enter_and_a_finally_exit():
     ), "decode batch selection runs inside the held span"
 
 
-def test_the_brackets_and_the_builder_have_no_other_call_site():
-    enters = _method_calls(_TREE, "_enter_decode_phase_context")
-    exits = _method_calls(_TREE, "_exit_decode_phase_context")
+def test_the_brackets_have_no_other_call_site_and_one_writer_of_the_held_context():
+    enters = _method_calls(_TREE, "enter_decode_phase")
+    exits = _method_calls(_TREE, "exit_decode_phase")
     assert len(enters) == 1 and len(exits) == 1
 
-    builders = _method_calls(_TREE, "_build_decode_phase_context")
-    owners = set()
-    for node in _CLASS.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for call in _method_calls(node, "_build_decode_phase_context"):
-                owners.add(node.name)
-    assert len(builders) == 2
-    assert owners == {"_enter_decode_phase_context", "_decode_phase_context"}
+    # PhaseRuntime is the single writer of the held context: no worker code
+    # reaches around the brackets to the holder field itself.
+    assert "_held_decode_phase_context" not in WORKER_SOURCE.read_text()
 
 
 def test_decoding_continuous_refuses_to_run_with_no_held_context():
     method = _worker_method("decoding_continuous")
-    guards = [
-        node
-        for node in ast.walk(method)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "assert_decode_phase_active"
-    ]
+    guards = _method_calls(method, "assert_decode_phase_active")
     assert len(guards) == 1
-    assert ast.unparse(guards[0].args[0]) == "self._held_decode_phase_context"
+    assert ast.unparse(guards[0].func) == (
+        "self._phase_runtime.assert_decode_phase_active"
+    )
+
+    # The guard the orchestrator consults refuses a missing context by name
+    # and passes a held one.
+    with pytest.raises(RuntimeError, match="no held decode-phase context"):
+        assert_decode_phase_active(None, rank=0)
+    assert_decode_phase_active(object(), rank=0)

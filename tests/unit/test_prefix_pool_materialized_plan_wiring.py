@@ -1,7 +1,7 @@
 """M3 Slice 3: how the worker turns a frontier hit into a plan input.
 
 The planner itself is covered in ``test_prefix_pool_materialized_segment``;
-here the subject is the worker seam around it:
+here the subject is the seam around it:
 
 * every rank of a serve group derives the SAME hit set, from replicated data
   (the mirrored session index) and never from the registry only its leader
@@ -17,43 +17,53 @@ here the subject is the worker seam around it:
   those pages resident -- is NOT released for the wave;
 * a frontier too large for the pool falls back to a recompute by name.
 
-The worker methods are the REAL ones, compiled out of ``batchgen_worker.py``
-onto a fake that holds only what they read, which is the pattern
-``test_k3_prefix_pool_group`` established for the pool planner; its stubs are
-reused here rather than copied.
+Wave 3 moved the seam onto the real engines: planning and hit derivation run
+on a real ``PrefillEngine`` bound to real single-writer state owners
+(``PrefillRuntimeState``, ``PrefixReuseState``, ``TrajectoryStore``,
+``PhaseRuntime``, ``SequenceTable``), and the restore seam is
+``TrajectoryStore.restore_frontiers``. What the deleted worker shells used to
+wire implicitly (the token cap, the trajectory-token reader, the host-KV
+ownership predicate) is now passed explicitly, which is what the small rig
+below does; ``dist`` is the engine module's, replaced by a scripted
+``FakeDist`` because ranks are stepped one at a time in this process.
 """
 
 from __future__ import annotations
-from tests.worker_method_source import attention_group_layout
 
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
+import batchgen.worker.prefill_engine as prefill_engine_module
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_engine import (
+    PrefillDeploymentConfig,
+    PrefillEngine,
+)
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.trajectory_store import TrajectoryStore
 from tests.worker.worker_fakes import (
     attach_identity,
     attach_prefix_state,
     attach_trajectory_state,
 )
-import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from test_k3_prefix_pool_group import (  # noqa: E402
-    GEOMETRY,
-    K3_LAYOUT,
-    K3_PAGE_BYTES,
-    PAGE_TOKENS,
-    FakeDist,
-    RecordingCoordinator,
-    _bind,
-    _fake_torch,
-    _stub_heavy_modules,
-    _worker_methods,
+PAGE_TOKENS = 4
+# What the Host geometry says for the pool (one 8-wide K/V head over 2 layers)
+# and what the K3 PSM says instead; both as test_k3_prefix_pool_group pins
+# them, duplicated here so this file stands alone.
+GEOMETRY = SimpleNamespace(
+    num_layers=2, num_k_heads=1, k_head_dim=8, kv_dtype=torch.bfloat16,
 )
+K3_LAYOUT = {
+    "num_layers": 2,
+    "layer_map": (0, -1, 1),
+    "num_kv_heads": 2,
+    "k_head_dim": 6,
+    "v_head_dim": 4,
+}
 
 NAMESPACE = (11, 22)
 # One continuing trajectory (a 3-block frontier plus a suffix) beside one
@@ -71,40 +81,75 @@ PROMPTS = [HIT_PROMPT, PLAIN_PROMPT, PLAIN_PROMPT_2]
 BOUNDARY = 3 * PAGE_TOKENS
 FRONTIER_PAGES = {0: [71, 72, 73]}
 
-METHODS = (
-    "_plan_prefill_pool_wave",
-    "_materialized_prefix_hits",
-    "_unmaterializable_frontier",
-    "_trajectory_commit_requested",
-    "_owns_host_kv",
-    "_check_pool_plan_identical",
-    "_prefill_pool_layout",
-    "_prefill_host_view_is_dual",
-    "_prefill_pool_psm_layout",
-    "_prefill_pool_page_dims",
-    "_prefill_pool_group",
-    "_prefill_pool_free_state_slots",
-    "_replace_prefix_lookup_hits",
-    "_settle_trajectory_restore_plan",
-    "_restore_trajectory_frontiers",
-    "_restore_mirrored_trajectory_units",
-    "_get_trajectory_restorer",
-    "_trajectory_group_geometry",
-    "_decode_attn_tp_size",
-    "_prefill_attn_tp_size",
-    "_prefill_pool_page_bytes",
-    "_pool_pad_poison_enabled",
-    "_new_pool_kernel_dump_recorder",
-    "_debug_values",
-    "_debug_flag_enabled",
-    "_server_prefill_token_cap",
-    "_server_prefill_moe_mode",
-)
-
 
 # --------------------------------------------------------------------------- #
 #  Fakes
 # --------------------------------------------------------------------------- #
+
+
+class FakeDist:
+    """MIN all-reduce / all-gather against configured peer contributions."""
+
+    ReduceOp = SimpleNamespace(MIN="min", MAX="max")
+
+    def __init__(self, *, peer_budget=None, peer_digest=None):
+        self.peer_budget = peer_budget
+        self.peer_digest = peer_digest
+        self.reduced = []
+        self.gathered = []
+
+    def all_reduce(self, tensor, op=None, group=None):
+        assert op == self.ReduceOp.MIN, op
+        assert group is not None, "the pool budget must reduce over the group"
+        self.reduced.append([int(value) for value in tensor.tolist()])
+        if self.peer_budget is not None:
+            # The planner reduces [pages, slots, materialization vote]. A
+            # scripted peer that says nothing about the trailing values
+            # contributes a value the MIN ignores -- for the vote that is 1,
+            # "this peer confirms".
+            values = list(self.peer_budget[: tensor.numel()])
+            while len(values) < tensor.numel():
+                values.append(1)
+            peer = torch.tensor(values, dtype=tensor.dtype)
+            torch.minimum(tensor, peer, out=tensor)
+
+    def all_gather(self, out, tensor, group=None):
+        assert group is not None, "the plan digest must gather over the group"
+        self.gathered.append(int(tensor.item()))
+        for slot in out:
+            slot.copy_(tensor)
+        if self.peer_digest is not None:
+            out[-1].fill_(int(self.peer_digest))
+
+
+class RecordingCoordinator:
+    def __init__(self):
+        self.released = []
+
+    def release_attachment(self, handle):
+        self.released.append(int(handle))
+
+
+def _stub_heavy_modules(monkeypatch, *, free_state_slots):
+    """Serve the imports whose real modules need the compiled engine/CUDA."""
+    monkeypatch.setitem(
+        sys.modules, "batchgen.kv_cache.host_kv_mananger_config",
+        SimpleNamespace(build_gpu_kv_config=lambda *args, **kwargs: GEOMETRY),
+    )
+    state_manager = (
+        None if free_state_slots is None else SimpleNamespace(
+            get_stats=lambda: SimpleNamespace(
+                num_free_state_items=int(free_state_slots)
+            )
+        )
+    )
+    monkeypatch.setitem(
+        sys.modules, "batchgen.models.moonshotai.kimi_linear.wrappers",
+        SimpleNamespace(KimiLinearKDAWrapper=SimpleNamespace(
+            state_manager=state_manager,
+            slot_manager=None if state_manager is None else object(),
+        )),
+    )
 
 
 class _Record:
@@ -205,7 +250,7 @@ def _seqs(*, debug="on", group=0, prompts=PROMPTS):
             prompt_length=len(prompt),
             input_ids=torch.tensor([prompt], dtype=torch.long),
             # Test-only: the server debug state this wave runs under, which
-            # ``_worker`` installs as the adopted state.
+            # ``_worker`` installs as the adopted ``PhaseRuntime`` state.
             test_server_debug=(
                 None if debug is None else {"prefix_trajectory_commit": debug}
             ),
@@ -214,7 +259,85 @@ def _seqs(*, debug="on", group=0, prompts=PROMPTS):
     }
 
 
+class _Rig:
+    """A real ``PrefillEngine`` + ``TrajectoryStore`` behind the deleted
+    worker-shell call shapes.
+
+    Each shim passes explicitly what the shell used to resolve from the
+    worker: the server token cap, the trajectory-token reader and the host-KV
+    ownership predicate are engine parameters now.
+    """
+
+    def __init__(
+        self, *, engine, prefill_state, holder, global_batch, coordinator,
+        parallel_manager, token_cap, attn_tp_size, rank, owns_host_kv,
+    ):
+        self.engine = engine
+        self.prefill_state = prefill_state
+        self._prefix = holder._prefix
+        self._traj = holder._traj
+        self._seq_table = holder.seq_table
+        self.global_batch = global_batch
+        self.prefix_cache_coordinator = coordinator
+        self.parallel_manager = parallel_manager
+        self._token_cap = int(token_cap)
+        self._attn_tp_size = int(attn_tp_size)
+        self._rank = int(rank)
+        self._owns = lambda seq: bool(owns_host_kv)
+
+    # The prompt reader the worker shares with the trajectory book.
+    @staticmethod
+    def _trajectory_tokens(seq, length=None, **_):
+        return seq.input_ids[0, :length]
+
+    def _owns_host_kv(self, seq):
+        return self._owns(seq)
+
+    def _materialized_prefix_hits(self, seqs, *, page_tokens, group):
+        return self.engine._materialized_prefix_hits(
+            seqs,
+            page_tokens=page_tokens,
+            group=group,
+            trajectory_tokens=self._trajectory_tokens,
+            owns_host_kv=self._owns_host_kv,
+        )
+
+    def _unmaterializable_frontier(self, seq, **kwargs):
+        return self.engine._unmaterializable_frontier(seq, **kwargs)
+
+    def _plan_prefill_pool_wave(self, uuids, prefix_states):
+        return self.engine._plan_prefill_pool_wave(
+            uuids,
+            prefix_states,
+            token_cap=self._token_cap,
+            trajectory_tokens=self._trajectory_tokens,
+            owns_host_kv=self._owns_host_kv,
+        )
+
+    def _trajectory_group_geometry(self):
+        return TrajectoryStore.group_geometry(
+            decode_attn_tp_size=self._attn_tp_size, rank=self._rank
+        )
+
+    def _restore_mirrored_trajectory_units(self, local_indices):
+        if not self._traj.trajectory_mirrored_restores:
+            return
+        raise AssertionError("no test here mirrors a leader restore decision")
+
+    def _restore_trajectory_frontiers(self, local_indices):
+        self._traj.restore_frontiers(
+            local_indices,
+            local_to_uuid=self._seq_table.local_to_uuid,
+            global_batch=self.global_batch,
+            prefix_states=self._prefix.prefix_sequence_states,
+            rank=self._rank,
+            get_restorer=lambda: self._traj.trajectory_restorer,
+            restore_mirrored=self._restore_mirrored_trajectory_units,
+        )
+
+
 def _worker(
+    monkeypatch,
     *,
     free_pages=40,
     fake_dist=None,
@@ -228,13 +351,9 @@ def _worker(
     token_cap=64,
     restorer=None,
 ):
-    methods = _worker_methods(
-        METHODS,
-        {
-            "torch": _fake_torch(free_pages * K3_PAGE_BYTES),
-            "dist": fake_dist or FakeDist(peer_budget=None),
-            "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
-        },
+    monkeypatch.setattr(
+        prefill_engine_module, "dist",
+        fake_dist if fake_dist is not None else FakeDist(peer_budget=None),
     )
     parallel_manager = SimpleNamespace(
         attn_tp_size=attn_tp_size,
@@ -243,39 +362,26 @@ def _worker(
         supports_group_pool_prefill=lambda: True,
     )
     sequences = _seqs() if seqs is None else seqs
-    worker = SimpleNamespace(
-        _server_layout=attention_group_layout(attn_tp_size),
-        torch_device="cpu",
-        huggingface_ckpt_name="moonshotai/Kimi-K3",
-        parallel_manager=parallel_manager,
-        engine_config=SimpleNamespace(Module_Batching_Config=SimpleNamespace(
-            prefill_micro_batch_token_cap=token_cap,
-            prefill_prefix_pool_workspace_bytes=0,
-        )),
-        prefix_cache_runtime_config=SimpleNamespace(
-            group_specs=(SimpleNamespace(raw_page_tokens=PAGE_TOKENS),),
-            namespace_digest=NAMESPACE,
-        ),
-        host_paged_kv_worker_view=object(),
-        global_batch=SimpleNamespace(get_sequence=sequences.get),
-        prefix_cache_coordinator=RecordingCoordinator(),
-        _prefill_pool_base=(0, 0, 0),
-        _prefill_pool_page_budget=free_pages,
-        # The wave _begin_prefill_wave resolved, on a streamed server.
-        _prefill_wave_uuids=("wave",),
-        _server_prefill_moe_mode_resolved=("streamed",),
-        _debug_state_values=next(iter(sequences.values())).test_server_debug,
-        _phase_prefill_debug=next(iter(sequences.values())).test_server_debug or {},
-    )
+    global_batch = SimpleNamespace(get_sequence=sequences.get)
+    coordinator = RecordingCoordinator()
+    holder = SimpleNamespace()
     attach_identity(
-        worker,
+        holder,
         rank=rank, world_size=max(1, attn_tp_size), local_world_size=8,
         local_rank=0, decode_group_size=max(1, attn_tp_size),
         bound=UUIDS,
     )
-    attach_prefix_state(worker, prefix_sequence_states=dict(states or {}))
+    attach_prefix_state(
+        holder,
+        prefix_sequence_states=dict(states or {}),
+        prefix_cache_coordinator=coordinator,
+        prefix_cache_runtime_config=SimpleNamespace(
+            group_specs=(SimpleNamespace(raw_page_tokens=PAGE_TOKENS),),
+            namespace_digest=NAMESPACE,
+        ),
+    )
     attach_trajectory_state(
-        worker,
+        holder,
         trajectory_attachments=dict(attachments or {}),
         trajectory_session_groups=index,
         trajectory_restorer=_RecordingRestorer() if restorer is None else restorer,
@@ -291,18 +397,39 @@ def _worker(
         ),
         trajectory_mirrored_restores={},
     )
-    # Bound-method references build_restorer takes (never called when the
-    # store already holds a restorer, as these fakes always do).
-    worker._host_views_by_group = lambda: {}
-    worker._host_views_provider = lambda: (lambda: {})
-    worker._next_pool_segment_sid = lambda: -1
-    # ``_owns_host_kv`` is the group-leader predicate; a follower answers no.
-    worker._owns_host_kv = lambda seq: bool(owns_host_kv)
-    # The prompt reader the worker shares with the trajectory book.
-    worker._trajectory_tokens = (
-        lambda seq, length=None, **_: seq.input_ids[0, :length]
+    prefill_state = PrefillRuntimeState()
+    prefill_state.update_pool_state(pool_page_budget=free_pages)
+    phase_runtime = PhaseRuntime()
+    # The server debug state this wave runs under.
+    debug = next(iter(sequences.values())).test_server_debug
+    phase_runtime.update_phase_state(phase_prefill_debug=dict(debug or {}))
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(
+            huggingface_ckpt_name="moonshotai/Kimi-K3",
+            torch_device="cpu",
+        ),
+        prefill_state=prefill_state,
+        prefix_reuse=holder._prefix,
+        traj_store=holder._traj,
+        seq_table=holder.seq_table,
+        phase_runtime=phase_runtime,
+        rank_ctx=holder.rank_ctx,
+        parallel_manager=parallel_manager,
+        global_batch=global_batch,
     )
-    return _bind(worker, methods), sequences
+    rig = _Rig(
+        engine=engine,
+        prefill_state=prefill_state,
+        holder=holder,
+        global_batch=global_batch,
+        coordinator=coordinator,
+        parallel_manager=parallel_manager,
+        token_cap=token_cap,
+        attn_tp_size=attn_tp_size,
+        rank=rank,
+        owns_host_kv=owns_host_kv,
+    )
+    return rig, sequences
 
 
 def _hit_states():
@@ -331,6 +458,7 @@ def test_the_flag_being_off_derives_no_hit_and_votes_yes(monkeypatch):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     index = _Index([(BOUNDARY, _entry())])
     worker, _ = _worker(
+        monkeypatch,
         seqs=_seqs(debug="off"),
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=index,
@@ -348,7 +476,7 @@ def test_the_flag_being_off_derives_no_hit_and_votes_yes(monkeypatch):
 def test_a_flag_off_wave_plans_exactly_as_before(monkeypatch):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     fake_dist = FakeDist(peer_budget=[40, 32])
-    worker, _ = _worker(seqs=_seqs(debug="off"), fake_dist=fake_dist)
+    worker, _ = _worker(monkeypatch, seqs=_seqs(debug="off"), fake_dist=fake_dist)
     wave = _plan(worker)
     assert wave is None or wave.materialized == frozenset()
     assert fake_dist.reduced == [[40, 32, 1]]
@@ -363,6 +491,7 @@ def test_at_g_gt_1_the_mirrored_index_decides_and_the_leader_confirms(monkeypatc
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     index = _Index([(BOUNDARY, _entry())])
     worker, seqs = _worker(
+        monkeypatch,
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=index,
         states=_hit_states(),
@@ -379,6 +508,7 @@ def test_at_g_gt_1_the_mirrored_index_decides_and_the_leader_confirms(monkeypatc
 def test_a_follower_derives_the_same_hit_set_with_no_record_of_its_own(monkeypatch):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, seqs = _worker(
+        monkeypatch,
         rank=1,
         attachments={},  # a follower holds no frontier record
         index=_Index([(BOUNDARY, _entry())]),
@@ -398,6 +528,7 @@ def test_at_g_1_the_ranks_own_attachment_is_the_hit_set(monkeypatch):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     index = _Index([(BOUNDARY, _entry())])
     worker, seqs = _worker(
+        monkeypatch,
         attn_tp_size=1,
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=index,
@@ -419,6 +550,7 @@ def test_at_g_1_the_ranks_own_attachment_is_the_hit_set(monkeypatch):
 def test_a_mirrored_hit_the_leader_cannot_confirm_votes_no(monkeypatch):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, seqs = _worker(
+        monkeypatch,
         attachments={},  # the leader's record is gone since it published
         index=_Index([(BOUNDARY, _entry())]),
         states=_hit_states(),
@@ -434,6 +566,7 @@ def test_a_mirrored_hit_the_leader_cannot_confirm_votes_no(monkeypatch):
 def test_an_advanced_frontier_votes_no(monkeypatch):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, seqs = _worker(
+        monkeypatch,
         attachments={GLOBAL_IDS[0]: _Attachment(boundary=BOUNDARY + PAGE_TOKENS)},
         index=_Index([(BOUNDARY, _entry())]),
         states=_hit_states(),
@@ -447,6 +580,7 @@ def test_an_advanced_frontier_votes_no(monkeypatch):
 def test_a_record_naming_no_resident_page_votes_no(monkeypatch):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, seqs = _worker(
+        monkeypatch,
         attachments={GLOBAL_IDS[0]: _Attachment(pages={})},
         index=_Index([(BOUNDARY, _entry())]),
         states=_hit_states(),
@@ -464,6 +598,7 @@ def test_an_attachment_short_of_the_frontier_votes_no(monkeypatch):
     states = _hit_states()
     states[GLOBAL_IDS[0]] = _state(handle=77, attached=BOUNDARY - PAGE_TOKENS)
     worker, seqs = _worker(
+        monkeypatch,
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=_Index([(BOUNDARY, _entry())]),
         states=states,
@@ -479,6 +614,7 @@ def test_the_vote_rides_the_budget_reduce_and_the_group_min_decides(monkeypatch)
     # This rank confirms; a peer does not.
     fake_dist = FakeDist(peer_budget=[40, 32, 0])
     worker, _ = _worker(
+        monkeypatch,
         fake_dist=fake_dist,
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=_Index([(BOUNDARY, _entry())]),
@@ -502,6 +638,7 @@ def test_the_leaders_no_reaches_the_reduce(monkeypatch):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     fake_dist = FakeDist(peer_budget=[40, 32, 1])
     worker, _ = _worker(
+        monkeypatch,
         fake_dist=fake_dist,
         attachments={},  # stale mirror
         index=_Index([(BOUNDARY, _entry())]),
@@ -520,6 +657,7 @@ def test_the_leaders_no_reaches_the_reduce(monkeypatch):
 def test_a_boundary_off_the_page_grid_is_skipped_by_name(monkeypatch, caplog):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, seqs = _worker(
+        monkeypatch,
         attachments={GLOBAL_IDS[0]: _Attachment(boundary=BOUNDARY - 1)},
         index=_Index([(BOUNDARY - 1, _entry(boundary=BOUNDARY - 1))]),
         states=_hit_states(),
@@ -539,6 +677,7 @@ def test_a_frontier_with_no_private_token_left_is_skipped_by_name(monkeypatch, c
     prompts = [FRONTIER, PLAIN_PROMPT, PLAIN_PROMPT_2]
     seqs = _seqs(prompts=prompts)
     worker, _ = _worker(
+        monkeypatch,
         seqs=seqs,
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=_Index([(BOUNDARY, _entry())]),
@@ -557,6 +696,7 @@ def test_a_hit_serving_off_its_owning_group_is_skipped_by_name(monkeypatch, capl
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     seqs = _seqs(group=1)  # serving on group 1, snapshot sharded for group 0
     worker, _ = _worker(
+        monkeypatch,
         seqs=seqs,
         attachments={GLOBAL_IDS[0]: _Attachment(group_id=0)},
         index=_Index([(BOUNDARY, _entry(group_id=0))]),
@@ -583,7 +723,7 @@ def test_a_hit_serving_off_its_owning_group_is_skipped_by_name(monkeypatch, capl
 )
 def test_the_reason_predicate_names_each_refusal(monkeypatch, boundary, reason):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
-    worker, seqs = _worker()
+    worker, seqs = _worker(monkeypatch)
     assert worker._unmaterializable_frontier(
         seqs[UUIDS[0]], boundary=boundary, owning_group_id=0,
         page_tokens=PAGE_TOKENS,
@@ -602,6 +742,7 @@ def test_the_reason_predicate_names_each_refusal(monkeypatch, boundary, reason):
 def _materialized_wave(monkeypatch, **kwargs):
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, seqs = _worker(
+        monkeypatch,
         fake_dist=FakeDist(peer_budget=[40, 32, 1]),
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=_Index([(BOUNDARY, _entry())]),
@@ -660,6 +801,7 @@ def test_a_non_hit_still_releases_its_lookup(monkeypatch):
     states = _hit_states()
     states[GLOBAL_IDS[1]] = _state(handle=88, attached=PAGE_TOKENS)
     worker, _ = _worker(
+        monkeypatch,
         fake_dist=FakeDist(peer_budget=[40, 32, 1]),
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=_Index([(BOUNDARY, _entry())]),
@@ -667,7 +809,6 @@ def test_a_non_hit_still_releases_its_lookup(monkeypatch):
     )
     worker._plan_prefill_pool_wave(UUIDS, dict(states))
     assert worker.prefix_cache_coordinator.released == [88]
-    # migrated: worker._prefix.prefix_sequence_states -> worker._prefix.prefix_sequence_states, same owner object.
     assert worker._prefix.prefix_sequence_states[GLOBAL_IDS[1]].commit_attachment_handles == ()
 
 
@@ -678,6 +819,7 @@ def test_a_loaded_segment_asks_for_no_recurrent_state_slot(monkeypatch):
     # loaded segment asked for a slot too, this wave would decline.
     _stub_heavy_modules(monkeypatch, free_state_slots=len(PROMPTS) + 1)
     worker, _ = _worker(
+        monkeypatch,
         fake_dist=FakeDist(peer_budget=[40, len(PROMPTS) + 1, 1]),
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=_Index([(BOUNDARY, _entry())]),
@@ -695,6 +837,7 @@ def test_a_dropped_hit_releases_its_attachment_exactly_once(monkeypatch):
 
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, _ = _worker(
+        monkeypatch,
         fake_dist=FakeDist(peer_budget=[40, 32, 0]),  # a peer vetoes
         attachments={GLOBAL_IDS[0]: _Attachment()},
         index=_Index([(BOUNDARY, _entry())]),
@@ -721,7 +864,6 @@ def test_a_frontier_too_large_for_the_pool_recomputes_by_name(monkeypatch, caplo
     long_frontier = list(range(900, 900 + 8 * PAGE_TOKENS))
     prompts = [long_frontier + [1, 2, 3], PLAIN_PROMPT, PLAIN_PROMPT_2]
     seqs = _seqs(prompts=prompts)
-    index = _Index([])
 
     class _AlwaysHit:
         resolved = 0
@@ -732,8 +874,8 @@ def test_a_frontier_too_large_for_the_pool_recomputes_by_name(monkeypatch, caplo
                 return _entry(boundary=8 * PAGE_TOKENS)
             return None
 
-    del index
     worker, _ = _worker(
+        monkeypatch,
         seqs=seqs,
         # Room for the wave's scratch and its computed segment, but not for
         # the eight pages the frontier would take.
@@ -815,9 +957,9 @@ def _drop_case(name, monkeypatch):
             seqs=_seqs(prompts=[HIT_PROMPT, LONGER_SHARE, PLAIN_PROMPT_2]),
             index=None,
         )
-    worker, _ = _worker(**kwargs)
+    worker, _ = _worker(monkeypatch, **kwargs)
     if name == "budget_unmeasured":
-        worker._prefill_pool_page_budget = None
+        worker.prefill_state.update_pool_state(pool_page_budget=None)
     elif name == "same_chunk_gate":
         worker.parallel_manager.supports_group_pool_prefill = lambda: False
     return worker
@@ -872,6 +1014,7 @@ def test_an_unplanned_attachment_at_the_restore_seam_is_a_broken_invariant(monke
 
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, _ = _worker(
+        monkeypatch,
         attachments={GLOBAL_IDS[0]: _Attachment()},
         states=_hit_states(),  # a lookup state, never planned
     )
@@ -913,6 +1056,7 @@ def test_the_plan_keeps_the_hit_whose_frontier_covers_its_pool_chain(monkeypatch
 
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     worker, _ = _worker(
+        monkeypatch,
         attn_tp_size=1,
         attachments={GLOBAL_IDS[0]: _Attachment()},  # three-block frontier
         seqs=_seqs(prompts=[HIT_PROMPT, LONGER_SHARE, PLAIN_PROMPT_2]),
@@ -995,6 +1139,7 @@ def test_a_follower_planned_row_without_a_mirrored_decision_is_raised(monkeypatc
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
     # A follower: no attachment of its own, the leader's plan in its state.
     worker, _ = _worker(
+        monkeypatch,
         rank=1,
         owns_host_kv=False,
         states={
@@ -1019,7 +1164,7 @@ def test_unplanned_rows_with_no_source_pass_the_seam(monkeypatch):
     """The plan-time decline path: nothing planned, nothing to restore."""
 
     _stub_heavy_modules(monkeypatch, free_state_slots=32)
-    worker, _ = _worker(states=_hit_states())
+    worker, _ = _worker(monkeypatch, states=_hit_states())
     worker._restore_trajectory_frontiers([0, 1, 2])
     assert worker._traj.trajectory_restorer.restores == []
     assert worker._traj.trajectory_restorer.declines == []

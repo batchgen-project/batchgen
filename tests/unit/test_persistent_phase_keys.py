@@ -16,6 +16,7 @@
 
 import ast
 import copy
+import functools
 import inspect
 import logging
 from pathlib import Path
@@ -30,8 +31,8 @@ from batchgen.phase_lifecycle import (
     PhaseEnterContext,
     PhaseKey,
 )
+from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
-from tests.worker_method_source import worker_shaped_method_node
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -89,6 +90,7 @@ def _exec_class(path, class_name, names):
         "PhaseEnterContext": PhaseEnterContext,
         "PhaseKey": PhaseKey,
         "PHASES": PHASES,
+        "functools": functools,
         "logging": logging,
         "Optional": Optional,
         "Tuple": Tuple,
@@ -134,18 +136,22 @@ class _HoldingManager:
 def _worker(events):
     worker = _worker_class()()
     worker.rank = 0
-    worker._live_phase_key = None
-    worker._kept_phase_keys = {}
-    worker._server_prefill_moe_mode_resolved = None
-    worker._phase_profile_overrides = ()
+    worker._phase_runtime = PhaseRuntime()
     worker.parallel_manager = _HoldingManager(events)
     worker.args = SimpleNamespace(
         persistent_phase_instances=True, prefill_moe_mode=None
     )
     worker._streamed_sp8_h2d_installed = False
     worker._weight_passes = SimpleNamespace(close=lambda: None)
-    # The replica-transport seam is worker-owned; the phase tests fake it.
-    worker._uninstall_replica_transport = lambda: None
+    worker._cross_transport = SimpleNamespace(
+        uninstall_replica_transport=lambda **kw: None,
+        set_weight_copy_task=lambda task: None,
+    )
+    worker._rank_sync_engine = SimpleNamespace(comm=None)
+    worker._kv_capacity_engine = SimpleNamespace(
+        _release_suspended_decode_kv_pool=lambda **kw: None,
+        _assert_kv_pool_addresses_are_fixed=lambda *a, **kw: None,
+    )
     worker.core_engine = SimpleNamespace(
         stop_h2d_worker=lambda: None,
         clear_kv_copy_queue=lambda: None,
@@ -153,7 +159,6 @@ def _worker(events):
     )
     worker._destroy_gpu_paged_kv_cache = lambda **kw: events.append("destroy_kv")
     worker._persistent_phase_enabled = lambda: True
-    worker._release_suspended_decode_kv_pool = lambda: None
     worker.deep_free_model_memory = lambda: events.append("deep_free")
     worker.init_nvshmem = lambda: None
     worker.comm = None
@@ -208,7 +213,9 @@ def test_retire_retires_every_kept_instance_before_the_deep_free():
     )
     # A profile-override change forces RETIRE of the live decode instance;
     # the kept prefill instance must go with it, before the deep free.
-    worker._phase_profile_overrides = (("k3_prefill_profile", True),)
+    worker._phase_runtime.update_phase_state(
+        phase_profile_overrides=(("k3_prefill_profile", True),)
+    )
     worker._transition_phase(
         PhaseKey("prefill", "streamed", (("k3_prefill_profile", True),))
     )
@@ -220,8 +227,8 @@ def test_retire_retires_every_kept_instance_before_the_deep_free():
     # The decode hold did not survive the retirement; only the re-entered
     # live prefill instance is held, under its own (new) key.
     assert worker.parallel_manager.held["decode"] is False
-    assert set(worker._kept_phase_keys) == {"prefill"}
-    assert worker._kept_phase_keys["prefill"] == PhaseKey(
+    assert set(worker._phase_runtime.kept_phase_keys) == {"prefill"}
+    assert worker._phase_runtime.kept_phase_keys["prefill"] == PhaseKey(
         "prefill", "streamed", (("k3_prefill_profile", True),)
     )
 
@@ -235,21 +242,16 @@ def _function(source, name):
 
 
 def test_deep_free_refuses_a_held_instance_and_releases_graph_state():
-    # S9: the deep free runs in WorkerLifecycleEngine (the worker delegates);
-    # read the body that runs, in the worker's shape.
-    deep_free = ast.unparse(worker_shaped_method_node("deep_free_model_memory"))
+    # deep_free_model_memory is the teardown composition root on BatchGenWorker;
+    # inspect its real source and the engine function it calls directly.
+    deep_free = ast.unparse(_function(WORKER.read_text(), "deep_free_model_memory"))
     # The ex-#649 silent preserve is gone: no hold survives the deep free.
     assert "if not self.parallel_manager.holds_instance" not in deep_free
     assert "a hold never outlives the model" in deep_free
-    assert "self._release_decode_graph_state()" in deep_free
-    # S2 made GraphRuntime (self._graph) the owner of decode-graph state; D5
-    # made the release a plain engine function over the graph-state object.
-    # The worker's method binds the handed object and the returned probe.
-    wrapper = ast.unparse(worker_shaped_method_node("_release_decode_graph_state"))
-    assert "release_decode_graph_state(graph=self._graph)" in wrapper
-    assert "self._criticality_probe = outcome.criticality_probe" in wrapper
+    assert "release_decode_graph_state(graph=self._graph)" in deep_free
     release = inspect.getsource(release_decode_graph_state)
     assert "graph.cuda_graph_manager = None" in release
+    assert "graph.criticality_probe = None" in release
     assert "graph.cuda_graph_adapter.release_context()" in release
     assert "graph.decode_graph_captures = 0" in release
 

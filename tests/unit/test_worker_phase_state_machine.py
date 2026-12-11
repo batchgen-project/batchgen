@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import functools
 import gc
 import logging
 import weakref
@@ -13,17 +14,14 @@ import pytest
 
 from batchgen.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
 from batchgen.phase_lifecycle import verify_phase_contract
+from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.worker_lifecycle_engine import verify_manager_phase_contract
 from tests.kimi_layout_fixture import planned_kimi_layout
-from tests.worker_method_source import (
-    delegated_method_names,
-    delegated_method_source,
-    worker_shaped_method_node,
-)
 
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+PREFILL_ENGINE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
 
 
 def _isolated_worker_class():
@@ -44,14 +42,9 @@ def _isolated_worker_class():
         "_require_resumable_instance",
         "_prepare_phase_exit",
         "_transition_phase",
-        "_verify_manager_phase_contract",
     }
-    # S9: _verify_manager_phase_contract runs in WorkerLifecycleEngine; take
-    # its engine body in the worker's shape.
     methods = [
-        worker_shaped_method_node(node.name)
-        if node.name in delegated_method_names()
-        else copy.deepcopy(node)
+        copy.deepcopy(node)
         for node in source_class.body
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
@@ -73,13 +66,13 @@ def _isolated_worker_class():
         "List": List,
         "Optional": Optional,
         "Tuple": Tuple,
+        "functools": functools,
         "logging": logging,
         "ExitMode": ExitMode,
         "PHASES": PHASES,
         "PhaseEnterContext": PhaseEnterContext,
         "PhaseKey": PhaseKey,
         "verify_phase_contract": verify_phase_contract,
-        # D5: the worker's check is a thin call over the declared input.
         "verify_manager_phase_contract": verify_manager_phase_contract,
         # S10 (#770): one module writes the wrappers' per-phase state.
         "phase_state": SimpleNamespace(
@@ -114,8 +107,7 @@ def _worker(manager, events):
     cls = _isolated_worker_class()
     worker = cls()
     worker.rank = 0
-    worker._phase_runtime.live_phase_key = None
-    worker._phase_runtime.kept_phase_keys = {}
+    worker._phase_runtime = PhaseRuntime()
     # The prefill MoE mode the server was started in (see _server_worker
     # for resolution from a manager).
     worker._phase_runtime.server_prefill_moe_mode_resolved = ("streamed",)
@@ -125,9 +117,18 @@ def _worker(manager, events):
     worker._weight_passes = SimpleNamespace(
         close=lambda: events.append("weight_close")
     )
-    # The replica-transport seam is worker-owned; the phase tests fake it.
-    worker._uninstall_replica_transport = lambda: events.append(
-        "uninstall_replica_transport"
+    worker._cross_transport = SimpleNamespace(
+        uninstall_replica_transport=lambda **kw: events.append(
+            "uninstall_replica_transport"
+        ),
+        set_weight_copy_task=lambda task: setattr(worker, "weight_copy_task", task),
+    )
+    worker._rank_sync_engine = SimpleNamespace(comm=None)
+    worker._kv_capacity_engine = SimpleNamespace(
+        _release_suspended_decode_kv_pool=lambda **kw: events.append(
+            "release_kv_pool"
+        ),
+        _assert_kv_pool_addresses_are_fixed=lambda *a, **kw: None,
     )
     worker.core_engine = SimpleNamespace(
         stop_h2d_worker=lambda: events.append("stop_h2d"),
@@ -138,9 +139,6 @@ def _worker(manager, events):
         ("destroy_kv", kwargs)
     )
     worker._persistent_phase_enabled = lambda: worker.args.persistent_phase_instances
-    worker._release_suspended_decode_kv_pool = lambda: events.append(
-        "release_kv_pool"
-    )
     worker.deep_free_model_memory = lambda: events.append("deep_free")
     worker.init_nvshmem = lambda: events.append("init_nvshmem")
     worker.model = None
@@ -509,23 +507,16 @@ def test_phase_enter_refuses_a_key_with_another_mode_and_names_both():
 
 
 def test_pool_plan_cap_is_the_server_cap_for_every_group_subset():
-    # The worker's delegator resolves the one server cap and hands it to the
-    # engine explicitly (layer boundary: the engine never reaches back), so
-    # every group's subset plans under the same cap.
-    delegator = ast.unparse(next(
-        node
-        for node in _class_function_nodes(WORKER, "BatchGenWorker")
-        if node.name == "_plan_prefill_pool_wave"
-    ))
-    assert "token_cap=self._server_prefill_token_cap()" in delegator
-    # D7.4 converted the planner, so the "never reaches back" half is read
-    # off the ENGINE's own source: the worker-shaped view deliberately
-    # inlines every resolution the delegator performs (that is what makes it
-    # the body that runs), so the accessor is expected to appear THERE. The
-    # engine body takes the cap as a parameter and names neither the
-    # accessor nor the worker.
-    source = delegated_method_source("_plan_prefill_pool_wave")
-    assert "token_cap" in source
+    # PrefillEngine._plan_prefill_pool_wave takes token_cap as an explicit
+    # kw-only parameter and never reaches back to the worker or per-sequence
+    # debug flags, so every group's subset plans under the one server cap.
+    node = next(
+        n
+        for n in _class_function_nodes(PREFILL_ENGINE, "PrefillEngine")
+        if n.name == "_plan_prefill_pool_wave"
+    )
+    assert "token_cap" in {arg.arg for arg in node.args.kwonlyargs}
+    source = ast.unparse(node)
     assert "_server_prefill_token_cap" not in source
     assert "_active_batchgen_debug_for_sequences" not in source
 
@@ -625,19 +616,6 @@ def _class_function_nodes(path, class_name):
     return [node for node in cls.body if isinstance(node, ast.FunctionDef)]
 
 
-def _method_source(name):
-    # S9: a delegated method's body runs in its engine; read the body that
-    # runs, in the worker's shape (bug_log 2026-11-19).
-    if name in delegated_method_names():
-        return ast.unparse(worker_shaped_method_node(name))
-    node = next(
-        node
-        for node in _class_function_nodes(WORKER, "BatchGenWorker")
-        if node.name == name
-    )
-    return ast.unparse(node)
-
-
 CAP_FIELDS = ("prefill_micro_batch_token_cap", "resident_ep_prefill_token_cap")
 KIMI_PSM = (
     ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear"
@@ -700,10 +678,8 @@ def test_no_resident_prefill_handoff_remains_in_the_worker():
 
 
 def test_startup_gate_raises_with_bad_manager():
-    worker = _isolated_worker_class()()
-    worker.parallel_manager = object()
     with pytest.raises(RuntimeError, match="phase lifecycle contract failed"):
-        worker._verify_manager_phase_contract()
+        verify_manager_phase_contract(parallel_manager=object())
 
 
 # --------------------------------------------------------------------------- #
@@ -941,6 +917,7 @@ def _k3_worker():
     worker.deep_free_model_memory = deep_free
     worker.dead_models = dead
     worker.comm = "comm"
+    worker._rank_sync_engine.comm = "comm"
     return worker, manager, events
 
 

@@ -12,59 +12,24 @@ makes the pools' physical page ids legitimately differ.
 
 from __future__ import annotations
 
-import importlib
-import logging
-import math
-import sys
 import types
-from pathlib import Path
-from typing import Dict, List, Optional, Sequence
 
 import pytest
 import torch
 
-from tests.worker_method_source import load_worker_shaped_methods
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def _load_coordinator_module():
-    """Import the dual coordinator without running ``batchgen.kv_cache.__init__``.
-
-    The package ``__init__`` pulls in Triton-backed kernels a CPU-only machine
-    does not have; neither the coordinator nor the page allocator needs them.
-    Every ``sys.modules`` entry this adds is removed again afterwards.
-    """
-
-    saved = dict(sys.modules)
-    saved_path = list(sys.path)
-    try:
-        for name, path in (
-            ("batchgen", "batchgen"),
-            ("batchgen.config", "batchgen/config"),
-            ("batchgen.kv_cache", "batchgen/kv_cache"),
-        ):
-            module = types.ModuleType(name)
-            module.__path__ = [str(ROOT / path)]
-            sys.modules[name] = module
-        stub = types.ModuleType("batchgen.kv_cache.gpu_kv_kernels")
-        stub.run_paged_kv_token_update = lambda *a, **k: None
-        stub.run_paged_kv_token_update_fused = lambda *a, **k: None
-        sys.modules["batchgen.kv_cache.gpu_kv_kernels"] = stub
-        if str(ROOT) not in sys.path:
-            sys.path.insert(0, str(ROOT))
-        return importlib.import_module(
-            "batchgen.kv_cache.dual_kv_cache_coordinator"
-        )
-    finally:
-        for name in [n for n in sys.modules if n not in saved]:
-            del sys.modules[name]
-        for name, module in saved.items():
-            sys.modules[name] = module
-        sys.path[:] = saved_path
-
-
-KV = _load_coordinator_module()
+from batchgen.kv_cache import dual_kv_cache_coordinator as KV
+from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
+)
+from batchgen.worker.admission.decode_entry import _decode_shared_prefix_credit_enabled
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
+from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.trajectory_store import TrajectoryStore
 
 PAGE_TOKENS = 4
 POOL_PAGES = 16
@@ -594,46 +559,12 @@ def test_a_prefill_suffix_behind_a_shared_prefix_is_allowed():
 # -------------------------------------- 5. the worker's keys and the credit
 
 
-class _FakeDualHostKVCoordinator:
-    """Stands in for the Host-side coordinator (native region, no CPU build)."""
-
-    def __init__(self, primary, auxiliary):
-        self.primary = primary
-        self.auxiliary = auxiliary
-
-    def views_by_group(self):
-        return {0: self.primary, 1: self.auxiliary}
-
-
 class _HostView:
     def __init__(self, tables):
         self._tables = tables
 
     def build_page_table(self, sequence_ids):
         return [list(self._tables[int(sid)]) for sid in sequence_ids]
-
-
-# S10c: the identity-key helpers run in KVCapacityEngine (shaped bodies).
-_METHODS = load_worker_shaped_methods(
-    [
-        "_shared_page_identity_sources",
-        "_host_identity_page_keys",
-        "_pool_host_identity_page_keys",
-        "_assert_private_writable_page_keys",
-        "_decode_shared_prefix_credit_enabled",
-    ],
-    {
-        "DualKVCacheCoordinator": KV.DualKVCacheCoordinator,
-        "DualHostKVCoordinator": _FakeDualHostKVCoordinator,
-        "DualPoolPageKeys": KV.DualPoolPageKeys,
-        "logging": logging,
-        "math": math,
-        "Dict": Dict,
-        "List": List,
-        "Optional": Optional,
-        "Sequence": Sequence,
-    },
-)
 
 
 class _Batch:
@@ -648,16 +579,6 @@ class _Batch:
 
 
 class _Worker:
-    _shared_page_identity_sources = _METHODS["_shared_page_identity_sources"]
-    _host_identity_page_keys = _METHODS["_host_identity_page_keys"]
-    _pool_host_identity_page_keys = _METHODS["_pool_host_identity_page_keys"]
-    _assert_private_writable_page_keys = _METHODS[
-        "_assert_private_writable_page_keys"
-    ]
-    _decode_shared_prefix_credit_enabled = _METHODS[
-        "_decode_shared_prefix_credit_enabled"
-    ]
-
     def __init__(
         self,
         manager,
@@ -674,11 +595,63 @@ class _Worker:
         self.core_engine = types.SimpleNamespace(
             host_paged_kv_worker_view=(
                 host_view.primary
-                if isinstance(host_view, _FakeDualHostKVCoordinator)
+                if isinstance(host_view, DualHostKVCoordinator)
                 else host_view
             )
         )
         self.global_batch = _Batch(contexts or {})
+        self._kv_engine = KVCapacityEngine()
+
+    def _ctx(self):
+        return DecodePhaseContext(
+            facts=RankFacts(
+                rank=0,
+                world_size=1,
+                local_rank=0,
+                local_world_size=1,
+                rank_ctx=RankContext(
+                    rank=0,
+                    world_size=1,
+                    local_rank=0,
+                    local_world_size=1,
+                    decode_group_size=1,
+                ),
+                attn_tp_size=1,
+                device=torch.device("cpu"),
+                page_size=PAGE_TOKENS,
+                decision_interval=1,
+                enable_prefix_cache=self.enable_prefix_cache,
+                enable_host_kv_eviction=False,
+                host_kv_chunk_size=PAGE_TOKENS,
+                shared_prefix_admission=self.shared_prefix_admission,
+            ),
+            sched=SchedulingState(
+                pool=self.global_batch,
+                seq_table=SequenceTable(),
+                trajectories=TrajectoryStore(),
+                prefix=PrefixReuseState(rank=0, world_size=1),
+            ),
+            gpu_kv=self.gpu_paged_kv_cache_manager,
+            host_view=self.host_paged_kv_worker_view,
+            core_engine=self.core_engine,
+            gpu_resident=None,
+            prefix_coordinator=None,
+            prefix_runtime=None,
+            chunk_sizer=None,
+        )
+
+    def _shared_page_identity_sources(self, manager):
+        return self._kv_engine._shared_page_identity_sources(self._ctx(), manager)
+
+    def _host_identity_page_keys(self, manager, global_sequence_ids, sequence_tokens):
+        return self._kv_engine._host_identity_page_keys(
+            self._ctx(), manager, global_sequence_ids, sequence_tokens
+        )
+
+    def _decode_shared_prefix_credit_enabled(self):
+        return _decode_shared_prefix_credit_enabled(
+            self._ctx(), kv_engine=self._kv_engine
+        )
 
 
 # Two rows of one book: 2 shared pages, 1 private tail page each. The context
@@ -687,7 +660,7 @@ _CONTEXTS = {101: 2 * PAGE_TOKENS, 102: 2 * PAGE_TOKENS}
 
 
 def _dual_worker(coordinator, **kwargs):
-    host_view = _FakeDualHostKVCoordinator(
+    host_view = DualHostKVCoordinator(
         _HostView({101: PRIMARY_KEYS[0], 102: PRIMARY_KEYS[1]}),
         _HostView({101: AUX_KEYS[0], 102: AUX_KEYS[1]}),
     )
@@ -732,7 +705,7 @@ def test_a_shared_key_on_the_write_head_is_refused():
     worker = _dual_worker(coordinator)
     # Both rows' LAST page (the write head at logical page 2) now carries the
     # same Host page id: two rows would write one physical page.
-    worker.host_paged_kv_worker_view = _FakeDualHostKVCoordinator(
+    worker.host_paged_kv_worker_view = DualHostKVCoordinator(
         _HostView({101: [10, 11, 90], 102: [10, 11, 90]}),
         _HostView({101: AUX_KEYS[0], 102: AUX_KEYS[1]}),
     )
@@ -748,7 +721,7 @@ def test_a_key_already_mapped_on_the_write_head_is_refused():
     _allocate(coordinator)  # 101/102 now hold the book and their tails
     # A third row whose write head reuses a RESIDENT row's page id.
     worker.global_batch = _Batch({103: 2 * PAGE_TOKENS})
-    worker.host_paged_kv_worker_view = _FakeDualHostKVCoordinator(
+    worker.host_paged_kv_worker_view = DualHostKVCoordinator(
         _HostView({103: [10, 11, 90]}),
         _HostView({103: [210, 211, 292]}),
     )
@@ -761,7 +734,7 @@ def test_a_key_already_mapped_on_the_write_head_is_refused():
 def test_a_short_host_table_is_named_with_its_pool():
     coordinator = _coordinator()
     worker = _dual_worker(coordinator)
-    worker.host_paged_kv_worker_view = _FakeDualHostKVCoordinator(
+    worker.host_paged_kv_worker_view = DualHostKVCoordinator(
         _HostView({101: PRIMARY_KEYS[0], 102: PRIMARY_KEYS[1]}),
         _HostView({101: [210, 211], 102: AUX_KEYS[1]}),
     )
