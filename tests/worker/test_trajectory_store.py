@@ -595,3 +595,97 @@ def test_owner_mutation_methods_manage_store_fields():
 	assert store.trajectory_arena_payload == {}
 	assert store.trajectory_mirrored_restores == {}
 
+
+def test_commit_for_prefill_evaluates_frontier_eviction_hook_lazily_per_sequence(monkeypatch):
+	import batchgen.prefix_reuse.commit as commit_mod
+	import batchgen.prefix_reuse.eviction as eviction_mod
+
+	store = TrajectoryStore()
+	prefix_state = PrefixReuseState()
+	observed_hooks = []
+	eviction_cb = object()
+
+	class _FakeSeq:
+		def __init__(self, global_idx):
+			self.global_idx = global_idx
+			self.prompt_length = 64
+			self.shared_pages = 0
+
+		def share_owned_pages(self, count, *, where):
+			self.shared_pages += count
+
+	seqs = {"u0": _FakeSeq(10), "u1": _FakeSeq(11)}
+	global_batch = SimpleNamespace(get_sequence=lambda u: seqs[u])
+	runtime = SimpleNamespace(
+		group_specs=[SimpleNamespace(group_id=0, raw_page_tokens=64)],
+		publish_boundary_tokens=64,
+		namespace_digest=b"ns",
+		max_nodes=8,
+	)
+
+	monkeypatch.setattr(commit_mod, "collect_group_pages_for_commit", lambda **kw: {0: (1,)})
+	monkeypatch.setattr(commit_mod, "build_prefix_commit_request", lambda **kw: SimpleNamespace(ok=True))
+	monkeypatch.setattr(commit_mod, "retain_inserted_prefix_pages", lambda **kw: {0: (1,)})
+
+	def _fake_commit_retry(*, request, coordinator, worker_views_by_group, max_scan_nodes, frontier_hook):
+		observed_hooks.append(frontier_hook)
+		return SimpleNamespace(
+			commit_result=SimpleNamespace(
+				active_attachment_handle=0,
+				inserted_nodes=0,
+				existing_nodes=1,
+				committed_tokens=64,
+			),
+			eviction_result=None,
+		)
+
+	monkeypatch.setattr(eviction_mod, "commit_prefix_pages_with_capacity_retry", _fake_commit_retry)
+
+	def _commit_frontier(*, seq, token_ids, commit_tokens):
+		if store.trajectory_frontier_committer is None:
+			store.trajectory_frontier_committer = SimpleNamespace(
+				on_prefix_pages_released=eviction_cb,
+			)
+
+	prefix_state.commit_for_prefill(
+		[0, 1],
+		enable_prefix_cache=True,
+		rank=0,
+		host_views={},
+		runtime=runtime,
+		global_batch=global_batch,
+		local_to_uuid={0: "u0", 1: "u1"},
+		owns_host_kv=lambda _seq: True,
+		trajectory_tokens=lambda _seq, length: torch.arange(length),
+		commit_requested=lambda _seqs: True,
+		traj_store=store,
+		group_geometry=(1, 0, True),
+		get_committer=lambda: store.trajectory_frontier_committer,
+		coordinator=object(),
+		get_frontier_eviction_hook=store.trajectory_frontier_eviction_hook,
+		commit_trajectory_frontier=_commit_frontier,
+		prefix_cache_debug_stats=False,
+		emit_prefix_cache_metric=lambda *a, **kw: None,
+		prefix_host_resource_fields=lambda: {},
+	)
+	assert observed_hooks == [None, eviction_cb]
+
+
+def test_restore_frontiers_missing_committer_and_callback_raises():
+	store = TrajectoryStore()
+	store.trajectory_mirrored_restores = {1: {"boundary_tokens": 64}}
+	seq = SimpleNamespace(global_idx=1)
+	global_batch = SimpleNamespace(get_sequence=lambda _u: seq)
+	with pytest.raises(ValueError, match="requires get_committer"):
+		store.restore_frontiers(
+			[0],
+			local_to_uuid={0: "u0"},
+			global_batch=global_batch,
+			prefix_states={},
+			rank=0,
+			get_restorer=lambda: None,
+			get_committer=None,
+			restore_mirrored=None,
+		)
+
+

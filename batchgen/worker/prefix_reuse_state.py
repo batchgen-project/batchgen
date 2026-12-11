@@ -457,7 +457,7 @@ class PrefixReuseState:
         group_geometry: tuple,
         get_committer: Callable[[], object],
         coordinator,
-        frontier_eviction_hook,
+        get_frontier_eviction_hook: Callable[[], object],
         commit_trajectory_frontier: Callable[..., None],
         prefix_cache_debug_stats: bool,
         emit_prefix_cache_metric: Callable[..., None],
@@ -529,7 +529,7 @@ class PrefixReuseState:
                 coordinator=coordinator,
                 worker_views_by_group=host_views,
                 max_scan_nodes=runtime.max_nodes,
-                frontier_hook=frontier_eviction_hook,
+                frontier_hook=get_frontier_eviction_hook(),
             )
             result = commit_outcome.commit_result
             commit_handle = int(result.active_attachment_handle)

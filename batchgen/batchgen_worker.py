@@ -5994,7 +5994,7 @@ class BatchGenWorker:
 		self.core_engine.uninstall_replica_plan()
 		self._replica_plan_installed = False
 
-	def _install_replica_transport(self) -> None:
+	def _install_replica_transport(self) -> bool:
 		# The engine reads a frozen context and returns what to bind (D1):
 		# this delegator resolves the worker-computed values into the
 		# context and performs the binds the install reports back.
@@ -8928,7 +8928,7 @@ class BatchGenWorker:
 			owns_host_kv=self._owns_host_kv, trajectory_tokens=self._trajectory_tokens,
 			commit_requested=self._trajectory_commit_requested, traj_store=self._traj,
 			group_geometry=self._trajectory_group_geometry(), get_committer=self._get_trajectory_frontier_committer,
-			coordinator=self.prefix_cache_coordinator, frontier_eviction_hook=self._trajectory_frontier_eviction_hook(),
+			coordinator=self.prefix_cache_coordinator, get_frontier_eviction_hook=self._trajectory_frontier_eviction_hook,
 			commit_trajectory_frontier=self._commit_trajectory_frontier, prefix_cache_debug_stats=self.prefix_cache_debug_stats,
 			emit_prefix_cache_metric=self._emit_prefix_cache_metric, prefix_host_resource_fields=self._prefix_host_resource_fields,
 		)

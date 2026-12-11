@@ -831,6 +831,11 @@ class TrajectoryStore:
             if restore_mirrored is not None:
                 restore_mirrored(local_indices)
             else:
+                if get_committer is None:
+                    raise ValueError(
+                        "restore_frontiers requires get_committer when "
+                        "restore_mirrored is omitted"
+                    )
                 self.restore_mirrored_units(
                     local_indices,
                     local_to_uuid=local_to_uuid,
