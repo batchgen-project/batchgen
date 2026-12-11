@@ -127,27 +127,45 @@ def test_k3_prefill_profile_uses_sequence_debug_in_both_prefill_stages():
         "_phase_prefill_debug must read PhaseRuntime.phase_prefill_debug"
     )
 
-    wave_calls = [
-        node
-        for node in ast.walk(functions["_begin_prefill_wave"])
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_adopt_debug_state"
-    ]
-    assert wave_calls, (
-        "_begin_prefill_wave must adopt the server debug state before any "
-        "planner reads it"
-    )
+    for entry_name in ("prepare_deployment", "generate"):
+        entry_fn = functions[entry_name]
+        adopt_calls = [
+            node.lineno
+            for node in ast.walk(entry_fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_adopt_debug_state"
+        ]
+        record_calls = [
+            node.lineno
+            for node in ast.walk(entry_fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "record_wave"
+            and any(kw.arg == "wave_debug" for kw in node.keywords)
+        ]
+        assert adopt_calls, (
+            f"{entry_name} must adopt the server debug state before any "
+            "planner reads it"
+        )
+        assert record_calls, (
+            f"{entry_name} must record the adopted wave_debug on "
+            "PrefillRuntimeState before resolving the phase key"
+        )
+        assert min(adopt_calls) < min(record_calls), (
+            f"{entry_name} must adopt debug state before recording wave_debug"
+        )
+
     key_reads = [
         node
         for node in ast.walk(functions["_desired_phase_key"])
         if isinstance(node, ast.Attribute)
-        and node.attr == "_prefill_wave_debug"
+        and node.attr == "wave_debug"
         and isinstance(node.ctx, ast.Load)
     ]
     assert key_reads, (
-        "_desired_phase_key must read the wave view _begin_prefill_wave "
-        "resolved before it publishes the phase debug view"
+        "_desired_phase_key must read PrefillRuntimeState.wave_debug "
+        "before it publishes the phase debug view"
     )
     published = [
         node

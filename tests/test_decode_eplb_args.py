@@ -150,6 +150,7 @@ def _startup(args, worker_types, capability):
             "require_cuda_graph_flag_supported": Mock(),
             "any_cuda_graph_requested": Mock(return_value=False),
             "get_parallel_strategy_manager": lambda name: Manager,
+            "verify_manager_phase_contract": Mock(),
             "verify_manager_model_hooks": Mock(),
         },
         class_name="BatchGenWorker",

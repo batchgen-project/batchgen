@@ -1101,11 +1101,50 @@ def test_legacy_reload_symbols_are_absent():
 def test_status_broadcast_contract_has_two_slots():
     text = (ROOT / "batchgen/batchgen_worker.py").read_text()
     assert "status[2]" not in text
-    assert "[has_new_work, shutdown]" in text
     assert (
         "[1 if has_new else 0, 1 if self._worker_lifecycle_engine.shutdown_requested else 0]"
         in text
     )
+    tree = ast.parse(text)
+    worker_cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    methods = {
+        node.name: node
+        for node in worker_cls.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    for name in ("_poll_admissions", "generate"):
+        fn = methods[name]
+        # Every status tensor broadcast across ranks carries exactly two slots:
+        # [has_new_work, shutdown_requested].
+        status_lists = [
+            node.args[0]
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "tensor"
+            and node.args
+            and isinstance(node.args[0], ast.List)
+            and any(
+                kw.arg == "dtype"
+                and isinstance(kw.value, ast.Attribute)
+                and kw.value.attr == "int32"
+                for kw in node.keywords
+            )
+        ]
+        assert status_lists, f"{name} must broadcast a 2-slot int32 status tensor"
+        assert all(len(lst.elts) == 2 for lst in status_lists)
+        subscripts = {
+            node.slice.value
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "status"
+            and isinstance(node.slice, ast.Constant)
+        }
+        assert subscripts == {0, 1}
 
 
 def test_release_all_binding_walks_metadata_without_memset():

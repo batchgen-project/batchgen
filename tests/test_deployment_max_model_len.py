@@ -30,6 +30,7 @@ from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.kv_manager import KVCacheManager
 from batchgen.worker.kv_plan import provisional_pool_gb
 from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_state import PrefillRuntimeState
 from tests.test_kv_fixed_address_page_table import MANAGER
 from tests.test_prompt_rejection_fails_one_request import (
     _chat_line, _items, _scheduler,
@@ -327,7 +328,10 @@ def test_pre_readiness_sizing_freezes_the_pool_in_every_mode(persistent):
         Init=lambda *args: events.append("core"),
         _persistent_phase_enabled=lambda: persistent,
         # Startup resolves the empty wave's debug flags before the key.
-        _begin_prefill_wave=lambda uuids: None,
+        _adopt_debug_state=lambda phase: None,
+        _debug_state_values=None,
+        _prefill_state=PrefillRuntimeState(),
+        _phase_runtime=PhaseRuntime(),
         _desired_phase_key=lambda phase, wave_uuids=(): SimpleNamespace(
             prefill_moe_mode="streamed"),
         _max_decode_rank_bsz=lambda: 8,
@@ -375,6 +379,8 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
     ], {
         "PhaseKey": PhaseKey, "logging": logging, "_startup_transient": startup_transient,
         "time": SimpleNamespace(perf_counter=lambda: 0),
+        "check_decode_width_within_buckets": lambda width, buckets: events.append(
+            ("width_check", width)),
     })
     build = methods["_build_persistent_phase_instances"]
 
@@ -384,7 +390,10 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
         worker._graph.cuda_graph_manager = object()
     worker = SimpleNamespace(
         rank=0,
-        _rank_sync_engine=SimpleNamespace(comm=None),
+        _rank_sync_engine=SimpleNamespace(
+            comm=None,
+            sync_decode_moe_rank_counts=lambda *args, **kwargs: None,
+        ),
         _phase_runtime=PhaseRuntime(),
         _decode_state=DecodeRuntimeState(),
         parallel_manager=SimpleNamespace(decode_instance=None),
@@ -394,8 +403,8 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
         # The server prefill mode the builder's one key path derives from.
         _server_prefill_moe_mode=lambda: "streamed",
         _max_decode_rank_bsz=lambda: 8,
-        _check_decode_width_within_graph_buckets=lambda width: events.append(
-            ("width_check", width)),
+        _decode_graph_bucket_sizes=lambda: [1, 2, 4, 8],
+        _decode_phase_context=lambda: None,
         _assert_phase_switch_clean=lambda *args, **kwargs: None,
         _install_decode_weight_copy_queue=lambda: None,
         _init_gpu_kv_with_actual_size=lambda: events.append("verify_pool"),
@@ -407,8 +416,7 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
         # No kernel-compiling decode prewarm declared: without graphs the
         # builder runs no startup work.
         _manager_decode_prewarm_compiles_kernels=lambda: False,
-        _sync_decode_moe_rank_counts=lambda *args, **kwargs: None,
-        _bind_decode_attention_metadata_for_graph_config=lambda _: None,
+        _bind_decode_graph_config_metadata=lambda _: None,
         _prewarm_decode_jit=lambda: events.append("jit_prewarm"),
         _warmup_cuda_graphs=captured_graphs,
         _graph=make_graph_state(),
@@ -428,7 +436,8 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
     build(worker)
     # The [SERVER_CONFIG] snapshot happens inside the (stubbed) probe seam
     # step, so the persistent build makes no separate snapshot call.
-    assert events == ["prefill", ("width_check", 8), "decode", "verify_pool", "probe"] + (
+    width_check = [("width_check", 8)] if capture else []
+    assert events == ["prefill"] + width_check + ["decode", "verify_pool", "probe"] + (
         ["jit_prewarm", "capture"] if capture else []) + ["prefill"]
     assert worker._phase_runtime.decode_padding_bsz == 8
 
@@ -439,7 +448,7 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
     worker._init_gpu_kv_with_actual_size = refuse
     with pytest.raises(MaxModelLenCapacityError):
         build(worker)
-    assert events == ["prefill", ("width_check", 8), "decode"]
+    assert events == ["prefill"] + width_check + ["decode"]
 
 
 def test_prompt_at_or_above_limit_fails_alone_and_omission_gets_remaining_budget(tmp_path):
