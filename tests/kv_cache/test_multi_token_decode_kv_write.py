@@ -354,7 +354,7 @@ def test_native_batched_append_shares_descriptors_and_one_launch():
     body = source[start:end]
     assert body.count("return AsyncAppendDecodeKVToHostBatchedImpl(") == 2
     assert body.count("worker_detail::LaunchUvaPageCopyKernel(") == 1
-    assert "ForEachPageChunk(pages, start, count," in body
+    assert "ForEachPageChunk(geometry_.PageSizeTokens(), pages, start, count," in body
     assert body.index("if (count == 0)") < body.index("page_table_.Pages(sid)")
     assert "entries = std::move(entries)" in body
     assert "chunk.row * width + chunk.source_offset" in body
@@ -378,7 +378,7 @@ def test_native_descriptor_emission_compiles_and_copies_accepted_bytes(tmp_path)
     start = source.index("    KVAsyncTask AsyncAppendDecodeKVToHostBatchedKernel(")
     end = source.index("    // Direct host", start)
     methods = source[start:end]
-    start = source.index("    template <typename Fn>\n    void ForEachPageChunk(")
+    start = source.index("    template <typename Fn>\n    static void ForEachPageChunk(")
     end = source.index("    template <typename Fn>\n    KVAsyncTask LaunchAsyncTask(", start)
     methods += source[start:end]
     harness = (Path(__file__).parent / "fixtures/multi_token_host_append.cpp").read_text()

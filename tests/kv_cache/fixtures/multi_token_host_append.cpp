@@ -42,6 +42,13 @@ struct alignas(16) uint4 { std::uint32_t x, y, z, w; };
 struct Dim { int x = 0; };
 static Dim blockIdx, threadIdx, blockDim{256};
 
+struct ScopedCudaEvent { explicit ScopedCudaEvent(int) {} };
+struct CopyStreamDrainGuard {
+    explicit CopyStreamDrainGuard(int) {}
+    template <typename T> void track(const T&) {}
+    void arm() {}
+};
+
 // SOURCE_COPY_KERNEL
 
 void LaunchUvaPageCopyKernel(uint8_t** src, uint8_t** dst, std::size_t,
@@ -114,8 +121,13 @@ template <bool kHasVCache> struct View {
     Backend backend_;
     PageTable page_table_;
     int device_index_ = 0;
+    int logger_ = 0;
+    std::shared_ptr<int> backend_owner_ = std::make_shared<int>(0);
+    std::shared_ptr<int> pinned_mapping_ = std::make_shared<int>(0);
+    struct StreamHandle { int stream() const { return 0; } };
     View(std::size_t kbytes, bool split) : geometry_{kbytes, split}, layout_{geometry_} {}
     void EnsureDeviceReady() const {}
+    void EnsureNotShutDown(std::string_view) const {}
     std::size_t ResolvePhysicalLayer(std::size_t layer, std::string_view) const {
         if (layer >= 2) throw std::out_of_range("layer");
         return 1 - layer; // Non-identity mapping must also reach destinations.
@@ -146,9 +158,12 @@ template <bool kHasVCache> struct View {
         return torch::Tensor(2 * regions * capacity * sizeof(std::int64_t));
     }
     auto RecordProducerEvent() const { trace.push_back(1); return std::make_shared<int>(0); }
-    int CopyStream(CopyDirection) const { return 0; }
-    void WaitForProducerEvent(int, int) const { trace.push_back(2); }
-    void SynchronizeWithEvent(int) const { trace.push_back(4); }
+    StreamHandle CopyStreamHandle(CopyDirection) const { return {}; }
+    static void WaitForProducerEvent(int, int) { trace.push_back(2); }
+    static void SynchronizeWithEvent(int, const worker_detail::ScopedCudaEvent&,
+                                     const worker_detail::CopyStreamDrainGuard&) {
+        trace.push_back(4);
+    }
     template <typename F> KVAsyncTask LaunchAsyncTask(F&& fn) const { fn(); return {}; }
 
     // SOURCE_METHODS

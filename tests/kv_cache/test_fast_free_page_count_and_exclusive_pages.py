@@ -262,4 +262,4 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
         if isinstance(node, ast.Attribute)
         and node.attr == "REPETITION_NGRAM_CHECK_INTERVAL"
     ]
-    assert len(refs) == 2
+    assert len(refs) == 1
