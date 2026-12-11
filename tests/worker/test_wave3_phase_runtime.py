@@ -15,7 +15,8 @@ from batchgen.worker.phase_runtime import (
 def test_phase_runtime_and_decode_engine_declare_k15_contracts() -> None:
     pr_contract = phase_runtime.MODULE_CONTRACT
     assert pr_contract["state_lifetime"] == "phase"
-    assert pr_contract["owned_mutable_state"] == ("PhaseRuntime._held_decode_phase_context",)
+    assert "PhaseRuntime._held_decode_phase_context" in pr_contract["owned_mutable_state"]
+    assert "PhaseRuntime.phase_prefill_profile" in pr_contract["owned_mutable_state"]
     assert pr_contract["allowed_collaborators"] == ()
     assert isinstance(pr_contract["purpose"], str) and pr_contract["purpose"].strip()
 

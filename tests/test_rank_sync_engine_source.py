@@ -99,7 +99,7 @@ def test_engine_never_receives_or_retains_a_worker():
     tree = ast.parse(ENGINE.read_text())
     owned = {"_nccl_group", "_nccl_port", "comm", "_sync_coordinator",
              "_gloo_migration_group", "_nvshmem_initialized_this_run",
-             "_cohort_shutdown_probe_value"}
+             "_cohort_shutdown_probe_value", "_cohort_shutdown_observed"}
     cls = next(node for node in tree.body
                if isinstance(node, ast.ClassDef) and node.name == "RankSyncEngine")
     methods = {node.name for node in cls.body if isinstance(node, ast.FunctionDef)}

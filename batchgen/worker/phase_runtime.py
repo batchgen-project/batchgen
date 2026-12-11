@@ -82,7 +82,7 @@ class PhaseRuntime:
         self.phase: Optional[str] = None
         self.live_phase_key: Optional[str] = None
         self.kept_phase_keys: list = []
-        self.phase_k3_prefill_profile: Optional[Any] = None
+        self.phase_prefill_profile: Optional[Any] = None
         self.phase_mem_switch_index: Optional[Any] = None
         self.phase_prefill_debug: dict = {}
         self.phase_profile_overrides: dict = {}
@@ -114,6 +114,10 @@ class PhaseRuntime:
         self.assert_can_enter_decode_phase(rank=rank)
         self._held_decode_phase_context = context
         return context
+
+    def exit_decode_phase(self) -> None:
+        """Drop the held decode-phase context unconditionally."""
+        self._held_decode_phase_context = None
 
     def update_phase_state(
         self,

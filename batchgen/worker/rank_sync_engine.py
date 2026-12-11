@@ -25,6 +25,7 @@ MODULE_CONTRACT = {
         "RankSyncEngine._sync_coordinator",
         "RankSyncEngine._nvshmem_initialized_this_run",
         "RankSyncEngine._cohort_shutdown_probe_value",
+        "RankSyncEngine._cohort_shutdown_observed",
     ),
     "allowed_collaborators": (
         "batchgen.decode_dp_group",
@@ -259,8 +260,22 @@ class RankSyncEngine:
         self._gloo_migration_group = None
         self._nvshmem_initialized_this_run = False
         self._cohort_shutdown_probe_value = None
+        self._cohort_shutdown_observed = False
 
     # ---- Cohort shutdown and the bounded local quiesce ---------------------
+
+    @property
+    def cohort_shutdown_observed(self) -> bool:
+        """Whether this rank has observed cohort shutdown during the active run."""
+        return self._cohort_shutdown_observed
+
+    def mark_cohort_shutdown_observed(self) -> None:
+        """Record that cohort shutdown has been observed on this rank."""
+        self._cohort_shutdown_observed = True
+
+    def reset_cohort_shutdown_observed(self) -> None:
+        """Clear the observed cohort-shutdown latch."""
+        self._cohort_shutdown_observed = False
 
     def set_cohort_shutdown_probe(self, *, probe) -> None:
         """Install the zero-argument cohort-teardown probe.

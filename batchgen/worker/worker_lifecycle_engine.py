@@ -29,6 +29,11 @@ MODULE_CONTRACT = {
         "WorkerLifecycleEngine._watchdog",
         "WorkerLifecycleEngine._decode_watchdog",
         "WorkerLifecycleEngine._startup_phase_reporter",
+        "WorkerLifecycleEngine._startup_probe",
+        "WorkerLifecycleEngine._pre_readiness_startup_completed",
+        "WorkerLifecycleEngine._core_initialized",
+        "WorkerLifecycleEngine._shutdown_requested",
+        "WorkerLifecycleEngine.server_config",
     ],
     "allowed_collaborators": [
         "batchgen/model_hooks.py",
@@ -74,7 +79,7 @@ import gc
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from batchgen.model_hooks import verify_model_hooks
 from batchgen.phase_lifecycle import verify_phase_contract
@@ -284,6 +289,65 @@ class WorkerLifecycleEngine:
         # worker no server is watching (tests, the legacy launcher) while
         # still rejecting an undeclared phase name.
         self._startup_phase_reporter = NULL_STARTUP_PHASE_REPORTER
+        self._startup_probe: Optional[Any] = None
+        self._pre_readiness_startup_completed: bool = False
+        self._core_initialized: bool = False
+        self._shutdown_requested: bool = False
+        self.server_config: Optional[dict] = None
+
+    # ---- Process lifecycle state -------------------------------------------
+
+    @property
+    def startup_probe(self) -> Optional[Any]:
+        """Read-only view of the startup decode transient probe."""
+        return self._startup_probe
+
+    def set_startup_probe(self, probe: Any) -> None:
+        """Install the startup decode transient probe."""
+        self._startup_probe = probe
+
+    @property
+    def pre_readiness_startup_completed(self) -> bool:
+        """Whether pre-readiness startup checks and warmup have completed."""
+        return self._pre_readiness_startup_completed
+
+    def mark_pre_readiness_startup_completed(self) -> None:
+        """Record that pre-readiness startup has completed."""
+        self._pre_readiness_startup_completed = True
+
+    def reset_pre_readiness_startup_completed(self) -> None:
+        """Clear the pre-readiness startup completion latch."""
+        self._pre_readiness_startup_completed = False
+
+    @property
+    def core_initialized(self) -> bool:
+        """Whether one-time core component initialization has completed."""
+        return self._core_initialized
+
+    def mark_core_initialized(self) -> None:
+        """Record that one-time core component initialization has completed."""
+        self._core_initialized = True
+
+    def reset_core_initialized(self) -> None:
+        """Clear the core-initialized latch."""
+        self._core_initialized = False
+
+    @property
+    def shutdown_requested(self) -> bool:
+        """Whether a graceful shutdown has been requested."""
+        return self._shutdown_requested
+
+    def set_shutdown_requested(self, requested: bool) -> None:
+        """Set whether graceful shutdown has been requested."""
+        self._shutdown_requested = bool(requested)
+
+    def request_shutdown(self) -> None:
+        """Mark graceful shutdown as requested."""
+        self._shutdown_requested = True
+
+    def set_server_config(self, config: Optional[dict]) -> None:
+        """Store the published server configuration snapshot."""
+        self.server_config = config
 
     # ---- Watchdogs ---------------------------------------------------------
 

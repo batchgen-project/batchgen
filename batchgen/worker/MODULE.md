@@ -66,6 +66,7 @@ state across module boundaries.
 | Lock-free shared startup phase reporter & watchdog | `batchgen/worker/startup_phases.py` | `process` | Shared between server and workers |
 | Startup decode transient device memory measurement (`StartupTransient`) | `batchgen/worker/startup_transient.py` | `process` | Measured once at startup |
 | Continuous-decode forward CUDA-event timing ring (`ForwardEventRing`) | `batchgen/worker/step_timing.py` | `round` | Drives rank-0 decode heartbeat timing |
+| Streamed weight-pass scope lifecycle, carry-over, abort, and per-scope totals (`WeightPasses`) | `batchgen/worker/weight_passes.py` | `process` | Pure Python owner of `WeightPasses` / `_WeightPasses`; zero model names |
 
 ## Boundary Rules (Enforced Statically)
 
