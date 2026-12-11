@@ -26,8 +26,12 @@
 <!-- news-rewrite-ack 2026/12: publish verified 4x8 H20 BF16 text HY4-A49B results on release commit 5ea8a212 with distributed host-weight storage (1,024 GiB/node Host KV) against the completed tuned vLLM 0.35 sweep -->
 <!-- news-rewrite-ack 2026/12: refresh HY4-A49B 4-suite BCT, MMLU-Pro, and Clause C4 results to main + PR #957 (a31743634) after merging Wave 4-5b decode optimizations -->
 <!-- news-rewrite-ack 2026/12: tighten README News entries to 2-3 lines max with doc links per revised News template -->
-- **2026/12 — [HY4-A49B (`tencent/Hy4`)](docs/articles/2026-12-hy4-a49b.md) on 4×8 H20.**
-  Adds BF16 text serving with distributed host-weight storage, prefix caching, and whole-model decode CUDA graphs.
+<!-- news-rewrite-ack 2026/12: add tencent/Hy4-FP8 block-FP8 Hopper support to the 2026/12 HY4-A49B News entry -->
+- **2026/12 — [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`)](docs/articles/2026-12-hy4-flash.md) on 1×8 H20.**
+  Adds single-node Hopper BF16 and block-FP8 serving with unified DP=8/EP=8 execution, prefix caching, and decode CUDA graphs.
+  See the [release article](docs/articles/2026-12-hy4-flash.md), [deployment guide](docs/deploy-hy4-flash-h20.md), and [`benchmarks/`](benchmarks/).
+- **2026/12 — [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`)](docs/articles/2026-12-hy4-a49b.md) on 4×8 H20.**
+  Adds Hopper BF16 and block-FP8 text serving with distributed host-weight storage, prefix caching, and decode CUDA graphs.
   See the [release article](docs/articles/2026-12-hy4-a49b.md), [deployment guide](docs/deploy-hy4-h20.md), and [`benchmarks/`](benchmarks/).
 - **2026/11 — Kimi-K3.1-Pro support (v1.1.2).**
   Adds 4×8 H20 serving for [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) with a gated sparse-attention indexer, dual-region KV cache, and prefix caching.
@@ -75,6 +79,9 @@ Full settings and reproduction scripts: [`benchmarks/`](benchmarks/).
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Mixed eval replay (MMLU-Pro + LongBench): 2,048 prompts (`2,796,546` prompt / `5,324,779` completion tokens) | 1,696.7 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 3,203.0 s | **BatchGen 1.89×** |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Long-context QA, distinct 64K books: 312 books × 1 Q (`19.99M` prompt / `985.7K` completion tokens) | 5,450.3 s (312/312; `0.0572 rows/s`) | vLLM 0.35 · DP=4 × TP=8 × EP=32 Arm A (Arm A2 not run): 263/312 at 10,800.8 s timeout (`0.0244 rows/s`) | **BatchGen 2.35×** *(rate)* |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Document-grouped 64K QA (zero NarrativeQA books pre-cached): 64 books × 8 Qs = 512 prompts | 2,609.0 s (512/512; `0.1962 rows/s`, 87.48% DP-group-0 prompt saved) | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2: 435/512 at 14,401.2 s timeout (`0.0302 rows/s`) | **BatchGen 6.50×** *(rate)* |
+| [HY4-A49B-FP8](https://huggingface.co/tencent/Hy4-FP8) (block-FP8), 4×8 H20 | LiveCodeBench (`n=1,024`) · Mixed eval (`n=2,048`) · Grouped 64K QA (`n=512`) · Distinct 64K QA (`n=312`) | 718.0 s · 1,234.2 s · 1,699.9 s · 5,231.1 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 (`0` preemptions): 1,324.3 s · 2,130.2 s · 375/512 @ 7,201.3 s · 5,869.5 s | **BG 1.84× · 1.73× · 5.78×** *(rate)* · **1.12×** |
+| [HY4-Flash-FP8](https://huggingface.co/tencent/Hy4-flash-FP8) (block-FP8), 1×8 H20 | LiveCodeBench (`n=1,024`) · Mixed eval (`n=2,048`) · Grouped 64K QA (`n=512`) · Distinct 64K QA (`n=312`) | 255.8 s · 556.2 s · 519.1 s · 1,883.2 s | vLLM 0.35 · DP=8 × TP=1 × EP=8: 351.8 s · 651.3 s · 2,102.6 s · 1,502.9 s | **BG 1.38× · 1.17× · 4.05×** · ref 1.25× |
+| [HY4-Flash](https://huggingface.co/tencent/Hy4-flash) (BF16), 1×8 H20 | LiveCodeBench (`n=1,024`) · Mixed eval (`n=2,048`) · Grouped 64K QA (`n=512`) · Distinct 64K QA (`n=312`) | 330.8 s · 691.5 s · 625.3 s · 2,151.6 s | vLLM 0.35 · DP=8 × TP=1 × EP=8 (Grouped best arm: TP=8): 333.5 s · 664.5 s · 804.2 s *(DP=8: 2,399.1 s)* · 1,776.5 s | **BG 1.01×** · ref 1.04× · **BG 1.29×** *(3.84× vs DP8)* · ref 1.21× |
 | [GLM-5.3-FP8](https://huggingface.co/zai-org/GLM-5.3) (753B), 8×H200 | Long-context QA, no cross-request sharing: 312 distinct 64K-token documents × 1 question each (~0.1% cross-request prefix overlap), EOS honoured (cap 4,096) | 2,251.9 s | SGLang 0.5.21 · TP8/DP8-attention/EP8, grouped-tuned stack: 2,909.4 s | **BatchGen 1.29×** |
 | [GLM-5.3-FP8](https://huggingface.co/zai-org/GLM-5.3) (753B), 8×H200 | Document-grouped QA: 64 docs × 64K-token shared prefix × 8 questions, 512 requests, EOS honoured (cap 4,096) | 1,381.7 s | SGLang 0.5.21 · TP8/DP8-attention/EP8, 4-arm tuned sweep incl. prefix-aware external router: 1,253.7 s | **reference 1.10×** |
 | [Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3) (2.8T), 4×8 H20 | Code-generation long decode: 512 LiveCodeBench prompts × forced 4,096 completion tokens | 901.6 s | SGLang 0.5.22 · 3-arm sweep (TP32 and DP4-attention mamba-budget arms): 2,523.6 s | **BatchGen 2.80×** |
@@ -87,9 +94,7 @@ tool, and the row documents exactly where that crossover sits. BatchGen's
 advantage concentrates where reuse cannot help — long distinct contexts and
 long forced decodes under heavy oversubscription.
 
-The 2026/12 HY4-A49B rows use the `v1.1.3` release-candidate engine (`a31743634`,
-`main` + PR `#957`; see the [HY4-A49B release article](docs/articles/2026-12-hy4-a49b.md) and
-[deployment guide](docs/deploy-hy4-h20.md)). The 2026/11 GLM-5.3 and Kimi-K3
+The 2026/12 HY4 rows use the `v1.1.3` release-candidate engine builds (`HY4-A49B` BF16: `a31743634`, `main` + PR `#957`; `HY4-A49B-FP8`: `dcbd5edd`, PR `#965` `3f7067c7b` + PR `#967` `9275eb2fd`; `HY4-Flash` FP8/BF16: PR `#965` `3f7067c7b` + PR `#966` `303c5dad1`; see the [HY4-A49B release article](docs/articles/2026-12-hy4-a49b.md), [HY4-Flash release article](docs/articles/2026-12-hy4-flash.md), [HY4-A49B deployment guide](docs/deploy-hy4-h20.md), and [HY4-Flash deployment guide](docs/deploy-hy4-flash-h20.md)). The 2026/11 GLM-5.3 and Kimi-K3
 rows use the v1.1.1 engine and their linked deployment guides (v1.1.1 is v1.1.0
 plus the scheduler fix
 [#588](https://github.com/batchgen-project/batchgen/pull/588) that the
@@ -116,7 +121,7 @@ The reference column reports the recorded configuration rather than claiming a g
 
 ## Supported models and hardware
 
-The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover HY4-A49B, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
+The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover HY4-A49B, HY4-Flash, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
 
 ## Quick start
 
@@ -138,7 +143,8 @@ For a manual or component-by-component setup, see [INSTALL.md](docs/INSTALL.md).
 
 Choose the guide that matches your model and topology:
 
-- [HY4-A49B (`tencent/Hy4`) on H20](docs/deploy-hy4-h20.md)
+- [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
+- [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md)
 - [GLM-5.3-FP8 on H200](docs/deploy-glm-5.3-h200.md)
 - [DeepSeek-R1 on H20](docs/deploy-deepseek-r1-h20.md)
@@ -168,7 +174,8 @@ See the [batch API guide](docs/batch-api-guide.md) for JSONL input, polling, ret
 ## Documentation
 
 - [Support matrix](docs/support-matrix.md) — models, hardware, maturity, and evidence level
-- [HY4-A49B (`tencent/Hy4`) on H20](docs/deploy-hy4-h20.md)
+- [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
+- [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md) — download, conversion, one-node launch, 1M-context qualification, and memory limits
 - [GLM-5.3-FP8 on H200](docs/deploy-glm-5.3-h200.md) — local-SSD staging, one-node launch, reasoning controls, and qualification status
 - [Installation](docs/INSTALL.md) — dependency and source-install details
