@@ -188,7 +188,7 @@ def test_quant_combos_per_phase():
     assert dims(dense, False, False) == [512, 2048, 6144, 12288, 16384]
     decode = TP.quant_combos(_shapes(), TP.PHASE_DECODE)
     assert dims(decode, False, False) == [2048, 6144, 12288, 16384]
-    assert dims(decode, False, True) == [6144]
+    assert dims(decode, False, True) == [2048, 6144]
     assert dims(decode, True, True) == [2048, 6144, 16384]
     assert len({c.name for c in decode}) == len(decode)
 
@@ -741,3 +741,185 @@ def test_imports_without_triton(monkeypatch):
     module = _load_prewarm("_glm5_triton_prewarm_no_gpu_deps")
     assert callable(module.prewarm_glm5_prefill)
     assert callable(module.prewarm_glm5_geometry)
+
+
+def test_blackwell_prewarm_includes_ragged_and_mqa_scale_specializations(monkeypatch):
+    import batchgen_kernels.ue8m0 as policy
+    monkeypatch.setattr(policy, 'uses_ue8m0', lambda device: True)
+    entries = TP.prefill_entries(_shapes(), 'cpu')
+    names = {e.name for e in entries}
+    assert {'ue8m0_ragged_input/d6144', 'ue8m0_ragged_input/d2048', 'mqa_fp32_quant/d128'} <= names
+    score = next(e for e in entries if e.name == 'mqa_fp32_quant/d128')
+    record = _Recorder()
+    score.run(fn=record)
+    assert all(kw['use_ue8m0'] is False for _, kw in record.calls)
+    decode = set(_decode_names([16], deepep=True))
+    assert {'ue8m0_deepep_padding/s16','ue8m0_deepep_padding/s20'} <= decode
+    monkeypatch.setattr(policy, 'uses_ue8m0', lambda device: False)
+    assert not any(e.name.startswith(('ue8m0_', 'mqa_fp32_')) for e in TP.prefill_entries(_shapes(),'cpu'))
+
+
+def test_blackwell_deepep_padding_runner_uses_packed_layout():
+    fn = _Recorder()
+    TP._run_blackwell_deepep_padding(6144, 20, 'cpu', fn=fn)
+    (scales, counts, width), kw = fn.calls[0]
+    assert scales.dtype == torch.int32 and scales.shape == (1,20,12)
+    assert scales.stride() == (240,1,20)
+    assert width == 6144 and torch.count_nonzero(counts) == 0
+
+
+# Startup phase completion is distinct from a benign cache hit.
+def glm5_prewarm_harness(monkeypatch):
+    """Real phase/manager methods, with only kernel execution substituted."""
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(TP, "__package__", "batchgen.models.glm.glm5")
+    monkeypatch.setitem(sys.modules, "batchgen.models.glm.glm5.triton_prewarm", TP)
+    monkeypatch.setattr(TP, "_DONE_PHASES", set())
+    monkeypatch.setattr(TP, "_GEOMETRY_KEY", None)
+    monkeypatch.setattr(TP.Glm5PrewarmShapes, "from_config", lambda _: _shapes())
+    monkeypatch.setattr(TP, "decode_section_d_predicates", lambda *a: {})
+    monkeypatch.setattr(TP, "_router_row_range", lambda: ROUTER_RANGE)
+    geometry = _geometry()
+    monkeypatch.setattr(TP, "decode_geometry", Mock(return_value=(geometry, torch.bfloat16, torch.bfloat16)))
+    monkeypatch.setattr(TP, "decode_weights", Mock(return_value=_weights()))
+    monkeypatch.setattr(TP, "decode_entries", Mock(return_value=[]))
+    monkeypatch.setattr(TP, "geometry_entries", Mock(return_value=[]))
+    run = Mock()
+    monkeypatch.setattr(TP, "_run_phase", run)
+    dg = SimpleNamespace(check_version=Mock(), deepgemm_num_sms=lambda: 1, moe_stacks=Mock(return_value=None),
+                         decode_entries=Mock(return_value=[]), geometry_entries=Mock(return_value=[]),
+                         record_baseline=Mock())
+    monkeypatch.setattr(TP, "_deepgemm_prewarm", lambda: dg)
+    monkeypatch.setattr(TP, "get_recorder", lambda: SimpleNamespace(guard=SimpleNamespace(ready=False)))
+
+    source = _GLM5_DIR / "Parallel_Strategy_Manager.py"
+    tree = ast.parse(source.read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "GLM5ParallelStrategyManager")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
+               and n.name in ("prewarm_decode_graphs", "_prewarm_triton_kernels")]
+    namespace = dict(torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)),
+                     time=SimpleNamespace(perf_counter=lambda: 1.0), __package__=TP.__package__,
+                     PHASE_PREFILL=TP.PHASE_PREFILL, PHASE_DECODE=TP.PHASE_DECODE,
+                     PHASE_GEOMETRY=TP.PHASE_GEOMETRY)
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), namespace)
+    manager = SimpleNamespace(model=object(), loaded_model_config=SimpleNamespace(enable_deepep=False),
+                              decode_graph_buckets=list(BUCKETS), global_rank=0, world_size=1,
+                              _triton_prewarm_partition=lambda: (0, 1, None), _deepgemm_max_rows=lambda: 128,
+                              engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=False)))
+    for name in ("prewarm_decode_graphs", "_prewarm_triton_kernels"):
+        setattr(manager, name, namespace[name].__get__(manager))
+    return SimpleNamespace(tp=TP, manager=manager, geometry=geometry, run=run, dg=dg,
+                           cuda=namespace["torch"].cuda)
+
+
+@pytest.mark.parametrize("phase", [TP.PHASE_DECODE, TP.PHASE_GEOMETRY])
+def test_prewarm_compiles_once_then_cache_hit_returns_false(monkeypatch, phase):
+    h = glm5_prewarm_harness(monkeypatch)
+    if phase == TP.PHASE_DECODE:
+        invoke = lambda: TP.prewarm_glm5_decode(h.manager.model, h.manager.loaded_model_config,
+                                               decode_buckets=BUCKETS, max_rows=128)
+    else:
+        invoke = lambda: TP.prewarm_glm5_geometry(h.manager.model, h.manager.loaded_model_config,
+                                                 object(), decode_buckets=BUCKETS)
+    assert invoke() is True
+    h.run.assert_called_once()
+    # Cached phases must not need resident weights or execute kernels again.
+    TP.decode_weights.side_effect = AssertionError("cache hit read weights")
+    assert invoke() is False
+    assert h.manager._prewarm_triton_kernels(phase, gpu_manager=object()) == 0.0
+    h.run.assert_called_once()
+
+
+@pytest.mark.parametrize("phase", [TP.PHASE_DECODE, TP.PHASE_GEOMETRY])
+def test_missing_decode_weights_raise_without_marking_phase_complete(monkeypatch, caplog, phase):
+    h = glm5_prewarm_harness(monkeypatch)
+    TP.decode_weights.return_value = None
+    with pytest.raises(TP.Glm5PrewarmIncompleteError, match=f"{phase} prewarm did not complete"):
+        h.manager._prewarm_triton_kernels(phase, gpu_manager=object())
+    assert "decode norm weights are not resident" in caplog.text
+    assert TP.PHASE_DECODE not in TP._DONE_PHASES and TP._GEOMETRY_KEY is None
+    h.run.assert_not_called()
+    h.dg.record_baseline.assert_not_called()
+    # A failed attempt cannot suppress a subsequent valid startup.
+    TP.decode_weights.return_value = _weights()
+    assert h.manager._prewarm_triton_kernels(phase, gpu_manager=object()) == 0.0
+    h.run.assert_called_once()
+
+
+def test_geometry_error_propagates_without_caching(monkeypatch, caplog):
+    h = glm5_prewarm_harness(monkeypatch)
+    error = TP.Glm5PrewarmGeometryError("missing page table")
+    TP.decode_geometry.side_effect = error
+    with pytest.raises(TP.Glm5PrewarmGeometryError) as exc:
+        h.manager.prewarm_decode_graphs(object(), decode_buckets=BUCKETS)
+    assert exc.value is error
+    assert "geometry phase not run: missing page table" in caplog.text
+    assert TP._GEOMETRY_KEY is None
+    h.run.assert_not_called()
+    h.dg.record_baseline.assert_not_called()
+
+
+def test_missing_deepep_stacks_fail_every_attempt_until_present(monkeypatch, caplog):
+    h = glm5_prewarm_harness(monkeypatch)
+    h.manager.loaded_model_config.enable_deepep = True
+    message = (
+        "GLM-5 enable_deepep is set but no MoE layer holds the fused "
+        "masked-GEMM stacks; geometry prewarm did not complete"
+    )
+    for _ in range(2):
+        with pytest.raises(TP.Glm5PrewarmIncompleteError, match=message):
+            TP.prewarm_glm5_geometry(h.manager.model, h.manager.loaded_model_config,
+                                    object(), decode_buckets=BUCKETS)
+        assert TP._GEOMETRY_KEY is None
+        h.run.assert_not_called()
+        h.dg.geometry_entries.assert_not_called()
+        h.dg.record_baseline.assert_not_called()
+    assert any(r.levelname == "ERROR" and "fused masked-GEMM stacks" in r.message
+               for r in caplog.records)
+    stacks = object()
+    h.dg.moe_stacks.return_value = stacks
+    assert TP.prewarm_glm5_geometry(h.manager.model, h.manager.loaded_model_config,
+                                   object(), decode_buckets=BUCKETS) is True
+    assert h.dg.geometry_entries.call_args.kwargs["moe_stacks"] is stacks
+    assert TP._GEOMETRY_KEY == h.geometry.key()
+    assert TP.prewarm_glm5_geometry(h.manager.model, h.manager.loaded_model_config,
+                                   object(), decode_buckets=BUCKETS) is False
+    h.run.assert_called_once()
+
+
+def test_missing_deepep_stacks_propagate_through_manager_and_startup(monkeypatch):
+    from tests.worker.test_startup_decode_graph_capture import GLM5, _worker
+    from tests.worker_method_source import load_worker_methods
+
+    h = glm5_prewarm_harness(monkeypatch)
+    h.manager.loaded_model_config.enable_deepep = True
+    worker = _worker(GLM5, retains_decode=True, graphs=False)
+    worker._spec_settings = object()
+    worker.gpu_paged_kv_cache_manager = object()
+    worker._ensure_spec_runtime = lambda: None
+    worker.parallel_manager.decode_prewarm_compiles_kernels = True
+    worker.parallel_manager.prewarm_decode_graphs = h.manager.prewarm_decode_graphs
+    worker._spec_runtime = SimpleNamespace(
+        prewarm_verify_graphs=lambda **kw: worker.events.append("verify"))
+    worker._prewarm_decode_jit = load_worker_methods(
+        ["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    for _ in range(2):
+        with pytest.raises(TP.Glm5PrewarmIncompleteError, match="fused masked-GEMM stacks"):
+            worker.prepare_deployment()
+            worker.events.append("ready")
+        assert "ready" not in worker.events and "verify" not in worker.events
+        assert TP._GEOMETRY_KEY is None
+    h.run.assert_not_called()
+
+
+@pytest.mark.parametrize("cuda_available", [True, False])
+def test_manager_requires_bound_gpu_manager_on_cuda(monkeypatch, cuda_available):
+    h = glm5_prewarm_harness(monkeypatch)
+    h.cuda.is_available = lambda: cuda_available
+    if cuda_available:
+        with pytest.raises(RuntimeError, match="GLM-5 decode prewarm requires a bound GPU KV manager"):
+            h.manager.prewarm_decode_graphs()
+    else:
+        assert h.manager.prewarm_decode_graphs() == 0.0
+    h.run.assert_not_called()

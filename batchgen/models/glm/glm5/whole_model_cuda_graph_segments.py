@@ -20,6 +20,7 @@ from typing import Dict, Iterable
 import torch
 
 from batchgen.cuda_graph.graph_manager import TensorSpec
+from .spec_seam import validate_capture_layers
 from batchgen.models.wrappers import AttnWrapperBase, phase_state
 # Phase C: GLM-5-specific ClassVars (_dsa_short_count, glm5_decode_*_slot_indices)
 # moved from AttnWrapperBase to GLM5AttnWrapper per audit §A finding #8.
@@ -44,6 +45,7 @@ class Glm5WholeModelSegment:
         include_embedding: bool = True,
         include_lm_head: bool = True,
         compare_probe_layers: Iterable[int] | None = None,
+        capture_layer_indices: tuple[int, ...] = (),
         layer_segments: Iterable[object] | None = None,
         aux_kv_staging_dtype: torch.dtype = torch.bfloat16,
         stage_kv_for_offload: bool = True,
@@ -94,6 +96,8 @@ class Glm5WholeModelSegment:
                 f"GLM-5 whole-model probe layers out of range: {invalid_probes}; "
                 f"num_layers={self.num_layers}"
             )
+        validate_capture_layers(capture_layer_indices, self.num_layers)
+        self.capture_layer_indices = capture_layer_indices
         self.compare_probe_layers = tuple(probes)
         self._compare_probe_layer_set = set(self.compare_probe_layers)
         self.layer_segments = list(layer_segments or [])
@@ -378,6 +382,11 @@ class Glm5WholeModelSegment:
         }
         for layer_idx in self.compare_probe_layers:
             specs[self._probe_output_name(layer_idx)] = TensorSpec(
+                ("batch_size", self.hidden_size), torch.bfloat16
+            )
+        # A speculative bucket counts flattened query rows N = B*(K+1).
+        for layer_idx in self.capture_layer_indices:
+            specs[f"capture_layer_{layer_idx:03d}_hidden"] = TensorSpec(
                 ("batch_size", self.hidden_size), torch.bfloat16
             )
         return specs
@@ -677,6 +686,10 @@ class Glm5WholeModelSegment:
                 # `graph_out["primary_k_tensor"]` (and a page-split layer's
                 # indexer pair) ARE those slices and the rows are already in
                 # place. Copying them would be a self-copy.
+                if layer_idx in self.capture_layer_indices:
+                    outputs[f"capture_layer_{layer_idx:03d}_hidden"] = (
+                        residual + hidden_states
+                    ).reshape(-1, self.hidden_size)
                 if layer_idx in self._compare_probe_layer_set:
                     # The probe wants this layer's OUTPUT hidden state, which is
                     # exactly the add the chain defers, so a probed layer pays
@@ -698,6 +711,10 @@ class Glm5WholeModelSegment:
                     past_key_value=None,
                     use_cache=False,
                 )
+                if layer_idx in self.capture_layer_indices:
+                    outputs[f"capture_layer_{layer_idx:03d}_hidden"] = hidden_states.reshape(
+                        -1, self.hidden_size
+                    ).clone()
                 if layer_idx in self._compare_probe_layer_set:
                     outputs[self._probe_output_name(layer_idx)] = hidden_states[:, -1, :]
 

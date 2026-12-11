@@ -531,6 +531,7 @@ def test_glm52_prefill_reuses_one_topk_buffer_across_shared_layers(monkeypatch):
         wrapper = object.__new__(GLM5AttnWrapper)
         wrapper.layer_idx = layer_idx
         wrapper.weight_dequant_scale = {}
+        wrapper._fp8_absorb_weights = object()
         wrapper.module = types.SimpleNamespace(
             layer_idx=layer_idx,
             config=config,
@@ -868,6 +869,10 @@ def test_sparse_absorbed_layer_matches_dense_attention(monkeypatch):
         reusable_topk_indices=None,
         causal_starts=None,
         causal_ends=None,
+        absorb_weights=types.SimpleNamespace(
+            q_absorb_knn=q_absorb,
+            out_absorb_knn=out_absorb.transpose(1, 2),
+        ),
     )
 
     q_nope, q_rope = torch.split(q.float(), [qk_nope_dim, rope_dim], dim=-1)

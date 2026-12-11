@@ -69,10 +69,7 @@ except Exception as _e:
 
 # Try importing fused indexer KV proj (WP2)
 try:
-    from batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda import (
-        build_module as _build_indexer_module,
-        FP8IndexerWeightsCUDA,
-    )
+    from batchgen_kernels.attention.dsa.indexer_projection import build_backend
     _HAS_FUSED_INDEXER_KV = True
     _FUSED_INDEXER_KV_IMPORT_ERROR = None
 except Exception as _e:
@@ -89,7 +86,6 @@ from batchgen.models.glm.glm5.indexer_wk_backend import glm5_indexer_wk_is_deepg
 # Try importing fused scoring pipeline (WP4)
 try:
     from batchgen_kernels.attention.dsa.fused_indexer_score import (
-        FP8WqbWeightsCUDA,
         fused_score_pipeline,
     )
     _HAS_FUSED_SCORE = True
@@ -637,7 +633,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         self._fp8_q_b_wq_b_proj = None
         self._fp8_q_b_wq_b_scale = None
 
-    def initialize_decode_absorb(self):
+    def initialize_decode_absorb(self, *, kv_b_weight=None):
         """Pre-compute absorbed projections from FP8 kv_b_proj weight.
 
         Dequantizes the static FP8 weight once and caches the BF16
@@ -658,7 +654,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         if weight_scale is None or "kv_b_proj.weight_scale_inv" not in weight_scale:
             return
         kv_b_proj = deepseek_v3_dequantization(
-            attn.kv_b_proj.weight.data,
+            attn.kv_b_proj.weight.data if kv_b_weight is None else kv_b_weight,
             weight_scale["kv_b_proj.weight_scale_inv"],
         ).view(attn.num_heads, -1, attn.kv_lora_rank)
         # Slice 2c-2: these BF16 matrices are now the ONES WE KEEP. They used
@@ -770,26 +766,10 @@ class GLM5AttnWrapper(AttnWrapperBase):
             "_setup_fp8_scales attached indexer.wk_scale"
         )
 
-        # WP2: Fused indexer KV proj (GEMM-only path, LayerNorm stays in PyTorch)
-        if _HAS_FUSED_INDEXER_KV:
-            try:
-                self._indexer_cuda_module = _build_indexer_module()
-                # Dequantize FP8 wk weight to BF16 (kernel re-quantizes internally for TMA)
-                wk_bf16 = glm5_fp8_dequantization(
-                    indexer.wk.weight.data, indexer.wk_scale,
-                )
-                self._indexer_cuda_weights = FP8IndexerWeightsCUDA(
-                    wk_bf16, self._indexer_cuda_module,
-                )
-                logging.debug(
-                    f"[layer {self.layer_idx}] WP2 fused indexer KV proj initialized"
-                )
-            except Exception as e:
-                logging.warning(
-                    f"[layer {self.layer_idx}] WP2 init failed: {e}"
-                )
-                self._indexer_cuda_module = None
-                self._indexer_cuda_weights = None
+        self._indexer_cuda_module = build_backend(indexer.wk.weight.device)
+        self._indexer_cuda_weights = self._indexer_cuda_module.weights(
+            indexer.wk.weight.data, indexer.wk_scale,
+        )
 
         # WP2, DeepGEMM version: the SAME wk projection, run as a dense FP8
         # GEMM over the blocked-FP8 hidden the layer's qkv_a projection already
@@ -815,27 +795,11 @@ class GLM5AttnWrapper(AttnWrapperBase):
                 f"initialized ({tuple(indexer.wk.weight.data.shape)})"
             )
 
-        # WP4: Fused scoring pipeline (CUDA WGMMA wq_b + RoPE + Hadamard + scoring + topk)
-        if _HAS_FUSED_SCORE and self._indexer_cuda_module is not None and hasattr(indexer, 'wq_b_scale'):
-            try:
-                wq_b_bf16 = glm5_fp8_dequantization(
-                    indexer.wq_b.weight.data, indexer.wq_b_scale,
-                )
-                self._fused_wqb_weights = FP8WqbWeightsCUDA(
-                    wq_b_bf16, self._indexer_cuda_module,
-                )
-                # Attach to indexer so score_and_select_paged can use it
-                indexer._fused_score_weights = self._fused_wqb_weights
-                indexer._fused_score_module = self._indexer_cuda_module
-                indexer._warned_fused_score_fallback = False
-                logging.debug(
-                    f"[layer {self.layer_idx}] WP4 fused scoring pipeline initialized"
-                )
-            except Exception as e:
-                logging.warning(
-                    f"[layer {self.layer_idx}] WP4 init failed: {e}"
-                )
-                self._fused_wqb_weights = None
+        self._fused_wqb_weights = self._indexer_cuda_module.weights(
+            indexer.wq_b.weight.data, indexer.wq_b_scale, query=True,
+        )
+        indexer._fused_score_weights = self._fused_wqb_weights
+        indexer._fused_score_module = self._indexer_cuda_module
 
         # Merged [q_b | wq_b] decode GEMM. Built here, and only on layers that
         # reach this line -- the ones WITH an indexer -- because wq_b exists
@@ -1181,8 +1145,12 @@ class GLM5AttnWrapper(AttnWrapperBase):
             pool=pool_ctx,
             latent_pool=latent_pool,
             indexer_pool=indexer_pool,
+            absorb_weights=self._fp8_absorb_weights,
         )
         GLM5AttnWrapper._dsa_prefill_prev_topk_indices = result.topk_indices
+        capture = getattr(self, "_prefill_selection_callback", None)
+        if capture is not None:
+            capture(result.topk_indices, pool_ctx, GLM5AttnWrapper._dsa_prefill_causal_starts)
         self._record_glm52_prefill_path("sparse", self.layer_idx)
         self._record_glm52_prefill_path(
             "indexer_compute" if indexer is not None else "indexer_reuse",
@@ -1224,13 +1192,19 @@ class GLM5AttnWrapper(AttnWrapperBase):
             hidden_states_2d = hidden_states.squeeze(0)
             if self._glm52_sparse_prefill_active():
                 return self._forward_prefill_glm52_sparse(hidden_states_2d)
+            seq_lengths = (
+                None
+                if self.phase_state.prepack_seq_lengths is None
+                else list(self.phase_state.prepack_seq_lengths)
+            )
             attn_output, offload_kv = self.module.prefill_attn_w8a16_prepacked(
                 hidden_states_2d,
                 self.phase_state.position_ids.to(hidden_states_2d.device),
                 self.phase_state.prepack_cu_seqlens.to(hidden_states_2d.device),
                 self.phase_state.prepack_max_seqlen,
                 self.phase_state.prepack_num_sequences,
-                self.weight_dequant_scale
+                self.weight_dequant_scale,
+                sequence_lengths=seq_lengths,
             )
 
             # DSA: compute indexer K and offload to auxiliary host cache.
@@ -1551,6 +1525,166 @@ class GLM5AttnWrapper(AttnWrapperBase):
             gpu_paged_kv_manager,
             gpu_paged_kv_manager_aux,
         )
+
+    def forward_verify(self, hidden_states: torch.Tensor, context) -> torch.Tensor:
+        """Sparse MLA for flattened live query rows, with explicit causal lengths.
+
+        Repeated sequence slots and distinct token positions use the existing
+        per-token writer. All provisional rows are written before attention;
+        the indexer and sparse selection see only each query's causal prefix.
+        The carry belongs to this invocation, never to class-level decode state.
+        """
+        rows = hidden_states.shape[0]
+        if rows == 0:
+            if self.module.indexer is not None:
+                context.topk_indices = torch.empty(
+                    (0, self.module.indexer.index_topk), dtype=torch.int32,
+                    device=hidden_states.device)
+            return hidden_states.new_empty((0, 1, self.module.hidden_size))
+        from batchgen.attention.dsa.glm5_decode_selector import (
+            _absorb_q_nope, _q_b_wq_b_merged_operand,
+        )
+        from batchgen.attention.dsa.aux_indexer_k_writer import write_aux_indexer_k
+        from batchgen.attention.mla.fa3_backend import act_quant
+        from batchgen.attention.mla.fused_rmsnorm_rope import (
+            fused_rmsnorm_rope_with_q_native,
+        )
+        from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode
+        from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm
+
+        attn = self.module
+        rows = hidden_states.shape[0]
+        if hidden_states.shape != (rows, 1, attn.hidden_size):
+            raise ValueError("verify attention requires flattened [N, 1, H] states")
+        if context.cache_seqlens.shape != (rows,):
+            raise ValueError("verify causal lengths must match every query row")
+        if (context.position_ids.shape != (rows, 1)
+                or context.primary_slot_indices.shape != (rows,)
+                or context.aux_slot_indices.shape != (rows,)
+                or context.cache_seqlens.device != hidden_states.device):
+            raise ValueError("verify positions and slots must match query rows on the same device")
+        if not self.persistent:
+            raise RuntimeError("verify requires resident decode attention weights")
+        indexer = attn.indexer
+        if indexer is None and context.topk_indices is None:
+            raise RuntimeError("shared verify attention requires preceding target top-k")
+        if indexer is None and (
+            context.topk_indices.ndim != 2
+            or context.topk_indices.shape[0] != rows
+            or context.topk_indices.shape[1] == 0
+        ):
+            raise ValueError("shared verify top-k must be nonempty [N, topk] logical indices")
+        if indexer is not None and context.aux_manager is None:
+            raise ValueError("full verify indexer requires an auxiliary KV manager")
+        weight_scale = self.weight_dequant_scale
+        hidden_flat = hidden_states.reshape(rows, attn.hidden_size)
+        x, xs = act_quant(hidden_flat)
+        q_a = attn.q_a_layernorm(w8a8_deepgemm(
+            x, xs, attn.q_a_proj.weight, weight_scale["q_a_proj.weight_scale_inv"],
+        ))
+        qa, qs = act_quant(q_a)
+        merged = _q_b_wq_b_merged_operand(self)
+        q_index_raw = None
+        if merged is None:
+            q = w8a8_deepgemm(qa, qs, attn.q_b_proj.weight,
+                             weight_scale["q_b_proj.weight_scale_inv"])
+        else:
+            q_all = w8a8_deepgemm(qa, qs, *merged)
+            q_cols = attn.num_heads * attn.q_head_dim
+            q = q_all[:, :q_cols]
+            q_index_raw = q_all[:, q_cols:].reshape(
+                rows, indexer.index_n_heads, indexer.index_head_dim,
+            )
+        q = q.reshape(rows, attn.num_heads, 1, attn.q_head_dim)
+        q_nope, q_pe = torch.split(q, [attn.qk_nope_head_dim, attn.qk_rope_head_dim], dim=-1)
+        q_pe = q_pe.contiguous()
+        compressed = w8a8_deepgemm(
+            x, xs, attn.kv_a_proj_with_mqa.weight,
+            weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
+        ).view(rows, 1, -1)
+        cos, sin = attn.rotary_emb(q_pe, seq_len=context.max_seqlen)
+        primary_k = fused_rmsnorm_rope_with_q_native(
+            compressed, q_pe, cos, sin, context.position_ids,
+            attn.kv_a_layernorm.weight, attn.kv_lora_rank, attn.qk_rope_head_dim,
+            eps=attn.kv_a_layernorm.eps,
+        ).view(rows, 1, 1, attn.compressed_kv_dim)
+        positions = context.position_ids.reshape(rows)
+        primary = context.primary_manager
+        if context.kv_writer is None:
+            primary.update_layer_decode_tokens(
+                primary_k, None, self.layer_idx, context.primary_slot_indices,
+                positions.to(torch.int32), valid_token_widths=torch.ones_like(positions),
+            )
+        else:
+            context.kv_writer(self.layer_idx, primary_k)
+        aux_k = aux_scales = None
+        if indexer is not None:
+            from batchgen_kernels.attention.dsa.indexer_projection import (
+                project as cuda_wk_proj_gemm_only,
+            )
+            from batchgen_kernels.attention.dsa.indexer_k_quant import cache_is_page_split
+
+            if self._indexer_cuda_weights is None:
+                raise RuntimeError("verify requires initialized fused indexer projection weights")
+            aux = context.aux_manager
+            aux_cache, _, aux_table = aux.get_layer_kv_with_scoring_page_table(self.layer_idx)
+            if not cache_is_page_split(aux_cache, indexer.index_head_dim):
+                raise ValueError("GLM-5.3 verify requires FP8 page-split indexer KV")
+            k = indexer.k_norm(cuda_wk_proj_gemm_only(
+                hidden_flat, self._indexer_cuda_weights, self._indexer_cuda_module,
+            ))
+            k = indexer._fused_rope_hadamard_or_fallback(
+                k.unsqueeze(1), positions, max_seqlen=context.max_seqlen,
+                apply_hadamard=self._indexer_applies_hadamard(),
+            ).unsqueeze(2)
+            aux_k, aux_scales = write_aux_indexer_k(
+                aux_blocked_k=aux_cache, indexer_k=k, page_table=aux_table,
+                slot_indices=torch.full_like(context.aux_slot_indices, -1),
+                token_indices=positions.to(torch.int32),
+                page_size_tokens=aux.config.page_size_tokens,
+            )
+            if context.kv_writer is None:
+                aux.update_layer_decode_tokens(
+                    aux_k, None, self.layer_idx, context.aux_slot_indices,
+                    positions.to(torch.int32), valid_token_widths=torch.ones_like(positions),
+                    scale_tensor=aux_scales.reshape(rows, 1),
+                )
+            else:
+                context.kv_writer(self.layer_idx, aux_k, scales=aux_scales, auxiliary=True)
+            context.topk_indices = indexer.score_and_select_paged(
+                q_a=q_a.unsqueeze(1), hidden_states=hidden_states,
+                indexer_blocked_k=aux_cache,
+                block_table=aux_table.index_select(0, context.aux_slot_indices.long()),
+                cache_seqlens=context.cache_seqlens, indexer_kv_manager=aux,
+                page_size=aux.config.page_size_tokens, positions=positions,
+                max_seqlen=context.max_seqlen, q_index_raw=q_index_raw,
+            ).to(torch.int32)
+        topk = context.topk_indices
+        if topk.ndim != 2 or topk.shape[0] != rows or topk.shape[1] == 0:
+            raise ValueError("verify top-k must be nonempty [N, topk] logical indices")
+        width = topk.shape[1]
+        lengths = context.cache_seqlens.clamp(max=width).to(torch.int32)
+        dense = torch.arange(width, device=topk.device, dtype=torch.int32).expand(rows, -1)
+        # A short prefix attends every token exactly once, regardless of the
+        # scorer's unused top-k entries. Shared layers carry logical positions.
+        logical = torch.where(context.cache_seqlens[:, None] <= width, dense, topk)
+        valid = dense < lengths[:, None]
+        logical = torch.where(valid, logical, 0).long()
+        blocked_k, _, table = primary.get_layer_kv_with_page_table(self.layer_idx)
+        page_size = primary.config.page_size_tokens
+        pages = table.index_select(0, context.primary_slot_indices.long()).gather(
+            1, logical // page_size,
+        )
+        token_rows = torch.where(valid, pages * page_size + logical % page_size, -1).to(torch.int32)
+        q_latent = _absorb_q_nope(self, q_nope.squeeze(2).contiguous()).unsqueeze(1)
+        output = sparse_mla_decode(
+            q_pe.transpose(1, 2).contiguous(), q_latent, blocked_k,
+            token_rows, lengths, attn.softmax_scale,
+        )
+        if context.kv_callback is not None:
+            context.kv_callback(self.layer_idx, primary_k, aux_k, aux_scales)
+        output = torch.where((lengths > 0).reshape(rows, *([1] * (output.ndim - 1))), output, 0)
+        return self._project_dsa_attn_heads(absorb_out(output, self._fp8_absorb_weights))
 
     def _forward_decode_dsa_eager(
         self,

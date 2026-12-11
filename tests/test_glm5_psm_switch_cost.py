@@ -345,7 +345,7 @@ def _stack_psm(*, experts_per_rank=4, world_size=2, global_rank=1, layers=3,
         )
         experts[layer] = mlp
         layer_objs.append(SimpleNamespace(mlp=mlp))
-    psm.model = SimpleNamespace(model=SimpleNamespace(layers=layer_objs))
+    psm.model = SimpleNamespace(model=SimpleNamespace(layers=layer_objs), weight_layers=layer_objs)
     return psm, experts, store, start
 
 
@@ -584,10 +584,10 @@ def test_a_streaming_rank_is_still_not_reusable_before_the_first_configure():
 
 def test_the_planned_split_matches_what_configure_decoding_assigns():
     """One planner, so the capability and the loader can never disagree."""
-    # Multi-node: every rank's shard is resident.
+    # Requested offloading is honored at every world size.
     wide = _reuse_psm(resident=None, world_size=16, experts_per_rank=16,
                       offloading=True, offloading_ratio=0.5)
-    assert wide._plan_local_expert_split() == (False, 16)
+    assert wide._plan_local_expert_split() == (True, 8)
     # Offloading on: a fraction stays resident.
     assert _reuse_psm(
         resident=None, offloading=True, offloading_ratio=0.25

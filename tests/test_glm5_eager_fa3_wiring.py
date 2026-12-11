@@ -16,8 +16,8 @@ and DeepGEMM at module scope), so these tests parse
 * the pure-eager consumer in ``wrappers.py`` takes ``attn_out`` from the
   builder instead of calling FlashMLA itself.
 
-The last test asserts the LEGACY standalone captured-DSA-graph path is still
-wired, so this conversion cannot quietly delete it.
+The last test pins the eager-only per-layer wrapper; graph replay is owned
+by the whole-model segment.
 """
 
 import ast
@@ -418,7 +418,7 @@ def test_eager_consumer_no_longer_runs_flashmla() -> None:
     assert ".flashmla" not in src
 
 
-def test_eager_consumer_keeps_absorb_and_debug_contract() -> None:
+def test_eager_consumer_keeps_absorb_and_tensor_return_contract() -> None:
     fn = _eager_consumer()
     called = _called_names(fn)
     # out-absorb / o_proj stages unchanged.
@@ -426,28 +426,17 @@ def test_eager_consumer_keeps_absorb_and_debug_contract() -> None:
     assert "w8a8_deepgemm" in called
     assert "act_quant" in called
     assert _calls_to(fn, "build_glm5_dsa_flashmla_inputs")
-    # return_debug keys preserved; raw_attn_out now carries the FA3 output.
-    debug_dicts = [
-        sub
-        for sub in ast.walk(fn)
-        if isinstance(sub, ast.Dict)
-        and {ast.unparse(k).strip("'\"") for k in sub.keys if k is not None}
-        == {"selector_inputs", "raw_attn_out", "attn_heads"}
-    ]
-    assert len(debug_dicts) == 1
-    mapping = {
-        ast.unparse(k).strip("'\""): ast.unparse(v)
-        for k, v in zip(debug_dicts[0].keys, debug_dicts[0].values)
-    }
-    assert mapping["raw_attn_out"] == "attn_out"
+    returns = [sub for sub in ast.walk(fn) if isinstance(sub, ast.Return)]
+    assert len(returns) == 1
+    assert ast.unparse(returns[0].value) == "attn_output"
 
 
 # --------------------------------------------------------------------------- #
-# over-deletion guard: the legacy standalone captured DSA graph stays wired
+# graph ownership: per-layer wrappers call eager; whole-model owns replay
 # --------------------------------------------------------------------------- #
 
 
-def test_legacy_standalone_dsa_graph_path_is_intact() -> None:
+def test_per_layer_dsa_dispatch_is_eager_only() -> None:
     selector_tree = _selector()
     # The graph-route prefix and its dataclass are untouched.
     _function(selector_tree, "build_glm5_dsa_graph_segment_inputs")
@@ -455,8 +444,9 @@ def test_legacy_standalone_dsa_graph_path_is_intact() -> None:
 
     wrappers_tree = _tree(_WRAPPERS_SRC)
     wrappers_src = _WRAPPERS_SRC.read_text()
-    assert "build_glm5_dsa_graph_segment_inputs" in _imported_names(wrappers_tree)
-    assert "self._dsa_cuda_graph_manager.replay" in wrappers_src
+    dispatch = _function(wrappers_tree, "_forward_decode_dsa")
+    assert _calls_to(dispatch, "self._forward_decode_dsa_eager")
+    assert "self._dsa_cuda_graph_manager.replay" not in wrappers_src
 
     # The FlashMLA helpers themselves are still provided for the graph chain.
     sparse_mla = _SPARSE_MLA_SRC.read_text()

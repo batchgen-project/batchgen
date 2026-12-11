@@ -456,6 +456,10 @@ def _source_order_calls(fn):
 # callee expressions joined by newlines. With the probe's own calls removed the
 # current methods must reproduce them exactly, i.e. the probe adds calls and
 # nothing else.
+# Reviewed extensions: decode_row_alignment selects the architecture
+# alignment; optional speculative taps add reshape/clone calls under the
+# capture-layer guard. Residual launch guards are checked independently in
+# test_glm5_fold_elementwise_into_neighbours. No probe call is exempted.
 _PRE_PROBE_CALL_SNAPSHOT = {
     ("cuda_graph_segments.py", "Glm5FullDsaAttnSegment", "forward"):
         (60, "33b3e845aeb6b44fe110c98044381da8a54c9a6016c16e8d2e926d741f47b7f8"),
@@ -471,7 +475,7 @@ _PRE_PROBE_CALL_SNAPSHOT = {
     ("layer_body.py", None, "run_glm5_layer_body"):
         (15, "c8c1b2b217607fccdc375ce708b63151272edea7ad23a1b5f86b7d5e795f83b6"),
     ("moe_cuda_graph_segments.py", "Glm5MoEGraphSegment", "forward"):
-        (18, "af3676815db3a625036c84b10c12657859235c27bc3e986f6c341352162df7c5"),
+        (19, "ce2b1711322f207babd9865c8d400444224b995eea6f3ba0b5cb3d2e061d4a62"),
     ("moe_cuda_graph_segments.py", "Glm5MoEGraphSegment", "_forward_deepep"):
         (24, "dc71b3a5d36cca3589eedda08d8fcc47dd2084b885ac216c8e0d63bd18db3cd8"),
     # The four per-step attribute writes and five current_phase_state() reads
@@ -479,7 +483,7 @@ _PRE_PROBE_CALL_SNAPSHOT = {
     ("whole_model_cuda_graph_segments.py", "Glm5WholeModelSegment", "forward"):
         (12, "c6997f00ebe7bcaba533ad62533186513506978cc05fa617e2114de534a8717b"),
     ("whole_model_cuda_graph_segments.py", "Glm5WholeModelSegment", "run_model_with_probes"):
-        (15, "dfa472e1a41f3eacf5da638d7c31d13103ef1f5321259f7caa2a3de7b81990a0"),
+        (18, "a725dc82218fd6455850930e8d23e882e8cb9ddada3c6a05359a87554ace6e35"),
 }
 
 
