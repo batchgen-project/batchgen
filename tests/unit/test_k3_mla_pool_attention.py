@@ -122,10 +122,10 @@ def _varlen_reference(q, k, v, *, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
 
 def _paged_extend_reference(*, q, k_cache, v_cache, cache_seqlens, page_table,
                             cu_seqlens_q, max_seqlen_q, sinks=None,
-                            softmax_scale=None, sliding_window=None):
+                            softmax_scale=None, sliding_window=None, flashinfer_plan=None):
     """``gqa_extend_fa``: each row attends the first ``cache_seqlens`` tokens of
     its pages, which are its pooled ancestors followed by its own."""
-    assert sinks is None and sliding_window is None
+    assert sinks is None and sliding_window is None and flashinfer_plan is None
     _Fa3Calls.paged += 1
     bounds = cu_seqlens_q.tolist()
     out = q.new_empty(q.shape[0], q.shape[1], v_cache.shape[-1])

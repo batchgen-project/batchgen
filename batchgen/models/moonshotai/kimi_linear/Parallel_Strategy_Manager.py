@@ -40,6 +40,7 @@ import operator
 import os
 import time
 import types
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -215,6 +216,8 @@ def uniform_expert_assignment(
 
 class KimiLinearParallelStrategyManager:
     """Parallel Strategy Manager for Kimi-Linear (KDA + NoPE-MLA hybrid)."""
+
+    rank_token_counts_on_cpu = True
 
     # The layouts this family implements (batchgen.parallel_declaration); a
     # resolved layout outside this table is refused at start-up by name. Attention
@@ -749,6 +752,18 @@ class KimiLinearParallelStrategyManager:
 
     def prefill_uses_streamed_sp8(self):
         return self._prefill_moe_mode == "streamed_sp8"
+
+    def gather_prefill_hidden_rows(self, hidden_states, num_global_rows):
+        """Gather intermediate residual shards without final-weight waits or host reads."""
+        from .moe_tp_reshard import balanced_row_split
+
+        start, end = balanced_row_split(num_global_rows, self._attn_tp_size)[self._attn_tp_rank]
+        if hidden_states.shape[:2] != (1, end - start):
+            raise ValueError("streamed SP8 layer tap has the wrong shard shape")
+        output = hidden_states.new_zeros((num_global_rows, hidden_states.shape[-1]))
+        output[start:end].copy_(hidden_states[0])
+        torch.distributed.all_reduce(output, group=self._attn_tp_group)
+        return output
 
     def gather_prefill_last_token_hidden(
         self, hidden_states, last_token_indices, num_global_rows, trace=None
@@ -1751,6 +1766,21 @@ class KimiLinearParallelStrategyManager:
         from batchgen.attention.mla.paged_decode import mla_paged_decode
 
         mla_paged_decode(query, blocked_k, block_table, cache_seqlens, 512, 576 ** -0.5)
+        # Compile the dense prefill signature before readiness as well. Packed
+        # sequence lengths affect planning, not the native kernel signature.
+        from batchgen.attention.varlen_dispatch import varlen_attention_func
+
+        cfg = self.loaded_model_config
+        heads = cfg.num_attention_heads
+        qk_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
+        q = torch.zeros((1, heads, qk_dim), dtype=torch.bfloat16, device=device)
+        v = torch.zeros((1, heads, cfg.v_head_dim), dtype=torch.bfloat16, device=device)
+        bounds = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        varlen_attention_func(
+            q, q, v, cu_seqlens_q=bounds, cu_seqlens_k=bounds,
+            max_seqlen_q=1, max_seqlen_k=1, softmax_scale=qk_dim ** -0.5,
+            causal=True, sequence_lengths_q=(1,), sequence_lengths_k=(1,),
+        )
         torch.cuda.synchronize(device)
 
     def _preload_family_runtime_extensions(self) -> tuple:
@@ -1925,9 +1955,13 @@ class KimiLinearParallelStrategyManager:
             )
         return captured
 
-    @torch.inference_mode()
     def startup_decode_probe_step(self, padding_bsz: int) -> None:
-        """Run one cap-width synthetic decode step for startup accounting.
+        with self.prepare_startup_decode_probe(padding_bsz) as run_step:
+            run_step()
+
+    @contextmanager
+    def prepare_startup_decode_probe(self, padding_bsz: int):
+        """Prepare a reusable cap-width synthetic decode step for startup accounting.
 
         The worker owns sequence admission, paged-KV pool pages, and KDA slot
         lifetime for real rows; at this startup seam none of those rows exist
@@ -1937,8 +1971,7 @@ class KimiLinearParallelStrategyManager:
           ``KDAStateGPUManager`` under reserved synthetic sequence ids
           (``_KDA_PROBE_SEQ_ID_BASE`` downward) and releases every one of
           them in ``finally``, so the pool's free count and sequence map end
-          exactly as they began (the caller runs this step three times —
-          warm + two measured — and the two measured runs must agree);
+          exactly as they began after warmup and both measured forwards;
         - installs a tiny synthetic paged-KV surface for the NoPE-MLA layers
           at the deployment page size (never a guessed one), holding the MLA
           LATENT geometry (``kv_lora_rank + qk_rope_head_dim`` per token, one
@@ -2409,19 +2442,18 @@ class KimiLinearParallelStrategyManager:
                 dtype=torch.long,
                 device=device,
             )
-            outputs = model(
-                input_ids=input_ids,
-                position_ids=position_ids,
-            )
-            logits = outputs.logits[:, -1, :]
             from batchgen.sampling import sample_tokens
 
-            sampled_tokens = sample_tokens(
-                logits, temperature=1.0, top_p=1.0, top_k=0
-            )
-            del sampled_tokens, logits, outputs
-            del position_ids, input_ids
+            @torch.inference_mode()
+            def run_step():
+                outputs = model(input_ids=input_ids, position_ids=position_ids)
+                logits = outputs.logits[:, -1, :]
+                sampled_tokens = sample_tokens(logits, temperature=1.0, top_p=1.0, top_k=0)
+                del sampled_tokens, logits, outputs
+
+            yield run_step
         finally:
+            input_ids = position_ids = None
             for gate, original in reversed(patched_gates):
                 if original is None:
                     gate.__dict__.pop("forward", None)
@@ -3902,8 +3934,6 @@ class KimiLinearParallelStrategyManager:
     def prepare_model_attention_for_phase(self, model, phase) -> None:
         return None
 
-    def legacy_decode_uses_mask_position_ids(self) -> bool:
-        return False
 
     def prefill_profile_debug_key(self):
         return "k3_prefill_profile"

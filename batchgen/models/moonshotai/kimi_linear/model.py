@@ -52,6 +52,10 @@ from .block_residual import apply_attn_res as _block_residual_apply_attn_res
 from .config import KimiLinearConfig
 from .layer_body import (
     KimiLayerBodyOps,
+    bind_kimi_layer_ffn,
+    capture_kimi_hidden,
+    validate_capture_buffers,
+    validate_hidden_capture,
     run_kimi_block_residual_layer_body,
     run_kimi_layer_body,
 )
@@ -1044,6 +1048,9 @@ class KimiDecoderLayer(nn.Module):
 
     def _run_attn(self, hidden_states, attention_mask, position_ids, past_key_values,
                   cu_seqlens, **kwargs):
+        spec_verify_context = kwargs.pop("spec_verify_context", None)
+        if spec_verify_context is not None:
+            return spec_verify_context.attention(self, hidden_states)
         if self.is_linear_attn:
             return self.self_attn(
                 hidden_states=hidden_states,
@@ -1137,7 +1144,10 @@ class KimiDecoderLayer(nn.Module):
 
         out = run_kimi_layer_body(
             layer=self,
-            ops=KimiLayerBodyOps(attn=_eager_attn, ffn=self._run_ffn),
+            ops=KimiLayerBodyOps(
+                attn=_eager_attn,
+                ffn=bind_kimi_layer_ffn(self, kwargs.get("spec_verify_context")),
+            ),
             hidden_states=hidden_states,
         )
         # Return a 1-tuple so the BatchGen worker's prepack loop can index
@@ -1211,7 +1221,7 @@ class KimiDecoderLayer(nn.Module):
             layer=self,
             ops=KimiLayerBodyOps(
                 attn=_eager_attn,
-                ffn=self._run_ffn,
+                ffn=bind_kimi_layer_ffn(self, kwargs.get("spec_verify_context")),
                 append_boundary=_append_boundary,
                 residual_add_in_place=True,
                 reshard_prefix=_reshard_prefix,
@@ -1257,8 +1267,30 @@ class KimiLinearModel(nn.Module):
         position_ids: Optional[torch.LongTensor] = None,
         past_key_values=None,
         cu_seqlens: Optional[torch.Tensor] = None,
+        capture_layer_indices: tuple[int, ...] = (),
+        capture_mode: str = "post_layer_partial_sum",
+        capture_buffers: Optional[dict[int, torch.Tensor]] = None,
+        capture_spec=None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        """Return the historical tensor, or (tensor, taps) when taps are requested.
+
+        Taps snapshot either the post-layer partial sum or the next layer's
+        attention depth mix, as declared by the capture spec. Both streams
+        leave the carried block-residual bank unchanged.
+        """
+        from batchgen.contracts.spec_algorithm import CapturedHiddenStates
+
+        capture_spec = validate_hidden_capture(len(self.layers), capture_layer_indices, capture_mode,
+                                               capture_spec=capture_spec)
+        capture_layer_indices = capture_spec.target_layer_ids
+        if capture_spec.hidden_width is not None and capture_spec.hidden_width != self.config.hidden_size:
+            raise ValueError("capture hidden width differs from target")
+        if capture_spec.stream_kind == "attn_res" and not self.use_attn_residuals:
+            raise ValueError("attn_res capture requires Block AttnRes")
+        if capture_buffers is not None and set(capture_buffers) != set(capture_layer_indices):
+            raise ValueError("capture_buffers must cover exactly capture_layer_indices")
+        captures = CapturedHiddenStates(capture_spec=capture_spec) if capture_layer_indices else None
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = inputs_embeds
@@ -1275,8 +1307,9 @@ class KimiLinearModel(nn.Module):
         block_residual = None
         if self.use_attn_residuals:
             block_residual = self._new_block_residual(hidden_states)
+        validate_capture_buffers(capture_buffers, hidden_states, block_residual)
 
-        for decoder_layer in self.layers:
+        for layer_idx, decoder_layer in enumerate(self.layers):
             layer_mask = None if decoder_layer.is_linear_attn else causal_mask
             if self.use_attn_residuals:
                 hidden_states, block_residual = decoder_layer(
@@ -1298,6 +1331,14 @@ class KimiLinearModel(nn.Module):
                     **kwargs,
                 )[0]
 
+            if layer_idx in capture_layer_indices:
+                captures[layer_idx] = capture_kimi_hidden(
+                    hidden_states, block_residual,
+                    next_layer=self.layers[layer_idx + 1] if capture_spec.stream_kind == "attn_res" else None,
+                    stream_kind=capture_spec.stream_kind,
+                    buffer=None if capture_buffers is None else capture_buffers[layer_idx],
+                )
+
         if self.use_attn_residuals:
             hidden_states = self._apply_output_attn_res(
                 hidden_states.view(-1, self.config.hidden_size), block_residual
@@ -1311,6 +1352,8 @@ class KimiLinearModel(nn.Module):
             self._release_block_residual()
 
         hidden_states = self.norm(hidden_states)
+        if capture_layer_indices:
+            return hidden_states, captures
         return hidden_states
 
     def _new_block_residual(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1377,6 +1420,16 @@ class KimiLinearForCausalLM(nn.Module):
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
+    def get_spec_target_interface(self, *, kda_state_manager=None):
+        """Resolve callable TP vocabulary modules and the KDA verify/commit seam.
+
+        A standalone caller may bind a manager explicitly. Serving resolves
+        the manager from the installed KDA wrappers, not a new private pool.
+        """
+        from .spec_target import KimiSpecTargetInterface
+
+        return KimiSpecTargetInterface(self, kda_state_manager=kda_state_manager)
+
     def forward(
         self,
         input_ids: Optional[torch.LongTensor] = None,
@@ -1394,4 +1447,7 @@ class KimiLinearForCausalLM(nn.Module):
             cu_seqlens=cu_seqlens,
             **kwargs,
         )
+        if isinstance(hidden_states, tuple):
+            hidden, captures = hidden_states
+            return self.lm_head(hidden), captures
         return self.lm_head(hidden_states)

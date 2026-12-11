@@ -266,6 +266,7 @@ class K3MoEGraphBufferPool:
         self._base: Dict[str, torch.Tensor] = {}
         self._views: Dict[int, _K3MoEGraphBuffers] = {}
         self._setup_done = False
+        self._allocated_pool_bytes = 0
         # DeepEP low-latency EP exchange over ``deepep_group`` (the EP world);
         # None keeps the NCCL all_gather + reduce_scatter path.
         self.deepep_group = deepep_group
@@ -277,7 +278,7 @@ class K3MoEGraphBufferPool:
         self.ll_intermediate: Optional[torch.Tensor] = None
         self.ll_expert_output: Optional[torch.Tensor] = None
 
-    def setup(self) -> None:
+    def setup(self, *, log: bool = True) -> None:
         if self._setup_done:
             return
 
@@ -366,11 +367,15 @@ class K3MoEGraphBufferPool:
             self._create_view(bucket, max_mtp)
         self._setup_done = True
 
-        total_bytes = sum(t.numel() * t.element_size() for t in b.values())
+        self._allocated_pool_bytes = sum(t.numel() * t.element_size() for t in b.values())
+        if log:
+            self.log_allocation()
+
+    def log_allocation(self) -> None:
         logger.info(
             "K3MoEGraphBufferPool: allocated %.2f MiB "
             "(world=%d, tp=%d, max_group=%d, max_global=%d, experts/rank=%d)",
-            total_bytes / (1024**2), self.world_size, self.tp_size,
+            self._allocated_pool_bytes / (1024**2), self.world_size, self.tp_size,
             self._max_group_bucket, self._max_global_tokens,
             self.num_local_experts,
         )
@@ -493,6 +498,7 @@ class K3MoEGraphBufferPool:
         self._views.clear()
         self._base.clear()
         self._setup_done = False
+        self._allocated_pool_bytes = 0
 
 
 class K3MoEGraphSegment:
