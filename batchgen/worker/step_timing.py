@@ -32,11 +32,15 @@ MODULE_CONTRACT = {
         "ForwardEventRing._sum_ms",
         "ForwardEventRing._max_ms",
         "ForwardEventRing._count",
+        "DecodeStepTimer._segments",
+        "DecodeStepTimer._start",
+        "DecodeStepTimer._cursor",
     ),
     "allowed_collaborators": (),
 }
 
 from typing import Any, Callable, List, Optional, Protocol, Sequence, Tuple
+import time
 
 
 # CPU wall split layout: slot 0 counts steps, slot 1 sums whole-step wall ms,
@@ -54,6 +58,11 @@ DECODE_STEP_SPLIT_SEGMENTS: Tuple[str, ...] = (
     "kv_drain",
     # per-sequence token / EOS / repetition updates
     "bookkeeping",
+    "control",
+    "scheduler",
+    "completion",
+    "boundary",
+    "loop",
 )
 DECODE_STEP_SPLIT_SLOTS = 2 + len(DECODE_STEP_SPLIT_SEGMENTS)
 
@@ -72,22 +81,58 @@ def new_decode_step_split() -> List[float]:
 def accumulate_decode_step_split(split: List[float], marks: Sequence[float]) -> None:
     """Add one step to ``split``.
 
-    ``marks`` are ``time.perf_counter()`` readings in seconds: the step start
-    followed by the end of each segment in ``DECODE_STEP_SPLIT_SEGMENTS``.
+    ``marks`` are seconds: the forward start followed by its six segment
+    endpoints. Whole-loop production accounting uses ``DecodeStepTimer``.
     """
     if len(split) != DECODE_STEP_SPLIT_SLOTS:
         raise ValueError(
             f"decode step split has {len(split)} slots, expected {DECODE_STEP_SPLIT_SLOTS}"
         )
-    if len(marks) != len(DECODE_STEP_SPLIT_SEGMENTS) + 1:
+    if len(marks) != 7:
         raise ValueError(
-            f"decode step split needs {len(DECODE_STEP_SPLIT_SEGMENTS) + 1} time marks, "
+            "decode forward split needs 7 time marks, "
             f"got {len(marks)}"
         )
     split[0] += 1
     split[1] += (marks[-1] - marks[0]) * 1000.0
-    for i in range(len(DECODE_STEP_SPLIT_SEGMENTS)):
+    for i in range(6):
         split[2 + i] += (marks[i + 1] - marks[i]) * 1000.0
+
+
+class DecodeStepTimer:
+    """One complete host iteration, including boundary-only iterations.
+
+    Successive marks partition wall time without gaps. The readback engine
+    returns the six existing forward segments, already reordered for overlap;
+    it never closes the iteration before completion delivery. Unmarked glue,
+    watchdogs and logging are explicitly attributed to ``loop``.
+    """
+
+    def __init__(self):
+        self._start = self._cursor = time.perf_counter()
+        self._segments = [0.0] * len(DECODE_STEP_SPLIT_SEGMENTS)
+
+    def mark(self, segment):
+        now = time.perf_counter()
+        self._segments[DECODE_STEP_SPLIT_SEGMENTS.index(segment)] += now - self._cursor
+        self._cursor = now
+
+    def forward(self, marks):
+        if len(marks) != 7 or marks[0] < self._cursor:
+            raise ValueError("forward marks must follow the previous loop mark")
+        self._segments[-1] += marks[0] - self._cursor
+        for i in range(6):
+            self._segments[i] += marks[i + 1] - marks[i]
+        self._cursor = marks[-1]
+
+    def finish(self, split):
+        self.mark("loop")
+        if len(split) != DECODE_STEP_SPLIT_SLOTS:
+            raise ValueError("decode step split layout mismatch")
+        split[0] += 1
+        split[1] += (self._cursor - self._start) * 1000.0
+        for i, duration in enumerate(self._segments):
+            split[2 + i] += duration * 1000.0
 
 
 def format_decode_step_split(split: Sequence[float]) -> str:

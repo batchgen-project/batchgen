@@ -20,6 +20,8 @@ _METHODS = load_worker_methods(
 
 
 class _Worker(SimpleNamespace):
+    _spec_settings = None
+
     def _decode_phase_context(self):
         return "context"
 

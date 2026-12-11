@@ -5,7 +5,7 @@ mode. It owns validation; a model family that supports only one decode path
 declares that as its planner's forced mode (behind the registration seam),
 and this owner applies it after validation. No model names appear here.
 Decode entry calls ``strategy_for`` once and passes that strategy to the
-legacy loop. Neither function adds per-step config reads.
+shared per-step loop. Neither function adds per-step config reads.
 
 The mode and model type are process config shared across ranks. These
 selection inputs must stay rank-uniform, independent of local batch rows.

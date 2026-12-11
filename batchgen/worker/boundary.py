@@ -108,6 +108,7 @@ class BoundaryDecisionRequest:
     # padded for (``_decode_padding_bsz``). <= 0 means unlimited, as in
     # ``DecodeBatchRequest``.
     max_rank_bsz: int = 0
+    draft_kv_pages_per_seq: int = 0
 
 
 class BoundaryHandler:
@@ -121,6 +122,8 @@ class BoundaryHandler:
         The cross-rank gather that builds the dicts, the broadcast of the
         result, and the execution of the plan stay on the worker.
         """
+        if type(req.draft_kv_pages_per_seq) is not int or req.draft_kv_pages_per_seq < 0:
+            raise ValueError("draft_kv_pages_per_seq must be a non-negative integer")
         decode_uuids = req.decode_uuids
         global_seq_state = req.global_seq_state
         global_candidate_info = req.global_candidate_info
@@ -426,6 +429,13 @@ class BoundaryHandler:
         host_evicted_uuids = [uuid for uuid in active_uuids if uuid in evicted_set]
         decode_after_eviction = [u for u in active_uuids if u not in evicted_set]
 
+        # Snapshot exclusive pages are a conservative marginal release credit:
+        # shared pages are never counted once per victim. Freed shared prefixes
+        # become visible in the allocator's next physical free-page snapshot.
+        for uuid in completed_uuids + host_evicted_uuids:
+            state = global_seq_state[uuid]
+            capacity_free_pages[capacity_group(state, uuid)] += state['exclusive_gpu_pages']
+
         # GPU page extension / on-hold decisions
         seqs_needing_extension = []
         total_additional_by_rank = [0] * world_size
@@ -470,7 +480,11 @@ class BoundaryHandler:
                         if freed >= pages_to_free:
                             break
                         onhold_uuids.append(uuid)
-                        freed += state['gpu_pages_allocated']
+                        credit = state['exclusive_gpu_pages']
+                        freed += credit
+                        # This victim will not write again before being resumed.
+                        pages_to_free -= state['additional_pages_needed']
+                        capacity_free_pages[g] += credit
 
             # Compute actual extension for remaining sequences
             onhold_set = set(onhold_uuids)
@@ -480,12 +494,10 @@ class BoundaryHandler:
                     g = capacity_group(state, uuid)
                     actual_extension_by_rank[g] += state.get('additional_pages_needed', 0)
 
-        # Rows moved ON_HOLD are removed from decode before the next append, so
-        # they no longer need immediate host growth at this boundary.
-        onhold_set = set(onhold_uuids)
-        for uuid in onhold_set:
-            remaining_growth_by_uuid.pop(uuid, None)
-
+        # Keep host growth for GPU-held rows: exact resume reservations need
+        # their next writable page (and explicit reserve) to exist in the Host
+        # table before the load can be keyed and copied. GPU eviction does not
+        # cancel that host reservation; host eviction above does.
         host_growth_uuids = [uuid for uuid in host_growth_uuids if uuid in remaining_growth_by_uuid]
         host_growth_pages_list = [remaining_growth_by_uuid[uuid] for uuid in host_growth_uuids]
         total_growth_needed = sum(host_growth_pages_list)
@@ -557,7 +569,7 @@ class BoundaryHandler:
         if global_candidate_info:
             # Compute adjusted free pages after extensions (arithmetic, no collective needed).
             adjusted_per_rank_free = [
-                per_rank_free[r]
+                capacity_free_pages[r // group_size]
                 - actual_extension_by_rank[r // group_size]
                 for r in range(world_size)
             ]
@@ -570,7 +582,10 @@ class BoundaryHandler:
                     in_decode[capacity_group(global_seq_state.get(uuid, {}), uuid)] += 1
                 seq_slots = [max(0, req.max_rank_bsz - n) for n in in_decode]
             new_load_uuids, _ = select_sequences_for_loading(
-                candidates=global_candidate_info,
+                candidates={
+                    uuid: {**info, "pages_needed": info["pages_needed"] + req.draft_kv_pages_per_seq}
+                    for uuid, info in global_candidate_info.items()
+                },
                 per_rank_free_pages=adjusted_per_rank_free,
                 exclude_uuids=completed_set | onhold_set | evicted_set,
                 strategy=LoadingStrategy.LONGEST_FIRST,

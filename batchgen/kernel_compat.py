@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 # Minimum batchgen_kernels version required by this batchgen release.
 # Bump this when batchgen starts using new kernel APIs.
-MIN_KERNELS_VERSION = (0, 6, 0)
+MIN_KERNELS_VERSION = (0, 7, 0)
 
 # First stable release containing FlashInfer #5176 in both the FA2 planner
 # and paged launch. 0.7.0.post1 still omits the padding mask without split KV.

@@ -114,6 +114,60 @@ def test_rebuild_page_table_preserves_active_dynamic_api():
     assert manager._gpu_page_table_manager.seq_id_to_slot == {20: 0, 10: 1, 30: 2}
 
 
+def test_active_attention_table_matches_cpu_export_through_reorder_and_growth(monkeypatch):
+    manager = _make_manager()
+    manager.allocate_pages_for_sequences([10, 20, 30], [4, 12, 8])
+    for order in ([20, 10, 30], [30, 10], [10, 30]):
+        manager.rebuild_page_table(order)
+        expected = manager.export_cpu_page_table(order)
+        with monkeypatch.context() as m:
+            def forbidden(*args, **kwargs):
+                pytest.fail("active attention table must not export or copy host metadata")
+            m.setattr(manager, "export_cpu_page_table", forbidden)
+            m.setattr(torch.Tensor, "to", forbidden)
+            m.setattr(torch.Tensor, "copy_", forbidden)
+            actual = manager.get_active_page_table(order)
+        assert actual is manager.page_table_gpu_table
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    old_width = actual.shape[1]
+    manager.allocate_pages_for_sequences([10], [20])
+    manager.rebuild_page_table([10, 30])
+    grown = manager.get_active_page_table([10, 30])
+    assert grown.shape[1] > old_width
+    torch.testing.assert_close(grown, manager.export_cpu_page_table([10, 30]), rtol=0, atol=0)
+
+
+def test_active_table_rebuild_clears_retained_columns_after_shrink():
+    manager = _make_manager()
+    manager.allocate_pages_for_sequences([10, 20], [16, 12])
+    manager.rebuild_page_table([10, 20])
+    original = manager.get_active_page_table([10, 20])
+    # Exercise the table owner's rebuild with shorter host-owned page lists.
+    for state in manager._sequences.values():
+        state.pages = state.pages[:1]
+    manager.rebuild_page_table([10, 20])
+    actual = manager.get_active_page_table([10, 20])
+    assert actual is original
+    torch.testing.assert_close(actual, manager.export_cpu_page_table([10, 20]), rtol=0, atol=0)
+    assert (actual[:, 1:] == -1).all()
+
+
+def test_active_attention_table_requires_prepared_matching_cohort():
+    manager = _make_manager()
+    with pytest.raises(RuntimeError, match="GPU page table is not initialized"):
+        manager.get_active_page_table([10])
+    manager.allocate_pages_for_sequences([10, 20], [4, 8])
+    manager.rebuild_page_table([20, 10])
+    for order in ([10, 20], [20], [20, 99]):
+        with pytest.raises(ValueError, match="row order"):
+            manager.get_active_page_table(order)
+    for table in (torch.empty(2, 0, dtype=torch.int32), torch.empty(1, 2, dtype=torch.int32),
+                  torch.empty(2, 2), torch.empty(2, 2, dtype=torch.int32, device="meta")):
+        manager._gpu_page_table_manager.gpu_table = table
+        with pytest.raises(ValueError, match="int32 matrix"):
+            manager.get_active_page_table([20, 10])
+
+
 def test_cuda_graph_page_table_storage_is_stable_across_rebuilds():
     manager = _make_manager()
     manager.allocate_pages_for_sequences([10, 20, 30], [4, 12, 8])

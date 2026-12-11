@@ -18,6 +18,13 @@ and costs milliseconds.
 
 from __future__ import annotations
 
+MODULE_CONTRACT = {
+    "purpose": "AST pins for the public KV cache interfaces.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 import ast
 from pathlib import Path
 
@@ -25,7 +32,120 @@ REPO = Path(__file__).resolve().parents[2]
 
 # Frozen by reading the defining sources' AST.
 PINS = {
+    "batchgen/kv_cache/position_mapped_gpu_paged_kv_manager.py": {
+        "PositionMappedGPUPagedKVCacheManager": {
+            "kind": "class",
+            "bases": [
+                "GPUPagedKVCacheManager"
+            ],
+            "fields": [],
+            "members": {
+                "manager_name": "'PositionMappedGPUPagedKVCacheManager'"
+            },
+            "public_methods": [
+                "allocate_pages",
+                "clear_page_table",
+                "destroy",
+                "ensure_cuda_graph_page_table",
+                "free_pages_for_sequences",
+                "get_context_kv_page_ptrs",
+                "initialize",
+                "prepare_decode_step",
+                "rebuild_page_table",
+                "update_layer_decode_tokens"
+            ],
+            "methods": {
+                "initialize": {
+                    "params": [
+                        "self"
+                    ],
+                    "returns": "None"
+                },
+                "destroy": {
+                    "params": [
+                        "self",
+                        "empty_cuda_cache"
+                    ],
+                    "returns": "None"
+                },
+                "allocate_pages": {
+                    "params": [
+                        "self",
+                        "sequence_id",
+                        "num_tokens"
+                    ],
+                    "returns": "list[int]"
+                },
+                "free_pages_for_sequences": {
+                    "params": [
+                        "self",
+                        "sequence_ids"
+                    ],
+                    "returns": "None"
+                },
+                "rebuild_page_table": {
+                    "params": [
+                        "self",
+                        "sequence_ids"
+                    ],
+                    "returns": "torch.Tensor"
+                },
+                "clear_page_table": {
+                    "params": [
+                        "self"
+                    ],
+                    "returns": "None"
+                },
+                "ensure_cuda_graph_page_table": {
+                    "params": [
+                        "self",
+                        "sequence_ids"
+                    ],
+                    "returns": "torch.Tensor"
+                },
+                "prepare_decode_step": {
+                    "params": [
+                        "self",
+                        "sequence_ids",
+                        "raw_positions",
+                        "refresh_page_table",
+                        "use_cuda_graph_page_table"
+                    ],
+                    "returns": "None"
+                },
+                "get_context_kv_page_ptrs": {
+                    "params": [
+                        "self",
+                        "sequence_id",
+                        "layer_idx",
+                        "context_length"
+                    ],
+                    "returns": None
+                },
+                "update_layer_decode_tokens": {
+                    "params": [
+                        "self",
+                        "*args",
+                        "**kwargs"
+                    ],
+                    "returns": "None"
+                }
+            }
+        }
+    },
     "batchgen/kv_cache/dual_host_kv_coordinator.py": {
+        "async_append_decode_kv_to_host_variable_count_batched_kernel": {
+            "kind": "function",
+            "params": [
+                "worker_view",
+                "entries",
+                "sequence_ids",
+                "raw_start_positions",
+                "token_counts"
+            ],
+            "returns": None
+        },
+
         "DualAsyncKVTask": {
             "kind": "class",
             "bases": [],
@@ -50,6 +170,7 @@ PINS = {
             "members": {},
             "public_methods": [
                 "allocate_pages_for_sequences",
+                "async_append_decode_kv_to_host_variable_count_batched_kernel_dual",
                 "async_load_layer_paged_kv_to_device",
                 "async_load_layer_paged_kv_to_device_dual",
                 "async_offload_layer_kv_to_host",
@@ -68,6 +189,18 @@ PINS = {
                 "views_by_group",
             ],
             "methods": {
+                "async_append_decode_kv_to_host_variable_count_batched_kernel_dual": {
+                    "params": [
+                        "self",
+                        "primary_entries",
+                        "auxiliary_entries",
+                        "sequence_ids",
+                        "raw_start_positions",
+                        "token_counts"
+                    ],
+                    "returns": "DualAsyncKVTask"
+                },
+
                 "build_host_configs": {
                     "params": [
                         "model_name",
@@ -192,12 +325,14 @@ PINS = {
                 "config",
                 "copy_kv_to_tensor",
                 "copy_tensor_to_kv",
+                "count_exclusive_gpu_pages",
                 "count_new_shared_pages",
                 "destroy",
                 "device",
                 "export_active_sequence_page_counts",
                 "export_layer_page_pointer_table",
                 "extend_pages_for_sequence",
+                "free_page_count_fast",
                 "free_pages_for_sequences",
                 "get_context_kv_page_ptrs",
                 "get_kv_tensors",
@@ -218,10 +353,54 @@ PINS = {
                 "pool_is_mapped",
                 "rebuild_page_table",
                 "reset_allocations",
+                "update_auxiliary_decode_tokens",
                 "update_layer_decode_new_token",
+                "update_layer_decode_tokens",
+                "update_primary_decode_tokens",
                 "uses_fixed_address_pool",
             ],
             "methods": {
+                "update_primary_decode_tokens": {
+                    "params": [
+                        "self",
+                        "k_tensor",
+                        "v_tensor",
+                        "layer_idx",
+                        "slot_indices",
+                        "token_start_positions",
+                        "token_indices",
+                        "valid_token_widths",
+                        "num_valid_tokens"
+                    ],
+                    "returns": "None"
+                },
+                "update_auxiliary_decode_tokens": {
+                    "params": [
+                        "self",
+                        "k_tensor",
+                        "layer_idx",
+                        "slot_indices",
+                        "token_start_positions",
+                        "token_indices",
+                        "valid_token_widths",
+                        "num_valid_tokens",
+                        "scale_tensor"
+                    ],
+                    "returns": "None"
+                },
+                "update_layer_decode_tokens": {
+                    "params": [
+                        "self",
+                        "*args",
+                        "**kwargs"
+                    ],
+                    "returns": None
+                },
+
+                "free_page_count_fast": {
+                    "params": ["self"],
+                    "returns": "int",
+                },
                 "initialize": {
                     "params": ["self"],
                     "returns": "None",
@@ -421,15 +600,19 @@ PINS = {
                 "clear_page_table",
                 "copy_kv_to_tensor",
                 "copy_tensor_to_kv",
+                "count_exclusive_gpu_pages",
                 "count_mapped_leading_shared_pages",
                 "count_new_shared_pages",
                 "destroy",
                 "ensure_cuda_graph_page_table",
                 "export_active_sequence_page_counts",
+                "export_cpu_page_table",
                 "export_layer_page_pointer_table",
                 "extend_pages_for_sequence",
                 "free_page_count",
+                "free_page_count_fast",
                 "free_pages_for_sequences",
+                "get_active_page_table",
                 "get_context_kv_page_ptrs",
                 "get_cuda_graph_page_table",
                 "get_cuda_graph_page_table_state",
@@ -437,6 +620,7 @@ PINS = {
                 "get_kv_tensors",
                 "get_layer_kv_cache",
                 "get_layer_kv_with_page_table",
+                "get_layer_kv_with_scoring_page_table",
                 "get_padded_3d_page_pointers",
                 "get_page_table_version",
                 "get_prefix_gpu_share_stats",
@@ -453,15 +637,42 @@ PINS = {
                 "page_table_slot_index_tensor",
                 "page_table_slot_order",
                 "pool_is_mapped",
+                "prepare_decode_token_write_plan",
                 "prepare_prefill_suffix_append",
                 "rebuild_page_table",
                 "reset_allocations",
                 "resolve_physical_layer",
                 "update_layer_decode_new_token",
+                "update_layer_decode_tokens",
                 "uses_fixed_address_pool",
                 "uses_logical_layer_mapping",
             ],
             "methods": {
+                "update_layer_decode_tokens": {
+                    "params": [
+                        "self",
+                        "k_tensor",
+                        "v_tensor",
+                        "layer_idx",
+                        "slot_indices",
+                        "token_start_positions",
+                        "token_indices",
+                        "valid_token_widths",
+                        "num_valid_tokens",
+                        "scale_tensor",
+                        "prepared_write_plan"
+                    ],
+                    "returns": "None"
+                },
+
+                "free_page_count_fast": {
+                    "params": ["self"],
+                    "returns": "int",
+                },
+                "count_exclusive_gpu_pages": {
+                    "params": ["self", "seq_id"],
+                    "returns": "int",
+                },
                 "initialize": {
                     "params": ["self"],
                     "returns": "None",
@@ -693,6 +904,40 @@ PINS = {
                 "page_table_slot_order": {
                     "params": ["self"],
                     "returns": "Optional[List[int]]",
+                },
+                "prepare_decode_token_write_plan": {
+                    "params": [
+                        "self",
+                        "slot_indices",
+                        "token_start_positions",
+                        "batch",
+                        "width",
+                        "token_indices",
+                        "valid_token_widths",
+                        "num_valid_tokens"
+                    ],
+                    "returns": "DecodeTokenWritePlan"
+                },
+                "get_layer_kv_with_scoring_page_table": {
+                    "params": [
+                        "self",
+                        "layer_idx"
+                    ],
+                    "returns": "Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]"
+                },
+                "export_cpu_page_table": {
+                    "params": [
+                        "self",
+                        "sequence_ids"
+                    ],
+                    "returns": "torch.Tensor"
+                },
+                "get_active_page_table": {
+                    "params": [
+                        "self",
+                        "sequence_ids"
+                    ],
+                    "returns": "torch.Tensor"
                 },
             },
         },

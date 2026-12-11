@@ -64,7 +64,8 @@ def test_slot10_helpers_take_keyword_only_params_and_no_worker():
         assert "self" not in sig.parameters
         for param in sig.parameters.values():
             assert param.kind is inspect.Parameter.KEYWORD_ONLY
-            assert param.default is inspect.Parameter.empty
+            if param.name not in {"page_size", "max_step_tokens"}:
+                assert param.default is inspect.Parameter.empty
 
 
 def test_prepare_decode_step_forward_metadata_resolves_sequences_and_asserts():
@@ -190,6 +191,7 @@ def test_prepare_decode_step_kv_and_profiling_order_and_adapter_pre_forward():
         live_max_rank_bsz=4,
         live_rank_counts=[2, 4],
         whole_model_graph_requested=True,
+        speculative=False,
         install_decode_kv_append_callbacks=lambda b, seqs: events.append(
             ("install_kv", list(b), list(seqs))
         ),

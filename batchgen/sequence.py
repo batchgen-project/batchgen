@@ -1,21 +1,4 @@
-"""
-    Data structure for storing and updating query information.
-
-    Supports configurable page buffer design for efficient GPU KV cache management:
-    - Initial reservation: When first loaded to GPU, reserve INITIAL_GPU_PAGE_BUFFER pages
-      beyond current context to reduce load/on-hold churning.
-    - Extension reservation: At page boundaries, extend by EXTENSION_GPU_PAGE_BUFFER pages.
-    - New KV tokens are streamed to host after each attention layer.
-    - Sequences can be put ON_HOLD when GPU memory is insufficient.
-
-    Configuration:
-    Call configure_page_buffers() at startup to set page buffer values.
-    Server flags:
-    - --initial-gpu-page-buffer: Pages to reserve on first GPU load (default: 32)
-    - --extension-gpu-page-buffer: Pages to add at boundaries (default: 4)
-    - --decision-frequency-pages: How often to make scheduling decisions (default: 2)
-      Must be <= extension_gpu_page_buffer to ensure sequences don't overflow between decisions.
-"""
+"""Sequence metadata and exact page-size-aware decode reservations."""
 import itertools
 from dataclasses import dataclass
 from enum import Enum, IntEnum
@@ -23,36 +6,18 @@ from typing import Dict, List, Optional, Set, Tuple
 import torch
 import math
 
-
-# Default page buffer sizes (can be overridden via configure_page_buffers())
-# Initial reservation when sequence is first loaded to GPU (e.g., after prefill or from ON_HOLD)
-INITIAL_GPU_PAGE_BUFFER = 32  # Pages to reserve on first GPU load
-# Extension buffer at page boundaries (for sequences already in decode)
-EXTENSION_GPU_PAGE_BUFFER = 4  # Pages to add at boundaries
-# Decision frequency: how many pages (each 64 tokens) between boundary checks
-DECISION_FREQUENCY_PAGES = 2  # How often to make scheduling decisions (in pages)
+from batchgen.contracts.decode_step import DecodeAdmissionConfig
 
 
 def configure_page_buffers(
     initial_gpu_page_buffer: int = 32,
     extension_gpu_page_buffer: int = 4,
-    decision_frequency_pages: int = 2
+    decision_frequency_pages: int = 2,
 ) -> None:
-    """Configure page buffer settings at runtime.
+    """Refuse removed page-buffer configuration before it can be ignored."""
+    from batchgen.contracts.decode_step import LegacyDecodeScheduleDeprecated
 
-    This should be called during server/worker initialization with values
-    from server args.
-
-    Args:
-        initial_gpu_page_buffer: Pages to reserve on first GPU load (default: 32)
-        extension_gpu_page_buffer: Pages to add at page boundaries (default: 4)
-        decision_frequency_pages: How often to make scheduling decisions in pages (default: 2)
-    """
-    global INITIAL_GPU_PAGE_BUFFER, EXTENSION_GPU_PAGE_BUFFER, DECISION_FREQUENCY_PAGES
-
-    INITIAL_GPU_PAGE_BUFFER = initial_gpu_page_buffer
-    EXTENSION_GPU_PAGE_BUFFER = extension_gpu_page_buffer
-    DECISION_FREQUENCY_PAGES = decision_frequency_pages
+    raise LegacyDecodeScheduleDeprecated("configure_page_buffers")
 
 
 class HostReservationCommitError(RuntimeError):
@@ -108,7 +73,7 @@ class SequenceEntry:
         'uuid', 'global_idx', 'prompt_length', 'max_decode_length',
         'status', 'decoded_length', 'current_context_length',
         'input_ids', 'decoded_tokens',
-        'kv_token_budget', 'assigned_rank', 'eos_reached',
+        'kv_token_budget', 'assigned_rank', 'eos_reached', 'completion_delivered',
         # Prefix-grouped admission order, the default assignment; a wave on
         # prefix_rank_assignment_mode 'global_idx' leaves this unset.
         'prefill_order',
@@ -121,7 +86,7 @@ class SequenceEntry:
         # again: its decoded tokens live only in that group's node's
         # trajectory book, so the re-entry must regroup there. None otherwise.
         'evicted_from_dp_group',
-        # Two-page buffer tracking
+        # Exact GPU reservation tracking
         'gpu_pages_allocated',
         # Track whether this sequence has had its initial GPU reservation
         'had_initial_gpu_reservation',
@@ -206,8 +171,9 @@ class SequenceEntry:
         self.decode_dp_group: Optional[int] = None
         self.evicted_from_dp_group: Optional[int] = None
         self.eos_reached: bool = False
+        self.completion_delivered: bool = False
         
-        # Two-page buffer: tracks current GPU page allocation
+        # Exact mapped GPU page allocation
         # This is separate from host pages (which always hold full kv_token_budget)
         self.gpu_pages_allocated: int = 0
 
@@ -506,73 +472,27 @@ class SequenceEntry:
         """Return number of pages currently used by this sequence's context."""
         return math.ceil(self.current_context_length / self.PAGE_SIZE)
 
-    # ============ Configurable Page Buffer Methods (GPU KV) ============
+    # ============ Exact GPU Page Reservations ============
 
-    def get_gpu_pages_for_initial_load(self) -> int:
-        """
-        Get GPU pages needed for INITIAL load (first time loading to GPU).
-        
-        Uses INITIAL_GPU_PAGE_BUFFER (default 32 pages = 2048 tokens) to give
-        sequences a larger runway and reduce load/on-hold churning.
-        
-        This is used when:
-        - Sequence transitions from PREFILLED to IN_DECODE
-        - Sequence transitions from ON_HOLD back to IN_DECODE
-        
-        Returns:
-            Number of pages to allocate on GPU for initial load
-        """
-        buffer_tokens = self.current_context_length + INITIAL_GPU_PAGE_BUFFER * self.PAGE_SIZE
-        # Cap at full budget (don't over-allocate beyond what sequence needs)
-        buffer_tokens = min(buffer_tokens, self.kv_token_budget)
-        return math.ceil(buffer_tokens / self.PAGE_SIZE)
+    def get_gpu_pages_for_initial_load(
+        self, *, max_step_tokens: int = 1, crossing_reserve_pages: int = 0,
+    ) -> int:
+        """Initial and resume demand, capped by the sequence token budget."""
+        return DecodeAdmissionConfig(
+            self.PAGE_SIZE, max_step_tokens, crossing_reserve_pages
+        ).initial_pages(self.current_context_length, self.kv_token_budget)
 
-    def get_gpu_pages_for_two_page_buffer(self) -> int:
-        """
-        Get GPU pages needed for page buffer design.
-
-        For INITIAL load (had_initial_gpu_reservation=False):
-            Allocates enough pages for: current_context_length + INITIAL_GPU_PAGE_BUFFER*PAGE_SIZE tokens.
-            This gives sequences a large runway to reduce load/on-hold traffic.
-
-        For EXTENSION (had_initial_gpu_reservation=True):
-            Allocates enough pages for: current_context_length + EXTENSION_GPU_PAGE_BUFFER*PAGE_SIZE tokens.
-            This ensures we have a small buffer before needing extension.
-
-        Returns:
-            Number of pages to allocate on GPU (capped at host_pages_allocated)
-        """
-        if not self.had_initial_gpu_reservation:
-            # Initial load - use larger buffer
-            buffer_pages = INITIAL_GPU_PAGE_BUFFER
-        else:
-            # Extension - use smaller buffer
-            buffer_pages = EXTENSION_GPU_PAGE_BUFFER
-
-        buffer_tokens = self.current_context_length + buffer_pages * self.PAGE_SIZE
-        # Cap at full budget (don't over-allocate)
-        buffer_tokens = min(buffer_tokens, self.kv_token_budget)
-        pages = math.ceil(buffer_tokens / self.PAGE_SIZE)
-        # Cap at host pages: GPU can't load more pages than host has allocated
-        if self.host_pages_allocated > 0:
-            pages = min(pages, self.host_pages_allocated)
-        return pages
-
-    def get_additional_gpu_pages_needed(self) -> int:
-        """
-        Get additional GPU pages needed to maintain page buffer.
-        
-        Called at page boundaries to check if we need to extend GPU allocation.
-        Uses EXTENSION_GPU_PAGE_BUFFER for extension decisions.
-        
-        Returns:
-            Number of additional pages needed (0 if current allocation is sufficient)
-        """
-        # For extension, always use the extension buffer size
-        buffer_tokens = self.current_context_length + EXTENSION_GPU_PAGE_BUFFER * self.PAGE_SIZE
-        buffer_tokens = min(buffer_tokens, self.kv_token_budget)
-        required = math.ceil(buffer_tokens / self.PAGE_SIZE)
-        return max(0, required - self.gpu_pages_allocated)
+    def get_additional_gpu_pages_needed(
+        self, *, max_step_tokens: int = 1, crossing_reserve_pages: int = 0,
+        ctx_upper: Optional[int] = None,
+    ) -> int:
+        """Exact extension after accounting for any unretired step advance."""
+        return DecodeAdmissionConfig(
+            self.PAGE_SIZE, max_step_tokens, crossing_reserve_pages
+        ).additional_pages(
+            self.current_context_length if ctx_upper is None else ctx_upper,
+            self.gpu_pages_allocated, self.kv_token_budget,
+        )
 
     def mark_initial_gpu_reservation_done(self) -> None:
         """
@@ -605,7 +525,7 @@ class SequenceEntry:
 
     def needs_gpu_page_extension(self) -> bool:
         """
-        Check if sequence needs GPU page extension to maintain two-page buffer.
+        Check if sequence needs GPU page extension to cover the next decode step.
         
         Returns:
             True if additional GPU pages are needed
@@ -616,7 +536,7 @@ class SequenceEntry:
         """
         Reset GPU page allocation tracking.
         Called when sequence is put ON_HOLD (GPU pages released, host KV retained).
-        Also resets had_initial_gpu_reservation so next load gets the large initial buffer.
+        Also clears the initial-reservation lifecycle marker.
         """
         self.gpu_pages_allocated = 0
         self.had_initial_gpu_reservation = False
@@ -838,14 +758,14 @@ class SequenceEntry:
         self.current_context_length = actual_prompt_len
 
     def advance_one_token(self) -> None:
-        """Advance the length pair by the one token a decode step produced.
+        """Advance one accepted token through the shared length invariant."""
+        self.advance_tokens(1)
 
-        The owning rank calls this once per live row per step (the hot
-        decode loop), keeping the context identity
-        ``current_context_length == original_prompt_length +
-        decoded_length`` in lockstep with the counter.
-        """
-        self.decoded_length += 1
+    def advance_tokens(self, count: int) -> None:
+        """Advance only accepted tokens, preserving the original prompt identity."""
+        if type(count) is not int or count < 0:
+            raise ValueError("accepted token count must be a nonnegative integer")
+        self.decoded_length += count
         self.current_context_length = (
             self.original_prompt_length + self.decoded_length
         )
@@ -928,20 +848,23 @@ class SequenceEntry:
 
     # ============ Dynamic Host KV Reservation Methods ============
 
-    def needs_host_kv_growth(self, chunk_size: int) -> bool:
+    def needs_host_kv_growth(
+        self, chunk_size: int, *, max_step_tokens: int = 1,
+        lookahead_depth: int = 1, crossing_reserve_pages: int = 0,
+    ) -> bool:
         """Check if sequence needs more host KV pages to continue decoding.
 
         Returns True when the sequence is approaching its current host token
         capacity, leaving enough runway for one extension buffer.
         """
-        if self.host_token_capacity <= 0:
+        if max_step_tokens < 1 or lookahead_depth < 0:
+            raise ValueError("invalid decode step runway")
+        if self.host_token_capacity <= 0 or self.host_token_capacity >= self.kv_token_budget:
             return False
-        # Trigger growth when within one extension buffer of capacity.  The
-        # caller's effective chunk is also the decode-boundary lookahead, so
-        # the boundary planner reserves enough pages for the whole interval
-        # rather than relying on a post-sample emergency allocation.
+        # Reserve the in-flight advance, the next write, and one growth cycle.
         runway = self.host_token_capacity - self.current_context_length
-        threshold = EXTENSION_GPU_PAGE_BUFFER * self.PAGE_SIZE
+        DecodeAdmissionConfig(self.PAGE_SIZE, max_step_tokens, crossing_reserve_pages)
+        threshold = (lookahead_depth + 2) * max_step_tokens + crossing_reserve_pages * self.PAGE_SIZE
         return runway <= threshold
 
     def get_host_growth_pages(self, chunk_size: int) -> int:
@@ -956,21 +879,16 @@ class SequenceEntry:
         growth_tokens = min(chunk_size, remaining_budget)
         return math.ceil(growth_tokens / self.PAGE_SIZE)
 
-    def get_host_pages_for_initial_chunk(self, chunk_size: int) -> int:
-        """Get pages for initial host KV allocation.
-
-        Must match the actual allocation in _config_prefill_host_kv():
-        max(prompt + chunk_size, ceil((prompt+1)/PAGE_SIZE) + INITIAL_GPU_PAGE_BUFFER pages)
-        The +1 accounts for the first decoded token produced during prefill
-        (current_context_length = prompt_length + 1 after prefill).
-        """
-        chunk_tokens = self.prompt_length + chunk_size
-        post_prefill_length = self.prompt_length + 1  # prefill produces 1 decode token
-        gpu_initial_pages = math.ceil(post_prefill_length / self.PAGE_SIZE) + INITIAL_GPU_PAGE_BUFFER
-        gpu_initial_tokens = gpu_initial_pages * self.PAGE_SIZE
-        initial_tokens = max(chunk_tokens, gpu_initial_tokens)
-        initial_tokens = min(initial_tokens, self.kv_token_budget)
-        return math.ceil(initial_tokens / self.PAGE_SIZE)
+    def get_host_pages_for_initial_chunk(
+        self, chunk_size: int, *, max_step_tokens: int = 1,
+        crossing_reserve_pages: int = 0,
+    ) -> int:
+        """Host runway covering the first post-prefill decode reservation."""
+        pages = DecodeAdmissionConfig(
+            self.PAGE_SIZE, max_step_tokens, crossing_reserve_pages
+        ).initial_pages(self.prompt_length + 1, self.kv_token_budget)
+        tokens = min(max(self.prompt_length + chunk_size, pages * self.PAGE_SIZE), self.kv_token_budget)
+        return (tokens + self.PAGE_SIZE - 1) // self.PAGE_SIZE
 
     # ============ Completion and Status Methods ============
 
@@ -1094,7 +1012,7 @@ _COMPOSITION_EPOCHS = itertools.count(1)
 class SequenceBatch:
     __slots__ = (
         'sequences', '_status_index', '_rank_index', '_gid_index',
-        '_composition_epoch',
+        '_composition_epoch', '_scheduling_epoch',
     )
 
     def __init__(self):
@@ -1118,6 +1036,25 @@ class SequenceBatch:
         # forget it. Does NOT cover row order -- that is the decode-side row
         # epoch in `batchgen.worker.sampling_residency`.
         self._composition_epoch: int = next(_COMPOSITION_EPOCHS)
+        self._scheduling_epoch = 0
+
+    @property
+    def scheduling_epoch(self) -> int:
+        """Version of membership, status and ownership used by admission."""
+        return self._scheduling_epoch
+
+    def minimum_resumable_pages(
+        self, local_uuids, *, max_step_tokens=1, crossing_reserve_pages=0,
+    ) -> Optional[int]:
+        """Smallest local waiting allocation; only evaluated on queue changes."""
+        waiting = self._status_index[SequenceStatus.PREFILLED] | self._status_index[SequenceStatus.ON_HOLD]
+        return min((
+            self.sequences[uuid].get_gpu_pages_for_initial_load(
+                max_step_tokens=max_step_tokens,
+                crossing_reserve_pages=crossing_reserve_pages,
+            )
+            for uuid in waiting if uuid in local_uuids
+        ), default=None)
 
     @property
     def composition_epoch(self) -> int:
@@ -1125,6 +1062,7 @@ class SequenceBatch:
         return self._composition_epoch
 
     def add_sequence(self, sequence: SequenceEntry) -> None:
+        self._scheduling_epoch += 1
         # Handle UUID collision: if a sequence with this uuid already exists,
         # clean it out of the status and rank indices first. Otherwise the old
         # status entry lingers (e.g., COMPLETED) even after the dict is
@@ -1156,6 +1094,7 @@ class SequenceBatch:
 
     def remove_sequence(self, uuid: str) -> Optional[SequenceEntry]:
         """Remove a sequence from the batch and all indices."""
+        self._scheduling_epoch += 1
         # Bumped unconditionally, before the lookup: a removal that found
         # nothing changed no membership, but making the stamp depend on the
         # outcome would turn "this path cannot change membership" into a thing
@@ -1228,6 +1167,7 @@ class SequenceBatch:
                 continue
             self._status_index[old_status].discard(uuid)
             self._status_index[transition.to].add(uuid)
+            self._scheduling_epoch += 1
         return tuple(rejected)
 
     def assign_rank(self, uuid: str, rank: int) -> None:
@@ -1245,6 +1185,7 @@ class SequenceBatch:
         self._rank_index[rank].add(uuid)
         
         seq.assigned_rank = rank
+        self._scheduling_epoch += 1
 
     def get_sequences_by_status(self, status: SequenceStatus) -> List[str]:
         return sorted(self._status_index[status])
@@ -1359,23 +1300,6 @@ class SequenceBatch:
                 total += seq.get_current_pages_used()
         return total
 
-    def get_two_page_buffer_pages_for_sequences(self, uuids: List[str]) -> int:
-        """
-        Compute total GPU pages needed for two-page buffer design.
-        
-        Args:
-            uuids: List of sequence UUIDs
-            
-        Returns:
-            Total pages needed for all sequences with two-page buffer
-        """
-        total = 0
-        for uuid in uuids:
-            seq = self.sequences.get(uuid)
-            if seq:
-                total += seq.get_gpu_pages_for_two_page_buffer()
-        return total
-
     def get_total_gpu_pages_allocated(self, uuids: List[str]) -> int:
         """
         Get total GPU pages currently allocated for given sequences.
@@ -1395,7 +1319,7 @@ class SequenceBatch:
 
     def get_sequences_needing_gpu_extension(self, uuids: List[str]) -> List[str]:
         """
-        Get sequences that need GPU page extension to maintain two-page buffer.
+        Get sequences that need GPU page extension to cover the next decode step.
         
         Args:
             uuids: List of sequence UUIDs to check

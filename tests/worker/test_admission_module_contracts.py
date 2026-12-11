@@ -334,7 +334,11 @@ def test_each_module_has_only_its_named_write_surface():
     explicit claim too, not an exemption from this guard.
     """
     sibling_surfaces = {
-        "completion.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
+        "completion.py": {
+            "writes": {"seq.completion_delivered"},
+            "writes_via_local": set(),
+            "mutates": set(),
+        },
         "startup_transient.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
         "sync.py": {
             "writes": set(),
@@ -358,13 +362,8 @@ def test_each_module_has_only_its_named_write_surface():
                 "timing.wait_async_load_ms",
                 "timing.wait_kv_append_ms",
             },
-            "writes_via_local": {
-                "global_batch.get_sequence()._rep_count",
-                "global_batch.get_sequence()._rep_detected",
-                "global_batch.get_sequence()._rep_last_token",
-                "global_batch.get_sequence().eos_reached",
-            },
-            "mutates": {"new_tokens_pinned[].copy_()"},
+            "writes_via_local": set(),
+            "mutates": set(),
         },
         "graph_runtime.py": {
             "writes": {
@@ -462,8 +461,10 @@ def test_each_module_has_only_its_named_write_surface():
             if not name.startswith("timing."):
                 offenders.append(f"{path.name}: writes {name}")
         for name in sorted(derived["writes_via_local"]):
-            if not (path.name == "boundary_planner.py"
-                    and name.startswith("ctx.sched.pool.get_sequence().")):
+            if not ((path.name == "boundary_planner.py"
+                    and name.startswith("ctx.sched.pool.get_sequence()."))
+                    or (path.name == "boundary_executor.py"
+                        and name == "ctx.sched.pool.get_sequence().completion_delivered")):
                 offenders.append(f"{path.name}: writes through a local {name}")
         for name in sorted(derived["mutates"]):
             offenders.append(f"{path.name}: mutates {name}")

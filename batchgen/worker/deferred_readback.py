@@ -1,27 +1,9 @@
-"""Depth-1 deferred sampled-token readback for the continuous decode loop.
+"""Pinned token/count readback ring for one-step CPU/GPU overlap.
 
-The decode step's only mandatory device->host dependency is the sampled token
-ids: the host needs them for the trajectory book, EOS / length / repetition
-stop decisions and output. The NEXT step does not: its input ids are the
-previous step's sampled DEVICE tensor (``new_tokens`` is handed to the graph
-replay as ``input_ids`` and copied device-to-device into the static input
-buffer), and every other per-row input it reads -- context length, position,
-host-KV write position -- advances by exactly one per live row, independent of
-the token's value.
-
-So the loop can enqueue step N+1 before it waits on step N's tokens, as long
-as:
-
-* each in-flight step's tokens land in their OWN pinned buffer (two slots,
-  alternated: the host has always read slot ``s`` before step N+2 reuses it);
-* the token-independent advance of step N (``decoded_length += 1`` for the
-  rows live at step N) happens before step N+1 is set up, and the
-  token-dependent half (trajectory append, stop flags) happens after the wait;
-* anything that needs host tokens -- the page-boundary planner, input-id
-  rebuilds, loop exit -- drains the pending step first.
-
-This module is torch-free (buffer and event factories are injected) so the
-ring's slot discipline is testable on CPU, like ``step_timing.ForwardEventRing``.
+Each slot owns int64 [capacity, max_step_tokens] tokens and int32 [capacity]
+accepted counts. Only a completed copy event permits CPU reads or slot reuse.
+Vanilla callers may omit counts (exactly one candidate per row); variable-width
+callers must supply counts. Sequence state is reconciled by the consumer.
 """
 
 from __future__ import annotations
@@ -34,6 +16,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "round",
     "owned_mutable_state": (
         "TokenReadbackRing._buffers",
+        "TokenReadbackRing._counts",
         "TokenReadbackRing._events",
         "TokenReadbackRing._in_flight",
         "TokenReadbackRing._next",
@@ -67,6 +50,8 @@ class PendingDecodeStep:
     batch_sequences: List[Any]
     row_active: List[bool]
     local_iteration: int
+    advanced: bool = True
+    accepted_counts: tuple[int, ...] = ()
 
 
 class TokenReadbackRing:
@@ -88,16 +73,41 @@ class TokenReadbackRing:
         capacity: int,
         buffer_factory: Callable[[int], Any],
         event_factory: Callable[[], Any],
+        *,
+        max_step_tokens: int = 1,
+        count_buffer_factory: Callable[[int], Any] | None = None,
     ) -> None:
+        if type(max_step_tokens) is not int or max_step_tokens < 1:
+            raise ValueError("max_step_tokens must be a positive integer")
+        if max_step_tokens > 1 and count_buffer_factory is None:
+            raise ValueError("variable-width readback requires count buffers")
+        self.max_step_tokens = max_step_tokens
+        self._count_buffer_factory = count_buffer_factory
         capacity = max(int(capacity), 1)
         self._buffer_factory = buffer_factory
         self._buffers = [buffer_factory(capacity) for _ in range(self.SLOTS)]
+        self._counts = [
+            count_buffer_factory(capacity) if count_buffer_factory else None
+            for _ in range(self.SLOTS)
+        ]
         self._events = [event_factory() for _ in range(self.SLOTS)]
         self._in_flight = [False] * self.SLOTS
         self._next = 0
 
-    def launch(self, tokens: Any, bs: int, stream: Any) -> int:
+    def launch(self, tokens: Any, bs: int, stream: Any, counts: Any = None) -> int:
+        if type(bs) is not int or bs < 0 or bs > tokens.shape[0]:
+            raise ValueError("invalid readback batch size")
+        if len(tokens.shape) != 2 or tokens.shape[1] != self.max_step_tokens:
+            raise ValueError("tokens must match the readback ring width")
+        if counts is None and self.max_step_tokens != 1:
+            raise ValueError("variable-width readback requires accepted counts")
+        if counts is not None and (self._counts[0] is None or counts.shape != (bs,)):
+            raise ValueError("accepted counts must match the readback rows")
         slot = self._next
+        if getattr(tokens, "dtype", None) != getattr(self._buffers[slot], "dtype", None):
+            raise ValueError("token dtype must match the int64 readback buffer")
+        if counts is not None and counts.dtype != self._counts[slot].dtype:
+            raise ValueError("accepted counts must use int32")
         if self._in_flight[slot]:
             raise DeferredTokenReadbackError(
                 f"token readback slot {slot} is still unread: launching another "
@@ -107,7 +117,14 @@ class TokenReadbackRing:
             # Only the free slot is regrown; its last copy was already read,
             # so no in-flight copy targets the buffer being replaced.
             self._buffers[slot] = self._buffer_factory(bs)
+            if self._count_buffer_factory:
+                self._counts[slot] = self._count_buffer_factory(bs)
         self._buffers[slot][:bs].copy_(tokens[:bs], non_blocking=True)
+        if self._counts[slot] is not None:
+            if counts is None:
+                self._counts[slot][:bs].fill_(1)
+            else:
+                self._counts[slot][:bs].copy_(counts, non_blocking=True)
         self._events[slot].record(stream)
         self._in_flight[slot] = True
         self._next = (slot + 1) % self.SLOTS
@@ -116,7 +133,7 @@ class TokenReadbackRing:
     def event(self, slot: int) -> Any:
         return self._events[slot]
 
-    def read(self, slot: int, bs: int) -> List[int]:
+    def read_tokens_and_counts(self, slot: int, bs: int):
         if not self._in_flight[slot]:
             raise DeferredTokenReadbackError(
                 f"token readback slot {slot} has no launched step to read"
@@ -125,9 +142,21 @@ class TokenReadbackRing:
             raise DeferredTokenReadbackError(
                 f"token readback slot {slot} read before its copy completed"
             )
-        token_ids = self._buffers[slot][:bs].reshape(-1).tolist()
+        flat = self._buffers[slot][:bs].reshape(-1).tolist()
+        width = self.max_step_tokens
+        token_ids = [flat[i * width:(i + 1) * width] for i in range(bs)]
+        counts = self._counts[slot][:bs].tolist() if self._counts[slot] is not None else [1] * bs
+        if any(type(n) is not int or not 0 <= n <= width for n in counts):
+            raise DeferredTokenReadbackError("accepted count exceeds readback width")
         self._in_flight[slot] = False
-        return token_ids
+        return token_ids, counts
+
+    def read(self, slot: int, bs: int) -> List[int]:
+        """Single-token consumer compatibility; variable consumers read counts."""
+        if self.max_step_tokens != 1:
+            raise DeferredTokenReadbackError("variable-width readback requires counts")
+        tokens, _ = self.read_tokens_and_counts(slot, bs)
+        return [row[0] for row in tokens]
 
     def abandon(self, slot: int) -> None:
         """Teardown: the slot's tokens will never be read."""

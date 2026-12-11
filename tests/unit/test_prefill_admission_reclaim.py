@@ -620,12 +620,14 @@ def _need(prompt):
     )
     request = PrefillSelectionRequest(
         candidates=(candidate,), per_node_host_free=(0,), chunk_size=0,
-        num_nodes=1, gpus_per_node=1, initial_gpu_page_buffer=32,
+        num_nodes=1, gpus_per_node=1, max_step_tokens=1, crossing_reserve_pages=0,
     )
     return PrefillScheduler.required_host_pages(candidate, request)
 
 
-PROMPT = 640
+# Make the exact prompt reservation large enough to require prefix/frontier
+# reclamation in the pool fixtures; no removed fixed GPU buffer supplies debt.
+PROMPT = 42 * PAGE_TOKENS
 NEED = _need(PROMPT)
 
 
@@ -1395,7 +1397,6 @@ def _random_request(rng):
         candidates=candidates,
         per_node_host_free=tuple(rng.randrange(0, 400) for _ in range(nodes)),
         chunk_size=rng.choice([0, 512]), num_nodes=nodes, gpus_per_node=2,
-        initial_gpu_page_buffer=32,
         per_rank_sequence_free=(
             tuple(rng.randrange(0, 4) for _ in range(ranks))
             if scope == "rank" else None

@@ -134,6 +134,7 @@ def test_the_drivers_hand_the_pass_their_own_seams():
         "lmhead_fp32": "_lmhead_fp32",
         "trace": "unpooled_trace",
         "layer_probe": "_memprof_probe",
+        None: "capture_kwargs",
         # D7.6 converted the unpooled driver too, so the recorder is no longer
         # named here: the worker's own model-pass delegator resolves it for
         # BOTH drivers now, exactly as it already did for the pooled one.
@@ -141,6 +142,7 @@ def test_the_drivers_hand_the_pass_their_own_seams():
     assert pool_kwargs == {
         "lmhead_fp32": "False",
         "trace": "epilogue_trace",
+        None: "capture_kwargs",
     }
     # Since D7.5 the pass takes a declared context, so no driver hands it a
     # worker: each CONVERTED driver receives the pass itself as a keyword-only

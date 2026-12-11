@@ -80,10 +80,12 @@ def test_elapsed_heartbeat(
     split = heartbeat_inputs["step_split"]
     split_text = ""
     if with_split:
-        split[:] = [2.0, 42.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0]
+        split[:] = [2.0, 52.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0,
+                    2.0, 2.0, 2.0, 2.0, 2.0]
         split_text = (
-            " step_ms=21.0 (setup 1.0, fwd_launch 2.0, kv_launch 3.0, "
-            "readback 4.0, kv_drain 5.0, bookkeeping 6.0)"
+            " step_ms=26.0 (setup 1.0, fwd_launch 2.0, kv_launch 3.0, "
+            "readback 4.0, kv_drain 5.0, bookkeeping 6.0, control 1.0, "
+            "scheduler 1.0, completion 1.0, boundary 1.0, loop 1.0)"
         )
 
     # mem_get_info reports free and total bytes.

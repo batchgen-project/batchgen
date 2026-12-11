@@ -36,10 +36,8 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": 'Measure startup decode memory overhead and publish the deployment result before the phase switch.',
     "state_lifetime": 'process',
-    "owned_mutable_state": (
-        "StartupProbe.deployment",
-    ),
-    "allowed_collaborators": (),
+    "owned_mutable_state": ("StartupProbe.deployment", "_probe_gloo_group"),
+    "allowed_collaborators": ("batchgen.eventlog.process",),
     "reads": (
         "after.peak_allocated",
         "before.allocated",
@@ -51,6 +49,12 @@ MODULE_CONTRACT = {
         "cuda.synchronize",
         "dist.all_gather_object",
         "dist.is_initialized",
+        "exc.__traceback__",
+        "exc.__traceback__.tb_frame",
+        "exc.__traceback__.tb_frame.f_code.co_filename",
+        "exc.__traceback__.tb_frame.f_code.co_name",
+        "exc.__traceback__.tb_lineno",
+        "exc.__traceback__.tb_next",
         "torch.cuda",
         "transients[].allocator_gib",
         "transients[].deterministic",
@@ -63,7 +67,7 @@ MODULE_CONTRACT = {
     "writes_via_local": (),
     "mutates": (),
     "orderings": (
-        "Publish the reduced measurements before taking the server configuration snapshot.",
+        "Reset peak memory stats before each probe step and synchronize before reading after-step counters; publish deployment summary before switching phase.",
     ),
 }
 
@@ -71,6 +75,10 @@ import dataclasses
 import logging
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Sequence
+
+import torch.distributed as dist
+
+from batchgen.eventlog import process as eventlog_process
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +96,40 @@ FLAVORS = (FLAVOR_EAGER, FLAVOR_CAPTURE)
 # in which lifecycle reached it.
 SEAM_PERSISTENT_BUILD = "startup-persistent-phase-build"
 SEAM_DEPLOYMENT_PREPARE = "startup-deployment-prepare"
+
+
+_probe_gloo_group = None
+
+
+def prepare_probe_consensus_group(*, world_size: int, group: Any = None) -> Any:
+    """Create or return the CPU/Gloo group before local probe CUDA allocations."""
+    global _probe_gloo_group
+    if world_size <= 1 or not dist.is_initialized():
+        return None
+    if group is None:
+        world = dist.group.WORLD
+        if dist.get_backend(world) == "gloo":
+            group = world
+        else:
+            if _probe_gloo_group is None or _probe_gloo_group[0] is not world:
+                _probe_gloo_group = (world, dist.new_group(backend="gloo"))
+            group = _probe_gloo_group[1]
+    if dist.get_backend(group) != "gloo":
+        raise RuntimeError("startup probe preparation consensus requires a CPU/Gloo group")
+    return group
+
+
+def probe_prepare_consensus(
+    local_error: Optional[str], *, world_size: int, group: Any = None,
+) -> Optional[str]:
+    """Agree on local preparation failures before any rank enters the model."""
+    if world_size <= 1 or not dist.is_initialized():
+        return local_error
+    group = prepare_probe_consensus_group(world_size=world_size, group=group)
+    gathered = [None] * world_size
+    dist.all_gather_object(gathered, local_error, group=group)
+    failures = [f"rank {rank}: {error}" for rank, error in enumerate(gathered) if error is not None]
+    return "; ".join(failures) if failures else None
 
 
 @dataclass(frozen=True)
@@ -210,12 +252,12 @@ def measure_eager(
     second = allocator_transient_bytes(second_before, second_after)
     agree = transient_runs_agree(first, second)
     if not agree:
-        logger.error(
+        eventlog_process.emit_or_defer_startup_log(lambda: logger.error(
             "[STARTUP_TRANSIENT] eager probe is not deterministic at seam=%s "
             "padding_bsz=%d: allocator peaks %d B and %d B differ by more than "
             "one allocator block (%d B); report-only, startup continues",
             seam, padding_bsz, first, second, ALLOCATOR_BLOCK_BYTES,
-        )
+        ))
     return StartupTransient(
         flavor=FLAVOR_EAGER,
         seam=seam,
@@ -329,6 +371,34 @@ def log_ledger_line(scope: str, transients: Sequence[StartupTransient]) -> None:
     logger.info("%s", format_ledger_line(scope, transients))
 
 
+def _summarize_and_clear_exception(exc: BaseException) -> tuple[str, str]:
+    import traceback
+
+    name = type(exc).__name__ if type(type(exc)) is type else "Exception"
+    tag = name if type(name) is str and name.isascii() else "Exception"
+    frames = []
+    tb = exc.__traceback__
+    while tb is not None and len(frames) < 16:
+        code = tb.tb_frame.f_code
+        frames.append(f"{code.co_filename}:{tb.tb_lineno}:{code.co_name}")
+        tb = tb.tb_next
+
+    pending = [exc]
+    seen = set()
+    while pending:
+        cur = pending.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if cur.__traceback__ is not None:
+            traceback.clear_frames(cur.__traceback__)
+            cur.__traceback__ = None
+        for linked in (cur.__cause__, cur.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return tag, " -> ".join(frames)
+
+
 class StartupProbe:
     """Publish the most recent startup measurement for the deployment."""
 
@@ -337,6 +407,8 @@ class StartupProbe:
 
     def measure(self, phase, padding_bsz, pm, rank, local_rank, world_size, *,
                 seam, capture, snapshot_server_config, torch, dist):
+        from contextlib import ExitStack
+
         if phase != "decode" or not padding_bsz:
             raise RuntimeError(
                 f"Rank {rank}: startup transient probe requires the decode "
@@ -345,61 +417,104 @@ class StartupProbe:
             )
         cuda = torch.cuda if torch.cuda.is_available() else None
         step = getattr(pm, "startup_decode_probe_step", None)
-        if cuda is None:
-            eager = StartupTransient.missing(
-                FLAVOR_EAGER, seam, padding_bsz, "CUDA is unavailable"
-            )
-        elif step is None:
-            eager = StartupTransient.missing(
-                FLAVOR_EAGER, seam, padding_bsz,
-                f"{type(pm).__name__} provides no cap-sized synthetic decode step",
-            )
-        else:
-            try:
-                eager = measure_eager(
-                    lambda: step(padding_bsz),
-                    cuda=cuda, device=local_rank, seam=seam, padding_bsz=padding_bsz,
+        prepare_probe = getattr(pm, "prepare_startup_decode_probe", None)
+        multi_rank = dist.is_initialized() and world_size > 1
+        try:
+            with eventlog_process.defer_startup_logs():
+                probe_group = (
+                    prepare_probe_consensus_group(world_size=world_size)
+                    if cuda is not None and multi_rank else None
                 )
-            except Exception as exc:
-                # The synthetic step is a measurement, not startup work: while
-                # the value is report-only, a probe defect on one model must
-                # not kill every deployment of it. Published by name instead;
-                # once the reservation feeds the pool budget, this becomes a
-                # startup failure.
-                logger.exception(
-                    "[STARTUP_TRANSIENT] rank=%s eager probe step failed", rank
+                if cuda is None:
+                    eager = StartupTransient.missing(
+                        FLAVOR_EAGER, seam, padding_bsz, "CUDA is unavailable"
+                    )
+                elif step is None and prepare_probe is None:
+                    eager = StartupTransient.missing(
+                        FLAVOR_EAGER, seam, padding_bsz,
+                        f"{type(pm).__name__} provides no cap-sized synthetic decode step",
+                    )
+                else:
+                    consensus_error = None
+                    local_trace_summary: Optional[str] = None
+                    with ExitStack() as preparation:
+                        if prepare_probe is None:
+                            def run_step():
+                                step(padding_bsz)
+                        else:
+                            local_error = None
+                            try:
+                                run_step = preparation.enter_context(prepare_probe(padding_bsz))
+                            except Exception as exc:
+                                tag, local_trace_summary = _summarize_and_clear_exception(exc)
+                                local_error = f"probe prepare failed ({tag})"
+                            consensus_error = probe_prepare_consensus(
+                                local_error, world_size=world_size, group=probe_group,
+                            )
+                        if consensus_error is None:
+                            eager_log_mark = eventlog_process.startup_log_checkpoint()
+                            try:
+                                eager = measure_eager(
+                                    run_step, cuda=cuda, device=local_rank, seam=seam, padding_bsz=padding_bsz,
+                                )
+                            except Exception as exc:
+                                if multi_rank:
+                                    raise
+                                eventlog_process.discard_deferred_startup_logs_since(eager_log_mark)
+                                tag, trace_summary = _summarize_and_clear_exception(exc)
+                                eventlog_process.emit_or_defer_startup_log(
+                                    lambda rank=rank, tag=tag, trace=trace_summary: logger.error(
+                                        "[STARTUP_TRANSIENT] rank=%s eager probe step failed (%s: %s)",
+                                        rank, tag, trace,
+                                    )
+                                )
+                                eager = StartupTransient.missing(
+                                    FLAVOR_EAGER, seam, padding_bsz, f"probe step failed ({tag})",
+                                )
+                    if consensus_error is not None:
+                        eventlog_process.emit_or_defer_startup_log(
+                            lambda msg=consensus_error, trace=local_trace_summary: (
+                                logger.warning("[STARTUP_TRANSIENT] %s (local_trace=%s)", msg, trace)
+                                if trace is not None else logger.warning("[STARTUP_TRANSIENT] %s", msg)
+                            )
+                        )
+                        eager = StartupTransient.missing(FLAVOR_EAGER, seam, padding_bsz, consensus_error)
+                if capture is None:
+                    captured = StartupTransient.missing(
+                        FLAVOR_CAPTURE, seam, padding_bsz,
+                        "this lifecycle captures no decode graph at startup",
+                    )
+                elif cuda is None:
+                    capture()
+                    captured = StartupTransient.missing(
+                        FLAVOR_CAPTURE, seam, padding_bsz, "CUDA is unavailable"
+                    )
+                else:
+                    captured = measure_capture(
+                        capture, cuda=cuda, device=local_rank, seam=seam,
+                        padding_bsz=padding_bsz,
+                    )
+                local = [eager, captured]
+                if cuda is not None and multi_rank:
+                    gathered = [None] * world_size
+                    if probe_group is None:
+                        dist.all_gather_object(gathered, local)
+                    else:
+                        dist.all_gather_object(gathered, local, group=probe_group)
+                    deployment = reduce_across_ranks(gathered)
+                else:
+                    deployment = local
+                self.deployment = [item.as_dict() for item in deployment]
+                # Snapshot while the pool and captured graphs are still resident.
+                snapshot_server_config()
+                eventlog_process.emit_or_defer_startup_log(
+                    lambda lbl=f"rank={rank}", items=local: log_ledger_line(lbl, items)
                 )
-                eager = StartupTransient.missing(
-                    FLAVOR_EAGER, seam, padding_bsz,
-                    f"probe step failed: {type(exc).__name__}: {exc}",
-                )
-        if capture is None:
-            captured = StartupTransient.missing(
-                FLAVOR_CAPTURE, seam, padding_bsz,
-                "this lifecycle captures no decode graph at startup",
-            )
-        elif cuda is None:
-            capture()
-            captured = StartupTransient.missing(
-                FLAVOR_CAPTURE, seam, padding_bsz, "CUDA is unavailable"
-            )
-        else:
-            captured = measure_capture(
-                capture, cuda=cuda, device=local_rank, seam=seam,
-                padding_bsz=padding_bsz,
-            )
-        local = [eager, captured]
-        log_ledger_line(f"rank={rank}", local)
-        if cuda is not None and dist.is_initialized():
-            gathered = [None] * world_size
-            dist.all_gather_object(gathered, local)
-            deployment = reduce_across_ranks(gathered)
-        else:
-            deployment = local
-        if rank == 0:
-            log_ledger_line("deployment", deployment)
-        self.deployment = [item.as_dict() for item in deployment]
-        # Residency is complete and still live here (pool sized, startup
-        # graphs captured): snapshot [SERVER_CONFIG] before either lifecycle
-        # switches to prefill and retires the decode pool.
-        snapshot_server_config()
+                if rank == 0:
+                    eventlog_process.emit_or_defer_startup_log(
+                        lambda items=deployment: log_ledger_line("deployment", items)
+                    )
+        except BaseException:
+            eventlog_process.discard_deferred_startup_logs(retain_diagnostics=True)
+            raise
+        eventlog_process.flush_deferred_startup_logs(timeout_s=0.05)

@@ -26,6 +26,7 @@ MODULE_CONTRACT = {
         "batchgen.lifespan",
         "batchgen.sequence",
         "batchgen.worker.admission.context",
+        "batchgen.worker.bounded_collective",
         "batchgen.worker.kv_capacity_engine",
         "batchgen.worker.step_observability_engine",
         "batchgen.worker.trajectory_store",
@@ -43,19 +44,26 @@ MODULE_CONTRACT = {
         "pool.get_sequences_by_status",
         "seq._lifespan_log",
         "seq._rep_detected",
+        "seq.admitted_at",
+        "seq.assigned_rank",
+        "seq.completion_delivered",
         "seq.current_context_length",
         "seq.decoded_length",
         "seq.eos_reached",
         "seq.global_idx",
+        "seq.ignore_eos",
         "seq.log_event",
         "seq.max_decode_length",
+        "seq.original_prompt_length",
+        "seq.prefix_cached_tokens",
+        "seq.prompt_length",
         "seq.uuid",
         "tokenizer.decode",
         "tokens.dim",
         "tokens.squeeze",
         "tokens.tolist",
     ),
-    "writes": (),
+    "writes": ("seq.completion_delivered",),
     "writes_via_local": (),
     "mutates": (),
     "orderings": (
@@ -70,6 +78,11 @@ from typing import TYPE_CHECKING, Any, FrozenSet, List, Optional
 
 from batchgen import lifespan
 from batchgen.lifespan import SeqEvent
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather_object,
+    make_wait_probe,
+)
 
 if TYPE_CHECKING:
     from batchgen.sequence import SequenceEntry
@@ -91,6 +104,37 @@ class CompletionContext:
 
 class CompletionHandler:
     """Namespace of stateless completion-detection predicates."""
+
+    @staticmethod
+    def clamp_accepted_tokens_for_sequence(
+        ctx: CompletionContext, seq: "SequenceEntry", candidate_tokens, raw_count: int,
+    ) -> tuple[int, bool, str | None]:
+        """Clamp a retired chain before advancing state; include the first EOS.
+
+        Repetition is checked as each clamped token is appended by the consumer,
+        so the existing consecutive-token and n-gram rules retain their order.
+        """
+        if type(raw_count) is not int or not 0 <= raw_count <= len(candidate_tokens):
+            raise ValueError("accepted count must fit the candidate token row")
+        if CompletionHandler.is_sequence_completed(ctx, seq):
+            reason = "repetition" if seq._rep_detected else (
+                "length" if seq.decoded_length >= seq.max_decode_length
+                or seq.current_context_length >= ctx.model_context_length else "stop"
+            )
+            return 0, False, reason
+        budget = min(
+            seq.max_decode_length - seq.decoded_length,
+            ctx.model_context_length - seq.current_context_length,
+        )
+        count = min(raw_count, budget)
+        hit_eos = False
+        if not seq.ignore_eos:
+            for i in range(count):
+                if candidate_tokens[i] in ctx.eos_token_ids:
+                    count, hit_eos = i + 1, True
+                    break
+        reason = "length" if count == budget else "stop" if hit_eos else None
+        return count, hit_eos, reason
 
     @staticmethod
     def should_stop_at_eos(
@@ -232,7 +276,9 @@ class CompletionOutlet:
             min_tokens=min_tokens,
         )
 
-    def gather_completed_tokens(self, completed_uuids: List[str]) -> dict:
+    def gather_completed_tokens(
+        self, completed_uuids: List[str], *, deadline_check=None, shutdown_probe=None,
+    ) -> dict:
         """Gather decoded tokens from owning ranks for completed sequences."""
         if not completed_uuids:
             return {}
@@ -269,8 +315,18 @@ class CompletionOutlet:
             if parts:
                 my_tokens[None] = parts
 
-        all_tokens = [None] * facts.world_size
-        dist.all_gather_object(all_tokens, my_tokens)
+        probe = make_wait_probe(
+            "gather_completed_tokens", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is None:
+            all_tokens = [None] * facts.world_size
+            dist.all_gather_object(all_tokens, my_tokens)
+        else:
+            completed, all_tokens = bounded_all_gather_object(
+                my_tokens, world_size=facts.world_size, device=facts.device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during gather_completed_tokens")
 
         merged = {}
         owner_cached = {}
@@ -304,6 +360,40 @@ class CompletionOutlet:
             if seq is not None:
                 seq.prefix_cached_tokens = cached
         return merged
+
+    def deliver_completion(self, seq: "SequenceEntry") -> None:
+        """Point 2: snapshot and enqueue output without releasing any row state.
+
+        Only the decode owner writes to the shared response queue. Replicas
+        remember delivery together; the coordinated release propagates this
+        marker to all ranks before the final completion outlet runs.
+        """
+        if seq.completion_delivered or self.response_queue is None:
+            return
+        if seq.assigned_rank == self.completion_ctx.rank:
+            text = self._decode_tokens(self._trajectory_decoded_tokens(seq))
+            state = self.decode_ctx.sched.prefix.prefix_sequence_states.get(seq.global_idx)
+            cached = int(seq.prefix_cached_tokens if state is None else state.compute_cached_tokens)
+            fields = {}
+            if self.batch_logprobs:
+                history = self.batch_logprobs.get(seq.uuid)
+                if history is not None:
+                    fields["token_logprobs"] = [
+                        history.records.get(i) for i in range(len(history.records))
+                    ]
+            self.response_queue.put({
+                "type": "completion", "request_id": seq.uuid,
+                "batch_id": getattr(seq, "batch_id", None),
+                "global_idx": seq.global_idx, "text": text,
+                "prompt_length": seq.original_prompt_length,
+                "decoded_length": seq.decoded_length,
+                "finish_reason": CompletionHandler.get_finish_reason(self.completion_ctx, seq),
+                "cached_tokens": cached,
+                "computed_tokens": max(int(seq.prompt_length) - cached, 0),
+                "admitted_at": seq.admitted_at, "completed_at": time.time(),
+                **fields,
+            })
+        seq.completion_delivered = True
 
     def report_completion(
         self, uuid: str, gathered_text: Optional[str] = None
@@ -363,7 +453,7 @@ class CompletionOutlet:
                 fields = {"token_logprobs": [
                     history.records.get(i) for i in range(len(history.records))
                 ]}
-        if rank != 0 or self.response_queue is None:
+        if rank != 0 or self.response_queue is None or seq.completion_delivered:
             return
         text = gathered_text if gathered_text is not None else fallback_text
         self.response_queue.put({

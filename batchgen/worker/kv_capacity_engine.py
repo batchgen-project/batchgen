@@ -31,7 +31,8 @@ an explicit value argument beside it. D6.4's decode append-to-host and
 host-to-GPU load operations take the decode phase context, except the deferred
 flush, whose five-attribute handoff channel from the decode forward is neither
 rank facts nor phase state and so declares its own value context. The round DMA
-channel retains tensors at launch and releases them after the drain.
+channel retains tensors at launch, releases them after a successful drain, and
+pins failed sources even after their pending tasks are cleared.
 
 D6.5 converted the last seven operations, so NO operation in this file
 receives the worker any more. The prefill-admission transaction's three
@@ -59,6 +60,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.config.max_model_len",
         "batchgen.decode_dp_group",
         "batchgen.kv_cache.dual_host_kv_coordinator",
@@ -89,6 +91,10 @@ MODULE_CONTRACT = {
         "batchgen.worker.step_observability_engine",
     ),
     "reads": (
+        "ctx.draft_bytes_per_token",
+        "ctx.draft_allocation_bytes",
+        "ctx.resident_draft_allocation_bytes",
+
         "async_dma.clear_pending_kv_appends",
         "async_dma.deferred_kv_append_wait_errors",
         "async_dma.pending_kv_append_tasks",
@@ -96,6 +102,7 @@ MODULE_CONTRACT = {
         "async_dma.pending_kv_append_tasks[].wait",
         "async_dma.record_deferred_wait_errors",
         "async_dma.record_kv_append",
+        "async_dma.retain_failed_kv_append_keepalives",
         "async_dma.take_deferred_wait_errors",
         "ctx._aux_layers_with_slots_cache",
         "ctx._deployment_length_verified",
@@ -138,6 +145,7 @@ MODULE_CONTRACT = {
         "ctx.gpu_kv.capacity_snapshot",
         "ctx.gpu_kv.count_new_shared_pages",
         "ctx.gpu_kv.extend_pages_for_sequence",
+        "ctx.gpu_kv.free_page_count_fast",
         "ctx.gpu_kv.free_pages_for_sequences",
         "ctx.gpu_kv.get_stats",
         "ctx.gpu_kv.is_initialized",
@@ -176,6 +184,7 @@ MODULE_CONTRACT = {
         "ctx.host_view_aux.unregister_sequences",
         "ctx.host_view_aux.write_sequence_kv_from_cpu",
         "ctx.huggingface_ckpt_name",
+        "ctx.lifecycle_observer",
         "ctx.local_rank",
         "ctx.local_world_size",
         "ctx.model_context_length",
@@ -203,7 +212,7 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().decode_dp_group",
         "ctx.sched.pool.get_sequence().decoded_length",
         "ctx.sched.pool.get_sequence().get_additional_gpu_pages_needed",
-        "ctx.sched.pool.get_sequence().get_gpu_pages_for_two_page_buffer",
+        "ctx.sched.pool.get_sequence().get_gpu_pages_for_initial_load",
         "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
         "ctx.sched.pool.get_sequence().grant_gpu_pages",
@@ -238,6 +247,8 @@ MODULE_CONTRACT = {
         "manager.get_prefix_gpu_share_stats",
         "manager.primary",
         "pending_async_task.wait",
+        "pending_async_task.done",
+        "pending_async_task.result",
         "pending_migrated_query_book.pop",
         "pointers.aux_k_ptrs",
         "pointers.aux_page_counts",
@@ -266,6 +277,7 @@ MODULE_CONTRACT = {
     "orderings": (
         "the provisional pool exists throughout graph capture; final sizing is read after capture and cached for the next pool creation.",
         "pending append tasks finish before tensor references are cleared or pages are reused; collective allocation preflight completes on every rank before its allocator mutation.",
+        "failed append sources stay pinned in the round DMA channel before pending queues are cleared, even after deferred errors are consumed.",
         "completed or evicted host pages are released before host growth, and on-hold GPU pages before extension; loads use the remaining budget.",
     ),
 }
@@ -281,6 +293,12 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
+
+from batchgen.worker.bounded_collective import (
+    bounded_barrier,
+    BoundedCollectiveShutdown, bounded_all_gather_object, bounded_all_gather,
+    bounded_all_reduce, drain_cuda_stream_bounded, make_wait_probe,
+)
 
 from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask, DualHostKVCoordinator
 from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator, DualPoolPageKeys
@@ -340,7 +358,6 @@ from batchgen.worker.prefill import (
 )
 from batchgen.worker.rank_context import node_of_rank
 from batchgen.sequence import SequenceEntry, SequenceStatus
-import batchgen.sequence as _sequence_module
 
 
 # Max per-rank in-decode batch. Bounds the K2.5 MoE padded buffer (mtp = round_up(world_size *
@@ -430,6 +447,8 @@ class GPUKVMemoryContext:
     local_rank: int
     torch_device: object
     gpu_memory_frac: float
+    draft_allocation_bytes: int = 0
+    resident_draft_allocation_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -443,6 +462,7 @@ class GPUKVFixedSizeContext:
     local_rank: int
     huggingface_ckpt_name: str
     gpu_kv_cache_size_gb: Optional[float]
+    draft_bytes_per_token: int = 0
 
 
 @dataclass(frozen=True)
@@ -471,6 +491,8 @@ class GPUKVInitContext:
     gpu_paged_kv_cache_manager: object
     _phase: Optional[str]
     _gpu_kv_cached_pool_gb: Optional[float]
+    draft_allocation_bytes: int = 0
+    resident_draft_allocation_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -739,6 +761,7 @@ class KVCapacityEngine:
             free_mem_gb = free_mem_bytes / (1024 ** 3)
             total_mem_gb = total_mem_bytes / (1024 ** 3)
             used_mem_gb = total_mem_gb - free_mem_gb
+            used_mem_gb += (ctx.draft_allocation_bytes - ctx.resident_draft_allocation_bytes) / (1024 ** 3)
 
             # Formula: gpu_kv_cache = total * frac - used (single definition:
             # kv_plan.provisional_pool_gb).
@@ -831,7 +854,8 @@ class KVCapacityEngine:
             combined_bytes_per_page = primary_bytes_per_page + aux_bytes_per_page
 
             total_bytes = int(gpu_kv_cache_size_gb * (1024 ** 3))
-            num_pages = total_bytes // combined_bytes_per_page
+            num_pages = total_bytes // (combined_bytes_per_page
+                                        + ctx.draft_bytes_per_token * primary_profile.page_size)
 
             primary_config = GPUPagedKVConfig(
                 num_layers=primary_profile.num_layers,
@@ -904,6 +928,14 @@ class KVCapacityEngine:
                 model_name=ctx.huggingface_ckpt_name,
                 gpu_kv_cache_size_gb=gpu_kv_cache_size_gb,
             )
+            if ctx.draft_bytes_per_token:
+                # Target and private draft KV share one exact token budget.
+                from dataclasses import replace
+                total_bytes = int(gpu_kv_cache_size_gb * (1024 ** 3))
+                target_page_bytes = config.num_layers * (config.num_k_heads * config.k_head_dim
+                    + config.num_v_heads * config.v_head_dim) * config.page_size_tokens * torch.empty((), dtype=config.kv_dtype).element_size()
+                config = replace(config, num_pages=total_bytes //
+                    (target_page_bytes + ctx.draft_bytes_per_token * config.page_size_tokens))
             config = _with_cuda_graph_page_table_capacity(config)
 
             manager = GPUPagedKVCacheManager(
@@ -1101,6 +1133,7 @@ class KVCapacityEngine:
         free_mem_gb = free_mem_bytes / (1024 ** 3)
         total_mem_gb = total_mem_bytes / (1024 ** 3)
         used_mem_gb = total_mem_gb - free_mem_gb
+        used_mem_gb += (ctx.draft_allocation_bytes - ctx.resident_draft_allocation_bytes) / (1024 ** 3)
 
         local_pool_gb = provisional_pool_gb(
             total_mem_gb, ctx.gpu_memory_frac, used_mem_gb, floor_gb=None
@@ -1454,7 +1487,7 @@ class KVCapacityEngine:
         )
         return _dataclasses.asdict(native_obj)
 
-    def _gather_host_kv_stats_by_node(self, ctx, worker_view: Optional[object]) -> List[Dict[str, int]]:
+    def _gather_host_kv_stats_by_node(self, ctx, worker_view: Optional[object], *, deadline_check=None, shutdown_probe=None) -> List[Dict[str, int]]:
         """Gather one host-KV pool stat record per node.
 
         Host KV is shared by ranks on the same node, not globally. Rank 0 uses
@@ -1467,6 +1500,15 @@ class KVCapacityEngine:
         growth phase releases them on demand before the fresh capacity
         preflight. Zero when the prefix cache is off.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary KV gather_host_kv_stats_by_node", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         num_nodes = ctx.facts.rank_ctx.num_nodes
         report_free = 0
         report_total = 0
@@ -1495,13 +1537,20 @@ class KVCapacityEngine:
                 report_total = -1
                 report_reclaimable = -1
 
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
         stats_tensor = torch.tensor(
             [report_node, report_free, report_total, report_reclaimable],
             dtype=torch.int64,
             device=ctx.facts.device,
         )
         gathered = [torch.zeros_like(stats_tensor) for _ in range(ctx.facts.world_size)]
-        dist.all_gather(gathered, stats_tensor)
+        if probe is None:
+            dist.all_gather(gathered, stats_tensor)
+        else:
+            if not bounded_all_gather(gathered, stats_tensor, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         if any(int(item[0].item()) == -2 for item in gathered):
             raise RuntimeError(
                 "[SCHED_INVARIANT] host-KV stats snapshot failed on one or more ranks"
@@ -1601,7 +1650,7 @@ class KVCapacityEngine:
                 return flag_bucket
         return _MAX_DECODE_RANK_BSZ
 
-    def _mirror_group_host_page_tables(self, ctx, uuids: List[str]) -> None:
+    def _mirror_group_host_page_tables(self, ctx, uuids: List[str], *, deadline_check=None, shutdown_probe=None) -> None:
         """Re-install the serve-group leader's host page tables on its followers.
 
         Every rank reads and writes host KV through its own worker-view page
@@ -1613,6 +1662,14 @@ class KVCapacityEngine:
         No-op for G==1. For G>1 every rank reaches the one collective: the
         growth decision is identical on all ranks while ``uuids`` is not.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_gather_object,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary KV mirror_group_host_page_tables", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         group_size = ctx.facts.attn_tp_size
         if group_size <= 1:
             return
@@ -1634,7 +1691,12 @@ class KVCapacityEngine:
             payload = host_page_table_payload(ctx.sched.pool, host_views, uuids)
 
         gathered = [None] * ctx.facts.world_size
-        dist.all_gather_object(gathered, payload)
+        if probe is None:
+            dist.all_gather_object(gathered, payload)
+        else:
+            completed, gathered = bounded_all_gather_object(payload, world_size=ctx.facts.world_size, device=ctx.facts.device, probe=probe)
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
 
         leader = host_kv_owner_rank(ctx.facts.rank // group_size, group_size)
         if leader == ctx.facts.rank:
@@ -1907,13 +1969,16 @@ class KVCapacityEngine:
             if seq is None or _is_sequence_completed(seq):
                 continue
             if host_capacity_due(
-                int(seq.host_token_capacity), int(seq.current_context_length)
+                int(seq.host_token_capacity), int(seq.current_context_length),
+                max_step_tokens=getattr(ctx.facts, "max_step_tokens", 1),
             ):
                 return True
         return False
 
     def _host_capacity_due_all_ranks(self, ctx, batch: List[int], *,
         _is_sequence_completed: Callable[[object], bool],
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> bool:
         """Collectively detect a re-entry row with no next-token runway.
 
@@ -1927,10 +1992,25 @@ class KVCapacityEngine:
         )
         if ctx.facts.world_size <= 1:
             return local_due
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary host capacity", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary host capacity")
         flag = torch.tensor(
             [1 if local_due else 0], dtype=torch.int32, device=ctx.facts.device
         )
-        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        if probe is None:
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        elif not bounded_all_reduce(flag, op=dist.ReduceOp.MAX, probe=probe):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary host capacity")
         return bool(int(flag.item()))
 
     def _collective_prefill_host_capacity_ok(
@@ -2052,6 +2132,8 @@ class KVCapacityEngine:
         page_target: Callable[[], int],
         *,
         reason: str,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> int:
         """Reclaim retained prefix pages on each node leader; all ranks align.
 
@@ -2067,6 +2149,16 @@ class KVCapacityEngine:
         the caller in logs, the ``prefix_reclaim`` metric and errors. Returns
         the largest page count any leader reclaimed.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_gather_object,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary KV reclaim_host_prefix_pages_collective", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         from batchgen.prefix_reuse.eviction import (
             EvictedPageRecorder,
             reclaim_prefix_pages_for_host_admission,
@@ -2110,11 +2202,18 @@ class KVCapacityEngine:
                 failure = 1
         reclaimed_page_count = reclaimed_pages.page_count
         if ctx.facts.world_size > 1:
+            if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
             failed = torch.tensor(
                 [failure, reclaimed_page_count],
                 dtype=torch.int64, device=ctx.facts.device,
             )
-            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            if probe is None:
+                dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            else:
+                if not bounded_all_reduce(failed, op=dist.ReduceOp.MAX, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
             failure = int(failed[0].item())
             reclaimed_page_count = int(failed[1].item())
         if failure != 0:
@@ -2126,14 +2225,23 @@ class KVCapacityEngine:
         if ctx.facts.world_size > 1 and reclaimed_page_count != 0:
             frontier_failure = 0
             gathered_reclaims = [None] * ctx.facts.world_size
-            dist.all_gather_object(
-                gathered_reclaims,
-                (
+            if probe is None:
+                dist.all_gather_object(
+                    gathered_reclaims,
+                    (
+                        node_id,
+                        reclaimed_pages.pages_by_group
+                        if ctx.facts.local_rank == 0 else None,
+                    ),
+                )
+            else:
+                completed, gathered_reclaims = bounded_all_gather_object((
                     node_id,
                     reclaimed_pages.pages_by_group
                     if ctx.facts.local_rank == 0 else None,
-                ),
-            )
+                ), world_size=ctx.facts.world_size, device=ctx.facts.device, probe=probe)
+                if not completed:
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
             if ctx.facts.local_rank != 0:
                 try:
                     retire_node_frontiers(
@@ -2147,10 +2255,17 @@ class KVCapacityEngine:
                         "failed", reason,
                     )
                     frontier_failure = 1
+            if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
             retired = torch.tensor(
                 [frontier_failure], dtype=torch.int64, device=ctx.facts.device
             )
-            dist.all_reduce(retired, op=dist.ReduceOp.MAX)
+            if probe is None:
+                dist.all_reduce(retired, op=dist.ReduceOp.MAX)
+            else:
+                if not bounded_all_reduce(retired, op=dist.ReduceOp.MAX, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
             if int(retired.item()) != 0:
                 raise RuntimeError(
                     f"trajectory frontier retirement after {reason} reclaim "
@@ -2206,6 +2321,9 @@ class KVCapacityEngine:
         self, ctx,
         growth_entries: List[Tuple[str, int, object]],
         worker_view: Optional[object],
+        *,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> int:
         """Release the retained prefix pages this boundary's growth plan counted.
 
@@ -2249,12 +2367,16 @@ class KVCapacityEngine:
 
         return self._reclaim_host_prefix_pages_collective(
             ctx, node_growth_deficit, reason="host_growth",
+            deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
 
     def _collective_host_kv_growth_capacity_ok(
         self, ctx,
         host_grow_requests: List[Tuple[int, int]],
         worker_view: Optional[object] = None,
+        *,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> bool:
         """Preflight one boundary's shared host-KV growth transaction.
 
@@ -2271,6 +2393,15 @@ class KVCapacityEngine:
         worker-view API has no page-level rollback for a successful peer, and
         continuing would make scalar metadata and shared page tables disagree.
         """
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary KV collective_host_kv_growth_capacity_ok", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         local_need = sum(int(pages) for _, pages in host_grow_requests)
         node_id = ctx.facts.rank_ctx.node_id
         local_free = -1
@@ -2296,6 +2427,9 @@ class KVCapacityEngine:
                     "Rank %s: host-KV boundary growth snapshot failed", ctx.facts.rank
                 )
 
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
         report = torch.tensor(
             [node_id, local_need, local_free, local_total, snapshot_error],
             dtype=torch.int64,
@@ -2310,7 +2444,11 @@ class KVCapacityEngine:
                 "distributed process group is required for host-KV growth preflight"
             )
         gathered = [torch.zeros_like(report) for _ in range(ctx.facts.world_size)]
-        dist.all_gather(gathered, report)
+        if probe is None:
+            dist.all_gather(gathered, report)
+        else:
+            if not bounded_all_gather(gathered, report, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
 
         verdict = verdict_node_capacity(
             [
@@ -2326,18 +2464,37 @@ class KVCapacityEngine:
             want_rows=False,
         )
 
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
         decision = torch.tensor(
             [1 if verdict.ok else 0], dtype=torch.int32, device=ctx.facts.device
         )
-        dist.all_reduce(decision, op=dist.ReduceOp.MIN)
+        if probe is None:
+            dist.all_reduce(decision, op=dist.ReduceOp.MIN)
+        else:
+            if not bounded_all_reduce(decision, op=dist.ReduceOp.MIN, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         return bool(int(decision.item()))
 
     # ---- GPU KV page allocation and release --------------------------------
 
     def _collective_gpu_kv_allocation_preflight(
-        self, ctx, required_pages: int, free_pages: int
+        self, ctx, required_pages: int, free_pages: int,
+        *,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> bool:
         """Require every rank to approve a GPU-KV allocation before mutation."""
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_reduce,
+            drain_cuda_stream_bounded,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary KV collective_gpu_kv_allocation_preflight", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
         local_can_allocate = int(required_pages >= 0 and required_pages <= free_pages)
         if ctx.facts.world_size == 1:
             return bool(local_can_allocate)
@@ -2345,20 +2502,27 @@ class KVCapacityEngine:
             raise RuntimeError(
                 "distributed process group is required for GPU-KV allocation preflight"
             )
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
         can_allocate = torch.tensor(
             [local_can_allocate], dtype=torch.int32, device=ctx.facts.device
         )
-        dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN)
+        if probe is None:
+            dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN)
+        else:
+            if not bounded_all_reduce(can_allocate, op=dist.ReduceOp.MIN, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         return bool(int(can_allocate.item()))
 
-    def _allocate_gpu_kv_two_page_buffer(
+    def _allocate_gpu_kv_for_decode(
         self, ctx,
         local_sequence_ids: List[int],
         load_from_host: bool = True,
         collective_preflight: bool = False,
     ) -> bool:
         """
-        Allocate GPU KV pages using two-page buffer strategy.
+        Allocate exact initial/resume GPU KV pages for the next decode write.
 
         Returns:
             True if allocation succeeded, False otherwise.
@@ -2375,7 +2539,7 @@ class KVCapacityEngine:
         if not local_sequence_ids:
             if collective_preflight:
                 return self._collective_gpu_kv_allocation_preflight(
-                    ctx, 0, manager.get_stats().num_free_pages
+                    ctx, 0, manager.free_page_count_fast()
                 )
             return True
 
@@ -2397,7 +2561,10 @@ class KVCapacityEngine:
         for local_idx in local_sequence_ids:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
-            pages = seq.get_gpu_pages_for_two_page_buffer()
+            pages = seq.get_gpu_pages_for_initial_load(
+                max_step_tokens=ctx.facts.max_step_tokens,
+                crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+            )
             pages_per_seq.append(pages * ctx.facts.page_size)  # tokens for API
             total_pages += pages
         
@@ -2414,10 +2581,10 @@ class KVCapacityEngine:
     
         if alloc_details and BATCHGEN_CB_DEBUG and BATCHGEN_ENABLE_CRITICAL_DIAGS:
             logging.debug(
-                f"Rank {ctx.facts.rank}: _allocate_gpu_kv_two_page_buffer: Allocating GPU KV for {len(alloc_details)} RESUMING sequences. First 5: {alloc_details[:5]}"
+                f"Rank {ctx.facts.rank}: _allocate_gpu_kv_for_decode: Allocating GPU KV for {len(alloc_details)} RESUMING sequences. First 5: {alloc_details[:5]}"
             )
 
-        free_pages = manager.get_stats().num_free_pages
+        free_pages = manager.free_page_count_fast()
         # With prefix sharing the physical demand is lower than the logical
         # page sum: a Host page already mapped (or repeated in this batch)
         # costs nothing. The preview runs the allocator's own validation, so
@@ -2476,7 +2643,10 @@ class KVCapacityEngine:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
             seq.grant_gpu_pages(
-                seq.get_gpu_pages_for_two_page_buffer(), initial=True
+                seq.get_gpu_pages_for_initial_load(
+                    max_step_tokens=ctx.facts.max_step_tokens,
+                    crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                ), initial=True
             )
     
         manager.rebuild_page_table(global_ids)
@@ -2504,7 +2674,7 @@ class KVCapacityEngine:
         if manager and manager._gpu_page_table_manager and BATCHGEN_CB_DEBUG and BATCHGEN_ENABLE_CRITICAL_DIAGS:
             final_slot_order = list(manager._gpu_page_table_manager.slot_to_seq_id) if manager._gpu_page_table_manager.slot_to_seq_id else []
             logging.debug(
-                f"Rank {ctx.facts.rank}: _allocate_gpu_kv_two_page_buffer finished. "
+                f"Rank {ctx.facts.rank}: _allocate_gpu_kv_for_decode finished. "
                 f"input_global_ids={global_ids[:5]}{'...' if len(global_ids) > 5 else ''} (len={len(global_ids)}), "
                 f"all_active_sorted={all_active_global_ids[:5]}{'...' if len(all_active_global_ids) > 5 else ''} (len={len(all_active_global_ids)}), "
                 f"final_slot_to_seq_id={final_slot_order[:5]}{'...' if len(final_slot_order) > 5 else ''} (len={len(final_slot_order)})"
@@ -2526,7 +2696,7 @@ class KVCapacityEngine:
         if manager is None:
             return False
     
-        free_pages = manager.get_stats().num_free_pages
+        free_pages = manager.free_page_count_fast()
     
         extensions_needed = []
         total_additional = 0
@@ -2535,7 +2705,10 @@ class KVCapacityEngine:
             if uuid not in ctx.sched.seq_table.uuid_to_local:
                 continue
             seq = ctx.sched.pool.get_sequence(uuid)
-            additional = seq.get_additional_gpu_pages_needed()
+            additional = seq.get_additional_gpu_pages_needed(
+                max_step_tokens=ctx.facts.max_step_tokens,
+                crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+            )
             if additional > 0:
                 extensions_needed.append((uuid, additional))
                 total_additional += additional
@@ -2985,10 +3158,8 @@ class KVCapacityEngine:
 
                     async_dma.record_kv_append(task, k_tensor, scale_tensor)
 
-        # This function only LAUNCHES the D2H append tasks. The decode loop
-        # drains them every step right after the sampled-token readback, in
-        # a step-split slot of its own; see [KV_APPEND_DRAIN] in
-        # ``decoding_continuous`` for why that drain must stay per step.
+        # The per-step scheduler transfers these tasks and their tensor
+        # keepalives into the event ring, then polls retirement without waiting.
         _deferred_kv_entries = []
         _deferred_kv_entries_aux = []
         _deferred_kv_batch = None
@@ -3168,8 +3339,9 @@ class KVCapacityEngine:
 
         Deferred readback and bounded shutdown use each task's completion
         event without waiting for unrelated work on the device.
-        With a shutdown probe and deferred errors, poll unfinished tasks before
-        waiting. An aborted drain retains the entire channel for bounded quiesce.
+        With a shutdown probe, poll unfinished tasks, the current CUDA stream,
+        and error consensus regardless of whether errors are deferred. Retain
+        source keepalives until task and stream completion for bounded quiesce.
         """
         pending_tasks = async_dma.pending_kv_append_tasks
         num_tasks = len(pending_tasks)
@@ -3184,14 +3356,15 @@ class KVCapacityEngine:
             )
 
         for task in pending_tasks:
-            if cohort_shutdown_probe is not None and defer_errors:
+            if cohort_shutdown_probe is not None:
                 if cohort_shutdown_probe():
                     return aborted_outcome()
-                if callable(getattr(task, "done", None)):
-                    while not task.done():
-                        if cohort_shutdown_probe():
-                            return aborted_outcome()
-                        time.sleep(0.0005)
+                if not callable(getattr(task, "done", None)):
+                    raise ValueError("bounded KV append wait requires task.done()")
+                while not task.done():
+                    if cohort_shutdown_probe():
+                        return aborted_outcome()
+                    time.sleep(0.0005)
             try:
                 task.wait()
             except Exception as e:
@@ -3200,38 +3373,55 @@ class KVCapacityEngine:
 
         # Shutdown may also arrive during the final completed task's wait.
         # Do not enter the device-wide sync or release keepalives in that case.
-        if cohort_shutdown_probe is not None and defer_errors and cohort_shutdown_probe():
+        if cohort_shutdown_probe is not None and cohort_shutdown_probe():
             return aborted_outcome()
     
-        # CRITICAL FIX: Sync CUDA after waiting for tasks
-        # The async tasks use a separate CUDA stream for D2H copies.
-        # Even though each task internally syncs its stream via cudaEventSynchronize,
-        # we need a full device sync to ensure ALL pending operations complete
-        # before we allow GPU pages to be freed/reused.
-        if device_sync and num_tasks > 0 and not local_errors:
-            try:
-                torch.cuda.synchronize(ctx.facts.device)
-            except Exception as e:
-                local_errors.append(f"{type(e).__name__}: {e}")
-    
+        # Native task completion includes its private D2H stream's event sync
+        # (also for each child of DualAsyncKVTask). Only the issuing thread's
+        # current stream remains to drain here; no task exposes a .stream.
+        if device_sync and num_tasks > 0:
+            if cohort_shutdown_probe is None:
+                try:
+                    torch.cuda.synchronize(ctx.facts.device)
+                except Exception as e:
+                    local_errors.append(f"{type(e).__name__}: {e}")
+            else:
+                # An errored append can still own buffers used by the current
+                # stream. Never release those keepalives before it drains.
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=cohort_shutdown_probe):
+                    return aborted_outcome()
+
         # Keep all source tensors alive through the task waits and device sync.
+        if local_errors:
+            async_dma.retain_failed_kv_append_keepalives()
         async_dma.clear_pending_kv_appends()
         async_dma.record_deferred_wait_errors(local_errors)
-        if sync_distributed_errors:
+        # An error-sync abort must not record these same errors twice.
+        local_errors.clear()
+        if sync_distributed_errors and ctx.facts.world_size > 1:
             wait_errors = async_dma.deferred_kv_append_wait_errors
             error_payload = {
                 "rank": ctx.facts.rank,
                 "errors": wait_errors,
             } if wait_errors else None
             all_errors = [None] * ctx.facts.world_size
-            dist.all_gather_object(all_errors, error_payload)
+            if cohort_shutdown_probe is None:
+                dist.all_gather_object(all_errors, error_payload)
+            else:
+                completed, all_errors = bounded_all_gather_object(
+                    error_payload, world_size=ctx.facts.world_size,
+                    device=ctx.facts.device, probe=cohort_shutdown_probe,
+                    serializer="json",
+                )
+                if not completed:
+                    return aborted_outcome()
             async_dma.take_deferred_wait_errors()
             flat_errors = [e for e in all_errors if e is not None]
             if flat_errors:
                 raise RuntimeError(
                     f"KV append/offload failed on at least one rank: {flat_errors[:8]}"
                 )
-        elif defer_errors:
+        elif defer_errors and not sync_distributed_errors:
             return WaitOutcome(num_tasks, async_dma.deferred_kv_append_wait_errors or None)
         else:
             wait_errors = async_dma.take_deferred_wait_errors()
@@ -3463,6 +3653,7 @@ class KVCapacityEngine:
             world_size=ctx.facts.world_size,
             num_gpus_per_node=ctx.facts.local_world_size,
             max_rank_bsz=max_rank_bsz,
+            draft_kv_pages_per_seq=ctx.facts.draft_kv_pages_per_seq,
             enable_host_kv_eviction=ctx.facts.enable_host_kv_eviction,
             attn_tp_size=ctx.facts.attn_tp_size,
         )
@@ -3480,6 +3671,8 @@ class KVCapacityEngine:
         _finalize_async_load_minimal: Callable[
             ..., Tuple[List[str], List[int]]
         ],
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> Tuple[List[str], List[int]]:
         """Complete an in-flight boundary GPU-KV load and fold its rows in.
 
@@ -3502,10 +3695,28 @@ class KVCapacityEngine:
         call and stamps the decode row epoch afterwards, so an engine-to-engine
         call would silently drop both.
         """
-        if pending_async_task is not None:
-            pending_async_task.wait()
-            torch.cuda.synchronize(ctx.facts.device)
-        dist.barrier()
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_barrier,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary pending load", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is None:
+            if pending_async_task is not None:
+                pending_async_task.wait()
+                torch.cuda.synchronize(ctx.facts.device)
+            dist.barrier()
+        else:
+            if pending_async_task is not None:
+                while not pending_async_task.done():
+                    if probe():
+                        raise BoundedCollectiveShutdown("cohort shutdown during boundary pending load")
+                    time.sleep(0.0005)
+                pending_async_task.result()
+            if not bounded_barrier(device=ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary pending load barrier")
         return _finalize_async_load_minimal(
             pending_async_task,
             pending_load_uuids,
@@ -3647,6 +3858,9 @@ class KVCapacityEngine:
         _credit_reclaimable_prefix_pages: Callable[
             [Dict[str, int]], Dict[str, int]
         ],
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
+        device: Optional[object] = None,
     ) -> Tuple[bool, WatermarkTriggerOutcome]:
         """Check if any node exceeds host KV free page watermark.
 
@@ -3673,7 +3887,24 @@ class KVCapacityEngine:
 
         # Gather stats from all local_rank 0 representatives (NCCL side effect)
         all_stats = [None] * ctx.world_size
-        dist.all_gather_object(all_stats, local_stats)
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_all_gather_object,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary host KV watermark", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is None:
+            dist.all_gather_object(all_stats, local_stats)
+        else:
+            if device is None:
+                raise ValueError("bounded watermark gather requires a communication device")
+            completed, all_stats = bounded_all_gather_object(
+                local_stats, world_size=ctx.world_size, device=device, probe=probe,
+            )
+            if not completed:
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary watermark gather")
 
         # Filter to only node representatives
         node_stats = [s for s in all_stats if s is not None]
@@ -3767,7 +3998,7 @@ class KVCapacityEngine:
         growth), so a short sequence never reserves past its budget. Capping it
         by the worker-wide ``max_decoding_length`` instead would size every
         later pool-mode batch by the first batch's budget. The result is always
-        rounded up to a page boundary (multiple of PAGE_SIZE=64).
+        rounded up to a boundary of the resolved model page size.
         """
         if ctx.chunk_sizer is not None:
             chunk = ctx.chunk_sizer.get_chunk_size()
@@ -3776,8 +4007,8 @@ class KVCapacityEngine:
         # Clamp + page rounding: single definition in kv_plan.
         return effective_chunk_size(
             chunk,
-            decision_interval=ctx.facts.decision_interval,
-            page_size=SequenceEntry.PAGE_SIZE,
+            max_step_tokens=getattr(ctx.facts, "max_step_tokens", 1),
+            page_size=ctx.facts.page_size,
         )
 
     def _prefill_host_reservation_plan(
@@ -3809,7 +4040,8 @@ class KVCapacityEngine:
                 kv_token_budget=seq.kv_token_budget,
                 page_size=seq.PAGE_SIZE,
                 chunk_size=chunk_size,
-                initial_gpu_page_buffer=_sequence_module.INITIAL_GPU_PAGE_BUFFER,
+                max_step_tokens=ctx.facts.max_step_tokens,
+                crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
             )
             reservations[uuid] = (pages, tokens)
             if _owns_host_kv(seq):
@@ -4179,7 +4411,7 @@ class KVCapacityEngine:
         pending_migrated_query_book, *,
         _plan_kv_migration: Callable[[], List[MigrationOp]],
         _execute_kv_migrations_parallel: Callable[[List[MigrationOp]], None],
-        _sync_sequence_metadata: Callable[[List[str]], None],
+        _sync_sequence_metadata: Callable[..., None],
         _bump_decode_row_epoch: Callable[[], int],
         _get_host_kv_utilization: Callable[[], Dict[str, int]],
     ) -> None:
@@ -4397,6 +4629,8 @@ class KVCapacityEngine:
     def _put_sequences_on_hold(
         self, ctx, uuids: List[str], *,
         _sync_sequence_metadata: Callable[[List[str]], None],
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> None:
         """Move IN_DECODE sequences to ON_HOLD, freeing GPU KV but keeping host KV.
 
@@ -4417,7 +4651,16 @@ class KVCapacityEngine:
         # CRITICAL FIX: Sync sequence metadata BEFORE putting on hold
         # This ensures all ranks have consistent current_context_length values
         # which is essential for correct KV migration validation later
-        _sync_sequence_metadata(uuids)
+        from batchgen.worker.bounded_collective import (
+            BoundedCollectiveShutdown,
+            bounded_barrier,
+            make_wait_probe,
+        )
+        probe = make_wait_probe(
+            "boundary on hold", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
+        _sync_sequence_metadata(uuids, **wait_kwargs)
 
         # Free GPU pages for these sequences
         # CRITICAL FIX: GPU KV manager uses global_idx (not local_idx) as sequence ID
@@ -4445,9 +4688,8 @@ class KVCapacityEngine:
                         ctx.gpu_resident.drop(uuid)
 
         # Update sequence status and reset GPU allocation
-        # NOTE: Only reset gpu_pages_allocated, NOT had_initial_gpu_reservation.
-        # ON_HOLD sequences are continuing decode when resumed, so they should
-        # get EXTENSION_GPU_PAGE_BUFFER (smaller), not INITIAL_GPU_PAGE_BUFFER.
+        # Resume demand is computed from the current context and step width;
+        # the initial-reservation marker no longer selects a buffer size.
         for uuid in uuids:
             seq = ctx.sched.pool.get_sequence(uuid)
             seq.release_gpu_pages()
@@ -4459,106 +4701,17 @@ class KVCapacityEngine:
             tuple(Transition(uuid, SequenceStatus.ON_HOLD) for uuid in uuids),
         ))
 
+        if ctx.lifecycle_observer is not None:
+            ids = [ctx.sched.pool.get_sequence(u).global_idx for u in uuids
+                   if u in ctx.sched.seq_table.uuid_to_local]
+            if ids:
+                ctx.lifecycle_observer.on_sequences_evicted(ids)
         # Synchronize state across all ranks
-        dist.barrier()
+        if probe is None:
+            dist.barrier()
+        elif not bounded_barrier(device=ctx.facts.device, probe=probe):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary on-hold barrier")
 
-    def _try_load_new_sequences(
-        self, ctx,
-        current_decode_uuids: List[str],
-        current_local_indices: List[int],
-        *,
-        _assign_decode_dp_groups: Callable[[List[object]], None],
-        _prepare_decode_batch: Callable[[], List[str]],
-        _update_batch_status: Callable[..., object],
-    ) -> Tuple[List[str], List[int]]:
-        """
-        Load PREFILLED sequences from Host KV to GPU KV if space available.
-        Maintains deterministic ordering across all ranks.
-
-        The collective allocation preflight did not move: it is the same
-        single call in the same statement position, still ahead of the status
-        transition, so every rank votes before any allocator mutation. The
-        three worker operations this body drives (the decode DP-group stamp,
-        the decode-entry selection and the status transition) arrive as
-        injected collaborators; the two index lookups resolve through
-        ``IndexManager`` from the context, as the sibling allocation does.
-        """
-        # Legacy attention modes still run on a live worker, so route their
-        # boundary admission through the same collective-capacity contract as
-        # mode 3.  The old local-free/pages-required loop could desynchronize
-        # ranks and bypass TP replication or the decode row cap.
-        # DecodeScheduler needs a TP group on every candidate, so stamp all
-        # PREFILLED/ON_HOLD candidates before taking its live capacity snapshot.
-        admission_candidates = (
-            ctx.sched.pool.get_sequences_by_status(SequenceStatus.PREFILLED)
-            + ctx.sched.pool.get_sequences_by_status(SequenceStatus.ON_HOLD)
-        )
-        _assign_decode_dp_groups(admission_candidates)
-        new_uuids = [
-            uuid for uuid in _prepare_decode_batch()
-            if uuid not in set(current_decode_uuids)
-        ]
-
-        if not new_uuids:
-            return current_decode_uuids, current_local_indices
-
-        # Get local indices for sequences belonging to THIS rank
-        new_local_indices = IndexManager.get_local_indices_for_uuids(
-            IndexLookupRequest(
-                rank=ctx.facts.rank,
-                local_to_uuid=ctx.sched.seq_table.local_to_uuid,
-                uuid_to_local=ctx.sched.seq_table.uuid_to_local,
-                global_batch=ctx.sched.pool,
-            ),
-            new_uuids,
-        )
-
-        # M2b: assign the decode DP-group before the transition (no-op for G==1).
-        _assign_decode_dp_groups(new_uuids)
-
-        # Every rank participates, including ranks with no local rows, before any
-        # allocator mutation.  A failed preflight is global and leaves statuses
-        # untouched, so the next caller can retry safely.
-        alloc_ok = self._allocate_gpu_kv_two_page_buffer(
-            ctx,
-            new_local_indices,
-            load_from_host=True,
-            collective_preflight=True,
-        )
-        if not alloc_ok:
-            raise RuntimeError(
-                f"Rank {ctx.facts.rank}: collective GPU KV load preflight failed for "
-                f"{len(new_uuids)} legacy-mode sequences"
-            )
-
-        # Update status AFTER load completes
-        _update_batch_status(
-            new_uuids, SequenceStatus.IN_DECODE, StatusEdge.DECODE_ENTRY
-        )
-
-        # Build updated lists
-        updated_uuids = current_decode_uuids + new_uuids
-        updated_batch = current_local_indices + new_local_indices
-
-        # Final page table rebuild with ALL active sequences
-        if ctx.gpu_kv is not None and updated_batch:
-            all_global_ids = IndexManager.local_indices_to_global_seq_ids(
-                IndexLookupRequest(
-                    rank=ctx.facts.rank,
-                    local_to_uuid=ctx.sched.seq_table.local_to_uuid,
-                    uuid_to_local=ctx.sched.seq_table.uuid_to_local,
-                    global_batch=ctx.sched.pool,
-                ),
-                updated_batch,
-            )
-            ctx.gpu_kv.rebuild_page_table(all_global_ids)
-
-        logging.info(
-            f"Rank {ctx.facts.rank}: Loaded {len(new_uuids)} new sequences, "
-            f"total decode batch now {len(updated_uuids)}"
-        )
-
-        return updated_uuids, updated_batch
 
     def _finalize_async_load_minimal(
         self, ctx,
@@ -4634,7 +4787,10 @@ class KVCapacityEngine:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
             seq.grant_gpu_pages(
-                seq.get_gpu_pages_for_two_page_buffer(), initial=True
+                seq.get_gpu_pages_for_initial_load(
+                    max_step_tokens=ctx.facts.max_step_tokens,
+                    crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                ), initial=True
             )
             ctx.gpu_resident.mark_resident(uuid)
             seq.validate_metadata(f"rank {ctx.facts.rank} _finalize_async_load_minimal")
@@ -4670,4 +4826,9 @@ class KVCapacityEngine:
     
         updated_batch = [uuid_to_local[u] for u in updated_uuids if u in uuid_to_local]
 
+        if ctx.lifecycle_observer is not None and pending_local_indices:
+            ctx.lifecycle_observer.on_sequences_resumed(
+                [ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[i]).global_idx
+                 for i in pending_local_indices]
+            )
         return updated_uuids, updated_batch

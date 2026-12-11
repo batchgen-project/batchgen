@@ -122,6 +122,13 @@ def install_triton_cpu_stub() -> bool:
     if importlib.util.find_spec("triton") is not None:
         return False
 
+    # Cache PyTorch's real dependency probe before publishing import-only
+    # decorators. Otherwise meta tensor initialization imports Inductor, sees
+    # this stub's ModuleSpec and tries to load nonexistent Triton backends.
+    from torch.utils._triton import has_triton_package
+
+    assert not has_triton_package()
+
     triton = _module("triton", package=True)
     triton.jit = _decorator
     triton.autotune = lambda *args, **kwargs: (lambda fn: fn)

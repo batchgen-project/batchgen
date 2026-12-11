@@ -151,3 +151,69 @@ def test_handler_is_stateless(ctx_strict):
     # seq fields we read (not written) unchanged
     assert seq.decoded_length == 4
     assert seq.eos_reached is False
+
+
+@pytest.mark.parametrize("abort", [None, "deadline", "shutdown"])
+@pytest.mark.parametrize("phase", [1, 2])
+def test_completed_tokens_bounded_transport(monkeypatch, ctx_strict, abort, phase):
+    """Stall either the length or payload gather; never enter a blocking wait."""
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    import torch
+    from batchgen.worker import bounded_collective as bc
+    from batchgen.worker.completion import CompletionOutlet
+
+    seq = _make_seq(decoded_length=1)
+    seq.prefix_cached_tokens = 0
+    outlet = CompletionOutlet(
+        decode_ctx=NS(
+            facts=NS(rank=0, world_size=2, device="cpu",
+                     rank_ctx=NS(owns_host_kv=lambda row: True)),
+            sched=NS(seq_table=NS(uuid_to_local={seq.uuid: 0}),
+                     pool=NS(get_sequence=lambda uuid: seq),
+                     trajectories=NS(decoded_tokens_for_sequence=lambda uuid: torch.tensor([42])),
+                     prefix=NS(prefix_sequence_states={seq.global_idx: NS(compute_cached_tokens=3)})),
+        ),
+        completion_ctx=ctx_strict, query_book={0: seq},
+        tokenizer=NS(decode=lambda tokens, **kwargs: "answer"),
+        pad_token_id=-1, detokenization_include_special_tokens=False,
+        response_queue=None, kv_capacity_engine=None, step_observability_engine=None,
+    )
+    works = []
+
+    def gather(outputs, local, **kwargs):
+        assert kwargs == {"group": None, "async_op": True}
+        work = NS(is_completed=Mock(return_value=not (abort and len(works) + 1 == phase)),
+                  exception=Mock(return_value=None),
+                  wait=Mock(side_effect=lambda: [out.copy_(local) for out in outputs]))
+        works.append(work)
+        return work
+
+    transport = NS(is_initialized=lambda: True, get_backend=lambda group: "gloo",
+                   all_gather=gather)
+    monkeypatch.setattr(bc, "dist", transport)
+    monkeypatch.setattr(bc.time, "sleep", lambda delay: None)
+    blocking = Mock(side_effect=AssertionError("synchronous gather reached"))
+    monkeypatch.setattr(torch.distributed, "all_gather_object", blocking)
+    checked = []
+
+    def deadline(where):
+        checked.append(where)
+        if abort == "deadline" and len(works) == phase:
+            raise TimeoutError(where)
+
+    kwargs = (dict(shutdown_probe=lambda: len(works) == phase) if abort == "shutdown"
+              else dict(deadline_check=deadline))
+    if abort is None:
+        kwargs["shutdown_probe"] = lambda: False
+    if abort:
+        with pytest.raises(TimeoutError if abort == "deadline" else bc.BoundedCollectiveShutdown,
+                           match="gather_completed_tokens"):
+            outlet.gather_completed_tokens([seq.uuid], **kwargs)
+        works[-1].wait.assert_not_called()
+        assert seq.prefix_cached_tokens == 0
+    else:
+        assert outlet.gather_completed_tokens([seq.uuid], **kwargs) == {seq.uuid: "answer"}
+        assert seq.prefix_cached_tokens == 3
+        assert checked and set(checked) == {"gather_completed_tokens"}
+    blocking.assert_not_called()

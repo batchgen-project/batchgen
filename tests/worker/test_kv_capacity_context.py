@@ -22,7 +22,6 @@ from batchgen.worker.kv_manager import (
     KVStats,
     PageTableCapacityRequest,
 )
-from batchgen.worker.admission.plan import StatusEdge
 from batchgen.worker.kv_migration_types import MigrationOp
 import tests.kv_capacity_source as _kv_capacity_source
 from tests.kv_capacity_source import (
@@ -138,6 +137,9 @@ def test_converted_methods_have_no_worker_or_rebinding(name):
     # must not be a callable -- that is how a collaborator would hide.
     for arg in node.args.kwonlyargs:
         annotation = ast.unparse(arg.annotation)
+        if arg.arg in {"deadline_check", "shutdown_probe"}:
+            assert "Callable" in annotation, (name, arg.arg, annotation)
+            continue
         assert ("Callable" in annotation) is arg.arg.startswith("_"), (
             name, arg.arg, annotation,
         )
@@ -506,7 +508,12 @@ def load_delegators(monkeypatch, ns, extra=()):
     code = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[])
     namespace = {}
     exec(compile(ast.fix_missing_locations(code), str(WORKER_SOURCE), "exec"), namespace)
-    return namespace["BatchGenWorker"]()
+    worker = namespace["BatchGenWorker"]()
+    worker._ensure_spec_runtime = lambda: None
+    worker._spec_runtime = None
+    worker.draft_allocation_bytes = 0
+    worker.resident_draft_allocation_bytes = 0
+    return worker
 
 
 @pytest.mark.parametrize("cached", [None, 6.0])
@@ -647,7 +654,7 @@ def phase_context(*, host_view=None, sequences=None, rank=0, world_size=1,
             rank=rank, world_size=world_size, local_rank=local_rank,
             local_world_size=local_world_size,
             rank_ctx=SimpleNamespace(node_id=node_id, num_nodes=1),
-            attn_tp_size=1, device="cpu", page_size=64, decision_interval=1,
+            attn_tp_size=1, device="cpu", page_size=64,
             enable_prefix_cache=False, enable_host_kv_eviction=False,
             host_kv_chunk_size=1,
         ),
@@ -1064,7 +1071,7 @@ def credit_context(*, prefix=True, coordinator=None, queued=False,
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=prefix,
+            page_size=64, enable_prefix_cache=prefix,
             enable_host_kv_eviction=eviction, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(pool=pool, seq_table=None, trajectories=None),
@@ -1124,7 +1131,7 @@ def due_context(rows, sequences, *, world_size=1):
         facts=RankFacts(
             rank=0, world_size=world_size, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=False,
+            page_size=64, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -1296,7 +1303,7 @@ def migration_context(*, rank=0, local_rank=0, world_size=4,
             rank=rank, world_size=world_size, local_rank=local_rank,
             local_world_size=local_world_size,
             rank_ctx=SimpleNamespace(node_id=rank // max(1, local_world_size)),
-            attn_tp_size=1, device="cpu", page_size=64, decision_interval=1,
+            attn_tp_size=1, device="cpu", page_size=64,
             enable_prefix_cache=False, enable_host_kv_eviction=False,
             host_kv_chunk_size=1,
         ),
@@ -1828,6 +1835,7 @@ def test_delegator_applies_the_watermark_writes_in_the_old_order(monkeypatch):
     ctx, helpers = seen[0]
     assert helpers == [
         "_credit_reclaimable_prefix_pages", "_get_host_kv_utilization",
+        "deadline_check", "device", "shutdown_probe",
     ]
     # The context carries the launch flags as values and the counter as the
     # hasattr miss the pre-move code saw.
@@ -1985,7 +1993,11 @@ def test_due_check_delegators_pass_the_completion_predicate(monkeypatch):
     assert [row[0] for row in seen] == ["all"]
     for _, ctx, batch, helpers in seen:
         assert ctx is worker._held_decode_phase_context
-        assert helpers == {"_is_sequence_completed": worker._is_sequence_completed}
+        assert helpers == {
+            "_is_sequence_completed": worker._is_sequence_completed,
+            "deadline_check": None,
+            "shutdown_probe": None,
+        }
     assert [row[2] for row in seen] == [[3]]
 
 
@@ -2270,7 +2282,7 @@ def append_capacity_context(sequences, *, pool=True):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=False,
+            page_size=64, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -2386,7 +2398,7 @@ def aux_append_context(rows, sequences, *, aux_view):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=False,
+            page_size=64, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -2507,7 +2519,7 @@ def load_context(ns, *, sequences=None, core_engine=..., worker_view=None,
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1,
-            device="cuda:0", page_size=64, decision_interval=1,
+            device="cuda:0", page_size=64,
             enable_prefix_cache=False, enable_host_kv_eviction=False,
             host_kv_chunk_size=1,
         ),
@@ -2648,7 +2660,7 @@ def allocate_context(ns, *, manager, rows=None, sequences=None, resident=None):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=False,
+            page_size=64, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -2671,7 +2683,7 @@ def alloc_row(global_idx, *, pages=2, decoded=0):
         global_idx=global_idx, decoded_length=decoded,
         current_context_length=64, had_initial_gpu_reservation=False,
         granted=granted,
-        get_gpu_pages_for_two_page_buffer=lambda: pages,
+        get_gpu_pages_for_initial_load=lambda **kwargs: pages,
         grant_gpu_pages=(
             lambda count, initial: granted.append((count, initial))
         ),
@@ -2688,7 +2700,7 @@ class _ResidentSet(set):
     ("uninitialized", [1], False),            # pool bound but not initialized
     ("ready", [], True),                      # nothing to allocate
 ])
-def test_two_page_allocation_early_exits_without_the_collective(
+def test_exact_decode_allocation_early_exits_without_the_collective(
     manager, rows, expected,
 ):
     ns, engine, events = d64()
@@ -2698,13 +2710,14 @@ def test_two_page_allocation_early_exits_without_the_collective(
         "ready": SimpleNamespace(
             is_initialized=True,
             get_stats=lambda: SimpleNamespace(num_free_pages=9),
+            free_page_count_fast=lambda: 9,
         ),
     }[manager]
     ctx = allocate_context(ns, manager=pool)
     engine._collective_gpu_kv_allocation_preflight = (
         lambda c, required, free: events.append(("preflight", required, free))
     )
-    assert engine._allocate_gpu_kv_two_page_buffer(ctx, rows) is expected
+    assert engine._allocate_gpu_kv_for_decode(ctx, rows) is expected
     # Without the preflight flag no rank joins a collective on these exits.
     assert events == []
 
@@ -2712,7 +2725,7 @@ def test_two_page_allocation_early_exits_without_the_collective(
 @pytest.mark.parametrize("manager,required,free", [
     (None, 0, 0), ("uninitialized", 0, 0), ("ready", 0, 9),
 ])
-def test_two_page_allocation_early_exits_still_join_the_collective(
+def test_exact_decode_allocation_early_exits_still_join_the_collective(
     manager, required, free,
 ):
     """A rank that cannot allocate still votes, so peers cannot run ahead."""
@@ -2723,6 +2736,7 @@ def test_two_page_allocation_early_exits_still_join_the_collective(
         "ready": SimpleNamespace(
             is_initialized=True,
             get_stats=lambda: SimpleNamespace(num_free_pages=9),
+            free_page_count_fast=lambda: 9,
         ),
     }[manager]
     ctx = allocate_context(ns, manager=pool)
@@ -2730,7 +2744,7 @@ def test_two_page_allocation_early_exits_still_join_the_collective(
         lambda c, req, fr: events.append(("preflight", req, fr)) or "voted"
     )
     rows = [] if manager == "ready" else [1]
-    result = engine._allocate_gpu_kv_two_page_buffer(
+    result = engine._allocate_gpu_kv_for_decode(
         ctx, rows, collective_preflight=True,
     )
     assert result == "voted"
@@ -2739,7 +2753,7 @@ def test_two_page_allocation_early_exits_still_join_the_collective(
 
 def ready_pool(events, *, free=10):
     return SimpleNamespace(
-        is_initialized=True,
+        is_initialized=True, free_page_count_fast=lambda: free,
         get_stats=lambda: SimpleNamespace(num_free_pages=free),
         count_new_shared_pages=(
             lambda ids, tokens, keys: events.append(("count", tuple(ids))) or 3
@@ -2749,7 +2763,7 @@ def ready_pool(events, *, free=10):
     )
 
 
-def test_two_page_allocation_runs_keys_allocate_rebuild_load_mark_rebuild():
+def test_exact_decode_allocation_runs_keys_allocate_rebuild_load_mark_rebuild():
     """The allocation order the KV identity guard depends on.
 
     The host-identity keys are previewed BEFORE the allocation, the rows are
@@ -2775,7 +2789,7 @@ def test_two_page_allocation_runs_keys_allocate_rebuild_load_mark_rebuild():
     engine._load_host_kv_to_gpu = (
         lambda c, mgr, ids: events.append(("load", tuple(ids)))
     )
-    assert engine._allocate_gpu_kv_two_page_buffer(ctx, [1, 2]) is True
+    assert engine._allocate_gpu_kv_for_decode(ctx, [1, 2]) is True
     assert ordered(events) == [
         ("keys", (10, 11), (128, 128)),
         ("count", (10, 11)),
@@ -2788,7 +2802,7 @@ def test_two_page_allocation_runs_keys_allocate_rebuild_load_mark_rebuild():
     assert resident == {"u1", "u2", "u9"}
 
 
-def test_two_page_allocation_votes_before_it_reraises_a_key_failure():
+def test_exact_decode_allocation_votes_before_it_reraises_a_key_failure():
     ns, engine, events = d64()
     manager = ready_pool(events)
     ctx = allocate_context(
@@ -2801,14 +2815,14 @@ def test_two_page_allocation_votes_before_it_reraises_a_key_failure():
         lambda c, req, fr: events.append(("preflight", req, fr))
     )
     with pytest.raises(ValueError, match="boom"):
-        engine._allocate_gpu_kv_two_page_buffer(
+        engine._allocate_gpu_kv_for_decode(
             ctx, [1], collective_preflight=True,
         )
     # The failed rank joined the collective as the losing vote, then raised.
     assert events == ["keys", ("preflight", 1, 0)]
 
 
-def test_two_page_allocation_refuses_a_demand_over_the_free_pages():
+def test_exact_decode_allocation_refuses_a_demand_over_the_free_pages():
     ns, engine, events = d64()
     manager = ready_pool(events, free=1)
     ctx = allocate_context(
@@ -2818,11 +2832,11 @@ def test_two_page_allocation_refuses_a_demand_over_the_free_pages():
     engine._allocate_gpu_pages_with_host_identity = (
         lambda *a: events.append("allocate")
     )
-    assert engine._allocate_gpu_kv_two_page_buffer(ctx, [1]) is False
+    assert engine._allocate_gpu_kv_for_decode(ctx, [1]) is False
     assert "allocate" not in events
 
 
-def test_two_page_allocation_reports_an_insufficient_page_runtime_error():
+def test_exact_decode_allocation_reports_an_insufficient_page_runtime_error():
     ns, engine, events = d64()
     manager = ready_pool(events)
     ctx = allocate_context(
@@ -2832,13 +2846,13 @@ def test_two_page_allocation_reports_an_insufficient_page_runtime_error():
     engine._allocate_gpu_pages_with_host_identity = (
         lambda *a: (_ for _ in ()).throw(RuntimeError("Insufficient free pages"))
     )
-    assert engine._allocate_gpu_kv_two_page_buffer(ctx, [1]) is False
+    assert engine._allocate_gpu_kv_for_decode(ctx, [1]) is False
     # Any OTHER allocation error is a defect and propagates.
     engine._allocate_gpu_pages_with_host_identity = (
         lambda *a: (_ for _ in ()).throw(RuntimeError("page table corrupt"))
     )
     with pytest.raises(RuntimeError, match="page table corrupt"):
-        engine._allocate_gpu_kv_two_page_buffer(ctx, [1])
+        engine._allocate_gpu_kv_for_decode(ctx, [1])
 
 
 # ---- D6.4 delegators -------------------------------------------------------
@@ -2998,12 +3012,12 @@ def test_capacity_load_and_allocate_delegators_pass_the_phase_context(
     engine._ensure_host_kv_append_capacity = (
         lambda ctx, ids, lengths: seen.append(("capacity", ctx, ids, lengths))
     )
-    engine._allocate_gpu_kv_two_page_buffer = (
+    engine._allocate_gpu_kv_for_decode = (
         lambda ctx, rows, load, preflight:
         seen.append(("allocate", ctx, rows, load, preflight))
     )
     worker._ensure_host_kv_append_capacity([1], [2])
-    worker._allocate_gpu_kv_two_page_buffer([3], False, True)
+    worker._allocate_gpu_kv_for_decode([3], False, True)
     assert [row[0] for row in seen] == ["capacity", "allocate"]
     for row in seen:
         assert row[1] is worker._held_decode_phase_context
@@ -3036,6 +3050,8 @@ def test_integrate_delegator_injects_the_finalize_collaborator(monkeypatch):
     assert args == ("task", ["u0"], [0], [10], ["u1"], [1], "mgr")
     assert helpers == {
         "_finalize_async_load_minimal": worker._finalize_async_load_minimal,
+        "deadline_check": None,
+        "shutdown_probe": None,
     }
 
 
@@ -3190,7 +3206,7 @@ def vote_context(
             rank=rank, world_size=world_size, local_rank=local_rank,
             local_world_size=2, rank_ctx=SimpleNamespace(node_id=node_id),
             attn_tp_size=1, device="cpu", page_size=PAGE,
-            decision_interval=1, enable_prefix_cache=False,
+            enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(pool=None, seq_table=None, trajectories=None),
@@ -3477,7 +3493,7 @@ def plan_context(sequences, *, prefix_states=None, prefix_cache=False):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=PAGE, decision_interval=1,
+            page_size=PAGE,
             enable_prefix_cache=prefix_cache,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
@@ -3577,7 +3593,7 @@ def hold_context(sequences, rows, *, manager=None, resident=None, rank=0):
         facts=RankFacts(
             rank=rank, world_size=2, local_rank=0, local_world_size=2,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=PAGE, decision_interval=1, enable_prefix_cache=False,
+            page_size=PAGE, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -3701,115 +3717,6 @@ def test_hold_skips_the_residency_drop_for_a_row_outside_the_local_table():
     assert "barrier" in events
 
 
-# --------------------------------------------------------------------------- #
-#  The legacy host-to-GPU load
-# --------------------------------------------------------------------------- #
-
-
-def load_new_context(sequences, rows, *, by_status=(), manager=None):
-    uuid_to_local = dict(rows)
-    return DecodePhaseContext(
-        facts=RankFacts(
-            rank=0, world_size=1, local_rank=0, local_world_size=1,
-            rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=PAGE, decision_interval=1, enable_prefix_cache=False,
-            enable_host_kv_eviction=False, host_kv_chunk_size=1,
-        ),
-        sched=SchedulingState(
-            pool=SimpleNamespace(
-                get_sequence=sequences.get,
-                get_sequences_by_status=lambda status: list(
-                    dict(by_status).get(status, [])
-                ),
-            ),
-            seq_table=SimpleNamespace(
-                uuid_to_local=uuid_to_local,
-                local_to_uuid={v: k for k, v in uuid_to_local.items()},
-            ),
-            trajectories=None,
-        ),
-        gpu_kv=manager, host_view=None, core_engine=None, gpu_resident=None,
-        prefix_coordinator=None, prefix_runtime=None, chunk_sizer=None,
-    )
-
-
-def test_load_new_without_a_new_uuid_returns_the_batch_untouched():
-    _, engine, events = d65()
-    stamped = []
-    engine._allocate_gpu_kv_two_page_buffer = lambda *a, **k: (
-        events.append("allocate") or True
-    )
-    ctx = load_new_context({}, {"u0": 1}, by_status=(
-        (SequenceStatus.PREFILLED, ["candidate"]),
-    ))
-    assert engine._try_load_new_sequences(
-        ctx, ["u0"], [1],
-        _assign_decode_dp_groups=lambda rows: stamped.append(list(rows)),
-        _prepare_decode_batch=lambda: ["u0"],
-        _update_batch_status=lambda *a: events.append("status"),
-    ) == (["u0"], [1])
-    # The candidate stamp happened, nothing else did.
-    assert stamped == [["candidate"]]
-    assert events == []
-
-
-def test_load_new_stamps_selects_votes_transitions_then_rebuilds():
-    _, engine, events = d65()
-    rebuilt = []
-    manager = SimpleNamespace(
-        rebuild_page_table=lambda ids: rebuilt.append(list(ids))
-    )
-    sequences = {
-        "u0": SimpleNamespace(uuid="u0", global_idx=10),
-        "u1": SimpleNamespace(uuid="u1", global_idx=11),
-    }
-    ctx = load_new_context(
-        sequences, {"u0": 1, "u1": 2},
-        by_status=((SequenceStatus.ON_HOLD, ["cand"]),), manager=manager,
-    )
-    engine._allocate_gpu_kv_two_page_buffer = (
-        lambda c, rows, load_from_host, collective_preflight: events.append(
-            ("allocate", c is ctx, list(rows), load_from_host,
-             collective_preflight)
-        ) or True
-    )
-    assert engine._try_load_new_sequences(
-        ctx, ["u0"], [1],
-        _assign_decode_dp_groups=lambda rows: events.append(
-            ("stamp", list(rows))
-        ),
-        _prepare_decode_batch=lambda: ["u0", "u1"],
-        _update_batch_status=lambda uuids, status, edge: events.append(
-            ("status", list(uuids), status, edge)
-        ),
-    ) == (["u0", "u1"], [1, 2])
-    assert [row[0] for row in events[:4]] == [
-        "stamp", "stamp", "allocate", "status",
-    ]
-    # The collective preflight votes on THIS context, before the transition.
-    assert events[2] == ("allocate", True, [2], True, True)
-    assert events[3][1:] == (["u1"], SequenceStatus.IN_DECODE,
-                             StatusEdge.DECODE_ENTRY)
-    # The final rebuild covers the WHOLE decode batch, not just the new rows.
-    assert rebuilt == [[10, 11]]
-
-
-def test_load_new_raises_when_the_collective_preflight_refuses():
-    _, engine, events = d65()
-    sequences = {"u1": SimpleNamespace(uuid="u1", global_idx=11)}
-    ctx = load_new_context(sequences, {"u1": 2})
-    engine._allocate_gpu_kv_two_page_buffer = lambda *a, **k: False
-    with pytest.raises(RuntimeError, match="collective GPU KV load preflight"):
-        engine._try_load_new_sequences(
-            ctx, [], [],
-            _assign_decode_dp_groups=lambda rows: None,
-            _prepare_decode_batch=lambda: ["u1"],
-            _update_batch_status=lambda *a: events.append("status"),
-        )
-    # The status transition is downstream of the vote, so it never ran.
-    assert events == []
-
-
 # ---- D6.5 delegators -------------------------------------------------------
 
 
@@ -3914,7 +3821,7 @@ def test_prefill_transaction_delegators_pass_the_phase_context(monkeypatch):
     assert seen[2][4] == seen[1][4]
 
 
-def test_hold_and_load_delegators_inject_their_collaborators(monkeypatch):
+def test_hold_delegator_injects_its_collaborators(monkeypatch):
     ns, engine, _ = runtime()
     worker = load_delegators(monkeypatch, ns, D65_HELPERS)
     worker._kv_capacity_engine = engine
@@ -3927,20 +3834,12 @@ def test_hold_and_load_delegators_inject_their_collaborators(monkeypatch):
     engine._put_sequences_on_hold = (
         lambda ctx, uuids, **helpers: seen.append(("hold", ctx, uuids, helpers))
     )
-    engine._try_load_new_sequences = (
-        lambda ctx, uuids, rows, **helpers:
-        seen.append(("load", ctx, uuids, rows, helpers)) or (uuids, rows)
-    )
     worker._put_sequences_on_hold(["u0"])
-    assert worker._try_load_new_sequences(["u0"], [1]) == (["u0"], [1])
-    assert [row[0] for row in seen] == ["hold", "load"]
+    assert [row[0] for row in seen] == ["hold"]
     for row in seen:
         assert row[1] is worker._held_decode_phase_context
     assert seen[0][3] == {
         "_sync_sequence_metadata": worker._sync_sequence_metadata,
-    }
-    assert seen[1][4] == {
-        "_assign_decode_dp_groups": worker._assign_decode_dp_groups,
-        "_prepare_decode_batch": worker._prepare_decode_batch,
-        "_update_batch_status": worker._update_batch_status,
+        "deadline_check": None,
+        "shutdown_probe": None,
     }

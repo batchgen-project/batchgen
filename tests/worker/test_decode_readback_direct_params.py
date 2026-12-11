@@ -31,7 +31,7 @@ class _FakeSeq:
 
 def _base_kwargs(**overrides):
     defaults = dict(
-        deferred_readback=False,
+
         new_tokens=torch.tensor([[11], [22]], dtype=torch.long),
         batch=[0, 1],
         batch_sequences=[_FakeSeq("s0"), _FakeSeq("s1")],
@@ -42,21 +42,13 @@ def _base_kwargs(**overrides):
         torch_device=torch.device("cpu"),
         readback_ring=SimpleNamespace(launch=lambda toks, bs, stream: 0),
         pending_step=None,
-        new_tokens_pinned=torch.zeros(4, 1, dtype=torch.long),
-        new_tokens_ready=SimpleNamespace(record=lambda stream: None),
-        has_pending_kv_appends=lambda: False,
         step_split=new_decode_step_split(),
         fwd_ring=SimpleNamespace(harvest=lambda: []),
         probe=None,
         finish_deferred_decode_step=lambda *a, **kw: _DECODE_WAIT_COMPLETED,
         begin_deferred_decode_step=lambda *a, **kw: ("pending", a),
         flush_deferred_kv_to_host=lambda: None,
-        wait_decode_tokens=lambda ev: _DECODE_WAIT_COMPLETED,
-        wait_pending_kv_append_tasks=lambda **kw: 0,
-        cohort_shutdown_requested=lambda: False,
-        is_sequence_completed=lambda seq: seq.completed,
-        append_trajectory_tokens=lambda seqs, toks: None,
-        apply_decode_row_token=lambda seq, tok, idx, it: None,
+        poll_retired_offloads=lambda **kw: 0,
     )
     defaults.update(overrides)
     return defaults
@@ -68,141 +60,55 @@ def test_complete_decode_step_readback_signature_takes_no_worker():
     assert "self" not in sig.parameters
     for param in sig.parameters.values():
         assert param.kind is inspect.Parameter.KEYWORD_ONLY
-        assert param.default is inspect.Parameter.empty
+        if param.name not in {"new_token_counts", "record_decode_launch", "seal_decode_offloads", "deadline_check"}:
+            assert param.default is inspect.Parameter.empty
 
 
-def test_immediate_readback_skips_completed_rows_and_drains_kv(monkeypatch):
+@pytest.mark.parametrize("rows", [0, 1, 3])
+def test_worker_readback_rejects_missing_or_extra_rows(rows):
+    from tests.worker_method_source import load_worker_methods
+    consume = load_worker_methods(["_consume_deferred_decode_tokens"], {"PendingDecodeStep": object})["_consume_deferred_decode_tokens"]
+    step = SimpleNamespace(bs=2, batch_sequences=[object(), object()])
+    with pytest.raises(RuntimeError, match="readback rows do not match"):
+        consume(SimpleNamespace(), step, [[11]] * rows, [1] * rows)
+
+
+def test_count_readback_stays_pending_after_flush(monkeypatch):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     events = []
-    channel = DecodeRoundAsyncChannel()
-    s0 = _FakeSeq("s0", completed=False)
-    s1 = _FakeSeq("s1", completed=True)
+    counts = torch.tensor([1, 0], dtype=torch.int32)
+    ring = SimpleNamespace(launch=lambda toks, bs, stream, **kw: (
+        events.append(("launch", kw["counts"].tolist())) or 0))
 
-    def _flush():
-        events.append("flush")
-        channel.record_kv_append("kv_task")
+    def finish(step, readback, *, overlapped):
+        assert readback is ring
+        events.append(("finish", step, overlapped))
+        return _DECODE_WAIT_COMPLETED
 
-    out = complete_decode_step_readback(
-        **_base_kwargs(
-            batch_sequences=[s0, s1],
-            has_pending_kv_appends=channel.has_pending_kv_appends,
-            flush_deferred_kv_to_host=_flush,
-            wait_decode_tokens=lambda _ev: (
-                events.append("wait_tokens") or _DECODE_WAIT_COMPLETED
-            ),
-            wait_pending_kv_append_tasks=lambda defer_errors=False, cohort_shutdown_probe=None: events.append(
-                ("drain_kv", defer_errors)
-            ),
-            append_trajectory_tokens=lambda seqs, toks: events.append(
-                ("append_traj", [s.uid for s in seqs], list(toks))
-            ),
-            apply_decode_row_token=lambda seq, tok, idx, it: events.append(
-                ("apply", seq.uid, tok, idx, it)
-            ),
-            fwd_ring=SimpleNamespace(harvest=lambda: [("lvl0", 1.5)]),
-            probe=SimpleNamespace(record=lambda tag, ms: events.append(("probe", tag, ms))),
-        )
-    )
-    assert isinstance(out, DecodeStepReadbackOutcome)
-    assert out.control == _READBACK_COMPLETED
-    assert out.forward_ms_delta > 0.0
-    assert s0.advanced == 1 and s1.advanced == 0
-    assert events == [
-        "flush",
-        "wait_tokens",
-        ("drain_kv", True),
-        ("append_traj", ["s0"], [11]),
-        ("apply", "s0", 11, 0, 5),
-        ("probe", "lvl0", 1.5),
-    ]
-
-
-def test_immediate_readback_returns_shutdown_on_abandoned_wait_before_kv_drain(monkeypatch):
-    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
-    drained = []
-    out = complete_decode_step_readback(
-        **_base_kwargs(
-            has_pending_kv_appends=lambda: True,
-            wait_decode_tokens=lambda _ev: _DECODE_WAIT_ABANDONED,
-            wait_pending_kv_append_tasks=lambda **kw: drained.append(kw),
-        )
-    )
-    assert out.control == _READBACK_SHUTDOWN
-    assert out.forward_ms_delta == 0.0
-    assert drained == []
-
-
-def test_ready_event_with_shutdown_leaves_immediate_appends_for_quiesce(monkeypatch):
-    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
-    channel = DecodeRoundAsyncChannel()
-    channel.record_kv_append("kv")
-    kwargs = _base_kwargs(
-        new_tokens_ready=SimpleNamespace(record=lambda stream: None, query=lambda: True),
-        wait_decode_tokens=lambda ev: _DECODE_WAIT_COMPLETED if ev.query() else _DECODE_WAIT_ABANDONED,
-        has_pending_kv_appends=channel.has_pending_kv_appends,
-        wait_pending_kv_append_tasks=lambda **kw: channel.clear_pending_kv_appends(),
-        cohort_shutdown_requested=lambda: True,
-    )
-    out = complete_decode_step_readback(**kwargs)
-    assert out.control == _READBACK_SHUTDOWN
-    assert out.new_tokens_pinned is kwargs["new_tokens_pinned"]
-    assert out.forward_ms_delta == 0.0
-    assert channel.pending_kv_append_tasks == ("kv",)
-
-
-def test_immediate_readback_drains_kv_before_post_drain_shutdown(monkeypatch):
-    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
-    events = []
-    shutdown_probe = lambda: bool(events)
-    out = complete_decode_step_readback(
-        **_base_kwargs(
-            has_pending_kv_appends=lambda: True,
-            wait_pending_kv_append_tasks=lambda **kw: events.append(("drain", kw)),
-            cohort_shutdown_requested=shutdown_probe,
-            append_trajectory_tokens=lambda *a: events.append("should_not_append"),
-        )
-    )
-    assert out.control == _READBACK_SHUTDOWN
-    assert events == [("drain", {
-        "defer_errors": True, "cohort_shutdown_probe": shutdown_probe,
-    })]
-
-
-def test_immediate_readback_shutdown_during_append_poll_never_consumes_tokens(monkeypatch):
-    from tests.worker.test_wave2_dma_quiesce import _engine_wait
-
-    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
-    channel = DecodeRoundAsyncChannel()
-    sleeps = []
-    task = SimpleNamespace(done=lambda: False, wait=lambda: pytest.fail("unfinished wait"))
-    channel.record_kv_append(task, "source")
-    kwargs = _base_kwargs(
-        has_pending_kv_appends=channel.has_pending_kv_appends,
-        wait_pending_kv_append_tasks=_engine_wait(
-            channel, lambda _: pytest.fail("device sync"), sleep=sleeps.append,
-        ),
-        cohort_shutdown_requested=lambda: bool(sleeps),
-        append_trajectory_tokens=lambda *a: pytest.fail("consumed tokens during shutdown"),
-        apply_decode_row_token=lambda *a: pytest.fail("advanced row during shutdown"),
-    )
-    out = complete_decode_step_readback(**kwargs)
-    assert out.control == _READBACK_SHUTDOWN
-    assert out.forward_ms_delta == 0.0
-    assert channel.pending_kv_append_tasks == (task,)
-    assert channel.pending_kv_append_tensors == ("source",)
-
-
-def test_immediate_readback_honors_drain_abort_without_reprobing(monkeypatch):
-    from batchgen.worker.admission.context import WaitOutcome
-
-    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     out = complete_decode_step_readback(**_base_kwargs(
-        has_pending_kv_appends=lambda: True,
-        wait_pending_kv_append_tasks=lambda **kw: WaitOutcome(0, aborted_for_shutdown=True),
-        cohort_shutdown_requested=lambda: False,
-        append_trajectory_tokens=lambda *a: pytest.fail("ignored drain abort"),
+        readback_ring=ring, new_token_counts=counts,
+        begin_deferred_decode_step=lambda *a: "current",
+        finish_deferred_decode_step=finish,
+        flush_deferred_kv_to_host=lambda: events.append("flush"),
+        seal_decode_offloads=lambda step: events.append(("seal", step)),
+        poll_retired_offloads=lambda: events.append("poll"),
     ))
-    assert out.control == _READBACK_SHUTDOWN
+    assert isinstance(out, DecodeStepReadbackOutcome)
+    assert out.control == _READBACK_COMPLETED and out.pending_step == "current"
+    assert events == [("launch", [1, 0]), "flush", ("seal", 5), "poll"]
+
+
+def test_abandoned_readback_preserves_offloads(monkeypatch):
+    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
+    channel = DecodeRoundAsyncChannel()
+    channel.record_kv_append("pending")
+    out = complete_decode_step_readback(**_base_kwargs(
+        pending_step="previous",
+        finish_deferred_decode_step=lambda *a, **kw: _DECODE_WAIT_ABANDONED,
+    ))
+    assert out.control == _READBACK_SHUTDOWN and out.pending_step is None
+    assert out.forward_ms_delta == 0.0
+    assert channel.pending_kv_append_tasks == ("pending",)
 
 
 def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
@@ -216,7 +122,7 @@ def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
 
     out = complete_decode_step_readback(
         **_base_kwargs(
-            deferred_readback=True,
+
             pending_step="prev_step",
             readback_ring=SimpleNamespace(
                 launch=lambda toks, bs, stream: (events.append(("launch", bs)) or 3)
@@ -239,10 +145,40 @@ def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
 
     out_sd = complete_decode_step_readback(
         **_base_kwargs(
-            deferred_readback=True,
+
             pending_step="prev_step",
             finish_deferred_decode_step=lambda *a, **kw: _DECODE_WAIT_ABANDONED,
         )
     )
     assert out_sd.control == _READBACK_SHUTDOWN
     assert out_sd.pending_step is None
+
+
+@pytest.mark.parametrize("status", [_DECODE_WAIT_ABANDONED, "shutdown"])
+def test_shared_consumer_shutdown_is_not_retried_or_followed_by_retirement(monkeypatch, status):
+    monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
+    channel = DecodeRoundAsyncChannel()
+    channel.record_offload_events(
+        step_id=0, batch_key=(0,), row_epochs=(0,),
+        primary_event=SimpleNamespace(query=lambda: False),
+        keepalive_tensors=("source",),
+    )
+    events = []
+
+    def finish(*args, **kwargs):
+        events.append("finish")
+        return status
+
+    out = complete_decode_step_readback(**_base_kwargs(
+
+        pending_step="previous",
+        finish_deferred_decode_step=finish,
+        flush_deferred_kv_to_host=lambda: events.append("flush"),
+        poll_retired_offloads=lambda: events.append("poll"),
+    ))
+    assert out.control == _READBACK_SHUTDOWN
+    assert out.pending_step is None
+    assert out.forward_ms_delta == 0.0
+    assert events == ["finish"]
+    assert channel.has_pending_offload_slots()
+    assert channel.needs_shutdown_quiesce()

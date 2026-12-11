@@ -3,7 +3,27 @@ import torch
 # import pynvml
 import logging
 import functools
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Callable
+
+
+_preserve_module_shapes = ContextVar("preserve_module_shapes", default=False)
+
+
+@contextmanager
+def preserve_module_shapes():
+	"""Build owned parameters or metadata without host-weight placeholders.
+
+	The server's initializer patch remains installed. This construction scope
+	is local to the current context, nests safely, and restores on exceptions.
+	Checkpoint consumers still load every parameter before using the module.
+	"""
+	token = _preserve_module_shapes.set(True)
+	try:
+		yield
+	finally:
+		_preserve_module_shapes.reset(token)
 
 
 # def get_gpu_memory_usage(device:int):
@@ -57,6 +77,8 @@ def config_torch_module_initializer():
 		@functools.wraps(orig_param_init)
 		def archer_param_init(cls, *args, **kwargs):
 			orig_param_init(cls, *args, **kwargs)
+			if _preserve_module_shapes.get():
+				return
 
 			for name, param in cls.named_parameters(recurse=False):
 				param.data = torch.zeros(

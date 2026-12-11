@@ -143,6 +143,9 @@ MODULE_CONTRACT = {
         "batchgen.worker.prefill",
     ),
     "reads": (
+        "ctx._prefill_pool_wave.plan.segments[].segment_id",
+        "ctx.capture_hidden",
+
         "aux_geometry.k_head_dim",
         "aux_geometry.kv_dtype",
         "block_residual.shape",
@@ -873,6 +876,7 @@ class PrefillBatchForwardContext:
     pool: object
     local_to_uuid: object
     _weight_passes: object
+    capture_hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -937,6 +941,7 @@ class PrefillPoolWaveRunContext:
     _weight_passes: object
     _prefill_pool_wave: object
     _prefill_pool_base: object
+    capture_hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -994,6 +999,7 @@ class PrefillPrepackedRunContext:
     _prefill_pool_wave: object
     _prefill_global_passes: object
     _phase_prefill_debug: object
+    capture_hidden: bool = False
 
 
 class PrefillModelStateBinder(Protocol):
@@ -3021,6 +3027,7 @@ class PrefillEngine:
         _select_tokens: Callable[..., torch.Tensor],
         _append_trajectory_batch: Callable[..., None],
         _should_stop_at_eos: Callable[..., bool],
+        _capture_spec_prefill=None,
     ):
         """
         Handle the prefill for a batch.
@@ -3132,11 +3139,25 @@ class PrefillEngine:
                     cur_batch_start += cur_batch_size
                     assert len(cur_batch_local) == cur_batch_size
 
-                    outputs = ctx.model(
-                        prefill_micro_batch_input_ids[micro_batch_idx].to(ctx.torch_device, dtype=torch.int64),
-                        attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(ctx.torch_device),
-                        use_cache=False,
-                    )
+                    if ctx.capture_hidden:
+                        row_width = prefill_micro_batch_input_ids[micro_batch_idx].shape[1]
+                        capture_rows = [(ctx.local_to_uuid[index], row * row_width,
+                                         row * row_width + ctx.pool.get_sequence(ctx.local_to_uuid[index]).prompt_length, 0)
+                                        for row, index in enumerate(cur_batch_local)]
+                        capture_scope = _capture_spec_prefill(
+                            capture_rows, prefill_micro_batch_input_ids[micro_batch_idx])
+                        with capture_scope:
+                            outputs = ctx.model(
+                                prefill_micro_batch_input_ids[micro_batch_idx].to(ctx.torch_device, dtype=torch.int64),
+                                attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(ctx.torch_device),
+                                use_cache=False,
+                            )
+                    else:
+                        outputs = ctx.model(
+                            prefill_micro_batch_input_ids[micro_batch_idx].to(ctx.torch_device, dtype=torch.int64),
+                            attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(ctx.torch_device),
+                            use_cache=False,
+                        )
                     cur_batch_sequences = [
                         ctx.pool.get_sequence(ctx.local_to_uuid[local_idx])
                         for local_idx in cur_batch_local
@@ -3224,6 +3245,10 @@ class PrefillEngine:
         model_pass = getattr(ctx.model, "run_prefill_model_pass", None)
         if model_pass is not None:
             return model_pass(input_ids, tail_rows, layer_probe=layer_probe)
+
+        prepare_attention = getattr(ctx.model, "prepare_attention", None)
+        if prepare_attention is not None:
+            prepare_attention(input_ids)
 
         # The unsqueeze is a VIEW, so binding only ``hidden_states`` keeps
         # the embedding storage alive exactly as long as layer 0 needs it; a
@@ -3825,12 +3850,21 @@ class PrefillEngine:
                 # delegator's to build -- which is also where the
                 # unsharded-gather recorder is resolved, so this body no
                 # longer names it either.
+                capture_kwargs = {}
+                if ctx.capture_hidden:
+                    offset = 0
+                    capture_rows = []
+                    for index, length, start in zip(batch_local_indices, batch_seq_lengths, batch_compute_cached):
+                        capture_rows.append((ctx.local_to_uuid[index], offset, offset + length, start))
+                        offset += length
+                    capture_kwargs["capture_rows"] = capture_rows
                 logits = _prefill_model_pass(
                     batch_input_ids_flat.to(ctx.torch_device, dtype=torch.int64),
                     last_token_indices,
                     lmhead_fp32=_lmhead_fp32,
                     trace=unpooled_trace,
                     layer_probe=_memprof_probe,
+                    **capture_kwargs,
                 )
                 if _prefill_profile_enabled:
                     _prefill_profile_logits.append(logits.detach())
@@ -4115,11 +4149,22 @@ class PrefillEngine:
                 # The pass is now converted too, so it arrives as a
                 # collaborator instead of being called on the engine with the
                 # worker: its context is the delegator's to build.
+                capture_kwargs = {}
+                if ctx.capture_hidden:
+                    segments = {segment.segment_id: segment for segment in wave.plan.segments}
+                    capture_rows = []
+                    for row, item in enumerate(rows.items):
+                        members = (item.ref,) if item.kind == "tail" else segments[item.ref].members
+                        for index in members:
+                            capture_rows.append((wave.uuids[index], rows.row_bounds[row],
+                                                 rows.row_bounds[row + 1], item.token_start))
+                    capture_kwargs["capture_rows"] = capture_rows
                 logits = _prefill_model_pass(
                     rows.input_ids,
                     rows.tail_rows if rows.tail_wave_indices else None,
                     lmhead_fp32=False,
                     trace=epilogue_trace,
+                    **capture_kwargs,
                 )
                 if rows.tail_wave_indices:
                     selected = _select_tokens(

@@ -192,22 +192,6 @@ class _Entry:
     PAGE_SIZE = PAGE
 
 
-def _old_chunk(self, SequenceEntry=_Entry):
-    # copied verbatim from batchgen_worker.py @ main post-#648 (the
-    # max_decoding_length cap was removed there; chunks are sized by each
-    # sequence's own decode budget at admission instead)
-    if self.adaptive_chunk_sizer is not None:
-        chunk = self.adaptive_chunk_sizer.get_chunk_size()
-    else:
-        chunk = self.host_kv_chunk_size
-    # A boundary is the only place where host pages may be allocated.  Keep
-    # one complete decision interval of runway so the next boundary is
-    # reached while the metadata invariant still holds.  This removes the
-    # unsafe post-sample emergency growth path.
-    chunk = max(chunk, self.DECISION_INTERVAL)
-    # Round up to page boundary
-    chunk = math.ceil(chunk / SequenceEntry.PAGE_SIZE) * SequenceEntry.PAGE_SIZE
-    return chunk
 
 
 class _Log:
@@ -611,48 +595,24 @@ def test_floor_gb_is_keyword_only_and_required():
 # --------------------------------------------------------------------------- #
 
 
-def _chunk_self(chunk, interval, adaptive=None):
-    return SimpleNamespace(
-        adaptive_chunk_sizer=adaptive, host_kv_chunk_size=chunk,
-        DECISION_INTERVAL=interval,
-    )
-
-
-def _new_chunk(self):
-    # The worker delegate, in shape.
-    if self.adaptive_chunk_sizer is not None:
-        chunk = self.adaptive_chunk_sizer.get_chunk_size()
-    else:
-        chunk = self.host_kv_chunk_size
-    return effective_chunk_size(
-        chunk,
-        decision_interval=self.DECISION_INTERVAL,
-        page_size=_Entry.PAGE_SIZE,
-    )
-
-
-@pytest.mark.parametrize(
-    "chunk,interval",
-    list(itertools.product(
-        [0, 1, 63, 64, 65, 127, 128, 4096, 5000],
-        [0, 1, 64, 128, 130],
-    )),
-)
-def test_chunk_matches_the_old_method(chunk, interval):
-    s = _chunk_self(chunk, interval)
-    assert _new_chunk(s) == _old_chunk(s)
+@pytest.mark.parametrize("chunk", [0, 1, 63, 64, 65, 127, 128, 4096, 5000])
+@pytest.mark.parametrize("width", [1, 2, 4, 16])
+def test_chunk_covers_inflight_next_write_and_growth_cycle(chunk, width):
+    result = effective_chunk_size(chunk, max_step_tokens=width, page_size=64)
+    assert result % 64 == 0
+    assert result >= max(chunk, 3 * width)
+    assert result - 64 < max(chunk, 3 * width)
 
 
 def test_chunk_uses_the_adaptive_sizer_when_present():
     sizer = SimpleNamespace(get_chunk_size=lambda: 300)
-    s = _chunk_self(64, 128, adaptive=sizer)
-    assert _new_chunk(s) == _old_chunk(s) == 320
+    assert effective_chunk_size(sizer.get_chunk_size(), page_size=64) == 320
 
 
-def test_chunk_rounds_up_and_keeps_one_decision_interval():
-    assert effective_chunk_size(64, decision_interval=128, page_size=64) == 128
-    assert effective_chunk_size(65, decision_interval=0, page_size=64) == 128
-    assert effective_chunk_size(4096, decision_interval=1, page_size=64) == 4096
+def test_chunk_rounds_up_without_the_retired_decision_interval():
+    assert effective_chunk_size(64, page_size=64) == 64
+    assert effective_chunk_size(65, page_size=64) == 128
+    assert effective_chunk_size(4096, page_size=64) == 4096
 
 
 # --------------------------------------------------------------------------- #

@@ -325,6 +325,18 @@ class SWAHostPagedKVWorkerView {
         return task;
     }
 
+    KVAsyncTask AsyncAppendDecodeKVToHostVariableCountBatchedKernel(
+        std::vector<BatchedKVEntry>,
+        std::vector<std::int64_t>,
+        std::vector<std::int64_t>,
+        std::vector<std::int64_t>) {
+        // Raw ranges can advance the window within a call. They require a
+        // range-aware retention contract, not the single-position adapter.
+        throw std::invalid_argument(
+            "variable-count batched append is not supported by sliding-window "
+            "host views; use a full-context host KV view");
+    }
+
     std::pair<torch::Tensor, torch::Tensor> ReadSequenceKVToCPU(
         std::int64_t sequence_id) const {
         return base_view_.ReadSequenceKVToCPU(sequence_id);

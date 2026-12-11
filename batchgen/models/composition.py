@@ -63,6 +63,11 @@ def get_declared_host_weight_budgets() -> Dict[str, int]:
     return MODEL_BYTE_SIZES
 
 
+def preload_spec_target(model_name: str) -> None:
+    """Create the target's graph loggers before deployment starts deferring logs."""
+    return None
+
+
 def _is_kimi_k3_registered_model(model_name: Optional[str]) -> bool:
     from batchgen.config.model_registry import (
         detect_model_type_from_identifier,

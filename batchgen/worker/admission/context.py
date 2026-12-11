@@ -15,7 +15,7 @@ MODULE_CONTRACT = {
     ),
     "state_lifetime": "phase",
     "owned_mutable_state": (),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen.contracts.decode_step",),
     "reads": (),
     "writes": (),
     "writes_via_local": (),
@@ -28,6 +28,8 @@ MODULE_CONTRACT = {
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
 
+from batchgen.contracts.decode_step import SequenceLifecycleObserver
+
 
 @dataclass(frozen=True)
 class RankFacts:
@@ -39,12 +41,14 @@ class RankFacts:
     attn_tp_size: int
     device: Any
     page_size: int
-    decision_interval: int
     enable_prefix_cache: bool
     enable_host_kv_eviction: bool
     host_kv_chunk_size: int
     prefix_cache_debug_stats: bool = False
     shared_prefix_admission: bool = True
+    max_step_tokens: int = 1
+    crossing_reserve_pages: int = 0
+    draft_kv_pages_per_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,7 @@ class DecodePhaseContext:
     prefix_coordinator: Optional[Any]
     prefix_runtime: Optional[Any]
     chunk_sizer: Optional[Any]
+    lifecycle_observer: Optional[SequenceLifecycleObserver] = None
     parallel_manager: Optional[Any] = None
     host_view_aux: Optional[Any] = None
 
