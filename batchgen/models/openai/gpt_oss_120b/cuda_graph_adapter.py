@@ -36,6 +36,8 @@ from batchgen.models.openai.gpt_oss_120b.whole_model_graph_inputs import (
     whole_model_replay_page_inputs,
 )
 
+from .speculative import validate_capture_layer_indices
+
 logger = logging.getLogger(__name__)
 
 SEGMENT_NAME_WHOLE_MODEL = "whole_model"
@@ -69,12 +71,18 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
         world_size: int,
         rank: int,
         use_whole_model: bool = True,
+        capture_layer_indices: tuple[int, ...] = (),
     ):
         self.model_config = model_config
         self.engine_config = engine_config
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.use_whole_model = bool(use_whole_model)
+        self.capture_layer_indices = validate_capture_layer_indices(
+            capture_layer_indices, model_config.num_hidden_layers
+        )
+        if self.capture_layer_indices and not self.use_whole_model:
+            raise ValueError("Static hidden-state capture requires whole-model graphs")
         self._ctx: Optional[_GptOssAdapterContext] = None
         self._captured_signatures: Dict[Tuple[str, int], Hashable] = {}
 
@@ -109,6 +117,7 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
     ) -> SegmentBundle:
         from batchgen.models.openai.gpt_oss_120b.cuda_graph_segments import (
             FullAttnSegment,
+            GroupedBF16MoESegment,
             MoEComputeSegment,
             MoESegment,
             SharedMoEBufferPool,
@@ -135,6 +144,12 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                 and hasattr(moe_decode, "comm")
                 and moe_decode.comm is not None
             ):
+                grouped_bf16 = moe_decode._bf16_gate_w_t is not None
+                if (not grouped_bf16 and device.type == "cuda"
+                        and torch.cuda.get_device_capability(device)[0] != 9):
+                    raise ValueError("GPT-OSS graphs on this device require prepared BF16 experts")
+                if moe_decode.non_persistent_expert_indices:
+                    raise ValueError("GPT-OSS CUDA graphs require resident local experts")
                 if moe_pool is None:
                     moe_pool = SharedMoEBufferPool(
                         world_size=world_size,
@@ -142,11 +157,15 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                         total_experts=moe_decode.total_experts,
                         num_experts_per_tok=moe_decode.num_experts_per_tok,
                         num_local_experts=len(moe_decode.persistent_expert_indices),
-                        N_intermediate=moe_decode.gate_weight_ref.shape[0],
+                        N_intermediate=moe_decode.config.intermediate_size,
                         device=device,
+                        use_wgmma=not grouped_bf16,
                     )
                     moe_pool.setup(bucketing.bucket_sizes)
-                moe_seg = MoESegment(
+                elif moe_pool.use_wgmma == grouped_bf16:
+                    raise ValueError("GPT-OSS MoE layers must use the same graph backend")
+                segment_type = GroupedBF16MoESegment if grouped_bf16 else MoESegment
+                moe_seg = segment_type(
                     moe_decode,
                     moe_pool,
                     moe_decode.comm,
@@ -158,13 +177,15 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                 decoder_layer._moe_bucketing = bucketing
                 moe_segments_by_layer[layer_idx] = moe_seg
                 if not self.use_whole_model and not os.environ.get("BATCHGEN_MOE_EAGER"):
-                    moe_compute_seg = MoEComputeSegment(
+                    compute_type = GroupedBF16MoESegment if grouped_bf16 else MoEComputeSegment
+                    moe_compute_seg = compute_type(
                         moe_decode,
                         moe_pool,
                         moe_decode.comm,
                         world_size,
                         rank,
                         device,
+                        **({"compute_only": True} if grouped_bf16 else {}),
                     )
                     moe_compute_segments[f"layer_{layer_idx}_moe"] = moe_compute_seg
                     has_moe_graph = True
@@ -182,12 +203,14 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                 vocab_size=vocab_size,
                 hidden_size=hidden_size,
                 max_bucket_size=max(bucketing.bucket_sizes),
+                capture_layer_indices=self.capture_layer_indices,
             )
             bundle = SegmentBundle(
                 whole_model=whole_seg,
                 shared_resources={"moe_pool": moe_pool} if moe_pool is not None else {},
             )
         else:
+            flashinfer_graph_plans = {}
             for layer_idx, decoder_layer in enumerate(model.model.layers):
                 attn_wrapper = decoder_layer.self_attn
                 seg = FullAttnSegment(
@@ -198,6 +221,8 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
                     max_pages,
                     page_size_tokens,
                 )
+                seg.flashinfer_graph_plans = flashinfer_graph_plans
+                seg.flashinfer_attentions = [layer.self_attn for layer in model.model.layers]
                 attn_segments[f"layer_{layer_idx}_full_attn"] = seg
             bundle = SegmentBundle(
                 attn=attn_segments,
@@ -372,6 +397,7 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
             int(max_seqlen),
             int(self.world_size),
             page_size,
+            self.capture_layer_indices,
         )
 
     def capture_inputs_for(
@@ -414,12 +440,12 @@ class GptOssCudaGraphAdapter(ModelCudaGraphAdapter):
     ) -> Dict[str, torch.Tensor]:
         self._require_ctx()
         gpu_manager = batch_state.gpu_kv_manager or self._ctx.gpu_kv_manager
-        batch_size = int(batch_state.local_bsz)
+        batch_size = batch_state.local_bsz
         pt_slice, slot_slice = whole_model_replay_page_inputs(
             active_page_table=gpu_manager.page_table_gpu_table,
             slot_index_tensor=gpu_manager.page_table_slot_index_tensor,
             batch_size=batch_size,
-            max_pages_per_seq=int(self._ctx.whole_model_segment.max_pages_per_seq),
+            max_pages_per_seq=self._ctx.whole_model_segment.max_pages_per_seq,
             device=self._ctx.device,
         )
         return {

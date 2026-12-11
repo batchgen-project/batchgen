@@ -38,8 +38,8 @@ def whole_model_replay_page_inputs(
     truncated to the captured ``max_pages_per_seq`` columns. With no rows,
     both inputs are empty and the replay pads the whole bucket.
     """
-    batch_size = int(batch_size)
-    max_pages_per_seq = int(max_pages_per_seq)
+    if type(batch_size) is not int or type(max_pages_per_seq) is not int:
+        raise ValueError("graph batch and page capacities must be host integers")
     if batch_size < 0:
         raise ValueError(f"batch_size must be >= 0, got {batch_size}")
     if max_pages_per_seq <= 0:
@@ -62,18 +62,15 @@ def whole_model_replay_page_inputs(
             f"but the active GPU page table has {active_page_table.shape[0]} row(s)"
         )
 
-    if slot_index_tensor is None:
-        # A rebuild can leave the slot view unset; the active table is then in
-        # batch order (unchanged behavior of the replay path).
-        slot_index_tensor = torch.arange(
-            active_page_table.shape[0], dtype=torch.int32, device=device,
-        )
-
-    page_table = active_page_table[:batch_size]
+    if slot_index_tensor is None or slot_index_tensor.ndim != 1 or slot_index_tensor.shape[0] < batch_size:
+        raise WholeModelReplayInputError("GPT-OSS graph replay requires one page-table slot per row")
+    # Attention reads rows in query order; the writer must use that same order.
+    # Original slots can be permuted or exceed the graph bucket after compaction.
+    page_table = active_page_table.index_select(0, slot_index_tensor[:batch_size].long())
     if page_table.shape[1] < max_pages_per_seq:
         page_table = torch.nn.functional.pad(
             page_table, (0, max_pages_per_seq - page_table.shape[1]), value=0
         )
     elif page_table.shape[1] > max_pages_per_seq:
         page_table = page_table[:, :max_pages_per_seq]
-    return page_table, slot_index_tensor[:batch_size]
+    return page_table, torch.arange(batch_size, dtype=torch.int32, device=device)
