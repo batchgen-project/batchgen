@@ -33,6 +33,7 @@ class FlashWorkerModel(nn.Module):
         self.config = phase.config
         self.device = phase.device
         self.bound = {}
+        self.shared_group_pages = {}
         self.widths = ()
         self.kv_manager = None
         self.seq_lengths = None
@@ -126,7 +127,10 @@ class FlashWorkerModel(nn.Module):
         table = primary.get_cuda_graph_page_table_storage()
         page_size = int(primary.config.page_size_tokens)
         group_cols = _ceil(table.size(1) * page_size, 256)
-        pages = _ceil(kv[0].size(0) * page_size, 256) + cap
+        # Prefix-shared sequences share immutable full 256-token group pages;
+        # +3*cap covers private tails, non-256-aligned prefix branch points,
+        # and one growth page per active decode slot.
+        pages = _ceil(kv[0].size(0) * page_size, 256) + 3 * cap
         state = PagedFlashBatch(self.config, kv, pages, cap, self.device)
         state.host_arena = self.owner.host_pages
         state.decode_kv_staging = torch.empty(
@@ -167,6 +171,63 @@ class FlashWorkerModel(nn.Module):
         self.group_table[seq.slot, len(seq.pages):count].copy_(
             _device_rows(new, self.device), non_blocking=True)
         seq.pages.extend(new)
+        seq.shared_keys.extend([None] * need)
+
+    def _allocate_restored_groups(self, seq, host_pages, length, page_tokens):
+        """Allocate compressed group pages for a restored sequence, sharing full immutable prefix pages."""
+        count = _ceil(length // 4, 64)
+        if count > self.group_table.size(1):
+            raise ValueError("Flash compressed pool capacity exhausted")
+        if count == 0:
+            return []
+        if page_tokens > 0 and 256 % page_tokens == 0:
+            span = 256 // page_tokens
+            full_groups = min(length // 256, len(host_pages) // span)
+        else:
+            span = 0
+            full_groups = 0
+        # Atomic capacity pre-check before mutating free_pages or shared refcounts.
+        keys = [tuple(int(p) for p in host_pages[g * span:(g + 1) * span]) for g in range(full_groups)]
+        new_shared = set()
+        for key in keys:
+            if key not in self.shared_group_pages:
+                new_shared.add(key)
+        need_new = len(new_shared) + (count - full_groups)
+        if need_new > len(self.free_pages):
+            raise ValueError("Flash compressed pool capacity exhausted")
+        restore_gpages = []
+        for key in keys:
+            entry = self.shared_group_pages.get(key)
+            if entry is not None:
+                entry[1] += 1
+                seq.pages.append(entry[0])
+                seq.shared_keys.append(key)
+                restore_gpages.append(-1)
+            else:
+                dev_gp = self.free_pages.pop()
+                self.shared_group_pages[key] = [dev_gp, 1]
+                seq.pages.append(dev_gp)
+                seq.shared_keys.append(key)
+                restore_gpages.append(dev_gp)
+        for _ in range(full_groups, count):
+            dev_gp = self.free_pages.pop()
+            seq.pages.append(dev_gp)
+            seq.shared_keys.append(None)
+            restore_gpages.append(dev_gp)
+        self.group_table[seq.slot, :count].copy_(
+            _device_rows(seq.pages, self.device), non_blocking=True)
+        return restore_gpages
+
+    def _release_seq_pages(self, seq):
+        for dev_gp, key in zip(seq.pages, seq.shared_keys, strict=True):
+            if key is None:
+                self.free_pages.append(dev_gp)
+            else:
+                entry = self.shared_group_pages[key]
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self.shared_group_pages[key]
+                    self.free_pages.append(dev_gp)
 
     def start_admission(self):
         self.finish_phase()
@@ -182,7 +243,7 @@ class FlashWorkerModel(nn.Module):
             torch.cuda.current_stream(self.device).synchronize()
         for sid in dropped:
             seq = self.bound.pop(sid)
-            self.free_pages.extend(seq.pages)
+            self._release_seq_pages(seq)
         self._invalidate_step_caches()
 
     def restore_decode_rows(self, sids, positions):
@@ -205,12 +266,12 @@ class FlashWorkerModel(nn.Module):
             fresh_slots = []
             for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
                 length = int(positions[row])
-                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[])
-                self._allocate_groups(seq, length)
+                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[], shared_keys=[])
+                restore_gpages = self._allocate_restored_groups(seq, pages, length, host.page_tokens)
                 self.seq_lengths[slot] = length
                 self.bound[sid] = seq
                 fresh_host_tables.append(pages)
-                fresh_group_tables.append(seq.pages)
+                fresh_group_tables.append(restore_gpages)
                 fresh_lengths.append(length)
                 fresh_slots.append(slot)
             host.restore_batch_cuda(
@@ -220,9 +281,9 @@ class FlashWorkerModel(nn.Module):
         else:
             for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
                 length = int(positions[row])
-                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[])
+                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[], shared_keys=[])
                 saved = host.load(pages, length) if length else None
-                self._allocate_groups(seq, length)
+                self._allocate_restored_groups(seq, pages, length, host.page_tokens)
                 if saved is not None:
                     self.state.restore(slot, seq.pages, saved)
                 else:
@@ -242,7 +303,7 @@ class FlashWorkerModel(nn.Module):
         if self.device.type == "cuda":
             torch.cuda.current_stream(self.device).synchronize()
         for seq in self.bound.values():
-            self.free_pages.extend(seq.pages)
+            self._release_seq_pages(seq)
         self.bound.clear()
         self.mark_decode_boundary(None)
 

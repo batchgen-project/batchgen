@@ -1332,3 +1332,62 @@ def test_fused_moe_bf16_64_local_experts_matches_eager(m):
     empty_w = torch.zeros((m, top_k), device="cuda", dtype=torch.float32)
     empty_out = fused_moe_bf16(x, w13, w2, empty_w, empty_ids, swiglu_limit=10.0)
     assert torch.equal(empty_out, torch.zeros_like(empty_out))
+
+
+def test_flash_decode_shares_immutable_prefix_compressed_group_pages(tiny):
+    """Sibling decode sequences sharing host prefix pages must share immutable
+    256-token compressed group pages by refcount while keeping partial tails
+    and post-admission decode growth pages private."""
+    from batchgen.models.hy.hy_v4_flash.worker_runtime import FlashWorkerModel
+
+    model = object.__new__(FlashWorkerModel)
+    model.device = torch.device("cpu")
+    model.bound = {}
+    model.shared_group_pages = {}
+    model.widths = (8,)
+    # 8 siblings × 2 full prefix group pages (512 tokens) + 1 private tail each = 24 unshared pages;
+    # with sharing, only 2 shared + 8 private = 10 pages are needed, fitting inside a 12-page pool.
+    total_pages = 12
+    model.free_pages = list(reversed(range(total_pages)))
+    model.group_table = torch.zeros((8, 16), dtype=torch.int32)
+    model.seq_lengths = torch.zeros(8, dtype=torch.int32)
+
+    shared_host_prefix = [10, 11, 12, 13, 14, 15, 16, 17]  # 8 × 64 = 512 tokens = 2 full group pages
+    seqs = []
+    restore_lists = []
+    for i in range(8):
+        seq = SimpleNamespace(slot=i, start=530, length=530, pages=[], shared_keys=[])
+        host_pages = shared_host_prefix + [100 + i]  # 9th host page is private tail (18 tokens -> 4 groups)
+        rpages = model._allocate_restored_groups(seq, host_pages, 530, 64)
+        seqs.append(seq)
+        restore_lists.append(rpages)
+        model.bound[i] = seq
+
+    # Only 2 shared + 8 private = 10 device group pages consumed (2 remain free).
+    assert len(model.free_pages) == 2
+    assert len(model.shared_group_pages) == 2
+    # All 8 siblings point to the exact same 2 shared device group pages and distinct private tails.
+    shared_pair = seqs[0].pages[:2]
+    assert all(s.pages[:2] == shared_pair for s in seqs)
+    assert len({s.pages[2] for s in seqs}) == 8
+    # Only sibling 0 copies the 2 shared pages; siblings 1..7 get -1 (skip copy) + their private tail.
+    assert restore_lists[0] == seqs[0].pages
+    for i in range(1, 8):
+        assert restore_lists[i] == [-1, -1, seqs[i].pages[2]]
+
+    # Decode growth past 768 tokens allocates a private 4th group page without mutating shared keys.
+    model._allocate_groups(seqs[0], 772)
+    assert len(seqs[0].pages) == 4 and seqs[0].shared_keys[3] is None
+    assert len(model.free_pages) == 1
+
+    # Retiring 7 of 8 siblings frees their private pages while keeping both shared pages pinned (refcount=1).
+    model._invalidate_step_caches = lambda: None
+    model.retire_decode_rows([0])
+    assert len(model.shared_group_pages) == 2
+    assert all(ref == 1 for _, ref in model.shared_group_pages.values())
+    assert len(model.free_pages) == 8
+
+    # Retiring the final sibling drops refcount to 0 and returns every page cleanly.
+    model.retire_decode_rows([])
+    assert model.shared_group_pages == {}
+    assert sorted(model.free_pages) == list(range(total_pages))
