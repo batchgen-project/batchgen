@@ -21,7 +21,19 @@ MODULE_CONTRACT = {
         "invariants."
     ),
     "state_lifetime": "phase",
-    "owned_mutable_state": ("PhaseRuntime._held_decode_phase_context",),
+    "owned_mutable_state": (
+        "PhaseRuntime._held_decode_phase_context",
+        "PhaseRuntime.phase",
+        "PhaseRuntime.live_phase_key",
+        "PhaseRuntime.kept_phase_keys",
+        "PhaseRuntime.phase_k3_prefill_profile",
+        "PhaseRuntime.phase_mem_switch_index",
+        "PhaseRuntime.phase_prefill_debug",
+        "PhaseRuntime.phase_profile_overrides",
+        "PhaseRuntime.server_layout",
+        "PhaseRuntime.server_prefill_moe_mode_resolved",
+        "PhaseRuntime.decode_padding_bsz",
+    ),
     "allowed_collaborators": (),
 }
 
@@ -51,10 +63,32 @@ def assert_decode_phase_active(held_context: Any, *, rank: Any) -> None:
 class PhaseRuntime:
     """Single-writer owner of a worker rank's held decode-phase context."""
 
-    __slots__ = ("_held_decode_phase_context",)
+    __slots__ = (
+        "_held_decode_phase_context",
+        "phase",
+        "live_phase_key",
+        "kept_phase_keys",
+        "phase_k3_prefill_profile",
+        "phase_mem_switch_index",
+        "phase_prefill_debug",
+        "phase_profile_overrides",
+        "server_layout",
+        "server_prefill_moe_mode_resolved",
+        "decode_padding_bsz",
+    )
 
     def __init__(self) -> None:
         self._held_decode_phase_context: Optional[Any] = None
+        self.phase: Optional[str] = None
+        self.live_phase_key: Optional[str] = None
+        self.kept_phase_keys: list = []
+        self.phase_k3_prefill_profile: Optional[Any] = None
+        self.phase_mem_switch_index: Optional[Any] = None
+        self.phase_prefill_debug: dict = {}
+        self.phase_profile_overrides: dict = {}
+        self.server_layout: Optional[Any] = None
+        self.server_prefill_moe_mode_resolved: Optional[Any] = None
+        self.decode_padding_bsz: int = 0
 
     @property
     def held_decode_phase_context(self) -> Optional[Any]:
@@ -81,9 +115,40 @@ class PhaseRuntime:
         self._held_decode_phase_context = context
         return context
 
-    def exit_decode_phase(self) -> None:
-        """Drop the held decode-phase context unconditionally."""
-        self._held_decode_phase_context = None
+    def update_phase_state(
+        self,
+        *,
+        phase: Optional[str] = None,
+        live_phase_key: Optional[str] = None,
+        kept_phase_keys: Optional[list] = None,
+        phase_k3_prefill_profile: Optional[Any] = None,
+        phase_mem_switch_index: Optional[Any] = None,
+        phase_prefill_debug: Optional[dict] = None,
+        phase_profile_overrides: Optional[dict] = None,
+        server_layout: Optional[Any] = None,
+        server_prefill_moe_mode_resolved: Optional[Any] = None,
+        decode_padding_bsz: Optional[int] = None,
+    ) -> None:
+        if phase is not None:
+            self.phase = str(phase)
+        if live_phase_key is not None:
+            self.live_phase_key = str(live_phase_key)
+        if kept_phase_keys is not None:
+            self.kept_phase_keys = list(kept_phase_keys)
+        if phase_k3_prefill_profile is not None:
+            self.phase_k3_prefill_profile = phase_k3_prefill_profile
+        if phase_mem_switch_index is not None:
+            self.phase_mem_switch_index = phase_mem_switch_index
+        if phase_prefill_debug is not None:
+            self.phase_prefill_debug = dict(phase_prefill_debug)
+        if phase_profile_overrides is not None:
+            self.phase_profile_overrides = dict(phase_profile_overrides)
+        if server_layout is not None:
+            self.server_layout = server_layout
+        if server_prefill_moe_mode_resolved is not None:
+            self.server_prefill_moe_mode_resolved = server_prefill_moe_mode_resolved
+        if decode_padding_bsz is not None:
+            self.decode_padding_bsz = int(decode_padding_bsz)
 
     def assert_gpu_kv_rebind_allowed(self, *, rank: Any) -> None:
         assert_gpu_kv_rebind_allowed(self._held_decode_phase_context, rank=rank)
