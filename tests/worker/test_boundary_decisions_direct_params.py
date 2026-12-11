@@ -19,7 +19,8 @@ from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
-from batchgen.worker.admission.context import MoeCountsOutcome, WaitOutcome
+from batchgen.worker.admission.context import WaitOutcome
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -778,7 +779,6 @@ def _worker_method(tree, name):
 
 class _AdmissionWorker(_BoundaryWorker):
     _QUEUE_MESSAGE_TYPES = ("admit", "debug_state")
-    _shutdown_requested = False
     _pending_debug_state = None
     torch_device = "cpu"
     world_size = 2
@@ -787,8 +787,20 @@ class _AdmissionWorker(_BoundaryWorker):
 
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
-        if name in {"_shutdown_requested", "_pending_debug_state"}:
+        if name == "_pending_debug_state":
             self.events.append((name, getattr(value, "generation", value)))
+
+
+class _LifecycleEngineFake:
+    """Single-writer shutdown flag owner, publishing writes into the trace."""
+
+    def __init__(self, events):
+        self._events = events
+        self.shutdown_requested = False
+
+    def set_shutdown_requested(self, requested):
+        self.shutdown_requested = bool(requested)
+        self._events.append(("_shutdown_requested", self.shutdown_requested))
 
 
 def _admission_trace(case, rank, *, poll=None, helper=decode_engine.decide_after_page_boundary):
@@ -796,10 +808,11 @@ def _admission_trace(case, rank, *, poll=None, helper=decode_engine.decide_after
 
     worker = _AdmissionWorker(rank=rank, uuids=["active"], rows=[1] if rank == 0 else [])
     events = worker.events
+    worker._worker_lifecycle_engine = _LifecycleEngineFake(events)
     pool = worker.global_batch
     worker._host_capacity_due_all_ranks = lambda rows: False
     worker._rebuild_input_tokens = lambda rows: torch.empty((len(rows), 1))
-    worker._group_uuids = set()
+    worker._decode_state = DecodeRuntimeState()
     worker._prefix = SimpleNamespace(rearm_drain_metric=lambda: events.append("rearm"))
     worker._prefill_prefix_pool_enabled = lambda: case.startswith("packing")
     worker._prefix_rank_packing_mode = lambda seqs: case.startswith("packing")
@@ -940,7 +953,7 @@ def _assert_admission(case, rank, *, poll=None, helper=decode_engine.decide_afte
                 expected.append(("status", SequenceStatus.QUEUEING))
         if rank == 0:
             expected.append(("status", SequenceStatus.ON_HOLD))
-    assert worker._shutdown_requested is (case == "shutdown")
+    assert worker._worker_lifecycle_engine.shutdown_requested is (case == "shutdown")
     assert events == expected
     if admitted:
         seq = worker.global_batch.get_sequence("queued")
@@ -960,14 +973,6 @@ def test_boundary_decision_admission_collective_trace(monkeypatch):
         assert _assert_admission(case, 0) == _assert_admission(case, 1)
 
 
-_COUNT_STORES = (
-    "_decode_local_count_tensor", "_decode_all_rank_counts", "_current_decode_local_batch_size",
-    "_current_decode_max_rank_batch_size", "_current_decode_rank_token_counts",
-)
-_COUNT_OUTCOMES = ("local_count_tensor", "all_rank_counts", "current_local_batch_size",
-                   "max_batch_size", "rank_token_counts")
-
-
 def _assert_protocol_source(worker):
     finalize = _worker_method(worker, "_finalize_async_load_minimal")
     (call,) = _calls(finalize, "engine._finalize_async_load_minimal")
@@ -978,10 +983,10 @@ self._bump_decode_row_epoch()
 return updated_uuids, updated_batch
 """).body)
     counts = _worker_method(worker, "_sync_decode_moe_rank_counts")
-    assert _calls(counts, "self._rank_sync_engine._sync_decode_moe_rank_counts") == [counts.body[0].value]
-    stores = "\n".join(f"self.{field} = outcome.{value}"
-                       for field, value in zip(_COUNT_STORES, _COUNT_OUTCOMES, strict=True))
-    _assert_statements(counts.body[1:], ast.parse(stores + "\nreturn outcome.max_batch_size").body)
+    (call,) = _calls(counts, "self._rank_sync_engine.sync_decode_moe_rank_counts")
+    (ret,) = counts.body
+    assert isinstance(ret, ast.Return) and ret.value is call
+    assert [ast.unparse(kw.value) for kw in call.keywords if kw.arg == "decode_state"] == ["self._decode_state"]
 
     for name, keyword, value in (
         ("_integrate_pending_async_load", "_finalize_async_load_minimal", "self._finalize_async_load_minimal"),
@@ -989,18 +994,14 @@ return updated_uuids, updated_batch
         ("_host_capacity_due_all_ranks", "_is_sequence_completed", "self._is_sequence_completed"),
     ):
         delegate = _worker_method(worker, name)
-        (call,) = _calls(delegate, f"engine.{name}")
+        (call,) = (_calls(delegate, f"engine.{name}")
+                   or _calls(delegate, f"self._kv_capacity_engine.{name}"))
         assert delegate.body[-1].value is call
         assert [ast.unparse(kw.value) for kw in call.keywords if kw.arg == keyword] == [value]
 
 
 class _PublicationWorker(_BoundaryWorker):
     _decode_row_epoch = 8
-
-    def __setattr__(self, name, value):
-        super().__setattr__(name, value)
-        if name in _COUNT_STORES:
-            self.events.append(name)
 
     def _bump_decode_row_epoch(self):
         self._decode_row_epoch += 1
@@ -1024,8 +1025,9 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
     channel = DecodeRoundAsyncChannel()
     channel.hold_async_load_tensors(old_holder)
     worker._async_dma = channel
-    object.__setattr__(worker, "_decode_local_count_tensor", torch.zeros(1, dtype=torch.int64))
-    object.__setattr__(worker, "_decode_all_rank_counts", torch.zeros(2, dtype=torch.int64))
+    worker._decode_state = DecodeRuntimeState()
+    worker._decode_state.decode_local_count_tensor = torch.zeros(1, dtype=torch.int64)
+    worker._decode_state.decode_all_rank_counts = torch.zeros(2, dtype=torch.int64)
     worker.query_book = {}
     worker.world_size = 2
     worker._decode_attn_tp_size = lambda: 1
@@ -1089,6 +1091,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
         rebuild_page_table=lambda ids: events.append(("rebuild page table", ids)),
         free_pages_for_sequences=lambda ids: events.append(("free pages", ids)),
     )
+    worker.seq_table = SimpleNamespace(local_to_uuid={}, uuid_to_local={})
     worker._local_indices_to_global_seq_ids = lambda rows: [50]
     worker_namespace = dict(
         dist=dist, logging=logging, phase_state=SimpleNamespace(bind_step=record_attention),
@@ -1115,6 +1118,10 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
         dist=dist, logging=logging, SeqEvent=SeqEvent, WaitOutcome=WaitOutcome,
         SequenceStatus=SequenceStatus, StatusEdge=StatusEdge, Transition=Transition,
         TransitionPlan=TransitionPlan, apply_or_raise=apply_or_raise,
+        IndexManager=SimpleNamespace(
+            local_indices_to_global_seq_ids=lambda request, rows: [50],
+        ),
+        IndexLookupRequest=lambda **kwargs: None,
         torch=SimpleNamespace(
             tensor=torch.tensor, int32=torch.int32,
             cuda=SimpleNamespace(synchronize=lambda device: events.append(("cuda.synchronize", device))),
@@ -1123,15 +1130,16 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
     if capacity_tree is None:
         capacity_tree = _tree(_CAPACITY_SOURCE)
     for name in ("_wait_pending_kv_append_tasks", "_integrate_pending_async_load",
-                 "_put_sequences_on_hold", "_host_capacity_due_all_ranks"):
+                 "_put_sequences_on_hold", "_host_capacity_due_all_ranks",
+                 "rebuild_page_table_for_batch"):
         _bind(worker._kv_capacity_engine, _CAPACITY_SOURCE,
               _method(capacity_tree, "KVCapacityEngine", name), capacity_namespace)
     if sync_tree is None:
         sync_tree = _tree(_RANK_SYNC_SOURCE)
     worker._rank_sync_engine = SimpleNamespace()
     _bind(worker._rank_sync_engine, _RANK_SYNC_SOURCE,
-          _method(sync_tree, "RankSyncEngine", "_sync_decode_moe_rank_counts"),
-          dict(torch=torch, dist=dist, MoeCountsOutcome=MoeCountsOutcome, BATCHGEN_MULTI_BATCH_DIAG=False))
+          _method(sync_tree, "RankSyncEngine", "sync_decode_moe_rank_counts"),
+          dict(torch=torch, dist=dist, logging=logging, BATCHGEN_MULTI_BATCH_DIAG=False))
 
     def transition(plan):
         assert [(t.uuid, t.to) for t in plan.transitions] == [
@@ -1165,9 +1173,10 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
 
     def rebuild_tokens(batch):
         assert batch is local_rows
-        assert worker._current_decode_local_batch_size == len(local_rows)
-        assert worker._current_decode_rank_token_counts is worker._decode_all_rank_counts
-        assert worker._current_decode_max_rank_batch_size == 1
+        state = worker._decode_state
+        assert state.current_decode_local_batch_size == len(local_rows)
+        assert state.current_decode_rank_token_counts is state.decode_all_rank_counts
+        assert state.current_decode_max_rank_batch_size == 1
         events.append("tokens")
         return tokens
 
@@ -1214,8 +1223,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
                 assert outcome.new_tokens is (tokens if rank == 0 else worker.input_tokens)
                 expected += ([("rebuild page table", [50]), "bind attention rows"] if rank == 0 else
                              ["bind attention rows", "clear page table"])
-                expected += ["dist.moe_counts", ("manager token unit", 1), ("manager counts", [1, 0]),
-                             *_COUNT_STORES]
+                expected += ["dist.moe_counts", ("manager token unit", 1), ("manager counts", [1, 0])]
                 if rank == 0:
                     expected.append("tokens")
                 expected += ["local vote", "dist.capacity_max"]
@@ -1320,20 +1328,19 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
     with pytest.raises(AssertionError):
         _assert_protocol_source(mutant_worker)
 
-    for left in range(len(_COUNT_STORES)):
-        for right in range(left + 1, len(_COUNT_STORES)):
-            mutant_worker = deepcopy(worker)
-            counts = _worker_method(mutant_worker, "_sync_decode_moe_rank_counts")
-            body = counts.body
-            body[left + 1], body[right + 1] = body[right + 1], body[left + 1]
-            with pytest.raises(AssertionError):
-                _assert_protocol_source(mutant_worker)
+    # Forwarding the sync without the single-owner decode state is rejected.
+    mutant_worker = deepcopy(worker)
+    counts = _worker_method(mutant_worker, "_sync_decode_moe_rank_counts")
+    (call,) = _calls(counts, "self._rank_sync_engine.sync_decode_moe_rank_counts")
+    call.keywords = [kw for kw in call.keywords if kw.arg != "decode_state"]
+    with pytest.raises(AssertionError):
+        _assert_protocol_source(mutant_worker)
 
     _assert_publications("retry", 0)
     for path, owner, name, drop, argument in (
         (_CAPACITY_SOURCE, "KVCapacityEngine", "_integrate_pending_async_load",
          "dist.barrier()", "capacity_tree"),
-        (_RANK_SYNC_SOURCE, "RankSyncEngine", "_sync_decode_moe_rank_counts",
+        (_RANK_SYNC_SOURCE, "RankSyncEngine", "sync_decode_moe_rank_counts",
          "dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)", "sync_tree"),
         (_CAPACITY_SOURCE, "KVCapacityEngine", "_host_capacity_due_all_ranks",
          "dist.all_reduce(flag, op=dist.ReduceOp.MAX)", "capacity_tree"),

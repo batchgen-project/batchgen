@@ -86,11 +86,18 @@ def _binding(namespace):
               and any(ast.unparse(target) == "self._rank_sync_engine"
                       for target in node.targets)]
     assert len(builds) == 1
-    init = ast.parse("def __init__(self):\n    self.pynccl_port_base = 21000").body[0]
-    init.body.append(copy.deepcopy(builds[0]))
-    names = {"_cohort_shutdown_probe", "set_cohort_shutdown_probe",
+    # Wave 2: the worker builds the engine eagerly in __init__ from ``args``;
+    # there is no lazy property bridge any more.
+    init = ast.parse("def __init__(self, args):\n    pass").body[0]
+    init.body = [copy.deepcopy(builds[0])]
+    names = {"set_cohort_shutdown_probe",
              "_cohort_shutdown_requested", "_ensure_pynccl_communicator",
              "_check_and_reinit_pynccl"}
+    # The probe is engine-owned state: the worker must not re-grow a
+    # ``_cohort_shutdown_probe`` mirror (property or method).
+    assert not any(isinstance(node, ast.FunctionDef)
+                   and node.name == "_cohort_shutdown_probe"
+                   for node in cls.body)
     members = [copy.deepcopy(node) for node in cls.body
                if isinstance(node, ast.FunctionDef) and node.name in names]
     cls.body = [init, *members]
@@ -156,17 +163,20 @@ def test_engine_reuses_comm_and_stores_port_range():
 def test_probe_property_covers_uninitialised_fixtures_and_keeps_identity():
     namespace = load_rank_sync({})
     worker_type = _binding(namespace)
-    worker = object.__new__(worker_type)
-    assert worker._cohort_shutdown_probe is None
-    probe = lambda: True
-    worker._cohort_shutdown_probe = probe
+    worker = worker_type(SimpleNamespace(pynccl_port_base=21000, pynccl_port_span=4))
     engine = worker._rank_sync_engine
-    assert worker._cohort_shutdown_probe is probe
+    # A freshly built worker is unarmed and holds no worker-side mirror.
+    assert engine._cohort_shutdown_probe_value is None
+    assert not hasattr(worker, "_cohort_shutdown_probe")
+    assert worker._cohort_shutdown_requested() is False
+    probe = lambda: True
+    worker.set_cohort_shutdown_probe(probe)
     assert engine._cohort_shutdown_probe_value is probe
     assert "_cohort_shutdown_probe" not in vars(worker)
+    assert not hasattr(worker, "_cohort_shutdown_probe")
     assert worker._cohort_shutdown_requested() is True
     worker.set_cohort_shutdown_probe(None)
-    assert worker._cohort_shutdown_probe is None
+    assert engine._cohort_shutdown_probe_value is None
     assert worker._rank_sync_engine is engine
     assert worker._cohort_shutdown_requested() is False
 

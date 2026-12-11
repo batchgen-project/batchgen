@@ -368,25 +368,17 @@ def test_each_module_has_only_its_named_write_surface():
             "mutates": {"new_tokens_pinned[].copy_()"},
         },
         "graph_runtime.py": {
-            "writes": {
-                "ctx._graph.cuda_graph_manager",
-                "ctx._graph.whole_model_bucketing",
-                "ctx._graph.whole_model_graph",
-                "ctx._graph.whole_model_segment",
-                "ctx._graph.whole_model_segment_name",
-            },
+            "writes": set(),
             "writes_via_local": set(),
             "mutates": set(),
         },
         "kv_capacity_engine.py": {
             "writes": {
-                "ctx.core_engine.gpu_paged_kv_manager",
-                "ctx.core_engine.gpu_paged_kv_manager_aux",
+                "core_engine.gpu_paged_kv_manager",
+                "core_engine.gpu_paged_kv_manager_aux",
             },
             "writes_via_local": set(),
-            "mutates": {
-                "pending_migrated_query_book.pop()",
-            },
+            "mutates": set(),
         },
         "prefill_engine.py": {
             # Prefill engine is stateless on self; its writes land on the wave,
@@ -414,7 +406,13 @@ def test_each_module_has_only_its_named_write_surface():
             "mutates": set(),
         },
         "rank_sync_engine.py": {
-            "writes": set(),
+            "writes": {
+                "decode_state.current_decode_local_batch_size",
+                "decode_state.current_decode_max_rank_batch_size",
+                "decode_state.current_decode_rank_token_counts",
+                "decode_state.decode_all_rank_counts",
+                "decode_state.decode_local_count_tensor",
+            },
             "writes_via_local": {
                 "pool.get_sequence()._rep_detected",
                 "pool.get_sequence().eos_reached",
@@ -424,10 +422,10 @@ def test_each_module_has_only_its_named_write_surface():
                 "pool.get_sequence().reentry_decoded_baseline",
                 "pool.get_sequence().total_decoded_before_eviction",
             },
-            "mutates": {"decode_local_count_tensor.fill_()"},
+            "mutates": {"decode_state.decode_local_count_tensor.fill_()"},
         },
         "replica_transport_engine.py": {
-            "writes": {"ctx.replica_block_cache[]"},
+            "writes": set(),
             "writes_via_local": set(), "mutates": set(),
         },
         "step_observability_engine.py": {
@@ -438,6 +436,7 @@ def test_each_module_has_only_its_named_write_surface():
             # The decode-graph release resets the graph-state object it is
             # handed; installing a decode watchdog starts it disabled.
             "writes": {
+                "graph.criticality_probe",
                 "graph.cuda_graph_manager",
                 "graph.decode_graph_captures",
                 "graph.whole_model_bucketing",

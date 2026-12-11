@@ -276,7 +276,9 @@ PINS = {
             "returns": None,
         },
     },
-    "batchgen/attention/mla/fa3_backend.py": {
+    # #655 moved act_quant to batchgen/quantization/act_quant.py; fa3_backend
+    # re-exports it, so the pin follows the definition.
+    "batchgen/quantization/act_quant.py": {
         "act_quant": {
             "kind": "function",
             "params": [
@@ -288,6 +290,8 @@ PINS = {
             ],
             "returns": "Tuple[torch.Tensor, torch.Tensor]",
         },
+    },
+    "batchgen/attention/mla/fa3_backend.py": {
         "mla_prefill_flashattention3": {
             "kind": "function",
             "params": ["self", "hidden_states", "attention_mask", "position_ids"],

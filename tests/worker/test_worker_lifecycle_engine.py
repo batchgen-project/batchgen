@@ -1,12 +1,13 @@
 """D5 ("engine builds, worker binds") battery for the worker lifecycle seam.
 
 Bucket A: the engine owns the watchdog handles and the startup-phase
-reporter; the worker bridges the three historical attribute spellings
-through properties. The bridge tests compile the property definitions from
-the worker's own source (the worker module cannot be imported on a CPU-only
-machine) and drive them against the real engine, in the three states the
-design names: no engine yet, direct assignment, and installation through
-the engine's own setter.
+reporter. Since the Wave 2 convergence the worker binds ONE engine in
+``__init__`` and keeps only thin same-name forwarders (the property bridges
+and the lazy engine build are deleted). The seam tests compile those
+forwarders from the worker's own source (the worker module cannot be
+imported on a CPU-only machine) and drive them against the real engine, in
+the states the design names: engine defaults, direct assignment on the
+engine, and installation through the engine's own setter.
 
 Bucket B/C: the plain functions are driven from their declared inputs, with
 no stand-in worker.
@@ -22,6 +23,7 @@ import pytest
 import torch
 
 from batchgen.worker.graph_runtime import GraphRuntime
+from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.startup_phases import (
     NULL_STARTUP_PHASE_REPORTER,
@@ -38,10 +40,7 @@ from batchgen.worker.worker_lifecycle_engine import (
 from tests.worker_method_source import load_worker_methods
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-WORKER_SRC = ROOT / "batchgen" / "batchgen_worker.py"
 ENGINE_SRC = ROOT / "batchgen" / "worker" / "worker_lifecycle_engine.py"
-
-BRIDGED = ("_watchdog", "_decode_watchdog")
 
 
 @pytest.fixture
@@ -133,7 +132,8 @@ def resident_weight_handoff():
             converted_ckpt_dir=None, max_input_length=8, max_decoding_length=8,
             skeleton_state_dict=skeleton, weights_storage=storage, shm_name="weights",
             tensor_meta_shm_name="metadata", kv_dtype="bfloat16", dist_init_addr=None,
-            gpu_arch=None, host_paged_kv_worker_view=None, enable_prepack=False,
+            gpu_arch=None, enable_prepack=False,
+            _kv_state=KVCapacityState(),
             _graph=SimpleNamespace(adopt_adapter=no_op),
             _traj=SimpleNamespace(bind_parallel_manager=no_op),
             _check_planned_server_layout=no_op, _resolve_server_layout=no_op,
@@ -228,41 +228,20 @@ def test_engine_file_never_names_self_or_worker():
                 ), f"self rebinding at line {node.lineno}"
 
 
-def _host_class(extra=()):
-    """The worker's three property bridges, compiled from its real source.
+def _host(engine, *names):
+    """A stand-in worker carrying the bound engine and real worker forwarders.
 
-    ``extra`` names further worker methods to carry over verbatim (the
-    decode-watchdog ops, which act on the handle through the bridge).
+    The Wave 2 convergence deleted the property bridges and the lazy engine
+    build: the worker binds ``self._worker_lifecycle_engine`` once in
+    ``__init__`` and keeps thin same-name forwarders. Each named forwarder is
+    compiled from the worker's real source and bound to the stand-in, so the
+    test fails the moment a forwarder stops reaching the owning engine.
     """
-    tree = ast.parse(WORKER_SRC.read_text())
-    cls = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-    wanted = set(BRIDGED) | set(extra) | {"_ensure_lifecycle_engine"}
-    defs = [
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in wanted
-    ]
-    # One getter and one setter per bridged attribute, plus _ensure_lifecycle_engine and extras.
-    assert len(defs) == 2 * len(BRIDGED) + 1 + len(extra), [d.name for d in defs]
-    module = ast.Module(
-        body=[
-            ast.ClassDef(
-                name="Host", bases=[], keywords=[], body=defs, decorator_list=[]
-            )
-        ],
-        type_ignores=[],
-    )
-    namespace = {
-        "NULL_STARTUP_PHASE_REPORTER": NULL_STARTUP_PHASE_REPORTER,
-        "WorkerLifecycleEngine": WorkerLifecycleEngine,
-    }
-    exec(compile(ast.fix_missing_locations(module), str(WORKER_SRC), "exec"), namespace)
-    return namespace["Host"]
+    methods = load_worker_methods(names, {})
+    host = SimpleNamespace(_worker_lifecycle_engine=engine)
+    for name in names:
+        setattr(host, name, methods[name].__get__(host))
+    return host
 
 
 class _Watchdog:
@@ -294,36 +273,37 @@ class _Watchdog:
 
 
 # --------------------------------------------------------------------------- #
-# Bucket A: the property bridge, in its three states
+# Bucket A: the engine-owned handles, in their three states
 # --------------------------------------------------------------------------- #
 
 
 def test_without_an_engine_the_bridge_reads_the_historical_defaults():
-    host = _host_class()()
-    assert host._watchdog is None
-    assert host._decode_watchdog is None
+    # The engine is the single owner now; its defaults ARE the historical
+    # worker defaults the deleted bridge used to synthesize.
+    engine = WorkerLifecycleEngine()
+    assert engine._watchdog is None
+    assert engine._decode_watchdog is None
     # The reporter's default on the engine is the null reporter, not None:
     # a worker no server is watching still reports (and validates).
-    assert WorkerLifecycleEngine()._startup_phase_reporter is NULL_STARTUP_PHASE_REPORTER
+    assert engine._startup_phase_reporter is NULL_STARTUP_PHASE_REPORTER
 
 
 def test_direct_assignment_lazily_builds_the_engine_and_reads_back():
-    host = _host_class()()
+    # The lazy build is deleted with the bridge: the worker binds one engine
+    # in __init__. A fixture's direct store now targets the engine, and keeps
+    # the raw read-write semantics the bridge used to preserve.
+    engine = WorkerLifecycleEngine()
     sentinel = _Watchdog()
-    host._watchdog = sentinel
-    engine = host._worker_lifecycle_engine
-    assert isinstance(engine, WorkerLifecycleEngine)
+    engine._watchdog = sentinel
     assert engine._watchdog is sentinel
-    assert host._watchdog is sentinel
 
     decode = _Watchdog()
     decode.is_active = True
-    host._decode_watchdog = decode
+    engine._decode_watchdog = decode
     # Direct assignment is a plain store: unlike set_decode_watchdog it does
     # NOT change activation (test fixtures rely on the raw semantics).
     assert decode.is_active is True
-    assert host._decode_watchdog is decode
-    assert host._worker_lifecycle_engine is engine  # one engine, reused
+    assert engine._decode_watchdog is decode
 
     reporter = object()
     engine.set_startup_phase_reporter(reporter=reporter)
@@ -331,29 +311,32 @@ def test_direct_assignment_lazily_builds_the_engine_and_reads_back():
 
 
 def test_the_engine_setter_and_the_bridge_see_one_state():
-    host = _host_class()()
-    host._worker_lifecycle_engine = engine = WorkerLifecycleEngine()
+    # The worker's pinned set_watchdog/set_decode_watchdog forwarders (real
+    # source) and the engine see one state: the engine-owned handles.
+    engine = WorkerLifecycleEngine()
+    host = _host(engine, "set_watchdog", "set_decode_watchdog")
     run = _Watchdog()
-    engine.set_watchdog(watchdog=run)
-    assert host._watchdog is run
+    host.set_watchdog(run)
+    assert engine._watchdog is run
 
     decode = _Watchdog()
     decode.is_active = True
-    engine.set_decode_watchdog(watchdog=decode)
+    host.set_decode_watchdog(decode)
     # Installed disabled: only decode loops enable it.
     assert decode.is_active is False
-    assert host._decode_watchdog is decode
+    assert engine._decode_watchdog is decode
 
 
 def test_the_decode_watchdog_counts_only_between_enable_and_disable():
-    # The worker's own enable/disable/feed act on the engine-owned handle
-    # through the property bridge; the ops are compiled from the real source.
-    host = _host_class(extra=(
+    # The worker's own enable/disable/feed forwarders act on the engine-owned
+    # handle; the ops are compiled from the real source.
+    engine = WorkerLifecycleEngine()
+    host = _host(
+        engine,
         "feed_decode_watchdog",
         "enable_decode_watchdog",
         "disable_decode_watchdog",
-    ))()
-    host._worker_lifecycle_engine = engine = WorkerLifecycleEngine()
+    )
     # No handle installed: every operation is a no-op.
     engine.feed_watchdog()
     host.feed_decode_watchdog()

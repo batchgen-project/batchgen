@@ -419,10 +419,16 @@ def test_plan_stamp_is_rank0_only_and_absent_without_new_rows(caplog):
 
 
 def _summary_worker(seqs, G, world_size=8):
+    # Wave 2 convergence: the group uuids live on the DecodeRuntimeState
+    # owner, which the summary reads as ``self._decode_state.group_uuids``.
+    decode_state = DecodeRuntimeState()
+    decode_state.update_batch_sizing(
+        group_uuids={seq.uuid for seq in seqs} | {"rejected"},
+    )
     worker = SimpleNamespace(
         world_size=world_size,
         global_batch=_Batch(seqs),
-        _group_uuids={seq.uuid for seq in seqs} | {"rejected"},
+        _decode_state=decode_state,
         _decode_attn_tp_size=lambda: G,
     )
     for name, method in _worker_methods("_group_decode_rows_summary").items():

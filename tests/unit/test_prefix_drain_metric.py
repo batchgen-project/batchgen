@@ -121,7 +121,8 @@ class _Worker:
         attach_prefix_state(self)
         self._prefix.prefix_drain_metric_emitted = False
         self.global_batch = SequenceBatch()
-        self._group_uuids = set()
+        from batchgen.worker.decode_state import DecodeRuntimeState
+        self._decode_state = DecodeRuntimeState()
         attach_identity(self, rank=self.rank, world_size=self.world_size,
                         local_world_size=self.world_size)
         self.query_book = {}

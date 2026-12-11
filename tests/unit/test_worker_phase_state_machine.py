@@ -114,11 +114,11 @@ def _worker(manager, events):
     cls = _isolated_worker_class()
     worker = cls()
     worker.rank = 0
-    worker._live_phase_key = None
-    worker._kept_phase_keys = {}
+    worker._phase_runtime.live_phase_key = None
+    worker._phase_runtime.kept_phase_keys = {}
     # The prefill MoE mode the server was started in (see _server_worker
     # for resolution from a manager).
-    worker._server_prefill_moe_mode_resolved = ("streamed",)
+    worker._phase_runtime.server_prefill_moe_mode_resolved = ("streamed",)
     worker.parallel_manager = manager
     worker.args = SimpleNamespace(persistent_phase_instances=False)
     worker._streamed_sp8_h2d_installed = False
@@ -205,7 +205,7 @@ def _server_worker(*, resident_cap=RESIDENT_CAP, manager=None):
     if manager is not None:
         manager.events = events
     worker.rank = 0
-    worker._server_prefill_moe_mode_resolved = None
+    worker._phase_runtime.server_prefill_moe_mode_resolved = None
     worker._prefill_wave_uuids = None
     worker._sequences = {}
     worker.global_batch = SimpleNamespace(
@@ -264,7 +264,7 @@ def test_same_key_runs_no_transition_work():
     key = PhaseKey("prefill", "streamed")
     manager = _Manager(events, {"prefill": True})
     worker = _worker(manager, events)
-    worker._live_phase_key = key
+    worker._phase_runtime.live_phase_key = key
 
     assert worker._transition_phase(key) == (False, False)
     assert events == []
@@ -274,8 +274,8 @@ def test_key_change_exits_before_entering():
     events = []
     manager = _Manager(events, {"prefill": True, "decode": True})
     worker = _worker(manager, events)
-    worker._live_phase_key = PhaseKey("prefill", "streamed")
-    worker._kept_phase_keys = {
+    worker._phase_runtime.live_phase_key = PhaseKey("prefill", "streamed")
+    worker._phase_runtime.kept_phase_keys = {
         "prefill": PhaseKey("prefill", "streamed"),
         "decode": PhaseKey("decode", "streamed"),
     }
@@ -300,8 +300,8 @@ def test_prefill_retire_retires_the_kept_decode_instance_with_it():
     events = []
     manager = _Manager(events, {"prefill": False, "decode": True})
     worker = _worker(manager, events)
-    worker._live_phase_key = PhaseKey("prefill", "streamed")
-    worker._kept_phase_keys = {"decode": PhaseKey("decode", "streamed")}
+    worker._phase_runtime.live_phase_key = PhaseKey("prefill", "streamed")
+    worker._phase_runtime.kept_phase_keys = {"decode": PhaseKey("decode", "streamed")}
 
     changed, resumed = worker._transition_phase(
         PhaseKey("decode", "streamed"), comm="comm", max_num_seq=16
@@ -326,8 +326,8 @@ def test_decode_entry_is_not_a_resume_when_no_decode_instance_survives_the_exit(
     manager = _RetiringManager(events, {"decode": True})
     worker = _worker(manager, events)
     live = PhaseKey("decode", "streamed")
-    worker._live_phase_key = live
-    worker._kept_phase_keys = {"decode": live}
+    worker._phase_runtime.live_phase_key = live
+    worker._phase_runtime.kept_phase_keys = {"decode": live}
 
     # A profile-override change retires the live decode instance (the mode
     # itself can never change inside a server); the entry rebuilds.
@@ -341,8 +341,8 @@ def test_decode_entry_is_not_a_resume_when_no_decode_instance_survives_the_exit(
     events.clear()
     manager = _Manager(events, {"prefill": True, "decode": False})
     worker = _worker(manager, events)
-    worker._live_phase_key = PhaseKey("prefill", "streamed")
-    worker._kept_phase_keys = {"prefill": PhaseKey("prefill", "streamed")}
+    worker._phase_runtime.live_phase_key = PhaseKey("prefill", "streamed")
+    worker._phase_runtime.kept_phase_keys = {"prefill": PhaseKey("prefill", "streamed")}
     assert worker._transition_phase(
         PhaseKey("decode", "streamed"), comm="comm", max_num_seq=16
     ) == (True, False)
@@ -352,7 +352,7 @@ def test_unheld_outgoing_instance_uses_retire_mechanics():
     events = []
     manager = _Manager(events, {"decode": False})
     worker = _worker(manager, events)
-    worker._live_phase_key = PhaseKey("decode", "streamed")
+    worker._phase_runtime.live_phase_key = PhaseKey("decode", "streamed")
 
     worker._transition_phase(PhaseKey("prefill", "streamed"))
 
@@ -368,7 +368,7 @@ def test_suspended_decode_releases_pool_pages_before_manager_exit():
     events = []
     manager = _Manager(events, {"decode": True})
     worker = _worker(manager, events)
-    worker._live_phase_key = PhaseKey("decode", "streamed")
+    worker._phase_runtime.live_phase_key = PhaseKey("decode", "streamed")
 
     worker._transition_phase(PhaseKey("prefill", "streamed"))
 
@@ -383,7 +383,7 @@ def test_persistent_suspended_decode_keeps_kv_buffers():
     manager = _Manager(events, {"decode": True})
     worker = _worker(manager, events)
     worker.args.persistent_phase_instances = True
-    worker._live_phase_key = PhaseKey("decode", "streamed")
+    worker._phase_runtime.live_phase_key = PhaseKey("decode", "streamed")
 
     worker._transition_phase(PhaseKey("prefill", "streamed"))
 
@@ -403,8 +403,8 @@ def test_prepare_phase_exit_orders_cleanup_before_manager_exit_and_resets_only_f
     events = []
     manager = _Manager(events, {"prefill": True, "decode": True})
     worker = _worker(manager, events)
-    worker._live_phase_key = PhaseKey("prefill", "streamed")
-    worker._kept_phase_keys = _BOTH_KEPT_STREAMED.copy()
+    worker._phase_runtime.live_phase_key = PhaseKey("prefill", "streamed")
+    worker._phase_runtime.kept_phase_keys = _BOTH_KEPT_STREAMED.copy()
 
     worker._transition_phase(PhaseKey("decode", "streamed"))
 
@@ -416,16 +416,16 @@ def test_prepare_phase_exit_orders_cleanup_before_manager_exit_and_resets_only_f
     manager = _Manager(events, {"prefill": True, "decode": True})
     worker = _worker(manager, events)
     worker._streamed_sp8_h2d_installed = True
-    worker._live_phase_key = PhaseKey("prefill", "streamed")
-    worker._kept_phase_keys = _BOTH_KEPT_STREAMED.copy()
+    worker._phase_runtime.live_phase_key = PhaseKey("prefill", "streamed")
+    worker._phase_runtime.kept_phase_keys = _BOTH_KEPT_STREAMED.copy()
     worker._transition_phase(PhaseKey("decode", "streamed"))
     assert "reset_decode" not in events
 
     events = []
     manager = _Manager(events, {"prefill": True, "decode": True})
     worker = _worker(manager, events)
-    worker._live_phase_key = PhaseKey("decode", "streamed")
-    worker._kept_phase_keys = _BOTH_KEPT_STREAMED.copy()
+    worker._phase_runtime.live_phase_key = PhaseKey("decode", "streamed")
+    worker._phase_runtime.kept_phase_keys = _BOTH_KEPT_STREAMED.copy()
     worker._transition_phase(PhaseKey("prefill", "streamed"))
     assert "reset_decode" not in events
 
@@ -495,15 +495,15 @@ def test_phase_enter_refuses_a_key_with_another_mode_and_names_both():
     manager = _Manager(events, {"prefill": True, "decode": True})
     worker = _worker(manager, events)
     live = PhaseKey("decode", "streamed")
-    worker._live_phase_key = live
-    worker._kept_phase_keys = {"decode": live}
+    worker._phase_runtime.live_phase_key = live
+    worker._phase_runtime.kept_phase_keys = {"decode": live}
     with pytest.raises(
         RuntimeError, match="'resident_ep', but this server runs 'streamed'"
     ):
         worker._transition_phase(PhaseKey("prefill", "resident_ep"))
     # Refused before the live phase is left: nothing exited or entered.
     assert events == []
-    assert worker._live_phase_key == live
+    assert worker._phase_runtime.live_phase_key == live
     with pytest.raises(RuntimeError, match="no wave changes it"):
         worker._transition_phase(PhaseKey("decode", None))
 
@@ -952,7 +952,7 @@ def _k3_start(worker):
     )
     mode = worker._server_prefill_moe_mode()
     worker.parallel_manager.set_prefill_moe_mode(mode)
-    worker._phase_profile_overrides = ()
+    worker._phase_runtime.phase_profile_overrides = ()
     worker._transition_phase(PhaseKey("prefill", mode, ()))
     _assert_no_state_outlives_its_model(worker)
 
@@ -1018,7 +1018,7 @@ def test_k3_profile_key_change_after_decode_cycles_retires_every_kept_instance()
     assert manager.builds == 2
     assert events.count("deep_free") == 1
     assert ("model_prefill", 2, "streamed_sp8") in events
-    assert worker._kept_phase_keys == {"prefill": key}
+    assert worker._phase_runtime.kept_phase_keys == {"prefill": key}
     assert not manager.holds_instance("decode")
     _assert_freed(first_model)
 
@@ -1074,7 +1074,7 @@ def test_k3_wave_after_a_failed_transition_enters_cleanly():
         _run_prefill_wave(worker, PROFILE_ON)
     # The decode phase was left and retired before the build failed: nothing
     # is live and nothing is kept.
-    assert worker._live_phase_key is None
+    assert worker._phase_runtime.live_phase_key is None
     assert not manager.holds_instance("prefill")
     assert not manager.holds_instance("decode")
     exits_before = events.count("weight_close")
@@ -1102,8 +1102,8 @@ def test_retire_retires_every_kept_instance_under_its_own_key_before_deep_free()
     worker = _worker(manager, events)
     old_prefill = PhaseKey("prefill", "streamed", (("k3_prefill_profile", False),))
     live = PhaseKey("decode", "streamed", (("k3_prefill_profile", False),))
-    worker._live_phase_key = live
-    worker._kept_phase_keys = {"prefill": old_prefill, "decode": live}
+    worker._phase_runtime.live_phase_key = live
+    worker._phase_runtime.kept_phase_keys = {"prefill": old_prefill, "decode": live}
 
     desired = PhaseKey("prefill", "streamed", (("k3_prefill_profile", True),))
     worker._transition_phase(desired)
@@ -1113,7 +1113,7 @@ def test_retire_retires_every_kept_instance_under_its_own_key_before_deep_free()
     assert live_exit < kept_exit < events.index("deep_free") < events.index(
         ("enter", "prefill", None, None)
     )
-    assert worker._live_phase_key == desired
+    assert worker._phase_runtime.live_phase_key == desired
 
 
 def test_a_kept_incoming_instance_under_another_key_is_refused_by_name():
@@ -1124,8 +1124,8 @@ def test_a_kept_incoming_instance_under_another_key_is_refused_by_name():
     manager = _Manager(events, {"prefill": True, "decode": True})
     worker = _worker(manager, events)
     live = PhaseKey("decode", "streamed")
-    worker._live_phase_key = live
-    worker._kept_phase_keys = {
+    worker._phase_runtime.live_phase_key = live
+    worker._phase_runtime.kept_phase_keys = {
         "prefill": PhaseKey("prefill", "streamed", (("k3_prefill_profile", True),)),
         "decode": live,
     }
@@ -1152,8 +1152,8 @@ def test_a_retire_that_keeps_its_instance_is_refused():
     manager = _StickyManager(events, {"prefill": True})
     worker = _worker(manager, events)
     live = PhaseKey("prefill", "streamed")
-    worker._live_phase_key = live
-    worker._kept_phase_keys = {"prefill": live}
+    worker._phase_runtime.live_phase_key = live
+    worker._phase_runtime.kept_phase_keys = {"prefill": live}
     with pytest.raises(RuntimeError, match="still holds a prefill instance"):
         worker._transition_phase(PhaseKey("prefill", "streamed", (("k3_prefill_profile", True),)))
     assert "deep_free" not in events
@@ -1175,8 +1175,8 @@ def test_a_failed_kept_retire_keeps_the_worker_key_recorded():
     worker = _worker(manager, events)
     live = PhaseKey("decode", "streamed")
     kept_prefill = PhaseKey("prefill", "streamed")
-    worker._live_phase_key = live
-    worker._kept_phase_keys = {"prefill": kept_prefill, "decode": live}
+    worker._phase_runtime.live_phase_key = live
+    worker._phase_runtime.kept_phase_keys = {"prefill": kept_prefill, "decode": live}
 
     # A profile change retires the live decode instance; retiring the kept
     # prefill instance then fails.
@@ -1184,5 +1184,5 @@ def test_a_failed_kept_retire_keeps_the_worker_key_recorded():
         worker._transition_phase(
             PhaseKey("decode", "streamed", (("k3_prefill_profile", True),))
         )
-    assert worker._kept_phase_keys.get("prefill") == kept_prefill
+    assert worker._phase_runtime.kept_phase_keys.get("prefill") == kept_prefill
     assert manager.holds_instance("prefill")

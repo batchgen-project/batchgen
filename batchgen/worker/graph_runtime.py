@@ -79,15 +79,18 @@ from batchgen.cuda_graph.adapter import CaptureSetupContext
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
 from batchgen.worker.decode_state import DecodeRuntimeState
 
+_UNSET: Any = object()
+
 
 class GraphRuntime:
     """The worker's decode-graph state machine, as owned state.
 
     ``decode_graph_captures`` is the capture-once guard of a reused decode
     instance. It is reset to 0, together with the captured-graph fields, by
-    the worker's ``_release_decode_graph_state``, which the deep free calls
-    only when the decode instance is NOT held; a held instance keeps all of
-    its graph state, the counter included, across the deep free.
+    ``worker_lifecycle_engine.release_decode_graph_state``, which the deep
+    free calls unconditionally; the deep free refuses to run while the decode
+    instance is held, so a held instance keeps all of its graph state, the
+    counter included.
     """
 
     __slots__ = (
@@ -141,18 +144,19 @@ class GraphRuntime:
     def update_graph_state(
         self,
         *,
-        criticality_probe: Optional[Any] = None,
-        criticality_probe_recapture: Optional[bool] = None,
-        criticality_probe_request: Optional[Any] = None,
-        decode_graph_ladder_logged: Optional[bool] = None,
+        criticality_probe: Any = _UNSET,
+        criticality_probe_recapture: Any = _UNSET,
+        criticality_probe_request: Any = _UNSET,
+        decode_graph_ladder_logged: Any = _UNSET,
     ) -> None:
-        if criticality_probe is not None:
+        """Write any subset of the probe/ladder fields; ``None`` is a value."""
+        if criticality_probe is not _UNSET:
             self.criticality_probe = criticality_probe
-        if criticality_probe_recapture is not None:
+        if criticality_probe_recapture is not _UNSET:
             self.criticality_probe_recapture = bool(criticality_probe_recapture)
-        if criticality_probe_request is not None:
+        if criticality_probe_request is not _UNSET:
             self.criticality_probe_request = criticality_probe_request
-        if decode_graph_ladder_logged is not None:
+        if decode_graph_ladder_logged is not _UNSET:
             self.decode_graph_ladder_logged = bool(decode_graph_ladder_logged)
 
     # ------------------------------------------------------------------ #

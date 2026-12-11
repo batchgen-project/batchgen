@@ -5,72 +5,21 @@ MODULE_CONTRACT = {
         "BatchGenWorker.DECISION_INTERVAL",
         "BatchGenWorker._admission_queue",
         "BatchGenWorker._async_dma",
-        "BatchGenWorker._aux_layers_with_slots_cache",
-        "BatchGenWorker._batch_logprobs",
-        "BatchGenWorker._boundary_count",
         "BatchGenWorker._buffer_pool",
         "BatchGenWorker._buffer_pool_generation",
-        "BatchGenWorker._cohort_shutdown_observed",
-        "BatchGenWorker._core_initialized",
-        "BatchGenWorker._criticality_probe",
-        "BatchGenWorker._criticality_probe_recapture",
-        "BatchGenWorker._criticality_probe_request",
         "BatchGenWorker._cross_transport",
-        "BatchGenWorker._cumulative_boundary_ms",
-        "BatchGenWorker._cumulative_decode_boundaries",
-        "BatchGenWorker._cumulative_decode_iterations",
-        "BatchGenWorker._cumulative_forward_ms",
-        "BatchGenWorker._current_decode_local_batch_size",
-        "BatchGenWorker._current_decode_max_rank_batch_size",
-        "BatchGenWorker._current_decode_rank_token_counts",
         "BatchGenWorker._debug_state",
         "BatchGenWorker._debug_state_logged_generation",
         "BatchGenWorker._debug_state_values",
-        "BatchGenWorker._decode_all_rank_counts",
-        "BatchGenWorker._decode_cache_seqlens_cpu_staging",
-        "BatchGenWorker._decode_cache_seqlens_i32",
-        "BatchGenWorker._decode_graph_ladder_logged",
-        "BatchGenWorker._decode_group_idx",
-        "BatchGenWorker._decode_local_count_tensor",
-        "BatchGenWorker._decode_metadata_batch_key",
-        "BatchGenWorker._decode_metadata_cpu_seqlens",
-        "BatchGenWorker._decode_metadata_staging_event",
-        "BatchGenWorker._decode_padding_bsz",
-        "BatchGenWorker._decode_position_ids_i64",
-        "BatchGenWorker._decode_profile_capture",
-        "BatchGenWorker._decode_tokens_unread",
-        "BatchGenWorker._deferred_kv_batch",
-        "BatchGenWorker._deferred_kv_entries",
-        "BatchGenWorker._deferred_kv_entries_aux",
-        "BatchGenWorker._deferred_kv_worker_view",
-        "BatchGenWorker._deferred_kv_worker_view_aux",
-        "BatchGenWorker._deployment_length_verified",
-        "BatchGenWorker._gpu_kv_cached_pool_gb",
-        "BatchGenWorker._gpu_kv_pool_created",
-        "BatchGenWorker._gpu_kv_sizing_provisional",
+        "BatchGenWorker._decode_state",
         "BatchGenWorker._graph",
-        "BatchGenWorker._group_uuids",
-        "BatchGenWorker._host_kv_page_bytes_all_layers",
-        "BatchGenWorker._host_kv_page_stats",
-        "BatchGenWorker._host_kv_page_tokens",
         "BatchGenWorker._input_ids_pool_size_gb",
         "BatchGenWorker._kda_record_map_memfd_identity",
-        "BatchGenWorker._kept_phase_keys",
         "BatchGenWorker._kv_capacity_engine",
-        "BatchGenWorker._live_phase_key",
-        "BatchGenWorker._logged_migration_skip_tp",
-        "BatchGenWorker._logged_sampling",
+        "BatchGenWorker._kv_state",
         "BatchGenWorker._max_pool_size",
-        "BatchGenWorker._migrated_sequences",
         "BatchGenWorker._pending_debug_state",
-        "BatchGenWorker._pending_migrated_query_book",
-        "BatchGenWorker._phase",
-        "BatchGenWorker._phase_k3_prefill_profile",
-        "BatchGenWorker._phase_mem_switch_index",
-        "BatchGenWorker._phase_prefill_debug",
-        "BatchGenWorker._phase_profile_overrides",
         "BatchGenWorker._phase_runtime",
-        "BatchGenWorker._pre_readiness_startup_completed",
         "BatchGenWorker._prefill_admission_live",
         "BatchGenWorker._prefill_admission_selection",
         "BatchGenWorker._prefill_admission_state",
@@ -84,6 +33,7 @@ MODULE_CONTRACT = {
         "BatchGenWorker._prefill_prefix_kv_budget_bytes",
         "BatchGenWorker._prefill_progress_guard",
         "BatchGenWorker._prefill_reservation_outcome",
+        "BatchGenWorker._prefill_state",
         "BatchGenWorker._prefill_wave_debug",
         "BatchGenWorker._prefill_wave_ordinal",
         "BatchGenWorker._prefill_wave_uuids",
@@ -93,26 +43,15 @@ MODULE_CONTRACT = {
         "BatchGenWorker._query_book_shm_prefix",
         "BatchGenWorker._rank_sync_engine",
         "BatchGenWorker._rejected_sequences",
-        "BatchGenWorker._replica_block_cache",
-        "BatchGenWorker._replica_plan_installed",
         "BatchGenWorker._response_queue",
         "BatchGenWorker._retired_buffer_pools",
-        "BatchGenWorker._sequences_with_gpu_kv",
-        "BatchGenWorker._server_layout",
-        "BatchGenWorker._server_prefill_moe_mode_resolved",
-        "BatchGenWorker._shutdown_requested",
-        "BatchGenWorker._step_counters",
         "BatchGenWorker._step_observability_engine",
         "BatchGenWorker._stop_token_ids",
         "BatchGenWorker._streamed_sp8_h2d_installed",
         "BatchGenWorker._streamed_sp8_weight_copy_fingerprint",
-        "BatchGenWorker._timing_logged",
         "BatchGenWorker._traj",
-        "BatchGenWorker._watermark_check_counter",
         "BatchGenWorker._weight_passes",
         "BatchGenWorker._worker_lifecycle_engine",
-        "BatchGenWorker.adaptive_chunk_sizer",
-        "BatchGenWorker.comm",
         "BatchGenWorker.core_engine",
         "BatchGenWorker.device",
         "BatchGenWorker.enable_prepack",
@@ -120,12 +59,6 @@ MODULE_CONTRACT = {
         "BatchGenWorker.eos_token_id",
         "BatchGenWorker.eos_token_ids",
         "BatchGenWorker.global_batch",
-        "BatchGenWorker.global_host_kv_cache_size_gb",
-        "BatchGenWorker.gpu_kv_cache_size_gb",
-        "BatchGenWorker.gpu_paged_kv_cache_manager",
-        "BatchGenWorker.host_kv_cache_size",
-        "BatchGenWorker.host_paged_kv_worker_view",
-        "BatchGenWorker.host_paged_kv_worker_view_aux",
         "BatchGenWorker.initializer",
         "BatchGenWorker.input_arguments",
         "BatchGenWorker.loaded_model_config",
@@ -136,7 +69,6 @@ MODULE_CONTRACT = {
         "BatchGenWorker.model_config",
         "BatchGenWorker.model_context_length",
         "BatchGenWorker.num_global_queries",
-        "BatchGenWorker.num_k_storage_tokens",
         "BatchGenWorker.num_local_queries",
         "BatchGenWorker.pad_token_id",
         "BatchGenWorker.parallel_manager",
@@ -145,22 +77,12 @@ MODULE_CONTRACT = {
         "BatchGenWorker.prefix_cache_debug_stats",
         "BatchGenWorker.rank_ctx",
         "BatchGenWorker.seq_table",
-        "BatchGenWorker.server_config",
         "BatchGenWorker.shared_prefix_admission",
-        "BatchGenWorker._startup_probe",
-        "BatchGenWorker.token_k_cache_byte_size",
         "BatchGenWorker.tokenizer",
         "BatchGenWorker.torch_device",
-        "BatchGenWorker.weight_copy_task",
         "QueryBookBufferPool.decoded_tokens_buffer",
         "QueryBookBufferPool.input_ids_buffer",
         "QueryBookBufferPool.input_ids_memfd",
-        "_WeightPasses._carried",
-        "_WeightPasses._carried_produce_only",
-        "_WeightPasses._current",
-        "_WeightPasses._phase",
-        "_WeightPasses.end_delay_s",
-        "_WeightPasses.totals",
     ),
     "allowed_collaborators": (
         "batchgen.composition_root",
@@ -218,6 +140,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.decode",
         "batchgen.worker.decode_engine",
         "batchgen.worker.decode_profile",
+        "batchgen.worker.decode_state",
         "batchgen.worker.deferred_readback",
         "batchgen.worker.gpu_residency",
         "batchgen.worker.graph_runtime",
@@ -225,6 +148,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.indexing",
         "batchgen.worker.kda_lifecycle",
         "batchgen.worker.kv_capacity_engine",
+        "batchgen.worker.kv_capacity_state",
         "batchgen.worker.kv_manager",
         "batchgen.worker.kv_migration_types",
         "batchgen.worker.kv_plan",
@@ -233,6 +157,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.prefill",
         "batchgen.worker.prefill_engine",
         "batchgen.worker.prefill_mirror",
+        "batchgen.worker.prefill_state",
         "batchgen.worker.prefix_reuse_state",
         "batchgen.worker.rank_context",
         "batchgen.worker.rank_sync_engine",
@@ -248,6 +173,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.sync",
         "batchgen.worker.token_logprobs",
         "batchgen.worker.trajectory_store",
+        "batchgen.worker.weight_passes",
         "batchgen.worker.worker_lifecycle_engine",
         "batchgen_kernels.post_readiness",
     ),
@@ -472,12 +398,10 @@ from batchgen.worker.async_dma_channel import (
     DecodeRoundAsyncChannel,
     quiesce_decode_for_cohort_shutdown,
 )
-from batchgen.worker.rank_sync_engine import (
-    CommunicatorContext,
-    PrefillMoeContext,
-    QuiesceContext,
-    RankSyncEngine,
-)
+from batchgen.worker.rank_sync_engine import RankSyncEngine
+from batchgen.worker.kv_capacity_state import KVCapacityState
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.prefill_state import PrefillRuntimeState
 
 
 from batchgen.worker.node_memory_allocator import (
@@ -659,195 +583,8 @@ ENABLE_DECODE_PREEMPTION = os.environ.get('BATCHGEN_ENABLE_DECODE_PREEMPTION', '
 # Note: Generic Scheduler removed - config is now created by model-specific Planner in initializer
 
 
-class _WeightPasses:
-	"""Runs every model forward that can consume streamed weights inside one
-	weight pass of the core engine.
-
-	A weight pass is one traversal of every installed weight-copy list, i.e.
-	one forward; ``get_weights`` fails outside one. Inside ``scope()``,
-	``begin()`` arms the pass of the forward about to run and ``end()`` closes
-	it once that forward has consumed its modules. ``begin(carry=True)`` also
-	arms the pass of the forward that follows, so the producer can continue
-	into its first layers while this one finishes; the next ``begin()`` takes
-	that pass instead of arming one. Leaving the scope normally cancels and
-	ends a carried pass whose forward will not run. Leaving it by an
-	exception aborts every open pass instead: ending one waits for the
-	producer to drain it, which a sibling rank stuck in a collective can
-	stall until the engine's stall timeout. Either way no pass crosses a phase
-	boundary. Pass 0 means nothing is installed and costs no engine call.
-	"""
-
-	_COUNTED = ("copied", "skipped", "released_on_landing")
-
-	def __init__(self, core_engine, rank):
-		self._core_engine = core_engine
-		self._rank = rank
-		self._phase = None
-		self._current = None
-		self._carried = None
-		self._carried_produce_only = False
-		# Debug skew (debug_state.weight_pass_end_delay): this
-		# rank sleeps before closing each prefill pass, so its siblings run
-		# ahead exactly where a per-rank stop used to strand the node daemon.
-		self.end_delay_s = 0.0
-		# Summed end_weight_pass reports of the current (or last) scope.
-		self.totals = self._empty_totals()
-
-	@classmethod
-	def _empty_totals(cls):
-		totals = {name: {} for name in cls._COUNTED}
-		totals["passes"] = 0
-		totals["carried"] = 0
-		return totals
-
-	@classmethod
-	def _describe(cls, record):
-		def per_type(counts):
-			return ",".join(
-				f"{name}:{int(counts[name])}" for name in sorted(counts)
-			) or "-"
-
-		return " ".join(
-			[f"{name}={per_type(record[name])}" for name in cls._COUNTED]
-			+ [f"carried={int(record['carried'])}"]
-		)
-
-	@contextmanager
-	def scope(self, phase):
-		"""One forward loop; every pass it armed is closed on the way out."""
-		if self._phase is not None:
-			raise RuntimeError(
-				f"Rank {self._rank}: a {phase} weight-pass scope was opened "
-				f"inside the {self._phase} one"
-			)
-		self._phase = phase
-		self.totals = self._empty_totals()
-		try:
-			yield self
-		except BaseException as error:
-			try:
-				self._abort()
-			except BaseException:
-				# The forward's failure stays the error raised; the cleanup
-				# failure becomes its context.
-				raise error
-			raise
-		else:
-			self.close()
-		finally:
-			self._phase = None
-
-	def begin(self, carry=False, produce_only=False):
-		"""Open the pass of the forward about to run.
-
-		produce_only: a group-alignment padding pass -- this rank runs no
-		forward; the producer publishes its owned records and declines its
-		pulls. The mark happens inside begin_weight_pass (same lock the
-		producer reads), so no record is pulled before the pass is marked.
-		A pass carried from a real forward must not become produce-only.
-		"""
-		if self._phase is None:
-			raise RuntimeError(
-				f"Rank {self._rank}: a weight pass was begun outside a scope"
-			)
-		if self._current is not None:
-			raise RuntimeError(
-				f"Rank {self._rank}: weight pass {self._current} was not ended "
-				"before the next forward began"
-			)
-		if self._carried is not None:
-			if produce_only != self._carried_produce_only:
-				raise RuntimeError(
-					f"Rank {self._rank}: pass {self._carried} was carried as "
-					f"produce_only={self._carried_produce_only} and cannot "
-					f"begin as produce_only={produce_only}"
-				)
-			self._current, self._carried = self._carried, None
-		else:
-			self._current = self._core_engine.begin_weight_pass(
-				produce_only=produce_only
-			)
-		if carry and self._current != 0:
-			self._carried = self._core_engine.begin_weight_pass(
-				produce_only=produce_only
-			)
-			self._carried_produce_only = produce_only
-
-	def end(self):
-		"""Close the pass of the forward that just ran."""
-		if self._current is None:
-			raise RuntimeError(f"Rank {self._rank}: no weight pass to end")
-		if self._current != 0:
-			if self._phase == "prefill" and self.end_delay_s > 0:
-				time.sleep(self.end_delay_s)
-			self._record(self._core_engine.end_weight_pass(self._current))
-		self._current = None
-
-	def close(self):
-		"""Cancel and end every pass still open: a carried pass whose forward
-		will not run."""
-		if self._current is not None:
-			self._abandon(self._current)
-			self._current = None
-		if self._carried is not None:
-			self._abandon(self._carried)
-			self._carried = None
-		if self._phase == "decode" and self.totals["passes"]:
-			logging.info(
-				"[WEIGHT_PASS] rank %d decode passes=%d %s",
-				self._rank,
-				self.totals["passes"],
-				self._describe(self.totals),
-			)
-
-	def _abandon(self, pass_id):
-		if pass_id != 0:
-			self._core_engine.cancel_weight_pass(pass_id)
-			self._record(self._core_engine.end_weight_pass(pass_id))
-
-	def _abort(self):
-		"""Drop the passes of a forward that raised without draining them.
-
-		Draining would make the producer retire every remaining module, and a
-		node-daemon module retires only once the daemon hands it over, which
-		needs the sibling ranks this one has stopped matching. The producer is
-		stopped instead (a stop is bounded), and the engine frees every slot
-		and drops every open pass. A producer failure raised by the stop is
-		chained, never lost. The producer restarts with the next phase
-		install; a distributed schedule cannot be resumed and refuses it.
-		"""
-		open_passes = [p for p in (self._current, self._carried) if p]
-		self._current = None
-		self._carried = None
-		if not open_passes:
-			return
-		try:
-			self._core_engine.stop_h2d_worker()
-		finally:
-			report = self._core_engine.abort_weight_passes()
-			logging.warning(
-				"[WEIGHT_PASS] rank %d %s passes %s aborted: %s",
-				self._rank,
-				self._phase,
-				open_passes,
-				report,
-			)
-
-	def _record(self, report):
-		self.totals["passes"] += 1
-		for name in self._COUNTED:
-			counts = self.totals[name]
-			for module_type, count in report[name].items():
-				counts[module_type] = counts.get(module_type, 0) + int(count)
-		self.totals["carried"] += int(report["carried"])
-		# Every rank logs its own passes: node validation compares ranks.
-		if self._phase == "prefill":
-			logging.info(
-				"[WEIGHT_PASS] rank %d pass %d %s",
-				self._rank,
-				int(report["pass"]),
-				self._describe(report),
-			)
+# The weight-pass ledger of core_engine forwards has one owner.
+from batchgen.worker.weight_passes import _WeightPasses
 
 
 
@@ -1139,7 +876,6 @@ class BatchGenWorker:
 	Inference Runtime with Host-KV-First scheduling and Continuous Batching.
 	"""
 	PAGE_SIZE = 64  # Tokens per page (fixed)
-	_batch_logprobs = None  # Per-worker histories, allocated on the first opt-in.
 	# Decision frequency: check boundaries every N pages. Import-time default
 	# only; __init__ rebinds it after configure_page_buffers().
 	DECISION_INTERVAL = _sequence_module.DECISION_FREQUENCY_PAGES * 64  # Tokens between boundary checks
@@ -1170,16 +906,22 @@ class BatchGenWorker:
 		# creates bounded host-KV reservations, so eviction is part of that mode's
 		# correctness contract.
 		self.enable_host_kv_eviction = host_kv_eviction_enabled(self.host_kv_chunk_size)
+		# Single-writer state owners (Option A). Every GPU/host KV capacity
+		# field lives on ``_kv_state``, every round-scoped decode-loop field on
+		# ``_decode_state``; the worker keeps no mirror of either. The GPU
+		# residency set is created exactly here, once, inside the KV owner.
+		self._kv_state = KVCapacityState(gpu_residency_set=GpuResidencySet())
+		self._decode_state = DecodeRuntimeState()
+		# Prefill admission/pool/wave fields converge onto this owner in Wave 3.
+		self._prefill_state = PrefillRuntimeState()
 		if args.adaptive_chunk:
-			self.adaptive_chunk_sizer = AdaptiveChunkSizer(
+			self._kv_state.update_host_kv_views(adaptive_chunk_sizer=AdaptiveChunkSizer(
 				initial_chunk=args.host_kv_chunk_size,
 				min_chunk=args.adaptive_chunk_min,
 				max_chunk=args.adaptive_chunk_max,
 				ema_alpha=args.adaptive_chunk_ema_alpha,
 				multiplier=args.adaptive_chunk_multiplier,
-			)
-		else:
-			self.adaptive_chunk_sizer = None
+			))
 
 		if args.global_rank == 0:
 			logging.info(
@@ -1188,25 +930,21 @@ class BatchGenWorker:
 				f"adaptive_chunk={args.adaptive_chunk}"
 			)
 
-		# Page boundary counter for periodic diagnostic logging
-		self._boundary_count = 0
-
-		# The lifecycle engine owns the watchdog handles and the startup-phase
-		# reporter (D5); created before the first bridged write below so the
-		# two property setters land on this one instance.
+		# The lifecycle engine owns the watchdog handles, the startup-phase
+		# reporter, the startup probe, the init/shutdown flags and the server
+		# config snapshot.
 		self._worker_lifecycle_engine = WorkerLifecycleEngine()
-		# Watchdog for stuck detection (can be set via set_watchdog())
-		self._watchdog = None
-		# Decode watchdog: per-decode-step timeout (separate from general watchdog)
-		self._decode_watchdog = None
-
-		# Cohort teardown probe, set by the worker supervisor before the main
-		# loop (see set_cohort_shutdown_probe).  None until then, and on every
-		# path that never serves a pool, so every call site must tolerate it.
-		# Latched by the decode-step boundary check so the supervisor can name
-		# the exit path this rank actually took.  Never cleared: a cohort
-		# teardown is terminal for this process.
-		self._cohort_shutdown_observed = False
+		self._worker_lifecycle_engine.set_startup_probe(
+			_startup_transient.StartupProbe()
+		)
+		# The rank-sync engine owns the communicators, the cohort teardown
+		# probe (None until the supervisor installs it) and the latched
+		# cohort-shutdown observation.
+		self._rank_sync_engine = RankSyncEngine(
+			nccl_port=args.pynccl_port_base,
+			pynccl_port_base=args.pynccl_port_base,
+			pynccl_port_span=args.pynccl_port_span,
+		)
 
 		# Log page buffer configuration (only on rank 0 to avoid spam)
 		if args.global_rank == 0:
@@ -1223,8 +961,6 @@ class BatchGenWorker:
 		self.global_rank = args.global_rank
 		self.rank = args.global_rank # Alias for compatibility
 		self.world_size = args.world_size
-		# The server's two phase layouts, resolved at the config snapshot.
-		self._server_layout = None
 		self.local_world_size = args.local_world_size
 		# S3.5 state owners.  They are created eagerly so flag-off paths are
 		# plain field reads and the pool pseudo-sid seed is unconditional.
@@ -1232,8 +968,6 @@ class BatchGenWorker:
 		# once built, so ``TrajectoryStore`` never holds a worker method.
 		self._traj = TrajectoryStore()
 		self._prefix = PrefixReuseState(rank=self.rank, world_size=self.world_size)
-		self.pynccl_port_base = args.pynccl_port_base
-		self.pynccl_port_span = args.pynccl_port_span
 		self.gpu_arch = args.gpu_arch
 		self.kv_dtype = args.kv_dtype
 		self.device = args.device
@@ -1246,52 +980,17 @@ class BatchGenWorker:
 		# CUDA graph state: every field of the decode-graph state machine is
 		# owned by `batchgen.worker.graph_runtime.GraphRuntime`, which also
 		# owns the cuda-graph-layer imports this module used to make.
+		# The decode criticality probe (request, installed probe, one-shot
+		# recapture) is graph state too.
 		self._graph = GraphRuntime()
 		self._prefill_engine = PrefillEngine()
-		self._kv_capacity_engine = KVCapacityEngine()
 		self._step_observability_engine = StepObservabilityEngine()
-		self._rank_sync_engine = RankSyncEngine(nccl_port=self.pynccl_port_base)
 		self._async_dma = DecodeRoundAsyncChannel()
-		# Cumulative decode counters persist across prefill/decode switches.
-		self._cumulative_decode_iterations = 0
-		self._cumulative_decode_boundaries = 0
-		self._cumulative_boundary_ms = 0.0
-		self._cumulative_forward_ms = 0.0
-		self._step_counters = None
-		# Decode criticality probe. The model's graph adapter parses the request
-		# from batchgen_debug and builds the probe; the worker only holds the
-		# round's request (set at decode configure), the probe installed in the
-		# resident decode graph, and the one-shot recapture a changed request
-		# arms. All None/False without a request.
-		self._criticality_probe = None
-		self._criticality_probe_request = None
-		self._criticality_probe_recapture = False
-		self._decode_local_count_tensor = None
-		self._decode_all_rank_counts = None
-		self._decode_cache_seqlens_i32 = None
-		self._decode_position_ids_i64 = None
-		self._decode_cache_seqlens_cpu_staging = None
-		# Completion event of the last H2D copy out of the pinned staging
-		# above; only recorded under DECODE_DEFERRED_TOKEN_READBACK.
-		self._decode_metadata_staging_event = None
-		# True while a decode step's sampled tokens are launched but unread
-		# (deferred readback); host-token consumers fail loud on it.
-		self._decode_tokens_unread = False
-		self._decode_metadata_batch_key = None
-		self._decode_metadata_cpu_seqlens = None
-		# Kimi-K3 streamed-SP8 prefill ring. Resident decode keeps its prefill
+		# Streamed-SP8 prefill ring. Resident decode keeps its prefill
 		# layout, so only the first install allocates it; the fingerprint pins
 		# the schedule that install handed the distributed weight transport.
 		self._streamed_sp8_h2d_installed = False
 		self._streamed_sp8_weight_copy_fingerprint = None
-		# Kimi-K3 pre-readiness startup (prepare_pre_readiness_startup). The first
-		# flag makes that pass idempotent; the second hands the prepared prefill
-		# phase to the first real admission so it is not torn down and rebuilt.
-		self._pre_readiness_startup_completed = False
-		# The prefill MoE mode of every wave of this server, as a resolved
-		# 1-tuple (None = unresolved; see _server_prefill_moe_mode). Nothing
-		# changes it for the server's lifetime.
-		self._server_prefill_moe_mode_resolved = None
 		# The wave _begin_prefill_wave resolved last: its sequences and
 		# merged batch debug flags.
 		self._prefill_wave_uuids = None
@@ -1392,8 +1091,10 @@ class BatchGenWorker:
 		logging.info(f"Rank {self.rank}: [startup] Weights storage init: {_time.monotonic() - _t0:.2f}s")
 
 		# 5. Initialize Host KV Cache Manager View (cudaHostRegister for Host KV)
-		self.host_kv_cache_size = args.host_kv_cache_size
-		self.global_host_kv_cache_size_gb = args.global_host_kv_cache_size_gb
+		self._kv_state.update_host_kv_views(
+			host_kv_cache_size=args.host_kv_cache_size,
+			global_host_kv_cache_size_gb=args.global_host_kv_cache_size_gb,
+		)
 		self.enable_prefix_cache = bool(args.enable_prefix_cache)
 		self.prefix_cache_debug_stats = bool(args.prefix_cache_debug_stats)
 		self.shared_prefix_admission = bool(
@@ -1449,7 +1150,7 @@ class BatchGenWorker:
 			aux_shm_name=args.host_kv_aux_shm_name,
 		)
 		if dual_host is not None:
-			self.host_paged_kv_worker_view = dual_host
+			self._kv_state.update_host_kv_views(worker_view=dual_host)
 			logging.info(f"Rank {self.rank}: Initializing DualHostKVCoordinator with parallel cudaHostRegister (local_rank={self.local_rank})")
 			dual_host.initialize(device_index=self.local_rank, create_region=False)
 			logging.info(f"Rank {self.rank}: DualHostKVCoordinator cudaHostRegister completed (local_rank={self.local_rank})")
@@ -1472,14 +1173,14 @@ class BatchGenWorker:
 
 			# K3 keeps 93 logical engine-layer ids over 24 dense physical MLA
 			# rows, so the worker view must honor the profile's layer map.
-			self.host_paged_kv_worker_view = build_host_kv_worker_view(
+			self._kv_state.update_host_kv_views(worker_view=build_host_kv_worker_view(
 				core_engine, worker_kv_config
-			)
+			))
 
 			# Initialize Host KV view (parallel cudaHostRegister for all local ranks)
 			_t0 = _time.monotonic()
 			logging.info(f"Rank {self.rank}: Initializing Host KV view with cudaHostRegister (local_rank={self.local_rank}, fast_init={args.fast_init})")
-			self.host_paged_kv_worker_view.initialize(device_index=self.local_rank, create_region=False)
+			self._kv_state.host_paged_kv_worker_view.initialize(device_index=self.local_rank, create_region=False)
 			logging.info(f"Rank {self.rank}: [startup] Host KV init (cudaHostRegister): {_time.monotonic() - _t0:.2f}s")
 			prefix_host_config, prefix_aux_config = worker_kv_config, None
 
@@ -1489,10 +1190,12 @@ class BatchGenWorker:
 		# captured here from the exact configs the host regions were built
 		# from, not from the optional prefix-cache runtime config.
 		from batchgen.prefix_reuse.config import host_kv_page_bytes_all_layers
-		self._host_kv_page_bytes_all_layers = host_kv_page_bytes_all_layers(
-			prefix_host_config, prefix_aux_config
+		self._kv_state.update_host_kv_views(
+			page_bytes=host_kv_page_bytes_all_layers(
+				prefix_host_config, prefix_aux_config
+			),
+			page_tokens=int(prefix_host_config.page_size_tokens),
 		)
-		self._host_kv_page_tokens = int(prefix_host_config.page_size_tokens)
 
 		# The durable KDA record map region (server-owned memfd, like the
 		# host KV regions above). Attached lazily: the recovery sweep below
@@ -1511,9 +1214,9 @@ class BatchGenWorker:
 		kda_lifecycle.recover_restart_orphans(
 			local_rank=self.local_rank, rank=self.rank,
 			memfd_identity=self._kda_record_map_memfd_identity,
-			host_view=self.host_paged_kv_worker_view,
-			page_tokens=self._host_kv_page_tokens,
-			host_page_bytes_all_layers=self._host_kv_page_bytes_all_layers,
+			host_view=self._kv_state.host_paged_kv_worker_view,
+			page_tokens=self._kv_state.host_kv_page_tokens,
+			host_page_bytes_all_layers=self._kv_state.host_kv_page_bytes_all_layers,
 			next_pseudo_sid=self._prefix.next_pool_segment_sid,
 		)
 
@@ -1544,28 +1247,18 @@ class BatchGenWorker:
 			)
 
 		# 6. Initialize Placeholders for Core Components
-		# These are populated later in Init() / _initialize_core_components
-		self.gpu_paged_kv_cache_manager = None
-		# THE decode-phase admission context. Built exactly once per decode
-		# phase by _enter_decode_phase_context (in generate(), after the
-		# wave's GPU KV pool init) and dropped by _exit_decode_phase_context
-		# on every path out of the phase; None outside a decode phase.
-		# Phase-scoped decode context owner (Slice 9: PhaseRuntime).
+		# These are populated later in Init() / _initialize_core_components.
+		# The GPU KV manager handle and the pool-created latch live on
+		# ``_kv_state`` (written only by KVCapacityEngine._bind_gpu_paged_kv_manager).
+		# THE decode-phase admission context, the live/kept phase keys, the
+		# server layout and the per-phase profile state are owned by
+		# PhaseRuntime; the held context is built exactly once per decode
+		# phase by PhaseRuntime.enter_decode_phase and dropped on every path out.
 		from batchgen.worker.phase_runtime import PhaseRuntime
 		self._phase_runtime = PhaseRuntime()
-		# Set once by _bind_gpu_paged_kv_manager and never cleared: whether
-		# this process has ever created a GPU KV pool.
-		self._gpu_kv_pool_created = False
-		# Compatibility key for the currently entered manager phase.
-		self._phase = None
-		self._live_phase_key = None
-		# PhaseKey each instance the manager keeps was entered with, by phase;
-		# the live phase's entry included. See _transition_phase.
-		self._kept_phase_keys: dict[str, PhaseKey] = {}
-		# Node replica weight transport (spec v4 slice 2): True while a plan
-		# is installed in the core engine for the live prefill phase.
-		self._replica_plan_installed = False
-		self._replica_block_cache = {}
+		# Node replica weight transport: the installed-plan flag, the
+		# geometry-keyed control-block cache and the live phase's weight-copy
+		# schedule are owned by CrossNodeTransport.
 		from batchgen.worker.replica_transport_engine import CrossNodeTransport
 		self._cross_transport = CrossNodeTransport()
 		self.model = None
@@ -1591,6 +1284,11 @@ class BatchGenWorker:
 		# ONE owner; `_local_to_uuid_map` / `_uuid_to_local_map` below are
 		# read-only views of it. Every write goes through `self.seq_table`.
 		self.seq_table = SequenceTable()
+		# The KV capacity engine owns ``_kv_state``; it is bound to the slot
+		# table and the decode-round async DMA channel it collaborates with.
+		self._kv_capacity_engine = KVCapacityEngine(
+			self._kv_state, seq_table=self.seq_table, async_dma=self._async_dma,
+		)
 		# Frozen rank identity. Built in `Init` once the parallel strategy
 		# manager exists, because the decode attention TP size G comes from it.
 		self.rank_ctx: Optional[RankContext] = None
@@ -1603,7 +1301,6 @@ class BatchGenWorker:
 		self.model_context_length = None  # Updated from model config during init
 		self.num_global_queries = 0
 		self.num_local_queries = 0
-		self._logged_sampling: bool = False  # Track if we've logged sampling mode this batch
 		# The server's debug state. ``_debug_state`` is the generation this
 		# worker runs under; a newer one received from the server waits in
 		# ``_pending_debug_state`` until the next phase entry adopts it.
@@ -1614,43 +1311,20 @@ class BatchGenWorker:
 		)
 		self._debug_state_logged_generation: Optional[int] = None
 
-		# 9. Initialization Flags
-		self._core_initialized = False
-		
 		# 10. Distributed Communication Info
 		self.dist_init_addr = args.dist_init_addr
-		self.comm = None  # Initialized lazily or in Init()
 
 		COMM_MASTER_ADDR = self.dist_init_addr.split(':')[0]
 		os.environ['COMM_MASTER_ADDR'] = COMM_MASTER_ADDR
 
-		# GPU KV cache configuration
-		# Store gpu_memory_frac, actual size calculated later right before GPU KV manager init
+		# GPU KV cache configuration. The pool size itself (measured once after
+		# the full graph warmup/capture and cached, POIS 2026-10-05) lives on
+		# ``_kv_state``.
 		self.gpu_memory_frac = args.gpu_memory_frac
-		self.gpu_kv_cache_size_gb: Optional[float] = None  # Calculated in _calculate_gpu_kv_cache_size()
-		# Measure-once-cache sizing (semantic contract, POIS 2026-10-05): the
-		# pool size is measured once after the full graph warmup/capture and
-		# cached; every later pool (re)creation reuses the cached value.
-		self._gpu_kv_cached_pool_gb: Optional[float] = None
-		self._gpu_kv_sizing_provisional: bool = False
-		# Deployment-wide startup decode transient, one dict per flavor, set
-		# by _probe_startup_transient before readiness and published with the
-		# deployment capacity. Report-only: nothing sizes from it.
-		self._startup_probe = _startup_transient.StartupProbe()
-		# The [SERVER_CONFIG] snapshot (batchgen.worker.server_config), taken
-		# by _snapshot_server_config while the decode pool and captured graphs
-		# are live, published with the deployment capacity. Report-only.
-		self.server_config: Optional[dict] = None
-		
-		# Track sequences currently with GPU KV allocated. The owner component
-		# (batchgen.worker.gpu_residency) is created exactly here, once; every
-		# mutation anywhere goes through its named methods.
-		self._sequences_with_gpu_kv: GpuResidencySet = GpuResidencySet()
 
 		# Request pool: admission queue and response queue for persistent loop
 		self._admission_queue = None  # mp.Queue, set via set_admission_queue()
 		self._response_queue = None   # mp.Queue, set via set_response_queue()
-		self._shutdown_requested = False
 		self._max_pool_size = args.max_pool_size  # Deprecated; no capacity semantics.
 		self._input_ids_pool_size_gb = float(args.input_ids_pool_size_gb)
 
@@ -1664,14 +1338,6 @@ class BatchGenWorker:
 		# Superseded pools stay mapped for the process lifetime (see
 		# _retire_buffer_pool).
 		self._retired_buffer_pools: List[QueryBookBufferPool] = []
-
-		# Per-step deferred decode host-KV append channel state (written by
-		# _install_decode_kv_append_callbacks and drained by _flush_deferred_kv_to_host).
-		self._deferred_kv_entries: list = []
-		self._deferred_kv_entries_aux: list = []
-		self._deferred_kv_batch = None
-		self._deferred_kv_worker_view = None
-		self._deferred_kv_worker_view_aux = None
 
 		logging.info(f"Rank {self.rank}: BatchGenWorker __init__ completed.")
 
@@ -1717,7 +1383,7 @@ class BatchGenWorker:
 		# For first initialization, use a reasonable default if None (needed for scheduler)
 		if max_input_length is None or max_input_length <= 0:
 			# Default hint for scheduler; actual value determined during tokenization
-			self.max_input_length = 8192 if not self._core_initialized else 0
+			self.max_input_length = 8192 if not self._worker_lifecycle_engine.core_initialized else 0
 		else:
 			self.max_input_length = max_input_length
 		self.max_decoding_length = max_decoding_length
@@ -1725,9 +1391,9 @@ class BatchGenWorker:
 		logging.info(f"Initializing batchgen with global rank {self.args.global_rank} and world size {self.args.world_size} with PID: {os.getpid()}")
 
 		# One-time initialization (only on first call)
-		if not self._core_initialized:
+		if not self._worker_lifecycle_engine.core_initialized:
 			self._initialize_core_components(num_queries)
-			self._core_initialized = True
+			self._worker_lifecycle_engine.mark_core_initialized()
 		else:
 			# Just update the num_queries and batch-related config
 			self._update_batch_config(num_queries)
@@ -1747,59 +1413,6 @@ class BatchGenWorker:
 
 		logging.info(f"Engine on device {self.device} initialized/reconfigured.")
 
-	def _calculate_gpu_kv_cache_size(self) -> float:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVMemoryContext
-		ctx = GPUKVMemoryContext(self.rank, self.local_rank, self.torch_device, self.gpu_memory_frac)
-		return engine._calculate_gpu_kv_cache_size(
-			ctx,
-		)
-
-	def _kv_fixed_address_pool_available(self) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVDeviceContext
-		ctx = GPUKVDeviceContext(self.local_rank)
-		return engine._kv_fixed_address_pool_available(
-			ctx,
-		)
-
-	def _initialize_gpu_kv_manager_fixed_size(self, *, gpu_kv_cache_size_gb=None) -> GPUPagedKVCacheManager:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVFixedSizeContext, GPU_KV_UNCHANGED
-		ctx = GPUKVFixedSizeContext(
-			rank=self.rank, local_rank=self.local_rank,
-			huggingface_ckpt_name=self.huggingface_ckpt_name,
-			gpu_kv_cache_size_gb=(
-				self.gpu_kv_cache_size_gb
-				if gpu_kv_cache_size_gb is None else gpu_kv_cache_size_gb
-			),
-		)
-		manager, outcome = engine._initialize_gpu_kv_manager_fixed_size(
-			ctx,
-			_calculate_gpu_kv_cache_size=self._calculate_gpu_kv_cache_size,
-			_with_cuda_graph_page_table_capacity=self._with_cuda_graph_page_table_capacity,
-			_kv_fixed_address_pool_available=self._kv_fixed_address_pool_available,
-			_bind_gpu_paged_kv_manager=self._bind_gpu_paged_kv_manager,
-		)
-		if outcome.gpu_kv_cache_size_gb is not GPU_KV_UNCHANGED:
-			self.gpu_kv_cache_size_gb = outcome.gpu_kv_cache_size_gb
-		return manager
-		
 	def _debug_values(self) -> Optional[dict]:
 		"""The adopted server debug state as a dict (None when it is empty).
 
@@ -1904,7 +1517,7 @@ class BatchGenWorker:
 			try:
 				msg = self._admission_queue.get_nowait()
 				if msg is None:
-					self._shutdown_requested = True
+					self._worker_lifecycle_engine.set_shutdown_requested(True)
 				elif isinstance(msg, dict) and msg.get("type") in self._QUEUE_MESSAGE_TYPES:
 					msg_data = msg
 					has_new = True
@@ -1927,12 +1540,12 @@ class BatchGenWorker:
 
 		# Broadcast status to all ranks
 		status = torch.tensor(
-			[1 if has_new else 0, 1 if self._shutdown_requested else 0],
+			[1 if has_new else 0, 1 if self._worker_lifecycle_engine.shutdown_requested else 0],
 			dtype=torch.int32, device=self.torch_device,
 		)
 		dist.broadcast(status, src=0)
 		has_new = status[0].item() == 1
-		self._shutdown_requested = status[1].item() == 1
+		self._worker_lifecycle_engine.set_shutdown_requested(status[1].item() == 1)
 
 		if has_new:
 			container = [msg_data]
@@ -1988,7 +1601,7 @@ class BatchGenWorker:
 			ctx,
 			msg,
 			bind_prompts=self._bind_admitted_prompts,
-			update_group_uuids=self._group_uuids.update,
+			update_group_uuids=self._decode_state.group_uuids.update,
 			update_max_input_length=getattr(
 				self,
 				"_update_max_input_length_after_admit",
@@ -2028,9 +1641,9 @@ class BatchGenWorker:
 			seq = self.global_batch.get_sequence(uuid)
 			params = getattr(seq, "sampling_params", None) if seq is not None else None
 			if params and "logprobs_k" in params:
-				if self._batch_logprobs is None:
-					self._batch_logprobs = {}
-				self._batch_logprobs[uuid] = TokenLogprobHistory(params["logprobs_k"])
+				if self._decode_state.batch_logprobs is None:
+					self._decode_state.update_counters(batch_logprobs={})
+				self._decode_state.batch_logprobs[uuid] = TokenLogprobHistory(params["logprobs_k"])
 
 	def _assign_admitted_sequences_to_ranks(self, uuids: List[str]) -> None:
 		from batchgen.worker.admission.intake import assign_admitted_sequences_to_ranks
@@ -2055,7 +1668,7 @@ class BatchGenWorker:
 		planned = getattr(self.engine_config.Basic_Config, "server_layout", None)
 		check_planned_server_layout(manager_class, planned, int(self.world_size))
 		self._check_requested_group_sizes(manager_class.__name__, planned)
-		self._server_layout = planned
+		self._phase_runtime.update_phase_state(server_layout=planned)
 
 	def _check_requested_group_sizes(self, model: str, layout) -> None:
 		"""A launch flag that asks for a group size is honoured or refused,
@@ -2087,17 +1700,17 @@ class BatchGenWorker:
 
 		layout, _ = resolve_server_layout(self.parallel_manager, int(self.world_size))
 		check_built_layout_is_planned(
-			type(self.parallel_manager).__name__, self._server_layout, layout
+			type(self.parallel_manager).__name__, self._phase_runtime.server_layout, layout
 		)
 
 	def _decode_attn_tp_size(self) -> int:
 		"""The decode attention group size, read from the server layout."""
-		return self._server_layout.decode.attention.group_size
+		return self._phase_runtime.server_layout.decode.attention.group_size
 
 	def _prefill_attn_tp_size(self) -> int:
 		"""The prefill attention group size, read from the prefill phase's own
 		layout (C1: each phase owns its layout)."""
-		return self._server_layout.prefill.attention.group_size
+		return self._phase_runtime.server_layout.prefill.attention.group_size
 
 	def _build_decode_phase_context(self) -> DecodePhaseContext:
 		"""Collect the frozen decode admission context from the worker state.
@@ -2130,64 +1743,32 @@ class BatchGenWorker:
 				trajectories=self._traj,
 				prefix=self._prefix,
 			),
-			gpu_kv=self.gpu_paged_kv_cache_manager,
-			host_view=getattr(self, "host_paged_kv_worker_view", None),
-			host_view_aux=getattr(self, "host_paged_kv_worker_view_aux", None),
+			gpu_kv=self._kv_state.gpu_paged_kv_cache_manager,
+			host_view=self._kv_state.host_paged_kv_worker_view,
+			host_view_aux=self._kv_state.host_paged_kv_worker_view_aux,
 			core_engine=getattr(self, "core_engine", None),
-			gpu_resident=getattr(self, "_sequences_with_gpu_kv", None),
+			gpu_resident=self._kv_state.sequences_with_gpu_kv,
 			prefix_coordinator=getattr(self, "prefix_cache_coordinator", None),
 			prefix_runtime=getattr(self, "prefix_cache_runtime_config", None),
-			chunk_sizer=getattr(self, "adaptive_chunk_sizer", None),
+			chunk_sizer=self._kv_state.adaptive_chunk_sizer,
 			parallel_manager=getattr(self, "parallel_manager", None),
 		)
 
-	def _ensure_phase_runtime(self):
-		runtime = getattr(self, "_phase_runtime", None)
-		if runtime is None:
-			from batchgen.worker.phase_runtime import PhaseRuntime
-			runtime = PhaseRuntime()
-			self._phase_runtime = runtime
-		return runtime
-
 	def _ensure_async_dma(self) -> DecodeRoundAsyncChannel:
-		async_dma = getattr(self, "_async_dma", None)
-		if async_dma is None:
-			from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-			async_dma = DecodeRoundAsyncChannel()
-			self._async_dma = async_dma
-		return async_dma
-
-	@property
-	def _held_decode_phase_context(self) -> Optional[DecodePhaseContext]:
-		runtime = getattr(self, "_phase_runtime", None)
-		return None if runtime is None else runtime.held_decode_phase_context
-
-	def _enter_decode_phase_context(self) -> None:
-		"""Decode-phase entry: build and pin the phase's ONE admission context."""
-		runtime = self._ensure_phase_runtime()
-		runtime.assert_can_enter_decode_phase(rank=self.rank)
-		runtime.enter_decode_phase(self._build_decode_phase_context(), rank=self.rank)
-
-	def _exit_decode_phase_context(self) -> None:
-		"""Decode-phase exit: drop the held context, on every path out."""
-		self._ensure_phase_runtime().exit_decode_phase()
+		# Read by the supervisor main loop and DecoupledDecodeCallbacks.
+		return self._async_dma
 
 	def _decode_phase_context(self) -> DecodePhaseContext:
 		"""The running decode phase's held context; a fresh build outside one.
 
-		Inside a decode phase (between the enter/exit brackets in
-		``generate``) every call returns THE context built at decode-phase
-		entry — never a rebuild, so a reassigned worker field cannot
-		silently hand two halves of one phase different state. Outside a
-		decode phase (prefill admission and prefill-wave bookkeeping,
-		startup instance build, completion of prefill-only sequences) each
-		caller builds its own frozen snapshot, which is correct there
-		because every context field is stable once setup assigned it.
+		Inside a decode phase (between the PhaseRuntime enter/exit brackets
+		in ``generate``) every call returns THE context built at decode-phase
+		entry, never a rebuild. Outside a decode phase each caller builds its
+		own frozen snapshot.
 		"""
-		held = self._held_decode_phase_context
-		if held is not None:
-			return held
-		return self._build_decode_phase_context()
+		return self._phase_runtime.decode_phase_context(
+			self._build_decode_phase_context
+		)
 
 	def _prefill_phase_context(self) -> PrefillPhaseContext:
 		decode_ctx = self._decode_phase_context()
@@ -2356,7 +1937,7 @@ class BatchGenWorker:
 
 	def _append_trajectory_token(self, seq: SequenceEntry, token_id: int) -> int:
 		index = self._write_trajectory_token(seq, token_id)
-		if getattr(self, "_batch_logprobs", None):
+		if self._decode_state.batch_logprobs:
 			self._commit_trajectory_logprobs(seq, token_id, self._trajectory_slot(seq))
 		return index
 
@@ -2366,7 +1947,7 @@ class BatchGenWorker:
 		return self._traj.append_token(self._trajectory_slot(seq), int(token_id))
 
 	def _commit_trajectory_logprobs(self, seq, token_id, slot):
-		history = self._batch_logprobs.get(seq.uuid)
+		history = self._decode_state.batch_logprobs.get(seq.uuid)
 		if history is not None and self._owns_host_kv(seq):
 			history.commit(self._traj.metadata(slot).decoded_length - 1, token_id)
 
@@ -2389,7 +1970,7 @@ class BatchGenWorker:
 			return
 		slots = [self._trajectory_slot(seq) for seq in sequences]
 		self._traj.append_tokens(slots, token_ids)
-		if getattr(self, "_batch_logprobs", None):
+		if self._decode_state.batch_logprobs:
 			for slot, seq, token_id in zip(slots, sequences, token_ids):
 				self._commit_trajectory_logprobs(seq, token_id, slot)
 
@@ -2538,14 +2119,14 @@ class BatchGenWorker:
 		from batchgen.worker.sampling_residency import select_tokens
 		selected, logged = select_tokens(
 			logits, batch_sequences, residency=residency, batch_rows=batch_rows, attn_tp_size=attn_tp_size,
-			rank=self.rank, server_layout=getattr(self, "_server_layout", None),
-			parallel_manager=getattr(self, "parallel_manager", None), batch_logprobs=getattr(self, "_batch_logprobs", None),
+			rank=self.rank, server_layout=self._phase_runtime.server_layout,
+			parallel_manager=getattr(self, "parallel_manager", None), batch_logprobs=self._decode_state.batch_logprobs,
 			owns_host_kv=getattr(self, "_owns_host_kv", None), is_sequence_completed=getattr(self, "_is_sequence_completed", None),
 			decode_batch_all_greedy=self._decode_batch_all_greedy, build_sampling_tensors=self._build_sampling_tensors,
-			logged_sampling=getattr(self, "_logged_sampling", False), select_tokens_resident_fn=getattr(self, "_select_tokens_resident", None),
+			logged_sampling=self._decode_state.logged_sampling, select_tokens_resident_fn=getattr(self, "_select_tokens_resident", None),
 		)
 		if logged:
-			self._logged_sampling = True
+			self._decode_state.update_counters(logged_sampling=True)
 		return selected
 
 	def _select_tokens_resident(
@@ -2555,10 +2136,10 @@ class BatchGenWorker:
 		selected, logged = select_tokens_resident(
 			logits, batch_sequences, residency, batch_rows, sample_tokens_fn,
 			membership_epoch=self.global_batch.composition_epoch, row_epoch=self._decode_row_epoch,
-			verify=BATCHGEN_DECODE_ASSERT, rank=self.rank, logged_sampling=getattr(self, "_logged_sampling", False),
+			verify=BATCHGEN_DECODE_ASSERT, rank=self.rank, logged_sampling=self._decode_state.logged_sampling,
 		)
 		if logged:
-			self._logged_sampling = True
+			self._decode_state.update_counters(logged_sampling=True)
 		return selected
 
 	def _log_prefill_timing(self):
@@ -2575,69 +2156,22 @@ class BatchGenWorker:
 	# semantics (getter is None until something is installed, setter
 	# lazily builds the engine).
 
-	def _ensure_lifecycle_engine(self):
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		if engine is None:
-			engine = WorkerLifecycleEngine()
-			self._worker_lifecycle_engine = engine
-		return engine
-
-	@property
-	def _watchdog(self):
-		"""The engine-owned run watchdog handle."""
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		return None if engine is None else engine._watchdog
-
-	@_watchdog.setter
-	def _watchdog(self, watchdog):
-		self._ensure_lifecycle_engine()._watchdog = watchdog
-
-	@property
-	def _decode_watchdog(self):
-		"""The engine-owned per-decode-step watchdog handle."""
-		engine = getattr(self, "_worker_lifecycle_engine", None)
-		return None if engine is None else engine._decode_watchdog
-
-	@_decode_watchdog.setter
-	def _decode_watchdog(self, watchdog):
-		self._ensure_lifecycle_engine()._decode_watchdog = watchdog
-
 	def set_watchdog(self, watchdog) -> None:
-		# The engine owns the handle; the worker only delegates.
-		return self._ensure_lifecycle_engine().set_watchdog(watchdog=watchdog)
+		return self._worker_lifecycle_engine.set_watchdog(watchdog=watchdog)
 
 	def set_decode_watchdog(self, watchdog) -> None:
-		# The engine owns the handle; the worker only delegates.
-		return self._ensure_lifecycle_engine().set_decode_watchdog(watchdog=watchdog)
+		return self._worker_lifecycle_engine.set_decode_watchdog(watchdog=watchdog)
 
 	def set_startup_phase_reporter(self, reporter) -> None:
-		# The engine owns the handle; the worker only delegates.
-		return self._ensure_lifecycle_engine().set_startup_phase_reporter(
+		return self._worker_lifecycle_engine.set_startup_phase_reporter(
 			reporter=reporter,
 		)
 
-	def _startup_phase(self, name: str):
-		# The engine owns the reporter; the worker only delegates.
-		return self._ensure_lifecycle_engine()._startup_phase(name=name)
-
-	@property
-	def _cohort_shutdown_probe(self):
-		"""The engine-owned probe shared with the decode loop."""
-		engine = getattr(self, "_rank_sync_engine", None)
-		return None if engine is None else engine._cohort_shutdown_probe_value
-
-	@_cohort_shutdown_probe.setter
-	def _cohort_shutdown_probe(self, probe):
-		engine = getattr(self, "_rank_sync_engine", None)
-		if engine is None:
-			engine = RankSyncEngine()
-			self._rank_sync_engine = engine
-		engine.set_cohort_shutdown_probe(probe=probe)
-
 	def set_cohort_shutdown_probe(self, probe) -> None:
-		self._cohort_shutdown_probe = probe
+		self._rank_sync_engine.set_cohort_shutdown_probe(probe=probe)
 
 	def _cohort_shutdown_requested(self) -> bool:
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS.
 		return self._rank_sync_engine._cohort_shutdown_requested()
 
 	def _wait_decode_tokens(self, event) -> str:
@@ -2669,7 +2203,7 @@ class BatchGenWorker:
 		No logging and no allocation happen in either loop; the only names
 		touched are module constants and the two bound callables.
 		"""
-		probe = self._cohort_shutdown_probe
+		probe = self._rank_sync_engine._cohort_shutdown_probe_value
 		if probe is None:
 			event.synchronize()
 			return _DECODE_WAIT_COMPLETED
@@ -2746,7 +2280,7 @@ class BatchGenWorker:
 		boundary planner) must drain that step first; reaching here with one
 		pending is a loop-ordering bug, never something to paper over.
 		"""
-		if getattr(self, "_decode_tokens_unread", False):
+		if self._decode_state.decode_tokens_unread:
 			raise DeferredTokenReadbackError(
 				f"Rank {getattr(self, 'rank', '?')}: {where} needs this rank's host "
 				"tokens, but the last decode step's sampled-token readback is still "
@@ -2774,7 +2308,7 @@ class BatchGenWorker:
 			if not live:
 				continue
 			seq.advance_one_token()
-		self._decode_tokens_unread = True
+		self._decode_state.update_batch_sizing(tokens_unread=True)
 		return PendingDecodeStep(
 			slot=slot,
 			bs=bs,
@@ -2815,25 +2349,12 @@ class BatchGenWorker:
 			consume_deferred_decode_tokens=self._consume_deferred_decode_tokens,
 		)
 		if status == _DECODE_WAIT_COMPLETED:
-			self._decode_tokens_unread = False
+			self._decode_state.update_batch_sizing(tokens_unread=False)
 		return status
 
 	def _warn_sampling_bad_rows(self, residency) -> None:
-		# D2: the engine never receives the worker; it reads explicit values.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
-		return engine._warn_sampling_bad_rows(
-			residency,
-		)
-
-	def _self_exit_on_quiesce_deadline(self, diagnostics: tuple = ()) -> None:
-		outcome = self._rank_sync_engine._self_exit_on_quiesce_deadline(
-			rank=self.rank, diagnostics=diagnostics,
-		)
-		os._exit(outcome.exit_code)
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS.
+		return self._step_observability_engine._warn_sampling_bad_rows(residency)
 
 	def _quiesce_decode_for_cohort_shutdown(self, pending_async_task=None) -> None:
 		async_dma = self._ensure_async_dma()
@@ -2843,10 +2364,8 @@ class BatchGenWorker:
 		)
 		outcome = quiesce_decode_for_cohort_shutdown(
 			self._rank_sync_engine,
-			QuiesceContext(
-				rank=self.rank, torch_device=self.torch_device,
-				pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
-			),
+			rank=self.rank, torch_device=self.torch_device,
+			pending_kv_append_tasks=async_dma.pending_kv_append_tasks,
 			pending_async_task=effective_async_task,
 			on_async_load_drained=async_dma.clear_async_load_tensors,
 			wait_pending_kv_append_tasks=self._wait_pending_kv_append_tasks,
@@ -2854,7 +2373,9 @@ class BatchGenWorker:
 			take_deferred_wait_errors=async_dma.take_deferred_wait_errors,
 		)
 		if outcome.self_exit_required:
-			self._self_exit_on_quiesce_deadline(outcome.diagnostics)
+			os._exit(self._rank_sync_engine.self_exit_on_quiesce_deadline(
+				rank=self.rank, diagnostics=outcome.diagnostics,
+			))
 
 	@property
 	def cohort_shutdown_observed(self) -> bool:
@@ -2865,33 +2386,19 @@ class BatchGenWorker:
 		left THROUGH the decode boundary from one that merely happened to have
 		the flag set by the time it finished something else.
 		"""
-		return self._cohort_shutdown_observed
+		return self._rank_sync_engine.cohort_shutdown_observed
 
 	def feed_watchdog(self) -> None:
-		# The engine owns the handle; the worker only delegates.
-		return self._ensure_lifecycle_engine().feed_watchdog()
+		return self._worker_lifecycle_engine.feed_watchdog()
 
 	def feed_decode_watchdog(self) -> None:
-		# The engine owns the handle (reached through the property bridge);
-		# feeding mutates only the handle object itself.
-		watchdog = self._decode_watchdog
-		if watchdog is not None:
-			watchdog.feed()
+		return self._worker_lifecycle_engine.feed_decode_watchdog()
 
 	def enable_decode_watchdog(self) -> None:
-		# The engine owns the handle; enable/disable flip the handle's own
-		# flag, so they act on the object, never on engine or worker state.
-		watchdog = self._decode_watchdog
-		if watchdog is not None:
-			watchdog.set_active(True)
+		return self._worker_lifecycle_engine.enable_decode_watchdog()
 
 	def disable_decode_watchdog(self) -> None:
-		# Self-contained on the handle: the cohort-shutdown quiesce path runs
-		# this method on a stand-in built from the worker's own source, with
-		# no lifecycle engine behind it.
-		watchdog = self._decode_watchdog
-		if watchdog is not None:
-			watchdog.set_active(False)
+		return self._worker_lifecycle_engine.disable_decode_watchdog()
 
 	# Thin delegations to `batchgen.worker.completion.CompletionHandler`.
 	# The worker owns the canonical config (`self.eos_token_ids`,
@@ -2916,113 +2423,16 @@ class BatchGenWorker:
 	def _is_sequence_completed(self, seq) -> bool:
 		return CompletionHandler.is_sequence_completed(self._make_completion_context(), seq)
 
-	def _allocate_gpu_kv_two_page_buffer(
-		self, 
-		local_sequence_ids: List[int],
-		load_from_host: bool = True,
-		collective_preflight: bool = False,
-	) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._allocate_gpu_kv_two_page_buffer(
-			self._decode_phase_context(),
-			local_sequence_ids,
-			load_from_host,
-			collective_preflight,
-		)
-
-	def _deferred_kv_flush_context(self):
-		"""The decode forward's deferred-append channel, frozen per flush."""
-		from batchgen.worker.kv_capacity_engine import DeferredKVFlushContext
-		return DeferredKVFlushContext(
-			deferred_entries=getattr(self, '_deferred_kv_entries', []),
-			deferred_entries_aux=getattr(self, '_deferred_kv_entries_aux', []),
-			deferred_worker_view=getattr(self, '_deferred_kv_worker_view', None),
-			deferred_batch=getattr(self, '_deferred_kv_batch', None),
-			deferred_worker_view_aux=getattr(
-				self, '_deferred_kv_worker_view_aux', None
-			),
-		)
-
 	def _flush_deferred_kv_to_host(self) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPU_KV_UNCHANGED
-		async_dma = self._ensure_async_dma()
-		outcome = engine._flush_deferred_kv_to_host(
-			self._deferred_kv_flush_context(),
-			async_dma,
-			_ensure_host_kv_append_capacity=self._ensure_host_kv_append_capacity,
-		)
-		# The channel reset, in the order the pre-move tail wrote it. The early
-		# exit resets the two entry lists only, so the other three stay as the
-		# forward left them.
-		if outcome._deferred_kv_entries is not GPU_KV_UNCHANGED:
-			self._deferred_kv_entries = outcome._deferred_kv_entries
-		if outcome._deferred_kv_entries_aux is not GPU_KV_UNCHANGED:
-			self._deferred_kv_entries_aux = outcome._deferred_kv_entries_aux
-		if outcome._deferred_kv_batch is not GPU_KV_UNCHANGED:
-			self._deferred_kv_batch = outcome._deferred_kv_batch
-		if outcome._deferred_kv_worker_view is not GPU_KV_UNCHANGED:
-			self._deferred_kv_worker_view = outcome._deferred_kv_worker_view
-		if outcome._deferred_kv_worker_view_aux is not GPU_KV_UNCHANGED:
-			self._deferred_kv_worker_view_aux = (
-				outcome._deferred_kv_worker_view_aux
-			)
-
-	def _ensure_host_kv_append_capacity(
-		self,
-		sequence_ids: List[int],
-		sequence_lengths: List[int],
-	) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._ensure_host_kv_append_capacity(
-			self._decode_phase_context(),
-			sequence_ids,
-			sequence_lengths,
-		)
-
-	def _aux_layers_with_slots(self):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import (
-			GPU_KV_UNCHANGED,
-			AuxLayerSlotsContext,
-		)
-		result, outcome = engine._aux_layers_with_slots(
-			AuxLayerSlotsContext(
-				aux_coordinator=getattr(
-					self, "gpu_paged_kv_cache_manager", None
-				),
-				_aux_layers_with_slots_cache=getattr(
-					self, "_aux_layers_with_slots_cache", False
-				),
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS. The deferred
+		# channel lives on ``_kv_state``; the engine drains and resets it.
+		engine = self._kv_capacity_engine
+		engine._flush_deferred_kv_to_host(
+			self._ensure_async_dma(),
+			_ensure_host_kv_append_capacity=functools.partial(
+				engine._ensure_host_kv_append_capacity, self._decode_phase_context(),
 			),
 		)
-		# Only the resolving call caches; a hit and an uninitialized aux pool
-		# both leave the memo exactly as it was (for the pool, still absent).
-		if outcome._aux_layers_with_slots_cache is not GPU_KV_UNCHANGED:
-			self._aux_layers_with_slots_cache = (
-				outcome._aux_layers_with_slots_cache
-			)
-		return result
 
 	def _rebind_resident_weights(self, bindings) -> None:
 		"""Replace declared skeleton entries with views from attached host storage.
@@ -3092,13 +2502,13 @@ class BatchGenWorker:
 
 		self.device = self.args.device
 		self.torch_device = torch.device(f"cuda:{self.args.device}")
-		self.host_kv_cache_size = self.args.host_kv_cache_size
-		self.global_host_kv_cache_size_gb = self.args.global_host_kv_cache_size_gb
+		self._kv_state.update_host_kv_views(host_kv_cache_size=self.args.host_kv_cache_size)
+		self._kv_state.update_host_kv_views(global_host_kv_cache_size_gb=self.args.global_host_kv_cache_size_gb)
 
 		reset_query_book(self)
 		self.model_batch_book = {}
-		self.token_k_cache_byte_size = 2048
-		self.num_k_storage_tokens = math.floor(50 * (1024**3) / 32 / 2048)
+		self._kv_state.update_host_kv_views(token_k_cache_byte_size=2048)
+		self._kv_state.update_host_kv_views(num_k_storage_tokens=math.floor(50 * (1024**3) / 32 / 2048))
 
 		input_arguments = {
 			"huggingface_ckpt_name": self.huggingface_ckpt_name,
@@ -3112,8 +2522,8 @@ class BatchGenWorker:
 			"shm_name": self.shm_name,
 			"tensor_meta_shm_name": self.tensor_meta_shm_name,
 			"engine_config_json_dir": None,
-			"host_kv_cache_size": self.host_kv_cache_size,
-			"global_host_kv_cache_size_gb": self.global_host_kv_cache_size_gb,
+			"host_kv_cache_size": self._kv_state.host_kv_cache_size,
+			"global_host_kv_cache_size_gb": self._kv_state.global_host_kv_cache_size_gb,
 			"kv_dtype": self.kv_dtype,
 			"dist_init_addr": self.dist_init_addr,
 			"local_rank": self.local_rank,
@@ -3180,11 +2590,11 @@ class BatchGenWorker:
 			self.initializer, model_name=getattr(self, 'model_name', None)
 		)
 
-		if isinstance(self.host_paged_kv_worker_view, DualHostKVCoordinator):
-			self.core_engine.host_paged_kv_worker_view = self.host_paged_kv_worker_view.primary
-			self.host_paged_kv_worker_view_aux = self.host_paged_kv_worker_view.auxiliary
+		if isinstance(self._kv_state.host_paged_kv_worker_view, DualHostKVCoordinator):
+			self.core_engine.host_paged_kv_worker_view = self._kv_state.host_paged_kv_worker_view.primary
+			self._kv_state.update_host_kv_views(worker_view_aux=self._kv_state.host_paged_kv_worker_view.auxiliary)
 		else:
-			self.core_engine.host_paged_kv_worker_view = self.host_paged_kv_worker_view
+			self.core_engine.host_paged_kv_worker_view = self._kv_state.host_paged_kv_worker_view
 		self.engine_config.Basic_Config.num_queries = num_queries
 
 		# Set CUDA graph config from command-line args. --enable-cuda-graph on a
@@ -3272,7 +2682,11 @@ class BatchGenWorker:
 			width=page_tokens,
 			dtype=torch.int32,
 			is_creator=self.local_rank == 0,
-			exchange=self._exchange_node_memfd_identity,
+			exchange=functools.partial(
+				self._kv_capacity_engine._exchange_node_memfd_identity,
+				rank=self.rank, world_size=self.world_size,
+				local_world_size=self.local_world_size, torch_device=self.torch_device,
+			),
 			barrier=dist.barrier,
 		)
 		self._traj.install_book(
@@ -3378,83 +2792,33 @@ class BatchGenWorker:
 	# ============ KV Cache Helper Methods ============
 
 	def _bind_gpu_paged_kv_manager(self, manager) -> None:
-		from batchgen.worker.phase_runtime import assert_gpu_kv_rebind_allowed
-		assert_gpu_kv_rebind_allowed(self._held_decode_phase_context, rank=self.rank)
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVBindContext
-		ctx = GPUKVBindContext(self.core_engine)
-		outcome = engine._bind_gpu_paged_kv_manager(
-			ctx,
-			manager,
+		"""Bind a GPU KV manager; refused while a decode-phase context is held."""
+		self._phase_runtime.assert_gpu_kv_rebind_allowed(rank=self.rank)
+		self._kv_capacity_engine._bind_gpu_paged_kv_manager(
+			manager, core_engine=self.core_engine,
 		)
-		self.gpu_paged_kv_cache_manager = outcome.gpu_paged_kv_cache_manager
-		self._gpu_kv_pool_created = outcome._gpu_kv_pool_created
-
-	def _get_cuda_graph_gpu_manager(self):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVHandleContext
-		ctx = GPUKVHandleContext(self.gpu_paged_kv_cache_manager, self.core_engine)
-		return engine._get_cuda_graph_gpu_manager(
-			ctx,
-		)
-
-	# Page-table capacity helpers — thin delegations to `KVCacheManager`.
-	# `_make_page_table_capacity_request` normalizes the worker's optional
-	# `engine_config` / `model_config` / `args` attributes into the typed
-	# `PageTableCapacityRequest` frozen snapshot.
 
 	def _deployment_context_bound_tokens(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import DeploymentContext
-		ctx = DeploymentContext(getattr(self, "model_context_length", 0))
-		return engine._deployment_context_bound_tokens(
-			ctx,
-		)
-
-	def _make_page_table_capacity_request(self) -> PageTableCapacityRequest:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import PageTableContext
-		ctx = PageTableContext(
-			engine_config=getattr(self, "engine_config", None),
-			model_config=getattr(self, "model_config", None),
-			args=getattr(self, "args", None),
-		)
-		return engine._make_page_table_capacity_request(
-			ctx,
-			_deployment_context_bound_tokens=self._deployment_context_bound_tokens,
-			_decode_graph_top_bucket=self._decode_graph_top_bucket,
+		# Read by the model layer's Triton prewarm (worker passed in there).
+		return self._kv_capacity_engine._deployment_context_bound_tokens(
+			model_context_length=self.model_context_length,
 		)
 
 	def _with_cuda_graph_page_table_capacity(self, config):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		ctx = self._make_page_table_capacity_request()
+		"""Widen ``config``'s page table to the deployment's decode graphs.
+
+		The request is built at call time: the pool build runs after the
+		deployment-length verification may have changed
+		``model_context_length``.
+		"""
+		engine = self._kv_capacity_engine
 		return engine._with_cuda_graph_page_table_capacity(
-			ctx,
+			engine._make_page_table_capacity_request(
+				engine_config=self.engine_config, model_config=self.model_config,
+				args=self.args,
+				_deployment_context_bound_tokens=self._deployment_context_bound_tokens,
+				_decode_graph_top_bucket=self._decode_graph_top_bucket,
+			),
 			config,
 		)
 
@@ -3465,244 +2829,78 @@ class BatchGenWorker:
 		# prefill->decode). This host->GPU load handles only the MLA paged KV,
 		# which is REPLICATED across the group — nothing to reshard.
 
-	def _release_gpu_kv_pages(self, local_sequence_ids: List[int]) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._release_gpu_kv_pages(
-			self._decode_phase_context(),
-			local_sequence_ids,
-		)
-
-	def _release_recurrent_state_slots(self, global_sequence_ids: List[int]) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._release_kda_state_slots(
-			self._decode_phase_context(),
-			global_sequence_ids,
-		)
-
 	def _destroy_gpu_paged_kv_cache(
 		self, *, empty_cuda_cache: bool = False, keep_buffers: bool = False
 	) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVDestroyContext
-		# A narrow value context, not the decode phase one: the destroy runs
-		# in the phase-transition lifecycle, around the bind that reassigns
-		# the pool handle, so the handle has to be read HERE. ``global_batch``
-		# keeps its pre-move read's tolerance for a lifetime with no batch yet,
-		# which the no-pool early return below reaches before any other read.
-		return engine._destroy_gpu_paged_kv_cache(
-			GPUKVDestroyContext(
-				rank=self.rank,
-				gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-				pool=getattr(self, "global_batch", None),
-				gpu_resident=self._sequences_with_gpu_kv,
-			),
-			empty_cuda_cache=empty_cuda_cache,
-			keep_buffers=keep_buffers,
+		# The pool handle is read by the engine from ``_kv_state`` at call
+		# time: the destroy runs around the bind that reassigns it.
+		self._kv_capacity_engine._destroy_gpu_paged_kv_cache(
+			rank=self.rank, pool=self.global_batch,
+			empty_cuda_cache=empty_cuda_cache, keep_buffers=keep_buffers,
 		)
 
 	# Read-only KV stats route unconditionally through KVCacheManager.
 
 	def _get_host_kv_free_pages(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._get_host_kv_free_pages(
+		# Reached through prefill_engine.PREPARE_CALLABLE_ATTRS until Wave 3.
+		return self._kv_capacity_engine._get_host_kv_free_pages(
 			self._decode_phase_context(),
 		)
 
 	def _get_host_kv_utilization(self) -> Dict[str, int]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._get_host_kv_utilization(
+		return self._kv_capacity_engine._get_host_kv_utilization(
 			self._decode_phase_context(),
 		)
 
 	def _log_host_kv_health(self) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import HostKVHealthContext
-		ctx = HostKVHealthContext(
-			host_view=getattr(self, "host_paged_kv_worker_view", None),
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS.
+		return self._kv_capacity_engine._log_host_kv_health(
 			node_id=self.rank_ctx.node_id,
-		)
-		return engine._log_host_kv_health(
-			ctx,
-		)
-
-	def _host_kv_watermark_context(self):
-		"""The watermark pair's frozen values; its launch flags are not facts."""
-		from batchgen.worker.kv_capacity_engine import HostKVWatermarkContext
-		return HostKVWatermarkContext(
-			rank=self.rank,
-			local_rank=self.local_rank,
-			world_size=self.world_size,
-			enable_decode_preemption=self.enable_decode_preemption,
-			enable_host_kv_eviction=self.enable_host_kv_eviction,
-			host_kv_watermark=self.host_kv_watermark,
-			pool=self.global_batch,
-			_watermark_check_counter=getattr(
-				self, "_watermark_check_counter", None
-			),
-		)
-
-	def _credit_reclaimable_prefix_pages(
-		self, stats: Dict[str, int]
-	) -> Dict[str, int]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._credit_reclaimable_prefix_pages(
-			self._decode_phase_context(),
-			stats,
 		)
 
 	def _check_host_kv_watermark_trigger(self) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPU_KV_UNCHANGED
-		should_trigger, outcome = engine._check_host_kv_watermark_trigger(
-			self._host_kv_watermark_context(),
+		engine = self._kv_capacity_engine
+		return engine._check_host_kv_watermark_trigger(
+			rank=self.rank, local_rank=self.local_rank, world_size=self.world_size,
+			enable_decode_preemption=self.enable_decode_preemption,
+			enable_host_kv_eviction=self.enable_host_kv_eviction,
+			host_kv_watermark=self.host_kv_watermark, pool=self.global_batch,
 			_get_host_kv_utilization=self._get_host_kv_utilization,
-			_credit_reclaimable_prefix_pages=self._credit_reclaimable_prefix_pages,
-		)
-		# Each branch of the check writes one of these; the other stays as it
-		# was, which for the counter is "still absent".
-		if outcome._host_kv_page_stats is not GPU_KV_UNCHANGED:
-			self._host_kv_page_stats = outcome._host_kv_page_stats
-		if outcome._watermark_check_counter is not GPU_KV_UNCHANGED:
-			self._watermark_check_counter = outcome._watermark_check_counter
-		return should_trigger
-
-	def _plan_kv_migration(self) -> List[MigrationOp]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPU_KV_UNCHANGED
-		migrations, outcome = engine._plan_kv_migration(
-			self._decode_phase_context(),
-			getattr(self, '_logged_migration_skip_tp', False),
-			_decode_attn_tp_size=self._decode_attn_tp_size,
-			_get_host_kv_utilization=self._get_host_kv_utilization,
-		)
-		if outcome._logged_migration_skip_tp is not GPU_KV_UNCHANGED:
-			self._logged_migration_skip_tp = outcome._logged_migration_skip_tp
-		return migrations
-
-	def _execute_kv_migrations_parallel(self, migrations: List[MigrationOp]) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		rank_sync = self._rank_sync_engine
-		rank = self.rank
-		world_size = self.world_size
-		return engine._execute_kv_migrations_parallel(
-			self._decode_phase_context(),
-			migrations,
-			_get_or_create_gloo_group=lambda: rank_sync._get_or_create_gloo_group(
-				rank=rank, world_size=world_size
-			),
-			_execute_single_kv_migration=self._execute_single_kv_migration,
-		)
-
-	def _execute_single_kv_migration(self, uuid: str, from_rank: int, to_rank: int) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		rank_sync = self._rank_sync_engine
-		rank = self.rank
-		world_size = self.world_size
-		outcome = engine._execute_single_kv_migration(
-			self._decode_phase_context(),
-			uuid,
-			from_rank,
-			to_rank,
-			_trajectory_tokens=self._trajectory_tokens,
-			_trajectory_slot=self._trajectory_slot,
-			_get_or_create_gloo_group=lambda: rank_sync._get_or_create_gloo_group(
-				rank=rank, world_size=world_size
+			_credit_reclaimable_prefix_pages=functools.partial(
+				engine._credit_reclaimable_prefix_pages, self._decode_phase_context(),
 			),
 		)
-		# Only the destination rank stages a received trajectory; both stores
-		# are created on first use and ADDED to, so the round's entry goes in
-		# without replacing what an earlier round of the same wave left.
-		if outcome is not None:
-			if not hasattr(self, '_pending_migrated_query_book'):
-				self._pending_migrated_query_book = {}
-			if not hasattr(self, '_migrated_sequences'):
-				self._migrated_sequences = set()
-			self._migrated_sequences.add(outcome._migrated_sequences)
-			self._pending_migrated_query_book[outcome._migrated_sequences] = (
-				outcome._pending_migrated_query_book
-			)
+
 		# No barrier here - will be done in _rebalance_host_kv after all migrations
 
 	def _rebalance_host_kv(self) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		# The migration receive stages its payload into this map DURING the
-		# rebalance, so the container has to exist before the engine runs: the
-		# pre-move code created it on first use inside the receive and found it
-		# with hasattr afterwards. Creating it here gives both halves ONE live
-		# object, and an empty map reads exactly as that hasattr miss did.
-		if not hasattr(self, '_pending_migrated_query_book'):
-			self._pending_migrated_query_book = {}
+		engine = self._kv_capacity_engine
+		ctx = self._decode_phase_context()
+		gloo_group = functools.partial(
+			self._rank_sync_engine._get_or_create_gloo_group,
+			rank=self.rank, world_size=self.world_size,
+		)
 		return engine._rebalance_host_kv(
-			self._decode_phase_context(),
+			ctx,
 			self.enable_decode_preemption,
 			self.query_book,
-			# A worker-owned container passed explicitly, exactly as the
-			# pending KV-append channel reaches _wait_pending_kv_append_tasks.
-			self._pending_migrated_query_book,
-			_plan_kv_migration=self._plan_kv_migration,
-			_execute_kv_migrations_parallel=self._execute_kv_migrations_parallel,
+			_plan_kv_migration=functools.partial(
+				engine._plan_kv_migration, ctx,
+				_decode_attn_tp_size=self._decode_attn_tp_size,
+				_get_host_kv_utilization=self._get_host_kv_utilization,
+			),
+			_execute_kv_migrations_parallel=functools.partial(
+				engine._execute_kv_migrations_parallel, ctx,
+				_get_or_create_gloo_group=gloo_group,
+				_execute_single_kv_migration=functools.partial(
+					engine._execute_single_kv_migration, ctx,
+					_trajectory_tokens=self._trajectory_tokens,
+					_trajectory_slot=self._trajectory_slot,
+					_get_or_create_gloo_group=gloo_group,
+				),
+			),
 			_sync_sequence_metadata=self._sync_sequence_metadata,
-			_bump_decode_row_epoch=self._bump_decode_row_epoch,
+			_bump_decode_row_epoch=self.seq_table.bump_row_epoch,
 			_get_host_kv_utilization=self._get_host_kv_utilization,
 		)
 
@@ -3786,28 +2984,6 @@ class BatchGenWorker:
 
 	# ============ QueryBook Buffer Pool ============
 
-	def _exchange_node_memfd_identity(self, pid: int, fd: int) -> Tuple[int, int]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import NodeMemfdIdentityContext
-		# A narrow value context, not the decode phase one: this collective
-		# runs inside core initialization, before rank_ctx and the scheduling
-		# state the phase context carries exist.
-		return engine._exchange_node_memfd_identity(
-			NodeMemfdIdentityContext(
-				rank=self.rank,
-				world_size=self.world_size,
-				local_world_size=self.local_world_size,
-				torch_device=self.torch_device,
-			),
-			pid,
-			fd,
-		)
-
 	# ============ KV-Driven Batch Preparation ============
 
 	def _get_num_nodes(self) -> int:
@@ -3818,87 +2994,16 @@ class BatchGenWorker:
 		return self.rank_ctx.num_nodes
 
 	def _get_effective_chunk_size(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._get_effective_chunk_size(
+		# Reached through prefill_engine.PREPARE_CALLABLE_ATTRS until Wave 3.
+		return self._kv_capacity_engine._get_effective_chunk_size(
 			self._decode_phase_context(),
 		)
 
 	def _host_capacity_due_all_ranks(self, batch: List[int]) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._host_capacity_due_all_ranks(
-			self._decode_phase_context(),
-			batch,
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS.
+		return self._kv_capacity_engine._host_capacity_due_all_ranks(
+			self._decode_phase_context(), batch,
 			_is_sequence_completed=self._is_sequence_completed,
-		)
-
-	def _prefill_host_reservation_plan(
-		self, prefill_uuids: List[str]
-	) -> Tuple[Dict[str, Tuple[int, int]], List[Tuple[str, int]]]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._prefill_host_reservation_plan(
-			self._decode_phase_context(),
-			prefill_uuids,
-			_owns_host_kv=self._owns_host_kv,
-		)
-
-	def _collective_prefill_host_capacity_ok(
-		self,
-		owner_requests: List[Tuple[str, int]],
-		local_error: bool = False,
-	) -> Tuple[bool, Optional[Dict[int, Tuple[int, int]]]]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._collective_prefill_host_capacity_ok(
-			self._decode_phase_context(),
-			owner_requests,
-			local_error,
-			kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence(),
-			pool_segment_pages=(
-				self._prefill_pool_segment_host_pages() if owner_requests else 0
-			),
-		)
-
-	def _retry_prefill_host_capacity_after_reclaim(
-		self,
-		owner_requests: List[Tuple[str, int]],
-		capacity_rows: Dict[int, Tuple[int, int]],
-	) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		# The retry calls the capacity vote as a sibling, so the two values
-		# resolved from the live wave travel by value: the re-check charges
-		# the same KDA record pages and pooled-segment pages.
-		return engine._retry_prefill_host_capacity_after_reclaim(
-			self._decode_phase_context(),
-			owner_requests,
-			capacity_rows,
-			kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence(),
-			pool_segment_pages=(
-				self._prefill_pool_segment_host_pages() if owner_requests else 0
-			),
 		)
 
 	def _attach_prefix_cache_for_prefill(self, prefill_uuids: List[str]) -> None:
@@ -3918,6 +3023,34 @@ class BatchGenWorker:
 	def _get_prefill_pool_wave(self):
 		return self._prefill_pool_wave
 
+	def _collective_prefill_host_capacity_ok(
+		self,
+		owner_requests: List[Tuple[str, int]],
+		local_error: bool = False,
+	) -> Tuple[bool, Optional[Dict[int, Tuple[int, int]]]]:
+		# The pooled-segment charge reads the wave the attach just planned, so
+		# it is resolved at vote time (prefill state converges in Wave 3).
+		return self._kv_capacity_engine._collective_prefill_host_capacity_ok(
+			self._decode_phase_context(), owner_requests, local_error,
+			kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence(),
+			pool_segment_pages=(
+				self._prefill_pool_segment_host_pages() if owner_requests else 0
+			),
+		)
+
+	def _retry_prefill_host_capacity_after_reclaim(
+		self,
+		owner_requests: List[Tuple[str, int]],
+		capacity_rows: Dict[int, Tuple[int, int]],
+	) -> bool:
+		return self._kv_capacity_engine._retry_prefill_host_capacity_after_reclaim(
+			self._decode_phase_context(), owner_requests, capacity_rows,
+			kda_record_pages_per_sequence=self._recurrent_record_pages_per_sequence(),
+			pool_segment_pages=(
+				self._prefill_pool_segment_host_pages() if owner_requests else 0
+			),
+		)
+
 	def _reserve_prefill_host_kv(self, prefill_uuids: List[str]) -> bool:
 		"""Atomically reserve host pages before IN_PREFILL is published.
 
@@ -3929,7 +3062,7 @@ class BatchGenWorker:
 		from batchgen.worker.admission.prefill_selection import PrefillPolicy
 
 		self._prefill_pool_wave = None
-		host_view = getattr(self, "host_paged_kv_worker_view", None)
+		host_view = self._kv_state.host_paged_kv_worker_view
 		if host_view is None:
 			host_view = getattr(
 				getattr(self, "core_engine", None),
@@ -3944,11 +3077,17 @@ class BatchGenWorker:
 				pool_wave_getter=self._get_prefill_pool_wave,
 				prefix_cache_coordinator=self.prefix_cache_coordinator,
 				attach_prefix_cache=self._attach_prefix_cache_for_prefill,
-				build_reservation_plan=self._prefill_host_reservation_plan,
+				build_reservation_plan=functools.partial(
+					self._kv_capacity_engine._prefill_host_reservation_plan,
+					self._decode_phase_context(), _owns_host_kv=self._owns_host_kv,
+				),
 				collective_capacity_ok=self._collective_prefill_host_capacity_ok,
 				retry_capacity_after_reclaim=self._retry_prefill_host_capacity_after_reclaim,
 				suspend_shared_prefix_credit=self._suspend_shared_prefix_credit,
-				release_prefix_attachments=self._release_prefix_cache_attachments,
+				release_prefix_attachments=functools.partial(
+					self._kv_capacity_engine._release_prefix_cache_attachments,
+					self._decode_phase_context(),
+				),
 				host_views_by_group=self._host_views_by_group,
 				allocate_pool_host_pages=self._allocate_prefill_pool_host_pages,
 				reserve_kda_records=self._reserve_recurrent_records,
@@ -3967,8 +3106,7 @@ class BatchGenWorker:
 		from batchgen.worker.prefill_engine import (
 			PREPARE_CALLABLE_ATTRS, PREPARE_DATA_ATTRS, PrefillEngine,
 		)
-		if (engine := getattr(self, "_prefill_engine", None)) is None:
-			engine = self._prefill_engine = PrefillEngine()
+		engine = self._prefill_engine
 		prefill_uuids, outcome = engine._prepare_prefill_batch(
 			prefill_wave_ordinal=self._prefill_wave_ordinal,
 			**{name: getattr(self, name) for name in PREPARE_DATA_ATTRS},
@@ -4020,17 +3158,8 @@ class BatchGenWorker:
 		)
 
 	def _get_host_kv_total_pages(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import HostKVStatsContext
-		ctx = HostKVStatsContext(host_view=self.host_paged_kv_worker_view)
-		return engine._get_host_kv_total_pages(
-			ctx,
-		)
+		# Reached through prefill_engine.PREPARE_CALLABLE_ATTRS until Wave 3.
+		return self._kv_capacity_engine._get_host_kv_total_pages()
 
 	def _prefill_candidate_digest(self, candidate_uuids: List[str]) -> int:
 		"""Delegate: the moved statements live in ``admission.prefill_selection``."""
@@ -4092,9 +3221,9 @@ class BatchGenWorker:
 			response_queue=self._response_queue,
 			publish_capacity=self._publish_trajectory_pool_capacity,
 		)
-		if rejected and getattr(self, "_batch_logprobs", None):
+		if rejected and self._decode_state.batch_logprobs:
 			for uuid in rejected:
-				self._batch_logprobs.pop(uuid, None)
+				self._decode_state.batch_logprobs.pop(uuid, None)
 		return rejected
 
 	def _prefill_sequence_limits(self) -> dict:
@@ -4119,12 +3248,7 @@ class BatchGenWorker:
 		return limits
 
 	def _plan_prefill_micro_batches(self, seq_lengths: List[int], full_seq_lengths: List[int], compute_cached_tokens: List[int]) -> Tuple[List[Tuple[int, int]], int, bool]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillMicroBatchPlanContext
 		# The engine never reaches into the worker for the cap: the delegator
 		# resolves the server mode's one cap and hands it over explicitly.
@@ -4157,12 +3281,7 @@ class BatchGenWorker:
 		)
 
 	def _prefill_model_pass_count(self, batch: List[int]) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillModelPassCountContext
 		return engine._prefill_model_pass_count(
 			PrefillModelPassCountContext(
@@ -4194,7 +3313,7 @@ class BatchGenWorker:
 			hasattr(self.parallel_manager, "prefill_uses_resident_ep")
 			and self.parallel_manager.prefill_uses_resident_ep()
 		)
-		replica = getattr(self, "_replica_plan_installed", False)
+		replica = self._cross_transport.replica_plan_installed
 		if (
 			not resident
 			and not replica
@@ -4287,12 +3406,7 @@ class BatchGenWorker:
 		)
 
 	def _put_sequences_on_hold(self, uuids: List[str]) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
+		engine = self._kv_capacity_engine
 		return engine._put_sequences_on_hold(
 			self._decode_phase_context(),
 			uuids,
@@ -4309,7 +3423,7 @@ class BatchGenWorker:
 		from batchgen.worker.admission.decode_entry import DecodeEntry
 		decode_batch = DecodeEntry().select(
 			self._decode_phase_context(),
-			getattr(self, "_decode_padding_bsz", 0) or 0,
+			self._phase_runtime.decode_padding_bsz or 0,
 		)
 
 		adapter = self._graph.cuda_graph_adapter
@@ -4329,12 +3443,7 @@ class BatchGenWorker:
 	# ============ Batch Statistics ============
 
 	def _log_batch_statistics(self) -> None:
-		# D2: the engine never receives the worker; it reads the frozen context.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._log_batch_statistics(
 			self._decode_phase_context(),
 		)
@@ -4352,7 +3461,7 @@ class BatchGenWorker:
 
 		# Use Init() to set up core components (model, tokenizer, KV config)
 		# num_queries=0 means no sequences yet — they'll come via admission
-		if not self._core_initialized:
+		if not self._worker_lifecycle_engine.core_initialized:
 			self.Init(None, self.max_decoding_length, 0)
 
 		# Initialize empty global batch
@@ -4395,11 +3504,7 @@ class BatchGenWorker:
 	) -> bool:
 		# D2: the engine never receives the worker; the delegator resolves the
 		# server debug flag and passes the frozen context.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		debug = self._debug_values() or {}
 		return engine._nsys_prefill_profile_begin(
 			self._decode_phase_context(),
@@ -4411,12 +3516,7 @@ class BatchGenWorker:
 		)
 
 	def _nsys_prefill_profile_end(self, active: bool) -> None:
-		# D2: the engine never receives the worker; it reads the frozen context.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._nsys_prefill_profile_end(
 			self._decode_phase_context(),
 			active,
@@ -4431,11 +3531,7 @@ class BatchGenWorker:
 	) -> Optional[int]:
 		# D2: the capture counters live on the engine; the delegator passes
 		# the worker identity values.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._nsys_decode_profile_begin_forward(
 			rank=self.rank,
 			device=self.torch_device,
@@ -4446,14 +3542,14 @@ class BatchGenWorker:
 
 	def _decode_profile_capture_state(self) -> DecodeProfileCapture:
 		# One per worker generation; see batchgen.worker.decode_profile.
-		capture = getattr(self, "_decode_profile_capture", None)
+		capture = self._decode_state.decode_profile_capture
 		if capture is None:
 			capture = DecodeProfileCapture(
 				self.rank,
 				open_torch_decode_profiler,
 				functools.partial(torch.cuda.synchronize, self.torch_device),
 			)
-			self._decode_profile_capture = capture
+			self._decode_state.update_metadata_staging(profile_capture=capture)
 		return capture
 
 	def _decode_profile_step(self, batchgen_debug, batch_rows: int) -> None:
@@ -4464,55 +3560,27 @@ class BatchGenWorker:
 	def _nsys_decode_profile_end_forward(self, forward_idx: Optional[int]) -> None:
 		# D2: the capture counters live on the engine; the delegator passes
 		# the worker identity values.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._nsys_decode_profile_end_forward(
 			forward_idx,
 			rank=self.rank,
 			device=self.torch_device,
 		)
 
-	def _ensure_pynccl_communicator(self) -> None:
-		outcome = self._rank_sync_engine._ensure_pynccl_communicator(
-			CommunicatorContext(
-				rank=self.rank, world_size=self.world_size,
-				local_rank=self.local_rank, torch_device=self.torch_device,
-				pynccl_port_base=self.pynccl_port_base,
-				pynccl_port_span=self.pynccl_port_span,
-			),
-		)
-		self.comm = outcome.comm
-
 	def _verify_deployment_max_model_len(self, pool_gb: float) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import DeploymentVerifyContext
-		ctx = DeploymentVerifyContext(
+		"""Verify the deployment length against every region; adopt it."""
+		length = self._kv_capacity_engine._verify_deployment_max_model_len(
+			pool_gb,
 			rank=self.rank, local_rank=self.local_rank,
 			world_size=self.world_size, local_world_size=self.local_world_size,
 			huggingface_ckpt_name=self.huggingface_ckpt_name,
 			model_context_length=self.model_context_length,
 			args=self.args, traj=self._traj,
-			_deployment_length_verified=getattr(
-				self, "_deployment_length_verified", False
-			),
-		)
-		outcome = engine._verify_deployment_max_model_len(
-			ctx,
-			pool_gb,
 			_decode_attn_tp_size=self._decode_attn_tp_size,
 			_host_views_by_group=self._host_views_by_group,
 		)
-		self.model_context_length = outcome.model_context_length
-		self.engine_config.Basic_Config.max_model_len = outcome.engine_config_max_model_len
-		self._deployment_length_verified = outcome._deployment_length_verified
+		self.model_context_length = length
+		self.engine_config.Basic_Config.max_model_len = length
 
 	def _snapshot_server_config(self) -> None:
 		"""Snapshot the [SERVER_CONFIG] values while their owners are live.
@@ -4532,7 +3600,7 @@ class BatchGenWorker:
 		# The report is rendered from the layout the planner resolved before
 		# the manager was built. What the manager declares now, with the model
 		# built, must be that same layout: the reported layout is the executed one.
-		layout = self._server_layout
+		layout = self._phase_runtime.server_layout
 		built, declaration = resolve_server_layout(
 			self.parallel_manager, int(self.world_size), self._graph
 		)
@@ -4543,29 +3611,29 @@ class BatchGenWorker:
 			)
 		slots = layout.declaration(declaration.decode_graph).rendered_slots()
 		graph = declaration.decode_graph
-		gpu_manager = self.gpu_paged_kv_cache_manager
+		gpu_manager = self._kv_state.gpu_paged_kv_cache_manager
 		if gpu_manager is None:
 			raise RuntimeError(
 				"server config snapshot needs the sized device-KV pool; it "
 				"must run before the startup switch to prefill retires it"
 			)
-		if self.gpu_kv_cache_size_gb is None:
+		if self._kv_state.gpu_kv_cache_size_gb is None:
 			raise RuntimeError(
 				"server config snapshot needs the measured device-KV size"
 			)
 		book = self._traj.trajectory_book
 		if book is None:
 			raise RuntimeError("server config snapshot needs the trajectory pool")
-		self.server_config = ServerConfig(
+		self._worker_lifecycle_engine.set_server_config(ServerConfig(
 			prefill_attn=slots["prefill_attention"],
 			prefill_moe=slots["prefill_moe"],
 			decode_attn=slots["decode_attention"],
 			decode_moe=slots["decode_moe"],
 			cuda_graphs=graph.mode != "off",
 			graph_buckets=graph.buckets,
-			host_kv_gib=float(self.global_host_kv_cache_size_gb),
+			host_kv_gib=float(self._kv_state.global_host_kv_cache_size_gb),
 			host_kv_pages=self._get_host_kv_total_pages(),
-			device_kv_gib=float(self.gpu_kv_cache_size_gb),
+			device_kv_gib=float(self._kv_state.gpu_kv_cache_size_gb),
 			device_kv_pages=int(gpu_manager.get_stats().num_total_pages),
 			gpu_memory_frac=float(self.gpu_memory_frac),
 			max_pool=int(
@@ -4581,7 +3649,7 @@ class BatchGenWorker:
 				"num_hidden_layers_full",
 				self.model_config.num_hidden_layers,
 			)),
-		).as_dict()
+		).as_dict())
 
 	def prepare_deployment(self) -> None:
 		"""Resolve and verify L against decode residency before worker readiness.
@@ -4609,12 +3677,15 @@ class BatchGenWorker:
 		# this sets are read by nothing until the first real wave overwrites
 		# them.
 		self._begin_prefill_wave([])
-		with self._startup_phase("model-build"):
-			if not self._core_initialized:
+		with self._worker_lifecycle_engine._startup_phase(name="model-build"):
+			if not self._worker_lifecycle_engine.core_initialized:
 				self.Init(None, 1, 0)
-		with self._startup_phase("communicator-init"):
-			self._ensure_pynccl_communicator()
-		with self._startup_phase("decode-shard-build"):
+		with self._worker_lifecycle_engine._startup_phase(name="communicator-init"):
+			self._rank_sync_engine.ensure_pynccl_communicator(
+				rank=self.rank, world_size=self.world_size,
+				local_rank=self.local_rank, torch_device=self.torch_device,
+			)
+		with self._worker_lifecycle_engine._startup_phase(name="decode-shard-build"):
 			if self._persistent_phase_enabled():
 				self._build_persistent_phase_instances()
 			else:
@@ -4622,7 +3693,7 @@ class BatchGenWorker:
 				# the prefill key's mode is the server constant; nothing needs
 				# priming for the decode-first build below.
 				prefill_key = self._desired_phase_key("prefill", wave_uuids=())
-				self._load_decode_model(comm=self.comm)
+				self._load_decode_model(comm=self._rank_sync_engine.comm)
 				self._init_gpu_kv_with_actual_size()
 				self._probe_startup_transient(
 					seam=_startup_transient.SEAM_DEPLOYMENT_PREPARE,
@@ -4652,7 +3723,7 @@ class BatchGenWorker:
 		Collective (Init, _ensure_pynccl_communicator and configure_decoding all
 		run torch.distributed collectives) and idempotent.
 		"""
-		if self._pre_readiness_startup_completed:
+		if self._worker_lifecycle_engine.pre_readiness_startup_completed:
 			return
 
 		logging.info(
@@ -4664,21 +3735,24 @@ class BatchGenWorker:
 		# checkpoint read that never returns, a rendezvous a peer never joins --
 		# is indistinguishable from a step that is merely slow until the
 		# server's watchdog names the phase this rank has been sitting in.
-		with self._startup_phase("model-build"):
+		with self._worker_lifecycle_engine._startup_phase(name="model-build"):
 			self.Init(None, _K3_STARTUP_MAX_DECODING_LENGTH, 0)
 		# Model-owned native extension preload (family + model-specific kernels).
 		preload_model_extensions = getattr(
 			self.parallel_manager, "preload_runtime_extensions", None
 		)
 		if preload_model_extensions is not None:
-			with self._startup_phase("extension-preload"):
+			with self._worker_lifecycle_engine._startup_phase(name="extension-preload"):
 				preload_model_extensions()
-		with self._startup_phase("communicator-init"):
-			self._ensure_pynccl_communicator()
+		with self._worker_lifecycle_engine._startup_phase(name="communicator-init"):
+			self._rank_sync_engine.ensure_pynccl_communicator(
+				rank=self.rank, world_size=self.world_size,
+				local_rank=self.local_rank, torch_device=self.torch_device,
+			)
 			# The resident-EP decode MoE runs its own all_gather/all_reduce, so
 			# the manager needs the communicator before configure_decoding, not
 			# at the first decode phase.
-			self.parallel_manager.set_comm(self.comm)
+			self.parallel_manager.set_comm(self._rank_sync_engine.comm)
 
 		# Decode first: configure_decoding materializes the stacked MXFP4 EP
 		# shard that both phases keep resident. _load_decode_model sizes it at
@@ -4690,16 +3764,16 @@ class BatchGenWorker:
 		# server constant, so the later resumable decode exit compares equal
 		# whatever entry order the startup used.
 		startup_prefill_mode = self._server_prefill_moe_mode()
-		with self._startup_phase("decode-shard-build"):
-			self._load_decode_model(comm=self.comm)
+		with self._worker_lifecycle_engine._startup_phase(name="decode-shard-build"):
+			self._load_decode_model(comm=self._rank_sync_engine.comm)
 
 		# Then hand the built model to the server prefill mode every wave uses,
 		# so the first admission inherits this phase directly instead of
 		# rebuilding the streamed-SP8 buffers itself.
-		with self._startup_phase("prefill-configure"):
+		with self._worker_lifecycle_engine._startup_phase(name="prefill-configure"):
 			self.parallel_manager.set_prefill_moe_mode(startup_prefill_mode)
 			prefill_key = PhaseKey("prefill", startup_prefill_mode, ())
-			self._phase_profile_overrides = ()
+			self._phase_runtime.update_phase_state(phase_profile_overrides=())
 			self._transition_phase(prefill_key)
 			self.set_phase("prefill")
 			self._install_prefill_weight_copy_pipeline(k3_prefill_profile=False)
@@ -4709,18 +3783,18 @@ class BatchGenWorker:
 		# handshake inside the measured wall.
 		prewarm_exchange = getattr(self.parallel_manager, "prewarm_deepep_exchange", None)
 		if prewarm_exchange is not None:
-			with self._startup_phase("prewarm"):
+			with self._worker_lifecycle_engine._startup_phase(name="prewarm"):
 				prewarm_exchange()
 
 		if self.enable_prefix_cache:
 			self._measure_prefill_prefix_kv_budget()
 
-		self._pre_readiness_startup_completed = True
+		self._worker_lifecycle_engine.mark_pre_readiness_startup_completed()
 		logging.info(f"Rank {self.rank}: [K3_STARTUP] Prefill phase ready")
 
 	def _group_token_totals(self):
 		"""(sequences, prompt tokens, decoded tokens) of the current batch group."""
-		group = [self.global_batch.get_sequence(u) for u in self._group_uuids]
+		group = [self.global_batch.get_sequence(u) for u in self._decode_state.group_uuids]
 		group = [s for s in group if s is not None]  # rejected at admission
 		return (
 			len(group),
@@ -4742,7 +3816,7 @@ class BatchGenWorker:
 			format_decode_group_summary,
 			num_decode_dp_groups,
 		)
-		group = [self.global_batch.get_sequence(u) for u in self._group_uuids]
+		group = [self.global_batch.get_sequence(u) for u in self._decode_state.group_uuids]
 		rows = count_rows_per_group(
 			(s.decode_dp_group for s in group if s is not None),
 			num_decode_dp_groups(self.world_size, G),
@@ -4761,28 +3835,34 @@ class BatchGenWorker:
 		config_decode_time = 0.0
 
 		# Initialize cumulative decode counters (persist across prefill/decode switches)
-		self._timing_logged = False  # Print timing once per batch group
+		self._decode_state.update_counters(timing_logged=False)  # Print timing once per batch group
 		# Sequences of the current batch group. global_batch keeps completed
 		# sequences across groups, so the summaries count only these to match
 		# the per-group timers.
-		self._group_uuids = {seq.uuid for seq in self.global_batch}
-		self._decode_group_idx = 0  # Track decode groups for diagnostic logging
-		self._cumulative_decode_iterations = 0
-		self._cumulative_decode_boundaries = 0
-		self._cumulative_boundary_ms = 0.0
-		self._cumulative_forward_ms = 0.0
+		self._decode_state.update_batch_sizing(group_uuids={seq.uuid for seq in self.global_batch})
+		self._decode_state.update_batch_sizing(group_idx=0)  # Track decode groups for diagnostic logging
+		self._decode_state.update_counters(cumulative_decode_iterations=0)
+		self._decode_state.update_counters(cumulative_decode_boundaries=0)
+		self._decode_state.update_counters(cumulative_boundary_ms=0.0)
+		self._decode_state.update_counters(cumulative_forward_ms=0.0)
 		
 		# NOTE: torch.distributed was initialized at worker startup, long before
 		# this loop. This is just a sanity check - should never fail here.
 		logging.info(f"Rank {self.rank}: Verifying distributed connections...")
 		if not dist.is_initialized():
 			raise RuntimeError(f"Rank {self.rank}: torch.distributed not initialized")
-		if not self._check_and_reinit_pynccl():
+		if not self._rank_sync_engine.check_and_reinit_pynccl(
+			rank=self.rank, world_size=self.world_size,
+			local_rank=self.local_rank, torch_device=self.torch_device,
+		):
 			raise RuntimeError(f"Rank {self.rank}: Failed to ensure healthy PyNccl communicator")
 		logging.info(f"Rank {self.rank}: Distributed connections verified")
 		
 		# Ensure communicator is ready
-		self._ensure_pynccl_communicator()
+		self._rank_sync_engine.ensure_pynccl_communicator(
+			rank=self.rank, world_size=self.world_size,
+			local_rank=self.local_rank, torch_device=self.torch_device,
+		)
 
 		iteration = 0
 
@@ -4805,7 +3885,7 @@ class BatchGenWorker:
 			# sentinel, so a probe test would silently take over every clean
 			# teardown.  Only a rank that actually left the decode loop at its
 			# boundary exits here.
-			if self._cohort_shutdown_observed:
+			if self._rank_sync_engine.cohort_shutdown_observed:
 				break
 
 			# --- ADMISSION CHECK: Poll for new sequences from IntakePool ---
@@ -4813,13 +3893,13 @@ class BatchGenWorker:
 				admitted = self._poll_admissions()
 				if admitted and self.rank == 0:
 					logging.info(f"[POOL] Admitted new sequences, total in batch: {len(self.global_batch)}")
-					self._timing_logged = False  # Reset for new batch group
+					self._decode_state.update_counters(timing_logged=False)  # Reset for new batch group
 
 			# --- TERMINATION CHECK ---
 			if self.global_batch.all_completed():
 				self._pause_phase_switch_clock()
 				# Print timing summary when all current work is done
-				if not self._timing_logged and self.rank == 0:
+				if not self._decode_state.timing_logged and self.rank == 0:
 					gen_time = time.perf_counter() - generation_start_time
 					num_seq, total_prompt, total_decoded = self._group_token_totals()
 					pf_tp = total_prompt / prefill_time if prefill_time > 0 else 0
@@ -4840,8 +3920,8 @@ class BatchGenWorker:
 						f"{profiled_line}"
 						f"{self._group_decode_rows_summary()}"
 					)
-					self._timing_logged = True
-				if self._shutdown_requested:
+					self._decode_state.update_counters(timing_logged=True)
+				if self._worker_lifecycle_engine.shutdown_requested:
 					break  # Pool mode: shutdown requested and all done
 				# Pool mode: wait briefly for more work before exiting
 				# status tensor encoding: [has_new_work, shutdown]
@@ -4850,7 +3930,7 @@ class BatchGenWorker:
 					try:
 						msg = self._admission_queue.get(timeout=1.0)
 						if msg is None:
-							self._shutdown_requested = True
+							self._worker_lifecycle_engine.set_shutdown_requested(True)
 							status = torch.tensor([0, 1], dtype=torch.int32, device=self.torch_device)
 							dist.broadcast(status, src=0)
 						elif isinstance(msg, dict) and msg.get("type") in self._QUEUE_MESSAGE_TYPES:
@@ -4862,14 +3942,14 @@ class BatchGenWorker:
 							# A new batch group starts BEFORE its sequences are
 							# admitted into it.
 							if msg.get("type") == "admit":
-								self._group_uuids = set()
+								self._decode_state.update_batch_sizing(group_uuids=set())
 							if self._take_queue_message(msg):
 								# Reset per-batch-group timing so each admission cycle
 								# emits its own "Pool batch group completed" summary.
 								prefill_time = 0.0
 								decoding_time = 0.0
 								generation_start_time = time.perf_counter()
-								self._timing_logged = False
+								self._decode_state.update_counters(timing_logged=False)
 								# Continue loop — new sequences will be picked up
 						elif isinstance(msg, dict) and "prompts" in msg:
 							# Legacy /v1/inference payload -- see the matching
@@ -4898,17 +3978,17 @@ class BatchGenWorker:
 						container = [None]
 						dist.broadcast_object_list(container, src=0)
 						if container[0].get("type") == "admit":
-							self._group_uuids = set()
+							self._decode_state.update_batch_sizing(group_uuids=set())
 						if self._take_queue_message(container[0]):
 							# Reset per-batch-group timing (matches rank-0 branch).
 							prefill_time = 0.0
 							decoding_time = 0.0
 							generation_start_time = time.perf_counter()
-							self._timing_logged = False
+							self._decode_state.update_counters(timing_logged=False)
 					elif is_shutdown:
-						self._shutdown_requested = True
+						self._worker_lifecycle_engine.set_shutdown_requested(True)
 					# Continue loop regardless
-				if self.global_batch.all_completed() and self._shutdown_requested:
+				if self.global_batch.all_completed() and self._worker_lifecycle_engine.shutdown_requested:
 					break
 				if self.global_batch.all_completed():
 					continue  # Keep waiting
@@ -5174,7 +4254,7 @@ class BatchGenWorker:
 						)
 						replica_padding = (
 							not resident_padding
-							and getattr(self, "_replica_plan_installed", False)
+							and self._cross_transport.replica_plan_installed
 						)
 						logging.info(
 							f"Rank {self.rank}: joining {transport_only_passes} "
@@ -5256,7 +4336,7 @@ class BatchGenWorker:
 						prefill_uuids, self.global_batch,
 						sync_metadata=self._sync_sequence_metadata,
 						completion_outlet=self._completion_outlet,
-						replica_installed=self._replica_plan_installed,
+						replica_installed=self._cross_transport.replica_plan_installed,
 					)
 
 				# After prefill completes, poll for newly arrived sequences.
@@ -5308,29 +4388,37 @@ class BatchGenWorker:
 				prepare_decode_wave_model_and_kv(
 					rank=self.rank,
 					local_rank=self.local_rank,
-					comm=self.comm,
+					comm=self._rank_sync_engine.comm,
 					max_decode_rank_bsz=self._max_decode_rank_bsz,
 					load_decode_model=self._load_decode_model,
 					init_gpu_kv_with_actual_size=self._init_gpu_kv_with_actual_size,
 				)
 
 				# ============ Decode-phase entry: ONE admission context per wave ============
-				self._enter_decode_phase_context()
+				self._phase_runtime.enter_decode_phase(
+					self._build_decode_phase_context(), rank=self.rank,
+				)
 				try:
 					# ============ STEP C: Prepare decode batch, sync, deliver completions ============
 					decode_uuids = select_and_sync_decode_wave_batch(
 						rank=self.rank,
 						global_batch=self.global_batch,
 						uuid_to_local_map=self._uuid_to_local_map,
-						sequences_with_gpu_kv=self._sequences_with_gpu_kv,
+						sequences_with_gpu_kv=self._kv_state.sequences_with_gpu_kv,
 						prepare_decode_batch=self._prepare_decode_batch,
 						sync_decode_uuids_tensor=self._sync_decode_uuids_tensor,
 						sync_completion_status_tensor=self._sync_completion_status_tensor,
 						sync_sequence_metadata=self._sync_sequence_metadata,
 						gather_completed_tokens=self._gather_completed_tokens,
 						get_local_indices_for_uuids=self._get_local_indices_for_uuids,
-						release_gpu_kv_pages=self._release_gpu_kv_pages,
-						release_host_kv_pages_for_batch=self._release_host_kv_pages_for_batch,
+						release_gpu_kv_pages=functools.partial(
+							self._kv_capacity_engine._release_gpu_kv_pages,
+							self._decode_phase_context(),
+						),
+						release_host_kv_pages_for_batch=functools.partial(
+							self._kv_capacity_engine._release_host_kv_pages_for_batch,
+							self._decode_phase_context(),
+						),
 						report_completion=self._report_completion,
 					)
 					if not decode_uuids:
@@ -5386,14 +4474,14 @@ class BatchGenWorker:
 					self._mark_phase_end("decode")
 					decoding_time += time.perf_counter() - decode_start
 
-					if self._cohort_shutdown_observed:
+					if self._rank_sync_engine.cohort_shutdown_observed:
 						break
 
 					# D. Cleanup & watermark prefill check
 					_wave_exit = finalize_decode_wave_interval(
 						rank=self.rank,
 						decode_uuids=decode_uuids,
-						decode_group_idx=self._decode_group_idx,
+						decode_group_idx=self._decode_state.decode_group_idx,
 						global_batch=self.global_batch,
 						admission_queue=self._admission_queue,
 						enable_host_kv_eviction=self.enable_host_kv_eviction,
@@ -5404,10 +4492,10 @@ class BatchGenWorker:
 						put_sequences_on_hold=self._put_sequences_on_hold,
 					)
 					if _wave_exit.break_for_prefill:
-						self._decode_group_idx += 1
+						self._decode_state.update_batch_sizing(group_idx=self._decode_state.decode_group_idx + 1)
 						break
 				finally:
-					self._exit_decode_phase_context()
+					self._phase_runtime.exit_decode_phase()
 		
 		# Log timing stats
 		generation_time = time.perf_counter() - generation_start_time
@@ -5460,96 +4548,46 @@ class BatchGenWorker:
 			for module_type, names in sorted((weight_copy_task or {}).items())
 		)
 
-	def _uninstall_replica_transport(self) -> None:
-		"""Tear the replica plan down in the spec v4 order (4.5).
-
-		The producer is already stopped by every caller. The group barrier
-		orders every member's last pull before any member drops its imports
-		or rebuilds its ring; a group of one passes it trivially.
-		"""
-		if not getattr(self, "_replica_plan_installed", False):
-			return
-		# The phase's transport counters, before they are lost with the plan.
-		# Zero replica_pulled with a plan installed means the pull path never
-		# ran — that is a finding, never a pass.
-		status = self.core_engine.weight_stream_status()
-		by_type = {
-			module_type: {
-				"copied": entry.get("copied", 0),
-				"replica_pulled": entry.get("replica_pulled", 0),
-			}
-			for module_type, entry in status.get("by_type", {}).items()
-		}
-		logging.info(
-			"[REPLICA] uninstall rank=%d counters=%s producer_seconds=%s",
-			self.rank,
-			by_type,
-			status.get("producer_seconds"),
-		)
-		dist.barrier()
-		self.core_engine.uninstall_replica_plan()
-		self._replica_plan_installed = False
-
-	def _install_replica_transport(self) -> bool:
-		# The engine reads a frozen context and returns what to bind (D1):
-		# this delegator resolves the worker-computed values into the
-		# context and performs the binds the install reports back.
-		from batchgen.worker.replica_transport_engine import (
-			ReplicaTransportContext,
-			_install_replica_transport,
-		)
-
-		ctx = ReplicaTransportContext(
-			rank=self.rank,
-			world_size=self.world_size,
-			local_rank=self.local_rank,
-			local_world_size=self.local_world_size,
-			parallel_manager=self.parallel_manager,
-			daemon_weight_source=bool(
-				getattr(self.args, "distributed_weight_config", None)
-			),
-			cross_node_broadcast_plan=self._cross_transport.plan,
-			weight_copy_task=self.weight_copy_task,
-			weight_copy_fingerprint=str(
-				self._weight_copy_task_fingerprint(
-					{
-						module_type: sorted(names)
-						for module_type, names in (
-							self.weight_copy_task or {}
-						).items()
-					}
-				)
-			),
-			core_engine=self.core_engine,
-			num_prefill_module_buffer=(
-				self.engine_config.GPU_Buffer_Config
-				.num_prefill_module_buffer
-			),
-			replica_block_cache=self._replica_block_cache,
-			shm_prefix=self._query_book_shm_prefix,
-		)
-		outcome = _install_replica_transport(
-			ctx, exchange=self._exchange_node_memfd_identity
-		)
-		if outcome.staggered_weight_copy_task is not None:
-			self.weight_copy_task = outcome.staggered_weight_copy_task
-		if outcome.replica_plan_installed:
-			self._replica_plan_installed = True
-		return bool(self._replica_plan_installed)
-
 	def _install_prefill_weight_copy_pipeline(self, prefill_profile_enabled: bool) -> None:
 		from batchgen.worker.prefill_engine import install_prefill_weight_copy_pipeline
+		transport = self._cross_transport
 		self._streamed_sp8_h2d_installed, self._streamed_sp8_weight_copy_fingerprint = (
 			install_prefill_weight_copy_pipeline(
 				prefill_profile_enabled, rank=self.rank, world_size=self.world_size,
 				local_rank=self.local_rank, local_world_size=self.local_world_size,
 				core_engine=self.core_engine, parallel_manager=self.parallel_manager,
-				weight_passes=self._weight_passes, cross_transport=self._cross_transport,
-				weight_copy_task=self.weight_copy_task, streamed_sp8_h2d_installed=self._streamed_sp8_h2d_installed,
+				weight_passes=self._weight_passes, cross_transport=transport,
+				weight_copy_task=transport.weight_copy_task, streamed_sp8_h2d_installed=self._streamed_sp8_h2d_installed,
 				streamed_sp8_weight_copy_fingerprint=self._streamed_sp8_weight_copy_fingerprint,
 				weight_copy_task_fingerprint=self._weight_copy_task_fingerprint,
-				uninstall_replica_transport=self._uninstall_replica_transport,
-				install_replica_transport=self._install_replica_transport,
+				uninstall_replica_transport=functools.partial(
+					transport.uninstall_replica_transport,
+					engine=self.core_engine, rank=self.rank,
+				),
+				install_replica_transport=functools.partial(
+					transport.install_replica_transport,
+					rank=self.rank, world_size=self.world_size,
+					local_rank=self.local_rank, local_world_size=self.local_world_size,
+					parallel_manager=self.parallel_manager,
+					daemon_weight_source=bool(
+						getattr(self.args, "distributed_weight_config", None)
+					),
+					weight_copy_fingerprint=str(self._weight_copy_task_fingerprint({
+						module_type: sorted(names)
+						for module_type, names in (transport.weight_copy_task or {}).items()
+					})),
+					engine=self.core_engine,
+					num_prefill_module_buffer=(
+						self.engine_config.GPU_Buffer_Config.num_prefill_module_buffer
+					),
+					shm_prefix=self._query_book_shm_prefix,
+					exchange=functools.partial(
+						self._kv_capacity_engine._exchange_node_memfd_identity,
+						rank=self.rank, world_size=self.world_size,
+						local_world_size=self.local_world_size,
+						torch_device=self.torch_device,
+					),
+				),
 			)
 		)
 
@@ -5584,8 +4622,10 @@ class BatchGenWorker:
 						"reused decode instance whose routed experts are not "
 						"mapped; a graph replay would read unmapped memory"
 					)
-				self._assert_kv_region_mapped("prefill->decode")
-				self._assert_decode_graph_state_kept("prefill->decode")
+				self._kv_capacity_engine._assert_kv_region_mapped(
+					"prefill->decode", rank=self.rank,
+				)
+				self._graph.assert_state_kept("prefill->decode", rank=self.rank)
 				self._assert_decode_attention_weights_registered()
 			return
 		if direction == "decode_to_prefill":
@@ -5596,8 +4636,10 @@ class BatchGenWorker:
 				# while the two large memory classes — the KV pool and the
 				# routed experts — give their physical pages back to the
 				# prefill phase at addresses those same graphs baked.
-				self._assert_decode_graph_state_kept("decode->prefill")
-				self._assert_kv_region_released("decode->prefill")
+				self._graph.assert_state_kept("decode->prefill", rank=self.rank)
+				self._kv_capacity_engine._assert_kv_region_released(
+					"decode->prefill", rank=self.rank,
+				)
 				pm = self.parallel_manager
 				if getattr(pm, "decode_experts_resident", False):
 					raise RuntimeError(
@@ -5624,10 +4666,10 @@ class BatchGenWorker:
 		raise ValueError(f"unknown phase-switch direction {direction!r}")
 
 	def _read_phase_prefill_profile(self):
-		return self._phase_k3_prefill_profile
+		return self._phase_runtime.phase_prefill_profile
 
 	def _read_phase_prefill_debug(self):
-		return self._phase_prefill_debug
+		return self._phase_runtime.phase_prefill_debug
 
 	def _desired_phase_key(
 	    self, phase: str, *, wave_uuids: Tuple[str, ...] = (),
@@ -5653,7 +4695,7 @@ class BatchGenWorker:
 			return PhaseKey(
 				"decode",
 				self._server_prefill_moe_mode(),
-				getattr(self, "_phase_profile_overrides", ()),
+				self._phase_runtime.phase_profile_overrides,
 			)
 		if phase != "prefill":
 			raise ValueError(f"unsupported phase {phase!r}")
@@ -5675,17 +4717,15 @@ class BatchGenWorker:
 		StreamedSP8MXFP4MoELayer.verify_bytes_enabled = self._debug_flag_enabled(
 			prefill_debug.get("k3_seam_verify_bytes")
 		)
-		self._phase_prefill_debug = prefill_debug
-		self._phase_k3_prefill_profile = self._debug_flag_enabled(
+		self._phase_runtime.update_phase_state(phase_prefill_debug=prefill_debug)
+		self._phase_runtime.update_phase_state(phase_prefill_profile=self._debug_flag_enabled(
 			prefill_debug.get("k3_prefill_profile")
-		)
-		self._phase_profile_overrides = (
-			(("k3_prefill_profile", self._phase_k3_prefill_profile),)
+		))
+		self._phase_runtime.update_phase_state(phase_profile_overrides=(("k3_prefill_profile", self._phase_runtime.phase_prefill_profile),)
 			if "k3_prefill_profile" in prefill_debug
-			else ()
-		)
+			else ())
 		return PhaseKey(
-			"prefill", self._server_prefill_moe_mode(), self._phase_profile_overrides
+			"prefill", self._server_prefill_moe_mode(), self._phase_runtime.phase_profile_overrides
 		)
 
 	def _begin_prefill_wave(self, prefill_uuids: List[str]) -> None:
@@ -5702,7 +4742,7 @@ class BatchGenWorker:
 		self._prefill_wave_debug = self._debug_values() or {}
 		# What the wave's planners and probes read; the phase key re-binds the
 		# same value when it is resolved.
-		self._phase_prefill_debug = self._prefill_wave_debug
+		self._phase_runtime.update_phase_state(phase_prefill_debug=self._prefill_wave_debug)
 
 	def _server_prefill_moe_mode(self) -> Optional[str]:
 		"""The prefill MoE mode every wave of this server runs in.
@@ -5716,7 +4756,7 @@ class BatchGenWorker:
 		without it has no mode (None) and one that declares half of it is
 		refused by name.
 		"""
-		resolved = getattr(self, "_server_prefill_moe_mode_resolved", None)
+		resolved = self._phase_runtime.server_prefill_moe_mode_resolved
 		if resolved is None:
 			manager = self.parallel_manager
 			declares = (
@@ -5747,7 +4787,7 @@ class BatchGenWorker:
 					f"--prefill-moe-mode {requested}"
 				)
 			resolved = (mode,)
-			self._server_prefill_moe_mode_resolved = resolved
+			self._phase_runtime.update_phase_state(server_prefill_moe_mode_resolved=resolved)
 			logging.info(
 				"Rank %s: server prefill MoE mode is %s for every wave",
 				self.rank,
@@ -5818,16 +4858,16 @@ class BatchGenWorker:
 		Each kept instance is retired under the key it was entered with.
 		"""
 		manager = self.parallel_manager
-		self._kept_phase_keys.pop(live.phase, None)
+		self._phase_runtime.drop_kept_phase_key(live.phase)
 		if manager.holds_instance(live.phase):
 			raise RuntimeError(
 				f"Rank {self.rank}: {type(manager).__name__}.phase_exit"
 				f"({live!r}, RETIRE) still holds a {live.phase} instance"
 			)
 		for phase in PHASES:
-			kept = self._kept_phase_keys.get(phase)
+			kept = self._phase_runtime.kept_phase_keys.get(phase)
 			if not manager.holds_instance(phase):
-				self._kept_phase_keys.pop(phase, None)
+				self._phase_runtime.drop_kept_phase_key(phase)
 				continue
 			if kept is None:
 				raise RuntimeError(
@@ -5843,14 +4883,14 @@ class BatchGenWorker:
 					f"Rank {self.rank}: {type(manager).__name__}.phase_exit"
 					f"({kept!r}, RETIRE) still holds a {phase} instance"
 				)
-			self._kept_phase_keys.pop(phase, None)
+			self._phase_runtime.drop_kept_phase_key(phase)
 
 	def _require_resumable_instance(self, desired: PhaseKey) -> None:
 		"""A kept instance is resumed only under the key it was entered with."""
 		manager = self.parallel_manager
 		if not manager.holds_instance(desired.phase):
 			return
-		kept = self._kept_phase_keys.get(desired.phase)
+		kept = self._phase_runtime.kept_phase_keys.get(desired.phase)
 		if kept != desired:
 			raise RuntimeError(
 				f"Rank {self.rank}: entering {desired!r} would resume the "
@@ -5863,28 +4903,12 @@ class BatchGenWorker:
 		self._weight_passes.close()
 		self.core_engine.stop_h2d_worker()
 		self.core_engine.clear_kv_copy_queue()
-		self._uninstall_replica_transport()
+		self._cross_transport.uninstall_replica_transport(
+			engine=self.core_engine, rank=self.rank,
+		)
 		if live.phase == "prefill" and desired.phase == "decode":
 			if not self._streamed_sp8_h2d_installed:
 				self.core_engine.reset_decoding_buffer()
-
-	def _release_suspended_decode_kv_pool(self) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVPoolContext
-		ctx = GPUKVPoolContext(
-			rank=self.rank, gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-			gpu_kv_cache_size_gb=self.gpu_kv_cache_size_gb,
-		)
-		return engine._release_suspended_decode_kv_pool(
-			ctx,
-			_assert_kv_pool_addresses_are_fixed=self._assert_kv_pool_addresses_are_fixed,
-			_destroy_gpu_paged_kv_cache=self._destroy_gpu_paged_kv_cache,
-		)
 
 	def _transition_phase(
 		self, desired: PhaseKey, *, comm=None, max_num_seq: int | None = None
@@ -5900,7 +4924,7 @@ class BatchGenWorker:
 		nothing is live, so a failed entry leaves ``_live_phase_key`` None and
 		the next transition only enters.
 		"""
-		live = self._live_phase_key
+		live = self._phase_runtime.live_phase_key
 		if live == desired:
 			return False, False
 		self._require_server_prefill_moe_mode(desired)
@@ -5923,14 +4947,21 @@ class BatchGenWorker:
 					# bookkeeping, graph-exec destruction or an unmap, none of
 					# which reads the pool. A kept graph replays only after
 					# _remap_reused_kv_pool maps the pool back.
-					self._release_suspended_decode_kv_pool()
+					self._kv_capacity_engine._release_suspended_decode_kv_pool(
+						rank=self.rank,
+						_assert_kv_pool_addresses_are_fixed=functools.partial(
+							self._kv_capacity_engine._assert_kv_pool_addresses_are_fixed,
+							rank=self.rank,
+						),
+						_destroy_gpu_paged_kv_cache=self._destroy_gpu_paged_kv_cache,
+					)
 			manager.phase_exit(live, exit_mode)
 			if exit_mode is ExitMode.RETIRE:
 				self._retire_kept_phase_instances(live)
 				if live.phase != "decode":
 					self._destroy_gpu_paged_kv_cache()
 				self.deep_free_model_memory()
-			self._live_phase_key = None
+			self._phase_runtime.update_phase_state(live_phase_key=None)
 		self._require_resumable_instance(desired)
 		# A decode entry resumes exactly when the manager still holds a decode
 		# instance after the outgoing phase has exited (a RETIRE retires every
@@ -5943,25 +4974,21 @@ class BatchGenWorker:
 		if desired.phase == "decode":
 			self.init_nvshmem()
 		elif hasattr(manager, "set_comm"):
-			manager.set_comm(self.comm)
-		self.model, self.weight_copy_task = manager.phase_enter(
+			manager.set_comm(self._rank_sync_engine.comm)
+		self.model, weight_copy_task = manager.phase_enter(
 			desired,
 			PhaseEnterContext(comm=comm, max_num_seq=max_num_seq),
 		)
-		self._live_phase_key = desired
+		self._cross_transport.set_weight_copy_task(weight_copy_task)
+		self._phase_runtime.update_phase_state(live_phase_key=desired)
 		if manager.holds_instance(desired.phase):
-			self._kept_phase_keys[desired.phase] = desired
+			self._phase_runtime.record_kept_phase_key(desired.phase, desired)
 		else:
-			self._kept_phase_keys.pop(desired.phase, None)
+			self._phase_runtime.drop_kept_phase_key(desired.phase)
 		return True, resumed
 
 	def _log_prefill_entry_hbm(self, when: str) -> None:
-		# D2: the engine never receives the worker; it reads the frozen context.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._log_prefill_entry_hbm(
 			self._decode_phase_context(),
 			when,
@@ -5969,18 +4996,14 @@ class BatchGenWorker:
 
 	def _config_prefill_for_batch(self, prefill_uuids: List[str]) -> None:
 		# Resolve explicit state values, live readers, and bound operations.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		# The engine never reaches into the worker for the cap: the delegator
 		# resolves the server mode's one cap and hands it over explicitly.
 		return engine._config_prefill_for_batch(
 			prefill_uuids,
 			token_cap=self._server_prefill_token_cap(),
 			attn_group_size=self._prefill_attn_tp_size(),
-			live_phase_key=self._live_phase_key,
+			live_phase_key=self._phase_runtime.live_phase_key,
 			pending_kv_append_tasks=self._ensure_async_dma().pending_kv_append_tasks,
 			phase_k3_prefill_profile=self._read_phase_prefill_profile,
 			phase_prefill_debug=self._read_phase_prefill_debug,
@@ -6045,7 +5068,7 @@ class BatchGenWorker:
 			self._remap_reused_kv_pool()
 		else:
 			self._log_phase_memory_ledger("after_configure_decoding")
-			self._decode_padding_bsz = padding_bsz
+			self._phase_runtime.update_phase_state(decode_padding_bsz=padding_bsz)
 		self._assert_phase_switch_clean(
 			"prefill_to_decode", reused=resumed
 		)
@@ -6069,33 +5092,22 @@ class BatchGenWorker:
 		is the one its build produced, and by the persistent-phase activation.
 		"""
 		task = {}
-		if self.weight_copy_task.get("routed_expert"):
+		if self._cross_transport.weight_copy_task.get("routed_expert"):
 			if self._streamed_sp8_h2d_installed:
 				raise RuntimeError(
 					f"Rank {self.rank}: streamed decode cannot replace an "
 					"installed streamed-SP8 prefill pipeline; use resident-EP "
 					"decode so the distributed weight schedule stays aligned"
 				)
-			task = self.weight_copy_task
+			task = self._cross_transport.weight_copy_task
 		self.core_engine.set_weight_copy_queue(task)
 		# Only start the H2D worker if there are experts to offload.
 		if any(task.values()):
 			self.core_engine.start_h2d_worker()
 
 	def _max_decode_rank_bsz(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import DecodeRankBszContext
-		ctx = DecodeRankBszContext(
-			engine_config=self.engine_config,
-			args=getattr(self, "args", None),
-		)
-		return engine._max_decode_rank_bsz(
-			ctx,
+		return self._kv_capacity_engine._max_decode_rank_bsz(
+			engine_config=self.engine_config, args=self.args,
 			_decode_attn_tp_size=self._decode_attn_tp_size,
 			_whole_model_decode_graphs_requested=self._whole_model_decode_graphs_requested,
 		)
@@ -6169,7 +5181,7 @@ class BatchGenWorker:
 			f"{top} while decode admission is "
 			f"bounded by the per-rank decode width {self._max_decode_rank_bsz()} "
 			f"(admission cap _decode_padding_bsz="
-			f"{getattr(self, '_decode_padding_bsz', None)}); refusing to run the "
+			f"{self._phase_runtime.decode_padding_bsz}); refusing to run the "
 			"step eager. Raise --cuda-graph-max-bucket-size to at least "
 			f"{int(max_rank_bsz)} and report the admission path that exceeded "
 			"the decode width."
@@ -6189,80 +5201,19 @@ class BatchGenWorker:
 	def _log_decode_parameter_residency(self) -> None:
 		# D2: the engine never receives the worker; the delegator resolves the
 		# live decode model beside the frozen context.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._log_decode_parameter_residency(
 			self._decode_phase_context(),
 			decode_model=getattr(self, "model", None),
 		)
 
 	def _remap_reused_kv_pool(self) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVPoolContext
-		ctx = GPUKVPoolContext(
-			rank=self.rank, gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-			_gpu_kv_pool_created=self._gpu_kv_pool_created,
-		)
-		return engine._remap_reused_kv_pool(
-			ctx,
-			_assert_kv_pool_addresses_are_fixed=self._assert_kv_pool_addresses_are_fixed,
-		)
-
-	def _assert_kv_pool_addresses_are_fixed(self, context: str) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVPoolContext
-		ctx = GPUKVPoolContext(
-			rank=self.rank, gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-		)
-		return engine._assert_kv_pool_addresses_are_fixed(
-			ctx,
-			context,
-		)
-
-	def _assert_kv_region_mapped(self, context: str) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVPoolContext
-		ctx = GPUKVPoolContext(
-			rank=self.rank, gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-			_gpu_kv_pool_created=self._gpu_kv_pool_created,
-		)
-		return engine._assert_kv_region_mapped(
-			ctx,
-			context,
-		)
-
-	def _assert_kv_region_released(self, context: str) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVPoolContext
-		ctx = GPUKVPoolContext(
-			rank=self.rank, gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-		)
-		return engine._assert_kv_region_released(
-			ctx,
-			context,
+		engine = self._kv_capacity_engine
+		engine._remap_reused_kv_pool(
+			rank=self.rank,
+			_assert_kv_pool_addresses_are_fixed=functools.partial(
+				engine._assert_kv_pool_addresses_are_fixed, rank=self.rank,
+			),
 		)
 
 	def _request_phase_instance_reuse(self) -> bool:
@@ -6289,17 +5240,6 @@ class BatchGenWorker:
 		return True
 
 
-	def _decode_graph_state_present(self) -> bool:
-		"""Whether any captured decode graph state is currently held."""
-		return any(
-			getattr(self._graph, name, None) is not None
-			for name in (
-				"cuda_graph_manager",
-				"whole_model_segment",
-			)
-		)
-
-
 	def _finish_decode_interval(self) -> None:
 		"""End-of-interval cleanup for the decode model that just ran.
 
@@ -6315,46 +5255,6 @@ class BatchGenWorker:
 			return
 		self._unregister_fp8_weights()
 		self.deep_free_model_memory()
-
-	def _assert_decode_graph_state_kept(self, context: str) -> None:
-		"""A reused instance's captured graphs outlive every phase switch."""
-		if self._graph.decode_graph_captures > 0 and not (
-			self._decode_graph_state_present()
-		):
-			raise RuntimeError(
-				f"Rank {self.rank}: {context} switch tore down the captured "
-				"decode graph state of a reused instance; it is captured once "
-				"per process and must survive every phase switch"
-			)
-
-	def _assert_decode_graph_capture_allowed(self) -> None:
-		"""Capture-once on the reuse lifecycle, for every decode graph path.
-
-		The building switch captures a reused instance's graphs and every
-		later activation replays them. Getting here again means their state
-		was torn down; recapturing would hide that, and it needs model state
-		(fused attention pointers, MoE pointer tables) a torn-down instance no
-		longer has. The criticality probe's armed recapture is the one
-		exception: it releases only the graph state, never the model state.
-		"""
-		if (
-			self._graph.decode_graph_captures > 0
-			and self.parallel_manager.holds_instance("decode")
-			and not getattr(self, "_criticality_probe_recapture", False)
-		):
-			raise RuntimeError(
-				f"Rank {self.rank}: decode graph capture requested again for a "
-				"reused decode instance; its graphs are captured once per "
-				"process and their state must survive every phase switch"
-			)
-
-	def _record_decode_graph_capture(self) -> None:
-		"""Count one completed decode graph capture for the live decode owner."""
-		self._graph.decode_graph_captures = self._graph.decode_graph_captures + 1
-		post_readiness.record(
-			post_readiness.GRAPH_CAPTURE,
-			f"decode graph capture #{self._graph.decode_graph_captures}",
-		)
 
 	def _assert_decode_attention_weights_registered(self) -> None:
 		"""A reused decode instance keeps its resident attention weights.
@@ -6407,12 +5307,12 @@ class BatchGenWorker:
 			return
 		start = time.perf_counter()
 		if hasattr(pm, "set_comm"):
-			pm.set_comm(self.comm)
+			pm.set_comm(self._rank_sync_engine.comm)
 		if hasattr(pm, "share_skeleton_on_device"):
 			pm.share_skeleton_on_device()
 		prefill_mode = self._server_prefill_moe_mode()
 		prefill_key = PhaseKey("prefill", prefill_mode, ())
-		self._phase_profile_overrides = ()
+		self._phase_runtime.update_phase_state(phase_profile_overrides=())
 		if hasattr(pm, "set_prefill_moe_mode"):
 			pm.set_prefill_moe_mode(prefill_mode)
 		self._transition_phase(prefill_key)
@@ -6423,7 +5323,7 @@ class BatchGenWorker:
 		self._check_decode_width_within_graph_buckets(decode_width)
 		_, resumed = self._transition_phase(
 			decode_key,
-			comm=self.comm,
+			comm=self._rank_sync_engine.comm,
 			max_num_seq=decode_width,
 		)
 		if resumed:
@@ -6431,7 +5331,7 @@ class BatchGenWorker:
 		self._assert_phase_switch_clean("prefill_to_decode", reused=resumed)
 		self.set_phase("decode")
 		self._install_decode_weight_copy_queue()
-		self._decode_padding_bsz = decode_width
+		self._phase_runtime.update_phase_state(decode_padding_bsz=decode_width)
 		self._init_gpu_kv_with_actual_size()
 		capture = self._whole_model_decode_graphs_requested()
 		# The probe runs the capture exactly once whether or not it can
@@ -6494,7 +5394,7 @@ class BatchGenWorker:
 		compiles = self._manager_decode_prewarm_compiles_kernels()
 		if not (graphs or compiles):
 			return None
-		live = self._live_phase_key
+		live = self._phase_runtime.live_phase_key
 		if live is None or live.phase != "decode":
 			raise RuntimeError(
 				f"Rank {self.rank}: startup decode graph capture is decided at "
@@ -6521,7 +5421,7 @@ class BatchGenWorker:
 		pinned to one row, exactly as the startup graph capture does.
 		"""
 		self._sync_decode_moe_rank_counts([], reason="startup_graph_capture")
-		self._current_decode_max_rank_batch_size = 1
+		self._decode_state.update_batch_sizing(max_rank_batch_size=1)
 		self._bind_decode_attention_metadata_for_graph_config([])
 		self._prewarm_decode_jit()
 
@@ -6529,7 +5429,7 @@ class BatchGenWorker:
 		"""Capture the whole decode graph bucket ladder before readiness.
 
 		No decode row exists yet: every rank binds an empty local batch and the
-		global maximum is pinned to one row, which makes ``_setup_cuda_graphs``
+		global maximum is pinned to one row, which makes ``GraphRuntime.setup_cuda_graphs``
 		capture every bucket of ``_decode_graph_bucket_sizes``. Shared by both
 		lifecycles that keep their decode instance.
 
@@ -6554,13 +5454,13 @@ class BatchGenWorker:
 		self._warmup_cuda_graphs()
 		if (
 			self._graph.decode_graph_captures != captures + 1
-			or not self._decode_graph_state_present()
+			or not self._graph.state_present()
 		):
 			raise RuntimeError(
 				f"Rank {self.rank}: startup decode graph capture produced no "
 				f"decode graphs (captures {captures} -> "
 				f"{self._graph.decode_graph_captures}, graph state "
-				f"present={self._decode_graph_state_present()}); the graphs "
+				f"present={self._graph.state_present()}); the graphs "
 				"are requested and the decode instance is kept, so they must "
 				"be captured before readiness"
 			)
@@ -6586,7 +5486,7 @@ class BatchGenWorker:
 			if self._whole_model_decode_graphs_requested()
 			else None
 		)
-		prewarm(self._get_cuda_graph_gpu_manager(), decode_buckets=buckets)
+		prewarm(self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine), decode_buckets=buckets)
 
 	def arm_late_compile_guard_at_readiness(self) -> None:
 		"""Arm the strategy manager's late-compile guard as this worker's rank
@@ -6603,67 +5503,47 @@ class BatchGenWorker:
 
 	@property
 	def startup_transient(self):
-		return self._startup_probe.deployment
+		return self._worker_lifecycle_engine.startup_probe.deployment
 
 	def _probe_startup_transient(self, *, seam: str, capture: Optional[Callable[[], None]]) -> None:
-		self._startup_probe.measure(
-			getattr(self, "_phase", None), getattr(self, "_decode_padding_bsz", None),
+		self._worker_lifecycle_engine.startup_probe.measure(
+			self._phase_runtime.phase, self._phase_runtime.decode_padding_bsz,
 			self.parallel_manager, self.rank, self.local_rank, self.world_size, seam=seam,
 			capture=capture, snapshot_server_config=self._snapshot_server_config, torch=torch, dist=dist,
 		)
 
 	def _mark_phase_end(self, phase: str) -> None:
 		# D2: the phase-switch clock lives on the engine.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._mark_phase_end(
 			phase,
 		)
 
 	def _pause_phase_switch_clock(self) -> None:
 		# D2: the phase-switch clock lives on the engine.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._pause_phase_switch_clock()
 
 	def _resume_phase_switch_clock(self) -> None:
 		# D2: the phase-switch clock lives on the engine.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._resume_phase_switch_clock()
 
 	def _log_phase_memory_ledger(self, label: str) -> None:
 		# D2: the engine never receives the worker; the delegator resolves the
 		# live model binding and the switch counter beside the frozen context.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._log_phase_memory_ledger(
 			self._decode_phase_context(),
 			label,
 			decode_model=getattr(self, "model", None),
-			phase_mem_switch_index=getattr(self, "_phase_mem_switch_index", 0),
+			phase_mem_switch_index=self._phase_runtime.phase_mem_switch_index,
 		)
 
 	def _log_phase_switch(self, phase: str) -> None:
 		# D2: the phase-switch clock lives on the engine; the delegator
 		# resolves the identity and persistence values.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._log_phase_switch(
 			phase,
 			rank=self.rank,
@@ -6671,68 +5551,53 @@ class BatchGenWorker:
 		)
 
 	def _init_gpu_kv_with_actual_size(self) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVInitContext, GPU_KV_UNCHANGED
-		ctx = GPUKVInitContext(
+		"""Size and build (or remap) the decode GPU KV pool on ``_kv_state``."""
+		engine = self._kv_capacity_engine
+		engine._init_gpu_kv_with_actual_size(
 			rank=self.rank, local_rank=self.local_rank,
 			torch_device=self.torch_device, gpu_memory_frac=self.gpu_memory_frac,
-			gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-			_phase=getattr(self, "_phase", None),
-			_gpu_kv_cached_pool_gb=self._gpu_kv_cached_pool_gb,
-		)
-		outcome = engine._init_gpu_kv_with_actual_size(
-			ctx,
+			phase=self._phase_runtime.phase,
 			_remap_reused_kv_pool=self._remap_reused_kv_pool,
-			_initialize_gpu_kv_manager_fixed_size=self._initialize_gpu_kv_manager_fixed_size,
+			_initialize_gpu_kv_manager_fixed_size=functools.partial(
+				engine._initialize_gpu_kv_manager_fixed_size,
+				rank=self.rank, local_rank=self.local_rank,
+				huggingface_ckpt_name=self.huggingface_ckpt_name,
+				_calculate_gpu_kv_cache_size=functools.partial(
+					engine._calculate_gpu_kv_cache_size,
+					rank=self.rank, local_rank=self.local_rank,
+					torch_device=self.torch_device,
+					gpu_memory_frac=self.gpu_memory_frac,
+				),
+				_with_cuda_graph_page_table_capacity=(
+					self._with_cuda_graph_page_table_capacity
+				),
+				_kv_fixed_address_pool_available=functools.partial(
+					engine._kv_fixed_address_pool_available, local_rank=self.local_rank,
+				),
+				_bind_gpu_paged_kv_manager=self._bind_gpu_paged_kv_manager,
+			),
 			_verify_deployment_max_model_len=self._verify_deployment_max_model_len,
 		)
-		if outcome is not None:
-			self.gpu_kv_cache_size_gb = outcome.gpu_kv_cache_size_gb
-			if outcome._gpu_kv_sizing_provisional is not GPU_KV_UNCHANGED:
-				self._gpu_kv_sizing_provisional = outcome._gpu_kv_sizing_provisional
-			if outcome._gpu_kv_cached_pool_gb is not GPU_KV_UNCHANGED:
-				self._gpu_kv_cached_pool_gb = outcome._gpu_kv_cached_pool_gb
 
 	def _config_decoding_for_batch(self, decode_uuids: List[str], local_decode_indices: List[int]) -> None:
-		from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-		if (kv_engine := getattr(self, "_kv_capacity_engine", None)) is None:
-			kv_engine = self._kv_capacity_engine = KVCapacityEngine()
-		kv_engine.config_decoding_for_batch(
-			decode_uuids, local_decode_indices, live_phase_key=self._live_phase_key,
+		# Called back mid-wave, after the pool init bound the GPU KV manager,
+		# so the live handles are read at call time.
+		engine = self._kv_capacity_engine
+		engine.config_decoding_for_batch(
+			decode_uuids, local_decode_indices, live_phase_key=self._phase_runtime.live_phase_key,
 			parallel_manager=self.parallel_manager, global_batch=self.global_batch, rank=self.rank,
 			world_size=self.world_size, torch_device=self.torch_device, model=self.model,
-			gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-			local_to_uuid_map=self._local_to_uuid_map, sequences_with_gpu_kv=self._sequences_with_gpu_kv,
-			cb_debug=BATCHGEN_CB_DEBUG, allocate_gpu_kv_two_page_buffer=self._allocate_gpu_kv_two_page_buffer,
+			gpu_paged_kv_cache_manager=self._kv_state.gpu_paged_kv_cache_manager,
+			local_to_uuid_map=self._local_to_uuid_map, sequences_with_gpu_kv=self._kv_state.sequences_with_gpu_kv,
+			cb_debug=BATCHGEN_CB_DEBUG,
+			allocate_gpu_kv_two_page_buffer=functools.partial(
+				engine._allocate_gpu_kv_two_page_buffer, self._decode_phase_context(),
+			),
 		)
 
-
-	def _release_host_kv_pages_for_batch(
-		self, uuids: List[str], *, remaining_decode_uuids: List[str]
-	) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._release_host_kv_pages_for_batch(
-			self._decode_phase_context(), uuids,
-			remaining_decode_uuids=remaining_decode_uuids,
-		)
 
 	def _emit_prefix_cache_metric(self, phase: str, **fields) -> None:
-		# D2: the engine never receives the worker; it reads the frozen context.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._emit_prefix_cache_metric(
 			self._decode_phase_context(),
 			phase,
@@ -6740,23 +5605,13 @@ class BatchGenWorker:
 		)
 
 	def _host_views_by_group(self) -> dict:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
+		engine = self._kv_capacity_engine
 		return engine._host_views_by_group(
 			self._decode_phase_context(),
 		)
 
 	def _prefix_host_resource_fields(self) -> dict[str, int]:
-		# D2: the engine never receives the worker; it reads the frozen context.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._prefix_host_resource_fields(
 			self._decode_phase_context(),
 		)
@@ -6816,12 +5671,7 @@ class BatchGenWorker:
 		return PrefillPoolParallelContext(parallel_manager=self.parallel_manager)
 
 	def _prefill_prefix_pool_enabled(self) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillPrefixPoolEnabledContext
 		return engine._prefill_prefix_pool_enabled(
 			PrefillPrefixPoolEnabledContext(
@@ -6838,83 +5688,48 @@ class BatchGenWorker:
 		)
 
 	def _pool_prefill_group_safe(self) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._pool_prefill_group_safe(
 			self._prefill_pool_parallel_context(),
 		)
 
 	def _prefill_pool_group(self):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._prefill_pool_group(
 			self._prefill_pool_parallel_context(),
 			attn_group_size=self._prefill_attn_tp_size(),
 		)
 
 	def _prefill_pool_free_state_slots(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillPoolStateSlotsContext
 		return engine._prefill_pool_free_state_slots(
 			PrefillPoolStateSlotsContext(traj=self._traj),
 		)
 
 	def _next_pool_segment_sid(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PoolSegmentSidContext
 		return engine._next_pool_segment_sid(
 			PoolSegmentSidContext(prefix=self._prefix),
 		)
 
 	def _prefix_rank_packing_mode(self, seqs) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._prefix_rank_packing_mode(
 			seqs,
 			mode=self.args.prefix_rank_assignment_mode,
 		)
 
 	def _prefix_rank_cost_profile_disabled(self, seqs) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._prefix_rank_cost_profile_disabled(
 			seqs,
 			value=self.args.prefix_rank_cost_profile,
 		)
 
 	def _cached_prefix_rank_cost_profile(self, disabled: bool=False):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import (
 			PREFILL_UNCHANGED,
 			PrefixRankCostProfileContext,
@@ -7025,12 +5840,7 @@ class BatchGenWorker:
 		)
 
 	def _materialized_prefix_hits(self, seqs, *, page_tokens: int, group):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import MaterializedPrefixHitsContext
 		# Read HERE, not from a held snapshot: the session index is folded and
 		# the attachments are taken and consumed within one prefill, and this
@@ -7054,12 +5864,7 @@ class BatchGenWorker:
 		)
 
 	def _unmaterializable_frontier(self, seq, *, boundary: int, owning_group_id: int, page_tokens: int) -> Optional[str]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		# No context: the predicate reads no worker state at all.
 		return engine._unmaterializable_frontier(
 			seq,
@@ -7069,12 +5874,7 @@ class BatchGenWorker:
 		)
 
 	def _plan_prefill_pool_wave(self, uuids, prefix_states):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillPoolWavePlanContext
 		# The engine never reaches into the worker for the cap: the delegator
 		# resolves the server mode's one cap and hands it over explicitly.
@@ -7109,35 +5909,20 @@ class BatchGenWorker:
 		)
 
 	def _prefill_pool_psm_layout(self):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._prefill_pool_psm_layout(
 			self._prefill_pool_parallel_context(),
 		)
 
 	def _prefill_pool_page_dims(self, geometry) -> tuple:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._prefill_pool_page_dims(
 			self._prefill_pool_parallel_context(),
 			geometry,
 		)
 
 	def _prefill_pool_page_bytes(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillPoolPageBytesContext
 		return engine._prefill_pool_page_bytes(
 			PrefillPoolPageBytesContext(
@@ -7151,12 +5936,7 @@ class BatchGenWorker:
 		)
 
 	def _measure_prefill_prefix_kv_budget(self) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import (
 			PREFILL_UNCHANGED,
 			PrefillPrefixKVBudgetContext,
@@ -7190,12 +5970,7 @@ class BatchGenWorker:
 			self._prefill_pool_page_budget = outcome._prefill_pool_page_budget
 
 	def _construct_prefill_pool(self, wave) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import (
 			PREFILL_UNCHANGED,
 			PrefillPoolConstructionContext,
@@ -7228,12 +6003,7 @@ class BatchGenWorker:
 		return self._prefill_pool_base
 
 	def _check_pool_plan_identical(self, plan, group) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PoolPlanIdentityContext
 		return engine._check_pool_plan_identical(
 			PoolPlanIdentityContext(
@@ -7246,12 +6016,7 @@ class BatchGenWorker:
 		)
 
 	def _prefill_pool_layout(self, geometry) -> tuple:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import (
 			PREFILL_UNCHANGED,
 			PrefillPoolLayoutContext,
@@ -7283,12 +6048,7 @@ class BatchGenWorker:
 		return layout
 
 	def _replace_prefix_lookup_hits(self, seqs, prefix_states, chain_tokens, retain=frozenset(), restore_boundaries=None) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefixLookupReplacementContext
 		return engine._replace_prefix_lookup_hits(
 			PrefixLookupReplacementContext(
@@ -7304,12 +6064,7 @@ class BatchGenWorker:
 		)
 
 	def _settle_trajectory_restore_plan(self, seqs, drops, default_reason) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import TrajectoryRestoreSettleContext
 		# Read HERE, not from a held snapshot: this runs on every return path
 		# of a wave plan, and the stores it reads are rebound per phase.
@@ -7330,15 +6085,10 @@ class BatchGenWorker:
 		# DualHostKVCoordinator isinstance stays on the worker (this file
 		# already imports the class) and the moved body reads this predicate
 		# through the rebound self.
-		return isinstance(self.host_paged_kv_worker_view, DualHostKVCoordinator)
+		return isinstance(self._kv_state.host_paged_kv_worker_view, DualHostKVCoordinator)
 
 	def _prefill_pool_segment_host_pages(self) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillPoolWaveContext
 		# Read HERE, not from a held snapshot: the wave is planned, replaced
 		# and dropped inside one prefill, and this count is asked for both
@@ -7348,12 +6098,7 @@ class BatchGenWorker:
 		)
 
 	def _allocate_prefill_pool_host_pages(self, host_views, prefix_states) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillPoolHostPageContext
 		# Read HERE, not from a held snapshot: the wave is planned, replaced
 		# and dropped inside one prefill, and this allocation runs once per
@@ -7405,12 +6150,7 @@ class BatchGenWorker:
 		return layers
 
 	def _materialized_segment_loader(self, wave):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import (
 			MaterializedSegmentStagingContext,
 		)
@@ -7428,12 +6168,7 @@ class BatchGenWorker:
 		)
 
 	def _materialized_pool_index_key_layers(self, pool):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import (
 			MaterializedIndexKeyLayersContext,
 		)
@@ -7445,12 +6180,7 @@ class BatchGenWorker:
 		)
 
 	def _load_materialized_segments(self, wave, rows, loaders) -> int:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import MaterializedSegmentLoadContext
 		return engine._load_materialized_segments(
 			MaterializedSegmentLoadContext(rank=self.rank),
@@ -7465,12 +6195,7 @@ class BatchGenWorker:
 		)
 
 	def _prefill_prepacked_pool(self, batch: list[int]) -> torch.Tensor:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillPoolWaveRunContext
 		# Read HERE, not from a held snapshot: the planned wave is bound per
 		# wave and the memory baseline is written by the pool construction the
@@ -7504,7 +6229,10 @@ class BatchGenWorker:
 			_load_materialized_segments=self._load_materialized_segments,
 			_prefill_model_pass=self._prefill_model_pass,
 			_select_tokens=self._select_prefill_tokens,
-			_release_recurrent_state_slots=self._release_recurrent_state_slots,
+			_release_recurrent_state_slots=functools.partial(
+				self._kv_capacity_engine._release_kda_state_slots,
+				self._decode_phase_context(),
+			),
 			_drop_prefill_pool_offload_recorder=self._drop_prefill_pool_offload_recorder,
 			_unbind_prefill_pool_segments=self._unbind_prefill_pool_segments,
 			_write_prefill_tokens=self._write_prefill_tokens,
@@ -7521,16 +6249,11 @@ class BatchGenWorker:
 		from batchgen.worker.prefill_engine import PoolProbeContext
 		return PoolProbeContext(
 			rank=self.rank,
-			_phase_prefill_debug=self._phase_prefill_debug,
+			_phase_prefill_debug=self._phase_runtime.phase_prefill_debug,
 		)
 
 	def _new_pool_epilogue_tracer(self, wave):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._new_pool_epilogue_tracer(
 			self._pool_probe_context(),
 			wave,
@@ -7539,12 +6262,7 @@ class BatchGenWorker:
 	def _prefill_model_pass(
 		self, input_ids, tail_rows, *, lmhead_fp32, trace=None, layer_probe=None
 	):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillModelPassContext
 		# Read HERE, not from a held snapshot: the model is bound and dropped
 		# with the phase, and this pass runs once per micro-batch or chunk.
@@ -7565,12 +6283,7 @@ class BatchGenWorker:
 		)
 
 	def _record_unsharded_epilogue_gather(self, tracer, selected, *, num_global_rows) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import UnshardedEpilogueGatherContext
 		# NOT the probe context the three recorders share: this record never
 		# reads the probe state, and it does read the manager the premise is
@@ -7587,24 +6300,14 @@ class BatchGenWorker:
 		)
 
 	def _new_pool_kernel_dump_recorder(self, wave):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._new_pool_kernel_dump_recorder(
 			self._pool_probe_context(),
 			wave,
 		)
 
 	def _pool_pad_poison_enabled(self, wave) -> bool:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._pool_pad_poison_enabled(
 			self._pool_probe_context(),
 			wave,
@@ -7612,12 +6315,7 @@ class BatchGenWorker:
 		)
 
 	def _new_pool_offload_check_recorder(self, wave):
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		return engine._new_pool_offload_check_recorder(
 			self._pool_probe_context(),
 			wave,
@@ -7659,12 +6357,7 @@ class BatchGenWorker:
 		)
 
 	def _finish_prefill_pool_wave(self) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import (
 			PREFILL_UNCHANGED,
 			PrefillPoolWaveFinishContext,
@@ -7690,19 +6383,6 @@ class BatchGenWorker:
 		# the clear assigns.
 		if outcome._prefill_pool_wave is not PREFILL_UNCHANGED:
 			self._prefill_pool_wave = outcome._prefill_pool_wave
-
-	def _release_prefix_cache_attachments(
-		self, global_sequence_ids: Sequence[int]
-	) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		return engine._release_prefix_cache_attachments(
-			self._decode_phase_context(), global_sequence_ids,
-		)
 
 	def _trajectory_commit_requested(self, batch_sequences) -> bool:
 		"""Server-level ``debug_state.prefix_trajectory_commit`` (M3 1b).
@@ -7735,7 +6415,7 @@ class BatchGenWorker:
 	def _host_views_provider(self):
 		"""Worker-free provider resolving ``{group_id: host_view}``."""
 		return make_host_views_provider(
-			host_view=getattr(self, "host_paged_kv_worker_view", None),
+			host_view=self._kv_state.host_paged_kv_worker_view,
 			core_engine=getattr(self, "core_engine", None),
 			prefix_runtime=getattr(self, "prefix_cache_runtime_config", None),
 		)
@@ -7806,15 +6486,15 @@ class BatchGenWorker:
 			unit_count=unit_count,
 			host_views_provider=host_views_provider,
 			next_pseudo_sid=self._prefix.next_pool_segment_sid,
-			page_tokens=self._host_kv_page_tokens,
-			host_page_bytes_all_layers=self._host_kv_page_bytes_all_layers,
+			page_tokens=self._kv_state.host_kv_page_tokens,
+			host_page_bytes_all_layers=self._kv_state.host_kv_page_bytes_all_layers,
 			shared_map_factory=make_kda_record_shared_map_factory(
 				traj=self._traj,
 				model_context_length=self.model_context_length,
 				memfd_identity=self._kda_record_map_memfd_identity,
 				host_views_provider=host_views_provider,
 				unit_count=unit_count,
-				host_page_bytes_all_layers=self._host_kv_page_bytes_all_layers,
+				host_page_bytes_all_layers=self._kv_state.host_kv_page_bytes_all_layers,
 			),
 		)
 
@@ -8181,12 +6861,7 @@ class BatchGenWorker:
 
 	def prefill(self, batch: list[int]):
 		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		# PrefillEngine is stateless; this lazy path (shared by every delegator) only serves test fakes built without __init__ -- deliberate, not a special-case branch.
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillBatchForwardContext
 		# Read HERE, not from a held snapshot: the model, its config and the
 		# weight-copy pipeline are bound and dropped with the phase.
@@ -8218,8 +6893,7 @@ class BatchGenWorker:
 
 	def prefill_prepacked(self, batch: list[int]):
 		from batchgen.worker.prefill_engine import PrefillEngine, PrefillPrepackedRunContext
-		if (engine := getattr(self, "_prefill_engine", None)) is None:
-			engine = self._prefill_engine = PrefillEngine()
+		engine = self._prefill_engine
 		ctx = PrefillPrepackedRunContext(
 			_prefill_global_passes=getattr(self, "_prefill_global_passes", None),
 			**{field: getattr(self, attr) for field, attr in PrefillPrepackedRunContext._FIELD_ATTRS},
@@ -8231,12 +6905,7 @@ class BatchGenWorker:
 		)
 
 	def _write_prefill_tokens(self, batch: list[int], new_tokens: torch.Tensor) -> torch.Tensor:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_prefill_engine", None)
-		if engine is None:
-			from batchgen.worker.prefill_engine import PrefillEngine
-			engine = PrefillEngine()
-			self._prefill_engine = engine
+		engine = self._prefill_engine
 		from batchgen.worker.prefill_engine import PrefillTokenWritebackContext
 		# Read HERE, not from a held snapshot: both prefill drivers end on this
 		# call and the local map is rebuilt per batch.
@@ -8265,7 +6934,7 @@ class BatchGenWorker:
 		phase_state.bind_decode_entry(
 			AttnWrapperBase,
 			host_paged_kv_worker_view=getattr(self.core_engine, "host_paged_kv_worker_view", None),
-			host_paged_kv_worker_view_aux=getattr(self, "host_paged_kv_worker_view_aux", None),
+			host_paged_kv_worker_view_aux=self._kv_state.host_paged_kv_worker_view_aux,
 		)
 
 	def _bind_prefill_pool_segments(self, wave) -> None:
@@ -8273,7 +6942,7 @@ class BatchGenWorker:
 		phase_state.bind_decode_entry(
 			AttnWrapperBase,
 			host_paged_kv_worker_view=getattr(self.core_engine, "host_paged_kv_worker_view", None),
-			host_paged_kv_worker_view_aux=getattr(self, "host_paged_kv_worker_view_aux", None),
+			host_paged_kv_worker_view_aux=self._kv_state.host_paged_kv_worker_view_aux,
 		)
 		phase_state.bind_prefill_pool(
 			AttnWrapperBase,
@@ -8453,16 +7122,6 @@ class BatchGenWorker:
 
 	def _completion_outlet(self, decode_ctx=None) -> CompletionOutlet:
 		"""Build a worker-free completion outlet for boundary carry-out."""
-		kv_engine = getattr(self, "_kv_capacity_engine", None)
-		if kv_engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			kv_engine = KVCapacityEngine()
-			self._kv_capacity_engine = kv_engine
-		obs_engine = getattr(self, "_step_observability_engine", None)
-		if obs_engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			obs_engine = StepObservabilityEngine()
-			self._step_observability_engine = obs_engine
 		return CompletionOutlet(
 			decode_ctx=decode_ctx if decode_ctx is not None else self._decode_phase_context(),
 			completion_ctx=self._make_completion_context(),
@@ -8471,9 +7130,9 @@ class BatchGenWorker:
 			pad_token_id=self.pad_token_id,
 			detokenization_include_special_tokens=self.detokenization_include_special_tokens,
 			response_queue=self._response_queue,
-			kv_capacity_engine=kv_engine,
-			step_observability_engine=obs_engine,
-			batch_logprobs=getattr(self, "_batch_logprobs", None),
+			kv_capacity_engine=self._kv_capacity_engine,
+			step_observability_engine=self._step_observability_engine,
+			batch_logprobs=self._decode_state.batch_logprobs,
 		)
 
 	def _apply_boundary_decisions(
@@ -8510,7 +7169,7 @@ class BatchGenWorker:
 			global_seq_state, chunk_size, timing, boundary_start, t0,
 			register_async_load=async_dma.register_async_load,
 			upgrade_async_load=async_dma.update_async_load_task,
-			kv_capacity_engine=getattr(self, "_kv_capacity_engine", None),
+			kv_capacity_engine=self._kv_capacity_engine,
 		)
 		return tuple(outcome)
 
@@ -8525,7 +7184,7 @@ class BatchGenWorker:
 		return BoundaryPlanner().plan(
 			self._decode_phase_context(),
 			self._is_sequence_completed,
-			getattr(self, "_decode_padding_bsz", 0) or 0,
+			self._phase_runtime.decode_padding_bsz or 0,
 			decode_uuids, gpu_manager, timing, t0,
 		)
 
@@ -8545,8 +7204,7 @@ class BatchGenWorker:
 		)
 
 	def _advance_boundary_count(self) -> int:
-		self._boundary_count += 1
-		return self._boundary_count
+		return self._decode_state.advance_boundary_count()
 
 	def _finalize_async_load_minimal(
 		self,
@@ -8558,12 +7216,7 @@ class BatchGenWorker:
 		current_batch: List[int],
 		gpu_manager: GPUPagedKVCacheManager
 	) -> Tuple[List[str], List[int]]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
+		engine = self._kv_capacity_engine
 		updated_uuids, updated_batch = engine._finalize_async_load_minimal(
 			self._decode_phase_context(),
 			async_task,
@@ -8592,12 +7245,7 @@ class BatchGenWorker:
 		batch: List[int],
 		gpu_manager,
 	) -> Tuple[List[str], List[int]]:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
+		engine = self._kv_capacity_engine
 		return engine._integrate_pending_async_load(
 			self._decode_phase_context(),
 			pending_async_task,
@@ -8612,7 +7260,7 @@ class BatchGenWorker:
 
 	def _ensure_decode_metadata_capacity(self, batch_size: int) -> None:
 		"""Allocate reusable decode metadata buffers sized for the local batch."""
-		current = self._decode_cache_seqlens_i32
+		current = self._decode_state.decode_cache_seqlens_i32
 		if current is not None and current.shape[0] >= batch_size:
 			return
 
@@ -8624,31 +7272,34 @@ class BatchGenWorker:
 		# called from generate() outside inference_mode on each new prefill wave)
 		# fails with "Inplace update to inference tensor outside InferenceMode".
 		with torch.inference_mode(False):
-			self._decode_cache_seqlens_i32 = torch.empty(
-				(capacity,), dtype=torch.int32, device=self.torch_device
+			self._decode_state.update_metadata_staging(
+				seqlens_i32=torch.empty(
+					(capacity,), dtype=torch.int32, device=self.torch_device
+				),
+				position_ids_i64=torch.empty(
+					(capacity, 1), dtype=torch.int64, device=self.torch_device
+				),
+				seqlens_cpu_staging=torch.empty(
+					(capacity,), dtype=torch.int32, pin_memory=True
+				),
 			)
-			self._decode_position_ids_i64 = torch.empty(
-				(capacity, 1), dtype=torch.int64, device=self.torch_device
-			)
-			self._decode_cache_seqlens_cpu_staging = torch.empty(
-				(capacity,), dtype=torch.int32, pin_memory=True
-			)
-		self._decode_metadata_batch_key = None
-		self._decode_metadata_cpu_seqlens = None
+		self._decode_state.update_metadata_staging(batch_key=None, cpu_seqlens=None)
 
 	def _bind_decode_attention_metadata(self, batch_sequences: List[SequenceEntry], cache_seqlens: List[int]) -> Tuple[torch.Tensor, torch.Tensor]:
 		from batchgen.worker.decode_engine import bind_decode_attention_metadata
 		self._ensure_decode_metadata_capacity(len(cache_seqlens))
 		out = bind_decode_attention_metadata(
 			batch_sequences, cache_seqlens,
-			cache_seqlens_i32=self._decode_cache_seqlens_i32, position_ids_i64=self._decode_position_ids_i64,
-			cache_seqlens_cpu_staging=self._decode_cache_seqlens_cpu_staging,
-			prev_batch_key=self._decode_metadata_batch_key, prev_cpu_seqlens=self._decode_metadata_cpu_seqlens,
-			staging_event=getattr(self, "_decode_metadata_staging_event", None), torch_device=self.torch_device,
+			cache_seqlens_i32=self._decode_state.decode_cache_seqlens_i32, position_ids_i64=self._decode_state.decode_position_ids_i64,
+			cache_seqlens_cpu_staging=self._decode_state.decode_cache_seqlens_cpu_staging,
+			prev_batch_key=self._decode_state.decode_metadata_batch_key, prev_cpu_seqlens=self._decode_state.decode_metadata_cpu_seqlens,
+			staging_event=self._decode_state.decode_metadata_staging_event, torch_device=self.torch_device,
 			deferred_readback=_decode_engine.DECODE_DEFERRED_TOKEN_READBACK, torch_mod=torch,
 		)
-		self._decode_metadata_batch_key, self._decode_metadata_cpu_seqlens = out.batch_key, out.cpu_seqlens
-		self._decode_metadata_staging_event = out.staging_event
+		self._decode_state.update_metadata_staging(
+			batch_key=out.batch_key, cpu_seqlens=out.cpu_seqlens,
+			staging_event=out.staging_event,
+		)
 		return out.cache_view, out.position_view
 
 	def _bind_decode_attention_metadata_for_graph_config(self, local_decode_indices: List[int]) -> None:
@@ -8660,35 +7311,26 @@ class BatchGenWorker:
 			attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
 			bind_decode_attention_metadata_fn=self._bind_decode_attention_metadata,
 			local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
-			get_cuda_graph_gpu_manager=self._get_cuda_graph_gpu_manager,
+			get_cuda_graph_gpu_manager=functools.partial(
+				self._kv_capacity_engine._get_cuda_graph_gpu_manager, core_engine=self.core_engine,
+			),
 		)
 
 	def _sync_decode_moe_rank_counts(self, batch: List[int], *, reason: str) -> int:
-		outcome = self._rank_sync_engine._sync_decode_moe_rank_counts(
-			self._decode_phase_context(),
-			batch,
-			reason=reason,
-			decode_local_count_tensor=self._decode_local_count_tensor,
-			decode_all_rank_counts=self._decode_all_rank_counts,
-			previous_max=int(
-				getattr(self, "_current_decode_max_rank_batch_size", 0) or 0
-			),
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS; the engine
+		# writes the five sizing fields on ``_decode_state`` itself.
+		return self._rank_sync_engine.sync_decode_moe_rank_counts(
+			self._decode_phase_context(), batch,
+			reason=reason, decode_state=self._decode_state,
 		)
-		self._decode_local_count_tensor = outcome.local_count_tensor
-		self._decode_all_rank_counts = outcome.all_rank_counts
-		self._current_decode_local_batch_size = outcome.current_local_batch_size
-		self._current_decode_max_rank_batch_size = outcome.max_batch_size
-		self._current_decode_rank_token_counts = outcome.rank_token_counts
-		return outcome.max_batch_size
 
 	def _sync_prefill_moe_rank_counts(
 		self, local_token_count: int, *, reason: str
 	) -> int:
-		return self._rank_sync_engine._sync_prefill_moe_rank_counts(
-			PrefillMoeContext(
-				rank=self.rank, world_size=self.world_size,
-				torch_device=self.torch_device, parallel_manager=self.parallel_manager,
-			),
+		# Reached through PrefillPrepackedRunContext._COLLABORATORS.
+		return self._rank_sync_engine.sync_prefill_moe_rank_counts(
+			rank=self.rank, world_size=self.world_size,
+			torch_device=self.torch_device, parallel_manager=self.parallel_manager,
 			local_token_count=local_token_count, reason=reason,
 			decode_attn_tp_size=self._decode_attn_tp_size,
 		)
@@ -8715,13 +7357,40 @@ class BatchGenWorker:
 			)
 			return
 
-		gpu_manager = self._get_cuda_graph_gpu_manager()
+		gpu_manager = self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine)
 		if gpu_manager is None:
 			logging.warning(f"Rank {self.rank}: No GPU KV manager, skipping CUDA graph warmup")
 			return
 
-		self._setup_cuda_graphs(gpu_manager)
-		self._finalize_gpu_kv_pool_after_capture(gpu_manager)
+		ps = AttnWrapperBase.current_phase_state()
+		debug_values = self._debug_values()
+		self._graph.setup_cuda_graphs(
+			gpu_manager,
+			model_name=self.model_name, args=self.args, torch_device=self.torch_device,
+			model_config=self.model_config, model=self.model, core_engine=self.core_engine,
+			rank=self.rank, world_size=self.world_size,
+			disable_decode_host_kv_staging=self.glm5_disable_decode_host_kv_staging,
+			decode_state=self._decode_state, engine_config=self.engine_config,
+			cur_batch=tuple(ps.cur_batch or ()), current_max_seqlen=int(ps.max_seqlen or 0),
+			debug_values=debug_values if isinstance(debug_values, dict) else None,
+			decode_graph_bucket_sizes=self._decode_graph_bucket_sizes,
+			max_decode_rank_bsz=self._max_decode_rank_bsz,
+			bind_graph_capture_kv_manager=self._bind_graph_capture_kv_manager,
+			bind_graph_capture_kv_managers=self._bind_graph_capture_kv_managers,
+			assert_decode_graph_capture_allowed=functools.partial(
+				self._graph.assert_capture_allowed, rank=self.rank,
+				persistent_phase=self.parallel_manager.holds_instance("decode"),
+			),
+			record_decode_graph_capture=self._graph.record_capture,
+			warn_decode_graph_span_exceeded=self._warn_decode_graph_span_exceeded,
+			deployment_context_bound_tokens=self._deployment_context_bound_tokens,
+			release_stale_graph_state=self._release_stale_whole_model_graph_state,
+		)
+		self._kv_capacity_engine._finalize_gpu_kv_pool_after_capture(
+			gpu_manager, rank=self.rank, local_rank=self.local_rank,
+			torch_device=self.torch_device, gpu_memory_frac=self.gpu_memory_frac,
+			whole_model_bucketing=self._graph.whole_model_bucketing,
+		)
 
 	def _debug_flag_enabled(self, value) -> bool:
 		if isinstance(value, bool):
@@ -8794,9 +7463,9 @@ class BatchGenWorker:
 			)
 			requested = adapter.criticality_probe_request(debug, graph_enabled=graph_enabled)
 			adapter.set_criticality_probe_request(requested)
-		installed_probe = getattr(self, "_criticality_probe", None)
+		installed_probe = self._graph.criticality_probe
 		installed = None if installed_probe is None else installed_probe.signature()
-		self._criticality_probe_request = requested
+		self._graph.update_graph_state(criticality_probe_request=requested)
 		if installed == requested:
 			return
 		if self.rank == 0:
@@ -8806,7 +7475,7 @@ class BatchGenWorker:
 				"none" if installed is None else "probe",
 				"none" if requested is None else "probe",
 			)
-		self._criticality_probe_recapture = True
+		self._graph.update_graph_state(criticality_probe_recapture=True)
 
 	def _decode_graph_capture_needed_at_configure(self, has_queueing: bool) -> bool:
 		"""Whether this decode configure runs the CUDA graph warmup/capture.
@@ -8831,8 +7500,8 @@ class BatchGenWorker:
 			and adapter is not None
 			and adapter.needs_capture_for_batch(
 				self._graph.cuda_graph_manager,
-				max_rank_bsz=int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0),
-				gpu_kv_manager=self._get_cuda_graph_gpu_manager(),
+				max_rank_bsz=int(self._decode_state.current_decode_max_rank_batch_size or 0),
+				gpu_kv_manager=self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine),
 				log_state_change=True,
 				rank=self.rank,
 			)
@@ -8841,7 +7510,7 @@ class BatchGenWorker:
 			generic_cuda_graph_warmup_needed
 			or (whole_graph_requested and self._graph.cuda_graph_manager is None)
 			or adapter_needs_capture
-			or self._criticality_probe_recapture
+			or self._graph.criticality_probe_recapture
 		)
 
 	def _release_stale_whole_model_graph_state(self, *, empty_cuda_cache: bool = False) -> None:
@@ -8868,7 +7537,7 @@ class BatchGenWorker:
 		self._graph.whole_model_segment_name = None
 		# The probe belongs to the released graph (its spin nodes bake the
 		# probe's delay table), so it goes with it.
-		self._criticality_probe = None
+		self._graph.update_graph_state(criticality_probe=None)
 		if self._graph.cuda_graph_adapter is not None:
 			try:
 				self._graph.cuda_graph_adapter.release_all(manager=None)
@@ -8885,57 +7554,13 @@ class BatchGenWorker:
 	def _warn_decode_graph_span_exceeded(self, step_max_seqlen: int, span: int) -> None:
 		# D2: the engine never receives the worker; the span-warn clock is
 		# written through the GraphRuntime state object the delegator passes.
-		engine = getattr(self, "_step_observability_engine", None)
-		if engine is None:
-			from batchgen.worker.step_observability_engine import StepObservabilityEngine
-			engine = StepObservabilityEngine()
-			self._step_observability_engine = engine
+		engine = self._step_observability_engine
 		return engine._warn_decode_graph_span_exceeded(
 			self._decode_phase_context(),
 			step_max_seqlen,
 			span,
 			graph_state=self._graph,
 		)
-
-	def _finalize_gpu_kv_pool_after_capture(self, gpu_manager) -> None:
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
-		from batchgen.worker.kv_capacity_engine import GPUKVFinalizeContext
-		ctx = GPUKVFinalizeContext(
-			rank=self.rank, local_rank=self.local_rank,
-			torch_device=self.torch_device, gpu_memory_frac=self.gpu_memory_frac,
-			gpu_paged_kv_cache_manager=self.gpu_paged_kv_cache_manager,
-			gpu_kv_cache_size_gb=self.gpu_kv_cache_size_gb,
-			_gpu_kv_sizing_provisional=self._gpu_kv_sizing_provisional,
-			whole_model_bucketing=self._graph.whole_model_bucketing,
-		)
-		outcome = engine._finalize_gpu_kv_pool_after_capture(
-			ctx,
-			gpu_manager,
-		)
-		if outcome is not None:
-			self._gpu_kv_sizing_provisional = outcome._gpu_kv_sizing_provisional
-			self._gpu_kv_cached_pool_gb = outcome._gpu_kv_cached_pool_gb
-
-	def _setup_cuda_graphs(self, gpu_manager):
-		from batchgen.worker.graph_runtime import GRAPH_SETUP_UNCHANGED, GraphRuntime, GraphSetupContext
-		debug_fn, ps = getattr(self, "_debug_values", None), AttnWrapperBase.current_phase_state()
-		ctx = GraphSetupContext(
-			**{f: getattr(self, a) for f, a in GraphSetupContext._REQUIRED_ATTRS},
-			**{f: getattr(self, a, d) for f, a, d in GraphSetupContext._OPTIONAL_ATTRS},
-			cur_batch=tuple(ps.cur_batch or ()), current_max_seqlen=int(ps.max_seqlen or 0),
-			debug_values=dv if isinstance((dv := debug_fn() if callable(debug_fn) else None), dict) else None,
-		)
-		helpers = {k: (getattr(self, a) if req else getattr(self, a, None)) for k, a, req in GraphRuntime._SETUP_HELPERS}
-		outcome = self._graph._setup_cuda_graphs(ctx, gpu_manager, **helpers)
-		if outcome._decode_graph_ladder_logged is not GRAPH_SETUP_UNCHANGED:
-			self._decode_graph_ladder_logged = outcome._decode_graph_ladder_logged
-		for _f in ("_criticality_probe", "_criticality_probe_recapture"):
-			if (_v := getattr(outcome, _f)) is not GRAPH_SETUP_UNCHANGED: setattr(self, _f, _v)
 
 	def _bind_graph_capture_kv_managers(self, primary_manager, aux_manager) -> None:
 		"""Binder for graph capture: bind the primary and aux KV managers."""
@@ -8956,7 +7581,7 @@ class BatchGenWorker:
 	):
 		bind_decode_entry_model_state(
 			gpu_manager, worker_view, scale_dict, past_key_states, past_value_states, batch,
-			rank=self.rank, host_paged_kv_worker_view_aux=getattr(self, "host_paged_kv_worker_view_aux", None),
+			rank=self.rank, host_paged_kv_worker_view_aux=self._kv_state.host_paged_kv_worker_view_aux,
 			cb_debug=BATCHGEN_CB_DEBUG, is_dual_kv=isinstance(gpu_manager, DualKVCacheCoordinator),
 			phase_state=phase_state, attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
 			local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
@@ -9010,24 +7635,20 @@ class BatchGenWorker:
 			rebuild_input_tokens=self._rebuild_input_tokens, local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
 		)
 		if reset_meta:
-			self._decode_metadata_batch_key = self._decode_metadata_cpu_seqlens = None
+			self._decode_state.update_metadata_staging(batch_key=None, cpu_seqlens=None)
 		return new_tokens, page_table_verified
 
 	def _install_decode_kv_append_callbacks(self, batch, batch_sequences):
-		from batchgen.worker.kv_capacity_engine import GPU_KV_UNCHANGED, KVCapacityEngine
-		if (kv_engine := getattr(self, "_kv_capacity_engine", None)) is None:
-			kv_engine = self._kv_capacity_engine = KVCapacityEngine()
-		out = kv_engine.install_decode_kv_append_callbacks(
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS. The deferred
+		# append channel lives on ``_kv_state``; the engine fills it.
+		engine = self._kv_capacity_engine
+		engine.install_decode_kv_append_callbacks(
 			batch, batch_sequences, kv_worker_view=getattr(self.core_engine, "host_paged_kv_worker_view", None),
-			aux_view=getattr(self, "host_paged_kv_worker_view_aux", None), torch_device=self.torch_device,
-			deferred_entries=getattr(self, "_deferred_kv_entries", []),
-			deferred_entries_aux=getattr(self, "_deferred_kv_entries_aux", []),
+			aux_view=self._kv_state.host_paged_kv_worker_view_aux, torch_device=self.torch_device,
 			sync_kv=BATCHGEN_SYNC_KV, phase_state=phase_state, attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
-			aux_layers_with_slots=self._aux_layers_with_slots, decode_phase_context_fn=self._decode_phase_context,
+			aux_layers_with_slots=engine._aux_layers_with_slots, decode_phase_context_fn=self._decode_phase_context,
 			ensure_async_dma=self._ensure_async_dma,
 		)
-		for _f in ("_deferred_kv_entries", "_deferred_kv_entries_aux", "_deferred_kv_batch", "_deferred_kv_worker_view", "_deferred_kv_worker_view_aux"):
-			if (_v := getattr(out, _f)) is not GPU_KV_UNCHANGED: setattr(self, _f, _v)
 
 	# One reader per bound decode-step term (S6 fold: the S4b binder named
 	# one reader per call site; the bodies were identical, and ``Attn_Wrapper``
@@ -9095,7 +7716,8 @@ class BatchGenWorker:
 		self.parallel_manager.on_decode_round_cleanup()
 
 	def _decode_whole_model_segment_name(self):
-		return self._graph.whole_model_segment_name or "glm5_whole_model"
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS.
+		return self._graph.whole_model_segment_name_or_default("glm5_whole_model")
 
 	def decoding_continuous(
 		self,
@@ -9115,8 +7737,7 @@ class BatchGenWorker:
 		3. Reduced logging overhead
 		4. No timing object allocation in hot path
 		"""
-		from batchgen.worker.phase_runtime import assert_decode_phase_active
-		assert_decode_phase_active(self._held_decode_phase_context, rank=self.rank)
+		self._phase_runtime.assert_decode_phase_active(rank=self.rank)
 		self.parallel_manager.prepare_model_attention_for_phase(self.model, "decode")
 
 		strategy = strategy_for(self.engine_config.Basic_Config.attn_mode)
@@ -9139,30 +7760,52 @@ class BatchGenWorker:
 	def _read_decode_rank_counts(self):
 		return (
 			int(getattr(self, "_current_decode_local_batch_size", -1)),
-			int(getattr(self, "_current_decode_max_rank_batch_size", 0) or 0),
-			getattr(self, "_current_decode_rank_token_counts", None),
+			int(self._decode_state.current_decode_max_rank_batch_size or 0),
+			self._decode_state.current_decode_rank_token_counts,
 		)
 
 	def _read_host_kv_page_stats(self):
-		return getattr(self, "_host_kv_page_stats", None)
+		return self._kv_state.host_kv_page_stats
 
 	def _publish_decode_round_obs(self, step_counters):
-		self._decode_tokens_unread = False
-		self._step_counters = step_counters
+		self._decode_state.update_batch_sizing(tokens_unread=False)
+		self._decode_state.update_counters(step_counters=step_counters)
 
 	def _handle_decode_cohort_shutdown(self, pending_async_task):
-		self._cohort_shutdown_observed = True
+		self._rank_sync_engine.mark_cohort_shutdown_observed()
 		self._quiesce_decode_for_cohort_shutdown(pending_async_task)
 
 	def _run_decoupled_gpu_decode(self, decode_uuids, batch, new_tokens, past_key_states=None, past_value_states=None, scale_dict=None, *, profile_capture: DecodeProfileCapture):
+		# Built field by field from the owners: DecoupledDecodeContext's
+		# attribute-name tables predate the single-writer owners.
+		decode_state = self._decode_state
 		ctx = DecoupledDecodeContext(
-			**{f: getattr(self, a) for f, a in DecoupledDecodeContext._REQUIRED_ATTRS},
-			**{f: getattr(self, a, d) for f, a, d in DecoupledDecodeContext._OPTIONAL_ATTRS},
+			rank=self.rank, local_rank=self.local_rank, torch_device=self.torch_device,
+			decision_interval=self.DECISION_INTERVAL,
+			gpu_paged_kv_cache_manager=self._kv_state.gpu_paged_kv_cache_manager,
+			core_engine=self.core_engine, global_batch=self.global_batch,
+			local_to_uuid_map=self._local_to_uuid_map,
+			sequences_with_gpu_kv=self._kv_state.sequences_with_gpu_kv,
+			model=self.model, graph=self._graph, weight_passes=self._weight_passes,
+			admission_queue=self._admission_queue,
+			decode_group_idx=decode_state.decode_group_idx,
+			cumulative_decode_iterations=decode_state.cumulative_decode_iterations,
+			cumulative_decode_boundaries=decode_state.cumulative_decode_boundaries,
+			cumulative_boundary_ms=decode_state.cumulative_boundary_ms,
+			cumulative_forward_ms=decode_state.cumulative_forward_ms,
+			step_counters=decode_state.step_counters,
+			criticality_probe=self._graph.criticality_probe,
+			criticality_probe_request=self._graph.criticality_probe_request,
 			decode_assert_enabled=BATCHGEN_DECODE_ASSERT, multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG, cb_debug=BATCHGEN_CB_DEBUG,
 		)
 		cbs = DecoupledDecodeCallbacks(**{f: getattr(self, a) for f, a in DecoupledDecodeCallbacks._METHOD_ATTRS})
 		out = run_decoupled_gpu_decode(ctx, cbs, decode_uuids, batch, new_tokens, past_key_states=past_key_states, past_value_states=past_value_states, scale_dict=scale_dict, profile_capture=profile_capture)
-		self._cumulative_decode_iterations, self._cumulative_decode_boundaries, self._cumulative_boundary_ms, self._cumulative_forward_ms = out.cumulative_decode_iterations, out.cumulative_decode_boundaries, out.cumulative_boundary_ms, out.cumulative_forward_ms
+		self._decode_state.update_counters(
+			cumulative_decode_iterations=out.cumulative_decode_iterations,
+			cumulative_decode_boundaries=out.cumulative_decode_boundaries,
+			cumulative_boundary_ms=out.cumulative_boundary_ms,
+			cumulative_forward_ms=out.cumulative_forward_ms,
+		)
 		return out.decode_uuids, out.batch
 
 	def _wait_pending_kv_append_tasks(
@@ -9174,12 +7817,7 @@ class BatchGenWorker:
 		cohort_shutdown_probe: Optional[Callable[[], bool]] = None,
 	) -> "int | WaitOutcome":
 		"""Return a drain outcome to shutdown-aware callers, otherwise a count."""
-		# Resolve values and live collaborators at the worker boundary.
-		engine = getattr(self, "_kv_capacity_engine", None)
-		if engine is None:
-			from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-			engine = KVCapacityEngine()
-			self._kv_capacity_engine = engine
+		engine = self._kv_capacity_engine
 		async_dma = self._ensure_async_dma()
 		outcome = engine._wait_pending_kv_append_tasks(
 			self._decode_phase_context(),
@@ -9198,40 +7836,11 @@ class BatchGenWorker:
 		batch: List[int],
 		gpu_manager: GPUPagedKVCacheManager
 	) -> None:
-		"""Consolidated page table rebuild - single place to rebuild."""
-		if gpu_manager is None or not gpu_manager.is_initialized:
-			phase_state.bind_step(Attn_Wrapper, cur_batch=[])
-			return
-
-		if not batch:
-			# Clear the page table to empty state when batch is empty
-			phase_state.bind_step(Attn_Wrapper, cur_batch=[])
-			gpu_manager.clear_page_table()
-			return
-		
-		global_ids = self._local_indices_to_global_seq_ids(batch)
-		# DEFENSIVE FIX: Filter out sequences not registered in the GPU manager.
-		# During decode→prefill→decode transitions with mid-decode admission, the
-		# batch can contain sequences whose GPU KV allocation failed or was not
-		# yet registered. Passing such IDs to rebuild_page_table crashes with
-		# KeyError. Filter them here and log.
-		manager_sequences = getattr(gpu_manager, '_sequences', None)
-		if manager_sequences is not None:
-			allocated_ids = [gid for gid in global_ids if gid in manager_sequences]
-			if len(allocated_ids) < len(global_ids):
-				missing = [gid for gid in global_ids if gid not in manager_sequences]
-				logging.error(
-					f"Rank {self.rank}: _rebuild_page_table_for_batch: filtering "
-					f"{len(missing)} unallocated sequences out of {len(global_ids)}: "
-					f"first_missing={missing[:10]}"
-				)
-				global_ids = allocated_ids
-		if not global_ids:
-			phase_state.bind_step(Attn_Wrapper, cur_batch=[])
-			gpu_manager.clear_page_table()
-			return
-		gpu_manager.rebuild_page_table(global_ids)
-		phase_state.bind_step(Attn_Wrapper, cur_batch=global_ids)
+		# Reached through DecoupledDecodeCallbacks._METHOD_ATTRS.
+		self._kv_capacity_engine.rebuild_page_table_for_batch(
+			batch, gpu_manager, rank=self.rank, global_batch=self.global_batch,
+			phase_state=phase_state, attn_wrapper=Attn_Wrapper, seq_table=self.seq_table,
+		)
 
 
 	def _rebuild_input_tokens(self, batch: List[int]) -> torch.Tensor:
@@ -9277,7 +7886,7 @@ class BatchGenWorker:
 		# Kept on the worker too: the KV sizing guard needs to know which
 		# phase it is running in, and the wrapper class attributes below are
 		# model-side state.
-		self._phase = phase
+		self._phase_runtime.update_phase_state(phase=phase)
 		torch.cuda.empty_cache()
 		self.core_engine.set_phase(phase)
 		phase_state.bind_phase(Attn_Wrapper, phase=phase)
@@ -9287,18 +7896,6 @@ class BatchGenWorker:
 	def init_nvshmem(self):
 		return self._rank_sync_engine.init_nvshmem(rank=self.rank)
 
-	def _check_and_reinit_pynccl(self) -> bool:
-		outcome = self._rank_sync_engine._check_and_reinit_pynccl(
-			CommunicatorContext(
-				rank=self.rank, world_size=self.world_size,
-				local_rank=self.local_rank, torch_device=self.torch_device,
-				pynccl_port_base=self.pynccl_port_base,
-				pynccl_port_span=self.pynccl_port_span,
-			),
-		)
-		self.comm = outcome.comm
-		return outcome.healthy
-
 	def _unregister_fp8_weights(self):
 		# D5: operates on the model tree alone; the worker resolves the
 		# declared inputs at its boundary.
@@ -9307,16 +7904,6 @@ class BatchGenWorker:
 			loaded_model_config=self.loaded_model_config,
 			model_config=self.model_config,
 		)
-
-	def _release_decode_graph_state(self) -> None:
-		"""Drop the decode instance's captured graphs and their bookkeeping."""
-		# D5: the engine releases the graph-state object it is handed and
-		# returns the one worker-bound value; the worker binds it here, at
-		# the same moment the pre-seam body wrote it (no later statement of
-		# the release reads the probe).
-		outcome = release_decode_graph_state(graph=self._graph)
-		# The probe's spin nodes live in the graphs dropped above.
-		self._criticality_probe = outcome.criticality_probe
 
 	def deep_free_model_memory(self):
 		"""Release model memory without CPU transfer overhead.
@@ -9351,9 +7938,7 @@ class BatchGenWorker:
 					"it references — retire it before the deep free"
 				)
 
-		self._phase_mem_switch_index = (
-			getattr(self, "_phase_mem_switch_index", 0) + 1
-		)
+		self._phase_runtime.update_phase_state(phase_mem_switch_index=self._phase_runtime.phase_mem_switch_index + 1)
 		self._log_phase_memory_ledger("deep_free_enter")
 
 		# Stage timings on every rank: the first decode configure after the
@@ -9372,7 +7957,7 @@ class BatchGenWorker:
 		# Delete model directly without CPU transfer
 		del self.model
 		self.model = None
-		self._release_decode_graph_state()
+		release_decode_graph_state(graph=self._graph)
 
 		# Defense-in-depth: free PSM-owned GPU buffers that survive model deletion
 		# (INT4 contiguous weight buffers, MoE class-level buffers)

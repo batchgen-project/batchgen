@@ -104,6 +104,11 @@ class TrajectoryStore:
 
     # ------------------------------ token-book accessors -----------------
 
+    def install_book(self, *, book, memfd) -> None:
+        """Bind the node-shared trajectory book and its backing memfd."""
+        self.trajectory_memfd = memfd
+        self.trajectory_book = book
+
     def update_trajectory_buffer_state(
         self,
         *,

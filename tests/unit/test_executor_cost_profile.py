@@ -125,8 +125,13 @@ def test_worker_lookup_passes_the_serve_group_size(
 
     monkeypatch.setattr(executor_cost, "find_executor_cost_profile", lookup)
     monkeypatch.setattr(torch.cuda, "get_device_properties", device_properties)
+    from batchgen.worker.prefill_engine import PrefillEngine
+
+    # The worker owns its PrefillEngine from __init__ (Wave 2); the method
+    # reads it directly instead of lazily creating one.
     worker = SimpleNamespace(
         rank=11, local_rank=3, world_size=16, model_name="moonshotai/Kimi-K3",
+        _prefill_engine=PrefillEngine(),
         _decode_attn_tp_size=lambda: G,
         _prefill_attn_tp_size=lambda: G,
     )

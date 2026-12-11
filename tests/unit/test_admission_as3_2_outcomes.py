@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.worker.admission.context import MoeCountsOutcome, WaitOutcome
+from batchgen.worker.admission.context import WaitOutcome
 from tests.worker_method_source import load_worker_methods
 
 
@@ -46,31 +46,20 @@ def test_wait_outcome_uses_single_owner_async_dma_deferred_error_list():
     assert not hasattr(worker, "_deferred_kv_append_wait_errors")
 
 
-def test_moe_counts_outcome_copies_all_five_rebound_values():
-    local_tensor = object()
-    all_counts = object()
-    outcome = MoeCountsOutcome(local_tensor, all_counts, 4, 7, all_counts)
+def test_sync_decode_moe_rank_counts_forwards_the_single_owner_decode_state():
+    state = object()
 
     class Engine:
-        def _sync_decode_moe_rank_counts(self, ctx, batch, **kwargs):
+        def sync_decode_moe_rank_counts(self, ctx, batch, *, reason, decode_state):
             assert ctx == "context"
             assert batch == [1, 2, 3, 4]
-            assert kwargs["decode_local_count_tensor"] is None
-            assert kwargs["decode_all_rank_counts"] is None
-            assert kwargs["previous_max"] == 0
-            return outcome
+            assert reason == "test"
+            assert decode_state is state
+            return 7
 
-    worker = _Worker(
-        _rank_sync_engine=Engine(),
-        _decode_local_count_tensor=None,
-        _decode_all_rank_counts=None,
-    )
+    worker = _Worker(_rank_sync_engine=Engine(), _decode_state=state)
     assert _METHODS["_sync_decode_moe_rank_counts"](worker, [1, 2, 3, 4], reason="test") == 7
-    assert worker._decode_local_count_tensor is local_tensor
-    assert worker._decode_all_rank_counts is all_counts
-    assert worker._current_decode_local_batch_size == 4
-    assert worker._current_decode_max_rank_batch_size == 7
-    assert worker._current_decode_rank_token_counts is all_counts
+    assert not hasattr(worker, "_current_decode_max_rank_batch_size")
 
 
 def test_rank_sync_mutates_decode_runtime_state_directly(monkeypatch):
@@ -89,7 +78,7 @@ def test_rank_sync_mutates_decode_runtime_state_directly(monkeypatch):
 
     monkeypatch.setattr(rse.dist, "all_gather_into_tensor", fake_all_gather)
     state = DecodeRuntimeState()
-    assert state.decode_all_rank_counts == []
+    assert state.decode_all_rank_counts is None
     ctx = DecodePhaseContext(
         facts=RankFacts(
             rank=0,

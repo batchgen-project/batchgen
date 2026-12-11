@@ -181,8 +181,10 @@ def test_decode_round_observability_direct_params_contract(obs_inputs, actions):
         and ast.unparse(node.func) == "cbs.on_round_obs_ready"
     ] == ["cbs.on_round_obs_ready(_obs_out.step_counters)"]
     publish_src = ast.unparse(_worker_method_ast("_publish_decode_round_obs"))
-    assert "self._decode_tokens_unread = False" in publish_src
-    assert "self._step_counters = step_counters" in publish_src
+    # Wave 2 convergence: the round-scoped decode fields live on the worker's
+    # DecodeRuntimeState owner, so the publish callback writes through it.
+    assert "self._decode_state.update_batch_sizing(tokens_unread=False)" in publish_src
+    assert "self._decode_state.update_counters(step_counters=step_counters)" in publish_src
 
     outcome = initialize_decode_round_observability(**obs_inputs)
     assert isinstance(outcome, DecodeRoundObservabilityOutcome)
@@ -391,7 +393,9 @@ def test_run_decoupled_gpu_decode_reads_host_kv_page_stats_live_after_boundary(m
         decode_engine.DecoupledDecodeCallbacks._METHOD_ATTRS
     )
     reader_src = ast.unparse(_worker_method_ast("_read_host_kv_page_stats"))
-    assert "getattr(self, '_host_kv_page_stats', None)" in reader_src
+    # Wave 2 convergence: the page stats live on the KVCapacityState owner;
+    # the reader callback stays a live read, never a snapshot.
+    assert "return self._kv_state.host_kv_page_stats" in reader_src
 
     live_stats = {"value": None}
     observed_boundary_stats = []

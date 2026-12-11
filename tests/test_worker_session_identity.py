@@ -93,7 +93,8 @@ class _Worker:
         self.owner_rank = owner_rank
         self.parallel_manager = SimpleNamespace(attn_tp_size=attn_tp_size)
         self.global_batch = SequenceBatch()
-        self._group_uuids = set()
+        from batchgen.worker.decode_state import DecodeRuntimeState
+        self._decode_state = DecodeRuntimeState()
         attach_identity(self, rank=rank, world_size=self.world_size,
                         local_world_size=self.world_size,
                         decode_group_size=attn_tp_size)

@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from batchgen.continuous_batching import validate_boundary_payload_alignment
+from batchgen.worker.phase_runtime import PhaseRuntime
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -70,10 +71,14 @@ def _make_fake_worker(*, rank: int, prefill_tp: int, decode_tp: int, tp_group):
         prefill=SimpleNamespace(attention=SimpleNamespace(group_size=prefill_tp)),
         decode=SimpleNamespace(attention=SimpleNamespace(group_size=decode_tp)),
     )
+    # Wave 2: the worker reads the per-phase layout from its PhaseRuntime
+    # owner (no flat `_server_layout` mirror).
+    phase_runtime = PhaseRuntime()
+    phase_runtime.update_phase_state(server_layout=layout)
     worker = SimpleNamespace(
         rank=rank,
         _logged_sampling=False,
-        _server_layout=layout,
+        _phase_runtime=phase_runtime,
         parallel_manager=SimpleNamespace(attn_tp_group=tp_group),
         _batch_logprobs=None,
     )

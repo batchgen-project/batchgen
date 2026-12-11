@@ -25,7 +25,7 @@ from batchgen.worker.async_dma_channel import (
     DecodeRoundAsyncChannel,
     quiesce_decode_for_cohort_shutdown,
 )
-from batchgen.worker.rank_sync_engine import QuiesceContext
+
 from tests.kv_capacity_source import method_node
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -121,7 +121,8 @@ def test_active_load_cannot_be_replaced_or_reset(bundle):
 def test_quiesce_requires_an_explicit_deferred_error_source():
     with pytest.raises(TypeError, match="take_deferred_wait_errors"):
         quiesce_decode_for_cohort_shutdown(
-            None, None, wait_pending_kv_append_tasks=lambda **kw: None,
+            None, rank=0, torch_device="cpu",
+            wait_pending_kv_append_tasks=lambda **kw: None,
             disable_decode_watchdog=lambda: None,
         )
 
@@ -133,7 +134,7 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
         def __init__(self, poll_results):
             self._results = list(poll_results)
 
-        def record_quiesce_device_event(self, context):
+        def record_quiesce_device_event(self, *, torch_device):
             return SimpleNamespace(query=lambda: True)
 
         def pending_kv_appends_done(self, *, pending_tasks):
@@ -148,14 +149,11 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
         done=lambda: True,
         wait=lambda: events.append("load_wait"),
     )
-    ctx = QuiesceContext(
+    outcome = quiesce_decode_for_cohort_shutdown(
+        _FakeRankSync([True, True, True]),
         rank=0,
         torch_device="cpu",
         pending_kv_append_tasks=[append_task],
-    )
-    outcome = quiesce_decode_for_cohort_shutdown(
-        _FakeRankSync([True, True, True]),
-        ctx,
         pending_async_task=load_task,
         wait_pending_kv_append_tasks=lambda **kw: events.append(("append_wait", kw)),
         disable_decode_watchdog=lambda: events.append("watchdog_off"),
@@ -172,7 +170,9 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
     timeout_events = []
     outcome_timeout = quiesce_decode_for_cohort_shutdown(
         _FakeRankSync([False]),
-        ctx,
+        rank=0,
+        torch_device="cpu",
+        pending_kv_append_tasks=[append_task],
         pending_async_task=SimpleNamespace(
             done=lambda: False,
             wait=lambda: timeout_events.append("must_not_wait"),
@@ -195,12 +195,12 @@ def test_quiesce_requests_self_exit_after_a_ready_drain_raises(failed_drain):
             raise KeyboardInterrupt(name)
 
     rank_sync = SimpleNamespace(
-        record_quiesce_device_event=lambda ctx: SimpleNamespace(query=lambda: True),
+        record_quiesce_device_event=lambda **kw: SimpleNamespace(query=lambda: True),
         pending_kv_appends_done=lambda **kwargs: True,
         poll_until=lambda **kwargs: kwargs["ready"](),
     )
     outcome = quiesce_decode_for_cohort_shutdown(
-        rank_sync, QuiesceContext(rank=0, torch_device="cpu", pending_kv_append_tasks=("task",)),
+        rank_sync, rank=0, torch_device="cpu", pending_kv_append_tasks=("task",),
         pending_async_task=SimpleNamespace(done=lambda: True, wait=lambda: drain("load")),
         on_async_load_drained=lambda: events.append("load cleared"),
         wait_pending_kv_append_tasks=lambda **kwargs: drain("append"),
@@ -257,19 +257,19 @@ def test_shutdown_reports_an_error_deferred_by_the_real_append_drain(caplog):
     task = SimpleNamespace(done=lambda: True, wait=fail)
     channel.record_kv_append(task, "source")
     rank_sync = SimpleNamespace(
-        record_quiesce_device_event=lambda ctx: SimpleNamespace(query=lambda: True),
+        record_quiesce_device_event=lambda **kw: SimpleNamespace(query=lambda: True),
         pending_kv_appends_done=lambda **kw: all(t.done() for t in kw["pending_tasks"]),
         poll_until=lambda **kw: kw["ready"](),
     )
     outcome = quiesce_decode_for_cohort_shutdown(
-        rank_sync, QuiesceContext(rank=0, torch_device="cpu",
-                                  pending_kv_append_tasks=channel.pending_kv_append_tasks),
+        rank_sync, rank=0, torch_device="cpu",
+        pending_kv_append_tasks=channel.pending_kv_append_tasks,
         wait_pending_kv_append_tasks=_engine_wait(channel, lambda _: pytest.fail("device sync")),
         disable_decode_watchdog=lambda: None,
         take_deferred_wait_errors=channel.take_deferred_wait_errors,
     )
     assert outcome.self_exit_required
-    assert "DMA failed" in caplog.text
+    assert any("DMA failed" in line for line in outcome.diagnostics)
     assert channel.deferred_kv_append_wait_errors == ()
 
 
@@ -306,11 +306,11 @@ def test_quiesce_pointer_only_load_clears_only_after_successful_probes(ready):
     channel.register_async_load(None, bundle)
     outcome = quiesce_decode_for_cohort_shutdown(
         SimpleNamespace(
-            record_quiesce_device_event=lambda ctx: SimpleNamespace(query=lambda: ready),
+            record_quiesce_device_event=lambda **kw: SimpleNamespace(query=lambda: ready),
             pending_kv_appends_done=lambda **kw: ready,
             poll_until=lambda **kw: kw["ready"](),
         ),
-        QuiesceContext(rank=0, torch_device="cpu", pending_kv_append_tasks=()),
+        rank=0, torch_device="cpu", pending_kv_append_tasks=(),
         pending_async_task=channel.pending_async_load_task,
         on_async_load_drained=channel.clear_async_load,
         wait_pending_kv_append_tasks=lambda **kw: pytest.fail("no append task"),

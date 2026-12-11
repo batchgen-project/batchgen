@@ -191,8 +191,9 @@ def test_delegators_resolve_the_declared_values():
     the context carries state objects only, never a bound worker method)."""
     ledger = _delegator("_log_phase_memory_ledger")
     assert "decode_model=getattr(self, 'model', None)" in ledger
+    # Wave 2 convergence: the switch index lives on the PhaseRuntime owner.
     assert (
-        "phase_mem_switch_index=getattr(self, '_phase_mem_switch_index', 0)"
+        "phase_mem_switch_index=self._phase_runtime.phase_mem_switch_index"
         in ledger
     )
     residency = _delegator("_log_decode_parameter_residency")

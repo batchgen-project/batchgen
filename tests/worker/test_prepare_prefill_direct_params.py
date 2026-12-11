@@ -213,6 +213,13 @@ def test_stall_propagates_without_binding_worker_state():
         sequences=[_seq("re", 0, PROMPT, status=SequenceStatus.EVICTED)],
     )
     worker.enable_host_kv_eviction = True
+    # The worker's total-pages read is a direct call on its KV capacity
+    # engine; this stand-in answers it from the node view exactly as
+    # KVCapacityEngine._get_host_kv_total_pages does, without importing the
+    # engine's CUDA-only kv_cache dependencies (triton).
+    worker._kv_capacity_engine = SimpleNamespace(
+        _get_host_kv_total_pages=lambda: int(pool.get_stats().num_total_pages),
+    )
     before = {"_prefill_" + field: object() for field in FIELDS[:-1]}
     for name, value in before.items():
         setattr(worker, name, value)

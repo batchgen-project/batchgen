@@ -20,6 +20,7 @@ from batchgen.worker.decode_engine import (
     PageBoundaryOutcome,
     dispatch_page_boundary,
 )
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
 from tests.kv_capacity_source import SOURCE as KV_CAPACITY_SOURCE, method_node
 from tests.worker_method_source import load_worker_methods
@@ -112,7 +113,9 @@ def test_all_dispatch_parameters_are_required_and_keyword_only(inputs):
 def test_unread_tokens_raise_before_timing_or_any_other_effect(
     inputs, actions, worker_methods, monkeypatch,
 ):
-    worker = SimpleNamespace(rank=0, _decode_tokens_unread=True)
+    decode_state = DecodeRuntimeState()
+    decode_state.decode_tokens_unread = True
+    worker = SimpleNamespace(rank=0, _decode_state=decode_state)
     guard = worker_methods["_require_decode_tokens_read"].__get__(worker)
     actions.require_decode_tokens_read.side_effect = guard
     monkeypatch.setattr(
@@ -210,7 +213,9 @@ def test_executor_empty_returns_its_rows_and_timing_without_final_steps(inputs, 
 def test_count_is_published_before_debug_summary_and_raising_watermark(
     inputs, actions, worker_methods, caplog,
 ):
-    worker = SimpleNamespace(_boundary_count=9)
+    decode_state = DecodeRuntimeState()
+    decode_state.boundary_count = 9
+    worker = SimpleNamespace(_decode_state=decode_state)
     advance_count = worker_methods["_advance_boundary_count"].__get__(worker)
     actions.advance_boundary_count.side_effect = advance_count
     actions.plan_boundary.return_value = "decisions", None, None, 64, 3.0
@@ -220,11 +225,11 @@ def test_count_is_published_before_debug_summary_and_raising_watermark(
     actions.get_effective_chunk_size.return_value = 64
 
     def get_stats():
-        assert worker._boundary_count == 10
+        assert worker._decode_state.boundary_count == 10
         return SimpleNamespace(num_total_pages=10, num_free_pages=6)
 
     def watermark():
-        assert worker._boundary_count == 10
+        assert worker._decode_state.boundary_count == 10
         assert any("[HOST_KV_SUMMARY][Iter 10]" in message for message in caplog.messages)
         raise RuntimeError("watermark check failed")
 
@@ -241,7 +246,7 @@ def test_count_is_published_before_debug_summary_and_raising_watermark(
 
     timing = actions.plan_boundary.call_args.args[2]
     assert timing.total_ms > 0
-    assert worker._boundary_count == 10
+    assert worker._decode_state.boundary_count == 10
     assert actions.mock_calls == [
         call.require_decode_tokens_read("_page_boundary_fast"),
         call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
@@ -272,7 +277,7 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
         _ensure_async_dma=lambda: channel,
         rank=0, world_size=1, torch_device="cpu", core_engine=inputs["core_engine"],
         global_batch=inputs["global_batch"], _local_to_uuid_map={1: "live", 3: "pending"},
-        _boundary_count=0,
+        _decode_state=DecodeRuntimeState(),
         query_book={}, _decode_phase_context=actions.decode_phase_context,
         _gather_completed_tokens=actions.gather_completed_tokens,
         _report_completion=actions.report_completion,

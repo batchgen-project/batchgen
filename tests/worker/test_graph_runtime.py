@@ -34,6 +34,7 @@ from batchgen.cuda_graph.adapter import GraphMode, ModelCudaGraphAdapter
 from batchgen.cuda_graph.buckets import generate_bucket_sizes
 from batchgen.phase_lifecycle import PHASES
 from batchgen.worker.graph_runtime import GraphRuntime
+from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 from tests.worker_method_source import (
     delegated_method_names,
@@ -198,10 +199,15 @@ def test_the_segment_name_default_is_spelled_at_the_read_not_in_the_field():
     """
     assert GraphRuntime().whole_model_segment_name is None
     src = _WORKER_SRC.read_text()
+    # Wave 2: the read goes through the owner's defaulting accessor.
     assert (
-        'self._graph.whole_model_segment_name or "glm5_whole_model"' in src
+        'self._graph.whole_model_segment_name_or_default("glm5_whole_model")' in src
     ), "the read site must keep the absent=>default semantics"
     assert '"_whole_model_segment_name"' not in src
+    graph = GraphRuntime()
+    assert graph.whole_model_segment_name_or_default("glm5_whole_model") == "glm5_whole_model"
+    graph.whole_model_segment_name = "k25_whole_model"
+    assert graph.whole_model_segment_name_or_default("glm5_whole_model") == "k25_whole_model"
 
 
 def test_failed_buckets_are_owned_per_adapter_instance_not_shared():
@@ -226,21 +232,12 @@ def test_the_capture_counter_increments_per_capture_episode():
     assert graph.decode_graph_captures == 1
 
 
-def _release_decode_graph_state():
-    # D5: the worker method binds the outcome of the plain engine function;
-    # the namespace supplies the real function, so this runs the real seam.
-    return load_worker_shaped_methods(
-        ["_release_decode_graph_state"],
-        {"release_decode_graph_state": release_decode_graph_state},
-    )["_release_decode_graph_state"]
-
-
 def test_the_capture_counter_is_reset_when_the_decode_instance_is_released():
     """The counter is the capture-once guard of a reused decode instance.
 
     The deep free does not touch graph state itself: it refuses to run under
     any held instance (a hold never outlives the model it references) and
-    otherwise calls ``_release_decode_graph_state`` unconditionally; that
+    otherwise calls ``release_decode_graph_state`` unconditionally; that
     release resets the counter together with the captured graphs (a later
     decode instance is a new owner and captures its own).
     """
@@ -250,7 +247,7 @@ def test_the_capture_counter_is_reset_when_the_decode_instance_is_released():
     # The ex-#649 silent preserve is gone: no hold survives the deep free.
     assert "if not self.parallel_manager.holds_instance" not in deep_free_src
     assert "a hold never outlives the model" in deep_free_src
-    assert deep_free_src.count("self._release_decode_graph_state()") == 1
+    assert deep_free_src.count("release_decode_graph_state(graph=self._graph)") == 1
 
     reset = _release_fields()
     assert "decode_graph_captures" in reset
@@ -284,6 +281,8 @@ def _deep_free_worker(*, held: bool):
             "gc": gc,
             "logging": logging,
             "PHASES": PHASES,
+            # Wave 2: the deep free calls the plain engine function directly.
+            "release_decode_graph_state": release_decode_graph_state,
         },
     )
     graph = GraphRuntime()
@@ -304,9 +303,7 @@ def _deep_free_worker(*, held: bool):
             release_class_level_buffers=lambda: None,
         ),
         _log_phase_memory_ledger=lambda tag: None,
-    )
-    worker._release_decode_graph_state = (
-        lambda: release_decode_graph_state(graph=worker._graph)
+        _phase_runtime=PhaseRuntime(),
     )
     worker._deep_free = lambda: methods["deep_free_model_memory"](worker)
     return worker

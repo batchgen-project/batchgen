@@ -94,12 +94,3 @@ class WaitOutcome:
     num_tasks: int
     new_deferred_errors: Optional[Tuple[str, ...]] = None
     aborted_for_shutdown: bool = False
-
-
-@dataclass(frozen=True)
-class MoeCountsOutcome:
-    local_count_tensor: Any
-    all_rank_counts: Any
-    current_local_batch_size: int
-    max_batch_size: int
-    rank_token_counts: Any

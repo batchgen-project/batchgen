@@ -47,10 +47,15 @@ PREFILL_ENGINE_FORWARDS = (
 )
 
 
+WEIGHT_PASSES = (
+    Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "weight_passes.py"
+)
+
+
 def _load_weight_passes():
     klass = next(
-        node for node in TREE.body
-        if isinstance(node, ast.ClassDef) and node.name == "_WeightPasses"
+        node for node in ast.parse(WEIGHT_PASSES.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "WeightPasses"
     )
     namespace = {
         "contextmanager": contextlib.contextmanager,
@@ -58,9 +63,9 @@ def _load_weight_passes():
         "time": time,
     }
     exec(compile(ast.fix_missing_locations(ast.Module(
-        body=[copy.deepcopy(klass)], type_ignores=[])), str(WORKER), "exec"),
+        body=[copy.deepcopy(klass)], type_ignores=[])), str(WEIGHT_PASSES), "exec"),
         namespace)
-    return namespace["_WeightPasses"]
+    return namespace["WeightPasses"]
 
 
 WeightPasses = _load_weight_passes()
@@ -853,9 +858,7 @@ def test_every_phase_installs_its_schedule_through_one_installer():
         for function in _worker_methods()
         if any(
             isinstance(n, ast.Attribute)
-            and isinstance(n.value, ast.Name)
-            and n.value.id == "self"
-            and n.attr == "_install_replica_transport"
+            and n.attr == "install_replica_transport"
             for n in ast.walk(function)
         )
     }

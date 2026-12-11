@@ -39,6 +39,8 @@ MODULE_CONTRACT = {
 
 from typing import Any, Callable, Optional
 
+_UNSET: Any = object()
+
 
 def assert_gpu_kv_rebind_allowed(held_context: Any, *, rank: Any) -> None:
     """Refuse GPU KV manager rebind while a decode-phase context is held."""
@@ -80,12 +82,13 @@ class PhaseRuntime:
     def __init__(self) -> None:
         self._held_decode_phase_context: Optional[Any] = None
         self.phase: Optional[str] = None
-        self.live_phase_key: Optional[str] = None
-        self.kept_phase_keys: list = []
+        self.live_phase_key: Optional[Any] = None
+        # PhaseKey each instance the manager keeps was entered with, by phase.
+        self.kept_phase_keys: dict = {}
         self.phase_prefill_profile: Optional[Any] = None
-        self.phase_mem_switch_index: Optional[Any] = None
+        self.phase_mem_switch_index: int = 0
         self.phase_prefill_debug: dict = {}
-        self.phase_profile_overrides: dict = {}
+        self.phase_profile_overrides: Any = ()
         self.server_layout: Optional[Any] = None
         self.server_prefill_moe_mode_resolved: Optional[Any] = None
         self.decode_padding_bsz: int = 0
@@ -128,37 +131,50 @@ class PhaseRuntime:
     def update_phase_state(
         self,
         *,
-        phase: Optional[str] = None,
-        live_phase_key: Optional[str] = None,
-        kept_phase_keys: Optional[list] = None,
-        phase_prefill_profile: Optional[Any] = None,
-        phase_mem_switch_index: Optional[Any] = None,
-        phase_prefill_debug: Optional[dict] = None,
-        phase_profile_overrides: Optional[dict] = None,
-        server_layout: Optional[Any] = None,
-        server_prefill_moe_mode_resolved: Optional[Any] = None,
-        decode_padding_bsz: Optional[int] = None,
+        phase: Any = _UNSET,
+        live_phase_key: Any = _UNSET,
+        kept_phase_keys: Any = _UNSET,
+        phase_prefill_profile: Any = _UNSET,
+        phase_mem_switch_index: Any = _UNSET,
+        phase_prefill_debug: Any = _UNSET,
+        phase_profile_overrides: Any = _UNSET,
+        server_layout: Any = _UNSET,
+        server_prefill_moe_mode_resolved: Any = _UNSET,
+        decode_padding_bsz: Any = _UNSET,
     ) -> None:
-        if phase is not None:
-            self.phase = str(phase)
-        if live_phase_key is not None:
-            self.live_phase_key = str(live_phase_key)
-        if kept_phase_keys is not None:
-            self.kept_phase_keys = list(kept_phase_keys)
-        if phase_prefill_profile is not None:
+        """Write any subset of the phase fields; ``None`` is a valid value.
+
+        Values are stored as given: ``live_phase_key`` is a ``PhaseKey`` and
+        ``kept_phase_keys`` a ``{phase: PhaseKey}`` dict on the live path.
+        """
+        if phase is not _UNSET:
+            self.phase = phase
+        if live_phase_key is not _UNSET:
+            self.live_phase_key = live_phase_key
+        if kept_phase_keys is not _UNSET:
+            self.kept_phase_keys = dict(kept_phase_keys)
+        if phase_prefill_profile is not _UNSET:
             self.phase_prefill_profile = phase_prefill_profile
-        if phase_mem_switch_index is not None:
+        if phase_mem_switch_index is not _UNSET:
             self.phase_mem_switch_index = phase_mem_switch_index
-        if phase_prefill_debug is not None:
-            self.phase_prefill_debug = dict(phase_prefill_debug)
-        if phase_profile_overrides is not None:
-            self.phase_profile_overrides = dict(phase_profile_overrides)
-        if server_layout is not None:
+        if phase_prefill_debug is not _UNSET:
+            self.phase_prefill_debug = phase_prefill_debug
+        if phase_profile_overrides is not _UNSET:
+            self.phase_profile_overrides = phase_profile_overrides
+        if server_layout is not _UNSET:
             self.server_layout = server_layout
-        if server_prefill_moe_mode_resolved is not None:
+        if server_prefill_moe_mode_resolved is not _UNSET:
             self.server_prefill_moe_mode_resolved = server_prefill_moe_mode_resolved
-        if decode_padding_bsz is not None:
-            self.decode_padding_bsz = int(decode_padding_bsz)
+        if decode_padding_bsz is not _UNSET:
+            self.decode_padding_bsz = decode_padding_bsz
+
+    def record_kept_phase_key(self, phase: str, key: Any) -> None:
+        """Record the key the manager's kept ``phase`` instance was entered with."""
+        self.kept_phase_keys[phase] = key
+
+    def drop_kept_phase_key(self, phase: str) -> Optional[Any]:
+        """Forget the kept ``phase`` instance's key; returns it (or None)."""
+        return self.kept_phase_keys.pop(phase, None)
 
     def assert_gpu_kv_rebind_allowed(self, *, rank: Any) -> None:
         assert_gpu_kv_rebind_allowed(self._held_decode_phase_context, rank=rank)

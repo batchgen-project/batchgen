@@ -66,6 +66,7 @@ worker class the same way the KV capacity tests do it.
 
 import ast
 from dataclasses import dataclass, FrozenInstanceError, fields
+import functools
 import math
 import sys
 from types import ModuleType, SimpleNamespace
@@ -89,6 +90,7 @@ from tests.prefill_source import (
     load_prefill,
     method_node,
 )
+from batchgen.worker.phase_runtime import PhaseRuntime
 from tests.worker_method_source import WORKER_SOURCE
 
 
@@ -123,6 +125,34 @@ def worker_method_names():
                if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker")
     return {node.name for node in cls.body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+# Collaborators the worker binds to an owned engine's method rather than to
+# its own method of that name: keyword -> the owner method it is bound to.
+OWNED_ENGINE_COLLABORATORS = {
+    "_release_recurrent_state_slots": "self._kv_capacity_engine._release_kda_state_slots",
+}
+
+
+def owned_engine_collaborator_names():
+    """Keyword names the worker source binds to an owned engine's method.
+
+    Each entry is checked against the worker source: some call in
+    ``BatchGenWorker`` passes the keyword as ``functools.partial`` over that
+    exact owner method, so the allowance cannot outlive the binding.
+    """
+    tree = ast.parse(WORKER_SOURCE.read_text())
+    bound = {
+        kw.arg: ast.unparse(kw.value.args[0])
+        for call in ast.walk(tree) if isinstance(call, ast.Call)
+        for kw in call.keywords
+        if kw.arg in OWNED_ENGINE_COLLABORATORS
+        and isinstance(kw.value, ast.Call)
+        and ast.unparse(kw.value.func) == "functools.partial"
+        and kw.value.args
+    }
+    assert bound == OWNED_ENGINE_COLLABORATORS, bound
+    return set(bound)
 
 
 def runtime(**namespace):
@@ -241,7 +271,10 @@ def test_every_collaborator_is_keyword_only(name):
     silently slide a context into it.
     """
     node = method_node(name)
-    worker_shaped = engine_method_names() | worker_method_names()
+    worker_shaped = (
+        engine_method_names() | worker_method_names()
+        | owned_engine_collaborator_names()
+    )
     for arg in node.args.args:
         assert arg.arg not in worker_shaped, arg.arg
     for arg in node.args.kwonlyargs:
@@ -991,11 +1024,16 @@ def load_delegators(monkeypatch, ns, extra=DELEGATOR_HELPERS):
         ],
         type_ignores=[],
     )
-    namespace = {}
+    # The worker module imports functools at module level; the pooled driver
+    # delegator binds its recurrent-state release with functools.partial.
+    namespace = {"functools": functools}
     exec(compile(ast.fix_missing_locations(code), str(WORKER_SOURCE), "exec"),
          namespace)
     worker = namespace["BatchGenWorker"]()
     worker._prefill_engine = ns["PrefillEngine"]()
+    # The phase fields (the adopted prefill debug state among them) are
+    # owned by PhaseRuntime; the probe context builder reads them there.
+    worker._phase_runtime = PhaseRuntime()
     return worker
 
 
@@ -1183,7 +1221,9 @@ def test_the_probe_delegators_share_one_context_builder(monkeypatch):
     worker = load_delegators(monkeypatch, ns)
     worker._prefill_engine = engine
     worker.rank = 5
-    worker._phase_prefill_debug = {"prefix_pool_pad_poison": True}
+    worker._phase_runtime.update_phase_state(
+        phase_prefill_debug={"prefix_pool_pad_poison": True},
+    )
     worker._debug_flag_enabled = lambda value: bool(value)
     seen = []
     recording(engine, "_pool_pad_poison_enabled", seen)
@@ -1217,16 +1257,37 @@ def test_the_launch_value_delegators_pass_no_context_at_all(monkeypatch):
 
 
 def test_the_delegators_create_the_engine_once(monkeypatch):
+    # The engine is created once, by the worker's construction; every
+    # delegator reuses that one engine and none of them creates another.
+    tree = ast.parse(WORKER_SOURCE.read_text())
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker")
+    init = next(node for node in cls.body
+                if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+
+    def creations(node):
+        return [
+            n for n in ast.walk(node)
+            if isinstance(n, ast.Assign)
+            and any(ast.unparse(t) == "self._prefill_engine" for t in n.targets)
+        ]
+
+    assert [ast.unparse(n.value) for n in creations(init)] == ["PrefillEngine()"]
+    for node in cls.body:
+        if isinstance(node, ast.FunctionDef) and node.name in DELEGATORS:
+            assert not creations(node), node.name
+
     ns, _ = runtime()
     worker = load_delegators(monkeypatch, ns)
-    del worker._prefill_engine
+    engine = worker._prefill_engine
     worker._traj = SimpleNamespace(kda_state_manager=lambda: None)
     worker._prefix = SimpleNamespace(next_pool_segment_sid=lambda: -1)
     assert worker._prefill_pool_free_state_slots() == -1
-    engine = worker._prefill_engine
-    assert isinstance(engine, ns["PrefillEngine"])
     assert worker._next_pool_segment_sid() == -1
     assert worker._prefill_engine is engine
+    del worker._prefill_engine
+    with pytest.raises(AttributeError, match="_prefill_engine"):
+        worker._prefill_pool_free_state_slots()
 
 
 # --------------------------------------------------------------------------- #
@@ -5088,7 +5149,9 @@ def test_the_three_recorder_delegators_share_the_probe_context_builder(
     worker = load_delegators(monkeypatch, ns)
     worker._prefill_engine = engine
     worker.rank = 9
-    worker._phase_prefill_debug = {"prefix_pool_offload_check": True}
+    worker._phase_runtime.update_phase_state(
+        phase_prefill_debug={"prefix_pool_offload_check": True},
+    )
     worker._debug_flag_enabled = lambda value: bool(value)
     seen = []
     for name in PROBE_RECORDERS:
@@ -5120,9 +5183,9 @@ def test_the_recorder_delegators_rebuild_the_probe_context_per_call(
     worker.rank = 1
     seen = []
     recording(engine, "_new_pool_kernel_dump_recorder", seen)
-    worker._phase_prefill_debug = {"a": 1}
+    worker._phase_runtime.update_phase_state(phase_prefill_debug={"a": 1})
     worker._new_pool_kernel_dump_recorder("wave")
-    worker._phase_prefill_debug = {"b": 2}
+    worker._phase_runtime.update_phase_state(phase_prefill_debug={"b": 2})
     worker._new_pool_kernel_dump_recorder("wave")
 
     assert [args[0]._phase_prefill_debug for args, _ in seen] == [
@@ -5809,10 +5872,16 @@ def execution_worker(monkeypatch, ns, engine):
         "_append_trajectory_batch", "_should_stop_at_eos",
         "_append_trajectory_token", "_record_unsharded_epilogue_gather",
         "_bind_prefill_pool_segments", "_bind_prefill_pool_layer_state",
-        "_install_prefill_pool_rows", "_release_recurrent_state_slots",
+        "_install_prefill_pool_rows",
         "_drop_prefill_pool_offload_recorder", "_unbind_prefill_pool_segments",
     ):
         setattr(worker, name, lambda *a, _n=name, **k: _n)
+    # The recurrent-state release is the KV capacity engine's, bound to the
+    # decode context the worker builds per call.
+    worker._kv_capacity_engine = SimpleNamespace(
+        _release_kda_state_slots=lambda ctx, sids: ("released", ctx, sids),
+    )
+    worker._decode_phase_context = lambda: "decode context"
     return worker
 
 
@@ -5925,6 +5994,11 @@ def test_the_pool_driver_delegator_passes_fifteen_collaborators(monkeypatch):
         "_sync_prefill_moe_rank_counts",
     }
     assert len(kwargs) == 15
+    release = kwargs.pop("_release_recurrent_state_slots")
+    assert isinstance(release, functools.partial)
+    assert release.func is worker._kv_capacity_engine._release_kda_state_slots
+    assert release.args == ("decode context",) and not release.keywords
+    assert release([7]) == ("released", "decode context", [7])
     for name, value in kwargs.items():
         expected = (
             worker._select_prefill_tokens

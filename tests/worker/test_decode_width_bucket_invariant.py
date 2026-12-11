@@ -41,6 +41,7 @@ from batchgen.models.glm.glm5.cuda_graph_policy import (
     glm5_whole_model_cuda_graph_requested_for_model,
 )
 from batchgen.worker.kv_manager import KVCacheManager, PageTableCapacityRequest
+from batchgen.worker.phase_runtime import PhaseRuntime
 from tests.kv_capacity_source import load_kv_capacity
 from tests.worker.worker_fakes import attach_graph_state
 from tests.worker_method_source import (
@@ -109,6 +110,8 @@ def _worker(
 ):
     worker = _Worker()
     attach_graph_state(worker)
+    # The decode admission cap is PhaseRuntime's (Wave 2: no worker mirror).
+    worker._phase_runtime = PhaseRuntime()
     worker.rank = 1
     worker.model_name = model_name
     worker.args = SimpleNamespace(
@@ -194,7 +197,7 @@ def test_decode_configure_width_is_the_single_source(kwargs, width):
 
     worker._load_decode_model(comm="comm")
 
-    assert worker._decode_padding_bsz == width
+    assert worker._phase_runtime.decode_padding_bsz == width
     assert ("transition", ("key", "decode"), width) in worker.events
     # The reuse request still runs: it configures the manager, not the width.
     assert worker.events[0] == "reuse_request"
@@ -258,14 +261,23 @@ def test_every_decode_configure_width_derives_from_the_width_helper():
                         isinstance(kw.value, ast.Name) and kw.value.id in params
                     ):
                         sites.append((function.name, kw.value))
-            # Every write of the decode admission cap.
+            # Every write of the decode admission cap: a direct attribute
+            # store, or the owner's keyword write on PhaseRuntime.
             if isinstance(node, ast.Assign):
                 for target in node.targets:
                     if (
                         isinstance(target, ast.Attribute)
-                        and target.attr == "_decode_padding_bsz"
+                        and target.attr in {"_decode_padding_bsz", "decode_padding_bsz"}
                     ):
                         sites.append((function.name, node.value))
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "update_phase_state"
+            ):
+                for kw in node.keywords:
+                    if kw.arg == "decode_padding_bsz":
+                        sites.append((function.name, kw.value))
     assert {name for name, _ in sites} == {
         "_load_decode_model", "_build_persistent_phase_instances",
     }
@@ -306,8 +318,9 @@ def test_every_decode_model_load_lets_the_loader_size_the_width():
     assert len(direct_calls) + len(engine_calls) == 3
     for call in direct_calls:
         assert len(call.args) + len(call.keywords) == 1
+        # The communicator is the rank-sync engine's (Wave 2: no worker mirror).
         assert ast.unparse(call.args[0] if call.args else call.keywords[0].value) == (
-            "self.comm"
+            "self._rank_sync_engine.comm"
         )
     for call in engine_calls:
         assert len(call.args) + len(call.keywords) == 1
@@ -355,16 +368,30 @@ def test_page_table_request_carries_the_top_bucket_only_for_graph_deployments():
 
 
 def test_capture_logs_and_checks_the_derived_ladder():
-    # Repatriation: the capture loop runs in GraphRuntime; read it in the
-    # worker's shape through the delegation map.
-    setup = worker_shaped_method_node("_setup_cuda_graphs")
+    # Wave 2: the capture loop is GraphRuntime.setup_cuda_graphs, reached by
+    # the worker's _warmup_cuda_graphs with the worker's ladder callables.
+    runtime_tree = ast.parse(
+        (WORKER_SOURCE.parent / "worker" / "graph_runtime.py").read_text()
+    )
+    runtime = next(
+        node for node in runtime_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GraphRuntime"
+    )
+    setup = next(
+        node for node in runtime.body
+        if isinstance(node, ast.FunctionDef) and node.name == "setup_cuda_graphs"
+    )
     body = ast.unparse(setup)
-    assert "bucket_sizes = self._decode_graph_bucket_sizes()" in body
+    assert "bucket_sizes = decode_graph_bucket_sizes()" in body
     assert "check_decode_width_within_buckets(decode_width, bucket_sizes)" in body
     # No second ladder is generated from the raw flag.
     assert "generate_bucket_sizes(" not in body
     # S2: the one ladder construction goes through GraphRuntime.
-    assert body.count("self._graph.new_bucketing(") == 1
+    assert body.count("self.new_bucketing(") == 1
+    # The ladder the runtime checks is the worker's derived one.
+    warmup = ast.unparse(worker_shaped_method_node("_warmup_cuda_graphs"))
+    assert "decode_graph_bucket_sizes=self._decode_graph_bucket_sizes" in warmup
+    assert "max_decode_rank_bsz=self._max_decode_rank_bsz" in warmup
 
 
 # ---- configure-time invariant ----------------------------------------------
@@ -400,7 +427,7 @@ def test_eager_deployments_are_untouched(kwargs):
     assert not worker._whole_model_decode_graphs_requested()
     worker._check_decode_width_within_graph_buckets(4096)
     worker._load_decode_model(comm="comm")
-    assert worker._decode_padding_bsz == 128
+    assert worker._phase_runtime.decode_padding_bsz == 128
     worker._assert_decode_step_within_graph_buckets(4096)
 
 
@@ -411,7 +438,7 @@ def _captured(worker, buckets):
     worker._graph.whole_model_graph = True
     worker._graph.cuda_graph_manager = object()
     worker._graph.whole_model_bucketing = BatchSizeBucketing(buckets)
-    worker._decode_padding_bsz = 128
+    worker._phase_runtime.update_phase_state(decode_padding_bsz=128)
 
 
 @pytest.mark.parametrize("model_name", [GLM5, GPT_OSS])
@@ -432,7 +459,7 @@ def test_decode_step_without_a_live_graph_checks_the_derived_ladder():
     worker._graph.whole_model_graph = False
     worker._graph.cuda_graph_manager = None
     worker._graph.whole_model_bucketing = None
-    worker._decode_padding_bsz = 128
+    worker._phase_runtime.update_phase_state(decode_padding_bsz=128)
     worker._assert_decode_step_within_graph_buckets(128)
     with pytest.raises(DecodeWidthExceedsGraphBucketError):
         worker._assert_decode_step_within_graph_buckets(129)
