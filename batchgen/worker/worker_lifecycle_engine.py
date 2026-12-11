@@ -162,6 +162,10 @@ def unregister_fp8_weights(*, model, loaded_model_config, model_config) -> None:
             if experts is not None:
                 if hasattr(experts, '_unregister_fp8_weights'):
                     experts._unregister_fp8_weights()
+                elif callable(getattr(experts, 'values', None)):
+                    for expert in experts.values():
+                        if hasattr(expert, '_unregister_fp8_weights'):
+                            expert._unregister_fp8_weights()
                 elif hasattr(experts, '__getitem__'):
                     for routed_expert_idx in range(model_config.num_local_experts):
                         if hasattr(experts[routed_expert_idx], '_unregister_fp8_weights'):

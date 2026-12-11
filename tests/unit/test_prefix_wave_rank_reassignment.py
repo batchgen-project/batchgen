@@ -433,7 +433,7 @@ def test_rejected_wave_rebinds_reassigned_slots_for_next_iteration(monkeypatch):
         }
         batch = SimpleNamespace(
             get_sequence=seqs.get,
-            assign_rank=lambda uuid, owner: setattr(seqs[uuid], "assigned_rank", owner),
+            assign_rank=lambda uuid, owner, _seqs=seqs: setattr(_seqs[uuid], "assigned_rank", owner),
         )
         bound = {"a": 0, "c": 1} if rank == 0 else {"b": 0}
         worker_state = SimpleNamespace(
@@ -444,7 +444,7 @@ def test_rejected_wave_rebinds_reassigned_slots_for_next_iteration(monkeypatch):
         )
         attach_identity(worker_state, rank=rank, world_size=2,
                         local_world_size=2, bound=bound)
-        worker_state._trajectory_tokens = lambda seq, length=None, **_: prompts[seq.uuid][:length]
+        worker_state._trajectory_tokens = lambda seq, length=None, _prompts=prompts, **_: _prompts[seq.uuid][:length]
         worker_state.args = SimpleNamespace(
             prefix_rank_assignment_mode="global_idx", prefix_rank_cost_profile="on"
         )
@@ -457,8 +457,8 @@ def test_rejected_wave_rebinds_reassigned_slots_for_next_iteration(monkeypatch):
             worker_state,
         )
         worker_state._owns_local_sequence = lambda seq, r=rank: seq.assigned_rank == r
-        worker_state._bind_local_sequence_to_query_book = lambda uuid, ws=worker_state: bind_query_book_slot(
-            uuid, seqs[uuid], query_book=ws.query_book, table=ws.seq_table
+        worker_state._bind_local_sequence_to_query_book = lambda uuid, ws=worker_state, _seqs=seqs: bind_query_book_slot(
+            uuid, _seqs[uuid], query_book=ws.query_book, table=ws.seq_table
         )
         # Wave 1 reassigns a: 0->1, b: 1->0, c stays on 0; capacity rejection rebinds only unbound slots.
         assign(worker_state, ["a", "b", "c"], current_wave=True)
