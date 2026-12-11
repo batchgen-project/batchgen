@@ -36,6 +36,9 @@ from batchgen.decode_dp_group import (
     format_group_rows,
 )
 from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.worker.admission.decode_entry import (
+    assign_decode_dp_groups as assign_worker_decode_dp_groups,
+)
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.rank_sync_engine import RankSyncEngine
 from batchgen.worker.admission.context import DecodePhaseContext, RankFacts, SchedulingState
@@ -43,7 +46,7 @@ from batchgen.worker.admission.context import DecodePhaseContext, RankFacts, Sch
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 DECODE_ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
-SYNC_METHOD = "_sync_decode_moe_rank_counts"
+SYNC_METHOD = "sync_decode_moe_rank_counts"
 
 
 # ---- formatting helpers -----------------------------------------------------
@@ -103,7 +106,7 @@ def test_log_due_once_at_entry_and_on_unit_change_only():
 def _is_rank_count_sync(node):
     return isinstance(node, ast.Call) and (
         (isinstance(node.func, ast.Attribute) and node.func.attr == SYNC_METHOD)
-        or (isinstance(node.func, ast.Name) and node.func.id == SYNC_METHOD[1:])
+        or (isinstance(node.func, ast.Name) and node.func.id == SYNC_METHOD)
     )
 
 
@@ -150,8 +153,8 @@ def test_phase_entry_sync_runs_once_per_decode_phase():
     assert any(isinstance(stmt, ast.Assign) and stmt.value is init_calls[0]
                for stmt in run.body[:first_loop])
     assert {kw.arg: ast.unparse(kw.value) for kw in init_calls[0].keywords}[
-        SYNC_METHOD[1:]
-    ] == f"functools.partial({SYNC_METHOD[1:]}_for_round, deps)"
+        SYNC_METHOD
+    ] == f"functools.partial({SYNC_METHOD}_for_round, deps)"
     entry_calls = [
         node for node in ast.walk(initialize)
         if _is_rank_count_sync(node)
@@ -301,11 +304,9 @@ def test_other_ranks_and_pure_dp_state_nothing(scripted_counts, caplog):
 # ---- the plan stamp ----------------------------------------------------------
 
 
-def _worker_methods(*names):
+def _module_functions(*names):
     tree = ast.parse(WORKER.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef)
-               and node.name == "BatchGenWorker")
-    wanted = [copy.deepcopy(node) for node in cls.body
+    wanted = [copy.deepcopy(node) for node in tree.body
               if isinstance(node, ast.FunctionDef) and node.name in names]
     assert len(wanted) == len(names)
     module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
@@ -336,22 +337,33 @@ def _seq(uuid, length, *, status=SequenceStatus.QUEUEING, group=None):
 
 
 def _plan_worker(seqs, *, packer_groups=None, rank=0, G=2, world_size=8):
-    worker = SimpleNamespace(
+    pool = _Batch(seqs)
+    traj = SimpleNamespace(trajectory_session_groups=None)
+
+    def _assign(uuids):
+        assign_worker_decode_dp_groups(
+            uuids,
+            pool,
+            rank=rank,
+            world_size=world_size,
+            group_size=G,
+            traj_store=traj,
+            session_residency=lambda _uuids, num_groups: {},
+            prefix_enabled=lambda: packer_groups is not None,
+            packing_mode=lambda _seqs: packer_groups is not None,
+            pack_for_sharing=(
+                (lambda _seqs, _num_dp, _residency: list(packer_groups))
+                if packer_groups is not None
+                else None
+            ),
+        )
+
+    return SimpleNamespace(
         rank=rank,
         world_size=world_size,
-        global_batch=_Batch(seqs),
-        _decode_attn_tp_size=lambda: G,
-        _traj=SimpleNamespace(trajectory_session_groups=None),
-        _trajectory_session_residency=lambda uuids, num_groups: {},
-        _prefill_prefix_pool_enabled=lambda: packer_groups is not None,
-        _prefix_rank_packing_mode=lambda seqs: packer_groups is not None,
-        _pack_decode_dp_groups_for_sharing=(
-            lambda seqs, num_dp, residency: list(packer_groups)
-        ),
+        global_batch=pool,
+        _assign_decode_dp_groups=_assign,
     )
-    for name, method in _worker_methods("_assign_decode_dp_groups").items():
-        setattr(worker, name, MethodType(method, worker))
-    return worker
 
 
 def _standing():
@@ -419,21 +431,22 @@ def test_plan_stamp_is_rank0_only_and_absent_without_new_rows(caplog):
 
 
 def _summary_worker(seqs, G, world_size=8):
-    # Wave 2 convergence: the group uuids live on the DecodeRuntimeState
-    # owner, which the summary reads as ``self._decode_state.group_uuids``.
+    # Wave 3/4: the pure formatter lives as module-level
+    # ``_group_decode_rows_summary`` over DecodeRuntimeState.group_uuids.
     decode_state = DecodeRuntimeState()
     decode_state.update_batch_sizing(
         group_uuids={seq.uuid for seq in seqs} | {"rejected"},
     )
-    worker = SimpleNamespace(
+    fn = _module_functions("_group_decode_rows_summary")["_group_decode_rows_summary"]
+    pool = _Batch(seqs)
+    return SimpleNamespace(
         world_size=world_size,
-        global_batch=_Batch(seqs),
+        global_batch=pool,
         _decode_state=decode_state,
-        _decode_attn_tp_size=lambda: G,
+        _group_decode_rows_summary=lambda: fn(
+            pool, decode_state.group_uuids, world_size, G
+        ),
     )
-    for name, method in _worker_methods("_group_decode_rows_summary").items():
-        setattr(worker, name, MethodType(method, worker))
-    return worker
 
 
 def test_summary_line_is_empty_for_pure_dp_and_states_groups_otherwise():
@@ -459,4 +472,14 @@ def test_batch_summary_appends_the_group_line_last():
     assert len(summaries) == 1
     last = summaries[0].values[-1]
     assert isinstance(last, ast.FormattedValue)
-    assert ast.unparse(last.value) == "self._group_decode_rows_summary()"
+    assert ast.unparse(last.value) == "rows_summary"
+    assigns = [
+        node for node in ast.walk(generate)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "rows_summary"
+    ]
+    assert len(assigns) == 1
+    assert isinstance(assigns[0].value, ast.Call)
+    assert ast.unparse(assigns[0].value.func) == "_group_decode_rows_summary"

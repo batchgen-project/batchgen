@@ -51,6 +51,7 @@ from batchgen.worker import startup_transient as st
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_state import PrefillRuntimeState
 from tests.unit.test_startup_transient import FakeCuda
 
 _WORKER_SRC = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
@@ -72,8 +73,6 @@ _METHOD_NAMES = [
     "_warmup_cuda_graphs",
     "_decode_graph_capture_needed_at_configure",
     "_whole_model_decode_graphs_requested",
-    "_manager_decode_graphs_persist",
-    "_manager_decode_prewarm_compiles_kernels",
     "_prewarm_startup_decode_jit",
 ]
 
@@ -112,6 +111,12 @@ def _load(cuda=None, dist=None):
         ),
         "whole_model_cuda_graph_requested": whole_model_cuda_graph_requested,
         "check_decode_width_within_buckets": check_decode_width_within_buckets,
+        "_bind_graph_capture_kv_manager": lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("retained-instance setup must return or refuse before calling capture helpers")
+        ),
+        "_bind_graph_capture_kv_managers": lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("retained-instance setup must return or refuse before calling capture helpers")
+        ),
     }
     exec(
         compile(ast.Module(body=selected, type_ignores=[]), str(_WORKER_SRC), "exec"),
@@ -208,6 +213,13 @@ class FakeRankSyncEngine:
             w.rank, w.world_size, w.local_rank, w.torch_device)
         self._events.append("comm")
         return self.comm
+
+    def sync_decode_moe_rank_counts(self, ctx, batch, *, reason, decode_state):
+        self._events.append(("sync_counts", reason))
+        decode_state.update_batch_sizing(
+            local_batch_size=len(batch), max_rank_batch_size=0,
+        )
+        return 0
 
 
 class FakeKVCapacityEngine:
@@ -318,13 +330,18 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         _kv_capacity_engine=FakeKVCapacityEngine(events),
         _phase_runtime=PhaseRuntime(),
         _decode_state=DecodeRuntimeState(),
+        _prefill_state=PrefillRuntimeState(),
+        _step_observability_engine=SimpleNamespace(
+            _warn_decode_graph_span_exceeded=unexpected_capture_helper,
+        ),
         # S2: the decode-graph state is GraphRuntime's (its defaults are the
         # former None/False/0/set() fixtures).
         _graph=graph_state,
         events=events,
         _persistent_phase_enabled=lambda: False,
-        # Startup resolves the empty wave's debug flags before the key.
-        _begin_prefill_wave=lambda uuids: None,
+        _adopt_debug_state=lambda phase: None,
+        _debug_state_values=None,
+        _decode_phase_context=lambda: None,
         _desired_phase_key=lambda phase, wave_uuids=(): PhaseKey(phase, "streamed", ()),
         _load_decode_model=load_decode_model,
         _init_gpu_kv_with_actual_size=lambda: events.append("pool_sized"),
@@ -332,7 +349,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         set_phase=lambda phase: worker._phase_runtime.update_phase_state(phase=phase),
         _install_prefill_weight_copy_pipeline=lambda flag: None,
         _sync_decode_moe_rank_counts=sync_counts,
-        _bind_decode_attention_metadata_for_graph_config=(
+        _bind_decode_graph_config_metadata=(
             lambda batch: events.append(("bind_metadata", tuple(batch)))),
         _prewarm_decode_jit=lambda: events.append("jit_prewarm"),
         _debug_values=lambda: None,
@@ -599,7 +616,7 @@ def test_a_manager_whose_decode_prewarm_compiles_kernels_prewarms_before_readine
 
 def test_a_manager_without_the_declaration_still_prewarms_nothing_at_startup():
     worker = _worker(GLM5, retains_decode=True, graphs=False)
-    assert not worker._manager_decode_prewarm_compiles_kernels()
+    assert not getattr(worker.parallel_manager, "decode_prewarm_compiles_kernels", False)
     worker.prepare_deployment()
     assert "jit_prewarm" not in worker.events
 

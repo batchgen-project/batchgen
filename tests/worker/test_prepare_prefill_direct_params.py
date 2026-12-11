@@ -296,22 +296,25 @@ def test_scheduler_preparation_raise_has_no_local_recovery():
     worker = next(
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker"
     )
-    method = next(
-        n for n in worker.body if isinstance(n, ast.FunctionDef) and n.name == "generate"
-    )
-    parents = {child: node for node in ast.walk(method) for child in ast.iter_child_nodes(node)}
-    calls = [
-        n
-        for n in ast.walk(method)
-        if isinstance(n, ast.Call)
-        and ast.unparse(n.func)
-        in ("self._prepare_prefill_batch", "self._prefill_engine._prepare_prefill_batch")
-    ]
-    assert len(calls) == 1
-    node = calls[0]
-    while node in parents:
-        node = parents[node]
-        assert not isinstance(node, ast.Try)
+    methods = {n.name: n for n in worker.body if isinstance(n, ast.FunctionDef)}
+    for owner_name, target_call in (
+        ("generate", "self._run_prefill_wave_prepare"),
+        ("_run_prefill_wave_prepare", "self._prefill_engine._prepare_prefill_batch"),
+    ):
+        method = methods[owner_name]
+        parents = {
+            child: node for node in ast.walk(method) for child in ast.iter_child_nodes(node)
+        }
+        calls = [
+            n
+            for n in ast.walk(method)
+            if isinstance(n, ast.Call) and ast.unparse(n.func) == target_call
+        ]
+        assert len(calls) == 1, (owner_name, target_call)
+        node = calls[0]
+        while node in parents:
+            node = parents[node]
+            assert not isinstance(node, ast.Try), (owner_name, target_call)
 
 
 def test_collective_and_delegated_call_order_is_unchanged():

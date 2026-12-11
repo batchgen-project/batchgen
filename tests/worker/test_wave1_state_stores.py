@@ -79,20 +79,24 @@ def test_worker_row_epoch_delegates_to_public_seq_table():
     ]
     assert bad_reads == [], f"BatchGenWorker still references self._seq_table at {bad_reads}"
 
-    ns = {}
-    for fn_name in ("_decode_row_epoch", "_bump_decode_row_epoch"):
-        fn = next(
-            n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == fn_name
-        )
-        mod = ast.Module(body=[fn], type_ignores=[])
-        ast.fix_missing_locations(mod)
-        exec(compile(mod, str(worker_path), "exec"), ns)
+    # Wave 3/4 stripped the thin _decode_row_epoch / _bump_decode_row_epoch
+    # shells from BatchGenWorker: worker and decode_engine access the public
+    # SequenceTable owner directly.
+    method_names = {
+        n.name for n in cls.body if isinstance(n, ast.FunctionDef)
+    }
+    assert "_decode_row_epoch" not in method_names
+    assert "_bump_decode_row_epoch" not in method_names
+    assert "self.seq_table.bump_row_epoch" in source
+    decode_engine_src = (
+        Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "decode_engine.py"
+    ).read_text()
+    assert "deps.seq_table.bump_row_epoch()" in decode_engine_src
 
-    worker = SimpleNamespace(seq_table=SequenceTable())
-    assert ns["_decode_row_epoch"].fget(worker) == 0
-    assert ns["_bump_decode_row_epoch"](worker) == 1
-    assert ns["_decode_row_epoch"].fget(worker) == 1
-    assert worker.seq_table.row_epoch == 1
+    table = SequenceTable()
+    assert table.row_epoch == 0
+    assert table.bump_row_epoch() == 1
+    assert table.row_epoch == 1
 
 
 def test_trajectory_store_decoded_tokens_for_sequence_fails_loud():

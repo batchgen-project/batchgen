@@ -18,6 +18,7 @@ orchestration methods are compiled from ``batchgen/batchgen_worker.py`` directly
 from __future__ import annotations
 
 import ast
+import functools
 import logging
 import os
 from pathlib import Path
@@ -41,6 +42,7 @@ from batchgen.cuda_graph.graph_manager import BatchSizeBucketing
 from batchgen.models.glm.glm5.cuda_graph_policy import (
     glm5_whole_model_cuda_graph_requested_for_model,
 )
+from batchgen.worker.decode_engine import assert_decode_step_within_graph_buckets
 from batchgen.worker.kv_manager import KVCacheManager, PageTableCapacityRequest
 from batchgen.worker.phase_runtime import PhaseRuntime
 from tests.kv_capacity_source import load_kv_capacity
@@ -77,16 +79,16 @@ _METHODS = _load_worker_methods(
     [
         "_whole_model_decode_graphs_requested",
         "_decode_graph_bucket_sizes",
-        "_decode_graph_top_bucket",
-        "_check_decode_width_within_graph_buckets",
-        "_assert_decode_step_within_graph_buckets",
+        "_with_cuda_graph_page_table_capacity",
         "_load_decode_model",
     ],
     {
         "os": os,
+        "functools": functools,
         "logging": logging,
         "Optional": Optional,
         "_MAX_DECODE_RANK_BSZ": 128,
+        "_return_value": lambda v: v,
         "cli_enables_whole_model_graph": cli_enables_whole_model_graph,
         "glm5_whole_model_cuda_graph_requested_for_model": (
             glm5_whole_model_cuda_graph_requested_for_model
@@ -113,7 +115,42 @@ def _max_decode_rank_bsz(self):
     )
 
 
+def _decode_graph_top_bucket(self):
+    captured = {}
+
+    def _make_request(*, _decode_graph_top_bucket, **kwargs):
+        captured["top"] = _decode_graph_top_bucket()
+        return captured
+
+    self._kv_capacity_engine = SimpleNamespace(
+        _make_page_table_capacity_request=_make_request,
+        _with_cuda_graph_page_table_capacity=lambda req, cfg: req,
+    )
+    self.model_config = SimpleNamespace()
+    self._deployment_context_bound_tokens = lambda: 4096
+    self._with_cuda_graph_page_table_capacity(None)
+    return captured["top"]
+
+
+def _assert_decode_step_within_graph_buckets(self, max_rank_bsz):
+    whole_req = self._whole_model_decode_graphs_requested()
+    deps = SimpleNamespace(
+        rank_ctx=SimpleNamespace(rank=self.rank),
+        graph_runtime=self._graph,
+        phase_runtime=self._phase_runtime,
+        whole_model_graphs_requested=whole_req,
+        decode_graph_bucket_sizes=(
+            tuple(self._decode_graph_bucket_sizes()) if whole_req else ()
+        ),
+    )
+    assert_decode_step_within_graph_buckets(deps, max_rank_bsz)
+
+
 _METHODS["_max_decode_rank_bsz"] = _max_decode_rank_bsz
+_METHODS["_decode_graph_top_bucket"] = _decode_graph_top_bucket
+_METHODS["_assert_decode_step_within_graph_buckets"] = (
+    _assert_decode_step_within_graph_buckets
+)
 _Worker = type("_Worker", (), dict(_METHODS))
 
 
@@ -158,11 +195,19 @@ def _worker(
         return True, False
 
     worker._transition_phase = transition
-    worker._log_phase_memory_ledger = lambda label: None
+    worker._step_observability_engine = SimpleNamespace(
+        _log_phase_memory_ledger=lambda *a, **k: None,
+        _log_decode_parameter_residency=lambda *a, **k: None,
+    )
+    worker._kv_capacity_engine = SimpleNamespace(
+        _remap_reused_kv_pool=lambda *a, **k: None,
+        _assert_kv_pool_addresses_are_fixed=lambda *a, **k: None,
+    )
+    worker._decode_phase_context = lambda: None
+    worker.model = None
     worker._assert_phase_switch_clean = lambda *a, **k: None
     worker.set_phase = lambda phase: worker.events.append(("phase", phase))
     worker._install_decode_weight_copy_queue = lambda: None
-    worker._remap_reused_kv_pool = lambda: None
     return worker
 
 
@@ -445,7 +490,6 @@ def test_eager_deployments_are_untouched(kwargs):
     worker = _worker(**kwargs)
     worker._decode_graph_bucket_sizes = lambda: [1, 2]  # would trip if consulted
     assert not worker._whole_model_decode_graphs_requested()
-    worker._check_decode_width_within_graph_buckets(4096)
     worker._load_decode_model(comm="comm")
     assert worker._phase_runtime.decode_padding_bsz == 128
     worker._assert_decode_step_within_graph_buckets(4096)

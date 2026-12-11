@@ -284,7 +284,7 @@ def test_admit_sequences_from_message_direct_owners_without_callbacks():
     assert outcome.new_uuids == ("d1", "d2")
     assert outcome.max_prompt_length == 3
     assert prefix.prefix_drain_metric_emitted is False
-    assert decode_state.group_uuids == ["d1", "d2"]
+    assert decode_state.group_uuids == {"d1", "d2"}
     assert decode_state.batch_logprobs is not None and "d1" in decode_state.batch_logprobs
     assert "d2" not in decode_state.batch_logprobs
     assert set(seq_table.uuid_to_local) == {"d1", "d2"}

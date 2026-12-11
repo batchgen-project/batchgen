@@ -21,7 +21,7 @@ def test_phase_runtime_and_decode_engine_declare_k15_contracts() -> None:
     assert isinstance(pr_contract["purpose"], str) and pr_contract["purpose"].strip()
 
     de_contract = decode_engine.MODULE_CONTRACT
-    assert de_contract["state_lifetime"] == "round"
+    assert de_contract["state_lifetime"] == "stateless"
     assert de_contract["owned_mutable_state"] == ()
     assert "batchgen.worker.sampling_residency" in de_contract["allowed_collaborators"]
     assert "batchgen.batchgen_worker" not in de_contract["allowed_collaborators"]

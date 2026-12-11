@@ -203,19 +203,22 @@ def test_the_late_init_fields_are_falsy_so_a_direct_read_replaces_getattr():
 def test_the_segment_name_default_is_spelled_at_the_read_not_in_the_field():
     """``whole_model_segment_name`` is the one non-falsy old default.
 
-    The worker's single read was ``getattr(self, "_whole_model_segment_name",
-    "glm5_whole_model")``. The field starts at None, so the read site must
-    spell that default itself -- a getattr against an initialized field would
-    hand replay a None segment name.
+    The field starts at None, so the read site in ``decode_engine`` resolves it
+    through ``GraphRuntime.whole_model_segment_name_or_default()`` instead of a
+    raw attribute read that would hand replay ``None``.
     """
     assert GraphRuntime().whole_model_segment_name is None
-    src = _WORKER_SRC.read_text()
-    # Wave 2: the read goes through the owner's defaulting accessor.
+    worker_src = _WORKER_SRC.read_text()
+    engine_src = (_ROOT / "batchgen" / "worker" / "decode_engine.py").read_text()
+    # Wave 3/4: the decode replay read lives on decode_engine and goes through
+    # GraphRuntime's defaulting accessor.
     assert (
-        'self._graph.whole_model_segment_name_or_default("glm5_whole_model")' in src
+        "deps.graph_runtime.whole_model_segment_name_or_default()" in engine_src
     ), "the read site must keep the absent=>default semantics"
-    assert '"_whole_model_segment_name"' not in src
+    assert '"_whole_model_segment_name"' not in worker_src
+    assert '"_whole_model_segment_name"' not in engine_src
     graph = GraphRuntime()
+    assert graph.whole_model_segment_name_or_default() == "whole_model"
     assert graph.whole_model_segment_name_or_default("glm5_whole_model") == "glm5_whole_model"
     graph.whole_model_segment_name = "k25_whole_model"
     assert graph.whole_model_segment_name_or_default("glm5_whole_model") == "k25_whole_model"
@@ -257,7 +260,7 @@ def test_the_capture_counter_is_reset_when_the_decode_instance_is_released():
     deep_free_src = ast.unparse(deep_free)
     # The ex-#649 silent preserve is gone: no hold survives the deep free.
     assert "if not self.parallel_manager.holds_instance" not in deep_free_src
-    assert "a hold never outlives the model" in deep_free_src
+    assert "retire it before the deep free" in deep_free_src
     assert deep_free_src.count("release_decode_graph_state(graph=self._graph)") == 1
 
     reset = _release_fields()
@@ -313,7 +316,11 @@ def _deep_free_worker(*, held: bool):
             model=None,
             release_class_level_buffers=lambda: None,
         ),
-        _log_phase_memory_ledger=lambda tag: None,
+        _step_observability_engine=SimpleNamespace(
+            _log_phase_memory_ledger=lambda *a, **k: None,
+        ),
+        _decode_phase_context=lambda: None,
+        _prefill_engine=SimpleNamespace(bind_runtime=lambda **k: None),
         _phase_runtime=PhaseRuntime(),
     )
     worker._deep_free = lambda: deep_free(worker)
@@ -330,7 +337,7 @@ def test_the_deep_free_refuses_a_held_instance_and_releases_otherwise(held):
     graph = worker._graph
     if held:
         original_model = worker.model
-        with pytest.raises(RuntimeError, match="a hold never outlives the model"):
+        with pytest.raises(RuntimeError, match="retire it before the deep free"):
             worker._deep_free()
         # Refused at the top, before anything was freed: the model and the
         # graph state are exactly as they were.

@@ -343,9 +343,10 @@ def test_configure_runs_before_the_graph_warmup_decision_and_can_trigger_it():
     )
     assert trigger is not None
     decision = _method_ast("_decode_graph_capture_needed_at_configure")
+    assert "should_warmup_decode_graphs_before_decode(" in ast.unparse(decision)
     returned = [node for node in ast.walk(decision) if isinstance(node, ast.Return)]
     assert len(returned) == 1
-    assert "generic_cuda_graph_warmup_needed" in ast.unparse(returned[0].value)
+    assert "generic_needed" in ast.unparse(returned[0].value)
     assert "self._graph.criticality_probe_recapture" in ast.unparse(returned[0].value)
 
 

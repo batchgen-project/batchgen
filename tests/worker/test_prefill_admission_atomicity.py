@@ -47,15 +47,15 @@ def _policy_source() -> str:
 
 def test_prefill_reservation_precedes_status_and_phase_config():
     source = _source()
-    loop = source[source.index("prefill_uuids = self._prepare_prefill_batch()") :]
+    loop = source[source.index("prefill_uuids = self._run_prefill_wave_prepare()") :]
     reservation = loop.index(
-        "if prefill_uuids and not self._reserve_prefill_host_kv(prefill_uuids):"
+        "if prefill_uuids and not self._run_prefill_wave_reserve(prefill_uuids):"
     )
     status = loop.index(
-        "self._update_batch_status(prefill_uuids, SequenceStatus.IN_PREFILL, "
-        "StatusEdge.PREFILL)"
+        "update_batch_status(self.global_batch, self.rank, prefill_uuids, "
+        "SequenceStatus.IN_PREFILL, StatusEdge.PREFILL)"
     )
-    config = loop.index("self._config_prefill_for_batch(prefill_uuids)")
+    config = loop.index("self._run_prefill_wave_config(prefill_uuids)")
     assert reservation < status < config
 
 
