@@ -141,7 +141,7 @@ def _assert_caller_order(tree):
         "global_batch_size": "global_batch_size",
         "admission_queue": "ctx.admission_queue",
         "global_batch": "ctx.global_batch",
-        "host_kv_page_stats": "ctx.host_kv_page_stats",
+        "host_kv_page_stats": "cbs.read_host_kv_page_stats()",
         "cumulative_decode_iterations": "cumulative_decode_iterations",
         "cumulative_decode_boundaries": "cumulative_decode_boundaries",
         "wait_pending_kv_append_tasks": "cbs.wait_pending_kv_append_tasks",
@@ -415,7 +415,6 @@ def execute(self, gpu_manager, ctx, cbs):
         decision_interval=1,
         admission_queue=getattr(worker, "_admission_queue", None),
         global_batch=getattr(worker, "global_batch", None),
-        host_kv_page_stats=getattr(worker, "_host_kv_page_stats", None),
     )
     cbs = SimpleNamespace(
         finish_deferred_decode_step=worker._finish_deferred_decode_step,
@@ -432,6 +431,7 @@ def execute(self, gpu_manager, ctx, cbs):
         sync_decode_moe_rank_counts=getattr(worker, "_sync_decode_moe_rank_counts", None),
         rebuild_input_tokens=getattr(worker, "_rebuild_input_tokens", None),
         host_capacity_due_all_ranks=getattr(worker, "_host_capacity_due_all_ranks", None),
+        read_host_kv_page_stats=lambda: getattr(worker, "_host_kv_page_stats", None),
     )
     scope = dict(verify_boundary_page_table=verifier,
                  decide_after_page_boundary=decode_engine.decide_after_page_boundary,

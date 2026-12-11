@@ -306,7 +306,7 @@ _CALLER_ARGUMENTS = {
     "global_batch_size": "global_batch_size",
     "admission_queue": "ctx.admission_queue",
     "global_batch": "ctx.global_batch",
-    "host_kv_page_stats": "ctx.host_kv_page_stats",
+    "host_kv_page_stats": "cbs.read_host_kv_page_stats()",
     "cumulative_decode_iterations": "cumulative_decode_iterations",
     "cumulative_decode_boundaries": "cumulative_decode_boundaries",
     "wait_pending_kv_append_tasks": "cbs.wait_pending_kv_append_tasks",
@@ -533,7 +533,6 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size, c
         decision_interval=worker.DECISION_INTERVAL,
         admission_queue=worker._admission_queue,
         global_batch=worker.global_batch,
-        host_kv_page_stats=getattr(worker, "_host_kv_page_stats", None),
     )
     cbs = SimpleNamespace(
         finish_deferred_decode_step=getattr(worker, "_finish_deferred_decode_step", None),
@@ -550,6 +549,7 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size, c
         sync_decode_moe_rank_counts=worker._sync_decode_moe_rank_counts,
         rebuild_input_tokens=worker._rebuild_input_tokens,
         host_capacity_due_all_ranks=worker._host_capacity_due_all_ranks,
+        read_host_kv_page_stats=lambda: getattr(worker, "_host_kv_page_stats", None),
     )
     scope = {
         "decide_after_page_boundary": decide,
