@@ -1833,7 +1833,14 @@ class GptOssParallelStrategyManager:
                 self.v_cache = torch.zeros_like(self.k_cache)
 
             def export_cpu_page_table(self, rows):
+                if tuple(rows) != tuple(range(self.page_table_cpu.shape[0])):
+                    raise ValueError("synthetic page-table row order differs from the probe batch")
                 return self.page_table_cpu
+
+            def get_active_page_table(self, rows):
+                if tuple(rows) != tuple(range(self.page_table.shape[0])):
+                    raise ValueError("synthetic page-table row order differs from the probe batch")
+                return self.page_table
 
             def update_layer_decode_tokens(self, k, v, layer_idx, slots, *, token_indices, valid_token_widths):
                 from batchgen.kv_cache.gpu_kv_kernels import run_paged_kv_token_update_fused
@@ -1873,6 +1880,7 @@ class GptOssParallelStrategyManager:
                     device=device,
                 ),
                 cache_seqlens_cpu=(plan.past_tokens + query_length,) * plan_bsz,
+                flashinfer_plans=None,
                 max_seqlen=plan.past_tokens + query_length,
                 cur_batch=tuple(range(plan_bsz)),
                 position_ids=None,

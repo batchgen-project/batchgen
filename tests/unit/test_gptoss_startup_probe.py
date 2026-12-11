@@ -107,8 +107,11 @@ def _build_probe_manager(monkeypatch, k, world_size=8):
             assert torch.all((logits > 0).sum(-1) == layer.mlp.num_experts_per_tok)
             manager = state.gpu_paged_kv_manager
             table = manager.export_cpu_page_table(state.cur_batch)
+            active_table = manager.get_active_page_table(state.cur_batch)
             assert manager.config.page_size_tokens == 4
             assert table.shape == (2, (k + 5) // 4)
+            assert torch.equal(active_table, table)
+            assert active_table.dtype == torch.int32
             values = torch.zeros(2, k + 1, 1, 4, dtype=torch.bfloat16)
             manager.update_layer_decode_tokens(values, values, 0,
                 manager.page_table_slot_index_tensor,
@@ -129,6 +132,57 @@ def test_startup_probe_exercises_verify_width_and_restores_state(monkeypatch, k)
     assert writes[0]['k_tokens'].shape == (2 * (k + 1), 4)
     assert layer.mlp.num_tokens_per_rank == 1
     assert layer.cuda_graph_manager is graph
+    assert vars(state) == saved
+
+
+@pytest.mark.parametrize('k', [0, 3])
+def test_startup_probe_blackwell_prepare_gqa_uses_active_page_table(monkeypatch, k):
+    """Blackwell model-entry prepare_gqa must work against _SyntheticPagedKV."""
+    from types import SimpleNamespace as NS
+    from batchgen.models import attention_plans as ap
+    from batchgen.other_kernels import flashinfer_plan as fi
+
+    manager, _, _, layer, _, state, saved = _build_probe_manager(monkeypatch, k)
+    layer.self_attn = NS(
+        num_heads=4, num_kv_heads=1, head_dim=4, scale=0.5, sliding_window=None, sinks=None,
+        current_phase_state=lambda: state,
+        bind_step_state=lambda **kw: vars(state).update(kw),
+    )
+    prepared, refreshed = [], []
+
+    class FakePlan:
+        def __init__(self, sig):
+            self.sig = sig
+        def matches_paged(self, sig, *, fixed_schedule=False):
+            return fixed_schedule and sig == self.sig
+        def refresh_paged(self, live_table, live_lengths):
+            refreshed.append((tuple(live_table.shape), tuple(live_lengths.tolist())))
+
+    monkeypatch.setattr(fi, "is_blackwell", lambda: True)
+    monkeypatch.setattr(fi, "paged_signature", lambda **kw: (kw["num_queries"], kw["max_pages"], kw["sliding_window"]))
+    def fake_prepare_paged(qo, table_cpu, lengths, *, sliding_window, fixed_schedule, **kw):
+        sig = (len(qo) - 1, table_cpu.shape[1], sliding_window)
+        prepared.append((tuple(table_cpu.shape), tuple(lengths.tolist()), fixed_schedule))
+        return FakePlan(sig)
+    monkeypatch.setattr(fi, "prepare_paged", fake_prepare_paged)
+
+    orig_forward = manager.model.forward
+    def forward_with_plan(*, input_ids, position_ids, verify, **kwargs):
+        ap.prepare_gqa(
+            manager.model.model,
+            device=input_ids.device,
+            dtype=torch.bfloat16,
+            batch=input_ids.shape[0],
+            query_length=input_ids.shape[1],
+        )
+        return orig_forward(input_ids=input_ids, position_ids=position_ids, verify=verify, **kwargs)
+    manager.model.forward = forward_with_plan
+
+    with manager.prepare_startup_decode_probe(2) as run_step:
+        run_step()
+        run_step()
+    assert len(prepared) == 1 and prepared[0][2] is True
+    assert len(refreshed) == 2
     assert vars(state) == saved
 
 
