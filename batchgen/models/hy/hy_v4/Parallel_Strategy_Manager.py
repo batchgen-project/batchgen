@@ -350,7 +350,8 @@ class _PhaseMoE(nn.Module):
             weights, ids = self.gate.route_local_ep(hidden_states, expert_start=0,
                                                   num_local_experts=num_experts)
             routed = grouped_moe(self._streamed_fp8_stack, hidden_states, weights, ids,
-                                 swiglu_limit=self.shared_expert.model_config.swiglu_limit)
+                                 swiglu_limit=self.shared_expert.model_config.swiglu_limit,
+                                 total_experts=num_experts)
             shared = self.shared_expert(hidden_states)
             if self._shared_tp_sharded:
                 torch.distributed.all_reduce(shared, group=self.attn_tp_group)
@@ -653,7 +654,9 @@ class HyV4ParallelStrategyManager:
         self._decode_resident_count = resident
         self._device_skeleton = None
         self.loaded_model_config = loaded_model_config
-        self.decode_prewarm_compiles_kernels = loaded_model_config.quantization == "fp8"
+        self.decode_prewarm_compiles_kernels = (
+            getattr(loaded_model_config, "quantization", "bf16") == "fp8"
+        )
         self.engine_config = engine_config
         self.model_config = model_config
         self.core_engine = core_engine
@@ -679,7 +682,7 @@ class HyV4ParallelStrategyManager:
         self._decode_eplb_shards = {}
         self._decode_eplb_tables = None
         self._decode_eplb_digest_verified = False
-        if loaded_model_config.quantization == "fp8" and self._decode_eplb_mode == "fixed":
+        if self.decode_prewarm_compiles_kernels and self._decode_eplb_mode == "fixed":
             raise UnsupportedLayoutError("HY4 FP8 fixed expert replication is unsupported")
         if self._decode_eplb_mode == "fixed":
             if not self._can_persist_phase_instances():
@@ -830,7 +833,7 @@ class HyV4ParallelStrategyManager:
         self._active_phase = key.phase
         if (
             key.phase == PHASE_DECODE
-            and (can_persist or self.loaded_model_config.quantization == "fp8")
+            and (can_persist or self.decode_prewarm_compiles_kernels)
             and self._resident_ep_built
             and self._decode_graph is None
         ):

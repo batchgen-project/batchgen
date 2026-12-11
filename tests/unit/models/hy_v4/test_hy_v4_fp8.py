@@ -250,6 +250,7 @@ def test_fp8_dependencies_fail_closed(monkeypatch, missing):
     fp8_moe.require_kernels.cache_clear()
     monkeypatch.setitem(sys.modules, "batchgen_kernels.triton", SimpleNamespace(hy4_fp8_routing=object()))
     gemm = SimpleNamespace(fp8_gemm_nt=lambda: None, m_grouped_fp8_gemm_nt_contiguous=lambda: None,
+                           fp8_m_grouped_gemm_nt_masked=lambda: None,
                            get_m_alignment_for_contiguous_layout=lambda: 128)
     monkeypatch.setitem(sys.modules, "deep_gemm", None if missing == "deep_gemm" else gemm)
     monkeypatch.setitem(sys.modules, "batchgen.quantization.act_quant", SimpleNamespace(act_quant=None))
@@ -284,8 +285,9 @@ def test_streamed_moe_copies_and_releases_each_slot_before_gemm(monkeypatch):
     moe = psm._PhaseMoE(Gate(128, 2), shared, {str(i): Expert(i) for i in range(2)},
                         phase="prefill", expert_range=range(2), comm=None)
     moe._streamed_fp8_stack = ExpertStack.empty(2, 128, 128, "cpu")
-    def grouped(stack, x, weights, ids, *, swiglu_limit):
+    def grouped(stack, x, weights, ids, *, swiglu_limit, total_experts=None):
         assert swiglu_limit == 10.0 and stack is moe._streamed_fp8_stack
+        assert total_experts == 2
         assert stack.w2_scale.flatten().tolist() == [3, 4]
         assert ids.dtype == torch.int32 and weights.dtype == torch.float32
         events.append(("gemm", None))
@@ -362,24 +364,35 @@ def test_decode_graph_fixed_scratch_and_fp8_dispatch(monkeypatch):
         return torch.ones(len(x), 2), torch.tensor([[1, 0]], dtype=torch.int32).repeat(len(x), 1)
     moe = SimpleNamespace(_resident_ep_moe=resident, gate=SimpleNamespace(route_local_ep=route))
     calls = []
-    def gemm(activations, operand, out, layout):
+    expected_ms = []
+    def masked_gemm(activations, operand, out, masked_m, expected_m, *, disable_ue8m0_cast):
         weight, scale = operand
-        assert layout.dtype == torch.int32 and scale.dtype == torch.float32
+        assert disable_ue8m0_cast and masked_m.dtype == torch.int32 and scale.dtype == torch.float32
         assert activations[0].dtype == weight.dtype == torch.float8_e4m3fn
-        assert out.dtype == torch.bfloat16
+        assert activations[1].stride(1) == 1 and out.dtype == torch.bfloat16
+        assert out.data_ptr() in (graph._fp8_scratch["pair"].data_ptr(), graph._fp8_scratch["values"].data_ptr())
         calls.append(weight)
-    def dispatch(x, ids, buf, alignment):
-        assert alignment == 128 and buf["pair"].data_ptr() == graph._fp8_scratch["pair"].data_ptr()
-        buf["input"].zero_()
-    def quant(x, *, block_size, scale_tma_aligned):
-        assert block_size == 128 and scale_tma_aligned
-        return x.to(torch.float8_e4m3fn), torch.ones((len(x), x.shape[1] // 128))
+        expected_ms.append(expected_m)
+    def masked_route(ids, masked_m, positions, sources, max_m):
+        assert max_m == 64 and positions.shape[0] == len(ids)
+        assert positions.data_ptr() == graph._fp8_scratch["positions"].data_ptr()
+        masked_m.fill_(len(ids))
+    def masked_gather_quant(x, sources, masked_m, out_fp8, out_scale_mn, block_k):
+        assert block_k == 128 and out_fp8.data_ptr() == graph._fp8_scratch["x_fp8"].data_ptr()
+    def masked_swiglu(pair, masked_m, out_fp8, out_scale_mn, limit, block_k):
+        assert limit == 10.0 and block_k == 128 and out_fp8.data_ptr() == graph._fp8_scratch["act_fp8"].data_ptr()
     def combine(values, pos, weights, out, shared, offset, group_rows, stride, origin):
         assert offset == origin == 0 and group_rows == stride == len(out)
+        assert values.shape == (2 * 64, 128)
         out.copy_(shared)
-    kernels = SimpleNamespace(m_grouped_fp8_gemm_nt_contiguous=gemm)
-    routing = SimpleNamespace(dispatch=dispatch, activate=lambda pair, act, limit: act.zero_(), combine=combine)
-    monkeypatch.setattr(fp8_moe, "require_kernels", lambda: (kernels, quant, routing))
+    kernels = SimpleNamespace(fp8_m_grouped_gemm_nt_masked=masked_gemm)
+    routing = SimpleNamespace(
+        masked_route=masked_route,
+        masked_gather_quant=masked_gather_quant,
+        masked_clamped_swiglu_quant=masked_swiglu,
+        combine=combine,
+    )
+    monkeypatch.setattr(fp8_moe, "require_kernels", lambda: (kernels, None, routing))
     for rows in (4, 1):
         # Packed H2D route metadata leaves a gap between token rows.
         x = torch.ones((rows, 144), dtype=torch.bfloat16)[:, :128]
@@ -387,8 +400,94 @@ def test_decode_graph_fixed_scratch_and_fp8_dispatch(monkeypatch):
         torch.testing.assert_close(result, torch.nn.functional.silu(x))
     assert all(actual is expected for actual, expected in zip(
         calls, [stack.w13_fp8, stack.w2_fp8] * 2, strict=True))
+    assert expected_ms == [4, 4, 1, 1]
     graph.release()
     assert graph._fp8_scratch is None
+
+
+def test_fp8_masked_and_contiguous_boundaries_and_planner_tp8(monkeypatch):
+    from types import SimpleNamespace
+
+    from batchgen.models.hy.hy_v4 import fp8_moe
+    from batchgen.models.hy.hy_v4.hy_v4_initializer import _HyV4HostPlanner
+
+    cfg = HyV4Config.from_hf(release_config())
+    fields = dict(_expert_tensors(0))
+    class WeightSource:
+        def get_weights(self, key):
+            if key == "attn_0":
+                return {"weight": torch.empty(1, dtype=torch.bfloat16)}
+            if key == "attn_fp8_1":
+                return {"o_proj.weight_scale_inv": torch.empty(1)}
+            return fields
+
+    plan_tp8 = _HyV4HostPlanner(
+        SimpleNamespace(world_size=32, prefill_attention_tp=8, decode_attention_tp=8, prefill_moe_mode="resident_ep"),
+        cfg, WeightSource(),
+    )
+    masked_layout = fp8_moe.masked_scratch_layout(512, 8, 8, 6144, 2048)
+    assert plan_tp8.decode_graph_fp8_scratch_bytes == fp8_moe.layout_bytes(masked_layout)
+    assert plan_tp8.decode_graph_fp8_quant_bytes == fp8_moe.quant_bytes(128, 6144)
+
+    stack = fp8_moe.ExpertStack.empty(2, 128, 128, "cpu")
+    contig_calls = []
+    masked_calls = []
+    kernels = SimpleNamespace(
+        m_grouped_fp8_gemm_nt_contiguous=lambda a, w, o, l: contig_calls.append(len(l)),
+        fp8_m_grouped_gemm_nt_masked=lambda a, w, o, m, em, *, disable_ue8m0_cast: masked_calls.append(em),
+    )
+    routing = SimpleNamespace(
+        dispatch=lambda x, ids, buf, align: buf["input"].zero_(),
+        activate=lambda pair, act, limit: act.zero_(),
+        masked_route=lambda ids, mm, pos, src, max_m: mm.zero_(),
+        masked_gather_quant=lambda *args: None,
+        masked_clamped_swiglu_quant=lambda *args: None,
+        combine=lambda values, pos, weights, out, *args: out.zero_(),
+    )
+    quant = lambda x, *, block_size, scale_tma_aligned: (x.to(torch.float8_e4m3fn), torch.ones((len(x), 1)))
+    monkeypatch.setattr(fp8_moe, "require_kernels", lambda: (kernels, quant, routing))
+
+    # tokens <= 1024 uses masked path when scratch is None; total_experts required.
+    x_small = torch.ones(384, 128, dtype=torch.bfloat16)
+    w_small = torch.ones(384, 8)
+    ids_small = torch.zeros(384, 8, dtype=torch.int32)
+    with pytest.raises(ValueError, match="total_experts"):
+        fp8_moe.grouped_moe(stack, x_small, w_small, ids_small, swiglu_limit=10.0)
+    fp8_moe.grouped_moe(stack, x_small, w_small, ids_small, swiglu_limit=10.0, total_experts=256)
+    assert masked_calls == [12, 12] and contig_calls == []
+
+    # Scratch layout is the single source of truth (P1-1): contiguous scratch
+    # routes small buckets through the contiguous path without crashing.
+    contig_scratch = fp8_moe.allocate(fp8_moe.scratch_layout(1024, 2, 8, 128, 128), "cpu")
+    fp8_moe.grouped_moe(stack, x_small, w_small, ids_small, swiglu_limit=10.0,
+                        scratch=contig_scratch, total_experts=256)
+    assert len(contig_calls) == 2 and len(masked_calls) == 2
+
+    # Undersized or malformed scratch must fail closed.
+    bad_masked_scratch = fp8_moe.allocate(fp8_moe.masked_scratch_layout(64, 2, 8, 128, 128), "cpu")
+    with pytest.raises(ValueError, match="incompatible"):
+        fp8_moe.grouped_moe(stack, x_small, w_small, ids_small, swiglu_limit=10.0,
+                            scratch=bad_masked_scratch, total_experts=256)
+    bad_sources = fp8_moe.allocate(fp8_moe.masked_scratch_layout(384, 2, 8, 128, 128), "cpu")
+    bad_sources["sources"] = torch.empty(1, dtype=torch.int32)
+    with pytest.raises(ValueError, match="incompatible"):
+        fp8_moe.grouped_moe(stack, x_small, w_small, ids_small, swiglu_limit=10.0,
+                            scratch=bad_sources, total_experts=256)
+    with pytest.raises(ValueError, match="masked_scratch_layout"):
+        fp8_moe.grouped_moe(stack, x_small, w_small, ids_small, swiglu_limit=10.0,
+                            scratch={"bogus": torch.empty(1)}, total_experts=256)
+
+    # tokens > 1024 uses contiguous chunked path when scratch is None.
+    contig_calls.clear()
+    x_big = torch.ones(1025, 128, dtype=torch.bfloat16)
+    w_big = torch.ones(1025, 2)
+    ids_big = torch.zeros(1025, 2, dtype=torch.int32)
+    fp8_moe.grouped_moe(stack, x_big, w_big, ids_big, swiglu_limit=10.0)
+    assert len(contig_calls) == 4  # 2 chunks (1024 + 1) x 2 GEMMs each
+    with pytest.raises(ValueError, match="incompatible"):
+        fp8_moe.grouped_moe(stack, x_big, w_big, ids_big, swiglu_limit=10.0,
+                            scratch=fp8_moe.allocate(fp8_moe.masked_scratch_layout(64, 2, 2, 128, 128), "cpu"),
+                            total_experts=256)
 
 
 @pytest.mark.parametrize("absorbed", [False, True])
@@ -437,11 +536,11 @@ def test_native_grouped_graph_replay_changes_routes():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        grouped_moe(stack, x, weights, ids, swiglu_limit=10.)
+        grouped_moe(stack, x, weights, ids, swiglu_limit=10., total_experts=2)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = grouped_moe(stack, x, weights, ids, swiglu_limit=10.)
+        out = grouped_moe(stack, x, weights, ids, swiglu_limit=10., total_experts=2)
     for routes in ([[0, -1], [0, 1]], [[1, -1], [-1, -1]]):
         ids.copy_(torch.tensor(routes, device="cuda", dtype=torch.int32))
         graph.replay()
@@ -452,6 +551,37 @@ def test_native_grouped_graph_replay_changes_routes():
             activation = (torch.nn.functional.silu(gate) * up).to(x.dtype)
             partials.append((activation * (i + 3)).float() * ((ids == i) * weights).sum(-1, keepdim=True))
         torch.testing.assert_close(out, sum(partials).to(x.dtype), rtol=0.02, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+                    reason="requires SM90 and native DeepGEMM")
+def test_native_masked_matches_contiguous():
+    from batchgen.models.hy.hy_v4 import fp8_moe
+
+    torch.manual_seed(0)
+    experts, hidden, inter, rows, topk = 8, 256, 256, 37, 4
+    stack = fp8_moe.ExpertStack.empty(experts, hidden, inter, "cuda")
+    for slot in range(experts):
+        stack.w13_fp8[slot].copy_(torch.randn(2 * inter, hidden, device="cuda").clamp(-2, 2).to(torch.float8_e4m3fn))
+        stack.w2_fp8[slot].copy_(torch.randn(hidden, inter, device="cuda").clamp(-2, 2).to(torch.float8_e4m3fn))
+        stack.w13_scale[slot].fill_(0.05)
+        stack.w2_scale[slot].fill_(0.05)
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts * 2, device="cuda", dtype=torch.int32)[:topk] for _ in range(rows)])
+    ids = torch.where(ids < experts, ids, torch.full_like(ids, -1))
+    weights = torch.softmax(torch.randn(rows, topk, device="cuda"), dim=-1)
+    shared = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    masked_scratch = fp8_moe.allocate(fp8_moe.masked_scratch_layout(64, experts, topk, hidden, inter), "cuda")
+    contig_scratch = fp8_moe.allocate(fp8_moe.scratch_layout(64, experts, topk, hidden, inter), "cuda")
+    out_masked = fp8_moe.grouped_moe(
+        stack, x, weights, ids, swiglu_limit=10.0,
+        scratch=masked_scratch, shared_add=shared, total_experts=experts * 2,
+    )
+    out_contig = fp8_moe.grouped_moe(
+        stack, x, weights, ids, swiglu_limit=10.0,
+        scratch=contig_scratch, shared_add=shared, total_experts=experts * 2,
+    )
+    torch.testing.assert_close(out_masked, out_contig, rtol=1e-2, atol=2e-2)
 
 
 def test_native_linear_quantization_and_destination(monkeypatch):
@@ -517,9 +647,10 @@ def test_resident_ep_uses_local_stack_and_reduces_gathered_rows(monkeypatch):
         assert (expert_start, num_local_experts) == (2, 2)
         assert x[:, 0].tolist() == [1, 1, 2, 0]
         return torch.ones(4, 1), torch.zeros(4, 1, dtype=torch.int32)
-    def grouped(operand, x, weights, ids, *, swiglu_limit):
+    def grouped(operand, x, weights, ids, *, swiglu_limit, total_experts=None):
         assert operand is stack and operand.w2_scale.flatten().tolist() == [5, 6]
         assert swiglu_limit == 10. and ids.dtype == torch.int32 and weights.dtype == torch.float32
+        assert total_experts == 4
         return x * 3
     monkeypatch.setattr(ResidentEPMoELayer, "num_tokens_per_rank", 2)
     monkeypatch.setattr(fp8_resident, "grouped_moe", grouped)
@@ -555,9 +686,10 @@ def test_graph_hierarchical_fp8_route_views_and_shared_offsets(monkeypatch):
         return torch.ones(8, 2), torch.tensor([[4, 1]], dtype=torch.int32).repeat(8, 1)
     gate = SimpleNamespace(route_local_ep=route, weight=torch.empty(8, 128), num_experts_per_tok=2)
     def grouped(operand, x, weights, ids, *, out, scratch, shared_add, shared_add_row_offset,
-                shared_add_rows_per_group, shared_add_group_stride, swiglu_limit):
+                shared_add_rows_per_group, shared_add_group_stride, swiglu_limit, total_experts=None):
         assert x.shape == (32, 128) and x.stride(0) > 128
         assert operand is stack and scratch is graph._fp8_scratch and swiglu_limit == 10.
+        assert total_experts == 8
         assert ids.tolist() == [[0, -1]] * 32 and weights.tolist() == [[1., 0.]] * 32
         assert (shared_add_row_offset, shared_add_rows_per_group, shared_add_group_stride) == (8, 8, 16)
         assert shared_add.shape == (16, 128)

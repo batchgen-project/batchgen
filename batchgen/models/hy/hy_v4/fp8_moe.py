@@ -7,6 +7,7 @@ import torch
 
 BLOCK = 128
 CHUNK = 1024
+MASKED_MAX_TOKENS = 1024
 FP8 = torch.float8_e4m3fn
 F32 = torch.float32
 BF16 = torch.bfloat16
@@ -21,6 +22,7 @@ def require_kernels():
     from batchgen_kernels.triton import hy4_fp8_routing
 
     for name in ("fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                 "fp8_m_grouped_gemm_nt_masked",
                  "get_m_alignment_for_contiguous_layout"):
         if not callable(getattr(deep_gemm, name, None)):
             raise RuntimeError(f"HY4 block-FP8 requires deep_gemm.{name}")
@@ -55,6 +57,22 @@ def scratch_layout(tokens, experts, topk, hidden, inter):
     }
 
 
+def masked_scratch_layout(tokens, experts, topk, hidden, inter):
+    """Fixed-shape 3-D scratch for DeepGEMM masked grouped FP8 GEMMs."""
+    max_m = max(64, ((tokens + 63) // 64) * 64)
+    return {
+        "masked_m": ((experts,), I32),
+        "positions": ((tokens, topk), I32),
+        "sources": ((experts * max_m,), I32),
+        "x_fp8": ((experts, max_m, hidden), FP8),
+        "x_scale_mn": ((experts, hidden // BLOCK, max_m), F32),
+        "pair": ((experts, max_m, 2 * inter), BF16),
+        "act_fp8": ((experts, max_m, inter), FP8),
+        "act_scale_mn": ((experts, inter // BLOCK, max_m), F32),
+        "values": ((experts, max_m, hidden), BF16),
+    }
+
+
 def layout_bytes(layout):
     return sum(prod(shape) * dtype.itemsize for shape, dtype in layout.values())
 
@@ -71,7 +89,13 @@ def workspace_bytes(tokens, experts, topk, hidden, inter):
 
 def graph_scratch_layout(config, max_bucket, world, tp):
     tokens = max_bucket * (world // tp)
-    return scratch_layout(min(CHUNK, tokens), config.n_routed_experts // world,
+    local_experts = config.n_routed_experts // world
+    if tokens <= MASKED_MAX_TOKENS:
+        return masked_scratch_layout(
+            tokens, local_experts, config.num_experts_per_tok,
+            config.hidden_size, config.moe_intermediate_size,
+        )
+    return scratch_layout(min(CHUNK, tokens), local_experts,
                           config.num_experts_per_tok, config.hidden_size, config.moe_intermediate_size)
 
 
@@ -107,8 +131,30 @@ class ExpertStack:
                 dst.copy_(src, non_blocking=True)
 
 
+_MASKED_SCRATCH_KEYS = frozenset({
+    "masked_m", "positions", "sources",
+    "x_fp8", "x_scale_mn", "pair", "act_fp8", "act_scale_mn", "values",
+})
+_CONTIG_SCRATCH_KEYS = frozenset({
+    "counts", "cursor", "positions", "layout", "sources",
+    "input", "pair", "act", "values",
+})
+
+
+def _use_masked_path(rows, scratch):
+    """Decide masked vs contiguous path with pre-allocated scratch as single source of truth."""
+    if scratch is None:
+        return rows <= MASKED_MAX_TOKENS
+    if _MASKED_SCRATCH_KEYS.issubset(scratch):
+        return True
+    if _CONTIG_SCRATCH_KEYS.issubset(scratch):
+        return False
+    raise ValueError("HY4 grouped FP8 scratch must match masked_scratch_layout or scratch_layout")
+
+
 def grouped_moe(stack, x, weights, ids, *, swiglu_limit, out=None, scratch=None, shared_add=None,
-                shared_add_row_offset=0, shared_add_rows_per_group=None, shared_add_group_stride=None):
+                shared_add_row_offset=0, shared_add_rows_per_group=None, shared_add_group_stride=None,
+                total_experts=None):
     deep_gemm, act_quant, routing = require_kernels()
     experts, hidden, inter = stack.w2_fp8.shape
     if (x.ndim != 2 or x.shape[1] != hidden or x.dtype != BF16
@@ -122,8 +168,64 @@ def grouped_moe(stack, x, weights, ids, *, swiglu_limit, out=None, scratch=None,
     out = x.new_empty(x.shape) if out is None else out
     if out.shape != x.shape or out.device != x.device or out.dtype != BF16 or not out.is_contiguous():
         raise ValueError("invalid HY4 grouped FP8 output buffer")
+    if x.shape[0] == 0:
+        return out
     group_rows = shared_add_rows_per_group or (len(shared_add) if shared_add is not None else 1)
     stride = shared_add_group_stride or group_rows
+    if _use_masked_path(x.shape[0], scratch):
+        if total_experts is None or int(total_experts) < experts:
+            raise ValueError("HY4 masked FP8 MoE requires total_experts >= local experts")
+        rows = x.shape[0]
+        topk = ids.shape[1]
+        if scratch is not None:
+            buf = scratch
+            max_m = buf["x_fp8"].shape[1]
+            expected_shapes = {
+                "masked_m": (experts,),
+                "sources": (experts * max_m,),
+                "x_fp8": (experts, max_m, hidden),
+                "x_scale_mn": (experts, hidden // BLOCK, max_m),
+                "pair": (experts, max_m, 2 * inter),
+                "act_fp8": (experts, max_m, inter),
+                "act_scale_mn": (experts, inter // BLOCK, max_m),
+                "values": (experts, max_m, hidden),
+            }
+            if (max_m < rows
+                    or buf["positions"].ndim != 2
+                    or buf["positions"].shape[0] < rows
+                    or buf["positions"].shape[1] != topk
+                    or any(buf[k].shape != shape for k, shape in expected_shapes.items())):
+                raise ValueError("HY4 masked FP8 scratch shape is incompatible with input")
+            positions = buf["positions"].narrow(0, 0, rows)
+        else:
+            layout = masked_scratch_layout(rows, experts, topk, hidden, inter)
+            buf = allocate(layout, x.device)
+            positions = buf["positions"]
+            max_m = buf["x_fp8"].shape[1]
+        expected_m = max(1, min(max_m, (rows * topk + int(total_experts) - 1) // int(total_experts)))
+        masked_gemm = deep_gemm.fp8_m_grouped_gemm_nt_masked
+        routing.masked_route(ids, buf["masked_m"], positions, buf["sources"], max_m)
+        routing.masked_gather_quant(
+            x, buf["sources"], buf["masked_m"], buf["x_fp8"], buf["x_scale_mn"], BLOCK,
+        )
+        masked_gemm(
+            (buf["x_fp8"], buf["x_scale_mn"].transpose(1, 2)),
+            (stack.w13_fp8, stack.w13_scale),
+            buf["pair"], buf["masked_m"], expected_m, disable_ue8m0_cast=True,
+        )
+        routing.masked_clamped_swiglu_quant(
+            buf["pair"], buf["masked_m"], buf["act_fp8"], buf["act_scale_mn"], swiglu_limit, BLOCK,
+        )
+        masked_gemm(
+            (buf["act_fp8"], buf["act_scale_mn"].transpose(1, 2)),
+            (stack.w2_fp8, stack.w2_scale),
+            buf["values"], buf["masked_m"], expected_m, disable_ue8m0_cast=True,
+        )
+        routing.combine(
+            buf["values"].view(experts * max_m, hidden), positions, weights, out,
+            shared_add, shared_add_row_offset, group_rows, stride, 0,
+        )
+        return out
     for origin in range(0, x.shape[0], CHUNK):
         sl = slice(origin, origin + CHUNK)
         rows = x[sl].shape[0]

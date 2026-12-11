@@ -21,7 +21,11 @@ class ResidentFP8MoE(ResidentEPMoELayer):
                 self.comm.all_gather(tokens, padded)
         weights, ids = gate.route_local_ep(tokens, expert_start=self.expert_start,
                                            num_local_experts=self.num_local_experts)
-        partial = grouped_moe(self.stack, tokens, weights, ids, swiglu_limit=self.swiglu_limit)
+        partial = grouped_moe(
+            self.stack, tokens, weights, ids,
+            swiglu_limit=self.swiglu_limit,
+            total_experts=self.num_local_experts * self.world_size,
+        )
         if self.world_size == 1:
             return partial
         result = torch.empty_like(padded)

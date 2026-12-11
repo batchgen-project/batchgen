@@ -355,10 +355,15 @@ class _HyV4HostPlanner:
 
             buckets = DEFAULT_HY4_TP1_BUCKETS if decode_tp == 1 else DEFAULT_HY4_TP8_BUCKETS
             scratch = graph_scratch_layout(rich, max(buckets), basic.world_size, decode_tp)
-            rows, = scratch["layout"][0]
             self.decode_graph_fp8_scratch_bytes = layout_bytes(scratch)
+            if "layout" in scratch:
+                rows, = scratch["layout"][0]
+                moe_quant_bytes = quant_bytes(rows, hidden) + quant_bytes(rows, rich.moe_intermediate_size)
+            else:
+                # Masked decode scratch pre-allocates x_fp8/x_scale_mn/act_fp8/act_scale_mn.
+                moe_quant_bytes = 0
             self.decode_graph_fp8_quant_bytes = max(
-                quant_bytes(rows, hidden) + quant_bytes(rows, rich.moe_intermediate_size),
+                moe_quant_bytes,
                 quant_bytes(max(buckets), hidden), quant_bytes(max(buckets), width // decode_tp),
             )
 

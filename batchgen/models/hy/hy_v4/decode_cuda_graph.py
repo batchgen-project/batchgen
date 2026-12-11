@@ -943,7 +943,12 @@ class HyV4DecodeStepGraph:
 
         if getattr(resident, "stack", None) is not None:
             def routed_gemm(x, w13, w2, weights, ids, **kwargs):
-                return grouped_moe(resident.stack, x, weights, ids, scratch=self._fp8_scratch, **kwargs)
+                return grouped_moe(
+                    resident.stack, x, weights, ids,
+                    scratch=self._fp8_scratch,
+                    total_experts=self.model_config.n_routed_experts,
+                    **kwargs,
+                )
         else:
             from batchgen_kernels.triton.fused_moe_bf16 import (
                 fused_moe_bf16 as routed_gemm,
