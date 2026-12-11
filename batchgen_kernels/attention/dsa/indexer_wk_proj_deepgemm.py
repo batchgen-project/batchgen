@@ -25,15 +25,15 @@ What changes versus the custom kernel:
 Row validity: the dense GEMM computes ALL M rows of the activation, not just
 the first ``num_valid_tokens``. It needs no mask of its own because
 ``act_quant``/``per_token_blocked_quantize_bf16_to_fp8_1d`` already store EXACT
-ZEROS into the FP8 rows at or past ``num_valid_tokens`` (and 1e-12 into their
-scales), so those rows' products are exact zeros -- the same bytes the custom
+ZEROS into the FP8 rows at or past ``num_valid_tokens`` (and 1.0 on
+Blackwell, or the legacy 1e-12 on Hopper, into their scales), so those rows' products are exact zeros -- the same bytes the custom
 kernel's ``valid_m`` epilogue wrote there.
 
 Scale layout: the activation scale is consumed in the MN-major, TMA-aligned
 layout ``act_quant(scale_tma_aligned=True)`` produces, i.e. logical
 ``[M, K/128]`` with ``stride == (1, align4(M))``. That is the layout DeepGEMM
 wants, so nothing transposes or copies it per layer. The weight keeps the
-checkpoint's own ``[N, K]`` e4m3 bytes and its ``[ceil(N/128), K/128]`` fp32
+load-time prepared ``[N, K]`` e4m3 bytes and its ``[ceil(N/128), K/128]`` fp32
 block scales, exactly as the shared-expert GEMMs pass ``weight_scale_inv``
 straight through.
 """
@@ -41,21 +41,20 @@ straight through.
 import torch
 
 import deep_gemm
+from batchgen_kernels.ue8m0 import uses_ue8m0
 
 _SCALE_BLOCK = 128
 
-# DeepGEMM's unmasked FP8 path in this repo is always driven with the UE8M0
-# re-cast disabled (see batchgen/gemm/w8a8_deepgemm.py), and that is the
-# configuration the 1b-v probe timed and numerically validated at these dims.
-_DISABLE_UE8M0_CAST = True
+# Hopper consumes original checkpoint FP32 scales. Blackwell consumes the
+# payload/UE8M0 scale pairs prepared at load time; the cast only packs bits.
 
 
 class IndexerWkDeepGemmWeights:
     """The indexer wk weight in DeepGEMM's dense-FP8 NT operand layout.
 
     Built once per layer at init (never inside a capture) from the checkpoint's
-    own FP8 weight and block scales -- no dequantize/requantize round trip, so
-    the weight bytes the GEMM reads are the checkpoint's.
+    FP8 weight and block scales, including the one-time Blackwell UE8M0
+    payload requantization. No conversion runs in the forward.
     """
 
     def __init__(self, wk_fp8: torch.Tensor, wk_scale_inv: torch.Tensor) -> None:
@@ -130,6 +129,6 @@ def indexer_wk_proj_deepgemm_out(
         (hidden_fp8, hidden_scale),
         (weights.w_fp8, weights.w_scale),
         out,
-        disable_ue8m0_cast=_DISABLE_UE8M0_CAST,
+        disable_ue8m0_cast=not uses_ue8m0(hidden_fp8.device),
     )
     return out

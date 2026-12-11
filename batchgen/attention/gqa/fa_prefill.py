@@ -50,6 +50,7 @@ def gqa_prefill_fa(
     sinks: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     sliding_window: Optional[int] = None,
+    flashinfer_plan=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GQA prefill using flash-attention with optional sink correction.
 
@@ -70,6 +71,14 @@ def gqa_prefill_fa(
             - output: Attention output (total_q, nheads, headdim)
             - lse: Log-sum-exp values or None if sinks not provided
     """
+    from . import flashinfer_gqa
+
+    if flashinfer_gqa.is_blackwell():
+        return flashinfer_gqa.prefill(q, k, v,
+            flashinfer_plan=flashinfer_plan, sinks=sinks,
+            softmax_scale=softmax_scale, sliding_window=sliding_window,
+        )
+
     # Use vanilla PyTorch path for sinks when configured (correct inline softmax)
     # Check env var at runtime (not import time) for worker process compatibility
     use_vanilla_for_sinks = os.environ.get("BATCHGEN_VANILLA_SINKS", "0") == "1"

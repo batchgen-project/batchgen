@@ -545,7 +545,7 @@ def mla_decoding_flashmla_attn_mode_3_(
 	compressed_kv = compressed_kv.view(bsz, max_seqlen_pad, 1, 576)
 
 	# Quantize and write to past_key_states
-	new_compressed_kv_fp8, new_scale = per_token_blocked_quantize_bf16_to_fp8(offload_kv)
+	new_compressed_kv_fp8, new_scale = per_token_blocked_quantize_bf16_to_fp8(offload_kv, use_ue8m0=False)
 	past_key_states[batch_indices, q_position_ids[:, 0], :] = new_compressed_kv_fp8[:, 0, :]
 	scale[batch_indices, q_position_ids[:, 0], :] = new_scale[:, 0, :]
 	
@@ -695,7 +695,7 @@ def mla_decoding_flashmla_attn_mode_3_fp8_kv_bf16_attn_(
 	compressed_kv_ref[batch_indices, q_position_ids[:, 0], :] = offload_kv[:, 0, :]
 	
 	# Quantize and update past_key_states
-	new_compressed_kv_fp8, new_scale = per_token_blocked_quantize_bf16_to_fp8(offload_kv)
+	new_compressed_kv_fp8, new_scale = per_token_blocked_quantize_bf16_to_fp8(offload_kv, use_ue8m0=False)
 	past_key_states[batch_indices, q_position_ids[:, 0], :] = new_compressed_kv_fp8[:, 0, :]
 	scale[batch_indices, q_position_ids[:, 0], :] = new_scale[:, 0, :]
 	
@@ -963,7 +963,7 @@ def mla_decoding_flashmla_attn_mode_3_fp8_kv_bf16_attn(
 
 	batch_indices = torch.arange(bsz, device=hidden_states.device)
 	# Quantize and update past_key_states
-	new_compressed_kv_fp8, new_scale = per_token_blocked_quantize_bf16_to_fp8(offload_kv)
+	new_compressed_kv_fp8, new_scale = per_token_blocked_quantize_bf16_to_fp8(offload_kv, use_ue8m0=False)
 	past_key_states[batch_indices, q_position_ids[:, 0], :] = new_compressed_kv_fp8[:, 0, :]
 	scale[batch_indices, q_position_ids[:, 0], :] = new_scale[:, 0, :]
 	# quantize_and_scatter_write(
@@ -2328,7 +2328,7 @@ def mla_decoding_flashmla_attn_mode_3_dequant_fusion(
 	compressed_kv = compressed_kv.view(bsz, max_seqlen_pad, 1, 576)
 
 	# Quantize and write to past_key_states
-	new_compressed_kv_fp8, new_scale = per_token_blocked_quantize_bf16_to_fp8(offload_kv)
+	new_compressed_kv_fp8, new_scale = per_token_blocked_quantize_bf16_to_fp8(offload_kv, use_ue8m0=False)
 	past_key_states[batch_indices, q_position_ids[:, 0], :] = new_compressed_kv_fp8[:, 0, :]
 	scale[batch_indices, q_position_ids[:, 0], :] = new_scale[:, 0, :]
 	
