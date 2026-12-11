@@ -162,7 +162,7 @@ def test_local_dispatch_constructs_the_hy4_native_parameter_server(name, tmp_pat
     manager._load_model_locally(tmp_path, converted)
 
     assert calls == [
-        ((name, checkpoint, converted, True), {"enable_thp": True, "debug_num_layers": None}),
+        ((name, checkpoint, converted, True), {"enable_thp": True, "debug_num_layers": None, "load_dfly": False}),
         "Init",
         skeleton,
     ]

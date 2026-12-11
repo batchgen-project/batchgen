@@ -72,7 +72,8 @@ def test_planner_reserves_model_derived_chunk_workspace(
     config_path.write_text(json.dumps(raw))
 
     class ShapeOnlyServer:
-        def __init__(self, directory, config):
+        def __init__(self, directory, config, *, load_dfly=False):
+            self.load_dfly = load_dfly
             self.skeleton = None
             self.skeleton_state_dict = {}
 
@@ -128,7 +129,8 @@ def test_planner_rejects_prefix_cache_without_packed_prefill_via_worker_startup(
     config_path.write_text(json.dumps(raw))
 
     class ShapeOnlyServer:
-        def __init__(self, directory, config):
+        def __init__(self, directory, config, *, load_dfly=False):
+            self.load_dfly = load_dfly
             self.skeleton = None
             self.skeleton_state_dict = {}
 
@@ -155,6 +157,7 @@ def test_planner_rejects_prefix_cache_without_packed_prefill_via_worker_startup(
             args=wargs, huggingface_ckpt_name="tencent/Hy4",
             rank=0, max_input_length=128, max_decoding_length=16,
             skeleton_state_dict=None, host_paged_kv_worker_view=None,
+            _spec_settings=None,
         )
         for name, value in vars(wargs).items():
             setattr(worker, name, value)

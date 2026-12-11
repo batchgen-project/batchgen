@@ -435,7 +435,8 @@ def check_publication_layers(checkpoint_layers, requested_layers=None):
         )
 
 
-def load_checkpoint_config(checkpoint_path: Path, *, publication=False, requested_layers=None):
+def load_checkpoint_config(checkpoint_path: Path, *, publication=False, requested_layers=None,
+                           load_dfly: bool = False):
     config_path = checkpoint_path / "config.json"
     with config_path.open(encoding="utf-8") as stream:
         hf_config = json.load(stream)
@@ -451,10 +452,10 @@ def load_checkpoint_config(checkpoint_path: Path, *, publication=False, requeste
         raise ValueError(f"HyV4Initializer: expected text_config.model_type='hy_v4' in {config_path}")
 
     refuse_debug_num_layers(hf_config.get("debug_num_layers"))
-    refuse_deferred_requests(hf_config.get("requested_weight_keys"))
+    refuse_deferred_requests(hf_config.get("requested_weight_keys"), load_dfly=load_dfly)
     if text_config is not hf_config:
         refuse_debug_num_layers(text_config.get("debug_num_layers"))
-        refuse_deferred_requests(text_config.get("requested_weight_keys"))
+        refuse_deferred_requests(text_config.get("requested_weight_keys"), load_dfly=load_dfly)
     if publication or requested_layers is not None:
         check_publication_layers(text_config.get("num_hidden_layers"), requested_layers)
     return HyV4Config.from_hf(hf_config)

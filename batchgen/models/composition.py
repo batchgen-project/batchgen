@@ -382,6 +382,7 @@ def create_local_parameter_server(
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
             debug_num_layers=request.debug_num_layers,
+            load_dfly=request.speculative_algorithm == "dfly",
         )
 
     raise NotImplementedError(f"Model type for {model_name} not supported")
