@@ -19,16 +19,18 @@ Invariants pinned here:
 * A requested startup capture that produces no graph fails the startup
   instead of silently moving the capture back to the first decode configure.
 
-The worker module cannot be imported on a CPU-only machine, so its methods
-are compiled from the real source (``tests.worker_method_source``).
+The worker module cannot be imported on a CPU-only machine, so its kept
+startup and graph-decision methods are compiled from ``batchgen/batchgen_worker.py``.
 """
 
 from __future__ import annotations
 
+import ast
 import functools
 import logging
 import os
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Optional
 
@@ -50,7 +52,8 @@ from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.phase_runtime import PhaseRuntime
 from tests.unit.test_startup_transient import FakeCuda
-from tests.worker_method_source import load_worker_methods
+
+_WORKER_SRC = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 MiB = 1024 * 1024
 GLM5 = "zai-org/GLM-5.3-FP8"
@@ -78,7 +81,19 @@ _METHOD_NAMES = [
 def _load(cuda=None, dist=None):
     torch = SimpleNamespace(cuda=cuda if cuda is not None else SimpleNamespace())
     torch.cuda.is_available = lambda: cuda is not None
-    return load_worker_methods(_METHOD_NAMES, {
+    tree = ast.parse(_WORKER_SRC.read_text())
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    wanted = set(_METHOD_NAMES)
+    selected = [
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert len(selected) == len(wanted), wanted - {n.name for n in selected}
+    scope = {
+        "__name__": __name__,
         "functools": functools,
         "os": os,
         "logging": logging,
@@ -97,7 +112,12 @@ def _load(cuda=None, dist=None):
         ),
         "whole_model_cuda_graph_requested": whole_model_cuda_graph_requested,
         "check_decode_width_within_buckets": check_decode_width_within_buckets,
-    })
+    }
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(_WORKER_SRC), "exec"),
+        scope,
+    )
+    return {name: scope[name] for name in _METHOD_NAMES}
 
 
 class Manager:

@@ -18,10 +18,8 @@ import itertools
 import math
 import random
 import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
 
 import pytest
 
@@ -36,9 +34,10 @@ from batchgen.worker.kv_plan import (
     provisional_pool_gb,
     verdict_node_capacity,
 )
+from tests.kv_capacity_source import SOURCE as KV_ENGINE_SOURCE
+from tests.kv_capacity_source import method_node as kv_engine_method_node
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 PAGE = 64
 
 
@@ -744,10 +743,9 @@ def test_growth_pages_owner_caps_only_outside_the_reachable_domain():
 
 
 def test_append_site_calls_the_owner_and_no_inline_ceil():
-    # S10c: the append-capacity check runs in KVCapacityEngine (worker shape).
-    from tests.worker_method_source import worker_shaped_method_node
-
-    fn = worker_shaped_method_node("_ensure_host_kv_append_capacity")
+    # S10c: the append-capacity check runs in KVCapacityEngine; pin its real
+    # body straight from the engine source.
+    fn = kv_engine_method_node("_ensure_host_kv_append_capacity")
     calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
     assert calls.count("seq.get_host_growth_pages") == 1
     assert "math.ceil" not in calls
@@ -772,29 +770,17 @@ def test_kv_plan_imports_stdlib_only():
 
 
 # --------------------------------------------------------------------------- #
-#  Worker wrappers: real method bodies compiled onto fakes (multi-rank)
+#  Engine collectives: real KVCapacityEngine bodies driven over fakes
 # --------------------------------------------------------------------------- #
 
 
-def _compile_worker_method(name, namespace):
-    # S10b: the host-capacity collectives run in KVCapacityEngine; compile
-    # the engine body in the worker's shape.
-    from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
-
-    if name in delegated_method_names():
-        module = ast.fix_missing_locations(
-            ast.Module(body=[worker_shaped_method_node(name)], type_ignores=[])
-        )
-        exec(compile(module, str(WORKER), "exec"), namespace)
-        return namespace[name]
-    tree = ast.parse(WORKER.read_text())
-    cls = next(
-        n for n in tree.body
-        if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker"
+def _compile_engine_method(name, namespace):
+    # S10b: the host-capacity collectives run in KVCapacityEngine; compile the
+    # real engine body straight from its source (triton-free on CPU).
+    module = ast.fix_missing_locations(
+        ast.Module(body=[kv_engine_method_node(name)], type_ignores=[])
     )
-    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
-    module = ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[]))
-    exec(compile(module, str(WORKER), "exec"), namespace)
+    exec(compile(module, str(KV_ENGINE_SOURCE), "exec"), namespace)
     return namespace[name]
 
 
@@ -825,34 +811,52 @@ class _Dist:
             tensor.copy_(self.torch.minimum(tensor, self.torch.tensor(peer, dtype=tensor.dtype)))
 
 
-def _wrapper_worker(torch, dist, *, rank, world, local_world, free, total, fail=False):
-    from tests.worker.worker_fakes import attach_identity
-
+def _capacity_engine(torch, dist, *, rank, world, local_world, free, total, fail=False):
     def get_stats():
         if fail:
             raise RuntimeError("stats down")
         return SimpleNamespace(num_free_pages=free, num_total_pages=total)
 
-    worker = SimpleNamespace(
-        PAGE_SIZE=PAGE, torch_device="cpu",
-        host_paged_kv_worker_view=SimpleNamespace(get_stats=get_stats),
-        _prefill_pool_segment_host_pages=lambda: 0,
-        # 方案甲: the preflight now charges each owned sequence's KDA record
-        # pages; this fake models a deployment without recurrent state.
-        _recurrent_record_pages_per_sequence=lambda: 0,
+    # The engine reads rank identity and the node's host view off the frozen
+    # decode-phase context its caller hands over.
+    ctx = SimpleNamespace(
+        facts=SimpleNamespace(
+            rank=rank,
+            world_size=world,
+            local_rank=rank % local_world,
+            rank_ctx=SimpleNamespace(node_id=rank // local_world),
+            page_size=PAGE,
+            device="cpu",
+        ),
+        host_view=SimpleNamespace(get_stats=get_stats),
+        core_engine=None,
     )
-    attach_identity(worker, rank=rank, world_size=world, local_world_size=local_world)
     ns = {
-        "math": math, "logging": SimpleNamespace(exception=lambda *a, **k: None),
-        "torch": torch, "dist": dist, "Dict": Dict, "Tuple": Tuple,
-        "List": List, "Optional": Optional,
+        "logging": SimpleNamespace(exception=lambda *a, **k: None),
+        "torch": torch, "dist": dist,
         "NodeCapacityReport": NodeCapacityReport,
         "prefill_owner_demand_pages": prefill_owner_demand_pages,
         "verdict_node_capacity": verdict_node_capacity,
     }
-    for name in ("_collective_prefill_host_capacity_ok", "_collective_host_kv_growth_capacity_ok"):
-        setattr(worker, name, types.MethodType(_compile_worker_method(name, dict(ns)), worker))
-    return worker
+    prefill_ok = _compile_engine_method(
+        "_collective_prefill_host_capacity_ok", dict(ns)
+    )
+    growth_ok = _compile_engine_method(
+        "_collective_host_kv_growth_capacity_ok", dict(ns)
+    )
+    # 方案甲: the preflight charges each owned sequence's KDA record pages and
+    # the wave's pooled segments; both values arrive as plain integers from the
+    # caller. Zero models a deployment without recurrent state or a pool.
+    return SimpleNamespace(
+        _collective_prefill_host_capacity_ok=lambda reqs, local_error=False: prefill_ok(
+            None, ctx, reqs, local_error,
+            kda_record_pages_per_sequence=0,
+            pool_segment_pages=0,
+        ),
+        _collective_host_kv_growth_capacity_ok=lambda reqs: growth_ok(
+            None, ctx, reqs
+        ),
+    )
 
 
 @pytest.mark.parametrize(
@@ -870,11 +874,11 @@ def _wrapper_worker(torch, dist, *, rank, world, local_world, free, total, fail=
         ([[0, 1, -1, -1, 0]], [[1, 0]], (True, None)),
     ],
 )
-def test_prefill_wrapper_shapes_the_reduced_decision(peer_rows, peer_decisions, expected):
+def test_prefill_collective_shapes_the_reduced_decision(peer_rows, peer_decisions, expected):
     torch = pytest.importorskip("torch")
     dist = _Dist(torch, 0, peer_rows, peer_decisions)
-    worker = _wrapper_worker(torch, dist, rank=0, world=2, local_world=2, free=10, total=20)
-    assert worker._collective_prefill_host_capacity_ok([("a", 2 * PAGE)]) == expected
+    engine = _capacity_engine(torch, dist, rank=0, world=2, local_world=2, free=10, total=20)
+    assert engine._collective_prefill_host_capacity_ok([("a", 2 * PAGE)]) == expected
 
 
 @pytest.mark.parametrize(
@@ -886,19 +890,19 @@ def test_prefill_wrapper_shapes_the_reduced_decision(peer_rows, peer_decisions, 
         ([[0, 1, -1, -1, 0]], [[0]], False),  # a peer vetoes
     ],
 )
-def test_growth_wrapper_reduces_a_single_ok(peer_rows, peer_decisions, expected):
+def test_growth_collective_reduces_a_single_ok(peer_rows, peer_decisions, expected):
     torch = pytest.importorskip("torch")
     dist = _Dist(torch, 0, peer_rows, peer_decisions)
-    worker = _wrapper_worker(torch, dist, rank=0, world=2, local_world=2, free=10, total=20)
-    assert worker._collective_host_kv_growth_capacity_ok([(1, 2)]) is expected
+    engine = _capacity_engine(torch, dist, rank=0, world=2, local_world=2, free=10, total=20)
+    assert engine._collective_host_kv_growth_capacity_ok([(1, 2)]) is expected
 
 
-def test_single_rank_wrappers_keep_their_early_returns():
+def test_single_rank_collectives_keep_their_early_returns():
     torch = pytest.importorskip("torch")
     dist = _Dist(torch, 0, [], [])
-    ok_worker = _wrapper_worker(torch, dist, rank=0, world=1, local_world=1, free=10, total=20)
-    assert ok_worker._collective_prefill_host_capacity_ok([("a", 2 * PAGE)]) == (True, {0: (2, 10)})
-    assert ok_worker._collective_host_kv_growth_capacity_ok([(1, 11)]) is False
-    bad = _wrapper_worker(torch, dist, rank=0, world=1, local_world=1, free=10, total=20, fail=True)
+    ok_engine = _capacity_engine(torch, dist, rank=0, world=1, local_world=1, free=10, total=20)
+    assert ok_engine._collective_prefill_host_capacity_ok([("a", 2 * PAGE)]) == (True, {0: (2, 10)})
+    assert ok_engine._collective_host_kv_growth_capacity_ok([(1, 11)]) is False
+    bad = _capacity_engine(torch, dist, rank=0, world=1, local_world=1, free=10, total=20, fail=True)
     assert bad._collective_prefill_host_capacity_ok([("a", 1)]) == (False, None)
     assert bad._collective_host_kv_growth_capacity_ok([(1, 1)]) is False

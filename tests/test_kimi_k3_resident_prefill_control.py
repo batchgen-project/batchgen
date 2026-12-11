@@ -3371,13 +3371,9 @@ def test_streamed_sp8_profile_is_emitted_separately_from_legacy_expert_profile()
     assert "if streamed_sp8 or enabled:" in source
     assert '"streamed_sp8":' in source
     assert '"expert_consumer":' in source
-    # R2: _config_prefill_for_batch's body now lives on PrefillEngine; read the
-    # delegated engine segment for the statement that moved with it.
-    from tests.worker_method_source import prefill_engine_method_node
-
     assert (
         "torch.cuda.reset_peak_memory_stats(local_rank)"
-        in ast.unparse(prefill_engine_method_node("_config_prefill_for_batch"))
+        in ast.unparse(function)
     )
     for field in (
         "current_allocated_bytes",

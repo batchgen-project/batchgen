@@ -7,8 +7,10 @@ prompt tokens the last prefill took from cache (gathered from the owning rank,
 since rank 0 publishes every completion) and the wall-clock admit/complete
 stamps the server uses for per-turn overhead.
 
-batchgen_worker imports the whole engine, so the methods are compiled from the
-real source against a fake worker (tests/worker_method_source.py).
+The tests drive the real admission and completion modules directly —
+``batchgen.worker.admission.intake.IntakePolicy`` and
+``batchgen.worker.completion.CompletionOutlet`` — with direct single-writer
+state owners (CPU-importable, no BatchGenWorker involved).
 """
 
 import logging

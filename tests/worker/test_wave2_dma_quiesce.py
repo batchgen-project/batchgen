@@ -214,14 +214,16 @@ def test_quiesce_requests_self_exit_after_a_ready_drain_raises(failed_drain):
     assert events == [*expected, "watchdog off"]
 
 
-def _engine_wait(channel, synchronize, sleep=None):
+def _engine_wait(channel, synchronize, sleep=None, dist=None, world_size=1):
     # Exercise the production wait with a CPU stand-in for the CUDA device.
     node = method_node("_wait_pending_kv_append_tasks")
     ns = {"WaitOutcome": WaitOutcome,
           "torch": SimpleNamespace(cuda=SimpleNamespace(synchronize=synchronize)),
           "time": SimpleNamespace(sleep=sleep or (lambda _: pytest.fail("unexpected sleep")))}
+    if dist is not None:
+        ns["dist"] = dist
     exec(compile(ast.Module(body=[node], type_ignores=[]), node.name, "exec"), ns)
-    ctx = SimpleNamespace(facts=SimpleNamespace(rank=0, device="cpu"))
+    ctx = SimpleNamespace(facts=SimpleNamespace(rank=0, device="cpu", world_size=world_size))
     return lambda **kw: ns[node.name](None, ctx, async_dma=channel, **kw)
 
 
@@ -412,27 +414,47 @@ def test_shutdown_after_last_wait_skips_device_sync_and_preserves_channel():
     assert channel.pending_kv_append_tensors == ("source",)
 
 
-def test_worker_wait_wrapper_preserves_shutdown_outcome_and_legacy_count():
-    from tests.worker_method_source import load_worker_methods
+def test_engine_wait_sync_distributed_errors_gathers_and_raises_peer_failures():
+    """Every call shape returns a ``WaitOutcome`` at the engine seam.
 
+    The retired worker shell converted the outcome to a legacy count; callers
+    now read ``WaitOutcome.num_tasks`` directly, and the distributed-error
+    sync (previously reachable only through the shell) gathers each rank's
+    deferred errors, consumes the local latch, and raises on any peer failure.
+    """
+
+    class _GatherDist:
+        def __init__(self, peers):
+            self._peers = peers
+            self.gathered = []
+
+        def all_gather_object(self, out, payload):
+            self.gathered.append(payload)
+            for slot, row in enumerate([payload, *self._peers]):
+                out[slot] = row
+
+    # Clean drain: the outcome carries the legacy count, the local payload is
+    # None (no deferred errors), and the latch stays empty.
     channel = DecodeRoundAsyncChannel()
-    context = object()
-    probe = lambda: True
-    expected = WaitOutcome(1, ("error",), aborted_for_shutdown=True)
-    calls = []
+    channel.record_kv_append(SimpleNamespace(wait=lambda: None), "source")
+    dist = _GatherDist([None])
+    wait = _engine_wait(channel, lambda _: None, dist=dist, world_size=2)
+    outcome = wait(sync_distributed_errors=True)
+    assert outcome == WaitOutcome(1)
+    assert outcome.num_tasks == 1
+    assert dist.gathered == [None]
+    assert not channel.has_pending_kv_appends()
+    assert channel.deferred_kv_append_wait_errors == ()
 
-    def engine_wait(ctx, **kwargs):
-        assert ctx is context and kwargs["async_dma"] is channel
-        calls.append(kwargs)
-        return expected
-
-    worker = SimpleNamespace(
-        _ensure_async_dma=lambda: channel,
-        _decode_phase_context=lambda: context,
-        _kv_capacity_engine=SimpleNamespace(_wait_pending_kv_append_tasks=engine_wait),
+    # A peer-reported failure raises on this rank after the gather, and the
+    # local deferred-error latch is consumed rather than left behind.
+    channel = DecodeRoundAsyncChannel()
+    channel.record_kv_append(SimpleNamespace(wait=lambda: None), "source")
+    wait = _engine_wait(
+        channel, lambda _: None,
+        dist=_GatherDist([{"rank": 1, "errors": ("RuntimeError: peer DMA failed",)}]),
+        world_size=2,
     )
-    method = load_worker_methods(["_wait_pending_kv_append_tasks"], {})["_wait_pending_kv_append_tasks"]
-    assert method(worker, defer_errors=True, cohort_shutdown_probe=probe) is expected
-    assert calls[-1]["cohort_shutdown_probe"] is probe
-    assert method(worker, defer_errors=True) == 1
-    assert method(worker, sync_distributed_errors=True) == 1
+    with pytest.raises(RuntimeError, match="at least one rank"):
+        wait(sync_distributed_errors=True)
+    assert channel.deferred_kv_append_wait_errors == ()

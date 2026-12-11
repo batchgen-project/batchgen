@@ -36,12 +36,6 @@ from batchgen.phase_lifecycle import PHASES
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
-from tests.worker_method_source import (
-    delegated_method_names,
-    delegated_method_source,
-    load_worker_shaped_methods,
-    worker_shaped_method_node,
-)
 
 _ROOT = Path(__file__).resolve().parents[2]
 _WORKER_SRC = _ROOT / "batchgen" / "batchgen_worker.py"
@@ -96,15 +90,32 @@ DELETED_PHASE_C_FIELDS = (
 
 
 def _worker_method(name: str) -> ast.FunctionDef:
-    # S9: deep free and the decode release run in WorkerLifecycleEngine.
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
+    """The AST of a KEPT worker method (pinned public / orchestrator).
+
+    ``deep_free_model_memory`` is a pinned public method and the teardown
+    composition root (D5): its ``del self.model`` must drop the worker's own
+    reference, so the body stays on the worker and is read here directly.
+    """
     tree = ast.parse(_WORKER_SRC.read_text())
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
     return next(
         node
-        for node in ast.walk(tree)
+        for node in cls.body
         if isinstance(node, ast.FunctionDef) and node.name == name
     )
+
+
+def _compile_worker_method(name: str, namespace: dict):
+    """Compile a kept worker method as a standalone function (first arg: self)."""
+    module = ast.Module(body=[_worker_method(name)], type_ignores=[])
+    ast.fix_missing_locations(module)
+    scope = dict(namespace)
+    exec(compile(module, str(_WORKER_SRC), "exec"), scope)  # noqa: S102
+    return scope[name]
 
 
 def _graph_fields_assigned_in(method: ast.FunctionDef) -> set:
@@ -272,8 +283,8 @@ def _deep_free_worker(*, held: bool):
     import logging
     import time
 
-    methods = load_worker_shaped_methods(
-        ["deep_free_model_memory"],
+    deep_free = _compile_worker_method(
+        "deep_free_model_memory",
         {
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             "sys": SimpleNamespace(modules={}),
@@ -305,7 +316,7 @@ def _deep_free_worker(*, held: bool):
         _log_phase_memory_ledger=lambda tag: None,
         _phase_runtime=PhaseRuntime(),
     )
-    worker._deep_free = lambda: methods["deep_free_model_memory"](worker)
+    worker._deep_free = lambda: deep_free(worker)
     return worker
 
 

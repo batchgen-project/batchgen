@@ -8,8 +8,9 @@ segments (Kimi-K3), so a text seam either serves ids the template never
 defined or refuses valid conversations.
 
 batch_scheduler is loaded by path with the real io_struct / IntakePool /
-SchedulingPool and stubs for the engine-backed modules; the worker's admission
-methods are compiled from the real source (tests/worker_method_source.py).
+SchedulingPool and stubs for the engine-backed modules; admission runs through
+the real ``batchgen.worker.admission.intake.IntakePolicy`` against direct
+single-writer state owners.
 """
 import asyncio
 import importlib.util
@@ -243,7 +244,7 @@ def test_the_worker_binds_the_ids_it_receives(tmp_path):
     slot = traj.trajectory_book.slot_for(seq.uuid)
     assert traj.trajectory_book.tokens(slot).tolist() == expected
     assert seq.prompt_length == len(expected)
-    assert decode_state.group_uuids == ["chat@batch-1"]
+    assert decode_state.group_uuids == {"chat@batch-1"}
 
 
 def test_a_non_flat_template_result_fails_loudly():

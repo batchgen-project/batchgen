@@ -7,13 +7,34 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from batchgen.worker import prefill_engine as prefill_engine_mod
 from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
-from tests.prefill_source import load_prefill
-from tests.worker_method_source import prefill_engine_method_node
+
+_PREFILL_ENGINE_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "batchgen"
+    / "worker"
+    / "prefill_engine.py"
+)
+
+
+def _prefill_engine_method_node(name: str) -> ast.FunctionDef:
+    tree = ast.parse(_PREFILL_ENGINE_PATH.read_text())
+    engine = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine"
+    )
+    return next(
+        node
+        for node in engine.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
 
 
 def test_k3_prefill_profile_locals_are_defined_in_prepacked_scope():
@@ -131,13 +152,14 @@ def test_k3_prefill_profile_uses_sequence_debug_in_both_prefill_stages():
     published = [
         node
         for node in ast.walk(functions["_desired_phase_key"])
-        if isinstance(node, ast.Attribute)
-        and node.attr == "_phase_prefill_debug"
-        and isinstance(node.ctx, ast.Store)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "update_phase_state"
+        and any(kw.arg == "phase_prefill_debug" for kw in node.keywords)
     ]
     assert published, (
-        "_desired_phase_key must publish the resolved view as "
-        "_phase_prefill_debug"
+        "_desired_phase_key must publish the resolved view to "
+        "PhaseRuntime.phase_prefill_debug"
     )
 
     consumed = [
@@ -157,27 +179,39 @@ def test_k3_prefill_profile_uses_sequence_debug_in_both_prefill_stages():
 
 @pytest.mark.parametrize("previous,current", [(None, True), (False, True), (True, False)])
 @pytest.mark.parametrize("pending", [False, True])
-def test_prefill_config_reads_rebound_flags_and_keeps_slot_callable(previous, current, pending):
+def test_prefill_config_reads_rebound_flags_and_keeps_slot_callable(
+    monkeypatch, previous, current, pending
+):
     """Drive the real PrefillEngine._config_prefill_for_batch with direct owners."""
     import torch as _real_torch
 
     cuda = Mock()
     cuda.is_available.return_value = False
-    ns = load_prefill({
-        "time": time,
-        "logging": logging,
-        "torch": SimpleNamespace(
+    monkeypatch.setattr(
+        prefill_engine_mod,
+        "torch",
+        SimpleNamespace(
             cuda=cuda,
             int32=_real_torch.int32,
             int64=_real_torch.int64,
             dtype=_real_torch.dtype,
             Tensor=_real_torch.Tensor,
         ),
-        "SequenceStatus": SimpleNamespace(IN_DECODE=1, ON_HOLD=2, PREFILLED=3),
-        "SeqEvent": SimpleNamespace(REENTRY_START="reentry"),
-        "BATCHGEN_CB_DEBUG": False,
-        "_reentry_history_length": Mock(return_value=1),
-    })
+    )
+    monkeypatch.setattr(
+        prefill_engine_mod,
+        "SequenceStatus",
+        SimpleNamespace(IN_DECODE=1, ON_HOLD=2, PREFILLED=3),
+    )
+    monkeypatch.setattr(
+        prefill_engine_mod,
+        "SeqEvent",
+        SimpleNamespace(REENTRY_START="reentry"),
+    )
+    monkeypatch.setattr(prefill_engine_mod, "BATCHGEN_CB_DEBUG", False)
+    monkeypatch.setattr(
+        prefill_engine_mod, "_reentry_history_length", Mock(return_value=1)
+    )
 
     phase_rt = PhaseRuntime()
     phase_rt.update_phase_state(
@@ -239,8 +273,8 @@ def test_prefill_config_reads_rebound_flags_and_keeps_slot_callable(previous, cu
 
     prefix_reuse = PrefixReuseState(rank=0, world_size=1)
     traj_store = SimpleNamespace(trajectory_book=book, reset_pass_mirror=Mock())
-    engine = ns["PrefillEngine"](
-        config=ns["PrefillDeploymentConfig"](
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(
             enable_prefix_cache=False,
             torch_device="cuda:0",
         ),
@@ -303,7 +337,7 @@ def test_prefill_config_reads_rebound_flags_and_keeps_slot_callable(previous, cu
 
 
 def test_prefill_config_boundary_uses_generic_profile_param_and_no_worker_parameter():
-    engine = prefill_engine_method_node("_config_prefill_for_batch")
+    engine = _prefill_engine_method_node("_config_prefill_for_batch")
     assert [arg.arg for arg in engine.args.args] == ["self", "prefill_uuids"]
     assert not any(
         isinstance(node, ast.Name) and node.id == "worker"

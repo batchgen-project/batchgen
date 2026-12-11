@@ -11,8 +11,8 @@ Invariants pinned here:
   ``DecodeWidthExceedsGraphBucketError`` instead of running eager.
 * Deployments that do not request graphs are untouched.
 
-The worker module cannot be imported on a CPU-only machine, so its methods
-are compiled from the real source (``tests.worker_method_source``).
+The worker module cannot be imported on a CPU-only machine, so its kept
+orchestration methods are compiled from ``batchgen/batchgen_worker.py`` directly.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import logging
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
@@ -44,16 +45,35 @@ from batchgen.worker.kv_manager import KVCacheManager, PageTableCapacityRequest
 from batchgen.worker.phase_runtime import PhaseRuntime
 from tests.kv_capacity_source import load_kv_capacity
 from tests.worker.worker_fakes import attach_graph_state
-from tests.worker_method_source import (
-    WORKER_SOURCE,
-    load_worker_methods,
-    worker_shaped_method_node,
-)
 
+WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 GLM5 = "zai-org/GLM-5-FP8"
 GPT_OSS = "openai/gpt-oss-120b"
 
-_METHODS = load_worker_methods(
+
+def _worker_method_node(name: str) -> ast.FunctionDef:
+    tree = ast.parse(WORKER_SOURCE.read_text())
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    return next(
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+
+
+def _load_worker_methods(names, namespace):
+    nodes = [_worker_method_node(name) for name in names]
+    scope = {"__name__": __name__, **namespace}
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER_SOURCE), "exec"),
+        scope,
+    )
+    return {name: scope[name] for name in names}
+
+
+_METHODS = _load_worker_methods(
     [
         "_whole_model_decode_graphs_requested",
         "_decode_graph_bucket_sizes",
@@ -389,7 +409,7 @@ def test_capture_logs_and_checks_the_derived_ladder():
     # S2: the one ladder construction goes through GraphRuntime.
     assert body.count("self.new_bucketing(") == 1
     # The ladder the runtime checks is the worker's derived one.
-    warmup = ast.unparse(worker_shaped_method_node("_warmup_cuda_graphs"))
+    warmup = ast.unparse(_worker_method_node("_warmup_cuda_graphs"))
     assert "decode_graph_bucket_sizes=self._decode_graph_bucket_sizes" in warmup
     assert "max_decode_rank_bsz=self._max_decode_rank_bsz" in warmup
 

@@ -13,9 +13,9 @@ only by the graph's context-proportional statics budget, and a step past the
 span falls back to eager decode with a rate-limited WARN.
 
 ``batchgen_worker.py`` does not import on a CPU dev box (Triton / FA3 /
-DeepGEMM), so the methods under test are compiled from its AST against stub
-globals and called with a stub ``self`` -- the same approach as
-``test_glm5_worker_fa3_wiring.py``.
+DeepGEMM), but the behaviors under test live on the CPU-importable worker
+engines (``StepObservabilityEngine``, ``KVCapacityEngine``), which the tests
+instantiate and drive directly.
 """
 
 import ast
@@ -23,7 +23,6 @@ import logging
 import pathlib
 import time
 import types
-import typing
 
 import pytest
 
@@ -34,37 +33,18 @@ from batchgen.config.graph_span_policy import (
     GRAPH_CONTEXT_STATICS_BYTES_PER_TOKEN_PER_ROW,
     graph_context_span_cap_tokens,
 )
-from batchgen.worker.kv_manager import KVCacheManager, PageTableCapacityRequest
+from batchgen.worker.kv_manager import KVCacheManager
 from tests.worker.worker_fakes import make_graph_state
 from tests.kv_capacity_source import load_kv_capacity
-from tests.worker_method_source import (
-    STEP_OBSERVABILITY_SOURCE,
-    delegated_method_names,
-    worker_shaped_method_node,
-)
 
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _WORKER_SRC = _REPO_ROOT / "batchgen/batchgen_worker.py"
-_WORKER_TREE = ast.parse(_WORKER_SRC.read_text())
-
-
-def _worker_class() -> ast.ClassDef:
-    for node in _WORKER_TREE.body:
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker":
-            return node
-    raise AssertionError("no top-level class `BatchGenWorker`")
-
-
-def _worker_method(name: str) -> ast.FunctionDef:
-    # S7/S10a: the span warning (StepObservabilityEngine) and the KV pool
-    # sizing (KVCapacityEngine) run in their engines (worker delegates).
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
-    for stmt in _worker_class().body:
-        if isinstance(stmt, ast.FunctionDef) and stmt.name == name:
-            return stmt
-    raise AssertionError(f"no `BatchGenWorker.{name}`")
+# S7: the span warning runs on StepObservabilityEngine; the engine module is
+# CPU-importable, so the behavior tests below instantiate it directly.
+_STEP_OBSERVABILITY_SRC = (
+    _REPO_ROOT / "batchgen/worker/step_observability_engine.py"
+)
 
 
 def _assigned_value(body, name: str):
@@ -81,21 +61,14 @@ def _assigned_value(body, name: str):
     raise AssertionError(f"no assignment of `{name}`")
 
 
-def _module_constant(name: str):
-    return _assigned_value(_WORKER_TREE.body, name)
-
-
-def _class_constant(name: str):
-    return _assigned_value(_worker_class().body, name)
-
-
 BUDGET_BYTES = GRAPH_CONTEXT_STATICS_BUDGET_BYTES
 BYTES_PER_TOKEN_PER_ROW = GRAPH_CONTEXT_STATICS_BYTES_PER_TOKEN_PER_ROW
 SPAN_ALIGN = GRAPH_CONTEXT_SPAN_ALIGN
 SPAN_FLOOR = GRAPH_CONTEXT_SPAN_FLOOR_TOKENS
 # S7: the rate-limit constant moved with the warning into the engine module.
 WARN_INTERVAL_S = _assigned_value(
-    ast.parse(STEP_OBSERVABILITY_SOURCE.read_text()).body, "_GRAPH_SPAN_WARN_INTERVAL_S"
+    ast.parse(_STEP_OBSERVABILITY_SRC.read_text()).body,
+    "_GRAPH_SPAN_WARN_INTERVAL_S",
 )
 
 
@@ -105,28 +78,6 @@ class _StubAttnWrapperBase:
     @classmethod
     def current_phase_state(cls):
         return cls
-
-
-def _compile(name: str, extra_globals=None):
-    """Compile one worker method against stub globals and return it."""
-    fn = _worker_method(name)
-    # A `@staticmethod` decorator would wrap the result; the tests call these
-    # as plain functions, so the decorator list is dropped.
-    fn.decorator_list = []
-    namespace = {
-        "time": time,
-        "logging": logging,
-        "Sequence": typing.Sequence,
-        "Optional": typing.Optional,
-        "PageTableCapacityRequest": PageTableCapacityRequest,
-        "AttnWrapperBase": _StubAttnWrapperBase,
-        "GRAPH_CONTEXT_STATICS_BUDGET_BYTES": BUDGET_BYTES,
-        "_GRAPH_SPAN_WARN_INTERVAL_S": WARN_INTERVAL_S,
-    }
-    namespace.update(extra_globals or {})
-    module = ast.Module(body=[fn], type_ignores=[])
-    exec(compile(module, str(_WORKER_SRC), "exec"), namespace)
-    return namespace[name]
 
 
 def _page_table(num_pages_per_sequence: int):
@@ -531,21 +482,21 @@ def test_decode_step_only_raises_for_a_non_eager_servable_reason():
     no replayable graph existed, including for a step merely longer than the
     capture.
     """
+    # The decode loop (and the required-graph fatal) lives on the decode
+    # engine; the worker no longer carries a copy of this gate.
     engine_tree = ast.parse(
         (_WORKER_SRC.parent / "worker" / "decode_engine.py").read_text()
     )
     raises = [
         node
-        for scope in (_worker_class(), engine_tree)
-        for node in ast.walk(scope)
+        for node in ast.walk(engine_tree)
         if isinstance(node, ast.Raise)
         and "no replayable" in ast.unparse(node)
     ]
     assert len(raises) == 1, [ast.unparse(r) for r in raises]
     guards = [
         node
-        for scope in (_worker_class(), engine_tree)
-        for node in ast.walk(scope)
+        for node in ast.walk(engine_tree)
         if isinstance(node, ast.If)
         and "span_exceeded" in ast.unparse(node.test)
     ]
@@ -595,14 +546,19 @@ def test_capture_no_longer_raises_when_the_batch_is_past_the_span():
 
 
 def test_span_warn_names_both_lengths_and_is_rate_limited(caplog):
-    warn = _compile("_warn_decode_graph_span_exceeded")
-    worker = types.SimpleNamespace(
-        rank=3, _graph=make_graph_state(decode_graph_span_warn_monotonic=None)
-    )
+    from batchgen.worker.step_observability_engine import StepObservabilityEngine
+
+    engine = StepObservabilityEngine()
+    ctx = types.SimpleNamespace(facts=types.SimpleNamespace(rank=3))
+    graph_state = make_graph_state(decode_graph_span_warn_monotonic=None)
 
     with caplog.at_level(logging.WARNING):
-        warn(worker, 65536, 32832)
-        warn(worker, 70000, 32832)
+        engine._warn_decode_graph_span_exceeded(
+            ctx, 65536, 32832, graph_state=graph_state
+        )
+        engine._warn_decode_graph_span_exceeded(
+            ctx, 70000, 32832, graph_state=graph_state
+        )
 
     records = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(records) == 1, [r.getMessage() for r in records]
@@ -612,10 +568,12 @@ def test_span_warn_names_both_lengths_and_is_rate_limited(caplog):
     assert "eager decode" in message
 
     # Past the interval it speaks again.
-    worker._graph.decode_graph_span_warn_monotonic = (
+    graph_state.decode_graph_span_warn_monotonic = (
         time.monotonic() - WARN_INTERVAL_S - 1.0
     )
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        warn(worker, 70000, 32832)
+        engine._warn_decode_graph_span_exceeded(
+            ctx, 70000, 32832, graph_state=graph_state
+        )
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1

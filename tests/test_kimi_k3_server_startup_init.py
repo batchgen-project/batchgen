@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 # S8: the communicator helpers run in RankSyncEngine (the worker delegates).
 RANK_SYNC = ROOT / "batchgen" / "worker" / "rank_sync_engine.py"
+PREFILL_ENGINE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
 MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
 KIMI_LINEAR_SERVING = (
     ROOT
@@ -958,9 +959,7 @@ def test_non_streamed_prefill_reallocates_the_ring_on_every_install(monkeypatch)
 def test_startup_and_per_batch_prefill_share_one_installer():
     startup = _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     # R2: _config_prefill_for_batch's body lives on PrefillEngine.
-    from tests.worker_method_source import prefill_engine_method_node
-
-    config = prefill_engine_method_node("_config_prefill_for_batch")
+    config = _function(PREFILL_ENGINE, "_config_prefill_for_batch", "PrefillEngine")
 
     for function, installer in (
         (startup, "_install_prefill_weight_copy_pipeline"),

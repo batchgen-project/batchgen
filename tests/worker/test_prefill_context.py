@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 import re
 import sys
 from types import ModuleType, SimpleNamespace
@@ -23,22 +24,88 @@ from batchgen.prefix_reuse.wave_plan import (
     plan_wave_prefix_sharing,
 )
 from batchgen.prefix_reuse.wave_runtime import PoolWave
+from batchgen.worker import prefill_engine as prefill_engine_mod
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_engine import (
+    AttentionWrapperPrefillModelStateBinder,
+    PrefillDeploymentConfig,
+    PrefillEngine,
+)
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.trajectory_store import TrajectoryStore
-from tests.prefill_source import (
-    ENGINE_CLASSES,
-    METHODS,
-    SOURCE as ENGINE_SOURCE_PATH,
-    engine_class_node,
-    engine_method_names,
-    load_prefill,
-    method_node,
+
+ENGINE_SOURCE_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "batchgen"
+    / "worker"
+    / "prefill_engine.py"
 )
+ENGINE_CLASSES = {
+    "PrefillDeploymentConfig",
+    "PrefillModelStateBinder",
+    "AttentionWrapperPrefillModelStateBinder",
+    "PrefillEngine",
+}
+METHODS = {
+    "_prefill_model_pass_count",
+    "_prefill_prefix_pool_enabled",
+    "_pool_prefill_group_safe",
+    "_prefill_pool_group",
+    "_prefill_pool_free_state_slots",
+    "_next_pool_segment_sid",
+    "_prefix_rank_packing_mode",
+    "_prefix_rank_cost_profile_disabled",
+    "_prefill_pool_psm_layout",
+    "_prefill_pool_page_dims",
+    "_prefill_pool_page_bytes",
+    "_prefill_pool_segment_host_pages",
+    "_pool_probe_debug",
+    "_pool_pad_poison_enabled",
+    "_cached_prefix_rank_cost_profile",
+    "_materialized_prefix_hits",
+    "_unmaterializable_frontier",
+    "_replace_prefix_lookup_hits",
+    "_settle_trajectory_restore_plan",
+    "_measure_prefill_prefix_kv_budget",
+    "_construct_prefill_pool",
+    "_check_pool_plan_identical",
+    "_prefill_pool_layout",
+    "_allocate_prefill_pool_host_pages",
+    "_materialized_segment_loader",
+    "_prefix_pool_index_key_carrier",
+    "_materialized_pool_index_key_layers",
+    "_load_materialized_segments",
+    "_plan_prefill_micro_batches",
+    "_plan_prefill_pool_wave",
+    "_finish_prefill_pool_wave",
+    "_new_pool_epilogue_tracer",
+    "_record_unsharded_epilogue_gather",
+    "_new_pool_kernel_dump_recorder",
+    "_new_pool_offload_check_recorder",
+    "prefill",
+    "_prefill_model_pass",
+    "_write_prefill_tokens",
+    "_prefill_prepacked_pool",
+    "prefill_prepacked",
+}
+
+
+def method_node(name: str) -> ast.FunctionDef:
+    tree = ast.parse(ENGINE_SOURCE_PATH.read_text(encoding="utf-8"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine"
+    )
+    return next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
 
 
 DELETED_FERRY_SYMBOLS = (
@@ -156,7 +223,6 @@ def _host_sync_calls(node):
 
 def _make_runtime(
     *,
-    overrides=None,
     config=None,
     rank=0,
     local_rank=0,
@@ -175,7 +241,6 @@ def _make_runtime(
     cross_transport=None,
     model_binder=None,
 ):
-    ns = load_prefill(overrides)
     prefill_state = PrefillRuntimeState()
     kv_state = KVCapacityState()
     prefix_reuse = PrefixReuseState(rank=rank, world_size=world_size)
@@ -189,13 +254,13 @@ def _make_runtime(
         local_world_size=max(1, world_size),
         decode_group_size=decode_group_size,
     )
-    cfg = config if config is not None else ns["PrefillDeploymentConfig"](
+    cfg = config if config is not None else PrefillDeploymentConfig(
         huggingface_ckpt_name="test/model",
         torch_device="cpu",
         enable_prefix_cache=True,
         enable_prepack=True,
     )
-    engine = ns["PrefillEngine"](
+    engine = PrefillEngine(
         config=cfg,
         prefill_state=prefill_state,
         kv_state=kv_state,
@@ -218,7 +283,6 @@ def _make_runtime(
         model_binder=model_binder,
     )
     return SimpleNamespace(
-        ns=ns,
         engine=engine,
         config=cfg,
         prefill_state=prefill_state,
@@ -444,8 +508,7 @@ def test_prefill_engine_and_mirror_have_zero_model_name_words():
 
 
 def test_prefill_deployment_config_is_frozen():
-    ns = load_prefill()
-    cfg = ns["PrefillDeploymentConfig"](huggingface_ckpt_name="org/model")
+    cfg = PrefillDeploymentConfig(huggingface_ckpt_name="org/model")
     assert cfg.huggingface_ckpt_name == "org/model"
     assert cfg.enable_prepack is True
     assert cfg.enable_prefix_cache is False
@@ -454,8 +517,7 @@ def test_prefill_deployment_config_is_frozen():
 
 
 def test_unbound_engine_fails_loud_on_state_ops_and_allows_pure_helpers():
-    ns = load_prefill()
-    unbound = ns["PrefillEngine"]()
+    unbound = PrefillEngine()
     with pytest.raises(RuntimeError, match="PrefillRuntimeState"):
         unbound._require_prefill_state()
     with pytest.raises(RuntimeError, match="PrefixReuseState"):
@@ -500,7 +562,6 @@ def test_bind_runtime_updates_only_specified_collaborators():
 
 
 def test_attention_wrapper_binder_drives_phase_state_and_host_views():
-    ns = load_prefill()
     calls = []
     phase_state = SimpleNamespace(
         bind_decode_entry=lambda base_cls, **kw: calls.append(("bind_decode_entry", sorted(kw))),
@@ -519,7 +580,7 @@ def test_attention_wrapper_binder_drives_phase_state_and_host_views():
     )
     kv_state = KVCapacityState()
     kv_state.host_paged_kv_worker_view = object()
-    binder = ns["AttentionWrapperPrefillModelStateBinder"](
+    binder = AttentionWrapperPrefillModelStateBinder(
         attn_wrapper_cls=attn_cls,
         attn_wrapper_base_cls=base_cls,
         phase_state=phase_state,
@@ -627,7 +688,7 @@ def test_prefix_rank_packing_mode_and_cost_profile_validation(mode, expected):
 
 
 def test_prefill_prefix_pool_enabled_gates():
-    cfg_on = load_prefill()["PrefillDeploymentConfig"](
+    cfg_on = PrefillDeploymentConfig(
         enable_prefix_cache=True, prefix_integrity=False
     )
     ec_ws = SimpleNamespace(
@@ -674,7 +735,7 @@ def test_prefill_model_pass_count_for_empty_wave_and_non_prepack():
     ec = SimpleNamespace(
         Module_Batching_Config=SimpleNamespace(MoE_prefill_micro_batch_size=2)
     )
-    cfg = load_prefill()["PrefillDeploymentConfig"](enable_prepack=False)
+    cfg = PrefillDeploymentConfig(enable_prepack=False)
     rt = _make_runtime(config=cfg, engine_config=ec)
     assert rt.engine._prefill_model_pass_count([]) == 0
     assert rt.engine._prefill_model_pass_count([0, 1, 2]) == 2
@@ -726,10 +787,11 @@ def test_cached_prefix_rank_cost_profile_mutates_prefix_reuse_in_place(monkeypat
             ),
         )
     )
-    cfg = load_prefill()["PrefillDeploymentConfig"](
+    monkeypatch.setattr(prefill_engine_mod, "torch", fake_torch)
+    cfg = PrefillDeploymentConfig(
         huggingface_ckpt_name="org/test-model", model_name="test-model"
     )
-    rt = _make_runtime(overrides={"torch": fake_torch}, config=cfg)
+    rt = _make_runtime(config=cfg)
     assert rt.engine._cached_prefix_rank_cost_profile(False, attn_group_size=2) is profile_obj
     assert calls == [("test-model", (9, 0), 80 * (1 << 30), 1, 2)]
     # Cache hit skips lookup.
@@ -896,8 +958,8 @@ def test_measure_budget_and_pool_layout_mutate_prefill_state_in_place(monkeypatc
     ec = SimpleNamespace(
         Module_Batching_Config=SimpleNamespace(prefill_prefix_pool_workspace_bytes=2048)
     )
+    monkeypatch.setattr(prefill_engine_mod, "torch", fake_torch)
     rt = _make_runtime(
-        overrides={"torch": fake_torch},
         parallel_manager=pm,
         engine_config=ec,
         decode_group_size=2,
@@ -1098,7 +1160,7 @@ def test_padded_prefill_drives_binder_weight_passes_and_writeback():
     assert ("end",) in log
 
 
-def test_prefill_prepacked_drives_micro_batches_and_cleans_up_in_finally():
+def test_prefill_prepacked_drives_micro_batches_and_cleans_up_in_finally(monkeypatch):
     log = []
     seq0 = SimpleNamespace(
         global_idx=10, prompt_length=3, tokens=[1, 2, 3], advanced=0, eos_reached=False
@@ -1164,8 +1226,8 @@ def test_prefill_prepacked_drives_micro_batches_and_cleans_up_in_finally():
         )
     )
     inner = SimpleNamespace(embed_tokens=_embed, layers=[_layer], norm=_norm)
+    monkeypatch.setattr(prefill_engine_mod, "torch", fake_torch)
     rt = _make_runtime(
-        overrides={"torch": fake_torch},
         model=SimpleNamespace(model=inner, lm_head=_LMHead()),
         engine_config=ec,
         global_batch=SimpleNamespace(get_sequence=seqs.get),

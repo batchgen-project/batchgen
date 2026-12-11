@@ -18,7 +18,6 @@ from batchgen.worker.async_dma_channel import (
 
 from tests.kv_capacity_source import method_node
 from tests.test_dual_host_kv_coordinator import _load_coordinator_type
-from tests.worker_method_source import load_worker_methods
 
 
 def _launch_runtime(*, aux_failure, registered):
@@ -112,14 +111,13 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
             kv_capacity_engine=engine,
         )
 
-    worker = SimpleNamespace(
-        _ensure_async_dma=lambda: runtime.channel,
-        _decode_phase_context=lambda: ctx,
-        _completion_outlet=lambda ctx: SimpleNamespace(gather_completed_tokens=None, report_completion=None),
-        _kv_capacity_engine=engine,
+    return BoundaryExecutor().apply(
+        ctx,
+        SimpleNamespace(gather_completed_tokens=None, report_completion=None),
+        *args,
+        async_dma=runtime.channel,
+        kv_engine=engine,
     )
-    method = load_worker_methods(["_apply_boundary_decisions"], {})["_apply_boundary_decisions"]
-    return method(worker, *args)
 
 
 @pytest.mark.parametrize("upgrade", [False, True])

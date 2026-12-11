@@ -43,11 +43,14 @@ from batchgen.worker.admission.plan import (
     apply_or_raise,
 )
 from batchgen.worker.gpu_residency import GpuResidencySet
+from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.sequence import SequenceEntry
+from tests.kv_capacity_source import load_kv_capacity
 
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+PREFILL_ENGINE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
 
 
 def _residency(*uuids):
@@ -58,32 +61,18 @@ def _residency(*uuids):
     return owner
 
 
-def _isolated_worker_method(function_name, globals_=None):
-    """Compile one worker method without importing the GPU/JIT-heavy module.
-
-    A method moved into an engine leaves a delegator on the worker; the body
-    that runs is the engine's, so resolve it through the shared helper.
-    """
-    from tests.worker_method_source import worker_shaped_method_node
-
-    method = worker_shaped_method_node(function_name)
-    module = ast.Module(
-        body=[ast.ClassDef(
-            name="Isolated",
-            bases=[],
-            keywords=[],
-            body=[method],
-            decorator_list=[],
-        )],
-        type_ignores=[],
+def _prefill_engine_method_node(name: str) -> ast.FunctionDef:
+    tree = ast.parse(PREFILL_ENGINE.read_text())
+    engine = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine"
     )
-    namespace = {
-        "List": List,
-        "MigrationOp": object,
-        **(globals_ or {}),
-    }
-    exec(compile(ast.fix_missing_locations(module), str(WORKER), "exec"), namespace)
-    return getattr(namespace["Isolated"], function_name)
+    return next(
+        node
+        for node in engine.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
 
 
 def _group_load(lengths, groups, num_dp):
@@ -283,13 +272,14 @@ def test_moe_ntp_g1_identity_and_nonvacuity():
 #  Piece 1c: legacy host-KV migration is disabled under G>1                    #
 # --------------------------------------------------------------------------- #
 
-def _bare_worker(G, *, rank=0, world_size=16):
-    """A BatchGenWorker with ONLY the fields _plan_kv_migration reads."""
+def _migration_ctx(rank=0, world_size=16):
+    """A minimal phase context carrying the fields ``_plan_kv_migration`` reads."""
     return types.SimpleNamespace(
-        rank=rank,
-        local_rank=rank % 8,
-        world_size=world_size,
-        _decode_attn_tp_size=lambda: G,
+        facts=types.SimpleNamespace(
+            rank=rank,
+            local_rank=rank % 8,
+            world_size=world_size,
+        )
     )
 
 
@@ -301,23 +291,28 @@ def test_plan_kv_migration_disabled_for_decode_tp_group(caplog):
     def _must_not_run(*args, **kwargs):
         raise AssertionError("legacy single-rank migration path ran under G>1")
 
-    worker = _bare_worker(8, rank=0)
-    worker._get_host_kv_utilization = _must_not_run
-    worker._make_migration_plan_request = _must_not_run
-    plan = _isolated_worker_method(
-        "_plan_kv_migration",
-        {
-            "logging": logging,
-            "dist": types.SimpleNamespace(all_gather_object=_must_not_run),
-            "KVCacheManager": types.SimpleNamespace(
-                plan_kv_migration=_must_not_run
-            ),
-        },
-    ).__get__(worker)
+    ns = load_kv_capacity({
+        "logging": logging,
+        "dist": types.SimpleNamespace(all_gather_object=_must_not_run),
+        "KVCacheManager": types.SimpleNamespace(
+            plan_kv_migration=_must_not_run
+        ),
+    })
+    engine = ns["KVCapacityEngine"](KVCapacityState())
+    engine._make_migration_plan_request = _must_not_run
+    ctx = _migration_ctx(rank=0)
 
     with caplog.at_level(logging.INFO):
-        assert plan() == []
-        assert plan() == []   # still safe on re-entry
+        assert engine._plan_kv_migration(
+            ctx,
+            _decode_attn_tp_size=lambda: 8,
+            _get_host_kv_utilization=_must_not_run,
+        ) == []
+        assert engine._plan_kv_migration(
+            ctx,
+            _decode_attn_tp_size=lambda: 8,
+            _get_host_kv_utilization=_must_not_run,
+        ) == []   # still safe on re-entry
 
     # One-shot: informative, and logged exactly once for the whole run.
     skips = [r for r in caplog.records
@@ -329,30 +324,30 @@ def test_plan_kv_migration_disabled_for_decode_tp_group(caplog):
 def test_plan_kv_migration_g1_still_plans():
     """NON-VACUITY control: with G==1 (validated pure-DP path) the guard is
     inert -- stats are gathered and the planner's decision is returned verbatim."""
-    worker = _bare_worker(1, rank=0, world_size=2)
-    worker._get_host_kv_utilization = lambda: {"node_id": 0}
-    worker._make_migration_plan_request = lambda node_stats: node_stats
-
     def _fake_all_gather_object(object_list, obj, group=None):
         object_list[0] = {"node_id": 0}
         object_list[1] = {"node_id": 1}
 
     planned = [types.SimpleNamespace(
         uuid="deadbeefcafe", from_rank=0, to_rank=1, pages=3)]
-    plan = _isolated_worker_method(
-        "_plan_kv_migration",
-        {
-            "logging": logging,
-            "dist": types.SimpleNamespace(
-                all_gather_object=_fake_all_gather_object
-            ),
-            "KVCacheManager": types.SimpleNamespace(
-                plan_kv_migration=lambda req: planned
-            ),
-        },
-    ).__get__(worker)
+    ns = load_kv_capacity({
+        "logging": logging,
+        "dist": types.SimpleNamespace(
+            all_gather_object=_fake_all_gather_object
+        ),
+        "KVCacheManager": types.SimpleNamespace(
+            plan_kv_migration=lambda req: planned
+        ),
+    })
+    engine = ns["KVCapacityEngine"](KVCapacityState())
+    engine._make_migration_plan_request = lambda ctx, node_stats: node_stats
+    ctx = _migration_ctx(rank=0, world_size=2)
 
-    assert plan() is planned
+    assert engine._plan_kv_migration(
+        ctx,
+        _decode_attn_tp_size=lambda: 1,
+        _get_host_kv_utilization=lambda: {"node_id": 0},
+    ) is planned
 
 
 # --------------------------------------------------------------------------- #
@@ -397,36 +392,37 @@ def test_put_on_hold_frees_tp_replica_on_non_assigned_rank():
         def free_pages_for_sequences(self, global_ids):
             calls.freed.append(list(global_ids))
 
-    worker = types.SimpleNamespace(
-        rank=1,
-        global_batch=_Batch(),
-        gpu_paged_kv_cache_manager=_Manager(),
-        _uuid_to_local_map={"u": 3},
-        _sequences_with_gpu_kv=_residency("u"),
-        _sync_sequence_metadata=lambda uuids: None,
+    residency = _residency("u")
+    ctx = types.SimpleNamespace(
+        facts=types.SimpleNamespace(rank=1),
+        gpu_kv=_Manager(),
+        gpu_resident=residency,
+        sched=types.SimpleNamespace(
+            pool=_Batch(),
+            seq_table=types.SimpleNamespace(uuid_to_local={"u": 3}),
+        ),
     )
-    method = _isolated_worker_method(
-        "_put_sequences_on_hold",
-        {
-            "List": List,
-            "logging": logging,
-            "SequenceStatus": types.SimpleNamespace(ON_HOLD=on_hold),
-            "SeqEvent": types.SimpleNamespace(ON_HOLD=object()),
-            "dist": types.SimpleNamespace(
-                barrier=lambda: setattr(calls, "barriers", calls.barriers + 1)
-            ),
-            "StatusEdge": StatusEdge,
-            "Transition": Transition,
-            "TransitionPlan": TransitionPlan,
-            "apply_or_raise": apply_or_raise,
-        },
-    ).__get__(worker)
+    ns = load_kv_capacity({
+        "logging": logging,
+        "SequenceStatus": types.SimpleNamespace(ON_HOLD=on_hold),
+        "SeqEvent": types.SimpleNamespace(ON_HOLD=object()),
+        "dist": types.SimpleNamespace(
+            barrier=lambda: setattr(calls, "barriers", calls.barriers + 1)
+        ),
+        "StatusEdge": StatusEdge,
+        "Transition": Transition,
+        "TransitionPlan": TransitionPlan,
+        "apply_or_raise": apply_or_raise,
+    })
+    engine = ns["KVCapacityEngine"](KVCapacityState())
 
-    method(["u"])
+    engine._put_sequences_on_hold(
+        ctx, ["u"], _sync_sequence_metadata=lambda uuids: None
+    )
 
     assert len(calls.plans) == 1
     assert calls.freed == [[17]]
-    assert worker._sequences_with_gpu_kv == set()
+    assert residency == set()
     assert seq.gpu_pages_allocated == 0
     assert calls.barriers == 1
 
@@ -498,9 +494,7 @@ def test_prefill_selection_groups_candidates_before_requiring_a_group():
     the group their head-sharded KDA state already lives on.
     """
     # R2: _prepare_prefill_batch's body lives on PrefillEngine.
-    from tests.worker_method_source import prefill_engine_method_node
-
-    method = prefill_engine_method_node("_prepare_prefill_batch")
+    method = _prefill_engine_method_node("_prepare_prefill_batch")
     assign_line = selection_line = None
     for node in ast.walk(method):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

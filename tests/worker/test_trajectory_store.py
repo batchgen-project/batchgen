@@ -15,9 +15,10 @@ from batchgen.prefix_reuse.trajectory_commit import (
 from batchgen.query_book import QueryBook
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.trajectory_store import TrajectoryStore
-
-
-from tests.worker_method_source import load_worker_shaped_methods
+from tests.kv_capacity_source import (
+    SOURCE as KV_CAPACITY_SOURCE,
+    method_node as kv_method_node,
+)
 
 
 def _worker_method_from_source(name):
@@ -422,36 +423,42 @@ def test_rollback_reservations_store_state_is_idempotent_committer_is_not():
 	assert calls == [{"sequence_id": 4}, {"sequence_id": 4}]
 
 
-# A5: the real worker release seam preserves all five externally visible calls.
+# A5: the real KV capacity release seam preserves all five externally visible calls.
 def test_release_seam_call_order():
 	events = []
-	worker = SimpleNamespace()
-	worker.enable_prefix_cache = True
-	worker.rank = 2
-	worker._traj = SimpleNamespace(
-		release_attachments=lambda ids, *, rank: events.append(("trajectory", list(ids), rank)),
-		rollback_reservations=lambda ids, *, rank: events.append(("rollback", list(ids), rank)),
-	)
-	worker._release_pool_segment_refs = lambda gid: events.append("pool")
 
 	class Prefix(PrefixReuseState):
 		def pop_state(self, global_id):
 			events.append("prefix-pop")
 			return super().pop_state(global_id)
 
-	worker._prefix = Prefix()
-	worker._prefix.prefix_sequence_states[7] = SimpleNamespace(
+	prefix = Prefix()
+	prefix.prefix_sequence_states[7] = SimpleNamespace(
 		commit_attachment_handles=("commit",), attachment_handle="active"
 	)
-	worker.prefix_cache_coordinator = SimpleNamespace(
-		release_attachment=lambda handle: events.append(("coordinator", handle))
+	ctx = SimpleNamespace(
+		facts=SimpleNamespace(enable_prefix_cache=True, rank=2),
+		sched=SimpleNamespace(
+			trajectories=SimpleNamespace(
+				release_attachments=lambda ids, *, rank: events.append(("trajectory", list(ids), rank)),
+				rollback_reservations=lambda ids, *, rank: events.append(("rollback", list(ids), rank)),
+			),
+			prefix=prefix,
+		),
+		prefix_coordinator=SimpleNamespace(
+			release_attachment=lambda handle: events.append(("coordinator", handle))
+		),
 	)
-	# The body lives in the KV capacity engine and takes the decode context;
-	# it is compiled here in the worker's shape.
-	release = load_worker_shaped_methods(
-		["_release_prefix_cache_attachments"], {"Sequence": Sequence}
-	)["_release_prefix_cache_attachments"]
-	release(worker, [7])
+	node = kv_method_node("_release_prefix_cache_attachments")
+	ns = {"Sequence": Sequence}
+	exec(
+		compile(ast.Module(body=[node], type_ignores=[]), str(KV_CAPACITY_SOURCE), "exec"),
+		ns,
+	)
+	engine = SimpleNamespace(
+		_release_pool_segment_refs=lambda _ctx, gid: events.append("pool")
+	)
+	ns["_release_prefix_cache_attachments"](engine, ctx, [7])
 	assert events == [
 		("trajectory", [7], 2),
 		("rollback", [7], 2),
@@ -480,27 +487,26 @@ def test_follower_trajectory_state_unavailable_raises(monkeypatch):
 	# Constructed the way the worker constructs it: the owner is injected.
 	store = TrajectoryStore(recurrent_state_owner=lambda: KimiLinearKDAWrapper)
 	store.trajectory_mirrored_restores = {9: {}}
-	worker = SimpleNamespace()
-	worker._traj = store
-	worker.rank = 1
-	worker.prefix_cache_runtime_config = SimpleNamespace()
-	worker._trajectory_group_geometry = lambda: (2, 1, False)
-	worker._trajectory_record_unit_count = lambda: 2
-	worker._host_views_by_group = lambda: {}
-	worker._host_views_provider = lambda: (lambda: {})
-	worker._prefix = SimpleNamespace(next_pool_segment_sid=lambda: -1, prefix_sequence_states={})
-	worker._local_to_uuid_map = {}
-	worker.global_batch = None
-	worker._get_trajectory_restorer = lambda: None
-	worker._next_pool_segment_sid = lambda: -1
-	worker._get_trajectory_frontier_committer = MethodType(
-		_worker_method_from_source("_get_trajectory_frontier_committer"), worker
-	)
 	with pytest.raises(
 		TrajectoryStateUnavailable,
 		match="prefix_trajectory_commit needs a live KDA state pool; this deployment has none",
 	):
-		_worker_method_from_source("_restore_mirrored_trajectory_units")(worker, [])
+		committer = store.build_committer(
+			rank=1,
+			runtime=SimpleNamespace(),
+			group_geometry=(2, 1, False),
+			unit_count=2,
+			host_views_provider=lambda: {},
+			next_pseudo_sid=lambda: -1,
+		)
+		store.restore_mirrored_units(
+			[],
+			local_to_uuid={},
+			global_batch=None,
+			prefix_states={},
+			rank=1,
+			committer=committer,
+		)
 
 
 # A3: the migrated re-entry writer keeps the old QueryBook turn ledger.

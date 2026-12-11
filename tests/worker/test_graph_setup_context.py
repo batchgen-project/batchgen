@@ -17,7 +17,6 @@ from batchgen.sequence import SequenceStatus
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.step_observability_engine import StepObservabilityEngine
-from tests.worker_method_source import load_worker_methods
 
 
 def _harness(monkeypatch, *, probe_requested=True, failure=None, prior_probe=None):
