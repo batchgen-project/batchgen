@@ -525,6 +525,120 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
         wrapper.forward_verify(hidden, ctx)
 
 
+def test_sparse_verify_masks_sentinel_and_future_carried_topk_and_fails_on_unmapped_page(
+    model_ns, monkeypatch,
+):
+    """Carried MTP top-k crossing the topk width must mask -1/future entries and pack valid prefix."""
+    class WrapperBase(nn.Module):
+        @staticmethod
+        def current_phase_state():
+            return NS(host_paged_kv_worker_view_aux=NS(is_page_split=True))
+
+    ns = dict(torch=torch, nn=nn, AttnWrapperBase=WrapperBase)
+    load_classes("wrappers.py", {"GLM5AttnWrapper"}, ns,
+                 {"forward_verify", "_project_dsa_attn_heads", "_indexer_applies_hadamard"})
+    config = tiny_config()
+    attn = model_ns["Glm5MLA"](config, 78, reuse_topk=True)
+    attn.indexer = None
+    attn.rotary_emb = lambda *a, **kw: (None, None)
+    ns["absorb_out"] = lambda x, weights: x
+    install(monkeypatch, "batchgen.attention.dsa.glm5_decode_selector",
+            _q_b_wq_b_merged_operand=lambda wrapper: None,
+            _absorb_q_nope=lambda wrapper, q: torch.zeros(q.shape[0], 2, 3))
+    install(monkeypatch, "batchgen.attention.mla.fa3_backend", act_quant=lambda x: (x, None))
+    install(monkeypatch, "batchgen.gemm.w8a8_deepgemm",
+            w8a8_deepgemm=lambda x, xs, w, ws: torch.nn.functional.linear(x, w))
+    install(monkeypatch, "batchgen.attention.mla.fused_rmsnorm_rope",
+            fused_rmsnorm_rope_with_q_native=lambda compressed, *a, **kw: compressed)
+    install(monkeypatch, "batchgen.attention.dsa.aux_indexer_k_writer",
+            write_aux_indexer_k=lambda **kw: None)
+
+    class Manager:
+        config = NS(page_size_tokens=64)
+
+        def __init__(self, pages_per_row):
+            self.table = torch.arange(2 * pages_per_row, dtype=torch.int32).reshape(2, pages_per_row)
+            self.cache = torch.zeros(2 * pages_per_row, 64, 1, 5)
+
+        def get_layer_kv_with_page_table(self, idx):
+            return self.cache, None, self.table
+
+        def update_layer_decode_tokens(self, *args, **kwargs):
+            pass
+
+    observed = []
+
+    def sparse(q_pe, q_latent, blocked_k, token_rows, lengths, scale):
+        observed.append((token_rows.clone(), lengths.clone()))
+        return torch.zeros_like(q_latent)
+
+    install(monkeypatch, "batchgen.attention.mla.sparse_dispatch", sparse_mla_decode=sparse)
+    wrapper = ns["GLM5AttnWrapper"]()
+    wrapper.module, wrapper.layer_idx, wrapper.persistent = attn, 78, True
+    wrapper._indexer_cuda_weights = wrapper._indexer_cuda_module = wrapper._fp8_absorb_weights = object()
+    wrapper.weight_dequant_scale = {f"{name}.weight_scale_inv": None
+                                   for name in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj")}
+
+    # Two rows with cache_seqlens > topk width (width=4):
+    # row 0 (len=64, 1 page): carried topk has a -1 sentinel and a causal-future index >= 64 (page 1 >= table.shape[1]).
+    # row 1 (len=63, 1 page): carried topk has -1 in the middle and valid entries after it.
+    primary = Manager(pages_per_row=1)
+    ctx = Glm5VerifyContext.build(
+        cache_seqlens=torch.tensor([64, 63], dtype=torch.int32),
+        tokens_per_sequence=1,
+        primary_slot_indices=torch.tensor([0, 1], dtype=torch.int32),
+        aux_slot_indices=torch.tensor([0, 1], dtype=torch.int32),
+        primary_manager=primary,
+        aux_manager=None,
+        max_seqlen=128,
+    )
+    ctx.topk_indices = torch.tensor(
+        [
+            [0, 64, 5, -1],   # 64 is causal-future (>= 64, page 1 OOB); -1 is sentinel
+            [1, -1, 62, 63],  # -1 is sentinel in middle; 63 is causal-future (>= 63)
+        ],
+        dtype=torch.int32,
+    )
+    hidden = torch.randn(2, 1, 8)
+    out = wrapper.forward_verify(hidden, ctx)
+    assert out.shape == hidden.shape
+    token_rows, lengths = observed[-1]
+    assert lengths.tolist() == [2, 2]
+    # Row 0 uses page 0 -> physical rows 0, 5 then -1, -1
+    assert token_rows[0].tolist() == [0, 5, -1, -1]
+    # Row 1 uses page 1 (offset 64) -> physical rows 65, 126 then -1, -1
+    assert token_rows[1].tolist() == [65, 126, -1, -1]
+
+    # Fail-closed when a valid in-range logical token exceeds the page table width.
+    ctx_oob = Glm5VerifyContext.build(
+        cache_seqlens=torch.tensor([65, 65], dtype=torch.int32),
+        tokens_per_sequence=1,
+        primary_slot_indices=torch.tensor([0, 1], dtype=torch.int32),
+        aux_slot_indices=torch.tensor([0, 1], dtype=torch.int32),
+        primary_manager=primary,
+        aux_manager=None,
+        max_seqlen=128,
+    )
+    ctx_oob.topk_indices = torch.tensor([[0, 64, 1, 2], [0, 1, 2, 3]], dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="exceeds page table"):
+        wrapper.forward_verify(hidden, ctx_oob)
+
+    # Fail-closed when a valid entry resolves to an unmapped page (-1).
+    primary.table[0, 0] = -1
+    ctx_unmapped = Glm5VerifyContext.build(
+        cache_seqlens=torch.tensor([64, 63], dtype=torch.int32),
+        tokens_per_sequence=1,
+        primary_slot_indices=torch.tensor([0, 1], dtype=torch.int32),
+        aux_slot_indices=torch.tensor([0, 1], dtype=torch.int32),
+        primary_manager=primary,
+        aux_manager=None,
+        max_seqlen=128,
+    )
+    ctx_unmapped.topk_indices = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="not resident"):
+        wrapper.forward_verify(hidden, ctx_unmapped)
+
+
 @pytest.mark.parametrize("fused", [False, True])
 def test_mtp_preallocated_experts_alias_only_rank_shard(model_ns, fused):
     ns = dict(torch=torch)
