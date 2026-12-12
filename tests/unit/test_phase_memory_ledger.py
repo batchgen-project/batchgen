@@ -141,11 +141,10 @@ def test_both_configure_steps_report_after_staging():
         "self._step_observability_engine._log_phase_memory_ledger",
         arg_index=1,
     )
-    # The prefill configure lives on PrefillEngine; the worker hands the
-    # ledger down as the `log_phase_memory_ledger` collaborator.
+    # Prefill uses the bound observer and supplies the decode context first.
     assert "after_configure_prefill" in _ledger_labels(
         PREFILL_ENGINE, "PrefillEngine", "_config_prefill_for_batch",
-        "log_phase_memory_ledger",
+        "self._obs._log_phase_memory_ledger", arg_index=1,
     )
 
 

@@ -1,6 +1,11 @@
-"""Pure, CPU-importable host/GPU KV profile data contracts and immutable catalog.
+"""Host and GPU KV profiles and their immutable catalog.
 
-This module sits in cross-cutting layer X and imports neither ``torch`` nor
+Responsibility: Validate primary and auxiliary KV profiles and bind their catalog at startup.
+Owns: The process-wide catalog binding.
+Depends on: Model identity and alias resolution.
+Out of scope: Declaring model profiles or allocating KV pages.
+
+This module imports neither ``torch`` nor
 native extensions. Model-layer modules declare immutable ``HostKVCatalogEntry``
 records; process startup wires the validated ``HostKVCatalog`` once via
 ``batchgen.composition_root.ensure_kv_catalog_initialized()``.

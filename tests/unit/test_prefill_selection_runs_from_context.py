@@ -5,22 +5,16 @@ file EXECUTES them from a hand-built ``PrefillPhaseContext`` — a real
 ``SequenceBatch`` pool, a real ``SequenceTable``, a real ``TrajectoryStore``
 and a real ``PrefixReuseState`` — with no stand-in worker object anywhere.
 
-Two prefill-admission methods stayed on the worker
-(``_reject_unsatisfiable_prefill_requests``: its final capacity publication is
-gated on a condition its return value does not carry;
-``_prefill_admission_guard_state``: a two-line pure read). Their branches are
-still CPU-only — the GPU acceptance legs run with the prefix cache off and
-ample host memory — so this file executes them too, compiled from the real
-worker source (``load_worker_methods``) onto a recording stub, exactly like
-the other worker-method CPU tests.
+The tests also exercise admission guard snapshots and request rejection
+through PrefillPolicy using recording collaborators.
 
 Covered, one test each:
 
 * ``_prefill_candidate_digest``: deterministic, ORDER-sensitive, and
   field-sensitive on a field the selection request reads;
-* ``_prefill_admission_guard_state``: ``None`` stays ``None``; a snapshot has
+* ``PrefillPolicy.guard_state``: ``None`` stays ``None``; a snapshot has
   the reservation outcome appended;
-* ``_reject_unsatisfiable_prefill_requests``: fits (incl. exactly-fitting),
+* ``PrefillPolicy.reject_unsatisfiable_requests``: fits (incl. exactly-fitting),
   EVICTED exemption, unknown pool total, the full rank-0 rejection (error
   completion, trajectory release, QueryBook unbind, pool removal, capacity
   publication), the non-zero rank, the missing-sequence row and the absent
@@ -31,8 +25,8 @@ Covered, one test each:
 
 Plus the source-level contract: the moved helpers take ``ctx`` first and
 never reference a worker; ``PrefillPhaseContext`` carries no callable field;
-the wave binds both helpers to the same context and resolves shared-prefix
-segments before taking the candidate snapshot.
+the worker binds the prefill context for both helpers and selection
+resolves shared-prefix segments before recording credit and walking candidates.
 """
 
 from __future__ import annotations
@@ -543,17 +537,23 @@ def test_moved_helpers_take_the_context_and_the_worker_only_wires_them():
             f"{name} is stateless and holds no worker"
         )
 
-    wave = _class_method(worker, "BatchGenWorker", "_run_prefill_wave_prepare")
-    bindings = {
-        ast.unparse(node.args[0]): node
-        for node in ast.walk(wave)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "functools.partial" and node.args
-    }
-    digest = bindings["_prefill_selection_mod._prefill_candidate_digest"]
-    assert ast.unparse(digest.args[1]) == "prefill_ctx"
-    request = bindings["_make_prefill_selection_request_for_wave"]
-    assert any(kw.arg == "prefill_ctx" and ast.unparse(kw.value) == "prefill_ctx"
-               for kw in request.keywords)
+    prepare = _class_method(worker, "BatchGenWorker", "_run_prefill_wave_prepare")
+    (batch,) = [
+        node for node in ast.walk(prepare)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "self._prefill_engine._prepare_prefill_batch"
+    ]
+    bindings = {kw.arg: kw.value for kw in batch.keywords}
+    assert ast.unparse(bindings["prefill_ctx"]) == "prefill_ctx"
+    assert ast.unparse(bindings["decode_ctx"]) == "decode_ctx"
+    engine = _ROOT / "batchgen" / "worker" / "prefill_engine.py"
+    method = _class_method(engine, "PrefillEngine", "_prepare_prefill_batch")
+    (digest,) = [
+        node for node in ast.walk(method)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_prefill_candidate_digest"
+    ]
+    assert [ast.unparse(arg) for arg in digest.args] == ["prefill_ctx", "all_candidates"]
+    assert {kw.arg: ast.unparse(kw.value) for kw in digest.keywords}["pool"] == "global_batch"
 
 
 def test_the_context_carries_state_only_never_a_callable():
@@ -570,22 +570,37 @@ def test_the_context_carries_state_only_never_a_callable():
         )
 
 
-def test_selection_resolves_segments_before_credit_and_candidate_snapshot():
-    worker = _ROOT / "batchgen" / "batchgen_worker.py"
-    delegator = _module_function(worker, "_make_prefill_selection_request_for_wave")
+def test_selection_resolves_segments_before_credit_and_candidate_walk():
+    engine = _ROOT / "batchgen" / "worker" / "prefill_engine.py"
+    delegator = _class_method(engine, "PrefillEngine", "_prepare_prefill_batch")
     (module_call,) = [
         node for node in ast.walk(delegator)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "_prefill_selection_mod._make_prefill_selection_request"
+        and ast.unparse(node.func) == "_make_prefill_selection_request"
     ]
     assert [ast.unparse(arg) for arg in module_call.args[:3]] == [
         "prefill_ctx", "all_candidates", "None",
     ]
+
     module = _ROOT / "batchgen" / "worker" / "admission" / "prefill_selection.py"
     helper = _module_function(module, "_make_prefill_selection_request")
-    calls = {ast.unparse(n.func): n.lineno for n in ast.walk(helper) if isinstance(n, ast.Call)}
-    assert (calls["resolved_prefix.admission_shared_prefix_segments"]
-            < calls["resolved_prefix.note_wave_credit"] < calls["PrefillCandidate"])
+    (resolve,) = [
+        node for node in helper.body
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "shared_segments is None"
+    ]
+    (assign,) = resolve.body
+    assert ast.unparse(assign.targets[0]) == "shared_segments"
+    assert ast.unparse(assign.value.func) == "resolved_prefix.admission_shared_prefix_segments"
+    (credit,) = [
+        node for node in ast.walk(helper)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "resolved_prefix.note_wave_credit"
+    ]
+    (walk,) = [
+        node for node in helper.body
+        if isinstance(node, ast.For) and ast.unparse(node.iter) == "all_candidates"
+    ]
+    assert resolve.lineno < credit.lineno < walk.lineno
 
 
 def test_selection_request_resolves_shared_segments_directly_from_owners():

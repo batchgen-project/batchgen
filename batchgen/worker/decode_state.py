@@ -1,8 +1,9 @@
-"""Owned decode round-scoped loop, metadata, counters, and staging state.
+"""Rank-local decode state for one round.
 
-``DecodeRuntimeState`` exclusively owns the 24 round-scoped decode loop,
-metadata, counter, and staging buffers formerly scattered on ``BatchGenWorker``.
-It is a round-lifetime state owner collaborating with decode engines.
+Responsibility: Track rank-local batch dimensions, replay metadata and progress for a decode round.
+Owns: Counters, rank counts, staging buffers and event, logprob histories and profile state.
+Depends on: Step counters, token histories and caller-provided staging data.
+Out of scope: Executing model forwards or performing rank collectives.
 """
 
 from __future__ import annotations

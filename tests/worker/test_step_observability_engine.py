@@ -228,7 +228,9 @@ def test_direct_call_sites_resolve_declared_values():
     src = WORKER.read_text()
     assert "phase_mem_switch_index=self._phase_runtime.phase_mem_switch_index" in src
     assert "decode_model=self.model" in src
-    assert "graph_state=self._graph" in src
+    assert "warn_span=self._step_observability_engine._warn_decode_graph_span_exceeded" in src
+    graph = ENGINE.with_name("graph_runtime.py").read_text()
+    assert "warn_span(decode_ctx, step_max_seqlen, span, graph_state=self)" in graph
     assert "persistent_phase=self._persistent_phase_enabled()" in src
 
 

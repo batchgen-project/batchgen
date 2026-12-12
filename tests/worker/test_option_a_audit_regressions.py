@@ -462,7 +462,10 @@ def test_config_prefill_for_batch_direct_mirror_uses_decode_group_size_and_conte
     parallel_manager = SimpleNamespace(admit=Mock())
     phase_rt = PhaseRuntime()
     phase_rt.update_phase_state(live_phase_key="prefill-key")
-    traj = SimpleNamespace(reset_pass_mirror=Mock())
+    traj = SimpleNamespace(
+        reset_pass_mirror=Mock(), host_views_by_group=Mock(return_value={0: "host"}),
+        get_or_build_committer=Mock(), adopt_mirrored_arenas=Mock(),
+    )
 
     engine = PrefillEngine(
         config=PrefillDeploymentConfig(enable_prefix_cache=True, torch_device="cpu"),
@@ -482,25 +485,24 @@ def test_config_prefill_for_batch_direct_mirror_uses_decode_group_size_and_conte
         query_book={},
     )
 
+    engine.bind_runtime(
+        async_dma=SimpleNamespace(pending_kv_append_tasks=()), model_context_length=16384,
+    )
+    monkeypatch.setattr("batchgen.worker.prefill_engine.bind_query_book_slot", Mock(return_value=0))
     engine._config_prefill_for_batch(
         ["u1"],
         token_cap=64,
         attn_group_size=1,  # DP prefill while decode serve-group is 2
         assign_decode_dp_groups=Mock(),
-        bind_local_sequence_to_query_book=Mock(return_value=0),
+        decode_ctx=None,
         check_local_binding_matches_group=Mock(),
         desired_phase_key=Mock(return_value="prefill-key"),
         install_prefill_weight_copy_pipeline=Mock(),
-        log_phase_memory_ledger=Mock(),
-        log_prefill_entry_hbm=Mock(),
         owns_local_sequence=Mock(return_value=True),
         persistent_phase_enabled=Mock(return_value=True),
         request_phase_instance_reuse=Mock(),
-        sync_prefill_moe_rank_counts=Mock(),
         trajectory_commit_requested=Mock(return_value=True),
         transition_phase=Mock(return_value=(False, True)),
-        wait_pending_kv_append_tasks=Mock(),
-        mirror_group_host_kv=None,
     )
 
     assert captured["group_size"] == 2
@@ -509,6 +511,12 @@ def test_config_prefill_for_batch_direct_mirror_uses_decode_group_size_and_conte
     assert captured["core_engine"] is core_engine
     assert captured["parallel_manager"] is parallel_manager
     assert captured["model_context_length"] == 16384
+    assert captured["host_views"] == {0: "host"}
+    arenas = {3: object()}
+    captured["adopt_mirrored_trajectory_arenas"](arenas)
+    traj.adopt_mirrored_arenas.assert_called_once_with(
+        arenas, committer=traj.get_or_build_committer.return_value,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -689,12 +697,15 @@ def test_prefill_prepacked_pool_handles_preconstructed_pool_wave_without_typeerr
     )
 
     appended = []
+    engine.bind_runtime(
+        select_tokens=lambda logits, seqs, **kw: torch.tensor([42], dtype=torch.int64),
+        decode_state=SimpleNamespace(batch_logprobs=None),
+    )
+    engine.traj_store.append_token_for_seq = lambda seq, tok, **kw: appended.append((seq.uuid, tok))
     out = engine._prefill_prepacked_pool(
         [0],
         feed_watchdog=lambda: None,
-        select_tokens=lambda logits, seqs: torch.tensor([42], dtype=torch.int64),
-        append_trajectory_token=lambda seq, tok: appended.append((seq.uuid, tok)),
-        should_stop_at_eos=lambda tok, seq: False,
+        completion_ctx=SimpleNamespace(eos_token_ids=set()),
     )
 
     assert out.tolist() == [42]
@@ -707,7 +718,7 @@ def test_prefill_prepacked_pool_handles_preconstructed_pool_wave_without_typeerr
 
 
 def test_worker_wiring_uses_step_obs_prefix_fields_and_positional_sync_adapters():
-    """Pin the 4 worker-level partial bindings fixed from the 2996L wiring audit."""
+    """Pin prefill collaborators and the positional adapters used by decode."""
     import ast
     from pathlib import Path
 
@@ -719,7 +730,9 @@ def test_worker_wiring_uses_step_obs_prefix_fields_and_positional_sync_adapters(
 
     # P0-1: prefix_host_resource_fields lives on StepObservabilityEngine, not KVCapacityEngine.
     assert "self._kv_capacity_engine._prefix_host_resource_fields" not in src
-    assert "self._step_observability_engine._prefix_host_resource_fields" in src
+    prefill = (worker_path.parent / "worker" / "prefill_engine.py").read_text()
+    assert "self._obs._prefix_host_resource_fields(decode_ctx)" in prefill
+    assert "self._kv_engine._prefix_host_resource_fields" not in prefill
 
     # P0-2 / P0-3: decode wave sync partials must bind positional adapters, not keyword-only methods.
     assert "self._rank_sync_engine._sync_decode_uuids_tensor" not in src
@@ -727,10 +740,9 @@ def test_worker_wiring_uses_step_obs_prefix_fields_and_positional_sync_adapters(
     assert "functools.partial(_sync_decode_uuids_tensor, self._rank_sync_engine, sync_ctx)" in src
     assert "functools.partial(_sync_completion_status_tensor, self._rank_sync_engine, sync_ctx)" in src
 
-    # P1-4: prefill wave config must bind the positional _sync_prefill_moe_rank_counts adapter.
-    assert "functools.partial(\n                self._rank_sync_engine.sync_prefill_moe_rank_counts" not in src
-    assert "functools.partial(self._rank_sync_engine.sync_prefill_moe_rank_counts" not in src
-    assert "functools.partial(\n                _sync_prefill_moe_rank_counts, self._rank_sync_engine" in src
+    # Prefill forwards the token count by keyword to the bound rank synchronizer.
+    assert "self._rank_sync.sync_prefill_moe_rank_counts(" in prefill
+    assert "local_token_count=local_token_count" in prefill
 
     # Verify the two positional adapters exist at module level and forward keyword-only decode_uuids.
     top_funcs = {
@@ -738,7 +750,7 @@ def test_worker_wiring_uses_step_obs_prefix_fields_and_positional_sync_adapters(
     }
     assert "_sync_decode_uuids_tensor" in top_funcs
     assert "_sync_completion_status_tensor" in top_funcs
-    assert "_sync_prefill_moe_rank_counts" in top_funcs
+    assert "_sync_prefill_moe_rank_counts" not in top_funcs
 
 
 def test_shutdown_worker_runtime_drops_owner_refs_before_weights_storage():

@@ -127,7 +127,7 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
     namespace.update(torch=torch, logging=logging, os=os, time=time,
                      DualHostKVCoordinator=NS(from_budget=lambda **kw: None),
                      build_host_kv_config=lambda **kw: NS(page_size_tokens=64),
-                     DEBUG_KEY_REGISTRY=NS(from_wire=lambda _: NS(to_wire=lambda: {'values': {}})))
+                     get_debug_key_registry=lambda: NS(from_wire=lambda _: NS(to_wire=lambda: {'values': {}})))
     import sys
 
     import batchgen.prefix_reuse.config as prefix
@@ -2593,9 +2593,9 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
             passed = kv._check_host_kv_watermark_trigger.call_args.kwargs
             assert passed['device'] == worker.torch_device
             assert all(passed[key] is value for key, value in hooks.items())
-            for name in ('_get_host_kv_utilization', '_credit_reclaimable_prefix_pages'):
-                assert passed[name].func is getattr(kv, name)
-                assert passed[name].args == (decode_ctx,)
+            assert passed['ctx'] is decode_ctx
+            assert '_get_host_kv_utilization' not in passed
+            assert '_credit_reclaimable_prefix_pages' not in passed
     else:
         worker._poll_admissions.assert_not_called()
         kv._put_sequences_on_hold.assert_not_called()

@@ -1,7 +1,7 @@
-"""Direct CPU tests for Stage 3 Wave 2 Slice 5 (round-owned DMA & quiesce).
+"""Direct CPU tests for round-owned DMA and quiesce.
 
 Verifies:
-1. K15 4-element MODULE_CONTRACT on async_dma_channel (state_lifetime == 'round').
+1. Four-element MODULE_CONTRACT on async_dma_channel (state_lifetime == 'round').
 2. RankSyncEngine has zero references to wait_pending_kv_append_tasks or
    KVCapacityEngine (RankSync <-> KV responsibility cycle eliminated).
 3. DecodeRoundAsyncChannel owns pending DMA and exposes immutable snapshots.
@@ -32,13 +32,14 @@ ASYNC_DMA = ROOT / "batchgen" / "worker" / "async_dma_channel.py"
 RANK_SYNC = ROOT / "batchgen" / "worker" / "rank_sync_engine.py"
 
 
-def test_async_dma_channel_declares_k15_round_contract():
+def test_async_dma_channel_declares_round_contract():
     contract = async_dma_channel.MODULE_CONTRACT
     assert isinstance(contract["purpose"], str) and contract["purpose"].strip()
     assert contract["state_lifetime"] == "round"
     assert "DecodeRoundAsyncChannel._pending_kv_append_tasks" in contract["owned_mutable_state"]
     assert "DecodeRoundAsyncChannel._pending_async_load_task" in contract["owned_mutable_state"]
-    assert "batchgen.worker.rank_sync_engine" in contract["allowed_collaborators"]
+    assert "batchgen.worker.quiesce_types" in contract["allowed_collaborators"]
+    assert "batchgen.worker.rank_sync_engine" not in contract["allowed_collaborators"]
 
 
 def test_rank_sync_engine_has_no_kv_drain_dependency():
@@ -145,6 +146,15 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
             ready()
             return self._results.pop(0)
 
+    channel = DecodeRoundAsyncChannel()
+    context = object()
+
+    def wait(ctx, *, async_dma, **kw):
+        assert ctx is context
+        assert async_dma is channel
+        events.append(("append_wait", kw))
+
+    engine = SimpleNamespace(_wait_pending_kv_append_tasks=wait)
     append_task = SimpleNamespace(done=lambda: True)
     load_task = SimpleNamespace(
         done=lambda: True,
@@ -156,7 +166,7 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
         torch_device="cpu",
         pending_kv_append_tasks=[append_task],
         pending_async_task=load_task,
-        wait_pending_kv_append_tasks=lambda **kw: events.append(("append_wait", kw)),
+        kv_engine=engine, decode_ctx=context, async_dma=channel,
         disable_decode_watchdog=lambda: events.append("watchdog_off"),
         take_deferred_wait_errors=tuple,
     )
@@ -168,6 +178,7 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
     ]
 
     # When any probe times out, zero blocking waits run and self-exit is required.
+    events.clear()
     timeout_events = []
     outcome_timeout = quiesce_decode_for_cohort_shutdown(
         _FakeRankSync([False]),
@@ -178,10 +189,11 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
             done=lambda: False,
             wait=lambda: timeout_events.append("must_not_wait"),
         ),
-        wait_pending_kv_append_tasks=lambda **kw: timeout_events.append("must_not_wait"),
+        kv_engine=engine, decode_ctx=context, async_dma=channel,
         disable_decode_watchdog=lambda: timeout_events.append("watchdog_off"),
         take_deferred_wait_errors=tuple,
     )
+    assert events == []
     assert outcome_timeout.self_exit_required is True
     assert timeout_events == ["watchdog_off"]
 

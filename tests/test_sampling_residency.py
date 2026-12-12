@@ -55,7 +55,6 @@ from batchgen.worker.sampling_residency import (
     resolve_sampling_values,
     sampling_params_present,
     select_tokens,
-    select_tokens_resident,
 )
 from batchgen.worker.sequence_table import SequenceTable
 
@@ -115,26 +114,6 @@ class FakeWorker:
     def _decode_batch_all_greedy(self, batch_sequences: list) -> bool:
         return batch_all_greedy(resolve_sampling_values(batch_sequences)[0])
 
-    def _select_tokens_resident(
-        self, logits: torch.Tensor, batch_sequences: list, residency,
-        batch_rows: list, sample_tokens_fn,
-    ) -> torch.Tensor:
-        selected, logged = select_tokens_resident(
-            logits,
-            batch_sequences,
-            residency,
-            batch_rows,
-            sample_tokens_fn,
-            membership_epoch=self.global_batch.composition_epoch,
-            row_epoch=self._decode_row_epoch,
-            verify=self._decode_assert,
-            rank=self.rank,
-            logged_sampling=self._decode_state.logged_sampling,
-        )
-        if logged:
-            self._decode_state.update_counters(logged_sampling=True)
-        return selected
-
     def _select_tokens(
         self,
         logits: torch.Tensor,
@@ -158,7 +137,9 @@ class FakeWorker:
             decode_batch_all_greedy=self._decode_batch_all_greedy,
             build_sampling_tensors=self._build_sampling_tensors,
             logged_sampling=self._decode_state.logged_sampling,
-            select_tokens_resident_fn=self._select_tokens_resident,
+            membership_epoch=self.global_batch.composition_epoch,
+            row_epoch=self._decode_row_epoch,
+            verify=self._decode_assert,
         )
         if logged:
             self._decode_state.update_counters(logged_sampling=True)
@@ -522,7 +503,7 @@ def test_verification_also_catches_params_appearing_on_a_no_params_batch():
 
 
 def test_decode_assert_drives_verification_from_the_worker():
-    """`_select_tokens_resident` must pass the flag through, not ignore it."""
+    """`select_tokens` must pass the flag through, not ignore it."""
     worker_off = FakeWorker(_worker_methods(decode_assert=False))
     worker_on = FakeWorker(_worker_methods(decode_assert=True))
     params = {"temperature": 1.0, "top_p": 0.9}

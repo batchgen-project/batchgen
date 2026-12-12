@@ -91,7 +91,8 @@ def test_each_driver_calls_the_pass_exactly_once_and_keeps_no_epilogue(driver):
         for n in ast.walk(fn)
         if isinstance(n, ast.Attribute) and n.attr == "lm_head"
     ]
-    assert _calls_of(fn, "select_tokens")
+    assert _calls_of(fn, "_select_prefill_tokens")
+    assert _calls_of(_engine_functions()["_select_prefill_tokens"], "_select_tokens")
 
 
 def test_the_drivers_hand_the_pass_their_own_seams():

@@ -16,7 +16,6 @@ from types import SimpleNamespace
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 WORKER_MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
@@ -320,7 +319,7 @@ def test_server_holds_the_run_lock_shared_from_prepare_runtime_dir(tmp_path):
 def test_worker_joins_the_run_lock_right_after_die_with_parent():
     source = WORKER_MAIN_LOOP.read_text()
 
-    assert "from batchgen.server.runtime_locks import hold_run_lock" in source
+    assert "from batchgen.contracts.run_lock import hold_run_lock" in source
     # The worker opens the run lock inside the runtime dir it is given.
     assert "_run_lock_file = hold_run_lock(args.runtime_dir)" in source
     assert "\tglobal _run_lock_file" in source

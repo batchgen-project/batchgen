@@ -16,14 +16,19 @@
 #  limitations under the license.                                               #
 # ---------------------------------------------------------------------------- #
 
-"""Required model-owned lifecycle hooks and predicates (Phase E2-a).
+"""Required model lifecycle hooks and predicates.
+
+Responsibility: Check that model managers implement the required synchronous hooks at startup.
+Owns: None (stateless).
+Depends on: Python signature and function inspection.
+Out of scope: Implementing model behavior or dispatching worker calls.
 
 Every registered parallel strategy manager must explicitly implement every
 hook listed in :data:`MODEL_HOOK_SIGNATURES`. The worker calls these hooks
 unconditionally instead of branching on model family names or probing with
 ``hasattr`` / ``getattr`` fallbacks.
 
-Per K5 / FAIL FAST, :func:`verify_model_hooks` checks every required hook by
+:func:`verify_model_hooks` checks every required hook by
 name and parameter signature at startup so a model missing a hook fails loudly
 before serving rather than silently taking an implicit default.
 """

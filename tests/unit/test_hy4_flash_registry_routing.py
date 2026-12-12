@@ -16,6 +16,12 @@ from batchgen.prefix_reuse.config import (
 )
 
 
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
+
+
 @pytest.mark.parametrize("identifier", [
     "tencent/Hy4-flash",
     "tencent/Hy4-flash-FP8",

@@ -210,14 +210,13 @@ def test_boundary_planner_uses_cpu_snapshot_and_global_allocator_ids():
     engine._gather_host_kv_stats_by_node.return_value = None
     module = leaf('boundary_planner')
     fn = module.BoundaryPlanner.plan
-    fn.__globals__['KVCapacityEngine'] = lambda: engine
     fn.__globals__['_compute_decisions'] = lambda *a: SimpleNamespace(scheduler_error=None, completed_uuids=[], onhold_uuids=[])
     gathered = []
     def gather(out, value):
         out[:] = [value]
         gathered.append(value)
     fn.__globals__['dist'] = SimpleNamespace(all_gather_object=gather, broadcast_object_list=lambda *a, **kw: None)
-    module.BoundaryPlanner().plan(ctx, lambda s: False, 128, [seq.uuid], manager, SimpleNamespace(), 0)
+    module.BoundaryPlanner().plan(ctx, lambda s: False, 128, [seq.uuid], manager, SimpleNamespace(), 0, kv_engine=engine)
     assert gathered[0]['seq_state'][seq.uuid]['exclusive_gpu_pages'] == 1
     assert gathered[0]['seq_state'][seq.uuid]['additional_pages_needed'] == 1
     manager.free_page_count_fast.assert_called_once_with()

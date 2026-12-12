@@ -29,8 +29,7 @@ import pytest
 PHASE_STATE_PATH = (
     pathlib.Path(__file__).resolve().parents[2]
     / "batchgen"
-    / "models"
-    / "wrappers"
+    / "contracts"
     / "phase_state.py"
 )
 

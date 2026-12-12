@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -11,21 +9,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
-
-def _install_native_loader_stub() -> None:
-    if "batchgen.native_loader" in sys.modules:
-        return
-    try:
-        importlib.import_module("batchgen.native_loader")
-    except (ImportError, RuntimeError) as exc:
-        logging.warning("Installing CPU test stub for batchgen.native_loader: %s", exc)
-        stub = types.ModuleType("batchgen.native_loader")
-        stub.core_engine = SimpleNamespace()
-        sys.modules["batchgen.native_loader"] = stub
-
-
-_install_native_loader_stub()
 
 from batchgen.prefix_reuse.config import (
     PrefixKVGroupSemantic,
@@ -41,6 +24,12 @@ from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
+
+
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
 
 
 def _dummy_host_kv_cfg(num_layers: int, k_head_dim: int, elem_bytes: int, page_size: int = 64):
@@ -265,6 +254,7 @@ def test_prefill_prepacked_pool_syncs_resident_ep_and_reads_constructed_pool_bas
     )
     engine = PrefillEngine(
         prefill_state=prefill_state,
+        traj_store=SimpleNamespace(append_token_for_seq=lambda *a, **kw: None),
         seq_table=seq_table,
         rank_ctx=RankContext(
             rank=0, world_size=32, local_rank=0, local_world_size=8, decode_group_size=1
@@ -302,14 +292,20 @@ def test_prefill_prepacked_pool_syncs_resident_ep_and_reads_constructed_pool_bas
             ),
         ),
     ):
+        engine.bind_runtime(
+            select_tokens=lambda logits, seqs, **kw: [torch.tensor(42)],
+            decode_state=SimpleNamespace(batch_logprobs=None),
+            rank_sync=SimpleNamespace(
+                sync_prefill_moe_rank_counts=lambda **kw: sync_calls.append(
+                    (kw["local_token_count"], kw["reason"])
+                )
+            ),
+        )
         out = engine._prefill_prepacked_pool(
             [0],
             feed_watchdog=lambda: None,
-            select_tokens=lambda logits, seqs: [torch.tensor(42)],
-            append_trajectory_token=lambda s, tok: None,
-            should_stop_at_eos=lambda tok, s: False,
+            completion_ctx=SimpleNamespace(eos_token_ids=set()),
             release_recurrent_state_slots=lambda sids: None,
-            sync_prefill_moe_rank_counts=lambda n, reason="": sync_calls.append((n, reason)),
         )
         assert out.tolist() == [42]
         assert sync_calls == [(4, "prefill_pool_chunk_0")]

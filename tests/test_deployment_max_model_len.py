@@ -211,16 +211,19 @@ def test_pool_is_verified_before_allocation_and_recreation_uses_cached_size(monk
     engine = kv_capacity_engine.KVCapacityEngine(kv_state)
     init = engine._init_gpu_kv_with_actual_size
 
-    def allocate(*, gpu_kv_cache_size_gb):
+    def allocate(*, gpu_kv_cache_size_gb, **kwargs):
         calls.append(("allocate", gpu_kv_cache_size_gb))
         return SimpleNamespace(
             is_initialized=True, get_stats=lambda: SimpleNamespace(num_total_pages=100))
 
+    engine._initialize_gpu_kv_manager_fixed_size = allocate
+    engine._remap_reused_kv_pool = lambda **kw: pytest.fail("unexpected remap")
     kwargs = dict(
         rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75, phase="decode",
-        _initialize_gpu_kv_manager_fixed_size=allocate,
+        huggingface_ckpt_name="model",
+        _with_cuda_graph_page_table_capacity=lambda config: config,
+        _bind_gpu_paged_kv_manager=lambda manager: None,
         _verify_deployment_max_model_len=lambda size: calls.append(("verify", size)),
-        _remap_reused_kv_pool=lambda: pytest.fail("unexpected remap"),
     )
     init(**kwargs)
     assert calls == [("verify", 7), ("allocate", 6)]
@@ -270,6 +273,11 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
         engine_config=SimpleNamespace(Basic_Config=SimpleNamespace()),
     )
 
+    engine._host_views_by_group = lambda ctx: {
+        i: SimpleNamespace(get_stats=lambda: SimpleNamespace(num_total_pages=100))
+        for i in (0, 1)
+    }
+
     def method(pool_gb):
         length = engine._verify_deployment_max_model_len(
             pool_gb,
@@ -280,13 +288,8 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
             traj=SimpleNamespace(
                 trajectory_book=SimpleNamespace(page_tokens=64, page_count=100)
             ),
-            _decode_attn_tp_size=lambda: 2,
-            _host_views_by_group=lambda: {
-                i: SimpleNamespace(
-                    get_stats=lambda: SimpleNamespace(num_total_pages=100)
-                )
-                for i in (0, 1)
-            },
+            decode_attn_tp_size=2,
+            ctx=SimpleNamespace(),
         )
         worker.model_context_length = length
         worker.engine_config.Basic_Config.max_model_len = length

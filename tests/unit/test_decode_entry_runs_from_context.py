@@ -216,7 +216,15 @@ def _context(monkeypatch, gpu, *, world_size=1, attn_tp_size=1):
         prefix_runtime=None,
         chunk_sizer=None,
     )
-    return SimpleNamespace(pool=pool, table=table, ctx=ctx, dist=fake_dist)
+    return SimpleNamespace(
+        pool=pool, table=table, ctx=ctx, dist=fake_dist,
+        kv=kv_capacity_engine_module.KVCapacityEngine(),
+    )
+
+
+def test_decode_entry_requires_kv_before_reading_context():
+    with pytest.raises(ValueError, match="requires kv_engine"):
+        DecodeEntry().select(None, 0, kv_engine=None)
 
 
 # --------------------------------------------------------------------------- #
@@ -228,7 +236,7 @@ def test_no_candidates_returns_empty_after_the_capacity_snapshot(monkeypatch):
     gpu = FakeGpuManager()
     h = _context(monkeypatch, gpu)
 
-    assert DecodeEntry().select(h.ctx, 0) == []
+    assert DecodeEntry().select(h.ctx, 0, kv_engine=h.kv) == []
 
     # The collective snapshot is taken BEFORE the empty-candidate return, as
     # on the worker: the snapshot holds the pool mapped and keeps the ranks'
@@ -252,7 +260,7 @@ def test_prefilled_and_onhold_select_in_global_idx_order(monkeypatch):
     _add_seq(h.pool, h.table, "seq-prefilled", 101,
              status=SequenceStatus.PREFILLED, req_pages=2)
 
-    assert DecodeEntry().select(h.ctx, 0) == ["seq-onhold", "seq-prefilled"]
+    assert DecodeEntry().select(h.ctx, 0, kv_engine=h.kv) == ["seq-onhold", "seq-prefilled"]
     assert gpu.snapshots == 1
 
 
@@ -273,7 +281,7 @@ def test_candidate_beyond_free_pages_is_left_out(monkeypatch):
 
     # 2 + 4 > 4 free pages: the middle row is left out; the greedy walk still
     # admits the later row that fits the remaining 2 pages.
-    assert DecodeEntry().select(h.ctx, 0) == ["seq-first", "seq-last"]
+    assert DecodeEntry().select(h.ctx, 0, kv_engine=h.kv) == ["seq-first", "seq-last"]
 
 
 # --------------------------------------------------------------------------- #
@@ -291,7 +299,7 @@ def test_in_decode_without_group_raises_under_tp_decode(monkeypatch):
              decode_dp_group=None)
 
     with pytest.raises(ValueError, match="has no decode_dp_group for"):
-        DecodeEntry().select(h.ctx, 0)
+        DecodeEntry().select(h.ctx, 0, kv_engine=h.kv)
 
 
 # --------------------------------------------------------------------------- #
@@ -331,8 +339,8 @@ def _shared_prefix_harness(monkeypatch, *, world_size=1):
 
 def test_local_shared_runs_are_read_from_the_host_page_ids(monkeypatch):
     h = _shared_prefix_harness(monkeypatch)
-    runs = decode_entry_module._local_decode_shared_prefix_runs(h.ctx, ["a", "b"])
-    # The final writable page stays private even though all four Host
+    runs = decode_entry_module._local_decode_shared_prefix_runs(h.ctx, ["a", "b"], kv_engine=h.kv)
+    # One page of each reservation stays private even though all four Host
     # pages are shared, so three pages are offered per row; the expectation
     # is the pure planner on exactly those tables.
     planned = decode_entry_module.plan_shared_runs({0: [7, 8, 9], 1: [7, 8, 9]})
@@ -347,7 +355,7 @@ def test_local_shared_runs_are_read_from_the_host_page_ids(monkeypatch):
 
 def test_a_single_owned_candidate_has_no_shared_run(monkeypatch):
     h = _shared_prefix_harness(monkeypatch)
-    assert decode_entry_module._local_decode_shared_prefix_runs(h.ctx, ["a"]) == {}
+    assert decode_entry_module._local_decode_shared_prefix_runs(h.ctx, ["a"], kv_engine=h.kv) == {}
     assert h.view.requests == []
 
 
@@ -356,21 +364,21 @@ def test_shared_run_gather_is_skipped_without_the_prefix_cache(monkeypatch):
     off = dataclasses.replace(
         h.ctx, facts=dataclasses.replace(h.ctx.facts, enable_prefix_cache=False)
     )
-    assert decode_entry_module._gather_decode_shared_prefix_segments(off, ["a", "b"]) == {}
+    assert decode_entry_module._gather_decode_shared_prefix_segments(off, ["a", "b"], kv_engine=h.kv) == {}
     assert h.view.requests == [] and h.dist.calls == []
 
 
 def test_shared_run_gather_is_local_on_one_rank_and_collective_on_two(monkeypatch):
     one = _shared_prefix_harness(monkeypatch)
-    local = decode_entry_module._local_decode_shared_prefix_runs(one.ctx, ["a", "b"])
+    local = decode_entry_module._local_decode_shared_prefix_runs(one.ctx, ["a", "b"], kv_engine=one.kv)
     assert decode_entry_module._gather_decode_shared_prefix_segments(
-        one.ctx, ["a", "b"]
+        one.ctx, ["a", "b"], kv_engine=one.kv
     ) == local
     assert "all_gather_object" not in one.dist.calls
 
     two = _shared_prefix_harness(monkeypatch, world_size=2)
     merged = decode_entry_module._gather_decode_shared_prefix_segments(
-        two.ctx, ["a", "b"]
+        two.ctx, ["a", "b"], kv_engine=two.kv
     )
     assert merged == local
     assert two.dist.calls.count("all_gather_object") == 1
@@ -391,8 +399,8 @@ def test_select_passes_the_shared_runs_to_the_pure_selection(monkeypatch):
         decode_entry_module.DecodeScheduler, "select_decode_batch",
         staticmethod(recording),
     )
-    selected = DecodeEntry().select(h.ctx, 0)
-    local = decode_entry_module._local_decode_shared_prefix_runs(h.ctx, ["a", "b"])
+    selected = DecodeEntry().select(h.ctx, 0, kv_engine=h.kv)
+    local = decode_entry_module._local_decode_shared_prefix_runs(h.ctx, ["a", "b"], kv_engine=h.kv)
     assert seen["segments"] == {u: local.get(u, ()) for u in ("a", "b")}
     assert selected == ["a", "b"]
 
@@ -445,6 +453,8 @@ def test_select_runs_from_the_context_and_the_worker_only_wires_it():
     ]
     assert len(select_calls) == 1
     assert ast.unparse(select_calls[0].args[0]) == "self._decode_phase_context()"
+    kwargs = {kw.arg: ast.unparse(kw.value) for kw in select_calls[0].keywords}
+    assert kwargs["kv_engine"] == "self._kv_capacity_engine"
 
 
 def test_decode_entry_accepts_direct_kv_engine_and_rank_ctx(monkeypatch):

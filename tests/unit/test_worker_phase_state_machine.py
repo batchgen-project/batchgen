@@ -13,13 +13,19 @@ from typing import List, Optional, Tuple
 import pytest
 
 from batchgen.config.config import prefill_token_cap_for_mode
-from batchgen.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
-from batchgen.phase_lifecycle import verify_phase_contract
+from batchgen.phase_lifecycle import (
+    PHASES,
+    ExitMode,
+    PhaseEnterContext,
+    PhaseKey,
+    verify_phase_contract,
+)
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill_state import PrefillRuntimeState
-from batchgen.worker.worker_lifecycle_engine import verify_manager_phase_contract
+from batchgen.worker.worker_lifecycle_engine import (
+    verify_manager_phase_contract,
+)
 from tests.kimi_layout_fixture import planned_kimi_layout
-
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
@@ -71,7 +77,7 @@ def _isolated_worker_class():
         type_ignores=[],
     )
     namespace = {
-        "AttnWrapperBase": SimpleNamespace(batchgen_debug=None),
+        "wrapper_phase": SimpleNamespace(batchgen_debug=None),
         "List": List,
         "Optional": Optional,
         "Tuple": Tuple,
@@ -227,9 +233,10 @@ def _server_worker(*, resident_cap=RESIDENT_CAP, manager=None):
     worker._adopt_debug_state = lambda phase: None
     worker._debug_values = lambda: worker._server_debug
     worker._debug_flag_enabled = lambda value: bool(value)
-    worker._weight_pass_end_delay = lambda value: 0.0
     worker._weight_passes = SimpleNamespace(
-        end_delay_s=None, close=lambda: events.append("weight_close")
+        end_delay_s=None,
+        set_end_delay=lambda seconds: setattr(worker._weight_passes, "end_delay_s", seconds),
+        close=lambda: events.append("weight_close"),
     )
     worker.engine_config = SimpleNamespace(
         Module_Batching_Config=SimpleNamespace(

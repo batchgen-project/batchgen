@@ -312,6 +312,7 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
         [],
         [],
         timing=FastBoundaryTimingStats(),
+        dispatch_page_boundary=dispatch_page_boundary,
         kv_engine=actions.kv_capacity_engine,
         decode_state=decode_state,
         async_dma=channel,

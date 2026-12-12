@@ -1,13 +1,7 @@
-"""Carry-out of the page-boundary decisions.
-
-``BoundaryExecutor.apply`` executes, on one rank, the decisions rank 0
-computed and broadcast for a page boundary: releases of completed and evicted
-sequences, host growth, the status application, GPU page extension, on-hold
-and load. It reads the rank's state from the decode context and reaches the
-KV capacity engine with that same context. The two things it cannot do from
-the context, reading a completed sequence's text and sending its completion,
-arrive as a ``CompletionIO`` from the caller.
-"""
+"""Responsibility: Apply broadcast page-boundary decisions on one decode rank.
+Owns: Ordering of releases, host growth, GPU page extensions and loads.
+Depends on: Decode context, injected KV operations, dispatch and completion I/O.
+Out of scope: Choosing admissions and defining decode scheduling policy."""
 
 from __future__ import annotations
 
@@ -34,11 +28,11 @@ MODULE_CONTRACT = {
         "batchgen.sequence",
         "batchgen.worker.admission.boundary_planner",
         "batchgen.worker.admission.plan",
-        "batchgen.worker.decode_engine",
+        "batchgen.worker.server_config",
         "batchgen.worker.deferred_readback",
         "batchgen.worker.indexing",
         "batchgen.worker.kda_lifecycle",
-        "batchgen.worker.kv_capacity_engine",
+        "batchgen.worker.protocols",
     ),
     "reads": (
         "async_dma.clear_async_load_tensors",
@@ -119,7 +113,7 @@ import logging
 import time
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -141,11 +135,12 @@ from batchgen.worker.bounded_collective import (
     drain_cuda_stream_bounded,
     make_wait_probe,
 )
-from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
-
-if TYPE_CHECKING:
-    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+from batchgen.worker.protocols import (
+    KVCapacityExecutorProtocol,
+    KVPageBoundaryProtocol,
+)
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 
 
 @dataclass(frozen=True)
@@ -193,11 +188,11 @@ class BoundaryExecutor:
         register_async_load: Optional[Callable[[object, object], None]] = None,
         upgrade_async_load: Optional[Callable[[object], None]] = None,
         async_dma: Optional[Any] = None,
-        kv_capacity_engine: KVCapacityEngine | None = None,
+        kv_capacity_engine: KVCapacityExecutorProtocol | None = None,
         lifecycle_observer: SequenceLifecycleObserver | None = None,
         deadline_check=None,
         shutdown_probe=None,
-        kv_engine: KVCapacityEngine | None = None,
+        kv_engine: KVCapacityExecutorProtocol | None = None,
     ):
         """Carry out the broadcast boundary decisions on this rank.
 
@@ -217,8 +212,7 @@ class BoundaryExecutor:
         wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
         kv = kv_engine if kv_engine is not None else kv_capacity_engine
         if kv is None:
-            from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-            kv = KVCapacityEngine()
+            raise ValueError("BoundaryExecutor.apply requires kv_engine or kv_capacity_engine")
         if register_async_load is None and async_dma is not None:
             register_async_load = async_dma.register_async_load
             if upgrade_async_load is None:
@@ -386,7 +380,9 @@ class BoundaryExecutor:
                 if gpu_allocated:
                     kv._release_gpu_kv_pages(ctx, IndexManager.get_local_indices_for_uuids(_index_request(ctx), gpu_allocated))
                 if BATCHGEN_CB_DEBUG:
-                    from batchgen.worker.admission.boundary_planner import _trajectory_slot
+                    from batchgen.worker.admission.boundary_planner import (
+                        _trajectory_slot,
+                    )
                     for uuid in my_evicted:
                         seq = ctx.sched.pool.get_sequence(uuid)
                         logging.debug(
@@ -432,7 +428,7 @@ class BoundaryExecutor:
                         for view in kv._host_views_by_group(ctx).values():
                             view.unregister_sequences(mirrored_global_ids)
                         kv._release_prefix_cache_attachments(ctx, mirrored_global_ids)
-                    # 方案甲: eviction releases the row's per-sequence KDA
+                    # Eviction releases the row's per-sequence KDA
                     # record pages together with its KV chain -- which is
                     # exactly the ``kda_record_pages`` benefit the eviction
                     # formula counted when it picked this victim. The
@@ -881,7 +877,9 @@ class BoundaryExecutor:
                 t_launch = time.perf_counter()
                 if worker_view is not None:
                     existing_global_ids = IndexManager.local_indices_to_global_seq_ids(_index_request(ctx), batch)
-                    from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+                    from batchgen.kv_cache.dual_kv_cache_coordinator import (
+                        DualKVCacheCoordinator,
+                    )
                     if isinstance(gpu_manager, DualKVCacheCoordinator):
                         pointers = kv._prepare_dual_kv_load_pointers(
                             ctx,
@@ -939,8 +937,9 @@ def page_boundary_fast(
     pending_load_global_ids,
     *,
     timing,
-    kv_engine=None,
-    kv_capacity_engine=None,
+    dispatch_page_boundary: Callable,
+    kv_engine: KVPageBoundaryProtocol | None = None,
+    kv_capacity_engine: KVPageBoundaryProtocol | None = None,
     decode_state=None,
     kv_state=None,
     async_dma=None,
@@ -967,13 +966,11 @@ def page_boundary_fast(
     deadline_check=None, shutdown_probe=None,
 ):
     """Dispatch a boundary using direct single-writer state owners."""
-    from batchgen.worker.decode_engine import dispatch_page_boundary
     from batchgen.worker.deferred_readback import DeferredTokenReadbackError
 
     kv = kv_engine if kv_engine is not None else kv_capacity_engine
     if kv is None:
-        from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-        kv = KVCapacityEngine(kv_state)
+        raise ValueError("page_boundary_fast requires kv_engine or kv_capacity_engine")
 
     if require_decode_tokens_read is None:
         def require_decode_tokens_read(where: str) -> None:
@@ -1022,7 +1019,9 @@ def page_boundary_fast(
     if plan_boundary is None:
         planner = boundary_planner
         if planner is None:
-            from batchgen.worker.admission.boundary_planner import BoundaryPlanner
+            from batchgen.worker.admission.boundary_planner import (
+                BoundaryPlanner,
+            )
             planner = BoundaryPlanner()
 
         def plan_boundary(cur_uuids, gpu_mgr, cur_timing, t0, **wait_hooks):

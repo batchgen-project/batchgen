@@ -858,7 +858,7 @@ def _admission_trace(case, rank, *, poll=None, helper=decode_engine.decide_after
         functools=functools, queue_mod=queue_mod,
         torch=torch, np=np, hashlib=hashlib, logging=logging,
         SequenceStatus=SequenceStatus, SequenceEntry=SequenceEntry,
-        DEBUG_KEY_REGISTRY=DEBUG_KEY_REGISTRY,
+        get_debug_key_registry=lambda: DEBUG_KEY_REGISTRY,
         ensure_query_book=ensure_query_book,
         _intake_mod=_intake_mod,
         time=SimpleNamespace(time=lambda: 1.0),

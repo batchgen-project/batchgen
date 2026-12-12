@@ -1,5 +1,10 @@
 """Pinned token/count readback ring for one-step CPU/GPU overlap.
 
+Responsibility: Overlap sampled token transfers with decode and finish pending steps on the host.
+Owns: Readback buffers, completion events, slot index and pending transfer state.
+Depends on: Device copy and event interfaces and host completion callbacks.
+Out of scope: Sampling tokens or owning trajectory storage.
+
 Each slot owns int64 [capacity, max_step_tokens] tokens and int32 [capacity]
 accepted counts. Only a completed copy event permits CPU reads or slot reuse.
 Vanilla callers may omit counts (exactly one candidate per row); variable-width

@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from batchgen.worker import worker_lifecycle_engine
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.rank_context import RankContext
@@ -29,7 +30,6 @@ from batchgen.worker.startup_phases import (
     NULL_STARTUP_PHASE_REPORTER,
     STARTUP_PHASES,
 )
-from batchgen.worker import worker_lifecycle_engine
 from batchgen.worker.worker_lifecycle_engine import (
     WorkerLifecycleEngine,
     build_rank_context,
@@ -127,18 +127,18 @@ def resident_weight_handoff():
                 "torch": torch,
                 "math": math,
                 "config_torch_module_initializer": no_op,
-                "load_config": lambda _: SimpleNamespace(),
-                "load_tokenizer": lambda _: SimpleNamespace(eos_token_id=1),
+                "load_model_config": lambda _: SimpleNamespace(),
+                "load_model_tokenizer": lambda _: SimpleNamespace(eos_token_id=1),
                 "resolve_max_model_len": lambda _, max_length: max_length,
                 "reset_query_book": no_op,
                 "InputArguments": make_input_arguments,
-                "get_initializer": lambda _: family,
+                "get_model_initializer": lambda _: family,
                 "require_layer_truncation_applied": no_op,
                 "_WeightPasses": no_op,
                 "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
                 "require_cuda_graph_flag_supported": no_op,
                 "any_cuda_graph_requested": lambda *a, **k: False,
-                "get_parallel_strategy_manager": lambda _: phase_manager,
+                "get_model_parallel_strategy_manager": lambda _: phase_manager,
                 "verify_manager_phase_contract": no_op,
                 "verify_manager_model_hooks": no_op,
             },

@@ -273,8 +273,8 @@ def test_every_admission_module_declares_a_contract():
 def _compare(key, label):
     wrong = []
     for path in _modules():
-        # The package entry point only re-exports names. Its four-key K15
-        # contract implies an empty effect set, still checked against the AST.
+        # The package entry point only re-exports names. Its module boundary
+        # contract implies no effects, which we still check against the AST.
         declared = set() if path.name == "__init__.py" else set(_contract(path)[key])
         actual = _derive(path)[key]
         for extra in sorted(actual - declared):

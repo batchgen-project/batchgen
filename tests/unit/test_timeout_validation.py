@@ -21,7 +21,7 @@ TIMEOUT_FIELDS = (
 )
 INVALID = [float("nan"), float("inf"), float("-inf"), True, False, "10"]
 
-spec = importlib.util.spec_from_file_location("timeout_watchdog", ROOT / "batchgen/server/watchdog.py")
+spec = importlib.util.spec_from_file_location("timeout_watchdog", ROOT / "batchgen/contracts/watchdog.py")
 watchdog = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(watchdog)
 

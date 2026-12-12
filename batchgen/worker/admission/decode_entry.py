@@ -1,13 +1,7 @@
-"""Selection of the decode entry batch.
-
-``DecodeEntry.select`` runs, on every rank, the decode admission that opens a
-decode wave: candidate enumeration from the replicated sequence statuses, the
-collective live capacity snapshot, the owner-reported shared-prefix gather,
-and the pure ``DecodeScheduler.select_decode_batch`` call. It reads the rank's
-state from the decode context and reaches the KV capacity engine with that
-same context. Model-specific admission guards and the rank-0 summary log stay
-with the caller.
-"""
+"""Responsibility: Select the initial decode batch and verify decode groups.
+Owns: Candidate ordering and the collective shared-prefix gather.
+Depends on: Decode context, injected KV capacity queries and decode scheduling.
+Out of scope: Model-specific admission guards and rank-zero summary logging."""
 
 from __future__ import annotations
 
@@ -28,7 +22,7 @@ MODULE_CONTRACT = {
         "batchgen.sequence",
         "batchgen.worker.admission.intake",
         "batchgen.worker.decode",
-        "batchgen.worker.kv_capacity_engine",
+        "batchgen.worker.protocols",
         "batchgen.worker.shared_prefix_charge",
     ),
     "reads": (
@@ -85,10 +79,11 @@ from batchgen.worker.decode import (
     DecodeCapacitySnapshot,
     DecodeScheduler,
 )
+from batchgen.worker.protocols import KVDecodeEntryProtocol
 from batchgen.worker.shared_prefix_charge import plan_shared_runs
 
 
-def _decode_shared_prefix_credit_enabled(ctx, *, kv_engine=None) -> bool:
+def _decode_shared_prefix_credit_enabled(ctx, *, kv_engine: Optional[KVDecodeEntryProtocol] = None) -> bool:
     """Whether decode admission may charge a shared GPU prefix once.
 
     The credit is only honest where the ALLOCATOR shares: GPU pages are
@@ -102,6 +97,8 @@ def _decode_shared_prefix_credit_enabled(ctx, *, kv_engine=None) -> bool:
     condition ``_host_identity_page_keys`` tests before returning page
     keys at all.
     """
+    if kv_engine is None:
+        raise ValueError("Decode admission requires kv_engine")
     if not ctx.facts.shared_prefix_admission:
         return False
     if not ctx.facts.enable_prefix_cache:
@@ -109,14 +106,11 @@ def _decode_shared_prefix_credit_enabled(ctx, *, kv_engine=None) -> bool:
     manager = ctx.gpu_kv
     if manager is None or not manager.is_initialized:
         return False
-    if kv_engine is None:
-        from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-        kv_engine = KVCapacityEngine()
     return kv_engine._shared_page_identity_sources(ctx, manager) is not None
 
 
 def _local_decode_shared_prefix_runs(
-    ctx, all_candidates: List[str], *, kv_engine=None
+    ctx, all_candidates: List[str], *, kv_engine: Optional[KVDecodeEntryProtocol] = None
 ) -> Dict[str, Tuple[Tuple[int, int], ...]]:
     """Shared leading page runs among the candidates THIS rank owns.
 
@@ -138,8 +132,7 @@ def _local_decode_shared_prefix_runs(
     credit for both.
     """
     if kv_engine is None:
-        from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-        kv_engine = KVCapacityEngine()
+        raise ValueError("Decode admission requires kv_engine")
     sources = kv_engine._shared_page_identity_sources(
         ctx, ctx.gpu_kv
     )
@@ -190,7 +183,7 @@ def _local_decode_shared_prefix_runs(
 
 
 def _gather_decode_shared_prefix_segments(
-    ctx, all_candidates: List[str], *, kv_engine=None
+    ctx, all_candidates: List[str], *, kv_engine: Optional[KVDecodeEntryProtocol] = None
 ) -> Dict[str, Tuple[Tuple[int, int], ...]]:
     """Collect every rank's shared runs so selection stays rank-identical.
 
@@ -280,11 +273,13 @@ def _make_decode_batch_request(
 class DecodeEntry:
     """Stateless: everything it touches comes in through ``select``."""
 
-    def select(self, ctx, max_rank_bsz: int, *, kv_engine=None) -> List[str]:
+    def select(self, ctx, max_rank_bsz: int, *, kv_engine: Optional[KVDecodeEntryProtocol] = None) -> List[str]:
         """
         Select sequences for decode phase from PREFILLED sequences.
         Greedily fill the current physical GPU-KV free capacity.
         """
+        if kv_engine is None:
+            raise ValueError("Decode admission requires kv_engine")
         prefilled_uuids = ctx.sched.pool.get_sequences_by_status(SequenceStatus.PREFILLED)
         onhold_uuids = ctx.sched.pool.get_sequences_by_status(SequenceStatus.ON_HOLD)
 
@@ -295,9 +290,6 @@ class DecodeEntry:
         # Get a collective live capacity snapshot.  The old implementation used
         # only one rank's total_pages and a metadata-derived resident count, which
         # could admit against stale state or strand a candidate at the 90% guard.
-        if kv_engine is None:
-            from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-            kv_engine = KVCapacityEngine()
         capacity = kv_engine._snapshot_decode_capacity(ctx)
         if not all_candidates:
             return []

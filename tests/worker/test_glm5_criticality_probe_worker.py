@@ -389,16 +389,14 @@ def test_capture_path_admits_only_the_armed_recapture():
     assert "self.criticality_probe_recapture" in ast.unparse(once[0].test)
     # The reuse lifecycle is the manager's decode-instance hold.
     kwargs = _warmup_setup_call()
-    guard = kwargs["assert_decode_graph_capture_allowed"]
-    assert "self.assert_capture_allowed" in guard
-    assert "persistent_phase=holds_instance('decode')" in guard
+    assert kwargs["persistent_phase"] == "holds_instance('decode')"
     src = ast.unparse(setup)
     # prepare_capture installs the probe before warmup_and_capture_buckets runs.
     assert "install_criticality_probe(" in adapter_src
     assert src.index("prepare_capture(") < src.index(
         "manager.warmup_and_capture_buckets"
     )
-    assert src.index("record_decode_graph_capture()") < src.rindex(
+    assert src.index("self.record_capture()") < src.rindex(
         "self.criticality_probe_recapture = False"
     )
 
@@ -407,8 +405,8 @@ def test_every_decode_graph_capture_is_guarded_then_counted():
     # Each capture call is preceded by the single K1 capture-once guard and
     # followed by a count, so a reused instance of any model is captured once.
     src = ast.unparse(_graph_runtime_method("setup_cuda_graphs"))
-    guard = "assert_decode_graph_capture_allowed()"
-    record = "record_decode_graph_capture()"
+    guard = "self.assert_capture_allowed(rank=rank, persistent_phase=persistent_phase)"
+    record = "self.record_capture()"
     captures = [
         index
         for call in ("warmup_and_capture_buckets(", "warmup_and_capture_all(")
@@ -420,9 +418,8 @@ def test_every_decode_graph_capture_is_guarded_then_counted():
     for capture in captures:
         assert any(g < capture for g in guards)
         assert any(r > capture for r in records)
-    # The worker binds the guard and the counter to its own GraphRuntime.
-    kwargs = _warmup_setup_call()
-    assert kwargs["record_decode_graph_capture"] == "self.record_capture"
+    # The graph runtime owns the guard and records each successful capture.
+    assert len(records) == 1
     counter = ast.unparse(_graph_runtime_method("record_capture"))
     assert "self.decode_graph_captures = " in counter
 

@@ -11,7 +11,7 @@ prompt_length=100 candidate reserves ceil((100+128)/64) = 4 pages,
 so a 12-page node admits exactly three of them.
 """
 
-from functools import partial
+import functools
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +22,10 @@ from batchgen.worker.prefill import (
     PrefillScheduler,
     PrefillSelectionRequest,
 )
-from batchgen.worker.prefill_engine import PrefillEngine
+from batchgen.worker.prefill_engine import (
+    PrefillDeploymentConfig,
+    PrefillEngine,
+)
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 
 _PAGE = 64
@@ -94,13 +97,15 @@ def _seq(uuid, gidx, tokens):
     )
 
 
-def _stamp(seqs, *, mode, uuids=None):
-    engine = PrefillEngine()
-    PrefixReuseState().stamp_prefix_prefill_order(
-        list(seqs) if uuids is None else uuids,
+def _stamp_order(seqs, *, mode):
+    config = (PrefillDeploymentConfig() if mode is None else
+              PrefillDeploymentConfig(prefix_rank_assignment_mode=mode))
+    engine = PrefillEngine(config=config)
+    return functools.partial(
+        PrefixReuseState().stamp_prefix_prefill_order,
         global_batch=SimpleNamespace(get_sequence=seqs.get),
         traj_store=SimpleNamespace(tokens=lambda seq, length: seq.input_ids[0, :length]),
-        packing_mode_enabled=partial(engine._prefix_rank_packing_mode, mode=mode),
+        packing_mode_enabled=engine._prefix_rank_packing_mode,
     )
 
 
@@ -117,7 +122,8 @@ def _family_admission():
 
 def test_stamping_groups_by_prompt_prefix_and_ties_by_global_idx():
     seqs = _family_admission()
-    _stamp(seqs, mode="packing_v2")
+    stamp = _stamp_order(seqs, mode="packing_v2")
+    stamp(list(seqs))
     # Lexicographic on token ids: [1,0] < [1,1,7] < [1,1,8] < [2,4] (b0, b1).
     assert [seq.uuid for seq in sorted(seqs.values(), key=lambda s: s.prefill_order)] \
         == ["a2", "a0", "a1", "b0", "b1"]
@@ -128,7 +134,7 @@ def test_stamping_groups_by_prompt_prefix_and_ties_by_global_idx():
 
 def test_stamping_is_skipped_only_by_the_opt_out_mode():
     seqs = _family_admission()
-    _stamp(seqs, mode="global_idx")
+    _stamp_order(seqs, mode="global_idx")(list(seqs))
     assert all(not hasattr(seq, "prefill_order") for seq in seqs.values())
 
 
@@ -137,19 +143,21 @@ def test_stamping_happens_on_the_default_mode():
     # stamped: leaving it off by default would make every ordinary wave pay
     # for a straggler the scheduler can see coming.
     seqs = _family_admission()
-    _stamp(seqs, mode=None)
+    _stamp_order(seqs, mode=None)(list(seqs))
     assert sorted(seq.prefill_order for seq in seqs.values()) == [10, 11, 12, 13, 14]
 
 
 def test_an_unknown_mode_is_refused():
     seqs = _family_admission()
+    stamp = _stamp_order(seqs, mode="legacy")
     with pytest.raises(ValueError, match="--prefix-rank-assignment-mode"):
-        _stamp(seqs, mode="legacy")
+        stamp(list(seqs))
 
 
 def test_stamping_ignores_uuids_with_no_sequence():
     seqs = _family_admission()
-    _stamp(seqs, mode="packing_v2", uuids=[*seqs, "gone"])
+    stamp = _stamp_order(seqs, mode="packing_v2")
+    stamp([*seqs, "gone"])
     assert sorted(seq.prefill_order for seq in seqs.values()) == [10, 11, 12, 13, 14]
 
 

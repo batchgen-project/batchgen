@@ -1,4 +1,9 @@
-"""The default per-sequence KDA host lifecycle (方案甲), worker-side steps.
+"""Host storage lifecycle for per-sequence KDA state.
+
+Responsibility: Coordinate host record allocation, offload, restore and release for recurrent sequences.
+Owns: None (stateless).
+Depends on: Host KV coordination, KDA record maps and trajectory storage.
+Out of scope: Owning record storage or implementing recurrent kernels.
 
 Every sequence of a model with recurrent state goes through the host on ONE
 path, with no gate: its record pages are reserved at prefill admission, the
@@ -234,7 +239,7 @@ def release_restart_orphans(
 
     * a sequence in ``live_sequence_ids`` keeps its entry -- the new
       cohort's stores rehydrate it, so its record stays readable.  The
-      restart route today fails every in-flight batch (#490 semantics), so
+      restart route today fails every in-flight batch, so
       the live set is empty; the parameter is the seam a future
       keep-sequences restart passes its survivors through.
     * a dead sequence with a RETAINED record is the orphan this sweep
