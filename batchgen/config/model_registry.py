@@ -42,7 +42,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Optional, Type
+from typing import TYPE_CHECKING, Dict, Type
 
 from batchgen.models.model_identifiers import (
     HY4_MODEL_TYPES as HY4_MODEL_TYPES,
