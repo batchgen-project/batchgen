@@ -15,12 +15,13 @@ from batchgen.worker.phase_runtime import (
 def test_phase_runtime_and_decode_engine_declare_k15_contracts() -> None:
     pr_contract = phase_runtime.MODULE_CONTRACT
     assert pr_contract["state_lifetime"] == "phase"
-    assert pr_contract["owned_mutable_state"] == ("PhaseRuntime._held_decode_phase_context",)
+    assert "PhaseRuntime._held_decode_phase_context" in pr_contract["owned_mutable_state"]
+    assert "PhaseRuntime.phase_prefill_profile" in pr_contract["owned_mutable_state"]
     assert pr_contract["allowed_collaborators"] == ()
     assert isinstance(pr_contract["purpose"], str) and pr_contract["purpose"].strip()
 
     de_contract = decode_engine.MODULE_CONTRACT
-    assert de_contract["state_lifetime"] == "round"
+    assert de_contract["state_lifetime"] == "stateless"
     assert de_contract["owned_mutable_state"] == ()
     assert "batchgen.worker.sampling_residency" in de_contract["allowed_collaborators"]
     assert "batchgen.batchgen_worker" not in de_contract["allowed_collaborators"]
@@ -63,6 +64,32 @@ def test_phase_runtime_enter_exit_and_rebind_guards() -> None:
         rt.held_decode_phase_context = object()  # type: ignore[misc]
     with pytest.raises(ValueError, match="non-None"):
         rt.enter_decode_phase(None, rank=1)
+
+
+def test_phase_runtime_decode_phase_context_helper() -> None:
+    rt = PhaseRuntime()
+    built = []
+
+    def build_fn():
+        obj = object()
+        built.append(obj)
+        return obj
+
+    # Out of phase: invokes build_fn each time.
+    first = rt.decode_phase_context(build_fn)
+    second = rt.decode_phase_context(build_fn)
+    assert len(built) == 2
+    assert first is built[0] and second is built[1]
+
+    # Inside phase: returns held context without invoking build_fn.
+    held = object()
+    rt.enter_decode_phase(held, rank=0)
+    assert rt.decode_phase_context(build_fn) is held
+    assert len(built) == 2
+
+    rt.exit_decode_phase()
+    third = rt.decode_phase_context(build_fn)
+    assert len(built) == 3 and third is built[2]
 
 
 def test_worker_held_decode_phase_context_has_no_setter() -> None:

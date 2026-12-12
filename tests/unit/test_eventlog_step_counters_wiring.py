@@ -20,16 +20,9 @@ COUNTERS = "_step_counters"
 
 
 def _decoding_continuous() -> ast.FunctionDef:
-    worker_tree = ast.parse(
-        (ENGINE.parents[1] / "batchgen_worker.py").read_text()
-    )
-    worker = next(
-        node for node in worker_tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
     return next(
-        node for node in worker.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+        node for node in ENGINE_TREE.body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
     )
 
 
@@ -94,13 +87,14 @@ def test_one_instance_per_worker_started_once_per_round_before_the_loop():
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "StepCounters"
     ]
     assert len(ctor) == 1
-    # Kept on the worker so a window spans decode rounds.
-    stores = [
+    # The decode state carries the counter window across rounds.
+    publishes = [
         node for root in before for node in ast.walk(root)
-        if isinstance(node, ast.Attribute) and node.attr == COUNTERS
-        and isinstance(node.ctx, ast.Store)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "publish_decode_round_obs"
     ]
-    assert len(stores) == 1
+    assert len(publishes) == 1
+    assert ast.unparse(publishes[0]) == "publish_decode_round_obs(deps, _obs_out.step_counters)"
     assert _counter_calls([*before, INITIALIZE]) == ["_step_counters.begin_round(_hb_last_time)"]
     # Nowhere else in the worker constructs one.
     all_ctor = [

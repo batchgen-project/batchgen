@@ -1,4 +1,10 @@
-"""Serving protocol adapter with externally retired token/count readback."""
+"""Serving protocol adapter with externally retired token/count readback.
+
+Responsibility: Bind speculative execution to live serving rows.
+Owns: Step launches, rank agreement and readback retirement.
+Depends on: The injected runtime, DMA channel and bounded waits.
+Out of scope: Algorithm selection and model construction.
+"""
 from __future__ import annotations
 
 import inspect
@@ -6,14 +12,16 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 
-from batchgen.worker.bounded_collective import check_dist_work_error
-
 import torch
 import torch.distributed as dist
 
 from batchgen.worker.async_dma_channel import (
     NativeTaskResult,
     TaskCompletionEvent,
+)
+from batchgen.worker.bounded_collective import (
+    BoundaryGatherShutdown,
+    check_dist_work_error,
 )
 
 MODULE_CONTRACT = {
@@ -23,10 +31,6 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.worker.bounded_collective","batchgen.worker.async_dma_channel",),
 }
-
-
-class BoundaryGatherShutdown(RuntimeError):
-    pass
 
 
 class SpecServingControl:

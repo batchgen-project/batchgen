@@ -1,4 +1,10 @@
-"""Protocol adapter for the installed single-token forward and sampler."""
+"""Protocol adapter for the installed single-token forward and sampler.
+
+Responsibility: Adapt a single-token forward to the step executor contract.
+Owns: Forward inputs and outcome conversion.
+Depends on: Decode step contracts and an injected forward callable.
+Out of scope: Sampling policy and scheduling decisions.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

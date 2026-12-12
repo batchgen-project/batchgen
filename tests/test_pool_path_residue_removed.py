@@ -21,6 +21,8 @@ import pytest
 import torch
 
 from batchgen.worker.completion import CompletionContext, CompletionHandler
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.phase_runtime import PhaseRuntime
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,7 +142,11 @@ def _select_tokens():
     all_greedy = _isolated_method(
         WORKER, "BatchGenWorker", "_decode_batch_all_greedy", namespace
     )
-    worker = SimpleNamespace(rank=0, _logged_sampling=False)
+    # Wave 2: the worker reads the layout from its phase owner and the
+    # sampling-logged latch / logprob histories from its decode-state owner.
+    worker = SimpleNamespace(
+        rank=0, _phase_runtime=PhaseRuntime(), _decode_state=DecodeRuntimeState(),
+    )
     worker._decode_batch_all_greedy = all_greedy.__get__(worker)
     worker._build_sampling_tensors = lambda seqs: pytest.fail(
         "a params-free batch must not build sampling tensors"

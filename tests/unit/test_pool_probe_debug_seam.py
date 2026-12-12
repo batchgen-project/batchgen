@@ -24,11 +24,11 @@ load-bearing and neither is visible from a probe's own unit tests:
    passed INTO the real gather on both prefill paths, and the single-rank
    record is only written where the manager has no gather at all, asserted.
 
-``batchgen_worker`` imports the whole engine, so - as in
-``tests/unit/test_prefix_drain_metric.py`` - the seam methods are compiled in
-isolation against a fake worker, and the two call sites that cannot be compiled
-in isolation (they sit inside the full prefill loops) are pinned structurally
-against the module's own AST.
+The probe seam and both prefill forwards live on the real ``PrefillEngine``
+(Wave 3), so the seam methods run on a real engine instance bound to a real
+``PhaseRuntime``; only the two call sites inside the full prefill loops (which
+a CPU test cannot drive) are pinned structurally against the engine module's
+own AST.
 """
 
 from __future__ import annotations
@@ -45,19 +45,17 @@ import torch
 
 from batchgen.prefix_reuse import epilogue_trace as _TRACE
 from batchgen.prefix_reuse.wave_runtime import PoolWave
-from tests.worker_method_source import worker_shaped_method_node
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_engine import PrefillEngine
+from batchgen.worker.rank_context import RankContext
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
-TREE = ast.parse(WORKER.read_text())
-ENGINE = WORKER.parents[0] / "worker" / "prefill_engine.py"
+ENGINE = (
+    Path(__file__).resolve().parents[2]
+    / "batchgen" / "worker" / "prefill_engine.py"
+)
 ENGINE_TREE = ast.parse(ENGINE.read_text())
-_ENGINE_METHODS = {
-    "_pool_probe_debug", "_new_pool_epilogue_tracer",
-    "_new_pool_kernel_dump_recorder", "_pool_pad_poison_enabled",
-    "_new_pool_offload_check_recorder",
-}
-# S5b: the two prefill forwards moved verbatim to PrefillEngine; they are only
-# read structurally here, never exec-lifted. Step 4 of the three-step
+# S5b: the two prefill forwards live verbatim on PrefillEngine; they are only
+# read structurally here, never executed. Step 4 of the three-step
 # extraction: their shared epilogue lives in the one model pass.
 _ENGINE_FORWARDS = {
     "_prefill_prepacked_pool", "prefill_prepacked", "_prefill_model_pass",
@@ -65,9 +63,8 @@ _ENGINE_FORWARDS = {
 
 
 def _method(name: str) -> ast.FunctionDef:
-    tree = ENGINE_TREE if name in _ENGINE_METHODS | _ENGINE_FORWARDS else TREE
     return next(
-        node for node in ast.walk(tree)
+        node for node in ast.walk(ENGINE_TREE)
         if isinstance(node, ast.FunctionDef) and node.name == name
     )
 
@@ -105,32 +102,9 @@ def _module_key_tuple() -> tuple:
 
 _PROBE_KEYS = _module_key_tuple()
 
-_SEAM = (
-    "_pool_probe_debug",
-    "_debug_flag_enabled",
-    "_new_pool_epilogue_tracer",
-    "_new_pool_kernel_dump_recorder",
-    "_pool_pad_poison_enabled",
-    "_new_pool_offload_check_recorder",
-)
-_NAMESPACE = {
-    "logging": logging,
-    "_POOL_PROBE_DEBUG_KEYS": _PROBE_KEYS,
-}
-# Each seam method is compiled in the WORKER's own shape, so it binds onto the
-# fake below as an ordinary method. D7.1 converted two of them
-# (``_pool_probe_debug``, ``_pool_pad_poison_enabled``) to a frozen context and
-# explicit collaborators; the lift puts their delegator's resolutions back
-# inline, which is the body that actually runs. The other three still take the
-# worker, and the lift only drops their ``self = worker`` rebinding.
-exec(compile(ast.fix_missing_locations(ast.Module(
-    body=[worker_shaped_method_node(name) for name in _SEAM],
-    type_ignores=[],
-)), "<worker-probe-seam>", "exec"), _NAMESPACE)
-
 
 # --------------------------------------------------------------------------- #
-#  A fake worker and wave: only what the seam reads
+#  A real engine over a counting debug dict, and a wave fake
 # --------------------------------------------------------------------------- #
 class _Reads:
     """A debug dict that counts how many times a key is looked up in it."""
@@ -147,16 +121,20 @@ class _Reads:
         return self._values.get(key, default)
 
 
-class _Worker:
-    """``debug`` is the server's debug state as the wave adopted it."""
-
-    def __init__(self, debug=None, *, rank=3):
-        self.rank = rank
-        self._phase_prefill_debug = _Reads(debug or {})
-
-    for _name in _SEAM:
-        locals()[_name] = _NAMESPACE[_name]
-    del _name
+def _Worker(debug=None, *, rank=3):
+    """Build a ``PrefillEngine`` backed by a ``PhaseRuntime`` holding ``_Reads``."""
+    phase_rt = PhaseRuntime()
+    reads = _Reads(debug or {})
+    phase_rt.phase_prefill_debug = reads
+    engine = PrefillEngine(
+        phase_runtime=phase_rt,
+        rank_ctx=RankContext(
+            rank=rank, world_size=max(rank + 1, 1), local_rank=rank,
+            local_world_size=max(rank + 1, 1), decode_group_size=1,
+        ),
+    )
+    engine._phase_prefill_debug_reads = reads
+    return engine
 
 
 def _wave(uuids):
@@ -214,7 +192,7 @@ def test_a_wave_under_an_empty_debug_state_reads_no_key_and_imports_nothing():
     assert results == (None, False, None, None)
     # An empty state is answered without looking any key up, for all four
     # probes and however many sequences the wave has.
-    assert worker._phase_prefill_debug.lookups == 0
+    assert worker._phase_prefill_debug_reads.lookups == 0
     assert imported == []
     # No dict was built for the answer: None IS the answer, and it is cached.
     assert wave.probe_debug is None and wave.probe_debug_read is True
@@ -238,11 +216,11 @@ def test_the_cached_answer_is_read_once_however_many_probes_ask():
     wave = _wave(_EIGHT)
 
     _setups(worker, wave)
-    after_first_pass = worker._phase_prefill_debug.lookups
+    after_first_pass = worker._phase_prefill_debug_reads.lookups
     _setups(worker, wave)
 
     assert after_first_pass == len(_PROBE_KEYS)
-    assert worker._phase_prefill_debug.lookups == after_first_pass, (
+    assert worker._phase_prefill_debug_reads.lookups == after_first_pass, (
         "the debug state was re-read for the same wave"
     )
     assert wave.probe_debug == {"prefix_pool_offload_check": True}

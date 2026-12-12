@@ -32,6 +32,12 @@ def engine_method(name):
         "_poll_until": "poll_until",
         "_pending_kv_appends_done": "pending_kv_appends_done",
         "_record_quiesce_device_event": "record_quiesce_device_event",
+        "_self_exit_on_quiesce_deadline": "self_exit_on_quiesce_deadline",
+        "_ensure_pynccl_communicator": "ensure_pynccl_communicator",
+        "_find_available_pynccl_port": "find_available_pynccl_port",
+        "_check_and_reinit_pynccl": "check_and_reinit_pynccl",
+        "_sync_decode_moe_rank_counts": "sync_decode_moe_rank_counts",
+        "_sync_prefill_moe_rank_counts": "sync_prefill_moe_rank_counts",
     }.get(name, name)
     cls = next(node for node in ast.parse(ENGINE.read_text()).body
                if isinstance(node, ast.ClassDef) and node.name == "RankSyncEngine")
@@ -49,11 +55,12 @@ def load_rank_sync(namespace):
     tree = ast.parse(ENGINE.read_text())
     nodes = [node for node in tree.body
              if isinstance(node, (ast.ClassDef, ast.FunctionDef))
-             or (isinstance(node, ast.ImportFrom) and node.module == "__future__")
+             or (isinstance(node, ast.ImportFrom) and node.module in (
+                 "__future__", "batchgen.worker.quiesce_types"
+             ))
              or (isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name)
-                         and (target.id.startswith("_COHORT_QUIESCE_")
-                              or target.id == "COHORT_QUIESCE_DEADLINE_S")
+                         and target.id.startswith("_COHORT_QUIESCE_")
                          for target in node.targets))]
     dma_tree = ast.parse(ASYNC_DMA.read_text())
     dma_nodes = [
@@ -61,9 +68,7 @@ def load_rank_sync(namespace):
         if isinstance(node, ast.FunctionDef)
         and node.name == "quiesce_decode_for_cohort_shutdown"
     ]
-    from typing import Protocol
-    for name, value in dict(__name__=__name__, dataclass=dataclasses.dataclass,
-                            Protocol=Protocol, gc=gc,
+    for name, value in dict(__name__=__name__, gc=gc,
                             logging=logging, os=os, socket=socket, time=time).items():
         namespace.setdefault(name, value)
     exec(compile(ast.Module(body=nodes + dma_nodes, type_ignores=[]), str(ENGINE), "exec"), namespace)
@@ -80,11 +85,18 @@ def _binding(namespace):
               and any(ast.unparse(target) == "self._rank_sync_engine"
                       for target in node.targets)]
     assert len(builds) == 1
-    init = ast.parse("def __init__(self):\n    self.pynccl_port_base = 21000").body[0]
-    init.body.append(copy.deepcopy(builds[0]))
-    names = {"_cohort_shutdown_probe", "set_cohort_shutdown_probe",
-             "_cohort_shutdown_requested", "_ensure_pynccl_communicator",
+    # Wave 2: the worker builds the engine eagerly in __init__ from ``args``;
+    # there is no lazy property bridge any more.
+    init = ast.parse("def __init__(self, args):\n    pass").body[0]
+    init.body = [copy.deepcopy(builds[0])]
+    names = {"set_cohort_shutdown_probe",
+             "_ensure_pynccl_communicator",
              "_check_and_reinit_pynccl"}
+    # The probe is engine-owned state: the worker must not re-grow a
+    # ``_cohort_shutdown_probe`` mirror (property or method).
+    assert not any(isinstance(node, ast.FunctionDef)
+                   and node.name == "_cohort_shutdown_probe"
+                   for node in cls.body)
     members = [copy.deepcopy(node) for node in cls.body
                if isinstance(node, ast.FunctionDef) and node.name in names]
     cls.body = [init, *members]
@@ -97,9 +109,10 @@ def _binding(namespace):
 
 def test_engine_never_receives_or_retains_a_worker():
     tree = ast.parse(ENGINE.read_text())
-    owned = {"_nccl_group", "_nccl_port", "comm", "_sync_coordinator",
+    owned = {"_rank", "_world_size", "_nccl_group", "_nccl_port", "_pynccl_port_base", "_pynccl_port_span",
+             "comm", "_sync_coordinator",
              "_gloo_migration_group", "_nvshmem_initialized_this_run",
-             "_cohort_shutdown_probe_value"}
+             "_cohort_shutdown_probe_value", "_cohort_shutdown_observed"}
     cls = next(node for node in tree.body
                if isinstance(node, ast.ClassDef) and node.name == "RankSyncEngine")
     methods = {node.name for node in cls.body if isinstance(node, ast.FunctionDef)}
@@ -127,68 +140,122 @@ def test_engine_never_receives_or_retains_a_worker():
             assert ast.unparse(node.func) != "os._exit"
 
 
-def test_delegator_builds_once_reuses_the_engine_and_binds_comm_outcomes():
+def test_bound_migration_group_uses_world_once():
+    calls = []
+    group = object()
+
+    def new_group(**kwargs):
+        calls.append(kwargs)
+        return group
+
+    namespace = load_rank_sync({"dist": SimpleNamespace(new_group=new_group)})
+    engine = namespace["RankSyncEngine"]()
+    engine.bind_runtime(rank=1, world_size=3)
+    get_group = engine.get_or_create_gloo_group
+    assert get_group() is get_group() is group
+    assert calls == [{"ranks": [0, 1, 2], "backend": "gloo"}]
+
+
+def test_prefill_rank_counts_use_integer_group_size():
+    import torch
+
+    def gather(counts, local):
+        counts.copy_(torch.tensor([5, 5, 3, 3]))
+        assert local.tolist() == [5]
+
+    namespace = load_rank_sync({
+        "torch": torch,
+        "dist": SimpleNamespace(all_gather_into_tensor=gather),
+    })
+    widths = []
+    engine = namespace["RankSyncEngine"]()
+    assert engine.sync_prefill_moe_rank_counts(
+        rank=0, world_size=4, torch_device="cpu", local_token_count=5,
+        parallel_manager=SimpleNamespace(set_num_tokens_per_rank=widths.append),
+        reason="prefill", decode_attn_tp_size=2,
+    ) == 3
+    assert widths == [3]
+
+
+def test_metadata_sync_forwards_integer_group_size_to_owner_selection():
+    namespace = load_rank_sync({})
+    sizes = []
+
+    def owner_reports(states, *, group_size):
+        sizes.append(group_size)
+        return {}
+
+    namespace["sync_sequence_metadata"](
+        ["remote"], None, {}, None, 0, 2, decode_group_size=2,
+        sync_trajectory_metadata=None, owns_host_kv=None,
+        collective=SimpleNamespace(all_gather_object=lambda states, local: None),
+        owner_reports=owner_reports,
+    )
+    assert sizes == [2]
+
+
+def test_engine_reuses_comm_and_stores_port_range():
     namespace = load_rank_sync({"dist": SimpleNamespace(is_initialized=lambda: False)})
-    real_engine = namespace["RankSyncEngine"]
-    built = []
-
-    def build(**kwargs):
-        instance = real_engine(**kwargs)
-        built.append(instance)
-        return instance
-
-    namespace["RankSyncEngine"] = build
-    worker_type = _binding(namespace)
-    worker = worker_type()
-    worker.rank = worker.local_rank = 0
-    worker.world_size = 1
-    worker.torch_device = "cuda:0"
-    worker.pynccl_port_span = 4
-    engine = worker._rank_sync_engine
+    engine = namespace["RankSyncEngine"](
+        nccl_port=21000, pynccl_port_base=21000, pynccl_port_span=4
+    )
     comm = SimpleNamespace(available=False)
     engine.comm = comm
     for _ in range(2):
-        worker._ensure_pynccl_communicator()
-        assert worker.comm is comm
-        assert worker._check_and_reinit_pynccl() is True
-        assert worker._rank_sync_engine is engine
-    assert built == [engine]
+        assert engine.ensure_pynccl_communicator(
+            rank=0, world_size=1, local_rank=0, torch_device="cuda:0"
+        ) is comm
+        assert engine.check_and_reinit_pynccl(
+            rank=0, world_size=1, local_rank=0, torch_device="cuda:0"
+        ) is True
     assert engine._nccl_port == 21000
+    assert engine._pynccl_port_base == 21000
+    assert engine._pynccl_port_span == 4
 
 
 def test_probe_property_covers_uninitialised_fixtures_and_keeps_identity():
     namespace = load_rank_sync({})
     worker_type = _binding(namespace)
-    worker = object.__new__(worker_type)
-    assert worker._cohort_shutdown_probe is None
-    probe = lambda: True
-    worker._cohort_shutdown_probe = probe
+    worker = worker_type(SimpleNamespace(pynccl_port_base=21000, pynccl_port_span=4))
     engine = worker._rank_sync_engine
-    assert worker._cohort_shutdown_probe is probe
+    # A freshly built worker is unarmed and holds no worker-side mirror.
+    assert engine._cohort_shutdown_probe_value is None
+    assert not hasattr(worker, "_cohort_shutdown_probe")
+    assert engine._cohort_shutdown_requested() is False
+    probe = lambda: True
+    worker.set_cohort_shutdown_probe(probe)
     assert engine._cohort_shutdown_probe_value is probe
     assert "_cohort_shutdown_probe" not in vars(worker)
-    assert worker._cohort_shutdown_requested() is True
+    assert not hasattr(worker, "_cohort_shutdown_probe")
+    assert engine._cohort_shutdown_requested() is True
     worker.set_cohort_shutdown_probe(None)
-    assert worker._cohort_shutdown_probe is None
+    assert engine._cohort_shutdown_probe_value is None
     assert worker._rank_sync_engine is engine
-    assert worker._cohort_shutdown_requested() is False
+    assert engine._cohort_shutdown_requested() is False
 
 
-def test_contexts_and_outcomes_are_frozen_and_carry_no_callables():
+def test_quiesce_outcome_is_frozen_and_ferry_dataclasses_are_deleted():
     namespace = load_rank_sync({})
-    for name in ("QuiesceContext", "PortRangeContext", "CommunicatorContext",
-                 "PrefillMoeContext", "CommunicatorOutcome", "QuiesceOutcome",
-                 "SelfExitOutcome"):
-        cls = namespace[name]
-        fields = dataclasses.fields(cls)
-        value = cls(**{field.name: None for field in fields})
-        assert not any(callable(getattr(value, field.name)) for field in fields)
-        assert not any("Callable" in str(field.type) for field in fields)
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(value, fields[0].name, object())
+    for removed in (
+        "QuiesceContext",
+        "PortRangeContext",
+        "CommunicatorContext",
+        "PrefillMoeContext",
+        "CommunicatorOutcome",
+        "SelfExitOutcome",
+    ):
+        assert removed not in namespace, removed
+
+    cls = namespace["QuiesceOutcome"]
+    fields = dataclasses.fields(cls)
+    value = cls(**{field.name: None for field in fields})
+    assert not any(callable(getattr(value, field.name)) for field in fields)
+    assert not any("Callable" in str(field.type) for field in fields)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(value, fields[0].name, object())
 
 
-def test_recoverable_comm_cleanup_keeps_owned_state_and_returns_the_binding():
+def test_recoverable_comm_cleanup_keeps_owned_state_and_returns_health():
     import torch
 
     def fail_destroy():
@@ -206,13 +273,16 @@ def test_recoverable_comm_cleanup_keeps_owned_state_and_returns_the_binding():
         "dist": SimpleNamespace(is_initialized=lambda: False,
                                 broadcast=lambda tensor, src: tensor.fill_(-1)),
     })
-    engine = namespace["RankSyncEngine"](nccl_port=21000)
+    engine = namespace["RankSyncEngine"](
+        nccl_port=21000, pynccl_port_base=21000, pynccl_port_span=4
+    )
     engine.comm = SimpleNamespace(available=True, destroy=fail_destroy)
     engine._nccl_group = object()
-    context = namespace["CommunicatorContext"](1, 2, 1, "cuda:1", 21000, 4)
-    outcome = engine._check_and_reinit_pynccl(context)
-    assert outcome.healthy is False
-    assert outcome.comm is engine.comm is None
+    healthy = engine.check_and_reinit_pynccl(
+        rank=1, world_size=2, local_rank=1, torch_device="cuda:1"
+    )
+    assert healthy is False
+    assert engine.comm is None
     assert engine._nccl_group is None
     assert engine._nccl_port == -1
 
@@ -240,10 +310,13 @@ def test_fatal_comm_initialisation_keeps_partial_owned_state(monkeypatch):
         "StatelessProcessGroup": SimpleNamespace(create=lambda **kwargs: group),
         "PyNcclCommunicator": fail_comm,
     })
-    engine = namespace["RankSyncEngine"](nccl_port=21000)
-    context = namespace["CommunicatorContext"](1, 2, 1, "cuda:1", 21000, 4)
+    engine = namespace["RankSyncEngine"](
+        nccl_port=21000, pynccl_port_base=21000, pynccl_port_span=4
+    )
     with pytest.raises(RuntimeError, match="communicator failed"):
-        engine._ensure_pynccl_communicator(context)
+        engine.ensure_pynccl_communicator(
+            rank=1, world_size=2, local_rank=1, torch_device="cuda:1"
+        )
     assert engine._nccl_group is group
     assert engine._nccl_port == 21000
     assert engine.comm is None

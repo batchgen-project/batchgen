@@ -28,15 +28,37 @@ from tests.triton_cpu_stub import install_triton_cpu_stub
 
 install_triton_cpu_stub()
 from batchgen import composition_root
-from batchgen.models.spec_verify_contexts import ServingVerifyContexts, BoundedVerifyWriter
-from batchgen.worker.spec_tap_store import SpecHiddenTapStore
-from batchgen.worker.spec_serving_stepper import SpecServingStepper, AcceptedHostKVAppend
-from batchgen.worker.step_scheduler import StepScheduler
+from batchgen.models.spec_verify_contexts import (
+    BoundedVerifyWriter,
+    ServingVerifyContexts,
+)
+from batchgen.worker import decode_engine
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.worker.step_control_transport import LocalSingleRankStepControlTransport
-from batchgen.worker.vanilla_stepper import DecodeForwardInputs, VanillaDecodeStepper
-from tests.worker.test_stage3_per_step_decode_loop import sequence, worker_for, ring_for, NativeTask
-from tests.speculative.test_stage5_algorithms import config_for, Eagle3DraftHead, DFlashBlockDrafter
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.spec_serving_stepper import (
+    AcceptedHostKVAppend,
+    SpecServingStepper,
+)
+from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+from batchgen.worker.step_control_transport import (
+    LocalSingleRankStepControlTransport,
+)
+from batchgen.worker.step_scheduler import StepScheduler
+from batchgen.worker.vanilla_stepper import (
+    DecodeForwardInputs,
+    VanillaDecodeStepper,
+)
+from tests.speculative.test_stage5_algorithms import (
+    DFlashBlockDrafter,
+    Eagle3DraftHead,
+    config_for,
+)
+from tests.worker.test_stage3_per_step_decode_loop import (
+    NativeTask,
+    ring_for,
+    sequence,
+    worker_for,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'batchgen/batchgen_worker.py'
@@ -44,10 +66,23 @@ TREE = ast.parse(SOURCE.read_text())
 WORKER = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == 'BatchGenWorker')
 
 
+ENGINE_TREE = ast.parse(Path(decode_engine.__file__).read_text())
+DECODE_LOOP = next(n for n in ENGINE_TREE.body if isinstance(n, ast.FunctionDef)
+                   and n.name == "run_decoupled_gpu_decode")
+
+
+def engine_method(name, **overrides):
+    from types import FunctionType
+    fn = getattr(decode_engine, name)
+    method = FunctionType(fn.__code__, {**vars(decode_engine), **overrides}, name, fn.__defaults__)
+    method.__kwdefaults__ = fn.__kwdefaults__
+    return method
+
+
 def worker_method(name, **namespace):
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == name)
     module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), method], type_ignores=[])
-    values = dict(torch=torch, logging=logging, os=os, functools=functools, math=math, time=time)
+    values = dict(_decode_engine=decode_engine, torch=torch, logging=logging, os=os, functools=functools, math=math, time=time)
     values.update(namespace)
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), 'exec'), values)
     return values[name]
@@ -89,11 +124,12 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
         args.update(vars(worker_args))
     names = {n.id for n in ast.walk(method) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     namespace = {n: Mock(name=n) for n in names if n not in vars(builtins)}
-    namespace.update(torch=torch, logging=logging, os=os,
+    namespace.update(torch=torch, logging=logging, os=os, time=time,
                      DualHostKVCoordinator=NS(from_budget=lambda **kw: None),
                      build_host_kv_config=lambda **kw: NS(page_size_tokens=64),
-                     DEBUG_KEY_REGISTRY=NS(from_wire=lambda _: NS(to_wire=lambda: {'values': {}})))
+                     get_debug_key_registry=lambda: NS(from_wire=lambda _: NS(to_wire=lambda: {'values': {}})))
     import sys
+
     import batchgen.prefix_reuse.config as prefix
     monkeypatch.setattr(prefix, 'host_kv_page_bytes_all_layers', lambda *a: 1024)
     monkeypatch.setattr(torch.cuda, 'set_device', lambda *a: None)
@@ -102,7 +138,7 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
         'batchgen.worker.replica_transport_engine',
         NS(CrossNodeTransport=lambda: NS(plan=None, stop=lambda: None)),
     )
-    worker = NS(_recover_recurrent_record_orphans=lambda: None)
+    worker = NS(_recover_recurrent_record_orphans=lambda: None, _prefill_deployment_config=Mock())
     worker_method('__init__', **namespace)(worker, NS(**args))
     return worker
 
@@ -135,7 +171,7 @@ def test_actual_vanilla_startup_and_stepper(monkeypatch):
 
     monkeypatch.setattr(builtins, '__import__', vanilla_import)
     factory = worker_method('_create_serving_decode_stepper', execute_decode_step_forward_and_sample=Mock())
-    stepper = factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=None, async_dma=None)
+    stepper = factory(worker, boundary_transport=None, forward_inputs=DecodeForwardInputs(), gpu_manager=None, async_dma=None)
     assert isinstance(stepper, VanillaDecodeStepper)
 
 
@@ -203,7 +239,18 @@ def live_runtime(tmp_path, monkeypatch, name='eagle3', rows=2, *, settings=None,
         store.capture(seq.uuid, {i: torch.ones(7, 8, dtype=torch.bfloat16) for i in settings.capture_layer_indices},
                       torch.ones(7, dtype=torch.int64), 7)
     host, pool, dma = HostPool(), DevicePool(rows), DecodeRoundAsyncChannel()
-    worker = worker_for(seqs, settings.num_tokens + 1)
+    from batchgen.worker import decode_engine
+    deps = worker_for(seqs, settings.num_tokens + 1)
+    worker = NS(
+        rank=0, rank_ctx=deps.rank_ctx, _decode_state=deps.decode_state, _completion_ctx=deps.completion_ctx,
+        _traj=deps.traj_store, max_step_tokens=settings.num_tokens + 1,
+        _kv_state=NS(host_paged_kv_worker_view=host),
+        _phase_runtime=NS(server_layout=NS(decode=NS(attention=NS(group_size=1)))),
+        global_batch=NS(get_sequence={seq.uuid: seq for seq in seqs}.get),
+        _begin_deferred_decode_step=functools.partial(decode_engine.begin_deferred_decode_step, deps),
+        _consume_deferred_decode_tokens=functools.partial(decode_engine.consume_deferred_decode_tokens, deps),
+        _trajectory_decoded_tokens=lambda seq: deps.traj_store.decoded_tokens_for_sequence(seq.uuid),
+    )
     worker._spec_settings, worker._spec_runtime = settings, runtime
     worker._ensure_spec_runtime = Mock()
     worker.world_size = 1
@@ -219,10 +266,10 @@ def live_runtime(tmp_path, monkeypatch, name='eagle3', rows=2, *, settings=None,
     # Actual worker factory injects its runtime and event channel into the stepper.
     factory = worker_method('_create_serving_decode_stepper', DualKVCacheCoordinator=type('DualGPU', (), {}),
                             DualHostKVCoordinator=type('DualHost', (), {}))
-    stepper = factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=pool, async_dma=dma)
+    stepper = factory(worker, boundary_transport=worker._step_boundary_transport, forward_inputs=DecodeForwardInputs(), gpu_manager=pool, async_dma=dma)
     control = StepScheduler(transport=LocalSingleRankStepControlTransport(), async_dma=dma,
                            page_size=64, max_step_tokens=settings.num_tokens + 1, crossing_reserve_pages=reserve, executor=stepper)
-    worker._decode_step_scheduler = control
+    worker._decode_state.bind_step_scheduler(control)
     control.bind(seqs, model_context_length=128)
     return worker, control, seqs, store, runtime, pool, host, dma
 
@@ -251,8 +298,8 @@ def test_committed_four_token_block_stops_at_first_cpu_repetition(tmp_path, monk
                         lambda hidden, head: torch.full(hidden.shape[:-1], 9, dtype=torch.int64))
     before_tokens = worker._trajectory_decoded_tokens(seq).numel()
     before_length = seq.decoded_length
-    applied = Mock(wraps=worker._apply_decode_row_token)
-    worker._apply_decode_row_token = applied
+    applied = Mock(wraps=decode_engine.apply_decode_row_token)
+    monkeypatch.setattr(decode_engine, "apply_decode_row_token", applied)
     # This runs the real retire_tokens + control.harvested after a device
     # commit of four tokens, with repetition triggered by the first one.
     assert retire_step(worker, control, seqs, 0) == [4]
@@ -352,14 +399,16 @@ def test_worker_spec_factory_borrows_only_boundary_group_and_stream(tmp_path, mo
     worker._step_boundary_transport = NS(process_group=object(), stream=object())
     factory = worker_method('_create_serving_decode_stepper', DualKVCacheCoordinator=type('DualGPU', (), {}),
                             DualHostKVCoordinator=type('DualHost', (), {}))
-    factory(worker, forward_inputs=DecodeForwardInputs(), gpu_manager=pool, async_dma=dma)
+    factory(worker, boundary_transport=worker._step_boundary_transport, forward_inputs=DecodeForwardInputs(), gpu_manager=pool, async_dma=dma)
     assert runtime.control.process_group is worker._step_boundary_transport.process_group
     assert runtime.control._gather_stream is worker._step_boundary_transport.stream
     assert runtime.control.process_group is not worker._step_control_transport.process_group
 
 
 def test_worker_constructs_independent_nccl_transports(monkeypatch):
-    from batchgen.worker.step_control_transport import create_step_control_transport
+    from batchgen.worker.step_control_transport import (
+        create_step_control_transport,
+    )
     groups = []
     def new_group(*, backend):
         assert backend == "nccl"
@@ -378,18 +427,20 @@ def test_worker_constructs_independent_nccl_transports(monkeypatch):
     monkeypatch.setattr(torch.cuda, "stream", fake_stream_ctx)
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda shape, **kw: empty(shape, dtype=kw["dtype"], device="cpu"))
-    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
+    method = DECODE_LOOP
     construct = next(n for n in method.body if isinstance(n, ast.If)
-                     and "getattr(self, '_step_control_transport', None) is None" == ast.unparse(n.test))
+                     and "deps.decode_state.control_transport is None" == ast.unparse(n.test))
     module = ast.Module(body=[construct], type_ignores=[])
-    worker = NS(world_size=2, torch_device="cuda", _decode_attn_tp_size=lambda: 1)
-    namespace = dict(self=worker, create_step_control_transport=create_step_control_transport)
+    worker = NS(rank_ctx=NS(rank=0, world_size=2), torch_device="cuda",
+                phase_ctx=NS(facts=NS(attn_tp_size=1)), decode_state=DecodeRuntimeState(), response_queue=None)
+    namespace = dict(deps=worker, create_step_control_transport=create_step_control_transport,
+                     CompletionDeliveryChannel=Mock())
     code = compile(ast.fix_missing_locations(module), str(SOURCE), "exec")
     exec(code, namespace)
-    assert groups == [worker._step_control_transport.process_group, worker._step_boundary_transport.process_group]
+    assert groups == [worker.decode_state.control_transport.process_group, worker.decode_state.boundary_transport.process_group]
     assert groups[0] is not groups[1]
-    assert worker._step_control_transport.stream is not worker._step_boundary_transport.stream
-    assert entered_streams == [worker._step_control_transport.stream, worker._step_boundary_transport.stream]
+    assert worker.decode_state.control_transport.stream is not worker.decode_state.boundary_transport.stream
+    assert entered_streams == [worker.decode_state.control_transport.stream, worker.decode_state.boundary_transport.stream]
     assert LocalSingleRankStepControlTransport().stream is None
     exec(code, namespace)
     assert len(groups) == 2  # Transports live across decode rounds.
@@ -401,17 +452,34 @@ def step_wait_setup(loop):
                          for t in n.targets))]
 
 
-def bind_worker_deadline(worker, clock):
-    worker._step_wait_timeout = worker.args.decode_step_timeout
-    worker._make_step_wait_deadline = worker_method(
-        '_make_step_wait_deadline', time=NS(monotonic=clock)).__get__(worker)
+def wait_namespace(worker, clock):
+    def on_shutdown(deps, task):
+        worker._cohort_shutdown_observed = True
+        worker._quiesce_decode_for_cohort_shutdown(task)
+
+    requested = getattr(worker, "_cohort_shutdown_requested", lambda: False)
+    state = DecodeRuntimeState()
+    state.set_cumulative_iterations(worker._cumulative_decode_iterations)
+    deps = NS(
+        rank_ctx=NS(rank=worker.rank),
+        step_timeout=worker.args.decode_step_timeout,
+        rank_sync=NS(_cohort_shutdown_requested=requested, _cohort_shutdown_probe_value=requested),
+        decode_state=state,
+        completion_outlet_factory=getattr(worker, "_completion_outlet", Mock()),
+        torch_device=getattr(worker, "torch_device", "cpu"),
+        global_batch=getattr(worker, "global_batch", None), seq_table=NS(local_to_uuid={0: "row-0"}),
+        completion_ctx=NS(model_context_length=getattr(worker, "model_context_length", None)),
+    )
+    return dict(
+        deps=deps, make_step_wait_deadline=engine_method("make_step_wait_deadline", time=NS(monotonic=clock)),
+        handle_decode_cohort_shutdown=on_shutdown,
+        finish_deferred_decode_step=getattr(worker, "_finish_deferred_decode_step", decode_engine.finish_deferred_decode_step),
+    )
 
 
 def run_worker_boundary_rebind(worker, control, clock, *, pending_load, timer):
     """Execute the real worker deadline setup, rebind and shutdown catch."""
-    bind_worker_deadline(worker, clock)
-    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef)
-                  and n.name == '_run_decoupled_gpu_decode')
+    method = DECODE_LOOP
     loop = next(n for n in method.body if isinstance(n, ast.While))
     boundary = next(n for n in loop.body if isinstance(n, ast.If)
                     and ast.unparse(n.test) == '_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS')
@@ -420,7 +488,7 @@ def run_worker_boundary_rebind(worker, control, clock, *, pending_load, timer):
     wrapper = ast.parse("def rebind_worker():\n    pass").body[0]
     wrapper.body = [*step_wait_setup(loop), *boundary.body[rebind:rebind + 2],
                     ast.Return(value=ast.Constant(value='bound'))]
-    namespace = dict(self=worker, step_control=control, time=NS(monotonic=clock), logging=logging,
+    namespace = dict(**wait_namespace(worker, clock), step_control=control, time=NS(monotonic=clock), logging=logging,
                      pending_async_task=pending_load, _step_timer=timer, _step_split=None,
                      decode_uuids=['row-0'], batch=[0])
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
@@ -543,15 +611,14 @@ def test_boundary_gather_preserves_large_int64_values(tmp_path, monkeypatch, bac
 
 def run_worker_commit_poll(worker, poll, clock, dma, *, timer=None):
     """Compile the real worker polling block without native loop setup."""
-    bind_worker_deadline(worker, clock)
-    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
+    method = DECODE_LOOP
     loop = next(n for n in method.body if isinstance(n, ast.While))
     start = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign)
                  and ast.unparse(n.value) == "step_control.poll_commit()")
     end = next(i for i in range(start, len(loop.body)) if isinstance(loop.body[i], ast.While))
     wrapper = ast.parse("def poll_worker():\n    pass").body[0]
     wrapper.body = [*step_wait_setup(loop), *loop.body[start:end + 1], ast.Return(value=ast.Name(id="_resolution", ctx=ast.Load()))]
-    namespace = dict(self=worker, step_control=NS(poll_commit=poll), async_dma=dma,
+    namespace = dict(**wait_namespace(worker, clock), step_control=NS(poll_commit=poll), async_dma=dma,
                      time=NS(monotonic=clock), logging=logging, pending_async_task=None,
                      _step_timer=timer, _step_split=None, decode_uuids=["row"], batch=[0])
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), str(SOURCE), "exec"), namespace)
@@ -604,10 +671,9 @@ def test_worker_commit_poll_fast_path_and_shutdown_do_not_wait():
 def run_worker_step_waits(worker, control, clock, dma, *, pending_load=None, timer=None,
                           pending_step=None, ring=None, retire_before_launch=False, steady_readback=False):
     """Execute real step waits and optional overlapped readback with CPU events."""
-    bind_worker_deadline(worker, clock)
     from batchgen.contracts.decode_step import STEP_BOUNDARY_ACTIONS
 
-    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
+    method = DECODE_LOOP
     loop = next(n for n in method.body if isinstance(n, ast.While))
     start = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign)
                  and ast.unparse(n.value) == "step_control.poll_commit()")
@@ -622,18 +688,19 @@ def run_worker_step_waits(worker, control, clock, dma, *, pending_load=None, tim
     wrapper = ast.parse("def wait_worker(_pending_step):\n    pass").body[0]
     wrapper.body = [*step_wait_setup(loop), retire, *loop.body[start:end],
                     ast.If(test=boundary.test, body=boundary.body[:flush_end + 1], orelse=[])]
-    namespace = dict(self=worker, step_control=control, async_dma=dma, time=NS(monotonic=clock),
+    namespace = dict(**wait_namespace(worker, clock), step_control=control, async_dma=dma, time=NS(monotonic=clock),
                      logging=logging, pending_async_task=pending_load, _step_timer=timer or Mock(),
                      _step_split=None, decode_uuids=["row"], batch=[0], _control_sequences=[],
                      _executor=NS(retire_before_launch=retire_before_launch), _readback_ring=ring,
                      _DECODE_WAIT_COMPLETED="completed", _bad_rows_drain_due=False,
                      STEP_BOUNDARY_ACTIONS=STEP_BOUNDARY_ACTIONS)
+    namespace["deps"].async_dma = dma
     if steady_readback:
-        from batchgen.worker.decode_engine import complete_decode_step_readback
         call = next(n for n in loop.body if isinstance(n, ast.Assign)
                     and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) == "complete_decode_step_readback")
         wrapper.body.append(call)
-        namespace.update(complete_decode_step_readback=complete_decode_step_readback,
+        namespace.update(complete_decode_step_readback=engine_method("complete_decode_step_readback",
+                         finish_deferred_decode_step=worker._finish_deferred_decode_step),
                          new_tokens=torch.zeros((1, 1), dtype=torch.int64), batch_sequences=[],
                          forward_start=0, _split_t0=0, _split_t1=0, _new_token_counts=None,
                          _fwd_ring=Mock(), _probe=None, _step_plan=object())
@@ -642,7 +709,10 @@ def run_worker_step_waits(worker, control, clock, dma, *, pending_load=None, tim
 
 
 def step_wait_fakes(phase, *, timeout=10, shutdown=False):
-    from batchgen.contracts.decode_step import StepActionFlags, StepControlCommit
+    from batchgen.contracts.decode_step import (
+        StepActionFlags,
+        StepControlCommit,
+    )
 
     worker = NS(rank=3, args=NS(decode_step_timeout=timeout), _cumulative_decode_iterations=7,
                 _cohort_shutdown_requested=lambda: shutdown,
@@ -725,9 +795,13 @@ def stalled_readback(worker, *, spin_budget=1.0, perf_counter=None):
     namespace = dict(time=clock, _DECODE_EVENT_SPIN_BUDGET_S=spin_budget,
                      _DECODE_EVENT_POLL_INTERVAL_S=0.001, _DECODE_WAIT_COMPLETED="completed",
                      _DECODE_WAIT_ABANDONED="abandoned", _DECODE_STEP_SHUTDOWN="shutdown")
-    worker._cohort_shutdown_probe = worker._cohort_shutdown_requested
-    for name in ("_wait_decode_tokens", "_finish_deferred_decode_step"):
-        setattr(worker, name, worker_method(name, **namespace).__get__(worker))
+    wait = engine_method("wait_decode_tokens", **namespace)
+    worker._wait_decode_tokens = functools.partial(wait, NS(
+        rank_sync=NS(_cohort_shutdown_probe_value=worker._cohort_shutdown_requested)))
+    worker._finish_deferred_decode_step = engine_method(
+        "finish_deferred_decode_step", wait_decode_tokens=wait,
+        consume_deferred_decode_tokens=lambda deps, *a: worker._consume_deferred_decode_tokens(*a),
+    )
     ring = NS(event=Mock(return_value=NS(query=Mock(return_value=False))),
               read_tokens_and_counts=Mock(), abandon=Mock(), launch=Mock(return_value=1))
     return ring, clock
@@ -1006,22 +1080,20 @@ def test_surviving_rank_joins_remote_prefill_without_replaying_local_rows(tmp_pa
 @pytest.mark.parametrize('draft_bytes', [0, 3 * 1024**2])
 @pytest.mark.parametrize('headroom', [0, 1024**2])
 def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_bytes, headroom):
-    import sys
-    from types import ModuleType
-    from tests.worker.test_kv_capacity_context import runtime as capacity_runtime
-    ns, engine, _ = capacity_runtime(free=8 - draft_bytes / 1024**3, total=10)
-    module = ModuleType('batchgen.worker.kv_capacity_engine')
-    module.__dict__.update(ns)
-    monkeypatch.setitem(sys.modules, 'batchgen.worker.kv_capacity_engine', module)
+    from tests.worker.test_kv_capacity_context import (
+        runtime as capacity_runtime,
+    )
+    engine, _, _ = capacity_runtime(monkeypatch, free=8 - draft_bytes / 1024**3, total=10)
     order = []
     worker = NS(_spec_settings=object(), _spec_runtime=None, model=object(),
                 spec_tap_store=SpecHiddenTapStore((0,)), torch_device=torch.device('cpu'),
                 model_context_length=128, _max_decode_rank_bsz=lambda: 2, eos_token_ids=(),
                 rank=1, local_rank=0, gpu_memory_frac=0.75, gpu_paged_kv_cache_manager=None,
-                _phase='decode', _gpu_kv_cached_pool_gb=None, _kv_capacity_engine=engine)
+                _phase_runtime=NS(phase="decode"), _kv_capacity_engine=engine, huggingface_ckpt_name="test",
+                _with_cuda_graph_page_table_capacity=Mock(), _bind_gpu_paged_kv_manager=Mock())
     def create(**kw):
         order.append('draft')
-        return NS(draft_allocation_bytes=draft_bytes + headroom, resident_draft_allocation_bytes=draft_bytes)
+        return NS(draft_pool_bytes_per_token=0, draft_allocation_bytes=draft_bytes + headroom, resident_draft_allocation_bytes=draft_bytes)
     monkeypatch.setattr(composition_root, 'create_serving_spec_runtime', create)
     worker._ensure_spec_runtime = worker_method('_ensure_spec_runtime').__get__(worker)
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda *a: None)
@@ -1033,7 +1105,7 @@ def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_b
         order.append('pool')
         assert kw['gpu_kv_cache_size_gb'] * 1024**3 == 5.5 * 1024**3 - draft_bytes - headroom
         return object()
-    worker._initialize_gpu_kv_manager_fixed_size = allocate
+    engine._initialize_gpu_kv_manager_fixed_size = allocate
     worker_method('_init_gpu_kv_with_actual_size')(worker)
     assert order == ['draft', 'pool']
     assert worker.draft_allocation_bytes == draft_bytes + headroom
@@ -1043,45 +1115,20 @@ def test_actual_worker_charges_draft_before_pool_allocation(monkeypatch, draft_b
 def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=False):
     """Run the full worker with real scheduler/readback and CPU device substitutes."""
     from batchgen.worker import decode_engine as engine
-    from batchgen.worker.gpu_residency import GpuResidencySet
     from batchgen.worker.completion_delivery import CompletionDeliveryChannel
     worker, _, seqs, store, runtime, pool, host, dma = live_runtime(tmp_path, monkeypatch, rows=1)
     seq = seqs[0]
     seq.max_decode_length = budget
     seq.gpu_pages_allocated = 1
-    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == '_run_decoupled_gpu_decode')
-    for node in ast.walk(method):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'self':
-            if not hasattr(worker, node.attr):
-                setattr(worker, node.attr, Mock(name=node.attr))
-    worker.gpu_paged_kv_cache_manager = pool
-    worker.model = runtime.model
     worker.core_engine = NS(host_paged_kv_worker_view=host)
-    worker.torch_device = torch.device('cpu')
-    worker.rank = worker.local_rank = 0
-    worker.world_size = 1
-    worker._graph = NS(cuda_graph_adapter=None, whole_model_graph=False)
-    worker._cumulative_decode_iterations = worker._cumulative_decode_boundaries = 0
-    worker._cumulative_boundary_ms = worker._cumulative_forward_ms = 0
-    worker._sequences_with_gpu_kv = GpuResidencySet()
-    worker.crossing_reserve_pages = 0
-    worker.draft_kv_pages_per_seq = 0
-    worker.page_size = 64
-    worker.enable_decode_preemption = False
-    worker.args = NS(decode_step_timeout=10)
-    worker._collect_step_control_flags = worker_method(
-        "_collect_step_control_flags").__get__(worker)
+    worker._collect_step_control_flags = decode_engine.collect_step_control_flags
+    worker._quiesce_decode_for_cohort_shutdown = Mock()
     worker._admission_queue = None
     worker._step_control_transport = LocalSingleRankStepControlTransport()
     worker._step_boundary_transport = LocalSingleRankStepControlTransport()
     worker._completion_delivery = CompletionDeliveryChannel(rank=0, world_size=1, response_queue=None)
     worker._ensure_async_dma = lambda: dma
     worker._cohort_shutdown_requested = lambda: False
-    worker._whole_model_decode_graphs_requested = lambda: False
-    worker._current_decode_local_batch_size = 1
-    worker._current_decode_max_rank_batch_size = 1
-    worker._debug_sequences_for_decode_uuids = lambda ids: seqs
-    worker._rebind_decode_replay_model_metadata = lambda seqs, lens, maximum, batch, tokens, verified, pool: (tokens, True)
     from batchgen.sequence import SequenceBatch
     worker.global_batch = SequenceBatch()
     worker.global_batch.add_sequence(seq)
@@ -1096,8 +1143,10 @@ def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=Fa
     class Outlet:
         response_queue: object = None
         batch_logprobs: object = None
+        gather_completed_tokens = Mock()
+        report_completion = Mock()
         def deliver_completion(self, s):
-            deliveries.append((s.global_idx, worker._cumulative_decode_iterations))
+            deliveries.append((s.global_idx, worker._decode_state.cumulative_decode_iterations))
     worker._completion_outlet = Outlet
     ring = ring_for(1, worker.max_step_tokens)
     fwd = NS(begin=lambda *a: 0, end=lambda *a, **kw: None, harvest=lambda: [])
@@ -1112,16 +1161,16 @@ def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=Fa
     worker._page_boundary_fast = boundary
     namespace = dict(vars(engine))
     namespace.pop('__builtins__', None)
-    namespace.update(initialize_decode_round_observability=lambda **kw: NS(**obs),
-                     record_decode_step_heartbeat=lambda **kw: NS(heartbeat_last_time=0, heartbeat_tokens=0,
+    namespace.update(initialize_decode_round_observability=lambda *a, **kw: NS(**obs),
+                     record_decode_step_heartbeat=lambda *a, **kw: NS(heartbeat_last_time=0, heartbeat_tokens=0,
                            step_split=engine.new_decode_step_split(), bad_rows_drain_due=False),
-                     record_host_kv_health=lambda **kw: NS(hkv_last_time=0),
-                     verify_boundary_page_table=lambda **kw: NS(page_table_verified_this_batch=True),
-                     decide_after_page_boundary=lambda **kw: NS(decode_uuids=[], batch=[], pending_async_task=None,
+                     record_host_kv_health=lambda *a, **kw: NS(hkv_last_time=0),
+                     verify_boundary_page_table=lambda *a, **kw: NS(page_table_verified_this_batch=True),
+                     decide_after_page_boundary=lambda *a, **kw: NS(decode_uuids=[], batch=[], pending_async_task=None,
                            pending_load_uuids=[], pending_load_local=[], pending_load_global=[], force_host_boundary=False,
                            new_tokens=kw['new_tokens'], control=engine._BOUNDARY_BREAK),
-                     prepare_decode_step_kv_and_profiling=lambda **kw: NS(nsys_forward_idx=None),
-                     finish_decode_round=lambda **kw: None,
+                     prepare_decode_step_kv_and_profiling=lambda *a, **kw: NS(nsys_forward_idx=None),
+                     finish_decode_round=lambda *a, **kw: None,
                      BATCHGEN_MULTI_BATCH_DIAG=False, BATCHGEN_DECODE_ASSERT=True, BATCHGEN_CB_DEBUG=False)
     monkeypatch.setattr(torch.cuda, 'current_stream', lambda *a: None)
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
@@ -1134,11 +1183,11 @@ def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=Fa
             schedulers.append(self)
 
         def vote(self, step_id, flags):
-            events.append(("vote", step_id, worker._cumulative_decode_iterations))
+            events.append(("vote", step_id, worker._decode_state.cumulative_decode_iterations))
             return super().vote(step_id, flags)
 
         def poll_commit(self):
-            events.append(("poll", worker._cumulative_decode_iterations))
+            events.append(("poll", worker._decode_state.cumulative_decode_iterations))
             return super().poll_commit()
 
         def execute(self, output):
@@ -1159,13 +1208,43 @@ def live_decode_loop(tmp_path, monkeypatch, *, budget=2, retire_before_launch=Fa
             events.append(("bind", tuple(s.global_idx for s in sequences)))
             return super().bind(sequences, **kwargs)
 
-    import batchgen.worker.step_scheduler as scheduler_module
-    monkeypatch.setattr(scheduler_module, "StepScheduler", TracedScheduler)
 
     def run():
-        bind_worker_deadline(worker, namespace["time"].monotonic)
-        return worker_method('_run_decoupled_gpu_decode', **namespace)(
-            worker, [seq.uuid], [0], torch.tensor([[7]]), profile_capture=NS(log_suffix=''))
+        from tests.worker.test_decode_round_deps import make_deps
+        worker._decode_state.bind_step_channels(worker._step_control_transport, worker._step_boundary_transport,
+                                                worker._completion_delivery)
+        deps = make_deps(
+            rank_ctx=NS(rank=0, local_rank=0, world_size=1), torch_device=worker.torch_device,
+            global_batch=worker.global_batch, traj_store=worker._traj,
+            decode_state=worker._decode_state, kv_state=NS(gpu_paged_kv_cache_manager=pool),
+            phase_ctx=NS(facts=NS(attn_tp_size=1, max_step_tokens=worker.max_step_tokens, page_size=64,
+                                  crossing_reserve_pages=0, draft_kv_pages_per_seq=0)),
+            completion_ctx=replace(worker._completion_ctx, model_context_length=worker.model_context_length),
+            seq_table=NS(local_to_uuid=worker._local_to_uuid_map, uuid_to_local=worker._uuid_to_local_map, bump_row_epoch=Mock()),
+            async_dma=dma, core_engine=worker.core_engine, lifecycle=Mock(), kv_engine=Mock(), step_timeout=10, spec_settings=worker._spec_settings,
+            rank_sync=NS(_cohort_shutdown_requested=worker._cohort_shutdown_requested,
+                         _cohort_shutdown_probe_value=worker._cohort_shutdown_requested),
+            scheduler_factory=TracedScheduler, create_stepper=worker._create_serving_decode_stepper,
+            completion_outlet_factory=worker._completion_outlet, admission_queue=worker._admission_queue,
+            enable_decode_preemption=False, boundary_executor=Mock(page_boundary_fast=worker._page_boundary_fast),
+            boundary_planner=Mock(),
+        )
+        def shutdown(deps, task):
+            worker._cohort_shutdown_observed = True
+            worker._quiesce_decode_for_cohort_shutdown(task)
+        namespace.update(
+            handle_decode_cohort_shutdown=shutdown,
+            make_step_wait_deadline=engine_method("make_step_wait_deadline", time=namespace["time"]),
+            collect_step_control_flags=worker._collect_step_control_flags,
+            decode_profile_capture_state=lambda deps: NS(log_suffix=""),
+            bind_decode_entry_model_state=Mock(),
+            prepare_decode_round=lambda *a, **kw: NS(pending_async_task=None, pending_load_uuids=[],
+                                                      pending_load_local=[], pending_load_global=[]),
+            prepare_decode_step_forward_metadata=lambda *a, **kw: NS(batch_sequences=[seqs[i] for i in kw["batch"]], probe_mismatch_logged=False),
+            prepare_decode_step_replay_metadata=lambda *a, **kw: NS(new_tokens=kw["new_tokens"], page_table_verified_this_batch=True),
+        )
+        loop = engine_method("run_decoupled_gpu_decode", **namespace)
+        return loop(deps, [seq.uuid], [0], torch.tensor([[7]]))
 
     return NS(worker=worker, seq=seq, store=store, runtime=runtime, pool=pool, host=host,
               dma=dma, deliveries=deliveries, events=events, schedulers=schedulers,
@@ -1184,7 +1263,7 @@ def test_actual_decode_loop_delivers_before_boundary_release(tmp_path, monkeypat
 
     case.worker._page_boundary_fast = boundary
     case.run()
-    assert case.worker._cumulative_decode_iterations == 3
+    assert case.worker._decode_state.cumulative_decode_iterations == 3
     assert len(case.runtime.model.calls) == 2
     assert not case.store.entries
     assert case.schedulers[0].controller._pending is None
@@ -1199,7 +1278,7 @@ def test_worker_pipelines_next_vote_after_forward_and_delivery(tmp_path, monkeyp
     assert events.index(("execute", 1)) < events.index(("deliver", 1, (0,)))
     assert events.index(("deliver", 1, (0,))) < events.index(("vote", 2, 1))
     assert events.index(("vote", 2, 1)) < events.index(("poll", 2)) < events.index(("execute", 2))
-    steps = case.worker._cumulative_decode_iterations
+    steps = case.worker._decode_state.cumulative_decode_iterations
     assert steps >= 3
     assert [e for e in events if e[0] == "vote"] == [
         ("vote", 1, 1), *[("vote", step, step - 1) for step in range(2, steps + 1)],
@@ -1222,8 +1301,8 @@ def test_pipelined_vote_boundary_clears_pending_and_uses_current_batch(tmp_path,
     def boundary(*args, **kwargs):
         scheduler = case.schedulers[0]
         assert scheduler.controller._pending is None
-        case.events.append(("boundary", case.worker._cumulative_decode_iterations))
-        if case.worker._cumulative_decode_iterations == 2 and action != "break":
+        case.events.append(("boundary", case.worker._decode_state.cumulative_decode_iterations))
+        if case.worker._decode_state.cumulative_decode_iterations == 2 and action != "break":
             # All local rows leave, but a peer still has work. This exercises
             # fresh flags and delivery after rebind with changed membership.
             case.runtime.on_sequences_finished((case.seq.global_idx,))
@@ -1231,8 +1310,8 @@ def test_pipelined_vote_boundary_clears_pending_and_uses_current_batch(tmp_path,
             return ["remote-row"], [], None, [], [], [], NS(total_ms=0), False
         return [], [], None, [], [], [], NS(total_ms=0), False
 
-    def decision(**kwargs):
-        first = case.worker._cumulative_decode_iterations == 2
+    def decision(*a, **kwargs):
+        first = case.worker._decode_state.cumulative_decode_iterations == 2
         return NS(decode_uuids=kwargs["decode_uuids"], batch=kwargs["batch"], pending_async_task=None,
                   pending_load_uuids=[], pending_load_local=[], pending_load_global=[],
                   force_host_boundary=False, new_tokens=kwargs["new_tokens"],
@@ -1250,13 +1329,13 @@ def test_pipelined_vote_boundary_clears_pending_and_uses_current_batch(tmp_path,
         assert ("execute", 2) not in case.events
         assert case.events.index(("boundary", 2)) < case.events.index(("vote", 3, 3))
         assert ("vote", 3, 2) not in case.events
-        assert flags.call_args.args[3] == []
+        assert flags.call_args.args[4] == []
     else:
         # Boundary delivery uses old rows, then step 2 uses the rebound rows.
         assert ("deliver", 2, (0,)) in case.events
         assert case.events.index(("execute", 2)) < case.events.index(("deliver", 2, ()))
         assert case.events.index(("deliver", 2, ())) < case.events.index(("vote", 3, 2))
-        assert flags.call_args.args[3] == []
+        assert flags.call_args.args[4] == []
 
 
 def test_retire_before_launch_votes_only_after_previous_readback(tmp_path, monkeypatch):
@@ -1304,8 +1383,8 @@ def test_presubmitted_vote_step_mismatch_fails_before_poll(tmp_path, monkeypatch
     case = live_decode_loop(tmp_path, monkeypatch, budget=10)
     advance = case.namespace["advance_decode_step_counts"]
 
-    def skip_step(**kwargs):
-        result = advance(**kwargs)
+    def skip_step(*a, **kwargs):
+        result = advance(*a, **kwargs)
         if result.cumulative_decode_iterations == 2:
             result = replace(result, cumulative_decode_iterations=3)
         return result
@@ -1321,8 +1400,8 @@ def test_readback_shutdown_exits_before_presubmitting_vote(tmp_path, monkeypatch
     case = live_decode_loop(tmp_path, monkeypatch, budget=10)
     readback = case.namespace["complete_decode_step_readback"]
 
-    def shutdown_readback(**kwargs):
-        return replace(readback(**kwargs), control=case.namespace["_READBACK_SHUTDOWN"])
+    def shutdown_readback(*a, **kwargs):
+        return replace(readback(*a, **kwargs), control=case.namespace["_READBACK_SHUTDOWN"])
 
     case.namespace["complete_decode_step_readback"] = shutdown_readback
     assert case.run() == ([case.seq.uuid], [0])
@@ -1343,7 +1422,12 @@ def test_cohort_shutdown_at_next_step_does_not_resubmit_pending_vote(tmp_path, m
 
 @pytest.mark.parametrize("checkpoint_tokens", [0, 12])
 def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monkeypatch, checkpoint_tokens):
-    from tests.models.test_kimi_k31_spec_and_kda_rollback import tiny_model, manager, snapshot, pools
+    from tests.models.test_kimi_k31_spec_and_kda_rollback import (
+        manager,
+        pools,
+        snapshot,
+        tiny_model,
+    )
     cfg = config_for('eagle3', vocab_size=24)
     save_file(Eagle3DraftHead(cfg).bfloat16().state_dict(), str(tmp_path / 'model.safetensors'))
     (tmp_path / 'config.json').write_text(json.dumps(asdict(cfg)))
@@ -1370,10 +1454,12 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
     # Execute actual TP8 vocabulary modules; mock only the transport. The
     # head hook imposes deterministic EOS/budget/repetition outcomes after
     # the real full-vocabulary gather used by both target and drafter.
-    from batchgen.models.moonshotai.kimi_linear.vocab_parallel import (
-        VocabParallelEmbedding, VocabParallelLMHead,
-    )
     import torch.distributed as dist
+
+    from batchgen.models.moonshotai.kimi_linear.vocab_parallel import (
+        VocabParallelEmbedding,
+        VocabParallelLMHead,
+    )
     full_embedding = model.model.embed_tokens.weight.detach().clone()
     group, lookup, collectives = object(), {}, []
     model.model.embed_tokens = VocabParallelEmbedding(full_embedding[15:18], 15, group)
@@ -1447,12 +1533,17 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
         transactions.append((result, tuple(checkpoint_inputs if checkpoint_tokens else result._context.saved_inputs)))
         return result
     runtime.verify = observed_verify
-    worker = worker_for(seqs, 4)
-    worker.eos_token_ids = {7}
+    deps = worker_for(seqs, 4)
+    deps = replace(deps, completion_ctx=replace(deps.completion_ctx, eos_token_ids=frozenset({7})))
+    worker = NS(
+        max_step_tokens=4, _decode_state=deps.decode_state,
+        _begin_deferred_decode_step=functools.partial(decode_engine.begin_deferred_decode_step, deps),
+        _consume_deferred_decode_tokens=functools.partial(decode_engine.consume_deferred_decode_tokens, deps),
+    )
     stepper = SpecServingStepper(runtime=runtime, inputs=DecodeForwardInputs(), max_step_tokens=4)
     control = StepScheduler(transport=LocalSingleRankStepControlTransport(), async_dma=dma,
                            page_size=64, max_step_tokens=4, executor=stepper)
-    worker._decode_step_scheduler = control
+    worker._decode_state.bind_step_scheduler(control)
     control.bind(seqs, model_context_length=128)
     before = snapshot(mgr)
     counts = retire_step(worker, control, seqs, 0)
@@ -1473,7 +1564,9 @@ def test_kimi_device_clamp_and_cpu_repetition_commit_same_prefix(tmp_path, monke
         for row, count in enumerate(counts):
             expected = tuple(t[layer, row:row + 1].clone() for t in before)
             for token in range(count):
-                from batchgen.models.moonshotai.kimi_linear.kda_spec_verify import kda_single_token_step
+                from batchgen.models.moonshotai.kimi_linear.kda_spec_verify import (
+                    kda_single_token_step,
+                )
                 row_inputs = replace(inputs, **{name: getattr(inputs, name)[row:row + 1]
                                                 for name in ('q', 'k', 'v', 'g', 'beta')})
                 _, expected = kda_single_token_step(*expected, row_inputs, token)
@@ -1532,9 +1625,9 @@ def test_worker_prefill_capture_retains_only_sequence_tokens(layout):
 
 
 def test_native_glm_context_reuses_target_layer77_and_writes_layer78():
-    from batchgen.speculative.vanilla_adapter import StepView, DecodeTensorState
     from batchgen.contracts.decode_step import DecodeStepPlan
     from batchgen.speculative.algorithms.draft_kv import DraftKVSlice
+    from batchgen.speculative.vanilla_adapter import DecodeTensorState, StepView
     model = NS(config=NS(index_topk=4), mtp_head=object())
     pool = DevicePool(2)
     pool.config.max_model_len = 128
@@ -1668,16 +1761,13 @@ def test_prefill_group_mirror_carries_host_taps(monkeypatch):
         out[:] = slots
     leader, follower = SpecHiddenTapStore((0,)), SpecHiddenTapStore((0,))
     leader.capture('a', {0: torch.ones(3,8,dtype=torch.bfloat16)}, torch.arange(3),2)
-    common = dict(uuids=['a'], prefix_states={}, trajectory=False, group_size=2, world_size=2,
-                  local_world_size=2, global_batch=NS(get_sequence=lambda _: NS()), host_views={},
-                  wave=None, prefix_state_owner=NS(install_state=Mock()), traj_store=None,
-                  finalize_trajectory_frontiers=None, recurrent_record_mirror_payload=lambda _: {},
-                  adopt_recurrent_record_mirror=lambda _: None, reserve_trajectory_arenas=None,
-                  trajectory_restore_payload=None, trajectory_session_summary=None,
-                  fold_trajectory_session_groups=None, adopt_mirrored_trajectory_arenas=None,
-                  trajectory_group_geometry=None, dist_module=NS(all_gather_object=gather))
-    mirror_group_host_kv(**common, rank=0, owns_host_kv=lambda _: True, tap_store=leader)
-    mirror_group_host_kv(**common, rank=1, owns_host_kv=lambda _: False, tap_store=follower)
+    common = dict(uuids=['a'], prefix_states={}, trajectory=False, group_size=2,
+                  global_batch=NS(get_sequence=lambda _: NS()), host_views={},
+                  prefill_state=None, prefix_reuse=NS(install_state=Mock()), traj_store=None,
+                  dist_module=NS(all_gather_object=gather))
+    for rank, store in enumerate((leader, follower)):
+        rank_ctx = NS(rank=rank, world_size=2, local_world_size=2, owns_host_kv=lambda _: rank == 0)
+        mirror_group_host_kv(**common, rank_ctx=rank_ctx, tap_store=store)
     assert torch.equal(follower.entries['a'].hidden_history[0], leader.entries['a'].hidden_history[0])
     assert follower.entries['a'].input_ids.device.type == 'cpu'
 
@@ -1705,8 +1795,9 @@ def test_worker_gathers_sharded_prefill_taps_before_host_retention():
 
 
 def test_spec_control_agrees_depth_token_layout_and_tp_random_draws(monkeypatch):
-    from batchgen.worker.spec_serving_stepper import SpecServingControl
     import torch.distributed as dist
+
+    from batchgen.worker.spec_serving_stepper import SpecServingControl
     gathered = [3,3,1,1]
     def gather(out, value, **kw):
         for result, count in zip(out, gathered):
@@ -1758,9 +1849,13 @@ def test_empty_serving_rows_still_execute_the_target_collective(tmp_path, monkey
 def test_hy4_selector_preserves_released_fp8_query_scaling(monkeypatch, prefix, max_seqlen):
     import sys
     from types import ModuleType
+
     from batchgen.models.hy.hy_v4 import serving_indexer as indexer_ops
     primary, aux = DevicePool(1), DevicePool(1)
-    from tests.test_gpu_page_table_stability import GPUPagedKVCacheManager, GPUPagedKVConfig
+    from tests.test_gpu_page_table_stability import (
+        GPUPagedKVCacheManager,
+        GPUPagedKVConfig,
+    )
     scoring = GPUPagedKVCacheManager(config=GPUPagedKVConfig(
         num_layers=1, num_pages=32, page_size_tokens=64, num_k_heads=1, k_head_dim=132,
         num_v_heads=0, v_head_dim=0, kv_dtype=torch.uint8, max_model_len=max_seqlen,
@@ -1810,8 +1905,8 @@ def test_hy4_selector_preserves_released_fp8_query_scaling(monkeypatch, prefix, 
 
 def test_last_sparse_prefill_layer_captures_topk_before_carry_reset(monkeypatch):
     """Execute the real final-layer wrapper method inside the serving tap scope."""
-    from batchgen.models.spec_verify_contexts import capture_prefill_hidden
     from batchgen.models.glm.glm5 import sparse_prefill
+    from batchgen.models.spec_verify_contexts import capture_prefill_hidden
     source = ROOT / 'batchgen/models/glm/glm5/wrappers.py'
     tree = ast.parse(source.read_text())
     cls = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='GLM5AttnWrapper')
@@ -1939,7 +2034,7 @@ def test_post_loop_completion_drain_is_bounded(tmp_path, monkeypatch, shutdown):
     teardown = []
     decide = case.namespace["decide_after_page_boundary"]
 
-    def decide_and_mark(**kwargs):
+    def decide_and_mark(*a, **kwargs):
         result = decide(**kwargs)
         teardown.append(True)
         return result
@@ -1980,16 +2075,23 @@ def test_finish_round_receives_same_deadline_as_completion_drain(tmp_path, monke
     case.run()
     assert finish.call_args.kwargs["deadline_check"] is drain.call_args.kwargs["deadline_check"]
     assert finish.call_args.kwargs["shutdown_probe"] == case.worker._cohort_shutdown_requested
-    assert case.worker._decode_step_scheduler is None
+    assert case.worker._decode_state.step_scheduler is None
 
 
 def attach_real_quiesce(worker):
     from batchgen.worker.async_dma_channel import (
         quiesce_decode_for_cohort_shutdown,
     )
-    from batchgen.worker.rank_sync_engine import QuiesceContext
+    if not hasattr(worker, "_decode_state"):
+        worker._decode_state = DecodeRuntimeState()
+    worker._decode_state.bind_step_channels(worker._step_control_transport, worker._step_boundary_transport, None)
+    worker._decode_state.bind_step_scheduler(getattr(worker, "_decode_step_scheduler", None))
+    worker._async_dma = worker._ensure_async_dma()
+    worker._kv_capacity_engine = Mock()
+    worker._decode_phase_context = Mock()
+    worker.disable_decode_watchdog = Mock()
     worker._rank_sync_engine = NS(
-        record_quiesce_device_event=lambda ctx: NS(query=lambda: True),
+        self_exit_on_quiesce_deadline=Mock(), record_quiesce_device_event=lambda **kw: NS(query=lambda: True),
         pending_kv_appends_done=lambda **kw: all(t.done() for t in kw["pending_tasks"]),
         poll_until=lambda **kw: kw["ready"](),
     )
@@ -1997,35 +2099,35 @@ def attach_real_quiesce(worker):
     worker._quiesce_decode_for_cohort_shutdown = worker_method(
         '_quiesce_decode_for_cohort_shutdown',
         quiesce_decode_for_cohort_shutdown=quiesce_decode_for_cohort_shutdown,
-        QuiesceContext=QuiesceContext).__get__(worker)
+        os=NS(_exit=lambda code: worker._self_exit_on_quiesce_deadline(code))).__get__(worker)
 
 
 def test_shutdown_resets_presubmitted_vote_and_allows_transport_reentry(tmp_path, monkeypatch):
     case = live_decode_loop(tmp_path, monkeypatch, budget=10)
     attach_real_quiesce(case.worker)
-    old_control = case.worker._step_control_transport
-    old_boundary = case.worker._step_boundary_transport
+    old_control = case.worker._decode_state.control_transport
+    old_boundary = case.worker._decode_state.boundary_transport
     case.worker._cohort_shutdown_requested = lambda: ("vote", 2, 1) in case.events
     assert case.run() == ([case.seq.uuid], [0])
     assert old_control._pending is not None
-    assert case.worker._decode_step_scheduler is None
-    assert case.worker._step_control_transport is not old_control
-    assert case.worker._step_boundary_transport is not old_boundary
-    assert case.worker._step_control_transport._pending is None
-    assert case.worker._step_boundary_transport._pending is None
+    assert case.worker._decode_state.step_scheduler is None
+    assert case.worker._decode_state.control_transport is not old_control
+    assert case.worker._decode_state.boundary_transport is not old_boundary
+    assert case.worker._decode_state.control_transport._pending is None
+    assert case.worker._decode_state.boundary_transport._pending is None
     # Re-enter the real control scheduler without discarding unretired
     # speculative tokens: the speculative runtime independently guards those.
     from batchgen.contracts.decode_step import StepActionFlags
-    scheduler = StepScheduler(transport=case.worker._step_control_transport,
+    scheduler = StepScheduler(transport=case.worker._decode_state.control_transport,
                               async_dma=DecodeRoundAsyncChannel(), page_size=64,
-                              boundary_transport=case.worker._step_boundary_transport)
+                              boundary_transport=case.worker._decode_state.boundary_transport)
     scheduler.bind([case.seq], model_context_length=128)
     scheduler.vote(2, StepActionFlags.NONE)
     assert scheduler.poll_commit() is not None
     scheduler.begin_boundary_fence(2)
     assert scheduler.poll_boundary_fence(2)
-    assert case.worker._step_control_transport._pending is None
-    assert case.worker._step_boundary_transport._pending is None
+    assert case.worker._decode_state.control_transport._pending is None
+    assert case.worker._decode_state.boundary_transport._pending is None
 
 
 @pytest.mark.parametrize("shutdown", [False, True])
@@ -2041,7 +2143,8 @@ def test_worker_kv_wait_threads_deadline_without_losing_shutdown_outcome(shutdow
                 _kv_capacity_engine=NS(_wait_pending_kv_append_tasks=
                     lambda ctx, async_dma, **kw: engine_wait(**kw)))
     deadline = Mock(side_effect=TimeoutError("KV deadline"))
-    wait = worker_method('_wait_pending_kv_append_tasks')
+    worker = NS(async_dma=dma, kv_engine=worker._kv_capacity_engine, phase_ctx=object())
+    wait = decode_engine.wait_pending_kv_append_tasks
     if shutdown:
         outcome = wait(worker, defer_errors=True, cohort_shutdown_probe=lambda: True,
                        deadline_check=deadline)
@@ -2097,32 +2200,34 @@ def test_shutdown_transport_reset_waits_for_both_streams_and_reuses_groups(monke
                 disable_decode_watchdog=Mock())
     attach_real_quiesce(worker)
     worker._self_exit_on_quiesce_deadline = Mock()
-    scheduler = worker._decode_step_scheduler
+    scheduler = worker._decode_state.step_scheduler
     recorded.clear()
     worker._quiesce_decode_for_cohort_shutdown()
     assert recorded == [t.stream for t in transports]
     new_group.assert_not_called()
     if ready:
         worker._self_exit_on_quiesce_deadline.assert_not_called()
-        assert worker._decode_step_scheduler is None
-        for old, new in zip(transports, (worker._step_control_transport, worker._step_boundary_transport)):
+        assert worker._decode_state.step_scheduler is None
+        for old, new in zip(transports, (worker._decode_state.control_transport, worker._decode_state.boundary_transport)):
             assert new is not old and new._pending is None
             assert new.process_group is old.process_group and new.stream is old.stream
             handle = new.submit_vote(StepControlVote(2))
             assert new.poll_commit(handle, step_id=2, previous_step_id=-1) is not None
     else:
         worker._self_exit_on_quiesce_deadline.assert_called_once()
-        assert worker._decode_step_scheduler is scheduler
-        assert worker._step_control_transport is transports[0]
-        assert worker._step_boundary_transport is transports[1]
+        assert worker._decode_state.step_scheduler is scheduler
+        assert worker._decode_state.control_transport is transports[0]
+        assert worker._decode_state.boundary_transport is transports[1]
         assert all(t._pending is not None for t in transports)
 
 
 def run_worker_page_collectives(worker, clock, *, pending_load=None):
     """Run the actual fence, page boundary dispatch, and shutdown catch."""
-    bind_worker_deadline(worker, clock)
-    method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef)
-                  and n.name == '_run_decoupled_gpu_decode')
+    import inspect
+
+    from batchgen.worker import decode_engine as engine
+
+    method = ast.parse(inspect.getsource(engine.run_decoupled_gpu_decode)).body[0]
     loop = next(n for n in method.body if isinstance(n, ast.While))
     boundary = next(n for n in loop.body if isinstance(n, ast.If)
                     and ast.unparse(n.test) == '_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS')
@@ -2130,12 +2235,12 @@ def run_worker_page_collectives(worker, clock, *, pending_load=None):
                  and isinstance(n.value, ast.Call)
                  and ast.unparse(n.value.func) == 'step_control.begin_boundary_fence')
     stop = next(i for i, n in enumerate(boundary.body) if isinstance(n, ast.Try)
-                and any(isinstance(x, ast.Call) and ast.unparse(x.func) == 'self._page_boundary_fast'
+                and any(isinstance(x, ast.Call) and ast.unparse(x.func) == 'deps.boundary_executor.page_boundary_fast'
                         for x in ast.walk(n)))
     wrapper = ast.parse('def page_boundary(decode_uuids, batch, pending_async_task, pending_load_uuids, pending_load_local, pending_load_global):\n    pass').body[0]
     wrapper.body = [*step_wait_setup(loop), *boundary.body[start:stop + 1],
                     ast.Return(value=ast.Constant('complete'))]
-    namespace = dict(self=worker, step_control=worker.control, async_dma=worker.dma,
+    namespace = dict(vars(engine), deps=worker.deps, step_control=worker.control, async_dma=worker.dma,
                      time=NS(monotonic=clock), logging=logging,
                      pending_async_task=pending_load, _step_timer=worker.timer, _step_split=None,
                      decode_uuids=['row-0'], batch=[0], gpu_manager=worker.manager,
@@ -2152,40 +2257,16 @@ def run_worker_page_collectives(worker, clock, *, pending_load=None):
 def page_collective_case(monkeypatch, stall_at, shutdown):
     """Real dispatch/planner/KV stats with a peer that stops at one transport op."""
     from batchgen.continuous_batching import FastBoundaryTimingStats
-    from batchgen.worker import bounded_collective as bounded, decode_engine as engine
-    import importlib.util
-    import sys
-    from dataclasses import dataclass
-    from types import ModuleType
+    from batchgen.worker import bounded_collective as bounded
+    from batchgen.worker import decode_engine as engine
+    from batchgen.worker.admission import boundary_executor
+    from batchgen.worker.admission import boundary_planner as planner
     from batchgen.worker.boundary import BoundaryDecisions
-    from batchgen.worker.kv_manager import KVCacheManager, WatermarkTriggerRequest
-    from batchgen.sequence import SequenceStatus
-
-    # Match this suite's worker source loader: execute the real KV methods,
-    # excluding native module initialization that needs UCX and CUDA libraries.
-    kv_source = ROOT / 'batchgen/worker/kv_capacity_engine.py'
-    kv_tree = ast.parse(kv_source.read_text())
-    kv_class = next(n for n in kv_tree.body if isinstance(n, ast.ClassDef) and n.name == 'KVCapacityEngine')
-    kv_class.body = [n for n in kv_class.body if isinstance(n, ast.FunctionDef) and n.name in {
-        '_gather_host_kv_stats_by_node', '_check_host_kv_watermark_trigger', '_make_watermark_trigger_request',
-    }]
-    outcomes = [n for n in kv_tree.body if isinstance(n, ast.ClassDef) and n.name == 'WatermarkTriggerOutcome']
-    kv_module = ModuleType('batchgen.worker.kv_capacity_engine')
-    kv_module.__dict__.update(vars(bounded) | dict(__name__=kv_module.__name__,
-        dataclass=dataclass, GPU_KV_UNCHANGED=object(), logging=logging,
-        KVCacheManager=KVCacheManager, WatermarkTriggerRequest=WatermarkTriggerRequest,
-        SequenceStatus=SequenceStatus))
-    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
-    future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[future, *outcomes, kv_class], type_ignores=[])),
-                 str(kv_source), 'exec'), vars(kv_module))
-    KVCapacityEngine = kv_module.KVCapacityEngine
-    KVCapacityEngine._get_effective_chunk_size = lambda self, ctx: 64
-    spec = importlib.util.spec_from_file_location('batchgen.worker.admission.boundary_planner',
-                                                 ROOT / 'batchgen/worker/admission/boundary_planner.py')
-    planner = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, planner)
-    spec.loader.exec_module(planner)
+    from batchgen.worker.completion import CompletionContext
+    from batchgen.worker.decode_state import DecodeRuntimeState
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+    from tests.worker.test_decode_round_deps import make_deps
 
     state = NS(stalled=False, gathers=0, broadcasts=0, barriers=0, works=[])
     seq = sequence()
@@ -2195,48 +2276,51 @@ def page_collective_case(monkeypatch, stall_at, shutdown):
     host_view = NS(get_stats=lambda: NS(num_free_pages=128, num_total_pages=256))
     facts = NS(rank=0, world_size=2, device='cpu', local_rank=0, local_world_size=2,
                attn_tp_size=2, max_step_tokens=1, crossing_reserve_pages=0, enable_prefix_cache=False,
+               enable_host_kv_eviction=False, page_size=64, host_kv_chunk_size=64,
                rank_ctx=NS(num_nodes=1, node_of=lambda rank: 0))
-    ctx = NS(facts=facts, host_view=host_view, core_engine=NS(),
+    ctx = NS(facts=facts, host_view=host_view, core_engine=NS(), lifecycle_observer=None, chunk_sizer=None,
              sched=NS(pool=pool, seq_table=NS(uuid_to_local={'row-0': 0}, local_to_uuid={0: 'row-0'}),
                       trajectories=NS(trajectory_book=None, has_sequence=lambda uuid: False)))
     decisions = BoundaryDecisions(
         completed_uuids=[], active_uuids=['row-0'], host_growth_uuids=[], host_growth_pages=[],
         growth_feasible=True, host_evicted_uuids=[], onhold_uuids=[], seqs_needing_extension=[],
         new_load_uuids=[], decode_uuids_final=['row-0'])
-    monkeypatch.setattr(KVCapacityEngine, '_get_effective_chunk_size', lambda self, ctx: 64)
     monkeypatch.setattr(planner, '_compute_decisions', lambda *args: decisions)
-
-    worker = NS(rank=0, world_size=2, torch_device='cpu', core_engine=NS(), global_batch=pool,
-                _local_to_uuid_map={0: 'row-0'}, args=NS(decode_step_timeout=10),
-                _cumulative_decode_iterations=7, _cohort_shutdown_observed=False,
+    kv_state = KVCapacityState()
+    kv = KVCapacityEngine(kv_state)
+    kv.rebuild_page_table_for_batch = Mock()
+    kv._finalize_async_load_minimal = Mock(return_value=(['row-0'], [0]))
+    kv._get_host_kv_utilization = Mock(return_value=dict(num_free_pages=128, num_total_pages=256))
+    kv._credit_reclaimable_prefix_pages = lambda ctx, stats: stats
+    decode_state = DecodeRuntimeState()
+    decode_state.set_cumulative_iterations(7)
+    worker = NS(rank=0, local_rank=1, world_size=2, torch_device='cpu', global_batch=pool,
+                enable_decode_preemption=bool(stall_at and 'watermark' in stall_at),
+                enable_host_kv_eviction=False, host_kv_watermark=0,
                 _cohort_shutdown_requested=lambda: shutdown and state.stalled,
-                _quiesce_decode_for_cohort_shutdown=Mock(), _decode_phase_context=lambda: ctx,
-                _is_sequence_completed=lambda seq: False, _decode_padding_bsz=0,
-                _require_decode_tokens_read=Mock(), _rebuild_page_table_for_batch=Mock(),
-                _local_indices_to_global_seq_ids=lambda batch: batch,
-                _get_local_indices_for_uuids=lambda uuids: [0], _advance_boundary_count=lambda: 1,
-                _get_effective_chunk_size=lambda: 64, _kv_capacity_engine=KVCapacityEngine(),
-                _host_kv_watermark_context=lambda: NS(
-                    enable_decode_preemption=bool(stall_at and 'watermark' in stall_at),
-                    local_rank=1, world_size=2),
-                _get_host_kv_utilization=Mock(), _credit_reclaimable_prefix_pages=Mock())
-    worker.dma = NS(require_retired_offloads=Mock(return_value=0))
-    worker._ensure_async_dma = lambda: worker.dma
+                _quiesce_decode_for_cohort_shutdown=Mock(return_value=NS(self_exit_required=False)),
+                _decode_phase_context=lambda: ctx, _kv_capacity_engine=kv,
+                _sync_decode_moe_rank_counts=Mock(), dma=DecodeRoundAsyncChannel())
+    worker._apply_boundary_decisions = Mock(return_value=(['row-0'], [0], None, [], [], [], False, None))
+    monkeypatch.setattr(boundary_executor.BoundaryExecutor, 'apply', worker._apply_boundary_decisions)
+    rank_sync = NS(_cohort_shutdown_requested=worker._cohort_shutdown_requested,
+                   mark_cohort_shutdown_observed=Mock(),
+                   sync_decode_moe_rank_counts=worker._sync_decode_moe_rank_counts)
+    worker.deps = make_deps(
+        rank_ctx=facts, torch_device='cpu', phase_ctx=ctx, decode_state=decode_state,
+        kv_state=kv_state, kv_engine=kv, async_dma=worker.dma, rank_sync=rank_sync,
+        phase_runtime=NS(decode_padding_bsz=0), boundary_timing_factory=FastBoundaryTimingStats,
+        boundary_planner=planner, boundary_executor=boundary_executor, lifecycle=Mock(),
+        quiesce_decode=worker._quiesce_decode_for_cohort_shutdown,
+        completion_ctx=CompletionContext(frozenset(), 10_000, 0),
+        step_timeout=10, enable_decode_preemption=worker.enable_decode_preemption,
+    )
     worker.manager = NS(is_initialized=True, config=NS(num_pages=128),
                         free_page_count_fast=lambda: 64, count_exclusive_gpu_pages=lambda index: 64,
                         page_table_slot_order=[0], page_table_gpu_table=None)
     worker.control = NS(begin_boundary_fence=Mock(), poll_boundary_fence=Mock(return_value=True),
                         flush_completions=Mock(return_value=True))
     worker.timer = Mock()
-    worker._finalize_async_load_minimal = Mock(return_value=(['row-0'], [0]))
-    worker._apply_boundary_decisions = Mock(return_value=(['row-0'], [0], None, [], [], [], False))
-    worker._sync_decode_moe_rank_counts = Mock()
-    worker._plan_boundary = worker_method('_plan_boundary').__get__(worker)
-    worker._check_host_kv_watermark_trigger_bounded = worker_method(
-        '_check_host_kv_watermark_trigger_bounded').__get__(worker)
-    worker._page_boundary_fast = worker_method(
-        '_page_boundary_fast', dispatch_page_boundary=engine.dispatch_page_boundary,
-        FastBoundaryTimingStats=FastBoundaryTimingStats, BATCHGEN_CB_DEBUG=False).__get__(worker)
 
     def work_for(label):
         state.stalled = label == stall_at
@@ -2273,6 +2357,7 @@ def page_collective_case(monkeypatch, stall_at, shutdown):
     monkeypatch.setattr(bounded.dist, 'broadcast', broadcast)
     monkeypatch.setattr(bounded.dist, 'barrier', barrier)
     clock = Mock(side_effect=lambda: 111 if state.stalled else 100)
+    monkeypatch.setattr(engine, 'time', NS(monotonic=clock, perf_counter=time.perf_counter))
     return worker, state, clock
 
 
@@ -2287,8 +2372,9 @@ def test_page_collectives_after_fence_use_worker_deadline_and_quiesce(monkeypatc
     pending = NS(done=Mock(return_value=True), result=Mock()) if stall_at == 'load barrier' else None
     if shutdown:
         assert run_worker_page_collectives(worker, clock, pending_load=pending) == (['row-0'], [0])
-        assert worker._cohort_shutdown_observed
-        worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(pending)
+        worker.deps.rank_sync.mark_cohort_shutdown_observed.assert_called_once_with()
+        worker._quiesce_decode_for_cohort_shutdown.assert_called_once()
+        assert worker._quiesce_decode_for_cohort_shutdown.call_args.kwargs['pending_async_task'] is pending
         worker.timer.finish.assert_called_once_with(None)
     else:
         with pytest.raises(TimeoutError, match=r'timed out.*decode step 7.*decode_step_timeout=10'):
@@ -2299,7 +2385,7 @@ def test_page_collectives_after_fence_use_worker_deadline_and_quiesce(monkeypatc
     assert state.stalled
     state.works[-1].wait.assert_not_called()
     if stall_at == 'load barrier':
-        worker._finalize_async_load_minimal.assert_not_called()
+        worker._kv_capacity_engine._finalize_async_load_minimal.assert_not_called()
     if 'broadcast' in stall_at:
         worker._apply_boundary_decisions.assert_not_called()
 
@@ -2320,6 +2406,7 @@ def test_page_collectives_complete_and_forward_same_hooks(monkeypatch):
 @pytest.mark.parametrize('shutdown', [False, True])
 def test_boundary_real_worker_kv_drain_aborts_before_collectives(monkeypatch, boundary, shutdown):
     from inspect import Parameter, signature
+
     from batchgen.worker import decode_engine as engine
     from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
     from tests.worker.test_wave2_dma_quiesce import _engine_wait
@@ -2328,10 +2415,9 @@ def test_boundary_real_worker_kv_drain_aborts_before_collectives(monkeypatch, bo
     task = NS(done=lambda: False, wait=Mock(side_effect=AssertionError('blocking wait')))
     dma.record_kv_append(task, 'keepalive')
     engine_wait = _engine_wait(dma, Mock(side_effect=AssertionError('device sync')))
-    worker = NS(_ensure_async_dma=lambda: dma, _decode_phase_context=object,
-                _kv_capacity_engine=NS(_wait_pending_kv_append_tasks=
-                    lambda ctx, async_dma, **kw: engine_wait(**kw)))
-    wait = Mock(wraps=worker_method('_wait_pending_kv_append_tasks').__get__(worker))
+    deps = NS(phase_ctx=object(), async_dma=dma,
+              kv_engine=NS(_wait_pending_kv_append_tasks=lambda ctx, async_dma, **kw: engine_wait(**kw)))
+    wait = Mock(wraps=functools.partial(engine.wait_pending_kv_append_tasks, deps))
     deadline = Mock(side_effect=TimeoutError('KV deadline'))
     probe = Mock(return_value=shutdown)
     helper = getattr(engine, boundary)
@@ -2339,11 +2425,13 @@ def test_boundary_real_worker_kv_drain_aborts_before_collectives(monkeypatch, bo
     inputs = {name: Mock(side_effect=AssertionError(f'unexpected {name}'))
               for name, param in signature(helper).parameters.items()
               if param.default is Parameter.empty}
-    inputs.update(wait_pending_kv_append_tasks=wait, deadline_check=deadline, shutdown_probe=probe)
+    inputs.update(deadline_check=deadline, shutdown_probe=probe)
     if boundary == 'dispatch_page_boundary':
-        inputs.update(require_decode_tokens_read=Mock(), timing=NS(), world_size=2)
+        inputs.update(require_decode_tokens_read=Mock(), timing=NS(), world_size=2,
+                      wait_pending_kv_append_tasks=wait)
     else:
         inputs['watermark_triggered'] = True
+        inputs['deps'].async_dma.require_retired_offloads = wait
     gather = Mock(side_effect=AssertionError('collective after aborted drain'))
     monkeypatch.setattr(engine.dist, 'all_gather_object', gather)
     monkeypatch.setattr(engine, 'bounded_all_gather_object', gather)
@@ -2375,8 +2463,8 @@ def test_worker_wave_finalizer_watchdog_and_shutdown_wiring():
                      and ast.unparse(node.func) == 'finalize_decode_wave_interval')
     kwargs = {kw.arg: ast.unparse(kw.value) for kw in finalizer.keywords}
     assert kwargs['torch_device'] == 'self.torch_device'
-    assert kwargs['deadline_check'] == 'self._make_step_wait_deadline(self._cumulative_decode_iterations)'
-    assert kwargs['shutdown_probe'] == 'self._cohort_shutdown_requested'
+    assert kwargs['deadline_check'] == '_decode_engine.make_step_wait_deadline(deps, self._decode_state.cumulative_decode_iterations)'
+    assert kwargs['shutdown_probe'] == 'self._rank_sync_engine._cohort_shutdown_requested'
     calls_before = [ast.unparse(node.value.func) for node in scope.body
                     if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
                     and node.lineno < finalizer.lineno]
@@ -2389,25 +2477,24 @@ def test_worker_wave_finalizer_watchdog_and_shutdown_wiring():
     exit_try = next(node for node in exit_fn.body if isinstance(node, ast.Try))
     assert any('disable_decode_watchdog' in ast.unparse(stmt) for stmt in exit_try.body)
     assert [ast.unparse(stmt) for stmt in exit_try.finalbody] == [
-        'self._ensure_phase_runtime().exit_decode_phase()',
+        'self._phase_runtime.exit_decode_phase()',
     ]
     handler = next(node for node in ast.walk(scope) if isinstance(node, ast.ExceptHandler)
                    and ast.unparse(node.type) == 'BoundedCollectiveShutdown')
     assert [ast.unparse(node) for node in handler.body] == [
-        'self._cohort_shutdown_observed = True', 'self._quiesce_decode_for_cohort_shutdown()', 'break',
+        'self._rank_sync_engine.mark_cohort_shutdown_observed()', 'self._quiesce_decode_for_cohort_shutdown()', 'break',
     ]
 
 
 @pytest.mark.parametrize('exit_mode', ['normal', 'prefill', 'shutdown', 'timeout', 'error', 'prior_shutdown'])
 def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit_mode):
-    import sys
-    from types import ModuleType
     from batchgen.sequence import SequenceStatus
     from batchgen.worker import decode_engine as engine
+    from batchgen.worker.decode_state import DecodeRuntimeState
 
     scope = _wave_finalize_scope()
     start = next(i for i, node in enumerate(scope.body) if isinstance(node, ast.If)
-                 and ast.unparse(node.test) == 'self._cohort_shutdown_observed')
+                 and ast.unparse(node.test) == 'self._rank_sync_engine.cohort_shutdown_observed')
     # Execute the production latch, finalizer, catch and finally inside a real loop.
     wrapper = ast.parse('def run(self, decode_uuids):\n    while True:\n        pass').body[0]
     wrapper.body[0].body = [ast.Try(body=scope.body[start:], handlers=[], orelse=[],
@@ -2430,7 +2517,7 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
     def finish(*, deadline_check=None, shutdown_probe=None):
         assert state.active and events == ['enable', 'feed']
         assert deadline_check is deadline
-        assert shutdown_probe == worker._cohort_shutdown_requested
+        assert shutdown_probe == worker._rank_sync_engine._cohort_shutdown_requested
         events.append('finish')
         if exit_mode == 'error':
             raise RuntimeError('finish failure')
@@ -2453,37 +2540,31 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
     pool = Mock()
     pool.has_queueing.return_value = exit_mode == 'prefill'
     pool.get_sequence.return_value.status = SequenceStatus.IN_DECODE
-    kv_module = ModuleType('batchgen.worker.kv_capacity_engine')
-    kv_module.GPU_KV_UNCHANGED = object()
-    kv_module.KVCapacityEngine = Mock(side_effect=AssertionError('unexpected engine construction'))
-    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
-    watermark = Mock(return_value=(True, NS(_host_kv_page_stats=kv_module.GPU_KV_UNCHANGED,
-                                           _watermark_check_counter=kv_module.GPU_KV_UNCHANGED)))
-    exit_fn = next(node for node in ast.walk(WORKER)
-                   if isinstance(node, ast.FunctionDef) and node.name == '_exit_decode_phase_context')
-    wm_fn = next(node for node in ast.walk(WORKER)
-                 if isinstance(node, ast.FunctionDef) and node.name == '_check_host_kv_watermark_trigger_bounded')
-    exit_ns = {}
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[exit_fn, wm_fn], type_ignores=[])),
-                 str(SOURCE), 'exec'), exit_ns)
-    worker = NS(rank=1, torch_device='cpu', global_batch=pool, _admission_queue=object(),
-                enable_host_kv_eviction=False, _decode_group_idx=0, _cumulative_decode_iterations=7,
-                _cohort_shutdown_observed=exit_mode == 'prior_shutdown',
-                _cohort_shutdown_requested=lambda: state.shutdown,
-                _make_step_wait_deadline=Mock(return_value=deadline),
-                enable_decode_watchdog=enable, feed_decode_watchdog=feed, disable_decode_watchdog=disable,
-                _finish_decode_interval=finish, _poll_admissions=Mock(return_value=False),
-                _kv_capacity_engine=NS(_check_host_kv_watermark_trigger=watermark),
-                _host_kv_watermark_context=object, _get_host_kv_utilization=Mock(),
-                _credit_reclaimable_prefix_pages=Mock(), _put_sequences_on_hold=Mock(),
-                _quiesce_decode_for_cohort_shutdown=Mock(side_effect=quiesce),
-                _ensure_phase_runtime=lambda: NS(exit_decode_phase=lambda: events.append('exit')))
-    worker._exit_decode_phase_context = lambda: exit_ns['_exit_decode_phase_context'](worker)
-    worker._check_host_kv_watermark_trigger_bounded = (
-        lambda **kw: exit_ns['_check_host_kv_watermark_trigger_bounded'](worker, **kw)
+    decode_ctx, deps = object(), object()
+    decode_state = DecodeRuntimeState()
+    decode_state.set_cumulative_iterations(7)
+    rank_sync = NS(
+        cohort_shutdown_observed=exit_mode == 'prior_shutdown',
+        _cohort_shutdown_requested=lambda: state.shutdown,
+        mark_cohort_shutdown_observed=Mock(),
     )
+    kv = Mock()
+    kv._check_host_kv_watermark_trigger.return_value = True
+    worker = NS(rank=1, local_rank=1, world_size=2, torch_device='cpu', global_batch=pool,
+                _admission_queue=object(), enable_host_kv_eviction=False,
+                enable_decode_preemption=True, host_kv_watermark=0,
+                _decode_state=decode_state, _rank_sync_engine=rank_sync,
+                enable_decode_watchdog=enable, feed_decode_watchdog=feed, disable_decode_watchdog=disable,
+                _finish_decode_wave_model_interval=finish, _poll_admissions=Mock(return_value=False),
+                _kv_capacity_engine=kv, _decode_phase_context=lambda: decode_ctx,
+                _sync_sequence_metadata=Mock(), _quiesce_decode_for_cohort_shutdown=Mock(side_effect=quiesce),
+                _phase_runtime=NS(exit_decode_phase=lambda: events.append('exit')))
+    worker._exit_decode_phase_context = worker_method('_exit_decode_phase_context').__get__(worker)
+    worker._check_host_kv_watermark_trigger = worker_method('_check_host_kv_watermark_trigger').__get__(worker)
+    make_deadline = Mock(return_value=deadline)
     namespace = dict(finalize_decode_wave_interval=engine.finalize_decode_wave_interval,
-                     BATCHGEN_MULTI_BATCH_DIAG=False)
+                     _decode_engine=NS(make_step_wait_deadline=make_deadline),
+                     functools=functools, decode_ctx=decode_ctx, deps=deps, BATCHGEN_MULTI_BATCH_DIAG=False)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
                  str(SOURCE), 'exec'), namespace)
     monkeypatch.setattr(engine, 'bounded_barrier', barrier)
@@ -2494,27 +2575,30 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
         namespace['run'](worker, ['live'])
     assert events[-2:] == ['disable', 'exit']
     assert not state.active
-    assert worker._decode_group_idx == (1 if exit_mode == 'prefill' else 0)
+    assert decode_state.decode_group_idx == (1 if exit_mode == 'prefill' else 0)
     if exit_mode == 'shutdown':
-        assert worker._cohort_shutdown_observed
+        rank_sync.mark_cohort_shutdown_observed.assert_called_once_with()
         worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with()
         assert 'barrier' not in events
     else:
         worker._quiesce_decode_for_cohort_shutdown.assert_not_called()
     if exit_mode in ('normal', 'prefill'):
-        worker._make_step_wait_deadline.assert_called_once_with(7)
-        hooks = dict(deadline_check=deadline, shutdown_probe=worker._cohort_shutdown_requested)
+        make_deadline.assert_called_once_with(deps, 7)
+        hooks = dict(deadline_check=deadline, shutdown_probe=rank_sync._cohort_shutdown_requested)
         worker._poll_admissions.assert_called_once_with(**hooks)
         if exit_mode == 'prefill':
-            worker._put_sequences_on_hold.assert_called_once_with(['live'], **hooks)
-            assert watermark.call_args.kwargs == dict(
-                **hooks, device=worker.torch_device,
-                _get_host_kv_utilization=worker._get_host_kv_utilization,
-                _credit_reclaimable_prefix_pages=worker._credit_reclaimable_prefix_pages,
+            kv._put_sequences_on_hold.assert_called_once_with(
+                decode_ctx, ['live'], _sync_sequence_metadata=worker._sync_sequence_metadata, **hooks,
             )
+            passed = kv._check_host_kv_watermark_trigger.call_args.kwargs
+            assert passed['device'] == worker.torch_device
+            assert all(passed[key] is value for key, value in hooks.items())
+            assert passed['ctx'] is decode_ctx
+            assert '_get_host_kv_utilization' not in passed
+            assert '_credit_reclaimable_prefix_pages' not in passed
     else:
         worker._poll_admissions.assert_not_called()
-        worker._put_sequences_on_hold.assert_not_called()
+        kv._put_sequences_on_hold.assert_not_called()
 
 
 @pytest.mark.parametrize('shutdown', [False, True])
@@ -2524,12 +2608,11 @@ def test_wave_watermark_collective_uses_finalizer_deadline(monkeypatch, shutdown
 
     # This fixture loads the production KV watermark method with CPU transports.
     worker, state, clock = page_collective_case(monkeypatch, 'watermark length', shutdown)
-    bind_worker_deadline(worker, clock)
-    wm_fn = worker_method('_check_host_kv_watermark_trigger_bounded')
+    wm_fn = worker_method('_check_host_kv_watermark_trigger')
     worker.global_batch.has_queueing = lambda: True
     state.gathers = 7  # The fixture labels the next gather as the watermark length exchange.
     finish, poll, hold, disable = Mock(), Mock(return_value=False), Mock(), Mock()
-    deadline = worker._make_step_wait_deadline(worker._cumulative_decode_iterations)
+    deadline = engine.make_step_wait_deadline(worker.deps, worker.deps.decode_state.cumulative_decode_iterations)
     with pytest.raises(BoundedCollectiveShutdown if shutdown else TimeoutError,
                        match='watermark gather' if shutdown else 'decode step 7'):
         engine.finalize_decode_wave_interval(

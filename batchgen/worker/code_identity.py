@@ -1,5 +1,10 @@
 """Code identity: the source revision a worker cohort imported.
 
+Responsibility: Identify the worker source revision and serialize its working tree status.
+Owns: None (stateless).
+Depends on: Git status and revision queries against the package tree.
+Out of scope: Restarting workers or changing the checkout.
+
 ``POST /v1/workers/restart`` replaces the worker processes while the server
 process stays up, and every new rank imports BatchGen's Python from disk
 again. If the source tree moved in between, the new cohort runs code the

@@ -1,17 +1,7 @@
-"""Sequence-completion detection helpers.
-
-Slice 2 of the worker decouple initiative (issue #172). Ports the three
-pure-predicate completion-detection methods previously inlined on
-``BatchGenWorker`` (``_should_stop_at_eos``, ``_is_sequence_completed``,
-``_get_finish_reason``) into a single sibling module.
-
-Design follows the Phase A/B/C cuda-graph adapter pattern: a frozen
-``CompletionContext`` snapshot carries the worker-owned fields each
-call consumes, and ``CompletionHandler`` is a namespace of stateless
-static methods. The worker remains the canonical owner of the underlying
-configuration; ``CompletionContext`` is a typed view, not a state copy.
-
-Prefill completion synchronizes owner lengths before releasing and reporting rows.
+"""Responsibility: Detect sequence completion and deliver results.
+Owns: Stop conditions, finish reasons and result framing.
+Depends on: Sequence state, lifecycle events and injected release callbacks.
+Out of scope: Scheduling and KV allocation.
 """
 
 from __future__ import annotations
@@ -27,8 +17,6 @@ MODULE_CONTRACT = {
         "batchgen.sequence",
         "batchgen.worker.admission.context",
         "batchgen.worker.bounded_collective",
-        "batchgen.worker.kv_capacity_engine",
-        "batchgen.worker.step_observability_engine",
         "batchgen.worker.trajectory_store",
         "batchgen.worker.admission.plan",
     ),
@@ -262,6 +250,7 @@ class CompletionOutlet:
     kv_capacity_engine: Any
     step_observability_engine: Any
     batch_logprobs: Optional[dict] = None
+    tap_store: Any = None
 
     def _trajectory_decoded_tokens(self, seq: "SequenceEntry"):
         return self.decode_ctx.sched.trajectories.decoded_tokens_for_sequence(seq.uuid)
@@ -404,6 +393,8 @@ class CompletionOutlet:
         seq = sched.pool.get_sequence(uuid)
         if seq is None:
             return
+        if self.tap_store is not None:
+            self.tap_store.on_sequences_finished((uuid,))
         fallback_text = ""
         trajectory_slot = None
         traj = sched.trajectories

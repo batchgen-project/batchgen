@@ -1030,3 +1030,68 @@ else:
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=15
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_final_verify_masks_page_overflow_before_lookup_and_host_append(monkeypatch):
+    from batchgen.contracts.decode_step import DecodeAdmissionConfig
+    from batchgen.models.spec_verify_contexts import BoundedVerifyWriter
+    from tests.kv_cache.test_multi_token_decode_kv_write import (
+        GPU_GLOBALS, _copy_captured, _inputs, _manager,
+    )
+
+    batch, width, budget = 32, 7, 5184
+    contexts = (5180, 5183) + (5177,) * (batch - 2)
+    admission = DecodeAdmissionConfig(64, width, crossing_reserve_pages=1)
+    pages = admission.initial_pages(contexts[0], budget)
+    assert pages == 81
+    assert admission.additional_pages(5187, pages, budget) == 0
+    plan = DecodeStepPlan(
+        0, width - 1, width, width, tuple(range(batch)), tuple(range(100, 100 + batch)),
+        contexts, (budget,) * batch, (pages * 64,) * batch,
+    )
+    assert plan.write_right_endpoints == (budget,) * batch
+    # Serving includes the sampled anchor in host context but not in KV.
+    starts = tuple(ctx - 1 for ctx in contexts)
+    counts = tuple(budget - ctx for ctx in contexts)
+    state = replace(
+        state_for(batch), cache_seqlens=torch.tensor(starts, dtype=torch.int32),
+        remaining_budget=torch.tensor(counts, dtype=torch.int32),
+    )
+    manager = _manager("mla", batch)
+    slots = torch.arange(batch, dtype=torch.int32)
+    table = torch.full((batch, pages), -1, dtype=torch.int32)
+    table[:, -1] = slots
+    manager._gpu_page_table_manager.gpu_table = table
+    k, _, _ = _inputs("mla", batch, width)
+
+    def write(**call):
+        expected = [[row] * count + [-1] * (width - count) for row, count in enumerate(counts)]
+        assert call["slot_indices"].view(batch, width).tolist() == expected
+        assert call["token_indices"].view(batch, width)[0, :4].tolist() == list(range(5179, 5183))
+        _copy_captured(call)
+
+    monkeypatch.setitem(GPU_GLOBALS, "run_paged_kv_token_update_fused", write)
+    appends = []
+    offload = composition.AcceptedKVOffload(
+        positions=dict(enumerate(starts)), append=lambda **kw: appends.append(kw) or {},
+        record_events=lambda **kw: None,
+    )
+
+    def verify(view, proposal):
+        assert view.write_widths.tolist() == list(counts)
+        offload.begin(view)
+        BoundedVerifyWriter(view, manager, None, offload.capture).write(1, k)
+        return verify_all(view, proposal)
+
+    events = EventFactory()
+    executor = SpeculativeDecodeStepExecutor(
+        algorithm=ChainAlgorithm(6), policy=AdaptiveSpecSchedulingPolicy(),
+        state=state, verify_forward_fn=verify, compact_fn=compact, event_factory=events,
+        model_name="test-model", has_linear_attention_state=False, retire_fn=offload.retire,
+    )
+    outcome = executor.launch_step(plan, executor.prepare_step(plan))
+    events.ready()
+    assert executor.harvest_retired_step(outcome).retired_token_counts == counts
+    assert len(appends[0]["primary_entries"]) == 1
+    assert appends[0]["raw_start_positions"] == starts
+    assert appends[0]["token_counts"] == counts

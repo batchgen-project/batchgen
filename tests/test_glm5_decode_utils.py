@@ -930,16 +930,19 @@ def test_glm5_moe_graph_capacity_validates_world_size():
         )
 
 
-def test_glm5_gpu_kv_config_uses_actual_prompt_for_graph_page_table():
+def test_glm5_gpu_kv_config_uses_deployment_context_for_graph_page_table():
     from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     from batchgen.kv_cache.gpu_paged_kv_manager import (
         GPUPagedKVCacheManager,
         GPUPagedKVConfig,
     )
 
     worker = object.__new__(BatchGenWorker)
-    worker.max_input_length = 65355
-    worker.max_decoding_length = 4096
+    worker.model_context_length = 65355 + 4096
+    worker.model_config = None
+    worker._kv_capacity_engine = KVCapacityEngine()
+    worker._whole_model_decode_graphs_requested = lambda: False
     worker.engine_config = None
     worker.args = types.SimpleNamespace(cuda_graph_max_bucket_size=64)
     config = GPUPagedKVConfig(
@@ -968,11 +971,13 @@ def test_glm5_gpu_kv_config_uses_actual_prompt_for_graph_page_table():
 
 def test_glm5_gpu_kv_config_uses_model_max_for_graph_page_table():
     from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
 
     worker = object.__new__(BatchGenWorker)
-    worker.max_input_length = 0
-    worker.max_decoding_length = 0
+    worker.model_context_length = None
+    worker._kv_capacity_engine = KVCapacityEngine()
+    worker._whole_model_decode_graphs_requested = lambda: False
     worker.engine_config = None
     worker.model_config = types.SimpleNamespace(max_position_embeddings=131072)
     worker.args = types.SimpleNamespace(cuda_graph_max_bucket_size=64)
@@ -1388,9 +1393,15 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
         vocab_size=16,
     )
     worker.core_engine = types.SimpleNamespace()
-    worker._current_decode_local_batch_size = 2
-    worker._current_decode_max_rank_batch_size = 2
-    worker._current_decode_rank_token_counts = torch.tensor([2, 2], dtype=torch.int64)
+    # Wave 2: the decode batch sizing is DecodeRuntimeState's (no worker mirror).
+    from batchgen.worker.decode_state import DecodeRuntimeState
+
+    decode_state = DecodeRuntimeState()
+    decode_state.update_batch_sizing(
+        local_batch_size=2,
+        max_rank_batch_size=2,
+        rank_token_counts=torch.tensor([2, 2], dtype=torch.int64),
+    )
     worker._graph = make_graph_state()
     adapter = Glm5CudaGraphAdapter(
         model_config=worker.model_config,
@@ -1415,8 +1426,25 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
         auxiliary=FakeKVManager(),
     )
 
-    worker._setup_cuda_graphs(gpu_manager)
+    # Wave 2: the capture loop is GraphRuntime.setup_cuda_graphs, which the
+    # worker's _warmup_cuda_graphs calls with its ladder, its decode state and
+    # its capture binders; the configured ladder here is the flags' (8, 4).
+    from batchgen.cuda_graph.buckets import generate_bucket_sizes
 
+    worker._graph.setup_cuda_graphs(
+        gpu_manager,
+        model_name=worker.model_name, args=worker.args, torch_device=worker.torch_device,
+        model_config=worker.model_config, model=worker.model, core_engine=worker.core_engine,
+        rank=worker.rank, world_size=worker.world_size,
+        decode_state=decode_state, engine_config=worker.engine_config,
+        cur_batch=(10, 11), current_max_seqlen=128, debug_values=None,
+        decode_graph_bucket_sizes=lambda: generate_bucket_sizes(8, 4),
+        max_decode_rank_bsz=lambda: 2,
+        bind_graph_capture_kv_manager=worker._bind_graph_capture_kv_manager,
+        bind_graph_capture_kv_managers=worker._bind_graph_capture_kv_managers,
+        record_decode_graph_capture=worker._graph.record_capture,
+    )
+    assert worker._graph.decode_graph_captures == 1
     # Largest-first: the biggest bucket primes the shared graph pool and
     # allocates the max-bucket DSA static base that smaller buckets view.
     expected_buckets = [8, 4, 2, 1]
@@ -2105,8 +2133,13 @@ def test_max_decode_rank_bsz_env_name_mismatch_raises(monkeypatch):
                 MoE_decoding_micro_batch_size=0
             )
         ),
-        _decode_attn_tp_size=lambda: 1,
-        # D6.2: the delegator hands the engine both width collaborators.
+        args=None,
+        _kv_capacity_engine=worker_mod.KVCapacityEngine(),
+        _phase_runtime=types.SimpleNamespace(
+            server_layout=types.SimpleNamespace(
+                decode=types.SimpleNamespace(attention=types.SimpleNamespace(group_size=1))
+            )
+        ),
         _whole_model_decode_graphs_requested=lambda: False,
     )
     monkeypatch.setenv("BATCHGEN_MAX_DECODE_RANK_BSZ", "128")

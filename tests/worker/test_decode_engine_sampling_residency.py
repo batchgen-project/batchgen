@@ -1,6 +1,7 @@
 """Exercise vanilla decode sampling with the real resident sampling methods on CPU."""
 
 import logging
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from typing import Optional
 from unittest.mock import Mock
@@ -10,21 +11,13 @@ import torch
 
 from batchgen.worker.decode_engine import execute_decode_step_forward_and_sample
 from batchgen.worker.sampling_residency import DecodeSamplingResidency
-from tests.worker_method_source import load_worker_methods
+from tests.test_sampling_residency import FakeWorker
+from tests.worker.test_decode_forward_sample_direct_params import _base_kwargs
 
 
 def sampling_worker():
-    # Load production methods without importing CUDA-only worker dependencies.
-    methods = load_worker_methods(
-        ["_build_sampling_tensors", "_decode_batch_all_greedy", "_sample_token_ids",
-         "_select_tokens", "_select_tokens_resident"],
-        {"torch": torch, "logging": logging, "Optional": Optional,
-         "BATCHGEN_DECODE_ASSERT": False},
-    )
-    worker = NS(model=torch.nn.Linear(1, 1), rank=0,
-                global_batch=NS(composition_epoch=1), _decode_row_epoch=1)
-    for name, method in methods.items():
-        setattr(worker, name, method.__get__(worker))
+    worker = FakeWorker({}, global_batch=NS(composition_epoch=1))
+    worker._bump_decode_row_epoch()
     return worker
 
 
@@ -68,21 +61,15 @@ def test_vanilla_decode_reuses_sampling_residency(monkeypatch, path, mixed, dtyp
     first_plan = None
     for iteration, (seed, reference) in enumerate(zip(seeds, expected)):
         torch.manual_seed(seed)
-        outcome = execute_decode_step_forward_and_sample(
-            rank=0, batch=rows, batch_sequences=sequences, new_tokens=inputs,
+        kwargs = _base_kwargs(
+            batch=rows, batch_sequences=sequences, new_tokens=inputs,
             max_bs=4, all_rank_counts=[4], local_iteration=iteration,
-            nsys_forward_idx=None, torch_device=torch.device("cpu"), gpu_manager=NS(),
-            graph_state=NS(whole_model_graph=False, cuda_graph_manager=None,
-                           cuda_graph_adapter=None),
-            weight_passes=weights, decode_step_graph=step_graph,
-            sampling_residency=residency, probe=None, whole_model_graph_requested=False,
-            assert_decode_step_within_graph_buckets=Mock(),
-            read_decode_max_seqlen=Mock(), read_decode_cache_seqlens=Mock(),
-            read_decode_position_ids=Mock(), read_decode_cur_batch=Mock(),
-            warn_decode_graph_span_exceeded=Mock(), decode_whole_model_segment_name=Mock(),
-            select_tokens=select, decode_model_forward=forward,
-            nsys_decode_profile_end_forward=Mock(),
+            nsys_forward_idx=None, gpu_manager=NS(), weight_passes=weights,
+            decode_step_graph=step_graph, sampling_residency=residency,
+            decode_model_forward=forward,
         )
+        kwargs["deps"] = replace(kwargs["deps"], select_decode_tokens=select)
+        outcome = execute_decode_step_forward_and_sample(**kwargs)
         assert outcome.new_tokens.shape == (4, 1)
         assert torch.equal(outcome.new_tokens, reference)
         args, kwargs = select.call_args

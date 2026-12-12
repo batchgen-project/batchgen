@@ -22,11 +22,19 @@ import torch
 from batchgen.config import tokenizer_assets as ta
 from batchgen.config import tokenizer_registry as registry
 from batchgen.models.openai.gpt_oss_120b import tokenizer as gpt_oss_tok
-from tests.worker_method_source import load_worker_methods
+from batchgen.worker.completion import decode_tokens_to_string
 
-_DECODE = load_worker_methods(
-    ["_decode_tokens_to_string"], {"torch": torch}
-)["_decode_tokens_to_string"]
+
+def _decode(worker, tokens):
+    return decode_tokens_to_string(
+        tokens,
+        tokenizer=worker.tokenizer,
+        eos_token_ids=worker.eos_token_ids,
+        pad_token_id=worker.pad_token_id,
+        detokenization_include_special_tokens=(
+            worker.detokenization_include_special_tokens
+        ),
+    )
 
 #: Stop tokens that are part of a model's output grammar and so stay in the
 #: completion text. Every other stop token must decode to nothing.
@@ -114,7 +122,7 @@ def test_stop_token_shows_only_when_it_is_output_grammar(tokenizer_type, monkeyp
             buffer = torch.tensor(
                 body + [stop_id] + [worker.pad_token_id] * 3, dtype=torch.int64
             )
-            text = _DECODE(worker, buffer)
+            text = _decode(worker, buffer)
             stop_text = tok.decode([stop_id], skip_special_tokens=False)
             if stop_text in kept:
                 seen_kept.add(stop_text)
@@ -133,6 +141,6 @@ def test_include_special_tokens_shows_every_stop_token(tokenizer_type, monkeypat
     body = tok.encode(BODIES[0], add_special_tokens=False)
     for stop_id in sorted(worker.eos_token_ids):
         buffer = torch.tensor(body + [stop_id, worker.pad_token_id], dtype=torch.int64)
-        assert _DECODE(worker, buffer) == tok.decode(
+        assert _decode(worker, buffer) == tok.decode(
             body + [stop_id], skip_special_tokens=False
         ), (tokenizer_type, stop_id)

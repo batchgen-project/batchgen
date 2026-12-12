@@ -513,3 +513,125 @@ def test_drop_wave_refs_yields_each_sid_once_and_keeps_other_waves():
     assert sorted(yielded) == [-6, -5]
     assert store.pool_member_sids == {9: (-7,)}
     assert store.pool_sid_members == {-7: 1}
+
+
+def test_prefix_reuse_state_direct_owner_credit_prune_and_segments():
+    import torch
+    from batchgen.query_book import QueryBook
+    from batchgen.sequence import SequenceBatch, SequenceEntry
+    from batchgen.worker.prefill_state import PrefillRuntimeState
+    from batchgen.worker.rank_context import RankContext
+    from batchgen.worker.trajectory_store import TrajectoryStore
+
+    store = PrefixReuseState(rank=0, world_size=1)
+    store.update_prefix_cache_state(shared_prefix_admission=True)
+    prefill_state = PrefillRuntimeState()
+    prefill_state.update_pool_state(pool_page_budget=8)
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+    )
+
+    assert store.shared_prefix_credit_enabled(
+        enable_prefix_cache=True,
+        pool_enabled=True,
+        prefill_state=prefill_state,
+    )
+    pool = SequenceBatch()
+    page = SequenceEntry.PAGE_SIZE
+    for idx, uuid in enumerate(("a", "b")):
+        seq = SequenceEntry(uuid=uuid, global_idx=idx, prompt_length=2 * page, max_decode_length=page)
+        seq.prefill_order = idx
+        pool.add_sequence(seq)
+
+    traj = TrajectoryStore()
+    book = QueryBook(capacity_bytes=8 * page * 4, page_tokens=page)
+    traj.trajectory_book = book
+    sa, sb = book.bind_batch(["a", "b"], [4 * page, 4 * page])
+    shared = list(range(1, page + 1))
+    book.write_prompt(sa, torch.tensor(shared + [10] * page, dtype=torch.int32))
+    book.write_prompt(sb, torch.tensor(shared + [20] * page, dtype=torch.int32))
+
+    store.prefix_page_digest_cache[999] = (123,)
+    segments = store.admission_shared_prefix_segments(
+        ["a", "b"],
+        global_batch=pool,
+        traj_store=traj,
+        prefill_state=prefill_state,
+        enable_prefix_cache=True,
+        pool_enabled=True,
+    )
+    assert 999 not in store.prefix_page_digest_cache
+    assert set(segments) == {"a", "b"}
+    assert segments["a"] == segments["b"]
+
+    store.note_wave_credit(True)
+    assert store.suspend_shared_prefix_credit("direct-owner-test", rank_ctx=rank_ctx)
+    assert not store.shared_prefix_credit_enabled(
+        enable_prefix_cache=True,
+        pool_enabled=True,
+        prefill_state=prefill_state,
+    )
+
+
+def test_prefix_reuse_state_attach_for_prefill_uses_self_config_and_direct_owners(monkeypatch):
+    import torch
+    from batchgen.prefix_reuse import prefill as prefill_mod
+    from batchgen.query_book import QueryBook
+    from batchgen.sequence import SequenceBatch, SequenceEntry
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+    from batchgen.worker.prefill_state import PrefillRuntimeState
+    from batchgen.worker.rank_context import RankContext
+    from batchgen.worker.trajectory_store import TrajectoryStore
+
+    store = PrefixReuseState(rank=0, world_size=1)
+    coord = SimpleNamespace(tag="self-coord")
+    runtime = SimpleNamespace(
+        namespace_digest=(1, 2, 3, 4),
+        group_specs=[SimpleNamespace(raw_page_tokens=4)],
+    )
+    store.update_prefix_cache_state(coordinator=coord, runtime_config=runtime)
+
+    pool = SequenceBatch()
+    seq = SequenceEntry(uuid="p0", global_idx=3, prompt_length=8, max_decode_length=4)
+    pool.add_sequence(seq)
+    pool.assign_rank("p0", 0)
+    traj = TrajectoryStore()
+    book = QueryBook(capacity_bytes=64 * 4, page_tokens=8)
+    traj.trajectory_book = book
+    (slot,) = book.bind_batch(["p0"], [16])
+    book.write_prompt(slot, torch.tensor([1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.int32))
+    prefill_state = PrefillRuntimeState()
+    kv_state = KVCapacityState()
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+    )
+
+    seen = {}
+
+    def _fake_lookup(**kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(
+            lookup_results=[SimpleNamespace(hit=True)],
+            attached_tokens=[4],
+            compute_cached_tokens=[4],
+        )
+
+    monkeypatch.setattr(prefill_mod, "lookup_prefix_cache_for_prefill", _fake_lookup)
+    settled = []
+    wave = store.attach_for_prefill(
+        ["p0"],
+        global_batch=pool,
+        rank_ctx=rank_ctx,
+        traj_store=traj,
+        kv_state=kv_state,
+        prefill_state=prefill_state,
+        pool_enabled=False,
+        settle_trajectory_restore_plan=lambda seqs, planned, reason: settled.append(len(seqs)),
+    )
+    assert wave is None
+    assert prefill_state.pool_wave is None
+    assert seen["coordinator"] is coord
+    assert seen["namespace_digest"] == (1, 2, 3, 4)
+    assert 3 in store.prefix_sequence_states
+    assert store.prefix_sequence_states[3].attached_tokens == 4
+    assert settled == [1]

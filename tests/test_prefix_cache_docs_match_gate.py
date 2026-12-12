@@ -13,26 +13,20 @@ from pathlib import Path
 
 import pytest
 
+from batchgen.models.prefix_reuse_profiles import DEFAULT_PREFIX_REUSE_CATALOG
 from batchgen.prefix_reuse import config
 
 REPO = Path(__file__).resolve().parents[1]
 
-# The display name the docs use for each model type the gate accepts.
 _DOC_NAMES = {
-    "gpt_oss": "GPT-OSS",
-    "glm_moe_dsa_5_2": "GLM-5.2",
-    "glm_moe_dsa_5_3": "GLM-5.3",
-    "kimi_k31": "Kimi-K3.1",
-    "hy_v4_vl": "HY4-A49B",
-    "kimi_k3": "Kimi-K3",
-    "kimi_linear": "Kimi-Linear",
+    spec.model_type: spec.doc_label for spec in DEFAULT_PREFIX_REUSE_CATALOG.entries
 }
 
-_ACCEPTED = (
-    config._FULL_KV_MODEL_TYPES
-    | config._DSA_MODEL_TYPES
-    | config._MLA_LATENT_MODEL_TYPES
-)
+
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
 
 
 def _flag_row() -> str:
@@ -42,8 +36,8 @@ def _flag_row() -> str:
     )
 
 
-def test_every_accepted_model_type_has_a_doc_name():
-    assert set(_DOC_NAMES) == set(_ACCEPTED)
+def test_every_accepted_model_type_has_a_distinct_doc_name():
+    assert len(set(_DOC_NAMES.values())) == len(_DOC_NAMES)
 
 
 @pytest.mark.parametrize("model_type", sorted(_DOC_NAMES))

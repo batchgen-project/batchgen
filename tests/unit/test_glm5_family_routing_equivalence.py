@@ -138,8 +138,14 @@ BMC = _real_module(
     "batchgen.config.batchgen_model_config", "batchgen/config/batchgen_model_config.py"
 )
 RP = _real_module("batchgen.runtime_preflight", "batchgen/runtime_preflight.py")
-from batchgen.models import kv_profiles as KV_PROFILES
-KV_CATALOG = KV_PROFILES.ensure_default_kv_catalog()
+from batchgen.composition_root import ensure_kv_catalog_initialized
+from batchgen.contracts.prefix_reuse import get_installed_prefix_reuse_catalog
+
+KV_CATALOG = ensure_kv_catalog_initialized()
+PREFIX_CATALOG = get_installed_prefix_reuse_catalog()
+DSA_TYPES = {
+    spec.model_type for spec in PREFIX_CATALOG.entries if spec.semantic == "dsa_dual_region"
+}
 HK = _load_file(
     "_glm5_routing_host_kv", "batchgen/kv_cache/host_kv_mananger_config.py",
     stubs=_host_kv_stubs(),
@@ -197,12 +203,6 @@ _load_file(
     "batchgen/models/glm/glm5/tokenizer.py",
     stubs={"batchgen.config.tokenizer_registry": _TOKENIZER_REGISTRY},
 )
-
-
-@pytest.fixture(autouse=True)
-def _pin_real_model_registry(monkeypatch):
-    # prefix_reuse imports the registry lazily, at call time.
-    monkeypatch.setitem(sys.modules, "batchgen.config.model_registry", MR)
 
 
 def _config_module():
@@ -282,7 +282,7 @@ def _sparse_prefill_membership(name):
     return (
         model_type in FAMILY.SPARSE_PREFILL_MODEL_TYPES,
         model_type in TP.SPARSE_PREFILL_MODEL_TYPES,
-        model_type in PR._DSA_MODEL_TYPES,
+        model_type in DSA_TYPES,
     )
 
 
@@ -446,7 +446,6 @@ GUARDED_COPY_FILES = frozenset({
     # These sit below or above the model layer (L4) and cannot import the
     # release registry under the layer boundary rule, so their tables stay
     # literal until their respective model registration seams land.
-    "batchgen/prefix_reuse/config.py",
     "batchgen/runtime_preflight.py",
     # The tokenizer registry must load without any model package: its CPU
     # tests (test_kimi_k3_tokenizer.py, test_glm52_tokenizer.py) load it
@@ -546,12 +545,12 @@ def test_guarded_copy_host_kv_aliases_equal_the_registry():
     assert _glm_alias_rows(KV_CATALOG.aux_aliases) == indexer
 
 
-def test_guarded_copy_prefix_reuse_types_equal_the_registry():
+def test_prefix_reuse_types_equal_the_registry():
     glm_types = set(FAMILY.model_types())
-    assert {t for t in PR._DSA_MODEL_TYPES if t.startswith("glm")} == set(
+    assert {t for t in DSA_TYPES if t.startswith("glm")} == set(
         FAMILY.SPARSE_PREFILL_MODEL_TYPES
     )
-    assert {t for t in PR._POOL_ONLY_MODEL_TYPES if t in glm_types} == set(
+    assert {t for t in glm_types if PR.prefix_reuse_requires_prefill_pool(t)} == set(
         FAMILY.SPARSE_PREFILL_MODEL_TYPES
     )
 
@@ -706,7 +705,7 @@ def test_sparse_prefill_sets_match_the_legacy_sets():
     assert TP.SPARSE_PREFILL_MODEL_TYPES == _LEGACY_SPARSE_PREFILL_MODEL_TYPES
     # prefix_reuse serves every DSA family; only the GLM members belong to
     # this file's legacy-equivalence guarantee.
-    assert PR._GLM_DSA_MODEL_TYPES == frozenset(_LEGACY_SPARSE_PREFILL_MODEL_TYPES)
+    assert DSA_TYPES.intersection(FAMILY.model_types()) == frozenset(_LEGACY_SPARSE_PREFILL_MODEL_TYPES)
 
 
 # --------------------------------------------------------------------------- #
