@@ -1,25 +1,17 @@
 """Steady-state decode host-KV stream-order regressions.
 
-These tests extract the shipping worker methods instead of importing the full
-GPU worker. GPU integration remains covered by the paged-KV custom-stream
-tests; this file pins the Python hot-path contract around that implementation.
+These tests run the shipping KV engine directly on CPU. The paged-KV
+custom-stream tests cover GPU integration.
 """
 
 import ast
 import inspect
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from batchgen.worker import decode_engine
+from batchgen.worker import decode_engine, kv_capacity_engine
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.kv_capacity_state import KVCapacityState
-from batchgen.worker.kv_plan import effective_chunk_size
-from tests.kv_capacity_source import (
-    SOURCE as KV_CAPACITY_SOURCE,
-    load_kv_capacity,
-    method_node as kv_method_node,
-)
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
@@ -47,10 +39,9 @@ def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
         def __getattr__(self, name):
             raise AssertionError(f"Python host-KV flush touched torch.cuda.{name}")
 
-    ns = load_kv_capacity({
-        "os": os,
-        "torch": SimpleNamespace(cuda=_ForbiddenCuda(), Tensor=object),
-    })
+    monkeypatch.setattr(
+        kv_capacity_engine, "torch", SimpleNamespace(cuda=_ForbiddenCuda(), Tensor=object)
+    )
 
     trace = []
     task = _Task()
@@ -67,7 +58,7 @@ def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
     kv_state.deferred_kv_worker_view_aux = None
     kv_state.deferred_kv_batch = ([11, 12], [63, 64])
     dma = DecodeRoundAsyncChannel()
-    engine = ns["KVCapacityEngine"](kv_state)
+    engine = kv_capacity_engine.KVCapacityEngine(kv_state)
     monkeypatch.delenv("BATCHGEN_KV_OFFLOAD_UVA_KERNEL", raising=False)
 
     engine._flush_deferred_kv_to_host(
@@ -88,24 +79,11 @@ def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
 
 def test_effective_host_chunk_covers_one_decode_decision_interval():
     """Host growth is planned before forward, never after a sample."""
-    method = kv_method_node("_get_effective_chunk_size")
-
-    class _Entry:
-        PAGE_SIZE = 64
-
-    namespace = {
-        "SequenceEntry": _Entry,
-        "effective_chunk_size": effective_chunk_size,
-    }
-    exec(
-        compile(ast.Module(body=[method], type_ignores=[]), str(KV_CAPACITY_SOURCE), "exec"),
-        namespace,
-    )
     ctx = SimpleNamespace(
         chunk_sizer=None,
         facts=SimpleNamespace(host_kv_chunk_size=64, decision_interval=128),
     )
-    assert namespace["_get_effective_chunk_size"](None, ctx) == 128
+    assert kv_capacity_engine.KVCapacityEngine()._get_effective_chunk_size(ctx) == 128
 
     full_source = WORKER.read_text()
     assert "_reserve_host_kv_capacity_for_decoded_context" not in full_source

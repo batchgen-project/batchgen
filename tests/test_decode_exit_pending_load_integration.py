@@ -33,13 +33,13 @@ import types
 from pathlib import Path
 from typing import List
 
-from tests.kv_capacity_source import load_kv_capacity
+from batchgen.worker import kv_capacity_engine
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 
 
-def _make_engine_and_calls():
+def _make_engine_and_calls(monkeypatch):
     calls: List[str] = []
 
     class _Task:
@@ -53,23 +53,18 @@ def _make_engine_and_calls():
         assert global_ids == [17]
         return decode_uuids + uuids, batch + local
 
-    ns = load_kv_capacity({
-        "torch": types.SimpleNamespace(
-            cuda=types.SimpleNamespace(
-                synchronize=lambda device: calls.append("cuda.synchronize")
-            )
-        ),
-        "dist": types.SimpleNamespace(
-            barrier=lambda: calls.append("dist.barrier")
-        ),
-    })
-    engine = ns["KVCapacityEngine"]()
+    monkeypatch.setattr(
+        kv_capacity_engine.torch.cuda, "synchronize",
+        lambda device: calls.append("cuda.synchronize"),
+    )
+    monkeypatch.setattr(kv_capacity_engine.dist, "barrier", lambda: calls.append("dist.barrier"))
+    engine = kv_capacity_engine.KVCapacityEngine()
     ctx = types.SimpleNamespace(facts=types.SimpleNamespace(device="cpu"))
     return engine, ctx, _finalize, calls, _Task
 
 
-def test_integrate_pending_async_load_runs_protocol_in_order():
-    engine, ctx, finalize, calls, _Task = _make_engine_and_calls()
+def test_integrate_pending_async_load_runs_protocol_in_order(monkeypatch):
+    engine, ctx, finalize, calls, _Task = _make_engine_and_calls(monkeypatch)
 
     decode_uuids, batch = engine._integrate_pending_async_load(
         ctx, _Task(), ["u1"], [3], [17], ["u0"], [1], object(),
@@ -81,8 +76,8 @@ def test_integrate_pending_async_load_runs_protocol_in_order():
     assert batch == [1, 3]
 
 
-def test_integrate_pending_async_load_none_task_still_barriers_and_finalizes():
-    engine, ctx, finalize, calls, _Task = _make_engine_and_calls()
+def test_integrate_pending_async_load_none_task_still_barriers_and_finalizes(monkeypatch):
+    engine, ctx, finalize, calls, _Task = _make_engine_and_calls(monkeypatch)
 
     decode_uuids, batch = engine._integrate_pending_async_load(
         ctx, None, ["u1"], [3], [17], [], [], object(),

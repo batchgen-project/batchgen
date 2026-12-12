@@ -15,10 +15,7 @@ from batchgen.prefix_reuse.trajectory_commit import (
 from batchgen.query_book import QueryBook
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.trajectory_store import TrajectoryStore
-from tests.kv_capacity_source import (
-    SOURCE as KV_CAPACITY_SOURCE,
-    method_node as kv_method_node,
-)
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
 
 def _worker_method_from_source(name):
@@ -449,16 +446,9 @@ def test_release_seam_call_order():
 			release_attachment=lambda handle: events.append(("coordinator", handle))
 		),
 	)
-	node = kv_method_node("_release_prefix_cache_attachments")
-	ns = {"Sequence": Sequence}
-	exec(
-		compile(ast.Module(body=[node], type_ignores=[]), str(KV_CAPACITY_SOURCE), "exec"),
-		ns,
-	)
-	engine = SimpleNamespace(
-		_release_pool_segment_refs=lambda _ctx, gid: events.append("pool")
-	)
-	ns["_release_prefix_cache_attachments"](engine, ctx, [7])
+	engine = KVCapacityEngine()
+	engine._release_pool_segment_refs = lambda _ctx, gid: events.append("pool")
+	engine._release_prefix_cache_attachments(ctx, [7])
 	assert events == [
 		("trajectory", [7], 2),
 		("rollback", [7], 2),

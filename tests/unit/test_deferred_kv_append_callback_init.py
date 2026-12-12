@@ -1,13 +1,4 @@
-"""Regression test for _install_decode_kv_append_callbacks deferred-KV init.
-
-Verifies two invariants directly against ``batchgen/batchgen_worker.py``:
-1. ``BatchGenWorker.__init__`` initializes ``_deferred_kv_entries`` and
-   ``_deferred_kv_entries_aux`` (plus the companion deferred-KV channel slots)
-   so a newly constructed worker never raises AttributeError on step 1.
-2. ``BatchGenWorker._install_decode_kv_append_callbacks`` succeeds even on a
-   bare worker instance (e.g. ``__new__``) before those attributes exist, and
-   binds the deferred append channel cleanly through ``KVCapacityEngine``.
-"""
+"""Check worker ownership of deferred KV state and first-step callback binding."""
 
 from __future__ import annotations
 
@@ -45,7 +36,7 @@ def test_worker_init_initializes_deferred_kv_channel_attributes():
     # keeps no flat mirror. The invariant is unchanged: once ``__init__`` has
     # run, every channel slot exists with its empty value, so step 1 never
     # raises AttributeError.
-    from batchgen.gpu_residency import GpuResidencySet
+    from batchgen.worker.gpu_residency import GpuResidencySet
     from batchgen.worker.kv_capacity_state import KVCapacityState
 
     init_node = _extract_worker_method_node("__init__")
@@ -96,7 +87,7 @@ def test_worker_init_initializes_deferred_kv_channel_attributes():
 
 def test_install_decode_kv_append_callbacks_without_preexisting_deferred_lists():
     from batchgen.worker.kv_capacity_state import KVCapacityState
-    from tests.kv_capacity_source import load_kv_capacity
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
     bound = []
 
@@ -108,8 +99,7 @@ def test_install_decode_kv_append_callbacks_without_preexisting_deferred_lists()
     assert kv_state.deferred_kv_entries == []
     assert kv_state.deferred_kv_entries_aux == []
 
-    ns = load_kv_capacity()
-    engine = ns["KVCapacityEngine"](kv_state)
+    engine = KVCapacityEngine(kv_state)
 
     kv_view = object()
     seq = types.SimpleNamespace(global_idx=7, current_context_length=12)

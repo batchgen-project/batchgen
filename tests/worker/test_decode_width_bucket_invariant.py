@@ -43,9 +43,9 @@ from batchgen.models.glm.glm5.cuda_graph_policy import (
     glm5_whole_model_cuda_graph_requested_for_model,
 )
 from batchgen.worker.decode_engine import assert_decode_step_within_graph_buckets
+from batchgen.worker import kv_capacity_engine
 from batchgen.worker.kv_manager import KVCacheManager, PageTableCapacityRequest
 from batchgen.worker.phase_runtime import PhaseRuntime
-from tests.kv_capacity_source import load_kv_capacity
 from tests.worker.worker_fakes import attach_graph_state
 
 WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
@@ -101,9 +101,7 @@ _METHODS = _load_worker_methods(
     },
 )
 # _max_decode_rank_bsz runs directly on KVCapacityEngine with explicit args.
-_KV_ENGINE = load_kv_capacity({"os": os, "logging": logging, "_MAX_DECODE_RANK_BSZ": 128})[
-    "KVCapacityEngine"
-]()
+_KV_ENGINE = kv_capacity_engine.KVCapacityEngine()
 
 
 def _max_decode_rank_bsz(self):
@@ -213,6 +211,7 @@ def _worker(
 
 @pytest.fixture(autouse=True)
 def _no_width_env(monkeypatch):
+    monkeypatch.setattr(kv_capacity_engine, "_MAX_DECODE_RANK_BSZ", 128)
     monkeypatch.delenv("BATCHGEN_MAX_DECODE_RANK_BSZ", raising=False)
     monkeypatch.delenv("BATCHGEN_MAX_RANK_BSZ", raising=False)
 

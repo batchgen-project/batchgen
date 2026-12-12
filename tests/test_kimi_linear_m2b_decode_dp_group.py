@@ -35,16 +35,11 @@ from batchgen.decode_dp_group import (
     num_decode_dp_groups,
     rank_in_decode_group,
 )
-from batchgen.worker.admission.plan import (
-    StatusEdge,
-    Transition,
-    TransitionPlan,
-    apply_or_raise,
-)
+from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.worker import kv_capacity_engine
+from batchgen.worker.admission.plan import StatusEdge
 from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.worker.kv_capacity_state import KVCapacityState
-from batchgen.sequence import SequenceEntry
-from tests.kv_capacity_source import load_kv_capacity
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -282,7 +277,7 @@ def _migration_ctx(rank=0, world_size=16):
     )
 
 
-def test_plan_kv_migration_disabled_for_decode_tp_group(caplog):
+def test_plan_kv_migration_disabled_for_decode_tp_group(caplog, monkeypatch):
     """G>1: the legacy planner keys from_rank/to_rank on the SINGLE assigned_rank,
     which under unified resident TP may hold no HostKVPageTable registration at
     all (the world16/G=8 IndexError). _plan_kv_migration must fail safe to [] and
@@ -290,14 +285,9 @@ def test_plan_kv_migration_disabled_for_decode_tp_group(caplog):
     def _must_not_run(*args, **kwargs):
         raise AssertionError("legacy single-rank migration path ran under G>1")
 
-    ns = load_kv_capacity({
-        "logging": logging,
-        "dist": types.SimpleNamespace(all_gather_object=_must_not_run),
-        "KVCacheManager": types.SimpleNamespace(
-            plan_kv_migration=_must_not_run
-        ),
-    })
-    engine = ns["KVCapacityEngine"](KVCapacityState())
+    monkeypatch.setattr(kv_capacity_engine.dist, "all_gather_object", _must_not_run)
+    monkeypatch.setattr(kv_capacity_engine.KVCacheManager, "plan_kv_migration", _must_not_run)
+    engine = kv_capacity_engine.KVCapacityEngine(KVCapacityState())
     engine._make_migration_plan_request = _must_not_run
     ctx = _migration_ctx(rank=0)
 
@@ -320,7 +310,7 @@ def test_plan_kv_migration_disabled_for_decode_tp_group(caplog):
     assert "attn_tp_size=8" in skips[0].getMessage()
 
 
-def test_plan_kv_migration_g1_still_plans():
+def test_plan_kv_migration_g1_still_plans(monkeypatch):
     """NON-VACUITY control: with G==1 (validated pure-DP path) the guard is
     inert -- stats are gathered and the planner's decision is returned verbatim."""
     def _fake_all_gather_object(object_list, obj, group=None):
@@ -329,16 +319,9 @@ def test_plan_kv_migration_g1_still_plans():
 
     planned = [types.SimpleNamespace(
         uuid="deadbeefcafe", from_rank=0, to_rank=1, pages=3)]
-    ns = load_kv_capacity({
-        "logging": logging,
-        "dist": types.SimpleNamespace(
-            all_gather_object=_fake_all_gather_object
-        ),
-        "KVCacheManager": types.SimpleNamespace(
-            plan_kv_migration=lambda req: planned
-        ),
-    })
-    engine = ns["KVCapacityEngine"](KVCapacityState())
+    monkeypatch.setattr(kv_capacity_engine.dist, "all_gather_object", _fake_all_gather_object)
+    monkeypatch.setattr(kv_capacity_engine.KVCacheManager, "plan_kv_migration", lambda req: planned)
+    engine = kv_capacity_engine.KVCapacityEngine(KVCapacityState())
     engine._make_migration_plan_request = lambda ctx, node_stats: node_stats
     ctx = _migration_ctx(rank=0, world_size=2)
 
@@ -353,10 +336,9 @@ def test_plan_kv_migration_g1_still_plans():
 #  Piece 1d: ON_HOLD releases every locally replicated GPU-KV entry            #
 # --------------------------------------------------------------------------- #
 
-def test_put_on_hold_frees_tp_replica_on_non_assigned_rank():
+def test_put_on_hold_frees_tp_replica_on_non_assigned_rank(monkeypatch):
     """A TP-group member owns local GPU KV even when assigned_rank points at a
     different rank. The local binding, not the legacy rank, controls release."""
-    on_hold = object()
     calls = types.SimpleNamespace(freed=[], barriers=0, plans=[])
 
     class _Seq:
@@ -381,7 +363,7 @@ def test_put_on_hold_frees_tp_replica_on_non_assigned_rank():
 
         def apply(self, plan):
             assert plan.edge is StatusEdge.CAPACITY_HOLD
-            assert [(t.uuid, t.to) for t in plan.transitions] == [("u", on_hold)]
+            assert [(t.uuid, t.to) for t in plan.transitions] == [("u", SequenceStatus.ON_HOLD)]
             calls.plans.append(plan)
             return ()
 
@@ -401,19 +383,11 @@ def test_put_on_hold_frees_tp_replica_on_non_assigned_rank():
             seq_table=types.SimpleNamespace(uuid_to_local={"u": 3}),
         ),
     )
-    ns = load_kv_capacity({
-        "logging": logging,
-        "SequenceStatus": types.SimpleNamespace(ON_HOLD=on_hold),
-        "SeqEvent": types.SimpleNamespace(ON_HOLD=object()),
-        "dist": types.SimpleNamespace(
-            barrier=lambda: setattr(calls, "barriers", calls.barriers + 1)
-        ),
-        "StatusEdge": StatusEdge,
-        "Transition": Transition,
-        "TransitionPlan": TransitionPlan,
-        "apply_or_raise": apply_or_raise,
-    })
-    engine = ns["KVCapacityEngine"](KVCapacityState())
+    monkeypatch.setattr(
+        kv_capacity_engine.dist, "barrier",
+        lambda: setattr(calls, "barriers", calls.barriers + 1),
+    )
+    engine = kv_capacity_engine.KVCapacityEngine(KVCapacityState())
 
     engine._put_sequences_on_hold(
         ctx, ["u"], _sync_sequence_metadata=lambda uuids: None

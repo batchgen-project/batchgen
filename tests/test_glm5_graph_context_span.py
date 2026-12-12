@@ -33,9 +33,9 @@ from batchgen.config.graph_span_policy import (
     GRAPH_CONTEXT_STATICS_BYTES_PER_TOKEN_PER_ROW,
     graph_context_span_cap_tokens,
 )
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.kv_manager import KVCacheManager
 from tests.worker.worker_fakes import make_graph_state
-from tests.kv_capacity_source import load_kv_capacity
 
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -91,8 +91,7 @@ def _page_table(num_pages_per_sequence: int):
 
 @pytest.fixture
 def bound_fn():
-    ns = load_kv_capacity()
-    return ns["KVCapacityEngine"]()._deployment_context_bound_tokens
+    return KVCapacityEngine()._deployment_context_bound_tokens
 
 
 @pytest.mark.parametrize(
@@ -124,8 +123,7 @@ def _capacity_request(
     model_config=None,
     cuda_graph_max_bucket_size=128,
 ):
-    ns = load_kv_capacity()
-    return ns["KVCapacityEngine"]()._make_page_table_capacity_request(
+    return KVCapacityEngine()._make_page_table_capacity_request(
         engine_config=None,
         model_config=model_config,
         args=types.SimpleNamespace(cuda_graph_max_bucket_size=cuda_graph_max_bucket_size),

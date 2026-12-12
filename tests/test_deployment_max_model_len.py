@@ -1,10 +1,7 @@
 """CPU checks of the deployment limit at the real worker and server seams."""
 
-from tests.kv_capacity_source import load_kv_capacity
-
 import ast
 import asyncio
-import gc
 import json
 import logging
 import queue
@@ -24,8 +21,9 @@ from batchgen.config.max_model_len import (
     resolve_max_model_len,
     verify_max_model_len,
 )
-from batchgen.worker import startup_transient
+from batchgen.worker import kv_capacity_engine, startup_transient
 from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.kv_manager import KVCacheManager
 from batchgen.worker.kv_plan import provisional_pool_gb
 from batchgen.worker.phase_runtime import PhaseRuntime
@@ -189,7 +187,7 @@ def test_glm_graph_and_prewarm_use_the_same_non_page_aligned_length(monkeypatch)
     assert scores.shape == (2, 129)
 
 
-def test_pool_is_verified_before_allocation_and_recreation_uses_cached_size():
+def test_pool_is_verified_before_allocation_and_recreation_uses_cached_size(monkeypatch):
     calls = []
     cuda = SimpleNamespace(
         synchronize=lambda device: None, empty_cache=lambda: None,
@@ -200,14 +198,16 @@ def test_pool_is_verified_before_allocation_and_recreation_uses_cached_size():
         assert op == "MIN"
         tensor.fill_(6)  # a peer has less space than this rank's 7 GiB
 
-    ns = load_kv_capacity({
-        "torch": SimpleNamespace(cuda=cuda, tensor=torch.tensor, float64=torch.float64),
-        "dist": SimpleNamespace(all_reduce=reduce_pool, ReduceOp=SimpleNamespace(MIN="MIN")),
-        "KVCacheManager": KVCacheManager, "logging": logging, "gc": gc,
-        "GPU_KV_POOL_HEADROOM_GB": 2, "provisional_pool_gb": provisional_pool_gb,
-    })
-    kv_state = ns["KVCapacityState"]()
-    engine = ns["KVCapacityEngine"](kv_state)
+    monkeypatch.setattr(
+        kv_capacity_engine, "torch",
+        SimpleNamespace(cuda=cuda, tensor=torch.tensor, float64=torch.float64),
+    )
+    monkeypatch.setattr(
+        kv_capacity_engine, "dist",
+        SimpleNamespace(all_reduce=reduce_pool, ReduceOp=SimpleNamespace(MIN="MIN")),
+    )
+    kv_state = KVCapacityState()
+    engine = kv_capacity_engine.KVCapacityEngine(kv_state)
     init = engine._init_gpu_kv_with_actual_size
 
     def allocate(*, gpu_kv_cache_size_gb):
@@ -260,12 +260,9 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
             copies=2, available_pages=5,
         )]
 
-    ns = load_kv_capacity({
-        "QueryBook": SimpleNamespace(TOKEN_BYTES=4),
-        "dist": SimpleNamespace(all_gather_object=gather),
-    })
-    kv_state = ns["KVCapacityState"]()
-    engine = ns["KVCapacityEngine"](kv_state)
+    monkeypatch.setattr(kv_capacity_engine.dist, "all_gather_object", gather)
+    kv_state = KVCapacityState()
+    engine = kv_capacity_engine.KVCapacityEngine(kv_state)
     worker = SimpleNamespace(
         model_context_length=1024,
         engine_config=SimpleNamespace(Basic_Config=SimpleNamespace()),

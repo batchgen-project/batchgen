@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import ast
 import functools
-import logging
+import sys
 from inspect import Parameter, signature
 from itertools import count
 from types import SimpleNamespace
@@ -10,14 +9,12 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
 from batchgen.continuous_batching import FastBoundaryTimingStats
 from batchgen.worker.admission import boundary_executor
 from batchgen.worker.admission.boundary_executor import page_boundary_fast
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
-from batchgen.worker.admission.plan import StatusEdge
 from batchgen.worker.decode_engine import (
     PageBoundaryOutcome,
     dispatch_page_boundary,
@@ -27,7 +24,7 @@ from batchgen.worker.decode_engine import (
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
 from batchgen.worker.sequence_table import SequenceTable
-from tests.kv_capacity_source import SOURCE as KV_CAPACITY_SOURCE, method_node
+from batchgen.worker import kv_capacity_engine
 
 
 @pytest.fixture
@@ -341,20 +338,16 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     def apply_status(*args):
         assert channel.async_load_tensors == (pointer_bundle,)
 
-    # Run the real finalizer without importing the engine's native dependencies.
-    namespace = {
-        "DualKVCacheCoordinator": type("DualKVCacheCoordinator", (), {}),
-        "SeqEvent": SeqEvent,
-        "SequenceStatus": SequenceStatus,
-        "StatusEdge": StatusEdge,
-        "logging": logging,
-        "update_batch_status": apply_status,
-    }
-    finalize = method_node("_finalize_async_load_minimal")
-    module = ast.Module(body=[finalize], type_ignores=[])
-    exec(compile(module, str(KV_CAPACITY_SOURCE), "exec"), namespace)
-    engine = SimpleNamespace()
-    engine._finalize_async_load_minimal = namespace[finalize.name].__get__(engine)
+    monkeypatch.setitem(
+        sys.modules, "batchgen.kv_cache.dual_kv_cache_coordinator",
+        SimpleNamespace(DualKVCacheCoordinator=type("Dual", (), {})),
+    )
+    monkeypatch.setitem(
+        sys.modules, "batchgen.kv_cache.dual_host_kv_coordinator",
+        SimpleNamespace(DualAsyncKVTask=type("DualAsyncKVTask", (), {})),
+    )
+    monkeypatch.setattr(kv_capacity_engine, "update_batch_status", apply_status)
+    engine = kv_capacity_engine.KVCapacityEngine()
     before_epoch = seq_table.row_epoch
     deps = SimpleNamespace(
         kv_engine=engine,

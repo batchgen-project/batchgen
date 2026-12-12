@@ -1,14 +1,13 @@
 import ast
+import inspect
+import textwrap
 from pathlib import Path
 
 import pytest
 
 from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.prefill import compute_prefill_host_reservation
-from tests.kv_capacity_source import (
-    SOURCE as KV_CAPACITY_SOURCE,
-    method_node as kv_method_node,
-)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +58,8 @@ def test_initial_host_kv_capacity_is_page_rounded_before_metadata_validation():
 
 
 def test_worker_prefill_plan_delegates_page_rounding_to_shared_helper():
-    method = kv_method_node("_prefill_host_reservation_plan")
+    source = inspect.getsource(KVCapacityEngine._prefill_host_reservation_plan)
+    method = ast.parse(textwrap.dedent(source))
     assert any(
         isinstance(call.func, ast.Name)
         and call.func.id == "compute_prefill_host_reservation"
@@ -106,12 +106,7 @@ def test_unified_trajectory_eviction_does_not_require_legacy_token_tensor():
 
 
 def test_synchronous_host_to_gpu_load_uses_dual_dsa_path():
-    # S10c: the load runs in KVCapacityEngine; its source segment is located
-    # by AST, not by tab delimiters.
-    body = ast.get_source_segment(
-        KV_CAPACITY_SOURCE.read_text(), kv_method_node("_load_host_kv_to_gpu")
-    )
-    assert body is not None
+    body = inspect.getsource(KVCapacityEngine._load_host_kv_to_gpu)
 
     dual_branch = body.index("if isinstance(manager, DualKVCacheCoordinator):")
     # D6.4: the load takes the decode phase context and hands the SAME context

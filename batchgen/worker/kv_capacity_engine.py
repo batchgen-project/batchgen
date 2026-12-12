@@ -243,18 +243,14 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
 
-from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask, DualHostKVCoordinator
-from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator, DualPoolPageKeys
-from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
 from batchgen.kv_cache.host_kv_health import format_host_kv_health
 from batchgen.config.max_model_len import SequenceLengthCapacity, verify_max_model_len
 from batchgen.lifespan import SeqEvent
-from batchgen.native_loader import core_engine
 from batchgen.query_book import (
     QueryBook,
     QueryBookPoolCapacityError,
@@ -308,6 +304,11 @@ from batchgen.worker.prefill import (
 from batchgen.worker.rank_context import node_of_rank
 from batchgen.sequence import SequenceEntry, SequenceStatus
 import batchgen.sequence as _sequence_module
+
+if TYPE_CHECKING:
+    from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask
+    from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+    from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
 
 
 # Max per-rank in-decode batch. Bounds the MoE padded buffer (mtp = round_up(world_size *
@@ -522,13 +523,14 @@ class KVCapacityEngine:
         pointers, so releasing an allocator-backed pool under it would make the
         next replay read freed memory.
         """
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
         from batchgen.kv_cache.host_kv_mananger_config import (
             build_gpu_kv_config_fixed_size,
             is_dsa_model,
             _resolve_indexer_profile,
             _torch_dtype_from_string,
         )
-        from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
+        from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig, GPUPagedKVCacheManager
 
         state = self._require_kv_state()
 
@@ -648,6 +650,8 @@ class KVCapacityEngine:
         to existing gpu_paged_kv_manager slots and the auxiliary (indexer) is
         bound to gpu_paged_kv_manager_aux slots.
         """
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
         state = self._require_kv_state()
         if isinstance(manager, DualKVCacheCoordinator):
             if hasattr(core_engine, "gpu_paged_kv_manager"):
@@ -975,6 +979,8 @@ class KVCapacityEngine:
 
     def _get_cuda_graph_gpu_manager(self, *, core_engine: Any):
         """Return the GPU KV manager object to use for CUDA graph setup."""
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
         state = self._require_kv_state()
         manager = state.gpu_paged_kv_cache_manager
         if isinstance(manager, DualKVCacheCoordinator):
@@ -1309,6 +1315,9 @@ class KVCapacityEngine:
         view = state.host_paged_kv_worker_view
         if view is None:
             return
+
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         if isinstance(view, DualHostKVCoordinator):
             regions = (
                 ("primary", view.primary),
@@ -1433,7 +1442,9 @@ class KVCapacityEngine:
         """
         if not uuids:
             return
-        
+
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         # Keep lifecycle mutations on the worker-owned view.  For DSA this is the
         # DualHostKVCoordinator; the engine keeps only its primary view for the
         # attention wrapper and must not be used to release a sequence by itself.
@@ -1591,6 +1602,8 @@ class KVCapacityEngine:
         (indexer keys) in the auxiliary one, so every prefix-cache Host page
         operation has to run on both. Every other model has one region.
         """
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         if isinstance(ctx.host_view, DualHostKVCoordinator):
             views = ctx.host_view.views_by_group()
         else:
@@ -1840,6 +1853,7 @@ class KVCapacityEngine:
         the caller in logs, the ``prefix_reclaim`` metric and errors. Returns
         the largest page count any leader reclaimed.
         """
+        from batchgen.native_loader import core_engine
         from batchgen.prefix_reuse.eviction import (
             EvictedPageRecorder,
             reclaim_prefix_pages_for_host_admission,
@@ -2354,6 +2368,10 @@ class KVCapacityEngine:
         """
         if manager is None or not ctx.facts.enable_prefix_cache:
             return None
+
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
         if isinstance(manager, DualKVCacheCoordinator):
             host_view = ctx.host_view
             if not isinstance(host_view, DualHostKVCoordinator):
@@ -2398,6 +2416,9 @@ class KVCapacityEngine:
         sources = self._shared_page_identity_sources(ctx, manager)
         if sources is None:
             return None
+
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator, DualPoolPageKeys
+
         rows_by_pool: Dict[str, List[List[int]]] = {}
         for pool_name, pool_manager, worker_view in sources:
             rows_by_pool[pool_name] = self._pool_host_identity_page_keys(
@@ -2517,6 +2538,8 @@ class KVCapacityEngine:
             page_keys,
         )
         if ctx.facts.prefix_cache_debug_stats:
+            from batchgen.kv_cache.dual_kv_cache_coordinator import DualPoolPageKeys
+
             sharing = manager.get_prefix_gpu_share_stats()
             new_physical_pages = {
                 int(page)
@@ -3300,6 +3323,8 @@ class KVCapacityEngine:
         new_global_ids: List[int],
         existing_global_ids: Optional[List[int]] = None,
     ) -> _DualKVLoadPointers:
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
         if not isinstance(gpu_manager, DualKVCacheCoordinator):
             raise RuntimeError("DSA dual KV load requires DualKVCacheCoordinator")
         if not new_global_ids:
@@ -3347,6 +3372,8 @@ class KVCapacityEngine:
         *,
         on_primary_launched: Optional[Callable[[object], None]] = None,
     ) -> DualAsyncKVTask:
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         host_view = ctx.host_view
         if not isinstance(host_view, DualHostKVCoordinator):
             raise RuntimeError("DSA dual KV load requires DualHostKVCoordinator")
@@ -3370,6 +3397,9 @@ class KVCapacityEngine:
         """Copy prefetched host KV pages into the GPU cache."""
         if not global_sequence_ids:
             return
+
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
         copy_start = time.perf_counter()
         worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
         if worker_view is None:
@@ -4059,6 +4089,8 @@ class KVCapacityEngine:
             from_rank: Source rank (current owner)
             to_rank: Destination rank (new owner)
         """
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         state = self._require_kv_state()
         seq = ctx.sched.pool.get_sequence(uuid)
         if seq is None:
@@ -4638,6 +4670,9 @@ class KVCapacityEngine:
         on_async_load_complete: Callable[[], None],
     ) -> Tuple[List[str], List[int]]:
         """Minimal finalize without extra rebuilds - rebuild done once at end."""
+
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
 
         if pending_local_indices and isinstance(gpu_manager, DualKVCacheCoordinator):
             if not isinstance(async_task, DualAsyncKVTask):
