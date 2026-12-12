@@ -52,26 +52,19 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.composition_root",
         "batchgen.config.config",
-        "batchgen.config.cuda_graph_flag_policy",
         "batchgen.config.decode_strategy",
         "batchgen.config.layer_truncation",
         "batchgen.config.max_model_len",
-        "batchgen.config.model_name_utils",
-        "batchgen.config.model_registry",
-        "batchgen.config.tokenizer_registry",
         "batchgen.continuous_batching",
+        "batchgen.contracts.phase_state",
         "batchgen.cuda_graph.buckets",
         "batchgen.decode_dp_group",
         "batchgen.deprecation",
         "batchgen.gemm.deepgemm_pdl_policy",
-        "batchgen.get_initializer",
-        "batchgen.get_parallel_strategy_manager",
         "batchgen.kv_cache.dual_host_kv_coordinator",
         "batchgen.kv_cache.gpu_paged_kv_manager",
         "batchgen.kv_cache.host_kv_mananger_config",
         "batchgen.lifespan",
-        "batchgen.models.wrappers",
-        "batchgen.models.wrappers.phase_state",
         "batchgen.moe.streamed_sp8_mxfp4",
         "batchgen.native_loader",
         "batchgen.parallel_declaration",
@@ -121,7 +114,6 @@ MODULE_CONTRACT = {
     ),
 }
 
-from dataclasses import dataclass
 import functools
 import gc
 import json
@@ -130,58 +122,117 @@ import math
 import os
 import queue as queue_mod
 import time
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-from batchgen.config.config import detect_gpu_arch, prefill_token_cap_for_mode
-from batchgen.config.cuda_graph_flag_policy import (
+import batchgen.sequence as _sequence_module
+from batchgen.composition_root import (
     any_cuda_graph_requested,
+    get_debug_key_registry,
+    get_model_initializer,
+    get_model_parallel_strategy_manager,
+    get_wrapper_phase_bridge,
+    load_model_config,
+    load_model_tokenizer,
     require_cuda_graph_flag_supported,
     should_warmup_decode_graphs_before_decode,
     whole_model_cuda_graph_requested,
 )
+from batchgen.composition_root import (
+    runs_startup_before_readiness as runs_startup_before_readiness,
+)
+from batchgen.config.config import detect_gpu_arch, prefill_token_cap_for_mode
 from batchgen.config.decode_strategy import DecodeStrategy, strategy_for
 from batchgen.config.layer_truncation import require_layer_truncation_applied
 from batchgen.config.max_model_len import resolve_max_model_len
-from batchgen.config.model_name_utils import runs_startup_before_readiness  # noqa: F401
-from batchgen.config.model_registry import DEBUG_KEY_REGISTRY, load_config
-from batchgen.config.tokenizer_registry import load_tokenizer
-from batchgen.continuous_batching import AdaptiveChunkSizer, FastBoundaryTimingStats, host_kv_owner_reports
+from batchgen.continuous_batching import (
+    AdaptiveChunkSizer,
+    FastBoundaryTimingStats,
+    host_kv_owner_reports,
+)
+from batchgen.contracts import phase_state
+from batchgen.contracts.phase_state import (
+    claim_process_phase_state,
+)
+from batchgen.contracts.phase_state import (
+    release_process_phase_state as release_process_phase_state,
+)
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
 from batchgen.deprecation import LegacyInferenceDeprecated
 from batchgen.gemm.deepgemm_pdl_policy import apply_deepgemm_pdl
-from batchgen.get_initializer import get_initializer
-from batchgen.get_parallel_strategy_manager import get_parallel_strategy_manager
 from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
 from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
-from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config, build_host_kv_worker_view
-from batchgen.lifespan import SeqEvent
-from batchgen.models.wrappers import AttnWrapperBase, BaseModuleWrapper, ExpertWrapperBase, phase_state
-from batchgen.models.wrappers.phase_state import (
-    claim_process_phase_state,
-    release_process_phase_state,  # noqa: F401
+from batchgen.kv_cache.host_kv_mananger_config import (
+    build_host_kv_config,
+    build_host_kv_worker_view,
 )
+from batchgen.lifespan import SeqEvent
 from batchgen.native_loader import core_engine
-from batchgen.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
-from batchgen.query_book import QueryBook, QueryBookPoolCapacityError, bind_query_book_slot, ensure_query_book, reset_query_book
-import batchgen.sequence as _sequence_module
-from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus, configure_page_buffers
-from batchgen.server_debug_state import DebugState, format_log_line as format_debug_state_log_line
-from batchgen.utils import config_torch_module_initializer, create_position_ids_from_attention_mask
-from batchgen.worker import decode_engine as _decode_engine, kda_lifecycle, startup_transient as _startup_transient
+from batchgen.phase_lifecycle import (
+    PHASES,
+    ExitMode,
+    PhaseEnterContext,
+    PhaseKey,
+)
+from batchgen.query_book import (
+    QueryBook,
+    QueryBookPoolCapacityError,
+    bind_query_book_slot,
+    ensure_query_book,
+    reset_query_book,
+)
+from batchgen.sequence import (
+    SequenceBatch,
+    SequenceEntry,
+    SequenceStatus,
+    configure_page_buffers,
+)
+from batchgen.server_debug_state import DebugState
+from batchgen.server_debug_state import (
+    format_log_line as format_debug_state_log_line,
+)
+from batchgen.utils import (
+    config_torch_module_initializer,
+    create_position_ids_from_attention_mask,
+)
+from batchgen.worker import decode_engine as _decode_engine
+from batchgen.worker import kda_lifecycle
+from batchgen.worker import startup_transient as _startup_transient
 from batchgen.worker.admission import (
     boundary_executor as _boundary_executor_mod,
+)
+from batchgen.worker.admission import (
     boundary_planner as _boundary_planner_mod,
+)
+from batchgen.worker.admission import (
     decode_entry as _decode_entry_mod,
+)
+from batchgen.worker.admission import (
     intake as _intake_mod,
+)
+from batchgen.worker.admission import (
     prefill_selection as _prefill_selection_mod,
 )
-from batchgen.worker.admission.context import DecodePhaseContext, PrefillPhaseContext, RankFacts, SchedulingState
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    PrefillPhaseContext,
+    RankFacts,
+    SchedulingState,
+)
 from batchgen.worker.admission.plan import StatusEdge, update_batch_status
-from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel, quiesce_decode_for_cohort_shutdown
-from batchgen.worker.completion import CompletionContext, CompletionHandler, CompletionOutlet, finish_prefill_completed_sequences
+from batchgen.worker.async_dma_channel import (
+    DecodeRoundAsyncChannel,
+    quiesce_decode_for_cohort_shutdown,
+)
+from batchgen.worker.completion import (
+    CompletionContext,
+    CompletionHandler,
+    CompletionOutlet,
+    finish_prefill_completed_sequences,
+)
 from batchgen.worker.decode_engine import (
     BATCHGEN_CB_DEBUG,
     BATCHGEN_DECODE_ASSERT,
@@ -208,7 +259,11 @@ from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.node_memory_allocator import (
     NodeSharedMemfd as NodeSharedMemfd,
+)
+from batchgen.worker.node_memory_allocator import (
     allocate_node_shared_int64 as allocate_node_shared_int64,
+)
+from batchgen.worker.node_memory_allocator import (
     allocate_node_shared_tensor as allocate_node_shared_tensor,
 )
 from batchgen.worker.phase_runtime import PhaseRuntime
@@ -228,10 +283,15 @@ from batchgen.worker.prefill_mirror import mirror_group_host_kv
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext, node_of_rank
-from batchgen.worker.rank_sync_engine import RankSyncEngine, sync_sequence_metadata as _sync_sequence_metadata_collective
+from batchgen.worker.rank_sync_engine import RankSyncEngine
+from batchgen.worker.rank_sync_engine import (
+    sync_sequence_metadata as _sync_sequence_metadata_collective,
+)
 from batchgen.worker.replica_transport_engine import CrossNodeTransport
 from batchgen.worker.sampling_residency import (
     select_tokens as _select_tokens_impl,
+)
+from batchgen.worker.sampling_residency import (
     select_tokens_resident as _select_tokens_resident_impl,
 )
 from batchgen.worker.sequence_table import SequenceTable
@@ -249,8 +309,7 @@ from batchgen.worker.worker_lifecycle_engine import (
 )
 from batchgen_kernels import post_readiness
 
-Attn_Wrapper = AttnWrapperBase
-Expert_Wrapper = ExpertWrapperBase
+wrapper_phase = get_wrapper_phase_bridge()
 _STARTUP_MAX_DECODING_LENGTH = 4096
 
 
@@ -361,12 +420,12 @@ def _should_stop_at_eos(completion_ctx: CompletionContext, token_id: int, seq) -
 
 
 def _bind_graph_capture_kv_manager(gpu_manager) -> None:
-    phase_state.bind_decode_entry(AttnWrapperBase, gpu_paged_kv_manager=gpu_manager)
+    phase_state.bind_decode_entry(wrapper_phase, gpu_paged_kv_manager=gpu_manager)
 
 
 def _bind_graph_capture_kv_managers(primary_manager, aux_manager) -> None:
     phase_state.bind_decode_entry(
-        AttnWrapperBase, gpu_paged_kv_manager=primary_manager, gpu_paged_kv_manager_aux=aux_manager
+        wrapper_phase, gpu_paged_kv_manager=primary_manager, gpu_paged_kv_manager_aux=aux_manager
     )
 
 
@@ -420,11 +479,11 @@ def _close_active_prefix_materializations(
     *, prefix_reuse: PrefixReuseState, obs: StepObservabilityEngine,
     decode_ctx: DecodePhaseContext, torch_device, rank: int,
 ) -> None:
-    phase_state.bind_prepack(AttnWrapperBase, prefill_prefix_materialization=None)
+    phase_state.bind_prepack(wrapper_phase, prefill_prefix_materialization=None)
     if not prefix_reuse.active_prefix_materializations:
         return
     try:
-        AttnWrapperBase.retire_pending_prefill_offloads(device=torch_device, reason="prefix materialization cleanup")
+        wrapper_phase.retire_pending_prefill_offloads(device=torch_device, reason="prefix materialization cleanup")
     except Exception:
         logging.exception("Rank %s failed to retire prefix prefill offloads", rank)
     for materialization in prefix_reuse.drain_materializations():
@@ -536,7 +595,11 @@ def _group_token_totals(global_batch, group_uuids) -> Tuple[int, int, int]:
 def _group_decode_rows_summary(global_batch, group_uuids, world_size: int, group_size: int) -> str:
     if group_size <= 1:
         return ""
-    from batchgen.decode_dp_group import count_rows_per_group, format_decode_group_summary, num_decode_dp_groups
+    from batchgen.decode_dp_group import (
+        count_rows_per_group,
+        format_decode_group_summary,
+        num_decode_dp_groups,
+    )
 
     group = [global_batch.get_sequence(u) for u in group_uuids]
     rows = count_rows_per_group((s.decode_dp_group for s in group if s is not None), num_decode_dp_groups(world_size, group_size))
@@ -925,7 +988,9 @@ class BatchGenWorker:
 
         # 4. Host KV cache worker view, restart orphan recovery & prefix cache
         if self.enable_prefix_cache:
-            from batchgen.prefix_reuse.config import require_prefix_cache_model_support
+            from batchgen.prefix_reuse.config import (
+                require_prefix_cache_model_support,
+            )
 
             require_prefix_cache_model_support(args.model_name)
 
@@ -968,7 +1033,10 @@ class BatchGenWorker:
         )
 
         if self.enable_prefix_cache:
-            from batchgen.prefix_reuse.config import build_prefix_cache_runtime_config, create_host_prefix_cache_coordinator
+            from batchgen.prefix_reuse.config import (
+                build_prefix_cache_runtime_config,
+                create_host_prefix_cache_coordinator,
+            )
 
             runtime_config = build_prefix_cache_runtime_config(
                 model_name=args.model_name, kv_dtype=args.kv_dtype, host_kv_config=prefix_host_config,
@@ -1004,7 +1072,7 @@ class BatchGenWorker:
         self.model_context_length = None
         self._admission_queue = None
         self._response_queue = None
-        self._debug_state: DebugState = DEBUG_KEY_REGISTRY.from_wire(args.debug_state)
+        self._debug_state: DebugState = get_debug_key_registry().from_wire(args.debug_state)
         self._pending_debug_state: Optional[DebugState] = None
         self._debug_state_values: Optional[dict] = self._debug_state.to_wire()["values"] or None
         self._debug_state_logged_generation: Optional[int] = None
@@ -1031,7 +1099,7 @@ class BatchGenWorker:
 
     def _sync_prefill_engine_runtime(self) -> None:
         binder = AttentionWrapperPrefillModelStateBinder(
-            attn_wrapper_cls=Attn_Wrapper, attn_wrapper_base_cls=AttnWrapperBase, phase_state=phase_state,
+            attn_wrapper_cls=wrapper_phase, attn_wrapper_base_cls=wrapper_phase, phase_state=phase_state,
             create_position_ids_fn=create_position_ids_from_attention_mask, kv_state=self._kv_state,
             core_engine=self.core_engine, model_provider=functools.partial(getattr, self._prefill_engine, "_model"),
             seq_table=self.seq_table, global_batch=self.global_batch, prefill_state=self._prefill_state,
@@ -1075,7 +1143,7 @@ class BatchGenWorker:
         return self._debug_state_values
 
     def receive_debug_state(self, wire: Optional[dict], *, at_start: bool = False) -> None:
-        state = DEBUG_KEY_REGISTRY.from_wire(wire)
+        state = get_debug_key_registry().from_wire(wire)
         if at_start:
             self._debug_state = state
             self._debug_state_values = state.to_wire()["values"] or None
@@ -1273,7 +1341,10 @@ class BatchGenWorker:
         )
 
     def _resolve_server_layout(self) -> None:
-        from batchgen.parallel_declaration import check_built_layout_is_planned, resolve_server_layout
+        from batchgen.parallel_declaration import (
+            check_built_layout_is_planned,
+            resolve_server_layout,
+        )
 
         layout, _ = resolve_server_layout(self.parallel_manager, int(self.world_size))
         check_built_layout_is_planned(type(self.parallel_manager).__name__, self._phase_runtime.server_layout, layout)
@@ -1302,13 +1373,13 @@ class BatchGenWorker:
         logging.info(f"Rank {self.rank}: Performing one-time core initialization")
         config_torch_module_initializer()
 
-        self.model_config = load_config(self.huggingface_ckpt_name)
+        self.model_config = load_model_config(self.huggingface_ckpt_name)
         model_max = getattr(self.model_config, "max_position_embeddings", 131072)
         self.model_context_length = resolve_max_model_len(getattr(self.args, "max_model_len", None), model_max)
         if self.rank == 0:
             logging.info("Deployment max_model_len requested: %s", self.model_context_length)
 
-        self.tokenizer = load_tokenizer(self.huggingface_ckpt_name)
+        self.tokenizer = load_model_tokenizer(self.huggingface_ckpt_name)
         self.eos_token_id = self.tokenizer.eos_token_id
         self.eos_token_ids = getattr(self.tokenizer, "eos_token_ids", {self.eos_token_id})
         self.pad_token_id = getattr(self.tokenizer, "pad_token_id", 0)
@@ -1347,7 +1418,7 @@ class BatchGenWorker:
         }
         logging.info(f"kv_dtype: {input_arguments['kv_dtype']}")
 
-        self.initializer = get_initializer(self.huggingface_ckpt_name)
+        self.initializer = get_model_initializer(self.huggingface_ckpt_name)
         declare_bindings = getattr(self.initializer, "resident_weight_bindings", None)
         if declare_bindings is not None:
             bindings = declare_bindings(self.skeleton_state_dict)
@@ -1388,7 +1459,7 @@ class BatchGenWorker:
         if hasattr(self.model_config, "pre_dequantize_weights"):
             self.model_config.pre_dequantize_weights = self.args.pre_dequantize_weights
 
-        manager_class = get_parallel_strategy_manager(self.huggingface_ckpt_name)
+        manager_class = get_model_parallel_strategy_manager(self.huggingface_ckpt_name)
         self._check_planned_server_layout(manager_class)
         self.parallel_manager = manager_class(
             self.loaded_model_config, self.engine_config, self.model_config, self.core_engine,
@@ -1800,7 +1871,7 @@ class BatchGenWorker:
             raise RuntimeError(f"Rank {self.rank}: prefill phase key requested for {len(wave_uuids)} sequences that wave setup did not resolve")
         prefill_debug = self._prefill_state.wave_debug
         self._weight_passes.set_end_delay(_weight_pass_end_delay(prefill_debug.get("weight_pass_end_delay"), self.rank))
-        phase_state.bind_debug(AttnWrapperBase, batchgen_debug=prefill_debug or None)
+        phase_state.bind_debug(wrapper_phase, batchgen_debug=prefill_debug or None)
         from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8MXFP4MoELayer
 
         StreamedSP8MXFP4MoELayer.verify_bytes_enabled = _debug_flag_enabled(prefill_debug.get("k3_seam_verify_bytes"))
@@ -2070,7 +2141,7 @@ class BatchGenWorker:
             bind_round=bind_decode_attention_metadata_for_round, global_seq_ids=_decode_engine.local_indices_to_global_seq_ids_for_round,
             global_batch=self.global_batch, local_to_uuid_map=self._local_to_uuid_map, torch_device=self.torch_device,
             parallel_manager=self.parallel_manager, model_config=self.model_config, phase_state=phase_state,
-            attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
+            attn_wrapper=wrapper_phase, attn_wrapper_base=wrapper_phase,
             get_gpu_manager=functools.partial(self._kv_capacity_engine._get_cuda_graph_gpu_manager, core_engine=self.core_engine),
         )
 
@@ -2099,7 +2170,7 @@ class BatchGenWorker:
             model_config=self.model_config, model=self.model, core_engine=self.core_engine,
             rank=self.rank, world_size=self.world_size, engine_config=self.engine_config,
             disable_decode_host_kv_staging=self.glm5_disable_decode_host_kv_staging, decode_state=self._decode_state,
-            current_phase_state=AttnWrapperBase.current_phase_state, debug_values=self._debug_state_values,
+            current_phase_state=wrapper_phase.current_phase_state, debug_values=self._debug_state_values,
             decode_graph_bucket_sizes=self._decode_graph_bucket_sizes, max_decode_rank_bsz=self._max_decode_rank_bsz,
             bind_graph_capture_kv_manager=_bind_graph_capture_kv_manager,
             bind_graph_capture_kv_managers=_bind_graph_capture_kv_managers,
@@ -2527,7 +2598,7 @@ class BatchGenWorker:
                         prefill_time += time.perf_counter() - prefill_start
 
                         offload_start = time.perf_counter()
-                        num_retired = AttnWrapperBase.retire_pending_prefill_offloads(device=self.torch_device, reason="end of prefill")
+                        num_retired = wrapper_phase.retire_pending_prefill_offloads(device=self.torch_device, reason="end of prefill")
                         self._prefill_engine._require_model_binder()._verify_prefill_pool_offload_bytes()
                         self._prefill_engine._finish_prefill_pool_wave()
                         self._prefix.commit_for_prefill(
@@ -2648,7 +2719,7 @@ class BatchGenWorker:
                     deps = self._decode_round_deps()
                     wave_cfg = configure_decode_wave_local_rows_and_graphs(
                         rank=self.rank, decode_uuids=decode_uuids, global_batch=self.global_batch,
-                        decode_entry_edge=StatusEdge.DECODE_ENTRY, attn_wrapper_base=AttnWrapperBase,
+                        decode_entry_edge=StatusEdge.DECODE_ENTRY, attn_wrapper_base=wrapper_phase,
                         bind_phase_debug=phase_state.bind_debug, sync_sequence_metadata=self._sync_sequence_metadata,
                         assign_decode_dp_groups=self._assign_decode_dp_groups,
                         check_local_binding_matches_group=functools.partial(
@@ -2830,8 +2901,8 @@ class BatchGenWorker:
                 response_queue=self._response_queue, kv_capacity_engine=self._kv_capacity_engine,
                 step_observability_engine=self._step_observability_engine, batch_logprobs=self._decode_state.batch_logprobs,
             ),
-            phase_state_mod=phase_state, attn_wrapper=Attn_Wrapper, attn_wrapper_base=AttnWrapperBase,
-            decode_model_forward=functools.partial(_eager_decode_forward, self.model, self._graph, AttnWrapperBase),
+            phase_state_mod=phase_state, attn_wrapper=wrapper_phase, attn_wrapper_base=wrapper_phase,
+            decode_model_forward=functools.partial(_eager_decode_forward, self.model, self._graph, wrapper_phase),
             select_decode_tokens=functools.partial(
                 _select_worker_tokens, attn_tp_size=decode_group, model=self.model, rank_ctx=self.rank_ctx,
                 phase_runtime=self._phase_runtime, parallel_manager=self.parallel_manager,
@@ -2874,9 +2945,7 @@ class BatchGenWorker:
         self._phase_runtime.update_phase_state(phase=phase)
         torch.cuda.empty_cache()
         self.core_engine.set_phase(phase)
-        phase_state.bind_phase(Attn_Wrapper, phase=phase)
-        phase_state.bind_phase(Expert_Wrapper, phase=phase)
-        phase_state.bind_phase(BaseModuleWrapper, phase=phase)
+        wrapper_phase.bind_phase(phase)
 
     def init_nvshmem(self):
         return self._rank_sync_engine.init_nvshmem(rank=self.rank)

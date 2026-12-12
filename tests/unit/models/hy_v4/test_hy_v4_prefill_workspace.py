@@ -186,17 +186,17 @@ def test_planner_rejects_prefix_cache_without_packed_prefill_via_worker_startup(
         initialize = _load_initialize_core_components({
             "logging": logging, "math": math, "torch": torch,
             "config_torch_module_initializer": Mock(),
-            "load_config": lambda name: SimpleNamespace(max_position_embeddings=4096),
+            "load_model_config": lambda name: SimpleNamespace(max_position_embeddings=4096),
             "resolve_max_model_len": resolve_max_model_len,
-            "load_tokenizer": lambda name: SimpleNamespace(eos_token_id=2),
+            "load_model_tokenizer": lambda name: SimpleNamespace(eos_token_id=2),
             "reset_query_book": Mock(),
-            "get_initializer": lambda name: CapturingHyV4Initializer,
+            "get_model_initializer": lambda name: CapturingHyV4Initializer,
             "InputArguments": InputArguments,
             "require_layer_truncation_applied": Mock(), "_WeightPasses": Mock(),
             "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
             "require_cuda_graph_flag_supported": Mock(),
             "any_cuda_graph_requested": Mock(return_value=False),
-            "get_parallel_strategy_manager": lambda name: Mock(),
+            "get_model_parallel_strategy_manager": lambda name: Mock(),
             "verify_manager_model_hooks": Mock(),
         })
         initialize(worker, 1)
