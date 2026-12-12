@@ -14,36 +14,8 @@ the same closure handed to a sort key and handed to a constructor are entirely
 different facts, and a guard that recorded only "a closure exists here" would
 not notice the change.
 
-Three of the destinations keep the closure **beyond the call**, and those are the
-ones that matter:
-
-* ``DecodeProfileCapture`` -- a constructor; the object is then stored on the
-  worker, so the lambda lives as long as the capture does.
-* ``phase_state.bind_kv_append`` (twice) -- assigns the callback onto the
-  attention wrapper *type*, so the closure outlives every batch and sits in the
-  decode hot path.
-
-The remaining eight are transient: a sort key, or a callable the receiving
-method invokes while it runs and does not keep (``prefix_page_digests``,
-``admission_shared_prefix_segments`` and ``restore_payload`` each take it as a
-parameter and return data), or one used only inside the defining method.  They
-are listed anyway, because "transient" is a fact about today's callee that a
-future change to that callee could falsify quietly.
-
-What this does NOT decide: whether a given capture should be removed.  Some of
-these are the honest shape for a callback the model layer must call back into.
-The guard's job is that the set cannot grow, and cannot change destination,
-without someone saying so.
-
-NOT caught, stated so the claim is not read wider than it is: a closure defined
-outside ``batchgen/batchgen_worker.py`` that captures a worker passed into it, a
-closure that captures a *bound method* taken from ``self`` earlier in the same
-method (the hand-off guard covers the method, not its later capture), and
-``functools.partial`` over a bound method.  None of the three exists in this
-file today.
-
-Measured on ``8ef48633``: 11 worker-capturing closures, 3 of them kept beyond
-the call.
+The worker resolves the GPU manager inline for prewarm. The graph runtime
+receives the manager directly and never retains it or a worker callback.
 """
 import ast
 from pathlib import Path
@@ -52,12 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 
 # (defining method, closure name, destination) -- exact, only shrinks.
-ALLOWED = {
-    ("_admission_shared_prefix_segments", "<lambda>", "self._prefix.admission_shared_prefix_segments"),
-    ("_prefix_page_digests", "<lambda>", "self._prefix.prefix_page_digests"),
-    ("_stamp_prefix_prefill_order", "<lambda>", "sorted"),
-    ("_trajectory_restore_payload", "_planned_boundary", "self._traj.restore_payload"),
-}
+ALLOWED = set()
 
 # The destinations that keep the closure after the call returns.
 KEPT_BEYOND_THE_CALL = {"DecodeProfileCapture", "phase_state.bind_kv_append"}
@@ -133,6 +100,30 @@ def _closures():
                         )
                     )
     return found
+
+
+def test_prewarm_only_calls_the_manager_getter_inline():
+    worker = ast.parse(WORKER.read_text())
+    method, = (n for n in ast.walk(worker) if isinstance(n, ast.FunctionDef)
+               and n.name == "_prewarm_decode_jit")
+    dispatch, = (n for n in ast.walk(method) if isinstance(n, ast.Call)
+                 and ast.unparse(n.func) == "self._graph.prewarm_decode_jit")
+    manager, = (kw.value for kw in dispatch.keywords if kw.arg == "gpu_manager")
+    assert isinstance(manager, ast.Call)
+    assert ast.unparse(manager.func) == "self._kv_capacity_engine._get_cuda_graph_gpu_manager"
+    assert not any(kw.arg == "get_gpu_manager" for kw in dispatch.keywords)
+
+    tree = ast.parse((ROOT / "batchgen/worker/graph_runtime.py").read_text())
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+              and n.name == "prewarm_decode_jit")
+    assert "get_gpu_manager" not in {arg.arg for arg in fn.args.kwonlyargs}
+    parents = _parents(fn)
+    use, = (n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == "gpu_manager")
+    call = parents[use]
+    assert isinstance(call, ast.Call) and ast.unparse(call.func) == "prewarm"
+    assert call.args == [use]
+    assert not any(isinstance(n, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef))
+                   for n in ast.walk(fn) if n is not fn)
 
 
 def test_no_unlisted_closure_captures_the_worker():

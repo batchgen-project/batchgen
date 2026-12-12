@@ -1,5 +1,10 @@
 """Status transition plans: the vocabulary of sequence status changes.
 
+Responsibility: Expose status transitions and apply plans through the sequence batch API.
+Owns: None (stateless).
+Depends on: Sequence status definitions and batch transition methods.
+Out of scope: Owning sequence state or setting admission policy.
+
 A sequence's status changes only through ``SequenceBatch.apply(plan)``. Each
 decision that moves sequences between statuses builds a ``TransitionPlan``
 tagged with the ``StatusEdge`` that produced it, and the batch applies it in

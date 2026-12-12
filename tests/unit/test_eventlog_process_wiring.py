@@ -1102,26 +1102,26 @@ def test_runtime_modules_have_no_basicconfig_and_uvicorn_log_config_none():
         assert isinstance(value, ast.Constant) and value.value is None, name
 
 
-# ------------------------------------------------ process_utils exit routing
+# ------------------------------------------------ process_lifecycle exit routing
 
-PROCESS_UTILS = tu.REPO_ROOT / "batchgen" / "server" / "process_utils.py"
+PROCESS_LIFECYCLE = tu.REPO_ROOT / "batchgen" / "worker" / "process_lifecycle.py"
 
 
 class _Exited(BaseException):
     pass
 
 
-def _load_process_utils():
+def _load_process_lifecycle():
     spec = importlib.util.spec_from_file_location(
-        "process_utils_exit_routing_under_test", PROCESS_UTILS
+        "process_lifecycle_exit_routing_under_test", PROCESS_LIFECYCLE
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def test_process_utils_exit_uses_the_event_log_when_loaded(monkeypatch):
-    module = _load_process_utils()
+def test_process_lifecycle_exit_uses_the_event_log_when_loaded(monkeypatch):
+    module = _load_process_lifecycle()
     calls = []
 
     def fake_record_exit(code, reason, logger=None):
@@ -1142,8 +1142,8 @@ def test_process_utils_exit_uses_the_event_log_when_loaded(monkeypatch):
     assert calls == [(143, "worker received SIGTERM")]
 
 
-def test_process_utils_exit_falls_back_when_not_loaded(monkeypatch, caplog):
-    module = _load_process_utils()
+def test_process_lifecycle_exit_falls_back_when_not_loaded(monkeypatch, caplog):
+    module = _load_process_lifecycle()
     monkeypatch.delitem(sys.modules, "batchgen.eventlog.process", raising=False)
 
     def fake_exit(code):
@@ -1164,7 +1164,7 @@ def test_signal_handler_reaches_callback_and_exit_while_logging_lock_held(monkey
     import threading
     import time
 
-    module = _load_process_utils()
+    module = _load_process_lifecycle()
     monkeypatch.setattr(module, "_EXIT_LOG_TIMEOUT_S", 0.05)
     monkeypatch.delitem(sys.modules, "batchgen.eventlog.process", raising=False)
 
@@ -1220,7 +1220,7 @@ def test_signal_handler_reaches_callback_and_exit_with_full_stderr_pipe(monkeypa
     import signal
     import time
 
-    module = _load_process_utils()
+    module = _load_process_lifecycle()
     monkeypatch.setattr(module, "_EXIT_LOG_TIMEOUT_S", 0.05)
     monkeypatch.delitem(sys.modules, "batchgen.eventlog.process", raising=False)
 

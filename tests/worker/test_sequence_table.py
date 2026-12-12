@@ -390,11 +390,11 @@ def test_kv_release_precedes_report_completion_at_every_ordering_fix_site(name):
     )
 
 
-def test_report_completion_is_the_only_worker_unbind_on_the_completion_path():
+def test_report_completion_is_the_only_unbind_on_the_completion_path():
     """``CompletionOutlet.report_completion`` releases the query slot (hence
-    unbinds) exactly once through ``_release_completed_slot_index``, and
-    ``BatchGenWorker._report_completion`` delegates directly to it."""
-    from tests.worker_method_source import worker_shaped_method_node
+    unbinds) exactly once, through ``KVCapacityEngine._release_completed_slot_index``;
+    neither the outlet nor the trajectory-slot release calls the slot release
+    itself."""
 
     def _release_calls(node):
         return [
@@ -402,9 +402,6 @@ def test_report_completion_is_the_only_worker_unbind_on_the_completion_path():
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
             and call.func.id == "release_query_book_slot"
         ]
-
-    worker_method = _worker_method("_report_completion")
-    assert _release_calls(worker_method) == []
 
     completion_path = WORKER.parent / "worker" / "completion.py"
     completion_tree = ast.parse(completion_path.read_text())
@@ -425,11 +422,22 @@ def test_report_completion_is_the_only_worker_unbind_on_the_completion_path():
     assert len(slot_release_calls) == 1
     assert _release_calls(outlet_report) == []
 
-    release = worker_shaped_method_node("_release_completed_slot_index")
-    assert len(_release_calls(release)) == 1
-    assert _release_calls(
-        worker_shaped_method_node("_release_completed_trajectory_slot")
-    ) == []
+    kv_tree = ast.parse(
+        (WORKER.parent / "worker" / "kv_capacity_engine.py").read_text()
+    )
+    engine_cls = next(
+        node for node in kv_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "KVCapacityEngine"
+    )
+
+    def _engine_method(name):
+        return next(
+            node for node in engine_cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+
+    assert len(_release_calls(_engine_method("_release_completed_slot_index"))) == 1
+    assert _release_calls(_engine_method("_release_completed_trajectory_slot")) == []
 
 
 def test_kv_release_precedes_report_completion_in_the_boundary_executor():

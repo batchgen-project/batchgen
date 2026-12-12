@@ -1,4 +1,10 @@
-"""Frozen state bundles passed across the decode admission seam."""
+"""Frozen inputs and outcomes for worker admission.
+
+Responsibility: Bundle rank facts, scheduling inputs, phase contexts and wait results in frozen records.
+Owns: None (stateless).
+Depends on: Caller-supplied rank and phase data.
+Out of scope: Mutating referenced state or making admission decisions.
+"""
 
 from __future__ import annotations
 
@@ -99,12 +105,3 @@ class WaitOutcome:
     num_tasks: int
     new_deferred_errors: Optional[Tuple[str, ...]] = None
     aborted_for_shutdown: bool = False
-
-
-@dataclass(frozen=True)
-class MoeCountsOutcome:
-    local_count_tensor: Any
-    all_rank_counts: Any
-    current_local_batch_size: int
-    max_batch_size: int
-    rank_token_counts: Any

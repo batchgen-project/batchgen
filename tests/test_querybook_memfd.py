@@ -12,19 +12,19 @@ from __future__ import annotations
 import ast
 import copy
 import gc
+import inspect
 import logging
 import multiprocessing as mp
 import fcntl
 import os
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any, Dict
 from uuid import uuid4
 
 import pytest
 import torch
-
-from tests.worker_method_source import worker_shaped_method_node
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -139,8 +139,11 @@ def test_allocator_creates_no_name_and_unlinks_nothing():
 
 
 def test_identity_exchange_is_exactly_one_collective():
-    # S10a: the exchange runs in KVCapacityEngine (worker delegates).
-    exchange = worker_shaped_method_node("_exchange_node_memfd_identity")
+    # The exchange runs on KVCapacityEngine with bound rank/device args.
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+
+    source = inspect.getsource(KVCapacityEngine.exchange_node_memfd_identity)
+    exchange = ast.parse(textwrap.dedent(source))
 
     assert _calls_to(exchange, "dist") == ["all_gather"]
 

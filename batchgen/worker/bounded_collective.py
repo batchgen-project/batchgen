@@ -5,6 +5,11 @@ host-readable after the ordered CUDA event completes or CPU Work.wait() returns.
 On CUDA, block_current_stream() orders the event after the collective. Errors
 are checked before or at the host read. An async error arriving just after
 event.query() reports completion can surface on the next collective.
+
+Responsibility: Wait for stream and collective completion under caller deadlines.
+Owns: Polling order and shutdown exceptions.
+Depends on: PyTorch events, distributed work handles and caller probes.
+Out of scope: Process group creation and shutdown policy.
 """
 
 from __future__ import annotations
@@ -34,6 +39,10 @@ MODULE_CONTRACT = {
         "stream completion precedes the host read; async errors can surface at the read or on the next collective.",
     ),
 }
+
+
+class BoundaryGatherShutdown(RuntimeError):
+    """The cohort stopped while gathering decode boundary metadata."""
 
 
 class BoundedCollectiveShutdown(RuntimeError):

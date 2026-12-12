@@ -29,11 +29,13 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_k3_prefix_pool_group import (  # noqa: E402
-    PAGE_TOKENS,
-    _bind,
-    _worker_methods,
+from test_k3_prefix_pool_group import PAGE_TOKENS  # noqa: E402
+from batchgen.worker.prefill_engine import (  # noqa: E402
+    AttentionWrapperPrefillModelStateBinder,
+    PrefillDeploymentConfig,
+    PrefillEngine,
 )
+from batchgen.worker.rank_context import RankContext  # noqa: E402
 
 from batchgen.models.wrappers.attention import AttnWrapperBase  # noqa: E402
 from batchgen.prefix_reuse.executor import PoolChunkExecutor  # noqa: E402
@@ -186,17 +188,52 @@ def _wave(pool, *, hits=(MaterializedPrefix(index=0, tokens=BOUNDARY),)):
     return wave
 
 
-def _worker(pool, *, views=None, layer_map=LAYER_MAP, geometry=None):
-    methods = _worker_methods(METHODS, {"logging": __import__("logging")})
-    host_views = {0: _FakeHostView()} if views is None else views
-    worker = SimpleNamespace(
+def _engine_facade(model, *, ckpt_name, host_views):
+    from batchgen.models.wrappers import phase_state
+
+    binder = AttentionWrapperPrefillModelStateBinder(
+        attn_wrapper_cls=AttnWrapperBase,
+        attn_wrapper_base_cls=AttnWrapperBase,
+        phase_state=phase_state,
+        create_position_ids_fn=lambda x: x,
+        model_provider=lambda: model,
+    )
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(
+            huggingface_ckpt_name=ckpt_name,
+            torch_device="cpu",
+        ),
+        rank_ctx=RankContext(
+            rank=0,
+            world_size=1,
+            local_rank=0,
+            local_world_size=1,
+            decode_group_size=1,
+        ),
+        model=model,
+        model_binder=binder,
+    )
+    return SimpleNamespace(
         rank=0,
         torch_device="cpu",
-        huggingface_ckpt_name="moonshotai/Kimi-K3",
-        model=_model(pool),
+        huggingface_ckpt_name=ckpt_name,
+        model=model,
         _host_views_by_group=lambda: host_views,
+        _materialized_pool_layers=binder._materialized_pool_layers,
+        _materialized_pool_index_key_layers=engine._materialized_pool_index_key_layers,
+        _prefix_pool_index_key_carrier=engine._prefix_pool_index_key_carrier,
+        _materialized_segment_loader=lambda wave: engine._materialized_segment_loader(
+            wave, host_views_by_group=lambda: host_views
+        ),
+        _load_materialized_segments=engine._load_materialized_segments,
     )
-    worker = _bind(worker, methods)
+
+
+def _worker(pool, *, views=None, layer_map=LAYER_MAP, geometry=None):
+    host_views = {0: _FakeHostView()} if views is None else views
+    worker = _engine_facade(
+        _model(pool), ckpt_name="moonshotai/Kimi-K3", host_views=host_views
+    )
     from batchgen.models.wrappers import phase_state
     phase_state.bind_prefill_pool(AttnWrapperBase, prefill_pool_layer_map=layer_map)
     return worker, host_views
@@ -547,20 +584,10 @@ def _dsa_model(pool):
 
 
 def _dsa_worker(pool):
-    methods = _worker_methods(
-        METHODS + ("_materialized_pool_index_key_layers",
-                   "_prefix_pool_index_key_carrier"),
-        {"logging": __import__("logging"), "torch": torch},
-    )
     host_views = {0: _FakeHostView(), 1: _FakeHostView()}
-    worker = SimpleNamespace(
-        rank=0,
-        torch_device="cpu",
-        huggingface_ckpt_name="moonshotai/Kimi-K3.1-Pro",
-        model=_dsa_model(pool),
-        _host_views_by_group=lambda: host_views,
+    worker = _engine_facade(
+        _dsa_model(pool), ckpt_name="moonshotai/Kimi-K3.1-Pro", host_views=host_views
     )
-    worker = _bind(worker, methods)
     from batchgen.models.wrappers import phase_state
     phase_state.bind_prefill_pool(AttnWrapperBase, prefill_pool_layer_map=LAYER_MAP)
     return worker, host_views
@@ -642,7 +669,7 @@ def test_a_region_pair_with_different_row_counts_is_refused(
     )
     pool = _dsa_pool()
     worker, _ = _dsa_worker(pool)
-    with pytest.raises(RuntimeError, match="addresses both by the same row"):
+    with pytest.raises(RuntimeError, match="addresses the auxiliary region in pool-row order"):
         worker._materialized_segment_loader(_dsa_wave(pool))
 
 

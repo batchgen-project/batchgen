@@ -1,4 +1,10 @@
-"""CPU-only asynchronous completion fan-in, independent of KV reclamation."""
+"""CPU-only asynchronous completion fan-in, independent of KV reclamation.
+
+Responsibility: Deliver completed requests independently of page reclamation.
+Owns: Pending completion records and queue ordering.
+Depends on: Host queues and threads.
+Out of scope: KV page lifetime and token selection.
+"""
 from __future__ import annotations
 
 from concurrent.futures import Future

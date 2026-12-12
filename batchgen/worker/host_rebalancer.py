@@ -1,5 +1,10 @@
 """Host-KV rebalancing — parallel-execution round grouping.
 
+Responsibility: Group planned host-KV transfers into rounds with no shared ranks or repeated source nodes.
+Owns: None (stateless).
+Depends on: Caller-supplied MigrationOp values and the number of GPUs per node.
+Out of scope: Choosing migration sources and destinations or executing transfers.
+
 Slice 7 of the worker decouple initiative (issue #175). Extracts the
 pure *scheduling decision* from ``_group_migrations_for_parallel_execution``:
 

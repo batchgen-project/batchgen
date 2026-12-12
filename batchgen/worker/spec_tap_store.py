@@ -1,4 +1,10 @@
-"""Host-owned target features and tokens, independent of device row membership."""
+"""Host-owned target features and tokens, independent of device row membership.
+
+Responsibility: Keep captured target features available across row changes.
+Owns: Host buffers, prefix entries and per-sequence cursors.
+Depends on: Capture contracts and PyTorch tensors.
+Out of scope: Draft generation and scheduler policy.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

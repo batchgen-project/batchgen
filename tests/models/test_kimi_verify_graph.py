@@ -1631,35 +1631,37 @@ def test_graph_rejects_hidden_and_state_dtype_mismatch(monkeypatch):
             context_factory=spec_target._VerifyContext)
 
 
-def test_worker_phase_switch_guard_recognizes_captured_spec_verify_graphs(monkeypatch):
-    from tests.worker_method_source import load_worker_methods
+def test_serving_runtime_tracks_captured_spec_verify_graphs(monkeypatch):
+    from batchgen.speculative.serving import ServingSpecRuntime
 
     f = graph_fixture(monkeypatch)
+    runtime = ServingSpecRuntime.__new__(ServingSpecRuntime)
+    runtime.interface = f.interface
+    assert runtime.has_captured_verify_graphs is False
     with torch.no_grad():
         capture_graph(f.runner)
     f.interface.verify_graph = f.runner
     assert f.interface.has_captured_verify_graphs is True
+    assert runtime.has_captured_verify_graphs is True
 
-    methods = load_worker_methods([
-        "_decode_graph_state_present",
-        "_assert_decode_graph_state_kept",
-    ], namespace={})
-    worker = SimpleNamespace(
-        rank=0,
-        _graph=SimpleNamespace(cuda_graph_manager=None, whole_model_segment=None, decode_graph_captures=1),
-        _spec_runtime=SimpleNamespace(has_captured_verify_graphs=f.interface.has_captured_verify_graphs),
-        _manager_verify_graphs_persist=lambda: False,
-    )
-    worker._decode_graph_state_present = lambda: methods["_decode_graph_state_present"](worker)
-    assert worker._decode_graph_state_present() is True
-    methods["_assert_decode_graph_state_kept"](worker, "prefill->decode")
-
-    f.interface.release_verify_graphs()
+    runtime.release_verify_graphs()
     assert f.interface.has_captured_verify_graphs is False
-    worker._spec_runtime.has_captured_verify_graphs = False
-    assert worker._decode_graph_state_present() is False
+    assert runtime.has_captured_verify_graphs is False
+
+
+def test_phase_switch_guard_checks_worker_owned_graph_state():
+    from batchgen.worker.graph_runtime import GraphRuntime
+
+    graph = GraphRuntime()
+    graph.decode_graph_captures = 1
+    graph.cuda_graph_manager = object()
+    assert graph.state_present() is True
+    graph.assert_state_kept("prefill->decode", rank=0)
+
+    graph.cuda_graph_manager = None
+    assert graph.state_present() is False
     with pytest.raises(RuntimeError, match="tore down the captured decode graph state"):
-        methods["_assert_decode_graph_state_kept"](worker, "prefill->decode")
+        graph.assert_state_kept("prefill->decode", rank=0)
 
 
 @pytest.mark.parametrize("width", [1, 2])
@@ -1865,7 +1867,10 @@ def test_readiness_passes_paused_root_handler(monkeypatch, fatal_worker_loop, ca
         assert paused.wait(2)
 
     probe = _worker_probe(cuda_available=False)
-    worker = _worker(model_context_length=8192, server_config={"rank": 0})
+    worker = _worker(
+        model_context_length=8192,
+        _worker_lifecycle_engine=SimpleNamespace(server_config={"rank": 0}),
+    )
     worker.set_startup_phase_reporter = pause_before_deployment
     worker.arm_late_compile_guard_at_readiness = lambda: order.append("armed")
 
@@ -1931,6 +1936,7 @@ def test_readiness_passes_paused_root_handler(monkeypatch, fatal_worker_loop, ca
                 assert paused.is_set() and holder.is_alive() and ready.is_set()
                 published = capacity.get_nowait()
                 assert published["type"] == "deployment_capacity"
+                assert published["server_config"] == {"rank": 0}
                 assert published["startup_transient"] == worker.startup_transient
                 assert order == ["barrier", "armed", "worker watchdog", "decode watchdog",
                                  "shutdown probe", "shutdown watchdog", "poll"]

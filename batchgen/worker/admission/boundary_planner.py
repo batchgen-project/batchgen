@@ -1,12 +1,7 @@
-"""Gather, decision and broadcast of a page boundary.
-
-``BoundaryPlanner.plan`` runs, on one rank, the part of a page boundary that
-ends with every rank holding the same decisions: the single batched gather of
-per-rank state, the merge, the rank-0 decision (``BoundaryHandler``), and the
-broadcast. It reads the rank's state from the decode context. Whether a
-sequence has completed is decided by the caller's completion rules and comes
-in as a callable.
-"""
+"""Responsibility: Coordinate page-boundary decisions across decode ranks.
+Owns: State gathering, rank-zero planning and decision broadcast.
+Depends on: Decode context, KV capacity queries and caller completion rules.
+Out of scope: Applying decisions and transferring KV pages."""
 
 from __future__ import annotations
 
@@ -29,7 +24,7 @@ MODULE_CONTRACT = {
         "batchgen.sequence",
         "batchgen.worker.boundary",
         "batchgen.worker.decode",
-        "batchgen.worker.kv_capacity_engine",
+        "batchgen.worker.protocols",
     ),
     "reads": (
         "ctx.core_engine",
@@ -70,6 +65,13 @@ MODULE_CONTRACT = {
         "gpu_manager.free_page_count_fast",
         "gpu_manager.is_initialized",
         "kv._make_boundary_decision_request",
+        "kv_engine._gather_host_kv_stats_by_node",
+        "kv_engine._get_effective_chunk_size",
+        "kv_state.gpu_paged_kv_cache_manager",
+        "kv_state.gpu_paged_kv_cache_manager.config",
+        "kv_state.gpu_paged_kv_cache_manager.free_page_count_fast",
+        "kv_state.gpu_paged_kv_cache_manager.is_initialized",
+        "kv_state.host_paged_kv_worker_view",
         "seq.uuid",
         "state.get",
     ),
@@ -96,16 +98,9 @@ MODULE_CONTRACT = {
 
 import logging
 import time
-from typing import Callable, List
+from typing import Any, Callable, List, Optional
 
 import torch.distributed as dist
-
-from batchgen.worker.bounded_collective import (
-    BoundedCollectiveShutdown,
-    bounded_all_gather_object,
-    bounded_broadcast_object_list,
-    make_wait_probe,
-)
 
 from batchgen.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
@@ -114,8 +109,14 @@ from batchgen.worker.boundary import (
     BoundaryHandler,
     validate_boundary_payload_alignment,
 )
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather_object,
+    bounded_broadcast_object_list,
+    make_wait_probe,
+)
 from batchgen.worker.decode import reduce_decode_capacity_snapshot
-from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+from batchgen.worker.protocols import KVCapacityPlannerProtocol
 
 
 def _trajectory_slot(ctx, seq) -> int:
@@ -170,7 +171,7 @@ class BoundaryPlanner:
         self,
         ctx,
         is_sequence_completed: Callable,
-        max_rank_bsz: int,
+        max_rank_bsz: Optional[int],
         decode_uuids: List[str],
         gpu_manager,
         timing,
@@ -178,6 +179,9 @@ class BoundaryPlanner:
         *,
         deadline_check=None,
         shutdown_probe=None,
+        kv_engine: Optional[KVCapacityPlannerProtocol] = None,
+        phase_runtime: Optional[Any] = None,
+        kv_state: Optional[Any] = None,
     ):
         """Gather, decide on rank 0, broadcast.
 
@@ -190,15 +194,27 @@ class BoundaryPlanner:
             "boundary planning", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
         wait_kwargs = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe) if probe is not None else {}
-        kv = KVCapacityEngine()
+        if kv_engine is None:
+            raise ValueError("BoundaryPlanner.plan requires kv_engine")
+        kv = kv_engine
+        resolved_max_rank_bsz = (
+            int(max_rank_bsz)
+            if max_rank_bsz is not None
+            else int(getattr(phase_runtime, "decode_padding_bsz", 0) or 0)
+        )
+        resolved_gpu = gpu_manager
+        if resolved_gpu is None and kv_state is not None:
+            resolved_gpu = kv_state.gpu_paged_kv_cache_manager
+        if resolved_gpu is None:
+            resolved_gpu = getattr(ctx, "gpu_kv", None)
         # ========== PHASE 1: SINGLE BATCHED ALL_GATHER ==========
         t0 = time.perf_counter()
 
         local_payload_error = None
         try:
-            if gpu_manager is not None and gpu_manager.is_initialized:
-                local_free_pages = gpu_manager.free_page_count_fast()
-                local_total_pages = gpu_manager.config.num_pages
+            if resolved_gpu is not None and resolved_gpu.is_initialized:
+                local_free_pages = resolved_gpu.free_page_count_fast()
+                local_total_pages = resolved_gpu.config.num_pages
             else:
                 local_free_pages = 0
                 local_total_pages = 0
@@ -554,14 +570,18 @@ class BoundaryPlanner:
         # The worker owns the mirrored coordinator for DSA.  Using the engine's
         # primary view here would let a partial primary/aux growth split escape the
         # coordinator's transaction guard.
-        worker_view = ctx.host_view
+        worker_view = (
+            kv_state.host_paged_kv_worker_view
+            if kv_state is not None and kv_state.host_paged_kv_worker_view is not None
+            else ctx.host_view
+        )
         if worker_view is None:
             worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
         per_node_host_stats = kv._gather_host_kv_stats_by_node(ctx, worker_view, **wait_kwargs)
 
         if ctx.facts.rank == 0:
             try:
-                decisions = _compute_decisions(ctx, kv, max_rank_bsz,
+                decisions = _compute_decisions(ctx, kv, resolved_max_rank_bsz,
                     decode_uuids, global_seq_state, global_candidate_info,
                     per_rank_free, per_rank_total, chunk_size, per_node_host_stats,
                 )
