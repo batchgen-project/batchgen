@@ -1970,6 +1970,7 @@ class KVCapacityEngine:
                 continue
             if host_capacity_due(
                 int(seq.host_token_capacity), int(seq.current_context_length),
+                kv_token_budget=int(seq.kv_token_budget),
                 max_step_tokens=getattr(ctx.facts, "max_step_tokens", 1),
             ):
                 return True

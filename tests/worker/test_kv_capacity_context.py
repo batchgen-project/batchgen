@@ -1146,7 +1146,7 @@ def due_context(rows, sequences, *, world_size=1):
 
 def row(*, capacity, context):
     return SimpleNamespace(
-        host_token_capacity=capacity, current_context_length=context,
+        host_token_capacity=capacity, current_context_length=context, kv_token_budget=256,
     )
 
 

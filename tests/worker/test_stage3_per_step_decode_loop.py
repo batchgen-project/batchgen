@@ -216,8 +216,8 @@ def test_runway_is_step_width_and_resolved_page_size(page_size, width):
     assert seq.needs_host_kv_growth(chunk, max_step_tokens=width)
     seq.host_token_capacity += 1
     assert not seq.needs_host_kv_growth(chunk, max_step_tokens=width)
-    assert host_capacity_due(100, 100 - width + 1, max_step_tokens=width)
-    assert not host_capacity_due(100, 100 - width, max_step_tokens=width)
+    assert host_capacity_due(100, 100 - width + 1, kv_token_budget=128, max_step_tokens=width)
+    assert not host_capacity_due(100, 100 - width, kv_token_budget=128, max_step_tokens=width)
 
 
 def test_runtime_has_one_consensus_path_and_no_steady_append_wait():
