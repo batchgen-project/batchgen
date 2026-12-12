@@ -1,4 +1,10 @@
-"""Worker operations on the process-wide model wrappers."""
+"""Worker operations on the process-wide model wrappers.
+
+Responsibility: Define the narrow protocol connecting the worker control plane to model-wrapper phase binding and offload retirement.
+Owns: None (stateless)
+Depends on: Standard library typing and batchgen.contracts.phase_state.
+Out of scope: Concrete model wrappers, parallel strategies, or GPU execution logic.
+"""
 
 from __future__ import annotations
 
