@@ -2,6 +2,8 @@ import torch
 from typing import Tuple
 import triton
 import triton.language as tl
+from batchgen_kernels.ue8m0 import uses_ue8m0
+from batchgen_kernels.triton.ue8m0 import ue8m0_scale
 # @triton.jit
 # def act_quant_kernel_2d_transposed_scale(
 #     x_ptr,
@@ -118,7 +120,8 @@ def act_quant_kernel_2d_transposed_scale(
     tma_aligned_M: tl.constexpr,
     eps: tl.constexpr,
     fp8_max: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr
+    BLOCK_SIZE: tl.constexpr,
+    USE_UE8M0: tl.constexpr = False,
 ):
     """
     Quantizes along K dimension in blocks.
@@ -139,6 +142,8 @@ def act_quant_kernel_2d_transposed_scale(
     # Compute scale (absmax per block)
     absmax = tl.max(tl.abs(x), axis=0)
     scale = tl.maximum(absmax, eps) / fp8_max
+    if USE_UE8M0:
+        scale = ue8m0_scale(x, 0)
     
     # Quantize
     x_scaled = x / scale
@@ -190,7 +195,7 @@ def act_quant_transposed_scale(
     
     # Scale in TRANSPOSED layout: [num_blocks_k, tma_aligned_M]
     # This matches what deep_gemm expects: sf.size(-2) == ceil_div(K, block_size)
-    scale = torch.empty(
+    scale = (torch.ones if uses_ue8m0(x.device) else torch.empty)(
         (num_blocks_k, tma_aligned_M), 
         dtype=torch.float32, 
         device=x.device
@@ -204,7 +209,8 @@ def act_quant_transposed_scale(
         tma_aligned_M=tma_aligned_M,
         eps=eps,
         fp8_max=fp8_max,
-        BLOCK_SIZE=block_size
+        BLOCK_SIZE=block_size,
+        USE_UE8M0=uses_ue8m0(x.device),
     )
     
     return y, scale

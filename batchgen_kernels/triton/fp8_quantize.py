@@ -3,6 +3,8 @@ from math import ceil
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from batchgen_kernels.ue8m0 import uses_ue8m0
+from batchgen_kernels.triton.ue8m0 import ue8m0_scale
 
 _FP8_MAX = 448.0
 def compressed_kv_bf16_to_fp8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -89,7 +91,8 @@ def per_token_blocked_quantize_bf16_to_fp8_kernel(
     # Strides
     q_stride0, q_stride1, q_stride2,
     scale_stride0, scale_stride1, scale_stride2,
-    out_stride0, out_stride1, out_stride2
+    out_stride0, out_stride1, out_stride2,
+    USE_UE8M0: tl.constexpr = False,
 ):
     # Constants matching C++ implementation
     FP8_SAFE_MAX: tl.constexpr = 448.0  # Leave headroom
@@ -125,6 +128,8 @@ def per_token_blocked_quantize_bf16_to_fp8_kernel(
     # bit patterns, which propagates into ``q/scale`` and yields different
     # FP8 rounding on ~0.1% of elements.
     scale = tl.maximum(amax * FP8_SAFE_MAX_INV, EPSILON)
+    if USE_UE8M0:
+        scale = ue8m0_scale(q_float, 0)
     
     # Quantize with explicit clamping
     q_scaled = q_float / scale
@@ -155,6 +160,7 @@ def per_token_blocked_quantize_bf16_to_fp8_flat_kernel(
     q_stride_m, q_stride_d,
     scale_stride_m, scale_stride_b,
     out_stride_m, out_stride_d,
+    USE_UE8M0: tl.constexpr = False,
 ):
     """1D-grid variant. grid = (M * num_blocks,). Decodes (row, block) inside.
 
@@ -197,6 +203,8 @@ def per_token_blocked_quantize_bf16_to_fp8_flat_kernel(
     amax = tl.maximum(amax, FP8_E4M3_MIN_NORMAL)
     # SGLang formula: amax * (1/448). See 3D kernel above for rationale.
     scale = tl.maximum(amax * FP8_SAFE_MAX_INV, EPSILON)
+    if USE_UE8M0:
+        scale = ue8m0_scale(q_float, 0)
 
     q_scaled = q_float / scale
     q_scaled = tl.minimum(q_scaled, FP8_SAFE_MAX)
@@ -245,6 +253,7 @@ def per_token_blocked_quantize_bf16_to_fp8_flat(
         x.stride(0), x.stride(1),
         scale.stride(0), scale.stride(1),
         out.stride(0), out.stride(1),
+        USE_UE8M0=uses_ue8m0(x.device),
     )
     return out, scale
 
@@ -262,6 +271,7 @@ def _per_token_blocked_quantize_1d_kernel(
     scale_stride_m, scale_stride_b,
     out_stride_m, out_stride_d,
     HAS_VALID_TOKENS: tl.constexpr,
+    USE_UE8M0: tl.constexpr = False,
 ):
     """1 CTA per token. 2D tile [NUM_BLOCKS_P2, BLOCK_SIZE] loaded in one shot,
     per-block amax reduced along axis=1, then quantized + stored.
@@ -304,7 +314,7 @@ def _per_token_blocked_quantize_1d_kernel(
         num_valid_tokens = tl.load(num_valid_tokens_ptr)
         if pid_m >= num_valid_tokens:
             tl.store(out_ptr + out_offsets, tl.zeros([NUM_BLOCKS_P2, BLOCK_SIZE], dtype=tl.float32), mask=col_mask)
-            tl.store(scale_ptr + scale_offsets, EPSILON + tl.zeros([NUM_BLOCKS_P2], dtype=tl.float32), mask=block_valid)
+            tl.store(scale_ptr + scale_offsets, (1.0 if USE_UE8M0 else EPSILON) + tl.zeros([NUM_BLOCKS_P2], dtype=tl.float32), mask=block_valid)
             return
 
     q_offsets = pid_m * q_stride_m_i64 + cols_2d * q_stride_d
@@ -316,7 +326,9 @@ def _per_token_blocked_quantize_1d_kernel(
     amax = tl.max(tl.abs(q_float), axis=1)
     amax = tl.maximum(amax, FP8_E4M3_MIN_NORMAL)
     # SGLang formula: scale = amax * (1 / 448). Matches the 3D-grid kernel.
-    scale = tl.maximum(amax * FP8_SAFE_MAX_INV, EPSILON)   # [NUM_BLOCKS_P2]
+    scale = tl.maximum(amax * FP8_SAFE_MAX_INV, EPSILON)
+    if USE_UE8M0:
+        scale = ue8m0_scale(q_float, 1)   # [NUM_BLOCKS_P2]
 
     # Quantize — broadcast scale across the BLOCK_SIZE axis.
     q_scaled = q_float / scale[:, None]
@@ -336,6 +348,7 @@ def per_token_blocked_quantize_bf16_to_fp8_1d(
     num_warps: int = 4, num_stages: int = 2,
     num_valid_tokens: torch.Tensor | None = None,
     scale_tma_aligned: bool = False,
+    use_ue8m0: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fast Triton 1D-grid variant: 1 CTA per token (matches the CUDA
     act_quant_3d kernel's partitioning). At M=100k, K=6144 this is ~3× faster
@@ -366,10 +379,11 @@ def per_token_blocked_quantize_bf16_to_fp8_1d(
     while num_blocks_p2 < num_blocks:
         num_blocks_p2 *= 2
 
+    use_ue8m0 = uses_ue8m0(x.device) if use_ue8m0 is None else use_ue8m0
     out = torch.empty((M, dim), device=x.device, dtype=torch.float8_e4m3fn)
     if scale_tma_aligned:
         aligned_m = ((M + 3) // 4) * 4
-        scale = torch.empty(
+        scale = (torch.ones if use_ue8m0 else torch.empty)(
             (num_blocks, aligned_m),
             device=x.device,
             dtype=torch.float32,
@@ -386,6 +400,7 @@ def per_token_blocked_quantize_bf16_to_fp8_1d(
         scale.stride(0), scale.stride(1),
         out.stride(0), out.stride(1),
         HAS_VALID_TOKENS=num_valid_tokens is not None,
+        USE_UE8M0=use_ue8m0,
         num_warps=num_warps, num_stages=num_stages,
     )
     return out, scale
@@ -402,6 +417,7 @@ def _silu_mul_per_token_blocked_quantize_1d_kernel(
     gate_up_stride_m, gate_up_stride_d,
     scale_stride_m, scale_stride_b,
     out_stride_m, out_stride_d,
+    USE_UE8M0: tl.constexpr = False,
 ):
     """SiLU(gate) * up, then the per-token 128-block FP8 cast, in one pass.
 
@@ -447,6 +463,8 @@ def _silu_mul_per_token_blocked_quantize_1d_kernel(
     amax = tl.max(tl.abs(q_float), axis=1)
     amax = tl.maximum(amax, FP8_E4M3_MIN_NORMAL)
     scale = tl.maximum(amax * FP8_SAFE_MAX_INV, EPSILON)
+    if USE_UE8M0:
+        scale = ue8m0_scale(q_float, 1)
 
     q_scaled = q_float / scale[:, None]
     q_scaled = tl.minimum(q_scaled, FP8_SAFE_MAX)
@@ -466,6 +484,7 @@ def silu_mul_per_token_blocked_quantize_bf16_to_fp8_1d(
     gate_up: torch.Tensor, block_size: int = 128,
     num_warps: int = 4, num_stages: int = 2,
     scale_tma_aligned: bool = False,
+    use_ue8m0: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``SiLU(gate_up[:, :I]) * gate_up[:, I:]`` cast to blockwise FP8.
 
@@ -504,10 +523,11 @@ def silu_mul_per_token_blocked_quantize_bf16_to_fp8_1d(
     while num_blocks_p2 < num_blocks:
         num_blocks_p2 *= 2
 
+    use_ue8m0 = uses_ue8m0(gate_up.device) if use_ue8m0 is None else use_ue8m0
     out = torch.empty((M, dim), device=gate_up.device, dtype=torch.float8_e4m3fn)
     if scale_tma_aligned:
         aligned_m = ((M + 3) // 4) * 4
-        scale = torch.empty(
+        scale = (torch.ones if use_ue8m0 else torch.empty)(
             (num_blocks, aligned_m),
             device=gate_up.device,
             dtype=torch.float32,
@@ -521,12 +541,14 @@ def silu_mul_per_token_blocked_quantize_bf16_to_fp8_1d(
         gate_up.stride(0), gate_up.stride(1),
         scale.stride(0), scale.stride(1),
         out.stride(0), out.stride(1),
+        USE_UE8M0=use_ue8m0,
         num_warps=num_warps, num_stages=num_stages,
     )
     return out, scale
 
 
-def per_token_blocked_quantize_bf16_to_fp8(x: torch.Tensor, block_size: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
+def per_token_blocked_quantize_bf16_to_fp8(x: torch.Tensor, block_size: int = 128, *,
+                                           use_ue8m0: bool | None = None) -> tuple[torch.Tensor, torch.Tensor]:
 	"""
 	Quantize q [bsz, seq, token_dim] BF16 tensor to FP8 per token with a default block size 128.
 	Returns:
@@ -554,7 +576,8 @@ def per_token_blocked_quantize_bf16_to_fp8(x: torch.Tensor, block_size: int = 12
 		dim, block_size,
 		x.stride(0), x.stride(1), x.stride(2),
 		scale.stride(0), scale.stride(1), scale.stride(2),
-		out.stride(0), out.stride(1), out.stride(2)
+		out.stride(0), out.stride(1), out.stride(2),
+		USE_UE8M0=uses_ue8m0(x.device) if use_ue8m0 is None else use_ue8m0,
 	)
 	return out, scale
 

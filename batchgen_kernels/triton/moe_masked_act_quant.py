@@ -6,8 +6,8 @@ MoE layer. Both GEMMs run on the uniform-stride receive layout
     [E_local, stride, dim]      stride = num_ranks * tokens_per_rank
 
 and take their live row count per expert from the exchange's device-side
-``recv_count``, so this kernel has to do the same: rows at or beyond
-``masked_m[e]`` are neither read nor written, and the grid is derived from the
+``recv_count``. Payload rows at or beyond ``masked_m[e]`` are not read or
+written. On Blackwell all scale rows are reset to 1.0 before live quantization, and the grid is derived from the
 PADDED extent only. That is what makes the whole chain CUDA-graph safe — the
 launch geometry is a function of the captured shapes, and the only per-step
 input is the contents of a device tensor.
@@ -25,7 +25,8 @@ Layouts
 Numerics match the reference masked activation of the DeepGEMM MoE runner this
 path mirrors: the SiLU is evaluated in fp32 and cast back to the input dtype
 BEFORE the multiply by ``up``, so the product and its absmax are bf16; the
-group scale is ``absmax / 448`` in fp32 and the quantized value is clamped to
+group scale on Hopper is ``absmax / 448`` in fp32 (Blackwell rounds it
+up to UE8M0 before dividing the payload) and the quantized value is clamped to
 the e4m3 range. It is deliberately not our own ragged activation's fp32
 product — the two GEMMs it feeds are DeepGEMM's, and this keeps the whole
 R1 -> act -> R2 chain numerically equal to the reference implementation.
@@ -36,6 +37,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from batchgen_kernels.ue8m0 import uses_ue8m0
+from batchgen_kernels.triton.ue8m0 import ue8m0_scale
 
 _FP8_DTYPE = torch.float8_e4m3fn
 
@@ -61,6 +64,7 @@ def _silu_mul_masked_group_quant_kernel(
     fp8_min,
     BLOCK_N: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    USE_UE8M0: tl.constexpr = False,
 ):
     expert_id = tl.program_id(2)
     row_block = tl.program_id(1)
@@ -99,6 +103,8 @@ def _silu_mul_masked_group_quant_kernel(
         gate_up = up * gate
         absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10)
         group_scale = absmax / fp8_max
+        if USE_UE8M0:
+            group_scale = ue8m0_scale(gate_up, 0)
         quantized = tl.clamp(gate_up / group_scale, fp8_min, fp8_max).to(
             out_ptr.dtype.element_ty
         )
@@ -181,6 +187,9 @@ def silu_mul_masked_group_quant(
         rows_per_launch = 64 if num_experts < 4 else 32
     grid = (triton.cdiv(size_n, group_size), rows_per_launch, num_experts)
     finfo = torch.finfo(_FP8_DTYPE)
+    use_ue8m0 = uses_ue8m0(gate.device)
+    if use_ue8m0:
+        out_scale.fill_(1.0)
 
     _silu_mul_masked_group_quant_kernel[grid](
         gate,
@@ -202,6 +211,7 @@ def silu_mul_masked_group_quant(
         -finfo.max,
         BLOCK_N=group_size,
         NUM_STAGES=num_stages,
+        USE_UE8M0=use_ue8m0,
         num_warps=1,
     )
 
@@ -223,6 +233,7 @@ def _silu_mul_ragged_group_quant_kernel(
     fp8_min,
     BLOCK_N: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    USE_UE8M0: tl.constexpr = False,
 ):
     expert_id = tl.program_id(2)
     row_block = tl.program_id(1)
@@ -256,6 +267,8 @@ def _silu_mul_ragged_group_quant_kernel(
         gate_up = up * gate
         absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10)
         group_scale = absmax / fp8_max
+        if USE_UE8M0:
+            group_scale = ue8m0_scale(gate_up, 0)
         quantized = tl.clamp(gate_up / group_scale, fp8_min, fp8_max).to(
             out_ptr.dtype.element_ty
         )
@@ -355,6 +368,9 @@ def silu_mul_ragged_group_quant(
         rows_per_launch = 64 if num_experts < 4 else 32
     grid = (triton.cdiv(size_n, group_size), rows_per_launch, num_experts)
     finfo = torch.finfo(_FP8_DTYPE)
+    use_ue8m0 = uses_ue8m0(gate.device)
+    if use_ue8m0:
+        out_scale.fill_(1.0)
 
     _silu_mul_ragged_group_quant_kernel[grid](
         gate,
@@ -372,5 +388,6 @@ def silu_mul_ragged_group_quant(
         -finfo.max,
         BLOCK_N=group_size,
         NUM_STAGES=num_stages,
+        USE_UE8M0=use_ue8m0,
         num_warps=1,
     )

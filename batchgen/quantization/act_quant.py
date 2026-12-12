@@ -11,6 +11,8 @@ from typing import Tuple
 import torch
 import triton
 import triton.language as tl
+from batchgen_kernels.ue8m0 import uses_ue8m0
+from batchgen_kernels.triton.ue8m0 import ue8m0_scale
 
 @triton.jit
 def act_quant_kernel_2d(
@@ -22,7 +24,10 @@ def act_quant_kernel_2d(
     eps: tl.constexpr,
     fp8_max: tl.constexpr,
     HAS_VALID_TOKENS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr
+    BLOCK_SIZE: tl.constexpr,
+    USE_UE8M0: tl.constexpr = False,
+    SCALE_STRIDE_M: tl.constexpr = 0,
+    SCALE_STRIDE_B: tl.constexpr = 1,
 ):
     """
     2D Block Quantization Kernel.
@@ -42,9 +47,10 @@ def act_quant_kernel_2d(
         if pid_m >= num_valid_tokens:
             y_row_start = y_ptr + pid_m * N
             tl.store(y_row_start + offsets, tl.zeros([BLOCK_SIZE], dtype=tl.float32), mask=mask)
-            num_blocks_n = (N + BLOCK_SIZE - 1) // BLOCK_SIZE
-            scale_offset = pid_m * num_blocks_n + pid_n
-            tl.store(scale_ptr + scale_offset, eps)
+            scale_offset = pid_m * ((N + BLOCK_SIZE - 1) // BLOCK_SIZE) + pid_n
+            if USE_UE8M0:
+                scale_offset = pid_m * SCALE_STRIDE_M + pid_n * SCALE_STRIDE_B
+            tl.store(scale_ptr + scale_offset, 1.0 if USE_UE8M0 else eps)
             return
     
     # Load block
@@ -53,6 +59,8 @@ def act_quant_kernel_2d(
     # Compute scale (absmax)
     absmax = tl.max(tl.abs(x), axis=0)
     scale = tl.maximum(absmax, eps) / fp8_max
+    if USE_UE8M0:
+        scale = ue8m0_scale(x, 0)
     
     # Quantize
     x_scaled = x / scale
@@ -66,8 +74,9 @@ def act_quant_kernel_2d(
     
     # Store Scale
     # Layout: (Rows, NumBlocks)
-    num_blocks_n = (N + BLOCK_SIZE - 1) // BLOCK_SIZE
-    scale_offset = pid_m * num_blocks_n + pid_n
+    scale_offset = pid_m * ((N + BLOCK_SIZE - 1) // BLOCK_SIZE) + pid_n
+    if USE_UE8M0:
+        scale_offset = pid_m * SCALE_STRIDE_M + pid_n * SCALE_STRIDE_B
     tl.store(scale_ptr + scale_offset, scale)
 
 # Maximum rows per kernel launch to avoid CUDA grid dimension limits
@@ -81,6 +90,7 @@ def act_quant(
     eps: float = 1e-12,
     num_valid_tokens: torch.Tensor | None = None,
     scale_tma_aligned: bool = False,
+    use_ue8m0: bool | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """BF16 → FP8 blockwise quantization for the attention hot path.
 
@@ -108,6 +118,7 @@ def act_quant(
                 f"num_valid_tokens must contain one element, got {tuple(num_valid_tokens.shape)}"
             )
 
+    use_ue8m0 = uses_ue8m0(x.device) if use_ue8m0 is None else use_ue8m0
     original_shape = x.shape
     x_flat = x.view(-1, original_shape[-1])
     M, N = x_flat.shape
@@ -121,6 +132,7 @@ def act_quant(
             block_size=block_size,
             num_valid_tokens=num_valid_tokens,
             scale_tma_aligned=scale_tma_aligned,
+            use_ue8m0=use_ue8m0,
         )
         num_blocks = scale_flat.size(-1)
         y = y_flat.view(*original_shape)
@@ -138,7 +150,7 @@ def act_quant(
     # Scale shape: (Rows, NumBlocks)
     if scale_tma_aligned:
         aligned_m = ((M + 3) // 4) * 4
-        scale = torch.empty((num_blocks, aligned_m), dtype=torch.float32, device=x.device).transpose(0, 1)[:M, :]
+        scale = (torch.ones if use_ue8m0 else torch.empty)((num_blocks, aligned_m), dtype=torch.float32, device=x.device).transpose(0, 1)[:M, :]
     else:
         scale = torch.empty((M, num_blocks), dtype=torch.float32, device=x.device)
     
@@ -160,7 +172,10 @@ def act_quant(
             eps=eps,
             fp8_max=fp8_max,
             HAS_VALID_TOKENS=num_valid_tokens is not None,
-            BLOCK_SIZE=block_size
+            BLOCK_SIZE=block_size,
+            USE_UE8M0=use_ue8m0,
+            SCALE_STRIDE_M=scale.stride(0),
+            SCALE_STRIDE_B=scale.stride(1),
         )
     else:
         if num_valid_tokens is not None:
@@ -183,7 +198,10 @@ def act_quant(
                 eps=eps,
                 fp8_max=fp8_max,
                 HAS_VALID_TOKENS=False,
-                BLOCK_SIZE=block_size
+                BLOCK_SIZE=block_size,
+                USE_UE8M0=use_ue8m0,
+                SCALE_STRIDE_M=scale.stride(0),
+                SCALE_STRIDE_B=scale.stride(1),
             )
     
     # 4. Restore Shapes

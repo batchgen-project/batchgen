@@ -26,6 +26,8 @@ Backends (resolved once per process from the device capability):
             reads the block table in 128-token groups: its column count must
             be a multiple of ``128 // S`` (``block_table_width``); a narrower
             table is padded with -1 columns that no length reaches.
+Blackwell LSE requests use a CPU-prepared FlashInfer MLA plan over views of
+the same BF16 cache. Plan once before the layer loop; only run is capturable.
 Anything else fails loud.
 """
 
@@ -151,9 +153,14 @@ def mla_paged_decode(
     schedule: Optional[DecodeSchedule] = None,
     *,
     return_lse: bool = False,
+    flashinfer_plan=None,
 ):
     batch, q_len, num_heads, head_dim = query.shape
     assert q_len == 1, "dense paged MLA decode takes one query token per sequence"
+    if _backend() == "flashinfer-trtllm-gen" and return_lse:
+        from batchgen.other_kernels.flashinfer_plan import run_mla_decode
+
+        return run_mla_decode(query, blocked_k, head_dim_v, softmax_scale, flashinfer_plan)
     if schedule is None:
         schedule = decode_schedule(cache_seqlens, num_heads)
 
@@ -167,11 +174,6 @@ def mla_paged_decode(
         )
         return (out, lse) if return_lse else out
 
-    if return_lse:
-        raise NotImplementedError(
-            "mla_paged_decode(return_lse=True) is not implemented for backend "
-            f"{_backend()!r}"
-        )
     return _trtllm_gen_dense(
         query, blocked_k, block_table, cache_seqlens, head_dim_v, softmax_scale
     )

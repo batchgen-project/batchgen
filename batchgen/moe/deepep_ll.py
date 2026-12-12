@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from typing import FrozenSet, Optional, Tuple
 
 import torch
+from batchgen_kernels.ue8m0 import uses_ue8m0
 
 
 K3_BUILD_MARKER = "K3_BUILD"
@@ -344,15 +345,20 @@ class DeepEPLowLatencyExchange:
           therefore the contiguous per-expert [hidden // 128, stride] block.
         * ``recv_count``  [E_local] int32 live rows per local expert.
 
-        Rows at or beyond ``recv_count[e]`` hold stale bytes; every consumer
+        Blackwell requests rounded scales packed as int32
+        [E_local, stride, hidden // 512]; unused rows are set to four 1.0
+        exponents. These are passed directly to DeepGEMM without FP32 packing.
+
+        On Hopper, rows at or beyond ``recv_count[e]`` hold stale bytes; every consumer
         must be driven by ``recv_count``.
 
         ``split_phases``: see the send / receive split note above.
         """
         split = bool(split_phases)
+        use_ue8m0 = uses_ue8m0(x.device)
         recv, recv_count, handle, _event, hook = self.buffer.low_latency_dispatch(
             x, topk_idx, self.max_tokens_per_rank, self.num_experts,
-            use_fp8=True, round_scale=False, use_ue8m0=False,
+            use_fp8=True, round_scale=use_ue8m0, use_ue8m0=use_ue8m0,
             async_finish=False, return_recv_hook=split)
         if split:
             self._issue_recv(hook, "low_latency_dispatch")
@@ -361,6 +367,9 @@ class DeepEPLowLatencyExchange:
                 "DeepEP low_latency_dispatch(use_fp8=True) did not return the "
                 f"(values, scales) pair; got {type(recv).__name__}")
         recv_x, recv_scales = recv
+        if use_ue8m0:
+            from batchgen_kernels.triton.moe_ue8m0 import pad_deepep_ue8m0_scales_
+            pad_deepep_ue8m0_scales_(recv_scales, recv_count, x.shape[-1])
         return recv_x, recv_scales, recv_count, handle
 
     def combine(self, x: torch.Tensor, topk_idx: torch.Tensor,
