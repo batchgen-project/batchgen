@@ -360,6 +360,57 @@ def test_shard_headers_catch_a_shape_error_the_byte_total_would_miss(tmp_path):
     assert report.counts["tensor_mismatch"] == 2   # the tensors do not
 
 
+def test_converted_sidecars_read_all_shards_and_full_tensor_metadata(tmp_path):
+    for i, (dtype, shape, size) in enumerate((("int32", [8, 128], 4096),
+                                            ("uint8", [4, 64], 256),
+                                            ("torch.bfloat16", [], 2))):
+        (tmp_path / f"shard-{i}.json").write_text(json.dumps({
+            "state_dict": {f"tensor-{i}": dict(dtype=dtype, shape=shape, byte_size=size)}}))
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors.index.json").write_text('{"weight_map": {}}')
+    result = wr.read_converted_ckpt_headers(str(tmp_path))
+    assert result.num_shards == 3 and result.total_bytes == 4354
+    assert result.tensor_names == set(result.tensors) == {"tensor-0", "tensor-1", "tensor-2"}
+    assert result.tensors["tensor-0"] == wr.CkptTensor((8, 128), torch.int32, 4096)
+    assert result.tensors["tensor-1"] == wr.CkptTensor((4, 64), torch.uint8, 256)
+    assert result.tensors["tensor-2"] == wr.CkptTensor((), torch.bfloat16, 2)
+
+
+@pytest.mark.parametrize("changes,match", [
+    ({"dtype": "unrecognized"}, "unsupported converted dtype"),
+    ({"dtype": "ones"}, "unsupported converted dtype"),
+    ({"shape": [-1, 8]}, "invalid shape"),
+    ({"shape": [True, 8]}, "invalid shape"),
+    ({"byte_size": 15}, "byte_size"),
+])
+def test_converted_sidecars_reject_invalid_tensor_metadata(tmp_path, changes, match):
+    meta = dict(dtype="uint8", shape=[2, 8], byte_size=16)
+    meta.update(changes)
+    (tmp_path / "shard.json").write_text(json.dumps({"state_dict": {"w": meta}}))
+    with pytest.raises(ValueError, match=match):
+        wr.read_converted_ckpt_headers(str(tmp_path))
+
+
+def test_converted_sidecars_reject_duplicate_tensors(tmp_path):
+    record = {"state_dict": {"w": dict(dtype="uint8", shape=[2, 8], byte_size=16)}}
+    for i in range(2):
+        (tmp_path / f"shard-{i}.json").write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="duplicate converted tensor w"):
+        wr.read_converted_ckpt_headers(str(tmp_path))
+
+
+def test_converted_sidecars_missing_or_incomplete_fail(tmp_path):
+    with pytest.raises(FileNotFoundError, match="No converted"):
+        wr.read_converted_ckpt_headers(str(tmp_path))
+    path = tmp_path / "shard.json"
+    path.write_text('{"file_name": "shard.bin"}')
+    with pytest.raises(ValueError, match="missing state_dict"):
+        wr.read_converted_ckpt_headers(str(tmp_path))
+    path.write_text('{"state_dict": {"w": {"shape": [1]}}}')
+    with pytest.raises(ValueError, match="incomplete converted tensor"):
+        wr.read_converted_ckpt_headers(str(tmp_path))
+
+
 # --------------------------------------------------------------------------- #
 #  unserved layers (--debug-num-layers): accounted, never silently dropped     #
 # --------------------------------------------------------------------------- #

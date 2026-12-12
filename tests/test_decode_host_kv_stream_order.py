@@ -77,13 +77,16 @@ def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
     assert kv_state.deferred_kv_batch is None
 
 
-def test_effective_host_chunk_covers_one_decode_decision_interval():
+def test_effective_host_chunk_covers_the_exact_step_runway():
     """Host growth is planned before forward, never after a sample."""
     ctx = SimpleNamespace(
         chunk_sizer=None,
-        facts=SimpleNamespace(host_kv_chunk_size=64, decision_interval=128),
+        facts=SimpleNamespace(host_kv_chunk_size=64, max_step_tokens=1, page_size=64),
     )
-    assert kv_capacity_engine.KVCapacityEngine()._get_effective_chunk_size(ctx) == 128
+    engine = kv_capacity_engine.KVCapacityEngine()
+    assert engine._get_effective_chunk_size(ctx) == 64
+    ctx.facts.max_step_tokens = 25
+    assert engine._get_effective_chunk_size(ctx) == 128
 
     full_source = WORKER.read_text()
     assert "_reserve_host_kv_capacity_for_decoded_context" not in full_source
@@ -100,12 +103,12 @@ def test_cpp_append_orders_copy_stream_after_producer_stream():
     # task is launched; the copy stream waits on that event before the
     # kernel; completion is signalled after it.
     record = method.index("auto producer_event = RecordProducerEvent();")
-    launch_task = method.index("return LaunchAsyncTask([this")
+    launch_task = method.index("return LaunchAsyncTask([", record)
     wait = method.index(
-        "this->WaitForProducerEvent(cuda_stream, *producer_event);"
+        "WaitForProducerEvent(cuda_stream, *producer_event);"
     )
     launch = method.index("worker_detail::LaunchUvaPageCopyKernel(")
-    completion = method.index("this->SynchronizeWithEvent(cuda_stream);")
+    completion = method.index("SynchronizeWithEvent(cuda_stream, done_event, drain_guard);")
     assert record < launch_task < wait < launch < completion
 
 
@@ -149,10 +152,10 @@ def test_cpp_packed_prefill_offload_orders_copy_after_producer():
     record = method.index("auto producer_event = RecordProducerEvent();")
     launch_task = method.index("return LaunchAsyncTask([", record)
     wait = method.index(
-        "this->WaitForProducerEvent(cuda_stream, *producer_event);"
+        "WaitForProducerEvent(cuda_stream, *producer_event);"
     )
     copy = method.index("EnqueueCopy(")
-    completion = method.index("this->SynchronizeWithEvent(cuda_stream);")
+    completion = method.index("SynchronizeWithEvent(cuda_stream, done_event, drain_guard);")
     assert record < launch_task < wait < copy < completion
 
 
@@ -168,35 +171,32 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
     tree = ast.parse(source)
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
 
-    token_copy = next(
-        node
-        for node in calls
-        if isinstance(node.func, ast.Attribute)
-        and node.func.attr == "copy_"
-        and ast.unparse(node.func.value).startswith("new_tokens_pinned[")
-    )
-    token_record = next(
-        node
-        for node in calls
-        if ast.unparse(node.func) == "new_tokens_ready.record"
-    )
-    kv_launch = next(
-        node
-        for node in calls
-        if ast.unparse(node.func) == "flush_deferred_kv_to_host"
-        and node.lineno > token_record.lineno
-    )
-    token_wait = next(
-        node
-        for node in calls
-        if ast.unparse(node.func) == "wait_decode_tokens"
-    )
-    assert [ast.unparse(arg) for arg in token_wait.args] == ["deps", "new_tokens_ready"]
+    launches = [n for n in calls if ast.unparse(n.func) == "readback_ring.launch"]
+    assert len(launches) == 2  # count-free vanilla or count-aware verify, exclusive branches
+    kv_launch, = [n for n in calls if ast.unparse(n.func) == "deps.kv_engine._flush_deferred_kv_to_host"]
+    token_wait, = [n for n in calls
+                   if ast.unparse(n.func) == "finish_deferred_decode_step"]
+    assert max(n.lineno for n in launches) < token_wait.lineno < kv_launch.lineno
+    assert "torch.cuda.synchronize" not in source
+    assert ".synchronize()" not in source
 
-    assert token_copy.lineno < token_record.lineno < kv_launch.lineno < token_wait.lineno
-    hot_path = "\n".join(source.splitlines()[token_copy.lineno - 1 : token_wait.end_lineno])
-    assert "torch.cuda.synchronize" not in hot_path
-    assert "current_stream(torch_device).synchronize" not in hot_path
+    ring_tree = ast.parse((ENGINE.parent / "deferred_readback.py").read_text())
+    launch = next(n for n in ast.walk(ring_tree) if isinstance(n, ast.FunctionDef)
+                  and n.name == "launch")
+    copies = [n for n in ast.walk(launch) if isinstance(n, ast.Call)
+              and isinstance(n.func, ast.Attribute) and n.func.attr == "copy_"]
+    record, = [n for n in ast.walk(launch) if isinstance(n, ast.Call)
+               and ast.unparse(n.func) == "self._events[slot].record"]
+    assert copies and all(n.lineno < record.lineno for n in copies)
+    assert all(any(k.arg == "non_blocking" and ast.unparse(k.value) == "True"
+                   for k in n.keywords) for n in copies)
+    finish = ast.parse(inspect.getsource(decode_engine.finish_deferred_decode_step))
+    wait, = [n for n in ast.walk(finish) if isinstance(n, ast.Call)
+             and ast.unparse(n.func) == "wait_decode_tokens"]
+    assert [ast.unparse(arg) for arg in wait.args] == ["deps", "ring.event(step.slot)"]
+    read, = [n for n in ast.walk(finish) if isinstance(n, ast.Call)
+             and ast.unparse(n.func) == "ring.read_tokens_and_counts"]
+    assert wait.lineno < read.lineno
 
     # The helper waits for the event it was handed and for nothing else: no
     # device-wide sync, no stream sync, no other event.
@@ -207,7 +207,7 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
         if isinstance(node, ast.Call)
         and ast.unparse(node.func).endswith((".synchronize", ".query"))
     )
-    assert waits == ["event.query", "event.query", "event.synchronize"]
+    assert waits == ["event.query", "event.query", "event.query"]
     assert "torch.cuda" not in helper
     assert "current_stream" not in helper
 
@@ -231,7 +231,7 @@ def test_cpp_host_kv_tasks_make_no_device_allocations_or_pageable_copies():
     assert view.count("auto pointer_slots = PinnedPointerSlots(") == 3
     assert view.count("pointer_slots = std::move(pointer_slots)") == 3
     start = view.index("    KVAsyncTask AsyncAppendDecodeKVToHostBatchedKernel(")
-    method = view[start:view.index("return LaunchAsyncTask([this", start) + 1]
+    method = view[start:view.index("auto producer_event = RecordProducerEvent();", start) + 1]
     assert "PinnedPointerSlots(" in method
     state = state_header.read_text()
     assert state.count("pointer_slots = std::move(pointer_slots)") == 1

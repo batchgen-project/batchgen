@@ -35,6 +35,7 @@ class KVAppendWaiter(Protocol):
         device_sync: bool = True,
         async_dma: Any,
         cohort_shutdown_probe: Optional[Callable[[], bool]] = None,
+        deadline_check: Optional[Callable[[str], None]] = None,
     ) -> Any: ...
 
 
@@ -101,7 +102,10 @@ class KVDecodeEntryProtocol(Protocol):
 
 class KVCapacityPlannerProtocol(Protocol):
     def _gather_host_kv_stats_by_node(
-        self, ctx, worker_view: Optional[object]
+        self, ctx, worker_view: Optional[object],
+        *,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> List[Dict[str, int]]: ...
     def _get_effective_chunk_size(self, ctx) -> int: ...
     def _make_boundary_decision_request(
@@ -136,13 +140,19 @@ class KVCapacityExecutorProtocol(KVReleaseProtocol, Protocol):
         sequence_tokens: Sequence[int],
     ) -> Any: ...
     def _collective_gpu_kv_allocation_preflight(
-        self, ctx, required_pages: int, free_pages: int
+        self, ctx, required_pages: int, free_pages: int,
+        *,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> bool: ...
     def _collective_host_kv_growth_capacity_ok(
         self,
         ctx,
         host_grow_requests: List[Tuple[int, int]],
         worker_view: Optional[object] = None,
+        *,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> bool: ...
     def _extend_gpu_kv_allocation(self, ctx, uuids: List[str]) -> bool: ...
     def _host_views_by_group(self, ctx) -> dict: ...
@@ -153,7 +163,12 @@ class KVCapacityExecutorProtocol(KVReleaseProtocol, Protocol):
         *,
         on_primary_launched: Optional[Callable[[object], None]] = None,
     ) -> Any: ...
-    def _mirror_group_host_page_tables(self, ctx, uuids: List[str]) -> None: ...
+    def _mirror_group_host_page_tables(
+        self, ctx, uuids: List[str],
+        *,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
+    ) -> None: ...
     def _prepare_dual_kv_load_pointers(
         self,
         ctx,
@@ -166,6 +181,9 @@ class KVCapacityExecutorProtocol(KVReleaseProtocol, Protocol):
         ctx,
         growth_entries: List[Tuple[str, int, object]],
         worker_view: Optional[object],
+        *,
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> int: ...
     def _release_kda_state_slots(
         self, ctx, global_sequence_ids: List[int]
@@ -192,6 +210,9 @@ class KVPageBoundaryProtocol(
         _credit_reclaimable_prefix_pages: Callable[
             [Dict[str, int]], Dict[str, int]
         ],
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
+        device: Optional[object] = None,
     ) -> bool: ...
     def _credit_reclaimable_prefix_pages(
         self, ctx, stats: Dict[str, int]
@@ -234,5 +255,7 @@ class DecodeRankSyncProtocol(Protocol):
 
 class DecodeWaveKVProtocol(KVReleaseProtocol, Protocol):
     def _put_sequences_on_hold(
-        self, ctx, uuids: List[str], *, _sync_sequence_metadata: Callable[[List[str]], None]
+        self, ctx, uuids: List[str], *, _sync_sequence_metadata: Callable[..., None],
+        deadline_check: Optional[Callable[[str], None]] = None,
+        shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> None: ...

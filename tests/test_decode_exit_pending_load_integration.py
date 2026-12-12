@@ -123,18 +123,19 @@ def test_watermark_exit_integrates_pending_load_before_hold():
                and ast.unparse(node.test) == "decode_uuids"]
     (boundary,) = [node for node in loop.body if isinstance(node, ast.If)
                    and ast.unparse(node.test) == (
-                       "force_host_boundary or local_iteration - last_boundary >= deps.decision_interval"
+                       "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS"
                    )]
     (caller,) = [node for node in ast.walk(run) if isinstance(node, ast.Call)
                  and ast.unparse(node.func) == helper.name]
     assert any(isinstance(node, ast.Assign) and node.value is caller
-               and ast.unparse(node.targets[0]) == "_decision" for node in boundary.body)
+               and ast.unparse(node.targets[0]) == "_decision" for node in ast.walk(boundary))
     bound = {kw.arg: ast.unparse(kw.value) for kw in caller.keywords}
     assert bound["watermark_triggered"] == "watermark_triggered"
     assert ast.unparse(caller.args[0]) == "deps"
     assert ast.unparse(integrate.args[0]) == "deps.phase_ctx"
     assert ast.unparse(hold.args[0]) == "deps.phase_ctx"
     control = [ast.unparse(node) for node in boundary.body]
-    assert control.index("_control = _decision.control") < control.index(
-        "if _control == _BOUNDARY_BREAK:\n    break"
-    )
+    exit_branch, = [node for node in boundary.body if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == "_control == _BOUNDARY_BREAK"]
+    assert isinstance(exit_branch.body[-1], ast.Break)
+    assert control.index("_control = _decision.control") < boundary.body.index(exit_branch)

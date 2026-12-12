@@ -29,7 +29,6 @@ from batchgen.worker.code_identity import CodeIdentity
 from batchgen.worker.server_config import ServerConfig
 from tests.test_rank_sync_engine_source import engine_method, load_rank_sync
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 WORKER_MANAGER_PATH = ROOT / "batchgen/server/worker_manager.py"
@@ -1961,7 +1960,9 @@ def test_shutdown_abort_logging_failure_still_returns_abort_exit_path(monkeypatc
 def test_quiesce_probe_drain_and_self_exit_survive_broken_logging(monkeypatch):
     """Broken logging handlers must never escape quiesce or block os._exit(86)."""
     from batchgen.eventlog.process import WORKER_SELF_EXIT_CODE
-    from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
+    from batchgen.worker.async_dma_channel import (
+        quiesce_decode_for_cohort_shutdown,
+    )
     from batchgen.worker.rank_sync_engine import RankSyncEngine
 
     def broken_log(*args, **kwargs):
@@ -2088,7 +2089,10 @@ def test_fatal_logging_base_exception_still_quiesces_and_preserves_original_erro
 
 def test_hanging_handler_flush_and_self_exit_diagnostics_stay_bounded(monkeypatch):
     """An indefinitely blocking handler.flush() or logging.error() must never wedge forced exit."""
-    from batchgen.eventlog.process import WORKER_SELF_EXIT_CODE, flush_logs_before_exit
+    from batchgen.eventlog.process import (
+        WORKER_SELF_EXIT_CODE,
+        flush_logs_before_exit,
+    )
     from batchgen.worker import rank_sync_engine as rse
 
     release = threading.Event()
@@ -2189,7 +2193,9 @@ def test_shutdown_abort_watchdog_dispatches_aborts_and_exits_when_warning_blocks
 
 def test_quiesce_probes_and_drains_never_call_synchronous_logging(monkeypatch):
     """W13 + bounded quiesce: probes and drains emit zero synchronous logs."""
-    from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
+    from batchgen.worker.async_dma_channel import (
+        quiesce_decode_for_cohort_shutdown,
+    )
     from batchgen.worker.rank_sync_engine import RankSyncEngine
 
     release = threading.Event()
@@ -3004,6 +3010,7 @@ def _decode_shutdown_checks() -> List[ast.If]:
             "deps.rank_sync._cohort_shutdown_requested()",
             "_rb_control == _READBACK_SHUTDOWN",
             "_finish != _DECODE_WAIT_COMPLETED",
+            "_retired != _DECODE_WAIT_COMPLETED",
         )
     ]
 
@@ -3050,9 +3057,10 @@ def _load_worker_shutdown_seam():
 
 def test_decode_loop_tests_the_cohort_flag_at_the_top_of_every_step():
     """The ordinary case: teardown began between steps, so the step must not
-    start at all.  First statement in the loop, before any work is issued."""
+    start at all. Only the host timer may precede the shutdown check."""
     loop = _decode_loop()
-    first = loop.body[0]
+    assert ast.unparse(loop.body[0]) == "_step_timer = DecodeStepTimer()"
+    first = loop.body[1]
     assert isinstance(first, ast.If)
     assert ast.unparse(first.test) == "deps.rank_sync._cohort_shutdown_requested()"
 
@@ -3080,7 +3088,7 @@ def _decode_abandoned_exit(rb: ast.FunctionDef) -> ast.If:
         _single_index(
             rb.body,
             lambda node: isinstance(node, ast.If)
-            and ast.unparse(node.test) == "decode_wait == _DECODE_WAIT_ABANDONED",
+            and ast.unparse(node.test) == "status == _DECODE_WAIT_ABANDONED",
             "abandoned-wait teardown exit",
         )
     ]
@@ -3088,14 +3096,14 @@ def _decode_abandoned_exit(rb: ast.FunctionDef) -> ast.If:
 
 def test_the_abandoned_wait_exit_is_the_first_thing_after_the_token_wait():
     """The ABANDONED exit must not be made to wait for anything."""
-    rb = _decode_readback_helper()
+    rb = _decode_engine_function("finish_deferred_decode_step")
     wait_index = _decode_token_wait_index(rb)
     exit_index = rb.body.index(_decode_abandoned_exit(rb))
     assert exit_index > wait_index
     for node in rb.body[wait_index + 1:exit_index]:
         for call in ast.walk(node):
             if isinstance(call, ast.Call):
-                assert ast.unparse(call.func) == "time.perf_counter", (
+                assert ast.unparse(call.func) in {"time.perf_counter", "marks.append"}, (
                     f"{ast.unparse(call.func)} runs between the abandoned "
                     "token wait and its exit"
                 )
@@ -3104,23 +3112,18 @@ def test_the_abandoned_wait_exit_is_the_first_thing_after_the_token_wait():
 def test_decode_loop_tests_the_cohort_flag_right_after_the_token_sync():
     """B3/B4. The post-wait flag test retires a rank whose wait COMPLETED
     while teardown was already requested."""
-    rb = _decode_readback_helper()
+    rb = _decode_engine_function("finish_deferred_decode_step")
     sync_index = _decode_token_wait_index(rb)
     checks = [
         index for index, node in enumerate(rb.body)
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "cohort_shutdown_requested()"
+        and ast.unparse(node.test) == "deps.rank_sync._cohort_shutdown_requested()"
     ]
     after_sync = [index for index in checks if index > sync_index]
     assert after_sync, "no cohort-flag test follows the per-step token sync"
     check_index = min(after_sync)
 
-    allowed = {
-        "time.perf_counter",
-        "has_pending_kv_appends",
-        "wait_pending_kv_append_tasks",
-        "DecodeStepReadbackOutcome",
-    }
+    allowed = {"time.perf_counter", "marks.append", "ring.abandon"}
     between = rb.body[sync_index + 1:check_index]
     for node in between:
         for call in ast.walk(node):
@@ -3142,12 +3145,12 @@ def test_the_decode_exit_never_strands_in_flight_local_work():
     (tests/test_worker_host_kv_append_completion.py) exists because an earlier
     version of that race corrupted KV pages in production.
 
-    All three exits therefore route through one quiesce helper, and every wait in it
+    All shutdown checks therefore route through one quiesce helper, and every wait in it
     is local: a cross-rank drain here would hang on the dead peer, which is the
     original defect.
     """
     checks = _decode_shutdown_checks()
-    assert len(checks) == 3
+    assert len(checks) == 7
     for check in checks:
         quiesce = [
             node for node in ast.walk(check)
@@ -3208,7 +3211,7 @@ def test_decode_loop_shutdown_exit_returns_rather_than_breaking():
     entire purpose of stopping at this boundary.
     """
     checks = _decode_shutdown_checks()
-    assert len(checks) == 3, f"expected three boundary tests, found {len(checks)}"
+    assert len(checks) == 7
     for check in checks:
         kinds = [type(node) for node in ast.walk(check)]
         assert ast.Return in kinds, "the boundary exit must return"
@@ -4176,32 +4179,23 @@ class _CountingProbe:
         return self.value
 
 
-# ---- W1: the unarmed wait is the legacy call, byte for byte --------------
+# ---- W1: unarmed and armed waits use the same nonblocking query ----------
 
-def test_the_unarmed_token_wait_is_the_legacy_blocking_sync():
-    """Every path that never serves a worker pool keeps the old behavior.
-
-    Structural, because the point is that there is no poll, no clock read and
-    no probe on that path -- only the call this change replaced.
-    """
+def test_the_unarmed_token_wait_uses_the_same_query_path():
     fn = _worker_method("_wait_decode_tokens")
     guard = next(node for node in fn.body if isinstance(node, ast.If))
-    assert ast.unparse(guard.test) == "probe is None"
-    assert [ast.unparse(stmt) for stmt in guard.body] == [
-        "event.synchronize()",
-        "return _DECODE_WAIT_COMPLETED",
-    ]
-    assert not guard.orelse
+    assert ast.unparse(guard.test) == "event.query()"
+    assert [ast.unparse(stmt) for stmt in guard.body] == ["return _DECODE_WAIT_COMPLETED"]
+    assert "event.synchronize" not in _called_funcs(fn)
 
 
-def test_the_unarmed_token_wait_never_polls_the_event():
+def test_the_unarmed_token_wait_polls_without_synchronizing():
     ns = _load_worker_decode_wait()
     worker = _decode_wait_worker(ns)
     event = _FakeEvent(fires_after=0)
-
     assert worker._wait_decode_tokens(event) == ns["_DECODE_WAIT_COMPLETED"]
-    assert event.synchronized == 1
-    assert event.queries == 0, "the unarmed path must not change shape at all"
+    assert event.synchronized == 0
+    assert event.queries == 1
 
 
 # ---- the armed fast path: a healthy step pays a spin and nothing else ----
@@ -4303,7 +4297,7 @@ def test_the_token_wait_polls_without_logging_or_allocating():
     fn = _worker_method("_wait_decode_tokens")
     loops = [node for node in ast.walk(fn) if isinstance(node, ast.While)]
     assert len(loops) == 2, "the spin phase and the poll phase"
-    allowed = {"event.query", "time.perf_counter", "probe", "time.sleep"}
+    allowed = {"event.query", "time.perf_counter", "probe", "time.sleep", "deadline_check"}
     for loop in loops:
         for node in ast.walk(loop):
             if isinstance(node, ast.Call):
@@ -4350,14 +4344,24 @@ def test_the_abandoned_exit_latches_returns_and_issues_nothing():
     returns _READBACK_SHUTDOWN with no collective/GPU work, and the decode
     loop's _rb_control == _READBACK_SHUTDOWN handler latches, quiesces, and
     returns (decode_uuids, batch) without issuing any GPU or collective work."""
-    rb = _decode_readback_helper()
+    rb = _decode_engine_function("finish_deferred_decode_step")
     rb_check = _decode_abandoned_exit(rb)
     rb_kinds = [type(node) for node in ast.walk(rb_check)]
     assert ast.Return in rb_kinds
     assert ast.Break not in rb_kinds
     assert ast.Raise not in rb_kinds
     assert _collective_calls(rb_check) == []
-    assert "_READBACK_SHUTDOWN" in ast.unparse(rb_check)
+    assert [ast.unparse(stmt) for stmt in rb_check.body] == [
+        "ring.abandon(step.slot)", "return _DECODE_WAIT_ABANDONED",
+    ]
+    dispatch = _decode_readback_helper()
+    handlers = [node for node in ast.walk(dispatch) if isinstance(node, ast.If)
+                and ast.unparse(node.test) == "finish != _DECODE_WAIT_COMPLETED"]
+    # The retired synchronous readback branch no longer has a second exit.
+    assert len(handlers) == 1
+    for handler in handlers:
+        assert _called_funcs(handler) == ["DecodeStepReadbackOutcome"]
+        assert "control=_READBACK_SHUTDOWN" in ast.unparse(handler)
 
     shutdown_checks = _decode_shutdown_checks()
     (check,) = [
@@ -4395,7 +4399,7 @@ def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
     sequence's output.  Everything that touches the step's results must
     therefore sit after this exit.
     """
-    rb = _decode_readback_helper()
+    rb = _decode_engine_function("finish_deferred_decode_step")
     exit_index = rb.body.index(_decode_abandoned_exit(rb))
     outputs = ("new_tokens_pinned[", "new_token_ids", "new_tokens_out")
 
@@ -4418,32 +4422,35 @@ def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
 def test_every_decode_teardown_exit_takes_the_same_ordered_route():
     """The step entry, deferred boundary drain and readback shutdown exits
     must all mark shutdown and quiesce local work in the same order."""
-    rb = _decode_readback_helper()
+    rb = _decode_engine_function("finish_deferred_decode_step")
     rb_exits = [
         node for node in rb.body
         if isinstance(node, ast.If)
         and ast.unparse(node.test) in (
-            "decode_wait == _DECODE_WAIT_ABANDONED",
-            "cohort_shutdown_requested()",
+            "status == _DECODE_WAIT_ABANDONED",
+            "deps.rank_sync._cohort_shutdown_requested()",
         )
     ]
     assert len(rb_exits) == 3
     for rb_exit in rb_exits:
-        assert "_READBACK_SHUTDOWN" in ast.unparse(rb_exit)
+        assert [ast.unparse(stmt) for stmt in rb_exit.body] == [
+            "ring.abandon(step.slot)", "return _DECODE_WAIT_ABANDONED",
+        ]
 
     exits = _decode_shutdown_checks()
-    assert len(exits) == 3
+    assert len(exits) == 7
     for check in exits:
         # The body only -- the `if` test itself differs between the two.
         body = ast.Module(body=check.body, type_ignores=[])
         assert ast.unparse(check.body[0]) == "handle_decode_cohort_shutdown(deps, pending_async_task)"
-        assert isinstance(check.body[1], ast.Return)
-        assert ast.unparse(check.body[1].value) == "(decode_uuids, batch)"
+        assert ast.unparse(check.body[1]) == "_step_timer.finish(_step_split)"
+        assert isinstance(check.body[2], ast.Return)
+        assert ast.unparse(check.body[2].value) == "(decode_uuids, batch)"
         assert not check.orelse
         assert [
             ast.unparse(node.func) for node in ast.walk(body)
             if isinstance(node, ast.Call)
-        ] == ["handle_decode_cohort_shutdown"]
+        ] == ["handle_decode_cohort_shutdown", "_step_timer.finish"]
 
 
 # ---- W3: the quiesce is bounded, and a missed bound does not unwind ------

@@ -9,6 +9,64 @@ import batchgen.runtime_preflight as preflight
 SITE = Path("/opt/conda/lib/python3.11/site-packages")
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("model_type", ["gpt_oss", "hy_v4_vl", "glm_moe_dsa_5_3"])
+def test_blackwell_attention_contracts(model_type, capability):
+    contract = preflight._contract_for_capability(model_type, capability)
+    common = tuple(
+        name for name in preflight._COMMON_EXTENSIONS
+        if name != "batchgen_kernels.attention._C_gqa_mha_decode_bf16"
+    )
+    expected = {
+        "gpt_oss": common + preflight._ext("moe._C_mxfp4_dequant_cute"),
+        "hy_v4_vl": common + preflight._DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+        + preflight._ext("common._C_mgn_ops", "attention._C_fused_rope_hadamard"),
+        "glm_moe_dsa_5_3": preflight._SM103A_EXTENSIONS
+        + preflight._ext("attention._C_add_rmsnorm_fp8_quant_ue8m0"),
+    }
+    assert contract.modules == ("flashinfer", "flash_mla", "libucx")
+    assert contract.extensions == expected[model_type]
+    assert contract.hopper_extensions == ()
+    assert contract.require_deepgemm is True
+
+
+@pytest.mark.parametrize("model_type", sorted(preflight._CONTRACTS))
+def test_hopper_retains_its_exact_contract(model_type):
+    assert preflight._contract_for_capability(model_type, (9, 0)) is preflight._CONTRACTS[model_type]
+
+
+@pytest.mark.parametrize("model_type", sorted(preflight._BLACKWELL_KIMI_CONTRACTS))
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+def test_blackwell_kimi_contracts_remain_selected(model_type, capability):
+    contract = preflight._contract_for_capability(model_type, capability)
+    assert contract is preflight._BLACKWELL_KIMI_CONTRACTS[model_type]
+    assert contract.modules == ("flash_mla", "flashinfer", "libucx")
+    assert contract.extensions == preflight._SM103A_EXTENSIONS
+    assert contract.require_deepgemm == preflight._CONTRACTS[model_type].require_deepgemm
+
+
+@pytest.mark.parametrize("version", ["2.13.0", "2.13.0+cu130"])
+def test_cu130_pinned_torch_passes(monkeypatch, version):
+    monkeypatch.setenv("TORCH_CUDA_CHANNEL", "cu130")
+    monkeypatch.setattr(preflight.torch, "__version__", version)
+    monkeypatch.setattr(preflight.torch.version, "cuda", "13.0")
+    preflight._check_torch()
+
+
+@pytest.mark.parametrize("version,cuda,match", [
+    ("2.9.0+cu130", "13.0", "expected 2.13.0 for cu130"),
+    ("2.15.0+cu130", "13.0", "expected 2.13.0 for cu130"),
+    ("2.13.0+cu128", "12.8", "does not match"),
+    ("2.13.0", None, "does not match"),
+])
+def test_cu130_rejects_wrong_torch_or_cuda(monkeypatch, version, cuda, match):
+    monkeypatch.setenv("TORCH_CUDA_CHANNEL", "cu130")
+    monkeypatch.setattr(preflight.torch, "__version__", version)
+    monkeypatch.setattr(preflight.torch.version, "cuda", cuda)
+    with pytest.raises(preflight.RuntimePreflightError, match=match):
+        preflight._check_torch()
+
+
 def test_unknown_model_type_fails_closed(monkeypatch):
     monkeypatch.setattr(preflight, "_check_torch", lambda: None)
     monkeypatch.setattr(preflight, "_detect_model_type_from_identifier", lambda _: "new_model")
@@ -234,7 +292,7 @@ def test_wgmma_decode_selected_only_on_h20(monkeypatch, capability, sm_count, ex
     monkeypatch.setattr(preflight, "_resolve_model_type", lambda _: "gpt_oss")
     monkeypatch.setattr(preflight, "_check_tokenizer", lambda _: None)
     monkeypatch.setattr(preflight, "_check_core_engine", lambda: None)
-    monkeypatch.setattr(preflight, "_check_deepgemm", lambda: None)
+    monkeypatch.setattr(preflight, "_check_deepgemm", lambda *args: None)
     monkeypatch.setattr(preflight.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(preflight.torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(preflight.torch.cuda, "get_device_capability", lambda *_: capability)
@@ -250,7 +308,7 @@ def test_wgmma_decode_selected_only_on_h20(monkeypatch, capability, sm_count, ex
             return SimpleNamespace(load_library=lambda: None)
         if name == "batchgen_kernels.attention.decode":
             return SimpleNamespace(attention_decode_bf16=lambda: None)
-        return SimpleNamespace(__file__=str(SITE / "module.py"))
+        return SimpleNamespace(__file__=str(SITE / "module.py"), __version__="0.7.1")
 
     monkeypatch.setattr(preflight, "_import_required", fake_import)
 
@@ -303,6 +361,7 @@ _PAGE_SPLIT_DSA_CONTRACTS = {
     "glm_moe_dsa_5_2": "_GLM5_DSA_EXTENSIONS",
     "glm_moe_dsa_5_3": "_GLM5_DSA_EXTENSIONS",
     "kimi_k31": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
+    "hy_v4_vl": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
 }
 
 
@@ -383,3 +442,20 @@ def test_the_identifier_table_has_no_shadowed_or_dead_entry():
             later, later_type = contained[0]
             assert later_type != model_type, (
                 f"{pattern!r} is dead: the later {later!r} resolves it the same way")
+
+
+@pytest.mark.parametrize('model_type',['glm_moe_dsa_5_3','hy_v4_vl'])
+def test_sm103_missing_deepgemm_entrypoint_fails_before_serving(monkeypatch,model_type):
+    required=preflight._contract_for_capability(model_type,(10,3)).deepgemm_symbols
+    assert 'fp8_paged_mqa_logits' in required
+    monkeypatch.setattr(preflight.importlib.metadata,'version',lambda _: '0.1.5.post3')
+    module=SimpleNamespace(fp8_mqa_logits=lambda max_seqlen_k: None,
+                           **{name: lambda: None for name in required})
+    monkeypatch.setattr(preflight,'_import_required',lambda _: module)
+    preflight._check_deepgemm(required)
+    for missing in required:
+        value=getattr(module,missing)
+        delattr(module,missing)
+        with pytest.raises(preflight.RuntimePreflightError,match=missing):
+            preflight._check_deepgemm(required)
+        setattr(module,missing,value)

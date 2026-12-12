@@ -459,18 +459,27 @@ PINS = {
                 "get_sequences_needing_gpu_extension",
                 "get_total_gpu_pages_allocated",
                 "get_total_pages_for_sequences",
-                "get_two_page_buffer_pages_for_sequences",
                 "has_evicted",
                 "has_in_decode",
                 "has_on_hold",
                 "has_prefilled",
                 "has_queueing",
                 "has_resumable",
+                "minimum_resumable_pages",
                 "plan_transitions",
                 "remove_sequence",
                 "reset_gpu_allocations_for_sequences",
+                "scheduling_epoch",
             ],
             "methods": {
+                "minimum_resumable_pages": {
+                    "params": ["self", "local_uuids", "max_step_tokens", "crossing_reserve_pages"],
+                    "returns": "Optional[int]",
+                },
+                "scheduling_epoch": {
+                    "params": ["self"],
+                    "returns": "int",
+                },
                 "composition_epoch": {
                     "params": ["self"],
                     "returns": "int",
@@ -569,10 +578,6 @@ PINS = {
                     "params": ["self", "uuids"],
                     "returns": "int",
                 },
-                "get_two_page_buffer_pages_for_sequences": {
-                    "params": ["self", "uuids"],
-                    "returns": "int",
-                },
                 "get_total_gpu_pages_allocated": {
                     "params": ["self", "uuids"],
                     "returns": "int",
@@ -608,6 +613,7 @@ PINS = {
                 # writes behind the owning entry; see
                 # tests/worker/test_sequence_resource_scalars_single_writer.py.
                 "advance_one_token",
+                "advance_tokens",
                 "assign_buffer_slot",
                 "assign_decode_group",
                 "begin_eviction",
@@ -622,7 +628,6 @@ PINS = {
                 "get_current_pages_used",
                 "get_gpu_page_headroom",
                 "get_gpu_pages_for_initial_load",
-                "get_gpu_pages_for_two_page_buffer",
                 "get_host_growth_pages",
                 "get_host_pages_for_initial_chunk",
                 "get_pages_required",
@@ -683,15 +688,11 @@ PINS = {
                     "returns": "int",
                 },
                 "get_gpu_pages_for_initial_load": {
-                    "params": ["self"],
-                    "returns": "int",
-                },
-                "get_gpu_pages_for_two_page_buffer": {
-                    "params": ["self"],
+                    "params": ["self", "max_step_tokens", "crossing_reserve_pages"],
                     "returns": "int",
                 },
                 "get_additional_gpu_pages_needed": {
-                    "params": ["self"],
+                    "params": ["self", "max_step_tokens", "crossing_reserve_pages", "ctx_upper"],
                     "returns": "int",
                 },
                 "mark_initial_gpu_reservation_done": {
@@ -714,8 +715,18 @@ PINS = {
                     "params": ["self"],
                     "returns": "None",
                 },
+                "advance_tokens": {
+                    "params": ["self", "count"],
+                    "returns": "None",
+                },
                 "needs_host_kv_growth": {
-                    "params": ["self", "chunk_size"],
+                    "params": [
+                        "self",
+                        "chunk_size",
+                        "max_step_tokens",
+                        "lookahead_depth",
+                        "crossing_reserve_pages"
+                    ],
                     "returns": "bool",
                 },
                 "get_host_growth_pages": {
@@ -723,7 +734,7 @@ PINS = {
                     "returns": "int",
                 },
                 "get_host_pages_for_initial_chunk": {
-                    "params": ["self", "chunk_size"],
+                    "params": ["self", "chunk_size", "max_step_tokens", "crossing_reserve_pages"],
                     "returns": "int",
                 },
                 "is_finished": {
@@ -834,8 +845,7 @@ SKIPPED = {
     "planner.get_planner": "dead; slated for removal",
     "migration.KVMigrationHelper": "unreachable; slated for removal",
     "page-buffer constants": (
-        "module-level ints rebound by configure_page_buffers, not a callable "
-        "surface; configure_page_buffers itself is pinned"
+        "removed; configure_page_buffers is retained only to fail fast"
     ),
 }
 

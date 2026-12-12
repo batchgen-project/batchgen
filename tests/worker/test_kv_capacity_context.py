@@ -2,17 +2,18 @@
 
 import ast
 import inspect
-from pathlib import Path
+import sys
 import textwrap
 from dataclasses import replace
+from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
-import sys
 
 import pytest
 import torch
 
 from batchgen.config.max_model_len import MaxModelLenCapacityError
 from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.worker import kv_capacity_engine
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
     RankFacts,
@@ -20,6 +21,7 @@ from batchgen.worker.admission.context import (
 )
 from batchgen.worker.admission.plan import StatusEdge
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.kv_manager import (
     KVCacheManager,
@@ -27,9 +29,6 @@ from batchgen.worker.kv_manager import (
     PageTableCapacityRequest,
 )
 from batchgen.worker.kv_migration_types import MigrationOp
-from batchgen.worker import kv_capacity_engine
-from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-
 
 ENGINE_SOURCE_PATH = Path(kv_capacity_engine.__file__)
 D6_3_METHODS = {
@@ -44,7 +43,7 @@ D6_4_METHODS = {
     "_flush_deferred_kv_to_host", "_ensure_host_kv_append_capacity",
     "_aux_layers_with_slots", "_append_decode_kv_to_host_aux_async",
     "_load_host_kv_to_gpu", "_integrate_pending_async_load",
-    "_allocate_gpu_kv_two_page_buffer",
+    "_allocate_gpu_kv_for_decode",
 }
 D6_5_METHODS = {
     "bind_runtime", "exchange_node_memfd_identity", "_collective_prefill_host_capacity_ok",
@@ -223,7 +222,7 @@ def test_converted_methods_have_no_worker_or_rebinding(name):
         if arg.annotation is None:
             continue
         annotation = ast.unparse(arg.annotation)
-        assert ("Callable" in annotation) is arg.arg.startswith("_"), (
+        assert ("Callable" in annotation) is (arg.arg.startswith("_") or arg.arg in {"deadline_check", "shutdown_probe"}), (
             name, arg.arg, annotation,
         )
 
@@ -685,7 +684,7 @@ def phase_context(*, host_view=None, sequences=None, rank=0, world_size=1,
             rank=rank, world_size=world_size, local_rank=local_rank,
             local_world_size=local_world_size,
             rank_ctx=SimpleNamespace(node_id=node_id, num_nodes=1),
-            attn_tp_size=1, device="cpu", page_size=64, decision_interval=1,
+            attn_tp_size=1, device="cpu", page_size=64,
             enable_prefix_cache=False, enable_host_kv_eviction=False,
             host_kv_chunk_size=1,
         ),
@@ -1057,7 +1056,7 @@ def credit_context(*, prefix=True, coordinator=None, queued=False,
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=prefix,
+            page_size=64, enable_prefix_cache=prefix,
             enable_host_kv_eviction=eviction, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(pool=seq_pool, seq_table=None, trajectories=None),
@@ -1115,7 +1114,7 @@ def due_context(rows, sequences, *, world_size=1):
         facts=RankFacts(
             rank=0, world_size=world_size, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=False,
+            page_size=64, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -1130,7 +1129,7 @@ def due_context(rows, sequences, *, world_size=1):
 
 def row(*, capacity, context):
     return SimpleNamespace(
-        host_token_capacity=capacity, current_context_length=context,
+        host_token_capacity=capacity, current_context_length=context, kv_token_budget=4096,
     )
 
 
@@ -1279,7 +1278,7 @@ def migration_context(*, attn_tp_size=1, rank=0, local_rank=0, world_size=4,
             rank=rank, world_size=world_size, local_rank=local_rank,
             local_world_size=local_world_size,
             rank_ctx=SimpleNamespace(node_id=rank // max(1, local_world_size)),
-            attn_tp_size=attn_tp_size, device="cpu", page_size=64, decision_interval=1,
+            attn_tp_size=attn_tp_size, device="cpu", page_size=64,
             enable_prefix_cache=False, enable_host_kv_eviction=False,
             host_kv_chunk_size=1,
         ),
@@ -2000,7 +1999,7 @@ def append_capacity_context(sequences, *, has_pool=True):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=False,
+            page_size=64, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -2107,7 +2106,7 @@ def aux_append_context(rows, sequences, *, aux_view):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=False,
+            page_size=64, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -2218,7 +2217,7 @@ def load_context(*, sequences=None, core_engine=..., worker_view=None):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1,
-            device="cuda:0", page_size=64, decision_interval=1,
+            device="cuda:0", page_size=64,
             enable_prefix_cache=False, enable_host_kv_eviction=False,
             host_kv_chunk_size=1,
         ),
@@ -2338,7 +2337,7 @@ def allocate_context(*, gpu_mgr, rows=None, sequences=None, resident=None):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=64, decision_interval=1, enable_prefix_cache=False,
+            page_size=64, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -2361,7 +2360,7 @@ def alloc_row(global_idx, *, pages=2, decoded=0):
         global_idx=global_idx, decoded_length=decoded,
         current_context_length=64, had_initial_gpu_reservation=False,
         granted=granted,
-        get_gpu_pages_for_two_page_buffer=lambda: pages,
+        get_gpu_pages_for_initial_load=lambda **kw: pages,
         grant_gpu_pages=(
             lambda count, initial: granted.append((count, initial))
         ),
@@ -2378,7 +2377,7 @@ class _ResidentSet(set):
     ("uninitialized", [1], False),
     ("ready", [], True),
 ])
-def test_two_page_allocation_early_exits_without_the_collective(
+def test_exact_decode_allocation_early_exits_without_the_collective(
     monkeypatch, mgr_kind, rows, expected,
 ):
     engine, _, events = d64(monkeypatch)
@@ -2387,21 +2386,21 @@ def test_two_page_allocation_early_exits_without_the_collective(
         "uninitialized": SimpleNamespace(is_initialized=False),
         "ready": SimpleNamespace(
             is_initialized=True,
-            get_stats=lambda: SimpleNamespace(num_free_pages=9),
+            free_page_count_fast=lambda: 9,
         ),
     }[mgr_kind]
     ctx = allocate_context(gpu_mgr=gpu_mgr)
     engine._collective_gpu_kv_allocation_preflight = (
         lambda c, required, free: events.append(("preflight", required, free))
     )
-    assert engine._allocate_gpu_kv_two_page_buffer(ctx, rows) is expected
+    assert engine._allocate_gpu_kv_for_decode(ctx, rows) is expected
     assert events == []
 
 
 @pytest.mark.parametrize("mgr_kind,required,free", [
     (None, 0, 0), ("uninitialized", 0, 0), ("ready", 0, 9),
 ])
-def test_two_page_allocation_early_exits_still_join_the_collective(
+def test_exact_decode_allocation_early_exits_still_join_the_collective(
     monkeypatch, mgr_kind, required, free,
 ):
     engine, _, events = d64(monkeypatch)
@@ -2410,7 +2409,7 @@ def test_two_page_allocation_early_exits_still_join_the_collective(
         "uninitialized": SimpleNamespace(is_initialized=False),
         "ready": SimpleNamespace(
             is_initialized=True,
-            get_stats=lambda: SimpleNamespace(num_free_pages=9),
+            free_page_count_fast=lambda: 9,
         ),
     }[mgr_kind]
     ctx = allocate_context(gpu_mgr=gpu_mgr)
@@ -2418,7 +2417,7 @@ def test_two_page_allocation_early_exits_still_join_the_collective(
         lambda c, req, fr: events.append(("preflight", req, fr)) or "voted"
     )
     rows = [] if mgr_kind == "ready" else [1]
-    result = engine._allocate_gpu_kv_two_page_buffer(
+    result = engine._allocate_gpu_kv_for_decode(
         ctx, rows, collective_preflight=True,
     )
     assert result == "voted"
@@ -2428,7 +2427,7 @@ def test_two_page_allocation_early_exits_still_join_the_collective(
 def ready_pool(events, *, free=10):
     return SimpleNamespace(
         is_initialized=True,
-        get_stats=lambda: SimpleNamespace(num_free_pages=free),
+        free_page_count_fast=lambda: free,
         count_new_shared_pages=(
             lambda ids, tokens, keys: events.append(("count", tuple(ids))) or 3
         ),
@@ -2437,7 +2436,7 @@ def ready_pool(events, *, free=10):
     )
 
 
-def test_two_page_allocation_runs_keys_allocate_rebuild_load_mark_rebuild(monkeypatch):
+def test_exact_decode_allocation_runs_keys_allocate_rebuild_load_mark_rebuild(monkeypatch):
     engine, _, events = d64(monkeypatch)
     gpu_mgr = ready_pool(events)
     rows = {1: "u1", 2: "u2", 9: "u9"}
@@ -2455,7 +2454,7 @@ def test_two_page_allocation_runs_keys_allocate_rebuild_load_mark_rebuild(monkey
     engine._load_host_kv_to_gpu = (
         lambda c, mgr, ids: events.append(("load", tuple(ids)))
     )
-    assert engine._allocate_gpu_kv_two_page_buffer(ctx, [1, 2]) is True
+    assert engine._allocate_gpu_kv_for_decode(ctx, [1, 2]) is True
     assert ordered(events) == [
         ("keys", (10, 11), (128, 128)),
         ("count", (10, 11)),
@@ -2468,7 +2467,7 @@ def test_two_page_allocation_runs_keys_allocate_rebuild_load_mark_rebuild(monkey
     assert resident == {"u1", "u2", "u9"}
 
 
-def test_two_page_allocation_votes_before_it_reraises_a_key_failure(monkeypatch):
+def test_exact_decode_allocation_votes_before_it_reraises_a_key_failure(monkeypatch):
     engine, _, events = d64(monkeypatch)
     gpu_mgr = ready_pool(events)
     ctx = allocate_context(
@@ -2481,13 +2480,13 @@ def test_two_page_allocation_votes_before_it_reraises_a_key_failure(monkeypatch)
         lambda c, req, fr: events.append(("preflight", req, fr))
     )
     with pytest.raises(ValueError, match="boom"):
-        engine._allocate_gpu_kv_two_page_buffer(
+        engine._allocate_gpu_kv_for_decode(
             ctx, [1], collective_preflight=True,
         )
     assert events == ["keys", ("preflight", 1, 0)]
 
 
-def test_two_page_allocation_refuses_a_demand_over_the_free_pages(monkeypatch):
+def test_exact_decode_allocation_refuses_a_demand_over_the_free_pages(monkeypatch):
     engine, _, events = d64(monkeypatch)
     gpu_mgr = ready_pool(events, free=1)
     ctx = allocate_context(
@@ -2497,11 +2496,11 @@ def test_two_page_allocation_refuses_a_demand_over_the_free_pages(monkeypatch):
     engine._allocate_gpu_pages_with_host_identity = (
         lambda *a: events.append("allocate")
     )
-    assert engine._allocate_gpu_kv_two_page_buffer(ctx, [1]) is False
+    assert engine._allocate_gpu_kv_for_decode(ctx, [1]) is False
     assert "allocate" not in events
 
 
-def test_two_page_allocation_reports_an_insufficient_page_runtime_error(monkeypatch):
+def test_exact_decode_allocation_reports_an_insufficient_page_runtime_error(monkeypatch):
     engine, _, events = d64(monkeypatch)
     gpu_mgr = ready_pool(events)
     ctx = allocate_context(
@@ -2511,12 +2510,12 @@ def test_two_page_allocation_reports_an_insufficient_page_runtime_error(monkeypa
     engine._allocate_gpu_pages_with_host_identity = (
         lambda *a: (_ for _ in ()).throw(RuntimeError("Insufficient free pages"))
     )
-    assert engine._allocate_gpu_kv_two_page_buffer(ctx, [1]) is False
+    assert engine._allocate_gpu_kv_for_decode(ctx, [1]) is False
     engine._allocate_gpu_pages_with_host_identity = (
         lambda *a: (_ for _ in ()).throw(RuntimeError("page table corrupt"))
     )
     with pytest.raises(RuntimeError, match="page table corrupt"):
-        engine._allocate_gpu_kv_two_page_buffer(ctx, [1])
+        engine._allocate_gpu_kv_for_decode(ctx, [1])
 
 
 # --------------------------------------------------------------------------- #
@@ -2577,7 +2576,7 @@ def vote_context(
             rank=rank, world_size=world_size, local_rank=local_rank,
             local_world_size=2, rank_ctx=SimpleNamespace(node_id=node_id),
             attn_tp_size=1, device="cpu", page_size=PAGE,
-            decision_interval=1, enable_prefix_cache=False,
+            enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(pool=None, seq_table=None, trajectories=None),
@@ -2827,7 +2826,7 @@ def plan_context(sequences, *, prefix_states=None, prefix_cache=False):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=PAGE, decision_interval=1,
+            page_size=PAGE,
             enable_prefix_cache=prefix_cache,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
@@ -2918,7 +2917,7 @@ def hold_context(sequences, rows, *, gpu_mgr=None, resident=None, rank=0):
         facts=RankFacts(
             rank=rank, world_size=2, local_rank=0, local_world_size=2,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=PAGE, decision_interval=1, enable_prefix_cache=False,
+            page_size=PAGE, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -3041,7 +3040,7 @@ def load_new_context(sequences, rows, *, by_status=(), gpu_mgr=None):
         facts=RankFacts(
             rank=0, world_size=1, local_rank=0, local_world_size=1,
             rank_ctx=SimpleNamespace(node_id=0), attn_tp_size=1, device="cpu",
-            page_size=PAGE, decision_interval=1, enable_prefix_cache=False,
+            page_size=PAGE, enable_prefix_cache=False,
             enable_host_kv_eviction=False, host_kv_chunk_size=1,
         ),
         sched=SchedulingState(
@@ -3065,7 +3064,7 @@ def load_new_context(sequences, rows, *, by_status=(), gpu_mgr=None):
 def test_load_new_without_a_new_uuid_returns_the_batch_untouched(monkeypatch):
     engine, _, events = d65(monkeypatch)
     stamped = []
-    engine._allocate_gpu_kv_two_page_buffer = lambda *a, **k: (
+    engine._allocate_gpu_kv_for_decode = lambda *a, **k: (
         events.append("allocate") or True
     )
     ctx = load_new_context({}, {"u0": 1}, by_status=(
@@ -3095,7 +3094,7 @@ def test_load_new_stamps_selects_votes_transitions_then_rebuilds(monkeypatch):
         sequences, {"u0": 1, "u1": 2},
         by_status=((SequenceStatus.ON_HOLD, ["cand"]),), gpu_mgr=gpu_mgr,
     )
-    engine._allocate_gpu_kv_two_page_buffer = (
+    engine._allocate_gpu_kv_for_decode = (
         lambda c, rows, load_from_host, collective_preflight: events.append(
             ("allocate", c is ctx, list(rows), load_from_host,
              collective_preflight)
@@ -3124,7 +3123,7 @@ def test_load_new_raises_when_the_collective_preflight_refuses(monkeypatch):
     engine, _, events = d65(monkeypatch)
     sequences = {"u1": SimpleNamespace(uuid="u1", global_idx=11)}
     ctx = load_new_context(sequences, {"u1": 2})
-    engine._allocate_gpu_kv_two_page_buffer = lambda *a, **k: False
+    engine._allocate_gpu_kv_for_decode = lambda *a, **k: False
     with pytest.raises(RuntimeError, match="collective GPU KV load preflight"):
         engine._try_load_new_sequences(
             ctx, [], [],
@@ -3192,3 +3191,30 @@ def test_rebuild_page_table_for_batch_covers_empty_filter_and_rebuild(monkeypatc
     )
     assert events[0][0] == "error"
     assert events[1:] == [("bind", []), "clear"]
+
+
+def test_hold_delegator_injects_its_collaborators(monkeypatch):
+    from unittest.mock import Mock
+
+    from batchgen.worker import decode_engine
+    from tests.worker.test_decode_round_deps import make_deps
+    deps = make_deps(
+        kv_engine=Mock(), kv_state=Mock(host_kv_page_stats=None),
+        decode_state=Mock(cumulative_decode_iterations=0, cumulative_decode_boundaries=0),
+        async_dma=Mock(require_retired_offloads=lambda **kw: 0),
+    )
+    decode_engine.decide_after_page_boundary(
+        deps, watermark_triggered=True, timing=None, decode_uuids=["u0"], batch=[0],
+        pending_async_task=None, pending_load_uuids=[], pending_load_local=[],
+        pending_load_global=[], gpu_manager=None, force_host_boundary=False,
+        new_tokens=None, global_batch_size=1,
+    )
+    hold = deps.kv_engine._put_sequences_on_hold
+    hold.assert_called_once()
+    assert hold.call_args.args == (deps.phase_ctx, ["u0"])
+    sync = hold.call_args.kwargs["_sync_sequence_metadata"]
+    sync_metadata = Mock()
+    monkeypatch.setattr(decode_engine, "sync_decode_sequence_metadata", sync_metadata)
+    deadline, shutdown = Mock(), Mock()
+    sync(["u0"], deadline_check=deadline, shutdown_probe=shutdown)
+    sync_metadata.assert_called_once_with(deps, ["u0"], deadline_check=deadline, shutdown_probe=shutdown)

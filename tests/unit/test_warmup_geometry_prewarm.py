@@ -18,13 +18,14 @@ Covers, through the real sources (ast-lifted, never re-implemented):
 """
 
 import ast
+import functools
 import pathlib
 from types import SimpleNamespace
 
 import pytest
 
-from batchgen_kernels import post_readiness
 from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen_kernels import post_readiness
 from tests.worker.worker_fakes import make_graph_state
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -68,7 +69,7 @@ def _worker_methods():
         WORKER, "BatchGenWorker",
         ["_capture_startup_decode_graphs", "_prewarm_startup_decode_jit",
          "_prewarm_decode_jit", "arm_late_compile_guard_at_readiness"],
-        {"post_readiness": post_readiness},
+        {"functools": functools, "post_readiness": post_readiness},
     )
 
 
@@ -237,8 +238,9 @@ def test_glm5_prewarm_adopts_the_handed_down_bucket_ladder():
     assert psm.decode_graph_buckets == [1, 2, 8]
     assert runs == [(PHASE_GEOMETRY, "gpu-manager")]
 
-    # No manager: nothing runs, the recorded ladder is untouched.
-    methods["prewarm_decode_graphs"](psm, None, decode_buckets=(4,))
+    # CUDA prewarm requires the KV manager before accepting a new ladder.
+    with pytest.raises(RuntimeError, match="requires a bound GPU KV manager"):
+        methods["prewarm_decode_graphs"](psm, None, decode_buckets=(4,))
     assert psm.decode_graph_buckets == [1, 2, 8]
     assert runs == [(PHASE_GEOMETRY, "gpu-manager")]
 

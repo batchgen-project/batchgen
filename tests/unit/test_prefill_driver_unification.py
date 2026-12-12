@@ -74,8 +74,9 @@ def test_the_model_pass_is_the_only_decoder_layer_driver():
         for name, fn in _engine_functions().items()
     }
     with_layers = sorted(name for name, calls in drivers.items() if calls)
-    assert with_layers == ["_prefill_model_pass"]
-    assert len(drivers["_prefill_model_pass"]) == 2
+    assert with_layers == ["_run_prefill_model_pass"]
+    assert len(_calls_of(_engine_functions()["_prefill_model_pass"], "_run_prefill_model_pass")) == 1
+    assert len(drivers["_run_prefill_model_pass"]) == 2
 
 
 @pytest.mark.parametrize("driver", ["prefill_prepacked", "_prefill_prepacked_pool"])
@@ -90,7 +91,8 @@ def test_each_driver_calls_the_pass_exactly_once_and_keeps_no_epilogue(driver):
         for n in ast.walk(fn)
         if isinstance(n, ast.Attribute) and n.attr == "lm_head"
     ]
-    assert _calls_of(fn, "select_tokens")
+    assert _calls_of(fn, "_select_prefill_tokens")
+    assert _calls_of(_engine_functions()["_select_prefill_tokens"], "_select_tokens")
 
 
 def test_the_drivers_hand_the_pass_their_own_seams():
@@ -101,11 +103,13 @@ def test_the_drivers_hand_the_pass_their_own_seams():
     pool_kwargs = {kw.arg: ast.unparse(kw.value) for kw in pool.keywords}
 
     assert prepacked_kwargs == {
+        None: "capture_kwargs",
         "lmhead_fp32": "_lmhead_fp32",
         "trace": "unpooled_trace",
         "layer_probe": "_memprof_probe",
     }
     assert pool_kwargs == {
+        None: "capture_kwargs",
         "lmhead_fp32": "False",
         "trace": "epilogue_trace",
     }
@@ -398,5 +402,7 @@ def test_norming_the_gathered_rows_equals_gathering_the_normed_rows(dtype):
 def test_the_engine_model_pass_takes_direct_inputs_without_context_or_worker():
     fn = _engine_functions()["_prefill_model_pass"]
     assert [a.arg for a in fn.args.args] == ["self", "input_ids", "tail_rows"]
-    assert [a.arg for a in fn.args.kwonlyargs] == ["lmhead_fp32", "trace", "layer_probe"]
-    assert _calls_of(fn, "_record_unsharded_epilogue_gather")
+    assert [a.arg for a in fn.args.kwonlyargs] == [
+        "capture_spec_prefill", "lmhead_fp32", "trace", "layer_probe", "capture_rows",
+    ]
+    assert _calls_of(_engine_functions()["_run_prefill_model_pass"], "_record_unsharded_epilogue_gather")

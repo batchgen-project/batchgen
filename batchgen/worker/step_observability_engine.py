@@ -22,6 +22,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.config.graph_span_policy",
         "batchgen.worker.admission.context",
+        "batchgen.eventlog.process",
         "batchgen.worker.prefix_reuse_state",
     ),
     "reads": (
@@ -62,7 +63,6 @@ from batchgen.worker.prefix_reuse_state import (
     emit_prefix_cache_metric_for_ctx,
     prefix_host_resource_fields_for_ctx,
 )
-
 
 # Seconds between two "step exceeds the captured span" warnings. The condition
 # holds for every step of a long sequence, so it is logged at a rate a human

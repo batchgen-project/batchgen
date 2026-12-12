@@ -21,11 +21,10 @@ What is pinned here:
   host-decided path contains no `_local_scalar_dense` / `item` /
   `is_nonzero` / `nonzero` / `masked_select` / `multinomial`, and no
   gather/scatter with a boolean index. The same trace of the reference path
-  is the negative control that proves the detector sees those ops. Syncs that
-  live inside the sampled path proper (the boolean index_put_ in the top-k /
-  top-p filters) are out of scope here and are enumerated explicitly, so a new
-  one cannot slip in unseen. The sync-free one-sample draw that replaced
-  `torch.multinomial` is pinned in `test_sampling_draw_sync_free.py`.
+  is the negative control that proves the detector sees those ops. The top-k /
+  top-p filters must also use zero boolean-index operations. The sync-free
+  one-sample draw that replaced `torch.multinomial` is pinned in
+  `test_sampling_draw_sync_free.py`.
 * **Rebuild correctness** -- across composition changes the residency
   republishes the row partition and its device index tensors, keeps them in
   its resident buffers (no per-step allocation), and the tokens stay equal to
@@ -88,11 +87,13 @@ def _tensors(name):
     )
 
 
-def _decisions(temps, top_ps, top_ks, dtype, device="cpu"):
-    """Decisions taken on the cast values, exactly as the residency does."""
+def _decisions(temps, top_ps, top_ks, device="cpu"):
+    """Decisions taken on FP32 host parameters, exactly as residency does."""
     return attach_row_index(
         host_decisions_from_cast(
-            temps.to(dtype).tolist(), top_ps.to(dtype).tolist(), top_ks.tolist()
+            temps.to(torch.float32).tolist(),
+            top_ps.to(torch.float32).tolist(),
+            top_ks.tolist(),
         ),
         device,
     )
@@ -107,7 +108,7 @@ def _decisions(temps, top_ps, top_ks, dtype, device="cpu"):
 def test_the_host_split_returns_the_reference_tokens(name, dtype):
     temps, top_ps, top_ks = _tensors(name)
     logits = _logits(temps.numel(), dtype)
-    decisions = _decisions(temps, top_ps, top_ks, dtype)
+    decisions = _decisions(temps, top_ps, top_ks)
     for trial in range(8):
         torch.manual_seed(SEED + trial)
         expected = sample_tokens(logits, temperature=temps, top_p=top_ps, top_k=top_ks)
@@ -127,18 +128,19 @@ def test_the_host_split_returns_the_reference_tokens(name, dtype):
         )
 
 
-def test_a_cast_that_makes_every_row_greedy_is_the_reference_argmax():
-    """bf16 rounds a tiny positive temperature to 0, so the cast decision is
-    all-greedy while the fp32 values are not -- the residency still calls
-    `sample_tokens`, and the uniform (unsplit) greedy branch must be the
-    reference argmax.
+def test_tiny_fp32_temperatures_stay_sampled_with_bf16_logits():
+    """FP32 temperatures stay positive even when bf16 would round them to 0.
+
+    Scaling by these tiny values overflows, so the sampled path's invalid-row
+    fallback must still agree with the reference argmax.
     """
     temps = torch.tensor([1e-45, 1e-45, 1e-45])
     top_ps = torch.ones(3)
     top_ks = torch.zeros(3, dtype=torch.int64)
     logits = _logits(3, torch.bfloat16)
-    decisions = _decisions(temps, top_ps, top_ks, torch.bfloat16)
-    assert decisions.any_greedy and not decisions.any_sampling
+    decisions = _decisions(temps, top_ps, top_ks)
+    assert decisions.any_sampling and not decisions.any_greedy
+    assert decisions.sampling_rows == (0, 1, 2)
     expected = sample_tokens(logits, temperature=temps, top_p=top_ps, top_k=top_ks)
     got = sample_tokens(
         logits, temperature=temps, top_p=top_ps, top_k=top_ks, host_decisions=decisions
@@ -153,7 +155,7 @@ def test_a_bad_row_in_a_mixed_batch_falls_back_inside_the_sampled_half():
     top_ks = torch.zeros(5, dtype=torch.int64)
     logits = _logits(5)
     logits[3] = float("nan")
-    decisions = _decisions(temps, top_ps, top_ks, logits.dtype)
+    decisions = _decisions(temps, top_ps, top_ks)
     counter = torch.zeros((), dtype=torch.int64)
     torch.manual_seed(SEED)
     got = sample_tokens(
@@ -176,7 +178,7 @@ def test_the_aliasing_invariant_holds_on_the_unsplit_path():
     temps, top_ps, top_ks = _tensors("all_sampled_per_row")
     logits = _logits(temps.numel())
     before = [t.clone() for t in (logits, temps, top_ps, top_ks)]
-    decisions = _decisions(temps, top_ps, top_ks, logits.dtype)
+    decisions = _decisions(temps, top_ps, top_ks)
     torch.manual_seed(SEED)
     sample_tokens(
         logits, temperature=temps, top_p=top_ps, top_k=top_ks, host_decisions=decisions
@@ -237,7 +239,7 @@ class _OpTrace(TorchDispatchMode):
 def _trace(name, host):
     temps, top_ps, top_ks = _tensors(name)
     logits = _logits(temps.numel())
-    decisions = _decisions(temps, top_ps, top_ks, logits.dtype) if host else None
+    decisions = _decisions(temps, top_ps, top_ks) if host else None
     trace = _OpTrace()
     torch.manual_seed(SEED)
     with trace:
@@ -251,20 +253,16 @@ def _trace(name, host):
     return trace
 
 
-#: Syncs that live inside the sampled path proper and are deliberately out of
-#: scope for the split: the boolean index_put_ in the top-k filter
-#: (`effective_k[effective_k <= 0] = V`, `sorted_logits[topk_mask] = -inf`)
-#: and in the top-p filter (`sorted_mask[no_filter...] = False`).
-#: `torch.multinomial` is gone from this path (SAMPLED_DRAW_SYNC_FREE), so it
-#: must not appear here.
+#: Every composition must remain free of host-sync operations, including
+#: boolean indexing in the top-k/top-p filters and `torch.multinomial`.
 _KNOWN_SAMPLED_PATH_SYNCS = {
     "all_greedy": [],
     "m1_all_sampled": [],
     "mixed": [],
     "single_greedy_row_in_sampled_batch": [],
     "single_sampled_row_in_greedy_batch": [],
-    "all_sampled_per_row": ["aten.index_put_.default[bool-index]"] * 3,
-    "mixed_filters": ["aten.index_put_.default[bool-index]"] * 3,
+    "all_sampled_per_row": [],
+    "mixed_filters": [],
 }
 
 
@@ -326,16 +324,16 @@ def _seqs(temps, tag):
     return [_Seq(f"{tag}-{i}", {"temperature": t}) for i, t in enumerate(temps)]
 
 
-def _expected_rows(temps, dtype):
-    cast = torch.tensor(temps, dtype=torch.float32).to(dtype).tolist()
-    greedy = tuple(i for i, t in enumerate(cast) if t <= 0)
-    sampled = tuple(i for i, t in enumerate(cast) if t > 0)
+def _expected_rows(temps):
+    fp32 = torch.tensor(temps, dtype=torch.float32).tolist()
+    greedy = tuple(i for i, t in enumerate(fp32) if t <= 0)
+    sampled = tuple(i for i, t in enumerate(fp32) if t > 0)
     return greedy, sampled
 
 
 #: Successive row sets one decode round can see: same-length pattern change,
-#: mixed -> uniform -> mixed, a grow past capacity, and a bf16 cast that flips
-#: rows to greedy.
+#: mixed -> uniform -> mixed, a grow past capacity, and bf16 logits whose
+#: tiny FP32 temperatures must stay sampled.
 _SCHEDULE = [
     ([0.0, 1.0, 0.0, 1.0], torch.float32),
     ([1.0, 0.0, 1.0, 0.0], torch.float32),
@@ -353,6 +351,11 @@ def test_composition_changes_rebuild_the_split_and_keep_tokens_exact():
         seqs = _seqs(temps, f"c{step}")
         rows = list(range(len(seqs)))
         logits = _logits(len(seqs), dtype, seed=step)
+        # Keep scaled probabilities valid even for tiny positive temperatures:
+        # the maximum stays zero while other logits may become negative inf.
+        # Invalid-row fallback is tested separately; its reference path compacts
+        # valid rows and therefore consumes random draws at different positions.
+        logits = logits - logits.amax(dim=-1, keepdim=True)
         plan = residency.plan(
             seqs, logits=logits, membership_epoch=step, row_epoch=0, batch_rows=rows
         )
@@ -364,7 +367,8 @@ def test_composition_changes_rebuild_the_split_and_keep_tokens_exact():
             continue
 
         decisions = plan.decisions
-        greedy, sampled = _expected_rows(temps, dtype)
+        assert plan.temps.dtype == plan.top_ps.dtype == torch.float32
+        greedy, sampled = _expected_rows(temps)
         assert (decisions.greedy_rows, decisions.sampling_rows) == (greedy, sampled)
         if decisions.mixed:
             assert decisions.greedy_index.tolist() == list(greedy)

@@ -16,63 +16,6 @@ from batchgen.worker.decode_engine import (
 )
 from tests.worker.test_decode_round_deps import make_deps
 
-_BEFORE_DISPATCH = """
-if _pending_step is not None:
-    _finish = finish_deferred_decode_step(
-        deps, _pending_step, _readback_ring, overlapped=False
-    )
-    _pending_step = None
-    if _finish != _DECODE_WAIT_COMPLETED:
-        handle_decode_cohort_shutdown(deps, pending_async_task)
-        return decode_uuids, batch
-    if _bad_rows_drain_due:
-        _bad_rows_drain_due = False
-        deps.obs._warn_sampling_bad_rows(_sampling_residency)
-last_boundary = local_iteration
-force_host_boundary = False
-outlet = deps.completion_outlet
-"""
-
-_DISPATCH_THROUGH_REBIND = """
-(decode_uuids, batch,
- pending_async_task, pending_load_uuids,
- pending_load_local, pending_load_global,
- timing, watermark_triggered) = deps.boundary_executor.page_boundary_fast(
-    deps.phase_ctx, decode_uuids, batch, gpu_manager,
-    pending_async_task, pending_load_uuids, pending_load_local, pending_load_global,
-    timing=deps.boundary_timing_factory(),
-    dispatch_page_boundary=dispatch_page_boundary,
-    kv_engine=deps.kv_engine,
-    decode_state=deps.decode_state,
-    kv_state=deps.kv_state,
-    async_dma=deps.async_dma,
-    rank_sync=deps.rank_sync,
-    phase_runtime=deps.phase_runtime,
-    boundary_planner=deps.boundary_planner.BoundaryPlanner(),
-    boundary_executor=deps.boundary_executor.BoundaryExecutor(),
-    completion=deps.boundary_executor.CompletionIO(
-        gather_completed_tokens=outlet.gather_completed_tokens,
-        report_completion=outlet.report_completion,
-    ),
-    is_sequence_completed=lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq),
-    query_book=deps.query_book,
-    phase_state=deps.phase_state_mod,
-    attn_wrapper=deps.attn_wrapper,
-    enable_decode_preemption=deps.enable_decode_preemption,
-    host_kv_watermark=deps.host_kv_watermark,
-    require_decode_tokens_read=lambda where: require_decode_tokens_read(deps, where),
-    wait_pending_kv_append_tasks=lambda **kwargs: deps.kv_engine._wait_pending_kv_append_tasks(
-        deps.phase_ctx, async_dma=deps.async_dma, **kwargs
-    ).num_tasks,
-    finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps),
-)
-deps.seq_table.bump_row_epoch()
-deps.decode_state.record_boundary_timing(timing.total_ms)
-_page_table_verified_this_batch = False
-_follow_up_out = verify_boundary_page_table(deps, batch=batch, gpu_manager=gpu_manager)
-_page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
-"""
-
 _VERIFIER_BODY = """
 if batch and gpu_manager and gpu_manager.is_initialized:
     post_boundary_slot_order = gpu_manager.page_table_slot_order
@@ -94,72 +37,26 @@ def _boundary(tree):
         node for node in loop.body
         if isinstance(node, ast.If)
         and ast.unparse(node.test)
-        == "force_host_boundary or local_iteration - last_boundary >= deps.decision_interval"
+        == "_resolution.commit.action_flags & STEP_BOUNDARY_ACTIONS"
     ]
     return run, boundary
 
 
 def _assert_caller_order(tree):
     run, boundary = _boundary(tree)
-    dispatch = [
-        node for node in ast.walk(run)
-        if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "deps.boundary_executor.page_boundary_fast"
-    ]
-    verifier = [
-        node for node in ast.walk(run)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "verify_boundary_page_table"
-    ]
-    mapper_refs = [
-        node for node in ast.walk(run)
-        if isinstance(node, ast.Name)
-        and node.id == "local_indices_to_global_seq_ids_for_round"
-    ]
-    assert len(dispatch) == 1
-    assert len(verifier) == 1
-
-    before_dispatch = ast.parse(_BEFORE_DISPATCH).body
-    through_rebind = ast.parse(_DISPATCH_THROUGH_REBIND).body
-    assert [ast.dump(node) for node in boundary.body[:len(before_dispatch)]] == [
-        ast.dump(node) for node in before_dispatch
-    ]
-    start = len(before_dispatch)
-    end = start + len(through_rebind)
-    assert [ast.dump(node) for node in boundary.body[start:end]] == [
-        ast.dump(node) for node in through_rebind
-    ]
-    assert boundary.body[start].value is dispatch[0]
-    assert boundary.body[end - 2].value is verifier[0]
-    assert not mapper_refs
-    (decision,) = [
-        node for node in ast.walk(run)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "decide_after_page_boundary"
-    ]
-    assert ast.unparse(boundary.body[end].targets[0]) == "_decision"
-    assert boundary.body[end].value is decision
-    assert [ast.unparse(arg) for arg in decision.args] == ["deps"]
-    assert {keyword.arg: ast.unparse(keyword.value) for keyword in decision.keywords} == {
-        "watermark_triggered": "watermark_triggered",
-        "timing": "timing",
-        "decode_uuids": "decode_uuids",
-        "batch": "batch",
-        "pending_async_task": "pending_async_task",
-        "pending_load_uuids": "pending_load_uuids",
-        "pending_load_local": "pending_load_local",
-        "pending_load_global": "pending_load_global",
-        "gpu_manager": "gpu_manager",
-        "force_host_boundary": "force_host_boundary",
-        "new_tokens": "new_tokens",
-        "global_batch_size": "global_batch_size",
-    }
-    (helper,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name == "decide_after_page_boundary"]
-    watermark = next(node for node in helper.body if isinstance(node, ast.If))
-    assert isinstance(watermark, ast.If)
-    assert ast.unparse(watermark.test) == "watermark_triggered"
-    assert ast.unparse(watermark.body[0]) == (
-        "num_waited = wait_pending_kv_append_tasks(deps, sync_distributed_errors=True)"
-    )
+    calls = sorted((n for n in ast.walk(boundary) if isinstance(n, ast.Call)), key=lambda n: n.lineno)
+    names = [ast.unparse(n.func) for n in calls]
+    order = ["finish_deferred_decode_step", "step_control.deliver", "step_control.begin_boundary_fence",
+             "step_control.poll_boundary_fence", "step_control.flush_completions", "async_dma.require_retired_offloads",
+             "deps.boundary_executor.page_boundary_fast", "deps.seq_table.bump_row_epoch",
+             "deps.decode_state.record_boundary_timing", "verify_boundary_page_table",
+             "decide_after_page_boundary", "step_control.bind"]
+    assert [name for name in names if name in order] == order
+    for name in ("deps.boundary_executor.page_boundary_fast", "decide_after_page_boundary"):
+        call = calls[names.index(name)]
+        hooks = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+        assert hooks["deadline_check"] == "_check_step_wait_deadline"
+        assert hooks["shutdown_probe"] == "deps.rank_sync._cohort_shutdown_requested"
 
 
 def _engine_tree():
@@ -320,7 +217,7 @@ class _BoundaryWorker:
         self.sampling = object()
         self.initial_uuids = ["old"]
         self.initial_batch = [1]
-        self.task = object()
+        self.task = Mock(done=lambda: True)
         self.load_lists = (["load"], [7], [70])
         self.new_uuids = ["new"]
         self.new_batch = [2]
@@ -403,6 +300,13 @@ def execute(self, gpu_manager, deps):
     _pending_step, _readback_ring = self.pending, self.ring
     _sampling_residency, _bad_rows_drain_due = self.sampling, True
     local_iteration, last_boundary, force_host_boundary = 2, 1, True
+    _step_timer = step_control = Mock()
+    _control_sequences = _step_split = None
+    _check_step_wait_deadline = getattr(self, "deadline", None)
+    _resolution = Mock()
+    _resolution.commit.action_flags = STEP_BOUNDARY_ACTIONS
+    async_dma = Mock()
+    async_dma.has_pending_offload_slots.return_value = False
     while decode_uuids:
         pass
         raise AssertionError("expected the watermark branch to exit the loop")
@@ -428,7 +332,8 @@ def execute(self, gpu_manager, deps):
 
     deps = make_deps(
         rank_ctx=SimpleNamespace(rank=worker.rank),
-        decision_interval=1,
+        rank_sync=SimpleNamespace(_cohort_shutdown_requested=getattr(worker, "_cohort_shutdown_requested", None)),
+        async_dma=SimpleNamespace(require_retired_offloads=lambda **kw: worker._wait_pending_kv_append_tasks(sync_distributed_errors=True)),
         admission_queue=getattr(worker, "_admission_queue", None),
         global_batch=getattr(worker, "global_batch", None),
         decode_state=worker.decode_state,
@@ -444,13 +349,13 @@ def execute(self, gpu_manager, deps):
                     sync_distributed_errors=kw["sync_distributed_errors"]
                 )
             ),
-            _put_sequences_on_hold=lambda ctx, uuids, **kw: worker._put_sequences_on_hold(uuids),
+            _put_sequences_on_hold=lambda ctx, uuids, **kw: worker._put_sequences_on_hold(uuids, **{k: v for k, v in kw.items() if k != "_sync_sequence_metadata"}),
         ),
     )
     scope = dict(
-        vars(decode_engine),
+        vars(decode_engine), Mock=Mock, STEP_BOUNDARY_ACTIONS=1,
         finish_deferred_decode_step=(
-            lambda deps, step, ring, *, overlapped:
+            lambda deps, step, ring, *, overlapped, deadline_check:
             worker._finish_deferred_decode_step(step, ring, overlapped=overlapped)
         ),
         handle_decode_cohort_shutdown=handle_shutdown,
@@ -543,3 +448,31 @@ def test_boundary_wiring_preserves_dispatch_and_shutdown_order():
     uuids, batch = result
     assert uuids is worker.initial_uuids and batch is worker.initial_batch
     assert worker.events == ["drain", ("_cohort_shutdown_observed", True), "quiesce"]
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_post_boundary_abort_reaches_live_worker_handler(shutdown):
+    from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
+    worker = _BoundaryWorker(completed=True, failure=None)
+    worker._admission_queue = None
+    worker.deadline = Mock()
+    worker._cohort_shutdown_requested = Mock(return_value=False)
+    for name in ("_integrate_pending_async_load", "_poll_admissions", "_rebuild_page_table_for_batch",
+                 "_sync_decode_moe_rank_counts", "_rebuild_input_tokens", "_host_capacity_due_all_ranks"):
+        setattr(worker, name, Mock(side_effect=AssertionError("unexpected callback")))
+    error = BoundedCollectiveShutdown("hold") if shutdown else TimeoutError("hold")
+    worker._put_sequences_on_hold = Mock(side_effect=error)
+    worker._quiesce_decode_for_cohort_shutdown = Mock()
+    if shutdown:
+        assert _execute_boundary(worker) == (worker.new_uuids, worker.new_batch)
+        assert worker._cohort_shutdown_observed is True
+        worker._quiesce_decode_for_cohort_shutdown.assert_called_once_with(None)
+    else:
+        with pytest.raises(TimeoutError) as raised:
+            _execute_boundary(worker)
+        assert raised.value is error
+        assert worker._cohort_shutdown_observed is False
+        worker._quiesce_decode_for_cohort_shutdown.assert_not_called()
+    hooks = worker._put_sequences_on_hold.call_args.kwargs
+    assert callable(hooks["deadline_check"])
+    assert hooks["shutdown_probe"] == worker._cohort_shutdown_requested

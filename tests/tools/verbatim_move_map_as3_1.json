@@ -26,7 +26,6 @@
     "self.rank_ctx": "ctx.facts.rank_ctx",
     "self.torch_device": "ctx.facts.device",
     "self.PAGE_SIZE": "ctx.facts.page_size",
-    "self.DECISION_INTERVAL": "ctx.facts.decision_interval",
     "self.enable_prefix_cache": "ctx.facts.enable_prefix_cache",
     "self.enable_host_kv_eviction": "ctx.facts.enable_host_kv_eviction",
     "self.host_kv_chunk_size": "ctx.facts.host_kv_chunk_size",

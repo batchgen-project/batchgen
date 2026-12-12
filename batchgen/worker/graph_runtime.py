@@ -50,6 +50,7 @@ MODULE_CONTRACT = {
         "batchgen.cuda_graph.adapter",
         "batchgen.cuda_graph.buckets",
         "batchgen.cuda_graph.compare",
+        "batchgen.eventlog.process",
         "batchgen.worker.decode_state",
         "batchgen_kernels.post_readiness",
     ),
@@ -80,7 +81,11 @@ import torch
 import torch.distributed as dist
 
 from batchgen.cuda_graph.adapter import CaptureSetupContext
-from batchgen.cuda_graph.buckets import check_decode_width_within_buckets, decode_graph_bucket_sizes
+from batchgen.cuda_graph.buckets import (
+    check_decode_width_within_buckets,
+    decode_graph_bucket_sizes,
+)
+from batchgen.eventlog import process as eventlog_process
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
 from batchgen.worker.decode_state import DecodeRuntimeState
 
@@ -187,10 +192,12 @@ class GraphRuntime:
                     "batchgen.cuda_graph.adapter.ModelCudaGraphAdapter "
                     "instead of duck-typing it."
                 )
-            logging.info(
-                "Cuda-graph adapter discovered: %s (advertises %s)",
-                type(self.cuda_graph_adapter).__name__,
-                [m.value for m in self.cuda_graph_adapter.advertised_modes()],
+            name = type(self.cuda_graph_adapter).__name__
+            modes = str([m.value for m in self.cuda_graph_adapter.advertised_modes()])
+            eventlog_process.emit_or_defer_startup_log(
+                lambda name=name, modes=modes: logging.info(
+                    "Cuda-graph adapter discovered: %s (advertises %s)", name, modes,
+                )
             )
 
     def has_stale_whole_model_graph(self) -> bool:
@@ -354,11 +361,11 @@ class GraphRuntime:
             )
 
     def prewarm_decode_jit(
-        self, *, prewarm: Callable[..., None], requested: Callable[[], bool],
+        self, *, prewarm: Callable[..., Optional[bool]], requested: Callable[[], bool],
         bucket_sizes: Callable[[], list[int]], gpu_manager: Any,
-    ) -> None:
+    ) -> Optional[bool]:
         buckets = bucket_sizes() if requested() else None
-        prewarm(gpu_manager, decode_buckets=buckets)
+        return prewarm(gpu_manager, decode_buckets=buckets)
 
     def warmup_cuda_graphs(
         self, *, args: Any, engine_config: Any, rank: int, model_name: str, torch_device: Any,
@@ -537,13 +544,15 @@ class GraphRuntime:
         decode_width = max_decode_rank_bsz()
         check_decode_width_within_buckets(decode_width, bucket_sizes)
         if not self.decode_graph_ladder_logged:
-            logging.info(
-                "CUDA graph bucket sizes: %s (decode_width=%d, "
-                "--cuda-graph-max-bucket-size=%d, --cuda-graph-num-buckets=%d)",
-                bucket_sizes,
-                decode_width,
-                int(args.cuda_graph_max_bucket_size),
-                int(args.cuda_graph_num_buckets),
+            log_args = (
+                str(bucket_sizes), decode_width,
+                int(args.cuda_graph_max_bucket_size), int(args.cuda_graph_num_buckets),
+            )
+            eventlog_process.emit_or_defer_startup_log(
+                lambda log_args=log_args: logging.info(
+                    "CUDA graph bucket sizes: %s (decode_width=%d, "
+                    "--cuda-graph-max-bucket-size=%d, --cuda-graph-num-buckets=%d)", *log_args,
+                )
             )
             self.decode_graph_ladder_logged = True
 
@@ -554,9 +563,10 @@ class GraphRuntime:
                 release_stale_graph_state is not None
                 and self.has_stale_whole_model_graph()
             ):
-                logging.info(
-                    "Rank %s: releasing stale CUDA graph before configure-time capture",
-                    rank,
+                eventlog_process.emit_or_defer_startup_log(
+                    lambda rank=rank: logging.info(
+                        "Rank %s: releasing stale CUDA graph before configure-time capture", rank,
+                    )
                 )
                 release_stale_graph_state(empty_cuda_cache=empty_cuda_cache)
 
@@ -668,12 +678,11 @@ class GraphRuntime:
                 raise
             self.criticality_probe = None
             self.criticality_probe_recapture = False
-            logging.error(
-                "Rank %s: CUDA graph capture for bucket BS=%s ran out of memory; "
-                "using eager decode: %s",
-                rank,
-                current_bucket,
-                exc,
+            eventlog_process.emit_or_defer_startup_log(
+                lambda rank=rank, bucket=current_bucket, reason=str(exc): logging.error(
+                    "Rank %s: CUDA graph capture for bucket BS=%s ran out of memory; "
+                    "using eager decode: %s", rank, bucket, reason,
+                )
             )
             return
 

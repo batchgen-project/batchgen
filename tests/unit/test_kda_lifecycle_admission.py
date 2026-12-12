@@ -18,7 +18,6 @@ from batchgen.worker.prefill import (
 )
 
 _PAGE = 64
-_BUF = 2
 _GPN = 8
 RECORD_PAGES = 256  # Kimi-K3 at U=8 on the H200 profile; any constant works
 
@@ -45,7 +44,7 @@ def _req(candidates, per_node_free, *, kda_record_pages=0):
         chunk_size=128,
         num_nodes=len(per_node_free),
         gpus_per_node=_GPN,
-        initial_gpu_page_buffer=_BUF,
+
         kda_record_pages=kda_record_pages,
     )
 
@@ -56,7 +55,6 @@ def _kv_pages(prompt=100):
         kv_token_budget=100000,
         page_size=_PAGE,
         chunk_size=128,
-        initial_gpu_page_buffer=_BUF,
     )
     return pages
 

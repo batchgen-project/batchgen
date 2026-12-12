@@ -13,6 +13,7 @@ MODULE_CONTRACT = {
     ),
     "state_lifetime": "process",
     "owned_mutable_state": (
+        "PrefixReuseState.tap_store",
         "PrefixReuseState.prefix_sequence_states",
         "PrefixReuseState.pool_member_sids",
         "PrefixReuseState.pool_sid_members",
@@ -91,7 +92,8 @@ class PrefixSequenceStateMissingError(KeyError):
 class PrefixReuseState:
     """State owner for prefix reuse; identity resolution stays with callers."""
 
-    def __init__(self, *, rank: int = 0, world_size: int = 1) -> None:
+    def __init__(self, *, rank: int = 0, world_size: int = 1, tap_store=None) -> None:
+        self.tap_store = tap_store
         self.rank = int(rank)
         self.world_size = int(world_size)
         # Edge trigger for the prefix_drain metric: set when the row is
@@ -584,6 +586,10 @@ class PrefixReuseState:
                 prompt_token_ids=prompt_token_ids,
                 page_size_tokens=resolved_runtime.group_specs[0].raw_page_tokens,
                 num_groups=len(resolved_runtime.group_specs),
+                max_cached_tokens=(
+                    [self.tap_store.seed_prefix(uuid, tokens) for uuid, tokens in zip(owned, prompt_token_ids)]
+                    if self.tap_store is not None else None
+                ),
             )
             for uuid, result, attached, compute_cached in zip(
                 owned,

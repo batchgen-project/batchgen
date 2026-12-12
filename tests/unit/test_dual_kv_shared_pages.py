@@ -12,24 +12,60 @@ makes the pools' physical page ids legitimately differ.
 
 from __future__ import annotations
 
+import importlib
+import sys
 import types
+from unittest.mock import patch
 
 import pytest
 import torch
 
-from batchgen.kv_cache import dual_kv_cache_coordinator as KV
-from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
     RankFacts,
     SchedulingState,
 )
-from batchgen.worker.admission.decode_entry import _decode_shared_prefix_credit_enabled
+from batchgen.worker.admission.decode_entry import (
+    _decode_shared_prefix_credit_enabled,
+)
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.trajectory_store import TrajectoryStore
+
+
+def _cpu_coordinators():
+    """Load the real allocators without importing device kernels or the UCX runtime."""
+    import batchgen.kv_cache
+
+    def unexpected_device_call(*args, **kwargs):
+        raise AssertionError("device kernel reached in CPU allocator test")
+
+    kernels = types.ModuleType("batchgen.kv_cache.gpu_kv_kernels")
+    kernels.run_paged_kv_token_update = unexpected_device_call
+    kernels.run_paged_kv_token_update_fused = unexpected_device_call
+    native = types.ModuleType("batchgen.native_loader")
+    native.core_engine = None
+    with patch.dict(vars(batchgen.kv_cache)), patch.dict(
+        sys.modules, {kernels.__name__: kernels, native.__name__: native}
+    ):
+        return (
+            importlib.import_module("batchgen.kv_cache.dual_kv_cache_coordinator"),
+            importlib.import_module("batchgen.kv_cache.dual_host_kv_coordinator"),
+        )
+
+
+KV, HOST = _cpu_coordinators()
+DualHostKVCoordinator = HOST.DualHostKVCoordinator
+
+
+@pytest.fixture(autouse=True)
+def _coordinator_identity(monkeypatch):
+    # KVCapacityEngine imports these types lazily for its isinstance checks.
+    for module in (KV, HOST):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
 
 PAGE_TOKENS = 4
 POOL_PAGES = 16
@@ -619,7 +655,6 @@ class _Worker:
                 attn_tp_size=1,
                 device=torch.device("cpu"),
                 page_size=PAGE_TOKENS,
-                decision_interval=1,
                 enable_prefix_cache=self.enable_prefix_cache,
                 enable_host_kv_eviction=False,
                 host_kv_chunk_size=PAGE_TOKENS,

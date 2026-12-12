@@ -50,6 +50,7 @@ def mirror_group_host_kv(
     adopt_mirrored_trajectory_arenas: Optional[Callable[[dict], None]] = None,
     get_recurrent_record_store: Optional[Callable[[], Any]] = None,
     dist_module: Optional[Any] = None,
+    tap_store: Optional[Any] = None,
 ) -> None:
     """Copy the serve-group leader's host-KV bookkeeping onto its followers.
 
@@ -181,6 +182,7 @@ def mirror_group_host_kv(
             "frontier_arenas": frontier_arenas,
             "frontier_restores": frontier_restores,
             "frontier_sessions": frontier_sessions,
+            "spec_taps": {} if tap_store is None else tap_store.mirror_payload(uuids),
         }
     if payload is None and trajectory:
         gs, _gr, is_ldr = group_geometry
@@ -210,6 +212,8 @@ def mirror_group_host_kv(
             )
         return
     install_host_page_tables(host_views, entry)
+    if tap_store is not None:
+        tap_store.adopt_mirror(entry.get("spec_taps") or {})
     segments = entry.get("segments")
     if (segments is None) != (wave is None):
         raise RuntimeError(

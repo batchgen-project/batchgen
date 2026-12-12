@@ -64,13 +64,13 @@ from batchgen.worker.admission.context import (  # noqa: E402
     SchedulingState,
 )
 from batchgen.worker.admission.decode_entry import DecodeEntry  # noqa: E402
-from batchgen.worker.gpu_residency import GpuResidencySet  # noqa: E402
 from batchgen.worker.admission.plan import (  # noqa: E402
     StatusEdge,
     Transition,
     TransitionPlan,
     apply_or_raise,
 )
+from batchgen.worker.gpu_residency import GpuResidencySet  # noqa: E402
 from batchgen.worker.rank_context import RankContext  # noqa: E402
 from batchgen.worker.sequence_table import SequenceTable  # noqa: E402
 from batchgen.worker.trajectory_store import TrajectoryStore  # noqa: E402
@@ -142,13 +142,14 @@ def _add_seq(pool, table, uuid, global_idx, *, status, req_pages,
              decode_dp_group=None):
     """A real pool row walked to ``status`` whose reservation is ``req_pages``.
 
-    ``get_gpu_pages_for_two_page_buffer`` caps at ``host_pages_allocated``, so
-    setting that scalar pins the candidate's GPU reservation exactly.
+    Place the context at the preceding page end so its next write requires
+    exactly ``req_pages``. Host capacity covers that reservation.
     """
     seq = SequenceEntry(
         uuid=uuid,
         global_idx=global_idx,
-        prompt_length=PAGE,
+        # The exact initial budget follows context length, not host capacity.
+        prompt_length=(req_pages - 1) * PAGE,
         max_decode_length=63 * PAGE,
     )
     pool.add_sequence(seq)
@@ -197,7 +198,6 @@ def _context(monkeypatch, gpu, *, world_size=1, attn_tp_size=1):
         attn_tp_size=attn_tp_size,
         device="cpu",
         page_size=PAGE,
-        decision_interval=8,
         enable_prefix_cache=False,
         enable_host_kv_eviction=False,
         host_kv_chunk_size=PAGE,

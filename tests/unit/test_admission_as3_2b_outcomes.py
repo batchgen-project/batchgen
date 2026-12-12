@@ -39,7 +39,8 @@ class _FakeSeq:
         self.input_ids = torch.tensor([1, 2, 3], dtype=torch.int64)
         self.decoded_tokens = torch.tensor([], dtype=torch.int64)
 
-    def get_gpu_pages_for_two_page_buffer(self) -> int:
+    def get_gpu_pages_for_initial_load(self, *, max_step_tokens, crossing_reserve_pages) -> int:
+        assert (max_step_tokens, crossing_reserve_pages) == (1, 0)
         return 2
 
     def grant_gpu_pages(self, pages: int, *, initial: bool = False) -> None:
@@ -92,7 +93,6 @@ def _make_ctx(pool: _FakePool, seq_table: SequenceTable) -> DecodePhaseContext:
             attn_tp_size=1,
             device=torch.device("cpu"),
             page_size=64,
-            decision_interval=64,
             enable_prefix_cache=False,
             enable_host_kv_eviction=False,
             host_kv_chunk_size=64,

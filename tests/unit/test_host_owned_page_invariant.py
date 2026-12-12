@@ -63,7 +63,6 @@ def _owned_after_admission(*, prompt, max_decode, shared, chunk, buffer):
         kv_token_budget=prompt + max_decode,
         page_size=PAGE,
         chunk_size=chunk,
-        initial_gpu_page_buffer=buffer,
     )
     attached_pages = aligned_prefix_tokens(shared, PAGE) // PAGE
     owned = host_owned_pages_after_sharing(
@@ -159,6 +158,7 @@ def _row(*, owned, growth, completed=False, decoded_length=10):
         "decoded_length": decoded_length,
         "additional_pages_needed": 0,
         "gpu_pages_allocated": 4,
+        "exclusive_gpu_pages": 4,
         "host_pages_allocated": max(owned, 1),
         "host_owned_pages": owned,
         "kda_record_pages": 0,

@@ -30,6 +30,9 @@ MODULE_CONTRACT = {
         "batchgen/worker/graph_runtime.py",
         "batchgen/worker/rank_context.py",
         "batchgen/worker/startup_phases.py",
+        "batchgen.worker.graph_runtime",
+        "batchgen.worker.rank_context",
+        "batchgen.worker.startup_phases",
     ],
     "reads": (
         "graph.release_decode_instance",

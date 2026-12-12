@@ -16,6 +16,10 @@ MODULE_CONTRACT = {
     "state_lifetime": "round",
     "owned_mutable_state": (
         "DecodeRuntimeState.boundary_count",
+        "DecodeRuntimeState.boundary_transport",
+        "DecodeRuntimeState.control_transport",
+        "DecodeRuntimeState.completion_delivery",
+        "DecodeRuntimeState.step_scheduler",
         "DecodeRuntimeState.cumulative_boundary_ms",
         "DecodeRuntimeState.cumulative_decode_boundaries",
         "DecodeRuntimeState.cumulative_decode_iterations",
@@ -67,6 +71,10 @@ class DecodeRuntimeState:
     """
 
     __slots__ = (
+        "boundary_transport",
+        "control_transport",
+        "completion_delivery",
+        "step_scheduler",
         "boundary_count",
         "cumulative_boundary_ms",
         "cumulative_decode_boundaries",
@@ -94,6 +102,10 @@ class DecodeRuntimeState:
     )
 
     def __init__(self) -> None:
+        self.boundary_transport = None
+        self.control_transport = None
+        self.completion_delivery = None
+        self.step_scheduler = None
         # Page-boundary count, for periodic diagnostic logging.
         self.boundary_count: int = 0
         # Cumulative decode counters persist across prefill/decode switches.
@@ -129,6 +141,14 @@ class DecodeRuntimeState:
         # only recorded under deferred token readback.
         self.decode_metadata_staging_event: Optional[Any] = None
         self.decode_profile_capture: Optional[Any] = None
+
+    def bind_step_channels(self, control, boundary, delivery) -> None:
+        self.control_transport = control
+        self.boundary_transport = boundary
+        self.completion_delivery = delivery
+
+    def bind_step_scheduler(self, scheduler) -> None:
+        self.step_scheduler = scheduler
 
     def record_boundary(self, elapsed_ms: float) -> None:
         self.boundary_count += 1

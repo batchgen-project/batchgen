@@ -21,7 +21,6 @@ import numpy as np
 import pytest
 import torch
 
-import batchgen.sequence as _sequence_module
 from batchgen.continuous_batching import AdaptiveChunkSizer
 from batchgen.sequence import SequenceBatch, SequenceEntry
 from batchgen.worker.admission.context import (
@@ -37,7 +36,6 @@ from tests.worker.worker_fakes import make_rank_context
 
 HOST_KV_CHUNK = 8192
 PAGE = SequenceEntry.PAGE_SIZE
-DECISION_INTERVAL = _sequence_module.DECISION_FREQUENCY_PAGES * PAGE
 
 
 class _Sizing:
@@ -73,7 +71,6 @@ class _Sizing:
                 attn_tp_size=1,
                 device=torch.device("cpu"),
                 page_size=PAGE,
-                decision_interval=DECISION_INTERVAL,
                 enable_prefix_cache=False,
                 enable_host_kv_eviction=False,
                 host_kv_chunk_size=HOST_KV_CHUNK,

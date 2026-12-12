@@ -101,13 +101,10 @@ def test_decode_round_observability_direct_params_contract(obs_inputs, actions):
     with pytest.raises(FrozenInstanceError):
         outcome.local_iteration = 1
 
-    assert (outcome.local_iteration, outcome.last_boundary, outcome.global_batch_size) == (0, 0, 4)
+    assert (outcome.local_iteration, outcome.global_batch_size) == (0, 4)
     assert outcome.force_host_boundary is True
     assert outcome.max_batch_size == 3
     assert outcome.page_table_verified_this_batch is True
-    assert outcome.new_tokens_pinned is actions.empty.return_value
-    assert outcome.new_tokens_ready is actions.event.return_value
-    assert outcome.deferred_readback is True
     assert isinstance(outcome.readback_ring, decode_engine.TokenReadbackRing)
     assert outcome.pending_step is None
     assert outcome.bad_rows_drain_due is False
@@ -351,14 +348,10 @@ def test_run_decoupled_gpu_decode_reads_host_kv_page_stats_live_after_boundary(m
     def fake_init_obs(deps, **_kwargs):
         return decode_engine.DecodeRoundObservabilityOutcome(
             local_iteration=0,
-            last_boundary=0,
             global_batch_size=1,
             force_host_boundary=True,
             max_batch_size=1,
             page_table_verified_this_batch=True,
-            new_tokens_pinned=None,
-            new_tokens_ready=None,
-            deferred_readback=False,
             readback_ring=None,
             pending_step=None,
             bad_rows_drain_due=False,
@@ -442,7 +435,15 @@ def test_run_decoupled_gpu_decode_reads_host_kv_page_stats_live_after_boundary(m
         lambda deps, **kw: SimpleNamespace(hkv_last_time=kw["hkv_last_time"]),
     )
 
+    scheduler = Mock()
+    scheduler.poll_commit.return_value.commit.action_flags = 1
+    from batchgen.contracts.decode_step import STEP_BOUNDARY_ACTIONS
+    scheduler.poll_commit.return_value.commit.action_flags = STEP_BOUNDARY_ACTIONS
+    monkeypatch.setattr(decode_engine, "collect_step_control_flags", Mock(return_value=0))
     deps = make_deps(
+        phase_ctx=SimpleNamespace(facts=SimpleNamespace(page_size=64, max_step_tokens=1,
+            crossing_reserve_pages=0, draft_kv_pages_per_seq=0)),
+        scheduler_factory=Mock(return_value=scheduler), create_stepper=Mock(), completion_ctx=SimpleNamespace(model_context_length=8192),
         boundary_executor=executor_mod,
         boundary_planner=planner_mod,
         boundary_timing_factory=timing_factory,
@@ -450,9 +451,10 @@ def test_run_decoupled_gpu_decode_reads_host_kv_page_stats_live_after_boundary(m
         rank_ctx=SimpleNamespace(rank=0, local_rank=0, world_size=1, node_id=0,
                                  decode_group_size=1, owns_host_kv=False),
         torch_device="cpu",
-        decision_interval=16,
         kv_state=live_kv_state,
         decode_state=RecordingDecodeState(
+            control_transport=Mock(), boundary_transport=Mock(), completion_delivery=Mock(),
+            bind_step_scheduler=Mock(),
             cumulative_decode_iterations=0,
             cumulative_decode_boundaries=0,
             cumulative_boundary_ms=0.0,
@@ -468,7 +470,7 @@ def test_run_decoupled_gpu_decode_reads_host_kv_page_stats_live_after_boundary(m
         ),
         admission_queue=None,
         model=SimpleNamespace(parameters=lambda: iter(())),
-        async_dma=SimpleNamespace(reset_round=noop, clear_async_load_tensors=noop),
+        async_dma=SimpleNamespace(reset_round=noop, clear_async_load_tensors=noop, has_pending_offload_slots=lambda: False, require_retired_offloads=noop),
         lifecycle=SimpleNamespace(
             enable_decode_watchdog=noop,
             disable_decode_watchdog=noop,
@@ -524,3 +526,15 @@ def test_select_tokens_fails_loud_when_logprobs_missing_callbacks():
             owns_host_kv=None,
             is_sequence_completed=None,
         )
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 16])
+def test_readback_allocates_count_buffers_only_for_variable_width(obs_inputs, actions, width):
+    obs_inputs["deps"].phase_ctx.facts.max_step_tokens = width
+    outcome = initialize_decode_round_observability(**obs_inputs)
+    counts = [c for c in actions.empty.call_args_list if c.kwargs.get("dtype") == decode_engine.torch.int32]
+    tokens = [c for c in actions.empty.call_args_list if c.kwargs.get("dtype") == decode_engine.torch.int64]
+    assert len(tokens) == outcome.readback_ring.SLOTS
+    assert len(counts) == (0 if width == 1 else outcome.readback_ring.SLOTS)
+    assert all(c.args == (3, width) and c.kwargs["pin_memory"] for c in tokens)
+    assert (outcome.readback_ring._count_buffer_factory is None) == (width == 1)

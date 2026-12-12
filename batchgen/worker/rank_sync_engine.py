@@ -32,6 +32,7 @@ MODULE_CONTRACT = {
         "RankSyncEngine._cohort_shutdown_observed",
     ),
     "allowed_collaborators": (
+        "batchgen.worker.bounded_collective",
         "batchgen.decode_dp_group",
         "batchgen.distributed.device_communicators.pynccl",
         "batchgen.distributed.utils",
@@ -41,6 +42,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.quiesce_types",
         "batchgen.worker.sync",
         "batchgen.lifespan",
+        "batchgen.eventlog.process",
     ),
     "reads": (
         "collective.all_gather_object",
@@ -54,6 +56,7 @@ MODULE_CONTRACT = {
         "decode_state.decode_all_rank_counts",
         "decode_state.decode_all_rank_counts.detach",
         "decode_state.decode_all_rank_counts.max",
+        "decode_state.decode_all_rank_counts.split",
         "decode_state.decode_all_rank_counts.tolist",
         "decode_state.decode_local_count_tensor",
         "decode_state.decode_local_count_tensor.fill_",
@@ -121,19 +124,28 @@ import torch.distributed as dist
 from batchgen.distributed.device_communicators.pynccl import PyNcclCommunicator
 from batchgen.distributed.utils import StatelessProcessGroup
 from batchgen.worker.admission.context import DecodePhaseContext
-from batchgen.worker.server_config import BATCHGEN_MULTI_BATCH_DIAG
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather,
+    drain_cuda_stream_bounded,
+    make_wait_probe,
+)
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.quiesce_types import (
     COHORT_QUIESCE_DEADLINE_S,
+)
+from batchgen.worker.quiesce_types import (
     QuiesceOutcome as QuiesceOutcome,
+)
+from batchgen.worker.quiesce_types import (
     QuiesceProbeProtocol as QuiesceProbeProtocol,
 )
+from batchgen.worker.server_config import BATCHGEN_MULTI_BATCH_DIAG
 from batchgen.worker.sync import (
     SyncContext,
     SyncCoordinator,
     TorchDistCollectiveBackend,
 )
-
 
 BATCHGEN_ENABLE_ALL_TO_ALL = os.environ.get("BATCHGEN_ENABLE_ALL_TO_ALL")
 if BATCHGEN_ENABLE_ALL_TO_ALL == "1":
@@ -652,7 +664,7 @@ class RankSyncEngine:
             return
         
         import nvshmem.core as nvshmem
-        from cuda.core.experimental import Device    
+        from cuda.core.experimental import Device
         rank = dist.get_rank()
         world_size = dist.get_world_size()
         local_rank = rank % torch.cuda.device_count()
@@ -710,8 +722,16 @@ class RankSyncEngine:
         *,
         reason: str,
         decode_state: DecodeRuntimeState,
+        deadline_check=None,
+        shutdown_probe=None,
     ) -> int:
         """Synchronize per-rank decode row counts for 3D MoE padding masks."""
+        probe = make_wait_probe(
+            "boundary MoE rank counts", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
+        )
+        if probe is not None and str(ctx.facts.device).startswith("cuda"):
+            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                raise BoundedCollectiveShutdown("cohort shutdown before boundary MoE rank counts")
         local_count = int(len(batch))
         if decode_state.decode_local_count_tensor is None:
             decode_state.update_batch_sizing(
@@ -729,7 +749,12 @@ class RankSyncEngine:
         local_count_tensor = decode_state.decode_local_count_tensor
         all_rank_counts = decode_state.decode_all_rank_counts
         local_count_tensor.fill_(local_count)
-        dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)
+        if probe is None:
+            dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)
+        elif not bounded_all_gather(
+            list(all_rank_counts.split(1)), local_count_tensor, probe=probe,
+        ):
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary MoE rank counts")
         max_batch_size = int(all_rank_counts.max().item())
         # The max this sync replaces: its unit is the one the phase ran at
         # until now, so a changed unit is reported once, here, not per step.
@@ -835,6 +860,7 @@ def sync_sequence_metadata(
     decode_uuids, pool, uuid_to_local, trajectories, rank, world_size, *,
     decode_group_size: int | Callable[[], int],
     sync_trajectory_metadata, owns_host_kv, collective, owner_reports,
+    deadline_check=None, shutdown_probe=None, device=None,
 ):
     """Exchange sequence metadata and reconcile host counters from their owning rank."""
     from batchgen.lifespan import SeqEvent
@@ -901,7 +927,14 @@ def sync_sequence_metadata(
 
     # Step 2: All-gather state from all ranks
     all_states = [None] * world_size
-    collective.all_gather_object(all_states, local_state)
+    probe = make_wait_probe("sequence metadata", deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+    if probe is None:
+        collective.all_gather_object(all_states, local_state)
+    else:
+        from batchgen.worker.bounded_collective import bounded_all_gather_object
+        completed, all_states = bounded_all_gather_object(local_state, world_size=world_size, device=device, probe=probe)
+        if not completed:
+            raise BoundedCollectiveShutdown("cohort shutdown during sequence metadata exchange")
 
     # Host chain counters have ONE writer per sequence, its host-KV owner.
     # At G>1 every rank of the serve group holds and reports the row, but

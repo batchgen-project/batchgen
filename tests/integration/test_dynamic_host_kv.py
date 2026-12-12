@@ -11,12 +11,10 @@ import pytest
 import torch
 from unittest.mock import MagicMock, patch
 
-import batchgen.sequence as sequence_module
 from batchgen.sequence import (
     SequenceEntry,
     SequenceStatus,
     SequenceBatch,
-    configure_page_buffers,
 )
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
 from batchgen.continuous_batching import (
@@ -94,10 +92,10 @@ class TestHostKVGrowth:
 
     def test_needs_host_kv_growth_approaching_capacity(self):
         """Sequence approaching host capacity should trigger growth."""
-        # Extension buffer = 4 pages * 64 = 256 tokens
+        # Depth-one overlap reserves one in-flight advance, next write and growth cycle.
         cap = 512 + 8192
-        # decoded_length just under cap minus extension buffer
-        decoded = 8192 - 200  # 200 < 256 threshold
+        # Two tokens of runway are below the exact three-token threshold.
+        decoded = 8192 - 2
         seq = make_seq(
             prompt_length=512,
             decoded_length=decoded,
@@ -106,8 +104,8 @@ class TestHostKVGrowth:
         assert seq.needs_host_kv_growth(8192)
 
     def test_needs_host_kv_growth_at_exact_boundary(self):
-        """Sequence at exactly extension buffer threshold."""
-        extension_tokens = sequence_module.EXTENSION_GPU_PAGE_BUFFER * 64  # 256
+        """Growth starts at the exact per-step overlap threshold."""
+        extension_tokens = (1 + 2) * 1
         cap = 10000
         # current_context_length + extension_tokens = cap -> needs growth
         decoded = cap - 512 - extension_tokens  # exactly at threshold
@@ -117,6 +115,8 @@ class TestHostKVGrowth:
             host_token_capacity=cap,
         )
         assert seq.needs_host_kv_growth(8192)
+        seq.current_context_length -= 1
+        assert not seq.needs_host_kv_growth(8192)
 
     def test_get_host_growth_pages_normal(self):
         """Normal growth returns chunk_size / PAGE_SIZE pages."""
@@ -407,8 +407,8 @@ class TestFullLifecycle:
         assert not seq.needs_host_kv_growth(chunk_size)
 
         # Decode near capacity
-        seq.decoded_length = 8000
-        seq.current_context_length = 512 + 8000
+        seq.decoded_length = 8192 - 3
+        seq.current_context_length = 512 + seq.decoded_length
         assert seq.needs_host_kv_growth(chunk_size)
 
         # Grow
@@ -419,10 +419,9 @@ class TestFullLifecycle:
         assert seq.host_token_capacity == 512 + 8192 + 8192
 
         # Continue decoding near second capacity boundary
-        # host_token_capacity = 16896, threshold = 16896 - 256 = 16640
-        # current_context_length must be >= 16640 → decoded_length >= 16128
-        seq.decoded_length = 16200
-        seq.current_context_length = 512 + 16200
+        # Exact depth-one runway: grow when three tokens remain.
+        seq.decoded_length = 2 * chunk_size - 3
+        seq.current_context_length = seq.original_prompt_length + seq.decoded_length
         assert seq.needs_host_kv_growth(chunk_size)
 
         # Grow again
@@ -462,15 +461,12 @@ class TestFullLifecycle:
         new_prompt_len = len(evicted_ids)
         prev_decoded = seq.total_decoded_before_eviction
 
-        # Rebuild input_ids (2D) and attention_mask
+        # Rebuild input_ids (2D); sequence metadata no longer stores a mask.
         seq_extended_size = seq.kv_token_budget
         input_ids_extended = torch.zeros((1, seq_extended_size), dtype=torch.long)
-        attention_mask_extended = torch.zeros((1, seq_extended_size), dtype=torch.int64)
         input_ids_extended[0, :new_prompt_len] = evicted_ids
-        attention_mask_extended[0, :new_prompt_len] = 1
 
         seq.input_ids = input_ids_extended
-        seq.attention_mask = attention_mask_extended
         seq.prompt_length = new_prompt_len
         seq.current_context_length = new_prompt_len
 

@@ -25,10 +25,11 @@ import os
 import queue
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO
+from typing import Callable, TextIO
 
 from . import counters, schema
 from .console import ConsoleFormatter, register_console_renderer
@@ -41,6 +42,7 @@ from .handlers import (
     FlushRequest,
     JsonlHandler,
     MirrorRequest,
+    _STOP_TIMEOUT_S,
     _report_internal_error,
     jsonl_file_path,
     run_dir_name,
@@ -295,30 +297,87 @@ def flush(timeout_s: float = 2.0) -> bool:
     return request.done.wait(timeout_s)
 
 
-def shutdown() -> None:
-    """Drain and stop the listener, close the file, remove the handler."""
+def _run_bounded_close(name: str, fn: Callable[[], None], deadline: float) -> bool:
+    """Close one sink without extending the shutdown call's shared deadline."""
+    remaining = max(0.0, deadline - time.monotonic())
+    completed = False
+
+    def close() -> None:
+        nonlocal completed
+        try:
+            fn()
+            completed = True
+        except BaseException as exc:
+            _report_internal_error(
+                exc, timeout_s=min(0.25, max(0.0, deadline - time.monotonic())),
+            )
+
+    try:
+        thread = threading.Thread(target=close, name=name, daemon=True)
+        thread.start()
+        thread.join(timeout=remaining)
+        return completed and not thread.is_alive()
+    except BaseException as exc:
+        _report_internal_error(
+            exc, timeout_s=min(0.25, max(0.0, deadline - time.monotonic())),
+        )
+        return False
+
+
+def shutdown(timeout_s: float | None = None) -> bool:
+    """Detach, drain and close within one deadline, including lock contention."""
     global _state
-    with _LOCK:
+    budget = _STOP_TIMEOUT_S if timeout_s is None else float(timeout_s)
+    deadline = time.monotonic() + max(0.0, budget)
+    remaining = max(0.0, deadline - time.monotonic())
+    if not _LOCK.acquire(timeout=remaining):
+        return False
+    try:
         state, _state = _state, None
         if state is None:
-            return
+            return True
+    finally:
+        _LOCK.release()
+
+    def detach_logging() -> None:
         logging.getLogger().removeHandler(state.handler)
         logging.captureWarnings(False)
-        stopped = state.listener.stop()
-        if not stopped:
-            _report_internal_error(
-                RuntimeError(
-                    "listener did not stop in time; queued records may "
-                    "be lost and sinks were left open"
-                )
-            )
-        else:
-            if state.console_handler is not None:
-                state.console_handler.flush()
-                state.console_handler.close()
-            if state.jsonl_handler is not None:
-                state.jsonl_handler.close()
-        state.handler.close()
+
+    detach_ok = _run_bounded_close(
+        "eventlog-detach-logging", detach_logging, deadline,
+    )
+    stopped = state.listener.stop(max(0.0, deadline - time.monotonic()))
+    if not stopped:
+        _report_internal_error(
+            RuntimeError(
+                "listener did not stop in time; queued records may "
+                "be lost and sinks were left open"
+            ),
+            timeout_s=min(0.25, max(0.0, deadline - time.monotonic())),
+        )
+        _run_bounded_close("eventlog-handler-close", state.handler.close, deadline)
+        return False
+
+    # Close the local JSONL sink before console_handler so a wedged stderr pipe
+    # does not consume the shared deadline before buffered file records flush.
+    jsonl_ok = True
+    if state.jsonl_handler is not None:
+        jsonl_ok = _run_bounded_close(
+            "eventlog-jsonl-close", state.jsonl_handler.close, deadline,
+        )
+    console_ok = True
+    if state.console_handler is not None:
+        def close_console() -> None:
+            state.console_handler.flush()
+            state.console_handler.close()
+
+        console_ok = _run_bounded_close(
+            "eventlog-console-close", close_console, deadline,
+        )
+    handler_ok = _run_bounded_close(
+        "eventlog-handler-close", state.handler.close, deadline,
+    )
+    return bool(detach_ok and console_ok and jsonl_ok and handler_ok)
 
 
 def jsonl_path() -> Path | None:

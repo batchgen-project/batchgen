@@ -17,7 +17,7 @@ marked GPU/host-resident.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Model-agnostic dual host-KV coordinator pairing primary and auxiliary paged host pools.',
+    "purpose": 'Model-agnostic dual host-KV coordinator pairing paged host pools and validating accepted-prefix batched appends.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
         'DualHostKVCoordinator.primary',
@@ -30,10 +30,91 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Tuple
 
+import torch
+
 from batchgen.eventlog.process import native_log_level
 from batchgen.native_loader import core_engine as bg_lib
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_variable_count_append(entries, sequence_ids, raw_start_positions, token_counts):
+	"""Validate CPU acceptance metadata and tensor metadata before native enqueue."""
+	for name, values in (("sequence_ids", sequence_ids),
+		("raw_start_positions", raw_start_positions), ("token_counts", token_counts)):
+		if not isinstance(values, (list, tuple)):
+			raise ValueError(f"{name} must be a CPU list or tuple of integers")
+		minimum = -(2**63) if name == "sequence_ids" else 0
+		if any(type(value) is not int or value < minimum or value > 2**63 - 1 for value in values):
+			raise ValueError(f"{name} must contain int64 values; starts/counts must be non-negative")
+	batch = len(sequence_ids)
+	if len(raw_start_positions) != batch or len(token_counts) != batch:
+		raise ValueError("raw_start_positions/token_counts must match sequence_ids")
+	active_ids = [sid for sid, count in zip(sequence_ids, token_counts) if count > 0]
+	if len(set(active_ids)) != len(active_ids):
+		raise ValueError("active sequence_ids must be unique")
+	prepared = []
+	width = None
+	device = None
+	for entry in entries:
+		if not isinstance(entry, (list, tuple)) or len(entry) not in (3, 4):
+			raise ValueError("entries must be (layer_idx, K, V[, scale_tensor])")
+		layer, k_tensor, v_tensor = entry[:3]
+		scales = entry[3] if len(entry) == 4 else None
+		if type(layer) is not int or layer < 0:
+			raise ValueError("layer_idx must be a non-negative integer")
+		if not isinstance(k_tensor, torch.Tensor) or k_tensor.ndim != 4:
+			raise ValueError("K must have shape [B, S, H, D]")
+		if k_tensor.shape[0] != batch or any(dim < 1 for dim in k_tensor.shape[1:]):
+			raise ValueError("K must match the batch and have positive S, H, D")
+		if width is not None and k_tensor.shape[1] != width:
+			raise ValueError("all entries must have the same token width S")
+		width = k_tensor.shape[1]
+		if device is not None and k_tensor.device != device:
+			raise ValueError("all entries must use the same device")
+		device = k_tensor.device
+		if scales is None:
+			if k_tensor.dtype != torch.bfloat16:
+				raise ValueError("primary K must be BF16; FP8 K requires scale_tensor")
+		else:
+			if k_tensor.dtype not in (torch.float8_e4m3fn, torch.uint8) or k_tensor.shape[2] != 1 or v_tensor is not None:
+				raise ValueError("page-split K requires one FP8 e4m3 head and no V")
+			if not isinstance(scales, torch.Tensor) or scales.dtype != torch.float32:
+				raise ValueError("scale_tensor must be FP32")
+			if tuple(scales.shape) not in ((batch, width), (batch, width, 1)):
+				raise ValueError("scale_tensor must have shape [B, S] or [B, S, 1]")
+		if v_tensor is not None:
+			if (not isinstance(v_tensor, torch.Tensor) or v_tensor.ndim != 4
+				or tuple(v_tensor.shape[:2]) != (batch, width)
+				or any(dim < 1 for dim in v_tensor.shape[2:]) or v_tensor.dtype != k_tensor.dtype):
+				raise ValueError("V must match K batch, token width and dtype")
+		for tensor in (k_tensor, v_tensor, scales):
+			if tensor is not None and (tensor.device != device or not tensor.is_contiguous()):
+				raise ValueError("K, V and scales must be contiguous on the same device")
+		prepared.append(tuple(entry))
+	if any(count > (width or 0) for count in token_counts):
+		raise ValueError("token_counts must be in [0, S]")
+	if any(start > 2**63 - 1 - count for start, count in zip(raw_start_positions, token_counts)):
+		raise ValueError("accepted token range overflows int64")
+	return prepared
+
+
+def async_append_decode_kv_to_host_variable_count_batched_kernel(
+	worker_view, *, entries, sequence_ids, raw_start_positions, token_counts,
+):
+	"""Append accepted prefixes in one native call; CUDA validation is native.
+
+	Acceptance counts are already on the CPU at this boundary. This wrapper
+	never reads a device tensor or falls back to per-layer copies. Native tasks
+	retain all source tensors until their copy stream completes.
+	"""
+	prepared = _prepare_variable_count_append(
+		entries, sequence_ids, raw_start_positions, token_counts,
+	)
+	return worker_view.async_append_decode_kv_to_host_variable_count_batched_kernel(
+		entries=prepared, sequence_ids=sequence_ids,
+		raw_start_positions=raw_start_positions, token_counts=token_counts,
+	)
 
 
 @dataclass
@@ -547,3 +628,32 @@ class DualHostKVCoordinator:
 			"DSA dual host KV offload must explicitly offload both primary and auxiliary KV; "
 			"primary-only offload is unsafe"
 		)
+
+	def async_append_decode_kv_to_host_variable_count_batched_kernel_dual(
+		self, *, primary_entries, auxiliary_entries, sequence_ids,
+		raw_start_positions, token_counts,
+	) -> DualAsyncKVTask:
+		"""Validate both pools, then enqueue one accepted-prefix copy per pool."""
+		self._ensure_transaction_healthy("variable-count host KV append")
+		aux = self.require_auxiliary("variable-count host KV append")
+		primary_entries = _prepare_variable_count_append(
+			primary_entries, sequence_ids, raw_start_positions, token_counts,
+		)
+		auxiliary_entries = _prepare_variable_count_append(
+			auxiliary_entries, sequence_ids, raw_start_positions, token_counts,
+		)
+		args = dict(sequence_ids=sequence_ids, raw_start_positions=raw_start_positions,
+			token_counts=token_counts)
+		primary_task = self.primary.async_append_decode_kv_to_host_variable_count_batched_kernel(
+			entries=primary_entries, **args,
+		)
+		try:
+			aux_task = aux.async_append_decode_kv_to_host_variable_count_batched_kernel(
+				entries=auxiliary_entries, **args,
+			)
+		except Exception as error:
+			try:
+				primary_task.wait()
+			finally:
+				raise self._poison_after_partial_operation("variable-count host KV append", error) from error
+		return DualAsyncKVTask(primary_task, aux_task, tensors=(primary_entries, auxiliary_entries))

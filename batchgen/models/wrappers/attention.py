@@ -30,6 +30,7 @@ from typing import ClassVar, Dict, List, Optional, Sequence
 import torch
 import torch.nn as nn
 
+from . import phase_state
 from .base import BaseModuleWrapper
 from .phase_state import ModelPhaseState, get_phase_state
 
@@ -234,6 +235,11 @@ class AttnWrapperBase(BaseModuleWrapper):
     def current_phase_state(cls) -> ModelPhaseState:
         """Structured phase state bound on ``AttnWrapperBase``."""
         return get_phase_state(AttnWrapperBase)
+
+    @classmethod
+    def bind_step_state(cls, **fields) -> None:
+        """Bind per-step phase metadata onto ``AttnWrapperBase`` via ``phase_state``."""
+        phase_state.bind_step(AttnWrapperBase, **fields)
 
     def __init__(
         self,

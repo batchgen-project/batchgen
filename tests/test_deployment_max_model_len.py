@@ -2,11 +2,11 @@
 
 import ast
 import asyncio
+import dataclasses
 import json
 import logging
 import queue
 import sys
-import dataclasses
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,13 +28,14 @@ from batchgen.worker.kv_manager import KVCacheManager
 from batchgen.worker.kv_plan import provisional_pool_gb
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill_state import PrefillRuntimeState
+from tests.test_batch_in_progress_failure import bs
 from tests.test_kv_fixed_address_page_table import MANAGER
 from tests.test_prompt_rejection_fails_one_request import (
-    _chat_line, _items, _scheduler,
+    _chat_line,
+    _items,
+    _scheduler,
 )
-from tests.test_batch_in_progress_failure import bs
 from tests.worker.worker_fakes import make_graph_state
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -267,6 +268,7 @@ def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch
     kv_state = KVCapacityState()
     engine = kv_capacity_engine.KVCapacityEngine(kv_state)
     worker = SimpleNamespace(
+        _spec_settings=None,
         model_context_length=1024,
         engine_config=SimpleNamespace(Basic_Config=SimpleNamespace()),
     )
@@ -388,6 +390,7 @@ def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
         worker._graph.decode_graph_captures += 1
         worker._graph.cuda_graph_manager = object()
     worker = SimpleNamespace(
+        _spec_settings=None,
         rank=0,
         _rank_sync_engine=SimpleNamespace(
             comm=None,
@@ -500,7 +503,8 @@ def _models_app(scheduler):
     """Compile the real endpoint functions, avoiding the CUDA server imports."""
     pytest.importorskip("fastapi")
     from fastapi import FastAPI, HTTPException, Request
-    from tests.unit.test_models_api import ModelObject, ListModelsResponse
+
+    from tests.unit.test_models_api import ListModelsResponse, ModelObject
 
     app = FastAPI()
     app.state.scheduler = scheduler

@@ -118,7 +118,7 @@ def test_invalid_apply_neither_writes_nor_logs(model_type, forced_mode, caplog):
 def test_planners_schedulers_and_initializers_never_write_attn_mode():
     violations = []
     for path in (ROOT / "batchgen").rglob("*.py"):
-        if not any(term in path.as_posix().lower() for term in (
+        if not any(term in path.relative_to(ROOT).as_posix().lower() for term in (
             "planner", "scheduler", "initializer", "set_basic_config",
         )):
             continue

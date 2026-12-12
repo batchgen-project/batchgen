@@ -38,20 +38,19 @@ from types import SimpleNamespace
 import pytest
 
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
-import batchgen.sequence as sequence_module
+from batchgen.worker.admission import prefill_selection
 from batchgen.worker.admission.context import (
     PrefillPhaseContext,
     RankFacts,
     SchedulingState,
 )
-from batchgen.worker.admission import prefill_selection
-from batchgen.worker.admission.prefill_selection import PrefillPolicy
 from batchgen.worker.admission.plan import (
     StatusEdge,
     Transition,
     TransitionPlan,
     apply_or_raise,
 )
+from batchgen.worker.admission.prefill_selection import PrefillPolicy
 from batchgen.worker.prefill import PrefillCandidate
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
@@ -147,7 +146,6 @@ def _facts(*, rank=0, world_size=8, local_world_size=8, attn_tp_size=1):
         attn_tp_size=attn_tp_size,
         device="cpu",
         page_size=PAGE,
-        decision_interval=8,
         enable_prefix_cache=False,
         enable_host_kv_eviction=False,
         host_kv_chunk_size=PAGE,
@@ -445,7 +443,9 @@ def test_selection_request_snapshots_the_candidates_at_g1():
     assert request.per_node_host_free == (50,)
     assert request.chunk_size == PAGE and request.num_nodes == 1
     assert request.gpus_per_node == 8
-    assert request.initial_gpu_page_buffer == sequence_module.INITIAL_GPU_PAGE_BUFFER
+    assert not hasattr(request, "initial_gpu_page_buffer")
+    assert request.max_step_tokens == ctx.facts.max_step_tokens
+    assert request.crossing_reserve_pages == ctx.facts.crossing_reserve_pages
     assert request.per_rank_sequence_free is None
     assert request.per_node_sequence_free == (6,)
     assert request.per_node_host_reclaimable is None
@@ -605,6 +605,7 @@ def test_selection_resolves_segments_before_credit_and_candidate_walk():
 
 def test_selection_request_resolves_shared_segments_directly_from_owners():
     import torch
+
     from batchgen.query_book import QueryBook
 
     pool = SequenceBatch()
@@ -628,7 +629,7 @@ def test_selection_request_resolves_shared_segments_directly_from_owners():
     )
 
     request = prefill_selection._make_prefill_selection_request(
-        None,
+        _ctx(pool, prefix=prefix),
         ["s0", "s1"],
         None,
         [50],

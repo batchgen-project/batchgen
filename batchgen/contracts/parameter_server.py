@@ -30,6 +30,7 @@ class LocalParameterServerRequest:
     enable_hugetlbfs: bool
     enable_thp: bool
     debug_num_layers: Optional[int] = None
+    speculative_algorithm: Optional[str] = None
 
 
 class LocalParameterServerProtocol(Protocol):

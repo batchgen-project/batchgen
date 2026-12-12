@@ -158,7 +158,15 @@ def test_prepare_deployment_measures_prefix_kv_budget_when_prefix_cache_enabled(
             comm=comm,
             ensure_pynccl_communicator=lambda **kw: calls.append(("pynccl",)),
         ),
-        _begin_prefill_wave=lambda uuids: calls.append(("begin_wave", uuids)),
+        _adopt_debug_state=lambda phase: None,
+        _debug_state_values={},
+        _prefill_state=types.SimpleNamespace(record_wave=lambda **kwargs: None),
+        _phase_runtime=types.SimpleNamespace(
+            update_phase_state=lambda **kwargs: None,
+            server_layout=types.SimpleNamespace(prefill=types.SimpleNamespace(
+                attention=types.SimpleNamespace(group_size=2),
+            )),
+        ),
         _persistent_phase_enabled=lambda: False,
         _desired_phase_key=lambda phase, wave_uuids=(): ("prefill", "resident_ep"),
         _load_decode_model=lambda comm=None: calls.append(("load_decode", comm)),
@@ -168,19 +176,23 @@ def test_prepare_deployment_measures_prefix_kv_budget_when_prefix_cache_enabled(
         _transition_phase=lambda key: calls.append(("transition", key)),
         set_phase=lambda phase: calls.append(("set_phase", phase)),
         _install_prefill_weight_copy_pipeline=lambda flag: calls.append(("pipeline", flag)),
-        _measure_prefill_prefix_kv_budget=lambda: calls.append(("measure_budget",)),
+        _prefill_engine=types.SimpleNamespace(
+            _measure_prefill_prefix_kv_budget=lambda *, attn_group_size: calls.append(
+                ("measure_budget", attn_group_size)
+            ),
+        ),
     )
 
     prepare_deployment(worker)
-    assert ("measure_budget",) in calls
-    assert calls.index(("pipeline", False)) < calls.index(("measure_budget",))
+    assert ("measure_budget", 2) in calls
+    assert calls.index(("pipeline", False)) < calls.index(("measure_budget", 2))
     assert calls.index(("pynccl",)) < calls.index(("load_decode", comm))
 
     # Disabled prefix cache skips measurement cleanly.
     calls.clear()
     worker.enable_prefix_cache = False
     prepare_deployment(worker)
-    assert ("measure_budget",) not in calls
+    assert not any(call[0] == "measure_budget" for call in calls)
 
 
 def test_hy4_decode_graph_release_destroys_pynccl_communicators():
@@ -203,6 +215,7 @@ def test_hy4_decode_graph_release_destroys_pynccl_communicators():
         fake_ns,
     )
     graph = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="cpu"),
         _graph_manager=None,
         bucketing=types.SimpleNamespace(bucket_sizes=[]),
         _statics={},

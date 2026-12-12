@@ -425,7 +425,6 @@ class _EngineWorker:
             attn_tp_size=self.rank_ctx.decode_group_size,
             device="cpu",
             page_size=PAGE_TOKENS,
-            decision_interval=1,
             enable_prefix_cache=True,
             enable_host_kv_eviction=False,
             host_kv_chunk_size=0,

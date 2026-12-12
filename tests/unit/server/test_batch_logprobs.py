@@ -199,6 +199,7 @@ def test_completion_outlet_gathers_merges_and_emits_token_logprobs():
     h1.commit(1, 0)
 
     seq = SimpleNamespace(
+        completion_delivered=False,
         uuid="req-1",
         global_idx=7,
         batch_id="batch-1",
@@ -272,6 +273,7 @@ def test_completion_outlet_pops_logprobs_on_non_zero_rank():
     from batchgen.worker.completion import CompletionContext, CompletionOutlet
 
     seq = SimpleNamespace(
+        completion_delivered=False,
         uuid="req-2",
         global_idx=8,
         batch_id="batch-1",

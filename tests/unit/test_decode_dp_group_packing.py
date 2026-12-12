@@ -23,18 +23,20 @@ from batchgen.decode_dp_group import (
     assign_decode_dp_groups,
     evict_from_decode_dp_group,
 )
-from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.prefix_reuse.rank_packing import (
     _feature_score,
     pack_groups_for_sharing,
     pack_wave_ranks,
     unit_features,
 )
+from batchgen.prefix_reuse.wave_plan import _build_tree
+from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.admission import decode_entry
 from batchgen.worker.gpu_residency import GpuResidencySet
-from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
-from batchgen.prefix_reuse.wave_plan import _build_tree
-
+from batchgen.worker.prefill_engine import (
+    PrefillDeploymentConfig,
+    PrefillEngine,
+)
 
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
@@ -515,6 +517,7 @@ def test_completion_cleanup_clears_the_saved_group():
             {
                 "ctx": ctx,
                 "global_batch": batch,
+                "global_seq_state": {},
                 "pool": batch,
                 "gpu_resident": resident,
                 "sequences_with_gpu_kv": resident,

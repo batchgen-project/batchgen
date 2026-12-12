@@ -22,7 +22,7 @@ from typing import Iterable
 
 import torch
 
-from batchgen.kernel_compat import check_kernels_version
+from batchgen.kernel_compat import check_flashinfer_version, check_kernels_version
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,8 @@ class RuntimeContract:
     # non-WGMMA kernels there.
     hopper_extensions: tuple[str, ...] = ()
     require_deepgemm: bool = False
+    deepgemm_symbols: tuple[str, ...] = ()
+    blackwell: RuntimeContract | None = None
 
 
 _COMMON_EXTENSIONS = (
@@ -176,12 +178,13 @@ _KDA_HOPPER_EXTENSIONS = _ext(
 # _C_gqa_mha_decode_bf16 is excluded: it is a sourceless prebuilt binary for
 # the Hopper decode path (its consumer falls back on any non-(9,0) device),
 # so it cannot be rebuilt for this lane and is not reachable on it.
+_BLACKWELL_COMMON_EXTENSIONS = tuple(
+    extension
+    for extension in _COMMON_EXTENSIONS
+    if extension != "batchgen_kernels.attention._C_gqa_mha_decode_bf16"
+)
 _SM103A_EXTENSIONS = (
-    tuple(
-        extension
-        for extension in _COMMON_EXTENSIONS
-        if extension != "batchgen_kernels.attention._C_gqa_mha_decode_bf16"
-    )
+    _BLACKWELL_COMMON_EXTENSIONS
     + (
         "batchgen_kernels.conv1d._C_causal_conv1d",
         "batchgen_kernels.attention._C_add_rmsnorm_fp8_quant",
@@ -197,6 +200,7 @@ _SM103A_EXTENSIONS = (
         "batchgen_kernels.attention._C_fused_rope_hadamard",
         "batchgen_kernels.moe._C_marlin_grouped_gemm",
         "batchgen_kernels.moe._C_routing",
+        "batchgen_kernels.moe._C_fp8_blockwise_ops",
         "batchgen_kernels.moe._C_dispatch_scatter_3d",
         "batchgen_kernels.attention._C_fused_kv_norm_rope",
         "batchgen_kernels.attention._C_fused_q_absorb",
@@ -221,6 +225,11 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             "attention._C_qkv_wgmma",
         ),
         require_deepgemm=True,
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "flash_mla", "libucx"),
+            extensions=_BLACKWELL_COMMON_EXTENSIONS + _ext("moe._C_mxfp4_dequant_cute"),
+            require_deepgemm=True,
+        ),
     ),
     "glm_moe_dsa": RuntimeContract(
         modules=("flash_attn_interface", "flash_mla", "libucx"),
@@ -228,6 +237,9 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                     + _DSA_MOE_WGMMA_EXTENSIONS),
         hopper_extensions=_DSA_FP8_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
     ),
     "glm_moe_dsa_5_2": RuntimeContract(
         modules=("flash_attn_interface", "flash_mla", "libucx"),
@@ -235,6 +247,9 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                     + _DSA_MOE_WGMMA_EXTENSIONS),
         hopper_extensions=_DSA_FP8_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
     ),
     "glm_moe_dsa_5_3": RuntimeContract(
         modules=("flash_attn_interface", "flash_mla", "libucx"),
@@ -242,6 +257,17 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                     + _DSA_MOE_WGMMA_EXTENSIONS),
         hopper_extensions=_DSA_FP8_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "flash_mla", "libucx"),
+            extensions=_SM103A_EXTENSIONS + _ext("attention._C_add_rmsnorm_fp8_quant_ue8m0"),
+            require_deepgemm=True,
+            deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
+                         "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
+                         "get_m_alignment_for_contiguous_layout"),
+        ),
     ),
     "deepseek_v2": RuntimeContract(
         modules=("flash_attn", "libucx"),
@@ -314,11 +340,17 @@ _CONTRACTS: dict[str, RuntimeContract] = {
     # A49B serving uses FA3, DeepGEMM page-split indexer scoring and fused RMSNorm.
     "hy_v4_vl": RuntimeContract(
         modules=("flash_attn_interface", "libucx"),
-        extensions=(
-            _COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
-            + _ext("common._C_mgn_ops")
-        ),
+        extensions=(_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                    + _ext("common._C_mgn_ops")),
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata"),
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "flash_mla", "libucx"),
+            extensions=(_BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                        + _ext("common._C_mgn_ops", "attention._C_fused_rope_hadamard")),
+            require_deepgemm=True,
+            deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata"),
+        ),
     ),
     # Flash serving uses FA3, DeepGEMM page-split indexer scoring, and fused
     # RMSNorm just like A49B. Require its model package explicitly so a partial
@@ -357,7 +389,10 @@ def _blackwell_kimi_contract(contract: RuntimeContract) -> RuntimeContract:
         if name in contract.extensions and name not in _SM103A_EXTENSIONS
     )
     return RuntimeContract(
-        modules=("flash_mla", "flashinfer"),
+        modules=("flash_mla", "flashinfer") + tuple(
+            name for name in contract.modules
+            if name not in {"flash_attn_interface", "flash_attn", "flash_mla", "flashinfer"}
+        ),
         extensions=_SM103A_EXTENSIONS + dsa,
         require_deepgemm=contract.require_deepgemm,
     )
@@ -367,6 +402,15 @@ _BLACKWELL_KIMI_CONTRACTS = {
     model_type: _blackwell_kimi_contract(contract)
     for model_type, contract in _CONTRACTS.items()
     if model_type in _KIMI_MODEL_TYPES
+}
+
+_BLACKWELL_CONTRACTS = {
+    **_BLACKWELL_KIMI_CONTRACTS,
+    **{
+        model_type: contract.blackwell
+        for model_type, contract in _CONTRACTS.items()
+        if contract.blackwell is not None
+    },
 }
 
 
@@ -396,8 +440,8 @@ def _contract_for_capability(
     model_type: str, capability: tuple[int, int]
 ) -> RuntimeContract:
     """Select the exact model contract from the one capability snapshot."""
-    if capability[0] == 10 and model_type in _BLACKWELL_KIMI_CONTRACTS:
-        return _BLACKWELL_KIMI_CONTRACTS[model_type]
+    if capability[0] == 10 and model_type in _BLACKWELL_CONTRACTS:
+        return _BLACKWELL_CONTRACTS[model_type]
     return _CONTRACTS[model_type]
 
 
@@ -527,7 +571,7 @@ def _check_core_engine() -> None:
 
 # Pinned Torch per CUDA channel. Keep in sync with the check in
 # scripts/build_source_runtime.sh.
-_TORCH_PINS = {"cu128": "2.9.0", "cu132": "2.15.0"}
+_TORCH_PINS = {"cu128": "2.9.0", "cu130": "2.13.0", "cu132": "2.15.0"}
 
 
 def _check_torch() -> None:
@@ -571,7 +615,7 @@ def _check_ucx(module: object) -> None:
         raise RuntimePreflightError(f"libucx.load_library() failed: {exc}") from exc
 
 
-def _check_deepgemm() -> None:
+def _check_deepgemm(required_symbols=()) -> None:
     module = _import_required("deep_gemm")
     try:
         version = importlib.metadata.version("sgl-deep-gemm")
@@ -584,6 +628,9 @@ def _check_deepgemm() -> None:
         raise RuntimePreflightError(
             "DeepGEMM fp8_mqa_logits() lacks required max_seqlen_k parameter"
         )
+    missing = [name for name in required_symbols if not callable(getattr(module, name, None))]
+    if missing:
+        raise RuntimePreflightError(f"DeepGEMM runtime symbols missing: {', '.join(missing)}")
     logger.info("[runtime-preflight] sgl-deep-gemm=%s", version)
 
 
@@ -678,6 +725,11 @@ def run_runtime_preflight(server_args: object) -> str:
         )
         if module_name == "libucx":
             _check_ucx(module)
+        if module_name == "flashinfer":
+            try:
+                check_flashinfer_version(module)
+            except RuntimeError as exc:
+                raise RuntimePreflightError(str(exc)) from exc
 
     hopper = capability == (9, 0) and sm_count is not None
     extensions = contract.extensions + (contract.hopper_extensions if hopper else ())
@@ -696,7 +748,7 @@ def run_runtime_preflight(server_args: object) -> str:
     _check_core_engine()
 
     if contract.require_deepgemm:
-        _check_deepgemm()
+        _check_deepgemm(contract.deepgemm_symbols)
 
     # JIT coverage: every operator slot the model family declares must
     # resolve to a validated backend whose key-space inventory is registered,

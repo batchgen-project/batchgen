@@ -74,6 +74,10 @@ class Parameter_Server {
               const std::vector<std::string>& weight_json_files = {},
               const std::vector<std::string>& unserved_tensor_names = {});
     std::unordered_map<std::string, torch::Tensor> get_skeleton_state_dict();
+    // Load-time aliases only; the server retains storage ownership.
+    std::unordered_map<std::string, torch::Tensor> get_fp8_state_dict(
+        const std::unordered_map<std::string,
+            std::unordered_map<std::string, std::string>>& name_map);
     int64_t byte_size();
     int weights_memfd_fd() const { return weights_memfd_fd_; }
     int tensor_meta_memfd_fd() const { return tensor_meta_memfd_fd_; }

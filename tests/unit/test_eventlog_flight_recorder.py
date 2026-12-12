@@ -444,7 +444,7 @@ def test_shutdown_self_exit_dumps_before_the_log_flush():
         "self_exit(WORKER_SELF_EXIT_CODE)")
 
 
-def test_worker_fatal_boundary_dumps_before_the_fatal_leaves_the_process():
+def test_worker_fatal_boundary_notifies_before_diagnostics_and_exit():
     calls = []
 
     def _impl(*args):
@@ -452,10 +452,11 @@ def test_worker_fatal_boundary_dumps_before_the_fatal_leaves_the_process():
 
     namespace = {
         "_server_worker_main_impl": _impl,
-        "logging": SimpleNamespace(
-            critical=lambda *a, **k: calls.append("log_critical")),
-        "traceback": SimpleNamespace(format_exc=lambda: "tb"),
-        "_format_worker_fatal": lambda *a: "message",
+        "threading": threading,
+        "_WORKER_FATAL_STORE_TIMEOUT_S": 1.0,
+        "logging": logging,
+        "sys": sys,
+        "_bounded_worker_fatal": lambda *a: "message",
         "dist": SimpleNamespace(is_available=lambda: True,
                                 is_initialized=lambda: True),
         "_publish_worker_fatal_to_store": lambda m: calls.append("publish"),
@@ -466,6 +467,10 @@ def test_worker_fatal_boundary_dumps_before_the_fatal_leaves_the_process():
             dump=lambda trigger, reason, exc: calls.append(
                 ("dump", trigger, str(exc)))),
         "eventlog_process": SimpleNamespace(
+            log_bounded=lambda *a, **kw: calls.append("log_critical"),
+            run_bounded_diagnostic=lambda fn, **kw: fn(),
+            flush_failed_startup_logs=lambda *, timeout_s: calls.append(
+                ("flush_failed_startup", timeout_s)),
             exit_process=lambda code, reason: calls.append(("exit", code))),
     }
     module = ast.Module(body=[_function("server_worker_main")],
@@ -474,10 +479,164 @@ def test_worker_fatal_boundary_dumps_before_the_fatal_leaves_the_process():
     args = SimpleNamespace(global_rank=3)
     namespace["server_worker_main"](0, None, None, args)
 
-    assert calls == [
+    # Store publication runs concurrently with the local notification.
+    assert sorted(calls[:2]) == ["publish", "send_local"]
+    assert calls[2:] == [
         "log_critical",
         ("dump", "exception", "injected worker fault"),
-        "publish",
-        "send_local",
+        ("flush_failed_startup", 0.05),
         ("exit", 1),
     ]
+
+
+@pytest.mark.parametrize("timeout_s", [None, 1.0])
+def test_deferred_flush_continues_after_callback_failure(timeout_s):
+    from batchgen.eventlog import process
+
+    emitted = []
+
+    def broken():
+        emitted.append("broken")
+        raise SystemExit(1)
+
+    with process.defer_startup_logs():
+        process.emit_or_defer_startup_log(broken)
+        process.emit_or_defer_startup_log(lambda: emitted.append("good"))
+    assert process.flush_deferred_startup_logs(timeout_s=timeout_s)
+    if timeout_s is not None:
+        assert process._DEFERRED_FLUSH_THREAD.is_alive()
+    with process.defer_startup_logs():
+        process.emit_or_defer_startup_log(lambda: emitted.append("next batch"))
+    assert process.flush_deferred_startup_logs(timeout_s=timeout_s)
+    assert emitted == ["broken", "good", "next batch"]
+
+
+@pytest.mark.parametrize("startup_failed", [False, True])
+def test_flush_restores_batch_when_thread_cannot_start(monkeypatch, startup_failed):
+    from batchgen.eventlog import process
+
+    emitted = []
+    with process.defer_startup_logs():
+        process.emit_or_defer_startup_log(lambda: emitted.append("first"))
+        process.emit_or_defer_startup_log(lambda: emitted.append("second"))
+        if startup_failed:
+            process.discard_deferred_startup_logs(retain_diagnostics=True)
+
+    flush = (process.flush_failed_startup_logs if startup_failed
+             else process.flush_deferred_startup_logs)
+
+    def cannot_start(thread):
+        raise RuntimeError("cannot start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(process, "_DEFERRED_FLUSH_THREAD", None)
+        patch.setattr(threading.Thread, "start", cannot_start)
+        assert not flush(timeout_s=0.05)
+        assert process._DEFERRED_FLUSH_THREAD is None
+    assert emitted == []
+    assert flush(timeout_s=1.0)
+    assert emitted == ["first", "second"]
+
+
+def test_failed_startup_retains_only_plain_diagnostics():
+    from batchgen.eventlog import process
+
+    actions = []
+    with process.defer_startup_logs():
+        for name in ("first", "second"):
+            process.emit_or_defer_startup_log(
+                lambda n=name: actions.append(("once", n)),
+                on_discard=lambda n=name: actions.append(("rollback", n)),
+            )
+            process.emit_or_defer_startup_log(lambda n=name: actions.append(("log", n)))
+        process.discard_deferred_startup_logs(retain_diagnostics=True)
+
+    assert process.flush_deferred_startup_logs()
+    rolled_back = [("rollback", "second"), ("rollback", "first")]
+    assert actions == rolled_back
+    assert process.flush_failed_startup_logs(timeout_s=0.05)
+    assert actions == rolled_back + [("log", "first"), ("log", "second")]
+
+
+def test_wait_for_last_flush_covers_prior_batches_in_order():
+    from batchgen.eventlog import process
+
+    started, release = threading.Event(), threading.Event()
+    emitted = []
+
+    def paused():
+        started.set()
+        release.wait()
+        emitted.append(1)
+
+    try:
+        with process.defer_startup_logs():
+            process.emit_or_defer_startup_log(paused)
+        assert not process.flush_deferred_startup_logs(timeout_s=0)
+        assert started.wait(2)
+        with process.defer_startup_logs():
+            process.emit_or_defer_startup_log(lambda: emitted.append(2))
+        assert not process.flush_deferred_startup_logs(timeout_s=0)
+        assert not process.wait_deferred_startup_log_flushes(timeout_s=0)
+    finally:
+        release.set()
+        assert process.wait_deferred_startup_log_flushes()
+    assert emitted == [1, 2]
+
+
+def test_unbounded_flush_waits_behind_background_batch(monkeypatch):
+    from batchgen.eventlog import process
+
+    started, release, queued = threading.Event(), threading.Event(), threading.Event()
+    emitted, result = [], []
+
+    def paused():
+        started.set()
+        release.wait()
+        emitted.append("background")
+
+    def flush():
+        result.append(process.flush_deferred_startup_logs())
+
+    waiter = threading.Thread(target=flush, daemon=True)
+    try:
+        with process.defer_startup_logs():
+            process.emit_or_defer_startup_log(paused)
+        assert not process.flush_deferred_startup_logs(timeout_s=0)
+        assert started.wait(2)
+        with process.defer_startup_logs():
+            process.emit_or_defer_startup_log(lambda: emitted.append("unbounded"))
+        put = process._DEFERRED_FLUSH_QUEUE.put
+
+        def observe_put(batch):
+            put(batch)
+            queued.set()
+
+        monkeypatch.setattr(process._DEFERRED_FLUSH_QUEUE, "put", observe_put)
+        waiter.start()
+        assert queued.wait(2)
+        assert emitted == [] and waiter.is_alive()
+    finally:
+        release.set()
+        if waiter.ident is not None:
+            waiter.join(timeout=2)
+        assert process.wait_deferred_startup_log_flushes()
+    assert result == [True]
+    assert emitted == ["background", "unbounded"]
+
+
+def test_new_handler_survives_nested_defer():
+    from batchgen.eventlog import process
+
+    logger = logging.getLogger("test.startup.handlers")
+    original, extra = logging.NullHandler(), logging.NullHandler()
+    logger.addHandler(original)
+    try:
+        with process.defer_startup_logs():
+            with process.defer_startup_logs():
+                logger.addHandler(extra)
+            assert not process.flush_deferred_startup_logs()
+        assert logger.handlers == [original, extra] and logger.propagate
+    finally:
+        logger.removeHandler(extra)
+        logger.removeHandler(original)

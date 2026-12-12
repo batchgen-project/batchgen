@@ -53,7 +53,6 @@ def _make_decode_deps(**overrides) -> DecodeRoundDeps:
     base = {
         "rank_ctx": SimpleNamespace(rank=2),
         "torch_device": "cpu",
-        "decision_interval": 1,
         "model": SimpleNamespace(),
         "model_config": SimpleNamespace(),
         "engine_config": SimpleNamespace(),
@@ -72,7 +71,7 @@ def _make_decode_deps(**overrides) -> DecodeRoundDeps:
         "prefix_reuse": SimpleNamespace(),
         "async_dma": SimpleNamespace(
             pending_async_load_task=None,
-            pending_kv_append_tasks=(),
+            pending_kv_append_tasks=(), pending_offload_tasks=(), poll_retired_offloads=Mock(),
             take_deferred_wait_errors=lambda: (),
             clear_async_load_tensors=lambda: None,
         ),

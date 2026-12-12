@@ -311,6 +311,7 @@ def _deep_free_worker(*, held: bool):
         _prefill_engine=SimpleNamespace(bind_runtime=lambda **k: None),
         _phase_runtime=PhaseRuntime(),
     )
+    worker._spec_runtime = None
     worker._deep_free = lambda: deep_free(worker)
     return worker
 

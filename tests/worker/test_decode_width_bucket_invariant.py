@@ -161,6 +161,7 @@ def _worker(
     reuse=True,
 ):
     worker = _Worker()
+    worker._spec_settings = None
     attach_graph_state(worker)
     # The decode admission cap is PhaseRuntime's (Wave 2: no worker mirror).
     worker._phase_runtime = PhaseRuntime()

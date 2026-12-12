@@ -554,6 +554,7 @@ PINS = {
                         "soft",
                         "test_stuck_time",
                         "dump_info",
+                        "diagnostic_timeout",
                     ],
                     "returns": "Watchdog",
                 },

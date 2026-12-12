@@ -25,7 +25,6 @@ EXPECTED_FIELDS = (
     # Immutable rank/config facts & composition-root handles
     "rank_ctx",
     "torch_device",
-    "decision_interval",
     "model",
     "model_config",
     "engine_config",
@@ -66,6 +65,7 @@ EXPECTED_FIELDS = (
     "poll_admissions",
     "debug_values",
     # Deployment-static decode configuration facts
+    "repetition_ngram_check_interval", "spec_settings", "step_timeout", "response_queue", "scheduler_factory", "create_stepper",
     "enable_decode_preemption",
     "host_kv_watermark",
     "whole_model_graphs_requested",
@@ -93,7 +93,7 @@ def make_deps(**overrides):
         rank_ctx=SimpleNamespace(rank=1, local_rank=0, world_size=1, node_id=0,
                                  decode_group_size=1, owns_host_kv=False),
         torch_device="cuda:0",
-        decision_interval=50,
+        phase_ctx=SimpleNamespace(facts=SimpleNamespace(max_step_tokens=1, page_size=64)),
         model=SimpleNamespace(parameters=Mock()),
         parallel_manager=SimpleNamespace(decode_step_graph=None),
         graph_runtime=SimpleNamespace(
@@ -171,7 +171,7 @@ def test_handle_decode_cohort_shutdown_marks_then_quiesces_through_injected_seam
     quiesce = Mock(side_effect=lambda *a, **kw: (order.append("quiesce"), outcome)[1])
     async_dma = SimpleNamespace(
         pending_async_load_task=None,
-        pending_kv_append_tasks=(),
+        pending_kv_append_tasks=(), pending_offload_tasks=(), poll_retired_offloads=Mock(),
         take_deferred_wait_errors=lambda: (),
         clear_async_load_tensors=lambda: None,
     )
@@ -249,11 +249,13 @@ def test_graph_rank_counts_refresh_before_replay_and_stay_cached():
         rank_sync=SimpleNamespace(sync_decode_moe_rank_counts=sync),
     )
     resolve = decode_engine.resolve_decode_step_rank_batch_size
-    assert resolve(deps, batch=[1, 2]) == (2, [2, 2])
+    assert resolve(deps, batch=[1, 2]) == (2, (2, 2), False)
+    with pytest.raises(RuntimeError, match="coordinated rank-count"):
+        resolve(deps, batch=[])
     sync.assert_not_called()
-    assert resolve(deps, batch=[]) == (3, [0, 3])
-    assert resolve(deps, batch=[]) == (3, [0, 3])
-    sync.assert_called_once()
+    refresh(deps.phase_ctx, [], reason="decode_step_batch_change", decode_state=state)
+    assert resolve(deps, batch=[]) == (3, (0, 3), False)
+    sync.assert_not_called()
 
 
 def test_driver_uses_deps_without_forwarding_shells():

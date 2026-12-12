@@ -106,7 +106,6 @@ def _make_ctx(*, host_view, gpu_kv=None) -> DecodePhaseContext:
             attn_tp_size=1,
             device=torch.device("cpu"),
             page_size=1,
-            decision_interval=1,
             enable_prefix_cache=False,
             enable_host_kv_eviction=False,
             host_kv_chunk_size=1,

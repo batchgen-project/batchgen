@@ -247,7 +247,7 @@ def test_stall_propagates_without_mutating_prefill_state(monkeypatch):
             num_nodes=num_nodes,
             chunk_size=chunk_size,
             gpus_per_node=1,
-            initial_gpu_page_buffer=0,
+            max_step_tokens=1, crossing_reserve_pages=0,
         )
 
     engine.bind_runtime(kv_engine=SimpleNamespace(

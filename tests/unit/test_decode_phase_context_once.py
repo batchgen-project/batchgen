@@ -85,7 +85,6 @@ class _PhaseDriver:
                 attn_tp_size=2,
                 device="cpu",
                 page_size=64,
-                decision_interval=128,
                 enable_prefix_cache=True,
                 enable_host_kv_eviction=True,
                 host_kv_chunk_size=256,
@@ -274,8 +273,12 @@ def test_generate_brackets_the_decode_wave_with_enter_and_a_finally_exit():
     assert isinstance(guarded, ast.Try)
     assert guarded.handlers == [] and guarded.orelse == []
     assert [ast.unparse(stmt) for stmt in guarded.finalbody] == [
-        "self._phase_runtime.exit_decode_phase()"
+        "self._exit_decode_phase_context()"
     ]
+    cleanup, = _worker_method("_exit_decode_phase_context").body[-1:]
+    assert isinstance(cleanup, ast.Try)
+    assert [ast.unparse(stmt) for stmt in cleanup.body] == ["self.disable_decode_watchdog()"]
+    assert [ast.unparse(stmt) for stmt in cleanup.finalbody] == ["self._phase_runtime.exit_decode_phase()"]
     assert _method_calls(guarded, "decoding_continuous"), (
         "the continuous decode loop runs inside the held span"
     )

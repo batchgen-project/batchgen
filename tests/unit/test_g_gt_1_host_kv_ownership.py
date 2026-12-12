@@ -27,7 +27,9 @@ from batchgen.worker.admission.context import (
     RankFacts,
     SchedulingState,
 )
-from batchgen.worker.admission.prefill_selection import _make_prefill_selection_request
+from batchgen.worker.admission.prefill_selection import (
+    _make_prefill_selection_request,
+)
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.prefill_mirror import mirror_group_host_kv
 from batchgen.worker.prefill_state import PrefillRuntimeState
@@ -35,7 +37,6 @@ from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.trajectory_store import TrajectoryStore
-
 
 ROOT = Path(__file__).resolve().parents[2]
 KV_ENGINE_PATH = ROOT / "batchgen" / "worker" / "kv_capacity_engine.py"
@@ -222,7 +223,6 @@ def _rank(rank, *, attn_tp_size, world_size, seqs, views, fake_dist,
                 attn_tp_size=attn_tp_size,
                 device=torch.device("cpu"),
                 page_size=PAGE_TOKENS,
-                decision_interval=1,
                 enable_prefix_cache=True,
                 enable_host_kv_eviction=False,
                 host_kv_chunk_size=PAGE_TOKENS,
@@ -635,7 +635,10 @@ def _selection_request(attn_tp_size, monkeypatch):
     prefix_reuse.shared_prefix_credit_applied = False
     pool = SimpleNamespace(get_sequence=lambda uuid: seq)
     return _make_prefill_selection_request(
-        None,
+        SimpleNamespace(
+            facts=SimpleNamespace(max_step_tokens=1, crossing_reserve_pages=0, enable_prefix_cache=False),
+            sched=SimpleNamespace(trajectories=None),
+        ),
         ["a"],
         {},
         [1024],
@@ -809,7 +812,6 @@ def _release_worker(rank, *, attn_tp_size, views, states, coordinator,
             attn_tp_size=attn_tp_size,
             device=torch.device("cpu"),
             page_size=PAGE_TOKENS,
-            decision_interval=1,
             enable_prefix_cache=True,
             enable_host_kv_eviction=False,
             host_kv_chunk_size=PAGE_TOKENS,
@@ -1000,7 +1002,6 @@ def _append_worker(attn_tp_size, view):
             attn_tp_size=attn_tp_size,
             device=torch.device("cpu"),
             page_size=PAGE_TOKENS,
-            decision_interval=1,
             enable_prefix_cache=False,
             enable_host_kv_eviction=False,
             host_kv_chunk_size=PAGE_TOKENS,

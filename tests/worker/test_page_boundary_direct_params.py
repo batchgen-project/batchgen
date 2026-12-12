@@ -9,12 +9,14 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from batchgen.sequence import SequenceStatus
 from batchgen.continuous_batching import FastBoundaryTimingStats
+from batchgen.sequence import SequenceStatus
+from batchgen.worker import decode_engine, kv_capacity_engine
 from batchgen.worker.admission import boundary_executor
 from batchgen.worker.admission.boundary_executor import page_boundary_fast
+from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.worker import decode_engine
+from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
 from batchgen.worker.decode_engine import (
     PageBoundaryOutcome,
     dispatch_page_boundary,
@@ -25,7 +27,6 @@ from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker import kv_capacity_engine
 
 
 @pytest.fixture
@@ -86,10 +87,12 @@ def inputs(actions):
 
 def test_all_dispatch_parameters_are_required_and_keyword_only(inputs):
     parameters = signature(dispatch_page_boundary).parameters
-    assert tuple(parameters) == tuple(inputs)
+    assert tuple(parameters) == (*inputs, "deadline_check", "shutdown_probe")
     assert all(
-        parameter.kind is Parameter.KEYWORD_ONLY and parameter.default is Parameter.empty
-        for parameter in parameters.values()
+        parameter.kind is Parameter.KEYWORD_ONLY and parameter.default is (
+            Parameter.empty if name in inputs else None
+        )
+        for name, parameter in parameters.items()
     )
     assert PageBoundaryOutcome.__dataclass_params__.frozen
 
@@ -159,7 +162,7 @@ def test_pending_load_waits_and_finalizes_before_entry_empty_check(inputs, actio
     outcome = dispatch_page_boundary(**inputs)
 
     _assert_empty_outcome(outcome, empty_uuids, empty_batch)
-    wait_calls = [call.task.wait(), call.synchronize("cpu")] if has_task else []
+    wait_calls = [call.task.done(), call.task.result()] if has_task else []
     assert actions.mock_calls == [
         call.require_decode_tokens_read("_page_boundary_fast"),
         call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
@@ -277,7 +280,8 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     pointer_bundle = object()
     pending_seq = Mock(assigned_rank=0, global_idx=17)
     context = SimpleNamespace(
-        facts=SimpleNamespace(rank=0, local_rank=0, attn_tp_size=1, world_size=1, device="cpu"),
+        lifecycle_observer=None,
+        facts=SimpleNamespace(rank=0, local_rank=0, attn_tp_size=1, world_size=1, device="cpu", max_step_tokens=1, crossing_reserve_pages=1),
         core_engine=inputs["core_engine"],
         sched=SimpleNamespace(
             seq_table=seq_table,
@@ -368,3 +372,63 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     assert updated == (["live", "pending"], [1, 3])
     assert not channel.has_pending_async_load()
     assert seq_table.row_epoch == before_epoch + 1
+
+
+def test_dispatch_inputs_are_required_and_wait_hooks_optional(inputs):
+    parameters = signature(dispatch_page_boundary).parameters
+    assert tuple(parameters) == (*inputs, "deadline_check", "shutdown_probe")
+    assert all(parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values())
+    assert all(parameters[name].default is Parameter.empty for name in inputs)
+    assert parameters["deadline_check"].default is None
+    assert parameters["shutdown_probe"].default is None
+    assert PageBoundaryOutcome.__dataclass_params__.frozen
+
+
+@pytest.mark.parametrize("hooks", ["deadline", "shutdown", "both"])
+@pytest.mark.parametrize("outcome", [3, WaitOutcome(3)])
+def test_dispatch_bounded_kv_drain_accepts_counts_and_outcomes(inputs, actions, hooks, outcome):
+    deadline = Mock() if hooks != "shutdown" else None
+    shutdown = Mock(return_value=False) if hooks != "deadline" else None
+    actions.wait_pending_kv_append_tasks.return_value = outcome
+    inputs.update(decode_uuids=[], batch=[], world_size=1,
+                  deadline_check=deadline, shutdown_probe=shutdown)
+
+    result = dispatch_page_boundary(**inputs)
+
+    assert result.timing.num_kv_append_tasks == 3
+    actions.wait_pending_kv_append_tasks.assert_called_once_with(
+        sync_distributed_errors=True, defer_errors=True,
+        deadline_check=deadline, cohort_shutdown_probe=shutdown,
+    )
+
+
+def test_dispatch_bounded_kv_drain_accepts_retired_offload_channel(inputs):
+    inputs.update(decode_uuids=[], batch=[], world_size=1,
+                  wait_pending_kv_append_tasks=DecodeRoundAsyncChannel().require_retired_offloads,
+                  deadline_check=Mock(), shutdown_probe=Mock(return_value=False))
+    assert dispatch_page_boundary(**inputs).timing.num_kv_append_tasks == 0
+
+
+@pytest.mark.parametrize("abort", ["shutdown", "deadline"])
+def test_dispatch_kv_drain_abort_precedes_all_collectives(inputs, actions, monkeypatch, abort):
+    deadline = Mock()
+    shutdown = Mock(return_value=False)
+    gather = Mock(side_effect=AssertionError("gather after aborted drain"))
+    monkeypatch.setattr(decode_engine, "bounded_all_gather_object", gather)
+    if abort == "shutdown":
+        actions.wait_pending_kv_append_tasks.return_value = WaitOutcome(2, aborted_for_shutdown=True)
+        error, message = BoundedCollectiveShutdown, "cohort shutdown during KV append drain"
+    else:
+        actions.wait_pending_kv_append_tasks.side_effect = TimeoutError("KV deadline")
+        error, message = TimeoutError, "KV deadline"
+
+    with pytest.raises(error, match=message):
+        dispatch_page_boundary(**inputs, deadline_check=deadline, shutdown_probe=shutdown)
+
+    actions.wait_pending_kv_append_tasks.assert_called_once_with(
+        sync_distributed_errors=True, defer_errors=True,
+        deadline_check=deadline, cohort_shutdown_probe=shutdown,
+    )
+    actions.all_gather_object.assert_not_called()
+    gather.assert_not_called()
+    actions.plan_boundary.assert_not_called()

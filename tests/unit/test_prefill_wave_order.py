@@ -6,38 +6,30 @@ Two halves, both CPU-only:
   - ``PrefixReuseState.stamp_prefix_prefill_order`` stamps that order from the
     prompt token ids, and only for a ``packing_v2`` batch.
 
-Capacity math (page_size=64, initial_gpu_page_buffer=32, chunk=128): a
-prompt_length=100 candidate reserves ceil(max(100+128, (ceil(101/64)+32)*64)
-/ 64) = 34 pages, so a 102-page node admits exactly three of them.
+Capacity math (page_size=64, max_step_tokens=1, chunk=128): a
+prompt_length=100 candidate reserves ceil((100+128)/64) = 4 pages,
+so a 12-page node admits exactly three of them.
 """
 
 import functools
-import importlib.util
-import sys
-import pytest
-from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
-from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
+from batchgen.worker.prefill import (
+    PrefillCandidate,
+    PrefillScheduler,
+    PrefillSelectionRequest,
+)
+from batchgen.worker.prefill_engine import (
+    PrefillDeploymentConfig,
+    PrefillEngine,
+)
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 
-
-_MODULE_PATH = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "prefill.py"
-_SPEC = importlib.util.spec_from_file_location("test_prefill_wave_order_mod", _MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = _MODULE
-_SPEC.loader.exec_module(_MODULE)
-
-PrefillCandidate = _MODULE.PrefillCandidate
-PrefillScheduler = _MODULE.PrefillScheduler
-PrefillSelectionRequest = _MODULE.PrefillSelectionRequest
-
 _PAGE = 64
-_BUF = 32
-_PAGES_PER_SEQ = 34
+_PAGES_PER_SEQ = 4
 
 
 def _cand(uuid, *, gidx, order=None, evicted=False, decoded=0):
@@ -62,7 +54,8 @@ def _select(candidates, *, seats):
         chunk_size=128,
         num_nodes=1,
         gpus_per_node=8,
-        initial_gpu_page_buffer=_BUF,
+        max_step_tokens=1,
+        crossing_reserve_pages=0,
     ))
 
 

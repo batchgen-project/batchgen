@@ -168,7 +168,6 @@ def _make_cluster():
                 attn_tp_size=1,
                 device="cpu",
                 page_size=PAGE_TOKENS,
-                decision_interval=8,
                 enable_prefix_cache=False,
                 enable_host_kv_eviction=False,
                 host_kv_chunk_size=PAGE_TOKENS,

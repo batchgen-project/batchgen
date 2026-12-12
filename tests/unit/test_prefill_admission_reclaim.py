@@ -34,6 +34,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import batchgen.sequence as sequence_module
+import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module
+import batchgen.worker.prefill_engine as prefill_engine_module
 from batchgen.prefix_reuse.eviction import (
     EvictedPageRecorder,
     retire_node_frontiers,
@@ -44,10 +47,10 @@ from batchgen.prefix_reuse.trajectory_commit import (
     TrajectoryFrontierCommitter,
 )
 from batchgen.prefix_reuse.trajectory_frontier import KDASnapshotProfile
-import batchgen.sequence as sequence_module
 from batchgen.sequence import SequenceStatus
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
+    PrefillPhaseContext,
     RankFacts,
     SchedulingState,
 )
@@ -55,13 +58,7 @@ from batchgen.worker.admission.prefill_selection import (
     PrefillPolicy,
     _prefill_candidate_digest,
 )
-import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-import batchgen.worker.prefill_engine as prefill_engine_module
-from batchgen.worker.prefill_engine import (
-    PrefillDeploymentConfig,
-    PrefillEngine,
-)
 from batchgen.worker.prefill import (
     PREFILL_NO_PROGRESS_LIMIT,
     PREFILL_RECLAIM_TARGET_CANDIDATES,
@@ -75,11 +72,14 @@ from batchgen.worker.prefill import (
     describe_prefill_blockers,
     prefill_reclaim_target_pages,
 )
+from batchgen.worker.prefill_engine import (
+    PrefillDeploymentConfig,
+    PrefillEngine,
+)
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.trajectory_store import TrajectoryStore
 from tests.worker.worker_fakes import make_rank_context, make_sequence_table
-
 
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 PAGE_TOKENS = 64  # SequenceEntry.PAGE_SIZE
@@ -516,7 +516,6 @@ class FakeWorker:
                 attn_tp_size=1,
                 device=self.torch_device,
                 page_size=PAGE_TOKENS,
-                decision_interval=1,
                 enable_prefix_cache=self.enable_prefix_cache,
                 enable_host_kv_eviction=False,
                 host_kv_chunk_size=0,
@@ -553,9 +552,10 @@ class FakeWorker:
             query_book=self.query_book, response_queue=self._response_queue,
             publish_capacity=self._publish_trajectory_pool_capacity,
         )
+        ctx = self._decode_ctx()
         return self.prefill_engine._prepare_prefill_batch(
             assign_decode_dp_groups=self._assign_decode_dp_groups,
-            decode_ctx=self._decode_ctx(), prefill_ctx=None,
+            decode_ctx=ctx, prefill_ctx=PrefillPhaseContext(facts=ctx.facts, sched=ctx.sched, prefix=self._prefix),
             trajectory_tokens=self._trajectory_tokens,
         )
 
@@ -632,12 +632,14 @@ def _need(prompt):
     )
     request = PrefillSelectionRequest(
         candidates=(candidate,), per_node_host_free=(0,), chunk_size=0,
-        num_nodes=1, gpus_per_node=1, initial_gpu_page_buffer=32,
+        num_nodes=1, gpus_per_node=1, max_step_tokens=1, crossing_reserve_pages=0,
     )
     return PrefillScheduler.required_host_pages(candidate, request)
 
 
-PROMPT = 640
+# Make the exact prompt reservation large enough to require prefix/frontier
+# reclamation in the pool fixtures; no removed fixed GPU buffer supplies debt.
+PROMPT = 42 * PAGE_TOKENS
 NEED = _need(PROMPT)
 
 
@@ -1407,7 +1409,6 @@ def _random_request(rng):
         candidates=candidates,
         per_node_host_free=tuple(rng.randrange(0, 400) for _ in range(nodes)),
         chunk_size=rng.choice([0, 512]), num_nodes=nodes, gpus_per_node=2,
-        initial_gpu_page_buffer=32,
         per_rank_sequence_free=(
             tuple(rng.randrange(0, 4) for _ in range(ranks))
             if scope == "rank" else None

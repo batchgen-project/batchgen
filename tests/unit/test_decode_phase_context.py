@@ -34,7 +34,6 @@ def _make_context(**overrides) -> DecodePhaseContext:
             attn_tp_size=2,
             device="cpu",
             page_size=64,
-            decision_interval=128,
             enable_prefix_cache=True,
             enable_host_kv_eviction=True,
             host_kv_chunk_size=256,
@@ -101,12 +100,14 @@ def test_context_types_hold_state_only_and_pin_their_field_inventory():
         "attn_tp_size",
         "device",
         "page_size",
-        "decision_interval",
         "enable_prefix_cache",
         "enable_host_kv_eviction",
         "host_kv_chunk_size",
         "prefix_cache_debug_stats",
         "shared_prefix_admission",
+        "max_step_tokens",
+        "crossing_reserve_pages",
+        "draft_kv_pages_per_seq",
     )
     assert tuple(f.name for f in dataclasses.fields(SchedulingState)) == (
         "pool",
@@ -124,6 +125,7 @@ def test_context_types_hold_state_only_and_pin_their_field_inventory():
         "prefix_coordinator",
         "prefix_runtime",
         "chunk_sizer",
+        "lifecycle_observer",
         "parallel_manager",
         "host_view_aux",
     )

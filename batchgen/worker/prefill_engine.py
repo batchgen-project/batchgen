@@ -202,8 +202,13 @@ from batchgen.query_book import (
     refresh_query_book_entry,
 )
 from batchgen.sequence import SequenceStatus
-from batchgen.worker.admission.context import DecodePhaseContext, PrefillPhaseContext
-from batchgen.worker.admission.decode_entry import check_decode_dp_group_plan_identical
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    PrefillPhaseContext,
+)
+from batchgen.worker.admission.decode_entry import (
+    check_decode_dp_group_plan_identical,
+)
 from batchgen.worker.admission.prefill_selection import (
     PrefillPolicy,
     _make_prefill_selection_request,
@@ -212,13 +217,6 @@ from batchgen.worker.admission.prefill_selection import (
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.completion import CompletionContext, CompletionHandler
 from batchgen.worker.decode_state import DecodeRuntimeState
-from batchgen.worker.protocols import (
-    PrefillKVProtocol,
-    PrefillObservabilityProtocol,
-    PrefillRankSyncProtocol,
-    PrefillTransportProtocol,
-)
-from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill import (
@@ -228,14 +226,21 @@ from batchgen.worker.prefill import (
     PrefillAdmissionStateDivergence,
     PrefillScheduler,
     PrefillSelectionRequest,
-    describe_prefill_blockers,
     PrefillWaveCapRecord,
+    describe_prefill_blockers,
     prefill_reclaim_target_pages,
     record_prefill_binding_cap,
 )
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.protocols import (
+    PrefillKVProtocol,
+    PrefillObservabilityProtocol,
+    PrefillRankSyncProtocol,
+    PrefillTransportProtocol,
+)
 from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 from batchgen.worker.trajectory_store import TrajectoryStore
 
 native_core_engine = None
@@ -901,8 +906,12 @@ class PrefillEngine:
 
     def _prefix_materialization_kv_config(self, full_seq_lengths: List[int]):
         """The temporary GPU KV config of one prefix-hit micro-batch."""
-        from batchgen.kv_cache.host_kv_mananger_config import build_gpu_kv_config
-        from batchgen.prefix_reuse.materialization import temporary_gpu_kv_config
+        from batchgen.kv_cache.host_kv_mananger_config import (
+            build_gpu_kv_config,
+        )
+        from batchgen.prefix_reuse.materialization import (
+            temporary_gpu_kv_config,
+        )
 
         return temporary_gpu_kv_config(
             build_gpu_kv_config(self._config.huggingface_ckpt_name, full_seq_lengths),
@@ -1538,7 +1547,9 @@ class PrefillEngine:
         receives ``pool_pages=total_pages - scratch``, and the segment allowance
         is ``max(0, state_slots - len(prompts))``.
         """
-        from batchgen.kv_cache.host_kv_mananger_config import build_gpu_kv_config
+        from batchgen.kv_cache.host_kv_mananger_config import (
+            build_gpu_kv_config,
+        )
         from batchgen.prefix_reuse.levels import order_chunk_items_by_level
         from batchgen.prefix_reuse.pool import scratch_pages_bound
         from batchgen.prefix_reuse.wave_plan import (
@@ -1813,7 +1824,9 @@ class PrefillEngine:
     def _prefill_pool_page_bytes(
         self, *, host_view_is_dual: Optional[Callable[[], bool]] = None
     ) -> int:
-        from batchgen.kv_cache.host_kv_mananger_config import build_gpu_kv_config
+        from batchgen.kv_cache.host_kv_mananger_config import (
+            build_gpu_kv_config,
+        )
 
         prefix_runtime = self._require_prefix_reuse().prefix_cache_runtime_config
         page_tokens = int(prefix_runtime.group_specs[0].raw_page_tokens)
@@ -1910,7 +1923,9 @@ class PrefillEngine:
         read of the reduced value.  Records ``pool_base`` directly on
         ``PrefillRuntimeState`` and returns it.
         """
-        from batchgen.kv_cache.host_kv_mananger_config import build_gpu_kv_config
+        from batchgen.kv_cache.host_kv_mananger_config import (
+            build_gpu_kv_config,
+        )
         from batchgen.prefix_reuse.executor import PoolChunkExecutor
         from batchgen.prefix_reuse.pool import PrefillPrefixPool
 
@@ -2187,7 +2202,9 @@ class PrefillEngine:
 
     def _allocate_prefill_pool_host_pages(self, host_views, prefix_states) -> None:
         """One Host copy per pooled segment; members attach their chain of them."""
-        from batchgen.prefix_reuse.wave_runtime import allocate_segment_host_pages
+        from batchgen.prefix_reuse.wave_runtime import (
+            allocate_segment_host_pages,
+        )
 
         wave = self._require_prefill_state().pool_wave
         prefix_reuse = self._require_prefix_reuse()
@@ -2505,7 +2522,11 @@ class PrefillEngine:
             return None
         from batchgen.prefix_reuse.kernel_dump import (
             DEBUG_FLAG as _POOL_DUMP_FLAG,
+        )
+        from batchgen.prefix_reuse.kernel_dump import (
             DUMP_DIR_FLAG as _POOL_DUMP_DIR_FLAG,
+        )
+        from batchgen.prefix_reuse.kernel_dump import (
             PoolKernelDumpRecorder,
             dump_directory,
             parse_dump_mode,
@@ -2589,6 +2610,8 @@ class PrefillEngine:
             return None
         from batchgen.prefix_reuse.offload_check import (
             DEBUG_FLAG as _POOL_OFFLOAD_CHECK_FLAG,
+        )
+        from batchgen.prefix_reuse.offload_check import (
             PoolOffloadCheckRecorder,
         )
 
@@ -2714,6 +2737,7 @@ class PrefillEngine:
         self,
         batch: list[int],
         *,
+        capture_spec_prefill: Optional[Callable] = None,
         feed_watchdog: Callable[[], None],
         completion_ctx: CompletionContext,
         attn_group_size: int,
@@ -2824,15 +2848,25 @@ class PrefillEngine:
                     cur_batch_start += cur_batch_size
                     assert len(cur_batch_local) == cur_batch_size
 
-                    outputs = self._model(
-                        prefill_micro_batch_input_ids[micro_batch_idx].to(
-                            self._config.torch_device, dtype=torch.int64
-                        ),
-                        attention_mask=prefill_micro_batch_attention_masks[
-                            micro_batch_idx
-                        ].to(self._config.torch_device),
-                        use_cache=False,
-                    )
+                    if capture_spec_prefill is not None:
+                        row_width = prefill_micro_batch_input_ids[micro_batch_idx].shape[1]
+                        capture_rows = [(local_to_uuid[index], row * row_width,
+                                         row * row_width + self._global_batch.get_sequence(local_to_uuid[index]).prompt_length, 0)
+                                        for row, index in enumerate(cur_batch_local)]
+                        capture_scope = capture_spec_prefill(
+                            capture_rows, prefill_micro_batch_input_ids[micro_batch_idx])
+                        with capture_scope:
+                            outputs = self._model(
+                                prefill_micro_batch_input_ids[micro_batch_idx].to(self._config.torch_device, dtype=torch.int64),
+                                attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(self._config.torch_device),
+                                use_cache=False,
+                            )
+                    else:
+                        outputs = self._model(
+                            prefill_micro_batch_input_ids[micro_batch_idx].to(self._config.torch_device, dtype=torch.int64),
+                            attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(self._config.torch_device),
+                            use_cache=False,
+                        )
                     cur_batch_sequences = [
                         self._global_batch.get_sequence(local_to_uuid[local_idx])
                         for local_idx in cur_batch_local
@@ -2868,10 +2902,19 @@ class PrefillEngine:
         input_ids: torch.Tensor,
         tail_rows,
         *,
+        capture_spec_prefill: Optional[Callable] = None,
         lmhead_fp32: bool,
         trace=None,
         layer_probe=None,
+        capture_rows=None,
     ):
+        from contextlib import nullcontext
+        scope = capture_spec_prefill(capture_rows, input_ids) if capture_rows is not None else nullcontext()
+        with scope:
+            return self._run_prefill_model_pass(input_ids, tail_rows, lmhead_fp32=lmhead_fp32,
+                                                trace=trace, layer_probe=layer_probe)
+
+    def _run_prefill_model_pass(self, input_ids, tail_rows, *, lmhead_fp32, trace, layer_probe):
         """One prefill model pass: embed -> layers -> depth-mix -> norm ->
         tail gather -> lm_head.
 
@@ -2882,6 +2925,10 @@ class PrefillEngine:
         model_pass = getattr(self._model, "run_prefill_model_pass", None)
         if model_pass is not None:
             return model_pass(input_ids, tail_rows, layer_probe=layer_probe)
+
+        prepare_attention = getattr(self._model, "prepare_attention", None)
+        if prepare_attention is not None:
+            prepare_attention(input_ids)
 
         # The unsqueeze is a view, so binding only ``hidden_states`` lets the
         # embedding storage free as soon as layer 0 finishes.
@@ -2981,6 +3028,7 @@ class PrefillEngine:
         self,
         batch: list[int],
         *,
+        capture_spec_prefill: Optional[Callable] = None,
         token_cap: int,
         feed_watchdog: Callable[[], None],
         completion_ctx: CompletionContext,
@@ -3007,6 +3055,7 @@ class PrefillEngine:
             with self._weight_passes.scope("prefill"):
                 return self._prefill_prepacked_pool(
                     batch,
+                    capture_spec_prefill=capture_spec_prefill,
                     feed_watchdog=feed_watchdog,
                     completion_ctx=completion_ctx,
                     release_recurrent_state_slots=release_recurrent_state_slots,
@@ -3367,12 +3416,21 @@ class PrefillEngine:
                 last_token_indices = batch_cu_seqlens[1:] - 1
                 if unpooled_trace is not None:
                     unpooled_trace.begin_chunk(batch_idx)
+                capture_kwargs = {}
+                if capture_spec_prefill is not None:
+                    offset = 0
+                    capture_rows = []
+                    for index, length, start in zip(batch_local_indices, batch_seq_lengths, batch_compute_cached):
+                        capture_rows.append((local_to_uuid[index], offset, offset + length, start))
+                        offset += length
+                    capture_kwargs.update(capture_rows=capture_rows, capture_spec_prefill=capture_spec_prefill)
                 logits = self._prefill_model_pass(
                     batch_input_ids_flat.to(device, dtype=torch.int64),
                     last_token_indices,
                     lmhead_fp32=_lmhead_fp32,
                     trace=unpooled_trace,
                     layer_probe=_memprof_probe,
+                    **capture_kwargs,
                 )
                 if _prefill_profile_enabled:
                     _prefill_profile_logits.append(logits.detach())
@@ -3505,6 +3563,7 @@ class PrefillEngine:
         self,
         batch: list[int],
         *,
+        capture_spec_prefill: Optional[Callable] = None,
         feed_watchdog: Callable[[], None],
         completion_ctx: CompletionContext,
         release_recurrent_state_slots: Optional[Callable[[list], None]] = None,
@@ -3599,11 +3658,22 @@ class PrefillEngine:
                         int(rows.input_ids.numel()),
                         reason=f"prefill_pool_chunk_{chunk_index}",
                     )
+                capture_kwargs = {}
+                if capture_spec_prefill is not None:
+                    segments = {segment.segment_id: segment for segment in wave.plan.segments}
+                    capture_rows = []
+                    for row, item in enumerate(rows.items):
+                        members = (item.ref,) if item.kind == "tail" else segments[item.ref].members
+                        for index in members:
+                            capture_rows.append((wave.uuids[index], rows.row_bounds[row],
+                                                 rows.row_bounds[row + 1], item.token_start))
+                    capture_kwargs.update(capture_rows=capture_rows, capture_spec_prefill=capture_spec_prefill)
                 logits = self._prefill_model_pass(
                     rows.input_ids,
                     rows.tail_rows if rows.tail_wave_indices else None,
                     lmhead_fp32=False,
                     trace=epilogue_trace,
+                    **capture_kwargs,
                 )
                 if rows.tail_wave_indices:
                     selected = self._select_prefill_tokens(
@@ -4681,6 +4751,7 @@ class PrefillEngine:
                 parallel_manager=self._parallel_manager,
                 model_context_length=self._model_context_length,
                 prefix_states=prefix_reuse.prefix_sequence_states,
+                tap_store=prefix_reuse.tap_store,
                 dist_module=dist,
             )
 
