@@ -22,16 +22,27 @@ from batchgen.contracts.parameter_server import (
     LocalParameterServerProtocol,
     LocalParameterServerRequest,
 )
+from batchgen.contracts.prefix_reuse import (
+    PREFIX_REUSE_CATALOG_LOCK,
+    is_prefix_reuse_catalog_installed,
+)
 from batchgen.contracts.server_launch import (
     DistributedWeightStorePreflightRequest,
     ModelLaunchCapabilities,
 )
 from batchgen.models.host_weight_budgets import (
     MODEL_BYTE_SIZES,
+)
+from batchgen.models.host_weight_budgets import (
     UnknownModelByteSizeError as UnknownModelByteSizeError,
+)
+from batchgen.models.host_weight_budgets import (
     get_model_byte_size as get_model_byte_size,
 )
 from batchgen.models.kv_profiles import ensure_default_kv_catalog
+from batchgen.models.prefix_reuse_profiles import (
+    install_default_prefix_reuse_catalog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +65,16 @@ _SHARED_RUNTIME_QUALIFIED_EXACT_ID = "openai/gpt-oss-120b"
 
 
 def ensure_kv_catalog_initialized() -> HostKVCatalog:
-    """Install and return the frozen default model Host/GPU KV profile catalog."""
-    return ensure_default_kv_catalog()
+    """Bind both validated snapshots before any prefix lookup can proceed."""
+    with PREFIX_REUSE_CATALOG_LOCK:
+        # Check an existing binding before mutating either catalog. If unset,
+        # publish only after the KV installation has succeeded.
+        if is_prefix_reuse_catalog_installed():
+            install_default_prefix_reuse_catalog()
+            return ensure_default_kv_catalog()
+        catalog = ensure_default_kv_catalog()
+        install_default_prefix_reuse_catalog()
+        return catalog
 
 
 def get_declared_host_weight_budgets() -> Dict[str, int]:
@@ -150,12 +169,12 @@ def get_distributed_weight_store_adapter() -> DistributedWeightStoreAdapter:
     )
     from batchgen.models.moonshotai.kimi_linear.store_builder import (
         DEFAULT_READ_BUFFER_BYTES,
-        K3StoreBuilderError,
-        K3StoreManifestError,
         MANIFEST_FILE_NAME,
         METADATA_FILE_NAME,
         STAGED_COMPLETE_FILE_NAME,
         STORE_FILE_NAME,
+        K3StoreBuilderError,
+        K3StoreManifestError,
         complete_staged_store,
         hash_store_segment,
         manifest_segment_spans,
