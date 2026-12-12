@@ -1063,11 +1063,10 @@ def test_write_prefill_tokens_runtime_single_cpu_copy_and_eos():
 
     tokens = _CountingTokens([42, 99])
     appended = []
+    rt.engine.bind_runtime(decode_state=SimpleNamespace(batch_logprobs=None))
+    rt.traj_store.append_token_for_seq = lambda seq, tok, **kw: appended.append((seq, tok))
     rt.engine._write_prefill_tokens(
-        [0, 1],
-        tokens,
-        append_trajectory_token=lambda seq, tok: appended.append((seq, tok)),
-        should_stop_at_eos=lambda tok, seq: tok == 99,
+        [0, 1], tokens, completion_ctx=SimpleNamespace(eos_token_ids={99}),
     )
     assert tokens.copies == 1
     assert appended == [(seq0, 42), (seq1, 99)]
@@ -1134,18 +1133,27 @@ def test_padded_prefill_drives_binder_weight_passes_and_writeback():
     rt.seq_table.bind("u1", 1)
 
     appended = []
+    def select(logits, seqs, **kw):
+        assert kw["attn_tp_size"] == 2
+        assert kw["model"] is _model_call
+        log.append(("select", logits.shape[0]))
+        return torch.tensor([7, 8], dtype=torch.int64)
+
+    rt.engine.bind_runtime(
+        parallel_manager=SimpleNamespace(
+            prepare_model_attention_for_phase=lambda model, phase: log.append(("prepare_attn", phase)),
+        ),
+        select_tokens=select,
+        decode_state=SimpleNamespace(batch_logprobs=None),
+    )
+    rt.traj_store.append_tokens_for_batch = lambda rows, toks, **kw: appended.append(
+        (len(rows), toks.tolist())
+    )
     out = rt.engine.prefill(
         [0, 1],
-        prepare_model_attention_for_phase=lambda phase: log.append(("prepare_attn", phase)),
+        attn_group_size=2,
+        completion_ctx=SimpleNamespace(eos_token_ids={8}),
         feed_watchdog=lambda: log.append(("watchdog",)),
-        select_tokens=lambda logits, s: (
-            log.append(("select", logits.shape[0]))
-            or torch.tensor([7, 8], dtype=torch.int64)
-        ),
-        append_trajectory_batch=lambda s_list, toks: appended.append(
-            (len(s_list), toks.tolist())
-        ),
-        should_stop_at_eos=lambda tok, seq: tok == 8,
         trajectory_tokens=lambda seq, *, length, dtype: torch.tensor(
             seq.tokens[:length], dtype=dtype
         ),
@@ -1239,19 +1247,21 @@ def test_prefill_prepacked_drives_micro_batches_and_cleans_up_in_finally(monkeyp
     rt.seq_table.bind("u0", 0)
 
     appended = []
+    rt.engine.bind_runtime(
+        parallel_manager=SimpleNamespace(
+            prepare_model_attention_for_phase=lambda model, phase: log.append(("prepare_attn", phase)),
+            log_prefill_timing=lambda: log.append(("log_timing",)),
+        ),
+        select_tokens=lambda logits, seqs, **kw: torch.tensor([11], dtype=torch.int64),
+        decode_state=SimpleNamespace(batch_logprobs=None),
+    )
+    rt.traj_store.append_token_for_seq = lambda seq, tok, **kw: appended.append((seq.global_idx, tok))
     out = rt.engine.prefill_prepacked(
         [0],
         token_cap=16,
-        prepare_model_attention_for_phase=lambda phase: log.append(("prepare_attn", phase)),
+        completion_ctx=SimpleNamespace(eos_token_ids=set()),
+        decode_ctx=None,
         feed_watchdog=lambda: log.append(("watchdog",)),
-        select_tokens=lambda logits, s: torch.tensor([11], dtype=torch.int64),
-        append_trajectory_token=lambda seq, tok: appended.append((seq.global_idx, tok)),
-        should_stop_at_eos=lambda seq, tok: False,
-        close_prefix_materialization=lambda: log.append(("close_mat",)),
-        emit_prefill_profile_log=lambda *a, **kw: None,
-        log_prefill_timing=lambda *a, **kw: log.append(("log_timing",)),
-        new_prefill_temporary_gpu_kv_manager=lambda *a, **kw: None,
-        sync_prefill_moe_rank_counts=lambda *a, **kw: log.append(("moe_sync",)),
         trajectory_tokens=lambda seq, *, start=0, length=None, dtype=torch.int32: torch.tensor(
             seq.tokens[start : (start + length if length is not None else None)],
             dtype=dtype,

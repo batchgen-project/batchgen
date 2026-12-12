@@ -544,14 +544,16 @@ def test_moved_helpers_take_the_context_and_the_worker_only_wires_them():
         and ast.unparse(node.func) == "self._prefill_engine._prepare_prefill_batch"
     ]
     bindings = {kw.arg: kw.value for kw in batch.keywords}
-    digest = bindings["prefill_candidate_digest"]
-    selection = bindings["make_prefill_selection_request"]
-    assert ast.unparse(digest.func) == ast.unparse(selection.func) == "functools.partial"
-    assert [ast.unparse(arg) for arg in digest.args] == [
-        "_prefill_selection_mod._prefill_candidate_digest", "prefill_ctx",
+    assert ast.unparse(bindings["prefill_ctx"]) == "prefill_ctx"
+    assert ast.unparse(bindings["decode_ctx"]) == "decode_ctx"
+    engine = _ROOT / "batchgen" / "worker" / "prefill_engine.py"
+    method = _class_method(engine, "PrefillEngine", "_prepare_prefill_batch")
+    (digest,) = [
+        node for node in ast.walk(method)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_prefill_candidate_digest"
     ]
-    assert ast.unparse(selection.args[0]) == "_make_prefill_selection_request_for_wave"
-    assert {kw.arg: ast.unparse(kw.value) for kw in selection.keywords}["prefill_ctx"] == "prefill_ctx"
+    assert [ast.unparse(arg) for arg in digest.args] == ["prefill_ctx", "all_candidates"]
+    assert {kw.arg: ast.unparse(kw.value) for kw in digest.keywords}["pool"] == "global_batch"
 
 
 def test_the_context_carries_state_only_never_a_callable():
@@ -569,12 +571,12 @@ def test_the_context_carries_state_only_never_a_callable():
 
 
 def test_selection_resolves_segments_before_credit_and_candidate_walk():
-    worker = _ROOT / "batchgen" / "batchgen_worker.py"
-    delegator = _module_function(worker, "_make_prefill_selection_request_for_wave")
+    engine = _ROOT / "batchgen" / "worker" / "prefill_engine.py"
+    delegator = _class_method(engine, "PrefillEngine", "_prepare_prefill_batch")
     (module_call,) = [
         node for node in ast.walk(delegator)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "_prefill_selection_mod._make_prefill_selection_request"
+        and ast.unparse(node.func) == "_make_prefill_selection_request"
     ]
     assert [ast.unparse(arg) for arg in module_call.args[:3]] == [
         "prefill_ctx", "all_candidates", "None",

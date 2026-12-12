@@ -144,6 +144,15 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
             ready()
             return self._results.pop(0)
 
+    channel = DecodeRoundAsyncChannel()
+    context = object()
+
+    def wait(ctx, *, async_dma, **kw):
+        assert ctx is context
+        assert async_dma is channel
+        events.append(("append_wait", kw))
+
+    engine = SimpleNamespace(_wait_pending_kv_append_tasks=wait)
     append_task = SimpleNamespace(done=lambda: True)
     load_task = SimpleNamespace(
         done=lambda: True,
@@ -155,7 +164,7 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
         torch_device="cpu",
         pending_kv_append_tasks=[append_task],
         pending_async_task=load_task,
-        wait_pending_kv_append_tasks=lambda **kw: events.append(("append_wait", kw)),
+        kv_engine=engine, decode_ctx=context, async_dma=channel,
         disable_decode_watchdog=lambda: events.append("watchdog_off"),
         take_deferred_wait_errors=tuple,
     )
@@ -167,6 +176,7 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
     ]
 
     # When any probe times out, zero blocking waits run and self-exit is required.
+    events.clear()
     timeout_events = []
     outcome_timeout = quiesce_decode_for_cohort_shutdown(
         _FakeRankSync([False]),
@@ -177,10 +187,11 @@ def test_quiesce_drains_on_ready_probes_and_self_exits_on_timeout():
             done=lambda: False,
             wait=lambda: timeout_events.append("must_not_wait"),
         ),
-        wait_pending_kv_append_tasks=lambda **kw: timeout_events.append("must_not_wait"),
+        kv_engine=engine, decode_ctx=context, async_dma=channel,
         disable_decode_watchdog=lambda: timeout_events.append("watchdog_off"),
         take_deferred_wait_errors=tuple,
     )
+    assert events == []
     assert outcome_timeout.self_exit_required is True
     assert timeout_events == ["watchdog_off"]
 
