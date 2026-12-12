@@ -1,7 +1,7 @@
-"""Direct CPU tests for Stage 3 Wave 2 Slice 5 (round-owned DMA & quiesce).
+"""Direct CPU tests for round-owned DMA and quiesce.
 
 Verifies:
-1. K15 4-element MODULE_CONTRACT on async_dma_channel (state_lifetime == 'round').
+1. Four-element MODULE_CONTRACT on async_dma_channel (state_lifetime == 'round').
 2. RankSyncEngine has zero references to wait_pending_kv_append_tasks or
    KVCapacityEngine (RankSync <-> KV responsibility cycle eliminated).
 3. DecodeRoundAsyncChannel owns pending DMA and exposes immutable snapshots.
@@ -32,13 +32,14 @@ ASYNC_DMA = ROOT / "batchgen" / "worker" / "async_dma_channel.py"
 RANK_SYNC = ROOT / "batchgen" / "worker" / "rank_sync_engine.py"
 
 
-def test_async_dma_channel_declares_k15_round_contract():
+def test_async_dma_channel_declares_round_contract():
     contract = async_dma_channel.MODULE_CONTRACT
     assert isinstance(contract["purpose"], str) and contract["purpose"].strip()
     assert contract["state_lifetime"] == "round"
     assert "DecodeRoundAsyncChannel._pending_kv_append_tasks" in contract["owned_mutable_state"]
     assert "DecodeRoundAsyncChannel._pending_async_load_task" in contract["owned_mutable_state"]
-    assert "batchgen.worker.rank_sync_engine" in contract["allowed_collaborators"]
+    assert "batchgen.worker.quiesce_types" in contract["allowed_collaborators"]
+    assert "batchgen.worker.rank_sync_engine" not in contract["allowed_collaborators"]
 
 
 def test_rank_sync_engine_has_no_kv_drain_dependency():

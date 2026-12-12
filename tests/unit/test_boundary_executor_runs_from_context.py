@@ -320,6 +320,7 @@ def _apply(h, decisions):
         global_seq_state={},
         chunk_size=PAGE,
         timing=timing,
+        kv_engine=kv_capacity_engine_module.KVCapacityEngine(),
         boundary_start=now,
         t0=now,
     )
@@ -524,6 +525,23 @@ def test_page_table_failure_after_launch_preserves_task_and_pointers(monkeypatch
     assert h.async_dma.async_load_tensors[:2] == (keys, values)
 
 
+def test_boundary_requires_kv_before_touching_rank_state():
+    from batchgen.worker.admission.boundary_executor import page_boundary_fast
+    from batchgen.worker.admission.boundary_planner import BoundaryPlanner
+
+    with pytest.raises(ValueError, match="requires kv_engine"):
+        BoundaryPlanner().plan(None, None, 0, [], None, None, 0, kv_engine=None)
+    with pytest.raises(ValueError, match="requires kv_engine"):
+        BoundaryExecutor().apply(
+            None, None, None, [], [], None, None, {}, 0, None, 0, 0, kv_engine=None,
+        )
+    with pytest.raises(ValueError, match="requires kv_engine"):
+        page_boundary_fast(
+            None, [], [], None, None, [], [], [], timing=None,
+            dispatch_page_boundary=None, kv_engine=None,
+        )
+
+
 def test_page_boundary_fast_direct_owners_checks_unread_and_advances_boundary_count(monkeypatch):
     from batchgen.worker.admission.boundary_executor import page_boundary_fast
     from batchgen.worker.decode_state import DecodeRuntimeState
@@ -585,6 +603,7 @@ def test_page_boundary_fast_direct_owners_checks_unread_and_advances_boundary_co
             kv_state=kv_state,
             async_dma=h.async_dma,
             rank_sync=rank_sync,
+            dispatch_page_boundary=decode_engine_module.dispatch_page_boundary,
             kv_engine=kv_engine,
             phase_runtime=phase_runtime,
             boundary_planner=planner,
@@ -610,6 +629,7 @@ def test_page_boundary_fast_direct_owners_checks_unread_and_advances_boundary_co
         kv_state=kv_state,
         async_dma=h.async_dma,
         rank_sync=rank_sync,
+        dispatch_page_boundary=decode_engine_module.dispatch_page_boundary,
         kv_engine=kv_engine,
         phase_runtime=phase_runtime,
         boundary_planner=planner,

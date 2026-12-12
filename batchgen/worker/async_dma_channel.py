@@ -1,14 +1,13 @@
-"""Round-owned async DMA channel and bounded cohort-shutdown quiesce orchestrator.
+"""Round-scoped asynchronous KV transfers.
 
-``DecodeRoundAsyncChannel`` is the single owner of one decode round's in-flight
-host-KV append tasks, tensor keepalives, deferred append-wait errors, and
-the async host-to-GPU load task and its pointer bundle. The channel retains
-buffers until the corresponding drain finishes.
-
-``quiesce_decode_for_cohort_shutdown`` coordinates non-blocking readiness
-probes (through ``RankSyncEngine``) with local KV append and async load drains
-on cohort-shutdown decode exits, breaking the ``RankSync <-> KV``
-responsibility cycle.
+Responsibility:
+    Retain transfer buffers until the drain finishes and bound local shutdown waits.
+Owns:
+    Pending append and load tasks, tensor references and deferred append errors.
+Depends on:
+    The shared shutdown deadline, readiness probe protocol and result type.
+Out of scope:
+    Implementing rank synchronization probes or exiting the process.
 """
 
 from __future__ import annotations
@@ -28,14 +27,14 @@ MODULE_CONTRACT = {
         "DecodeRoundAsyncChannel._async_load_tensors",
     ),
     "allowed_collaborators": (
-        "batchgen.worker.rank_sync_engine",
+        "batchgen.worker.quiesce_types",
     ),
 }
 
 import time
 from typing import Any, Callable, List, Sequence
 
-from batchgen.worker.rank_sync_engine import (
+from batchgen.worker.quiesce_types import (
     COHORT_QUIESCE_DEADLINE_S,
     QuiesceOutcome,
     QuiesceProbeProtocol,

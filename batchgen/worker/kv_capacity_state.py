@@ -1,8 +1,7 @@
-"""Owned GPU/host KV capacity sizing, watermarks, migration, and host-KV page states.
-
-``KVCapacityState`` exclusively owns the 27 KV-capacity and deferred-KV fields
-formerly scattered on ``BatchGenWorker``. It is a process-lifetime state owner
-collaborating with ``KVCapacityEngine`` and ``gpu_residency``.
+"""Responsibility: Track GPU and host KV capacity for one rank.
+Owns: Pool bindings, watermarks, migration counters and deferred append bundles.
+Depends on: GPU residency records.
+Out of scope: Admission decisions and execution of transfers.
 """
 
 from __future__ import annotations
@@ -44,7 +43,6 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.worker.gpu_residency",
-        "batchgen.worker.kv_capacity_engine",
     ),
 }
 
