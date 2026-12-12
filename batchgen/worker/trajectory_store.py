@@ -633,6 +633,309 @@ class TrajectoryStore:
                 arena=self.arena_from_payload(entry),
             )
 
+    def reserve_arenas(
+        self,
+        uuids,
+        *,
+        group_geometry: tuple,
+        get_committer: Callable[[], Any],
+        runtime,
+        global_batch,
+        owns_host_kv: Callable[[Any], bool],
+        trajectory_tokens: Callable[..., Any],
+    ) -> dict:
+        """Pre-allocate each committing sequence's U-unit snapshot arena."""
+        group_size, _group_rank, is_leader = group_geometry
+        if group_size <= 1 or not is_leader:
+            return {}
+        committer = get_committer()
+        page_tokens = int(runtime.group_specs[0].raw_page_tokens)
+        payload = {}
+        for uuid in uuids:
+            seq = global_batch.get_sequence(uuid)
+            if seq is None or not owns_host_kv(seq):
+                continue
+            commit_tokens = self.commit_tokens(runtime, seq)
+            if commit_tokens == 0:
+                continue
+            global_id = int(seq.global_idx)
+            if global_id in committer.reserved_sequence_ids():
+                continue
+            arena = committer.reserve_arena(
+                sequence_id=global_id,
+                prefix_page_count=commit_tokens // page_tokens,
+                namespace_digest=runtime.namespace_digest,
+                frontier_token_ids=trajectory_tokens(
+                    seq, length=int(commit_tokens)
+                ).tolist(),
+            )
+            if arena is None:
+                continue
+            payload[global_id] = {
+                "pseudo_sid": int(arena.pseudo_sid),
+                "unit_count": int(arena.unit_count),
+                "pages_per_group": int(arena.pages_per_group),
+                "capacity_bytes": int(arena.capacity_bytes),
+                "pages": {
+                    int(group_id): [int(page) for page in pages]
+                    for group_id, pages in arena.page_ids_by_group.items()
+                },
+            }
+        return payload
+
+    def session_residency(
+        self,
+        uuids,
+        *,
+        num_groups: int,
+        enable_prefix_cache: bool,
+        runtime,
+        global_batch,
+        commit_requested: Callable[[list], bool],
+        trajectory_tokens: Callable[..., Any],
+        rank: int,
+    ) -> dict:
+        """Return ``{uuid: (owning_group, boundary_tokens)}`` for continuations."""
+        index = self.trajectory_session_groups
+        if not index or not enable_prefix_cache:
+            return {}
+        if runtime is None or self.trajectory_book is None:
+            return {}
+        sequences = [global_batch.get_sequence(uuid) for uuid in sorted(uuids)]
+        if not commit_requested([seq for seq in sequences if seq is not None]):
+            return {}
+        namespace_digest = runtime.namespace_digest
+        residency = {}
+        for seq in sequences:
+            if seq is None or seq.decode_dp_group is not None:
+                continue
+            if seq.evicted_from_dp_group is not None:
+                continue
+            if not self.trajectory_book.has_sequence(seq.uuid):
+                continue
+            entry = index.resolve(
+                namespace_digest=namespace_digest,
+                prompt_token_ids=trajectory_tokens(
+                    seq, length=seq.prompt_length
+                ).tolist(),
+            )
+            if entry is None:
+                continue
+            if not 0 <= int(entry.owning_group_id) < int(num_groups):
+                raise RuntimeError(
+                    f"Rank {rank}: session {entry.session_key} is owned "
+                    f"by serve group {entry.owning_group_id}, which does not "
+                    f"exist in a {int(num_groups)}-group world"
+                )
+            residency[seq.uuid] = (
+                int(entry.owning_group_id),
+                int(entry.boundary_tokens),
+            )
+        return residency
+
+    def restore_mirrored_units(
+        self,
+        local_indices,
+        *,
+        local_to_uuid,
+        global_batch,
+        prefix_states,
+        rank: int,
+        get_committer: Callable[[], Any],
+        get_restorer: Callable[[], Any],
+    ) -> None:
+        """Follower side of the restore: this rank's units, leader's decision."""
+        mirrored = self.trajectory_mirrored_restores
+        if not mirrored:
+            return
+        committer = get_committer()
+        restorer = get_restorer()
+        if restorer is None:
+            raise RuntimeError(
+                f"Rank {rank}: its serve-group leader mirrored "
+                f"{len(mirrored)} trajectory restore(s) but this rank has no "
+                "restorer; the group's prefill would diverge"
+            )
+        for local_idx in local_indices:
+            uuid = local_to_uuid.get(local_idx)
+            seq = (
+                global_batch.get_sequence(uuid) if uuid is not None else None
+            )
+            if seq is None:
+                continue
+            entry = mirrored.pop(int(seq.global_idx), None)
+            if entry is None:
+                continue
+            state = prefix_states.get(int(seq.global_idx))
+            restorer.restore_mirrored_units(
+                sequence_id=int(seq.global_idx),
+                arena=self.arena_from_payload(entry),
+                layout=committer.unit_layout,
+                session_key=str(entry["session_key"]),
+                boundary_tokens=int(entry["boundary_tokens"]),
+                lcp_tokens=int(entry["lcp_tokens"]),
+                owning_group_id=int(entry["owning_group_id"]),
+                serving_group_id=int(seq.decode_dp_group or 0),
+                compute_cached_tokens=(
+                    int(state.compute_cached_tokens) if state is not None else 0
+                ),
+            )
+
+    def restore_frontiers(
+        self,
+        local_indices,
+        *,
+        local_to_uuid,
+        global_batch,
+        prefix_states,
+        rank: int,
+        get_restorer: Callable[[], Any],
+        get_committer: Optional[Callable[[], Any]] = None,
+        restore_mirrored: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        """Restore every pinned snapshot into its KDA slot before prefill."""
+        from batchgen.prefix_reuse.trajectory_restore import (
+            DECLINE_NOT_PLANNED,
+            FAIL_NO_RESTORE_SOURCE,
+            TrajectoryPlannedRestoreFailed,
+        )
+
+        for local_idx in local_indices:
+            uuid = local_to_uuid.get(local_idx)
+            seq = (
+                global_batch.get_sequence(uuid) if uuid is not None else None
+            )
+            if seq is None:
+                continue
+            global_id = int(seq.global_idx)
+            state = prefix_states.get(global_id)
+            planned = 0 if state is None else int(state.trajectory_restore_boundary)
+            if (
+                planned
+                and global_id not in self.trajectory_attachments
+                and global_id not in self.trajectory_mirrored_restores
+            ):
+                raise TrajectoryPlannedRestoreFailed(
+                    reason=FAIL_NO_RESTORE_SOURCE,
+                    detail=(
+                        "the wave plan restores this row but the restore seam "
+                        "holds neither its live attachment nor a mirrored "
+                        "leader decision for it"
+                    ),
+                    rank=rank,
+                    sequence_id=global_id,
+                    session_key="unknown",
+                    boundary_tokens=planned,
+                )
+        if self.trajectory_mirrored_restores:
+            if restore_mirrored is not None:
+                restore_mirrored(local_indices)
+            else:
+                if get_committer is None:
+                    raise ValueError(
+                        "restore_frontiers requires get_committer when "
+                        "restore_mirrored is omitted"
+                    )
+                self.restore_mirrored_units(
+                    local_indices,
+                    local_to_uuid=local_to_uuid,
+                    global_batch=global_batch,
+                    prefix_states=prefix_states,
+                    rank=rank,
+                    get_committer=get_committer,
+                    get_restorer=get_restorer,
+                )
+        if not self.trajectory_attachments:
+            return
+        restorer = get_restorer()
+        if restorer is None:
+            raise RuntimeError(
+                f"Rank {rank}: {len(self.trajectory_attachments)} live "
+                "trajectory attachment(s) reached the restore seam but this "
+                "rank has no restorer; their planned rows would run without "
+                "their restored state"
+            )
+
+        for local_idx in local_indices:
+            uuid = local_to_uuid.get(local_idx)
+            seq = (
+                global_batch.get_sequence(uuid) if uuid is not None else None
+            )
+            if seq is None:
+                continue
+            attachment = self.pop_attachment(int(seq.global_idx))
+            if attachment is None:
+                continue
+            state = prefix_states.get(int(seq.global_idx))
+            if state is None or not int(state.trajectory_restore_boundary):
+                restorer.decline(
+                    attachment,
+                    reason=DECLINE_NOT_PLANNED,
+                    detail="reached the restore seam with no planned restore",
+                )
+                raise RuntimeError(
+                    f"Rank {rank}: sequence {int(seq.global_idx)} reached "
+                    "the trajectory restore with a live attachment its wave "
+                    "plan never planned; the plan must decline it"
+                )
+            restorer.restore(
+                attachment,
+                serving_group_id=int(seq.decode_dp_group or 0),
+                compute_cached_tokens=int(state.compute_cached_tokens),
+            )
+
+    def write_units(
+        self,
+        local_sequence_ids,
+        *,
+        group_geometry: tuple,
+        rank: int,
+        get_committer: Callable[[], Any],
+        local_to_uuid,
+        global_batch,
+        runtime,
+        trajectory_tokens: Callable[..., Any],
+        logger=logging,
+    ) -> None:
+        """Follower side of the commit boundary: write this rank's units."""
+        group_size, group_rank, is_leader = group_geometry
+        if group_size <= 1 or is_leader or not self.trajectory_arena_payload:
+            return
+        committer = get_committer()
+        for local_idx in local_sequence_ids:
+            uuid = local_to_uuid.get(local_idx)
+            seq = (
+                global_batch.get_sequence(uuid) if uuid is not None else None
+            )
+            if seq is None:
+                continue
+            global_id = int(seq.global_idx)
+            if global_id not in self.trajectory_arena_payload:
+                continue
+            commit_tokens = self.commit_tokens(runtime, seq)
+            if commit_tokens == 0:
+                continue
+            token_ids = trajectory_tokens(
+                seq, length=seq.prompt_length
+            ).tolist()
+            try:
+                committer.write_units(
+                    sequence_id=global_id,
+                    frontier_token_ids=token_ids[:commit_tokens],
+                    prompt_token_count=len(token_ids),
+                )
+            except Exception:
+                logger.exception(
+                    "[TRAJECTORY_FRONTIER] Rank %s group_rank=%s/%s FAILED to "
+                    "write its snapshot units for sequence %s; the group's "
+                    "frontier must not be installed",
+                    rank,
+                    group_rank,
+                    group_size,
+                    global_id,
+                )
+                raise
+
 
 def make_host_views_provider(*, host_view, core_engine, prefix_runtime) -> Callable[[], dict]:
     """Return a worker-free callable resolving ``{group_id: host_view}``."""

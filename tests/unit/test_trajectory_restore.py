@@ -443,14 +443,13 @@ def test_the_worker_lookup_is_guarded_by_that_one_flag():
     and that is not visible from any unit of the mechanism itself.
     """
 
-    source = (
-        pathlib.Path(__file__).resolve().parents[2]
-        / "batchgen"
-        / "batchgen_worker.py"
-    ).read_text()
-    tree = ast.parse(source)
+    root = pathlib.Path(__file__).resolve().parents[2]
+    worker_tree = ast.parse((root / "batchgen" / "batchgen_worker.py").read_text())
+    prefix_tree = ast.parse(
+        (root / "batchgen" / "worker" / "prefix_reuse_state.py").read_text()
+    )
 
-    def calls(node) -> list[str]:
+    def attr_calls(node) -> list[str]:
         return [
             child.func.attr
             for child in ast.walk(node)
@@ -458,16 +457,25 @@ def test_the_worker_lookup_is_guarded_by_that_one_flag():
             and isinstance(child.func, ast.Attribute)
         ]
 
-    total = calls(tree).count("_lookup_trajectory_frontiers")
+    def name_calls(node) -> list[str]:
+        return [
+            child.func.id
+            for child in ast.walk(node)
+            if isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Name)
+        ]
+
+    assert attr_calls(worker_tree).count("_lookup_trajectory_frontiers") == 0
+    total = name_calls(prefix_tree).count("lookup_trajectory_frontiers")
     assert total == 1, f"expected one lookup call site, found {total}"
     gated = 0
-    for node in ast.walk(tree):
+    for node in ast.walk(prefix_tree):
         if not isinstance(node, ast.If):
             continue
-        if "_trajectory_commit_requested" not in calls(node.test):
+        if "commit_requested" not in name_calls(node.test):
             continue
         for statement in node.body:
-            gated += calls(statement).count("_lookup_trajectory_frontiers")
+            gated += name_calls(statement).count("lookup_trajectory_frontiers")
     assert gated == 1, "the admission lookup is not behind the batch flag"
 
 

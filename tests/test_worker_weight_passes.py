@@ -767,9 +767,18 @@ def _worker_methods():
     return [n for n in WORKER_CLASS.body if isinstance(n, ast.FunctionDef)]
 
 
+def _prefill_engine_fn(name):
+    path = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "prefill_engine.py"
+    tree = ast.parse(path.read_text())
+    return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
 def test_every_install_path_closes_the_weight_passes_before_stopping():
-    for name in INSTALL_PATHS:
-        function = _method(name)
+    installer_fn = _prefill_engine_fn("install_prefill_weight_copy_pipeline")
+    for name, function in (
+        ("install_prefill_weight_copy_pipeline", installer_fn),
+        ("_prepare_phase_exit", _method("_prepare_phase_exit")),
+    ):
         closes = [n.lineno for n in ast.walk(function) if _is_pass_call(n, "close")]
         stops = [n.lineno for n in _calls_attr(function, "stop_h2d_worker")]
         assert closes and stops, name
@@ -782,12 +791,17 @@ def test_every_install_path_closes_the_weight_passes_before_stopping():
         for function in _worker_methods()
         if _calls_attr(function, "stop_h2d_worker")
     }
-    assert stopping == set(INSTALL_PATHS)
-    # Nor does any engine extracted from the worker.
+    assert stopping == {"_prepare_phase_exit"}
+    # Nor does any extracted engine outside install_prefill_weight_copy_pipeline.
     for module in WORKER_ENGINE_MODULES:
         tree = ast.parse(module.read_text())
         for attr in ("stop_h2d_worker", "set_weight_copy_queue"):
-            assert not _calls_attr(tree, attr), (module.name, attr)
+            calls = _calls_attr(tree, attr)
+            if module.name == "prefill_engine.py":
+                in_installer = _calls_attr(installer_fn, attr)
+                assert len(calls) == len(in_installer), (module.name, attr)
+            else:
+                assert not calls, (module.name, attr)
 
     # Every transition out of a live phase runs the exit step before the
     # next phase is entered.
@@ -821,7 +835,6 @@ def test_every_phase_installs_its_schedule_through_one_installer():
         if _calls_attr(function, "set_weight_copy_queue")
     }
     assert installing == {
-        "_install_prefill_weight_copy_pipeline",
         "_install_decode_weight_copy_queue",
         # Re-orders the prefill schedule for this replica member; part of the
         # prefill install, checked below.
@@ -832,14 +845,20 @@ def test_every_phase_installs_its_schedule_through_one_installer():
     replica_callers = {
         function.name
         for function in _worker_methods()
-        if _calls_named(function, "self._install_replica_transport")
+        if any(
+            isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name)
+            and n.value.id == "self"
+            and n.attr == "_install_replica_transport"
+            for n in ast.walk(function)
+        )
     }
     assert replica_callers == {"_install_prefill_weight_copy_pipeline"}
-    installer = _method("_install_prefill_weight_copy_pipeline")
+    installer = _prefill_engine_fn("install_prefill_weight_copy_pipeline")
     queue_sets = [n.lineno for n in _calls_attr(installer, "set_weight_copy_queue")]
     starts = [n.lineno for n in _calls_attr(installer, "start_h2d_worker")]
     assert len(queue_sets) == 1 and len(starts) == 1
-    for call in _calls_named(installer, "self._install_replica_transport"):
+    for call in _calls_named(installer, "install_replica_transport"):
         assert queue_sets[0] < call.lineno < starts[0]
     replica = _method("_install_replica_transport")
     assert not _calls_attr(replica, "start_h2d_worker")

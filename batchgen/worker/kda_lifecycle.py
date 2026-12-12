@@ -26,7 +26,11 @@ MODULE_CONTRACT = {
     "purpose": 'Worker-side per-sequence KDA recurrent host-record allocation, offload, restore, and release helpers.',
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
-    "allowed_collaborators": (),
+    "allowed_collaborators": (
+        "batchgen.kv_cache.dual_host_kv_coordinator",
+        "batchgen.prefix_reuse.kda_record_map",
+        "batchgen.prefix_reuse.trajectory_commit",
+    ),
 }
 
 import logging
@@ -183,6 +187,59 @@ def release_restart_orphans(
             kept,
         )
     return released_pages
+
+
+def recover_restart_orphans(
+    *,
+    local_rank: int,
+    rank: int,
+    memfd_identity: Tuple[int, int],
+    host_view,
+    page_tokens: int,
+    host_page_bytes_all_layers: int,
+    next_pseudo_sid,
+    logger=logging,
+) -> int:
+    """Attach the persisted KDA record map on local rank 0 and release orphans."""
+    if local_rank != 0:
+        return 0
+    creator_pid, memfd_fd = memfd_identity
+    if memfd_fd < 0:
+        return 0
+    from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+    from batchgen.prefix_reuse.kda_record_map import (
+        KDARecordSharedMap,
+        attach_kda_record_map_region,
+    )
+    from batchgen.prefix_reuse.trajectory_commit import (
+        HostKVSnapshotArenaAllocator,
+    )
+
+    region = attach_kda_record_map_region(
+        creator_pid=creator_pid, memfd_fd=memfd_fd
+    )
+    if region is None:
+        return 0
+    try:
+        shared_map = KDARecordSharedMap.from_existing(
+            region.buffer, lock=region
+        )
+        views = (
+            host_view.views_by_group()
+            if isinstance(host_view, DualHostKVCoordinator)
+            else {0: host_view}
+        )
+        allocator = HostKVSnapshotArenaAllocator(
+            host_views_provider=lambda: views,
+            page_tokens=page_tokens,
+            host_page_bytes_all_layers=host_page_bytes_all_layers,
+            next_pseudo_sid=next_pseudo_sid,
+        )
+        return release_restart_orphans(
+            shared_map, allocator, (), rank=rank, logger=logger
+        )
+    finally:
+        region.close()
 
 
 def release_records(

@@ -1305,16 +1305,33 @@ def _parents(method):
 
 
 def test_wave_planning_is_reached_outside_the_leader_gate():
-    # Planning now lives in the reservation-time attach: every SERVING rank
-    # plans (the G>1 plan is a group collective); only the host-KV leader
-    # looks up and attaches.
-    method = _worker_method_node("_attach_prefix_cache_for_prefill")
+    # Planning now lives in the reservation-time attach on PrefixReuseState:
+    # every SERVING rank plans (the G>1 plan is a group collective); only the
+    # host-KV leader looks up and attaches.
+    prefix_path = (
+        Path(__file__).resolve().parents[2]
+        / "batchgen"
+        / "worker"
+        / "prefix_reuse_state.py"
+    )
+    prefix_tree = ast.parse(prefix_path.read_text(encoding="utf-8"))
+    cls = next(
+        node
+        for node in prefix_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "PrefixReuseState"
+    )
+    method = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "attach_for_prefill"
+    )
     parents = _parents(method)
     calls = [
         node for node in ast.walk(method)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_plan_prefill_pool_wave"
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "plan_prefill_pool_wave"
     ]
     assert len(calls) == 1
     node = calls[0]

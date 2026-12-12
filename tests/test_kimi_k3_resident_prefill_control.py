@@ -4282,11 +4282,13 @@ def test_streamed_prefill_releases_phase_inactive_resident_decode_shards():
 
 
 def test_streamed_sp8_installer_has_one_install_path():
-    worker_path = ROOT / "batchgen" / "batchgen_worker.py"
-    function = _function(
-        worker_path,
-        "BatchGenWorker",
-        "_install_prefill_weight_copy_pipeline",
+    engine_path = ROOT / "batchgen" / "worker" / "prefill_engine.py"
+    tree = ast.parse(engine_path.read_text(encoding="utf-8"))
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "install_prefill_weight_copy_pipeline"
     )
     guards = _call_guards(function)
 
@@ -4302,7 +4304,7 @@ def test_streamed_sp8_installer_has_one_install_path():
         assert guards[name] == [()], name
     # Hierarchical non-sources stay empty and never create an H2D thread.
     assert guards["start_h2d_worker"] == [
-        ("any(self.weight_copy_task.values())",)
+        ("any(weight_copy_task.values())",)
     ]
     # Only the ring layout depends on re-entry: resident decode keeps a
     # streamed-SP8 ring in its prefill layout.
@@ -4315,7 +4317,7 @@ def test_streamed_sp8_installer_has_one_install_path():
         node
         for node in ast.walk(function)
         if isinstance(node, ast.If)
-        and "_streamed_sp8_weight_copy_fingerprint" in ast.unparse(node.test)
+        and "streamed_sp8_weight_copy_fingerprint" in ast.unparse(node.test)
     )
     assert any(isinstance(node, ast.Raise) for node in ast.walk(mismatch))
 
