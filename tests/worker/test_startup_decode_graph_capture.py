@@ -37,12 +37,14 @@ from typing import Callable, Optional
 import pytest
 
 import batchgen.cuda_graph as cuda_graph_module
-from batchgen.config.cuda_graph_flag_policy import (
+from batchgen.composition_root import (
     any_cuda_graph_requested,
-    cli_enables_whole_model_graph,
+    get_wrapper_phase_bridge,
     should_warmup_decode_graphs_before_decode,
     whole_model_cuda_graph_requested,
 )
+from batchgen.config.cuda_graph_flag_policy import cli_enables_whole_model_graph
+from batchgen.contracts import phase_state
 from batchgen.cuda_graph import BatchSizeBucketing
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
 from batchgen.models.wrappers import AttnWrapperBase
@@ -103,7 +105,7 @@ def _load(cuda=None, dist=None):
         "_startup_transient": st,
         "ExitMode": ExitMode,
         "PhaseKey": PhaseKey,
-        "AttnWrapperBase": AttnWrapperBase,
+        "wrapper_phase": get_wrapper_phase_bridge(),
         "any_cuda_graph_requested": any_cuda_graph_requested,
         "cli_enables_whole_model_graph": cli_enables_whole_model_graph,
         "should_warmup_decode_graphs_before_decode": (
@@ -289,7 +291,9 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
     )
     graph_state.decode_graph_ladder_logged = True
     if "glm" in model_name.lower():
-        from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
+        from batchgen.models.glm.glm5.cuda_graph_adapter import (
+            Glm5CudaGraphAdapter,
+        )
         adapter = Glm5CudaGraphAdapter(
             model_config=SimpleNamespace(),
             engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
@@ -302,7 +306,9 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         )
         graph_state.cuda_graph_adapter = adapter
     elif "gpt-oss" in model_name.lower():
-        from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import GptOssCudaGraphAdapter
+        from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import (
+            GptOssCudaGraphAdapter,
+        )
         graph_state.cuda_graph_adapter = GptOssCudaGraphAdapter(
             model_config=SimpleNamespace(),
             engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
@@ -392,6 +398,15 @@ def _attention_statics(monkeypatch):
     monkeypatch.setattr(ps, "max_seqlen", 512, raising=False)
     monkeypatch.setattr(ps, "cur_batch", [], raising=False)
     monkeypatch.setattr(cuda_graph_module, "CUDAGraphManager", FakeGraphManager)
+
+
+def test_worker_bindings_share_the_attention_state():
+    bridge = get_wrapper_phase_bridge()
+    state = AttnWrapperBase.current_phase_state()
+    assert bridge.current_phase_state() is state
+    batch = [42]
+    phase_state.bind_step(bridge, cur_batch=batch)
+    assert state.cur_batch is batch
 
 
 # ---- the retained GLM-5 instance captures at startup, once --------------------
