@@ -242,9 +242,10 @@ def effective_chunk_size(
 
 def host_capacity_due(
     host_token_capacity: int, current_context_length: int, *,
-    max_step_tokens: int = 1, lookahead_depth: int = 0,
+    kv_token_budget: int, max_step_tokens: int = 1, lookahead_depth: int = 0,
 ) -> bool:
-    """Whether the next write can exceed capacity, including in-flight advance."""
+    """Check the same budget-capped endpoint as decode admission, including in-flight advance."""
     if max_step_tokens < 1 or lookahead_depth < 0:
         raise ValueError("invalid decode step runway")
-    return host_token_capacity < current_context_length + (lookahead_depth + 1) * max_step_tokens
+    endpoint = current_context_length + (lookahead_depth + 1) * max_step_tokens
+    return host_token_capacity < min(endpoint, kv_token_budget)

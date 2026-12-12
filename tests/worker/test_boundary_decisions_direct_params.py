@@ -570,6 +570,39 @@ def watermark_inputs():
     )
 
 
+def test_full_host_reservation_allows_final_speculative_step(watermark_inputs):
+    from tests.kv_capacity_source import load_kv_capacity
+
+    engine = load_kv_capacity({})["KVCapacityEngine"]()
+    seq = SequenceEntry("live", 0, 5179, 5)
+    seq.decoded_length = 1
+    seq.current_context_length = 5180
+    seq.host_token_capacity = 5184
+    assert seq.kv_token_budget == 5184
+    assert not seq.needs_host_kv_growth(64, max_step_tokens=7)
+    assert seq.get_host_growth_pages(64) == 0
+    ctx = SimpleNamespace(
+        facts=SimpleNamespace(world_size=1, max_step_tokens=7),
+        sched=SimpleNamespace(
+            seq_table=SimpleNamespace(local_to_uuid={0: seq.uuid}),
+            pool=SimpleNamespace(get_sequence={seq.uuid: seq}.get),
+        ),
+    )
+
+    def due(batch, **kwargs):
+        return engine._host_capacity_due_all_ranks(
+            ctx, batch, _is_sequence_completed=lambda row: False, **kwargs,
+        )
+
+    watermark_inputs.update(
+        watermark_triggered=False, host_capacity_due_all_ranks=due,
+        rebuild_input_tokens=lambda batch: torch.empty((len(batch), 1)),
+    )
+    outcome = decode_engine.decide_after_page_boundary(**watermark_inputs)
+    assert outcome.control == decode_engine._BOUNDARY_FALL_THROUGH
+    assert not outcome.force_host_boundary
+
+
 @pytest.mark.parametrize("hooks", ["deadline", "shutdown", "both"])
 @pytest.mark.parametrize("outcome", [3, WaitOutcome(3)])
 def test_watermark_bounded_kv_drain_extracts_task_count(watermark_inputs, caplog, hooks, outcome):

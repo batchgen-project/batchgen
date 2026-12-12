@@ -623,7 +623,20 @@ def test_chunk_rounds_up_without_the_retired_decision_interval():
 @pytest.mark.parametrize("cap,ctx", list(itertools.product([0, 1, 63, 64, 65], [0, 1, 64, 65])))
 def test_capacity_due_matches_the_old_comparison(cap, ctx):
     seq = SimpleNamespace(host_token_capacity=cap, current_context_length=ctx)
-    assert host_capacity_due(int(cap), int(ctx)) == _old_due(seq)
+    assert host_capacity_due(int(cap), int(ctx), kv_token_budget=128) == _old_due(seq)
+
+
+@pytest.mark.parametrize("budget", range(5179, 5185))
+@pytest.mark.parametrize("lookahead", [0, 1, 2])
+def test_capacity_due_stops_at_last_reserved_page(budget, lookahead):
+    assert not host_capacity_due(
+        5184, budget - 1, kv_token_budget=budget, max_step_tokens=7, lookahead_depth=lookahead,
+    )
+
+
+def test_capacity_due_requires_growth_before_crossing_an_unreserved_page():
+    assert host_capacity_due(5184, 5180, kv_token_budget=5185, max_step_tokens=7)
+    assert host_capacity_due(5184, 5177, kv_token_budget=5185, max_step_tokens=7, lookahead_depth=1)
 
 
 # --------------------------------------------------------------------------- #
