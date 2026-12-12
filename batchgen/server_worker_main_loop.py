@@ -15,6 +15,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.batchgen_worker",
         "batchgen.composition_root",
+        "batchgen.contracts.phase_state",
         "batchgen.deprecation",
         "batchgen.kernel_compat",
         "batchgen.worker.code_identity",
@@ -47,12 +48,9 @@ from batchgen.kernel_compat import check_kernels_version
 # before batchgen_worker below loads any batchgen_kernels extension.
 check_kernels_version()
 
-from batchgen.batchgen_worker import (
-	BatchGenWorker,
-	BatchGenWorkerArgs,
-	release_process_phase_state,
-	runs_startup_before_readiness,
-)
+from batchgen.batchgen_worker import BatchGenWorker, BatchGenWorkerArgs
+from batchgen.composition_root import runs_startup_before_readiness
+from batchgen.contracts.phase_state import release_process_phase_state
 from batchgen.contracts.run_lock import hold_run_lock
 from batchgen.contracts.watchdog import Watchdog
 from batchgen.deprecation import LegacyInferenceDeprecated

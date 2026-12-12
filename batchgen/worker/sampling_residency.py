@@ -1,8 +1,11 @@
-"""Resident per-request sampling-parameter tensors for the decode step path.
+"""Responsibility: Select decode tokens and reuse sampling parameters across steps.
+Owns: Resident tensors, host mirrors and row ordering checks.
+Depends on: PyTorch, sampling primitives and caller-provided batch metadata.
+Out of scope: Sequence lifecycle and request admission.
 
 Why this exists
 ---------------
-``BatchGenWorker._build_sampling_tensors`` rebuilds three ``[B]`` tensors
+The non-resident sampling path rebuilds three ``[B]`` tensors
 (``temperature`` / ``top_p`` / ``top_k``) from Python lists on **every** decode
 step and pushes them to the device with ``torch.tensor(..., device=cuda)``.
 That constructor materializes a **pageable** host tensor and then issues an H2D
@@ -202,7 +205,7 @@ def resolve_sampling_values(
     """Per-row ``(temperatures, top_ps, top_ks)`` in ``batch`` order.
 
     Identical expressions, identical order and identical fallback semantics to
-    ``BatchGenWorker._build_sampling_tensors``.
+    The non-resident sampling path.
     """
     params = [getattr(seq, "sampling_params", None) or {} for seq in batch_sequences]
     temps = [p.get("temperature", 0.0) or 0.0 for p in params]
@@ -676,7 +679,9 @@ def select_tokens(
     decode_batch_all_greedy: Callable[[list], bool],
     build_sampling_tensors: Callable[[list], Tuple[Any, Any, Any]],
     logged_sampling: bool,
-    select_tokens_resident_fn: Optional[Callable[..., torch.Tensor]] = None,
+    membership_epoch: Optional[int] = None,
+    row_epoch: Optional[int] = None,
+    verify: bool = False,
 ) -> Tuple[torch.Tensor, bool]:
     """Select next tokens from logits, sync across attention-TP, stage logprobs.
 
@@ -692,12 +697,12 @@ def select_tokens(
                 "_select_tokens: batch_rows is required with residency "
                 "(it is the row-order identity the resident tensors key on)"
             )
-        if select_tokens_resident_fn is None:
-            raise RuntimeError(
-                "_select_tokens: select_tokens_resident_fn is required with residency"
-            )
-        selected = select_tokens_resident_fn(
-            logits, batch_sequences or [], residency, batch_rows, sample_tokens
+        if membership_epoch is None or row_epoch is None:
+            raise ValueError("Resident sampling requires membership and row epochs")
+        selected, logged_now = select_tokens_resident(
+            logits, batch_sequences or [], residency, batch_rows, sample_tokens,
+            membership_epoch=membership_epoch, row_epoch=row_epoch,
+            verify=verify, rank=rank, logged_sampling=logged_sampling,
         )
     elif batch_sequences is not None and any(
         getattr(seq, "sampling_params", None) is not None

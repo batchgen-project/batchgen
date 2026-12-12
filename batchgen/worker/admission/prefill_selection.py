@@ -1,7 +1,7 @@
-"""Prefill admission policy: selection snapshot, guard state, rejection, and reservation.
-
-This module owns the prefill-admission policy seam behind ``PrefillPolicy`` and
-its pure helper functions:
+"""Responsibility: Select prefill candidates and reserve host KV for a wave.
+Owns: Admission snapshots, rejections, collective commit and rollback.
+Depends on: Prefill scheduling, prefix state and supplied reservation operations.
+Out of scope: Model execution and device pool sizing.
 
 - ``_prefill_candidate_digest`` and ``_make_prefill_selection_request`` build
   the candidate digest and frozen ``PrefillSelectionRequest`` snapshot from
@@ -460,7 +460,9 @@ class PrefillPolicy:
         debug_values: Optional[Any] = None,
         huggingface_ckpt_name: str = "",
         pool_enabled: Any = False,
-        plan_prefill_pool_wave: Optional[Callable[[List[str], dict], object]] = None,
+        plan_prefill_pool_wave: Optional[Callable[..., object]] = None,
+        token_cap: Optional[int] = None,
+        attn_group_size: Optional[int] = None,
         replace_prefix_lookup_hits: Optional[Callable[[list, dict, List[int]], None]] = None,
         settle_trajectory_restore_plan: Optional[Callable[[list, dict, str], None]] = None,
         pool_segment_pages_provider: Optional[Callable[[], int]] = None,
@@ -578,6 +580,11 @@ class PrefillPolicy:
                 if attach_prefix_cache is not None:
                     attach_prefix_cache(prefill_uuids)
                 else:
+                    def plan_wave(uuids, prefix_states):
+                        return plan_prefill_pool_wave(
+                            uuids, prefix_states, token_cap=token_cap, attn_group_size=attn_group_size,
+                        )
+
                     prefix.attach_for_prefill(
                         prefill_uuids,
                         global_batch=pool,
@@ -589,7 +596,10 @@ class PrefillPolicy:
                         debug_values=debug_values,
                         huggingface_ckpt_name=huggingface_ckpt_name,
                         pool_enabled=pool_enabled,
-                        plan_prefill_pool_wave=plan_prefill_pool_wave,
+                        plan_prefill_pool_wave=(
+                            plan_wave if plan_prefill_pool_wave is not None and token_cap is not None
+                            else plan_prefill_pool_wave
+                        ),
                         replace_prefix_lookup_hits=replace_prefix_lookup_hits,
                         settle_trajectory_restore_plan=settle_trajectory_restore_plan,
                     )
