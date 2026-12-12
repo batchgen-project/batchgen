@@ -74,6 +74,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from batchgen_kernels.ue8m0 import uses_ue8m0
 
 FP8_DTYPE = torch.float8_e4m3fn
 SCALE_BLOCK = 128
@@ -148,7 +149,9 @@ def expected_m_per_expert(
 
 def is_mn_major_tma_aligned(scales: torch.Tensor) -> bool:
     """True when ``scales`` is already in the masked GEMM's A-scale form."""
-    if scales.dim() != 3 or scales.dtype != torch.float32:
+    supported_dtype = scales.dtype == torch.float32 or (
+        scales.dtype == torch.int32 and uses_ue8m0(scales.device))
+    if scales.dim() != 3 or not supported_dtype:
         return False
     groups, rows, blocks = scales.shape
     return (
@@ -164,9 +167,11 @@ def require_mn_major_tma_aligned(scales: torch.Tensor, name: str) -> None:
             f"{name}: the masked GEMM takes logical [E, S, K // {SCALE_BLOCK}] "
             f"A-scales; got {tuple(scales.shape)}"
         )
-    if scales.dtype != torch.float32:
+    if scales.dtype != torch.float32 and not (
+        scales.dtype == torch.int32 and uses_ue8m0(scales.device)
+    ):
         raise RuntimeError(
-            f"{name}: the masked GEMM takes f32 A-scales; got {scales.dtype}"
+            f"{name}: the masked GEMM takes f32 or Blackwell packed UE8M0 A-scales; got {scales.dtype}"
         )
     groups, rows, blocks = scales.shape
     if rows % SCALE_TMA_ALIGN_FLOATS != 0:

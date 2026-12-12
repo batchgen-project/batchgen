@@ -29,9 +29,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from batchgen.eventlog import process as eventlog_process
 from batchgen.models.wrappers.expert import skip_idle_streamed_experts
 
 from .decode_utils import clamp_token_indices_to_seqlens
+from .spec_seam import Glm5VerifyContext, validate_capture_layers
 from .layer_body import Glm5LayerBodyOps, run_glm5_layer_body
 # GLM-5 uses BatchGen's internal config (a plain BaseModelConfig dataclass), not
 # an HF transformers.PretrainedConfig — matching every other model (kimi, etc.).
@@ -808,6 +810,11 @@ class Glm5Indexer(nn.Module):
             gathered_k[:1, :1, :self.rope_head_dim],  # dummy for dtype/device
             seq_len,
         )
+        if q_index_raw is None:
+            from batchgen_kernels.attention.dsa.indexer_projection import project
+            q_index_raw = project(q_a.squeeze(1), self._fused_score_weights,
+                                  self._fused_score_module).view(
+                batch_size, self.index_n_heads, self.index_head_dim)
         top_k_indices, _ = fused_score_pipeline(
             q_a=q_a.squeeze(1),                      # [B, q_lora_rank]
             hidden_states=hidden_states.squeeze(1),   # [B, hidden_size]
@@ -857,7 +864,6 @@ class Glm5Indexer(nn.Module):
 
         from batchgen_kernels.attention.dsa.fused_indexer_score import (
             compute_head_gates,
-            cuda_wq_b_proj,
             rope_hadamard_q,
         )
         from batchgen_kernels.attention.dsa.indexer_k_quant import (
@@ -866,6 +872,8 @@ class Glm5Indexer(nn.Module):
         from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
             paged_mqa_score_and_topk,
         )
+
+        from batchgen_kernels.attention.dsa.indexer_projection import project as cuda_wq_b_proj
 
         batch_size = q_a.shape[0]
         if positions is None:
@@ -936,7 +944,7 @@ class Glm5MLA(nn.Module):
     For decode with DSA: use indexer to select top-K cached tokens, then attend only to those.
     """
 
-    def __init__(self, config: Glm5Config, layer_idx: int):
+    def __init__(self, config: Glm5Config, layer_idx: int, *, reuse_topk: bool = False):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -984,7 +992,7 @@ class Glm5MLA(nn.Module):
         # carry no indexer weights: they reuse the previous full layer's top-k
         # indices, so self.indexer is None on those layers (GLM-5: never a shared
         # layer, so indexer is built on every layer — bit-identical).
-        self.skip_topk = dsa_layer_skips_topk(config, layer_idx)
+        self.skip_topk = reuse_topk or dsa_layer_skips_topk(config, layer_idx)
         self.next_skip_topk = dsa_layer_skips_topk(config, layer_idx + 1)
         if not getattr(config, "use_dense_mla", False):
             self.indexer = None if self.skip_topk else Glm5Indexer(config, layer_idx)
@@ -1291,7 +1299,9 @@ class Glm5MoE3DBuffers:
         self.num_tokens_per_rank = num_tokens_per_rank
         self.device = device
 
-        self.capacity = _glm5_ragged_row_capacity(max_global_bsz, topk, E_local)
+        from batchgen.models.glm.glm5.moe_backend import decode_row_alignment
+        self.row_align = decode_row_alignment(device)
+        self.capacity = _glm5_ragged_row_capacity(max_global_bsz, topk, E_local, self.row_align)
         # True between release() and the next ensure_resident(): every tensor
         # attribute is None and only the scalars above remain, which is exactly
         # what ensure_resident() re-allocates from.
@@ -1421,7 +1431,7 @@ class Glm5MoE3DBuffers:
         if not grew_comm:
             return
 
-        needed = _glm5_ragged_row_capacity(global_bsz, self.topk, self.E_local)
+        needed = _glm5_ragged_row_capacity(global_bsz, self.topk, self.E_local, self.row_align)
         logging.info(
             f"[Glm5MoE3DBuffers] Resizing comm buffers: {self.max_global_bsz} -> {global_bsz}")
         self.max_global_bsz = global_bsz
@@ -1727,7 +1737,11 @@ class Glm5MoE(nn.Module):
         device: torch.device,
     ) -> None:
         """Allocate and compile the fixed-window grouped prefill workspace."""
-        require_grouped_fp8_blockwise_ptr_kernels()
+        if _glm5_prefill_grouped_gemm_backend() == "deepgemm":
+            from batchgen.moe.grouped_fp8_deepgemm_moe import deepgemm_m_alignment
+            deepgemm_m_alignment()
+        else:
+            require_grouped_fp8_blockwise_ptr_kernels()
         _glm5_require_ragged_kernels()
         cls._prefill_buf = Glm5PrefillMoEBuffers(
             num_experts=config.n_routed_experts,
@@ -2429,10 +2443,14 @@ class Glm5MoE(nn.Module):
         buf.resize_if_needed(num_global)
 
         if not getattr(Glm5MoE, '_warned_k25_path', False):
-            logging.info(
-                "[Glm5MoE] HOT PATH: dispatch_scatter_ragged + reduce_weighted_scatter "
-                "(compact ragged MoE)")
             Glm5MoE._warned_k25_path = True
+            eventlog_process.emit_or_defer_startup_log(
+                lambda: logging.info(
+                    "[Glm5MoE] HOT PATH: dispatch_scatter_ragged + reduce_weighted_scatter "
+                    "(compact ragged MoE)"
+                ),
+                on_discard=lambda: setattr(Glm5MoE, "_warned_k25_path", False),
+            )
 
         # 1) AllGather
         all_tokens = buf.all_tokens[:num_global]
@@ -2485,6 +2503,7 @@ class Glm5MoE(nn.Module):
             buf.expert_counts, buf.expert_counters,
             buf.cu_seqlens,
             buf.topk_pos[:num_global * topk],
+            row_align=buf.row_align,
         )
 
         # 4) FP8 blockwise GEMM on the compact buffer
@@ -2533,11 +2552,20 @@ class Glm5MoE(nn.Module):
         dispatch/quant kernels, and `use_3d_moe` already falls back to
         `_triton_compute` wholesale when they are unavailable.
         """
+        from batchgen.models.glm.glm5.moe_backend import native_grouped_decode, uses_native_grouped
+        if uses_native_grouped(buf.dispatched_x.device):
+            native_grouped_decode(self, buf, expert_counts[:self.experts_per_rank], cu_seqlens)
+            return
         if not getattr(Glm5MoE, '_warned_gemm_3d', False):
-            logging.info(
-                "[Glm5MoE] HOT PATH: _fp8_blockwise_gemm_3d (compact ragged, "
-                f"capacity={buf.capacity} rows)")
             Glm5MoE._warned_gemm_3d = True
+            cap = buf.capacity
+            eventlog_process.emit_or_defer_startup_log(
+                lambda c=cap: logging.info(
+                    "[Glm5MoE] HOT PATH: _fp8_blockwise_gemm_3d (compact ragged, "
+                    f"capacity={c} rows)"
+                ),
+                on_discard=lambda: setattr(Glm5MoE, "_warned_gemm_3d", False),
+            )
 
         E = self.experts_per_rank
         seqlens = expert_counts[:E]
@@ -3385,13 +3413,13 @@ class Glm5MLP(nn.Module):
 class Glm5DecoderLayer(nn.Module):
     """Single transformer decoder layer."""
 
-    def __init__(self, config: Glm5Config, layer_idx: int):
+    def __init__(self, config: Glm5Config, layer_idx: int, *, reuse_topk: bool = False):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.layer_idx = layer_idx
 
         self.input_layernorm = Glm5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.self_attn = Glm5MLA(config, layer_idx)
+        self.self_attn = Glm5MLA(config, layer_idx, reuse_topk=reuse_topk)
         self.post_attention_layernorm = Glm5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         # Dense MLP for first k layers, MoE for rest
@@ -3409,6 +3437,7 @@ class Glm5DecoderLayer(nn.Module):
         past_key_value: Optional[Tuple[torch.Tensor]] = None,
         use_cache: bool = False,
         output_attentions: bool = False,
+        verify_context: Optional[Glm5VerifyContext] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         # self_attn is the GLM5AttnWrapper; the config (with .phase) lives on
         # the wrapped module.
@@ -3437,6 +3466,10 @@ class Glm5DecoderLayer(nn.Module):
                     "eager operator set must leave consumes_fused_hidden_fp8 "
                     "False"
                 )
+            if verify_context is not None:
+                return {"attn_output": self.self_attn.forward_verify(
+                    hidden_states, verify_context
+                )}
             attn_output, attn_weights, present = self.self_attn(
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
@@ -3487,6 +3520,43 @@ class Glm5DecoderLayer(nn.Module):
             raise
 
 
+class Glm5MTPHead(Glm5DecoderLayer):
+    """Optional layer 78, using the target decoder's MLA/MoE implementation.
+
+    Returns normalized draft hidden states; the caller applies the target's
+    replicated lm_head. The context must carry layer 77's logical top-k for
+    the matching rows and a primary cache provisioned for the MTP layer.
+    """
+
+    def __init__(self, config: Glm5Config):
+        if (config.num_hidden_layers != 78
+                or config.num_nextn_predict_layers != 1
+                or not getattr(config, "index_share_for_mtp_iteration", False)):
+            raise ValueError("GLM-5.3 MTP requires 78 target layers, one MTP layer and index sharing")
+        super().__init__(config, 78, reuse_topk=True)
+        self.enorm = Glm5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.hnorm = Glm5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.eh_proj = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+        self.shared_head = nn.Module()
+        self.shared_head.norm = Glm5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.index_share_for_mtp_iteration = True
+
+    @torch.inference_mode()
+    def forward(self, embed: torch.Tensor, hidden_states: torch.Tensor, *,
+                verify_context: Glm5VerifyContext) -> torch.Tensor:
+        if embed.shape != hidden_states.shape or embed.shape[-1] != self.hidden_size:
+            raise ValueError("MTP embedding and hidden states must have matching [..., H] shapes")
+        if verify_context.topk_indices is None:
+            raise ValueError("MTP requires target layer 77 top-k indices")
+        shape = hidden_states.shape
+        projected = self.eh_proj(torch.cat([self.enorm(embed), self.hnorm(hidden_states)], dim=-1))
+        output, _, _ = super().forward(
+            projected.reshape(-1, 1, self.hidden_size),
+            verify_context=verify_context,
+        )
+        return self.shared_head.norm(output).reshape(shape)
+
+
 # ============================================================================
 # Main Model
 # ============================================================================
@@ -3529,7 +3599,12 @@ class Glm5Model(nn.Module):
         position_ids: Optional[torch.LongTensor] = None,
         past_key_values: Optional[List[Tuple[torch.Tensor]]] = None,
         use_cache: Optional[bool] = None,
+        capture_layer_indices: tuple[int, ...] = (),
+        verify_context: Optional[Glm5VerifyContext] = None,
     ) -> Tuple[torch.Tensor, ...]:
+        if capture_layer_indices:
+            validate_capture_layers(capture_layer_indices, len(self.layers))
+        captures = {} if capture_layer_indices else None
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
@@ -3537,11 +3612,14 @@ class Glm5Model(nn.Module):
 
         for idx, layer in enumerate(self.layers):
             past_kv = past_key_values[idx] if past_key_values is not None else None
+            kwargs = {} if verify_context is None else {"verify_context": verify_context}
             hidden_states, _, _ = layer(
-                hidden_states, attention_mask, position_ids, past_kv, use_cache,
+                hidden_states, attention_mask, position_ids, past_kv, use_cache, **kwargs,
             )
+            if idx in capture_layer_indices:
+                captures[f"capture_layer_{idx:03d}_hidden"] = hidden_states.reshape(-1, hidden_states.shape[-1]).clone()
         hidden_states = self.norm(hidden_states)
-        return (hidden_states,)
+        return (hidden_states,) if captures is None else (hidden_states, captures)
 
 
 class Glm5ForCausalLM(nn.Module):
@@ -3554,12 +3632,77 @@ class Glm5ForCausalLM(nn.Module):
     - lm_head: nn.Linear
     """
 
-    def __init__(self, config: Glm5Config):
+    def __init__(self, config: Glm5Config, *, load_mtp_layer: bool = False):
         super().__init__()
         self.config = config
         self.model = Glm5Model(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.mtp_head = Glm5MTPHead(config) if load_mtp_layer else None
+        if self.mtp_head is not None:
+            self.mtp_head.self_attn.rotary_emb = self.model._shared_rotary_emb
+
+    @property
+    def weight_layers(self):
+        """Target plus optional draft block, for weight placement only."""
+        if self.mtp_head is None:
+            return self.model.layers
+        return (*self.model.layers, self.mtp_head)
+
+    def get_spec_target_interface(self):
+        def lm_head(hidden):
+            shape = hidden.shape[:-1]
+            logits = self.lm_head(hidden.reshape(-1, 1, hidden.shape[-1]))
+            return logits.reshape(*shape, logits.shape[-1])
+
+        return {
+            "embed_tokens": self.model.embed_tokens,
+            "lm_head": lm_head,
+            "mtp_head": self.mtp_head,
+            "index_share_for_mtp_iteration": getattr(self.config, "index_share_for_mtp_iteration", False),
+            "has_linear_attention_state": False,
+            "verify_forward": self.verify_forward,
+        }
+
+    @torch.inference_mode()
+    def verify_forward(self, input_ids: torch.Tensor, *, cache_seqlens,
+                       primary_slot_indices, aux_slot_indices, primary_manager,
+                       aux_manager, max_seqlen: int,
+                       capture_layer_indices: tuple[int, ...] = (), kv_callback=None,
+                       valid_token_widths=None, kv_writer=None, topk_callback=None):
+        """Return all [B, K+1, V] logits, taps and final logical top-k.
+
+        Pages and MoE capacity for B*(K+1) live rows must be prepared before
+        calling. KV is provisional; only the caller may commit accepted rows.
+        """
+        if input_ids.ndim != 2 or input_ids.shape[0] != cache_seqlens.shape[0]:
+            raise ValueError("verify input_ids must be [B, K+1] matching cache lengths")
+        if input_ids.device != cache_seqlens.device:
+            raise ValueError("verify tokens and metadata must be on the same device")
+        batch, width = input_ids.shape
+        if width < 1:
+            raise ValueError("target verify requires K >= 0")
+        if getattr(self.config, "phase", "decode") != "decode":
+            raise ValueError("verify requires the decode parallel layout")
+        context = Glm5VerifyContext.build(
+            cache_seqlens=cache_seqlens, tokens_per_sequence=width,
+            primary_slot_indices=primary_slot_indices, aux_slot_indices=aux_slot_indices,
+            primary_manager=primary_manager, aux_manager=aux_manager,
+            max_seqlen=max_seqlen, kv_callback=kv_callback,
+            valid_token_widths=valid_token_widths, kv_writer=kv_writer,
+        )
+        outputs = self.model(
+            input_ids=input_ids.reshape(-1, 1), position_ids=context.position_ids,
+            capture_layer_indices=capture_layer_indices, verify_context=context,
+        )
+        if topk_callback is not None:
+            topk_callback(context.topk_indices)
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            logits=self.lm_head(outputs[0]).reshape(batch, width, self.vocab_size),
+            captured_hidden_states=outputs[1] if capture_layer_indices else {},
+            topk_indices=context.topk_indices,
+        )
 
     def forward(
         self,

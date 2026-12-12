@@ -183,7 +183,7 @@ class Glm5ReuseTopkAttnSegment(Glm5FullDsaAttnSegment):
         # transform and let FA3 read the resident page-size-N cache.
         self.all_short = bool(all_short)
         self.topk_source = topk_source
-        if _fa3_with_kvcache is None:
+        if torch.cuda.get_device_capability()[0] != 10 and _fa3_with_kvcache is None:
             raise RuntimeError(
                 "GLM-5 DSA graph requires flash_attn_interface "
                 "(FlashAttention-3): flash_attn_with_kvcache is unavailable"

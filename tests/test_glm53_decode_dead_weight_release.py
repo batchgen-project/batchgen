@@ -36,7 +36,8 @@ _WRAPPERS_SRC = _REPO_ROOT / "batchgen/models/glm/glm5/wrappers.py"
 _PSM_SRC = _REPO_ROOT / "batchgen/models/glm/glm5/Parallel_Strategy_Manager.py"
 _SEGMENTS_SRC = _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_segments.py"
 _SELECTOR_SRC = _REPO_ROOT / "batchgen/attention/dsa/glm5_decode_selector.py"
-_WORKER_SRC = _REPO_ROOT / "batchgen/batchgen_worker.py"
+_ADAPTER_SRC = _REPO_ROOT / "batchgen/models/glm/glm5/cuda_graph_adapter.py"
+_GRAPH_RUNTIME_SRC = _REPO_ROOT / "batchgen/worker/graph_runtime.py"
 _WQB_SRC = _REPO_ROOT / "batchgen_kernels/attention/dsa/fused_indexer_score.py"
 
 
@@ -386,18 +387,20 @@ def test_set_num_tokens_per_rank_is_released_safe():
     assert body.index("if buf.released") < body.index("buf.padded.shape[0]")
 
 
-def test_the_engine_releases_the_eager_buffers_only_after_capture():
-    tree = _tree(_WORKER_SRC)
+def test_the_adapter_releases_the_eager_buffers_only_after_capture():
+    tree = _tree(_ADAPTER_SRC)
     hits = [
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and ast.unparse(node.func).endswith("release_eager_decode_buffers")
     ]
-    assert len(hits) == 1, "exactly one engine-side release site"
-    src = _WORKER_SRC.read_text()
+    assert len(hits) == 1, "exactly one adapter-side release site"
+    src = _ADAPTER_SRC.read_text()
     call_at = src.index("release_eager_decode_buffers")
-    capture_at = src.index("manager.warmup_and_capture_buckets")
+    capture_at = src.index("def post_capture_finalize")
+    runtime = _GRAPH_RUNTIME_SRC.read_text()
+    assert runtime.index("manager.warmup_and_capture_buckets") < runtime.index("post_flags = adapter.post_capture_finalize")
     ready_at = src.index("whole-model CUDA graph ready in")
     assert capture_at < call_at < ready_at, (
         "the release belongs between the capture loop and the ready log, so a "

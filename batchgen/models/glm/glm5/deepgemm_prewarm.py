@@ -347,7 +347,8 @@ def table_site_names() -> set:
     names.update("masked:" + site.name for site in masked_dense_sites(shapes))
     names.update("masked:" + site.name for site in masked_moe_sites(shapes, 1))
     names.update(site.name for site in contiguous_sites(shapes))
-    names.update(("mqa_logits", "paged_mqa"))
+    names.update(("mqa_logits", "paged_mqa", "indexer_wk_native", "indexer_wq_b_native",
+                  "contiguous:decode_gate", "contiguous:decode_gate_up", "contiguous:decode_down"))
     return names
 
 
@@ -362,7 +363,7 @@ def _valid_count(rows: int, device):
 
 def _weight(n: int, k: int, device):
     """B operand: FP8 ``[N, K]`` and fp32 ``[ceil(N/128), ceil(K/128)]``
-    block scales, both contiguous, as every GLM-5 weight is held."""
+    block scales, both contiguous. Ones are valid UE8M0 on Blackwell too."""
     weight = torch.zeros((n, k), dtype=torch.float8_e4m3fn, device=device)
     scale = torch.ones((-(-n // SCALE_BLOCK), -(-k // SCALE_BLOCK)),
                        dtype=torch.float32, device=device)
@@ -445,7 +446,7 @@ def _run_masked_dense(site: MaskedSite, expected_m: int, device,
 
 
 def _run_masked_moe(weight, weight_scale, expected_m: int, device,
-                    fn: Optional[Callable] = None) -> None:
+                    fn: Optional[Callable] = None, *, packed_input=False) -> None:
     """One MoE masked GEMM against the resident ``[E, N, K]`` stack, laid
     out as ``run_deepgemm_masked_moe`` hands it: A ``[E, S, K]`` e4m3, its
     scales the (1, 2) transpose of a contiguous ``[E, K/128, S]`` block, D
@@ -456,8 +457,12 @@ def _run_masked_moe(weight, weight_scale, expected_m: int, device,
     groups, n, k = (int(v) for v in weight.shape)
     rows = MOE_MASKED_ROWS
     x = torch.zeros((groups, rows, k), dtype=torch.float8_e4m3fn, device=device)
-    x_scale = torch.ones((groups, k // SCALE_BLOCK, rows), dtype=torch.float32,
-                         device=device).transpose(1, 2)
+    if packed_input:
+        x_scale = torch.full((groups, k // 512, rows), 0x7f7f7f7f,
+                             dtype=torch.int32, device=device).transpose(1, 2)
+    else:
+        x_scale = torch.ones((groups, k // SCALE_BLOCK, rows), dtype=torch.float32,
+                             device=device).transpose(1, 2)
     out = torch.empty((groups, rows, n), dtype=torch.bfloat16, device=device)
     masked_m = torch.zeros((groups,), dtype=torch.int32, device=device)
     fn((x, x_scale), (weight, weight_scale), out, masked_m, int(expected_m))
@@ -541,6 +546,13 @@ def _run_mqa_logits(num_heads: int, head_dim: int, device,
 # ============================================================================
 
 
+def _config_selector(device):
+    if torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10:
+        from batchgen_kernels import deepgemm_sm100_configs
+        return deepgemm_sm100_configs
+    return _dg
+
+
 def _dense_entries(sites: Sequence[DenseSite], max_rows: int, num_sms: int,
                    device) -> List[PrewarmEntry]:
     """One entry per distinct ``(via, N, K)`` and representative m.
@@ -549,6 +561,7 @@ def _dense_entries(sites: Sequence[DenseSite], max_rows: int, num_sms: int,
     whose key an earlier entry already compiles after it, so the node-local
     ranks do not compile one kernel twice at the same time.
     """
+    selector = _config_selector(device)
     first: List[PrewarmEntry] = []
     rest: List[PrewarmEntry] = []
     seen_sites = set()
@@ -558,8 +571,8 @@ def _dense_entries(sites: Sequence[DenseSite], max_rows: int, num_sms: int,
         if shape in seen_sites:
             continue
         seen_sites.add(shape)
-        for rows in _normal_reps(site.n, site.k, int(max_rows), int(num_sms)):
-            key = _dg.best_config(rows, site.n, site.k,
+        for rows in selector.normal_representative_ms(site.n, site.k, int(max_rows), int(num_sms)):
+            key = selector.best_config(rows, site.n, site.k,
                                   num_sms=num_sms).kernel_key()
             entry = PrewarmEntry(
                 f"deepgemm/{site.via}/{site.n}x{site.k}/m{rows}",
@@ -585,8 +598,9 @@ def _contiguous_entries(sites: Sequence[ContiguousSite], max_rows: int,
         if shape in seen_shapes:
             continue
         seen_shapes.add(shape)
-        for rows in _contiguous_reps(site.n, site.k, int(max_rows),
-                                     int(num_sms)):
+        reps = (_contiguous_reps(site.n, site.k, int(max_rows), int(num_sms))
+                if _config_selector(device) is _dg else (128,))
+        for rows in reps:
             entries.append(PrewarmEntry(
                 f"deepgemm/{site.name}/{site.n}x{site.k}/m{rows}",
                 partial(_run_contiguous, site, rows, device),
@@ -629,6 +643,9 @@ def decode_entries(shapes, device, *, max_rows: int, num_sms: int,
     """Every decode Normal site over ``[1, max_rows]``."""
     sites = dense_sites(shapes, PHASE_DECODE, merge_q_b_wq_b=merge_q_b_wq_b,
                         wk_deepgemm=wk_deepgemm)
+    if _config_selector(device) is not _dg:
+        sites += [DenseSite("indexer_wk_native", shapes.index_head_dim, shapes.hidden_size, VIA_TMA),
+                  DenseSite("indexer_wq_b_native", shapes.wq_b_cols, shapes.q_lora_rank, VIA_TMA)]
     return _dense_entries(sites, max_rows, num_sms, device)
 
 
@@ -656,8 +673,10 @@ def geometry_entries(shapes, device, *, max_decode_rows: int, num_sms: int,
     rows = range(1, int(max_decode_rows) + 1)
     entries: List[PrewarmEntry] = []
     for site in masked_dense_sites(shapes, merge_q_b_wq_b=merge_q_b_wq_b):
-        for em in _dg.masked_representative_expected_ms(
-                site.n, site.k, site.groups, rows, num_sms):
+        representatives = (_dg.masked_representative_expected_ms(
+            site.n, site.k, site.groups, rows, num_sms)
+            if _config_selector(device) is _dg else (1,))
+        for em in representatives:
             entries.append(PrewarmEntry(
                 f"deepgemm/masked/{site.n}x{site.k}/g1/em{em}",
                 partial(_run_masked_dense, site, em, device),
@@ -671,12 +690,27 @@ def geometry_entries(shapes, device, *, max_decode_rows: int, num_sms: int,
                 masked_moe_sites(shapes, groups),
                 (moe_stacks.gate_up, moe_stacks.down),
                 (moe_stacks.gate_up_scale, moe_stacks.down_scale)):
-            for em in _dg.masked_representative_expected_ms(
-                    site.n, site.k, site.groups, expected, num_sms):
+            representatives = (_dg.masked_representative_expected_ms(
+                site.n, site.k, site.groups, expected, num_sms)
+                if _config_selector(device) is _dg else (1,))
+            for em in representatives:
                 entries.append(PrewarmEntry(
                     f"deepgemm/masked/{site.n}x{site.k}/g{groups}/em{em}",
-                    partial(_run_masked_moe, weight, scale, em, device),
+                    partial(_run_masked_moe, weight, scale, em, device,
+                            packed_input=(_config_selector(device) is not _dg
+                                          and weight is moe_stacks.gate_up)),
                 ))
+    if _config_selector(device) is not _dg:
+        local_experts = shapes.num_routed_experts // world_size
+        native_sites = [
+            ContiguousSite("contiguous:decode_gate", shapes.expert_intermediate_size,
+                           shapes.hidden_size, local_experts),
+            ContiguousSite("contiguous:decode_gate_up", 2 * shapes.expert_intermediate_size,
+                           shapes.hidden_size, local_experts),
+            ContiguousSite("contiguous:decode_down", shapes.hidden_size,
+                           shapes.expert_intermediate_size, local_experts),
+        ]
+        entries += _contiguous_entries(native_sites, 128, num_sms, device)
     if page_split:
         entries.extend(
             PrewarmEntry(

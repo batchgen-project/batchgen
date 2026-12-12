@@ -56,6 +56,7 @@ _METHODS = [
     "configure_decoding",
     "share_skeleton_on_device",
     "_skeleton_bind_keys",
+    "_checkpoint_parameter_key",
     "_skeleton_bucket",
     "_check_shared_skeleton_binding",
     "_assert_skeleton_still_shared",
@@ -191,10 +192,14 @@ class _Inner(nn.Module):
 
 
 class _CausalLM(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, load_mtp_layer=False):
         super().__init__()
         self.model = _Inner()
         self.lm_head = _lin()
+
+    @property
+    def weight_layers(self):
+        return self.model.layers
 
 
 def _phase_managed(key):
@@ -268,6 +273,8 @@ def _psm(*, reuse=True, resident_split=None):
         time=__import__("time"),
         os=os,
         Glm5MoE=_Glm5MoEStub,
+        SPARSE_PREFILL_MODEL_TYPES=(),
+        PHASE_PREFILL="prefill", PHASE_DECODE="decode",
         Glm5ForCausalLM=_CausalLM,
         _synchronize_prefill_preloads=lambda: None,
         # The lifted generic upload core (batchgen.models.skeleton_sharing).
@@ -284,6 +291,7 @@ def _psm(*, reuse=True, resident_split=None):
     psm.NUM_TOTAL_EXPERTS = NUM_EXPERTS
     psm.FIRST_K_DENSE = FIRST_K_DENSE
     psm._SKELETON_KEY_REMAP = {}
+    psm.load_mtp_layer = False
     psm.rank = 0
     psm.global_rank = 0
     psm.world_size = WORLD
@@ -315,6 +323,7 @@ def _psm(*, reuse=True, resident_split=None):
     # Collaborators outside the skeleton/weight-load path: GPU kernels,
     # wrappers, comm and buffer setup. They are not under test here.
     for name in (
+        "_check_late_deepgemm_compiles", "_prewarm_triton_kernels",
         "_config_attn_module", "_config_expert_module", "_config_lm_head_hook",
         "_setup_fp8_scales", "_init_fused_kernels", "_configure_decode_moe",
         "_init_mode_decoding", "_init_decoding_padding_bsz",
@@ -322,6 +331,7 @@ def _psm(*, reuse=True, resident_split=None):
         "_load_local_routed_experts_prealloc", "_load_local_routed_experts",
     ):
         setattr(psm, name, lambda *a, **k: None)
+    psm._prewarm_triton_kernels = lambda *a, **kw: 0.0
     return psm, log
 
 

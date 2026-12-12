@@ -21,7 +21,9 @@ def test_act_quant_ragged_loads_fp8_ops_through_shared_loader_once(monkeypatch):
 
     monkeypatch.setattr(batchgen_kernels, "load_extension", _load_extension)
     monkeypatch.setattr(moe_ragged, "_ops_module", None)
-    x, seqlens, cu_seqlens, output, scale = (object() for _ in range(5))
+    from types import SimpleNamespace
+    x = SimpleNamespace(device="cpu")
+    seqlens, cu_seqlens, output, scale = (object() for _ in range(4))
 
     moe_ragged.act_quant_ragged(x, seqlens, cu_seqlens, output, scale)
     moe_ragged.act_quant_ragged(x, seqlens, cu_seqlens, output, scale)

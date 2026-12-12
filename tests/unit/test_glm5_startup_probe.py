@@ -1,7 +1,9 @@
 """CUDA-free contracts for the GLM-5 startup decode probe."""
 
 import gc
+import logging
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +29,7 @@ from batchgen.models.glm.glm5.Parallel_Strategy_Manager import (  # noqa: E402
     uniform_expert_assignment,
 )
 from batchgen.models.glm.glm5.model import Glm5MoE  # noqa: E402
+from batchgen.eventlog import process as eventlog_process  # noqa: E402
 from batchgen.models.glm.glm5.wrappers import (  # noqa: E402
     GLM5AttnWrapper,
     GLM5ExpertWrapper,
@@ -37,6 +40,49 @@ from batchgen.models.wrappers import AttnWrapperBase  # noqa: E402
 # --------------------------------------------------------------------------- #
 #  plan / assignment helpers
 # --------------------------------------------------------------------------- #
+
+
+def glm_moe_first_gather(monkeypatch):
+    """Run the real ragged forward through its first EP call on CPU buffers."""
+    class GatherReached(Exception):
+        pass
+
+    def gather(*args, **kwargs):
+        raise GatherReached
+
+    monkeypatch.setattr(Glm5MoE, "_warned_k25_path", False)
+    monkeypatch.setattr(Glm5MoE, "_3d_buf", SimpleNamespace(
+        ensure_resident=lambda: None, resize_if_needed=lambda n: None,
+        all_tokens=torch.empty(2, 1), padded=torch.empty(1, 1),
+    ))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    moe = SimpleNamespace(
+        num_tokens_per_rank=1, world_size=2, num_experts_per_tok=1, device="cpu",
+        comm=SimpleNamespace(change_state=lambda **kwargs: nullcontext(), all_gather=gather),
+    )
+
+    def forward():
+        with pytest.raises(GatherReached):
+            Glm5MoE._forward_decode_3d(moe, torch.ones(1, 1))
+
+    return forward
+
+
+def test_hot_path_announcement_retries_after_discard(monkeypatch, caplog):
+    forward = glm_moe_first_gather(monkeypatch)
+    caplog.set_level(logging.INFO)
+    with eventlog_process.defer_startup_logs():
+        forward()
+        assert Glm5MoE._warned_k25_path
+        eventlog_process.discard_deferred_startup_logs()
+        assert not Glm5MoE._warned_k25_path
+        forward()
+        forward()
+        assert not caplog.records
+    eventlog_process.flush_deferred_startup_logs()
+    assert len(caplog.messages) == 1
+    assert caplog.messages[0].startswith("[Glm5MoE] HOT PATH: dispatch_scatter_ragged")
+    assert Glm5MoE._warned_k25_path
 
 
 def test_probe_shape_plan_uses_requested_width_and_one_past_token():
@@ -86,6 +132,7 @@ class FakeMoE:
     def __init__(self, *, num_experts=8, top_k=2, world_size=1,
                  resident=True, offloading=False, comm=None,
                  ep_configured=True):
+        self.world_size = world_size
         self.gate = FakeGate(num_experts, top_k)
         self.num_experts_per_tok = top_k
         per_rank = num_experts // world_size
@@ -126,6 +173,7 @@ class FakeDecodeModel:
         yield torch.zeros(1, dtype=torch.float32)
 
     def __call__(self, input_ids=None, position_ids=None, **kwargs):
+        assert torch.is_inference_mode_enabled()
         assert input_ids is not None and input_ids.shape[1] == 1
         assert position_ids is not None and position_ids.shape == input_ids.shape
         if self.probe_recorder is not None:
@@ -136,11 +184,12 @@ class FakeDecodeModel:
             moe = getattr(layer, "mlp", None)
             if moe is None or getattr(moe, "gate", None) is None:
                 continue
-            topk_idx, topk_weight = moe._gate_decode(hidden)
+            gathered = hidden.repeat(moe.world_size, 1)
+            topk_idx, topk_weight = moe._gate_decode(gathered)
             assert topk_idx.dtype is torch.int32
             assert topk_weight.dtype is torch.float32
-            assert topk_idx.shape == (bsz, moe.gate.num_experts_per_tok)
-            assert topk_weight.shape == (bsz, moe.gate.num_experts_per_tok)
+            assert topk_idx.shape == (gathered.shape[0], moe.gate.num_experts_per_tok)
+            assert topk_weight.shape == (gathered.shape[0], moe.gate.num_experts_per_tok)
             assert int(topk_idx.max()) < moe.gate.num_experts
         self.calls += 1
         return SimpleNamespace(logits=torch.zeros(bsz, 1, self.vocab))

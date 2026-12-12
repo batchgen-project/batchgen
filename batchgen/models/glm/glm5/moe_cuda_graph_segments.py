@@ -432,10 +432,12 @@ class Glm5MoEGraphBufferPool:
         return self._deepep_request is not None
 
     def _capacity_for(self, bucket_size: int) -> int:
+        from batchgen.models.glm.glm5.moe_backend import decode_row_alignment
         return ragged_row_capacity(
             self.world_size * int(bucket_size),
             self.num_experts_per_tok,
             self.num_local_experts,
+            row_align=decode_row_alignment(self.device),
         )
 
     def setup(self) -> None:
@@ -1216,6 +1218,7 @@ class Glm5MoEGraphSegment:
 
         # No memset (see the eager path): TMA extents clip to seqlens[e] and
         # act_quant_ragged skips every row that is not a live token.
+        from batchgen.models.glm.glm5.moe_backend import decode_row_alignment
         expert_counts, cu_seqlens, topk_pos = dispatch_scatter_ragged(
             bufs.all_tokens,
             bufs.topk_indices,
@@ -1226,6 +1229,7 @@ class Glm5MoEGraphSegment:
             bufs.expert_counters,
             bufs.cu_seqlens,
             bufs.topk_pos,
+            row_align=decode_row_alignment(self.device),
         )
 
         self._fp8_blockwise_gemm_3d(bufs, expert_counts, cu_seqlens)
@@ -1507,6 +1511,10 @@ class Glm5MoEGraphSegment:
         and the scale tensors are already in the grouped GEMM's transposed
         layout (the 3D path needed a `.t().contiguous()` after each quant).
         """
+        from batchgen.models.glm.glm5.moe_backend import native_grouped_decode, uses_native_grouped
+        if uses_native_grouped(bufs.dispatched_x.device):
+            native_grouped_decode(self.moe, bufs, expert_counts[:self.num_local_experts], cu_seqlens)
+            return
         e = self.num_local_experts
         seqlens = expert_counts[:e]
         # Static per captured bucket: routed_global_output is sized to the

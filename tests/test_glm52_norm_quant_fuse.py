@@ -594,7 +594,7 @@ def test_the_fused_triton_kernel_keeps_the_padding_row_branch():
     new = "\n".join(_triton_kernel_body(_FUSED_TRITON_SRC, "_rmsnorm_fp8_quant_kernel"))
     assert "if pid_m >= num_valid_tokens:" in new
     assert "tl.store(Q_ptr + q_offsets, tl.zeros([NUM_BLOCKS_P2, QUANT_BLOCK]" in new
-    assert "EPSILON + tl.zeros([NUM_BLOCKS_P2]" in new
+    assert "(1.0 if USE_UE8M0 else EPSILON) + tl.zeros([NUM_BLOCKS_P2]" in new
     assert "mask=block_valid" in new
 
 

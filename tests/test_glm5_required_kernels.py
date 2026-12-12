@@ -29,7 +29,9 @@ def _load_init_method(import_failures=None, model_import_failures=None):
         name="Manager",
         bases=[],
         keywords=[],
-        body=[method],
+        body=[method, next(n for n in class_node.body
+                           if isinstance(n, ast.FunctionDef)
+                           and n.name == "_active_weight_layers")],
         decorator_list=[],
     )
     module = ast.fix_missing_locations(ast.Module(body=[isolated_class], type_ignores=[]))
@@ -41,7 +43,13 @@ def _load_init_method(import_failures=None, model_import_failures=None):
         ),
     }
     exec(compile(module, str(PSM), "exec"), namespace)
-    return namespace["Manager"]._init_fused_kernels
+    manager = namespace["Manager"]
+
+    def initialize(worker):
+        worker._active_weight_layers = manager._active_weight_layers.__get__(worker)
+        return manager._init_fused_kernels(worker)
+
+    return initialize
 
 
 def _wrapper(*, active=True, wp2=True, wp4=True, wp5=True, calls=None):
@@ -59,7 +67,7 @@ def _wrapper(*, active=True, wp2=True, wp4=True, wp5=True, calls=None):
 def _manager(wrappers, phase="prefill"):
     layers = [SimpleNamespace(self_attn=wrapper) for wrapper in wrappers]
     return SimpleNamespace(
-        model=SimpleNamespace(model=SimpleNamespace(layers=layers)),
+        model=SimpleNamespace(model=SimpleNamespace(layers=layers), weight_layers=layers),
         loaded_model_config=SimpleNamespace(phase=phase),
         rank=0,
     )
