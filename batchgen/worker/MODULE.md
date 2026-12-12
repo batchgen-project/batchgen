@@ -17,6 +17,8 @@ state across module boundaries.
 
 | Change / Concern | Owning Module | Lifetime | Boundary Notes |
 |------------------|---------------|----------|----------------|
+| Parent-death protection and termination signals | `batchgen/worker/process_lifecycle.py` | `process` | Installs worker signal handlers and arms Linux parent-death protection |
+| Node-local startup notification | `batchgen/worker/readiness.py` | `stateless` | Local rank zero sets the manager's readiness event |
 | Worker process watchdogs, startup-phase reporting, manager hook/phase contract verification, ordered runtime teardown | `batchgen/worker/worker_lifecycle_engine.py` | `process` | CPU-importable; `server_worker_main_loop._shutdown_worker_runtime` delegates here |
 | Immutable rank/world/node/decode-group identity & ownership predicates | `batchgen/worker/rank_context.py` | `process` | Pure value object + predicates (`owns_sequence`, `owns_host_kv`) |
 | Node-shared memfd allocation & int64/tensor IPC helpers | `batchgen/worker/node_memory_allocator.py` | `process` | CPU-importable leaf; breaks `batchgen_worker <-> replica_transport_engine` cycle |

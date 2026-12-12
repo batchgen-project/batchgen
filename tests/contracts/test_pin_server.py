@@ -502,11 +502,6 @@ PINS = {
         },
     },
     "batchgen/server/process_utils.py": {
-        "die_with_parent": {
-            "kind": "function",
-            "params": [],
-            "returns": "None",
-        },
         "get_hugepage_size": {
             "kind": "function",
             "params": [],
@@ -517,13 +512,20 @@ PINS = {
             "params": ["model_name"],
             "returns": "int",
         },
+    },
+    "batchgen/worker/process_lifecycle.py": {
+        "die_with_parent": {
+            "kind": "function",
+            "params": [],
+            "returns": "None",
+        },
         "install_worker_signal_handlers": {
             "kind": "function",
             "params": ["shutdown_callback"],
             "returns": "None",
         },
     },
-    "batchgen/server/runtime_locks.py": {
+    "batchgen/contracts/run_lock.py": {
         "hold_run_lock": {
             "kind": "function",
             "params": ["runtime_dir", "create"],
@@ -537,7 +539,7 @@ PINS = {
             "returns": "ServerArgs",
         },
     },
-    "batchgen/server/watchdog.py": {
+    "batchgen/contracts/watchdog.py": {
         "Watchdog": {
             "kind": "class",
             "bases": [],
@@ -574,7 +576,7 @@ PINS = {
             },
         },
     },
-    "batchgen/server/worker_readiness.py": {
+    "batchgen/worker/readiness.py": {
         "_signal_local_worker_manager_ready": {
             "kind": "function",
             "params": ["ready_event", "local_rank", "global_rank"],
@@ -747,3 +749,32 @@ def test_pinned_signatures_are_unchanged():
                         % (rel, name, suffix, want["returns"], have["returns"])
                     )
     assert not bad, "%r\n%s" % (bad, _RULE)
+
+
+def test_server_reexports_worker_runtime_interfaces():
+    """Keep the original import paths available to server callers."""
+    exports = {
+        "process_utils": ("batchgen.worker.process_lifecycle", {
+            "die_with_parent", "install_worker_signal_handlers",
+            "PR_SET_PDEATHSIG", "_exit_process", "_set_pdeathsig",
+        }),
+        "runtime_locks": ("batchgen.contracts.run_lock", {
+            "RUN_LOCK_NAME", "RuntimeLockError", "hold_run_lock", "release_run_lock",
+        }),
+        "watchdog": ("batchgen.contracts.watchdog", {
+            "Watchdog", "WatchdogRaw", "pyspy_dump_schedulers",
+        }),
+        "worker_readiness": ("batchgen.worker.readiness", {
+            "_signal_local_worker_manager_ready",
+        }),
+    }
+    for module, (owner, expected) in exports.items():
+        tree = ast.parse((REPO / "batchgen" / "server" / f"{module}.py").read_text())
+        names = {
+            alias.name
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module == owner
+            for alias in node.names
+            if alias.asname in (None, alias.name)
+        }
+        assert expected <= names, (module, expected - names)
