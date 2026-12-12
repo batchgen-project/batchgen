@@ -493,7 +493,7 @@ class PrefixReuseState:
         )
 
         if prefill_state is not None:
-            prefill_state.pool_wave = None
+            prefill_state.clear_pool_wave()
         resolved_coordinator = (
             coordinator if coordinator is not None else self.prefix_cache_coordinator
         )
@@ -606,7 +606,7 @@ class PrefixReuseState:
                     "frontier",
                 )
         if prefill_state is not None:
-            prefill_state.pool_wave = pool_wave
+            prefill_state.update_pool_state(pool_wave=pool_wave)
         return pool_wave
 
     def commit_for_prefill(

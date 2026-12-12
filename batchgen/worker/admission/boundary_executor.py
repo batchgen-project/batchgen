@@ -72,7 +72,7 @@ MODULE_CONTRACT = {
         "decisions.new_load_uuids",
         "decisions.onhold_uuids",
         "decisions.seqs_needing_extension",
-        "decode_state.boundary_count",
+        "decode_state.advance_boundary_count",
         "decode_state.decode_tokens_unread",
         "global_seq_state.get",
         "gpu_manager.export_active_sequence_page_counts",
@@ -1013,8 +1013,7 @@ def page_boundary_fast(
 
     if advance_boundary_count is None:
         def advance_boundary_count() -> int:
-            decode_state.boundary_count += 1
-            return decode_state.boundary_count
+            return decode_state.advance_boundary_count()
 
     if check_host_kv_watermark_trigger is None:
         def check_host_kv_watermark_trigger() -> bool:

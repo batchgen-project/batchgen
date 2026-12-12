@@ -55,6 +55,8 @@ MODULE_CONTRACT = {
         "decode_state.decode_all_rank_counts.tolist",
         "decode_state.decode_local_count_tensor",
         "decode_state.decode_local_count_tensor.fill_",
+        "decode_state.record_rank_counts",
+        "decode_state.update_batch_sizing",
         "parallel_manager.set_num_tokens_per_rank",
         "pending_tasks[].done",
         "pool.get_sequence",
@@ -83,13 +85,7 @@ MODULE_CONTRACT = {
         "trajectories.metadata",
         "trajectories.slot_for",
     ),
-    "writes": (
-        "decode_state.current_decode_local_batch_size",
-        "decode_state.current_decode_max_rank_batch_size",
-        "decode_state.current_decode_rank_token_counts",
-        "decode_state.decode_all_rank_counts",
-        "decode_state.decode_local_count_tensor",
-    ),
+    "writes": (),
     "writes_via_local": (
         "pool.get_sequence()._rep_detected",
         "pool.get_sequence().eos_reached",
@@ -740,15 +736,17 @@ class RankSyncEngine:
         """Synchronize per-rank decode row counts for 3D MoE padding masks."""
         local_count = int(len(batch))
         if decode_state.decode_local_count_tensor is None:
-            decode_state.decode_local_count_tensor = torch.empty(
-                (1,), dtype=torch.int64, device=ctx.facts.device
+            decode_state.update_batch_sizing(
+                local_count_tensor=torch.empty((1,), dtype=torch.int64, device=ctx.facts.device)
             )
         if (
             not isinstance(decode_state.decode_all_rank_counts, torch.Tensor)
             or decode_state.decode_all_rank_counts.shape[0] != ctx.facts.world_size
         ):
-            decode_state.decode_all_rank_counts = torch.empty(
-                (ctx.facts.world_size,), dtype=torch.int64, device=ctx.facts.device
+            decode_state.update_batch_sizing(
+                all_rank_counts=torch.empty(
+                    (ctx.facts.world_size,), dtype=torch.int64, device=ctx.facts.device
+                )
             )
         local_count_tensor = decode_state.decode_local_count_tensor
         all_rank_counts = decode_state.decode_all_rank_counts
@@ -761,9 +759,11 @@ class RankSyncEngine:
             decode_state.current_decode_max_rank_batch_size or 0
         )
 
-        decode_state.current_decode_local_batch_size = local_count
-        decode_state.current_decode_max_rank_batch_size = max_batch_size
-        decode_state.current_decode_rank_token_counts = all_rank_counts
+        decode_state.record_rank_counts(
+            local_count=local_count,
+            max_batch_size=max_batch_size,
+            all_rank_counts=all_rank_counts,
+        )
 
         if max_batch_size > 0 and ctx.parallel_manager is not None:
             # M2b: under DP-(world/G) x TP-G decode the 32-way max above is the

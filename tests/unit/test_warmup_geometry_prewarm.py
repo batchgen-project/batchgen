@@ -62,10 +62,7 @@ def load_class_methods(path, class_name, names, namespace):
 def _worker_methods():
     """Lift the kept startup orchestrator methods from the real worker source.
 
-    These are post-Wave-2 orchestrator methods (NOT deleted shells): the
-    prewarm-before-capture ordering is startup composition-root logic that
-    stays on ``BatchGenWorker``, so it is ast-lifted here exactly like the
-    GLM-5 PSM methods below, never re-implemented.
+    Load the worker bindings to exercise the real GraphRuntime on CPU.
     """
     return load_class_methods(
         WORKER, "BatchGenWorker",
@@ -148,6 +145,7 @@ def test_prewarm_jit_passes_buckets_only_for_whole_model_graphs():
     methods = _worker_methods()
     calls = []
     worker = SimpleNamespace(
+        _graph=make_graph_state(),
         core_engine=None,
         parallel_manager=SimpleNamespace(
             prewarm_decode_graphs=lambda gpu, decode_buckets: calls.append(

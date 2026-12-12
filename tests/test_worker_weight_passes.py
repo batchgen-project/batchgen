@@ -13,6 +13,7 @@ import ast
 import contextlib
 import copy
 import logging
+import math
 import re
 import time
 from pathlib import Path
@@ -60,6 +61,7 @@ def _load_weight_passes():
     namespace = {
         "contextmanager": contextlib.contextmanager,
         "logging": logging,
+        "math": math,
         "time": time,
     }
     exec(compile(ast.fix_missing_locations(ast.Module(
@@ -922,10 +924,21 @@ def test_the_weight_passes_are_bound_to_the_core_engine():
     assert "self._weight_passes = None" in ast.unparse(_method("__init__"))
 
 
+@pytest.mark.parametrize("seconds", [-0.1, math.inf, -math.inf, math.nan, True, None, "1"])
+def test_invalid_end_delay_preserves_previous_setting(seconds):
+    passes = WeightPasses(FakeEngine(), rank=0)
+    passes.set_end_delay(2.5)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        passes.set_end_delay(seconds)
+    assert passes.end_delay_s == 2.5
+    passes.set_end_delay(0.0)
+    assert passes.end_delay_s == 0.0
+
+
 def test_end_delay_sleeps_before_closing_a_prefill_pass_only(monkeypatch):
     engine = FakeEngine()
     passes = WeightPasses(engine, rank=0)
-    passes.end_delay_s = 2.5
+    passes.set_end_delay(2.5)
     sleeps = []
     monkeypatch.setattr(time, "sleep", lambda s: sleeps.append((s, list(engine.open))))
 
@@ -994,8 +1007,8 @@ def test_prefill_config_installs_the_end_delay_before_the_forward():
     # nested under another branch.
     assert any(
         ast.unparse(statement) == (
-            "self._weight_passes.end_delay_s = _weight_pass_end_delay("
-            "prefill_debug.get('weight_pass_end_delay'), self.rank)"
+            "self._weight_passes.set_end_delay(_weight_pass_end_delay("
+            "prefill_debug.get('weight_pass_end_delay'), self.rank))"
         )
         for statement in resolve.body[prefill_guard + 1:]
     )

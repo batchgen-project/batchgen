@@ -252,11 +252,14 @@ def test_deep_free_refuses_a_held_instance_and_releases_graph_state():
     assert "self.parallel_manager.holds_instance(held_phase)" in deep_free
     assert "retire it before the deep free" in deep_free
     assert "release_decode_graph_state(graph=self._graph)" in deep_free
-    release = inspect.getsource(release_decode_graph_state)
-    assert "graph.cuda_graph_manager = None" in release
-    assert "graph.criticality_probe = None" in release
-    assert "graph.cuda_graph_adapter.release_context()" in release
-    assert "graph.decode_graph_captures = 0" in release
+    from batchgen.worker.graph_runtime import GraphRuntime
+
+    assert "graph.release_decode_instance()" in inspect.getsource(release_decode_graph_state)
+    release = inspect.getsource(GraphRuntime.release_decode_instance)
+    assert release.index("_clear_captured_graphs()") < release.index("release_context()") < release.index("decode_graph_captures = 0")
+    clear = inspect.getsource(GraphRuntime._clear_captured_graphs)
+    assert "self.cuda_graph_manager = None" in clear
+    assert "self.criticality_probe = None" in clear
 
 
 def test_no_per_entry_prefill_mode_record_remains():

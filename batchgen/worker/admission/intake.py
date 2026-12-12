@@ -45,10 +45,8 @@ MODULE_CONTRACT = {
         "ctx.seq_table",
         "ctx.traj",
         "ctx.world_size",
-        "decode_state.batch_logprobs",
-        "decode_state.group_uuids",
-        "decode_state.group_uuids.update",
-        "decode_state.update_batch_sizing",
+        "decode_state.add_group_uuids",
+        "decode_state.register_logprob_history",
         "dist_module.all_gather",
         "entry.get",
         "msg.get",
@@ -70,14 +68,9 @@ MODULE_CONTRACT = {
         "seqs[].status",
         "seqs[].uuid",
     ),
-    "writes": (
-        "decode_state.batch_logprobs",
-        "decode_state.batch_logprobs[]",
-    ),
+    "writes": (),
     "writes_via_local": (),
-    "mutates": (
-        "decode_state.group_uuids.update()",
-    ),
+    "mutates": (),
     "orderings": (
         "admit_sequences_from_message validates every entry's max_tokens before creating any SequenceEntry and binds prompts before updating max_input_length and local QueryBook bindings.",
         "bind_admitted_prompts runs deterministically on every rank with zero collectives, writes prompts to the trajectory book before stamping prefix prefill order or assigning ranks/DP groups, and releases all newly reserved slots if any write raises.",
@@ -284,13 +277,7 @@ class IntakePolicy:
         if update_group_uuids is not None:
             update_group_uuids(new_uuids)
         elif decode_state is not None:
-            existing_group_uuids = decode_state.group_uuids
-            if isinstance(existing_group_uuids, set):
-                existing_group_uuids.update(new_uuids)
-            else:
-                decode_state.update_batch_sizing(
-                    group_uuids=list(existing_group_uuids) + list(new_uuids)
-                )
+            decode_state.add_group_uuids(new_uuids)
 
         if bind_prompts is not None:
             bind_prompts(new_uuids, prompt_ids)
@@ -468,10 +455,8 @@ class IntakePolicy:
                 seq = resolved_pool.get_sequence(uuid)
                 params = getattr(seq, "sampling_params", None) if seq is not None else None
                 if params and "logprobs_k" in params:
-                    if decode_state.batch_logprobs is None:
-                        decode_state.batch_logprobs = {}
-                    decode_state.batch_logprobs[uuid] = TokenLogprobHistory(
-                        params["logprobs_k"]
+                    decode_state.register_logprob_history(
+                        uuid, TokenLogprobHistory(params["logprobs_k"])
                     )
         return valid_uuids
 
