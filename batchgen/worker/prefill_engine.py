@@ -1,19 +1,7 @@
-"""Prefill wave planning, prefix-pool construction, admission, and execution engine.
-
-``PrefillEngine`` is a process-lifetime worker control-plane engine bound
-directly to single-writer state owners (``PrefillRuntimeState``,
-``KVCapacityState``, ``PrefixReuseState``, ``TrajectoryStore``,
-``SequenceTable``, and ``PhaseRuntime``), an immutable
-``PrefillDeploymentConfig``, and runtime collaborators attached via
-``bind_runtime(...)``.  No frozen ferry contexts or outcome bags cross the
-engine boundary, and no ``worker`` reference ever enters this module.
-
-Sibling engine operations call ``self.*`` directly, and mutations to prefill
-wave, pool, budget, admission, and prefix-cost-profile state land directly on
-their single owning stores in place.  Model-wrapper class-state bindings go
-through :class:`PrefillModelStateBinder` (implemented by
-:class:`AttentionWrapperPrefillModelStateBinder`), keeping this L3 module free
-of L4 model-package imports.
+"""Responsibility: Plan prefill waves and execute admitted sequences.
+Owns: Pool construction, budget measurement and prefill execution order.
+Depends on: Bound runtime state, model hooks and shared diagnostic flags.
+Out of scope: Decode execution and model-specific implementations.
 
 All ordering, collective, and synchronization invariants are preserved:
 - Pool construction (``dist.all_reduce`` in ``_construct_prefill_pool``) and
@@ -71,7 +59,7 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.wave_runtime",
         "batchgen.query_book",
         "batchgen.sequence",
-        "batchgen.worker.decode_engine",
+        "batchgen.worker.server_config",
         "batchgen.worker.kv_capacity_state",
         "batchgen.worker.phase_runtime",
         "batchgen.worker.prefill",
@@ -200,7 +188,7 @@ from batchgen.query_book import (
     refresh_query_book_entry,
 )
 from batchgen.sequence import SequenceStatus
-from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill import (

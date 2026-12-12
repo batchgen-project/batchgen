@@ -1,14 +1,7 @@
-"""KV capacity and layout engine owning rank-local ``KVCapacityState``.
-
-``KVCapacityEngine`` owns the worker rank's KV capacity and layout surface:
-GPU KV pool sizing (the fixed-address pool, the page-table capacity request,
-actual-size init and the post-capture finalize), the GPU KV pool handle,
-remap and region asserts, the node memfd identity exchange, the KV stats read
-through ``KVCacheManager``, the host-KV health line, the per-rank decode cap,
-the per-group host views, host-KV watermark triggers, host-capacity due checks,
-collective prefill/growth capacity transactions, GPU KV page allocation and
-release (with host-identity page dedup), decode KV append/flush to host,
-host-to-GPU KV load, decode capacity snapshots, and page-table rebuilds.
+"""Responsibility: Size KV pools and coordinate allocation, migration and release.
+Owns: The rank-local binding to KVCapacityState and its update operations.
+Depends on: KV managers, admission contexts, DMA and prefix state.
+Out of scope: Decode scheduling and profiler control.
 
 Process-lifetime state lives in ``KVCapacityState`` and is mutated directly by
 the engine through single-writer mutators; no frozen ferry context or writeback
@@ -51,7 +44,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.async_dma_channel",
         "batchgen.worker.boundary",
         "batchgen.worker.decode",
-        "batchgen.worker.decode_engine",
+        "batchgen.worker.server_config",
         "batchgen.worker.host_rebalancer",
         "batchgen.worker.indexing",
         "batchgen.worker.kda_lifecycle",
@@ -62,7 +55,6 @@ MODULE_CONTRACT = {
         "batchgen.worker.prefill",
         "batchgen.worker.prefix_reuse_state",
         "batchgen.worker.rank_context",
-        "batchgen.worker.step_observability_engine",
     ),
     "reads": (
         "async_dma.clear_pending_kv_appends",
@@ -266,14 +258,14 @@ from batchgen.worker.admission.plan import (
 )
 from batchgen.worker.boundary import BoundaryDecisionRequest, BoundarySeqMeta
 from batchgen.worker.decode import DecodeCapacitySnapshot, reduce_decode_capacity_snapshot
-from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.admission.context import DecodePhaseContext, WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.kv_migration_types import MigrationOp
 from batchgen.worker.host_rebalancer import HostKVRebalancer
-from batchgen.worker.step_observability_engine import (
+from batchgen.worker.prefix_reuse_state import (
     emit_prefix_cache_metric_for_ctx,
     prefix_host_resource_fields_for_ctx,
 )
@@ -1492,7 +1484,7 @@ class KVCapacityEngine:
             ):
                 aux_view.release_sequence_pages(global_sequence_ids)
             self._release_prefix_cache_attachments(ctx, global_sequence_ids)
-            # 方案甲: a completed row's per-sequence KDA record pages go back
+            # A completed row's per-sequence KDA record pages go back
             # to the Host pool in the SAME step as its KV chain -- releasing
             # one without the other would be the forbidden half-state.
             from batchgen.worker import kda_lifecycle
@@ -1535,7 +1527,7 @@ class KVCapacityEngine:
             ):
                 aux_view.unregister_sequences(mirror_global_ids)
             self._release_prefix_cache_attachments(ctx, mirror_global_ids)
-            # 方案甲 follower side: the record pages are the owner's; this
+            # Follower side: the record pages are the owner's; this
             # rank only drops its adopted mirror entries.
             from batchgen.worker import kda_lifecycle
             kda_lifecycle.release_records(
@@ -1762,7 +1754,7 @@ class KVCapacityEngine:
             pool_segment_pages=(
                 int(pool_segment_pages) if owner_requests else 0
             ),
-            # 方案甲: each owned sequence also reserves its KDA record pages
+            # Each owned sequence also reserves its KDA record pages
             # in the same transaction, so the preflight must see them or the
             # allocation fails right after the preflight passed. The constant
             # arrives as a parameter from the worker wrapper: the engine reads
@@ -3597,7 +3589,7 @@ class KVCapacityEngine:
             gpu_manager,
         )
 
-    # ---- Repatriated S10a (capacity and layout, layer ruling 2026-11-14) ---
+    # ---- Capacity and layout ----
 
     def _destroy_gpu_paged_kv_cache(
         self,
@@ -3729,7 +3721,7 @@ class KVCapacityEngine:
         state.verify_deployment_length(True)
         return length
 
-    # ---- Repatriated S10b (watermark, host capacity and KV migration) ------
+    # ---- Watermark, host capacity and kv migration ----
 
     def _check_host_kv_watermark_trigger(
         self,
@@ -4489,7 +4481,7 @@ class KVCapacityEngine:
                     f"({100-final_stats['free_percent']}% utilized)"
                 )
 
-    # ---- Repatriated S10c (load, eviction, async-load finalize) ------------
+    # ---- Load, eviction, async-load finalize ----
 
     def _put_sequences_on_hold(
         self, ctx, uuids: List[str], *,

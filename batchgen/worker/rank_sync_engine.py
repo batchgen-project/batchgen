@@ -1,14 +1,13 @@
-"""Rank synchronization behind a worker seam (S8, RankSync).
+"""Cross-rank synchronization and communicator lifecycle.
 
-``RankSyncEngine`` owns the cross-rank coordination a worker rank performs:
-the cohort-shutdown probe and the bounded LOCAL quiesce (with its self-exit),
-the gloo / PyNccl / NVSHMEM communicator handles, the ``SyncCoordinator``
-facade, and the per-step MoE token-count agreement.
-
-The engine owns its communicator handles, port-range config, and shutdown
-probe. Values arrive directly as explicit parameters; round-scoped decode
-count state is updated directly on ``DecodeRuntimeState``. Process exit stays
-with the caller via ``QuiesceOutcome``.
+Responsibility:
+    Coordinate rank shutdown, reconcile sequence metadata and agree on MoE token counts.
+Owns:
+    Communicator handles, port configuration, the shutdown probe and the sync coordinator.
+Depends on:
+    Distributed backends, decode state, admission context and local shutdown contracts.
+Out of scope:
+    Draining pending transfers and deciding when to exit the process.
 """
 
 from __future__ import annotations
@@ -35,8 +34,9 @@ MODULE_CONTRACT = {
         "batchgen.distributed.device_communicators.pynccl",
         "batchgen.distributed.utils",
         "batchgen.worker.admission.context",
-        "batchgen.worker.decode_engine",
+        "batchgen.worker.server_config",
         "batchgen.worker.decode_state",
+        "batchgen.worker.quiesce_types",
         "batchgen.worker.sync",
         "batchgen.lifespan",
     ),
@@ -111,8 +111,7 @@ import os
 import socket
 import threading
 import time
-from dataclasses import dataclass
-from typing import Any, Callable, List, Protocol, Set, Tuple
+from typing import Any, Callable, List, Set, Tuple
 
 import torch
 import torch.distributed as dist
@@ -120,8 +119,13 @@ import torch.distributed as dist
 from batchgen.distributed.device_communicators.pynccl import PyNcclCommunicator
 from batchgen.distributed.utils import StatelessProcessGroup
 from batchgen.worker.admission.context import DecodePhaseContext
-from batchgen.worker.decode_engine import BATCHGEN_MULTI_BATCH_DIAG
+from batchgen.worker.server_config import BATCHGEN_MULTI_BATCH_DIAG
 from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.quiesce_types import (
+    COHORT_QUIESCE_DEADLINE_S,
+    QuiesceOutcome as QuiesceOutcome,
+    QuiesceProbeProtocol as QuiesceProbeProtocol,
+)
 from batchgen.worker.sync import (
     SyncContext,
     SyncCoordinator,
@@ -140,38 +144,10 @@ else:
     nvshmem_init = None
 
 
-# Total budget for the LOCAL quiesce on a decode teardown exit.  An abandoned
-# step leaves its host-KV appends and its async KV load parked behind device
-# work the dead collective will never let finish, so the quiesce bounds them
-# itself (see _quiesce_decode_for_cohort_shutdown) and self-exits rather than
-# unwind while they still hold page-table pointers.
-#
-# The bound is established by NON-BLOCKING probes only -- never by running a
-# blocking wait under a timeout, on this thread or any other.  MEASURED: the
-# append task's wait is bound as `.def("wait", &kv::KVAsyncTask::wait)`
-# (core/batchgen_Binding.cpp:968) with no `py::call_guard<gil_scoped_release>`,
-# so a task parked behind the dead collective blocks in
-# `std::shared_future::get` HOLDING THE GIL.  No other Python can then run --
-# not the deadline, not the abort watchdog, not the supervisor's self-exit net
-# -- so the rank burns the whole grace window.  `KVAsyncTask::done()`
-# (core/KV_Storage/host_paged_kv_worker_view.h:93-99) is a `wait_for(0s)` status
-# test, and a CUDA event query is the same class of probe for device work; both
-# are safe to call under the GIL because neither can wait.
-COHORT_QUIESCE_DEADLINE_S = 5.0
 _COHORT_QUIESCE_DEADLINE_S = COHORT_QUIESCE_DEADLINE_S
 _COHORT_QUIESCE_POLL_INTERVAL_S = 1e-3
 _COHORT_QUIESCE_DEADLINE_REASON = "quiesce-deadline"
 _COHORT_SELF_EXIT_DIAG_TIMEOUT_S = 2.0
-
-
-class QuiesceProbeProtocol(Protocol):
-    """Narrow public protocol for bounded non-blocking decode quiesce probes."""
-
-    def poll_until(self, *, rank: int, ready: Callable[[], bool], deadline: float) -> bool: ...
-
-    def pending_kv_appends_done(self, *, pending_tasks: Any) -> bool: ...
-
-    def record_quiesce_device_event(self, *, torch_device: Any) -> Any: ...
 
 
 def _is_port_available(host: str, port: int) -> bool:
@@ -204,12 +180,6 @@ def _find_available_port(host: str, start_port: int, max_attempts: int = 100) ->
         if _is_port_available(host, port):
             return port
     raise RuntimeError(f"No available port found in range [{start_port}, {start_port + max_attempts})")
-
-
-@dataclass(frozen=True)
-class QuiesceOutcome:
-    self_exit_required: bool
-    diagnostics: Tuple[str, ...] = ()
 
 
 class RankSyncEngine:

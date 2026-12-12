@@ -1,7 +1,7 @@
 # Worker Control Plane (`batchgen/worker/`, L3)
 
 `batchgen/worker/` implements the decoupled worker control plane behind explicit,
-statically enforced K15 module boundaries (`MODULE_CONTRACT`: `purpose`,
+statically enforced module boundaries (`MODULE_CONTRACT`: `purpose`,
 `state_lifetime`, `owned_mutable_state`, `allowed_collaborators`).
 
 `BatchGenWorker` (`batchgen/batchgen_worker.py`) is the worker process facade:
@@ -19,12 +19,14 @@ state across module boundaries.
 |------------------|---------------|----------|----------------|
 | Parent-death protection and termination signals | `batchgen/worker/process_lifecycle.py` | `process` | Installs worker signal handlers and arms Linux parent-death protection |
 | Node-local startup notification | `batchgen/worker/readiness.py` | `stateless` | Local rank zero sets the manager's readiness event |
+| Shutdown deadline, probe interface and drain outcome | `batchgen/worker/quiesce_types.py` | `stateless` | Shared by rank synchronization and DMA |
+| Admission collaborator interfaces | `batchgen/worker/protocols.py` | `stateless` | Structural types for injected KV operations |
 | Worker process watchdogs, startup-phase reporting, manager hook/phase contract verification, ordered runtime teardown | `batchgen/worker/worker_lifecycle_engine.py` | `process` | CPU-importable; `server_worker_main_loop._shutdown_worker_runtime` delegates here |
 | Immutable rank/world/node/decode-group identity & ownership predicates | `batchgen/worker/rank_context.py` | `process` | Pure value object + predicates (`owns_sequence`, `owns_host_kv`) |
 | Node-shared memfd allocation & int64/tensor IPC helpers | `batchgen/worker/node_memory_allocator.py` | `process` | CPU-importable leaf; breaks `batchgen_worker <-> replica_transport_engine` cycle |
 | Weight replica transport & cross-node synchronization | `batchgen/worker/replica_transport_engine.py` | `phase` | Never imports `batchgen_worker` |
 | Rank collectives, decode MoE rank counts, cohort shutdown probe | `batchgen/worker/rank_sync_engine.py` | `process` | No KV/DMA ownership (`RankSync <-> KV` cycle eliminated) |
-| Prefix-reuse sequence states, pool pseudo-sids, digest cache, credit latches | `batchgen/worker/prefix_reuse_state.py` | `process` | Single writer of prefix sequence states |
+| Prefix-reuse sequence states, pool pseudo-sids, digest cache, credit latches and context-based metric helpers | `batchgen/worker/prefix_reuse_state.py` | `process` | Single writer of prefix sequence states |
 | Decode CUDA-graph state handles, capture-once guard, model-agnostic capture orchestration | `batchgen/worker/graph_runtime.py` | `process` | Model-specific capture/replay lives on `ModelCudaGraphAdapter` |
 | Active local sequence index table, slot mapping, monotonic row epoch | `batchgen/worker/sequence_table.py` | `batch` | Single writer of `_row_epoch` and local-to-UUID slot bindings |
 | Trajectory token buffers, slot allocation/release, decoded-token slices, frontier mirror | `batchgen/worker/trajectory_store.py` | `process` | Single writer of trajectory buffers and pass mirrors |
@@ -49,7 +51,7 @@ state across module boundaries.
 | Prefill wave candidate selection under node host-KV budgets | `batchgen/worker/admission/prefill_selection.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
 | Decode entry batch selection from live collective capacity | `batchgen/worker/admission/decode_entry.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
 | Page-boundary completion, extension, eviction, ON_HOLD, and async load planning | `batchgen/worker/admission/boundary_planner.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
-| Page-boundary plan execution | `batchgen/worker/admission/boundary_executor.py` | `stateless` | Stateless executor; receives `kv_capacity_engine` kw-only arg |
+| Page-boundary plan execution | `batchgen/worker/admission/boundary_executor.py` | `stateless` | Stateless executor; receives the KV engine and page dispatch callback explicitly |
 | Status-transition plan vocabulary (`StatusEdge`, `TransitionPlan`, `apply_or_raise`) | `batchgen/worker/admission/plan.py` | `stateless` | Single vocabulary for `SequenceBatch` status changes |
 | Tensor-based cross-rank completion & decode-UUID synchronization (`SyncCoordinator`, `CollectiveBackend`) | `batchgen/worker/sync.py` | `stateless` | Collective backend injected via protocol; AST-verified `MODULE_CONTRACT` |
 | Pure rank-0 page-boundary scheduling decisions | `batchgen/worker/boundary.py` | `stateless` | Pure boundary policy helper |
@@ -82,10 +84,10 @@ state across module boundaries.
 3. **No responsibility cycles:**
    - `RankSyncEngine` does not own decode DMA quiesce (`async_dma_channel.py` owns it).
    - `KVCapacityEngine` does not call back into `PrefillEngine` (`pool_segment_pages` is passed by value).
-4. **No dual runtime paths (K9) and no silent fallbacks:** Every migration
+4. **No dual runtime paths and no silent fallbacks:** Every migration
    switches production directly to the single owning module and fails loudly on
    contract violations.
-5. **K15 `MODULE_CONTRACT`:** Every core module declares `purpose`,
+5. **`MODULE_CONTRACT`:** Every core module declares `purpose`,
    `state_lifetime` (`process` | `batch` | `phase` | `round` | `stateless`),
    `owned_mutable_state`, and `allowed_collaborators`.
 

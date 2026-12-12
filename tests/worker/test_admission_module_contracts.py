@@ -347,13 +347,6 @@ def test_each_module_has_only_its_named_write_surface():
             # token readback slot buffer.
             "writes": {
                 "cache_seqlens_cpu_staging[]",
-                "deps.decode_state.cumulative_boundary_ms",
-                "deps.decode_state.cumulative_decode_boundaries",
-                "deps.decode_state.cumulative_decode_iterations",
-                "deps.decode_state.cumulative_forward_ms",
-                "deps.decode_state.decode_metadata_batch_key",
-                "deps.decode_state.decode_metadata_cpu_seqlens",
-                "deps.decode_state.step_counters",
                 "seq._rep_count",
                 "seq._rep_detected",
                 "seq._rep_last_token",
