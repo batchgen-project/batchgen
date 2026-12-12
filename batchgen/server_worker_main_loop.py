@@ -1,3 +1,11 @@
+"""Supervise a worker from startup through shutdown.
+
+Responsibility: Coordinate initialization, readiness, execution and teardown.
+Owns: The worker's run-lock file for the lifetime of the process.
+Depends on: Worker engines, shared runtime contracts, event logging and PyTorch.
+Out of scope: Server admission, process spawning and request scheduling.
+"""
+
 MODULE_CONTRACT = {
     "purpose": "Run and supervise a worker process from startup through cohort teardown.",
     "state_lifetime": "process",
@@ -9,11 +17,9 @@ MODULE_CONTRACT = {
         "batchgen.composition_root",
         "batchgen.deprecation",
         "batchgen.kernel_compat",
-        "batchgen.server.process_utils",
-        "batchgen.server.runtime_locks",
-        "batchgen.server.watchdog",
-        "batchgen.server.worker_readiness",
         "batchgen.worker.code_identity",
+        "batchgen.worker.process_lifecycle",
+        "batchgen.worker.readiness",
         "batchgen.worker.startup_phases",
         "batchgen.worker.worker_lifecycle_engine",
     ),
@@ -47,6 +53,8 @@ from batchgen.batchgen_worker import (
 	release_process_phase_state,
 	runs_startup_before_readiness,
 )
+from batchgen.contracts.run_lock import hold_run_lock
+from batchgen.contracts.watchdog import Watchdog
 from batchgen.deprecation import LegacyInferenceDeprecated
 from batchgen.eventlog import flight_recorder
 from batchgen.eventlog import process as eventlog_process
@@ -59,20 +67,17 @@ from batchgen.eventlog.process import (
 	WORKER_SELF_EXIT_CODE,
 	flush_logs_before_exit,
 )
-from batchgen.server.process_utils import (
+from batchgen.worker.code_identity import compute_code_identity
+from batchgen.worker.process_lifecycle import (
 	die_with_parent,
 	install_worker_signal_handlers,
 )
-from batchgen.server.runtime_locks import hold_run_lock
-from batchgen.server.worker_readiness import _signal_local_worker_manager_ready
-from batchgen.server.watchdog import Watchdog
-from batchgen.worker.code_identity import compute_code_identity
+from batchgen.worker.readiness import _signal_local_worker_manager_ready
 from batchgen.worker.startup_phases import (
 	NULL_STARTUP_PHASE_REPORTER,
 	PHASE_COMMUNICATOR_INIT,
 	PHASE_MODEL_BUILD,
 )
-
 
 _WORKER_FATAL_STORE_KEY = "batchgen_worker_fatal_v1"
 _WORKER_FATAL_ACK_TIMEOUT_S = 5.0
