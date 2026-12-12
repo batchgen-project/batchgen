@@ -447,7 +447,7 @@ def test_run_decoupled_gpu_decode_reads_host_kv_page_stats_live_after_boundary(m
         boundary_executor=executor_mod,
         boundary_planner=planner_mod,
         boundary_timing_factory=timing_factory,
-        completion_outlet_factory=lambda: outlet,
+        completion_outlet=outlet,
         rank_ctx=SimpleNamespace(rank=0, local_rank=0, world_size=1, node_id=0,
                                  decode_group_size=1, owns_host_kv=False),
         torch_device="cpu",

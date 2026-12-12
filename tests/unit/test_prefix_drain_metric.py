@@ -314,11 +314,7 @@ def test_every_completion_site_releases_before_reporting():
             if isinstance(node, ast.FunctionDef)
             and node.name == fn_name
         )
-        fn_releases = sorted(
-            call.lineno for call in ast.walk(fn)
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-            and call.func.id == "release_host_kv_pages_for_batch"
-        )
+        fn_releases = _calls(fn, "_release_host_kv_pages_for_batch")
         fn_reports = sorted(
             call.lineno for call in ast.walk(fn)
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
@@ -359,7 +355,7 @@ def test_every_completion_site_releases_before_reporting():
         and node.name == "run_decoupled_gpu_decode"
     )
     wiring_text = ast.unparse(wiring)
-    assert "outlet = deps.completion_outlet_factory()" in wiring_text
+    assert "outlet = deps.completion_outlet" in wiring_text
     assert "report_completion=outlet.report_completion" in wiring_text
 
 

@@ -116,7 +116,6 @@ MODULE_CONTRACT = {
         "batchgen.worker.rank_context",
         "batchgen.worker.rank_sync_engine",
         "batchgen.worker.replica_transport_engine",
-        "batchgen.worker.sampling_residency",
         "batchgen.worker.sequence_table",
         "batchgen.worker.server_config",
         "batchgen.worker.startup_transient",
@@ -136,7 +135,6 @@ MODULE_CONTRACT = {
     ),
 }
 
-import functools
 import gc
 import json
 import logging
@@ -244,7 +242,6 @@ from batchgen.worker.async_dma_channel import (
 )
 from batchgen.worker.completion import (
     CompletionContext,
-    CompletionHandler,
     CompletionOutlet,
     finish_prefill_completed_sequences,
 )
@@ -257,14 +254,13 @@ from batchgen.worker.decode_engine import (
     _repetition_check_enabled,  # noqa: F401
     bind_decode_attention_metadata_for_graph_config,
     bind_decode_attention_metadata_for_round,
-    configure_decode_dispatch_trace_for_round,
     configure_decode_wave_local_rows_and_graphs,
-    debug_sequences_for_decode_uuids,
     finalize_decode_wave_interval,
     prepare_decode_wave_model_and_kv,
     rebuild_input_tokens,
     run_decoupled_gpu_decode,
     select_and_sync_decode_wave_batch,
+    select_batch_tokens,
 )
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.gpu_residency import GpuResidencySet
@@ -302,9 +298,6 @@ from batchgen.worker.rank_sync_engine import (
     sync_sequence_metadata as _sync_sequence_metadata_collective,
 )
 from batchgen.worker.replica_transport_engine import CrossNodeTransport
-from batchgen.worker.sampling_residency import (
-    select_tokens as _select_tokens_impl,
-)
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.step_observability_engine import StepObservabilityEngine
 from batchgen.worker.sync import SyncContext
@@ -325,10 +318,6 @@ _STARTUP_MAX_DECODING_LENGTH = 4096
 
 
 # ============ Module-Level Pure Wiring Helpers (Zero Worker Reference) ============
-
-
-def _return_value(value):
-    return value
 
 
 def _debug_flag_enabled(value) -> bool:
@@ -364,62 +353,6 @@ def _weight_copy_task_fingerprint(weight_copy_task) -> tuple:
     )
 
 
-def _eager_decode_forward(model, graph_runtime, attn_wrapper_base, new_tokens: torch.Tensor):
-    state = attn_wrapper_base.current_phase_state()
-    adapter = graph_runtime.cuda_graph_adapter
-    if adapter is not None:
-        return adapter.decode_eager_forward(
-            model, new_tokens, attention_mask=state.attention_mask, position_ids=state.position_ids
-        )
-    return model(new_tokens, attention_mask=state.attention_mask, position_ids=state.position_ids, use_cache=False)
-
-
-def _build_sampling_tensors_for_model(model, batch_sequences: list) -> tuple:
-    if not batch_sequences or not any(getattr(seq, "sampling_params", None) is not None for seq in batch_sequences):
-        return None, None, None
-    device = next(model.parameters()).device
-    from batchgen.worker.sampling_residency import resolve_sampling_values
-    temperatures, probabilities, limits = resolve_sampling_values(batch_sequences)
-    temps = torch.tensor(temperatures, dtype=torch.float32, device=device)
-    top_ps = torch.tensor(probabilities, dtype=torch.float32, device=device)
-    top_ks = torch.tensor(limits, dtype=torch.int64, device=device)
-    return temps, top_ps, top_ks
-
-
-def _batch_all_greedy(batch_sequences: list) -> bool:
-    from batchgen.worker.sampling_residency import (
-        batch_all_greedy,
-        resolve_sampling_values,
-    )
-    return batch_all_greedy(resolve_sampling_values(batch_sequences)[0])
-
-
-def _select_worker_tokens(
-    logits: torch.Tensor, batch_sequences: Optional[list] = None, residency=None, batch_rows: Optional[list] = None,
-    *, attn_tp_size: int, model, rank_ctx: RankContext, phase_runtime: PhaseRuntime, parallel_manager,
-    decode_state: DecodeRuntimeState, global_batch, seq_table: SequenceTable, completion_ctx: CompletionContext,
-) -> torch.Tensor:
-    def completed(seq) -> bool:
-        return CompletionHandler.is_sequence_completed(completion_ctx, seq)
-
-    def build_tensors(sequences: list) -> tuple:
-        return _build_sampling_tensors_for_model(model, sequences)
-
-    selected, logged = _select_tokens_impl(
-        logits, batch_sequences, residency=residency, batch_rows=batch_rows, attn_tp_size=attn_tp_size,
-        rank=rank_ctx.rank, server_layout=phase_runtime.server_layout, parallel_manager=parallel_manager,
-        batch_logprobs=decode_state.batch_logprobs, owns_host_kv=rank_ctx.owns_host_kv,
-        is_sequence_completed=completed, decode_batch_all_greedy=_batch_all_greedy,
-        build_sampling_tensors=build_tensors, logged_sampling=decode_state.logged_sampling,
-        membership_epoch=global_batch.composition_epoch if residency is not None else None,
-        row_epoch=seq_table.row_epoch if residency is not None else None,
-        verify=BATCHGEN_DECODE_ASSERT,
-    )
-    if logged:
-        decode_state.update_counters(logged_sampling=True)
-    return selected
-
-
 def _bind_graph_capture_kv_manager(gpu_manager) -> None:
     phase_state.bind_decode_entry(wrapper_phase, gpu_paged_kv_manager=gpu_manager)
 
@@ -432,18 +365,6 @@ def _bind_graph_capture_kv_managers(primary_manager, aux_manager) -> None:
 
 def _new_prefill_temp_gpu_kv_manager(local_rank: int, gpu_config) -> GPUPagedKVCacheManager:
     return GPUPagedKVCacheManager(config=gpu_config, device=local_rank)
-
-
-def _sync_decode_uuids_tensor(
-    rank_sync_engine: RankSyncEngine, context: SyncContext, decode_uuids: List[str],
-) -> List[str]:
-    return rank_sync_engine._sync_decode_uuids_tensor(context, decode_uuids=decode_uuids)
-
-
-def _sync_completion_status_tensor(
-    rank_sync_engine: RankSyncEngine, context: SyncContext, decode_uuids: List[str],
-) -> Tuple[set[str], List[str]]:
-    return rank_sync_engine._sync_completion_status_tensor(context, decode_uuids=decode_uuids)
 
 
 def _close_prefix_materialization(
@@ -1072,7 +993,7 @@ class BatchGenWorker:
             model_binder=binder,
             decode_state=self._decode_state, async_dma=self._async_dma, response_queue=self._response_queue,
             model_context_length=self.model_context_length, publish_capacity=self._publish_trajectory_pool_capacity,
-            select_tokens=_select_worker_tokens, close_prefix_materialization=_close_prefix_materialization,
+            select_tokens=select_batch_tokens, close_prefix_materialization=_close_prefix_materialization,
             new_prefill_temporary_gpu_kv_manager=_new_prefill_temp_gpu_kv_manager,
         )
 
@@ -2616,16 +2537,12 @@ class BatchGenWorker:
                         global_batch=self.global_batch, torch_device=self.torch_device,
                     )
                     decode_uuids = select_and_sync_decode_wave_batch(
-                        rank=self.rank, global_batch=self.global_batch, uuid_to_local_map=self._uuid_to_local_map,
                         sequences_with_gpu_kv=self._kv_state.sequences_with_gpu_kv,
                         prepare_decode_batch=self._select_decode_wave_entry_batch,
-                        sync_decode_uuids_tensor=functools.partial(_sync_decode_uuids_tensor, self._rank_sync_engine, sync_ctx),
-                        sync_completion_status_tensor=functools.partial(_sync_completion_status_tensor, self._rank_sync_engine, sync_ctx),
+                        sync_ctx=sync_ctx, rank_sync=self._rank_sync_engine, index_req=index_req,
+                        kv_engine=self._kv_capacity_engine, decode_ctx=decode_ctx,
                         sync_sequence_metadata=self._sync_sequence_metadata,
                         gather_completed_tokens=outlet.gather_completed_tokens,
-                        get_local_indices_for_uuids=functools.partial(IndexManager.get_local_indices_for_uuids, index_req),
-                        release_gpu_kv_pages=functools.partial(self._kv_capacity_engine._release_gpu_kv_pages, decode_ctx),
-                        release_host_kv_pages_for_batch=functools.partial(self._kv_capacity_engine._release_host_kv_pages_for_batch, decode_ctx),
                         report_completion=outlet.report_completion,
                     )
                     if not decode_uuids:
@@ -2633,44 +2550,13 @@ class BatchGenWorker:
 
                     deps = self._decode_round_deps()
                     wave_cfg = configure_decode_wave_local_rows_and_graphs(
-                        rank=self.rank, decode_uuids=decode_uuids, global_batch=self.global_batch,
-                        decode_entry_edge=StatusEdge.DECODE_ENTRY, attn_wrapper_base=wrapper_phase,
-                        bind_phase_debug=phase_state.bind_debug, sync_sequence_metadata=self._sync_sequence_metadata,
+                        deps=deps, decode_uuids=decode_uuids, index_req=index_req,
+                        args=self.args, model_context_length=self.model_context_length,
+                        sync_sequence_metadata=self._sync_sequence_metadata,
                         assign_decode_dp_groups=self._assign_decode_dp_groups,
-                        check_local_binding_matches_group=functools.partial(
-                            self.seq_table.check_binding_matches_group, rank_ctx=self.rank_ctx, get_sequence=self.global_batch.get_sequence
-                        ),
-                        restore_kda_states_for_decode=functools.partial(
-                            kda_lifecycle.restore_wave_decode_states, self._traj, self.seq_table, self.global_batch,
-                            rank_ctx=self.rank_ctx, kv_state=self._kv_state, prefix_reuse=self._prefix,
-                            core_engine=self.core_engine, model_context_length=self.model_context_length,
-                            parallel_manager=self.parallel_manager,
-                        ),
-                        get_local_indices_for_uuids=functools.partial(IndexManager.get_local_indices_for_uuids, index_req),
-                        debug_sequences_for_decode_uuids=functools.partial(debug_sequences_for_decode_uuids, deps),
                         adopt_debug_state=self._adopt_debug_state, debug_values=self._debug_values,
-                        configure_dispatch_trace=functools.partial(configure_decode_dispatch_trace_for_round, deps),
-                        config_decoding_for_batch=functools.partial(
-                            self._kv_capacity_engine.config_decoding_for_batch,
-                            live_phase_key=self._phase_runtime.live_phase_key, parallel_manager=self.parallel_manager,
-                            global_batch=self.global_batch, rank=self.rank, world_size=self.world_size,
-                            torch_device=self.torch_device, model=self.model,
-                            gpu_paged_kv_cache_manager=self._kv_state.gpu_paged_kv_cache_manager,
-                            local_to_uuid_map=self._local_to_uuid_map, sequences_with_gpu_kv=self._kv_state.sequences_with_gpu_kv,
-                            cb_debug=BATCHGEN_CB_DEBUG,
-                            max_step_tokens=self.max_step_tokens, crossing_reserve_pages=self.crossing_reserve_pages,
-                            lifecycle_observer=self.decode_lifecycle_observer,
-                            allocate_gpu_kv_for_decode=functools.partial(self._kv_capacity_engine._allocate_gpu_kv_for_decode, decode_ctx),
-                        ),
-                        sync_decode_moe_rank_counts=functools.partial(
-                            self._rank_sync_engine.sync_decode_moe_rank_counts, decode_ctx, decode_state=self._decode_state
-                        ),
                         bind_decode_attention_metadata_for_graph_config=self._bind_decode_graph_config_metadata,
-                        update_batch_status=functools.partial(update_batch_status, self.global_batch, self.rank),
                         prewarm_decode_jit=self._prewarm_decode_jit,
-                        configure_criticality_probe=functools.partial(
-                            self._graph.configure_criticality_probe, args=self.args, rank=self.rank,
-                        ),
                         decode_graph_capture_needed_at_configure=self._decode_graph_capture_needed_at_configure,
                         warmup_cuda_graphs=self._warmup_cuda_graphs,
                     )
@@ -2711,10 +2597,8 @@ class BatchGenWorker:
                             finish_decode_interval=self._finish_decode_wave_model_interval,
                             poll_admissions=self._poll_admissions,
                             check_host_kv_watermark_trigger=self._check_host_kv_watermark_trigger,
-                            put_sequences_on_hold=functools.partial(
-                                self._kv_capacity_engine._put_sequences_on_hold, decode_ctx,
-                                _sync_sequence_metadata=self._sync_sequence_metadata,
-                            ),
+                            kv_engine=self._kv_capacity_engine, decode_ctx=decode_ctx,
+                            sync_sequence_metadata=self._sync_sequence_metadata,
                         )
                     except BoundedCollectiveShutdown:
                         self._rank_sync_engine.mark_cohort_shutdown_observed()
@@ -2837,7 +2721,7 @@ class BatchGenWorker:
             process_group=getattr(boundary_transport, "process_group", None),
             stream=boundary_transport.stream, require_wait_hooks=True,
             tp_size=self._phase_runtime.server_layout.decode.attention.group_size, max_draft_k=self.max_step_tokens - 1,
-            bind_counts=functools.partial(bind_serving_spec_counts,
+            bind_counts=lambda **kwargs: bind_serving_spec_counts(**kwargs,
                 manager=self.parallel_manager, device=self.torch_device),
             begin_forward=self._weight_passes.begin, end_forward=self._weight_passes.end,
         )
@@ -2872,15 +2756,17 @@ class BatchGenWorker:
 
     def _capture_spec_prefill(self, rows, input_ids):
         from batchgen.composition_root import capture_prefill_hidden
-        capture = functools.partial(
-            capture_prefill_hidden,
-            gather_hidden=getattr(self.parallel_manager, "gather_prefill_hidden_rows", None),
-            streamed_sp8=(hasattr(self.parallel_manager, "prefill_uses_streamed_sp8")
-                and self.parallel_manager.prefill_uses_streamed_sp8()),
-            collapse_ihc=not (self._spec_settings.algorithm == "dfly"
-                and self.model.config.dfly_config.get("dfly_enable_ihc", False)),
-            num_input_rows=input_ids.numel(),
-        )
+        def capture(model, request):
+            return capture_prefill_hidden(
+                model, request,
+                gather_hidden=getattr(self.parallel_manager, "gather_prefill_hidden_rows", None),
+                streamed_sp8=(hasattr(self.parallel_manager, "prefill_uses_streamed_sp8")
+                    and self.parallel_manager.prefill_uses_streamed_sp8()),
+                collapse_ihc=not (self._spec_settings.algorithm == "dfly"
+                    and self.model.config.dfly_config.get("dfly_enable_ihc", False)),
+                num_input_rows=input_ids.numel(),
+            )
+
         return self.spec_tap_store.prefill_capture(self.model, capture, rows, input_ids)
 
     def _commit_spec_prefill_tokens(self, batch):
@@ -2896,8 +2782,8 @@ class BatchGenWorker:
         """Build the frozen per-round dependency bundle for ``decode_engine``."""
         from batchgen.worker.step_scheduler import StepScheduler
 
-        phase_ctx, completion_ctx = self._decode_phase_context(), self._make_completion_context()
-        decode_group = self._phase_runtime.server_layout.decode.attention.group_size
+        phase_ctx = self._decode_phase_context()
+        outlet = self._completion_outlet(phase_ctx)
         whole_graphs = self._whole_model_decode_graphs_requested()
         bucket_sizes = tuple(self._decode_graph_bucket_sizes()) if whole_graphs else ()
         return _assemble_decode_round_deps(
@@ -2918,25 +2804,10 @@ class BatchGenWorker:
             quiesce_decode=quiesce_decode_for_cohort_shutdown,
             sync_seq_metadata_collective=_sync_sequence_metadata_collective,
             host_kv_owner_reports=host_kv_owner_reports, boundary_timing_factory=FastBoundaryTimingStats,
-            completion_ctx=completion_ctx,
-            completion_outlet_factory=functools.partial(
-                CompletionOutlet, decode_ctx=phase_ctx, completion_ctx=completion_ctx, query_book=self.query_book,
-                tokenizer=self.tokenizer, pad_token_id=self.pad_token_id,
-                detokenization_include_special_tokens=self.detokenization_include_special_tokens,
-                response_queue=self._response_queue, kv_capacity_engine=self._kv_capacity_engine,
-                step_observability_engine=self._step_observability_engine, batch_logprobs=self._decode_state.batch_logprobs,
-                tap_store=self.spec_tap_store if self._spec_settings is not None else None,
-            ),
+            completion_ctx=outlet.completion_ctx, completion_outlet=outlet,
             phase_state_mod=phase_state, attn_wrapper=wrapper_phase, attn_wrapper_base=wrapper_phase,
-            decode_model_forward=functools.partial(_eager_decode_forward, self.model, self._graph, wrapper_phase),
-            select_decode_tokens=functools.partial(
-                _select_worker_tokens, attn_tp_size=decode_group, model=self.model, rank_ctx=self.rank_ctx,
-                phase_runtime=self._phase_runtime, parallel_manager=self.parallel_manager,
-                decode_state=self._decode_state, global_batch=self.global_batch,
-                seq_table=self.seq_table, completion_ctx=completion_ctx,
-            ),
             poll_admissions=self._poll_admissions,
-            read_debug_values=functools.partial(_return_value, self._debug_state_values),
+            debug_values=self._debug_state_values,
             enable_decode_preemption=self.enable_decode_preemption, host_kv_watermark=self.host_kv_watermark,
             whole_model_graphs_requested=whole_graphs, decode_graph_bucket_sizes=bucket_sizes,
             decode_assert_enabled=BATCHGEN_DECODE_ASSERT, multi_batch_diag=BATCHGEN_MULTI_BATCH_DIAG, cb_debug=BATCHGEN_CB_DEBUG,

@@ -2,6 +2,9 @@
 
 import inspect
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+from tests.worker.test_decode_round_deps import make_deps
 
 from batchgen.sequence import SequenceStatus
 from batchgen.worker import decode_engine
@@ -77,19 +80,22 @@ def test_select_and_sync_decode_wave_batch_releases_kv_before_report():
     residency.mark_resident("u_done")
 
     active = select_and_sync_decode_wave_batch(
-        rank=0,
-        global_batch=gb,
-        uuid_to_local_map={"u_done": 0, "u_live": 1},
         sequences_with_gpu_kv=residency,
         prepare_decode_batch=lambda: ["u_live"],
-        sync_decode_uuids_tensor=lambda uuids: list(uuids),
-        sync_completion_status_tensor=lambda uuids: ({"u_done"}, ["u_live"]),
+        sync_ctx=object(),
+        rank_sync=SimpleNamespace(
+            _sync_decode_uuids_tensor=lambda ctx, decode_uuids: list(decode_uuids),
+            _sync_completion_status_tensor=lambda ctx, decode_uuids: ({"u_done"}, ["u_live"]),
+        ),
         sync_sequence_metadata=lambda uuids: events.append(("sync_meta", uuids)),
         gather_completed_tokens=lambda uuids: {"u_done": "hello"},
-        get_local_indices_for_uuids=lambda uuids: [0],
-        release_gpu_kv_pages=lambda idxs: events.append(("rel_gpu", idxs)),
-        release_host_kv_pages_for_batch=lambda uuids, remaining_decode_uuids: events.append(
-            ("rel_host", uuids, remaining_decode_uuids)
+        index_req=decode_engine.IndexLookupRequest(0, {0: "u_done", 1: "u_live"}, {"u_done": 0, "u_live": 1}, gb),
+        decode_ctx=object(),
+        kv_engine=SimpleNamespace(
+            _release_gpu_kv_pages=lambda ctx, idxs: events.append(("rel_gpu", idxs)),
+            _release_host_kv_pages_for_batch=lambda ctx, uuids, remaining_decode_uuids: events.append(
+                ("rel_host", uuids, remaining_decode_uuids)
+            ),
         ),
         report_completion=lambda u, gathered_text: events.append(("report", u, gathered_text)),
     )
@@ -105,38 +111,52 @@ def test_select_and_sync_decode_wave_batch_releases_kv_before_report():
     ]
 
 
-def test_configure_decode_wave_local_rows_and_graphs_order():
+def test_configure_decode_wave_local_rows_and_graphs_order(monkeypatch):
     events = []
-    gb = SimpleNamespace(has_queueing=lambda: False)
-    out = configure_decode_wave_local_rows_and_graphs(
-        rank=0,
-        decode_uuids=["u1"],
+    gb = SimpleNamespace(has_queueing=lambda: False, get_sequence=lambda uuid: "seq1")
+    restore = Mock(side_effect=lambda *a, **kw: events.append("restore_kda"))
+    monkeypatch.setattr(decode_engine.kda_lifecycle, "restore_wave_decode_states", restore)
+    status = Mock(side_effect=lambda *a: events.append("upd_status"))
+    monkeypatch.setattr(decode_engine, "update_batch_status", status)
+    indices = decode_engine.IndexLookupRequest(0, {3: "u1"}, {"u1": 3}, gb)
+    lookup = Mock(side_effect=lambda req, uuids: events.append("get_local") or [3])
+    monkeypatch.setattr(decode_engine.IndexManager, "get_local_indices_for_uuids", lookup)
+    deps = make_deps(
+        rank_ctx=SimpleNamespace(rank=0, world_size=1),
         global_batch=gb,
-        decode_entry_edge="DECODE_ENTRY",
-        attn_wrapper_base="AWB",
-        bind_phase_debug=lambda base, batchgen_debug: events.append(("bind_dbg", base, batchgen_debug)),
+        seq_table=Mock(check_binding_matches_group=Mock(
+            side_effect=lambda uuids, where, **kw: events.append(("check_bind", where))
+        )),
+        phase_state_mod=Mock(bind_debug=Mock(side_effect=lambda *a, **kw: events.append("bind_dbg"))),
+        attn_wrapper_base=Mock(),
+        parallel_manager=Mock(configure_decode_dispatch_trace=Mock(side_effect=lambda *a: events.append("trace"))),
+        phase_runtime=Mock(), kv_state=Mock(),
+        kv_engine=Mock(config_decoding_for_batch=Mock(side_effect=lambda *a, **kw: events.append("cfg_decode"))),
+        rank_sync=Mock(sync_decode_moe_rank_counts=Mock(side_effect=lambda *a, **kw: events.append("sync_moe"))),
+        graph_runtime=Mock(configure_criticality_probe=Mock(side_effect=lambda *a, **kw: events.append("probe"))),
+    )
+    out = configure_decode_wave_local_rows_and_graphs(
+        deps=deps, index_req=indices, args=object(), model_context_length=1024,
+        decode_uuids=["u1"],
         sync_sequence_metadata=lambda uuids: events.append(("sync_meta", list(uuids))),
         assign_decode_dp_groups=lambda uuids: events.append("assign_dp"),
-        check_local_binding_matches_group=lambda uuids, ctx: events.append(("check_bind", ctx)),
-        restore_kda_states_for_decode=lambda uuids: events.append("restore_kda"),
-        get_local_indices_for_uuids=lambda uuids: (events.append("get_local") or [3]),
-        debug_sequences_for_decode_uuids=lambda uuids: ["seq1"],
         adopt_debug_state=lambda phase: events.append(("adopt_dbg", phase)),
         debug_values=lambda: {"k": 1},
-        configure_dispatch_trace=lambda seqs: events.append("trace"),
-        config_decoding_for_batch=lambda uuids, idxs: events.append(("cfg_decode", idxs)),
-        sync_decode_moe_rank_counts=lambda idxs, reason: events.append(("sync_moe", reason)),
         bind_decode_attention_metadata_for_graph_config=lambda idxs: events.append("bind_attn"),
-        update_batch_status=lambda uuids, st, edge: events.append(("upd_status", st, edge)),
         prewarm_decode_jit=lambda: events.append("prewarm"),
-        configure_criticality_probe=lambda dbg: events.append("probe"),
         decode_graph_capture_needed_at_configure=lambda q: True,
         warmup_cuda_graphs=lambda: events.append("warmup_graphs"),
     )
     assert isinstance(out, DecodeWaveConfigOutcome)
     assert out.local_decode_indices == [3]
-    assert events.index(("check_bind", "decode entry")) < events.index("get_local")
-    assert events[-3:] == ["prewarm", "probe", "warmup_graphs"]
+    lookup.assert_called_once_with(indices, ["u1"])
+    assert deps.kv_engine.config_decoding_for_batch.call_args.kwargs["ctx"] is deps.phase_ctx
+    status.assert_called_once_with(gb, 0, ["u1"], SequenceStatus.IN_DECODE, decode_engine.StatusEdge.DECODE_ENTRY)
+    assert events == [
+        ("sync_meta", ["u1"]), "assign_dp", ("check_bind", "decode entry"), "restore_kda",
+        "get_local", ("adopt_dbg", "decode"), "bind_dbg", "trace", "cfg_decode",
+        "sync_moe", "bind_attn", "upd_status", ("sync_meta", ["u1"]), "prewarm", "probe", "warmup_graphs",
+    ]
 
 
 def test_finalize_decode_wave_interval_breaks_and_holds_on_watermark(monkeypatch):
@@ -171,7 +191,10 @@ def test_finalize_decode_wave_interval_breaks_and_holds_on_watermark(monkeypatch
         finish_decode_interval=lambda: events.append("finish_interval"),
         poll_admissions=lambda: (events.append("poll") or True),
         check_host_kv_watermark_trigger=lambda: True,
-        put_sequences_on_hold=lambda uuids: events.append(("hold", uuids)),
+        decode_ctx=object(), sync_sequence_metadata=Mock(),
+        kv_engine=SimpleNamespace(
+            _put_sequences_on_hold=lambda ctx, uuids, *, _sync_sequence_metadata: events.append(("hold", uuids))
+        ),
     )
     assert isinstance(out, DecodeWaveExitOutcome)
     assert out.break_for_prefill is True

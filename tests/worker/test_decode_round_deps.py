@@ -1,8 +1,8 @@
 """Shape and single-writer mutation tests for DecodeRoundDeps (Wave 5).
 
 Pins:
-1. The frozen deps bundle's exact field inventory, with exactly four
-   orchestrator hooks.
+1. The frozen deps bundle's exact field inventory, with one
+   orchestrator hook.
 2. Absorbed worker callbacks mutate the real single-writer owners in place.
 3. decode_engine keeps ZERO runtime imports of its import-cycle sibling
    engines and of batchgen.continuous_batching — those collaborators arrive
@@ -56,16 +56,14 @@ EXPECTED_FIELDS = (
     "host_kv_owner_reports",
     "boundary_timing_factory",
     "completion_ctx",
-    "completion_outlet_factory",
+    "completion_outlet",
     # Process-wide wrapper seam
     "phase_state_mod",
     "attn_wrapper",
     "attn_wrapper_base",
-    # Orchestrator hooks (the ONLY four)
-    "decode_model_forward",
-    "select_decode_tokens",
+    # Orchestrator hook and debug snapshot
     "poll_admissions",
-    "read_debug_values",
+    "debug_values",
     # Deployment-static decode configuration facts
     "repetition_ngram_check_interval", "spec_settings", "step_timeout", "response_queue", "scheduler_factory", "create_stepper",
     "enable_decode_preemption",
@@ -81,16 +79,14 @@ EXPECTED_FIELDS = (
 )
 
 ORCHESTRATOR_HOOKS = (
-    "decode_model_forward",
-    "select_decode_tokens",
     "poll_admissions",
-    "read_debug_values",
 )
 
 
 def make_deps(**overrides):
     values = {
-        name: SimpleNamespace() for name in EXPECTED_FIELDS[:37]
+        field.name: SimpleNamespace() for field in dataclasses.fields(DecodeRoundDeps)
+        if field.default is dataclasses.MISSING
     }
     values.update({name: Mock() for name in ORCHESTRATOR_HOOKS})
     values.update(
@@ -107,7 +103,8 @@ def make_deps(**overrides):
         sync_seq_metadata_collective=Mock(),
         host_kv_owner_reports=Mock(),
         boundary_timing_factory=Mock(),
-        completion_outlet_factory=Mock(),
+        completion_outlet=Mock(),
+        debug_values=None,
     )
     values.update(overrides)
     return DecodeRoundDeps(**values)
@@ -131,12 +128,14 @@ def test_deps_is_a_frozen_dataclass_with_the_exact_field_inventory():
     assert deps.cb_debug is False
 
 
-def test_exactly_four_orchestrator_hooks():
+def test_only_admission_polling_remains_an_orchestrator_hook():
     hook_fields = tuple(
         f.name for f in dataclasses.fields(DecodeRoundDeps)
         if f.name in ORCHESTRATOR_HOOKS
     )
     assert hook_fields == ORCHESTRATOR_HOOKS
+    assert not {"decode_model_forward", "select_decode_tokens", "read_debug_values",
+                "completion_outlet_factory"}.intersection(DecodeRoundDeps.__annotations__)
     # The retired ferry trio must stay deleted.
     for name in (
         "DecoupledDecodeContext",

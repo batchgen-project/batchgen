@@ -87,14 +87,12 @@ def _make_decode_deps(**overrides) -> DecodeRoundDeps:
         "host_kv_owner_reports": Mock(),
         "boundary_timing_factory": Mock(),
         "completion_ctx": SimpleNamespace(),
-        "completion_outlet_factory": Mock(),
+        "completion_outlet": Mock(),
         "phase_state_mod": SimpleNamespace(),
         "attn_wrapper": SimpleNamespace(),
         "attn_wrapper_base": SimpleNamespace(),
-        "decode_model_forward": Mock(),
-        "select_decode_tokens": Mock(),
         "poll_admissions": Mock(),
-        "read_debug_values": Mock(),
+        "debug_values": None,
     }
     base.update(overrides)
     return DecodeRoundDeps(**base)
@@ -717,8 +715,8 @@ def test_prefill_prepacked_pool_handles_preconstructed_pool_wave_without_typeerr
 # ---------------------------------------------------------------------------
 
 
-def test_worker_wiring_uses_step_obs_prefix_fields_and_positional_sync_adapters():
-    """Pin prefill collaborators and the positional adapters used by decode."""
+def test_worker_wiring_uses_step_obs_prefix_fields_and_direct_rank_sync():
+    """Pin prefill collaborators and keyword-only decode synchronization."""
     import ast
     from pathlib import Path
 
@@ -734,22 +732,32 @@ def test_worker_wiring_uses_step_obs_prefix_fields_and_positional_sync_adapters(
     assert "self._obs._prefix_host_resource_fields(decode_ctx)" in prefill
     assert "self._kv_engine._prefix_host_resource_fields" not in prefill
 
-    # P0-2 / P0-3: decode wave sync partials must bind positional adapters, not keyword-only methods.
-    assert "self._rank_sync_engine._sync_decode_uuids_tensor" not in src
-    assert "self._rank_sync_engine._sync_completion_status_tensor" not in src
-    assert "functools.partial(_sync_decode_uuids_tensor, self._rank_sync_engine, sync_ctx)" in src
-    assert "functools.partial(_sync_completion_status_tensor, self._rank_sync_engine, sync_ctx)" in src
+    # Both synchronizers require decode_uuids by keyword.
+    wave, = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "select_and_sync_decode_wave_batch"
+    ]
+    kwargs = {kw.arg: ast.unparse(kw.value) for kw in wave.keywords}
+    assert kwargs["rank_sync"] == "self._rank_sync_engine"
+    assert kwargs["sync_ctx"] == "sync_ctx"
+    engine = ast.parse((worker_path.parent / "worker" / "decode_engine.py").read_text())
+    select = next(fn for fn in engine.body if isinstance(fn, ast.FunctionDef)
+                  and fn.name == "select_and_sync_decode_wave_batch")
+    for name in ("_sync_decode_uuids_tensor", "_sync_completion_status_tensor"):
+        call, = [node for node in ast.walk(select)
+                 if isinstance(node, ast.Call) and ast.unparse(node.func) == f"rank_sync.{name}"]
+        assert ast.unparse(call) == f"rank_sync.{name}(sync_ctx, decode_uuids=decode_uuids)"
 
     # Prefill forwards the token count by keyword to the bound rank synchronizer.
     assert "self._rank_sync.sync_prefill_moe_rank_counts(" in prefill
     assert "local_token_count=local_token_count" in prefill
 
-    # Verify the two positional adapters exist at module level and forward keyword-only decode_uuids.
+    # No positional adapters remain.
     top_funcs = {
         node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
     }
-    assert "_sync_decode_uuids_tensor" in top_funcs
-    assert "_sync_completion_status_tensor" in top_funcs
+    assert "_sync_decode_uuids_tensor" not in top_funcs
+    assert "_sync_completion_status_tensor" not in top_funcs
     assert "_sync_prefill_moe_rank_counts" not in top_funcs
 
 
