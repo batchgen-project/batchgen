@@ -1,3 +1,9 @@
+"""Responsibility: Coordinate rank-local initialization, prefill and decode.
+Owns: Worker lifetime and the order of phase transitions.
+Depends on: Runtime contracts, admission policies, state owners and worker engines.
+Out of scope: Model kernels and server process supervision.
+"""
+
 MODULE_CONTRACT = {
     "purpose": "Wire rank-local state owners and orchestrate worker startup, prefill and decode.",
     "state_lifetime": "process",
@@ -141,9 +147,6 @@ from batchgen.composition_root import (
     should_warmup_decode_graphs_before_decode,
     whole_model_cuda_graph_requested,
 )
-from batchgen.composition_root import (
-    runs_startup_before_readiness as runs_startup_before_readiness,
-)
 from batchgen.config.config import detect_gpu_arch, prefill_token_cap_for_mode
 from batchgen.config.decode_strategy import DecodeStrategy, strategy_for
 from batchgen.config.layer_truncation import require_layer_truncation_applied
@@ -156,9 +159,6 @@ from batchgen.continuous_batching import (
 from batchgen.contracts import phase_state
 from batchgen.contracts.phase_state import (
     claim_process_phase_state,
-)
-from batchgen.contracts.phase_state import (
-    release_process_phase_state as release_process_phase_state,
 )
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
 from batchgen.deprecation import LegacyInferenceDeprecated
@@ -291,9 +291,6 @@ from batchgen.worker.replica_transport_engine import CrossNodeTransport
 from batchgen.worker.sampling_residency import (
     select_tokens as _select_tokens_impl,
 )
-from batchgen.worker.sampling_residency import (
-    select_tokens_resident as _select_tokens_resident_impl,
-)
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.step_observability_engine import StepObservabilityEngine
 from batchgen.worker.sync import SyncContext
@@ -378,37 +375,26 @@ def _batch_all_greedy(batch_sequences: list) -> bool:
     return all((((getattr(seq, "sampling_params", None) or {}).get("temperature", 0.0) or 0.0) <= 0) for seq in batch_sequences)
 
 
-def _select_tokens_resident_with_state(
-    logits: torch.Tensor, batch_sequences: list, residency, batch_rows: list, sample_tokens_fn,
-    *, global_batch, seq_table: SequenceTable, rank: int, decode_state: DecodeRuntimeState,
-) -> torch.Tensor:
-    selected, logged = _select_tokens_resident_impl(
-        logits, batch_sequences, residency, batch_rows, sample_tokens_fn,
-        membership_epoch=global_batch.composition_epoch, row_epoch=seq_table.row_epoch,
-        verify=BATCHGEN_DECODE_ASSERT, rank=rank, logged_sampling=decode_state.logged_sampling,
-    )
-    if logged:
-        decode_state.update_counters(logged_sampling=True)
-    return selected
-
-
 def _select_worker_tokens(
     logits: torch.Tensor, batch_sequences: Optional[list] = None, residency=None, batch_rows: Optional[list] = None,
     *, attn_tp_size: int, model, rank_ctx: RankContext, phase_runtime: PhaseRuntime, parallel_manager,
     decode_state: DecodeRuntimeState, global_batch, seq_table: SequenceTable, completion_ctx: CompletionContext,
 ) -> torch.Tensor:
+    def completed(seq) -> bool:
+        return CompletionHandler.is_sequence_completed(completion_ctx, seq)
+
+    def build_tensors(sequences: list) -> tuple:
+        return _build_sampling_tensors_for_model(model, sequences)
+
     selected, logged = _select_tokens_impl(
         logits, batch_sequences, residency=residency, batch_rows=batch_rows, attn_tp_size=attn_tp_size,
         rank=rank_ctx.rank, server_layout=phase_runtime.server_layout, parallel_manager=parallel_manager,
         batch_logprobs=decode_state.batch_logprobs, owns_host_kv=rank_ctx.owns_host_kv,
-        is_sequence_completed=functools.partial(CompletionHandler.is_sequence_completed, completion_ctx),
-        decode_batch_all_greedy=_batch_all_greedy,
-        build_sampling_tensors=functools.partial(_build_sampling_tensors_for_model, model),
-        logged_sampling=decode_state.logged_sampling,
-        select_tokens_resident_fn=functools.partial(
-            _select_tokens_resident_with_state,
-            global_batch=global_batch, seq_table=seq_table, rank=rank_ctx.rank, decode_state=decode_state,
-        ),
+        is_sequence_completed=completed, decode_batch_all_greedy=_batch_all_greedy,
+        build_sampling_tensors=build_tensors, logged_sampling=decode_state.logged_sampling,
+        membership_epoch=global_batch.composition_epoch if residency is not None else None,
+        row_epoch=seq_table.row_epoch if residency is not None else None,
+        verify=BATCHGEN_DECODE_ASSERT,
     )
     if logged:
         decode_state.update_counters(logged_sampling=True)
@@ -572,17 +558,9 @@ def _mirror_group_host_kv_for_wave(
         uuids=uuids, trajectory=trajectory, rank_ctx=rank_ctx, global_batch=global_batch,
         host_views=host_views, prefill_state=prefill_state, prefix_reuse=prefix_reuse,
         traj_store=traj_store, prefix_states=prefix_states, group_size=group_size,
-        finalize_trajectory_frontiers=functools.partial(traj_store.finalize_frontiers, rank_ctx=rank_ctx) if trajectory else None,
-        reserve_trajectory_arenas=functools.partial(
-            traj_store.reserve_arenas, global_batch=global_batch, rank_ctx=rank_ctx, kv_state=kv_state,
-            prefix_reuse=prefix_reuse, core_engine=core_engine_obj, parallel_manager=parallel_manager,
-        ) if trajectory else None,
+        kv_state=kv_state, core_engine=core_engine_obj, parallel_manager=parallel_manager,
+        model_context_length=model_context_length,
         adopt_mirrored_trajectory_arenas=_adopt_arenas if trajectory else None,
-        get_recurrent_record_store=functools.partial(
-            traj_store.get_or_build_kda_record_store, rank_ctx=rank_ctx, kv_state=kv_state,
-            prefix_reuse=prefix_reuse, model_context_length=model_context_length,
-            core_engine=core_engine_obj, parallel_manager=parallel_manager,
-        ),
         dist_module=dist,
     )
 
@@ -1274,25 +1252,20 @@ class BatchGenWorker:
         )
 
     def _assign_admitted_sequences_to_ranks(self, uuids: List[str], *, current_wave: bool = False) -> None:
-        rt_cfg = self._prefix.prefix_cache_runtime_config
-        assign_for_sharing = functools.partial(
-            _intake_mod.IntakePolicy.assign_ranks_for_prefix_sharing, None,
-            current_wave=current_wave, query_book=self.query_book,
-            packing_mode_enabled=self._prefill_engine._prefix_rank_packing_mode,
-            get_cost_profile=self._prefill_engine.prefix_rank_cost_profile_for_seqs,
-            page_tokens=int(rt_cfg.group_specs[0].raw_page_tokens) if rt_cfg is not None else None,
-            chunk_tokens=self._server_prefill_token_cap(), rank_ctx=self.rank_ctx,
-            device=self.torch_device, pool=self.global_batch, seq_table=self.seq_table,
-            traj_store=self._traj, prefix_reuse=self._prefix, dist_module=dist,
-        )
-        if current_wave:
-            assign_for_sharing(uuids)
+        if current_wave or self._prefill_engine._prefill_prefix_pool_enabled():
+            rt_cfg = self._prefix.prefix_cache_runtime_config
+            _intake_mod.IntakePolicy.assign_ranks_for_prefix_sharing(
+                None, uuids,
+                current_wave=current_wave, query_book=self.query_book,
+                packing_mode_enabled=self._prefill_engine._prefix_rank_packing_mode,
+                get_cost_profile=self._prefill_engine.prefix_rank_cost_profile_for_seqs,
+                page_tokens=int(rt_cfg.group_specs[0].raw_page_tokens) if rt_cfg is not None else None,
+                chunk_tokens=self._server_prefill_token_cap(), rank_ctx=self.rank_ctx,
+                device=self.torch_device, pool=self.global_batch, seq_table=self.seq_table,
+                traj_store=self._traj, prefix_reuse=self._prefix, dist_module=dist,
+            )
             return
-        _intake_mod.assign_admitted_sequences_to_ranks(
-            uuids, self.global_batch, rank_ctx=self.rank_ctx,
-            prefix_enabled=self._prefill_engine._prefill_prefix_pool_enabled,
-            assign_for_sharing=assign_for_sharing,
-        )
+        _intake_mod.assign_admitted_sequences_to_ranks(uuids, self.global_batch, rank_ctx=self.rank_ctx)
 
     def _take_queue_message(self, msg: dict) -> bool:
         if msg.get("type") == "debug_state":
@@ -1306,11 +1279,7 @@ class BatchGenWorker:
             query_book=query_book, response_queue=self._response_queue,
             model_context_length=self.model_context_length,
             prefill_prefix_pool_enabled=self._prefill_engine._prefill_prefix_pool_enabled,
-            stamp_prefix_prefill_order=functools.partial(
-                self._prefix.stamp_prefix_prefill_order,
-                global_batch=self.global_batch, traj_store=self._traj,
-                packing_mode_enabled=self._prefill_engine._prefix_rank_packing_mode,
-            ),
+            packing_mode_enabled=self._prefill_engine._prefix_rank_packing_mode,
             assign_ranks=self._assign_admitted_sequences_to_ranks,
             assign_decode_dp_groups=self._assign_decode_dp_groups,
             on_max_input_length=self._update_max_input_length_after_admit,
@@ -2142,7 +2111,7 @@ class BatchGenWorker:
             global_batch=self.global_batch, local_to_uuid_map=self._local_to_uuid_map, torch_device=self.torch_device,
             parallel_manager=self.parallel_manager, model_config=self.model_config, phase_state=phase_state,
             attn_wrapper=wrapper_phase, attn_wrapper_base=wrapper_phase,
-            get_gpu_manager=functools.partial(self._kv_capacity_engine._get_cuda_graph_gpu_manager, core_engine=self.core_engine),
+            gpu_manager=self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine),
         )
 
     def _prewarm_startup_decode_jit(self) -> None:
@@ -2158,10 +2127,13 @@ class BatchGenWorker:
         )
 
     def _prewarm_decode_jit(self) -> None:
+        prewarm = getattr(self.parallel_manager, "prewarm_decode_graphs", None)
+        if prewarm is None:
+            return
         self._graph.prewarm_decode_jit(
-            prewarm=getattr(self.parallel_manager, "prewarm_decode_graphs", None), requested=self._whole_model_decode_graphs_requested,
+            prewarm=prewarm, requested=self._whole_model_decode_graphs_requested,
             bucket_sizes=self._decode_graph_bucket_sizes,
-            get_gpu_manager=lambda: self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine),
+            gpu_manager=self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine),
         )
 
     def _warmup_cuda_graphs(self) -> None:
@@ -2175,16 +2147,13 @@ class BatchGenWorker:
             bind_graph_capture_kv_manager=_bind_graph_capture_kv_manager,
             bind_graph_capture_kv_managers=_bind_graph_capture_kv_managers,
             holds_instance=self.parallel_manager.holds_instance,
-            warn_span=functools.partial(
-                self._step_observability_engine._warn_decode_graph_span_exceeded, self._decode_phase_context(), graph_state=self._graph
-            ),
+            warn_span=self._step_observability_engine._warn_decode_graph_span_exceeded,
+            decode_ctx=self._decode_phase_context(),
             deployment_context_bound_tokens=self._deployment_context_bound_tokens,
             release_stale_graph_state=self._release_stale_whole_model_graph_state,
-            get_gpu_manager=functools.partial(self._kv_capacity_engine._get_cuda_graph_gpu_manager, core_engine=self.core_engine),
-            finalize_pool=functools.partial(
-                self._kv_capacity_engine._finalize_gpu_kv_pool_after_capture, rank=self.rank, local_rank=self.local_rank,
-                torch_device=self.torch_device, gpu_memory_frac=self.gpu_memory_frac,
-            ),
+            gpu_manager=self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine),
+            finalize_pool=self._kv_capacity_engine._finalize_gpu_kv_pool_after_capture,
+            local_rank=self.local_rank, gpu_memory_frac=self.gpu_memory_frac,
         )
 
     def _decode_graph_capture_needed_at_configure(self, has_queueing: bool) -> bool:
@@ -2192,7 +2161,7 @@ class BatchGenWorker:
             has_queueing, should_warmup_decode_graphs_before_decode=should_warmup_decode_graphs_before_decode,
             whole_req=self._whole_model_decode_graphs_requested(), args=self.args, model_name=self.model_name,
             decode_state=self._decode_state, rank=self.rank,
-            get_gpu_manager=functools.partial(self._kv_capacity_engine._get_cuda_graph_gpu_manager, core_engine=self.core_engine),
+            gpu_manager=self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine),
         )
 
     def _release_stale_whole_model_graph_state(self, *, empty_cuda_cache: bool = False) -> None:
@@ -2268,10 +2237,8 @@ class BatchGenWorker:
                 parallel_manager=self.parallel_manager, model_context_length=self.model_context_length,
                 debug_values=self._debug_state_values, huggingface_ckpt_name=self.huggingface_ckpt_name,
                 pool_enabled=self._prefill_engine._prefill_prefix_pool_enabled,
-                plan_prefill_pool_wave=functools.partial(
-                    self._prefill_engine._plan_prefill_pool_wave,
-                    token_cap=self._server_prefill_token_cap(), attn_group_size=prefill_group,
-                ),
+                plan_prefill_pool_wave=self._prefill_engine._plan_prefill_pool_wave,
+                token_cap=self._server_prefill_token_cap(), attn_group_size=prefill_group,
                 replace_prefix_lookup_hits=self._prefill_engine._replace_prefix_lookup_hits,
                 settle_trajectory_restore_plan=self._prefill_engine._settle_trajectory_restore_plan,
                 pool_segment_pages_provider=self._prefill_engine._prefill_pool_segment_host_pages,
@@ -2519,8 +2486,8 @@ class BatchGenWorker:
                     state=_prefill_selection_mod.PrefillPolicy.guard_state(
                         self._prefill_state.admission_state, self._prefill_state.reservation_outcome
                     ),
-                    describe=functools.partial(
-                        _describe_prefill_admission_blockers,
+                    describe=_describe_prefill_admission_blockers,
+                    describe_args=(
                         self._prefill_state.admission_selection, self._prefill_state.admission_totals,
                     ),
                 )

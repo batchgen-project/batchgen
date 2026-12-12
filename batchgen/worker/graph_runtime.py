@@ -1,9 +1,7 @@
-"""Decode CUDA-graph state and single capture orchestrator of one worker rank.
-
-``GraphRuntime`` exclusively owns the coupled decode-graph state that used to
-be loose worker attributes: the manager/adapter handles, the whole-model
-capture flags, the capture-once counter, the criticality probe handles, the
-ladder-logged latch, and the span-warn rate limiter.
+"""Responsibility: Coordinate decode graph warmup, capture, reuse and release.
+Owns: Graph handles, capture counters, probe state and span warnings.
+Depends on: Model graph adapters, graph managers and rank-local runtime state.
+Out of scope: Model-specific capture plans and KV pool sizing.
 
 Capture orchestration (``setup_cuda_graphs``) is model-agnostic: every
 model-specific pre-warm, segment construction, signature check, per-bucket
@@ -11,8 +9,8 @@ input binding, OOM policy, and post-capture cleanup is owned by the model's
 ``ModelCudaGraphAdapter``. ``GraphRuntime`` owns only:
 
   1. Bucket-ladder width validation (``check_decode_width_within_buckets``).
-  2. Fail-loud K5 rejection when CUDA graphs are requested without an adapter.
-  3. Capture-once K1 gating (``assert_capture_allowed``, ``assert_state_kept``,
+  2. Rejection when CUDA graphs are requested without an adapter.
+  3. Capture-once checks (``assert_capture_allowed``, ``assert_state_kept``,
      ``state_present``, ``record_capture``).
   4. ``CUDAGraphManager`` creation, segment registration, collective barriers,
      ``warmup_and_capture_*``, and OOM manager rollback.
@@ -74,7 +72,6 @@ MODULE_CONTRACT = {
     ),
 }
 
-import functools
 import gc
 import logging
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
@@ -284,7 +281,7 @@ class GraphRuntime:
         self.whole_model_segment = None
 
     # ------------------------------------------------------------------ #
-    # capture orchestration (single K1/K5 adapter-driven orchestrator)
+    # capture orchestration (adapter-driven)
     # ------------------------------------------------------------------ #
 
     def whole_model_decode_graphs_requested(
@@ -316,15 +313,21 @@ class GraphRuntime:
         self, local_decode_indices: list[int], *, deps: Any, bind_metadata: Callable[..., None],
         bind_round: Callable[..., Any], global_seq_ids: Callable[..., Any], global_batch: Any,
         local_to_uuid_map: Any, torch_device: Any, parallel_manager: Any, model_config: Any,
-        phase_state: Any, attn_wrapper: Any, attn_wrapper_base: Any, get_gpu_manager: Callable[[], Any],
+        phase_state: Any, attn_wrapper: Any, attn_wrapper_base: Any, gpu_manager: Any,
     ) -> None:
+        def bind_batch(sequences, lengths):
+            return bind_round(deps, sequences, lengths)
+
+        def resolve_ids(indices):
+            return global_seq_ids(deps, indices)
+
         bind_metadata(
             local_decode_indices, global_batch=global_batch, local_to_uuid_map=local_to_uuid_map,
             torch_device=torch_device, parallel_manager=parallel_manager, model_config=model_config,
             phase_state=phase_state, attn_wrapper=attn_wrapper, attn_wrapper_base=attn_wrapper_base,
-            bind_decode_attention_metadata_fn=functools.partial(bind_round, deps),
-            local_indices_to_global_seq_ids=functools.partial(global_seq_ids, deps),
-            get_cuda_graph_gpu_manager=get_gpu_manager,
+            bind_decode_attention_metadata_fn=bind_batch,
+            local_indices_to_global_seq_ids=resolve_ids,
+            get_cuda_graph_gpu_manager=lambda: gpu_manager,
         )
 
     def prewarm_startup_decode_jit(
@@ -351,12 +354,11 @@ class GraphRuntime:
             )
 
     def prewarm_decode_jit(
-        self, *, prewarm: Optional[Callable[..., None]], requested: Callable[[], bool], bucket_sizes: Callable[[], list[int]],
-        get_gpu_manager: Callable[[], Any],
+        self, *, prewarm: Callable[..., None], requested: Callable[[], bool],
+        bucket_sizes: Callable[[], list[int]], gpu_manager: Any,
     ) -> None:
-        if prewarm is not None:
-            buckets = bucket_sizes() if requested() else None
-            prewarm(get_gpu_manager(), decode_buckets=buckets)
+        buckets = bucket_sizes() if requested() else None
+        prewarm(gpu_manager, decode_buckets=buckets)
 
     def warmup_cuda_graphs(
         self, *, args: Any, engine_config: Any, rank: int, model_name: str, torch_device: Any,
@@ -366,7 +368,8 @@ class GraphRuntime:
         bind_graph_capture_kv_manager: Callable[..., None], bind_graph_capture_kv_managers: Callable[..., None],
         holds_instance: Callable[[str], bool], warn_span: Callable[..., None],
         deployment_context_bound_tokens: Callable[[], int], release_stale_graph_state: Callable[..., None],
-        get_gpu_manager: Callable[[], Any], finalize_pool: Callable[..., None],
+        gpu_manager: Any, finalize_pool: Callable[..., None],
+        local_rank: int, gpu_memory_frac: float, decode_ctx: Any,
     ) -> None:
         if getattr(args, "disable_cuda_graphs", False):
             return
@@ -377,10 +380,12 @@ class GraphRuntime:
         if adapter is None or not adapter.is_supported(engine_config):
             logging.info("Rank %s: CUDA graphs not supported via adapter for '%s', skipping", rank, model_name or "")
             return
-        gpu_manager = get_gpu_manager()
         if gpu_manager is None:
             logging.warning(f"Rank {rank}: No GPU KV manager, skipping CUDA graph warmup")
             return
+
+        def warn_span_exceeded(step_max_seqlen: int, span: int) -> None:
+            warn_span(decode_ctx, step_max_seqlen, span, graph_state=self)
 
         ps = current_phase_state()
         self.setup_cuda_graphs(
@@ -393,15 +398,15 @@ class GraphRuntime:
             decode_graph_bucket_sizes=decode_graph_bucket_sizes, max_decode_rank_bsz=max_decode_rank_bsz,
             bind_graph_capture_kv_manager=bind_graph_capture_kv_manager,
             bind_graph_capture_kv_managers=bind_graph_capture_kv_managers,
-            assert_decode_graph_capture_allowed=functools.partial(
-                self.assert_capture_allowed, rank=rank, persistent_phase=holds_instance("decode"),
-            ),
-            record_decode_graph_capture=self.record_capture,
-            warn_decode_graph_span_exceeded=warn_span,
+            persistent_phase=holds_instance("decode"),
+            warn_decode_graph_span_exceeded=warn_span_exceeded,
             deployment_context_bound_tokens=deployment_context_bound_tokens,
             release_stale_graph_state=release_stale_graph_state,
         )
-        finalize_pool(gpu_manager, whole_model_bucketing=self.whole_model_bucketing)
+        finalize_pool(
+            gpu_manager, rank=rank, local_rank=local_rank, torch_device=torch_device,
+            gpu_memory_frac=gpu_memory_frac, whole_model_bucketing=self.whole_model_bucketing,
+        )
 
     def configure_criticality_probe(self, debug: Optional[dict], *, args: Any, rank: int) -> None:
         adapter, requested = self.cuda_graph_adapter, None
@@ -423,7 +428,7 @@ class GraphRuntime:
 
     def decode_graph_capture_needed_at_configure(
         self, has_queueing: bool, *, whole_req: bool, args: Any, model_name: str, decode_state: DecodeRuntimeState,
-        get_gpu_manager: Callable[[], Any], rank: int, should_warmup_decode_graphs_before_decode: Callable[..., bool],
+        gpu_manager: Any, rank: int, should_warmup_decode_graphs_before_decode: Callable[..., bool],
     ) -> bool:
         generic_needed = should_warmup_decode_graphs_before_decode(
             graph_manager_is_initialized=self.cuda_graph_manager is not None,
@@ -435,7 +440,7 @@ class GraphRuntime:
             whole_req and adapter is not None and adapter.needs_capture_for_batch(
                 self.cuda_graph_manager,
                 max_rank_bsz=int(decode_state.current_decode_max_rank_batch_size or 0),
-                gpu_kv_manager=get_gpu_manager(),
+                gpu_kv_manager=gpu_manager,
                 log_state_change=True, rank=rank,
             )
         )
@@ -515,8 +520,8 @@ class GraphRuntime:
     ) -> None:
         """Capture decode CUDA graphs through the model's `ModelCudaGraphAdapter`.
 
-        ``GraphRuntime`` owns bucket-ladder width checks, the K5 fail-loud
-        adapter check, the K1 capture-once gate, ``CUDAGraphManager`` creation,
+        ``GraphRuntime`` owns bucket-ladder width checks, the required
+        adapter check, the capture-once gate, ``CUDAGraphManager`` creation,
         collective barriers, ``warmup_and_capture_*``, and OOM rollback. All
         model-specific setup lives inside the adapter.
         """
